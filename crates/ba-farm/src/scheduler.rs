@@ -87,6 +87,10 @@ struct Slot {
 struct Live {
     owner: Owner,
     deadline: Instant,
+    /// True while held across a transient disconnect grace window.
+    suspended: bool,
+    /// Hard ceiling for disconnect grace on this attempt (never reset on flap).
+    grace_ceiling: Option<Instant>,
     /// Ordinals of this lease that are still unverified, ascending.
     units: Vec<u32>,
 }
@@ -297,6 +301,8 @@ impl Scheduler {
             Live {
                 owner,
                 deadline,
+                suspended: false,
+                grace_ceiling: None,
                 units: ordinals,
             },
         );
@@ -533,6 +539,183 @@ impl Scheduler {
     /// Deadline of a live lease, for the broker's heartbeat bookkeeping.
     pub fn deadline(&self, attempt: Id) -> Option<Instant> {
         self.live.get(&attempt).map(|live| live.deadline)
+    }
+
+    /// True when `ordinal` has already been durably verified.
+    pub fn is_done(&self, ordinal: u32) -> bool {
+        usize::try_from(ordinal)
+            .ok()
+            .and_then(|i| self.slots.get(i))
+            .is_some_and(|s| matches!(s.state, State::Done { .. }))
+    }
+
+    /// Accepted SHA-256 digest of a verified ordinal, if already done.
+    pub fn done_hash(&self, ordinal: u32) -> Option<Hash> {
+        let index = usize::try_from(ordinal).ok()?;
+        match self.slots.get(index)?.state {
+            State::Done { sha256, .. } => Some(sha256),
+            _ => None,
+        }
+    }
+
+    /// Accepted SHA-256 digest of a verified ordinal when committed by a
+    /// *different* peer (used to deduplicate racing reconnect flushes without
+    /// weakening late-result fencing for the original peer).
+    pub fn done_by_other(&self, ordinal: u32, peer: Hash) -> Option<Hash> {
+        let index = usize::try_from(ordinal).ok()?;
+        match self.slots.get(index)?.state {
+            State::Done {
+                sha256,
+                peer: winner,
+                ..
+            } if winner != peer => Some(sha256),
+            _ => None,
+        }
+    }
+
+    /// Hold all live leases of `owner` across a transient disconnect grace
+    /// window without thrashing frames. Enforces a per-attempt `grace_ceiling`
+    /// so repeated flap-disconnect cycles can never extend grace infinitely.
+    /// Returns the effective deadline if at least one unverified unit is held.
+    pub fn suspend_owner(
+        &mut self,
+        owner: Owner,
+        grace_deadline: Instant,
+        now: Instant,
+    ) -> Option<Instant> {
+        if self.cancelled {
+            return None;
+        }
+        let mut effective: Option<Instant> = None;
+        for live in self.live.values_mut() {
+            if live.owner == owner && !live.units.is_empty() {
+                let ceiling = *live.grace_ceiling.get_or_insert(grace_deadline);
+                if ceiling <= now {
+                    continue;
+                }
+                live.suspended = true;
+                live.deadline = live.deadline.max(ceiling);
+                effective = Some(match effective {
+                    Some(prev) => prev.max(ceiling),
+                    None => ceiling,
+                });
+            }
+        }
+        effective
+    }
+
+    /// Rebind live leases of `old` to the same authenticated peer's fresh
+    /// connection epoch `new`. Preserves remaining grace deadline (never
+    /// shrinking it below `now + LEASE_TTL` during multi-frame outbox flushes).
+    pub fn rebind_owner(
+        &mut self,
+        old: Owner,
+        new: Owner,
+        now: Instant,
+    ) -> Vec<(Id, Vec<u32>)> {
+        debug_assert_eq!(old.peer, new.peer);
+        if self.cancelled || old.peer != new.peer {
+            return Vec::new();
+        }
+        let mut rebound = Vec::new();
+        for (&attempt, live) in &mut self.live {
+            if live.owner == old && live.deadline > now && !live.units.is_empty() {
+                live.owner = new;
+                live.suspended = false;
+                live.deadline = live.deadline.max(now + LEASE_TTL);
+                for &ordinal in &live.units {
+                    if let Some(slot) = self.slots.get_mut(ordinal as usize) {
+                        slot.state = State::Leased {
+                            owner: new,
+                            attempt,
+                        };
+                    }
+                }
+                rebound.push((attempt, live.units.clone()));
+            }
+        }
+        rebound
+    }
+
+    /// Renew every live lease currently owned by `owner`.
+    pub fn renew_owner(&mut self, owner: Owner, now: Instant) -> Vec<Id> {
+        if self.cancelled {
+            return Vec::new();
+        }
+        let mut renewed = Vec::new();
+        for (&attempt, live) in &mut self.live {
+            if live.owner == owner && live.deadline > now {
+                live.deadline = live.deadline.max(now + LEASE_TTL);
+                renewed.push(attempt);
+            }
+        }
+        renewed
+    }
+
+    /// Idempotent commit for a verified frame flushed after a worker reconnects
+    /// (directly, via relay, or via 1-hop mesh).
+    ///
+    /// * Already verified (even by another lane after grace expiry): returns
+    ///   `Ok(false)` cleanly without error so the worker can drop its outbox
+    ///   entry idempotently.
+    /// * Still leased to `(owner, attempt)`: commits normally (`Ok(true)`).
+    /// * Requeued to `Pending` or re-leased to another lane (not yet done):
+    ///   commits immediately (`Ok(true)`) so zero GPU compute is wasted.
+    pub fn commit_reconnected(
+        &mut self,
+        owner: Owner,
+        attempt: Id,
+        ordinal: u32,
+        sha256: Hash,
+        elapsed_ms: u64,
+        now: Instant,
+    ) -> Result<bool> {
+        if self.cancelled {
+            return Err(Reject::Cancelled.into());
+        }
+        let Ok(index) = usize::try_from(ordinal) else {
+            return Err(Reject::Stale.into());
+        };
+        let Some(slot) = self.slots.get(index) else {
+            return Err(Reject::Stale.into());
+        };
+        let _ = now;
+        match slot.state {
+            State::Done { .. } => return Ok(false),
+            State::Leased {
+                attempt: held_attempt,
+                ..
+            } => {
+                let empty = if let Some(live) = self.live.get_mut(&held_attempt) {
+                    live.units.retain(|&u| u != ordinal);
+                    if held_attempt == attempt {
+                        // A verified commit resets the grace ceiling for remaining units.
+                        live.grace_ceiling = None;
+                    }
+                    live.units.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.live.remove(&held_attempt);
+                }
+            }
+            State::Pending => {
+                self.queue.retain(|&u| u != ordinal);
+            }
+            State::Dropped => return Err(Reject::Stale.into()),
+        }
+        let first_attempt = self.slots[index].attempts <= 1;
+        self.verified += 1;
+        self.slots[index].state = State::Done {
+            sha256,
+            peer: owner.peer,
+            ms: elapsed_ms.min(u32::MAX as u64) as u32,
+        };
+        if first_attempt {
+            self.observe(owner, elapsed_ms);
+        }
+        Ok(true)
     }
 
     /// Coarse remaining wall time from the current lane count.

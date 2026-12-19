@@ -143,19 +143,51 @@ pub(crate) struct SeedManifest<'a> {
 pub(crate) struct Plan {
     pub participants: BTreeMap<Owner, EndpointAddr>,
     signed: Option<Vec<u8>>,
+    signature: Option<[u8; 64]>,
     active: BTreeMap<Owner, Revoker>,
+    grant_cancel: crate::CancellationToken,
     closed: bool,
 }
 
 impl Plan {
+    pub fn cancel_token(&self) -> crate::CancellationToken {
+        self.grant_cancel.clone()
+    }
+
     pub fn leave(&mut self, owner: Owner) {
         if self.participants.remove(&owner).is_some() && self.signed.is_some() {
             self.revoke();
         }
     }
 
+    pub fn rebind_participant(&mut self, old: Owner, new: Owner, route: Option<EndpointAddr>) {
+        if old.peer != new.peer {
+            return;
+        }
+        if let Some(old_addr) = self.participants.remove(&old) {
+            self.participants.insert(new, route.unwrap_or(old_addr));
+        }
+    }
+
+    pub fn verify_mesh(&self, relay: EndpointId, source: EndpointId, sig: &[u8; 64]) -> bool {
+        use subtle::ConstantTimeEq;
+        if self.closed || self.grant_cancel.is_cancelled() || relay == source {
+            return false;
+        }
+        let Some(expected) = &self.signature else {
+            return false;
+        };
+        if !bool::from(sig.ct_eq(expected)) {
+            return false;
+        }
+        let has_relay = self.participants.values().any(|a| a.id == relay);
+        let has_source = self.participants.values().any(|a| a.id == source);
+        has_relay && has_source
+    }
+
     pub fn revoke(&mut self) {
         self.closed = true;
+        self.grant_cancel.cancel();
         self.active.clear();
     }
 
@@ -198,7 +230,10 @@ impl Plan {
                     .collect(),
                 producer: manifest.producer,
             };
-            self.signed = Some(grant.sign(key)?);
+            let signed = grant.sign(key)?;
+            let sig: [u8; 64] = signed[signed.len() - 64..].try_into()?;
+            self.signature = Some(sig);
+            self.signed = Some(signed);
         }
         let mut grant = postcard::to_allocvec(&selection)?;
         grant.extend_from_slice(self.signed.as_ref().unwrap());
@@ -210,7 +245,7 @@ impl Plan {
     }
 }
 
-struct Active {
+pub(crate) struct Active {
     local: EndpointId,
     grant: SwarmGrant,
     signature: [u8; 64],
@@ -304,12 +339,69 @@ impl Active {
     }
 }
 
+/// Run-scoped 1-hop mesh relay authority held strongly by `Service` until
+/// `RevokeSwarm`, `Cancel`, Home disconnect, or `mesh_deadline` — independent
+/// of offer-scoped `Release` so a fast sibling keeps relaying for partitioned
+/// peers until the run finishes.
+pub(crate) struct MeshRelayGrant {
+    local: EndpointId,
+    run: Id,
+    signature: [u8; 64],
+    peers: BTreeSet<EndpointId>,
+    home: Connection,
+    home_addr: EndpointAddr,
+    fence: crate::link::Fence,
+    deadline: Instant,
+}
+
+impl MeshRelayGrant {
+    fn live(&self) -> bool {
+        !self.fence.mesh_cancel.is_cancelled()
+            && self.home.close_reason().is_none()
+            && Instant::now() < self.deadline
+            && Instant::now() < self.fence.deadline()
+    }
+
+    async fn stopped(&self) {
+        while self.live() {
+            tokio::select! {
+                _ = self.fence.mesh_cancel.cancelled() => break,
+                _ = self.home.closed() => break,
+                _ = tokio::time::sleep_until(self.deadline.min(self.fence.deadline())) => (),
+            }
+        }
+    }
+
+    fn has_member(&self, id: EndpointId) -> bool {
+        self.live() && id != self.local && self.peers.contains(&id)
+    }
+
+    fn accepts(&self, id: EndpointId, run: Id, signature: &[u8; 64]) -> bool {
+        use subtle::ConstantTimeEq;
+        self.has_member(id) && self.run == run && bool::from(signature.ct_eq(&self.signature))
+    }
+}
+
+/// Local copy of a Home-signed swarm grant's sibling routing info so a
+/// disconnected worker can still dial a sibling over `MESH_ALPN` while Home
+/// holds its grace window. Cleared on revoke, cancel or run completion.
+#[derive(Clone, Debug)]
+pub(crate) struct MeshGrantInfo {
+    pub run: Id,
+    pub signature: [u8; 64],
+    pub peers: Vec<EndpointAddr>,
+    pub home: EndpointId,
+    pub expires: Instant,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Service(Arc<Registry>);
 
 #[derive(Default)]
 struct Registry {
     active: Mutex<Weak<Active>>,
+    mesh_relay: Mutex<Option<Arc<MeshRelayGrant>>>,
+    mesh_grant: Mutex<Option<MeshGrantInfo>>,
     installed: Notify,
     enabled: std::sync::atomic::AtomicBool,
 }
@@ -319,6 +411,157 @@ struct Handler {
     slots: Semaphore,
     handshakes: Semaphore,
     pending: Semaphore,
+}
+
+struct MeshRelayHandler {
+    service: Service,
+    endpoint: Endpoint,
+    net: Network,
+    slots: Semaphore,
+    handshakes: Semaphore,
+    handshaking_peers: Arc<Mutex<BTreeSet<EndpointId>>>,
+    active_peers: Arc<Mutex<BTreeSet<EndpointId>>>,
+}
+
+impl std::fmt::Debug for MeshRelayHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MeshRelay")
+    }
+}
+
+struct PeerGuard {
+    peers: Arc<Mutex<BTreeSet<EndpointId>>>,
+    id: EndpointId,
+}
+
+impl Drop for PeerGuard {
+    fn drop(&mut self) {
+        self.peers.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl ProtocolHandler for MeshRelayHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let source = conn.remote_id();
+        // Pre-auth peer check BEFORE consuming any handshake slot.
+        if !self.service.has_live_mesh_member(source) {
+            conn.close(2u32.into(), b"denied");
+            return Ok(());
+        }
+        let (peer_tx, peer_rx, hello) = {
+            let Ok(_handshake) = self.handshakes.try_acquire() else {
+                conn.close(1u32.into(), b"busy");
+                return Ok(());
+            };
+            {
+                let mut hs = self.handshaking_peers.lock().unwrap();
+                if !hs.insert(source) {
+                    conn.close(1u32.into(), b"busy");
+                    return Ok(());
+                }
+            }
+            let _hs_guard = PeerGuard {
+                peers: self.handshaking_peers.clone(),
+                id: source,
+            };
+            let Ok(Ok((peer_tx, peer_rx, hello))) =
+                timeout(crate::mesh::MESH_HANDSHAKE_TIMEOUT, async {
+                    let (peer_tx, mut peer_rx) = conn.accept_bi().await?;
+                    let mut raw = [0u8; crate::mesh::MESH_HELLO_LEN];
+                    peer_rx.read_exact(&mut raw).await?;
+                    let hello = crate::mesh::MeshHello::decode(&raw)?;
+                    Ok::<_, anyhow::Error>((peer_tx, peer_rx, hello))
+                })
+                .await
+            else {
+                conn.close(2u32.into(), b"invalid");
+                return Ok(());
+            };
+            (peer_tx, peer_rx, hello)
+        };
+        let Some(relay_grant) = self.service.admit_mesh(source, hello.run, &hello.grant_sig) else {
+            conn.close(2u32.into(), b"denied");
+            return Ok(());
+        };
+        let Ok(_slot) = self.slots.try_acquire() else {
+            conn.close(1u32.into(), b"busy");
+            return Ok(());
+        };
+        {
+            let mut set = self.active_peers.lock().unwrap();
+            if !set.insert(source) {
+                conn.close(1u32.into(), b"duplicate");
+                return Ok(());
+            }
+        }
+        let _guard = PeerGuard {
+            peers: self.active_peers.clone(),
+            id: source,
+        };
+        // Strictly 1-hop: ONLY connect to our pinned authenticated Home on
+        // dedicated `MESH_UPSTREAM_ALPN`. Never dial another peer.
+        let mut home_addr = relay_grant.home_addr.clone();
+        home_addr.addrs.retain(|a| self.net.permitted(a));
+        if home_addr.is_empty() && !self.net.mdns {
+            conn.close(1u32.into(), b"home_unreachable");
+            return Ok(());
+        }
+        let Ok(Ok(home_conn)) = timeout(
+            crate::mesh::MESH_HANDSHAKE_TIMEOUT,
+            self.endpoint
+                .connect(home_addr, crate::mesh::MESH_UPSTREAM_ALPN),
+        )
+        .await
+        else {
+            conn.close(1u32.into(), b"home_unreachable");
+            return Ok(());
+        };
+        if home_conn.remote_id() != relay_grant.home.remote_id()
+            || home_conn.alpn() != crate::mesh::MESH_UPSTREAM_ALPN
+        {
+            home_conn.close(2u32.into(), b"wrong_home");
+            conn.close(1u32.into(), b"home_unreachable");
+            return Ok(());
+        }
+        let Ok(Ok((mut home_tx, home_rx))) =
+            timeout(crate::mesh::MESH_HANDSHAKE_TIMEOUT, home_conn.open_bi()).await
+        else {
+            home_conn.close(1u32.into(), b"home_unreachable");
+            conn.close(1u32.into(), b"home_unreachable");
+            return Ok(());
+        };
+        let header = crate::mesh::MeshUpstreamHeader {
+            version: crate::mesh::MESH_VERSION,
+            hop_count: crate::mesh::MESH_HOP_COUNT,
+            run: hello.run,
+            source,
+            grant_sig: hello.grant_sig,
+        };
+        if timeout(
+            crate::mesh::MESH_HANDSHAKE_TIMEOUT,
+            home_tx.write_all(&header.encode()),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_none()
+        {
+            home_conn.close(1u32.into(), b"home_write");
+            conn.close(1u32.into(), b"home_write");
+            return Ok(());
+        }
+        crate::mesh::pump_1hop(
+            peer_rx,
+            peer_tx,
+            home_rx,
+            home_tx,
+            relay_grant.stopped(),
+        )
+        .await;
+        home_conn.close(0u32.into(), b"end");
+        conn.close(0u32.into(), b"end");
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for Handler {
@@ -402,26 +645,95 @@ impl Service {
         self.0.enabled.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub fn register(&self, router: RouterBuilder, cache: Arc<Store>) -> RouterBuilder {
+    pub fn has_live_mesh_member(&self, peer: EndpointId) -> bool {
+        self.0
+            .mesh_relay
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|g| g.has_member(peer))
+    }
+
+    pub fn admit_mesh(
+        &self,
+        peer: EndpointId,
+        run: Id,
+        sig: &[u8; 64],
+    ) -> Option<Arc<MeshRelayGrant>> {
+        let mut guard = self.0.mesh_relay.lock().unwrap();
+        let live = guard.as_ref().filter(|g| g.live()).cloned();
+        if live.is_none() {
+            *guard = None;
+            return None;
+        }
+        live.filter(|g| g.accepts(peer, run, sig))
+    }
+
+    pub fn mesh_grant(&self, run: Id) -> Option<MeshGrantInfo> {
+        let guard = self.0.mesh_grant.lock().unwrap();
+        guard
+            .as_ref()
+            .filter(|g| g.run == run && Instant::now() < g.expires)
+            .cloned()
+    }
+
+    pub fn clear_mesh_grant(&self, run: Option<Id>) {
+        {
+            let mut guard = self.0.mesh_grant.lock().unwrap();
+            if run.is_none() || guard.as_ref().is_some_and(|g| Some(g.run) == run) {
+                *guard = None;
+            }
+        }
+        {
+            let mut guard = self.0.mesh_relay.lock().unwrap();
+            if (run.is_none() || guard.as_ref().is_some_and(|g| Some(g.run) == run))
+                && let Some(old) = guard.take()
+            {
+                old.fence.mesh_cancel.cancel();
+            }
+        }
+    }
+
+    pub fn register(
+        &self,
+        router: RouterBuilder,
+        endpoint: Endpoint,
+        net: Network,
+        cache: Arc<Store>,
+    ) -> RouterBuilder {
         self.0
             .enabled
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        router.accept(
-            ALPN,
-            Handler {
-                service: self.clone(),
-                cache,
-                slots: Semaphore::new(ba_protocol::farm::MAX_PEERS),
-                handshakes: Semaphore::new(ba_protocol::farm::MAX_PEERS * 2),
-                pending: Semaphore::new(ba_protocol::farm::MAX_PEERS),
-            },
-        )
+        router
+            .accept(
+                ALPN,
+                Handler {
+                    service: self.clone(),
+                    cache,
+                    slots: Semaphore::new(ba_protocol::farm::MAX_PEERS),
+                    handshakes: Semaphore::new(ba_protocol::farm::MAX_PEERS * 2),
+                    pending: Semaphore::new(ba_protocol::farm::MAX_PEERS),
+                },
+            )
+            .accept(
+                crate::mesh::MESH_ALPN,
+                MeshRelayHandler {
+                    service: self.clone(),
+                    endpoint,
+                    net,
+                    slots: Semaphore::new(ba_protocol::farm::MAX_PEERS),
+                    handshakes: Semaphore::new(ba_protocol::farm::MAX_PEERS * 2),
+                    handshaking_peers: Default::default(),
+                    active_peers: Default::default(),
+                },
+            )
     }
 
     pub fn install(
         &self,
         link: &Link,
         local: EndpointId,
+        home_addr: EndpointAddr,
         run: Id,
         grant: &[u8],
         chunks: &[Chunk],
@@ -442,12 +754,32 @@ impl Service {
                 *slot = i;
             }
         }
-        // Never admit a stale signature. After installation the same
-        // authenticated home may keep *this* run live through staging only.
-        // Even continuous renewals cannot extend the offer's size ceiling.
         let fence = link.fence(run)?;
         fence.install(grant.remaining()?);
         let bytes = chunks.iter().map(|c| u64::from(c.len)).sum();
+        let mesh_deadline = Instant::now() + Duration::from_secs(3600);
+        let mesh_info = MeshGrantInfo {
+            run,
+            signature,
+            peers: grant
+                .peers
+                .iter()
+                .filter(|(a, _)| a.id != local)
+                .map(|(a, _)| a.clone())
+                .collect(),
+            home: link.conn.remote_id(),
+            expires: mesh_deadline,
+        };
+        let relay_grant = Arc::new(MeshRelayGrant {
+            local,
+            run,
+            signature,
+            peers: grant.peers.iter().map(|(a, _)| a.id).collect(),
+            home: link.conn.clone(),
+            home_addr,
+            fence: fence.clone(),
+            deadline: mesh_deadline,
+        });
         let active = Arc::new(Active {
             local,
             deadline: Instant::now()
@@ -462,6 +794,8 @@ impl Service {
         });
         ensure!(active.live(), "revoked");
         *self.0.active.lock().unwrap() = Arc::downgrade(&active);
+        *self.0.mesh_relay.lock().unwrap() = Some(relay_grant);
+        *self.0.mesh_grant.lock().unwrap() = Some(mesh_info);
         self.0.installed.notify_waiters();
         Ok(Session {
             active,
@@ -782,7 +1116,7 @@ mod tests {
                 },
                 home: home.clone(),
                 deadline: Instant::now() + FETCH,
-                fence: {
+                    fence: {
                     let fence = crate::link::Fence::default();
                     fence.install(FETCH);
                     fence

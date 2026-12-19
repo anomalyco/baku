@@ -46,7 +46,8 @@
       "tag": "/name",
       "state": "/status",
       "require": { "/shade_cloud": true },
-      "terminal": ["deleted"]
+      "terminal": ["deleted"],
+      "unhealthy": ["error", "failed", "unhealthy"]
     }
   },
   "presets": {

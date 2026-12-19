@@ -172,6 +172,10 @@ pub struct Node {
     pub cache_hit_bytes: u64,
     pub warm_remaining_s: u64,
     pub rate_micro_hr: u64,
+    pub relay_peer_id: Option<Hash>,
+    pub outbox_frames: u32,
+    pub health_status: &'static str,
+    pub grace_remaining_s: u64,
 }
 #[derive(Debug)]
 pub struct Edge {
@@ -300,6 +304,15 @@ impl Live {
         e.total += bytes;
         e.add(Instant::now(), bytes);
     }
+    pub(crate) fn mesh_hop(&mut self, from: Hash, relay: Hash, bytes: u64) {
+        let now = Instant::now();
+        let e1 = self.edge((from, relay, "mesh_hop"));
+        e1.total += bytes;
+        e1.add(now, bytes);
+        let e2 = self.edge((relay, [0; 32], "mesh_hop"));
+        e2.total += bytes;
+        e2.add(now, bytes);
+    }
     pub(super) fn finish(&mut self, r: &Run) {
         self.recent.push_front(Job::capture(r, MAX_ARCHIVE));
         self.recent.truncate(HISTORY);
@@ -394,6 +407,7 @@ impl Home {
             state: "idle",
             path: "local",
             congestion: "ok",
+            health_status: "healthy",
             ..Default::default()
         });
         let State {
@@ -414,6 +428,13 @@ impl Home {
                 .find(|(_, peer)| **peer == key)
                 .map(|(name, _)| name)
                 .unwrap_or(&p.hostname);
+            let now_clock = self.now();
+            let grace_remaining_s = if p.state == "reconnecting" {
+                p.grace_deadline
+                    .map_or(0, |d| d.saturating_duration_since(now_clock).as_secs())
+            } else {
+                0
+            };
             let state = if pod.is_some_and(|c| c.retiring) {
                 "draining"
             } else {
@@ -447,6 +468,10 @@ impl Home {
                 cache_hit_bytes: p.hits,
                 warm_remaining_s: pod.map_or(0, |c| c.ttl),
                 rate_micro_hr: pod.map_or(0, |c| c.hourly),
+                relay_peer_id: p.relay_peer,
+                outbox_frames: p.outbox_frames,
+                health_status: p.health_status.as_str(),
+                grace_remaining_s,
                 ..Default::default()
             });
         }
@@ -501,6 +526,7 @@ impl Home {
                         path: "unknown",
                         congestion: "ok",
                         last_error: "offline",
+                        health_status: "unknown",
                         ..Default::default()
                     });
                     nodes.len() - 1
@@ -528,18 +554,25 @@ impl Home {
                 continue;
             };
             let peer = kind == "p2p_seed";
+            let mesh = kind == "mesh_hop";
             let remote = a.max(b);
-            let path = if peer { "direct" } else { nodes[remote].path };
+            let path = if peer {
+                "direct"
+            } else if mesh {
+                "mesh_hop"
+            } else {
+                nodes[remote].path
+            };
             let stalled = busy && age > Duration::from_secs(2);
-            if stalled {
+            if stalled && !mesh {
                 nodes[remote].congestion = "stalled";
             }
-            let congested = if peer {
+            let congested = if peer || mesh {
                 health(path, rtt, base, false) != "ok"
             } else {
                 nodes[remote].congestion != "ok"
             };
-            if peer {
+            if peer || (mesh && a != 0 && b != 0) {
                 nodes[a].peer_tx_bps += rate;
                 nodes[b].peer_rx_bps += rate;
             } else {
@@ -638,6 +671,14 @@ impl Snapshot {
             ] {
                 nodes.wide(v);
             }
+            let relay_hex = n
+                .relay_peer_id
+                .map(hex::encode)
+                .unwrap_or_default();
+            nodes.text(&relay_hex);
+            nodes.text(n.health_status);
+            nodes.word(n.outbox_frames);
+            nodes.wide(n.grace_remaining_s);
         }
         ids.insert([0; 32], 0);
         let index = |h: &Hash| ids.get(h).copied().unwrap_or(255);

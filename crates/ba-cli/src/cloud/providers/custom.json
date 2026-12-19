@@ -26,7 +26,7 @@
     "list": { "path": "/v1/leases", "rows": "", "page": "complete" },
     "status": "/v1/leases/{id}",
     "terminate": { "method": "DELETE", "path": "/v1/leases/{id}" },
-    "resource": { "id": "/id", "tag": "/tag", "state": "/status", "terminal": ["deleted"] }
+    "resource": { "id": "/id", "tag": "/tag", "state": "/status", "terminal": ["deleted"], "unhealthy": ["unhealthy", "failed"] }
   },
   "presets": {
     "render": {

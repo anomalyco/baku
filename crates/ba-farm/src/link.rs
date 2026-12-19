@@ -38,7 +38,8 @@ pub(crate) struct Hello {
 type Outbound = (Message, Option<oneshot::Sender<u64>>);
 
 pub(crate) struct Link {
-    pub control: Control,
+    pub peer_limiter: Arc<crate::channels::ChannelLimiter>,
+    control: Option<Control>,
     pub conn: Connection,
     pub epoch: u64,
     tx: mpsc::Sender<Outbound>,
@@ -47,6 +48,7 @@ pub(crate) struct Link {
     // The reader can fence an in-flight peer transfer even while the
     // consumer is blocked on disk, a render or another QUIC stream.
     swarm: Arc<Mutex<Fence>>,
+    protocol_error: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // One authenticated control stream per epoch. Only the home can renew
@@ -55,6 +57,9 @@ pub(crate) struct Link {
 pub(crate) struct Fence {
     run: Id,
     pub cancel: crate::CancellationToken,
+    /// Run-scoped cancellation for 1-hop mesh relaying: NOT cancelled by offer
+    /// `Release`, ONLY by `RevokeSwarm`, `Cancel`, or link teardown.
+    pub mesh_cancel: crate::CancellationToken,
     expiry: Arc<Mutex<Option<Instant>>>,
 }
 
@@ -68,7 +73,7 @@ impl Fence {
     }
 
     fn heartbeat(&self, active: &[Id]) {
-        if active != [self.run] || self.cancel.is_cancelled() {
+        if active != [self.run] || self.mesh_cancel.is_cancelled() {
             return;
         }
         let now = Instant::now();
@@ -116,16 +121,30 @@ impl Hello {
         let (deliver, rx) = mpsc::channel(8);
         let mut tasks = JoinSet::new();
         let swarm = Arc::new(Mutex::new(Fence::default()));
+        let protocol_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fence = swarm.clone();
+        let proto_flag = protocol_error.clone();
         let replies = tx.clone();
         let closing = conn.clone();
         tasks.spawn(async move {
-            while let Ok(Ok((seq, msg))) = timeout(BEAT * 5, reader.recv(&mut recv)).await {
+            loop {
+                let frame = match timeout(BEAT * 5, reader.recv(&mut recv)).await {
+                    Ok(Ok(item)) => item,
+                    Ok(Err(_)) => {
+                        if closing.close_reason().is_none() {
+                            proto_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    Err(_) => break,
+                };
+                let (seq, msg) = frame;
                 match &msg {
                     Message::Ping { active, .. } => fence.lock().unwrap().heartbeat(active),
                     Message::Swarm { run, .. } => {
                         let mut token = fence.lock().unwrap();
                         token.cancel.cancel();
+                        token.mesh_cancel.cancel();
                         *token = Fence {
                             run: *run,
                             ..Fence::default()
@@ -135,11 +154,17 @@ impl Hello {
                         let token = fence.lock().unwrap();
                         if token.run == *run {
                             token.cancel.cancel();
+                            token.mesh_cancel.cancel();
                         }
                         continue;
                     }
-                    Message::Release { .. } | Message::Cancel { .. } => {
-                        fence.lock().unwrap().cancel.cancel()
+                    Message::Release { .. } => {
+                        fence.lock().unwrap().cancel.cancel();
+                    }
+                    Message::Cancel { .. } => {
+                        let token = fence.lock().unwrap();
+                        token.cancel.cancel();
+                        token.mesh_cancel.cancel();
                     }
                     _ => {}
                 }
@@ -185,7 +210,7 @@ impl Hello {
                 match &msg {
                     Message::Swarm { run, .. } => seeding = Some(*run),
                     Message::RevokeSwarm { run } if seeding == Some(*run) => seeding = None,
-                    Message::Release { .. } | Message::Cancel { .. } => seeding = None,
+                    Message::Cancel { .. } => seeding = None,
                     _ => {}
                 }
                 let Ok(Ok(seq)) = timeout(BEAT * 3, writer.send(&mut send,&msg)).await else { break; };
@@ -195,14 +220,17 @@ impl Hello {
                 closing.close(1u32.into(), b"control");
             }
         });
+        let peer_limiter = control.peer.clone();
         Link {
-            control,
+            peer_limiter,
+            control: Some(control),
             conn,
             epoch,
             tx,
             rx,
             _tasks: tasks,
             swarm,
+            protocol_error,
         }
     }
 }
@@ -223,6 +251,15 @@ impl Drop for Revoker {
 }
 
 impl Link {
+    pub fn release_control(&mut self) {
+        self.control.take();
+    }
+
+    pub fn protocol_error(&self) -> bool {
+        self.protocol_error
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn grant(&self, run: Id, grant: Vec<u8>) -> Result<Revoker> {
         ensure!(
             self.tx
@@ -254,7 +291,7 @@ impl Link {
             return;
         };
         let conn = self.conn.clone();
-        let channels = self.control.peer.clone();
+        let channels = self.peer_limiter.clone();
         self._tasks.spawn(async move {
             let Ok(slot) = channels.acquire(StreamClass::Interactive) else {
                 return;
@@ -309,7 +346,11 @@ async fn negotiate(conn: &Connection, home: bool) -> Result<()> {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        self.swarm.lock().unwrap().cancel.cancel();
+        {
+            let token = self.swarm.lock().unwrap();
+            token.cancel.cancel();
+            token.mesh_cancel.cancel();
+        }
         if self.conn.close_reason().is_none() {
             self.conn.close(0u32.into(), b"end");
         }

@@ -541,6 +541,9 @@ fn shorten_worker_ids(value: &mut Value) {
         if let Some(id) = worker["id"].as_str() {
             ids.insert(id.to_owned());
         }
+        if let Some(relay) = worker["relay_peer_id"].as_str() {
+            ids.insert(relay.to_owned());
+        }
     }
     // A refused peer may have no committed lane and may no longer be connected.
     for job in value["jobs"].as_array().into_iter().flatten() {
@@ -568,6 +571,9 @@ fn shorten_worker_ids(value: &mut Value) {
     let shorten = |worker: &mut Value| {
         if let Some(id) = worker["id"].as_str() {
             worker["id"] = Value::String(id.chars().take(width).collect());
+        }
+        if let Some(relay) = worker["relay_peer_id"].as_str() {
+            worker["relay_peer_id"] = Value::String(relay.chars().take(width).collect());
         }
     };
     if let Some(workers) = value.get_mut("workers").and_then(Value::as_array_mut) {

@@ -93,6 +93,7 @@ impl Driver {
             PeerLink::Controlled,
             ("fixture".into(), "linux".into()),
             cloud,
+            None,
         )
     }
 
@@ -102,6 +103,62 @@ impl Driver {
 
     pub fn disconnect(&self, lane: Participant) {
         self.home.disconnect(lane.id, lane.owner);
+    }
+
+    pub fn disconnect_unclean(&self, lane: Participant) -> bool {
+        self.home.disconnect_unclean(lane.id, lane.owner)
+    }
+
+    pub fn report_health(&self, lane: Participant, status: crate::health::HealthStatus) -> bool {
+        self.home.report_health(lane.id, status)
+    }
+
+    pub fn tick_grace(&self) -> Vec<EndpointId> {
+        self.home.tick_grace()
+    }
+
+    pub async fn flush_reconnected(
+        &self,
+        lane: Participant,
+        run: Id,
+        attempt: Id,
+        unit: Unit,
+        png: Vec<u8>,
+    ) -> Result<bool> {
+        let digest = crate::sha256(&png);
+        let outcome = self
+            .home
+            .commit_flush(run, lane.owner, attempt, unit, digest, png, 1_000)
+            .await?;
+        Ok(matches!(outcome, crate::broker::FlushCommit::Committed(_)))
+    }
+
+    pub fn connect_reconnecting(&mut self, lane: &mut Participant, mesh_relay: Option<EndpointId>) -> Result<bool> {
+        let (_, cloud) = self.home.authenticate(
+            lane.id,
+            Message::Resume {
+                client_nonce: [0; 16],
+            },
+            Vec::new(),
+        )?;
+        self.epoch += 1;
+        lane.owner.epoch = self.epoch;
+        let link = match mesh_relay {
+            Some(relay) => PeerLink::Mesh {
+                close: crate::CancellationToken::new(),
+                relay,
+            },
+            None => PeerLink::Controlled,
+        };
+        self.home.register(
+            lane.id,
+            lane.owner,
+            lane.cohort,
+            link,
+            ("fixture".into(), "linux".into()),
+            cloud,
+            None,
+        )
     }
 
     pub fn offer(&self, lane: Participant) -> Result<Option<Envelope>> {

@@ -92,6 +92,9 @@ struct Status {
     peer_bytes: u64,
     hits: u64,
     refusal: Option<Value>,
+    path_override: Option<&'static str>,
+    relay_peer_id: Option<Hash>,
+    outbox_frames: u32,
 }
 
 pub struct Worker<R> {
@@ -106,6 +109,7 @@ pub struct Worker<R> {
     cloud_home: Mutex<Option<EndpointAddr>>,
     cohort: Cohort,
     cache: Arc<Store>,
+    outbox: Arc<crate::outbox::Outbox>,
     swarm: crate::swarm::Service,
     spool: PathBuf,
     quota: Option<u64>,
@@ -149,6 +153,8 @@ impl<R: Renderer> Worker<R> {
         let endpoint = net.bind(trust.key()).await?;
         let spool = cache.clone();
         let cache = Store::open_with(&cache, config).await?;
+        let outbox = Arc::new(crate::outbox::Outbox::open(&spool)?);
+        let initial_outbox = outbox.len() as u32;
         Ok(Self {
             #[cfg(feature = "test-hooks")]
             hold_input: Default::default(),
@@ -163,6 +169,7 @@ impl<R: Renderer> Worker<R> {
             probe_retry: false,
             upgrading: Box::new(|| false),
             cache: Arc::new(cache),
+            outbox,
             swarm: Default::default(),
             spool,
             quota: None,
@@ -175,6 +182,9 @@ impl<R: Renderer> Worker<R> {
                 peer_bytes: 0,
                 hits: 0,
                 refusal: None,
+                path_override: None,
+                relay_peer_id: None,
+                outbox_frames: initial_outbox,
             }),
         })
     }
@@ -185,6 +195,23 @@ impl<R: Renderer> Worker<R> {
         assert!(self.net.loopback);
         self.hold_input
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test-only unclean link drop (simulates abrupt network/pod disconnect,
+    /// NOT graceful `b"end"` and NOT `b"revoked"`).
+    #[cfg(feature = "test-hooks")]
+    pub fn drop_link_unclean(&self) -> bool {
+        if let Some(conn) = self.status.lock().unwrap().conn.clone() {
+            conn.close(1u32.into(), b"fault_drop");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Number of verified frames currently queued in the local outbox.
+    pub fn outbox_len(&self) -> usize {
+        self.outbox.len()
     }
 
     pub fn with_hostname(mut self, name: String) -> Self {
@@ -257,14 +284,19 @@ impl<R: Renderer> Worker<R> {
     pub fn snapshot(&self) -> Value {
         let trust = self.trust.lock().unwrap();
         let s = self.status.lock().unwrap();
-        let (path, rtt) = s
-            .conn
-            .as_ref()
-            .map(crate::endpoint::path)
-            .unwrap_or(("unknown", None));
+        let (path, rtt) = match s.path_override {
+            Some(p) => (p, None),
+            None => s
+                .conn
+                .as_ref()
+                .map(crate::endpoint::path)
+                .unwrap_or(("unknown", None)),
+        };
         json!({"role":"worker","epoch":trust.epoch(),"workers":[{
             "id":self.id().to_string(),"cycles":self.cohort.device.backend(),
             "state":s.state,"reason":s.reason,"ineligibility":s.refusal,"leased":s.leased,"path":path,
+            "relay_peer_id":s.relay_peer_id.map(hex::encode),
+            "outbox_frames":s.outbox_frames,
             "rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
             "home_bytes_sent":s.input,"peer_bytes_transferred":s.peer_bytes,"cache_budget_bytes":self.cache.budget(),
             "cache_hit_bytes":s.hits,"input_bytes_sent":s.input
@@ -278,6 +310,8 @@ impl<R: Renderer> Worker<R> {
     pub fn seed_router(&self) -> iroh::protocol::RouterBuilder {
         self.swarm.register(
             iroh::protocol::Router::builder(self.endpoint.clone()),
+            self.endpoint.clone(),
+            self.net,
             self.cache.clone(),
         )
     }
@@ -291,6 +325,23 @@ impl<R: Renderer> Worker<R> {
 
     pub fn home(&self) -> Option<EndpointId> {
         self.trust.lock().unwrap().home().map(|addr| addr.id)
+    }
+
+    /// Currently pinned Home endpoint ID, including ephemeral in-memory cloud
+    /// bindings (acquires `trust` before `cloud_home` to preserve lock order).
+    pub fn pinned_home(&self) -> Option<EndpointId> {
+        let trust = self.trust.lock().unwrap();
+        let cloud = self.cloud_home.lock().unwrap();
+        cloud
+            .as_ref()
+            .map(|addr| addr.id)
+            .or_else(|| trust.home().map(|addr| addr.id))
+    }
+
+    fn pinned_home_addr(&self) -> Option<EndpointAddr> {
+        let trust = self.trust.lock().unwrap();
+        let cloud = self.cloud_home.lock().unwrap();
+        cloud.clone().or_else(|| trust.home())
     }
 
     pub fn revoke(&self, id: &str) -> Result<bool> {
@@ -308,14 +359,22 @@ impl<R: Renderer> Worker<R> {
                 trust.revoke(id)?
             }
         };
-        if removed && let Some(conn) = &self.status.lock().unwrap().conn {
-            conn.close(2u32.into(), b"revoked");
+        if removed {
+            self.outbox.clear_all();
+            self.swarm.clear_mesh_grant(None);
+            let mut status = self.status.lock().unwrap();
+            status.outbox_frames = 0;
+            if let Some(conn) = &status.conn {
+                conn.close(2u32.into(), b"revoked");
+            }
         }
         Ok(removed)
     }
 
     pub async fn shutdown(&self) -> Result<()> {
         self.renderer.retire().await;
+        self.outbox.clear_all();
+        self.swarm.clear_mesh_grant(None);
         self.endpoint.close().await;
         self.cache.close().await
     }
@@ -323,10 +382,15 @@ impl<R: Renderer> Worker<R> {
     /// Store the pinned ID before Pair. A lost acknowledgement can only
     /// resume the same authenticated home, never fall back to first use.
     pub async fn connect(&self, ticket: Option<&str>) -> Result<Session> {
+        self.connect_with_timeout(ticket, Duration::from_secs(15))
+            .await
+    }
+
+    async fn connect_with_timeout(&self, ticket: Option<&str>, wait: Duration) -> Result<Session> {
         let (addr, message, ephemeral, channels) = {
             let mut t = self.trust.lock().unwrap();
             let mut cloud = self.cloud_home.lock().unwrap();
-            let (addr, message) = if let Some(text) = ticket {
+            let (addr, message, is_ephemeral) = if let Some(text) = ticket {
                 ensure!(cloud.is_none(), "already pinned");
                 let join = invite::pairing(text, self.id())?;
                 if join.ephemeral {
@@ -338,25 +402,36 @@ impl<R: Renderer> Worker<R> {
                 } else {
                     t.pin(join.addr.clone())?;
                 }
-                (join.addr, join.message)
+                (join.addr, join.message, join.ephemeral)
             } else {
                 let addr = cloud.clone().or_else(|| t.home()).context("not paired")?;
+                let is_ephemeral = cloud.is_some();
                 (
                     addr,
                     Message::Resume {
                         client_nonce: random(),
                     },
+                    is_ephemeral,
                 )
             };
             let channels = t.channels.peer(addr.id);
-            (addr, message, cloud.is_some(), channels)
+            (addr, message, is_ephemeral, channels)
         };
         let pairing = ticket.is_some();
         let peer = addr.id;
-        let conn = self
+        let conn = match self
             .net
-            .connect(&self.endpoint, addr, self.swarm.enabled())
-            .await?;
+            .connect_timeout(&self.endpoint, addr, self.swarm.enabled(), wait)
+            .await
+        {
+            Ok(conn) => conn,
+            Err(err) => {
+                if pairing && ephemeral {
+                    let _ = self.revoke(&peer.to_string());
+                }
+                return Err(err);
+            }
+        };
         let control = {
             let trust = self.trust.lock().unwrap();
             let pinned = if ephemeral {
@@ -370,8 +445,21 @@ impl<R: Renderer> Worker<R> {
             }
             channels.render(&conn)?
         };
-        let mut hello = Hello::new(conn.clone(), true, control).await?;
-        let (epoch, hints) = timeout(HELLO, async {
+        let mut hello = match Hello::new(conn.clone(), true, control).await {
+            Ok(h) => h,
+            Err(err) => {
+                let denied = matches!(
+                    conn.close_reason(),
+                    Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
+                        if c.error_code == 2u32.into()
+                );
+                if ephemeral && (pairing || denied) {
+                    let _ = self.revoke(&peer.to_string());
+                }
+                return Err(err);
+            }
+        };
+        let handshake_res = timeout(HELLO, async {
             hello.writer.send(&mut hello.send, &message).await?;
             match hello.reader.recv(&mut hello.recv).await?.1 {
                 Message::Paired {
@@ -387,7 +475,27 @@ impl<R: Renderer> Worker<R> {
                 _ => bail!("pairing refused"),
             }
         })
-        .await??;
+        .await;
+        let (epoch, hints) = match handshake_res {
+            Ok(Ok(pair)) => pair,
+            other => {
+                // If Home explicitly denied or revoked an ephemeral worker (code 2),
+                // clear `cloud_home` and outbox so the ephemeral daemon exits cleanly.
+                let denied = matches!(
+                    conn.close_reason(),
+                    Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
+                        if c.error_code == 2u32.into()
+                );
+                if ephemeral && (pairing || denied) {
+                    let _ = self.revoke(&peer.to_string());
+                }
+                return match other {
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(e.into()),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+            }
+        };
         if ephemeral {
             ensure!(!channels.revoked(), "revoked");
         } else {
@@ -438,7 +546,12 @@ impl<R: Renderer> Worker<R> {
         if !ephemeral {
             link.multiplex(&self.trust.lock().unwrap(), false);
         }
-        self.status.lock().unwrap().conn = Some(conn);
+        {
+            let mut s = self.status.lock().unwrap();
+            s.conn = Some(conn);
+            s.path_override = None;
+            s.relay_peer_id = None;
+        }
         Ok(Session(link))
     }
 
@@ -447,15 +560,15 @@ impl<R: Renderer> Worker<R> {
         self.renderer.retire().await;
         // Only the pinned, authenticated home can send this application
         // close. Transport failure alone must never erase persistent trust.
-        if matches!(session.0.conn.close_reason(),
-            Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
-            if c.error_code == 2u32.into() && &c.reason[..] == b"revoked")
-        {
+        if is_revoked(&session.0.conn) {
             self.revoke(&session.0.conn.remote_id().to_string())?;
         }
         let mut status = self.status.lock().unwrap();
         status.conn = None;
+        status.path_override = None;
+        status.relay_peer_id = None;
         status.leased.clear();
+        status.outbox_frames = self.outbox.len() as u32;
         status.state = if self.renderer.contained()
             && !matches!(status.reason, Some("no_sandbox" | "cache_full"))
         {
@@ -481,6 +594,9 @@ impl<R: Renderer> Worker<R> {
             // Only wait briefly for delivery before returning to backoff.
             let _ = timeout(crate::link::BEAT, link.conn.closed()).await;
             return Ok(());
+        }
+        if !self.outbox.is_empty() {
+            self.flush_outbox_direct(link).await?;
         }
         let mut previous = None;
         let mut warmed = false;
@@ -642,8 +758,13 @@ impl<R: Renderer> Worker<R> {
                     .await;
                     self.renderer.retire().await;
                     warmed = false;
-                    result?;
+                    let outcome = result?;
                     self.cache.maintain().await?;
+                    if matches!(outcome, LeasesOutcome::MeshCompleted) {
+                        // Direct link is still closed after mesh completion; exit cleanly
+                        // so the outer daemon reconnects direct without a spurious warmup.
+                        bail!("direct link closed after mesh completion");
+                    }
                 } else {
                     expect_release(link, offer).await?;
                 }
@@ -747,9 +868,19 @@ impl<R: Renderer> Worker<R> {
         let mut scene = tokio::fs::File::from_std(file);
         let mut hash = Sha256::new();
         // Expiry, skew or rejected grants mean home-only staging.
+        let home_addr = self
+            .pinned_home_addr()
+            .unwrap_or_else(|| EndpointAddr::new(link.conn.remote_id()));
         let mut swarm = grant.as_ref().and_then(|g| {
             self.swarm
-                .install(link, self.id(), scope.run, g, &manifest.chunks)
+                .install(
+                    link,
+                    self.id(),
+                    home_addr.clone(),
+                    scope.run,
+                    g,
+                    &manifest.chunks,
+                )
                 .ok()
         });
         let mut peer_bytes = 0;
@@ -935,7 +1066,7 @@ impl<R: Renderer> Worker<R> {
         }))
     }
 
-    async fn leases(&self, link: &mut Link, work: &mut Work) -> Result<()> {
+    async fn leases(&self, link: &mut Link, work: &mut Work) -> Result<LeasesOutcome> {
         loop {
             let msg = link.recv().await?.1;
             let Message::Lease {
@@ -948,8 +1079,13 @@ impl<R: Renderer> Worker<R> {
             } = msg
             else {
                 match msg {
-                    Message::Release { offer } if offer == work.scope.offer => return Ok(()),
+                    Message::Release { offer } if offer == work.scope.offer => {
+                        return Ok(LeasesOutcome::Released);
+                    }
                     Message::Cancel { run, attempt } if run == work.scope.run => {
+                        self.outbox.clear_run(run);
+                        self.swarm.clear_mesh_grant(Some(run));
+                        self.sync_outbox_count();
                         stopped(link, attempt.unwrap_or(work.scope.offer)).await?;
                         bail!("cancelled")
                     }
@@ -971,7 +1107,7 @@ impl<R: Renderer> Worker<R> {
             {
                 let mut s = self.status.lock().unwrap();
                 if (self.upgrading)() {
-                    return Ok(());
+                    return Ok(LeasesOutcome::Released);
                 }
                 s.state = "rendering";
                 s.leased = units.iter().map(|u| u.frame).collect();
@@ -981,38 +1117,334 @@ impl<R: Renderer> Worker<R> {
                 profile: self.cohort.profile,
             })
             .await?;
-            for unit in units {
+            for (idx, &unit) in units.iter().enumerate() {
                 let start = Instant::now();
-                let Some(png) = self.compute(link, work, attempt, unit).await? else {
-                    expect_release(link, offer).await?;
-                    return Ok(());
-                };
-                let ms = start.elapsed().as_millis() as u64;
-                self.return_image(link, work, attempt, unit, png, ms)
-                    .await?;
+                match self.compute_resilient(link, work, attempt, unit).await? {
+                    ComputeOutcome::RenderedOnline(png) => {
+                        let ms = start.elapsed().as_millis() as u64;
+                        if let Err(err) = self
+                            .return_image(link, work, attempt, unit, png.clone(), ms)
+                            .await
+                        {
+                            if is_revoked(&link.conn) {
+                                self.outbox.clear_all();
+                                self.swarm.clear_mesh_grant(None);
+                                self.sync_outbox_count();
+                                return Err(err);
+                            }
+                            if err.to_string().contains("cancelled") {
+                                self.outbox.clear_run(work.scope.run);
+                                self.swarm.clear_mesh_grant(Some(work.scope.run));
+                                self.sync_outbox_count();
+                                return Err(err);
+                            }
+                            // Only recover via outbox on transport interruption, not permanent
+                            // payload validation failures.
+                            if link.conn.close_reason().is_none() {
+                                return Err(err);
+                            }
+                            if self.enqueue_outbox(work, attempt, unit, &png, ms).is_err() {
+                                return Err(err);
+                            }
+                            match self
+                                .heal_offline(link, work, attempt, &units[idx + 1..])
+                                .await?
+                            {
+                                HealOutcome::DirectRestored => return Ok(LeasesOutcome::Released),
+                                HealOutcome::MeshCompleted => {
+                                    self.swarm.clear_mesh_grant(Some(work.scope.run));
+                                    return Ok(LeasesOutcome::MeshCompleted);
+                                }
+                            }
+                        }
+                    }
+                    ComputeOutcome::RenderedOffline(png) => {
+                        let ms = start.elapsed().as_millis() as u64;
+                        self.enqueue_outbox(work, attempt, unit, &png, ms)?;
+                        match self
+                            .heal_offline(link, work, attempt, &units[idx + 1..])
+                            .await?
+                        {
+                            HealOutcome::DirectRestored => return Ok(LeasesOutcome::Released),
+                            HealOutcome::MeshCompleted => {
+                                self.swarm.clear_mesh_grant(Some(work.scope.run));
+                                return Ok(LeasesOutcome::MeshCompleted);
+                            }
+                        }
+                    }
+                    ComputeOutcome::YieldedOrFailed => {
+                        expect_release(link, offer).await?;
+                        return Ok(LeasesOutcome::Released);
+                    }
+                }
             }
-            // All units now have durable receipts, including the last one.
             self.status.lock().unwrap().leased.clear();
             if (self.upgrading)() {
-                return Ok(());
+                return Ok(LeasesOutcome::Released);
             }
         }
     }
 
-    async fn compute(
+    fn sync_outbox_count(&self) {
+        self.status.lock().unwrap().outbox_frames = self.outbox.len() as u32;
+    }
+
+    fn enqueue_outbox(
+        &self,
+        work: &Work,
+        attempt: Id,
+        unit: Unit,
+        png: &[u8],
+        ms: u64,
+    ) -> Result<()> {
+        ensure!(!self.is_revoked_local(), "worker revoked");
+        let key = crate::outbox::OutboxKey {
+            run: work.scope.run,
+            offer: work.scope.offer,
+            attempt,
+            ordinal: unit.ordinal,
+        };
+        self.outbox
+            .push(key, unit.frame, work.recipe, self.cohort.profile, ms, png)?;
+        self.sync_outbox_count();
+        Ok(())
+    }
+
+    /// Unified cancellation-aware offline render helper (honors local priority,
+    /// revocation, upgrade, and hard timeout).
+    async fn render_offline_cancellable(&self, work: &Work, unit: Unit) -> Result<Vec<u8>> {
+        let stop = CancellationToken::new();
+        let _abort = stop.clone().drop_guard();
+        let mut render = std::pin::pin!(self.renderer.render(
+            work.scene.clone(),
+            work.recipe,
+            unit,
+            stop.clone()
+        ));
+        let mut pressure = tokio::time::interval(Duration::from_millis(250));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => {
+                    stop.cancel();
+                    let _ = timeout(Duration::from_secs(5), &mut render).await;
+                    bail!("offline render timeout");
+                }
+                _ = pressure.tick() => {
+                    if self.renderer.busy() || self.is_revoked_local() || (self.upgrading)() {
+                        stop.cancel();
+                        let _ = timeout(Duration::from_secs(5), &mut render).await;
+                        bail!("offline render preempted");
+                    }
+                }
+                res = &mut render => {
+                    return res.map_err(|r| anyhow::anyhow!("offline render failed: {r:?}"));
+                }
+            }
+        }
+    }
+
+    /// Cancellation-aware direct-reconnected render helper: sends `ResumeLease`,
+    /// awaits Home's `Renew`/`Cancel`, keeps sending heartbeats every `BEAT`, and
+    /// cancels promptly on `Cancel`, `LocalPriority`, or `Revoked`.
+    async fn render_direct_resumed(
         &self,
         link: &mut Link,
         work: &Work,
         attempt: Id,
         unit: Unit,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Vec<u8>> {
+        link.send(Message::ResumeLease {
+            run: work.scope.run,
+            offer: work.scope.offer,
+            attempt,
+            ordinal: unit.ordinal,
+            outbox_frames: self.outbox.len() as u32,
+        })
+        .await?;
+        match timeout(crate::link::BEAT * 3, link.recv()).await??.1 {
+            Message::Renew { attempt: a, .. } if a == attempt => {}
+            Message::Cancel { run, .. } if run == work.scope.run => {
+                self.outbox.clear_run(run);
+                self.swarm.clear_mesh_grant(Some(run));
+                self.sync_outbox_count();
+                bail!("cancelled");
+            }
+            _ => bail!("resume lease rejected"),
+        }
+        let stop = CancellationToken::new();
+        let _abort = stop.clone().drop_guard();
+        let mut render = std::pin::pin!(self.renderer.render(
+            work.scene.clone(),
+            work.recipe,
+            unit,
+            stop.clone()
+        ));
+        let mut pressure = tokio::time::interval(Duration::from_millis(250));
+        let mut beat = tokio::time::interval(crate::link::BEAT);
+        beat.tick().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => {
+                    stop.cancel();
+                    let _ = timeout(Duration::from_secs(5), &mut render).await;
+                    bail!("resumed render timeout");
+                }
+                _ = beat.tick() => {
+                    let _ = link.send(Message::ResumeLease {
+                        run: work.scope.run,
+                        offer: work.scope.offer,
+                        attempt,
+                        ordinal: unit.ordinal,
+                        outbox_frames: self.outbox.len() as u32,
+                    }).await;
+                }
+                msg = link.recv() => match msg {
+                    Ok((_, Message::Renew { .. })) => continue,
+                    Ok((_, Message::Cancel { run, .. })) if run == work.scope.run => {
+                        stop.cancel();
+                        let _ = timeout(Duration::from_secs(5), &mut render).await;
+                        self.outbox.clear_run(run);
+                        self.swarm.clear_mesh_grant(Some(run));
+                        self.sync_outbox_count();
+                        bail!("cancelled");
+                    }
+                    _ => {
+                        stop.cancel();
+                        let _ = timeout(Duration::from_secs(5), &mut render).await;
+                        bail!("link dropped during resumed render");
+                    }
+                },
+                _ = pressure.tick() => {
+                    if self.renderer.busy() || self.is_revoked_local() {
+                        stop.cancel();
+                        let _ = timeout(Duration::from_secs(5), &mut render).await;
+                        bail!("resumed render preempted");
+                    }
+                }
+                res = &mut render => {
+                    return res.map_err(|r| anyhow::anyhow!("resumed render failed: {r:?}"));
+                }
+            }
+        }
+    }
+
+    /// Cancellation-aware 1-hop mesh render helper: sends `MeshMsg::Ping` every
+    /// `BEAT` (3 s) so renders `> 30 s` never trip `MESH_IDLE_TIMEOUT`, services
+    /// `MeshMsg::Cancel` / `Renew` / `Pong` immediately (using cancellation-safe
+    /// `MeshChannel::recv_msg`), and honors `LocalPriority` & `Revoked`.
+    async fn render_mesh_cancellable<R2, W2>(
+        &self,
+        ch: &mut crate::mesh::MeshChannel<R2, W2>,
+        work: &Work,
+        attempt: Id,
+        unit: Unit,
+    ) -> Result<MeshRenderResult>
+    where
+        R2: tokio::io::AsyncRead + Unpin,
+        W2: tokio::io::AsyncWrite + Unpin,
+    {
+        let stop = CancellationToken::new();
+        let _abort = stop.clone().drop_guard();
+        let mut render = std::pin::pin!(self.renderer.render(
+            work.scene.clone(),
+            work.recipe,
+            unit,
+            stop.clone()
+        ));
+        let mut pressure = tokio::time::interval(Duration::from_millis(250));
+        let mut beat = tokio::time::interval(crate::link::BEAT);
+        beat.tick().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => {
+                    stop.cancel();
+                    let _ = timeout(Duration::from_secs(5), &mut render).await;
+                    bail!("mesh render timeout");
+                }
+                _ = beat.tick() => {
+                    ch.send_msg(&crate::mesh::MeshMsg::Ping {
+                        nonce: u64::from_be_bytes(random()),
+                    }).await?;
+                }
+                msg = ch.recv_msg() => match msg? {
+                    crate::mesh::MeshMsg::Renew { .. } | crate::mesh::MeshMsg::Pong { .. } => continue,
+                    crate::mesh::MeshMsg::Ping { nonce } => {
+                        ch.send_msg(&crate::mesh::MeshMsg::Pong { nonce }).await?;
+                    }
+                    crate::mesh::MeshMsg::Cancel { run, .. } if run == work.scope.run => {
+                        stop.cancel();
+                        let _ = timeout(Duration::from_secs(5), &mut render).await;
+                        self.outbox.clear_run(run);
+                        self.swarm.clear_mesh_grant(Some(run));
+                        self.sync_outbox_count();
+                        bail!("cancelled over mesh");
+                    }
+                    other => {
+                        stop.cancel();
+                        let _ = timeout(Duration::from_secs(5), &mut render).await;
+                        bail!("unexpected mesh msg during render: {other:?}");
+                    }
+                },
+                _ = pressure.tick() => {
+                    if self.renderer.busy() {
+                        stop.cancel();
+                        let _ = timeout(Duration::from_secs(5), &mut render).await;
+                        let _ = ch.send_msg(&crate::mesh::MeshMsg::Yield {
+                            attempt,
+                            reason_code: Reason::LocalPriority.code(),
+                        }).await;
+                        return Ok(MeshRenderResult::Yielded);
+                    }
+                    if self.is_revoked_local() {
+                        stop.cancel();
+                        let _ = timeout(Duration::from_secs(5), &mut render).await;
+                        self.outbox.clear_all();
+                        self.swarm.clear_mesh_grant(None);
+                        self.sync_outbox_count();
+                        bail!("revoked during mesh render");
+                    }
+                }
+                res = &mut render => match res {
+                    Ok(png) => return Ok(MeshRenderResult::Rendered(png)),
+                    Err(Reason::LocalPriority) => {
+                        let _ = ch.send_msg(&crate::mesh::MeshMsg::Yield {
+                            attempt,
+                            reason_code: Reason::LocalPriority.code(),
+                        }).await;
+                        return Ok(MeshRenderResult::Yielded);
+                    }
+                    Err(reason) => {
+                        let _ = ch.send_msg(&crate::mesh::MeshMsg::Failed {
+                            attempt,
+                            reason_code: reason.code(),
+                        }).await;
+                        bail!("mesh render failed: {reason:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn compute_resilient(
+        &self,
+        link: &mut Link,
+        work: &Work,
+        attempt: Id,
+        unit: Unit,
+    ) -> Result<ComputeOutcome> {
         if self.renderer.busy() {
             link.send(Message::Yield {
                 attempt,
                 reason: Reason::LocalPriority,
             })
             .await?;
-            return Ok(None);
+            return Ok(ComputeOutcome::YieldedOrFailed);
         }
         let stop = CancellationToken::new();
         let _abort = stop.clone().drop_guard();
@@ -1025,48 +1457,637 @@ impl<R: Renderer> Worker<R> {
         let mut pressure = tokio::time::interval(Duration::from_millis(250));
         let ttl = Duration::from_millis(u64::from(LEASE_MS) - 1000);
         let mut deadline = tokio::time::Instant::now() + ttl;
+        let hard_offline_deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        let mut link_dropped = false;
         let reason = loop {
+            if link_dropped {
+                // Link to Home dropped mid-frame. DO NOT kill the active render!
+                // Finish rendering cleanly unless local priority, hard cap, or revoke hits.
+                tokio::select! {
+                    biased;
+                    _ = sleep_until(hard_offline_deadline) => break Reason::Timeout,
+                    _ = pressure.tick() => {
+                        if self.renderer.busy() { break Reason::LocalPriority; }
+                        if self.is_revoked_local() { break Reason::Revoked; }
+                    }
+                    result = &mut render => match result {
+                        Ok(png) => return Ok(ComputeOutcome::RenderedOffline(png)),
+                        Err(_) => bail!("offline render failed"),
+                    }
+                }
+                continue;
+            }
             tokio::select! {
                 biased;
-                _=sleep_until(deadline)=>break Reason::Timeout,
-                msg=link.recv()=>match msg {
-                    Ok((_,Message::Renew{attempt:a,ttl_ms:LEASE_MS})) if a==attempt=>{
-                        deadline=tokio::time::Instant::now()+ttl;
+                _ = sleep_until(deadline) => {
+                    if link.conn.close_reason().is_some() && !is_revoked(&link.conn) {
+                        link_dropped = true;
+                        let mut s = self.status.lock().unwrap();
+                        s.state = "reconnecting";
+                        s.conn = None;
+                        s.path_override = Some("disconnected");
+                        continue;
                     }
-                    Ok((_,Message::Cancel{run,attempt:a})) if run==work.scope.run && a.is_none_or(|id|id==attempt)=>{
+                    break Reason::Timeout;
+                }
+                msg = link.recv() => match msg {
+                    Ok((_, Message::Renew { attempt: a, ttl_ms: LEASE_MS })) if a == attempt => {
+                        deadline = tokio::time::Instant::now() + ttl;
+                    }
+                    Ok((_, Message::Cancel { run, attempt: a })) if run == work.scope.run && a.is_none_or(|id| id == attempt) => {
                         break Reason::Cancelled;
                     }
-                    _=>break Reason::Invalid,
-                },
-                _=pressure.tick()=> {
-                    if self.renderer.busy() {break Reason::LocalPriority;}
-                }
-                result=&mut render=>match result {
-                    Ok(png)=>return Ok(Some(png)),
-                    Err(Reason::LocalPriority)=>{
-                        link.send(Message::Yield{attempt,reason:Reason::LocalPriority}).await?;
-                        return Ok(None);
+                    Ok(_) => break Reason::Invalid,
+                    Err(_) => {
+                        if is_revoked(&link.conn) {
+                            break Reason::Revoked;
+                        }
+                        // Unclean transport drop: keep Cycles finishing this frame!
+                        link_dropped = true;
+                        let mut s = self.status.lock().unwrap();
+                        s.state = "reconnecting";
+                        s.conn = None;
+                        s.path_override = Some("disconnected");
                     }
-                    Err(reason)=>{
+                },
+                _ = pressure.tick() => {
+                    if self.renderer.busy() { break Reason::LocalPriority; }
+                }
+                result = &mut render => match result {
+                    Ok(png) => return Ok(ComputeOutcome::RenderedOnline(png)),
+                    Err(Reason::LocalPriority) => {
+                        let _ = link.send(Message::Yield { attempt, reason: Reason::LocalPriority }).await;
+                        return Ok(ComputeOutcome::YieldedOrFailed);
+                    }
+                    Err(reason) => {
                         self.status.lock().unwrap().refusal = render_refusal(reason);
-                        link.send(Message::Failed{attempt,reason}).await?;
-                        return Ok(None);
+                        let _ = link.send(Message::Failed { attempt, reason }).await;
+                        return Ok(ComputeOutcome::YieldedOrFailed);
                     }
                 }
             }
         };
         stop.cancel();
-        // Stopped means quiescent. On timeout the launcher drops/kills the
-        // process tree and the connection closes without a positive ACK.
         let _ = timeout(Duration::from_secs(5), &mut render).await?;
-        if matches!(reason, Reason::LocalPriority) {
+        if matches!(reason, Reason::LocalPriority) && !link_dropped {
             link.send(Message::Yield { attempt, reason }).await?;
-            return Ok(None);
+            return Ok(ComputeOutcome::YieldedOrFailed);
         }
         if matches!(reason, Reason::Cancelled) {
-            stopped(link, attempt).await?;
+            self.outbox.clear_run(work.scope.run);
+            self.swarm.clear_mesh_grant(Some(work.scope.run));
+            self.sync_outbox_count();
+            if !link_dropped {
+                let _ = stopped(link, attempt).await;
+            }
+        }
+        if matches!(reason, Reason::Revoked) {
+            self.outbox.clear_all();
+            self.swarm.clear_mesh_grant(None);
+            self.sync_outbox_count();
         }
         bail!("lease stopped")
+    }
+
+    fn is_revoked_local(&self) -> bool {
+        self.pinned_home().is_none()
+    }
+
+    /// Self-healing offline loop: while finishing any remaining units of the
+    /// leased chunk into the local verified outbox, concurrently attempt:
+    /// 1. Fast direct/relay QUIC reconnect to Home, AND
+    /// 2. Authenticated 1-hop mesh relay through a live `SwarmGrant` sibling!
+    async fn heal_offline(
+        &self,
+        link: &mut Link,
+        work: &mut Work,
+        attempt: Id,
+        remaining_units: &[Unit],
+    ) -> Result<HealOutcome> {
+        link.release_control();
+        {
+            let mut s = self.status.lock().unwrap();
+            s.state = "reconnecting";
+            s.conn = None;
+            s.path_override = Some("disconnected");
+        }
+        let heal_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        let mut backoff_ms = 150u64;
+        let mut next_unit_idx = 0usize;
+
+        loop {
+            if self.is_revoked_local() || (self.upgrading)() {
+                bail!("worker revoked or upgrading during offline heal");
+            }
+            if tokio::time::Instant::now() >= heal_deadline {
+                bail!("offline self-healing deadline exceeded");
+            }
+
+            // 1. Try fast direct / iroh-relay reconnect to Home.
+            let has_siblings = self
+                .swarm
+                .mesh_grant(work.scope.run)
+                .is_some_and(|g| !g.peers.is_empty());
+            let dial_wait = if has_siblings {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(6)
+            };
+            if let Ok(new_session) = self.connect_with_timeout(None, dial_wait).await {
+                *link = new_session.0;
+                self.flush_outbox_direct(link).await?;
+                for &unit in &remaining_units[next_unit_idx..] {
+                    if self.renderer.busy() {
+                        break;
+                    }
+                    let start = Instant::now();
+                    let png = self
+                        .render_direct_resumed(link, work, attempt, unit)
+                        .await?;
+                    let ms = start.elapsed().as_millis() as u64;
+                    self.enqueue_outbox(work, attempt, unit, &png, ms)?;
+                    self.flush_outbox_direct(link).await?;
+                }
+                self.status.lock().unwrap().leased.clear();
+                return Ok(HealOutcome::DirectRestored);
+            }
+
+            // 2. Direct/relay failed: try authenticated 1-hop mesh relay through
+            // a live SwarmGrant sibling!
+            if let Some(grant) = self.swarm.mesh_grant(work.scope.run) {
+                let mut denied_all = !grant.peers.is_empty();
+                for sibling in &grant.peers {
+                    match self.dial_mesh_sibling(&grant, sibling.clone()).await {
+                        Ok((mesh_conn, mut ch)) => {
+                            denied_all = false;
+                            {
+                                let mut s = self.status.lock().unwrap();
+                                s.state = "rendering";
+                                s.path_override = Some("mesh_hop");
+                                s.relay_peer_id = Some(*sibling.id.as_bytes());
+                            }
+                            let outcome = self
+                                .serve_via_mesh(
+                                    link,
+                                    &mut ch,
+                                    work,
+                                    attempt,
+                                    &remaining_units[next_unit_idx..],
+                                )
+                                .await;
+                            mesh_conn.close(0u32.into(), b"end");
+                            match outcome {
+                                Ok(res) => return Ok(res),
+                                Err(err) if err.to_string().contains("cancelled") || err.to_string().contains("revoked") => {
+                                    return Err(err);
+                                }
+                                Err(_) => {
+                                    let mut s = self.status.lock().unwrap();
+                                    s.state = "reconnecting";
+                                    s.path_override = Some("disconnected");
+                                    s.relay_peer_id = None;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if !err.to_string().contains("mesh_denied") {
+                                denied_all = false;
+                            }
+                        }
+                    }
+                }
+                if denied_all {
+                    // Siblings explicitly denied our SwarmGrant (code 2: revoked/cancelled).
+                    // Stop offline GPU work for this run immediately!
+                    self.swarm.clear_mesh_grant(Some(work.scope.run));
+                    self.outbox.clear_run(work.scope.run);
+                    self.sync_outbox_count();
+                    bail!("swarm grant revoked or cancelled during offline heal");
+                }
+            }
+
+            // 3. While still offline, keep Cycles productive on remaining leased
+            // units (up to outbox capacity) with full cancellation/preemption awareness.
+            if next_unit_idx < remaining_units.len()
+                && !self.renderer.busy()
+                && self.outbox.len() < crate::outbox::MAX_OUTBOX_ENTRIES
+            {
+                let unit = remaining_units[next_unit_idx];
+                let start = Instant::now();
+                if let Ok(png) = self.render_offline_cancellable(work, unit).await {
+                    let ms = start.elapsed().as_millis() as u64;
+                    let _ = self.enqueue_outbox(work, attempt, unit, &png, ms);
+                    next_unit_idx += 1;
+                    continue;
+                }
+            }
+
+            let wait = Duration::from_millis(backoff_ms);
+            backoff_ms = (backoff_ms * 2).min(2000);
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn dial_mesh_sibling(
+        &self,
+        grant: &crate::swarm::MeshGrantInfo,
+        mut sibling: EndpointAddr,
+    ) -> Result<(
+        Connection,
+        crate::mesh::MeshChannel<iroh::endpoint::RecvStream, iroh::endpoint::SendStream>,
+    )> {
+        sibling.addrs.retain(|a| self.net.permitted(a));
+        ensure!(!sibling.is_empty(), "no permitted sibling route");
+        let relay_id = sibling.id;
+        let conn = timeout(
+            HELLO,
+            self.endpoint.connect(sibling, crate::mesh::MESH_ALPN),
+        )
+        .await??;
+        ensure!(
+            conn.remote_id() == relay_id && conn.alpn() == crate::mesh::MESH_ALPN,
+            "wrong mesh relay peer"
+        );
+        let (mut tx, rx) = timeout(HELLO, conn.open_bi()).await??;
+        let hello = crate::mesh::MeshHello {
+            version: crate::mesh::MESH_VERSION,
+            hop_count: crate::mesh::MESH_HOP_COUNT,
+            run: grant.run,
+            grant_sig: grant.signature,
+        };
+        timeout(HELLO, tx.write_all(&hello.encode())).await??;
+        let worker_key = self.trust.lock().unwrap().key();
+        match crate::mesh::MeshChannel::connect_worker(
+            rx,
+            tx,
+            worker_key,
+            grant.home,
+            relay_id,
+            grant.run,
+            self.cohort.profile,
+        )
+        .await
+        {
+            Ok(ch) => Ok((conn, ch)),
+            Err(err) => {
+                if matches!(
+                    conn.close_reason(),
+                    Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
+                        if c.error_code == 2u32.into()
+                ) {
+                    bail!("mesh_denied");
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Drive outbox flush + remaining leased frames + additional leases for the
+    /// staged run over the authenticated 1-hop mesh channel, while probing for
+    /// direct path recovery in the background!
+    async fn serve_via_mesh<R2, W2>(
+        &self,
+        link: &mut Link,
+        ch: &mut crate::mesh::MeshChannel<R2, W2>,
+        work: &mut Work,
+        initial_attempt: Id,
+        remaining_units: &[Unit],
+    ) -> Result<HealOutcome>
+    where
+        R2: tokio::io::AsyncRead + Unpin,
+        W2: tokio::io::AsyncWrite + Unpin,
+    {
+        self.flush_outbox_mesh(ch, work.scope.run).await?;
+
+        for &unit in remaining_units {
+            let start = Instant::now();
+            match self
+                .render_mesh_cancellable(ch, work, initial_attempt, unit)
+                .await?
+            {
+                MeshRenderResult::Rendered(png) => {
+                    let ms = start.elapsed().as_millis() as u64;
+                    self.enqueue_outbox(work, initial_attempt, unit, &png, ms)?;
+                    self.flush_outbox_mesh(ch, work.scope.run).await?;
+                }
+                MeshRenderResult::Yielded => return Ok(HealOutcome::MeshCompleted),
+            }
+        }
+
+        let mut last_direct_probe = Instant::now();
+        loop {
+            if self.renderer.busy() || (self.upgrading)() {
+                return Ok(HealOutcome::MeshCompleted);
+            }
+            if last_direct_probe.elapsed() >= Duration::from_secs(3) {
+                last_direct_probe = Instant::now();
+                if let Ok(new_session) = self
+                    .connect_with_timeout(None, Duration::from_millis(800))
+                    .await
+                {
+                    let _ = ch.send_msg(&crate::mesh::MeshMsg::UpgradeDirect).await;
+                    *link = new_session.0;
+                    self.flush_outbox_direct(link).await?;
+                    return Ok(HealOutcome::DirectRestored);
+                }
+            }
+            ch.send_msg(&crate::mesh::MeshMsg::RequestWork {
+                offer: work.scope.offer,
+                outbox_frames: self.outbox.len() as u32,
+            })
+            .await?;
+            match ch.recv_msg().await? {
+                crate::mesh::MeshMsg::Release { .. } => {
+                    self.status.lock().unwrap().leased.clear();
+                    return Ok(HealOutcome::MeshCompleted);
+                }
+                crate::mesh::MeshMsg::Cancel { run, .. } if run == work.scope.run => {
+                    self.outbox.clear_run(run);
+                    self.swarm.clear_mesh_grant(Some(run));
+                    self.sync_outbox_count();
+                    bail!("cancelled over mesh");
+                }
+                crate::mesh::MeshMsg::Lease {
+                    run,
+                    offer,
+                    attempt,
+                    units,
+                    ..
+                } if run == work.scope.run && offer == work.scope.offer => {
+                    let units: Vec<Unit> = units.into_iter().map(Into::into).collect();
+                    self.status.lock().unwrap().leased = units.iter().map(|u| u.frame).collect();
+                    ch.send_msg(&crate::mesh::MeshMsg::Started {
+                        attempt,
+                        profile: self.cohort.profile,
+                    })
+                    .await?;
+                    for unit in units {
+                        let start = Instant::now();
+                        match self.render_mesh_cancellable(ch, work, attempt, unit).await? {
+                            MeshRenderResult::Rendered(png) => {
+                                let ms = start.elapsed().as_millis() as u64;
+                                self.enqueue_outbox(work, attempt, unit, &png, ms)?;
+                                self.flush_outbox_mesh(ch, work.scope.run).await?;
+                            }
+                            MeshRenderResult::Yielded => return Ok(HealOutcome::MeshCompleted),
+                        }
+                    }
+                    self.status.lock().unwrap().leased.clear();
+                }
+                crate::mesh::MeshMsg::Ping { nonce } => {
+                    ch.send_msg(&crate::mesh::MeshMsg::Pong { nonce }).await?;
+                }
+                crate::mesh::MeshMsg::Renew { .. } | crate::mesh::MeshMsg::Pong { .. } => {}
+                other => bail!("unexpected mesh control: {other:?}"),
+            }
+        }
+    }
+
+    async fn flush_outbox_mesh<R2, W2>(
+        &self,
+        ch: &mut crate::mesh::MeshChannel<R2, W2>,
+        run_filter: Id,
+    ) -> Result<()>
+    where
+        R2: tokio::io::AsyncRead + Unpin,
+        W2: tokio::io::AsyncWrite + Unpin,
+    {
+        let entries: Vec<_> = self
+            .outbox
+            .entries()
+            .into_iter()
+            .filter(|m| m.key.run == run_filter)
+            .collect();
+        let mut remaining = entries.len() as u32;
+        for meta in entries {
+            let Ok((meta, png)) = self.outbox.read_verified(meta.key) else {
+                self.sync_outbox_count();
+                remaining = remaining.saturating_sub(1);
+                continue;
+            };
+            let [w, h] = meta.recipe.dimensions().context("outbox dimensions")?;
+            ch.send_msg(&crate::mesh::MeshMsg::FlushFrame {
+                run: meta.key.run,
+                offer: meta.key.offer,
+                attempt: meta.key.attempt,
+                ordinal: meta.key.ordinal,
+                frame: meta.frame,
+                profile: meta.profile,
+                w,
+                h,
+                len: meta.len,
+                sha256: meta.sha256,
+                timing_ms: meta.timing_ms,
+                outbox_remaining: remaining,
+            })
+            .await?;
+            loop {
+                match ch.recv_msg().await? {
+                    crate::mesh::MeshMsg::Renew { .. } | crate::mesh::MeshMsg::Pong { .. } => {
+                        continue;
+                    }
+                    crate::mesh::MeshMsg::Ping { nonce } => {
+                        ch.send_msg(&crate::mesh::MeshMsg::Pong { nonce }).await?;
+                    }
+                    crate::mesh::MeshMsg::Committed {
+                        attempt, ordinal, ..
+                    } if attempt == meta.key.attempt && ordinal == meta.key.ordinal => {
+                        self.outbox.remove(meta.key);
+                        self.sync_outbox_count();
+                        break;
+                    }
+                    crate::mesh::MeshMsg::FlushDiscard {
+                        attempt, ordinal, ..
+                    } if attempt == meta.key.attempt && ordinal == meta.key.ordinal => {
+                        self.outbox.remove(meta.key);
+                        self.sync_outbox_count();
+                        break;
+                    }
+                    crate::mesh::MeshMsg::NeedChunks { attempt, ordinal }
+                        if attempt == meta.key.attempt && ordinal == meta.key.ordinal =>
+                    {
+                        let mut offset = 0u64;
+                        for part in png.chunks(crate::mesh::MESH_CHUNK_BYTES) {
+                            ch.send_msg(&crate::mesh::MeshMsg::Chunk {
+                                attempt,
+                                ordinal,
+                                offset,
+                                data: part.to_vec(),
+                            })
+                            .await?;
+                            offset += part.len() as u64;
+                        }
+                        loop {
+                            match ch.recv_msg().await? {
+                                crate::mesh::MeshMsg::Renew { .. }
+                                | crate::mesh::MeshMsg::Pong { .. } => continue,
+                                crate::mesh::MeshMsg::Ping { nonce } => {
+                                    ch.send_msg(&crate::mesh::MeshMsg::Pong { nonce }).await?;
+                                }
+                                crate::mesh::MeshMsg::Committed {
+                                    attempt: a,
+                                    ordinal: o,
+                                    ..
+                                } if a == meta.key.attempt && o == meta.key.ordinal => {
+                                    self.outbox.remove(meta.key);
+                                    self.sync_outbox_count();
+                                    break;
+                                }
+                                crate::mesh::MeshMsg::FlushDiscard {
+                                    attempt: a,
+                                    ordinal: o,
+                                    ..
+                                } if a == meta.key.attempt && o == meta.key.ordinal => {
+                                    self.outbox.remove(meta.key);
+                                    self.sync_outbox_count();
+                                    break;
+                                }
+                                crate::mesh::MeshMsg::Cancel { run, .. }
+                                    if run == meta.key.run =>
+                                {
+                                    self.outbox.clear_run(run);
+                                    self.swarm.clear_mesh_grant(Some(run));
+                                    self.sync_outbox_count();
+                                    bail!("cancelled during mesh flush");
+                                }
+                                other => bail!("unexpected mesh flush ack: {other:?}"),
+                            }
+                        }
+                        break;
+                    }
+                    crate::mesh::MeshMsg::Cancel { run, .. } if run == meta.key.run => {
+                        self.outbox.clear_run(run);
+                        self.swarm.clear_mesh_grant(Some(run));
+                        self.sync_outbox_count();
+                        bail!("cancelled during mesh flush");
+                    }
+                    other => bail!("unexpected mesh flush reply: {other:?}"),
+                }
+            }
+            remaining = remaining.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    async fn flush_outbox_direct(&self, link: &mut Link) -> Result<()> {
+        let entries = self.outbox.entries();
+        let mut remaining = entries.len() as u32;
+        let mut traffic = Traffic::default();
+        for meta in entries {
+            let Ok((meta, png)) = self.outbox.read_verified(meta.key) else {
+                self.sync_outbox_count();
+                remaining = remaining.saturating_sub(1);
+                continue;
+            };
+            let [w, h] = meta.recipe.dimensions().context("outbox dimensions")?;
+            let manifest = Manifest::from_bytes(&png, meta.recipe)?;
+            let table = manifest.encode()?;
+            let scope = Scope {
+                run: meta.key.run,
+                offer: meta.key.offer,
+                attempt: Some(meta.key.attempt),
+                ordinal: Some(meta.key.ordinal),
+            };
+            link.send(Message::FlushResult {
+                run: meta.key.run,
+                offer: meta.key.offer,
+                attempt: meta.key.attempt,
+                ordinal: meta.key.ordinal,
+                frame: meta.frame,
+                profile: meta.profile,
+                w,
+                h,
+                format: 1,
+                len: manifest.len,
+                sha256: manifest.sha256,
+                chunk_table_root: sha256(&table),
+                timing_ms: meta.timing_ms,
+                outbox_remaining: remaining,
+            })
+            .await?;
+            let (first_seq, first_msg) = match feedback(link, meta.key.attempt).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if err.to_string().contains("cancelled") {
+                        self.outbox.clear_run(meta.key.run);
+                        self.swarm.clear_mesh_grant(Some(meta.key.run));
+                        self.sync_outbox_count();
+                    }
+                    return Err(err);
+                }
+            };
+            match first_msg {
+                Message::Committed {
+                    attempt, ordinal, ..
+                } if attempt == meta.key.attempt && ordinal == meta.key.ordinal => {
+                    self.outbox.remove(meta.key);
+                    self.sync_outbox_count();
+                }
+                Message::FlushDiscard {
+                    attempt, ordinal, ..
+                } if attempt == meta.key.attempt && ordinal == meta.key.ordinal => {
+                    self.outbox.remove(meta.key);
+                    self.sync_outbox_count();
+                }
+                Message::Receive {
+                    attempt,
+                    ordinal,
+                    kind: Kind::Table,
+                    indices,
+                } if attempt == meta.key.attempt
+                    && ordinal == meta.key.ordinal
+                    && indices == [0] =>
+                {
+                    traffic
+                        .send(link, scope.at(Kind::Table, 0, first_seq), table.as_slice())
+                        .await?;
+                    for n in 0..manifest.chunks.len() {
+                        let (seq, msg) = feedback(link, meta.key.attempt).await?;
+                        let Message::Receive {
+                            attempt: a,
+                            ordinal: o,
+                            kind: Kind::Output,
+                            indices,
+                        } = msg
+                        else {
+                            bail!("expected flush chunk credit");
+                        };
+                        ensure!(
+                            a == meta.key.attempt
+                                && o == meta.key.ordinal
+                                && indices == [n as u32],
+                            "wrong flush chunk credit"
+                        );
+                        let data = manifest.chunk(n as u32, &png)?;
+                        traffic
+                            .send(link, scope.at(Kind::Output, n as u32, seq), data)
+                            .await?;
+                    }
+                    match feedback(link, meta.key.attempt).await?.1 {
+                        Message::Committed {
+                            attempt: a,
+                            ordinal: o,
+                            ..
+                        } if a == meta.key.attempt && o == meta.key.ordinal => {
+                            self.outbox.remove(meta.key);
+                            self.sync_outbox_count();
+                        }
+                        Message::FlushDiscard {
+                            attempt: a,
+                            ordinal: o,
+                            ..
+                        } if a == meta.key.attempt && o == meta.key.ordinal => {
+                            self.outbox.remove(meta.key);
+                            self.sync_outbox_count();
+                        }
+                        _ => bail!("missing flush receipt"),
+                    }
+                }
+                _ => bail!("unexpected flush response"),
+            }
+            remaining = remaining.saturating_sub(1);
+        }
+        Ok(())
     }
 
     async fn return_image(
@@ -1101,6 +2122,18 @@ impl<R: Renderer> Worker<R> {
         .await?;
         for n in 0..=manifest.chunks.len() {
             let (seq, msg) = feedback(link, attempt).await?;
+            if n == 0
+                && matches!(
+                    msg,
+                    Message::Committed {
+                        attempt: a,
+                        ordinal: i,
+                        sha256,
+                    } if a == attempt && i == ordinal && sha256 == manifest.sha256
+                )
+            {
+                return Ok(());
+            }
             let Message::Receive {
                 attempt: a,
                 ordinal: i,
@@ -1131,6 +2164,35 @@ impl<R: Renderer> Worker<R> {
         );
         Ok(())
     }
+}
+
+enum ComputeOutcome {
+    RenderedOnline(Vec<u8>),
+    RenderedOffline(Vec<u8>),
+    YieldedOrFailed,
+}
+
+enum HealOutcome {
+    DirectRestored,
+    MeshCompleted,
+}
+
+enum LeasesOutcome {
+    Released,
+    MeshCompleted,
+}
+
+enum MeshRenderResult {
+    Rendered(Vec<u8>),
+    Yielded,
+}
+
+fn is_revoked(conn: &Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
+            if c.error_code == 2u32.into() && &c.reason[..] == b"revoked"
+    )
 }
 
 async fn feedback(link: &mut Link, attempt: Id) -> Result<(u64, Message)> {

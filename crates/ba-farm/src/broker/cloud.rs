@@ -132,6 +132,11 @@ impl Pool {
             .get(&id)
             .is_some_and(|g| g.peer() == Some(peer) && g.live(home))
     }
+
+    pub(super) fn peer_for_invite(&self, value: &str) -> Option<EndpointId> {
+        let id = identifier(value)?;
+        self.grants.get(&id)?.peer()
+    }
 }
 
 impl State {
@@ -221,14 +226,13 @@ impl Home {
         else {
             return "gone";
         };
-        match grant
-            .peer()
-            .and_then(|peer| s.peers.get(&peer))
-            .filter(|p| p.conn.open())
-            .map(|p| p.state)
-        {
-            Some("idle") => "idle",
-            Some("staging" | "calibrating" | "rendering") => "busy",
+        match grant.peer().and_then(|peer| s.peers.get(&peer)) {
+            Some(p) if p.state == "reconnecting" => "reconnecting",
+            Some(p) if p.conn.open() => match p.state {
+                "idle" => "idle",
+                "staging" | "calibrating" | "rendering" => "busy",
+                _ => "pending",
+            },
             _ => "pending",
         }
     }

@@ -363,6 +363,37 @@ pub enum Message {
         used: u64,
         budget: u64,
     },
+    /// Reconnected worker flushing a verified outbox frame back to Home.
+    FlushResult {
+        run: Id,
+        offer: Id,
+        attempt: Id,
+        ordinal: u32,
+        frame: i32,
+        profile: Hash,
+        w: u32,
+        h: u32,
+        format: u8,
+        len: u64,
+        sha256: Hash,
+        chunk_table_root: Hash,
+        timing_ms: u64,
+        outbox_remaining: u32,
+    },
+    /// Home tells a reconnecting worker to discard a stale/cancelled outbox frame.
+    FlushDiscard {
+        attempt: Id,
+        ordinal: u32,
+        reason: Reason,
+    },
+    /// Reconnected worker reporting it is still rendering a leased unit.
+    ResumeLease {
+        run: Id,
+        offer: Id,
+        attempt: Id,
+        ordinal: u32,
+        outbox_frames: u32,
+    },
     PeerBytes {
         offer: Id,
         bytes: u64,
@@ -529,6 +560,9 @@ impl Message {
             Self::RevokeSwarm { .. } => 32,
             Self::Seeded { .. } => 33,
             Self::Cache { .. } => 34,
+            Self::FlushResult { .. } => 35,
+            Self::FlushDiscard { .. } => 36,
+            Self::ResumeLease { .. } => 37,
         }
     }
 
@@ -574,6 +608,9 @@ pub fn tag_name(tag: u8) -> Option<&'static str> {
         32 => "RevokeSwarm",
         33 => "Seeded",
         34 => "Cache",
+        35 => "FlushResult",
+        36 => "FlushDiscard",
+        37 => "ResumeLease",
         _ => return None,
     })
 }
@@ -1015,6 +1052,24 @@ fn validate(msg: &Message) -> Result<()> {
                 );
             }
         }
+        Message::FlushResult { w, h, len, .. } => {
+            if *w == 0
+                || *h == 0
+                || *w > ba_protocol::farm::MAX_SIDE
+                || *h > ba_protocol::farm::MAX_SIDE
+            {
+                bail!("flush result dimensions {w}x{h} are out of range");
+            }
+            if u64::from(*w) * u64::from(*h) > MAX_PIXELS {
+                bail!("flush result dimensions {w}x{h} exceed {MAX_PIXELS} pixels");
+            }
+            if *len == 0 {
+                bail!("flush result without image bytes");
+            }
+            if *len > MAX_RESULT_BYTES {
+                bail!("flush result of {len} bytes exceeds {MAX_RESULT_BYTES}");
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1105,6 +1160,59 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.raw(offer);
             e.u64v(*used);
             e.u64v(*budget);
+        }
+        Message::FlushResult {
+            run,
+            offer,
+            attempt,
+            ordinal,
+            frame,
+            profile,
+            w,
+            h,
+            format,
+            len,
+            sha256,
+            chunk_table_root,
+            timing_ms,
+            outbox_remaining,
+        } => {
+            e.raw(run);
+            e.raw(offer);
+            e.raw(attempt);
+            e.u32v(*ordinal);
+            e.i32v(*frame);
+            e.raw(profile);
+            e.u32v(*w);
+            e.u32v(*h);
+            e.byte(*format);
+            e.u64v(*len);
+            e.raw(sha256);
+            e.raw(chunk_table_root);
+            e.u64v(*timing_ms);
+            e.u32v(*outbox_remaining);
+        }
+        Message::FlushDiscard {
+            attempt,
+            ordinal,
+            reason,
+        } => {
+            e.raw(attempt);
+            e.u32v(*ordinal);
+            e.u32v(u32::from(reason.code()));
+        }
+        Message::ResumeLease {
+            run,
+            offer,
+            attempt,
+            ordinal,
+            outbox_frames,
+        } => {
+            e.raw(run);
+            e.raw(offer);
+            e.raw(attempt);
+            e.u32v(*ordinal);
+            e.u32v(*outbox_frames);
         }
         Message::Ready {
             lane,
@@ -1362,6 +1470,34 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             offer: d.id()?,
             used: d.u64v()?,
             budget: d.u64v()?,
+        },
+        35 => Message::FlushResult {
+            run: d.id()?,
+            offer: d.id()?,
+            attempt: d.id()?,
+            ordinal: d.u32v()?,
+            frame: d.i32v()?,
+            profile: d.hash()?,
+            w: d.u32v()?,
+            h: d.u32v()?,
+            format: d.byte()?,
+            len: d.u64v()?,
+            sha256: d.hash()?,
+            chunk_table_root: d.hash()?,
+            timing_ms: d.u64v()?,
+            outbox_remaining: d.u32v()?,
+        },
+        36 => Message::FlushDiscard {
+            attempt: d.id()?,
+            ordinal: d.u32v()?,
+            reason: reason_from_code(d.u32v()?)?,
+        },
+        37 => Message::ResumeLease {
+            run: d.id()?,
+            offer: d.id()?,
+            attempt: d.id()?,
+            ordinal: d.u32v()?,
+            outbox_frames: d.u32v()?,
         },
         29 => Message::Capacity {
             offer: d.id()?,
@@ -1834,6 +1970,34 @@ mod tests {
                 used: 32,
                 budget: 1 << 35,
             },
+            Message::FlushResult {
+                run: id(40),
+                offer: id(41),
+                attempt: id(42),
+                ordinal: 5,
+                frame: 105,
+                profile: hash(43),
+                w: 1920,
+                h: 1080,
+                format: FORMAT_PNG,
+                len: 123_456,
+                sha256: hash(44),
+                chunk_table_root: hash(45),
+                timing_ms: 900,
+                outbox_remaining: 2,
+            },
+            Message::FlushDiscard {
+                attempt: id(42),
+                ordinal: 5,
+                reason: Cancelled,
+            },
+            Message::ResumeLease {
+                run: id(40),
+                offer: id(41),
+                attempt: id(42),
+                ordinal: 6,
+                outbox_frames: 1,
+            },
             Message::Routes {
                 route_hints: vec![9; 10],
             },
@@ -2020,10 +2184,10 @@ mod tests {
             seen.push(tag);
         }
         seen.sort_unstable();
-        assert_eq!(seen, (1..=34).filter(|tag| *tag != 9).collect::<Vec<u8>>());
+        assert_eq!(seen, (1..=37).filter(|tag| *tag != 9).collect::<Vec<u8>>());
         assert_eq!(tag_name(0), None);
         assert_eq!(tag_name(9), None);
-        assert_eq!(tag_name(35), None);
+        assert_eq!(tag_name(38), None);
     }
 
     #[test]

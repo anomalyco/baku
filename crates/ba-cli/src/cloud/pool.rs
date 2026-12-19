@@ -101,7 +101,7 @@ pub(super) fn permit(g: &Globals, ids: &str) -> Result<String> {
 fn inspect(g: &Globals, id: &str) -> Result<String> {
     let state = admin(g, &["inspect", id])?;
     ensure!(
-        matches!(state.as_str(), "idle" | "busy" | "pending" | "gone"),
+        matches!(state.as_str(), "idle" | "busy" | "reconnecting" | "pending" | "gone"),
         "unknown broker state"
     );
     Ok(state)
@@ -313,6 +313,24 @@ fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) 
                         store.save()?;
                     } else {
                         remove = row.due(now);
+                    }
+                }
+                Ok("reconnecting") => {
+                    // Worker disconnected mid-lease and is in the >= 60 s grace
+                    // window. Probe provider health immediately and push verdict
+                    // to the broker: dead/unhealthy pods fail fast, healthy pods
+                    // keep their lease while mesh/direct self-healing runs.
+                    if let Some(id) = &row.id
+                        && let Ok(client) = api(c)
+                    {
+                        let verdict = client.health(&c.namespace, id, &row.tag);
+                        let _ = admin(g, &["health", &row.invite, verdict.as_str()]);
+                        if matches!(
+                            verdict,
+                            super::adapter::Health::Unhealthy | super::adapter::Health::Terminated
+                        ) {
+                            remove = true;
+                        }
                     }
                 }
                 Ok("pending") => {

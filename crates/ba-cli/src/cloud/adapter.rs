@@ -48,6 +48,27 @@ pub(super) enum Presence {
     Missing,
 }
 
+/// Generic machine health verdict derived purely from declarative provider JSON
+/// (`status` endpoint + `resource.terminal` + `resource.unhealthy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Health {
+    Healthy,
+    Unhealthy,
+    Terminated,
+    Unknown,
+}
+
+impl Health {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Unhealthy => "unhealthy",
+            Self::Terminated => "terminated",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 type Checks = BTreeMap<String, Value>;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -180,6 +201,8 @@ struct Resource {
     #[serde(default)]
     require: Checks,
     terminal: Vec<String>,
+    #[serde(default)]
+    unhealthy: Vec<String>,
 }
 
 fn identifier(s: &str) -> bool {
@@ -323,7 +346,9 @@ impl Adapter {
                 && resource.tag != resource.state
                 && valid_checks(&resource.require)
                 && resource.terminal.len() <= 16
-                && resource.terminal.iter().all(|s| identifier(s)),
+                && resource.terminal.iter().all(|s| identifier(s))
+                && resource.unhealthy.len() <= 16
+                && resource.unhealthy.iter().all(|s| identifier(s)),
             BAD_OWNER
         );
         ensure!(
@@ -807,6 +832,37 @@ impl Adapter {
             Presence::Terminal
         })
     }
+
+    fn health_inspected(
+        &self,
+        code: u16,
+        row: &Value,
+        namespace: &str,
+        id: &str,
+        tag: &str,
+    ) -> Result<Health> {
+        if code == 404 {
+            // An uncorroborated 404 can be an eventually-consistent read;
+            // hold the >= 60 s grace window unless terminal/unhealthy is confirmed.
+            return Ok(Health::Unknown);
+        }
+        ensure!(code == 200 && self.resource.id(row)? == id, BAD_OWNER);
+        ensure!(
+            text(row, &self.resource.tag)? == tag && matches(row, &self.resource.require),
+            BAD_OWNER
+        );
+        if let Some(path) = &self.resource.namespace {
+            ensure!(text(row, path)? == namespace, BAD_OWNER);
+        }
+        let state = text(row, &self.resource.state)?;
+        if self.resource.terminal.iter().any(|s| s == state) {
+            return Ok(Health::Terminated);
+        }
+        if self.resource.unhealthy.iter().any(|s| s == state) {
+            return Ok(Health::Unhealthy);
+        }
+        Ok(Health::Healthy)
+    }
 }
 
 impl Client<'_> {
@@ -879,6 +935,27 @@ impl Client<'_> {
         self.adapter.inspected(code, &response, namespace, id, tag)
     }
 
+    /// Generic provider-agnostic health check using the declarative `status`
+    /// endpoint. Never leaks credentials or panics: network/HTTP failures map
+    /// cleanly to `Health::Unknown` so the farm holds the >= 60 s grace window.
+    pub(super) fn health(&self, namespace: &str, id: &str, tag: &str) -> Health {
+        if !identifier(id) {
+            return Health::Unknown;
+        }
+        let Ok(path) = route(
+            &self.adapter.status,
+            &[("{namespace}", namespace), ("{id}", id)],
+        ) else {
+            return Health::Unknown;
+        };
+        let Ok((code, response)) = self.send("GET", &path, None) else {
+            return Health::Unknown;
+        };
+        self.adapter
+            .health_inspected(code, &response, namespace, id, tag)
+            .unwrap_or(Health::Unknown)
+    }
+
     pub(super) fn terminate(&self, namespace: &str, id: &str) -> Result<()> {
         ensure!(identifier(id), BAD_OWNER);
         let terminate = &self.adapter.terminate;
@@ -928,6 +1005,76 @@ mod tests {
             expires_at: 1_800_000_000,
             lifetime_s: 3600,
             budget_micro: 2_583_334,
+        }
+    }
+
+    #[test]
+    fn declarative_health_maps_live_unhealthy_terminal_and_missing_across_providers() {
+        for (source, live_state, unhealthy_state, terminal_state, row_fn) in [
+            (
+                RUN,
+                "RUNNING",
+                "EXITED",
+                "TERMINATED",
+                (|st: &str| json!({"id":"pod1","name":TAG,"status":st})) as fn(&str) -> Value,
+            ),
+            (
+                SHADE,
+                "active",
+                "error",
+                "deleted",
+                (|st: &str| json!({"id":"inst1","name":TAG,"status":st,"shade_cloud":true}))
+                    as fn(&str) -> Value,
+            ),
+            (
+                JOBS,
+                "RUNNING",
+                "FAILED",
+                "COMPLETED",
+                (|st: &str| {
+                    json!({"id":"job1","labels":{"baku":TAG},"status":{"stage":st},"owner":{"name":"studio"}})
+                }) as fn(&str) -> Value,
+            ),
+            (
+                GATEWAY,
+                "running",
+                "unhealthy",
+                "deleted",
+                (|st: &str| json!({"id":"lease1","tag":TAG,"status":st})) as fn(&str) -> Value,
+            ),
+        ] {
+            let (adapter, _) = fixture(source);
+            let id = row_fn(live_state)["id"].as_str().unwrap().to_owned();
+            assert_eq!(
+                adapter
+                    .health_inspected(200, &row_fn(live_state), "studio", &id, TAG)
+                    .unwrap(),
+                Health::Healthy
+            );
+            assert_eq!(
+                adapter
+                    .health_inspected(200, &row_fn(unhealthy_state), "studio", &id, TAG)
+                    .unwrap(),
+                Health::Unhealthy
+            );
+            assert_eq!(
+                adapter
+                    .health_inspected(200, &row_fn(terminal_state), "studio", &id, TAG)
+                    .unwrap(),
+                Health::Terminated
+            );
+            assert_eq!(
+                adapter
+                    .health_inspected(404, &json!({}), "studio", &id, TAG)
+                    .unwrap(),
+                Health::Unknown
+            );
+            // Wrong tag fails closed (owner identity mismatch).
+            assert!(
+                adapter
+                    .health_inspected(200, &row_fn(live_state), "studio", &id, "wrong-tag")
+                    .is_err()
+            );
         }
     }
 

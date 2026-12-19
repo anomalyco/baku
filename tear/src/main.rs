@@ -28,6 +28,7 @@ mod model;
 mod pooled;
 mod render;
 mod script;
+mod self_healing_mesh;
 mod snapshots;
 
 fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
@@ -42,6 +43,7 @@ fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     tests.extend(lint::tests());
     tests.extend(render::tests());
     tests.extend(script::tests());
+    tests.extend(self_healing_mesh::tests());
     tests.extend(snapshots::tests());
     tests.extend(jobs::tests());
     tests.push(harness::test(leases::Leases));

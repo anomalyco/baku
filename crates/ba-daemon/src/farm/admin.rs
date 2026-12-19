@@ -42,6 +42,10 @@ pub(super) enum Admin {
     Inspect {
         id: String,
     },
+    ReportHealth {
+        id: String,
+        status: String,
+    },
     Permit {
         session: String,
         invites: Vec<String>,
@@ -290,7 +294,12 @@ fn inspect(root: &Path, id: &str) -> Result<String> {
         },
     };
     match call(stream, Admin::Inspect { id: id.into() })? {
-        Reply::State(state) if matches!(state.as_str(), "pending" | "idle" | "busy" | "gone") => {
+        Reply::State(state)
+            if matches!(
+                state.as_str(),
+                "pending" | "idle" | "busy" | "reconnecting" | "gone"
+            ) =>
+        {
             Ok(state)
         }
         _ => bail!("invalid inspection reply"),
@@ -385,6 +394,22 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         }
         [action, id] if action == "inspect" => {
             println!("{}", inspect(&root, id)?);
+        }
+        [action, id, status] if action == "health" => {
+            ensure!(cloud_id(id), "invalid invitation ID");
+            ensure!(
+                ba_farm::health::HealthStatus::parse(status).is_some(),
+                "invalid health status"
+            );
+            if let Ok(stream) = ipc::connect(&farm::admin_path(&root)) {
+                let _ = call(
+                    stream,
+                    Admin::ReportHealth {
+                        id: id.clone(),
+                        status: status.clone(),
+                    },
+                )?;
+            }
         }
         [action, session, ids] if action == "permit" => {
             ensure!(output_pipe(), "a render permit needs a private stdout pipe");

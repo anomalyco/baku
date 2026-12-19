@@ -34,7 +34,7 @@
     "list": { "path": "/v2/pods", "rows": "/pods", "page": "cursor" },
     "status": "/v2/pods/{id}",
     "terminate": { "method": "DELETE", "path": "/v2/pods/{id}" },
-    "resource": { "id": "/id", "tag": "/name", "state": "/status", "terminal": ["TERMINATED"] }
+    "resource": { "id": "/id", "tag": "/name", "state": "/status", "terminal": ["TERMINATED"], "unhealthy": ["EXITED", "DEAD", "FAILED", "ERROR"] }
   },
   "presets": {
     "rtx4090": {

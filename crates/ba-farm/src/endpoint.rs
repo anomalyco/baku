@@ -11,6 +11,35 @@ use std::{borrow::Cow, net::IpAddr, time::Duration};
 
 pub use crate::wire::ALPN;
 
+#[cfg(feature = "test-hooks")]
+static BLOCKED_LINKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::BTreeSet<(iroh::EndpointId, iroh::EndpointId)>>,
+> = std::sync::OnceLock::new();
+
+/// Test-only asymmetric network partition fault injector (blocks direct/relay
+/// QUIC connects between two endpoints while leaving peer-to-peer mesh routes
+/// intact). Never compiled into production builds.
+#[cfg(feature = "test-hooks")]
+pub fn block_direct_link(a: iroh::EndpointId, b: iroh::EndpointId) {
+    let mut map = BLOCKED_LINKS.get_or_init(Default::default).lock().unwrap();
+    map.insert((a, b));
+    map.insert((b, a));
+}
+
+#[cfg(feature = "test-hooks")]
+pub fn unblock_direct_link(a: iroh::EndpointId, b: iroh::EndpointId) {
+    let mut map = BLOCKED_LINKS.get_or_init(Default::default).lock().unwrap();
+    map.remove(&(a, b));
+    map.remove(&(b, a));
+}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn is_direct_blocked(a: iroh::EndpointId, b: iroh::EndpointId) -> bool {
+    BLOCKED_LINKS
+        .get()
+        .is_some_and(|m| m.lock().unwrap().contains(&(a, b)))
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Network {
     pub relay: bool,
@@ -115,18 +144,24 @@ impl Network {
         }
     }
 
-    pub(crate) async fn connect(
+    pub(crate) async fn connect_timeout(
         self,
         ep: &Endpoint,
         mut addr: EndpointAddr,
         swarm: bool,
+        wait: Duration,
     ) -> Result<Connection> {
         ensure!(addr.addrs.len() <= 16 && ep.id() != addr.id, "invalid home");
+        #[cfg(feature = "test-hooks")]
+        ensure!(
+            !is_direct_blocked(ep.id(), addr.id),
+            "direct link partitioned"
+        );
         addr.addrs.retain(|a| self.permitted(a));
         ensure!(!addr.is_empty() || self.mdns, "no permitted route");
         let expected = addr.id;
         // Only a completed handshake yields a Connection. No 0-RTT application data.
-        let conn = tokio::time::timeout(Duration::from_secs(15), async {
+        let conn = tokio::time::timeout(wait, async {
             if swarm {
                 let opts = iroh::endpoint::ConnectOptions::new()
                     .with_additional_alpns(vec![crate::wire::SWARM_ALPN.to_vec(), ALPN.to_vec()]);

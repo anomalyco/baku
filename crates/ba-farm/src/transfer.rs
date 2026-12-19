@@ -124,6 +124,23 @@ pub(crate) struct Traffic {
 }
 
 impl Traffic {
+    pub(crate) fn charge_mesh_relay(&self, len: u64) -> Result<()> {
+        let mut used = self.relay_bytes.load(Relaxed);
+        loop {
+            let next = used
+                .checked_add(len)
+                .filter(|&n| n <= MAX_RELAY_BYTES)
+                .ok_or(RelayBudget)?;
+            match self
+                .relay_bytes
+                .compare_exchange_weak(used, next, Relaxed, Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => used = actual,
+            }
+        }
+    }
+
     fn reserve(&self, path: &str, len: u32) -> Result<u32> {
         if path == "direct" {
             return Ok(0);
@@ -195,8 +212,8 @@ impl Traffic {
             let mut pending = Vec::with_capacity(indices.len());
             for &index in indices {
                 let slot = if pending.is_empty() {
-                    timeout(IDLE, link.control.peer.credited(kind)).await??
-                } else if let Ok(slot) = link.control.peer.acquire(kind.class()) {
+                    timeout(IDLE, link.peer_limiter.credited(kind)).await??
+                } else if let Ok(slot) = link.peer_limiter.acquire(kind.class()) {
                     slot
                 } else {
                     break;
@@ -284,7 +301,7 @@ impl Traffic {
         reserved: u32,
     ) -> Result<Vec<u8>> {
         let (mut stream, chunk, _slot) = timeout(IDLE, async {
-            let _slot = link.control.peer.credited(credit.kind).await?;
+            let _slot = link.peer_limiter.credited(credit.kind).await?;
             let mut stream = link.conn.accept_uni().await?;
             let header = wire::read_bulk_header(&mut stream).await?;
             let chunk = match expected {
@@ -426,7 +443,7 @@ mod tests {
         use futures_lite::future::poll_once;
         let (_a, _b, mut tx, rx) = links().await?;
         let (client, server) = (tx.conn.clone(), rx.conn.clone());
-        let (left, right) = (tx.control.peer.clone(), rx.control.peer.clone());
+        let (left, right) = (tx.peer_limiter.clone(), rx.peer_limiter.clone());
         let mut sender = Traffic::default();
         let mut receiver = Traffic::default();
         let scope = Scope {

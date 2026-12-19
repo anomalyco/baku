@@ -65,8 +65,10 @@ impl Default for ChannelLimiter {
     fn default() -> Self {
         use StreamClass::*;
         Self {
-            slots: [Control, Interactive, Output, Bulk]
-                .map(|c| Arc::new(Semaphore::new(c.limit()))),
+            slots: [Control, Interactive, Output, Bulk].map(|c| {
+                let limit = if c == Control { 2 } else { c.limit() };
+                Arc::new(Semaphore::new(limit))
+            }),
             opening: Arc::new(Semaphore::new(16)),
             ui_control: Arc::new(Semaphore::new(4)),
             routes: Mutex::default(),
@@ -130,10 +132,12 @@ impl ChannelLimiter {
     pub(crate) fn render(self: &Arc<Self>, conn: &Connection) -> Result<Control> {
         let mut routes = self.registration(conn)?;
         let slot = self.acquire(StreamClass::Control)?;
+        let stable_id = conn.stable_id();
         routes.render = Some(conn.clone());
         routes.ready = false;
         Ok(Control {
             peer: self.clone(),
+            stable_id,
             _slot: slot,
         })
     }
@@ -198,12 +202,18 @@ impl ChannelLimiter {
 /// Also owns the connection during the partial Pair/Resume handshake.
 pub(crate) struct Control {
     pub peer: Arc<ChannelLimiter>,
+    stable_id: usize,
     _slot: OwnedSemaphorePermit,
 }
 
 impl Drop for Control {
     fn drop(&mut self) {
-        if let Some(conn) = self.peer.routes.lock().unwrap().render.take()
+        let mut routes = self.peer.routes.lock().unwrap();
+        if routes
+            .render
+            .as_ref()
+            .is_some_and(|conn| conn.stable_id() == self.stable_id)
+            && let Some(conn) = routes.render.take()
             && live(&conn)
         {
             conn.close(0u32.into(), b"end");

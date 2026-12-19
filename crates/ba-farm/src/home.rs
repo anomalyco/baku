@@ -70,6 +70,11 @@ impl std::fmt::Debug for Handler {
 impl ProtocolHandler for Handler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let peer = conn.remote_id();
+        #[cfg(feature = "test-hooks")]
+        if crate::endpoint::is_direct_blocked(self.endpoint.id(), peer) {
+            conn.close(1u32.into(), b"partitioned");
+            return Ok(());
+        }
         let Ok(permit) = self.home.0.handshakes.try_acquire() else {
             return Ok(());
         };
@@ -100,9 +105,107 @@ impl ProtocolHandler for Handler {
         // Failure in one untrusted conversation fences that peer's attempts.
         // No peer-supplied error string reaches an operator or the task log.
         let _ = self.home.conversation(&mut link, owner, cohort).await;
-        self.home.disconnect(peer, owner);
+        let proto_err = link.protocol_error();
+        // Only an actual transport/unexpected link drop earns the >= 60 s grace
+        // window. Home-initiated protocol/corruption rejections, clean shutdowns
+        // (code 0 "end"), and revocations (code 2 "revoked") evict immediately.
+        let transport_drop = !proto_err
+            && match conn.close_reason() {
+                None => false,
+                Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
+                    if (c.error_code == 0u32.into() && &c.reason[..] == b"end")
+                        || (c.error_code == 2u32.into() && &c.reason[..] == b"revoked") =>
+                {
+                    false
+                }
+                Some(_) => true,
+            };
+        if !transport_drop {
+            self.home.disconnect(peer, owner);
+        } else if self.home.disconnect_unclean(peer, owner) {
+            self.home.spawn_grace_monitor(peer, owner);
+        }
         Ok(())
     }
+}
+
+/// Dedicated Home ALPN handler (`baku/mesh-upstream/1`) for 1-hop mesh relay
+/// tunnels opened by live sibling workers. Completely isolated from control and
+/// `BKU1` watch/edit multiplexing on the direct render connection.
+#[derive(Clone)]
+struct MeshUpstreamHandler {
+    home: Home,
+}
+
+impl std::fmt::Debug for MeshUpstreamHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MeshUpstream")
+    }
+}
+
+impl ProtocolHandler for MeshUpstreamHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let relay_peer = conn.remote_id();
+        // Pre-auth check: only an active, admitted live peer may open a mesh upstream.
+        let relay_live = {
+            let s = self.home.lock();
+            s.peers
+                .get(&relay_peer)
+                .is_some_and(|p| p.conn.open() && p.conn.relay_peer().is_none())
+        };
+        if !relay_live {
+            conn.close(2u32.into(), b"denied");
+            return Ok(());
+        }
+        let Ok(hs_permit) = self.home.0.mesh_handshakes.try_acquire() else {
+            conn.close(1u32.into(), b"busy");
+            return Ok(());
+        };
+        let Ok(Ok((tx, rx, header))) =
+            timeout(crate::mesh::MESH_HANDSHAKE_TIMEOUT, async {
+                let (tx, mut rx) = conn.accept_bi().await?;
+                let mut raw = [0u8; crate::mesh::MESH_UPSTREAM_LEN];
+                rx.read_exact(&mut raw).await?;
+                let header = crate::mesh::MeshUpstreamHeader::decode(&raw)?;
+                Ok::<_, anyhow::Error>((tx, rx, header))
+            })
+            .await
+        else {
+            drop(hs_permit);
+            conn.close(2u32.into(), b"invalid");
+            return Ok(());
+        };
+        let Ok(slot_permit) = self.home.0.mesh_slots.try_acquire() else {
+            drop(hs_permit);
+            conn.close(1u32.into(), b"busy");
+            return Ok(());
+        };
+        drop(hs_permit);
+        let _ = self
+            .home
+            .handle_mesh_stream(conn.clone(), rx, tx, relay_peer, header)
+            .await;
+        drop(slot_permit);
+        conn.close(0u32.into(), b"end");
+        Ok(())
+    }
+}
+
+struct DirectFlush {
+    run: Id,
+    offer: Id,
+    attempt: Id,
+    ordinal: u32,
+    frame: i32,
+    profile: Hash,
+    w: u32,
+    h: u32,
+    format: u8,
+    len: u64,
+    sha256: Hash,
+    chunk_table_root: Hash,
+    timing_ms: u64,
+    outbox_remaining: u32,
 }
 
 struct Offer {
@@ -141,11 +244,13 @@ impl Home {
             network,
             endpoint: ep.clone(),
         };
+        let mesh_handler = MeshUpstreamHandler { home: self.clone() };
         let router = register(
             Router::builder(ep)
                 .accept(crate::wire::METERED_ALPN, handler.clone())
                 .accept(crate::wire::SWARM_ALPN, handler.clone())
-                .accept(ALPN, handler),
+                .accept(ALPN, handler)
+                .accept(crate::mesh::MESH_UPSTREAM_ALPN, mesh_handler),
         )
         .spawn();
         Ok(Server { router, network })
@@ -216,15 +321,8 @@ impl Home {
                 names.unwrap_or_default()
             },
             cloud,
+            route,
         )? {
-            if let Some(p) = self
-                .lock()
-                .peers
-                .get_mut(&peer)
-                .filter(|p| p.owner == owner)
-            {
-                p.route = route;
-            }
             if cloud.is_none() {
                 link.multiplex(&self.lock().trust, true);
             }
@@ -268,6 +366,7 @@ impl Home {
         Ok((reply, cloud))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register(
         &self,
         peer: EndpointId,
@@ -276,9 +375,25 @@ impl Home {
         conn: PeerLink,
         (hostname, label): (String, String),
         cloud: Option<Id>,
+        route: Option<EndpointAddr>,
     ) -> Result<bool> {
         let mut s = self.lock();
-        ensure!(self.resume(&s, peer)? == cloud, "revoked");
+        self.register_locked(&mut s, peer, owner, cohort, conn, (hostname, label), cloud, route)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_locked(
+        &self,
+        s: &mut State,
+        peer: EndpointId,
+        owner: Owner,
+        cohort: Cohort,
+        conn: PeerLink,
+        (hostname, label): (String, String),
+        cloud: Option<Id>,
+        route: Option<EndpointAddr>,
+    ) -> Result<bool> {
+        ensure!(self.resume(s, peer)? == cloud, "revoked");
         if !cohort.valid()
             || !self
                 .0
@@ -289,34 +404,110 @@ impl Home {
             s.reason = Some("abi_mismatch");
             return Ok(false);
         }
+        // Never allow a 1-hop mesh tunnel to downgrade/clobber an open direct QUIC link.
+        if conn.relay_peer().is_some()
+            && s.peers
+                .get(&peer)
+                .is_some_and(|old| old.conn.open() && old.conn.relay_peer().is_none())
+        {
+            return Ok(false);
+        }
+        let now = self.now();
+        let mut preserved_hits = 0u64;
+        let mut preserved_input = 0u64;
+        let mut preserved_last_scene = None;
+        let mut preserved_peer_bytes = 0u64;
+        let mut preserved_route = route.clone();
+        let mut preserved_health = crate::health::HealthStatus::Unknown;
+        let mut preserved_leased = Vec::new();
+        let mut preserved_hostname = hostname;
+        let mut preserved_label = label;
+        let mut rebound_any = false;
         if let Some(old) = s.peers.remove(&peer) {
-            old.conn.close(1, b"replaced");
-            for r in s.runs.values_mut() {
-                r.swarm.leave(old.owner);
-                r.release(old.owner);
+            let old_owner = old.reconnecting_owner.unwrap_or(old.owner);
+            let has_live_work = s.runs.values().any(|r| {
+                !r.cancel.is_cancelled()
+                    && !r.scheduler.complete()
+                    && (!r.scheduler.held_by(old_owner).is_empty()
+                        || r.swarm.participants.contains_key(&old_owner))
+            });
+            let upgrading_or_healing = old.cohort == cohort
+                && old.cloud == cloud
+                && (old.state == "reconnecting"
+                    || old.conn.relay_peer().is_some()
+                    || conn.relay_peer().is_some()
+                    || has_live_work);
+            if upgrading_or_healing {
+                preserved_hits = old.hits;
+                preserved_input = old.input;
+                preserved_last_scene = old.last_scene;
+                preserved_peer_bytes = old.peer_bytes;
+                if preserved_route.is_none() {
+                    preserved_route = old.route;
+                }
+                preserved_health = old.health_status;
+                if preserved_hostname.is_empty() {
+                    preserved_hostname = old.hostname;
+                }
+                if preserved_label.is_empty() {
+                    preserved_label = old.label;
+                }
+                for r in s.runs.values_mut() {
+                    r.drop_probe(old_owner);
+                    let rebound = r.scheduler.rebind_owner(old_owner, owner, now);
+                    if !rebound.is_empty() {
+                        rebound_any = true;
+                        for (_, ordinals) in &rebound {
+                            for &ord in ordinals {
+                                if let Some(&frame) = r.spec.frames.get(ord as usize) {
+                                    preserved_leased.push(frame);
+                                }
+                            }
+                        }
+                    }
+                    r.swarm
+                        .rebind_participant(old_owner, owner, preserved_route.clone());
+                    if r.direct == Some(old_owner) {
+                        r.direct = Some(owner);
+                    }
+                }
+                old.conn.close(0, b"upgraded");
+            } else {
+                old.conn.close(1, b"replaced");
+                for r in s.runs.values_mut() {
+                    r.swarm.leave(old.owner);
+                    r.release(old.owner);
+                }
             }
         }
+        let relay_peer = conn.relay_peer().map(|id| *id.as_bytes());
         s.peers.insert(
             peer,
             Peer {
                 meter: Default::default(),
                 cloud,
-                hostname,
-                label,
+                hostname: preserved_hostname,
+                label: preserved_label,
                 owner,
                 conn,
                 cohort,
-                state: "warming",
+                state: if rebound_any { "rendering" } else { "warming" },
                 reason: None,
                 refusal: None,
-                leased: vec![],
-                hits: 0,
-                input: 0,
-                last_scene: None,
-                route: None,
-                peer_bytes: 0,
+                leased: preserved_leased,
+                hits: preserved_hits,
+                input: preserved_input,
+                last_scene: preserved_last_scene,
+                route: preserved_route,
+                peer_bytes: preserved_peer_bytes,
+                relay_peer,
+                outbox_frames: 0,
+                health_status: preserved_health,
+                grace_deadline: None,
+                reconnecting_owner: None,
             },
         );
+        self.0.changed.notify_waiters();
         Ok(true)
     }
 
@@ -482,45 +673,787 @@ impl Home {
                 _=changed=>continue,
                 msg=link.recv()=>msg?.1,
             };
-            if let Message::Error {
-                reason: reason @ (Reason::NoSandbox | Reason::CacheFull),
-            } = message
-            {
-                let mut s = self.lock();
-                let p = s
+            match message {
+                Message::Error {
+                    reason: reason @ (Reason::NoSandbox | Reason::CacheFull),
+                } => {
+                    let mut s = self.lock();
+                    let p = s
+                        .peers
+                        .get_mut(&peer)
+                        .filter(|p| p.owner == owner)
+                        .context("fenced")?;
+                    p.state = "unavailable";
+                    p.reason = Some(if reason == Reason::CacheFull {
+                        "cache_full"
+                    } else {
+                        "no_sandbox"
+                    });
+                    return Ok(());
+                }
+                Message::FlushResult {
+                    run,
+                    offer,
+                    attempt,
+                    ordinal,
+                    frame,
+                    profile,
+                    w,
+                    h,
+                    format,
+                    len,
+                    sha256,
+                    chunk_table_root,
+                    timing_ms,
+                    outbox_remaining,
+                } => {
+                    self.handle_direct_flush(
+                        link,
+                        peer,
+                        owner,
+                        DirectFlush {
+                            run,
+                            offer,
+                            attempt,
+                            ordinal,
+                            frame,
+                            profile,
+                            w,
+                            h,
+                            format,
+                            len,
+                            sha256,
+                            chunk_table_root,
+                            timing_ms,
+                            outbox_remaining,
+                        },
+                    )
+                    .await?;
+                    continue;
+                }
+                Message::ResumeLease {
+                    run,
+                    attempt,
+                    outbox_frames,
+                    ..
+                } => {
+                    let renewed = {
+                        let mut s = self.lock();
+                        if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                            p.outbox_frames =
+                                outbox_frames.min(crate::outbox::MAX_OUTBOX_ENTRIES as u32);
+                            p.state = "rendering";
+                        }
+                        s.runs.get_mut(&run).is_some_and(|r| {
+                            !r.cancel.is_cancelled()
+                                && r.authority_mut(owner).renew(owner, attempt, self.now())
+                        })
+                    };
+                    if renewed {
+                        link.send(Message::Renew {
+                            attempt,
+                            ttl_ms: LEASE_MS,
+                        })
+                        .await?;
+                    } else {
+                        link.send(Message::Cancel {
+                            run,
+                            attempt: Some(attempt),
+                        })
+                        .await?;
+                    }
+                    continue;
+                }
+                Message::Ready {
+                    lane: 0,
+                    caps_rev: 1,
+                    credit: credit @ 0..=1,
+                } => {
+                    // Worker finished flushing outbox (or restarted clean). Release
+                    // any remaining un-flushed leases from the previous epoch.
+                    self.release_unflushed(peer, owner);
+                    ready = Some(credit == 1);
+                    self.credit(peer, owner, credit == 1)?;
+                }
+                _ => bail!("expected ready"),
+            }
+        }
+    }
+
+    async fn handle_direct_flush(
+        &self,
+        link: &mut Link,
+        peer: EndpointId,
+        owner: Owner,
+        f: DirectFlush,
+    ) -> Result<()> {
+        let clamped_outbox = f
+            .outbox_remaining
+            .min(crate::outbox::MAX_OUTBOX_ENTRIES as u32);
+        if let Some(p) = self
+            .lock()
+            .peers
+            .get_mut(&peer)
+            .filter(|p| p.owner == owner)
+        {
+            p.outbox_frames = clamped_outbox;
+            p.state = "rendering";
+        }
+        self.0.changed.notify_waiters();
+        match self.classify_flush(peer, owner, f.run, f.attempt, f.ordinal, f.profile) {
+            crate::broker::FlushCheck::Discard(reason) => {
+                link.send(Message::FlushDiscard {
+                    attempt: f.attempt,
+                    ordinal: f.ordinal,
+                    reason,
+                })
+                .await?;
+                return Ok(());
+            }
+            crate::broker::FlushCheck::AlreadyCommitted(done_hash) => {
+                link.send(Message::Committed {
+                    attempt: f.attempt,
+                    ordinal: f.ordinal,
+                    sha256: done_hash,
+                })
+                .await?;
+                return Ok(());
+            }
+            crate::broker::FlushCheck::NeedBytes { unit, recipe } => {
+                ensure!(
+                    f.format == 1
+                        && unit.frame == f.frame
+                        && recipe.dimensions() == Some([f.w, f.h])
+                        && (1..=MAX_IMAGE as u64).contains(&f.len)
+                        && f.timing_ms <= 600_000,
+                    "invalid flush receipt"
+                );
+                let (relay_counter, run_cancel) = {
+                    let s = self.lock();
+                    let r = s.runs.get(&f.run).context("run closed")?;
+                    (r.relay.clone(), r.cancel.clone())
+                };
+                let mut traffic = Traffic {
+                    relay_bytes: relay_counter,
+                    #[cfg(feature = "test-hooks")]
+                    uplink: self.0.uplink.lock().unwrap().clone(),
+                    ..Default::default()
+                };
+                let scope = Scope {
+                    run: f.run,
+                    offer: f.offer,
+                    attempt: Some(f.attempt),
+                    ordinal: Some(f.ordinal),
+                };
+                let before = traffic.output;
+                let transfer = async {
+                    let table = traffic
+                        .receive_result(
+                            link,
+                            scope,
+                            0,
+                            Expected::Descriptor(f.chunk_table_root, None),
+                        )
+                        .await?;
+                    let manifest = Manifest::decode(&table)?;
+                    ensure!(
+                        manifest.sha256 == f.sha256
+                            && manifest.len == f.len
+                            && manifest.recipe == recipe,
+                        "wrong flush table"
+                    );
+                    let mut download = self.track(owner, "frame_download", f.len);
+                    let mut image = Vec::with_capacity(f.len.min(1 << 20) as usize);
+                    for (i, chunk) in manifest.chunks.iter().enumerate() {
+                        let data = traffic
+                            .receive_result(link, scope, i as u32, Expected::Chunk(*chunk))
+                            .await?;
+                        download.advance(data.len() as u64);
+                        image.extend_from_slice(&data);
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        manifest.verify(&image)?;
+                        Ok::<_, anyhow::Error>(image)
+                    })
+                    .await?
+                };
+                let image = tokio::select! {
+                    biased;
+                    _ = run_cancel.cancelled() => {
+                        link.send(Message::FlushDiscard {
+                            attempt: f.attempt,
+                            ordinal: f.ordinal,
+                            reason: Reason::Cancelled,
+                        })
+                        .await?;
+                        return Ok(());
+                    }
+                    res = transfer_with_renewal(
+                        transfer,
+                        || {
+                            let mut s = self.lock();
+                            if let Some(r) = s.runs.get_mut(&f.run) {
+                                r.scheduler.renew_owner(owner, self.now());
+                            }
+                            Ok(())
+                        },
+                        Duration::from_secs(600),
+                    ) => res?,
+                };
+                let outcome = self
+                    .commit_flush(
+                        f.run,
+                        owner,
+                        f.attempt,
+                        unit,
+                        f.sha256,
+                        image,
+                        f.timing_ms,
+                    )
+                    .await?;
+                let digest = match outcome {
+                    crate::broker::FlushCommit::Committed(h)
+                    | crate::broker::FlushCommit::Duplicate(h) => h,
+                };
+                if let Some(r) = self.lock().runs.get_mut(&f.run) {
+                    r.output += traffic.output - before;
+                }
+                if let Some(p) = self
+                    .lock()
                     .peers
                     .get_mut(&peer)
                     .filter(|p| p.owner == owner)
-                    .context("fenced")?;
-                p.state = "unavailable";
-                p.reason = Some(if reason == Reason::CacheFull {
-                    "cache_full"
-                } else {
-                    "no_sandbox"
-                });
-                return Ok(());
+                {
+                    p.leased.retain(|&fr| fr != unit.frame);
+                    p.outbox_frames = clamped_outbox.saturating_sub(1);
+                }
+                link.send(Message::Committed {
+                    attempt: f.attempt,
+                    ordinal: f.ordinal,
+                    sha256: digest,
+                })
+                .await?;
             }
-            let Message::Ready {
-                lane: 0,
-                caps_rev: 1,
-                credit: credit @ 0..=1,
-            } = message
-            else {
-                bail!("expected ready")
+        }
+        Ok(())
+    }
+
+    async fn handle_mesh_stream(
+        &self,
+        relay_conn: Connection,
+        rx: iroh::endpoint::RecvStream,
+        tx: iroh::endpoint::SendStream,
+        relay_peer: EndpointId,
+        header: crate::mesh::MeshUpstreamHeader,
+    ) -> Result<()> {
+        let source = header.source;
+        ensure!(source != relay_peer, "self relay refused");
+
+        {
+            let mut active = self.0.active_mesh_sources.lock().unwrap();
+            ensure!(active.insert(source), "duplicate mesh source tunnel");
+        }
+        struct SourceGuard(Home, EndpointId);
+        impl Drop for SourceGuard {
+            fn drop(&mut self) {
+                self.0.0.active_mesh_sources.lock().unwrap().remove(&self.1);
+            }
+        }
+        let _source_guard = SourceGuard(self.clone(), source);
+
+        {
+            let mut s = self.lock();
+            ensure!(s.handshakes.insert(source), "concurrent handshake");
+        }
+        struct HandshakeGuard(Home, EndpointId);
+        impl Drop for HandshakeGuard {
+            fn drop(&mut self) {
+                self.0.lock().handshakes.remove(&self.1);
+            }
+        }
+        let hs_guard = HandshakeGuard(self.clone(), source);
+
+        let (home_key, cohort, cloud) = {
+            let s = self.lock();
+            self.verify_mesh_auth_locked(&s, relay_peer, source, header.run, &header.grant_sig)?
+        };
+
+        let epoch = u64::from_be_bytes(random()).max(1);
+        let owner = Owner::new(*source.as_bytes(), epoch);
+        let mut channel = crate::mesh::MeshChannel::accept_home(
+            rx,
+            tx,
+            home_key,
+            header.run,
+            source,
+            relay_peer,
+            epoch,
+        )
+        .await?;
+        drop(hs_guard);
+        ensure!(
+            channel.remote_profile == cohort.profile,
+            "mesh profile mismatch"
+        );
+
+        let close = CancellationToken::new();
+        let (cancel, grant_cancel, relay_budget) = {
+            let mut s = self.lock();
+            let (_, verified_cohort, verified_cloud) = self.verify_mesh_auth_locked(
+                &s,
+                relay_peer,
+                source,
+                header.run,
+                &header.grant_sig,
+            )?;
+            ensure!(
+                verified_cohort == cohort && verified_cloud == cloud,
+                "mesh identity changed during handshake"
+            );
+            ensure!(
+                !s.peers
+                    .get(&source)
+                    .is_some_and(|old| old.conn.open() && old.conn.relay_peer().is_none()),
+                "direct connection already active"
+            );
+            let (cancel, grant_cancel, relay_budget) = {
+                let r = s.runs.get(&header.run).context("mesh run closed")?;
+                (
+                    r.cancel.clone(),
+                    r.swarm.cancel_token(),
+                    r.relay.clone(),
+                )
             };
-            ready = Some(credit == 1);
-            self.credit(peer, owner, credit == 1)?;
+            ensure!(
+                self.register_locked(
+                    &mut s,
+                    source,
+                    owner,
+                    cohort,
+                    PeerLink::Mesh {
+                        close: close.clone(),
+                        relay: relay_peer,
+                    },
+                    Default::default(),
+                    cloud,
+                    None,
+                )?,
+                "mesh register refused"
+            );
+            (cancel, grant_cancel, relay_budget)
+        };
+
+        let result = self
+            .mesh_conversation(
+                &mut channel,
+                relay_conn,
+                source,
+                owner,
+                relay_peer,
+                header.run,
+                close,
+                cancel,
+                grant_cancel,
+                relay_budget,
+            )
+            .await;
+        if result.is_ok() {
+            self.disconnect(source, owner);
+        } else if self.disconnect_unclean(source, owner) {
+            self.spawn_grace_monitor(source, owner);
+        }
+        result
+    }
+
+    fn verify_mesh_auth_locked(
+        &self,
+        s: &State,
+        relay_peer: EndpointId,
+        source: EndpointId,
+        run_id: Id,
+        grant_sig: &[u8; 64],
+    ) -> Result<(iroh::SecretKey, Cohort, Option<Id>)> {
+        let r = s.runs.get(&run_id).context("mesh run closed")?;
+        ensure!(
+            !r.cancel.is_cancelled()
+                && !r.scheduler.complete()
+                && r.swarm.verify_mesh(relay_peer, source, grant_sig),
+            "unauthorized mesh grant"
+        );
+        let relay = s.peers.get(&relay_peer).context("relay peer offline")?;
+        ensure!(
+            relay.conn.open()
+                && relay.conn.relay_peer().is_none()
+                && self.allowed(s, relay_peer, relay.owner, r),
+            "relay peer unauthorized"
+        );
+        let cloud = self.resume(s, source)?;
+        ensure!(r.includes_peer(source, cloud), "mesh peer not in run");
+        ensure!(
+            r.access_current(self)
+                && match cloud {
+                    Some(grant) => self.cloud_bound(s, source, grant),
+                    None => r.lan_grant().is_some_and(|g| s.trust.allowed(source, g)),
+                },
+            "mesh peer grant expired or revoked"
+        );
+        let peer = s.peers.get(&source).context("mesh peer unknown")?;
+        Ok((s.trust.key(), peer.cohort, cloud))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mesh_conversation<R, W>(
+        &self,
+        ch: &mut crate::mesh::MeshChannel<R, W>,
+        relay_conn: Connection,
+        peer: EndpointId,
+        owner: Owner,
+        relay_peer: EndpointId,
+        run_id: Id,
+        close: CancellationToken,
+        cancel: CancellationToken,
+        grant_cancel: CancellationToken,
+        relay_budget: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<()>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let mut active_attempts: BTreeSet<Id> = BTreeSet::new();
+        let mut render_deadline: Option<tokio::time::Instant> = {
+            let s = self.lock();
+            s.runs
+                .get(&run_id)
+                .is_some_and(|r| !r.scheduler.held_by(owner).is_empty())
+                .then(|| tokio::time::Instant::now() + Duration::from_secs(600))
+        };
+        let mut beat = tokio::time::interval(BEAT);
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = close.cancelled() => return Ok(()),
+                _ = grant_cancel.cancelled() => {
+                    let _ = ch.send_msg(&crate::mesh::MeshMsg::Cancel { run: run_id, attempt: None }).await;
+                    return Ok(());
+                }
+                _ = cancel.cancelled() => {
+                    let _ = ch.send_msg(&crate::mesh::MeshMsg::Cancel { run: run_id, attempt: None }).await;
+                    return Ok(());
+                }
+                _ = async {
+                    match render_deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    bail!("mesh render deadline exceeded");
+                }
+                _ = beat.tick() => {
+                    let (still_live, renewed) = {
+                        let mut s = self.lock();
+                        let Some(r) = s.runs.get_mut(&run_id) else {
+                            return Ok(());
+                        };
+                        if r.cancel.is_cancelled() || r.scheduler.complete() {
+                            (false, Vec::new())
+                        } else if render_deadline.is_some() {
+                            let renewed = r.scheduler.renew_owner(owner, self.now());
+                            (true, renewed)
+                        } else {
+                            (true, Vec::new())
+                        }
+                    };
+                    if !still_live {
+                        return Ok(());
+                    }
+                    for attempt in renewed {
+                        ch.send_msg(&crate::mesh::MeshMsg::Renew {
+                            attempt,
+                            ttl_ms: LEASE_MS,
+                        })
+                        .await?;
+                    }
+                    continue;
+                }
+                msg = ch.recv_msg() => msg?,
+            };
+            match msg {
+                crate::mesh::MeshMsg::Ping { nonce } => {
+                    ch.send_msg(&crate::mesh::MeshMsg::Pong { nonce }).await?;
+                }
+                crate::mesh::MeshMsg::Pong { .. } => {}
+                crate::mesh::MeshMsg::UpgradeDirect => {
+                    return Ok(());
+                }
+                crate::mesh::MeshMsg::FlushFrame {
+                    run,
+                    attempt,
+                    ordinal,
+                    frame,
+                    profile,
+                    w,
+                    h,
+                    len,
+                    sha256,
+                    timing_ms,
+                    outbox_remaining,
+                    ..
+                } => {
+                    ensure!(run == run_id, "wrong mesh run");
+                    let clamped_outbox =
+                        outbox_remaining.min(crate::outbox::MAX_OUTBOX_ENTRIES as u32);
+                    if let Some(p) = self
+                        .lock()
+                        .peers
+                        .get_mut(&peer)
+                        .filter(|p| p.owner == owner)
+                    {
+                        p.outbox_frames = clamped_outbox;
+                        p.state = "rendering";
+                    }
+                    match self.classify_flush(peer, owner, run, attempt, ordinal, profile) {
+                        crate::broker::FlushCheck::Discard(reason) => {
+                            ch.send_msg(&crate::mesh::MeshMsg::FlushDiscard {
+                                attempt,
+                                ordinal,
+                                reason_code: reason.code(),
+                            })
+                            .await?;
+                        }
+                        crate::broker::FlushCheck::AlreadyCommitted(done_hash) => {
+                            ch.send_msg(&crate::mesh::MeshMsg::Committed {
+                                attempt,
+                                ordinal,
+                                sha256: done_hash,
+                            })
+                            .await?;
+                        }
+                        crate::broker::FlushCheck::NeedBytes { unit, recipe } => {
+                            ensure!(
+                                unit.frame == frame
+                                    && recipe.dimensions() == Some([w, h])
+                                    && (1..=MAX_IMAGE as u64).contains(&len),
+                                "invalid mesh flush metadata"
+                            );
+                            if crate::endpoint::path(&relay_conn).0 != "direct" {
+                                let traffic = Traffic {
+                                    relay_bytes: relay_budget.clone(),
+                                    ..Default::default()
+                                };
+                                traffic.charge_mesh_relay(len)?;
+                            }
+                            ch.send_msg(&crate::mesh::MeshMsg::NeedChunks { attempt, ordinal })
+                                .await?;
+                            let mut image = Vec::with_capacity(len.min(1 << 20) as usize);
+                            let max_chunks =
+                                len.div_ceil(crate::mesh::MESH_CHUNK_BYTES as u64) + 1;
+                            let mut chunks_seen = 0u64;
+                            let transfer_deadline =
+                                tokio::time::Instant::now() + Duration::from_secs(600);
+                            while (image.len() as u64) < len {
+                                let chunk_msg = tokio::select! {
+                                    biased;
+                                    _ = close.cancelled() => return Ok(()),
+                                    _ = grant_cancel.cancelled() => {
+                                        let _ = ch.send_msg(&crate::mesh::MeshMsg::Cancel { run: run_id, attempt: None }).await;
+                                        return Ok(());
+                                    }
+                                    _ = cancel.cancelled() => {
+                                        let _ = ch.send_msg(&crate::mesh::MeshMsg::Cancel { run: run_id, attempt: None }).await;
+                                        return Ok(());
+                                    }
+                                    _ = tokio::time::sleep_until(transfer_deadline) => {
+                                        bail!("mesh flush transfer timeout");
+                                    }
+                                    _ = beat.tick() => {
+                                        let mut s = self.lock();
+                                        if let Some(r) = s.runs.get_mut(&run_id) {
+                                            r.scheduler.renew_owner(owner, self.now());
+                                        }
+                                        continue;
+                                    }
+                                    msg = ch.recv_msg() => msg?,
+                                };
+                                match chunk_msg {
+                                    crate::mesh::MeshMsg::Ping { nonce } => {
+                                        ch.send_msg(&crate::mesh::MeshMsg::Pong { nonce }).await?;
+                                        continue;
+                                    }
+                                    crate::mesh::MeshMsg::Pong { .. } => continue,
+                                    crate::mesh::MeshMsg::Chunk {
+                                        attempt: a,
+                                        ordinal: o,
+                                        offset,
+                                        data,
+                                    } => {
+                                        chunks_seen += 1;
+                                        ensure!(
+                                            chunks_seen <= max_chunks,
+                                            "excessive mesh chunk count"
+                                        );
+                                        ensure!(
+                                            a == attempt
+                                                && o == ordinal
+                                                && offset == image.len() as u64
+                                                && (image.len() as u64)
+                                                    .checked_add(data.len() as u64)
+                                                    .is_some_and(|n| n <= len),
+                                            "invalid mesh chunk offset/length"
+                                        );
+                                        image.extend_from_slice(&data);
+                                    }
+                                    other => bail!("expected mesh chunk, got {other:?}"),
+                                }
+                            }
+                            let outcome = tokio::select! {
+                                biased;
+                                _ = grant_cancel.cancelled() => return Ok(()),
+                                _ = close.cancelled() => return Ok(()),
+                                res = self.commit_flush(run, owner, attempt, unit, sha256, image, timing_ms) => res?,
+                            };
+                            let digest = match outcome {
+                                crate::broker::FlushCommit::Committed(h)
+                                | crate::broker::FlushCommit::Duplicate(h) => h,
+                            };
+                            let still_holding = {
+                                let mut s = self.lock();
+                                s.live.mesh_hop(owner.peer, *relay_peer.as_bytes(), len);
+                                let holding = if let Some(r) = s.runs.get_mut(&run) {
+                                    r.output += len;
+                                    !r.scheduler.held_by(owner).is_empty()
+                                } else {
+                                    false
+                                };
+                                if let Some(p) =
+                                    s.peers.get_mut(&peer).filter(|p| p.owner == owner)
+                                {
+                                    p.leased.retain(|&fr| fr != unit.frame);
+                                    p.outbox_frames = clamped_outbox.saturating_sub(1);
+                                }
+                                holding
+                            };
+                            render_deadline = if still_holding {
+                                Some(tokio::time::Instant::now() + Duration::from_secs(600))
+                            } else {
+                                active_attempts.remove(&attempt);
+                                None
+                            };
+                            ch.send_msg(&crate::mesh::MeshMsg::Committed {
+                                attempt,
+                                ordinal,
+                                sha256: digest,
+                            })
+                            .await?;
+                        }
+                    }
+                }
+                crate::mesh::MeshMsg::RequestWork {
+                    offer,
+                    outbox_frames,
+                } => {
+                    let clamped_outbox =
+                        outbox_frames.min(crate::outbox::MAX_OUTBOX_ENTRIES as u32);
+                    let lease = {
+                        let mut s = self.lock();
+                        if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                            p.outbox_frames = clamped_outbox;
+                        }
+                        if grant_cancel.is_cancelled()
+                            || s.runs.get(&run_id).is_none_or(|r| {
+                                r.cancel.is_cancelled()
+                                    || r.scheduler.complete()
+                                    || r.slices.is_some()
+                                    || !r.scheduler.held_by(owner).is_empty()
+                                    || !self.allowed(&s, peer, owner, r)
+                            })
+                        {
+                            None
+                        } else {
+                            let r = &s.runs[&run_id];
+                            let lanes = r.lanes(&s);
+                            let cohort = s.peers[&peer].cohort;
+                            let needs_calibration = r.direct.is_none()
+                                && !self.exact(cohort, r.spec.recipe.device)
+                                && r.spec.calibration != ba_protocol::farm::Calibration::Off;
+                            if needs_calibration {
+                                None
+                            } else {
+                                let r = s.runs.get_mut(&run_id).context("run closed")?;
+                                let lease = r.pull(owner, cohort.device, false, lanes, self.now())?;
+                                if let Some(ref l) = lease
+                                    && let Some(p) = s.peers.get_mut(&peer)
+                                {
+                                    p.leased = l.units.iter().map(|u| u.frame).collect();
+                                    p.state = "rendering";
+                                }
+                                lease
+                            }
+                        }
+                    };
+                    if let Some(lease) = lease {
+                        let units: Vec<crate::mesh::MeshUnit> =
+                            lease.units.iter().copied().map(Into::into).collect();
+                        active_attempts.insert(lease.attempt);
+                        render_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(600));
+                        ch.send_msg(&crate::mesh::MeshMsg::Lease {
+                            run: run_id,
+                            offer,
+                            attempt: lease.attempt,
+                            units,
+                            ttl_ms: LEASE_MS,
+                        })
+                        .await?;
+                    } else {
+                        ch.send_msg(&crate::mesh::MeshMsg::Release { offer })
+                            .await?;
+                        return Ok(());
+                    }
+                }
+                crate::mesh::MeshMsg::Started { attempt, profile } => {
+                    let valid = self
+                        .lock()
+                        .peers
+                        .get(&peer)
+                        .is_some_and(|p| p.owner == owner && p.cohort.profile == profile);
+                    ensure!(valid && active_attempts.contains(&attempt), "unexpected mesh started");
+                }
+                crate::mesh::MeshMsg::Yield { attempt, .. }
+                | crate::mesh::MeshMsg::Failed { attempt, .. } => {
+                    active_attempts.remove(&attempt);
+                    let mut s = self.lock();
+                    if let Some(r) = s.runs.get_mut(&run_id) {
+                        r.release(owner);
+                    }
+                    if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                        p.leased.clear();
+                        p.state = "yielded";
+                    }
+                    return Ok(());
+                }
+                other => bail!("unexpected mesh message: {other:?}"),
+            }
         }
     }
 
     fn credit(&self, peer: EndpointId, owner: Owner, ready: bool) -> Result<()> {
         let mut s = self.lock();
+        if s.peers.get(&peer).is_none_or(|p| p.owner != owner) {
+            bail!("fenced");
+        }
+        for run in s.runs.values_mut() {
+            if !run.authority(owner).held_by(owner).is_empty() {
+                run.release(owner);
+            }
+        }
         let p = s
             .peers
             .get_mut(&peer)
             .filter(|p| p.owner == owner)
             .context("fenced")?;
         p.leased.clear();
+        p.outbox_frames = 0;
         p.meter.run = None;
         p.state = if ready { "idle" } else { "yielded" };
         p.reason = (!ready).then_some("local_priority");
@@ -1066,15 +1999,39 @@ impl Home {
                 && warning_codes.is_empty(),
             "invalid frame receipt"
         );
-        {
+        let early_ack = {
             let s = self.lock();
             self.authorize(&s, o)?;
-            ensure!(
-                s.runs[&run]
-                    .authority(o.owner)
-                    .current(o.owner, attempt, ordinal, self.now()),
-                "stale result"
-            );
+            let r = &s.runs[&run];
+            let raced_other = !r.probing(o.owner)
+                && r.issued_attempts
+                    .get(&(attempt, ordinal))
+                    .is_some_and(|&(p, u)| p == o.owner.peer && u == unit)
+                && r.scheduler
+                    .done_by_other(ordinal, o.owner.peer)
+                    .is_some();
+            if raced_other {
+                matches!(
+                    link.conn.alpn(),
+                    crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+                )
+            } else {
+                ensure!(
+                    r.authority(o.owner)
+                        .current(o.owner, attempt, ordinal, self.now()),
+                    "stale result"
+                );
+                false
+            }
+        };
+        if early_ack {
+            link.send(Message::Committed {
+                attempt,
+                ordinal,
+                sha256,
+            })
+            .await?;
+            return Ok(true);
         }
         let scope = o.scope.result(attempt, ordinal);
         let before = traffic.output;

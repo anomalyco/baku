@@ -374,6 +374,11 @@ impl Journal {
         result
     }
 
+    /// True when `ordinal` already has a durable accepted commit.
+    pub fn contains(&self, ordinal: u32) -> bool {
+        self.records.contains_key(&ordinal)
+    }
+
     /// Re-read and re-hash one accepted result. A missing or altered blob is
     /// corruption, not a cache miss.
     pub fn read(&self, ordinal: u32) -> Result<Vec<u8>> {

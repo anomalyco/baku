@@ -586,6 +586,7 @@ impl Broker {
             let request = tokio::select! {
                 _ = clock.tick() => {
                     home.expire_invites();
+                    home.tick_grace();
                     home.update_costs(telemetry::costs());
                     if !home.active() && Instant::now() >= grace { break; }
                     None
@@ -627,6 +628,14 @@ impl Broker {
                         })
                     }
                     Admin::Inspect { id } => Ok(Reply::State(home.invite_state(id).into())),
+                    Admin::ReportHealth { id, status } => {
+                        if let Some(parsed) = ba_farm::health::HealthStatus::parse(status) {
+                            let _ = home.report_cloud_health(id, parsed);
+                            Ok(Reply::Ok)
+                        } else {
+                            Ok(Reply::Rejected)
+                        }
+                    }
                     Admin::Permit { session, invites } => {
                         permit(&home, &self.root, session, invites)
                     }
@@ -952,14 +961,40 @@ fn ephemeral() -> Result<()> {
         let result = tokio::select! {
             _ = parent => Ok(()),
             result = async {
-                let session = worker.connect(Some(&ticket)).await.context("home unreachable or invitation rejected")?;
-                drop(ticket);
-                let result = worker.serve(session).await;
-                match worker.snapshot()["workers"][0]["reason"].as_str() {
-                    Some("backend_failed") => bail!("Cycles {} GPU probe failed", device.backend()),
-                    Some("no_sandbox") => bail!("contained {} reference render failed", device.backend()),
-                    Some("cache_full") => bail!("worker cache full"),
-                    _ => result.context("worker lost its home connection"),
+                let mut first = Some(ticket);
+                let mut backoff_ms = 250u64;
+                loop {
+                    let connected = match first.take() {
+                        Some(t) => worker.connect(Some(&t)).await,
+                        None => worker.connect(None).await,
+                    };
+                    let session = match connected {
+                        Ok(s) => {
+                            backoff_ms = 250;
+                            s
+                        }
+                        Err(e) => {
+                            if worker.pinned_home().is_none() {
+                                return Err(e).context("home unreachable or invitation rejected");
+                            }
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            backoff_ms = (backoff_ms * 2).min(5_000);
+                            continue;
+                        }
+                    };
+                    let result = worker.serve(session).await;
+                    match worker.snapshot()["workers"][0]["reason"].as_str() {
+                        Some("backend_failed") => bail!("Cycles {} GPU probe failed", device.backend()),
+                        Some("no_sandbox") => bail!("contained {} reference render failed", device.backend()),
+                        Some("cache_full") => bail!("worker cache full"),
+                        Some("abi_mismatch") => bail!("worker ABI mismatch"),
+                        _ => {}
+                    }
+                    if worker.pinned_home().is_none() {
+                        return result.context("worker grant revoked or closed");
+                    }
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(5_000);
                 }
             } => result,
         };

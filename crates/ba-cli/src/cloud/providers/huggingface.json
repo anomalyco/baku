@@ -31,7 +31,8 @@
       "tag": "/labels/baku",
       "state": "/status/stage",
       "namespace": "/owner/name",
-      "terminal": ["COMPLETED", "CANCELED", "DELETED", "ERROR"]
+      "terminal": ["COMPLETED", "CANCELED", "DELETED", "ERROR"],
+      "unhealthy": ["FAILED"]
     }
   },
   "presets": {

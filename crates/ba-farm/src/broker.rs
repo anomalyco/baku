@@ -3,6 +3,10 @@
 //! No application-visible task or destination crosses this boundary.
 use crate::{
     CancellationToken, Device, Hash, Id, Unit,
+    health::{
+        self, DEFAULT_DISCONNECT_GRACE_SECS, HEALTH_PROBE_INTERVAL, HEALTH_PROBE_TIMEOUT,
+        HealthProbe, HealthQuery, HealthStatus,
+    },
     invite::Invite,
     journal::{Journal, Receipt},
     leases::{Lease, Owner},
@@ -181,16 +185,38 @@ pub(crate) struct Run {
     receipts: VecDeque<(u32, u64)>,
     pub local_count: u32,
     probes: BTreeMap<Owner, Probe>,
+    next_probe_slot: u32,
     mixed: Option<Device>,
     trace: VecDeque<Value>,
     pub started: Instant,
     pub local_frame: Option<i32>,
     contributors: BTreeMap<Hash, u32>,
+    /// Every `(attempt, ordinal)` issued by Home in this run, mapped to its
+    /// authorized peer key and unit so reconnect outbox flushes stay verifiable.
+    pub issued_attempts: BTreeMap<(Id, u32), (Hash, Unit)>,
 }
 
 impl Run {
     pub(crate) fn lanes(&self, s: &State) -> usize {
         self.access.lanes(s)
+    }
+
+    pub(crate) fn includes_peer(&self, peer: EndpointId, grant: Option<Id>) -> bool {
+        self.access.includes(peer, grant)
+    }
+
+    pub(crate) fn access_current(&self, home: &Home) -> bool {
+        self.access.current(home, &self.spec.session)
+    }
+
+    pub(crate) fn lan_grant(&self) -> Option<Id> {
+        self.access.lan
+    }
+
+    pub(crate) fn drop_probe(&mut self, owner: Owner) {
+        if self.probing(owner) {
+            self.probes.remove(&owner);
+        }
     }
 
     /// Each new negotiated profile first computes the *same* reference
@@ -213,7 +239,8 @@ impl Run {
                     self.probes.len() < MAX_PEERS,
                     "too many calibration attempts"
                 );
-                let slot = u32::MAX - self.probes.len() as u32;
+                let slot = u32::MAX - self.next_probe_slot;
+                self.next_probe_slot = self.next_probe_slot.saturating_add(1);
                 self.probes.insert(
                     owner,
                     Probe {
@@ -231,7 +258,23 @@ impl Run {
                 Some(_) => {}
             }
         }
-        Ok(self.scheduler.pull_remote(owner, lanes, now))
+        let lease = self.scheduler.pull_remote(owner, lanes, now);
+        if let Some(ref l) = lease {
+            self.record_issued(owner, l);
+        }
+        Ok(lease)
+    }
+
+    pub(crate) fn record_issued(&mut self, owner: Owner, lease: &Lease) {
+        if self.issued_attempts.len() + lease.units.len() > 100_000 {
+            let sched = &self.scheduler;
+            self.issued_attempts
+                .retain(|&(_, ord), _| !sched.is_done(ord));
+        }
+        for unit in &lease.units {
+            self.issued_attempts
+                .insert((lease.attempt, unit.ordinal), (owner.peer, *unit));
+        }
     }
 
     pub(crate) fn probing(&self, owner: Owner) -> bool {
@@ -307,6 +350,11 @@ impl Run {
 /// fence. Only Tear can drive those events in a deterministic order.
 pub(crate) enum PeerLink {
     Quic(Connection),
+    Mesh {
+        close: CancellationToken,
+        relay: EndpointId,
+    },
+    Disconnected,
     #[cfg(feature = "test-hooks")]
     Controlled,
 }
@@ -315,14 +363,18 @@ impl PeerLink {
     pub fn path(&self) -> (&'static str, Option<Duration>) {
         match self {
             Self::Quic(conn) => crate::endpoint::path(conn),
+            Self::Mesh { .. } => ("mesh_hop", None),
+            Self::Disconnected => ("disconnected", None),
             #[cfg(feature = "test-hooks")]
             Self::Controlled => ("direct", Some(Duration::ZERO)),
         }
     }
 
-    fn open(&self) -> bool {
+    pub(crate) fn open(&self) -> bool {
         match self {
             Self::Quic(conn) => conn.close_reason().is_none(),
+            Self::Mesh { close, .. } => !close.is_cancelled(),
+            Self::Disconnected => false,
             #[cfg(feature = "test-hooks")]
             Self::Controlled => true,
         }
@@ -331,8 +383,17 @@ impl PeerLink {
     pub fn close(&self, code: u32, reason: &[u8]) {
         match self {
             Self::Quic(conn) => conn.close(code.into(), reason),
+            Self::Mesh { close, .. } => close.cancel(),
+            Self::Disconnected => (),
             #[cfg(feature = "test-hooks")]
             Self::Controlled => (),
+        }
+    }
+
+    pub fn relay_peer(&self) -> Option<EndpointId> {
+        match self {
+            Self::Mesh { relay, .. } => Some(*relay),
+            _ => None,
         }
     }
 }
@@ -354,6 +415,11 @@ pub(crate) struct Peer {
     pub last_scene: Option<Hash>,
     pub route: Option<EndpointAddr>,
     pub peer_bytes: u64,
+    pub relay_peer: Option<Hash>,
+    pub outbox_frames: u32,
+    pub health_status: HealthStatus,
+    pub grace_deadline: Option<Instant>,
+    pub reconnecting_owner: Option<Owner>,
 }
 
 pub(crate) struct State {
@@ -375,9 +441,42 @@ impl State {
             for run in self.runs.values_mut() {
                 run.swarm.leave(p.owner);
                 run.release(p.owner);
+                if let Some(old) = p.reconnecting_owner
+                    && old != p.owner
+                {
+                    run.swarm.leave(old);
+                    run.release(old);
+                }
             }
             p.conn.close(code, reason);
         }
+    }
+
+    pub(crate) fn evict_reconnecting(&mut self, peer: EndpointId, reason: &'static str) -> bool {
+        let Some(p) = self
+            .peers
+            .get(&peer)
+            .filter(|p| p.state == "reconnecting")
+        else {
+            return false;
+        };
+        let cloud = p.cloud;
+        let owner = p.reconnecting_owner.unwrap_or(p.owner);
+        self.peers.remove(&peer);
+        for run in self.runs.values_mut() {
+            if run.access.includes(peer, cloud)
+                && run.direct.is_none_or(|target| target.peer == owner.peer)
+                && !run.scheduler.complete()
+                && !run.declined.contains(&owner.peer)
+            {
+                run.refusal.get_or_insert_with(
+                    || json!({"reason":reason,"worker":peer.to_string()}),
+                );
+            }
+            run.swarm.leave(owner);
+            run.release(owner);
+        }
+        true
     }
 }
 
@@ -393,10 +492,15 @@ pub(crate) struct Shared {
     mixed_gpu: bool,
     pub changed: Notify,
     pub handshakes: Semaphore,
+    pub mesh_slots: Semaphore,
+    pub mesh_handshakes: Semaphore,
+    pub active_mesh_sources: Mutex<BTreeSet<EndpointId>>,
     pub check: Box<CheckGrant>,
     document: Box<CheckGrant>,
     decode: Box<Decode>,
     upgrading: Box<dyn Fn() -> bool + Send + Sync>,
+    disconnect_grace: Duration,
+    health_probe: HealthProbe,
     #[cfg(feature = "test-hooks")]
     pub clock: Option<Mutex<Instant>>,
     #[cfg(feature = "test-hooks")]
@@ -442,15 +546,58 @@ impl Home {
             mixed_gpu: false,
             changed: Notify::new(),
             handshakes: Semaphore::new(MAX_PEERS),
+            mesh_slots: Semaphore::new(MAX_PEERS),
+            mesh_handshakes: Semaphore::new(MAX_PEERS * 2),
+            active_mesh_sources: Mutex::new(BTreeSet::new()),
             check: Box::new(|_, _| true),
             document: Box::new(|_, _| false),
             decode: Box::new(png::canonical),
             upgrading: Box::new(|| false),
+            disconnect_grace: Duration::from_secs(DEFAULT_DISCONNECT_GRACE_SECS),
+            health_probe: health::default_probe(),
             #[cfg(feature = "test-hooks")]
             clock: None,
             #[cfg(feature = "test-hooks")]
             uplink: Mutex::default(),
         })))
+    }
+
+    /// Configure the disconnect grace window (production minimum is 60 seconds).
+    pub fn with_disconnect_grace(mut self, grace: Duration) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("configure before sharing")
+            .disconnect_grace = health::clamp_grace(grace);
+        self
+    }
+
+    /// Test-only grace override for fast integration chaos tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn with_test_disconnect_grace(mut self, grace: Duration) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("configure before sharing")
+            .disconnect_grace = grace;
+        self
+    }
+
+    /// Configured disconnect grace window.
+    pub fn disconnect_grace(&self) -> Duration {
+        self.0.disconnect_grace
+    }
+
+    pub(crate) fn cloud_bound(&self, s: &State, peer: EndpointId, grant: Id) -> bool {
+        s.cloud.bound(self, peer, grant)
+    }
+
+    /// Install a provider-agnostic async machine health probe callback.
+    pub fn with_health_probe<F, Fut>(mut self, probe: F) -> Self
+    where
+        F: Fn(HealthQuery) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = HealthStatus> + Send + 'static,
+    {
+        Arc::get_mut(&mut self.0)
+            .expect("configure before sharing")
+            .health_probe = Arc::new(move |query| Box::pin(probe(query)));
+        self
     }
 
     pub fn with_peer_names(mut self, names: BTreeMap<String, String>) -> Self {
@@ -746,6 +893,13 @@ impl Home {
                 .meter
                 .observe(path, rtt.unwrap_or_default().as_micros() as u64);
             let [tx, rx, peer_tx, peer_rx] = rates.get(id.as_bytes()).copied().unwrap_or_default();
+            let now_clock = self.now();
+            let grace_remaining_s = if p.state == "reconnecting" {
+                p.grace_deadline
+                    .map_or(0, |d| d.saturating_duration_since(now_clock).as_secs())
+            } else {
+                0
+            };
             let mut worker = json!({
                 "id":id.to_string(), "hostname":p.hostname, "label":p.label, "state":p.state, "cycles":p.cohort.device.backend(),
                 "path":path,"rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
@@ -755,7 +909,11 @@ impl Home {
                 "tx_bps":tx,"rx_bps":rx,"peer_tx_bps":peer_tx,"peer_rx_bps":peer_rx,
                 "cache_used_bytes":p.meter.used,"cache_budget_bytes":p.meter.budget,
                 "home_bytes_sent":p.input,"peer_bytes_transferred":p.peer_bytes,
-                "cache_hit_bytes":p.hits, "input_bytes_sent":p.input
+                "cache_hit_bytes":p.hits, "input_bytes_sent":p.input,
+                "relay_peer_id":p.relay_peer.map(hex::encode),
+                "outbox_frames":p.outbox_frames,
+                "health_status":p.health_status.as_str(),
+                "grace_remaining_s":grace_remaining_s
             });
             if let Some(refusal) = &p.refusal {
                 worker["ineligibility"] = refusal.clone();
@@ -1003,10 +1161,15 @@ impl Home {
                 relay: Default::default(),
                 local_count: 0,
                 probes: Default::default(),
+                next_probe_slot: 0,
                 mixed: None,
                 trace: Default::default(),
                 started: self.now(),
                 local_frame: None,
+                issued_attempts: local
+                    .iter()
+                    .map(|&(attempt, unit)| ((attempt, unit.ordinal), (LOCAL.peer, unit)))
+                    .collect(),
             },
         );
         s.order.push_back(id);
@@ -1021,25 +1184,443 @@ impl Home {
     }
 
     pub(crate) fn disconnect(&self, id: EndpointId, owner: Owner) {
-        let mut s = self.lock();
-        if let Some(p) = s.peers.get(&id).filter(|p| p.owner == owner) {
-            let cloud = p.cloud;
-            s.peers.remove(&id);
-            for run in s.runs.values_mut() {
-                if run.access.includes(id, cloud)
-                    && run.direct.is_none_or(|target| target == owner)
-                    && !run.scheduler.complete()
-                    && !run.declined.contains(&owner.peer)
-                {
-                    run.refusal.get_or_insert_with(
-                        || json!({"reason":"worker_offline","worker":id.to_string()}),
-                    );
+        self.disconnect_inner(id, owner, true);
+    }
+
+    /// Handle an unexpected/unclean link drop. If the worker holds unverified
+    /// leased frames and has not been revoked, transition it to `reconnecting`
+    /// and hold its lease(s) for the full `>= 60 s` disconnect grace window
+    /// while keeping the run's `SwarmGrant` alive so 1-hop mesh healing can run.
+    pub(crate) fn disconnect_unclean(&self, id: EndpointId, owner: Owner) -> bool {
+        self.disconnect_inner(id, owner, false)
+    }
+
+    fn disconnect_inner(&self, id: EndpointId, owner: Owner, graceful: bool) -> bool {
+        let entered_grace = {
+            let mut s = self.lock();
+            if let Some(p) = s.peers.get(&id).filter(|p| p.owner == owner) {
+                let cloud = p.cloud;
+                let still_admitted = self.resume(&s, id).ok() == Some(cloud);
+                // Calibration probes are never suspended across disconnects:
+                // drop any unverified probe cleanly so the reconnected worker recalibrates.
+                for run in s.runs.values_mut() {
+                    if run.probing(owner) {
+                        run.probes.remove(&owner);
+                    }
                 }
-                run.swarm.leave(owner);
+                let now = self.now();
+                let candidate_deadline = now + self.0.disconnect_grace;
+                let mut effective_deadline: Option<Instant> = None;
+                if !graceful && still_admitted {
+                    for run in s.runs.values_mut() {
+                        if !run.cancel.is_cancelled()
+                            && !run.scheduler.complete()
+                            && let Some(d) =
+                                run.scheduler.suspend_owner(owner, candidate_deadline, now)
+                        {
+                            effective_deadline = Some(match effective_deadline {
+                                Some(prev) => prev.max(d),
+                                None => d,
+                            });
+                        }
+                    }
+                }
+                if let Some(deadline) = effective_deadline {
+                    if let Some(p) = s.peers.get_mut(&id) {
+                        p.state = "reconnecting";
+                        p.reason = Some("reconnecting");
+                        p.conn = PeerLink::Disconnected;
+                        p.relay_peer = None;
+                        p.health_status = HealthStatus::Unknown;
+                        p.grace_deadline = Some(deadline);
+                        p.reconnecting_owner = Some(owner);
+                    }
+                    true
+                } else {
+                    s.peers.remove(&id);
+                    for run in s.runs.values_mut() {
+                        if run.access.includes(id, cloud)
+                            && run.direct.is_none_or(|target| target == owner)
+                            && !run.scheduler.complete()
+                            && !run.declined.contains(&owner.peer)
+                        {
+                            run.refusal.get_or_insert_with(
+                                || json!({"reason":"worker_offline","worker":id.to_string()}),
+                            );
+                        }
+                        run.swarm.leave(owner);
+                        run.release(owner);
+                    }
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        self.0.changed.notify_waiters();
+        entered_grace
+    }
+
+    /// Spawn an async monitor that probes `HealthProbe` during the grace window.
+    /// Rate-limited strictly to `HEALTH_PROBE_INTERVAL` (never spins on `Notify`
+    /// wakeups!), panic-isolated, fails fast on `Unhealthy`/`Terminated`, and
+    /// holds the lease through the full `>= 60 s` grace window on `Healthy`/`Unknown`.
+    pub(crate) fn spawn_grace_monitor(&self, id: EndpointId, owner: Owner) {
+        let home = self.clone();
+        tokio::spawn(async move {
+            let mut next_probe = tokio::time::Instant::now();
+            loop {
+                let (cloud_invite, deadline) = {
+                    let s = home.lock();
+                    let Some(p) = s.peers.get(&id).filter(|p| {
+                        p.state == "reconnecting" && p.reconnecting_owner == Some(owner)
+                    }) else {
+                        return;
+                    };
+                    let Some(deadline) = p.grace_deadline else {
+                        return;
+                    };
+                    (p.cloud.map(hex::encode), deadline)
+                };
+                if home.now() >= deadline {
+                    home.tick_grace();
+                    return;
+                }
+                let now_tokio = tokio::time::Instant::now();
+                if now_tokio >= next_probe {
+                    let query = HealthQuery {
+                        peer: id,
+                        cloud_invite,
+                    };
+                    let probe = home.0.health_probe.clone();
+                    let handle = tokio::spawn(async move { (probe)(query).await });
+                    let status = match tokio::time::timeout(HEALTH_PROBE_TIMEOUT, handle).await {
+                        Ok(Ok(status)) => status,
+                        _ => HealthStatus::Unknown,
+                    };
+                    if home.apply_health_for_owner(id, owner, status) {
+                        return;
+                    }
+                    next_probe = tokio::time::Instant::now() + HEALTH_PROBE_INTERVAL;
+                }
+                let remaining = {
+                    let s = home.lock();
+                    let Some(p) = s.peers.get(&id).filter(|p| {
+                        p.state == "reconnecting" && p.reconnecting_owner == Some(owner)
+                    }) else {
+                        return;
+                    };
+                    let Some(deadline) = p.grace_deadline else {
+                        return;
+                    };
+                    deadline.saturating_duration_since(home.now())
+                };
+                if remaining.is_zero() {
+                    home.tick_grace();
+                    return;
+                }
+                let until_probe = next_probe.saturating_duration_since(tokio::time::Instant::now());
+                let sleep_for = until_probe.min(remaining).max(Duration::from_millis(25));
+                let wake = home.0.changed.notified();
+                let _ = tokio::time::timeout(sleep_for, wake).await;
+            }
+        });
+    }
+
+    fn apply_health_for_owner(&self, peer: EndpointId, owner: Owner, status: HealthStatus) -> bool {
+        let (evicted, notify) = {
+            let mut s = self.lock();
+            let Some(p) = s
+                .peers
+                .get_mut(&peer)
+                .filter(|p| p.state == "reconnecting" && p.reconnecting_owner == Some(owner))
+            else {
+                return true;
+            };
+            let changed = p.health_status != status;
+            p.health_status = status;
+            let evicted = if status.is_dead() {
+                s.evict_reconnecting(peer, "worker_unhealthy")
+            } else {
+                false
+            };
+            (evicted, changed || evicted)
+        };
+        if notify {
+            self.0.changed.notify_waiters();
+        }
+        evicted
+    }
+
+    /// Push a provider-agnostic health observation for a peer (by EndpointId).
+    /// Immediately fails fast and reassigns frames if `status` is `Unhealthy`
+    /// or `Terminated` while the peer is reconnecting.
+    pub fn report_health(&self, peer: EndpointId, status: HealthStatus) -> bool {
+        let changed = {
+            let mut s = self.lock();
+            let Some(p) = s.peers.get_mut(&peer) else {
+                return false;
+            };
+            p.health_status = status;
+            if status.is_dead() && p.state == "reconnecting" {
+                s.evict_reconnecting(peer, "worker_unhealthy");
+            }
+            true
+        };
+        if changed {
+            self.0.changed.notify_waiters();
+        }
+        changed
+    }
+
+    /// Push a provider-agnostic health observation for a cloud worker by its
+    /// public 32-char lowercase hex invite ID.
+    pub fn report_cloud_health(&self, invite_id: &str, status: HealthStatus) -> bool {
+        let peer = {
+            let s = self.lock();
+            s.cloud.peer_for_invite(invite_id)
+        };
+        peer.is_some_and(|id| self.report_health(id, status))
+    }
+
+    /// Evict any reconnecting peer whose disconnect grace deadline has expired.
+    pub fn tick_grace(&self) -> Vec<EndpointId> {
+        let now = self.now();
+        let evicted = {
+            let mut s = self.lock();
+            let expired: Vec<EndpointId> = s
+                .peers
+                .iter()
+                .filter(|(_, p)| {
+                    p.state == "reconnecting"
+                        && p.grace_deadline.is_some_and(|deadline| now >= deadline)
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            let mut removed = Vec::new();
+            for id in expired {
+                if s.evict_reconnecting(id, "worker_offline") {
+                    removed.push(id);
+                }
+            }
+            removed
+        };
+        if !evicted.is_empty() {
+            self.0.changed.notify_waiters();
+        }
+        evicted
+    }
+
+    /// Release any un-flushed rebound leases still held by `owner` once a
+    /// reconnected worker advertises `Ready` (meaning its outbox is empty).
+    pub(crate) fn release_unflushed(&self, id: EndpointId, owner: Owner) {
+        let mut s = self.lock();
+        if s.peers.get(&id).is_none_or(|p| p.owner != owner) {
+            return;
+        }
+        for run in s.runs.values_mut() {
+            if !run.authority(owner).held_by(owner).is_empty() {
                 run.release(owner);
             }
         }
+        if let Some(p) = s.peers.get_mut(&id) {
+            p.leased.clear();
+            p.outbox_frames = 0;
+        }
         self.0.changed.notify_waiters();
+    }
+
+    /// Check whether a flushed frame `(run, attempt, ordinal)` is authorized,
+    /// already committed (idempotent duplicate), or needs its PNG bytes pulled.
+    pub(crate) fn classify_flush(
+        &self,
+        id: EndpointId,
+        owner: Owner,
+        run: Id,
+        attempt: Id,
+        ordinal: u32,
+        profile: Hash,
+    ) -> FlushCheck {
+        let s = self.lock();
+        let Some(r) = s.runs.get(&run) else {
+            return FlushCheck::Discard(crate::wire::Reason::Cancelled);
+        };
+        if r.cancel.is_cancelled()
+            || r.declined.contains(&owner.peer)
+            || !self.allowed(&s, id, owner, r)
+        {
+            return FlushCheck::Discard(crate::wire::Reason::Cancelled);
+        }
+        if s.peers
+            .get(&id)
+            .is_none_or(|p| p.owner != owner || p.cohort.profile != profile)
+        {
+            return FlushCheck::Discard(crate::wire::Reason::Invalid);
+        }
+        let Some(&(issued_peer, unit)) = r.issued_attempts.get(&(attempt, ordinal)) else {
+            return FlushCheck::Discard(crate::wire::Reason::Invalid);
+        };
+        if issued_peer != owner.peer {
+            return FlushCheck::Discard(crate::wire::Reason::Invalid);
+        }
+        if let Some(existing_hash) = r.scheduler.done_hash(ordinal) {
+            return FlushCheck::AlreadyCommitted(existing_hash);
+        }
+        let Some(recipe) = r
+            .bundle
+            .for_device(s.peers[&id].cohort.device)
+            .ok()
+            .map(|b| b.manifest.recipe)
+        else {
+            return FlushCheck::Discard(crate::wire::Reason::Invalid);
+        };
+        FlushCheck::NeedBytes { unit, recipe }
+    }
+
+    /// Verify and idempotently commit a flushed PNG from a reconnected worker
+    /// (direct, relay or 1-hop mesh). Rejects tampered bytes via SHA-256 and
+    /// canonical PNG decode; silently deduplicates if another lane already
+    /// committed `unit.ordinal` in the meantime.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn commit_flush(
+        &self,
+        run: Id,
+        owner: Owner,
+        attempt: Id,
+        unit: Unit,
+        expected_sha256: Hash,
+        bytes: Vec<u8>,
+        elapsed_ms: u64,
+    ) -> Result<FlushCommit> {
+        ensure!(
+            (1..=MAX_IMAGE).contains(&bytes.len()),
+            "invalid image length"
+        );
+        let digest = sha256(&bytes);
+        ensure!(digest == expected_sha256, "flushed PNG SHA-256 mismatch");
+        let id = EndpointId::from_bytes(&owner.peer)?;
+        let this = self.clone();
+        let stopped = CancellationToken::new();
+        let _cancel = stopped.clone().drop_guard();
+        let mut work = tokio::task::spawn_blocking(move || {
+            let received = this.now();
+            let (dimensions, journal) = {
+                let s = this.lock();
+                let r = s.runs.get(&run).context("run closed")?;
+                ensure!(this.allowed(&s, id, owner, r), "grant closed");
+                let Some(&(issued_peer, issued_unit)) =
+                    r.issued_attempts.get(&(attempt, unit.ordinal))
+                else {
+                    bail!("unissued flush attempt");
+                };
+                ensure!(
+                    issued_peer == owner.peer && issued_unit == unit,
+                    "wrong flush owner"
+                );
+                if let Some(done) = r.scheduler.done_hash(unit.ordinal) {
+                    return Ok(FlushCommit::Duplicate(done));
+                }
+                (
+                    r.spec
+                        .recipe
+                        .dimensions()
+                        .context("invalid image dimensions")?,
+                    r.journal.clone(),
+                )
+            };
+            let image = (this.0.decode)(&bytes, dimensions)?;
+            let stored = sha256(&image);
+            let receipt = Receipt {
+                peer: owner.peer,
+                epoch: owner.epoch,
+                attempt,
+                ordinal: unit.ordinal,
+                frame: unit.frame,
+                sha256: stored,
+            };
+            journal.access(|j| {
+                if j.contains(unit.ordinal) {
+                    let s = this.lock();
+                    let hash = s
+                        .runs
+                        .get(&run)
+                        .and_then(|r| r.scheduler.done_hash(unit.ordinal))
+                        .unwrap_or(digest);
+                    return Ok(FlushCommit::Duplicate(hash));
+                }
+                let accept = || {
+                    let mut s = this.lock();
+                    let r = s.runs.get(&run).context("run closed")?;
+                    ensure!(this.allowed(&s, id, owner, r), "grant closed");
+                    let peer_cohort = s.peers[&id].cohort;
+                    let (device, mixed) = (
+                        peer_cohort.device,
+                        !this.exact(peer_cohort, r.spec.recipe.device),
+                    );
+                    let r = s.runs.get_mut(&run).context("run closed")?;
+                    let now = this.now();
+                    ensure!(
+                        !stopped.is_cancelled()
+                            && !r.cancel.is_cancelled()
+                            && r.access.current(&this, &r.spec.session),
+                        "stale flush receipt"
+                    );
+                    let committed = r.scheduler.commit_reconnected(
+                        owner,
+                        attempt,
+                        unit.ordinal,
+                        digest,
+                        elapsed_ms,
+                        now,
+                    )?;
+                    if committed {
+                        if r.scheduler.complete() {
+                            r.swarm.revoke();
+                        }
+                        r.last_committed = Some(unit.frame);
+                        if mixed && (r.mixed.is_none() || device != r.spec.recipe.device) {
+                            r.mixed = Some(device);
+                        }
+                        let end_ms = received.duration_since(r.started).as_millis() as u64;
+                        r.trace.push_back(json!({
+                            "frame":unit.frame,"cycles":device.backend(),
+                            "sha256":hex::encode(stored),"elapsed_ms":elapsed_ms,
+                            "received_ms":end_ms
+                        }));
+                        if r.trace.len() > 48 {
+                            r.trace.pop_front();
+                        }
+                        r.receipts.push_back((unit.ordinal, elapsed_ms));
+                        *r.contributors.entry(owner.peer).or_default() += 1;
+                    }
+                    this.0.changed.notify_waiters();
+                    Ok(if committed {
+                        FlushCommit::Committed(digest)
+                    } else {
+                        FlushCommit::Duplicate(digest)
+                    })
+                };
+                j.commit_checked(receipt, &image, accept)
+            })
+        });
+        let mut beat = tokio::time::interval(crate::link::BEAT);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut work => return result?,
+                _ = tokio::time::sleep_until(deadline) => bail!("verification timeout"),
+                _ = beat.tick() => {
+                    let mut s = self.lock();
+                    if !s.runs.get(&run).is_some_and(|r| self.allowed(&s, id, owner, r)) {
+                        continue;
+                    }
+                    if let Some(r) = s.runs.get_mut(&run) {
+                        r.authority_mut(owner).renew(owner, attempt, self.now());
+                    }
+                }
+            }
+        }
     }
 
     /// The CPU decoder and disk sync run outside the QUIC reader. Recheck
@@ -1068,10 +1649,34 @@ impl Home {
         let mut work = tokio::task::spawn_blocking(move || {
             let received = this.now();
             let (dimensions, journal, probe) = {
-                let s = this.lock();
+                let mut s = this.lock();
                 let r = s.runs.get(&run).context("run closed")?;
                 if let Some(id) = remote {
                     ensure!(this.allowed(&s, id, owner, r), "grant closed");
+                }
+                let probe = r
+                    .probes
+                    .get(&owner)
+                    .filter(|_| r.probing(owner))
+                    .map(|p| p.slot);
+                // If a racing late outbox flush already committed this ordinal while
+                // this authorized `LOCAL` or sibling attempt was rendering, deduplicate
+                // cleanly without failing the run or tearing down the sibling worker.
+                if probe.is_none()
+                    && !r.cancel.is_cancelled()
+                    && r.issued_attempts
+                        .get(&(attempt, unit.ordinal))
+                        .is_some_and(|&(p, u)| p == owner.peer && u == unit)
+                    && r.scheduler
+                        .done_by_other(unit.ordinal, owner.peer)
+                        .is_some()
+                {
+                    if owner == LOCAL
+                        && let Some(r_mut) = s.runs.get_mut(&run)
+                    {
+                        r_mut.local_frame = None;
+                    }
+                    return Ok(sha256(&bytes));
                 }
                 ensure!(
                     r.authority(owner)
@@ -1079,11 +1684,6 @@ impl Home {
                         && unit == r.unit(unit.ordinal),
                     "stale result"
                 );
-                let probe = r
-                    .probes
-                    .get(&owner)
-                    .filter(|_| r.probing(owner))
-                    .map(|p| p.slot);
                 (
                     r.spec
                         .recipe
@@ -1108,7 +1708,25 @@ impl Home {
                 frame: unit.frame,
                 sha256: stored,
             };
-            let accept = || {
+            journal.access(|j| {
+                if probe.is_none() && j.contains(unit.ordinal) {
+                    let mut s = this.lock();
+                    if let Some(r) = s.runs.get_mut(&run)
+                        && !r.cancel.is_cancelled()
+                        && r.issued_attempts
+                            .get(&(attempt, unit.ordinal))
+                            .is_some_and(|&(p, u)| p == owner.peer && u == unit)
+                        && r.scheduler
+                            .done_by_other(unit.ordinal, owner.peer)
+                            .is_some()
+                    {
+                        if owner == LOCAL {
+                            r.local_frame = None;
+                        }
+                        return Ok(digest);
+                    }
+                }
+                let accept = || {
                 let mut s = this.lock();
                 let r = s.runs.get(&run).context("run closed")?;
                 let (device, mixed) = if let Some(id) = remote {
@@ -1176,7 +1794,8 @@ impl Home {
                 this.0.changed.notify_waiters();
                 Ok(digest)
             };
-            journal.access(|j| j.commit_checked(receipt, &image, accept))
+            j.commit_checked(receipt, &image, accept)
+            })
         });
         // The verifier and journal run on the blocking pool. Neither a
         // second lane nor a slow disk should consume this attempt's TTL.
@@ -1203,6 +1822,21 @@ impl Home {
             }
         }
     }
+}
+
+pub(crate) enum FlushCheck {
+    NeedBytes {
+        unit: Unit,
+        recipe: crate::Recipe,
+    },
+    AlreadyCommitted(Hash),
+    Discard(crate::wire::Reason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlushCommit {
+    Committed(Hash),
+    Duplicate(Hash),
 }
 
 fn queue(lease: Lease) -> VecDeque<(Id, Unit)> {
@@ -1302,17 +1936,25 @@ impl RunHandle {
         loop {
             let changed = self.home.0.changed.notified();
             let receipt = {
+                self.home.tick_grace();
                 let mut s = self.home.lock();
                 let r = s.runs.get(&self.id).context("run closed")?;
                 let ready = r.lanes(&s);
+                let now = self.home.now();
                 if let Some(target) = r.direct
                     && !r.scheduler.complete()
                 {
                     let id = EndpointId::from_bytes(&target.peer)?;
+                    let reconnecting_ok = s.peers.get(&id).is_some_and(|p| {
+                        p.state == "reconnecting"
+                            && !p.health_status.is_dead()
+                            && p.grace_deadline.is_some_and(|d| now < d)
+                    });
                     ensure!(
                         r.refusal.is_none()
-                            && self.home.allowed(&s, id, target, r)
-                            && !matches!(s.peers[&id].state, "yielded" | "unavailable"),
+                            && (reconnecting_ok
+                                || (self.home.allowed(&s, id, target, r)
+                                    && !matches!(s.peers[&id].state, "yielded" | "unavailable"))),
                         "worker unavailable"
                     );
                 }
@@ -1322,7 +1964,6 @@ impl RunHandle {
                     r.access.current(&self.home, &r.spec.session),
                     "generation closed"
                 );
-                let now = self.home.now();
                 let expired = r.scheduler.expire(now);
                 if r.direct.is_some()
                     && (!expired.is_empty()
@@ -1344,6 +1985,7 @@ impl RunHandle {
                         && self.local.is_empty()
                         && let Some(lease) = r.scheduler.pull(LOCAL, ready, now)
                     {
+                        r.record_issued(LOCAL, &lease);
                         self.local = queue(lease);
                     }
                     if let Some((attempt, unit)) = self.local.pop_front() {
@@ -1392,15 +2034,43 @@ impl RunHandle {
     }
 }
 
+impl State {
+    pub(crate) fn prune_idle_reconnecting(&mut self) {
+        let stale: Vec<EndpointId> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| {
+                if p.state != "reconnecting" {
+                    return false;
+                }
+                let owner = p.reconnecting_owner.unwrap_or(p.owner);
+                !self.runs.values().any(|r| {
+                    !r.cancel.is_cancelled()
+                        && !r.scheduler.complete()
+                        && !r.scheduler.held_by(owner).is_empty()
+                })
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stale {
+            self.peers.remove(&id);
+        }
+    }
+}
+
 impl Home {
     pub fn cancel(&self, id: Id) {
-        if let Some(r) = self.lock().runs.get_mut(&id) {
-            r.cancel.cancel();
-            r.swarm.revoke();
-            r.scheduler.cancel();
-            for probe in r.probes.values_mut() {
-                probe.scheduler.cancel();
+        {
+            let mut s = self.lock();
+            if let Some(r) = s.runs.get_mut(&id) {
+                r.cancel.cancel();
+                r.swarm.revoke();
+                r.scheduler.cancel();
+                for probe in r.probes.values_mut() {
+                    probe.scheduler.cancel();
+                }
             }
+            s.prune_idle_reconnecting();
         }
         self.0.changed.notify_waiters();
     }
@@ -1409,11 +2079,13 @@ impl Home {
 impl Drop for RunHandle {
     fn drop(&mut self) {
         let mut s = self.home.lock();
-        if let Some(r) = s.runs.remove(&self.id) {
+        if let Some(mut r) = s.runs.remove(&self.id) {
             s.order.retain(|id| id != &self.id);
+            r.swarm.revoke();
             if !r.scheduler.complete() {
                 r.cancel.cancel();
             }
+            s.prune_idle_reconnecting();
             s.live.finish(&r);
             s.history.push_front(r.summary());
             s.history.truncate(HISTORY);
