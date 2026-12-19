@@ -71,7 +71,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libfontconfig1 libglvnd0 libgomp1 libstdc++6 libvulkan1 libxext6 zlib1g \
     && chmod 0755 /usr/bin/bwrap \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=verify /opt/baku /opt/baku
+# Split /opt/baku into parallel layers so cloud hosts pull concurrently and cache libbaku/kernels across Rust-only updates.
+COPY --from=verify /opt/baku/lib/5.3/scripts /opt/baku/lib/5.3/scripts
+COPY --from=verify /opt/baku/lib/5.3/datafiles /opt/baku/lib/5.3/datafiles
+COPY --from=verify /opt/baku/lib/5.3/extensions /opt/baku/lib/5.3/extensions
+COPY --from=verify /opt/baku/lib/lib /opt/baku/lib/lib
+COPY --from=verify /opt/baku/lib/libbaku.so /opt/baku/lib/libbaku.so
+COPY --from=verify /opt/baku/lib/edit /opt/baku/lib/edit
+COPY --from=verify /opt/baku/lib/license /opt/baku/lib/license
+COPY --from=verify /opt/baku/lib/readme.html /opt/baku/lib/readme.html
+COPY --from=verify /opt/baku/LICENSE /opt/baku/LICENSE
+COPY --from=verify /opt/baku/skills /opt/baku/skills
+COPY --from=verify /opt/baku/bin /opt/baku/bin
 COPY --chmod=0555 docker/baku-worker/entrypoint.sh /usr/local/bin/baku-worker
 
 # Pin a GPU backend, including on hosts where the assigned minor isn't 0.
