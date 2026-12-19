@@ -16,7 +16,10 @@ impl<'a, const N: usize> Buffer<'a, N> {
         }
         self.items.get(if self.items.len() == 1 { 0 } else { i })
     }
-    fn read(data: &'a [u8], len: usize, single: bool) -> Result<Self> {
+    fn read(data: &'a [u8], len: usize, expected: Option<usize>, single: bool) -> Result<Self> {
+        if !single && expected.is_some_and(|n| n != len) {
+            return Err(Error::Invalid("attribute size mismatch"));
+        }
         let count = if single && len > 0 { 1 } else { len };
         let items = data
             .as_chunks::<N>()
@@ -53,56 +56,132 @@ impl Blend<'_> {
 
 impl<'a> MeshBuffers<'a> {
     fn read(mesh: Value<'a>) -> Result<Self> {
-        let size = |name| {
-            usize::try_from(mesh.int(name)).map_err(|_| Error::Invalid("negative mesh count"))
+        let size = |new_name, old_name| {
+            let v = mesh.field(new_name).or_else(|| mesh.field(old_name));
+            usize::try_from(v.map_or(0, |f| f.int("")))
+                .map_err(|_| Error::Invalid("negative mesh count"))
         };
         let (nv, ne, nf, nc) = (
-            size("totvert")?,
-            size("totedge")?,
-            size("totpoly")?,
-            size("totloop")?,
+            size("verts_num", "totvert")?,
+            size("edges_num", "totedge")?,
+            size("faces_num", "totpoly")?,
+            size("corners_num", "totloop")?,
         );
         let (mut positions, mut edges, mut verts, mut corners, mut uvs, mut indices, mut sharp) =
             (None, None, None, None, None, None, None);
-        let mut layer = |attr: Value<'a>, domain: i64, uv: bool| -> Result<()> {
-            let name = attr.string("name");
-            let array = if attr.ty() == "Attribute" {
-                attr.follow("data").filter(|a| a.ty() == "AttributeArray")
-            } else {
-                Some(attr)
-            };
-            let Some(array) = array else { return Ok(()) };
-            let bytes = array.data("data").unwrap_or_default();
-            let single = array.int("is_single") != 0;
-            match (domain, name) {
-                (0, "position") => positions = Some(Buffer::read(bytes, nv, single)?),
-                (1, ".edge_verts") => edges = Some(Buffer::read(bytes, ne, single)?),
-                (3, ".corner_vert") => verts = Some(Buffer::read(bytes, nc, single)?),
-                (3, ".corner_edge") => corners = Some(Buffer::read(bytes, nc, single)?),
-                (3, _) if uv && uvs.is_none() => uvs = Some(Buffer::read(bytes, nc, single)?),
-                (2, "material_index") => indices = Some(Buffer::read(bytes, nf, single)?),
-                (2, "sharp_face") => sharp = Some(Buffer::read(bytes, nf, single)?),
+        let mut assign = |domain: i64,
+                          kind: i64,
+                          name: &str,
+                          bytes: &'a [u8],
+                          expected: Option<usize>,
+                          single: bool|
+         -> Result<()> {
+            match (domain, kind, name) {
+                (0, 7, "position") if positions.is_none() => {
+                    positions = Some(Buffer::read(bytes, nv, expected, single)?);
+                }
+                (1, 4, ".edge_verts") if edges.is_none() => {
+                    edges = Some(Buffer::read(bytes, ne, expected, single)?);
+                }
+                (3, 3, ".corner_vert") if verts.is_none() => {
+                    verts = Some(Buffer::read(bytes, nc, expected, single)?);
+                }
+                (3, 3, ".corner_edge") if corners.is_none() => {
+                    corners = Some(Buffer::read(bytes, nc, expected, single)?);
+                }
+                (3, 6, _) if !name.is_empty() && uvs.is_none() => {
+                    uvs = Some(Buffer::read(bytes, nc, expected, single)?);
+                }
+                (2, 3, "material_index") if indices.is_none() => {
+                    indices = Some(Buffer::read(bytes, nf, expected, single)?);
+                }
+                (2, 0, "sharp_face") if sharp.is_none() => {
+                    sharp = Some(Buffer::read(bytes, nf, expected, single)?);
+                }
                 _ => {}
             }
             Ok(())
         };
-        for attr in mesh.array("attribute_storage.dna_attributes") {
-            layer(attr, attr.int("domain"), attr.int("data_type") == 6)?;
+        let attr_count =
+            usize::try_from(mesh.int("attribute_storage.dna_attributes_num")).unwrap_or(0);
+        for attr in mesh
+            .array("attribute_storage.dna_attributes")
+            .take(attr_count)
+        {
+            let name = attr.string("name");
+            let (bytes, expected, single) = match attr.int("storage_type") {
+                0 => {
+                    let Some(array) = attr.follow("data").filter(|a| a.ty() == "AttributeArray")
+                    else {
+                        continue;
+                    };
+                    let count = array.int("size");
+                    if count < 0 {
+                        return Err(Error::Invalid("negative attribute size"));
+                    }
+                    let count = usize::try_from(count)
+                        .map_err(|_| Error::Invalid("attribute too large"))?;
+                    (
+                        array.data("data").unwrap_or_default(),
+                        Some(count),
+                        array.int("is_single") != 0 && count > 0,
+                    )
+                }
+                1 => {
+                    let Some(single) = attr.follow("data").filter(|a| a.ty() == "AttributeSingle")
+                    else {
+                        continue;
+                    };
+                    (single.data("data").unwrap_or_default(), None, true)
+                }
+                _ => continue,
+            };
+            assign(
+                attr.int("domain"),
+                attr.int("data_type"),
+                name,
+                bytes,
+                expected,
+                single,
+            )?;
         }
-        for (domain, path) in [
-            "vdata.layers",
-            "edata.layers",
-            "pdata.layers",
-            "ldata.layers",
+        for (domain, (new_name, old_name)) in [
+            ("vert_data", "vdata"),
+            ("edge_data", "edata"),
+            ("face_data", "pdata"),
+            ("corner_data", "ldata"),
         ]
         .into_iter()
         .enumerate()
         {
-            for attr in mesh.array(path) {
-                layer(attr, domain as i64, attr.int("type") == 49)?;
+            let Some(custom) = mesh.field(new_name).or_else(|| mesh.field(old_name)) else {
+                continue;
+            };
+            let layer_count = usize::try_from(custom.int("totlayer")).unwrap_or(0);
+            for layer in custom.array("layers").take(layer_count) {
+                let kind = match layer.int("type") {
+                    48 => 7,
+                    46 => 4,
+                    11 => 3,
+                    49 => 6,
+                    50 => 0,
+                    _ => continue,
+                };
+                let bytes = layer.data("data").unwrap_or_default();
+                assign(
+                    domain as i64,
+                    kind,
+                    layer.string("name"),
+                    bytes,
+                    None,
+                    false,
+                )?;
             }
         }
-        let offsets = mesh.data("poly_offset_indices").unwrap_or_default();
+        let offsets = mesh
+            .data("poly_offset_indices")
+            .or_else(|| mesh.data("face_offset_indices"))
+            .unwrap_or_default();
         Ok(Self {
             name: mesh.id_name(),
             old: mesh.old(),
@@ -118,6 +197,7 @@ impl<'a> MeshBuffers<'a> {
                 } else {
                     nf.checked_add(1).ok_or(Error::Invalid("face count"))?
                 },
+                None,
                 false,
             )?,
             uvs,

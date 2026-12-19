@@ -176,15 +176,17 @@ impl Blend<'_> {
         {
             return Err(Error::Invalid("position count mismatch"));
         }
+        if vertex_count == Some(0) {
+            return Ok(());
+        }
 
         let mut targets: Vec<PositionTarget> = Vec::new();
         {
             let mesh = self.get(old).ok_or(Error::Invalid("missing mesh block"))?;
             let attrs = read_storage_attrs(self, mesh)?;
-            if let Some(attr) = attrs
-                .iter()
-                .find(|attr| attr.name == "position" && attr.data_type == DT_FLOAT3)
-            {
+            if let Some(attr) = attrs.iter().find(|attr| {
+                attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3
+            }) {
                 if attr.single {
                     if attr.old == 0 {
                         return Err(Error::Invalid("missing position data"));
@@ -265,7 +267,14 @@ impl Blend<'_> {
                 return Err(Error::Invalid("truncated position data"));
             }
             if target.single {
-                write_position(dst, 0, positions[0], endian)?;
+                let copies = if dst.len() >= positions.len().saturating_mul(target.stride) {
+                    positions.len()
+                } else {
+                    1
+                };
+                for i in 0..copies {
+                    write_position(dst, i * target.stride, positions[0], endian)?;
+                }
             } else {
                 for (i, position) in positions.iter().enumerate() {
                     let offset = i
@@ -603,7 +612,7 @@ fn extract_positions<'a>(
 ) -> Result<Vec<[f32; 3]>> {
     if let Some(attr) = attrs
         .iter()
-        .find(|attr| attr.name == "position" && attr.data_type == DT_FLOAT3)
+        .find(|attr| attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3)
     {
         let values = decode_attr(attr, verts_n, |bytes| decode_f32(bytes, endian))?;
         if let Some(expected) = verts_n
@@ -669,10 +678,9 @@ fn extract_edges<'a>(
     edges_n: Option<usize>,
     endian: Endian,
 ) -> Result<Vec<[i32; 2]>> {
-    if let Some(attr) = attrs
-        .iter()
-        .find(|attr| attr.name == ".edge_verts" && attr.data_type == DT_INT32_2D)
-    {
+    if let Some(attr) = attrs.iter().find(|attr| {
+        attr.name == ".edge_verts" && attr.domain == 1 && attr.data_type == DT_INT32_2D
+    }) {
         return decode_attr(attr, edges_n, |bytes| {
             Ok([i32_at(bytes, 0, endian)?, i32_at(bytes, 4, endian)?])
         });
@@ -745,7 +753,7 @@ fn extract_corner_verts(
 ) -> Result<Vec<i32>> {
     if let Some(attr) = attrs
         .iter()
-        .find(|attr| attr.name == ".corner_vert" && attr.data_type == DT_INT32)
+        .find(|attr| attr.name == ".corner_vert" && attr.domain == 3 && attr.data_type == DT_INT32)
     {
         return decode_attr(attr, corners_n, |bytes| i32_at(bytes, 0, endian));
     }
@@ -799,7 +807,7 @@ fn extract_corner_edges(
 ) -> Result<Vec<i32>> {
     if let Some(attr) = attrs
         .iter()
-        .find(|attr| attr.name == ".corner_edge" && attr.data_type == DT_INT32)
+        .find(|attr| attr.name == ".corner_edge" && attr.domain == 3 && attr.data_type == DT_INT32)
     {
         return decode_attr(attr, corners_n, |bytes| i32_at(bytes, 0, endian));
     }
@@ -895,16 +903,22 @@ fn extract_face_offsets(
     }
     if let Some(attr) = attrs
         .iter()
-        .find(|attr| attr.name == "face_offsets" && attr.data_type == DT_INT32)
+        .find(|attr| attr.name == "face_offsets" && attr.domain == 2 && attr.data_type == DT_INT32)
     {
-        let offsets = decode_attr(attr, faces_n.map(|n| n.saturating_add(1)), |bytes| {
-            i32_at(bytes, 0, endian)
-        })
-        .or_else(|_| decode_attr(attr, faces_n, |bytes| i32_at(bytes, 0, endian)))?;
-        if !offsets.is_empty() {
-            validate_face_offsets(&offsets, corners_count)?;
+        let expected = match faces_n {
+            Some(0) => Some(0),
+            Some(n) => Some(n.checked_add(1).ok_or(Error::Invalid("mesh too large"))?),
+            None => None,
+        };
+        if let Ok(offsets) = decode_attr(attr, expected, |bytes| i32_at(bytes, 0, endian)) {
+            if !offsets.is_empty() {
+                validate_face_offsets(&offsets, corners_count)?;
+            }
+            return Ok(offsets);
+        } else if mpoly.is_none() {
+            let offsets = decode_attr(attr, expected, |bytes| i32_at(bytes, 0, endian))?;
+            return Ok(offsets);
         }
-        return Ok(offsets);
     }
     if let Some(bytes) = mpoly {
         let faces = match faces_n {
@@ -975,10 +989,9 @@ fn extract_material_indices(
     if faces == 0 {
         return Ok(Vec::new());
     }
-    if let Some(attr) = attrs
-        .iter()
-        .find(|attr| attr.name == "material_index" && attr.data_type == DT_INT32)
-    {
+    if let Some(attr) = attrs.iter().find(|attr| {
+        attr.name == "material_index" && attr.domain == 2 && attr.data_type == DT_INT32
+    }) {
         return decode_attr(attr, Some(faces), |bytes| i32_at(bytes, 0, endian));
     }
     if let Some(layer) = flayers
@@ -1025,7 +1038,7 @@ fn extract_sharp_faces(
     }
     if let Some(attr) = attrs
         .iter()
-        .find(|attr| attr.name == "sharp_face" && attr.data_type == DT_BOOL)
+        .find(|attr| attr.name == "sharp_face" && attr.domain == 2 && attr.data_type == DT_BOOL)
     {
         return decode_attr(attr, Some(faces), |bytes| {
             Ok(bytes.first().is_some_and(|&b| b != 0))
@@ -1073,7 +1086,7 @@ fn extract_sharp_edges(
     }
     if let Some(attr) = attrs
         .iter()
-        .find(|attr| attr.name == "sharp_edge" && attr.data_type == DT_BOOL)
+        .find(|attr| attr.name == "sharp_edge" && attr.domain == 1 && attr.data_type == DT_BOOL)
     {
         return decode_attr(attr, Some(edges), |bytes| {
             Ok(bytes.first().is_some_and(|&b| b != 0))
@@ -1631,6 +1644,7 @@ fn read_storage_attrs<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Vec<R
             return Err(Error::Invalid("negative attribute size"));
         }
         let size = usize::try_from(size).map_err(|_| Error::Invalid("attribute too large"))?;
+        let is_single = is_single && size > 0;
         let stored = if is_single { 1 } else { size };
         let bytes = if stored == 0 {
             &[][..]
