@@ -359,7 +359,10 @@ impl Scan {
     // Leave the native overlap batch (including its static
     // cache and baseline order) entirely independent of the gap threshold.
     fn gaps(&self, meshes: &[Arc<Mesh>], frame: i64, mm: f64, limit: f64, hits: &mut Vec<Hit>) {
-        let radius = limit / mm;
+        // The sweep must admit every pair the final millimetre check accepts.
+        // Squaring a reported diagonal distance can otherwise round down.
+        let inclusive_mm = limit + 1e-9;
+        let radius = (inclusive_mm / mm).next_up();
         let mut order: Vec<_> = (0..meshes.len()).collect();
         order.sort_unstable_by(|&i, &j| meshes[i].bounds.0.x.total_cmp(&meshes[j].bounds.0.x));
         for (k, &i) in order.iter().enumerate() {
@@ -385,7 +388,7 @@ impl Scan {
                     continue;
                 };
                 let gap = d * mm;
-                if gap <= 0. || gap > limit + 1e-9 || !gap.is_finite() {
+                if gap <= 0. || gap > inclusive_mm || !gap.is_finite() {
                     continue;
                 }
                 let message = format!(

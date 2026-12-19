@@ -355,6 +355,18 @@ for (const [name, x] of [["A", 0], ["B", 2.0001]]) {
     let inclusive = ok!("scene.lint", json!({"near_gap_mm": measured}));
     assert_eq!(gaps!(&inclusive).len(), 1, "{inclusive}");
 
+    // A corner-to-corner gap of sqrt(3)/1024 rounds down when squared.
+    ok!(
+        "script.run",
+        json!({"code": "D.objects['B'].location=Array(3).fill(2+1/1024);"})
+    );
+    let diagonal = ok!("scene.lint", json!({}));
+    let measured = gaps!(&diagonal)[0]["gap_mm"].as_f64().unwrap();
+    let repeat = ok!("scene.lint", json!({"near_gap_mm":measured}));
+    assert_eq!(gaps!(&repeat).len(), 1, "{repeat}");
+    let below = ok!("scene.lint", json!({"near_gap_mm":measured-1e-6}));
+    assert!(gaps!(&below).is_empty(), "{below}");
+
     for (code, kind) in [
         ("D.objects['B'].location=[2,0,0];", "touch"),
         ("D.objects['B'].location=[1.9,0,0];", "crossing"),
