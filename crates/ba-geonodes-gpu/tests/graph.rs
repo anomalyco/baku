@@ -168,3 +168,24 @@ fn height_displacement_bilinear_center() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn constant_field_safe_math() -> Result<()> {
+    use FieldExpr::*;
+    let e = Engine::auto();
+    let input = MeshPrimitive::Grid {
+        vertices: [2, 2],
+        size: Vec2::ONE,
+    }
+    .build(&e)?;
+    let zero = Divide(Box::new(Float(2.)), Box::new(Float(0.)));
+    let m = set_position(&e, &input, &Position, &zero, &Bool(true))?;
+    assert_eq!(e.download(&m.positions)?, e.download(&input.positions)?);
+    let invalid = Noise3D {
+        position: Box::new(Position),
+        detail: 1,
+        roughness: -1.,
+    };
+    assert!(set_position(&e, &input, &Position, &invalid, &Bool(true)).is_err());
+    Ok(())
+}

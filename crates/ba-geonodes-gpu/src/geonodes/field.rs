@@ -356,9 +356,7 @@ impl WgslCompiler {
             FieldExpr::Divide(a, b) => {
                 let a = self.compile(a);
                 let b = self.compile(b);
-                self.let_expr(format!(
-                    "select(vec3<f32>(0.0), {a} / {b}, abs({b}) > vec3<f32>(1e-12))"
-                ))
+                self.let_expr(format!("field_divide({a}, {b})"))
             }
             FieldExpr::Min(a, b) => {
                 let a = self.compile(a);
@@ -398,7 +396,7 @@ impl WgslCompiler {
             }
             FieldExpr::Normalize(v) => {
                 let a = self.compile(v);
-                self.let_expr(format!("select(vec3f(0),normalize({a}),dot({a},{a})>0.)"))
+                self.let_expr(format!("field_unit({a})"))
             }
             FieldExpr::Length(v) => {
                 let a = self.compile(v);
@@ -418,8 +416,7 @@ impl WgslCompiler {
                 let tmin = self.compile(to_min);
                 let tmax = self.compile(to_max);
                 let denom = format!("({fmax}.x - {fmin}.x)");
-                let mut t =
-                    format!("select(0.0, ({v}.x - {fmin}.x) / {denom}, abs({denom}) > 1e-12)");
+                let mut t = format!("field_divide(vec3f({v}.x - {fmin}.x), vec3f({denom})).x");
                 if *clamp {
                     t = format!("clamp({t}, 0.0, 1.0)");
                 }
@@ -503,6 +500,21 @@ fn build_shader(compiler: &WgslCompiler, position: &str, offset: &str, selection
         src.push('\n');
     }
     src.push_str(&compiler.module);
+    // WGSL folds both operands of select. Guard the divisor before the
+    // division so a constant zero cannot produce an infinite literal.
+    src.push_str(
+        r#"
+fn field_divide(a:vec3f,b:vec3f)->vec3f{
+    let valid=abs(b)>vec3f(1e-12);
+    return select(vec3f(0),a,valid)/select(vec3f(1),b,valid);
+}
+fn field_unit(a:vec3f)->vec3f{
+    let len=length(a);
+    if len>0. {return a/len;}
+    return vec3f(0);
+}
+"#,
+    );
     src.push_str("@group(0) @binding(0) var<storage, read> f_positions: array<vec4<f32>>;\n");
     src.push_str("@group(0) @binding(1) var<storage, read> f_normals: array<vec4<f32>>;\n");
     src.push_str("@group(0) @binding(2) var<storage, read_write> f_output: array<vec4<f32>>;\n");
