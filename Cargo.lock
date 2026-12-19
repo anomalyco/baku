@@ -284,6 +284,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-core"
+version = "0.7.5"
+dependencies = [
+ "ba-protocol",
+ "ba-scene-graph",
+ "ba-spec",
+ "ba-ui-rpc",
+ "blake3",
+ "getrandom 0.4.4",
+ "rustix",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ba-daemon"
 version = "0.7.5"
 dependencies = [

@@ -1,0 +1,40 @@
+[package]
+name = "ba-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ba-scene-graph = { path = "../ba-scene-graph" }
+ba-ui-rpc = { path = "../ba-ui-rpc" }
+ba-protocol = { path = "../ba-protocol" }
+blake3.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2.6"
+tempfile.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["net"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Memory",
+    "Win32_System_Pipes", "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+ba-spec = { path = "../ba-spec" }
+
+[features]
+default = ["standalone-mbt"]
+standalone-mbt = []
+
+[[test]]
+name = "mbt_core_mvcc_live"
+path = "../../tear/tests/mbt_core_mvcc_live.rs"
+required-features = ["standalone-mbt"]

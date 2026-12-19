@@ -655,3 +655,24 @@ Run the measurement tests separately, with `cargo test --release -p
 ba-scene-graph --test bench -- --include-ignored --nocapture --test-threads=1`.
 Bytes written count new logical CAS payload, excluding allocator and persistent
 index overhead. Timings and RSS are observations, not fixed CI thresholds.
+
+### Native session broker (`mbt_core_mvcc_live`)
+
+Run `cargo test --locked --release -p ba-core -- --nocapture` at the workspace
+root. The isolated Tear target forwards to the native-only
+test graph. The fixture supplies two immutable meshes; replace means rebind
+one instance. The UI playhead is presentation state on this static scene.
+
+| Property | Oracle |
+|---|---|
+| P-CORE-1 | Two authenticated writers, 200 agent edits and 100 deliberately stale camera/light edits. Verify every receipt, final transforms, exact stale conflict IDs and atomic rejection of a mixed write. |
+| P-CORE-2 | Watch from revision zero. Decode every BKU1 frame, check sequence, parent, root, changed IDs and projected BLAKE3, then remove an entity. Release gate: nearest-rank p95 from before sending each edit through decoding the complete delta, below 2 ms over the 300 edits. |
+| P-CORE-3 | A second process checks every BSG1 slab at revision 50, holds the read-only mapping through revision 300 for at least 150 ms, and checks again. Both normal exit and forced kill must return lease and region counts to zero. |
+| P-CORE-4 | Cross-session and read-only capability rejection, legacy snapshot/watch/frame/playback decode, exact ba-spec registry coverage, compiler retry and stale-result checks, and an all-target dependency-tree ban on Blender linkage. |
+| P-CORE-5 | Race 500 pairs of conflicting two-entity writes while holding two revision-zero mappings. Verify exactly one winner per revision, no losing side effect, and both full pinned payloads. Re-exec the standalone broker and retain a validated mapping across publisher exit. |
+
+Set `BA_CORE_CYCLES_WORKER` to the packaged standalone worker executable to
+also render a 128×128 CPU still from the live pin in P-CORE-3. Require the
+worker's reported revision and root to match the lease and verify PNG output.
+Unix passes the arena as an inherited read-only fd. The current Windows
+worker takes a staged file; the broker-to-consumer mapping remains read-only.
