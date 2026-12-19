@@ -26,6 +26,41 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
 }
 "#;
 
+const OVERLAP_SHADER: &str = r#"
+@group(0) @binding(0) var<storage,read> keys: array<vec4<u32>>;
+@group(0) @binding(1) var<storage,read_write> bits: array<u32>;
+@group(0) @binding(2) var<uniform> dims: vec4<u32>;
+
+@compute @workgroup_size(128)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let n = dims.x;
+    let words = dims.y;
+    let idx = id.x;
+    if (idx >= n * words) {
+        return;
+    }
+    let i = idx / words;
+    let word_index = idx % words;
+    let a_min = keys[2u * i];
+    let a_max = keys[2u * i + 1u];
+    var mask: u32 = 0u;
+    let first = word_index * 32u;
+    for (var k: u32 = 0u; k < 32u; k = k + 1u) {
+        let j = first + k;
+        if (j > i && j < n) {
+            let b_min = keys[2u * j];
+            let b_max = keys[2u * j + 1u];
+            if (a_min.x <= b_max.x && b_min.x <= a_max.x &&
+                a_min.y <= b_max.y && b_min.y <= a_max.y &&
+                a_min.z <= b_max.z && b_min.z <= a_max.z) {
+                mask = mask | (1u << k);
+            }
+        }
+    }
+    bits[idx] = mask;
+}
+"#;
+
 struct Context {
     // Keep the shared device lease alive with these cached pipelines.
     _context: Option<std::sync::Arc<ba_fluid_gpu::gpu_context::GpuContext>>,
@@ -52,7 +87,15 @@ impl Context {
     }
 
     fn pipeline(&mut self, shader: &'static str) -> Result<ComputePipeline> {
-        if let Some(p) = self.pipelines.get(shader) {
+        self.compile_pipeline(shader, format!("{COMMON}\n{shader}"))
+    }
+
+    fn raw_pipeline(&mut self, key: &'static str, source: &'static str) -> Result<ComputePipeline> {
+        self.compile_pipeline(key, source.to_string())
+    }
+
+    fn compile_pipeline(&mut self, key: &'static str, source: String) -> Result<ComputePipeline> {
+        if let Some(p) = self.pipelines.get(key) {
             return Ok(p.clone());
         }
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -60,7 +103,7 @@ impl Context {
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("mesh.evaluate"),
-                source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{shader}").into()),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
             });
         let p = self
             .device
@@ -75,7 +118,7 @@ impl Context {
         if let Some(e) = pollster::block_on(scope.pop()) {
             anyhow::bail!("{e}");
         }
-        self.pipelines.insert(shader, p.clone());
+        self.pipelines.insert(key, p.clone());
         Ok(p)
     }
 }
@@ -118,6 +161,137 @@ pub fn release_idle() {
     if let Some(mut cache) = GPU.get().and_then(|gpu| gpu.try_lock().ok()) {
         *cache = None;
     }
+}
+
+fn ordered_key(x: f32) -> u32 {
+    let bits = x.to_bits();
+    if bits & 0x8000_0000 == 0 {
+        bits ^ 0x8000_0000
+    } else {
+        !bits
+    }
+}
+
+/// Computes a row-major lower-triangle adjacency bitset: bit `j` of row `i`'s
+/// word is set for overlapping `i < j`. Bounds must already be widened for
+/// conservative GPU comparisons.
+pub(super) fn overlap_bitset(bounds: &[[[f32; 3]; 2]]) -> Result<Vec<u32>> {
+    let n = bounds.len();
+    let words = n.div_ceil(32);
+    let mut keys = Vec::with_capacity(2 * n);
+    for [min, max] in bounds {
+        keys.push([
+            ordered_key(min[0]),
+            ordered_key(min[1]),
+            ordered_key(min[2]),
+            0,
+        ]);
+        keys.push([
+            ordered_key(max[0]),
+            ordered_key(max[1]),
+            ordered_key(max[2]),
+            0,
+        ]);
+    }
+    let mut gpu = GPU
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| anyhow::anyhow!("GPU unavailable"))?;
+    if gpu.is_none() {
+        *gpu = Some(Context::new()?);
+    }
+    let ctx = gpu.as_mut().unwrap();
+    let limits = ctx.device.limits();
+    let binding = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
+    let bits_bytes = (n * words * 4) as u64;
+    let keys_bytes = (keys.len() * 16) as u64;
+    let groups = (n * words).div_ceil(128) as u32;
+    ensure!(
+        bits_bytes <= binding
+            && keys_bytes <= binding
+            && limits.max_storage_buffers_per_shader_stage >= 2
+            && limits.max_compute_workgroup_size_x >= 128
+            && limits.max_compute_invocations_per_workgroup >= 128
+            && limits.max_uniform_buffers_per_shader_stage >= 1
+            && limits.max_uniform_buffer_binding_size >= 16
+            && groups <= limits.max_compute_workgroups_per_dimension,
+        "overlap dispatch exceeds adapter limits"
+    );
+    let pipeline = ctx.raw_pipeline("overlap_pairs", OVERLAP_SHADER)?;
+    let d = &ctx.device;
+    let validation = d.push_error_scope(wgpu::ErrorFilter::Validation);
+    let oom = d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let keys_buf = upload(d, &keys, Usage::STORAGE);
+    let bits_buf = d.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("overlap.bitset"),
+        size: bits_bytes,
+        usage: Usage::STORAGE | Usage::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let staging = d.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("overlap.readback"),
+        size: bits_bytes,
+        usage: Usage::COPY_DST | Usage::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let dims = upload(
+        d,
+        &[n as u32, words as u32, 0, 0],
+        Usage::UNIFORM | Usage::COPY_DST,
+    );
+    let bindings = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("overlap.bitset"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: keys_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: bits_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: dims.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = d.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bindings, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&bits_buf, 0, &staging, 0, bits_bytes);
+    let submitted = ctx.queue.submit([encoder.finish()]);
+    let errors = [
+        pollster::block_on(oom.pop()),
+        pollster::block_on(validation.pop()),
+    ];
+    if let Some(e) = errors.into_iter().flatten().next() {
+        anyhow::bail!("{e}");
+    }
+    let slice = staging.slice(..);
+    let (tx, rx) = mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let bits = (|| -> Result<Vec<u32>> {
+        d.poll(wgpu::PollType::Wait {
+            submission_index: Some(submitted),
+            timeout: Some(Duration::from_secs(30)),
+        })?;
+        rx.recv_timeout(Duration::from_secs(5))??;
+        let mapped = slice.get_mapped_range()?;
+        let bytes: &[u8] = &mapped;
+        Ok(bytemuck::cast_slice(bytes).to_vec())
+    })();
+    staging.unmap();
+    bits
 }
 
 impl Batch {

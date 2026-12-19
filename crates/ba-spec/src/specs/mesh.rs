@@ -103,6 +103,123 @@ fn bbox_schema() -> Value {
     })
 }
 
+/// One boolean operand: a mesh object name or a closed primitive evaluated in world space.
+fn operand_schema() -> Value {
+    let center = || vec3_default("Centre in evaluated world Blender units.", json!([0, 0, 0]));
+    json!({
+        "description": "Solid operand: an existing mesh object name (evaluated in world space) or a closed primitive.",
+        "oneOf": [
+            {
+                "type": "string",
+                "minLength": 1,
+                "description": "Existing mesh object name; its evaluated geometry is used in world space."
+            },
+            {
+                "type": "object",
+                "description": "Sphere primitive centred at center.",
+                "required": ["type", "radius"],
+                "additionalProperties": false,
+                "properties": {
+                    "type": {"type": "string", "enum": ["sphere"], "const": "sphere"},
+                    "radius": {"type": "number", "exclusiveMinimum": 0.0, "description": "Sphere radius in Blender units."},
+                    "center": center(),
+                    "segments": {"type": "integer", "minimum": 3, "maximum": 2048, "default": 32, "description": "Longitude segments."},
+                    "rings": {"type": "integer", "minimum": 2, "maximum": 1024, "default": 16, "description": "Latitude rings."}
+                }
+            },
+            {
+                "type": "object",
+                "description": "Axis-aligned box primitive centred at center.",
+                "required": ["type", "size"],
+                "additionalProperties": false,
+                "properties": {
+                    "type": {"type": "string", "enum": ["box"], "const": "box"},
+                    "size": {
+                        "type": "array",
+                        "items": {"type": "number", "exclusiveMinimum": 0.0},
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "Full edge lengths [x, y, z] in Blender units, each positive."
+                    },
+                    "center": center()
+                }
+            },
+            {
+                "type": "object",
+                "description": "Cylinder primitive centred at center with its axis along Z.",
+                "required": ["type", "radius", "height"],
+                "additionalProperties": false,
+                "properties": {
+                    "type": {"type": "string", "enum": ["cylinder"], "const": "cylinder"},
+                    "radius": {"type": "number", "exclusiveMinimum": 0.0, "description": "Cylinder radius in Blender units."},
+                    "height": {"type": "number", "exclusiveMinimum": 0.0, "description": "Cylinder height in Blender units along the Z axis."},
+                    "segments": {"type": "integer", "minimum": 3, "maximum": 2048, "default": 32, "description": "Radial segments."},
+                    "center": center()
+                }
+            }
+        ]
+    })
+}
+
+fn boolean_cutters_schema() -> Value {
+    json!({
+        "description": "One cutter operand, or a non-empty array of 1..4096 operands.",
+        "oneOf": [
+            operand_schema(),
+            {
+                "type": "array",
+                "items": operand_schema(),
+                "minItems": 1,
+                "maxItems": 4096
+            }
+        ]
+    })
+}
+
+fn inspect_result_schema(object_nullable: bool, allow_extra: bool) -> Value {
+    let object = if object_nullable {
+        json!({"type": ["string", "null"], "description": "Name of the new result object, or null when the boolean result is empty."})
+    } else {
+        json!({"type": "string", "description": "Inspected mesh object."})
+    };
+    json!({
+        "type": "object",
+        "required": [
+            "object",
+            "vertices",
+            "triangles",
+            "watertight",
+            "non_manifold_edges",
+            "boundary_edges",
+            "connected_components",
+            "genus",
+            "signed_volume",
+            "bbox"
+        ],
+        "properties": {
+            "object": object,
+            "vertices": {"type": "integer", "minimum": 0, "description": "Triangle-mesh vertex count."},
+            "triangles": {"type": "integer", "minimum": 0, "description": "Triangle count."},
+            "watertight": {"type": "boolean", "description": "True when the mesh is closed and every edge is shared by exactly two triangles."},
+            "non_manifold_edges": {"type": "integer", "minimum": 0, "description": "Edges with non-manifold incidence (shared by more than two triangles)."},
+            "boundary_edges": {"type": "integer", "minimum": 0, "description": "Edges incident to exactly one triangle (open borders)."},
+            "connected_components": {"type": "integer", "minimum": 0, "description": "Connected components of the triangle surface."},
+            "genus": {"type": ["integer", "null"], "minimum": 0, "description": "Surface genus when closed and well-defined; null otherwise."},
+            "signed_volume": {"type": "number", "description": "Signed volume in cubic world Blender units; positive for outward-facing closed meshes."},
+            "bbox": {
+                "type": "object",
+                "required": ["min", "max"],
+                "properties": {
+                    "min": vec3("Minimum corner in evaluated world Blender units."),
+                    "max": vec3("Maximum corner in evaluated world Blender units.")
+                },
+                "additionalProperties": false
+            }
+        },
+        "additionalProperties": allow_extra
+    })
+}
+
 /// Every bmesh operation's closed schema: `op` plus its own parameters. The command schema lists
 /// only the op names; each op's parameters are documented once, in the ops description
 /// ([`ops_schema`]), and the handler checks an entry against its op's schema ([`op_schema`]).
@@ -373,6 +490,7 @@ pub fn specs() -> Vec<CommandSpec> {
         sculpt_strokes(),
         remesh(),
         boolean_op(),
+        inspect(),
         decimate(),
         from_buffers(), compare(), evaluate(),
     ]
@@ -484,38 +602,99 @@ fn remesh() -> CommandSpec {
 }
 
 fn boolean_op() -> CommandSpec {
+    let mut result = inspect_result_schema(true, true);
+    result["required"] = json!(["object", "vertices", "triangles"]);
+    result["properties"]["bbox"]["type"] = json!(["object", "null"]);
+    for key in ["gpu_wait_ms", "gpu_slot"] {
+        result["properties"][key] = mesh_result_schema()["properties"][key].take();
+    }
     CommandSpec {
         name: "mesh.boolean".into(),
         category: "mesh".into(),
-        summary: "Combine two closed meshes with a voxel boolean or smooth blend.".into(),
-        description: "a is the primary solid and b the second operand. difference is a minus b; smooth_union and smooth_difference round the join by smooth_radius_mm. Voxel size and smooth radius are millimetres.".into(),
-        side_effects: "Replaces a’s mesh, including with an empty mesh for an empty result. Leaves b intact.".into(),
-        cost_hint: "Grows with the sampled surface area and mesh complexity.".into(),
+        summary: "Boolean union, difference or intersection of closed meshes and primitives in world space.".into(),
+        description: "Use operation, base and cutters for native manifold CSG (up to 2 million input triangles). Operands are evaluated mesh names or sphere, box or Z-cylinder primitives in world Blender units. Difference subtracts the union of all cutters; intersect keeps only their common overlap with base. Returns topology as in mesh.inspect, or object:null for an empty result. For in-place voxel CSG and smooth blends use a, b, op instead; voxel and blend sizes are in millimetres.".into(),
+        side_effects: "Native CSG creates one new triangle mesh, preserving inputs. Voxel CSG replaces a's mesh and leaves b intact.".into(),
+        cost_hint: "Grows with the triangle counts and overlap complexity of the operands.".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["a", "b", "op"],
+            "oneOf": [
+                {"required":["operation","base","cutters"],"properties":{"operation":{},"base":{},"cutters":{},"name":{}},"additionalProperties":false},
+                {"required":["a","b","op"],"properties":{"a":{},"b":{},"op":{},"voxel_size_mm":{},"smooth_radius_mm":{}},"additionalProperties":false}
+            ],
             "properties": {
                 "a": {"type": "string", "minLength": 1, "description": "Primary mesh object."},
                 "b": {"type": "string", "minLength": 1, "description": "Second mesh object or cutter."},
                 "op": {"type": "string", "enum": ["union", "difference", "intersect", "smooth_union", "smooth_difference"], "description": "Boolean operation."},
                 "voxel_size_mm": {"type": "number", "exclusiveMinimum": 0.0, "default": 1.0, "description": "Voxel edge length in millimetres."},
-                "smooth_radius_mm": {"type": "number", "minimum": 0.0, "default": 2.0, "description": "Blend radius for smooth_union and smooth_difference, in millimetres."}
+                "smooth_radius_mm": {"type": "number", "minimum": 0.0, "default": 2.0, "description": "Blend radius for smooth_union and smooth_difference, in millimetres."},
+                "operation": {"type": "string", "enum": ["union", "difference", "intersect"], "description": "union combines base and cutters; difference subtracts the union of cutters from base; intersect intersects base with all cutters."},
+                "base": operand_schema(),
+                "cutters": boolean_cutters_schema(),
+                "name": {"type": "string", "minLength": 1, "default": "Boolean", "description": "Name for the new result object."}
             }
         }),
-        result_schema: mesh_result_schema(),
+        result_schema: result,
         examples: vec![
             CommandExample {
-                params: json!({"a": "Body", "b": "Cutter", "op": "difference"}),
-                note: "Cut a shape out of a mesh.".into(),
+                params: json!({"operation": "difference", "base": "Body", "cutters": "Cutter", "name": "BodyCut"}),
+                note: "Subtract an existing mesh object from another and keep both inputs.".into(),
             },
             CommandExample {
-                params: json!({"a": "Head", "b": "Nose", "op": "smooth_union", "voxel_size_mm": 0.5, "smooth_radius_mm": 3.0}),
-                note: "Fuse two parts with a rounded join.".into(),
+                params: json!({
+                    "operation": "union",
+                    "base": "Cube",
+                    "cutters": [
+                        {"type": "sphere", "radius": 0.75, "center": [1.0, 0.0, 0.0]},
+                        {"type": "cylinder", "radius": 0.4, "height": 2.0, "segments": 48, "center": [0.0, 0.0, 1.0]}
+                    ]
+                }),
+                note: "Union an object with a sphere and a Z-axis cylinder; the new object defaults to 'Boolean'.".into(),
+            },
+            CommandExample {
+                params: json!({
+                    "operation": "intersect",
+                    "base": {"type": "box", "size": [1.0, 1.0, 1.0]},
+                    "cutters": {"type": "sphere", "radius": 0.7, "segments": 48, "rings": 24},
+                    "name": "RoundedCube"
+                }),
+                note: "Intersect a box primitive with a sphere primitive.".into(),
+            },
+            CommandExample {
+                params: json!({"a":"Head","b":"Nose","op":"smooth_union","voxel_size_mm":0.5,"smooth_radius_mm":3.0}),
+                note: "Fuse two parts with a rounded voxel join in place.".into(),
             },
         ],
         mutating: true,
         scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn inspect() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.inspect".into(),
+        category: "mesh".into(),
+        summary: "Inspect evaluated world-space mesh topology, volume and bounds.".into(),
+        description: "Reads the object's evaluated mesh in world space (modifiers and object transform applied) and reports triangle-mesh topology: watertightness, non-manifold and boundary edge counts, connected components, genus (null when not closed or otherwise undefined), signed volume and world-space bounding box. Does not modify the scene.".into(),
+        side_effects: "Reads only; evaluates the object in world space without changing it.".into(),
+        cost_hint: "Linear in evaluated triangle count.".into(),
+        params_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["object"],
+            "properties": {
+                "object": {"type": "string", "minLength": 1, "description": "Mesh object to inspect."}
+            }
+        }),
+        result_schema: inspect_result_schema(false, false),
+        examples: vec![CommandExample {
+            params: json!({"object": "Cube"}),
+            note: "Inspect a closed cube: counts, watertightness, genus, signed volume and world bounds.".into(),
+        }],
+        mutating: false,
+        scene_write: crate::schema::SceneWrite::Never,
         returns_image: false,
         plane: CommandPlane::Scene,
     }

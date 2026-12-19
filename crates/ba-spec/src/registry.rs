@@ -63,6 +63,7 @@ impl SpecRegistry {
                 | "mesh.sculpt_strokes"
                 | "mesh.remesh"
                 | "mesh.boolean"
+                | "mesh.inspect"
                 | "mesh.decimate"
                 | "bake.maps"
                 | "mesh.from_buffers"

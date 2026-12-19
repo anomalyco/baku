@@ -239,8 +239,8 @@ pub(super) fn lint_spec() -> CommandSpec {
     CommandSpec {
         name: "scene.lint".into(),
         category: "scene".into(),
-        summary: "Rank crossings, containment and UV distortion; optionally check rigs, near gaps or a baseline.".into(),
-        description: "Evaluated meshes. Closed solids for parity and sampled max/p95 inward distance. Clipping through 0.5 mm warns as seam; flush faces appear separately in seams (info). Baseline comparison includes static edits. Density is linear UV scale relative to the mesh median. See ba lint --help.".into(),
+        summary: "Rank crossings, containment, proximity gaps and UV distortion; optionally check rigs or a baseline.".into(),
+        description: "Evaluated meshes. Closed solids for parity and sampled max/p95 inward distance. Clipping through 0.5 mm warns as seam; flush faces appear separately in seams (info). Distinct solids separated by a positive gap at or below near_gap_mm warn as near_gap, including 0.1 mm; touch, intersections, containment and farther pairs do not warn. Near-gap findings name both objects and the gap in message and fix_hint. Baseline comparison includes static edits. Density is linear UV scale relative to the mesh median. See ba lint --help.".into(),
         side_effects: "Optional baseline and crop files. Restores the playhead; seeking can update unbaked simulation caches.".into(),
         cost_hint: "Mesh analysis per sampled frame; optional renders for visible findings.".into(),
         params_schema: json!({
@@ -258,7 +258,7 @@ pub(super) fn lint_spec() -> CommandSpec {
                 "frames":{"type":["array","integer","string"],"items":{"type":"integer"},"minItems":1,"maxItems":10000,"description":"Inclusive start:end, one frame, or explicit frame array."},
                 "step":{"type":"integer","minimum":1,"maximum":1048574,"description":"Stride for a start:end range."},
                 "include_static":{"type":"boolean","description":"Include static pairs and parent attachments."},
-                "near_gap_mm":{"type":"number","minimum":0,"description":"Warn on gaps above 0.5 mm up to this distance, including stationary props. Zero or omitted disables the check."},
+                "near_gap_mm":{"type":"number","minimum":0,"default":10,"description":"Warn on positive gaps up to this distance, including 0.1 mm and stationary props; default 10. Touch, intersections, containment and farther pairs do not warn. Zero disables."},
                 "allowlist":{"type":"array","items":{"type":"object","required":["a","b","reason"],"additionalProperties":false,"properties":{"a":{"type":"string","minLength":1},"b":{"type":"string","minLength":1},"reason":{"type":"string","minLength":1}}},"description":"Intentional pairs in either order, with reasons. * matches any string; ? matches one character."},
                 "baseline":{"type":"string","minLength":1,"description":"Compare with this earlier snapshot."},
                 "save_baseline":{"type":"string","minLength":1,"description":"Save all measurements before ranking."},

@@ -278,3 +278,119 @@ const c=D.objects.new("Second",D.cameras.new("Second"));C.scene.collection.objec
         assert_eq!(lint["ok"], false);
     }
 }
+
+#[test]
+fn lint_proximity_gaps_default_and_policies() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
+    let engine = BlenderEngine::init_default(false).unwrap();
+    let handlers = HandlerRegistry::new();
+    let specs = SpecRegistry::load_all();
+    let mut state = SessionState::new("lint-proximity");
+    let mut config = BaConfig {
+        gpu: GpuMode::Off,
+        cycles_device: "CPU".into(),
+        ..Default::default()
+    };
+    let mut call =
+        |cmd: &str, p: Value| handlers.dispatch(cmd, &p, &engine, &mut state, &mut config, &specs);
+    macro_rules! ok {
+        ($cmd:expr, $p:expr) => {
+            call($cmd, $p).unwrap_or_else(|e| panic!("{}: {e:?}", $cmd))
+        };
+    }
+    macro_rules! gaps {
+        ($out:expr) => {
+            ($out)["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["kind"] == "near_gap")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+    }
+    ok!("session.reset", json!({}));
+    ok!(
+        "script.run",
+        json!({"code": r#"
+for (const [name, x] of [["A", 0], ["B", 2.0001]]) {
+    await bpy.ops.mesh.primitive_cube_add({size: 2, location: [x, 0, 0]});
+    C.view_layer.objects.active.name = name;
+}
+"#})
+    );
+    let out = ok!("scene.lint", json!({}));
+    let rows = gaps!(&out);
+    assert_eq!(rows.len(), 1, "{out}");
+    let row = &rows[0];
+    assert_eq!(row["objects"], json!(["A", "B"]), "{row}");
+    assert_eq!(row["severity"], "warning", "{row}");
+    assert!(
+        (row["gap_mm"].as_f64().unwrap() - (2.0001_f32 as f64 - 2.) * 1000.).abs() < 1e-8,
+        "{row}"
+    );
+    let message = row["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("A") && message.contains("B") && message.contains("0.1"),
+        "{row}"
+    );
+    let hint = row["fix_hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("A") && hint.contains("B"), "{row}");
+
+    let geometry = ok!("scene.lint", json!({"profile": "geometry_only"}));
+    assert_eq!(gaps!(&geometry).len(), 1, "{geometry}");
+    let suppressed = ok!("scene.lint", json!({"suppress": ["near_gap"]}));
+    assert!(gaps!(&suppressed).is_empty(), "{suppressed}");
+    assert_eq!(suppressed["suppressed_count"], 1, "{suppressed}");
+    assert_eq!(
+        suppressed["suppressed_codes"],
+        json!(["near_gap"]),
+        "{suppressed}"
+    );
+    let disabled = ok!("scene.lint", json!({"near_gap_mm": 0}));
+    assert!(gaps!(&disabled).is_empty(), "{disabled}");
+    let measured = row["gap_mm"].as_f64().unwrap();
+    let inclusive = ok!("scene.lint", json!({"near_gap_mm": measured}));
+    assert_eq!(gaps!(&inclusive).len(), 1, "{inclusive}");
+
+    for (code, kind) in [
+        ("D.objects['B'].location=[2,0,0];", "touch"),
+        ("D.objects['B'].location=[1.9,0,0];", "crossing"),
+    ] {
+        ok!(
+            "script.run",
+            json!({"code": format!("{code} C.view_layer.update();")})
+        );
+        let result = ok!("scene.lint", json!({}));
+        assert!(gaps!(&result).is_empty(), "{kind}: {result}");
+    }
+    ok!(
+        "script.run",
+        json!({"code": "const b=D.objects['B']; b.location=[0,0,0]; b.scale=[.25,.25,.25]; C.view_layer.update();"})
+    );
+    let contained = ok!(
+        "scene.lint",
+        json!({"near_gap_mm": 1000, "include_static": true})
+    );
+    assert!(gaps!(&contained).is_empty(), "{contained}");
+    assert!(
+        contained["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "containment"),
+        "{contained}"
+    );
+    ok!(
+        "script.run",
+        json!({"code": "const b=D.objects['B']; b.scale=[1,1,1]; b.location=[2.02,0,0]; C.view_layer.update();"})
+    );
+    let far = ok!("scene.lint", json!({}));
+    assert!(gaps!(&far).is_empty(), "{far}");
+    let threshold = ok!("scene.lint", json!({"near_gap_mm": 25}));
+    let rows = gaps!(&threshold);
+    assert_eq!(rows.len(), 1, "{threshold}");
+    assert!(rows[0]["gap_mm"].as_f64().unwrap() > 19., "{:?}", rows[0]);
+}

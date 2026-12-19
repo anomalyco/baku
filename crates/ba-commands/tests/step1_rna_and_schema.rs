@@ -11,6 +11,33 @@ use ba_spec::SpecRegistry;
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 
+#[test]
+fn new_boolean_modifiers_default_to_manifold() {
+    shared_engine(|engine| {
+        let mut s = Session::new(engine, "boolean-default");
+        let result = s.run(
+            r#"
+            bpy.ops.mesh.primitive_cube_add();
+            const a = C.active_object;
+            const first = a.modifiers.new("B","BOOLEAN");
+            const initial = first.solver;
+            first.solver = "EXACT";
+            const second = a.modifiers.new("B","BOOLEAN");
+            second.solver = "FLOAT";
+            bpy.ops.mesh.primitive_cube_add();
+            const b = C.active_object;
+            bpy.ops.object.modifier_add({type:"BOOLEAN"}, {object:a, active_object:a});
+            bpy.ops.object.modifier_add({type:"BOOLEAN"});
+            return [initial,first.solver,second.solver,a.modifiers[2].solver,b.modifiers[0].solver];
+        "#,
+        );
+        assert_eq!(
+            result,
+            json!(["MANIFOLD", "EXACT", "FLOAT", "MANIFOLD", "MANIFOLD"])
+        );
+    });
+}
+
 struct Session<'a> {
     eng: &'a BlenderEngine,
     handlers: HandlerRegistry,

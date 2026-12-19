@@ -624,7 +624,10 @@ C.view_layer.update();
                     assert!(has("fitted_attachments",pair),"missed {pair:?} skin={skin}: {out}");
                 }
                 assert_eq!(out["fitted_attachment_count"],2,"{out}");
-                assert_eq!(out["findings"].as_array().unwrap().len(),5,"{out}");
+                // The head and shoulder have a 30 mm clearance before scaling.
+                let near = scale <= 6;
+                assert_eq!(has("findings",["A.Head","Shoulder"]),near,"{out}");
+                assert_eq!(out["findings"].as_array().unwrap().len(),5+usize::from(near),"{out}");
                 assert_eq!(out["ok"],false);
                 let only=s.ok("scene.lint",json!({"objects":["A.Head","A.Curls"],"include_static":true,"top":0,"fail_on":"warning"}));
                 assert_eq!(only["fitted_attachment_count"],1,"{only}");
@@ -925,4 +928,85 @@ C.view_layer.update();
         let changed = s.ok("scene.lint", params);
         assert_eq!(changed["errors"], 1, "{changed}");
     });
+}
+
+/// P-LINT-9. Vary sub-millimetre to multi-millimetre gaps and the near_gap_mm
+/// cutoff under profile geometry_only. Only positive gaps at or below the
+/// cutoff warn, including below the 0.5 mm seam and for stationary objects.
+#[tear_pbt::test(profile = "pr")]
+fn near_gap_thresholds() {
+    property(
+        r#gen::tuple((r#gen::i32_range(1..=200), r#gen::i32_range(0..=250))),
+        |_, (gap_tenths, limit_tenths)| {
+            shared_engine(move |engine| {
+                let mut s = Scene::new(engine);
+                let gap_mm = f64::from(gap_tenths) / 10.;
+                let limit_mm = f64::from(limit_tenths) / 10.;
+                let gap = gap_mm / 1000.;
+                s.ok(
+                    "script.run",
+                    json!({"params": {"gap": gap}, "code": r#"
+function box(name, x0, x1) {
+    const h = 0.05, me = D.meshes.new(name), ob = D.objects.new(name, me);
+    C.scene.collection.objects.link(ob);
+    const p = [];
+    for (const z of [-h, h])
+        for (const [x, y] of [[x0, -h], [x1, -h], [x1, h], [x0, h]])
+            p.push([x, y, z]);
+    me.from_pydata(p, [], [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [5, 1, 2, 6], [2, 3, 7, 6], [3, 0, 4, 7]]);
+}
+box("Left", -0.1, 0);
+box("Right", params.gap, params.gap + 0.1);
+C.view_layer.update();
+"#}),
+                );
+                let out = s.ok(
+                    "scene.lint",
+                    json!({"profile": "geometry_only", "near_gap_mm": limit_mm}),
+                );
+                let rows = out["findings"].as_array().unwrap();
+                let measured_mm = f64::from(gap as f32) * 1000.;
+                let expected = limit_mm > 0. && measured_mm <= limit_mm + 1e-9;
+                let found = rows.iter().find(|r| r["kind"] == "near_gap");
+                assert_eq!(
+                    found.is_some(),
+                    expected,
+                    "gap={gap_mm}mm limit={limit_mm}mm: {out}"
+                );
+                if let Some(hit) = found {
+                    assert_eq!(hit["objects"], json!(["Left", "Right"]), "{out}");
+                    assert_eq!(hit["severity"], "warning", "{out}");
+                    assert_eq!(hit["motion"], "static", "{out}");
+                    near(&hit["gap_mm"], gap_mm, 0.01);
+                    assert!(
+                        hit["message"].as_str().is_some_and(|message| {
+                            message.contains("Left") && message.contains("Right") && message.contains("mm")
+                        }),
+                        "{out}"
+                    );
+                    assert!(
+                        hit["fix_hint"]
+                            .as_str()
+                            .is_some_and(|hint| hint.contains("Left") && hint.contains("Right")),
+                        "{out}"
+                    );
+                    assert_eq!(out["errors"], 0, "{out}");
+                    assert_eq!(out["warnings"], 1, "{out}");
+                    assert_eq!(rows.len(), 1, "{out}");
+                    assert!(
+                        out["suppressed_codes"]
+                            .as_array()
+                            .is_none_or(|codes| !codes.iter().any(|code| code == "near_gap")),
+                        "{out}"
+                    );
+                } else {
+                    assert_eq!(rows.len(), 0, "gap={gap_mm}mm limit={limit_mm}mm: {out}");
+                }
+            });
+        },
+    )
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-LINT-9")
+    .seed(0xBA_11_09)
+    .check();
 }

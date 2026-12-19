@@ -799,6 +799,9 @@ pub fn handle_remesh(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
 }
 
 pub fn handle_boolean(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    if params.get("base").is_some() {
+        return super::spatial::boolean::handle(ctx, params);
+    }
     const CMD: &str = "mesh.boolean";
     let map = params_map(params, CMD)?;
     let a_name = required_object_name(map, "a", CMD)?;

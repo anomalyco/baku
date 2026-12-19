@@ -501,7 +501,13 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
             if rest.first().is_some_and(|s| {
                 matches!(
                     s.as_str(),
-                    "from_buffers" | "compare" | "evaluate" | "remesh" | "boolean" | "decimate"
+                    "from_buffers"
+                        | "compare"
+                        | "evaluate"
+                        | "inspect"
+                        | "remesh"
+                        | "boolean"
+                        | "decimate"
                 )
             }) =>
         {

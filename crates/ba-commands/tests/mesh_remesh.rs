@@ -117,3 +117,104 @@ return [original.data.polygons.length,original.data.uv_layers.length];
     );
     assert_eq!(identity["result"], json!([6, 2]));
 }
+
+#[test]
+fn manifold_batches_publish_one_evaluated_solid() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
+    let engine = BlenderEngine::init_default(false).unwrap();
+    let registry = HandlerRegistry::new();
+    let specs = SpecRegistry::load_all();
+    let mut state = SessionState::new("mesh-native");
+    let mut cfg = BaConfig::default();
+    let mut call =
+        |name, p: Value| registry.dispatch(name, &p, &engine, &mut state, &mut cfg, &specs);
+    call("session.reset", json!({})).unwrap();
+    let probe = call(
+        "script.run",
+        json!({"code":r#"
+const before = D.objects.length;
+const plate = await ba.mesh.boolean({
+    operation:"difference", name:"Plate",
+    base:{type:"box",size:[6,2,1]},
+    cutters:[-2,0,2].map(x=>({type:"cylinder",radius:0.4,height:2,center:[x,0,0]}))
+});
+const obj = D.objects.get(plate.object);
+obj.location=[4,0,0];
+obj.scale=[-1,1,1];
+const moved = await ba.mesh.inspect({object:plate.object});
+const empty = await ba.mesh.boolean({operation:"intersect",base:plate.object,
+    cutters:{type:"sphere",radius:0.1,center:[-4,0,0]}});
+return [D.objects.length-before,plate,moved,empty];
+"#}),
+    )
+    .unwrap();
+    let r = &probe["result"];
+    assert_eq!(r[0], 1, "{probe}");
+    for row in [&r[1], &r[2]] {
+        assert_eq!(row["watertight"], true, "{row}");
+        assert_eq!(row["genus"], 3);
+        assert_eq!(row["connected_components"], 1);
+        assert!(
+            ba_spec::validate_params(row, &specs.get("mesh.inspect").unwrap().result_schema)
+                .is_empty()
+        );
+    }
+    assert_eq!(r[2]["bbox"]["min"][0], 1.);
+    assert_eq!(r[3]["object"], Value::Null);
+    assert!(
+        ba_spec::validate_params(&r[3], &specs.get("mesh.boolean").unwrap().result_schema)
+            .is_empty()
+    );
+    call(
+        "mesh.from_buffers",
+        json!({"name":"Sheet","positions":[0,0,0,1,0,0,0,1,0]}),
+    )
+    .unwrap();
+    let err = call(
+        "mesh.boolean",
+        json!({"base":"Plate","cutters":"Sheet","operation":"union"}),
+    )
+    .unwrap_err();
+    assert!(err.message.contains("closed"), "{err:?}");
+    let plate = call("mesh.inspect", json!({"object":"Plate"})).unwrap();
+    assert_eq!(plate["triangles"], r[2]["triangles"]);
+    assert_eq!(plate["signed_volume"], r[2]["signed_volume"]);
+    // An inward shell is topologically closed but reverses CSG classification.
+    call(
+        "mesh.from_buffers",
+        json!({
+            "name":"Inverted","positions":[0,0,0,1,0,0,0,1,0,0,0,1],
+            "indices":[0,1,2,0,3,1,0,2,3,1,3,2]
+        }),
+    )
+    .unwrap();
+    let err = call(
+        "mesh.boolean",
+        json!({
+            "operation":"union","base":"Inverted","cutters":"Plate"
+        }),
+    )
+    .unwrap_err();
+    assert!(err.message.contains("outward"), "{err:?}");
+    let cavity =
+        json!({"type":"cylinder","radius":0.035,"height":0.1,"center":[0,0,0.058],"segments":96});
+    let cup = call("mesh.boolean", json!({
+        "operation":"difference",
+        "base":{"type":"cylinder","radius":0.04,"height":0.09,"center":[0,0,0.045],"segments":96},
+        "cutters":cavity
+    })).unwrap();
+    let recut = call(
+        "mesh.boolean",
+        json!({
+            "operation":"difference","base":cup["object"],"cutters":cavity
+        }),
+    )
+    .unwrap();
+    assert_eq!(recut["watertight"], true);
+    assert!(
+        (recut["signed_volume"].as_f64().unwrap() - cup["signed_volume"].as_f64().unwrap()).abs()
+            < 1e-10
+    );
+}

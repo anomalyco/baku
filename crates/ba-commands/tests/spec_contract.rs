@@ -63,6 +63,7 @@ const COMMANDS: &[&str] = &[
     "mesh.boolean",
     "mesh.decimate",
     "mesh.from_buffers",
+    "mesh.inspect",
     "mesh.compare",
     "mesh.evaluate",
     "config.get",

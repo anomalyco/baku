@@ -22,8 +22,10 @@ fitted_attachments (info, original contact_kind and depth retained);
 fitted_attachment_count counts these before --top. Mixed skinning, ambiguous
 contacts and deep crossings remain actionable.
 Allowlist pairs match either order; * matches any string and ? one character (case-sensitive).
---near-gap-mm MM also warns on gaps above 0.5 mm through MM (disabled by default).
-Includes stationary props; closest_a and closest_b are world points in scene units.
+--near-gap-mm MM warns on positive gaps up to MM, including 0.1 mm (default 10; 0 disables).
+Touch, intersections, containment and farther pairs do not warn. Includes stationary props;
+closest_a and closest_b are world points in scene units. The finding message and fix_hint
+name both objects and the measured gap; allowlist intentional pairs.
 Static kitbashing and parent attachments are skipped unless --include-static,
 except animated head details which are checked for deep crossings.
 --rig adds armature, binding, deform weight, strain and new self-crossing checks.

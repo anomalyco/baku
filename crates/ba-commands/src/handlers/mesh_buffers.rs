@@ -498,11 +498,47 @@ fn build(ctx: &mut CommandContext<'_>, p: &Value, columns: Columns) -> Result<Va
             return Err(format!("duplicate or reserved attribute {k}"));
         }
     }
+    let (_, mesh_name) = publish(ctx, p, name, positions, indices, &mut fields, false)?;
+    Ok(
+        json!({"object":name,"mesh":mesh_name,"vertices":n,"triangles":faces,"up_axis":axis,"has_normals":p.get("normals").is_some(),"uv_layers":uvs,"color_layers":colors,"attributes":attrs,"bounds_min":lo,"bounds_max":hi,"elapsed_ms":start.elapsed().as_secs_f64()*1000.}),
+    )
+}
+
+/// Publish an already validated triangle buffer without a JSON round trip.
+pub(super) fn create_triangles(
+    ctx: &CommandContext<'_>,
+    name: &str,
+    positions: Vec<f32>,
+    indices: Vec<i32>,
+) -> Result<String> {
+    check_name(name)?;
+    publish(
+        ctx,
+        &Value::Null,
+        name,
+        Buffer::Owned(positions),
+        Buffer::Owned(indices),
+        &mut [],
+        true,
+    )
+    .map(|(object, _)| object)
+}
+
+fn publish(
+    ctx: &CommandContext<'_>,
+    p: &Value,
+    name: &str,
+    positions: Buffer<f32>,
+    indices: Buffer<i32>,
+    fields: &mut [Field],
+    unique: bool,
+) -> Result<(String, String)> {
+    let faces = indices.len() / 3;
     let _handles = Handles::acquire()?;
     let root = R::data()?;
     let objects = root.ptr("objects")?;
     let meshes = root.ptr("meshes")?;
-    let old = objects.named(name)?;
+    let old = if unique { None } else { objects.named(name)? };
     if let Some(o) = old
         && (p["replace"] != true
             || o.string("type")? != "MESH"
@@ -530,7 +566,7 @@ fn build(ctx: &mut CommandContext<'_>, p: &Value, columns: Columns) -> Result<Va
     let mesh = meshes.make("new", &[Arg::Str(name)])?;
     let mut temp = None;
     // Nothing linked to the scene until every Blender write succeeds.
-    let result = (|| -> Result<Value> {
+    let result = (|| -> Result<(String, String)> {
         let obj = objects.make("new", &[Arg::Str(name), Arg::Ptr(mesh)])?;
         temp = Some(obj);
         let actual = obj.string("name")?;
@@ -539,7 +575,7 @@ fn build(ctx: &mut CommandContext<'_>, p: &Value, columns: Columns) -> Result<Va
                 .mesh_upload(&actual, positions, indices, &vec![3; faces], true)
         })
         .map_err(|e| e.message)?;
-        for field in &mut fields {
+        for field in fields {
             field.write(mesh)?
         }
         if let Some(m) = material {
@@ -561,14 +597,12 @@ fn build(ctx: &mut CommandContext<'_>, p: &Value, columns: Columns) -> Result<Va
                 return Err(error);
             }
         } else {
-            if actual != name {
+            if !unique && actual != name {
                 return Err("object name unavailable".into());
             }
             collection.ptr("objects")?.exec("link", &[Arg::Ptr(obj)])?;
         }
-        Ok(
-            json!({"object":name,"mesh":mesh_name,"vertices":n,"triangles":faces,"up_axis":axis,"has_normals":p.get("normals").is_some(),"uv_layers":uvs,"color_layers":colors,"attributes":attrs,"bounds_min":lo,"bounds_max":hi,"elapsed_ms":start.elapsed().as_secs_f64()*1000.}),
-        )
+        Ok((actual, mesh_name))
     })();
     if let Err(error) = result {
         let mut errors = vec![error];

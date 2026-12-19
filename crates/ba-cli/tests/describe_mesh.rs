@@ -71,6 +71,7 @@ fn ba_mesh_verbs_route_to_registry_commands() {
         ("boolean", "mesh.boolean"),
         ("decimate", "mesh.decimate"),
         ("from_buffers", "mesh.from_buffers"),
+        ("inspect", "mesh.inspect"),
         ("compare", "mesh.compare"),
     ] {
         let argv: Vec<String> = ["mesh", verb, "--object", "Hero"]

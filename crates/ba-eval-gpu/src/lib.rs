@@ -5,6 +5,8 @@ mod armature;
 mod gpu;
 pub use gpu::release_idle;
 mod normals;
+mod overlap;
+pub use overlap::{GPU_MIN_BOUNDS, cpu_pairs, overlap_pairs};
 mod resident;
 mod shrink;
 mod space;

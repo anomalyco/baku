@@ -356,7 +356,7 @@ impl Scan {
             })
     }
 
-    // Opt-in sweep. Leave the native overlap batch (including its static
+    // Leave the native overlap batch (including its static
     // cache and baseline order) entirely independent of the gap threshold.
     fn gaps(&self, meshes: &[Arc<Mesh>], frame: i64, mm: f64, limit: f64, hits: &mut Vec<Hit>) {
         let radius = limit / mm;
@@ -374,18 +374,28 @@ impl Scan {
                 if delta.length_squared() > radius * radius || self.exempt(a, b) {
                     continue;
                 }
+                if !a.surface().closed || !b.surface().closed {
+                    continue;
+                }
                 let Some((d, p, q)) = a.surface().near_gap(
                     b.surface(),
                     [(&a.points, &a.faces), (&b.points, &b.faces)],
-                    SEAM_MM / mm,
                     radius,
                 ) else {
                     continue;
                 };
                 let gap = d * mm;
-                if gap <= SEAM_MM || gap > limit || !gap.is_finite() {
+                if gap <= 0. || gap > limit + 1e-9 || !gap.is_finite() {
                     continue;
                 }
+                let message = format!(
+                    "Parts {:?} and {:?} almost touch (gap {:.3} mm); join with boolean union or move one.",
+                    a.name, b.name, gap
+                );
+                let fix_hint = format!(
+                    "Move {} and {} into contact or more than {:.3} mm apart, or allowlist this pair with a reason.",
+                    a.name, b.name, limit
+                );
                 hits.push(Hit {
                     key: Key {
                         frame,
@@ -401,7 +411,8 @@ impl Scan {
                     probes: vec![p, q],
                     details: json!({
                         "a":a.name, "b":b.name, "gap_mm":gap,
-                        "closest_a":p.to_array(), "closest_b":q.to_array()
+                        "closest_a":p.to_array(), "closest_b":q.to_array(),
+                        "message":message, "fix_hint":fix_hint
                     }),
                 });
             }
@@ -548,7 +559,7 @@ impl Scan {
             }
         }
         let mut hits = self.contacts(ctx.engine, hierarchy, &meshes, frame.frame, mm)?;
-        if let Some(limit) = params["near_gap_mm"].as_f64().filter(|&v| v > SEAM_MM) {
+        if let Some(limit) = near_gap_limit(params) {
             self.gaps(&meshes, frame.frame, mm, limit, &mut hits);
         }
         // The whole-object buffer is needed only for missing maps and
@@ -720,6 +731,15 @@ impl Scan {
 }
 
 const SEAM_MM: f64 = 0.5;
+const DEFAULT_NEAR_GAP_MM: f64 = 10.;
+
+fn near_gap_limit(params: &Value) -> Option<f64> {
+    let value = params
+        .get("near_gap_mm")
+        .and_then(Value::as_f64)
+        .unwrap_or(DEFAULT_NEAR_GAP_MM);
+    (value.is_finite() && value > 0.).then_some(value)
+}
 
 fn pair(
     a: &Mesh,
@@ -963,4 +983,18 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         result["seams"] = Value::Array(seams);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn near_gap_limit_defaults_to_10_and_zero_disables() {
+        assert_eq!(near_gap_limit(&json!({})), Some(10.));
+        assert_eq!(near_gap_limit(&json!({"near_gap_mm":0})), None);
+        assert_eq!(near_gap_limit(&json!({"near_gap_mm":0.1})), Some(0.1));
+        assert_eq!(near_gap_limit(&json!({"near_gap_mm":5})), Some(5.));
+        assert_eq!(near_gap_limit(&json!({"near_gap_mm":-1})), None);
+    }
 }

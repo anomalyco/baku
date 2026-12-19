@@ -21,9 +21,11 @@ use super::scene::{
     round_vec3, shim_err,
 };
 
+pub(super) mod boolean;
 mod compare;
 pub(crate) mod evaluate;
 mod evaluated;
+mod inspect;
 mod lint;
 mod pose;
 mod section;
@@ -3186,6 +3188,7 @@ pub fn handle_overlaps(
 }
 
 pub fn register(reg: &mut HandlerRegistry) {
+    reg.register("mesh.inspect", inspect::handle);
     reg.register("mesh.compare", compare::handle);
     reg.register("mesh.evaluate", evaluate::handle);
     reg.register("camera.project", handle_project);

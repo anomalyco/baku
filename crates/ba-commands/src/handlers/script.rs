@@ -1151,6 +1151,7 @@ mod vm {
                         | "mesh.bmesh_ops"
                         | "mesh.sculpt_strokes"
                         | "mesh.from_buffers"
+                        | "mesh.inspect"
                         | "mesh.compare"
                         | "mesh.evaluate"
                         | "scene.inspect"
@@ -6607,6 +6608,16 @@ if (ba.mesh && ba.mesh.from_buffers) {
             if style_render {
                 ba_freestyle::clear_script_error();
             }
+            let added = if canonical == "object.modifier_add" && args["type"] == "BOOLEAN" {
+                boolean_stacks(
+                    ctx.engine,
+                    &override_value,
+                    args["use_selected_objects"] == true,
+                )
+                .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?
+            } else {
+                Vec::new()
+            };
             let raw = ctx
                 .engine
                 .op_call_json(
@@ -6615,6 +6626,18 @@ if (ba.mesh && ba.mesh.from_buffers) {
                     Some(&override_value.to_string()),
                 )
                 .map_err(crate::handlers::scene::shim_err)?;
+            for (stack, old) in added {
+                let error = |e| CommandError::new(ErrorCode::BlenderError, e);
+                if stack.len().map_err(error)? > old.len() {
+                    for m in stack.items().map_err(error)? {
+                        if m.string("type").map_err(error)? == "BOOLEAN"
+                            && !old.contains(&m.string("name").map_err(error)?)
+                        {
+                            m.set_str("solver", "MANIFOLD").map_err(error)?;
+                        }
+                    }
+                }
+            }
             if style_render && let Some(message) = ba_freestyle::last_script_error() {
                 return Err(CommandError::new(ErrorCode::BlenderError, message)
                     .with_hint(
@@ -6706,6 +6729,36 @@ if (ba.mesh && ba.mesh.from_buffers) {
             }
         }
         value
+    }
+
+    // The stock operator returns a status, not a modifier. Record existing
+    // names so an insertion never resets a caller's explicit solver choice.
+    fn boolean_stacks(
+        engine: &BlenderEngine,
+        context: &Value,
+        multiple: bool,
+    ) -> Result<Vec<(crate::handlers::asset::rna::R, Vec<String>)>, String> {
+        use crate::handlers::asset::rna::R;
+        let objects = R::data()?.ptr("objects")?;
+        let targets = if multiple {
+            objects.items()?
+        } else if let Some(name) = active_object_name(engine, context) {
+            objects.named(&name)?.into_iter().collect()
+        } else {
+            R::context()?.opt("active_object")?.into_iter().collect()
+        };
+        targets
+            .into_iter()
+            .map(|o| {
+                let stack = o.ptr("modifiers")?;
+                let names = stack
+                    .items()?
+                    .into_iter()
+                    .map(|m| m.string("name"))
+                    .collect::<Result<_, _>>()?;
+                Ok((stack, names))
+            })
+            .collect()
     }
 
     /// The context_override's active object, else the view layer's (C.active_object).
@@ -7902,6 +7955,14 @@ if (ba.mesh && ba.mesh.from_buffers) {
             }
         });
         let value = shim(cx, rna::call(h, func, &values))?;
+        if value.tag == rna::HANDLE
+            && crate::mirror::descriptor(value.num).is_some_and(|t| t["name"] == "BooleanModifier")
+            && crate::mirror::descriptor(h).is_some_and(|t| t["funcs"][func as usize][0] == "new")
+        {
+            crate::handlers::asset::rna::R(value.num)
+                .set_str("solver", "MANIFOLD")
+                .map_err(|e| rna_error(cx, &e))?;
+        }
         let out = out_value(cx, &value);
         // Capture what this RNA load read before returning control to
         // JavaScript: fs.write can replace the file on the very next line.

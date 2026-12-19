@@ -21,7 +21,8 @@ fn interleaved_channels() {
                     counts[peer][class] -= 1;
                 } else {
                     let permit = peers[p].acquire([Control, Interactive, Output, Bulk][i]);
-                    assert_eq!(permit.is_ok(), counts[p][i] < [1, 8, 4, 4][i]);
+                    // A replacement render connection may overlap its predecessor.
+                    assert_eq!(permit.is_ok(), counts[p][i] < [2, 8, 4, 4][i]);
                     if let Ok(slot) = permit {
                         counts[p][i] += 1;
                         held.push((p, i, slot));
@@ -31,7 +32,7 @@ fn interleaved_channels() {
             drop(held);
             for peer in peers {
                 let mut full = Vec::new();
-                for (class, max) in [(Bulk, 4), (Output, 4), (Interactive, 8), (Control, 1)] {
+                for (class, max) in [(Bulk, 4), (Output, 4), (Interactive, 8), (Control, 2)] {
                     for _ in 0..max {
                         full.push(peer.acquire(class).unwrap());
                     }

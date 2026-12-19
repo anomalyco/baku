@@ -153,8 +153,12 @@ fn contact_and_hover() {
             assert_eq!(h["severity"], "warning");
             assert!((h["gap_mm"].as_f64().unwrap() - gap).abs() < 0.001);
         }
+        assert_eq!(
+            s.ok("scene.lint", json!({}))["findings"][0]["kind"],
+            "near_gap"
+        );
         for params in [
-            json!({}),
+            json!({"near_gap_mm":0}),
             json!({"near_gap_mm":5,"allowlist":[{"a":"B*","b":"A","reason":"hover"}]}),
         ] {
             assert_eq!(s.ok("scene.lint", params)["findings"], json!([]));

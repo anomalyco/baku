@@ -204,6 +204,7 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             "mesh.compare",
             json!({"a":"Cube","b":"Cube","resolution":32}),
         );
+        command("mesh.inspect", json!({"object":"Cube"}));
         command(
             "mesh.evaluate",
             json!({"objects":["Cube"],"solver":"BLENDER"}),

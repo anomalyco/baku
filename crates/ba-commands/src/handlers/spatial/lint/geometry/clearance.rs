@@ -553,17 +553,23 @@ impl Surface {
     }
 
     // Lint needs no penetration depth: clip traversal to the expanded
-    // sweep radius and discard zero-distance contacts before solid tests.
+    // sweep radius and discard contacts, intersections and contained shells
+    // before returning a positive clearance.
     pub(in crate::handlers::spatial::lint) fn near_gap(
         &self,
         other: &Self,
         meshes: [Indexed<'_>; 2],
-        seam: f64,
         radius: f64,
     ) -> Option<(f64, Point, Point)> {
-        let bound = (radius * radius).next_up();
+        let bound = (radius * radius * (1. + 64. * f64::EPSILON)).next_up();
         let best = self.closest(other, bound);
-        if best.d2 >= bound || best.d2 <= seam * seam {
+        let gap = best.d2.sqrt();
+        let eps = 64.
+            * f64::EPSILON
+            * (self.bounds.1 - self.bounds.0)
+                .max_element()
+                .max((other.bounds.1 - other.bounds.0).max_element());
+        if best.d2 >= bound || gap <= eps {
             return None;
         }
         if self.bounds.overlaps(other.bounds)
@@ -571,7 +577,7 @@ impl Surface {
         {
             return None;
         }
-        Some((best.d2.sqrt(), best.a, best.b))
+        Some((gap, best.a, best.b))
     }
 
     /// Signed distance, surface witnesses and intersection (open meshes

@@ -986,4 +986,39 @@ mod tests {
         assert!(!coplanar_overlap(tri, tri.map(|p| p + Point::X - offset)));
         assert!(!coplanar_overlap(tri, tri.map(|p| p + Point::Z * 0.001)));
     }
+
+    #[test]
+    fn near_gap_accepts_positive_gaps_and_rejects_contact_and_containment() {
+        let cube = |lo: Point, hi: Point| {
+            let (mut points, mut faces) = (vec![], vec![]);
+            shell(lo, hi, false, &mut points, &mut faces);
+            let surface = Surface::new(&points, &faces);
+            (points, faces, surface)
+        };
+        let (ap, af, a) = cube(-Point::ONE, Point::ONE);
+        let gap = |x: f64| {
+            let (bp, bf, b) = cube(Point::new(x, -1., -1.), Point::new(x + 1., 1., 1.));
+            (
+                a.near_gap(&b, [(&ap, &af), (&bp, &bf)], 0.02),
+                b.near_gap(&a, [(&bp, &bf), (&ap, &af)], 0.02),
+            )
+        };
+        for (x, expected) in [(1.0001, 0.0001), (1.002, 0.002)] {
+            for (reverse, hit) in [gap(x).0, gap(x).1].into_iter().enumerate() {
+                let (d, _, _) =
+                    hit.unwrap_or_else(|| panic!("missing gap at {x} reverse={reverse}"));
+                assert!((d - expected).abs() < 1e-12, "{d}");
+            }
+        }
+        // Inclusive threshold: radius equals the measured separation.
+        let (bp, bf, b) = cube(Point::new(1.0001, -1., -1.), Point::new(2.0001, 1., 1.));
+        let hit = a.near_gap(&b, [(&ap, &af), (&bp, &bf)], 0.0001).unwrap();
+        assert!((hit.0 - 0.0001).abs() < 1e-12);
+        // Exact touch, intersections, containment and pairs beyond the radius do not warn.
+        for x in [1., 0.999, 1.021] {
+            assert!(gap(x).0.is_none() && gap(x).1.is_none(), "x={x}");
+        }
+        let (cp, cf, c) = cube(Point::splat(-0.5), Point::splat(0.5));
+        assert!(a.near_gap(&c, [(&ap, &af), (&cp, &cf)], 2.).is_none());
+    }
 }
