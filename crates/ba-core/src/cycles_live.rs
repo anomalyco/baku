@@ -882,6 +882,7 @@ struct Supervisor {
     pending_revision: Option<u64>,
     latest_revision: u64,
     sent_revision: Option<u64>,
+    superseding: bool,
     last_frame_seq: u64,
     last_delivered: Option<(u64, u32)>,
     seen_shm: Vec<PathBuf>,
@@ -910,6 +911,7 @@ impl Supervisor {
             pending_revision: Some(latest_revision),
             latest_revision,
             sent_revision: None,
+            superseding: false,
             last_frame_seq: 0,
             last_delivered: None,
             seen_shm: Vec::new(),
@@ -925,6 +927,7 @@ impl Supervisor {
         let worker = WorkerProc::spawn(&self.config)?;
         self.worker = Some(worker);
         self.sent_revision = None;
+        self.superseding = false;
         self.last_frame_seq = 0;
         self.last_delivered = None;
         self.pending_revision = Some(self.latest_revision);
@@ -984,6 +987,7 @@ impl Supervisor {
         self.staged.clear();
         self.cleanup_shm();
         self.sent_revision = None;
+        self.superseding = false;
         self.last_frame_seq = 0;
         self.last_delivered = None;
     }
@@ -1065,7 +1069,7 @@ impl Supervisor {
                 // input or exhaust the process crash budget. An untagged
                 // error with multiple requests in flight may be stale: retry
                 // the newest revision alone to disambiguate it.
-                if self.staged.len() <= 1 {
+                if !self.superseding {
                     let failed = self.sent_revision.unwrap_or(self.latest_revision);
                     self.shared.push_error(failed, message);
                     self.rejected = Some(failed);
@@ -1113,6 +1117,9 @@ impl Supervisor {
         // Stream::prepare fully reads the descriptor and arena before
         // session.start(). The first frame acknowledges both input files.
         self.release_leases_upto(notification.revision);
+        if notification.revision == sent_revision {
+            self.superseding = false;
+        }
         let shm_path = PathBuf::from(&notification.shm_path);
         let private = self
             .worker
@@ -1209,6 +1216,11 @@ impl Supervisor {
         {
             self.worker_failed("worker control channel closed".into());
         } else {
+            // Even after the first frame has released the old input files
+            // its remaining samples can fail while cancellation is pending.
+            self.superseding = self.sent_revision.is_some_and(|previous| {
+                self.last_delivered != Some((previous, *self.config.samples.last().unwrap()))
+            });
             self.sent_revision = Some(revision);
             if self.pending_revision == Some(revision) {
                 self.pending_revision = None;
@@ -1660,6 +1672,35 @@ with open(path, "xb+") as slot:
         })?;
         let latest = renderer.recv_timeout(Duration::from_secs(10))?;
         assert_eq!((latest.revision, latest.samples_done), (1, 4));
+        Ok(())
+    }
+    #[test]
+    fn untagged_failure_during_cancellation_does_not_reject_newer_scene() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let body = format!(
+            r#"{EMIT}
+req = json.loads(sys.stdin.readline())
+if req["revision"] == 0:
+    emit(0, 4, 4, 1, 1, False)
+    sys.stdin.readline()
+    print(json.dumps({{"error":"old render failed during cancellation"}}),flush=True)
+    sys.stdin.read()
+else:
+    emit(req["revision"], 4, 4, 4, 1, False)
+    sys.stdin.read()
+"#
+        );
+        let store = store();
+        let worker = script(temp.path(), &body)?;
+        let renderer = LiveRenderer::start(&store, LiveConfig::new(worker, 4, 4, vec![1, 4]))?;
+        assert_eq!(renderer.recv_timeout(Duration::from_secs(5))?.revision, 0);
+        store.commit(CommitRequest {
+            base_revision: 0,
+            actor_id: "newer".into(),
+            ops: vec![],
+        })?;
+        let frame = renderer.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!((frame.revision, frame.samples_done), (1, 4));
         Ok(())
     }
 }
