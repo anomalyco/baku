@@ -642,16 +642,6 @@ fn parse_strip_data(
 
 fn parse_action(v: Value<'_>) -> Action {
     let mut state = ParseState::new();
-    let mut fcurves = Vec::new();
-    for fcurve in v.list("curves").take(MAX_FCURVES) {
-        if fcurves.len() >= MAX_FCURVES {
-            break;
-        }
-        if let Some(fcurve) = parse_fcurve(fcurve, &mut state) {
-            fcurves.push(fcurve);
-        }
-    }
-
     let mut slots = Vec::new();
     for slot in layered_items(v, "slot_array", "slot_array_num", "slots", MAX_SLOTS) {
         if slots.len() >= MAX_SLOTS {
@@ -719,6 +709,14 @@ fn parse_action(v: Value<'_>) -> Action {
         });
     }
 
+    // Blender 4.4+ can also expose the first slot via the legacy curves
+    // list for compatibility. Let the authoritative channel bags claim
+    // those pointers first so the fallback never steals a slot's curves.
+    let fcurves = v
+        .list("curves")
+        .take(MAX_FCURVES)
+        .filter_map(|curve| parse_fcurve(curve, &mut state))
+        .collect();
     Action {
         old: v.old(),
         name: v.id_name().to_owned(),

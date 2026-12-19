@@ -210,11 +210,28 @@ fn blender() {
         &path("frame.png"),
     ]);
     assert!(render["bytes"].as_u64().unwrap() > 0);
-    ba.query("D.objects.get('Panel').modifiers.new('Keep','BEVEL'); return true");
+    ba.query(
+        "D.objects.get('Panel').modifiers.new('Keep','BEVEL');
+         const o=D.objects.get('Light'); o.keyframe_insert('location',{frame:1});
+         o.keyframe_insert('location',{frame:7}); return true",
+    );
     let saved = path("saved.blend");
     ba.run(&["session.save", "--path", &saved, "--compress"]);
     let bytes = fs::read(saved).unwrap();
     let mut file = Blend::parse(&bytes).unwrap();
+    // The legacy list in this save aliases the first slot's three curves.
+    // Check the channel bag still owns them and neither view double counts.
+    let action = file.actions().next().unwrap();
+    assert_eq!(action.all_fcurves().count(), 3);
+    let channels = action.slots[0].channels(&action).collect::<Vec<_>>();
+    assert_eq!(channels.len(), 3);
+    for fc in channels {
+        assert_eq!(fc.path(), "location");
+        assert_eq!(
+            fc.keys().iter().map(|k| k.frame).collect::<Vec<_>>(),
+            [1., 7.]
+        );
+    }
     let mut parsed = file.meshes().next().unwrap().unwrap();
     assert_eq!(parsed.positions, mesh.geometry.positions);
     assert_eq!(parsed.corner_verts, mesh.geometry.corner_verts);
