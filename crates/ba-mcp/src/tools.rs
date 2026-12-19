@@ -505,7 +505,16 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         let advanced: &[&str] = match spec.name.as_str() {
             "scene.validate" => &["profile", "suppress"],
             "image.save" => &["raw", "bit_depth"],
-            "render.frame" => &["view", "strict_warnings", "bloom", "isolate", "auto_bake"],
+            "render.frame" => &[
+                "view",
+                "strict_warnings",
+                "bloom",
+                "isolate",
+                "auto_bake",
+                "aovs",
+                "aov_dir",
+                "aov_format",
+            ],
             "render.contact_sheet" => {
                 &["views", "targets", "stats_overlay", "isolate", "auto_bake"]
             }
@@ -515,6 +524,9 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
                 "worker",
                 "bloom",
                 "auto_bake",
+                "aovs",
+                "aov_dir",
+                "aov_format",
             ],
             "session.open" => &[
                 "read_only",
@@ -605,6 +617,7 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
         props.remove("farm_ineligibility");
         props.remove("frame_reuse");
         props.remove("edit_take");
+        props.remove("aovs");
         if matches!(
             spec.name.as_str(),
             "session.open"

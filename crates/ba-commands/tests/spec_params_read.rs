@@ -23,7 +23,21 @@ const HANDLED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "stream_progress",
         "ba-daemon streams the job's progress frames before the handler's result",
     ),
+    ("image.diff", "gain", LOOKDEV),
+    ("image.diff", "grid", LOOKDEV),
+    ("image.diff", "id_value", LOOKDEV),
+    ("image.diff", "worst_tiles", LOOKDEV),
+    ("image.stats", "grid", LOOKDEV),
+    ("image.stats", "highpass_radius", LOOKDEV),
+    ("image.stats", "id_value", LOOKDEV),
+    ("image.stats", "patches", LOOKDEV),
+    ("image.stats", "profile_bins", LOOKDEV),
+    ("image.stats", "profile_x", LOOKDEV),
+    ("image.stats", "profile_y", LOOKDEV),
 ];
+
+const LOOKDEV: &str =
+    "ba_imaging::probe::command reads the look-dev request for both the daemon and the local CLI";
 
 /// String literals and identifiers (called or passed by name) of one function body or
 /// registered expression.

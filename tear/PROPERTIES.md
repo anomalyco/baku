@@ -229,6 +229,16 @@ The glass test shares its fixture with the legacy P-FLUID-GPU-15.
 - **P-IMG-STATS** Random crops: RGB and luma percentiles are ordered and match sorted samples; above, below and equal counts conserve pixels, and mask counts match a direct scan.
 - **P-IMG-DIFF** Random cropped pairs: error is symmetric, self-error is zero, and RGB error, changed counts, percentages and bounds match direct comparison at each threshold.
 
+### P-PRB float look-dev probes (`tests/pbt_image_probes.rs`)
+- **P-PRB-1** `image.diff` of an image with itself: zero MAE/RMSE/max, no PSNR, SSIM exactly 1, IoU 1, no worst tile, with or without non-finite pixels.
+- **P-PRB-2** MAE, RMSE, SSIM, max and the over-threshold share are symmetric, the signed biases flip, MAE and RMSE obey the triangle inequality.
+- **P-PRB-3** MAE, RMSE, PSNR, bias, over-threshold share and the worst tile equal a direct f64 evaluation, under random masks and grids.
+- **P-PRB-4** Silhouette IoU is exact for rectangle pairs given as masks, as alpha and as an id AOV value.
+- **P-PRB-5** SSIM equals a direct evaluation of the 11×11 Gaussian windowed formula.
+- **P-PRB-6** `image.stats`: a flat image has zero std and high-pass RMS, a checkerboard does not; y = a·x + b moves the mean, scales std and high-pass RMS by a and leaves high-pass RMS untouched by b.
+- **P-PRB-7** Luma percentiles are nearest-rank order statistics; grid regions tile the image.
+- **P-PRB-8** EXR HALF and FLOAT round-trips are exact, a single channel loads as grey, NaN/Inf pixels are counted and reach no statistic.
+
 ### P-RENDER worker inputs and Metal (`tests/pbt_scene.rs`)
 - **P-RENDER-1** An operator-imported numbered VDB can become a sequence and dispatch
   without reopening. Changing a sibling invalidates even a warm renderer.

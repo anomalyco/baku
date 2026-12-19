@@ -30,7 +30,24 @@ impl CallerPaths {
             *v = Value::String(path.to_str()?.to_owned());
             Some(original)
         };
-        for key in ["path", "a", "b"] {
+        // A predicate mask (r>80,g<25) is not a path.
+        let mask_file = params["mask"]
+            .as_str()
+            .is_some_and(|m| m.parse::<ba_imaging::stats::Mask>().is_err());
+        for key in [
+            "path",
+            "a",
+            "b",
+            "actual",
+            "reference",
+            "mask",
+            "reference_mask",
+            "crop_out",
+            "heatmap_out",
+        ] {
+            if key == "mask" && !mask_file {
+                continue;
+            }
             if let Some(raw) = params.get_mut(key).and_then(absolute) {
                 singles.push((key, raw));
             }
@@ -66,7 +83,8 @@ impl CallerPaths {
 
     pub fn restore(&self, value: &mut Value) {
         for (key, raw) in &self.singles {
-            if let Some(path) = value.get_mut(*key) {
+            // A null crop_out says nothing was written: keep it.
+            if let Some(path) = value.get_mut(*key).filter(|v| v.is_string()) {
                 *path = Value::String(raw.clone());
             }
         }
@@ -97,7 +115,99 @@ ba image diff (A B | --sequence 'frame_*.png') [--box BOX] [--threshold N]
 BOX: x0,y0,x1,y1 inclusive, clamped pixels from top left; decimals or norm: use 0..1.
 JSON lines: RGB8 (EXR linear → clipped sRGB8), alpha ignored; rounded Rec.709 luma, nearest-rank percentiles.
 0..255: strict luma bounds; changed if any RGB delta > N (default 0); identical is exact, infinite PSNR is null.
+ba image diff --actual A --reference B [--mask M [--reference-mask R] [--id-value N]] [--grid C,R] [--worst-tiles K] [--threshold T] [--crop-out P] [--heatmap-out P] [--gain G]
+ba image stats PATH (--grid C,R | --patches JSON) [--highpass-radius R] [--profile-y Y] [--profile-x X] [--mask M [--id-value N]]
+Look-dev, floats 0..1 (PNG display values, EXR linear): mae, rmse, psnr_db, ssim, bias_rgb = actual − reference, iou, worst tiles; per region mean/std, luma percentiles, highpass_rms.
 ";
+
+/// Flags that select the float look-dev probes instead of the sRGB8 rows.
+const LOOKDEV_FLAGS: [&str; 10] = [
+    "--actual",
+    "--reference",
+    "--grid",
+    "--patches",
+    "--highpass-radius",
+    "--profile-y",
+    "--profile-x",
+    "--profile-bins",
+    "--id-value",
+    "--space",
+];
+
+/// Whether the arguments ask for the look-dev probes: one of their flags, or a
+/// stats --mask that names a file instead of an RGB predicate.
+fn wants_lookdev(action: &str, args: &[String]) -> bool {
+    let mut args = args.iter().take_while(|a| *a != "--").peekable();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        if LOOKDEV_FLAGS.contains(&flag) {
+            return true;
+        }
+        if action == "stats" && flag == "--mask" {
+            let value = inline.or_else(|| args.peek().map(|v| v.as_str()));
+            if value.is_some_and(|v| v.parse::<ba_imaging::stats::Mask>().is_err()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `--kebab-flag value` pairs as the command's JSON parameters.
+fn lookdev(action: &str, args: &[String], emit: &mut dyn FnMut(Value)) -> Result<(), String> {
+    use ba_imaging::probe::command::{Disk, run_diff, run_stats};
+    let mut params = serde_json::Map::new();
+    let mut words = args[1..].iter().map(String::as_str);
+    while let Some(arg) = words.next() {
+        let Some(flag) = arg.strip_prefix("--") else {
+            if action == "stats" && !params.contains_key("path") {
+                params.insert("path".into(), arg.into());
+                continue;
+            }
+            return Err(format!("unexpected argument '{arg}'"));
+        };
+        let (flag, inline) = flag
+            .split_once('=')
+            .map_or((flag, None), |(f, v)| (f, Some(v)));
+        let key = flag.replace('-', "_");
+        let value = inline
+            .or_else(|| words.next())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("expected a value for --{flag}"))?;
+        if params.contains_key(&key) {
+            return Err(format!("duplicate --{flag}"));
+        }
+        let parsed = match key.as_str() {
+            "grid" => Value::Array(
+                value
+                    .split(',')
+                    .map(|n| n.trim().parse::<u64>().map(Value::from))
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| "--grid expects COLS,ROWS")?,
+            ),
+            "patches" => serde_json::from_str(value).map_err(|e| format!("--patches: {e}"))?,
+            "worst_tiles" | "threshold" | "gain" | "id_value" | "highpass_radius" | "profile_y"
+            | "profile_x" | "profile_bins" => Value::from(
+                value
+                    .parse::<f64>()
+                    .map_err(|_| format!("--{flag} expects a number"))?,
+            ),
+            "actual" | "reference" | "mask" | "reference_mask" | "crop_out" | "heatmap_out"
+            | "space" | "path" => value.into(),
+            _ => return Err(format!("unknown image {action} option: --{flag}")),
+        };
+        params.insert(key, parsed);
+    }
+    let params = Value::Object(params);
+    emit(if action == "diff" {
+        run_diff(&params, &mut Disk)?
+    } else {
+        run_stats(&params, &mut Disk)?
+    });
+    Ok(())
+}
 
 pub fn run(globals: &Globals, args: &[String]) -> i32 {
     if args.is_empty()
@@ -119,12 +229,15 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
     }
 }
 
-fn execute(args: &[String], mut emit: impl FnMut(Value)) -> Result<(), String> {
-    let mut args = args.iter().map(String::as_str);
+fn execute(words: &[String], mut emit: impl FnMut(Value)) -> Result<(), String> {
+    let mut args = words.iter().map(String::as_str);
     let action = match args.next() {
         Some(cmd @ ("stats" | "diff")) => cmd,
         _ => return Err("expected image stats or image diff".into()),
     };
+    if wants_lookdev(action, &words[1..]) {
+        return lookdev(action, words, &mut emit);
+    }
     let mut options = StatsOptions::default();
     let mut threshold = 0;
     let mut sequence = None;
@@ -349,8 +462,59 @@ mod tests {
     }
 
     #[test]
+    fn lookdev_flags_reach_the_float_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let target = RgbImage::from_fn(32, 16, |x, y| Rgb([x as u8 * 4, y as u8 * 8, 60]));
+        let mut render = target.clone();
+        for x in 0..8 {
+            render.put_pixel(x, 2, Rgb([255, 0, 0]));
+        }
+        target.save(path("t.png")).unwrap();
+        render.save(path("r.png")).unwrap();
+        let out = invoke(&[
+            "diff",
+            "--actual",
+            &path("r.png"),
+            "--reference",
+            &path("t.png"),
+            "--grid=4,2",
+            "--worst-tiles",
+            "1",
+            "--crop-out",
+            &path("worst.png"),
+        ])
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["space"], "display");
+        assert_eq!(out[0]["tiles"][0]["w"], 8);
+        assert!(out[0]["bias_rgb"][0].as_f64().unwrap() > 0.);
+        assert!(std::path::Path::new(out[0]["crop_out"].as_str().unwrap()).is_file());
+        let stats = invoke(&["stats", &path("r.png"), "--grid", "2,1", "--profile-x=3"]).unwrap();
+        assert_eq!(stats[0]["regions"][1]["name"], "r0c1");
+        assert_eq!(stats[0]["profile_x"]["luma"].as_array().unwrap().len(), 16);
+        for args in [
+            &["diff", "--actual", "a.png"][..],
+            &[
+                "diff",
+                "--actual",
+                "a.png",
+                "--reference",
+                "b.png",
+                "--sequence",
+                "x",
+            ],
+            &["stats", "a.png", "b.png", "--grid", "2,2"],
+            &["stats", "a.png", "--grid", "2"],
+            &["stats", "a.png", "--grid", "2,2", "--luma-above", "3"],
+        ] {
+            assert!(invoke(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn mixed_inputs_and_bad_arguments() {
-        assert_eq!(HELP.lines().count(), 5);
+        assert_eq!(HELP.lines().count(), 8);
         let dir = tempfile::tempdir().unwrap();
         let img = RgbImage::from_pixel(3, 3, Rgb([127; 3]));
         let files = ["a.jpg", "b.webp", "c.png"].map(|name| {

@@ -368,9 +368,68 @@ fn measure(p: &Value, diff: bool) -> Result<Value, CommandError> {
     }
 }
 
+/// The float probes read and publish through the same authority as measure.
+struct ProbeFiles<'a, 'b> {
+    ctx: &'a mut CommandContext<'b>,
+    files: super::command_files::Files,
+    op: &'static str,
+}
+
+impl ba_imaging::probe::command::Files for ProbeFiles<'_, '_> {
+    fn read(&mut self, path: &str) -> Result<(std::path::PathBuf, Vec<u8>), String> {
+        let full = self
+            .files
+            .path(Path::new(path), false)
+            .map_err(|e| e.message)?;
+        let bytes = self
+            .files
+            .read(&full)
+            .map_err(|e| format!("{}: {e}", full.display()))?;
+        Ok((full, bytes))
+    }
+
+    fn write(&mut self, path: &str, bytes: Vec<u8>) -> Result<std::path::PathBuf, String> {
+        let target = self
+            .files
+            .destination(Path::new(path))
+            .map_err(|e| e.message)?;
+        self.files
+            .publish(self.ctx, self.op, &target, &bytes)
+            .map_err(|e| e.message)
+    }
+}
+
+fn probe(ctx: &mut CommandContext<'_>, p: &Value, diff: bool) -> Result<Value, CommandError> {
+    use ba_imaging::probe::command::{run_diff, run_stats};
+    let mut files = ProbeFiles {
+        ctx,
+        files: super::command_files::Files::current(),
+        op: if diff { "image.diff" } else { "image.stats" },
+    };
+    if diff {
+        run_diff(p, &mut files)
+    } else {
+        run_stats(p, &mut files)
+    }
+    .map_err(|e| invalid(e, "See ba describe image.stats or image.diff."))
+}
+
 pub fn register(reg: &mut HandlerRegistry) {
-    reg.register("image.stats", |_, p| measure(p, false));
-    reg.register("image.diff", |_, p| measure(p, true));
+    use ba_imaging::probe::command::{wants_diff, wants_stats};
+    reg.register("image.stats", |ctx, p| {
+        if wants_stats(p) {
+            probe(ctx, p, false)
+        } else {
+            measure(p, false)
+        }
+    });
+    reg.register("image.diff", |ctx, p| {
+        if wants_diff(p) {
+            probe(ctx, p, true)
+        } else {
+            measure(p, true)
+        }
+    });
     reg.register("image.save", handle_save);
 }
 

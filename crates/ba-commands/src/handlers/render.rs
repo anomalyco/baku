@@ -13,6 +13,7 @@
 //! - Sequences preserve Blender's writer and all its metadata. Eligible frame lists
 //!   pipeline compression of the private staging files with subsequent frames.
 
+mod aovs;
 mod bloom;
 mod denoise;
 mod isolate;
@@ -2704,6 +2705,14 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         out,
         reference,
     } = frame_files(ctx, params, preview.is_some())?;
+    let aov_request = aovs::Request::parse(
+        params,
+        &out.with_extension("aovs"),
+        engine.map_or_else(
+            || rna_str(eng, "scene.render.engine").unwrap_or_default(),
+            str::to_owned,
+        ),
+    )?;
     ensure_cycles_default_device(ctx, engine)?;
     let engine_source = if preview.is_some() {
         format!("preset {preset}")
@@ -2750,6 +2759,8 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         CameraOverride::apply(eng, params)?
     };
     let _bloom = bloom::Bloom::apply(params)?;
+    // Before the CPU compositor guard: it has to see the tree that writes the passes.
+    let mut aovs = aovs::Aovs::apply(aov_request)?;
     let _compositor = CpuCompositor::apply(eng, engine)?;
     let film = FilmOverride::apply(eng, params)?;
     let _wireframe = (preset == "wireframe")
@@ -2979,6 +2990,9 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     // The view can own the RNA table shared by both compositor guards.
     // Restore the temporary tree and its animation before closing that table.
     drop(_compositor);
+    if let Some(aovs) = &mut aovs {
+        aovs.restore();
+    }
     drop(_bloom);
     drop(camera);
     drop(view);
@@ -3043,6 +3057,9 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     check_freestyle(eng)?;
     if super::jobs::is_cancelled() {
         return Err(cancelled_render());
+    }
+    if let Some(aovs) = &mut aovs {
+        result["aovs"] = aovs.finish_still()?;
     }
     ba_protocol::platform::replace_file(&temp.0, &out).map_err(|e| {
         io_err(
@@ -5317,9 +5334,17 @@ fn render_sequence(
     let _device = DeviceOverride::apply(ctx, params, None, "the scene's engine")?;
     // Install before farm staging and the frame-store digest so both see the rendered tree.
     let _bloom = bloom::Bloom::apply(params)?;
-    let _compositor = CpuCompositor::apply(eng, None)?;
-
     let engine_name = rna_str(eng, "scene.render.engine").unwrap_or_default();
+    let mut aovs = aovs::Aovs::apply(aovs::Request::parse(
+        params,
+        &out_dir.join("aovs"),
+        engine_name.clone(),
+    )?)?;
+    if let Some(aovs) = &aovs {
+        aovs.check_sequence()?;
+    }
+    let compositor = CpuCompositor::apply(eng, None)?;
+
     let or_scene = |value: i32, path: &str, default: i32| {
         if value != 0 {
             value
@@ -5357,7 +5382,21 @@ fn render_sequence(
             ));
         }
     };
-    let worker = get_str(params, "worker")?;
+    // Passes are files this process writes beside the frames: render here, every frame.
+    let worker = match get_str(params, "worker")? {
+        Some(w)
+            if aovs.is_some()
+                && !w.eq_ignore_ascii_case("local")
+                && !w.eq_ignore_ascii_case("home") =>
+        {
+            return Err(invalid(
+                "aovs render on this machine, not on a farm worker",
+                "Drop worker, or drop aovs.",
+            ));
+        }
+        None if aovs.is_some() => Some("local"),
+        worker => worker,
+    };
     #[cfg(not(feature = "farm"))]
     if worker.is_some_and(|w| !w.eq_ignore_ascii_case("local") && !w.eq_ignore_ascii_case("home")) {
         return Err(CommandError::new(
@@ -5409,6 +5448,7 @@ fn render_sequence(
         ba_frames::Store::from_env()
     };
     let mut cache_off = match (&store, size) {
+        _ if aovs.is_some() => Some("aovs".to_owned()),
         _ if worker.is_some() => Some("single_worker".to_owned()),
         _ if external => Some("external_fluid".to_owned()),
         (None, _) => Some("frame_store_disabled".to_owned()),
@@ -5720,6 +5760,15 @@ fn render_sequence(
     }
     let (first_frame_ms, steady_frame_ms, warmup_ms) =
         timing_fields(frame_timing(&chunk_intervals));
+    // The CPU compositor guard reads handles from the table the pass guard may own.
+    drop(compositor);
+    let aov_receipt = aovs
+        .as_mut()
+        .map(|aovs| {
+            aovs.restore();
+            aovs.finish_sequence(&frames)
+        })
+        .transpose()?;
     let frame_rows: Vec<_> = frames
         .iter()
         .zip(stats)
@@ -5808,6 +5857,9 @@ fn render_sequence(
         result["device_fallback_reason"] = json!(reason);
     }
     result["frame_reuse"] = json!({"enabled":cache_off.is_none(), "reason":cache_off});
+    if let Some(receipt) = aov_receipt {
+        result["aovs"] = receipt;
+    }
     #[cfg(feature = "farm")]
     if let Some(reason) = farm_report.ineligibility {
         result["farm_ineligibility"] = reason;
