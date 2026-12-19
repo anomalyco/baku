@@ -6609,12 +6609,8 @@ if (ba.mesh && ba.mesh.from_buffers) {
                 ba_freestyle::clear_script_error();
             }
             let added = if canonical == "object.modifier_add" && args["type"] == "BOOLEAN" {
-                boolean_stacks(
-                    ctx.engine,
-                    &override_value,
-                    args["use_selected_objects"] == true,
-                )
-                .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?
+                boolean_stacks(&override_value, args["use_selected_objects"] == true)
+                    .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?
             } else {
                 Vec::new()
             };
@@ -6734,7 +6730,6 @@ if (ba.mesh && ba.mesh.from_buffers) {
     // The stock operator returns a status, not a modifier. Record existing
     // names so an insertion never resets a caller's explicit solver choice.
     fn boolean_stacks(
-        engine: &BlenderEngine,
         context: &Value,
         multiple: bool,
     ) -> Result<Vec<(crate::handlers::asset::rna::R, Vec<String>)>, String> {
@@ -6742,10 +6737,20 @@ if (ba.mesh && ba.mesh.from_buffers) {
         let objects = R::data()?.ptr("objects")?;
         let targets = if multiple {
             objects.items()?
-        } else if let Some(name) = active_object_name(engine, context) {
-            objects.named(&name)?.into_iter().collect()
+        } else if let Some(name) = context
+            .get("active_object")
+            .or_else(|| context.get("object"))
+            .and_then(Value::as_str)
+        {
+            objects.named(name)?.into_iter().collect()
         } else {
-            R::context()?.opt("active_object")?.into_iter().collect()
+            // The operator uses the active view layer, which need not be layer zero.
+            R::context()?
+                .ptr("view_layer")?
+                .ptr("objects")?
+                .opt("active")?
+                .into_iter()
+                .collect()
         };
         targets
             .into_iter()

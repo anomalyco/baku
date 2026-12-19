@@ -24,6 +24,7 @@ fn new_boolean_modifiers_default_to_manifold() {
             first.solver = "EXACT";
             const second = a.modifiers.new("B","BOOLEAN");
             second.solver = "FLOAT";
+            C.window.view_layer = C.scene.view_layers.new("Other");
             bpy.ops.mesh.primitive_cube_add();
             const b = C.active_object;
             bpy.ops.object.modifier_add({type:"BOOLEAN"}, {object:a, active_object:a});

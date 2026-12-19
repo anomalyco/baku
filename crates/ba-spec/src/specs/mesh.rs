@@ -120,7 +120,7 @@ fn operand_schema() -> Value {
                 "required": ["type", "radius"],
                 "additionalProperties": false,
                 "properties": {
-                    "type": {"type": "string", "enum": ["sphere"], "const": "sphere"},
+                    "type": {"type": "string", "const": "sphere"},
                     "radius": {"type": "number", "exclusiveMinimum": 0.0, "description": "Sphere radius in Blender units."},
                     "center": center(),
                     "segments": {"type": "integer", "minimum": 3, "maximum": 2048, "default": 32, "description": "Longitude segments."},
@@ -133,7 +133,7 @@ fn operand_schema() -> Value {
                 "required": ["type", "size"],
                 "additionalProperties": false,
                 "properties": {
-                    "type": {"type": "string", "enum": ["box"], "const": "box"},
+                    "type": {"type": "string", "const": "box"},
                     "size": {
                         "type": "array",
                         "items": {"type": "number", "exclusiveMinimum": 0.0},
@@ -150,7 +150,7 @@ fn operand_schema() -> Value {
                 "required": ["type", "radius", "height"],
                 "additionalProperties": false,
                 "properties": {
-                    "type": {"type": "string", "enum": ["cylinder"], "const": "cylinder"},
+                    "type": {"type": "string", "const": "cylinder"},
                     "radius": {"type": "number", "exclusiveMinimum": 0.0, "description": "Cylinder radius in Blender units."},
                     "height": {"type": "number", "exclusiveMinimum": 0.0, "description": "Cylinder height in Blender units along the Z axis."},
                     "segments": {"type": "integer", "minimum": 3, "maximum": 2048, "default": 32, "description": "Radial segments."},

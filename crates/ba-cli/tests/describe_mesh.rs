@@ -109,6 +109,26 @@ fn ba_mesh_verbs_route_to_registry_commands() {
 
 #[test]
 fn mesh_op_flags_validate_and_coerce() {
+    let native = run_params(
+        "mesh.boolean",
+        &[
+            "--operation",
+            "difference",
+            "--base.type",
+            "box",
+            "--base.size",
+            "[1,2,3]",
+            "--cutters.type",
+            "cylinder",
+            "--cutters.radius",
+            "0.25",
+            "--cutters.height",
+            "4",
+        ],
+    )
+    .unwrap();
+    assert_eq!(native["base"]["type"], "box");
+    assert_eq!(native["cutters"]["type"], "cylinder");
     assert_eq!(
         run_params(
             "mesh.remesh",
