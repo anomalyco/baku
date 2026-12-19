@@ -10,9 +10,9 @@
 //!
 //! * `/app/bin/ba-daemon` - read-only runtime executable, invoked as
 //!   `--render-child`,
-//! * `/app/lib` - read-only Blender runtime root (with `5.3` resources and
-//!   `lib/libbaku.so`), reachable through `LD_LIBRARY_PATH` and
-//!   `BAKU_LIB_DIR`,
+//! * `/app/lib` - read-only Blender runtime root (with `5.3` resources,
+//!   `libbaku.so` and the bundled `lib/` alongside it), reachable through
+//!   `LD_LIBRARY_PATH` and `BAKU_LIB_DIR`,
 //! * `/in/scene.blend` - one read-only scene, optionally accompanied by
 //!   its private read-only `/in/linked` input tree,
 //! * `/out/frame.png` - the only writable host file, created by the broker,
@@ -20,9 +20,10 @@
 //!   XDG directories).
 //!
 //! Everything else is absent: the host home directory, service sockets,
-//! `/run`, `/sys`, external routes, unapproved devices and inherited file
-//! descriptors. The environment is cleared to a fixed allowlist, the process
-//! group is disposable, and the child dies with the broker. On macOS and
+//! `/run`, external routes, unapproved devices and inherited file
+//! descriptors. Only HIP sees any sysfs: the KFD topology and selected PCI
+//! attributes, read-only. The environment is cleared to a fixed allowlist,
+//! the process group is disposable, and the child dies with the broker. On macOS and
 //! Windows the kernel confines one native job directory instead of mounting
 //! it into a namespace. These launchers provide the paths to the bootstrap.
 //!
@@ -40,9 +41,15 @@ use anyhow::{Context, Result, bail};
 use crate::Device;
 
 #[cfg(target_os = "linux")]
+mod elf;
+#[cfg(target_os = "linux")]
+pub mod hip;
+#[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "linux")]
+mod non_fhs;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
