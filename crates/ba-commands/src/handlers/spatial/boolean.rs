@@ -296,8 +296,11 @@ pub(in crate::handlers) fn handle(ctx: &mut CommandContext<'_>, p: &Value) -> Re
             "signed_volume":0.0,"bbox":null}),
         );
     }
-    let mesh = solid.get_mesh_gl(-1);
+    let mut mesh = solid.get_mesh_gl(-1);
     drop(solid);
+    // MeshGL groups triangles by source IDs allocated by parallel workers.
+    // Stabilize face indices (and volume summation) without changing winding.
+    mesh.tri_verts.as_chunks_mut::<3>().0.sort_unstable();
     let points: Vec<DVec3> = mesh
         .vert_properties
         .as_chunks::<3>()

@@ -305,6 +305,21 @@ fn script_and_cli_boolean_algebra() {
                     assert_solid(&first, &format!("{op} script"));
                     assert_solid(&second, &format!("{op} cli repeat"));
                     assert_same_metrics(&first, &second, "script vs cli repeatability");
+                    assert_eq!(first["signed_volume"], second["signed_volume"]);
+                    let identical = s.ok("script.run", json!({
+                        "params":{"a":created,"b":"CsgRepeat"},
+                        "code":r#"
+const a = D.objects.get(params.a).data, b = D.objects.get(params.b).data;
+for (const [column,key,width,Type] of [["vertices","co",3,Float32Array],["loops","vertex_index",1,Int32Array]]) {
+    const left = new Type(a[column].length*width), right = new Type(b[column].length*width);
+    a[column].foreach_get(key,left);
+    b[column].foreach_get(key,right);
+    for (let i=0;i<left.length;i++) if (left[i]!==right[i]) return false;
+}
+return true;
+"#
+                    }));
+                    assert_eq!(identical["result"], true, "different mesh buffers: {main}");
                     let inspect = s.ok("mesh.inspect", json!({"object": created}));
                     assert_eq!(first["object"], inspect["object"], "{inspect}");
                     assert_same_metrics(&first, &inspect, "boolean vs mesh.inspect");
