@@ -77,10 +77,14 @@ const {ba,bpy,D,C} = (() => {
     });
     const C = group("bpy.context",{get active_object(){return active();},get object(){return active();}});
     const camera = add("camera.add"), light = add("light.add");
-    const join = (options,ctx) => {
-        if(Object.keys(options).length || !ctx || ctx.selected_objects[0]!==ctx.active_object)
+    const join = (options = {},ctx,...extra) => {
+        const selected = ctx?.selected_objects;
+        if (extra.length || !options || Object.keys(options).length ||
+            !Array.isArray(selected) || !selected.length || !ctx.active_object ||
+            selected[0] !== ctx.active_object || selected.some(o=>!o || typeof o.name!=="string") ||
+            Object.keys(ctx).some(k=>k!=="active_object" && k!=="selected_objects"))
             return call("unsupported",{path:"bpy.ops.object.join context"});
-        call("object.join",{objects:ctx.selected_objects.map(o=>o.name)});
+        call("object.join",{objects:selected.map(o=>o.name)});
     };
     const bpy = group("bpy", {context:C,data:D,ops:group("bpy.ops",{
         mesh:group("bpy.ops.mesh",ops),

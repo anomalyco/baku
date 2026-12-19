@@ -76,6 +76,9 @@ fn native_commit_and_fail_closed_replay() {
         "bpy['ops']['ri'+'g']",
         "C.object.modifiers",
         "bpy.data.worlds = []",
+        "bpy.ops.object.join()",
+        "bpy.ops.object.join({}, {})",
+        r#"const a=C.object;ba.material.create({name:"red"});ba.mesh.cube({material:"red"});bpy.ops.object.join({}, {active_object:a, selected_objects:[a,C.object]})"#,
         "await import(\"bpy\")",
     ] {
         let source = format!(
@@ -270,5 +273,64 @@ fn live_daemon_fallback() {
         String::from_utf8_lossy(&stop.stderr)
     );
     assert_eq!(ok(fallback)["result"], json!([5, 3, 0]));
+    assert_eq!(status(dir), before);
+}
+
+#[test]
+fn join_preserves_pivot_and_reflected_volume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = r#"
+        ba.mesh.cube({location:[5,0,0]});
+        const a=C.object;
+        ba.mesh.cube({location:[9,0,0],scale:[-1,1,1]});
+        bpy.ops.object.join({},{active_object:a,selected_objects:[a,C.object]});
+        const pivot=Array.from(a.location);
+        a.location=[10,0,0];
+        return {pivot,report:ba.mesh.inspect({object:a.name})};
+    "#;
+    let out = ok(cli(tmp.path())
+        .args(["--native-strict", "script.run", "--code", source])
+        .output()
+        .unwrap());
+    assert_eq!(out["result"]["pivot"], json!([5, 0, 0]));
+    let mesh = &out["result"]["report"];
+    assert_eq!(mesh["bbox"]["min"], json!([9, -1, -1]));
+    assert_eq!(mesh["bbox"]["max"], json!([15, 1, 1]));
+    assert_eq!(mesh["signed_volume"], 16);
+    assert_eq!(mesh["watertight"], true);
+}
+
+#[test]
+fn explicit_entry_does_not_extend_script_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let root = dir.join("outputs");
+    std::fs::create_dir(&root).unwrap();
+    let source = dir.join("entry.js");
+    std::fs::write(&source, "ba.mesh.cube();ba.export.glb({path:params.dest});").unwrap();
+    let run = |path: &Path, dest: &Path| {
+        cli(dir)
+            .args(["--native-strict", "script.run", "--root"])
+            .arg(&root)
+            .arg("--path")
+            .arg(path)
+            .arg("--params")
+            .arg(json!({"dest":dest}).to_string())
+            .output()
+            .unwrap()
+    };
+    // ba-spec allows absolute entry files outside root; all writes remain rooted.
+    ok(run(&source, Path::new("inside.glb")));
+    assert!(root.join("inside.glb").is_file());
+    let before = status(dir);
+    let outside = dir.join("outside.glb");
+    assert!(!run(&source, &outside).status.success());
+    assert!(!outside.exists());
+    assert!(
+        !run(Path::new("../entry.js"), Path::new("bad.glb"))
+            .status
+            .success()
+    );
+    assert!(!root.join("bad.glb").exists());
     assert_eq!(status(dir), before);
 }

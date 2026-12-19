@@ -45,6 +45,9 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
             if path.extension().is_some_and(|x| x == "ts" || x == "mts") {
                 return Err(fallback("TypeScript"));
             }
+            // Match script.run's entry_path contract: an explicit absolute
+            // entry grants no extra filesystem access. Relative sources and
+            // all output destinations are confined to the supplied root.
             let path = if path.is_relative()
                 && let Some(root) = &draft.root
             {

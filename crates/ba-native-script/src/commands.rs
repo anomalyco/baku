@@ -139,13 +139,37 @@ impl Document {
     fn join(&mut self, p: &Value) -> Result<Value> {
         let names: Vec<String> = serde_json::from_value(p["objects"].clone())?;
         let first = names.first().context("empty join")?;
+        let i = self.index(first)?;
+        let active = &self.meshes[i];
+        let world = active.transform.matrix();
+        if !world.determinant().is_normal() {
+            return Err(fallback("singular join transform"));
+        }
+        let to_local = world.inverse();
         let mut g = Geometry::default();
         let mut seen = std::collections::HashSet::new();
         for name in &names {
             ensure!(seen.insert(name), "duplicate join object");
             let object = &self.meshes[self.index(name)?];
-            let transform = object.transform.matrix();
-            let offset = g.positions.len() as u32;
+            if object.material != active.material {
+                return Err(fallback("join requires multiple material slots"));
+            }
+            // Blender keeps the active object's basis and pivot. Only the
+            // other operands are baked into that basis, not world space.
+            let transform = if name == first {
+                glam::Mat4::IDENTITY
+            } else {
+                to_local * object.transform.matrix()
+            };
+            let determinant = transform.determinant();
+            if !determinant.is_normal() {
+                return Err(fallback("singular join transform"));
+            }
+            let offset = u32::try_from(g.positions.len())?;
+            ensure!(
+                g.positions.len() + object.geometry.positions.len() <= u32::MAX as usize,
+                "join too large"
+            );
             ensure!(
                 g.indices.len() + object.geometry.indices.len() <= 2_000_000,
                 "join too large"
@@ -157,18 +181,16 @@ impl Document {
                     .iter()
                     .map(|v| transform.transform_point3((*v).into()).to_array()),
             );
-            g.indices.extend(
-                object
-                    .geometry
-                    .indices
-                    .iter()
-                    .map(|tri| tri.map(|v| v + offset)),
-            );
+            g.indices.extend(object.geometry.indices.iter().map(|tri| {
+                let mut indices = tri.map(|v| v + offset);
+                if determinant < 0. {
+                    indices.swap(1, 2);
+                }
+                indices
+            }));
         }
-        let i = self.index(first)?;
         self.active = Some(first.clone());
         self.meshes[i].geometry = g;
-        self.meshes[i].transform = Transform::default();
         self.meshes
             .retain(|o| o.name == *first || !seen.contains(&o.name));
         Ok(json!({"object":first}))
