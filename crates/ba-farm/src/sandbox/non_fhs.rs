@@ -92,6 +92,7 @@ const RADEON_ICDS: [&str; 3] = [
     "radeon_icd.aarch64.json",
 ];
 const AMDGPU_IDS: &str = "/usr/share/libdrm/amdgpu.ids";
+const ROCM_LIB: &str = "/opt/rocm/lib";
 const NVIDIA_LIBS: [&str; 3] = [
     "libcuda.so.1",
     "libnvidia-ptxjitcompiler.so.1",
@@ -398,7 +399,7 @@ fn walk_path(path: &Path, trust: Option<&Trust>) -> Result<Walk> {
 
 /// Verifies the whole chain to `path` and the final object, which must belong
 /// to `trust.uid` and not be writable by group or other.
-fn verify(path: &Path, trust: &Trust, want: Want) -> Result<VerifiedFile> {
+fn verify_walk(path: &Path, trust: &Trust, want: Want) -> Result<Walk> {
     let walk =
         walk_path(path, Some(trust)).with_context(|| format!("verifying {}", path.display()))?;
     let meta = &walk.meta;
@@ -417,10 +418,15 @@ fn verify(path: &Path, trust: &Trust, want: Want) -> Result<VerifiedFile> {
         Want::Executable if meta.mode() & 0o111 == 0 => bail!("{shown} is not executable"),
         _ => {}
     }
+    Ok(walk)
+}
+
+fn verify(path: &Path, trust: &Trust, want: Want) -> Result<VerifiedFile> {
+    let walk = verify_walk(path, trust, want)?;
     Ok(VerifiedFile {
+        dev: walk.meta.dev(),
+        ino: walk.meta.ino(),
         path: walk.path,
-        dev: meta.dev(),
-        ino: meta.ino(),
     })
 }
 
@@ -594,6 +600,13 @@ impl Host {
 pub(super) struct Root {
     host: PathBuf,
     child: PathBuf,
+    /// Dynamically loaded (`dlopen`) root relocated away from its host
+    /// directory; walked after startup roots with its own `dlopen`-local
+    /// loaded set and its canonical host parent as `host_origin`.
+    dlopen: bool,
+    /// Host ROCm library directory mounted read-only at `/opt/rocm/lib`
+    /// by [`super::hip::Card::binds`].
+    rocm_lib: Option<PathBuf>,
 }
 
 impl Root {
@@ -601,6 +614,17 @@ impl Root {
         Self {
             host: host.to_path_buf(),
             child: PathBuf::from(child),
+            dlopen: false,
+            rocm_lib: None,
+        }
+    }
+
+    pub(super) fn hip(host: &Path, rocm_lib: Option<&Path>) -> Self {
+        Self {
+            host: host.to_path_buf(),
+            child: PathBuf::from("/app/hip/libamdhip64.so"),
+            dlopen: true,
+            rocm_lib: rocm_lib.map(Path::to_path_buf),
         }
     }
 }
@@ -678,6 +702,8 @@ struct Closure<'a> {
     host: &'a Host,
     /// Canonical runtime root bound at `/app/lib`.
     app: Option<&'a Path>,
+    /// Verified `/opt/rocm*` library directory mounted at `/opt/rocm/lib`.
+    rocm_lib: Option<PathBuf>,
     plan: RuntimePlan,
     /// Child paths of the roots, bound by the caller.
     fixed: Vec<PathBuf>,
@@ -844,6 +870,7 @@ impl<'a> Closure<'a> {
         let mut closure = Self {
             host,
             app,
+            rocm_lib: None,
             plan: RuntimePlan {
                 fhs_usr: host.is_dir(Path::new("/usr")),
                 ..RuntimePlan::default()
@@ -897,11 +924,32 @@ impl<'a> Closure<'a> {
                 .map(PathBuf::from)
                 .filter(|path| self.host.exists_nofollow(path)),
         );
+        if self.rocm_lib.is_some() {
+            mounted.push(PathBuf::from(ROCM_LIB));
+        }
         self.mounted = mounted;
     }
 
     fn run(&mut self, roots: &[Root], device: Device) -> Result<()> {
         let (main, rest) = roots.split_first().context("no runtime roots")?;
+        if device == Device::Hip {
+            for root in roots {
+                if let Some(dir) = &root.rocm_lib {
+                    let sys_dir = self.host.system_path(dir).with_context(|| {
+                        format!("invalid ROCm library directory {}", dir.display())
+                    })?;
+                    if !super::hip::is_rocm_lib_dir(&sys_dir) {
+                        bail!("unexpected ROCm library directory {}", sys_dir.display());
+                    }
+                    let verified = self
+                        .host
+                        .verify(&sys_dir, Want::Dir)
+                        .context("ROCm library directory is not verified root-owned")?;
+                    self.rocm_lib = Some(verified.path);
+                    self.refresh_mounts();
+                }
+            }
+        }
         let info = self.parse(&main.host)?;
         if let Some(interp) = &info.interp {
             self.interp(interp)?;
@@ -912,8 +960,10 @@ impl<'a> Closure<'a> {
         } else {
             Vec::new()
         };
+        // Walk startup roots completely first so dynamically loaded drivers
+        // cannot displace or suppress startup libraries.
         self.enqueue(main.host.clone(), origin(main), None, info, Vec::new())?;
-        for root in rest {
+        for root in rest.iter().filter(|root| !root.dlopen) {
             let info = self.parse(&root.host)?;
             self.record_loaded(
                 root.child.file_name().and_then(OsStr::to_str),
@@ -921,11 +971,60 @@ impl<'a> Closure<'a> {
             );
             self.enqueue(root.host.clone(), origin(root), None, info, chain.clone())?;
         }
-        self.nvidia(device, &chain)?;
-        self.amd_hip(device, &chain)?;
         self.walk()?;
+
+        let startup_loaded = self.loaded_names.clone();
+        let startup_seen = self.seen.clone();
+        let mut all_seen = startup_seen.clone();
+
+        for root in rest.iter().filter(|root| root.dlopen) {
+            self.walk_dlopen(&startup_loaded, &startup_seen, &mut all_seen, |this| {
+                let info = this.parse(&root.host)?;
+                this.record_loaded(
+                    root.child.file_name().and_then(OsStr::to_str),
+                    info.soname.as_deref(),
+                );
+                let host_origin = std::fs::canonicalize(&root.host)
+                    .ok()
+                    .and_then(|path| path.parent().and_then(|dir| this.host.system_path(dir)));
+                this.enqueue(
+                    root.host.clone(),
+                    origin(root),
+                    host_origin,
+                    info,
+                    chain.clone(),
+                )
+            })?;
+        }
+        if matches!(device, Device::Optix | Device::Cuda) {
+            self.walk_dlopen(&startup_loaded, &startup_seen, &mut all_seen, |this| {
+                this.nvidia(device, &chain)
+            })?;
+        }
         if device == Device::Hip {
-            self.amd_hip_ids()?;
+            self.amd_hip(&chain, &startup_loaded, &startup_seen, &mut all_seen)?;
+            self.amd_hip_ids(&all_seen)?;
+        }
+        Ok(())
+    }
+
+    /// Walks one dynamically loaded driver closure inheriting startup-loaded
+    /// SONAMEs without letting driver dependencies pollute startup or
+    /// unrelated driver graphs.
+    fn walk_dlopen(
+        &mut self,
+        startup_loaded: &BTreeSet<String>,
+        startup_seen: &BTreeSet<(PathBuf, PathBuf)>,
+        all_seen: &mut BTreeSet<(PathBuf, PathBuf)>,
+        enqueue: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        self.loaded_names = startup_loaded.clone();
+        self.seen = startup_seen.clone();
+        enqueue(self)?;
+        self.walk()?;
+        all_seen.extend(self.seen.iter().cloned());
+        if all_seen.len() > MAX_OBJECTS {
+            bail!("runtime closure has more than {MAX_OBJECTS} objects");
         }
         Ok(())
     }
@@ -1218,9 +1317,13 @@ impl<'a> Closure<'a> {
         if object.info.runpath.is_empty() {
             dirs.extend(chain.iter().cloned());
         }
-        for dir in ["/app/lib", "/app/lib/lib", SYSLIB] {
+        for dir in ["/app/lib", "/app/lib/lib"] {
             dirs.push((PathBuf::from(dir), Place::Natural));
         }
+        if self.rocm_lib.is_some() {
+            dirs.push((PathBuf::from(ROCM_LIB), Place::Natural));
+        }
+        dirs.push((PathBuf::from(SYSLIB), Place::Natural));
         dirs.extend(runpath.iter().cloned());
         if let Some(dir) = &self.interp_dir {
             // A non-FHS loader may be relocated away from its compiled-in
@@ -1311,6 +1414,21 @@ impl<'a> Closure<'a> {
                 }
             }
             return self.resolve_app_library(app, dir, rest, name);
+        }
+        if let Some(rocm_lib) = self.rocm_lib.clone() {
+            let mapped = if let Ok(rest) = dir.strip_prefix(ROCM_LIB) {
+                Some((dir.to_path_buf(), rest))
+            } else if walk_path(&self.host.host(dir), Some(&self.host.trust))
+                .ok()
+                .is_some_and(|walk| walk.path == rocm_lib)
+            {
+                Some((PathBuf::from(ROCM_LIB), Path::new("")))
+            } else {
+                None
+            };
+            if let Some((child_dir, rest)) = mapped {
+                return self.resolve_rocm_library(&rocm_lib, &child_dir, rest, name);
+            }
         }
         if under_any(dir, &SANDBOX_ONLY.map(PathBuf::from)) || !self.host.present(&child)? {
             return Ok(None);
@@ -1416,53 +1534,146 @@ impl<'a> Closure<'a> {
         }))
     }
 
-    /// Binds verified Vulkan ICD manifests from `driver/share/vulkan/icd.d` into
-    /// `/etc/vulkan/icd.d` (when not already present on the host) and enqueues
-    /// each manifest's verified `library_path` for ELF64 closure walking.
-    fn bind_vulkan_icds(
+    /// Resolves a verified library inside the host `/opt/rocm*` directory
+    /// mounted read-only at `/opt/rocm/lib`. Files whose symlink chain stays
+    /// visible inside `/opt/rocm/lib` or mounted FHS trees need no extra bind;
+    /// verified escaping links are bound into `/app/syslib`.
+    fn resolve_rocm_library(
         &mut self,
-        driver: &Path,
-        names: &[&str],
+        rocm_lib: &Path,
+        child_dir: &Path,
+        rest: &Path,
+        name: &str,
+    ) -> Result<Option<Found>> {
+        let path = rocm_lib.join(rest).join(name);
+        match std::fs::metadata(&path) {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspecting {}", path.display()));
+            }
+        }
+        let walk = verify_walk(&path, &self.host.trust, Want::File)?;
+        let Some(info) = self.parse_search(&walk.path)? else {
+            return Ok(None);
+        };
+        let in_fhs = |p: &Path| {
+            self.host
+                .system_path(p)
+                .is_some_and(|sys| under_any(&sys, &self.fhs_roots))
+        };
+        let mut visible = walk.path.starts_with(rocm_lib) || in_fhs(&walk.path);
+        if visible {
+            for link in &walk.links {
+                if !link.starts_with(rocm_lib) && !in_fhs(link) {
+                    visible = false;
+                    break;
+                }
+                let target = std::fs::read_link(link)
+                    .with_context(|| format!("reading link {}", link.display()))?;
+                if target.is_absolute() {
+                    let sys_target = self.host.system_path(&target).unwrap_or(target);
+                    if !under_any(&sys_target, &self.fhs_roots) && !sys_target.starts_with(ROCM_LIB)
+                    {
+                        visible = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if visible {
+            Ok(Some(Found {
+                host: walk.path,
+                origin: child_dir.to_path_buf(),
+                host_origin: None,
+                info,
+                dest: None,
+            }))
+        } else {
+            let host_origin = walk
+                .path
+                .parent()
+                .and_then(|parent| self.host.system_path(parent));
+            Ok(Some(Found {
+                host: walk.path,
+                origin: PathBuf::from(SYSLIB),
+                host_origin,
+                info,
+                dest: Some(syslib(name)),
+            }))
+        }
+    }
+
+    /// Binds one verified Vulkan ICD manifest into `dest` and enqueues its
+    /// verified `library_path` for ELF64 closure walking.
+    fn bind_vulkan_icd(
+        &mut self,
+        source: &Path,
+        dest: &Path,
         chain: &[(PathBuf, Place)],
+        optional_library: bool,
     ) -> Result<()> {
-        for name in names {
-            let dest = Path::new(VULKAN_ICDS).join(name);
-            let source = driver.join("share/vulkan/icd.d").join(name);
-            if self.host.present(&dest)? || !self.host.exists_nofollow(&source) {
-                continue;
-            }
-            let manifest = self.host.verify(&source, Want::File)?;
-            self.insert_bind(&dest, &manifest.path)?;
-            let Some(library) = icd_library(&manifest.path)? else {
-                continue;
-            };
-            if !self.host.exists_nofollow(&library) {
-                continue;
-            }
-            let verified = self.host.verify(&library, Want::File)?;
-            let info = self.parse(&verified.path)?;
-            let file = library
-                .file_name()
-                .and_then(OsStr::to_str)
-                .context("ICD library has no file name")?;
-            let dest = self.place(&library, file);
-            let origin = dest.parent().unwrap_or(Path::new("/")).to_path_buf();
-            let host_origin = (origin == Path::new(SYSLIB))
-                .then(|| library.parent().map(Path::to_path_buf))
-                .flatten();
-            self.accept(
+        let manifest = self.host.verify(source, Want::File)?;
+        self.insert_bind(dest, &manifest.path)?;
+        let Some(library) = icd_library(&manifest.path)? else {
+            return Ok(());
+        };
+        let exists = if optional_library {
+            self.host.present(&library)?
+        } else {
+            self.host.exists_nofollow(&library)
+        };
+        if !exists {
+            return Ok(());
+        }
+        let file = library
+            .file_name()
+            .and_then(OsStr::to_str)
+            .context("ICD library has no file name")?;
+        if let Some(host) = self.covered(&library)? {
+            let info = self.parse(&host)?;
+            let origin = library.parent().unwrap_or(Path::new("/")).to_path_buf();
+            return self.accept(
                 Found {
-                    host: verified.path,
+                    host,
                     origin,
-                    host_origin,
+                    host_origin: None,
                     info,
-                    dest: Some(dest),
+                    dest: None,
                 },
                 Some(file),
                 chain,
-            )?;
+            );
         }
-        Ok(())
+        let verified = self.host.verify(&library, Want::File)?;
+        let info = self.parse(&verified.path)?;
+        let lib_dest = self.place(&library, file);
+        if lib_dest != library {
+            bail!(
+                "Vulkan ICD {} library_path {} cannot be bound in place inside the sandbox",
+                manifest.path.display(),
+                library.display()
+            );
+        }
+        let origin = lib_dest.parent().unwrap_or(Path::new("/")).to_path_buf();
+        self.accept(
+            Found {
+                host: verified.path,
+                origin,
+                host_origin: None,
+                info,
+                dest: Some(lib_dest),
+            },
+            Some(file),
+            chain,
+        )
     }
 
     /// NVIDIA user-space driver files from a NixOS-style driver tree, one
@@ -1478,7 +1689,14 @@ impl<'a> Closure<'a> {
         self.host
             .verify(driver, Want::Dir)
             .context("NVIDIA driver tree is not verified root-owned")?;
-        self.bind_vulkan_icds(driver, &NVIDIA_ICDS, chain)?;
+        for name in NVIDIA_ICDS {
+            let dest = Path::new(VULKAN_ICDS).join(name);
+            let source = driver.join("share/vulkan/icd.d").join(name);
+            if self.host.present(&dest)? || !self.host.present(&source)? {
+                continue;
+            }
+            self.bind_vulkan_icd(&source, &dest, chain, true)?;
+        }
         let driver_lib = driver.join("lib");
         let mut optix_dir = None;
         for name in collect_nvidia_libs(&self.host.host(&driver_lib))? {
@@ -1556,27 +1774,48 @@ impl<'a> Closure<'a> {
         Ok(())
     }
 
-    /// AMD HIP / Radeon Vulkan user-space driver files from a NixOS-style
-    /// driver tree, one verified file at a time.
-    fn amd_hip(&mut self, device: Device, chain: &[(PathBuf, Place)]) -> Result<()> {
-        if device != Device::Hip {
-            return Ok(());
-        }
+    /// AMD HIP / Radeon Vulkan user-space driver files from `/etc/vulkan/icd.d`
+    /// or a NixOS-style driver tree, one verified file at a time.
+    fn amd_hip(
+        &mut self,
+        chain: &[(PathBuf, Place)],
+        startup_loaded: &BTreeSet<String>,
+        startup_seen: &BTreeSet<(PathBuf, PathBuf)>,
+        all_seen: &mut BTreeSet<(PathBuf, PathBuf)>,
+    ) -> Result<()> {
         let driver = Path::new(OPENGL_DRIVER);
-        if !self.host.exists_nofollow(driver) {
-            return Ok(());
+        let has_driver = if self.host.exists_nofollow(driver) {
+            self.host
+                .verify(driver, Want::Dir)
+                .context("AMD driver tree is not verified root-owned")?;
+            true
+        } else {
+            false
+        };
+        for name in RADEON_ICDS {
+            let dest = Path::new(VULKAN_ICDS).join(name);
+            let source = if self.host.exists_nofollow(&dest) {
+                Some(dest.clone())
+            } else if has_driver {
+                let candidate = driver.join("share/vulkan/icd.d").join(name);
+                self.host.exists_nofollow(&candidate).then_some(candidate)
+            } else {
+                None
+            };
+            if let Some(source) = source {
+                self.walk_dlopen(startup_loaded, startup_seen, all_seen, |this| {
+                    this.bind_vulkan_icd(&source, &dest, chain, false)
+                })?;
+            }
         }
-        self.host
-            .verify(driver, Want::Dir)
-            .context("AMD driver tree is not verified root-owned")?;
-        self.bind_vulkan_icds(driver, &RADEON_ICDS, chain)
+        Ok(())
     }
 
     /// Binds verified `libdrm`'s `amdgpu.ids` for HIP workers: checks
     /// `/run/opengl-driver/share/libdrm/amdgpu.ids` and `../share/libdrm/amdgpu.ids`
     /// relative to verified `libdrm_amdgpu.so*` / `libdrm.so*` objects in the
     /// resolved closure. Never binds whole store directories.
-    fn amd_hip_ids(&mut self) -> Result<()> {
+    fn amd_hip_ids(&mut self, seen: &BTreeSet<(PathBuf, PathBuf)>) -> Result<()> {
         let dest = Path::new(AMDGPU_IDS);
         let host_has_dest = self.host.present(dest)?;
         let shared = Path::new(OPENGL_DRIVER).join("share/libdrm/amdgpu.ids");
@@ -1591,7 +1830,7 @@ impl<'a> Closure<'a> {
         }
         let mut candidates = Vec::new();
         for prefer_amdgpu in [true, false] {
-            for (host, _) in &self.seen {
+            for (host, _) in seen {
                 let Some(name) = host.file_name().and_then(OsStr::to_str) else {
                     continue;
                 };
@@ -2673,6 +2912,12 @@ mod tests {
             br#"{"ICD":{"library_path":"/nix/store/eee-nvidia/lib/libGLX_nvidia.so.0"}}"#,
             0o444,
         );
+        // A dangling optional NVIDIA manifest alongside a valid one must be
+        // skipped rather than aborting CUDA/OptiX resolution.
+        t.link(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/nvidia_icd.json",
+            t.path("root/nix/store/missing-nvidia/nvidia_icd.json"),
+        );
         t.file(
             "root/nix/store/ddd-graphics-drivers/lib/libamdhip64.so",
             b"x",
@@ -2781,7 +3026,7 @@ mod tests {
         let cpu_roots = [Root::new(&program, "/app/bin/ba-daemon")];
         let hip_roots = [
             Root::new(&program, "/app/bin/ba-daemon"),
-            Root::new(&hip, "/app/hip/libamdhip64.so"),
+            Root::hip(&hip, None),
         ];
 
         // CPU lane must NOT bind Radeon Vulkan ICDs or amdgpu.ids.
@@ -2897,6 +3142,30 @@ mod tests {
         assert!(RuntimePlan::resolve(&host, &roots, None, Device::Hip).is_err());
         std::fs::remove_file(&driver_ids).unwrap();
 
+        // Reserved absolute ICD library_path (cannot be bound in place) fails closed.
+        t.elf(
+            "root/nix/store/ddd-graphics-drivers/lib/libvulkan_radeon.so",
+            Synth::native().soname("libvulkan_radeon.so"),
+        );
+        t.chmod(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/radeon_icd.x86_64.json",
+            0o644,
+        );
+        std::fs::write(
+            &radeon_icd,
+            br#"{"ICD":{"library_path":"/run/opengl-driver/lib/libvulkan_radeon.so"}}"#,
+        )
+        .unwrap();
+        t.chmod(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/radeon_icd.x86_64.json",
+            0o444,
+        );
+        let reserved_err = RuntimePlan::resolve(&host, &roots, None, Device::Hip).unwrap_err();
+        assert!(
+            format!("{reserved_err:#}").contains("cannot be bound in place"),
+            "{reserved_err:#}"
+        );
+
         // Malformed Radeon ICD manifest fails closed.
         t.chmod(
             "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/radeon_icd.x86_64.json",
@@ -2912,6 +3181,271 @@ mod tests {
         // CPU lane stays unaffected even when HIP driver files are broken.
         assert!(RuntimePlan::resolve(&host, &roots, None, Device::Cpu).is_ok());
         assert!(amdgpu_ids.is_file());
+    }
+
+    #[test]
+    fn relocated_hip_runtime_preserves_host_origin_and_models_rocm_lib() {
+        let t = Tree::new();
+        let host = t.host();
+        let program = t.elf("app/bin/ba-daemon", Synth::native());
+
+        // Non-FHS relocated HIP runtime keeps its canonical host parent as
+        // `host_origin` so `$ORIGIN` RUNPATH siblings bind into `/app/syslib`.
+        let hsa = t.elf(
+            "root/nix/store/ccc-clr/lib/libhsa-runtime64.so.1",
+            Synth::native()
+                .soname("libhsa-runtime64.so.1")
+                .needs(&["libamd_comgr.so.2"])
+                .runpath("$ORIGIN/private"),
+        );
+        let comgr = t.elf(
+            "root/nix/store/ccc-clr/lib/private/libamd_comgr.so.2",
+            Synth::native().soname("libamd_comgr.so.2"),
+        );
+        let hip = t.elf(
+            "root/nix/store/ccc-clr/lib/libamdhip64.so.7.2",
+            Synth::native()
+                .soname("libamdhip64.so.7")
+                .needs(&["libhsa-runtime64.so.1"])
+                .runpath("$ORIGIN"),
+        );
+        let roots = [
+            Root::new(&program, "/app/bin/ba-daemon"),
+            Root::hip(&hip, None),
+        ];
+        let plan = RuntimePlan::resolve(&host, &roots, None, Device::Hip).unwrap();
+        assert_eq!(
+            plan.file_binds,
+            binds(&[
+                ("/app/syslib/libamd_comgr.so.2", &comgr),
+                ("/app/syslib/libhsa-runtime64.so.1", &hsa),
+            ])
+        );
+        assert!(plan.use_syslib);
+
+        // Untrusted `$ORIGIN` sibling fails closed.
+        t.chmod("root/nix/store/ccc-clr/lib/libhsa-runtime64.so.1", 0o666);
+        assert!(RuntimePlan::resolve(&host, &roots, None, Device::Hip).is_err());
+        t.chmod("root/nix/store/ccc-clr/lib/libhsa-runtime64.so.1", 0o755);
+
+        // FHS ROCm `/opt/rocm-7.2/lib` mounted at `/opt/rocm/lib` resolves
+        // verified siblings without failing or double-binding.
+        t.elf(
+            "root/opt/rocm-7.2/lib/libhsa-runtime64.so.1.14.0",
+            Synth::native().soname("libhsa-runtime64.so.1"),
+        );
+        t.link(
+            "root/opt/rocm-7.2/lib/libhsa-runtime64.so.1",
+            "libhsa-runtime64.so.1.14.0",
+        );
+        t.elf(
+            "root/opt/rocm-7.2/lib/libamd_comgr.so.2",
+            Synth::native()
+                .soname("libamd_comgr.so.2")
+                .needs(&["libhelper.so.1"])
+                .runpath("$ORIGIN"),
+        );
+        t.elf(
+            "root/opt/rocm-7.2/lib/libhelper.so.1",
+            Synth::native().soname("libhelper.so.1"),
+        );
+        let rocm_hip = t.elf(
+            "root/opt/rocm-7.2/lib/libamdhip64.so.7.2",
+            Synth::native()
+                .soname("libamdhip64.so.7")
+                .needs(&["libhsa-runtime64.so.1", "libamd_comgr.so.2"])
+                .runpath("$ORIGIN"),
+        );
+        let rocm_roots = [
+            Root::new(&program, "/app/bin/ba-daemon"),
+            Root::hip(&rocm_hip, rocm_hip.parent()),
+        ];
+        let plan = RuntimePlan::resolve(&host, &rocm_roots, None, Device::Hip).unwrap();
+        assert!(plan.file_binds.is_empty(), "{:?}", plan.file_binds);
+        assert!(!plan.use_syslib);
+
+        // `DT_RPATH = "$ORIGIN/../lib"` also resolves through `/opt/rocm/lib`
+        // without double-binding.
+        let rocm_hip_rpath = t.elf(
+            "root/opt/rocm-7.2/lib/libamdhip64-rpath.so.7.2",
+            Synth::native()
+                .soname("libamdhip64.so.7")
+                .needs(&["libhsa-runtime64.so.1"])
+                .rpath("$ORIGIN/../lib"),
+        );
+        let rpath_roots = [
+            Root::new(&program, "/app/bin/ba-daemon"),
+            Root::hip(&rocm_hip_rpath, rocm_hip_rpath.parent()),
+        ];
+        let plan = RuntimePlan::resolve(&host, &rpath_roots, None, Device::Hip).unwrap();
+        assert!(plan.file_binds.is_empty(), "{:?}", plan.file_binds);
+        assert!(!plan.use_syslib);
+
+        // Untrusted sibling inside `/opt/rocm-7.2/lib` still fails closed.
+        t.chmod("root/opt/rocm-7.2/lib/libhelper.so.1", 0o666);
+        assert!(RuntimePlan::resolve(&host, &rocm_roots, None, Device::Hip).is_err());
+    }
+
+    #[test]
+    fn etc_radeon_vulkan_icd_binds_manifest_and_driver_closure() {
+        let t = Tree::new();
+        let host = t.host();
+        let amdgpu_ids = t.file(
+            "root/nix/store/lll-libdrm/share/libdrm/amdgpu.ids",
+            b"73BF, C1, AMD\n",
+            0o444,
+        );
+        let libdrm = t.elf(
+            "root/nix/store/lll-libdrm/lib/libdrm_amdgpu.so.1",
+            Synth::native().soname("libdrm_amdgpu.so.1"),
+        );
+        let radv = t.elf(
+            "root/nix/store/mmm-mesa/lib/libvulkan_radeon.so",
+            Synth::native()
+                .soname("libvulkan_radeon.so")
+                .needs(&["libdrm_amdgpu.so.1"])
+                .runpath("/nix/store/lll-libdrm/lib"),
+        );
+        let store_icd = t.file(
+            "root/nix/store/mmm-mesa/share/vulkan/icd.d/radeon_icd.x86_64.json",
+            br#"{"ICD":{"library_path":"/nix/store/mmm-mesa/lib/libvulkan_radeon.so"}}"#,
+            0o444,
+        );
+        t.link("root/etc/vulkan/icd.d/radeon_icd.x86_64.json", &store_icd);
+
+        let program = t.elf("app/bin/ba-daemon", Synth::native());
+        let roots = [Root::new(&program, "/app/bin/ba-daemon")];
+
+        // Works even when `/run/opengl-driver` does not exist at all.
+        let plan = RuntimePlan::resolve(&host, &roots, None, Device::Hip).unwrap();
+        assert_eq!(
+            plan.file_binds,
+            binds(&[
+                ("/etc/vulkan/icd.d/radeon_icd.x86_64.json", &store_icd),
+                ("/nix/store/lll-libdrm/lib/libdrm_amdgpu.so.1", &libdrm),
+                ("/nix/store/lll-libdrm/share/libdrm/amdgpu.ids", &amdgpu_ids),
+                ("/nix/store/mmm-mesa/lib/libvulkan_radeon.so", &radv),
+                (AMDGPU_IDS, &amdgpu_ids),
+            ])
+        );
+
+        // When `/run/opengl-driver` also exists, the host `/etc/vulkan/icd.d`
+        // manifest still takes precedence instead of being suppressed.
+        t.file(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/radeon_icd.x86_64.json",
+            br#"{"ICD":{"library_path":"/nix/store/other/lib/libvulkan_radeon.so"}}"#,
+            0o444,
+        );
+        t.link(
+            "root/run/opengl-driver",
+            t.path("root/nix/store/ddd-graphics-drivers"),
+        );
+        let plan = RuntimePlan::resolve(&host, &roots, None, Device::Hip).unwrap();
+        assert_eq!(
+            plan.file_binds
+                .get(Path::new("/etc/vulkan/icd.d/radeon_icd.x86_64.json")),
+            Some(&store_icd)
+        );
+        assert_eq!(
+            plan.file_binds
+                .get(Path::new("/nix/store/mmm-mesa/lib/libvulkan_radeon.so")),
+            Some(&radv)
+        );
+    }
+
+    #[test]
+    fn driver_dependencies_do_not_displace_startup_or_other_drivers() {
+        let t = Tree::new();
+        let host = t.host();
+
+        // Startup depth-2 dependency on `libzstd.so.1` from prefix A.
+        let startup_zstd = t.elf(
+            "root/nix/store/aaa-zstd/lib/libzstd.so.1",
+            Synth::native().soname("libzstd.so.1"),
+        );
+        let program = t.elf(
+            "app/bin/ba-daemon",
+            Synth::native()
+                .needs(&["libbaku.so"])
+                .runpath("$ORIGIN/../lib"),
+        );
+        let libbaku = t.elf(
+            "app/lib/libbaku.so",
+            Synth::native()
+                .soname("libbaku.so")
+                .needs(&["libappdep.so.1"])
+                .runpath("$ORIGIN"),
+        );
+        t.elf(
+            "app/lib/libappdep.so.1",
+            Synth::native()
+                .soname("libappdep.so.1")
+                .needs(&["libzstd.so.1"])
+                .runpath("/nix/store/aaa-zstd/lib"),
+        );
+
+        // HIP driver needs `libzstd.so.1` (from prefix H) and a driver-only
+        // SONAME `libshared.so.1` (from prefix H).
+        t.elf(
+            "root/nix/store/hhh-zstd/lib/libzstd.so.1",
+            Synth::native().soname("libzstd.so.1"),
+        );
+        let hip_shared = t.elf(
+            "root/nix/store/hhh-shared/lib/libshared.so.1",
+            Synth::native().soname("libshared.so.1"),
+        );
+        let hip = t.elf(
+            "root/nix/store/ccc-clr/lib/libamdhip64.so.7.2",
+            Synth::native()
+                .soname("libamdhip64.so.7")
+                .needs(&["libzstd.so.1", "libshared.so.1"])
+                .runpath("/nix/store/hhh-zstd/lib:/nix/store/hhh-shared/lib"),
+        );
+
+        // Radeon Vulkan ICD needs `libzstd.so.1` (from prefix M, depth 1) and
+        // `libshared.so.1` (from prefix M).
+        t.elf(
+            "root/nix/store/mmm-zstd/lib/libzstd.so.1",
+            Synth::native().soname("libzstd.so.1"),
+        );
+        let mesa_shared = t.elf(
+            "root/nix/store/mmm-shared/lib/libshared.so.1",
+            Synth::native().soname("libshared.so.1"),
+        );
+        let radv = t.elf(
+            "root/nix/store/mmm-mesa/lib/libvulkan_radeon.so",
+            Synth::native()
+                .soname("libvulkan_radeon.so")
+                .needs(&["libzstd.so.1", "libshared.so.1"])
+                .runpath("/nix/store/mmm-zstd/lib:/nix/store/mmm-shared/lib"),
+        );
+        let radeon_icd = t.file(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/radeon_icd.x86_64.json",
+            br#"{"ICD":{"library_path":"/nix/store/mmm-mesa/lib/libvulkan_radeon.so"}}"#,
+            0o444,
+        );
+        t.link(
+            "root/run/opengl-driver",
+            t.path("root/nix/store/ddd-graphics-drivers"),
+        );
+
+        let app = t.path("app/lib");
+        let roots = [
+            Root::new(&program, "/app/bin/ba-daemon"),
+            Root::new(&libbaku, "/app/lib/libbaku.so"),
+            Root::hip(&hip, None),
+        ];
+        let plan = RuntimePlan::resolve(&host, &roots, Some(&app), Device::Hip).unwrap();
+        assert_eq!(
+            plan.file_binds,
+            binds(&[
+                ("/etc/vulkan/icd.d/radeon_icd.x86_64.json", &radeon_icd),
+                ("/nix/store/aaa-zstd/lib/libzstd.so.1", &startup_zstd),
+                ("/nix/store/hhh-shared/lib/libshared.so.1", &hip_shared),
+                ("/nix/store/mmm-mesa/lib/libvulkan_radeon.so", &radv),
+                ("/nix/store/mmm-shared/lib/libshared.so.1", &mesa_shared),
+            ])
+        );
     }
 
     #[test]

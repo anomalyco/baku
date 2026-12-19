@@ -49,6 +49,19 @@ pub fn detect() -> Result<Card> {
 }
 
 impl Card {
+    /// Verified `/opt/rocm*` library directory mounted read-only at
+    /// `/opt/rocm/lib`, matching [`Self::binds`].
+    pub(super) fn rocm_lib_dir(&self) -> Option<&Path> {
+        if !self.from_driver
+            && let Some(parent) = self.runtime.parent()
+            && is_rocm_lib_dir(parent)
+        {
+            Some(parent)
+        } else {
+            None
+        }
+    }
+
     /// Only bubblewrap can supply this restricted view of the GPU.
     pub(super) fn binds(&self) -> Vec<OsString> {
         let minor = self.minor;
@@ -92,11 +105,7 @@ impl Card {
             "/app/hip/libamdhip64.so".into(),
         ]);
         // A driver link authorizes one file, never its package directory.
-        if !self.from_driver
-            && let Some(parent) = runtime.parent()
-            && parent.starts_with("/opt")
-            && runtime_root(parent)
-        {
+        if let Some(parent) = self.rocm_lib_dir() {
             args.extend(["--ro-bind".into(), parent.into(), "/opt/rocm/lib".into()]);
         }
         args
@@ -246,6 +255,10 @@ fn resolve_runtime(mut dir: PathBuf, mut path: PathBuf, uid: u32) -> Result<Path
         anyhow::bail!("missing HIP runtime")
     }
     anyhow::bail!("too many HIP runtime symlinks")
+}
+
+pub(super) fn is_rocm_lib_dir(dir: &Path) -> bool {
+    dir.starts_with("/opt") && runtime_root(dir)
 }
 
 // /opt/rocm often goes through /etc/alternatives. A link must not turn

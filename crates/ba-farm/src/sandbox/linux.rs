@@ -251,7 +251,7 @@ fn build_with_info(
         roots.push(Root::new(&library, "/app/lib/libbaku.so"));
     }
     if let Some(card) = &hip_card {
-        roots.push(Root::new(&card.runtime, "/app/hip/libamdhip64.so"));
+        roots.push(Root::hip(&card.runtime, card.rocm_lib_dir()));
     }
     let plan = RuntimePlan::resolve(&Host::system(), &roots, entry.lib.as_deref(), device)
         .context("resolving the render runtime")?;
