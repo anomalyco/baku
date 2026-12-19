@@ -1418,16 +1418,17 @@ impl<'a> Closure<'a> {
         if let Some(rocm_lib) = self.rocm_lib.clone() {
             let mapped = if let Ok(rest) = dir.strip_prefix(ROCM_LIB) {
                 Some((dir.to_path_buf(), rest))
-            } else if walk_path(&self.host.host(dir), Some(&self.host.trust))
-                .ok()
-                .is_some_and(|walk| walk.path == rocm_lib)
+            } else if place != Place::Exact
+                && walk_path(&self.host.host(dir), Some(&self.host.trust))
+                    .ok()
+                    .is_some_and(|walk| walk.path == rocm_lib)
             {
                 Some((PathBuf::from(ROCM_LIB), Path::new("")))
             } else {
                 None
             };
             if let Some((child_dir, rest)) = mapped {
-                return self.resolve_rocm_library(&rocm_lib, &child_dir, rest, name);
+                return self.resolve_rocm_library(&rocm_lib, &child_dir, rest, name, place);
             }
         }
         if under_any(dir, &SANDBOX_ONLY.map(PathBuf::from)) || !self.host.present(&child)? {
@@ -1544,6 +1545,7 @@ impl<'a> Closure<'a> {
         child_dir: &Path,
         rest: &Path,
         name: &str,
+        place: Place,
     ) -> Result<Option<Found>> {
         let path = rocm_lib.join(rest).join(name);
         match std::fs::metadata(&path) {
@@ -1596,6 +1598,8 @@ impl<'a> Closure<'a> {
                 info,
                 dest: None,
             }))
+        } else if place == Place::Exact {
+            Ok(None)
         } else {
             let host_origin = walk
                 .path
@@ -1619,6 +1623,7 @@ impl<'a> Closure<'a> {
         dest: &Path,
         chain: &[(PathBuf, Place)],
         optional_library: bool,
+        require_in_place: bool,
     ) -> Result<()> {
         let manifest = self.host.verify(source, Want::File)?;
         self.insert_bind(dest, &manifest.path)?;
@@ -1655,7 +1660,7 @@ impl<'a> Closure<'a> {
         let verified = self.host.verify(&library, Want::File)?;
         let info = self.parse(&verified.path)?;
         let lib_dest = self.place(&library, file);
-        if lib_dest != library {
+        if require_in_place && lib_dest != library {
             bail!(
                 "Vulkan ICD {} library_path {} cannot be bound in place inside the sandbox",
                 manifest.path.display(),
@@ -1663,11 +1668,14 @@ impl<'a> Closure<'a> {
             );
         }
         let origin = lib_dest.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let host_origin = (origin == Path::new(SYSLIB))
+            .then(|| library.parent().map(Path::to_path_buf))
+            .flatten();
         self.accept(
             Found {
                 host: verified.path,
                 origin,
-                host_origin: None,
+                host_origin,
                 info,
                 dest: Some(lib_dest),
             },
@@ -1695,7 +1703,7 @@ impl<'a> Closure<'a> {
             if self.host.present(&dest)? || !self.host.present(&source)? {
                 continue;
             }
-            self.bind_vulkan_icd(&source, &dest, chain, true)?;
+            self.bind_vulkan_icd(&source, &dest, chain, true, false)?;
         }
         let driver_lib = driver.join("lib");
         let mut optix_dir = None;
@@ -1804,7 +1812,7 @@ impl<'a> Closure<'a> {
             };
             if let Some(source) = source {
                 self.walk_dlopen(startup_loaded, startup_seen, all_seen, |this| {
-                    this.bind_vulkan_icd(&source, &dest, chain, false)
+                    this.bind_vulkan_icd(&source, &dest, chain, false, true)
                 })?;
             }
         }
@@ -2962,6 +2970,52 @@ mod tests {
                 .chain(cuda_plan.file_binds.keys())
                 .all(|dest| !dest.starts_with("/run") && !dest.to_string_lossy().contains("hip"))
         );
+
+        // An NVIDIA ICD referencing `/run/opengl-driver/lib/libGLX_nvidia.so.0`
+        // relocates to `/app/syslib` and preserves `$ORIGIN` host origin.
+        let driver_glsi = t.elf(
+            &format!("{lib}/libnvidia-glsi.so.580.196.07"),
+            Synth::native().soname("libnvidia-glsi.so.580.196.07"),
+        );
+        let driver_glx = t.elf(
+            &format!("{lib}/libGLX_nvidia.so.0"),
+            Synth::native()
+                .soname("libGLX_nvidia.so.0")
+                .needs(&["libnvidia-glsi.so.580.196.07"])
+                .runpath("$ORIGIN"),
+        );
+        t.chmod(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/nvidia_icd.x86_64.json",
+            0o644,
+        );
+        std::fs::write(
+            &icd,
+            br#"{"ICD":{"library_path":"/run/opengl-driver/lib/libGLX_nvidia.so.0"}}"#,
+        )
+        .unwrap();
+        t.chmod(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/nvidia_icd.x86_64.json",
+            0o444,
+        );
+        let relocated_cuda = RuntimePlan::resolve(&host, &roots, None, Device::Cuda).unwrap();
+        assert_eq!(
+            relocated_cuda
+                .file_binds
+                .get(Path::new("/app/syslib/libGLX_nvidia.so.0")),
+            Some(&driver_glx)
+        );
+        assert_eq!(
+            relocated_cuda
+                .file_binds
+                .get(Path::new("/app/syslib/libnvidia-glsi.so.580.196.07")),
+            Some(&driver_glsi)
+        );
+        assert!(
+            relocated_cuda
+                .file_binds
+                .keys()
+                .all(|dest| !dest.starts_with("/run"))
+        );
     }
 
     #[test]
@@ -3230,7 +3284,7 @@ mod tests {
 
         // FHS ROCm `/opt/rocm-7.2/lib` mounted at `/opt/rocm/lib` resolves
         // verified siblings without failing or double-binding.
-        t.elf(
+        let rocm_hsa = t.elf(
             "root/opt/rocm-7.2/lib/libhsa-runtime64.so.1.14.0",
             Synth::native().soname("libhsa-runtime64.so.1"),
         );
@@ -3279,6 +3333,26 @@ mod tests {
         ];
         let plan = RuntimePlan::resolve(&host, &rpath_roots, None, Device::Hip).unwrap();
         assert!(plan.file_binds.is_empty(), "{:?}", plan.file_binds);
+        assert!(!plan.use_syslib);
+
+        // An explicit absolute `DT_NEEDED` under `/opt/rocm-7.2/lib` respects
+        // `Place::Exact` and binds the exact verified path rather than treating
+        // `/opt/rocm/lib` as covering `/opt/rocm-7.2/lib`.
+        let rocm_hip_exact = t.elf(
+            "root/opt/rocm-7.2/lib/libamdhip64-exact.so.7.2",
+            Synth::native()
+                .soname("libamdhip64.so.7")
+                .needs(&["/opt/rocm-7.2/lib/libhsa-runtime64.so.1"]),
+        );
+        let exact_roots = [
+            Root::new(&program, "/app/bin/ba-daemon"),
+            Root::hip(&rocm_hip_exact, rocm_hip_exact.parent()),
+        ];
+        let plan = RuntimePlan::resolve(&host, &exact_roots, None, Device::Hip).unwrap();
+        assert_eq!(
+            plan.file_binds,
+            binds(&[("/opt/rocm-7.2/lib/libhsa-runtime64.so.1", &rocm_hsa)])
+        );
         assert!(!plan.use_syslib);
 
         // Untrusted sibling inside `/opt/rocm-7.2/lib` still fails closed.
