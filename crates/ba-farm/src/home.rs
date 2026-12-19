@@ -623,15 +623,18 @@ impl Home {
                     biased;
                     _=cancelled.cancelled()=>true,
                     res=self.offer(link,&mut offer)=>{
-                        if let Err(err) = res {
+                        if cancelled.is_cancelled() {
+                            true
+                        } else if let Err(err) = res {
                             if err.is::<crate::transfer::RelayBudget>() {
                                 // Fence the partially consumed credit exchange and
                                 // keep this lane from retrying the same run.
                                 self.release(&offer, Reason::RelayBudget);
                             }
                             return Err(err);
+                        } else {
+                            false
                         }
-                        false
                     }
                 };
                 if stopped {
@@ -1614,23 +1617,30 @@ impl Home {
                 }
             }
         }
+        let can_pipeline = link.conn.alpn() == crate::wire::METERED_ALPN && o.slices.is_none();
+        let mut prefetched: Option<Lease> = None;
         loop {
-            let lease = match reserved.take() {
-                Some(lease) => lease,
-                None => match self.take(o)? {
-                    Some(lease) => lease,
-                    None => return Ok(()),
+            let (lease, already_sent) = match reserved.take() {
+                Some(lease) => (lease, false),
+                None => match prefetched.take() {
+                    Some(lease) => (lease, true),
+                    None => match self.take(o)? {
+                        Some(lease) => (lease, false),
+                        None => return Ok(()),
+                    },
                 },
             };
-            link.send(Message::Lease {
-                run,
-                offer,
-                lane: 0,
-                attempt: lease.attempt,
-                units: lease.units.clone(),
-                ttl_ms: LEASE_MS,
-            })
-            .await?;
+            if !already_sent {
+                link.send(Message::Lease {
+                    run,
+                    offer,
+                    lane: 0,
+                    attempt: lease.attempt,
+                    units: lease.units.clone(),
+                    ttl_ms: LEASE_MS,
+                })
+                .await?;
+            }
             let started = timeout(Duration::from_secs(15), link.recv()).await??.1;
             match started {
                 Message::Started { attempt, profile }
@@ -1643,21 +1653,58 @@ impl Home {
                 }
                 _ => bail!("expected start"),
             }
-            for unit in &lease.units {
-                if !self
-                    .receive_frame(link, o, lease.attempt, *unit, &mut traffic)
-                    .await?
+            for (idx, unit) in lease.units.iter().enumerate() {
+                // Bounded 1-deep lease lookahead: when the worker is on the
+                // final unit of its active lease, issue the next lease while
+                // the GPU is still rendering so chunk transitions have < 1 ms bubble.
+                if can_pipeline
+                    && prefetched.is_none()
+                    && idx + 1 == lease.units.len()
+                    && let Some(next_lease) = self.take_prefetch(o)?
                 {
+                    link.send(Message::Lease {
+                        run,
+                        offer,
+                        lane: 0,
+                        attempt: next_lease.attempt,
+                        units: next_lease.units.clone(),
+                        ttl_ms: LEASE_MS,
+                    })
+                    .await?;
+                    prefetched = Some(next_lease);
+                }
+                let ok = self
+                    .receive_frame(
+                        link,
+                        o,
+                        lease.attempt,
+                        *unit,
+                        &mut traffic,
+                        prefetched.as_ref().map(|l| l.attempt),
+                    )
+                    .await?;
+                if !ok {
                     return Ok(());
+                }
+                if let Some(p) = self
+                    .lock()
+                    .peers
+                    .get_mut(&o.peer)
+                    .filter(|p| p.owner == o.owner)
+                    && let Some(pos) = p.leased.iter().position(|&fr| fr == unit.frame)
+                {
+                    p.leased.remove(pos);
                 }
             }
             let mut s = self.lock();
-            if let Some(p) = s.peers.get_mut(&o.peer).filter(|p| p.owner == o.owner) {
-                p.leased.clear();
-            }
-            // A new offer gives another waiting run an opportunity.
-            if s.order.len() > 1 || o.slices.is_some() {
-                return Ok(());
+            if prefetched.is_none() {
+                if let Some(p) = s.peers.get_mut(&o.peer).filter(|p| p.owner == o.owner) {
+                    p.leased.clear();
+                }
+                // A new offer gives another waiting run an opportunity.
+                if s.order.len() > 1 || o.slices.is_some() {
+                    return Ok(());
+                }
             }
         }
     }
@@ -1682,6 +1729,47 @@ impl Home {
             let p = s.peers.get_mut(&o.peer).context("peer gone")?;
             p.leased = l.units.iter().map(|u| u.frame).collect();
             p.state = if probing { "calibrating" } else { "rendering" };
+        }
+        Ok(lease)
+    }
+
+    fn take_prefetch(&self, o: &Offer) -> Result<Option<Lease>> {
+        if self.is_upgrading() || o.slices.is_some() {
+            return Ok(None);
+        }
+        let mut s = self.lock();
+        if s.order.len() > 1 || !s.runs.contains_key(&o.scope.run) {
+            return Ok(None);
+        }
+        self.authorize(&s, o)?;
+        let run_ref = &s.runs[&o.scope.run];
+        if run_ref.probing(o.owner) {
+            return Ok(None);
+        }
+        let other_idle = s
+            .peers
+            .iter()
+            .filter(|(id, p)| {
+                **id != o.peer && p.state == "idle" && self.allowed(&s, **id, p.owner, run_ref)
+            })
+            .count();
+        if !run_ref.scheduler.can_prefetch(o.owner, other_idle) {
+            return Ok(None);
+        }
+        let lanes = run_ref.lanes(&s);
+        let r = s.runs.get_mut(&o.scope.run).context("run closed")?;
+        let lease = r.pull(
+            o.owner,
+            o.bundle.manifest.recipe.device,
+            o.calibrate,
+            lanes,
+            self.now(),
+        )?;
+        if let Some(l) = &lease {
+            let p = s.peers.get_mut(&o.peer).context("peer gone")?;
+            for u in &l.units {
+                p.leased.push(u.frame);
+            }
         }
         Ok(lease)
     }
@@ -1979,6 +2067,7 @@ impl Home {
         attempt: Id,
         unit: Unit,
         traffic: &mut Traffic,
+        prefetched_attempt: Option<Id>,
     ) -> Result<bool> {
         let until = tokio::time::Instant::now() + Duration::from_secs(600);
         let mut beat = tokio::time::interval(BEAT);
@@ -1988,6 +2077,10 @@ impl Home {
                 _=beat.tick()=>{
                     self.renew(o, attempt)?;
                     link.send(Message::Renew{attempt,ttl_ms:LEASE_MS}).await?;
+                    if let Some(pa) = prefetched_attempt {
+                        self.renew(o, pa)?;
+                        link.send(Message::Renew{attempt: pa, ttl_ms: LEASE_MS}).await?;
+                    }
                 }
                 msg=link.recv()=>match msg?.1 {
                     Message::Yield{attempt:a,reason}|Message::Failed{attempt:a,reason} if a==attempt=>{
@@ -2078,13 +2171,39 @@ impl Home {
             );
             let mut download = self.track(o.owner, "frame_download", len);
             let mut image = Vec::with_capacity(len as usize);
-            for (i, chunk) in manifest.chunks.iter().enumerate() {
+            let out_window = if link.conn.alpn() == crate::wire::METERED_ALPN {
+                crate::transfer::INPUT_WINDOW
+            } else {
+                1
+            };
+            let mut start = 0usize;
+            while start < manifest.chunks.len() {
                 self.renew(o, attempt)?;
-                let data = traffic
-                    .receive_result(link, scope, i as u32, Expected::Chunk(*chunk))
-                    .await?;
-                download.advance(data.len() as u64);
-                image.extend_from_slice(&data);
+                if let Some(pa) = prefetched_attempt {
+                    let _ = self.renew(o, pa);
+                }
+                let end = (start + out_window).min(manifest.chunks.len());
+                if end - start == 1 {
+                    let data = traffic
+                        .receive_result(link, scope, start as u32, Expected::Chunk(manifest.chunks[start]))
+                        .await?;
+                    download.advance(data.len() as u64);
+                    image.extend_from_slice(&data);
+                } else {
+                    let parts = traffic
+                        .receive_result_chunks(
+                            link,
+                            scope,
+                            start as u32,
+                            &manifest.chunks[start..end],
+                        )
+                        .await?;
+                    for data in parts {
+                        download.advance(data.len() as u64);
+                        image.extend_from_slice(&data);
+                    }
+                }
+                start = end;
             }
             tokio::task::spawn_blocking(move || {
                 manifest.verify(&image)?;
@@ -2092,15 +2211,43 @@ impl Home {
             })
             .await?
         };
+        let send_wire_renew = link.conn.alpn() == crate::wire::METERED_ALPN;
         let image = transfer_with_renewal(
             transfer,
-            || self.renew(o, attempt),
+            || {
+                self.renew(o, attempt)?;
+                if send_wire_renew {
+                    link.try_renew(attempt);
+                }
+                if let Some(pa) = prefetched_attempt {
+                    let _ = self.renew(o, pa);
+                    if send_wire_renew {
+                        link.try_renew(pa);
+                    }
+                }
+                Ok(())
+            },
             Duration::from_secs(600),
         )
         .await?;
-        let digest = self
-            .commit(run, o.owner, attempt, unit, image, timing_ms)
-            .await?;
+        let digest = transfer_with_renewal(
+            self.commit(run, o.owner, attempt, unit, image, timing_ms),
+            || {
+                let _ = self.renew(o, attempt);
+                if send_wire_renew {
+                    link.try_renew(attempt);
+                }
+                if let Some(pa) = prefetched_attempt {
+                    let _ = self.renew(o, pa);
+                    if send_wire_renew {
+                        link.try_renew(pa);
+                    }
+                }
+                Ok(())
+            },
+            Duration::from_secs(600),
+        )
+        .await?;
         if let Some(r) = self.lock().runs.get_mut(&run) {
             r.output += traffic.output - before;
         }

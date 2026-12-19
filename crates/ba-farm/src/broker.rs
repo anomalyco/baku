@@ -717,6 +717,10 @@ impl Home {
         Some(Upload(self))
     }
 
+    pub(crate) fn is_upgrading(&self) -> bool {
+        (self.0.upgrading)()
+    }
+
     pub fn upgrade_ready(&self) -> bool {
         let state = self.lock();
         (self.0.upgrading)() && state.uploads == 0 && state.runs.is_empty()

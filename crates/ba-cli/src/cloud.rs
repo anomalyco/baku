@@ -15,10 +15,11 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::OnceLock};
 
 const HELP: &str = "\
-ba farm provider list | show NAME | rm NAME | preset NAME PRESET FILE
+ba farm provider list | show NAME | rm NAME | preset NAME PRESET [FILE] [--volume-id ID --volume-mount PATH]
 ba farm provider add NAME (--builtin runpod|shadeform|huggingface | --file FILE --origin HTTPS_ORIGIN)
   --api-key-env BAKU_NAME_API_KEY --image REGISTRY/IMAGE@sha256:DIGEST
   --funding-project PROJECT --funding-cap-usd USD --sandbox-ready [--namespace NAME]
+  [--volume-id ID --volume-mount PATH]
   [--max-instances N --max-usd-per-hour USD --max-total-usd USD --idle-shutdown-s S --max-lifetime-s S]
 ba farm up --provider NAME --preset PRESET --count N [--keep-warm 10m] [--max-usd USD] [--dry-run]
 ba farm status|reconcile|down --provider NAME
@@ -90,6 +91,10 @@ struct Preset {
     #[serde(default)]
     cloud: String,
     max_usd_per_hour: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    volume_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    volume_mount: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

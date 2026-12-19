@@ -347,7 +347,19 @@ fn add(g: &Globals, dir: &Path, name: &str, mut f: Flags) -> Result<Value> {
     if let Some(v) = f.take("--max-lifetime-s") {
         limits.max_lifetime_s = v.parse()?
     }
+    let volume_id = f.take("--volume-id");
+    let volume_mount = f.take("--volume-mount");
     f.finish()?;
+    if volume_id.is_some() || volume_mount.is_some() {
+        for preset in config.presets.values_mut() {
+            if let Some(id) = &volume_id {
+                preset.volume_id = id.clone();
+            }
+            if let Some(mount) = &volume_mount {
+                preset.volume_mount = mount.clone();
+            }
+        }
+    }
     config.validate()?;
     let credential = key(&config.api_key_env)?;
     let fingerprint = fingerprint(credential);
@@ -397,10 +409,28 @@ pub(super) fn manage(g: &Globals, args: &[String]) -> Result<Value> {
             durable::remove_file(&path(&dir, name)?)?;
             Ok(json!({"removed":name}))
         }
-        [op, name, preset, file] if op == "preset" => {
+        [op, name, preset, rest @ ..] if op == "preset" && !rest.is_empty() => {
             let (mut reg, store) = load(g, &dir, name)?;
             ensure!(store.ledger.instances.is_empty(), "run ba farm down first");
-            let machine: Preset = read(Path::new(file))?;
+            let (mut machine, flag_args) = if !rest[0].starts_with("--") {
+                (read::<Preset>(Path::new(&rest[0]))?, &rest[1..])
+            } else {
+                let existing = reg
+                    .config
+                    .presets
+                    .get(preset)
+                    .cloned()
+                    .context("unknown preset; supply a preset JSON file to create one")?;
+                (existing, rest)
+            };
+            let (mut f, _) = Flags::split(flag_args, false)?;
+            if let Some(v) = f.take("--volume-id") {
+                machine.volume_id = v;
+            }
+            if let Some(v) = f.take("--volume-mount") {
+                machine.volume_mount = v;
+            }
+            f.finish()?;
             reg.config.presets.insert(preset.clone(), machine);
             reg.config.validate()?;
             save(&path(&dir, name)?, reg)?;

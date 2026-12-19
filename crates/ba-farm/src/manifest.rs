@@ -64,7 +64,7 @@ fn blake3_of(data: &[u8]) -> Hash {
 }
 
 /// One ordered leaf of a manifest: its length and both digests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, std::hash::Hash, Serialize, Deserialize)]
 pub struct Chunk {
     /// Byte length of this chunk.
     pub len: u32,
@@ -156,6 +156,29 @@ impl Manifest {
         m.structure()?;
         m.index();
         Ok(m)
+    }
+
+    /// Freeze returned output image bytes using maximal `CHUNK_SIZE` (4 MiB)
+    /// leaves so a 3–4 MiB PNG crosses the wire in one leaf instead of ~100
+    /// 32 KiB leaves. Uses canonical `SLICED` framing already accepted by
+    /// [`Manifest::decode`] and [`Manifest::verify`].
+    pub fn from_output_bytes(data: &[u8], recipe: Recipe) -> Result<Self> {
+        if data.is_empty() {
+            bail!("cannot describe an empty payload");
+        }
+        if data.len() as u64 > MAX_DATA {
+            bail!("payload is {} bytes (max {MAX_DATA})", data.len());
+        }
+        if recipe.dimensions().is_none() {
+            bail!("recipe is not renderable");
+        }
+        let chunks: Vec<Chunk> = data.chunks(CHUNK_SIZE as usize).map(Chunk::new).collect();
+        let digest = if chunks.len() == 1 {
+            chunks[0].sha256
+        } else {
+            sha256(data)
+        };
+        Self::projected(chunks, data.len() as u64, digest, recipe, false)
     }
 
     /// Freeze exactly these bytes for this recipe.

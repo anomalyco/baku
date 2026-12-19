@@ -6,6 +6,8 @@ mod child;
 mod ipc;
 mod launcher;
 mod linked;
+#[cfg(target_os = "linux")]
+mod linux_pool;
 #[cfg(target_os = "macos")]
 mod metal;
 #[cfg(all(test, target_os = "linux", feature = "script"))]
@@ -502,6 +504,8 @@ fn worker_launcher(
     Ok(launcher::Launcher {
         #[cfg(target_os = "linux")]
         isolation: Default::default(),
+        #[cfg(target_os = "linux")]
+        linux_pool: Default::default(),
         #[cfg(target_os = "macos")]
         pool: Default::default(),
         exe: std::env::current_exe()?.canonicalize()?,

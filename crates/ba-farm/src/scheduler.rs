@@ -532,6 +532,30 @@ impl Scheduler {
         self.slots.len()
     }
 
+    /// Number of active lease attempts currently held by `owner`.
+    pub fn active_attempts(&self, owner: Owner) -> usize {
+        self.live
+            .values()
+            .filter(|live| live.owner == owner && !live.units.is_empty())
+            .count()
+    }
+
+    /// True once `owner`'s peer has committed at least one frame in this run.
+    pub fn is_warm(&self, owner: Owner) -> bool {
+        self.lanes.contains_key(&owner.peer)
+    }
+
+    /// Bounded 1-deep lookahead prefetch eligibility for a healthy warm lane:
+    /// never queues more than one lookahead attempt (`active_attempts < 2`)
+    /// and never starves other currently idle remote lanes on the tail.
+    pub fn can_prefetch(&self, owner: Owner, other_idle_lanes: usize) -> bool {
+        !self.cancelled
+            && self.can_delegate()
+            && self.active_attempts(owner) < 2
+            && self.is_warm(owner)
+            && self.queue.len() > other_idle_lanes
+    }
+
     /// Units presently leased to `owner`, ascending.
     pub fn held_by(&self, owner: Owner) -> Vec<u32> {
         let mut out: Vec<u32> = self

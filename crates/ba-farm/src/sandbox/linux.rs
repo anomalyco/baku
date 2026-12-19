@@ -40,9 +40,22 @@ const BWRAP: &str = "/usr/bin/bwrap";
 /// Descriptor number the seccomp program is duplicated to in the child.
 const SECCOMP_CHILD_FD: RawFd = 900;
 
+/// Descriptor number used for bubblewrap's `--info-fd` when launching a warm
+/// render child so stdout (fd 1) remains open as the child's reply pipe.
+const INFO_CHILD_FD: RawFd = 901;
+
 /// Path used to reopen the seccomp program with a private file offset in each
 /// child. Must name [`SECCOMP_CHILD_FD`].
 const SECCOMP_CHILD_PATH: &std::ffi::CStr = c"/proc/self/fd/900";
+
+/// A prepared warm Linux render command. Drop `info_write` immediately after
+/// spawning `command` so reading `info_read` observes EOF once bubblewrap
+/// finishes emitting its `--info-fd` JSON header.
+pub struct WarmCommand {
+    pub command: Command,
+    pub info_read: Option<std::io::PipeReader>,
+    pub info_write: Option<std::io::PipeWriter>,
+}
 
 /// Backstop for any single file the child writes (the frame cap is separate).
 const FILE_SIZE_LIMIT: u64 = super::MAX_OUTPUT_BYTES;
@@ -146,7 +159,7 @@ fn probe() -> Result<Probe> {
         .stderr(Stdio::piped());
     // SAFETY: the hook only makes async-signal-safe libc calls.
     unsafe {
-        command.pre_exec(move || child_setup(filter_fd));
+        command.pre_exec(move || child_setup(filter_fd, None));
     }
     let output = command
         .output()
@@ -213,13 +226,33 @@ struct Entry {
 }
 
 fn build(entry: &Entry, output: &Path, device: Device, linked: bool) -> Result<Command> {
+    Ok(build_with_info(entry, output, device, linked, false)?.command)
+}
+
+fn build_with_info(
+    entry: &Entry,
+    output: &Path,
+    device: Device,
+    linked: bool,
+    separate_info: bool,
+) -> Result<WarmCommand> {
     let filter_fd = seccomp_fd()?;
     let mut args = base_args()?;
+    let (info_read, info_write) = if separate_info {
+        let (r, w) = std::io::pipe()?;
+        (Some(r), Some(w))
+    } else {
+        (None, None)
+    };
+    let info_raw = info_write.as_ref().map(|w| w.as_raw_fd());
     // Retain bubblewrap's namespace reaper: if the launcher is killed it
     // tears down the whole process tree. It reports its host PID to the
     // trusted admission helper before the renderer receives its recipe.
-    for value in ["--info-fd", "1"] {
-        arg(&mut args, value);
+    arg(&mut args, "--info-fd");
+    if separate_info {
+        args.push(OsString::from(INFO_CHILD_FD.to_string()));
+    } else {
+        arg(&mut args, "1");
     }
     #[cfg(test)]
     if entry.lib.is_none() {
@@ -313,9 +346,13 @@ fn build(entry: &Entry, output: &Path, device: Device, linked: bool) -> Result<C
         .stderr(Stdio::piped());
     // SAFETY: the hook only makes async-signal-safe libc calls.
     unsafe {
-        command.pre_exec(move || child_setup(filter_fd));
+        command.pre_exec(move || child_setup(filter_fd, info_raw));
     }
-    Ok(command)
+    Ok(WarmCommand {
+        command,
+        info_read,
+        info_write,
+    })
 }
 
 /// Fixed arguments shared by every sandbox: namespaces, runtime root, private
@@ -707,12 +744,37 @@ fn create_seccomp() -> Result<File> {
 /// Hook run in the child (bubblewrap) before `exec`: hand the seccomp program
 /// to a stable descriptor, ask the kernel to kill the launcher if the broker
 /// dies, drop the umask and apply hard resource limits.
-fn child_setup(filter_fd: RawFd) -> io::Result<()> {
-    // SAFETY: async-signal-safe libc calls on an already-open descriptor.
+/// Install `filter_fd` onto `SECCOMP_CHILD_FD` (900) and optional `info_fd`
+/// onto `INFO_CHILD_FD` (901) without any possibility of FD 900/901 swap
+/// clobbering, by duplicating both sources above `INFO_CHILD_FD` first.
+fn stage_reserved_fds(filter_fd: RawFd, info_fd: Option<RawFd>) -> io::Result<()> {
+    // SAFETY: async-signal-safe libc calls on already-open descriptors.
     unsafe {
-        if filter_fd != SECCOMP_CHILD_FD && libc::dup2(filter_fd, SECCOMP_CHILD_FD) < 0 {
+        let temp_filter = libc::fcntl(filter_fd, libc::F_DUPFD_CLOEXEC, INFO_CHILD_FD + 1);
+        if temp_filter < 0 {
             return Err(io::Error::last_os_error());
         }
+        let temp_info = match info_fd {
+            Some(fd) => {
+                let duped = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, INFO_CHILD_FD + 1);
+                if duped < 0 {
+                    let err = io::Error::last_os_error();
+                    libc::close(temp_filter);
+                    return Err(err);
+                }
+                Some(duped)
+            }
+            None => None,
+        };
+        if libc::dup2(temp_filter, SECCOMP_CHILD_FD) < 0 {
+            let err = io::Error::last_os_error();
+            libc::close(temp_filter);
+            if let Some(fd) = temp_info {
+                libc::close(fd);
+            }
+            return Err(err);
+        }
+        libc::close(temp_filter);
         // Reopen through /proc so every child owns a private file offset: the
         // program is read exactly once per launcher and concurrent spawns can
         // never race on a shared descriptor position.
@@ -722,24 +784,63 @@ fn child_setup(filter_fd: RawFd) -> io::Result<()> {
         );
         if fresh >= 0 {
             if libc::dup2(fresh, SECCOMP_CHILD_FD) < 0 {
+                let err = io::Error::last_os_error();
                 libc::close(fresh);
-                return Err(io::Error::last_os_error());
+                if let Some(fd) = temp_info {
+                    libc::close(fd);
+                }
+                return Err(err);
             }
             libc::close(fresh);
         } else if libc::lseek(SECCOMP_CHILD_FD, 0, libc::SEEK_SET) < 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            if let Some(fd) = temp_info {
+                libc::close(fd);
+            }
+            return Err(err);
         }
         if libc::fcntl(SECCOMP_CHILD_FD, libc::F_SETFD, 0) < 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            if let Some(fd) = temp_info {
+                libc::close(fd);
+            }
+            return Err(err);
+        }
+        if let Some(fd) = temp_info {
+            let rc = libc::dup2(fd, INFO_CHILD_FD);
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            if rc < 0 {
+                return Err(err);
+            }
+            if libc::fcntl(INFO_CHILD_FD, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
     }
+    Ok(())
+}
+
+fn child_setup(filter_fd: RawFd, info_fd: Option<RawFd>) -> io::Result<()> {
+    stage_reserved_fds(filter_fd, info_fd)?;
     apply_limits()?;
-    // Nothing but stdio and the seccomp program may cross the boundary.
-    // SAFETY: descriptor numbers only; bubblewrap closes the seccomp fd itself.
+    // Nothing but stdio, the seccomp fd (900) and optional info fd (901) may
+    // cross into bubblewrap; bubblewrap closes 900 and 901 itself before exec.
+    // SAFETY: descriptor numbers only.
     unsafe {
-        let keep = SECCOMP_CHILD_FD as libc::c_long;
-        let below = libc::syscall(libc::SYS_close_range, 3 as libc::c_long, keep - 1, 0);
-        let above = libc::syscall(libc::SYS_close_range, keep + 1, u32::MAX as libc::c_long, 0);
+        let low_keep = SECCOMP_CHILD_FD as libc::c_long;
+        let high_keep = if info_fd.is_some() {
+            INFO_CHILD_FD as libc::c_long
+        } else {
+            SECCOMP_CHILD_FD as libc::c_long
+        };
+        let below = libc::syscall(libc::SYS_close_range, 3 as libc::c_long, low_keep - 1, 0);
+        let above = libc::syscall(
+            libc::SYS_close_range,
+            high_keep + 1,
+            u32::MAX as libc::c_long,
+            0,
+        );
         if below != 0 || above != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1806,5 +1907,35 @@ mod tests {
             }
         }
         found
+    }
+
+    #[test]
+    fn stage_reserved_fds_handles_swapped_and_aligned_descriptors() {
+        use std::io::{Read, Write};
+        let mut filter_tmp = tempfile::tempfile().unwrap();
+        filter_tmp.write_all(b"seccomp-bytes").unwrap();
+        let (mut info_r, mut info_w) = std::io::pipe().unwrap();
+        info_w.write_all(b"info-bytes").unwrap();
+        // Test 1: swapped collision (filter on 901, info on 900).
+        // SAFETY: duplicating test fds onto reserved slots inside this unit test.
+        unsafe {
+            assert!(libc::dup2(filter_tmp.as_raw_fd(), INFO_CHILD_FD) >= 0);
+            assert!(libc::dup2(info_w.as_raw_fd(), SECCOMP_CHILD_FD) >= 0);
+        }
+        stage_reserved_fds(INFO_CHILD_FD, Some(SECCOMP_CHILD_FD)).unwrap();
+        // Test 2: already-aligned descriptors (filter on 900, info on 901).
+        stage_reserved_fds(SECCOMP_CHILD_FD, Some(INFO_CHILD_FD)).unwrap();
+        // SAFETY: wrap the staged fds to verify contents and close them cleanly.
+        let mut staged_filter = unsafe { File::from_raw_fd(SECCOMP_CHILD_FD) };
+        let mut staged_info = unsafe { File::from_raw_fd(INFO_CHILD_FD) };
+        let mut filter_buf = Vec::new();
+        staged_filter.read_to_end(&mut filter_buf).unwrap();
+        assert_eq!(filter_buf, b"seccomp-bytes");
+        staged_info.write_all(b"-more").unwrap();
+        drop(staged_info);
+        drop(info_w);
+        let mut info_buf = Vec::new();
+        info_r.read_to_end(&mut info_buf).unwrap();
+        assert_eq!(info_buf, b"info-bytes-more");
     }
 }

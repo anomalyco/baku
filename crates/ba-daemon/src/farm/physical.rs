@@ -141,6 +141,7 @@ fn sequence(device: Device) -> Result<()> {
     };
     let lane = SingleCard(Arc::new(Mutex::new(Launcher {
         isolation: Default::default(),
+        linux_pool: Default::default(),
         config: cfg,
         device,
         state: path.to_owned(),

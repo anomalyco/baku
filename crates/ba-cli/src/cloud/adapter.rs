@@ -135,6 +135,10 @@ struct Body {
     cloud: Option<String>,
     region: Option<String>,
     disk_gb: Option<String>,
+    #[serde(default)]
+    volume_id: Option<String>,
+    #[serde(default)]
+    volume_mount: Option<String>,
     private_env: PrivateEnv,
     expiry: Expiry,
     budget: Option<Budget>,
@@ -401,7 +405,53 @@ impl Adapter {
                     .is_none_or(|c| c == &p.cloud),
             "preset does not match provider placement or disk policy"
         );
+        if !p.volume_id.is_empty() || !p.volume_mount.is_empty() {
+            ensure!(
+                !p.volume_id.is_empty() && body.volume_id.is_some(),
+                "provider does not support shared volume_id or --volume-id is missing"
+            );
+            ensure!(identifier(&p.volume_id), "invalid shared volume_id");
+            ensure!(
+                valid_volume_mount(&p.volume_mount),
+                "invalid or missing shared volume_mount path"
+            );
+        }
         Ok(())
+    }
+}
+
+/// Strict allowlist of dedicated shared-volume cache mount destinations.
+/// Prevents mounting an untrusted shared volume over verified binaries
+/// (`/opt/baku`), worker state (`/home/baku`), `/tmp`, system dirs, or
+/// sandbox mounts (`/app`, `/in`, `/out`, `/jobs`).
+fn valid_volume_mount(s: &str) -> bool {
+    if !(2..=128).contains(&s.len())
+        || !s.starts_with('/')
+        || s.ends_with('/')
+        || s.contains("//")
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+    {
+        return false;
+    }
+    let segments: Vec<&str> = s.split('/').skip(1).collect();
+    let Some(&first) = segments.first() else {
+        return false;
+    };
+    if !segments
+        .iter()
+        .all(|seg| !seg.is_empty() && !matches!(*seg, "." | ".."))
+    {
+        return false;
+    }
+    match first {
+        // Dedicated single-level or nested volume mount points.
+        "runpod-volume" => true,
+        // Require at least a second path segment under generic mount roots
+        // (e.g. `/workspace/baku-cas`, `/mnt/baku-cas`, `/shared/cas`).
+        "workspace" | "mnt" | "vol" | "volumes" | "cache" | "shared" => segments.len() >= 2,
+        _ => false,
     }
 }
 
@@ -409,12 +459,18 @@ impl Body {
     fn validate(&self) -> Result<()> {
         // Slots describe data, never code. Disjoint destinations are important: writing
         // a scalar over a parent object could erase the deadline or publish the bearer.
+        ensure!(
+            self.volume_mount.is_none() || self.volume_id.is_some(),
+            BAD_BODY
+        );
         let mut paths = vec![self.tag.as_str(), self.image.as_str(), self.gpu.as_str()];
         paths.extend(
             [
                 self.cloud.as_deref(),
                 self.region.as_deref(),
                 self.disk_gb.as_deref(),
+                self.volume_id.as_deref(),
+                self.volume_mount.as_deref(),
             ]
             .into_iter()
             .flatten(),
@@ -548,6 +604,16 @@ impl Body {
         if let Some(p) = &self.disk_gb {
             put(p, json!(preset.disk_gb));
         }
+        if !preset.volume_id.is_empty() {
+            if let Some(p) = &self.volume_id {
+                put(p, json!(preset.volume_id));
+            }
+            if let Some(p) = &self.volume_mount
+                && !preset.volume_mount.is_empty()
+            {
+                put(p, json!(preset.volume_mount));
+            }
+        }
         for (path, value) in &self.constants {
             put(path, value.clone());
         }
@@ -580,10 +646,31 @@ impl Body {
             Some(Budget::MicroUsd(p)) => put(p, json!(amount)),
             None => (),
         }
+        let shared_cache =
+            (!preset.volume_id.is_empty() && !preset.volume_mount.is_empty()).then_some(preset.volume_mount.as_str());
         match &self.private_env {
-            PrivateEnv::Map(p) => put(p, json!({"BAKU_JOIN_TOKEN": launch.token})),
+            PrivateEnv::Map(p) => {
+                if let Some(dir) = shared_cache {
+                    put(
+                        p,
+                        json!({"BAKU_JOIN_TOKEN": launch.token, "BAKU_SHARED_CACHE_DIR": dir}),
+                    );
+                } else {
+                    put(p, json!({"BAKU_JOIN_TOKEN": launch.token}));
+                }
+            }
             PrivateEnv::List(p) => {
-                put(p, json!([{"name":"BAKU_JOIN_TOKEN", "value":launch.token}]))
+                if let Some(dir) = shared_cache {
+                    put(
+                        p,
+                        json!([
+                            {"name":"BAKU_JOIN_TOKEN", "value":launch.token},
+                            {"name":"BAKU_SHARED_CACHE_DIR", "value":dir}
+                        ]),
+                    );
+                } else {
+                    put(p, json!([{"name":"BAKU_JOIN_TOKEN", "value":launch.token}]));
+                }
             }
         }
         Ok(body)
@@ -1289,5 +1376,113 @@ mod tests {
         assert_eq!(a.discovered(&page, "", TAG).unwrap(), ["vm"]);
         page["instances"][0]["shade_cloud"] = json!(false);
         assert!(a.discovered(&page, "", TAG).is_err());
+    }
+
+    #[test]
+    fn shared_volume_pointers_validate_and_render_provider_agnostically() {
+        let (a, mut p) = fixture(RUN);
+        // Without volume configured, body omits volume fields and BAKU_SHARED_CACHE_DIR.
+        let l = launch(&p);
+        let plain = a.create.body.render(&l, l.expires_at - 600).unwrap();
+        assert!(plain.pointer("/networkVolumeId").is_none());
+        assert!(plain.pointer("/volumeMountPath").is_none());
+        assert!(plain.pointer("/env/BAKU_SHARED_CACHE_DIR").is_none());
+
+        // With valid volume_id + volume_mount, body emits both pointers and env var.
+        p.volume_id = "vol_abc-123".into();
+        p.volume_mount = "/workspace/baku-cas".into();
+        a.check_preset(&p, "").unwrap();
+        let l = launch(&p);
+        let body = a.create.body.render(&l, l.expires_at - 600).unwrap();
+        assert_eq!(body.pointer("/networkVolumeId"), Some(&json!("vol_abc-123")));
+        assert_eq!(
+            body.pointer("/volumeMountPath"),
+            Some(&json!("/workspace/baku-cas"))
+        );
+        assert_eq!(
+            body.pointer("/env/BAKU_SHARED_CACHE_DIR"),
+            Some(&json!("/workspace/baku-cas"))
+        );
+
+        // Generic provider with list env and custom pointers also works.
+        let (mut custom_a, mut custom_p) = fixture(SHADE);
+        custom_a.create.body.volume_id = Some("/storage/vol_id".into());
+        custom_a.create.body.volume_mount = Some("/storage/mount_path".into());
+        custom_a.validate().unwrap();
+        custom_p.volume_id = "efs-99".into();
+        custom_p.volume_mount = "/mnt/shared-cas".into();
+        custom_a.check_preset(&custom_p, "").unwrap();
+        let cl = launch(&custom_p);
+        let cbody = custom_a.create.body.render(&cl, cl.expires_at - 600).unwrap();
+        assert_eq!(cbody.pointer("/storage/vol_id"), Some(&json!("efs-99")));
+        assert_eq!(
+            cbody.pointer("/storage/mount_path"),
+            Some(&json!("/mnt/shared-cas"))
+        );
+        let envs = cbody
+            .pointer("/launch_configuration/docker_configuration/envs")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(envs.iter().any(|e| {
+            e["name"] == "BAKU_SHARED_CACHE_DIR" && e["value"] == "/mnt/shared-cas"
+        }));
+
+        // Security rejections: forbidden paths (incl. /opt/baku, /home/baku, /tmp),
+        // bare generic roots, traversal, bad IDs, missing pointers, pointer collisions.
+        for bad_mount in [
+            "",
+            "relative/path",
+            "/",
+            "/workspace",
+            "/mnt",
+            "/opt/baku",
+            "/opt/baku/bin",
+            "/opt/baku/lib",
+            "/home/baku",
+            "/home/baku/.config",
+            "/tmp/cas",
+            "/etc/cas",
+            "/proc/self",
+            "/app/lib",
+            "/in/scene",
+            "/out/frame",
+            "/jobs/scratch",
+            "/workspace/../etc",
+            "/workspace//cas",
+            "/workspace/cas/",
+            "/workspace/cas;rm",
+        ] {
+            let mut bad = p.clone();
+            bad.volume_mount = bad_mount.into();
+            assert!(a.check_preset(&bad, "").is_err(), "accepted {bad_mount}");
+        }
+        // Fixed-mount provider (volume_id without volume_mount pointer) still requires
+        // a valid volume_mount so BAKU_SHARED_CACHE_DIR is never silently dropped.
+        let mut fixed_a = custom_a.clone();
+        fixed_a.create.body.volume_mount = None;
+        fixed_a.validate().unwrap();
+        let mut fixed_bad = custom_p.clone();
+        fixed_bad.volume_mount.clear();
+        assert!(fixed_a.check_preset(&fixed_bad, "").is_err());
+        fixed_a.check_preset(&custom_p, "").unwrap();
+        for bad_id in ["", "../escape", "vol/sub", "vol with space"] {
+            let mut bad = p.clone();
+            bad.volume_id = bad_id.into();
+            assert!(a.check_preset(&bad, "").is_err(), "accepted {bad_id}");
+        }
+        // Provider without volume_id pointer refuses preset volume_id.
+        let (no_vol, mut no_vol_p) = fixture(GATEWAY);
+        no_vol_p.volume_id = "vol-1".into();
+        assert!(no_vol.check_preset(&no_vol_p, "").is_err());
+
+        // Adapter with volume_mount but no volume_id is rejected.
+        let mut bad_a = a.clone();
+        bad_a.create.body.volume_id = None;
+        assert!(bad_a.validate().is_err());
+
+        // Adapter pointing volume_id at a forbidden segment is rejected.
+        let mut bad_ptr = a.clone();
+        bad_ptr.create.body.volume_id = Some("/cmd".into());
+        assert!(bad_ptr.validate().is_err());
     }
 }

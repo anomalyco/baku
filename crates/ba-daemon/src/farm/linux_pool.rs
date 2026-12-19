@@ -1,0 +1,453 @@
+//! One warm contained Linux render child strictly scoped to a single sealed
+//! offer (supports both `bwrap` and direct unprivileged container isolation).
+//!
+//! Zero cross-session or cross-offer reuse: the warm child is killed and
+//! reaped immediately on offer change, `retire()`, cancel, local GPU
+//! pressure, timeout, error, or disconnect. Execution runs inside a detached
+//! supervisor task owning `reaping` and `FarmSlot` so dropping the caller's
+//! future can never orphan a live GPU process or release `FarmSlot` early.
+use super::{child::Task, launcher::Launcher};
+use anyhow::{Context, Result, ensure};
+use ba_farm::{CancellationToken, Device, Recipe, Unit, sandbox, wire::Reason};
+use ba_protocol::BaConfig;
+use ba_supervisor::{Permit, gpu_slot};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::PathBuf,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+};
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Done {
+    pub unit: Unit,
+    pub started_us: u64,
+    pub ended_us: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Pool {
+    lane: Arc<tokio::sync::Mutex<Option<Lane>>>,
+    /// True from the instant this pool acquires a GPU residency `Permit` until
+    /// that `Permit` is dropped, preventing `Launcher::residency_credit()` from
+    /// treating the pool's own held permit as external contention.
+    permit_held: Arc<AtomicBool>,
+}
+
+/// Drops AFTER `Lane.permit` (declaration order) so `permit_held` only clears
+/// once the OS residency permit has actually been released.
+struct PermitFlag(Arc<AtomicBool>);
+
+impl PermitFlag {
+    fn acquire(flag: Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for PermitFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct Lane {
+    child: Child,
+    pid: u32,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    dir: tempfile::TempDir,
+    // Keep `permit` declared before `_permit_flag` so `Permit` drops first.
+    permit: Option<Permit>,
+    _permit_flag: Option<PermitFlag>,
+    scene: Arc<tempfile::TempPath>,
+    recipe: Recipe,
+    direct: bool,
+    frames: u32,
+}
+
+struct Running(Arc<AtomicBool>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct SpawnCtx {
+    exe: PathBuf,
+    isolation: sandbox::linux::Isolation,
+    config: BaConfig,
+    state: PathBuf,
+    demand: fs::File,
+    running: Arc<AtomicBool>,
+    permit_held: Arc<AtomicBool>,
+}
+
+impl SpawnCtx {
+    fn busy_during_render(&self, gpu: bool) -> bool {
+        ba_supervisor::farm::local_priority(&self.demand)
+            || gpu_slot::farm_pressure(&self.config, gpu)
+    }
+}
+
+impl Lane {
+    async fn start(
+        ctx: &SpawnCtx,
+        scene: Arc<tempfile::TempPath>,
+        recipe: Recipe,
+    ) -> Result<Option<Self>> {
+        let cfg = &ctx.config;
+        let gpu = recipe.device != Device::Cpu;
+        let (permit, permit_flag) = if gpu {
+            let prefix = ba_supervisor::gpu_slot_prefix(cfg);
+            let Some(p) = Permit::try_acquire_idle_capacity(cfg.max_gpu_sessions, &prefix)
+                .map_err(anyhow::Error::msg)?
+            else {
+                return Ok(None);
+            };
+            // Mark permit_held immediately before linked::stage / resolve_pid so
+            // 250 ms pressure ticks during startup never self-preempt.
+            (Some(p), Some(PermitFlag::acquire(ctx.permit_held.clone())))
+        } else {
+            (None, None)
+        };
+
+        let dir = super::scratch::create(&ctx.state)?;
+        let output_dir = dir.path().join("out");
+        let direct = ctx.isolation.direct();
+        let input_path = if direct {
+            let dst = dir.path().join("scene.blend");
+            tokio::fs::hard_link(&*scene, &dst).await?;
+            dst
+        } else {
+            scene.to_path_buf()
+        };
+        let lib = blender_sys::loaded_lib_path();
+        let linked = super::linked::stage(&input_path, dir.path()).await?;
+        let warm = ctx.isolation.warm_command(
+            &ctx.exe,
+            lib.parent().context("runtime")?,
+            &input_path,
+            &output_dir,
+            recipe.device,
+            linked,
+        )?;
+        let mut child = Command::from(warm.command)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if cfg!(test) {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
+            .spawn()?;
+        // Close parent's write end of --info-fd immediately after spawn.
+        drop(warm.info_write);
+
+        let stdout = child.stdout.take().context("reply pipe")?;
+        let output = BufReader::new(stdout);
+        let pid = match resolve_pid(&mut child, warm.info_read).await {
+            Ok(pid) => pid,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+        };
+        let input = child.stdin.take().context("input pipe")?;
+
+        Ok(Some(Self {
+            child,
+            pid,
+            input,
+            output,
+            dir,
+            permit,
+            _permit_flag: permit_flag,
+            scene,
+            recipe,
+            direct,
+            frames: 0,
+        }))
+    }
+
+    fn matches(&mut self, scene: &Arc<tempfile::TempPath>, recipe: Recipe, direct: bool) -> bool {
+        Arc::ptr_eq(&self.scene, scene)
+            && self.recipe == recipe
+            && self.direct == direct
+            && self.child.try_wait().ok().flatten().is_none()
+    }
+
+    fn pressure(&self) -> bool {
+        self.permit
+            .as_ref()
+            .is_some_and(|p| p.requested() || p.contended())
+    }
+
+    async fn stop(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+
+    async fn run(
+        &mut self,
+        ctx: &SpawnCtx,
+        task: &Task,
+        stop: CancellationToken,
+    ) -> Result<Option<(Vec<u8>, Done)>> {
+        if stop.is_cancelled() {
+            self.stop().await;
+            return Ok(None);
+        }
+        let out = self.dir.path().join("out");
+        if self.frames > 0 {
+            // Reset the pre-created frame inode in place so the sandboxed child
+            // sees an empty regular file without needing unlink/truncate rights.
+            sandbox::reset_output(&out)?;
+        }
+        let gpu = task.recipe.device != Device::Cpu;
+        let Some(slot) =
+            gpu_slot::farm_try_acquire(&ctx.config, gpu, self.pid).map_err(anyhow::Error::msg)?
+        else {
+            return Ok(None);
+        };
+        let request = ba_protocol::encode_frame(task)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        let pressure = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if self
+                    .permit
+                    .as_ref()
+                    .is_some_and(|p| p.requested() || p.contended())
+                    || ctx.busy_during_render(gpu)
+                {
+                    break;
+                }
+            }
+        };
+        let exchange = async {
+            let transfer = async {
+                self.input.write_all(&request).await?;
+                self.input.flush().await?;
+                let len = self.output.read_u32().await?;
+                ensure!((1..=2048).contains(&len), "bad Linux warm reply");
+                let mut body = vec![0u8; len as usize];
+                self.output.read_exact(&mut body).await?;
+                Ok::<_, anyhow::Error>(body)
+            };
+            let body = match transfer.await {
+                Ok(body) => body,
+                Err(error)
+                    if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+                        )
+                    }) =>
+                {
+                    let code = self.child.wait().await?.code();
+                    return Err(super::child::exit_error(code, false));
+                }
+                Err(error) => return Err(error),
+            };
+            let reply: Done = serde_json::from_slice(&body)?;
+            ensure!(
+                reply.unit == task.unit && reply.ended_us >= reply.started_us,
+                "invalid Linux warm receipt"
+            );
+            Ok::<_, anyhow::Error>(reply)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = stop.cancelled() => Ok(None),
+            _ = pressure => Ok(None),
+            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!(super::child::Failure(Reason::RenderTimeout))),
+            result = exchange => result.map(Some),
+        };
+        if !matches!(result, Ok(Some(_))) {
+            // Always kill and reap BEFORE dropping `slot` (`FarmSlot`)!
+            self.stop().await;
+        }
+        drop(slot);
+        let Some(done) = result? else {
+            return Ok(None);
+        };
+        let png = sandbox::read_output(&out)?;
+        self.frames = self.frames.saturating_add(1);
+        Ok(Some((png, done)))
+    }
+}
+
+/// Read bubblewrap's dedicated `--info-fd 901` JSON pipe and resolve the inner
+/// renderer PID for `gpu_slot` accounting, keeping stdout completely clean as
+/// the child's reply pipe from byte 0.
+async fn resolve_pid(
+    child: &mut Child,
+    info_read: Option<std::io::PipeReader>,
+) -> Result<u32> {
+    let Some(reader) = info_read else {
+        return child.id().context("child exited before admission");
+    };
+    let header = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            reader.take(4096).read_to_end(&mut buf)?;
+            Ok::<_, std::io::Error>(buf)
+        }),
+    )
+    .await???;
+
+    #[derive(Deserialize)]
+    struct Info {
+        #[serde(rename = "child-pid")]
+        pid: u32,
+    }
+    let info: Info = serde_json::from_slice(&header)?;
+    ensure!(info.pid > 1, "invalid child PID");
+    let children = format!("/proc/{0}/task/{0}/children", info.pid);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            ensure!(
+                child.try_wait()?.is_none(),
+                "renderer stopped before admission"
+            );
+            let pids = fs::read_to_string(&children)?;
+            let mut pids = pids.split_ascii_whitespace();
+            if let Some(pid) = pids.next() {
+                let pid = pid.parse::<u32>()?;
+                ensure!(pids.next().is_none() && pid > 1, "ambiguous render process");
+                if fs::read_to_string(format!("/proc/{pid}/comm"))?.trim() == "ba-daemon" {
+                    return Ok(pid);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await?
+}
+
+impl Pool {
+    pub fn holds_permit(&self) -> bool {
+        self.permit_held.load(Ordering::Acquire)
+    }
+
+    pub fn pressure(&self) -> bool {
+        self.lane
+            .try_lock()
+            .is_ok_and(|slot| slot.as_ref().is_some_and(Lane::pressure))
+    }
+
+    pub async fn retire(&self) {
+        let mut slot = self.lane.lock().await;
+        if let Some(mut lane) = slot.take() {
+            lane.stop().await;
+        }
+    }
+
+    pub async fn run(
+        &self,
+        launcher: &Launcher,
+        scene: Arc<tempfile::TempPath>,
+        task: Task,
+        stop: CancellationToken,
+    ) -> Result<Vec<u8>, Reason> {
+        // Dropping this future immediately cancels `stop` while the spawned
+        // supervisor task owns `reaping`, `Lane`, and `FarmSlot` until the
+        // child is killed and reaped.
+        let _cancel = stop.clone().drop_guard();
+        let demand = launcher.demand.try_clone().map_err(|_| Reason::Failed)?;
+        let ctx = SpawnCtx {
+            exe: launcher.exe.clone(),
+            isolation: launcher.isolation,
+            config: launcher.config.clone(),
+            state: launcher.state.clone(),
+            demand,
+            running: launcher.running.clone(),
+            permit_held: self.permit_held.clone(),
+        };
+        let pool_lane = self.lane.clone();
+        let reaping = launcher.reaping.clone().lock_owned().await;
+
+        tokio::spawn(async move {
+            let _reaping = reaping;
+            let direct = ctx.isolation.direct();
+            // Take the lane out of `pool_lane` for the duration of the frame so
+            // it can never remain stale/desynchronized on cancel or panic.
+            let existing = { pool_lane.lock().await.take() };
+            let mut lane = match existing {
+                Some(mut prev) => {
+                    if prev.matches(&scene, task.recipe, direct) {
+                        prev
+                    } else {
+                        prev.stop().await;
+                        drop(prev);
+                        if stop.is_cancelled() {
+                            return Err(Reason::LocalPriority);
+                        }
+                        match Lane::start(&ctx, scene, task.recipe).await {
+                            Ok(Some(fresh)) => fresh,
+                            Ok(None) => return Err(Reason::LocalPriority),
+                            Err(err) if super::launcher::disk_full(&err) => {
+                                return Err(Reason::CacheFull);
+                            }
+                            Err(_) => return Err(Reason::Failed),
+                        }
+                    }
+                }
+                None => {
+                    if stop.is_cancelled() {
+                        return Err(Reason::LocalPriority);
+                    }
+                    match Lane::start(&ctx, scene, task.recipe).await {
+                        Ok(Some(fresh)) => fresh,
+                        Ok(None) => return Err(Reason::LocalPriority),
+                        Err(err) if super::launcher::disk_full(&err) => {
+                            return Err(Reason::CacheFull);
+                        }
+                        Err(_) => return Err(Reason::Failed),
+                    }
+                }
+            };
+
+            ctx.running.store(true, Ordering::Release);
+            let _running = Running(ctx.running.clone());
+            match lane.run(&ctx, &task, stop).await {
+                Ok(Some((png, _done))) => {
+                    *pool_lane.lock().await = Some(lane);
+                    Ok(png)
+                }
+                Ok(None) => {
+                    lane.stop().await;
+                    Err(Reason::LocalPriority)
+                }
+                Err(err) => {
+                    lane.stop().await;
+                    if super::launcher::disk_full(&err) {
+                        Err(Reason::CacheFull)
+                    } else {
+                        Err(err
+                            .downcast_ref::<super::child::Failure>()
+                            .map_or(Reason::Failed, |f| f.0))
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| Reason::Failed)?
+    }
+}

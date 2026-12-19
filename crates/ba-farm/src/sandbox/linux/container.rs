@@ -65,6 +65,39 @@ impl Isolation {
         ensure!(scene == job.join("scene.blend"), "scene outside job");
         direct_command(&entry, &job, device)
     }
+
+    /// Build a strictly contained warm render command with `--info-fd` moved
+    /// off stdout (to fd 901) so stdout (fd 1) serves cleanly as the child's
+    /// reply pipe from byte 0 in both `bwrap` and direct container modes.
+    pub fn warm_command(
+        self,
+        exe: &Path,
+        lib: &Path,
+        scene: &Path,
+        output: &Path,
+        device: Device,
+        linked: bool,
+    ) -> Result<WarmCommand> {
+        self.verify()?;
+        let entry = Entry {
+            program: check_program(exe)?,
+            args: vec!["--render-child".into()],
+            lib: Some(check_lib(lib)?),
+            scene: Some(check_scene(scene)?),
+        };
+        let output = check_output(output)?;
+        if !self.direct {
+            return build_with_info(&entry, &output, device, linked, true);
+        }
+        device_binds(device)?;
+        let job = private_job(&output)?;
+        ensure!(scene == job.join("scene.blend"), "scene outside job");
+        Ok(WarmCommand {
+            command: direct_command(&entry, &job, device)?,
+            info_read: None,
+            info_write: None,
+        })
+    }
 }
 
 fn check_container() -> Result<()> {

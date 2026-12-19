@@ -180,11 +180,11 @@ fn windows_contained_cycles_reference() {
 
 #[test]
 fn cpu_child_enforces_containment_pixel_parity_and_export_policy() {
+    blender_sys::shared_engine(|engine| {
     let root = tempfile::tempdir().unwrap();
-    let engine = BlenderEngine::init_default(false).unwrap();
-    let mut edit = prepare(&engine, "CPU");
+    let mut edit = prepare(engine, "CPU");
     let before = edit("session.info", json!({"digest":true}));
-    let scene = render_export::seal(&engine, root.path()).expect("valid self-contained export");
+    let scene = render_export::seal(engine, root.path()).expect("valid self-contained export");
     let after = edit("session.info", json!({"digest":true}));
     for key in ["digest", "dirty", "filepath", "snapshots_count"] {
         assert_eq!(before[key], after[key], "{key}");
@@ -207,7 +207,7 @@ fn cpu_child_enforces_containment_pixel_parity_and_export_policy() {
         fs::create_dir(&dir).unwrap();
         let remote = cpu_child(&dir, &scene, &json!({"recipe":recipe,"unit":unit}));
         let home = render_farm_unit(
-            &engine,
+            engine,
             recipe,
             unit,
             &root.path().join(format!("home-{product:?}")),
@@ -226,7 +226,7 @@ fn cpu_child_enforces_containment_pixel_parity_and_export_policy() {
         "script.run",
         json!({"code":"D.images.load(params.path); return true;","params":{"path":root.path().join("outside.png")}}),
     );
-    let error = render_export::seal(&engine, root.path()).unwrap_err();
+    let error = render_export::seal(engine, root.path()).unwrap_err();
     assert_eq!(error, render_export::ASSET_OUTSIDE_ROOT);
 
     let project = root.path().canonicalize().unwrap().join("film");
@@ -244,7 +244,7 @@ fn cpu_child_enforces_containment_pixel_parity_and_export_policy() {
         image.filepath='//../../assets/tex.png';
     "#}),
     );
-    let bytes = render_export::seal(&engine, root.path()).unwrap();
+    let bytes = render_export::seal(engine, root.path()).unwrap();
     let index = ba_protocol::farm::linked::Index::parse(&bytes)
         .unwrap()
         .unwrap();
@@ -258,11 +258,12 @@ fn cpu_child_enforces_containment_pixel_parity_and_export_policy() {
         json!({"code":"D.images.get('outside.png').filepath='//../../../outside.png';"}),
     );
     assert_eq!(
-        render_export::seal(&engine, root.path()).unwrap_err(),
+        render_export::seal(engine, root.path()).unwrap_err(),
         render_export::ASSET_OUTSIDE_ROOT
     );
 
-    sealed_fluid_take_seeks_out_of_order_and_restores_proxies(&engine);
+    sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine);
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -365,6 +366,191 @@ async fn contained_metal_reference() {
     let status = timeout(Duration::from_secs(5), child.wait())
         .await
         .expect("orphaned Metal child")
+        .unwrap();
+    assert_eq!(status.code(), Some(125), "child must stop on parent EOF");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_warm_contained_child_20_frames_zero_leak_and_pixel_exact() {
+    use std::time::{Duration, Instant};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, BufReader},
+        process::Command,
+        time::timeout,
+    };
+
+    if !sandbox::available(Device::Cpu) && namespaces_denied() {
+        eprintln!("kernel denied a user namespace: skipping warm Linux bwrap test");
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().canonicalize().unwrap();
+    let seal_dir = work.clone();
+    let scene = blender_sys::shared_engine(move |engine| {
+        let _editor = prepare(engine, "CPU");
+        render_export::seal(engine, &seal_dir).unwrap()
+    });
+    let recipe = Recipe {
+        device: Device::Cpu,
+        product: Product::Sequence,
+        width: 128,
+        height: 72,
+        percentage: 100,
+        samples: 2,
+    };
+
+    // Baseline: cold one-shot contained child for frames 1..=3.
+    let mut cold_ms = Vec::new();
+    let mut cold_frames = Vec::new();
+    for frame in 1..=3i32 {
+        let unit = Unit {
+            ordinal: (frame - 1) as u32,
+            frame,
+            recipe_index: 0,
+        };
+        let d = work.join(format!("cold-{frame}"));
+        fs::create_dir(&d).unwrap();
+        let t0 = Instant::now();
+        let png = cpu_child(&d, &scene, &json!({"recipe": recipe, "unit": unit})).unwrap();
+        cold_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        cold_frames.push(ba_farm::png::canonical(&png, [128, 72]).unwrap());
+    }
+    let cold_mean_ms = cold_ms.iter().sum::<f64>() / cold_ms.len() as f64;
+
+    // Warm contained Linux bwrap child across 20 consecutive frames of ONE sealed offer.
+    let warm_dir = work.join("warm");
+    fs::create_dir(&warm_dir).unwrap();
+    let input = warm_dir.join("scene.blend");
+    fs::write(&input, &scene).unwrap();
+    let output = warm_dir.join("out");
+    let library = blender_sys::loaded_lib_path();
+    let daemon = Path::new(env!("CARGO_BIN_EXE_ba-daemon"));
+    let warm = sandbox::linux::Isolation::default()
+        .warm_command(
+            daemon,
+            library.parent().unwrap(),
+            &input,
+            &output,
+            Device::Cpu,
+            false,
+        )
+        .unwrap();
+    let mut child = Command::from(warm.command)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    drop(warm.info_write);
+    let mut requests = child.stdin.take().unwrap();
+    let mut replies = BufReader::new(child.stdout.take().unwrap());
+
+    // Read bubblewrap's dedicated --info-fd 901 JSON and locate inner PID.
+    let mut header = Vec::new();
+    std::io::Read::read_to_end(&mut warm.info_read.unwrap(), &mut header).unwrap();
+    let info: Value = serde_json::from_slice(&header).unwrap();
+    let bwrap_pid = info["child-pid"].as_u64().unwrap() as u32;
+    let inner_pid = timeout(Duration::from_secs(5), async {
+        let children = format!("/proc/{bwrap_pid}/task/{bwrap_pid}/children");
+        loop {
+            if let Ok(text) = fs::read_to_string(&children)
+                && let Some(pid) = text.split_ascii_whitespace().next()
+                && let Ok(pid) = pid.parse::<u32>()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("inner render pid");
+
+    let read_rss_kb = |pid: u32| -> u64 {
+        fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("VmRSS:")?
+                    .split_ascii_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+    };
+
+    let mut warm_ms = Vec::new();
+    let mut rss_after_f2 = 0u64;
+    let mut rss_after_f20 = 0u64;
+    for frame in 1..=20i32 {
+        if frame > 1 {
+            sandbox::reset_output(&output).unwrap();
+        }
+        let unit = Unit {
+            ordinal: (frame - 1) as u32,
+            frame,
+            recipe_index: 0,
+        };
+        let t0 = Instant::now();
+        let request = ba_protocol::encode_frame(&json!({
+            "recipe": recipe, "unit": unit, "probe": false, "retain": true
+        }))
+        .unwrap();
+        requests.write_all(&request).await.unwrap();
+        requests.flush().await.unwrap();
+        let reply: Value = timeout(Duration::from_secs(120), async {
+            let len = replies.read_u32().await.unwrap();
+            assert!((1..=2048).contains(&len));
+            let mut bytes = vec![0; len as usize];
+            replies.read_exact(&mut bytes).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        })
+        .await
+        .expect("no warm Linux receipt");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(reply["unit"], json!(unit));
+        let image = sandbox::read_output(&output).unwrap();
+        let canonical = ba_farm::png::canonical(&image, [128, 72]).unwrap();
+        if frame <= 3 {
+            assert_eq!(
+                canonical,
+                cold_frames[(frame - 1) as usize],
+                "warm Linux child pixels diverged on frame {frame}"
+            );
+        }
+        if frame >= 2 {
+            warm_ms.push(elapsed_ms);
+        }
+        if frame == 2 {
+            rss_after_f2 = read_rss_kb(inner_pid);
+        }
+        if frame == 20 {
+            rss_after_f20 = read_rss_kb(inner_pid);
+        }
+    }
+    let warm_mean_ms = warm_ms.iter().sum::<f64>() / warm_ms.len() as f64;
+    let rss_delta_kb = rss_after_f20.saturating_sub(rss_after_f2);
+    eprintln!(
+        "LINUX_WARM_CHILD_BENCH: cold_mean_ms={cold_mean_ms:.1} warm_mean_ms={warm_mean_ms:.1} speedup={:.2}x rss_f2_kb={rss_after_f2} rss_f20_kb={rss_after_f20} rss_delta_kb={rss_delta_kb}",
+        cold_mean_ms / warm_mean_ms
+    );
+    assert!(
+        warm_mean_ms < cold_mean_ms,
+        "warm child ({warm_mean_ms:.1} ms) must be faster than cold spawn ({cold_mean_ms:.1} ms)"
+    );
+    assert!(
+        rss_delta_kb < 64 * 1024,
+        "memory leak detected across 20 warm frames: +{rss_delta_kb} KiB"
+    );
+
+    // Dropping stdin must cleanly fence and terminate the contained child (code 125).
+    drop(requests);
+    let status = timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("orphaned Linux warm child")
         .unwrap();
     assert_eq!(status.code(), Some(125), "child must stop on parent EOF");
 }

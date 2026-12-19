@@ -405,10 +405,14 @@ struct Registry {
     installed: Notify,
     enabled: std::sync::atomic::AtomicBool,
 }
+/// Maximum concurrent bi-directional chunk streams served per peer connection.
+const MAX_PEER_STREAMS: usize = 4;
+
 struct Handler {
     service: Service,
     cache: Arc<Store>,
     slots: Semaphore,
+    serve_streams: Arc<Semaphore>,
     handshakes: Semaphore,
     pending: Semaphore,
 }
@@ -619,22 +623,71 @@ impl ProtocolHandler for Handler {
         let Ok(_slot) = self.slots.try_acquire() else {
             return Ok(());
         };
-        // One outstanding read per connection, bounded globally. Nothing
-        // here holds a home transfer credit or a store lock over the wire.
+        // Bounded concurrent chunk streams per peer connection (and globally),
+        // eliminating head-of-line blocking across striped chunks while never
+        // holding a home transfer credit or store lock over the wire.
+        let per_conn = Arc::new(Semaphore::new(MAX_PEER_STREAMS));
+        let mut tasks = tokio::task::JoinSet::new();
         let mut pending = Some(first);
         loop {
-            tokio::select! {
-                biased;
-                _=active.stopped()=>break,
-                result=timeout(FETCH*2,async {
-                    let (tx,rx,signature)=match pending.take(){
-                        Some(first)=>first,
-                        None=>request(&conn).await?,
-                    };
-                    active.serve(&conn,&self.cache,tx,rx,signature).await
-                })=>if !matches!(result,Ok(Ok(()))) {break},
+            while let Some(joined) = tasks.try_join_next() {
+                if !matches!(joined, Ok(Ok(()))) {
+                    tasks.abort_all();
+                    conn.close(0u32.into(), b"end");
+                    return Ok(());
+                }
             }
+            let next = match pending.take() {
+                Some(first) => first,
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = active.stopped() => break,
+                        joined = tasks.join_next(), if !tasks.is_empty() => {
+                            if !matches!(joined, Some(Ok(Ok(())))) {
+                                break;
+                            }
+                            continue;
+                        }
+                        req = timeout(FETCH * 2, request(&conn)) => match req {
+                            Ok(Ok(item)) => item,
+                            _ => break,
+                        }
+                    }
+                }
+            };
+            let (conn_permit, global_permit) = tokio::select! {
+                biased;
+                _ = active.stopped() => break,
+                permits = async {
+                    let c = per_conn.clone().acquire_owned().await?;
+                    let g = self.serve_streams.clone().acquire_owned().await?;
+                    Ok::<_, tokio::sync::AcquireError>((c, g))
+                } => match permits {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            };
+            let active = active.clone();
+            let cache = self.cache.clone();
+            let conn = conn.clone();
+            tasks.spawn(async move {
+                let _conn_permit = conn_permit;
+                let _global_permit = global_permit;
+                let (tx, rx, signature) = next;
+                tokio::select! {
+                    biased;
+                    _ = active.stopped() => Ok(()),
+                    res = timeout(FETCH * 2, active.serve(&conn, &cache, tx, rx, signature)) => {
+                        match res {
+                            Ok(inner) => inner,
+                            Err(_) => anyhow::bail!("seed stream timeout"),
+                        }
+                    }
+                }
+            });
         }
+        tasks.abort_all();
         conn.close(0u32.into(), b"end");
         Ok(())
     }
@@ -711,6 +764,9 @@ impl Service {
                     service: self.clone(),
                     cache,
                     slots: Semaphore::new(ba_protocol::farm::MAX_PEERS),
+                    serve_streams: Arc::new(Semaphore::new(
+                        ba_protocol::farm::MAX_PEERS * MAX_PEER_STREAMS,
+                    )),
                     handshakes: Semaphore::new(ba_protocol::farm::MAX_PEERS * 2),
                     pending: Semaphore::new(ba_protocol::farm::MAX_PEERS),
                 },
@@ -800,19 +856,35 @@ impl Service {
         Ok(Session {
             active,
             links: Default::default(),
-            failed: Default::default(),
-            // Only failed probes spend this allowance. Charging successful
-            // transfers here silently turned a slow swarm into N home copies.
-            wait_left: FETCH,
+            peer_sems: Default::default(),
+            dial: Default::default(),
+            state: Mutex::new(SessionState {
+                failed: Default::default(),
+                // Only failed probes spend this allowance. Charging successful
+                // transfers here silently turned a slow swarm into N home copies.
+                wait_left: FETCH,
+                deducted_until: None,
+            }),
         })
     }
 }
 
+struct SessionState {
+    /// Per-peer `(failure_count, last_failed_conn_stable_id)` so N concurrent
+    /// streams failing on one dropped connection only count as 1 transient drop.
+    failed: BTreeMap<EndpointId, (u8, Option<usize>)>,
+    wait_left: Duration,
+    /// Watermark preventing concurrent stalled tasks from deducting overlapping
+    /// wall-clock intervals multiple times from `wait_left`.
+    deducted_until: Option<Instant>,
+}
+
 pub(crate) struct Session {
     active: Arc<Active>,
-    links: BTreeMap<EndpointId, Connection>,
-    failed: BTreeMap<EndpointId, u8>,
-    wait_left: Duration,
+    links: Mutex<BTreeMap<EndpointId, Connection>>,
+    peer_sems: Mutex<BTreeMap<EndpointId, Arc<Semaphore>>>,
+    dial: tokio::sync::Mutex<()>,
+    state: Mutex<SessionState>,
 }
 
 impl Drop for Session {
@@ -838,8 +910,12 @@ impl Session {
             .get(&chunk.blake3)
             .is_none_or(|&i| self.active.grant.peers[i].0.id == self.active.local)
     }
+    pub fn primary_peer(&self, chunk: &Chunk) -> Option<EndpointId> {
+        let idx = *self.active.primary.get(&chunk.blake3)?;
+        Some(self.active.grant.peers[idx].0.id)
+    }
     pub async fn fetch(
-        &mut self,
+        &self,
         ep: &Endpoint,
         net: Network,
         chunk: Chunk,
@@ -850,22 +926,25 @@ impl Session {
         }
         // One bounded secondary probe, preferring an established route.
         // A miss goes straight to the ordinary credited Home path.
-        let other = self
-            .active
-            .grant
-            .peers
-            .iter()
-            .enumerate()
-            .filter(|(i, (a, _))| {
-                *i != idx && a.id != self.active.local && !self.failed.contains_key(&a.id)
-            })
-            .min_by_key(|(_, (a, _))| !self.links.contains_key(&a.id))
-            .map(|(i, _)| i)?;
+        let other = {
+            let state = self.state.lock().unwrap();
+            let links = self.links.lock().unwrap();
+            self.active
+                .grant
+                .peers
+                .iter()
+                .enumerate()
+                .filter(|(i, (a, _))| {
+                    *i != idx && a.id != self.active.local && !state.failed.contains_key(&a.id)
+                })
+                .min_by_key(|(_, (a, _))| !links.contains_key(&a.id))
+                .map(|(i, _)| i)?
+        };
         self.pull(ep, net, chunk, other, false).await
     }
 
     async fn pull(
-        &mut self,
+        &self,
         ep: &Endpoint,
         net: Network,
         chunk: Chunk,
@@ -874,30 +953,73 @@ impl Session {
     ) -> Option<(Vec<u8>, Hash, u32)> {
         let mut addr = self.active.grant.peers[idx].0.clone();
         let peer = addr.id;
-        if peer == self.active.local
-            || self.failed.get(&peer).is_some_and(|&count| count >= 2)
-            || self.failed.len() >= 4
-            || self.wait_left.is_zero()
-            || !self.active.live()
-        {
+        if peer == self.active.local || !self.active.live() {
             return None;
         }
-        addr.addrs.retain(|a| net.permitted(a));
-        let attempt = async {
-            let conn = if let Some(c) = self.links.get(&peer).filter(|c| c.close_reason().is_none())
+        // Bound client concurrency per peer to MAX_PEER_STREAMS BEFORE starting
+        // the FETCH timer so queued streams don't time out waiting on per_conn.
+        let peer_sem = {
+            self.peer_sems
+                .lock()
+                .unwrap()
+                .entry(peer)
+                .or_insert_with(|| Arc::new(Semaphore::new(MAX_PEER_STREAMS)))
+                .clone()
+        };
+        let _peer_permit = tokio::select! {
+            biased;
+            _ = self.active.stopped() => return None,
+            p = peer_sem.acquire_owned() => p.ok()?,
+        };
+        let wait_left = {
+            let state = self.state.lock().unwrap();
+            if state.failed.get(&peer).is_some_and(|&(count, _)| count >= 2)
+                || state.failed.len() >= 4
+                || state.wait_left.is_zero()
+                || !self.active.live()
             {
-                c.clone()
-            } else {
-                let c = timeout(crate::link::HELLO, ep.connect(addr, ALPN)).await??;
-                ensure!(c.remote_id() == peer && c.alpn() == ALPN, "wrong seeder");
-                self.links.insert(peer, c.clone());
+                return None;
+            }
+            state.wait_left
+        };
+        addr.addrs.retain(|a| net.permitted(a));
+        let used_conn_id: Arc<Mutex<Option<usize>>> = Default::default();
+        let conn_tracker = used_conn_id.clone();
+        let attempt = async {
+            let existing = self
+                .links
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .filter(|c| c.close_reason().is_none())
+                .cloned();
+            let conn = if let Some(c) = existing {
                 c
+            } else {
+                let _dial = self.dial.lock().await;
+                let recheck = self
+                    .links
+                    .lock()
+                    .unwrap()
+                    .get(&peer)
+                    .filter(|c| c.close_reason().is_none())
+                    .cloned();
+                if let Some(c) = recheck {
+                    c
+                } else {
+                    let c = timeout(crate::link::HELLO, ep.connect(addr, ALPN)).await??;
+                    ensure!(c.remote_id() == peer && c.alpn() == ALPN, "wrong seeder");
+                    self.links.lock().unwrap().insert(peer, c.clone());
+                    c
+                }
             };
+            *conn_tracker.lock().unwrap() = Some(conn.stable_id());
             conn.paths_stream()
                 .wait_any(|p| p.is_selected() && p.is_ip())
                 .await
                 .context("no direct route")?;
-            receive(&conn, self.active.signature, chunk).await
+            let bytes = receive(&conn, self.active.signature, chunk).await?;
+            Ok::<_, anyhow::Error>((bytes, conn))
         };
         let start = Instant::now();
         let budget = if primary {
@@ -907,15 +1029,13 @@ impl Session {
         };
         let result = tokio::select! {
             biased;
-            _=self.active.stopped()=>return None,
-            result=timeout(budget.min(self.wait_left),attempt)=>result,
+            _ = self.active.stopped() => return None,
+            result = timeout(budget.min(wait_left), attempt) => result,
         };
         match result {
-            Ok(Ok(bytes)) => {
-                self.failed.remove(&peer);
-                let rtt = crate::endpoint::path(&self.links[&peer])
-                    .1
-                    .unwrap_or_default();
+            Ok(Ok((bytes, conn))) => {
+                self.state.lock().unwrap().failed.remove(&peer);
+                let rtt = crate::endpoint::path(&conn).1.unwrap_or_default();
                 Some((
                     bytes,
                     *peer.as_bytes(),
@@ -924,16 +1044,45 @@ impl Session {
             }
             Ok(Err(e)) if !primary && e.is::<fsm::AtBlobHeaderNextError>() => None,
             failure => {
-                self.wait_left = self.wait_left.saturating_sub(start.elapsed());
+                let failed_id = *used_conn_id.lock().unwrap();
+                let now = Instant::now();
+                let mut state = self.state.lock().unwrap();
+                // Deduct only non-overlapping wall-clock interval so parallel
+                // failures never multiply wait_left consumption by concurrency.
+                let effective_start = match state.deducted_until {
+                    Some(prev) => start.max(prev),
+                    None => start,
+                };
+                if now > effective_start {
+                    state.wait_left = state
+                        .wait_left
+                        .saturating_sub(now.duration_since(effective_start));
+                    state.deducted_until = Some(now);
+                }
                 // Quarantine a bad Bao proof or a stall immediately. A
-                // transient disconnect gets one new dial on a later leaf.
-                let count = self.failed.entry(peer).or_default();
-                if matches!(failure,Ok(Err(ref e)) if !e.is::<fsm::DecodeError>()) {
-                    *count += 1;
+                // transient disconnect gets one new dial on a later leaf;
+                // multiple concurrent streams failing on the same dropped
+                // connection ID count as only one transient drop.
+                let (count, last_id) = state.failed.entry(peer).or_insert((0, None));
+                if matches!(failure, Ok(Err(ref e)) if !e.is::<fsm::DecodeError>()) {
+                    if failed_id.is_none() || *last_id != failed_id {
+                        *count = count.saturating_add(1);
+                        *last_id = failed_id;
+                    }
                 } else {
                     *count = 2;
+                    *last_id = failed_id;
                 }
-                self.links.remove(&peer);
+                // ABA-safe eviction: only remove `peer` if it still points to
+                // the exact connection that failed.
+                let mut links = self.links.lock().unwrap();
+                if let Some(cid) = failed_id {
+                    if links.get(&peer).is_some_and(|c| c.stable_id() == cid) {
+                        links.remove(&peer);
+                    }
+                } else {
+                    links.remove(&peer);
+                }
                 None
             }
         }
@@ -1102,6 +1251,7 @@ mod tests {
             handshakes: Semaphore::new(1),
             pending: Semaphore::new(1),
             slots: Semaphore::new(1),
+            serve_streams: Arc::new(Semaphore::new(MAX_PEER_STREAMS)),
         };
         let registry = &handler.service.0;
         let install = |n| {

@@ -166,6 +166,8 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
 pub(super) struct Launcher {
     #[cfg(target_os = "linux")]
     pub isolation: sandbox::linux::Isolation,
+    #[cfg(target_os = "linux")]
+    pub linux_pool: super::linux_pool::Pool,
     #[cfg(target_os = "macos")]
     pub pool: super::metal::Pool,
     pub exe: PathBuf,
@@ -183,6 +185,8 @@ pub(super) struct Launcher {
 impl Renderer for Launcher {
     async fn retire(&self) {
         let _drained = self.reaping.lock().await;
+        #[cfg(target_os = "linux")]
+        self.linux_pool.retire().await;
         #[cfg(target_os = "macos")]
         if self.device == Device::Metal {
             self.ready.store(false, Ordering::Release);
@@ -211,6 +215,10 @@ impl Renderer for Launcher {
     }
 
     fn busy(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.linux_pool.pressure() {
+            return true;
+        }
         #[cfg(target_os = "macos")]
         if self.pool.pressure() {
             return true;
@@ -244,8 +252,8 @@ impl Renderer for Launcher {
                 recipe,
                 unit,
                 probe: false,
-                #[cfg(target_os = "macos")]
-                retain: self.device == Device::Metal,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                retain: cfg!(target_os = "linux") || self.device == Device::Metal,
                 #[cfg(target_os = "macos")]
                 tile_cap: None,
             },
@@ -257,6 +265,10 @@ impl Renderer for Launcher {
 
 impl Launcher {
     fn residency_credit(&self) -> Result<(), Reason> {
+        #[cfg(target_os = "linux")]
+        if self.linux_pool.holds_permit() {
+            return Ok(());
+        }
         if !matches!(self.device, Device::Cpu | Device::Metal)
             && !Permit::has_idle_capacity(
                 self.config.max_gpu_sessions,
@@ -280,6 +292,11 @@ impl Launcher {
         task: child::Task,
         stop: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
+        #[cfg(target_os = "linux")]
+        if !task.probe && task.retain {
+            let scene = scene.ok_or(Reason::Failed)?;
+            return self.linux_pool.run(self, scene, task, stop).await;
+        }
         #[cfg(target_os = "macos")]
         if self.device == Device::Metal {
             return self.pool.run(self, scene, task, stop).await;
@@ -330,7 +347,7 @@ impl Launcher {
     }
 }
 
-fn disk_full(error: &anyhow::Error) -> bool {
+pub(super) fn disk_full(error: &anyhow::Error) -> bool {
     error.chain().any(|e| {
         e.downcast_ref::<std::io::Error>().is_some_and(|e| {
             e.kind() == std::io::ErrorKind::StorageFull
@@ -689,6 +706,8 @@ async fn cached_warmup_withholds_credit_until_residency_returns() {
     let lane = Launcher {
         #[cfg(target_os = "linux")]
         isolation: Default::default(),
+        #[cfg(target_os = "linux")]
+        linux_pool: Default::default(),
         #[cfg(target_os = "macos")]
         pool: Default::default(),
         config: BaConfig {

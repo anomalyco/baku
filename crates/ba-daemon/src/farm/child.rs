@@ -33,7 +33,7 @@ pub(super) struct Task {
     /// Only the local launcher constructs the fixed factory-scene probe.
     #[serde(default)]
     pub probe: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[serde(default)]
     pub retain: bool,
     /// Reactive Cycles tile-size cap set by the local Metal pool only after an
@@ -75,8 +75,8 @@ impl Task {
                 recipe_index: 0,
             },
             probe: true,
-            #[cfg(target_os = "macos")]
-            retain: device == Device::Metal,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            retain: cfg!(target_os = "macos") && device == Device::Metal,
             #[cfg(target_os = "macos")]
             tile_cap: None,
         }
@@ -473,6 +473,14 @@ pub(super) fn serve() -> Result<()> {
     drop(stdin);
     #[cfg(target_os = "macos")]
     let control = metal::start()?;
+    #[cfg(target_os = "linux")]
+    let linux_control = if task.retain {
+        anyhow::ensure!(!task.probe, "probes cannot be retained on linux");
+        Some(linux_warm::start()?)
+    } else {
+        platform::silence_stdout()?;
+        None
+    };
     if task.recipe.device == Device::Cpu {
         #[cfg(target_os = "linux")]
         {
@@ -532,7 +540,7 @@ pub(super) fn serve() -> Result<()> {
         .context(Failure(Reason::DeviceActivation))
         .map_err(backend)?;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let started = super::timestamp_us();
     let bound = input
         .as_ref()
@@ -556,7 +564,117 @@ pub(super) fn serve() -> Result<()> {
     if task.retain {
         return control.finish(&engine, &prepared, &task, started);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(control) = linux_control {
+        let bundle = input.as_ref().context("missing sealed scene")?;
+        return control.finish(&engine, &prepared, bundle, &task, started);
+    }
     Ok(())
+}
+
+/// Strictly single-offer warm loop for a contained Linux render child (both
+/// `bwrap` and direct unprivileged container). Never reopens a different scene,
+/// never changes recipes, and exits immediately on stdin EOF (`_exit(125)`).
+#[cfg(target_os = "linux")]
+mod linux_warm {
+    use super::*;
+    use anyhow::ensure;
+    use std::{
+        fs::{self, File},
+        os::fd::{AsRawFd, FromRawFd},
+        sync::mpsc::{self, Receiver},
+    };
+
+    pub(super) struct Control {
+        replies: File,
+        tasks: Receiver<Task>,
+    }
+
+    pub(super) fn start() -> Result<Control> {
+        let sink = fs::OpenOptions::new().write(true).open("/dev/null")?;
+        // SAFETY: stdout is the inherited reply pipe; duplicate it privately
+        // before redirecting Blender diagnostics to /dev/null.
+        let replies = unsafe {
+            let fd = libc::dup(libc::STDOUT_FILENO);
+            ensure!(fd >= 0, "missing reply pipe");
+            let file = File::from_raw_fd(fd);
+            ensure!(
+                libc::dup2(sink.as_raw_fd(), libc::STDOUT_FILENO) >= 0,
+                "cannot redirect renderer"
+            );
+            file
+        };
+        let (tx, tasks) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("farm-parent".into())
+            .spawn(move || {
+                let mut reader = std::io::stdin().lock();
+                while let Ok(Some(task)) =
+                    ba_protocol::read_frame_with_limit(&mut reader, TASK_BYTES)
+                {
+                    if tx.try_send(task).is_err() {
+                        break;
+                    }
+                }
+                // SAFETY: EOF fences this disposable lane even inside Blender.
+                unsafe { libc::_exit(125) }
+            })?;
+        Ok(Control { replies, tasks })
+    }
+
+    impl Control {
+        pub(super) fn finish(
+            mut self,
+            engine: &BlenderEngine,
+            prepared: &platform::Prepared,
+            bundle: &Bundle,
+            first: &Task,
+            started: u64,
+        ) -> Result<()> {
+            ensure!(!first.probe && first.retain, "invalid retained linux task");
+            self.reply(first.unit, started)?;
+            let gpu = !matches!(first.recipe.device, Device::Cpu);
+            loop {
+                let task = self.tasks.recv().context("launcher closed")?;
+                let dimensions = validate_task(&task)?;
+                ensure!(
+                    !task.probe && task.retain && task.recipe == first.recipe,
+                    "invalid retained task"
+                );
+                fs::remove_dir_all(prepared.scratch())?;
+                fs::create_dir(prepared.scratch())?;
+                let started = super::super::timestamp_us();
+                let bound = bundle
+                    .bind(engine, task.unit.frame, prepared.scratch())
+                    .context(Failure(Reason::FrameAssets))?;
+                let png = task
+                    .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
+                    .map_err(|e| render_failure(&task, e, blender_sys::cycles_kernels_state()))?;
+                bound.finish().context(Failure(Reason::FrameAssets))?;
+                if gpu && !matches!(blender_sys::cycles_kernels_state(), "none" | "ready") {
+                    bail!(Failure(Reason::Kernels));
+                }
+                validate_frame(&png, dimensions).context(Failure(Reason::FrameOutput))?;
+                prepared
+                    .write_frame(&png)
+                    .context(Failure(Reason::FrameOutput))?;
+                self.reply(task.unit, started)?;
+            }
+        }
+
+        fn reply(&mut self, unit: Unit, started_us: u64) -> Result<()> {
+            ba_protocol::write_frame_with_limit(
+                &mut self.replies,
+                &super::super::linux_pool::Done {
+                    unit,
+                    started_us,
+                    ended_us: super::super::timestamp_us(),
+                },
+                TASK_BYTES,
+            )?;
+            Ok(())
+        }
+    }
 }
 
 /// The only long-lived lane is a Metal child, since compiling a cold
@@ -963,15 +1081,17 @@ mod platform {
         require_paths()?;
         require_mounts()?;
         require_no_user_dirs()?;
-        // stdout carried the trusted launcher's one-shot PID report; don't
-        // send the renderer's own diagnostic output into that closed pipe.
+        Ok(None)
+    }
+
+    pub(super) fn silence_stdout() -> Result<()> {
         use std::os::fd::AsRawFd;
         let sink = OpenOptions::new().write(true).open("/dev/null")?;
         // SAFETY: sink is a live descriptor and the child is single threaded.
         if unsafe { libc::dup2(sink.as_raw_fd(), libc::STDOUT_FILENO) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        Ok(None)
+        Ok(())
     }
 
     fn status_field<'a>(status: &'a str, name: &str) -> Option<&'a str> {

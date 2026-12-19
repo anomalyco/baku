@@ -256,6 +256,114 @@ impl Traffic {
         Ok(())
     }
 
+    /// Stream a credited window of bulk chunks in exact request order on fresh
+    /// uni streams without reading from the control stream; the caller matches
+    /// each `Message::DataAck` on its own select loop and signals each oneshot
+    /// so channel permits stay held until acknowledged (or bounded by `IDLE`).
+    /// Relay bytes are reserved inside the sending task right before sending
+    /// and rechecked on path migration before every 64 KiB block.
+    #[allow(clippy::type_complexity)]
+    pub fn send_window_async(
+        &mut self,
+        link: &Link,
+        scope: Scope,
+        kind: Kind,
+        request: u64,
+        data: std::sync::Arc<Vec<u8>>,
+        items: &[(u32, std::ops::Range<usize>)],
+    ) -> Result<(
+        Vec<(Id, Hash, tokio::sync::oneshot::Sender<()>)>,
+        tokio::task::JoinHandle<Result<()>>,
+    )> {
+        ensure!(
+            (1..=INPUT_WINDOW).contains(&items.len()),
+            "invalid async credit window"
+        );
+        let mut acks = Vec::with_capacity(items.len());
+        let mut plan = Vec::with_capacity(items.len());
+        for (index, range) in items {
+            let slice = data.get(range.clone()).context("invalid chunk range")?;
+            let chunk = Chunk::new(slice);
+            let len = u64::from(chunk.len);
+            match kind {
+                Kind::Manifest | Kind::Input => self.input = self.input.saturating_add(len),
+                Kind::Table | Kind::Output => self.output = self.output.saturating_add(len),
+            }
+            let header = scope.at(kind, *index, request).header(link.epoch, chunk);
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            acks.push((header.transfer_id, chunk.sha256, ack_tx));
+            plan.push((header, range.clone(), ack_rx));
+        }
+        let conn = link.conn.clone();
+        let limiter = link.peer_limiter.clone();
+        let relay_bytes = self.relay_bytes.clone();
+        #[cfg(feature = "test-hooks")]
+        let uplink = self.uplink.clone();
+        let handle = tokio::spawn(async move {
+            let charge_relay = |bytes: u64| -> Result<()> {
+                let mut used = relay_bytes.load(Relaxed);
+                loop {
+                    let next = used
+                        .checked_add(bytes)
+                        .filter(|&n| n <= MAX_RELAY_BYTES)
+                        .ok_or(RelayBudget)?;
+                    match relay_bytes.compare_exchange_weak(used, next, Relaxed, Relaxed) {
+                        Ok(_) => return Ok(()),
+                        Err(actual) => used = actual,
+                    }
+                }
+            };
+            let mut held = Vec::with_capacity(plan.len());
+            for (header, range, ack_rx) in plan {
+                // Never wait for a second permit while holding one (UI traffic
+                // may shrink the effective window to 1); drain prior ACKs first.
+                let slot = if held.is_empty() {
+                    timeout(IDLE, limiter.credited(kind)).await??
+                } else if let Ok(slot) = limiter.acquire(kind.class()) {
+                    slot
+                } else {
+                    for (_slot, rx) in held.drain(..) {
+                        timeout(IDLE, rx).await.context("transfer ack timeout")??;
+                    }
+                    timeout(IDLE, limiter.credited(kind)).await??
+                };
+                let mut stream = timeout(IDLE, conn.open_uni()).await??;
+                kind.class().apply(&stream)?;
+                // Charge relay budget at actual send time (after permit wait).
+                let mut relay_charged = if endpoint::path(&conn).0 != "direct" {
+                    charge_relay(u64::from(header.len))?;
+                    true
+                } else {
+                    false
+                };
+                timeout(IDLE, wire::write_bulk_header(&mut stream, &header)).await??;
+                let slice = &data[range];
+                let mut sent_bytes = 0usize;
+                for block in slice.chunks(BLOCK) {
+                    // Recheck direct->relay migration before each block.
+                    if !relay_charged && endpoint::path(&conn).0 != "direct" {
+                        let remaining = (slice.len().saturating_sub(sent_bytes)) as u64;
+                        charge_relay(remaining)?;
+                        relay_charged = true;
+                    }
+                    #[cfg(feature = "test-hooks")]
+                    if let Some(limit) = &uplink {
+                        limit.pace(block.len()).await;
+                    }
+                    timeout(IDLE, stream.write_all(block)).await??;
+                    sent_bytes += block.len();
+                }
+                stream.finish()?;
+                held.push((slot, ack_rx));
+            }
+            for (_slot, rx) in held {
+                timeout(IDLE, rx).await.context("transfer ack timeout")??;
+            }
+            Ok(())
+        });
+        Ok((acks, handle))
+    }
+
     /// Reserve return traffic *before* granting credit, even when multiple
     /// workers finish at once. The table size is unknown until its header.
     pub async fn receive_result(
@@ -282,6 +390,52 @@ impl Traffic {
             .await?;
         self.receive_reserved(link, scope.at(kind, index, seq), expected, reserved)
             .await
+    }
+
+    /// Windowed return receive for multi-chunk output frames (up to
+    /// `INPUT_WINDOW` chunks per `Receive` control round trip).
+    pub async fn receive_result_chunks(
+        &mut self,
+        link: &Link,
+        scope: Scope,
+        start_index: u32,
+        chunks: &[Chunk],
+    ) -> Result<Vec<Vec<u8>>> {
+        ensure!(
+            (1..=INPUT_WINDOW).contains(&chunks.len()),
+            "invalid output credit window"
+        );
+        let attempt = scope.attempt.context("missing result attempt")?;
+        let ordinal = scope.ordinal.context("missing result ordinal")?;
+        let path = endpoint::path(&link.conn).0;
+        let mut reserved = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            reserved.push(self.reserve(path, chunk.len)?);
+        }
+        let indices: Vec<u32> = (0..chunks.len() as u32)
+            .map(|offset| start_index + offset)
+            .collect();
+        let seq = link
+            .send(Message::Receive {
+                attempt,
+                ordinal,
+                kind: Kind::Output,
+                indices: indices.clone(),
+            })
+            .await?;
+        let mut out = Vec::with_capacity(chunks.len());
+        for ((index, &chunk), res) in indices.into_iter().zip(chunks.iter()).zip(reserved) {
+            let data = self
+                .receive_reserved(
+                    link,
+                    scope.at(Kind::Output, index, seq),
+                    Expected::Chunk(chunk),
+                    res,
+                )
+                .await?;
+            out.push(data);
+        }
+        Ok(out)
     }
 
     pub async fn receive(

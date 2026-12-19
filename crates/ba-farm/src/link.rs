@@ -304,6 +304,16 @@ impl Link {
         });
     }
 
+    pub fn try_renew(&self, attempt: Id) {
+        let _ = self.tx.try_send((
+            Message::Renew {
+                attempt,
+                ttl_ms: LEASE_MS,
+            },
+            None,
+        ));
+    }
+
     pub async fn send(&self, msg: Message) -> Result<u64> {
         let (ack, receipt) = oneshot::channel();
         ensure!(

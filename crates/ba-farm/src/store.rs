@@ -36,8 +36,9 @@ use iroh_blobs::api::blobs::BlobStatus;
 use iroh_blobs::store::GcConfig;
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::store::fs::options::{CrashConsistency, Options};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::Hash;
 use crate::manifest::{CHUNK_SIZE, Chunk};
@@ -85,8 +86,17 @@ const LOW_WATER_PERCENT: u64 = 80;
 /// The last tick handed out, so accesses are strictly ordered in a process.
 static LAST_TICK: AtomicU64 = AtomicU64::new(0);
 
+/// Optional provider-agnostic shared-volume CAS directory environment variable.
+pub const SHARED_CACHE_ENV: &str = "BAKU_SHARED_CACHE_DIR";
+
+fn shared_cache_from_env() -> Option<PathBuf> {
+    std::env::var_os(SHARED_CACHE_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Store tuning.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Config {
     /// Maximum logical payload bytes kept on disk.
     pub budget: u64,
@@ -94,6 +104,8 @@ pub struct Config {
     pub gc_interval: Duration,
     /// Drop chunks unused for this long during open and maintenance.
     pub idle_ttl: Option<Duration>,
+    /// Optional lock-free POSIX shared-volume CAS directory (`BAKU_SHARED_CACHE_DIR`).
+    pub shared_cache_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -102,7 +114,16 @@ impl Default for Config {
             budget: DEFAULT_BUDGET,
             gc_interval: Duration::from_secs(30),
             idle_ttl: Some(Duration::from_secs(7 * 24 * 60 * 60)),
+            shared_cache_dir: shared_cache_from_env(),
         }
+    }
+}
+
+impl Config {
+    /// Explicitly configure (or disable) the lock-free shared-volume CAS directory.
+    pub fn with_shared_cache_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.shared_cache_dir = dir;
+        self
     }
 }
 
@@ -174,13 +195,19 @@ impl Index {
     }
 }
 
+/// Maximum concurrent background shared-volume CAS publication tasks.
+const MAX_SHARED_WRITES: usize = 8;
+
 /// A bounded BLAKE3 content-addressed cache of verified farm chunks.
 pub struct Store {
     dir: PathBuf,
     config: Config,
     inner: FsStore,
+    shared: Option<Arc<SharedCache>>,
+    shared_sem: Arc<tokio::sync::Semaphore>,
+    shared_tasks: Mutex<tokio::task::JoinSet<()>>,
     index: Mutex<Index>,
-    write: Mutex<()>,
+    write: RwLock<()>,
     closed: AtomicBool,
 }
 
@@ -217,12 +244,21 @@ impl Store {
         trim(&inner, &mut index, config.idle_ttl, config.budget).await?;
         compact(path, &mut index).await?;
 
+        let shared = config
+            .shared_cache_dir
+            .as_deref()
+            .and_then(SharedCache::open)
+            .map(Arc::new);
+
         Ok(Self {
             dir: path.to_path_buf(),
             config,
             inner,
+            shared,
+            shared_sem: Arc::new(tokio::sync::Semaphore::new(MAX_SHARED_WRITES)),
+            shared_tasks: Mutex::new(tokio::task::JoinSet::new()),
             index: Mutex::new(index),
-            write: Mutex::new(()),
+            write: RwLock::new(()),
             closed: AtomicBool::new(false),
         })
     }
@@ -241,142 +277,249 @@ impl Store {
     /// Fetch one chunk, rehashing it before returning.
     ///
     /// A missing, truncated or corrupt entry is dropped and reported as
-    /// `Ok(None)`; the caller refetches exactly this chunk once.
+    /// `Ok(None)`; the caller refetches exactly this chunk once. When a
+    /// lock-free shared-volume CAS (`BAKU_SHARED_CACHE_DIR`) is configured,
+    /// local misses fall through to it and re-verify BLAKE3 + SHA-256 on
+    /// every read.
     pub async fn get(&self, chunk: &Chunk) -> Result<Option<Vec<u8>>> {
+        Ok(self.get_staged(chunk).await?.map(|(bytes, _)| bytes))
+    }
+
+    /// Fetch one chunk and report whether it is present in the local `FsStore`
+    /// (and therefore seedable via `export_bao` to P2P siblings).
+    pub(crate) async fn get_staged(&self, chunk: &Chunk) -> Result<Option<(Vec<u8>, bool)>> {
         self.ensure_open()?;
         if chunk.len == 0 || chunk.len > CHUNK_SIZE {
             bail!("invalid chunk length {}", chunk.len);
         }
-        // Reads and writes share this fence, so a reader never observes the
-        // interim journal entry of an import that is still running.
-        let _write = self.write.lock().await;
         let hash = chunk.blake3;
-        let stored = { self.index.lock().await.entries.get(&hash).copied() };
-        let Some(entry) = stored else {
-            return Ok(None);
-        };
-        if entry.len != chunk.len {
-            let _ = self.purge(&hash).await;
-            return Ok(None);
-        }
         let blob = BlobHash::from(hash);
-        match self.stored_size(blob).await? {
-            Some(size) if size == u64::from(chunk.len) => {}
-            _ => {
-                let _ = self.purge(&hash).await;
-                return Ok(None);
+        let mut needs_purge = false;
+        {
+            // Shared read fence: concurrent gets run in parallel while writers
+            // hold the exclusive lock, so readers never observe an in-progress import.
+            let _read = self.write.read().await;
+            let stored = { self.index.lock().await.entries.get(&hash).copied() };
+            if let Some(entry) = stored {
+                if entry.len != chunk.len
+                    || self.stored_size(blob).await? != Some(u64::from(chunk.len))
+                {
+                    needs_purge = true;
+                } else {
+                    let reader = self.inner.blobs().reader(blob);
+                    let mut limited = reader.take(u64::from(chunk.len) + 1);
+                    let mut data = Vec::with_capacity(chunk.len as usize);
+                    if limited.read_to_end(&mut data).await.is_ok()
+                        && data.len() == chunk.len as usize
+                        && chunk.check(&data).is_ok()
+                    {
+                        self.index.lock().await.touch(&hash);
+                        return Ok(Some((data, true)));
+                    }
+                    needs_purge = true;
+                }
             }
         }
-
-        let reader = self.inner.blobs().reader(blob);
-        let mut limited = reader.take(u64::from(chunk.len) + 1);
-        let mut data = Vec::with_capacity(chunk.len as usize);
-        if limited.read_to_end(&mut data).await.is_err() {
+        if needs_purge {
+            let _write = self.write.write().await;
             let _ = self.purge(&hash).await;
-            return Ok(None);
         }
-        if data.len() != chunk.len as usize || chunk.check(&data).is_err() {
-            let _ = self.purge(&hash).await;
-            return Ok(None);
+        if let Some(shared) = &self.shared {
+            let shared = Arc::clone(shared);
+            let target = *chunk;
+            if let Ok(Some(data)) =
+                tokio::task::spawn_blocking(move || shared.get(&target)).await
+            {
+                // Best-effort promote into local FsStore; only advertise to P2P
+                // siblings if local promotion actually succeeded.
+                let seedable = self.put_inner(chunk, &data, false, false).await.is_ok();
+                return Ok(Some((data, seedable)));
+            }
         }
-        self.index.lock().await.touch(&hash);
-        Ok(Some(data))
+        Ok(None)
     }
 
-    /// Verify and import exactly one chunk.
+    /// Verify and import exactly one chunk durably.
     ///
     /// Already-present chunks are a hit and are not rewritten. The journal
     /// record is synced before the import, and the import is durable: chunk
     /// bytes are synced and a named tag pins the blob before this returns.
     pub async fn put(&self, chunk: &Chunk, data: &[u8]) -> Result<()> {
+        self.put_inner(chunk, data, true, true).await
+    }
+
+    /// Verify and import one chunk during bulk staging, deferring the final
+    /// fsync/db-sync and bounded background shared-volume publication until
+    /// [`Store::sync`] is called at the end of staging. Crash safety is
+    /// preserved: on restart any incomplete blob fails size or dual-hash
+    /// verification and is dropped on read.
+    pub(crate) async fn put_staged(&self, chunk: &Chunk, data: &[u8]) -> Result<()> {
+        self.put_inner(chunk, data, false, true).await
+    }
+
+    async fn drain_shared_writes(&self) {
+        let mut tasks = self.shared_tasks.lock().await;
+        while tasks.join_next().await.is_some() {}
+    }
+
+    /// Durably flush staged journal records, the underlying blob database,
+    /// and any in-flight background shared-volume CAS writes.
+    pub(crate) async fn sync(&self) -> Result<()> {
+        self.ensure_open()?;
+        self.drain_shared_writes().await;
+        let _write = self.write.write().await;
+        {
+            let index = self.index.lock().await;
+            index
+                .file
+                .sync_data()
+                .await
+                .context("sync chunk index")?;
+        }
+        self.inner
+            .sync_db()
+            .await
+            .map_err(|error| anyhow::anyhow!("sync chunk store: {error}"))?;
+        Ok(())
+    }
+
+    async fn put_inner(
+        &self,
+        chunk: &Chunk,
+        data: &[u8],
+        sync_now: bool,
+        publish_shared: bool,
+    ) -> Result<()> {
         self.ensure_open()?;
         chunk.check(data)?;
         let hash = chunk.blake3;
         let blob = BlobHash::from(hash);
-        let _write = self.write.lock().await;
-
-        let existing = { self.index.lock().await.entries.get(&hash).copied() };
-        if let Some(entry) = existing {
-            if entry.len == chunk.len && self.stored_size(blob).await? == Some(u64::from(chunk.len))
-            {
-                self.index.lock().await.touch(&hash);
-                return Ok(());
-            }
-            self.purge(&hash).await?;
-        }
-
-        let need = u64::from(chunk.len);
-        // Evicted tags can lag actual GC, and another tenant can consume space.
-        if fs2::available_space(&self.dir)? < HEADROOM + need {
-            bail!("cache disk reserve reached");
-        }
-        if need > self.config.budget {
-            bail!(
-                "chunk of {need} bytes exceeds the {} byte cache budget",
-                self.config.budget
-            );
-        }
+        let mut local_hit = false;
         {
-            let mut index = self.index.lock().await;
-            while index.bytes + need > self.config.budget {
-                let Some(victim) = index.victim() else {
+            let _write = self.write.write().await;
+
+            let existing = { self.index.lock().await.entries.get(&hash).copied() };
+            if let Some(entry) = existing {
+                if entry.len == chunk.len
+                    && self.stored_size(blob).await? == Some(u64::from(chunk.len))
+                {
+                    self.index.lock().await.touch(&hash);
+                    local_hit = true;
+                } else {
+                    self.purge(&hash).await?;
+                }
+            }
+
+            if !local_hit {
+                let need = u64::from(chunk.len);
+                // Evicted tags can lag actual GC, and another tenant can consume space.
+                if fs2::available_space(&self.dir)? < HEADROOM + need {
+                    bail!("cache disk reserve reached");
+                }
+                if need > self.config.budget {
                     bail!(
-                        "chunk cache budget of {} bytes is full of pinned chunks",
+                        "chunk of {need} bytes exceeds the {} byte cache budget",
                         self.config.budget
                     );
+                }
+                {
+                    let mut index = self.index.lock().await;
+                    while index.bytes + need > self.config.budget {
+                        let Some(victim) = index.victim() else {
+                            bail!(
+                                "chunk cache budget of {} bytes is full of pinned chunks",
+                                self.config.budget
+                            );
+                        };
+                        evict(&self.inner, &mut index, victim, sync_now).await?;
+                    }
+                }
+
+                // Record the chunk before importing it. A crash in between leaves
+                // only a stale journal entry, which the next get or put drops and
+                // repairs; it can never leave an untracked tag pinning bytes.
+                let tick = now_tick();
+                {
+                    let mut index = self.index.lock().await;
+                    if index
+                        .entries
+                        .insert(
+                            hash,
+                            Entry {
+                                len: chunk.len,
+                                tick,
+                            },
+                        )
+                        .is_none()
+                    {
+                        index.bytes += need;
+                    }
+                    if let Err(error) =
+                        append(&mut index, OP_PUT, &hash, chunk.len, tick, sync_now).await
+                    {
+                        index.entries.remove(&hash);
+                        index.bytes = index.bytes.saturating_sub(need);
+                        return Err(error);
+                    }
+                }
+
+                let tag = tag_name(&hash);
+                let imported = match self
+                    .inner
+                    .blobs()
+                    .add_slice(data)
+                    .with_named_tag(&tag)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("import chunk: {error}"))
+                {
+                    Ok(imported) => imported,
+                    Err(error) => {
+                        let _ = self.purge(&hash).await;
+                        return Err(error);
+                    }
                 };
-                evict(&self.inner, &mut index, victim).await?;
+                if imported.hash != blob {
+                    let _ = self.purge(&hash).await;
+                    bail!("imported chunk has an unexpected hash");
+                }
+                if sync_now
+                    && let Err(error) = self.inner.sync_db().await
+                {
+                    let _ = self.purge(&hash).await;
+                    return Err(anyhow::anyhow!("sync chunk store: {error}"));
+                }
             }
         }
-
-        // Record the chunk durably before importing it. A crash in between
-        // leaves only a stale journal entry, which the next get or put drops
-        // and repairs; it can never leave an untracked tag pinning bytes.
-        let tick = now_tick();
-        {
-            let mut index = self.index.lock().await;
-            if index
-                .entries
-                .insert(
-                    hash,
-                    Entry {
-                        len: chunk.len,
-                        tick,
-                    },
-                )
-                .is_none()
-            {
-                index.bytes += need;
+        if publish_shared && let Some(shared) = &self.shared {
+            let shared = Arc::clone(shared);
+            let target = *chunk;
+            let bytes = data.to_vec();
+            if sync_now {
+                let _ = tokio::task::spawn_blocking(move || shared.put(&target, &bytes)).await;
+            } else {
+                // Non-blocking bounded background publish so slow network-volume
+                // fsync never stalls P2P seeding or Home DataAck during staging.
+                let mut tasks = self.shared_tasks.lock().await;
+                while tasks.try_join_next().is_some() {}
+                if let Ok(permit) = self.shared_sem.clone().try_acquire_owned() {
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        let _ = tokio::task::spawn_blocking(move || shared.put(&target, &bytes))
+                            .await;
+                    });
+                } else {
+                    drop(tasks);
+                    let sem = self.shared_sem.clone();
+                    let permit = sem.acquire_owned().await.ok();
+                    let mut tasks = self.shared_tasks.lock().await;
+                    while tasks.try_join_next().is_some() {}
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        let _ = tokio::task::spawn_blocking(move || shared.put(&target, &bytes))
+                            .await;
+                    });
+                }
             }
-            if let Err(error) = append(&mut index, OP_PUT, &hash, chunk.len, tick).await {
-                index.entries.remove(&hash);
-                index.bytes = index.bytes.saturating_sub(need);
-                return Err(error);
-            }
-        }
-
-        let tag = tag_name(&hash);
-        let imported = match self
-            .inner
-            .blobs()
-            .add_slice(data)
-            .with_named_tag(&tag)
-            .await
-            .map_err(|error| anyhow::anyhow!("import chunk: {error}"))
-        {
-            Ok(imported) => imported,
-            Err(error) => {
-                let _ = self.purge(&hash).await;
-                return Err(error);
-            }
-        };
-        if imported.hash != blob {
-            let _ = self.purge(&hash).await;
-            bail!("imported chunk has an unexpected hash");
-        }
-        if let Err(error) = self.inner.sync_db().await {
-            let _ = self.purge(&hash).await;
-            return Err(anyhow::anyhow!("sync chunk store: {error}"));
         }
         Ok(())
     }
@@ -423,7 +566,7 @@ impl Store {
     /// store's GC schedule.
     pub async fn maintain(&self) -> Result<Maintenance> {
         self.ensure_open()?;
-        let _write = self.write.lock().await;
+        let _write = self.write.write().await;
         let mut index = self.index.lock().await;
         let target = self
             .config
@@ -435,12 +578,19 @@ impl Store {
         if maintenance.evicted > 0 {
             compact(&self.dir, &mut index).await?;
         }
+        drop(index);
+        drop(_write);
+        if let Some(shared) = &self.shared {
+            let shared = Arc::clone(shared);
+            let _ = tokio::task::spawn_blocking(move || shared.sweep_stale_tmps()).await;
+        }
         Ok(maintenance)
     }
 
     /// Compact the journal, sync the store and shut it down.
     pub async fn close(&self) -> Result<()> {
-        let _write = self.write.lock().await;
+        self.drain_shared_writes().await;
+        let _write = self.write.write().await;
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -488,7 +638,7 @@ impl Store {
         let mut index = self.index.lock().await;
         if let Some(entry) = index.entries.remove(hash) {
             index.bytes = index.bytes.saturating_sub(u64::from(entry.len));
-            append(&mut index, OP_DEL, hash, 0, 0).await?;
+            append(&mut index, OP_DEL, hash, 0, 0, true).await?;
         }
         match tag_error {
             Some(error) => Err(anyhow::anyhow!("drop chunk tag: {error}")),
@@ -644,14 +794,24 @@ fn decode_record(record: &[u8]) -> Option<(u8, Hash, u32, u64)> {
     }
 }
 
-async fn append(index: &mut Index, op: u8, hash: &Hash, len: u32, tick: u64) -> Result<()> {
+async fn append(
+    index: &mut Index,
+    op: u8,
+    hash: &Hash,
+    len: u32,
+    tick: u64,
+    sync_now: bool,
+) -> Result<()> {
     let record = encode_record(op, hash, len, tick);
     index
         .file
         .write_all(&record)
         .await
         .context("append chunk index")?;
-    index.file.sync_data().await.context("sync chunk index")
+    if sync_now {
+        index.file.sync_data().await.context("sync chunk index")?;
+    }
+    Ok(())
 }
 
 async fn compact(dir: &Path, index: &mut Index) -> Result<()> {
@@ -694,7 +854,7 @@ fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn evict(inner: &FsStore, index: &mut Index, hash: Hash) -> Result<u64> {
+async fn evict(inner: &FsStore, index: &mut Index, hash: Hash, sync_now: bool) -> Result<u64> {
     inner
         .tags()
         .delete(tag_name(&hash))
@@ -704,7 +864,7 @@ async fn evict(inner: &FsStore, index: &mut Index, hash: Hash) -> Result<u64> {
         return Ok(0);
     };
     index.bytes = index.bytes.saturating_sub(u64::from(entry.len));
-    append(index, OP_DEL, &hash, 0, 0).await?;
+    append(index, OP_DEL, &hash, 0, 0, sync_now).await?;
     Ok(u64::from(entry.len))
 }
 
@@ -729,7 +889,7 @@ async fn trim(
             .map(|(hash, _)| *hash)
             .collect();
         for hash in expired {
-            let dropped = evict(inner, index, hash).await?;
+            let dropped = evict(inner, index, hash, true).await?;
             if dropped > 0 {
                 evicted = evicted.saturating_add(1);
                 freed = freed.saturating_add(dropped);
@@ -741,7 +901,7 @@ async fn trim(
         let Some(victim) = index.victim() else {
             break;
         };
-        let dropped = evict(inner, index, victim).await?;
+        let dropped = evict(inner, index, victim, true).await?;
         if dropped == 0 {
             break;
         }
@@ -750,6 +910,316 @@ async fn trim(
     }
 
     Ok(Maintenance { evicted, freed })
+}
+
+/// Lock-free POSIX shared-volume CAS (`<dir>/<blake3[0..2]>/<blake3>.chunk`).
+///
+/// Zero SQLite/redb/flock contention across simultaneous Pods, resolved
+/// component-by-component with `O_DIRECTORY | O_NOFOLLOW` on Unix so neither
+/// ancestor nor leaf symlinks are ever followed, re-verified by BLAKE3 +
+/// SHA-256 on every read, self-repairing on corrupt same-length chunks, and
+/// gracefully ignored when absent, symlinked, read-only, or non-POSIX.
+struct SharedCache {
+    #[cfg(unix)]
+    root_fd: std::os::fd::OwnedFd,
+}
+
+impl SharedCache {
+    #[cfg(not(unix))]
+    fn open(_path: &Path) -> Option<Self> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn open(path: &Path) -> Option<Self> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Component;
+
+        if path.as_os_str().is_empty() || !path.is_absolute() {
+            return None;
+        }
+        let mut components = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::RootDir => {}
+                Component::Normal(seg) => {
+                    components.push(CString::new(seg.as_bytes()).ok()?);
+                }
+                Component::CurDir | Component::ParentDir | Component::Prefix(_) => return None,
+            }
+        }
+        if components.is_empty() {
+            return None;
+        }
+        // Walk every component from `/` using O_DIRECTORY | O_NOFOLLOW so no
+        // ancestor or final symlink can ever redirect the shared CAS root.
+        // SAFETY: static NUL-terminated path `/`.
+        let root_raw = unsafe {
+            libc::open(
+                c"/".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            return None;
+        }
+        // SAFETY: open returned a fresh descriptor.
+        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+        let last_idx = components.len() - 1;
+        for (idx, seg) in components.iter().enumerate() {
+            // SAFETY: dir_fd is live, seg is a single path component with no slashes.
+            let mut next = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    seg.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next < 0 && idx == last_idx {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    // Only create the final leaf cache directory if absent; never
+                    // blindly mkdir arbitrary system ancestors.
+                    // SAFETY: dir_fd is live and anchored without symlinks.
+                    let _ = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), seg.as_ptr(), 0o700) };
+                    // SAFETY: reopen with O_DIRECTORY | O_NOFOLLOW.
+                    next = unsafe {
+                        libc::openat(
+                            dir_fd.as_raw_fd(),
+                            seg.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                }
+            }
+            if next < 0 {
+                return None;
+            }
+            // SAFETY: openat returned a fresh open descriptor.
+            dir_fd = unsafe { OwnedFd::from_raw_fd(next) };
+        }
+        Some(Self { root_fd: dir_fd })
+    }
+
+    #[cfg(unix)]
+    fn names(chunk: &Chunk) -> (String, String) {
+        let hex = hex::encode(chunk.blake3);
+        let bucket = hex[..2].to_owned();
+        let file = format!("{hex}.chunk");
+        (bucket, file)
+    }
+
+    #[cfg(unix)]
+    fn open_bucket(&self, bucket: &str, create: bool) -> Option<std::os::fd::OwnedFd> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let c_bucket = CString::new(bucket).ok()?;
+        if create {
+            // SAFETY: root_fd is live, c_bucket is a 2-hex-char name without slashes.
+            let _ = unsafe { libc::mkdirat(self.root_fd.as_raw_fd(), c_bucket.as_ptr(), 0o700) };
+        }
+        // SAFETY: openat with O_DIRECTORY | O_NOFOLLOW refuses any symlink bucket.
+        let fd = unsafe {
+            libc::openat(
+                self.root_fd.as_raw_fd(),
+                c_bucket.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: fd is a fresh open descriptor.
+        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+
+    #[cfg(not(unix))]
+    fn get(&self, _chunk: &Chunk) -> Option<Vec<u8>> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn get(&self, chunk: &Chunk) -> Option<Vec<u8>> {
+        use std::ffi::CString;
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        if chunk.len == 0 || chunk.len > CHUNK_SIZE {
+            return None;
+        }
+        let (bucket, file_name) = Self::names(chunk);
+        let bucket_fd = self.open_bucket(&bucket, false)?;
+        let c_name = CString::new(file_name).ok()?;
+        // SAFETY: anchored openat with O_NOFOLLOW | O_NONBLOCK prevents symlink/FIFO attacks.
+        let fd = unsafe {
+            libc::openat(
+                bucket_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: fd is a fresh open descriptor.
+        let file = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() || meta.len() != u64::from(chunk.len) {
+            return None;
+        }
+        let mut data = Vec::with_capacity(chunk.len as usize);
+        file.take(u64::from(chunk.len) + 1)
+            .read_to_end(&mut data)
+            .ok()?;
+        if data.len() != chunk.len as usize || chunk.check(&data).is_err() {
+            return None;
+        }
+        Some(data)
+    }
+
+    #[cfg(not(unix))]
+    fn put(&self, _chunk: &Chunk, _data: &[u8]) {}
+
+    #[cfg(unix)]
+    fn put(&self, chunk: &Chunk, data: &[u8]) {
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        if chunk.len == 0 || chunk.len > CHUNK_SIZE || data.len() != chunk.len as usize {
+            return;
+        }
+        // Only skip writing if an anchored dual-hash verified copy already exists.
+        // Same-length corrupt entries are atomically replaced and repaired.
+        if self.get(chunk).is_some() {
+            return;
+        }
+        let (bucket, file_name) = Self::names(chunk);
+        let nonce: [u8; 8] = crate::random();
+        let tmp_name = format!(".tmp.{}.{}", std::process::id(), hex::encode(nonce));
+        let Some(bucket_fd) = self.open_bucket(&bucket, true) else {
+            return;
+        };
+        let (Ok(c_final), Ok(c_tmp)) = (CString::new(file_name), CString::new(tmp_name)) else {
+            return;
+        };
+        // SAFETY: O_CREAT | O_EXCL | O_NOFOLLOW creates a fresh unlinked-free temp file.
+        let fd = unsafe {
+            libc::openat(
+                bucket_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return;
+        }
+        // SAFETY: openat returned a fresh open descriptor.
+        let mut file = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        let write_ok = file.write_all(data).is_ok() && file.sync_all().is_ok();
+        drop(file);
+        if !write_ok {
+            // SAFETY: best-effort cleanup of incomplete temp file in bucket_fd.
+            unsafe {
+                libc::unlinkat(bucket_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return;
+        }
+        // SAFETY: atomic rename within the same anchored bucket directory.
+        if unsafe {
+            libc::renameat(
+                bucket_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                bucket_fd.as_raw_fd(),
+                c_final.as_ptr(),
+            )
+        } != 0
+        {
+            // SAFETY: best-effort cleanup on rename failure (e.g. read-only mount).
+            unsafe {
+                libc::unlinkat(bucket_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn sweep_stale_tmps(&self) {}
+
+    /// Best-effort cleanup of orphaned `.tmp.*` files left by hard-killed pods
+    /// (older than 15 minutes), strictly anchored via `openat`/`unlinkat`.
+    #[cfg(unix)]
+    fn sweep_stale_tmps(&self) {
+        use std::ffi::{CStr, CString};
+        use std::os::fd::AsRawFd;
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cutoff = now_secs.saturating_sub(15 * 60);
+
+        for byte in 0u8..=255 {
+            let bucket = format!("{byte:02x}");
+            let Some(bucket_fd) = self.open_bucket(&bucket, false) else {
+                continue;
+            };
+            // SAFETY: dup bucket_fd for fdopendir which takes ownership of the duped fd.
+            let duped = unsafe { libc::fcntl(bucket_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if duped < 0 {
+                continue;
+            }
+            // SAFETY: duped is a valid directory fd owned by fdopendir.
+            let dir = unsafe { libc::fdopendir(duped) };
+            if dir.is_null() {
+                unsafe { libc::close(duped) };
+                continue;
+            }
+            loop {
+                // SAFETY: dir is a valid open DIR stream.
+                let ent = unsafe { libc::readdir(dir) };
+                if ent.is_null() {
+                    break;
+                }
+                // SAFETY: d_name is a NUL-terminated C string inside dirent.
+                let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+                let Ok(name_str) = name.to_str() else {
+                    continue;
+                };
+                if !name_str.starts_with(".tmp.") {
+                    continue;
+                }
+                let Ok(c_name) = CString::new(name_str) else {
+                    continue;
+                };
+                let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+                // SAFETY: bucket_fd is live, c_name is NUL-terminated.
+                if unsafe {
+                    libc::fstatat(
+                        bucket_fd.as_raw_fd(),
+                        c_name.as_ptr(),
+                        st.as_mut_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0
+                {
+                    // SAFETY: fstatat succeeded.
+                    let st = unsafe { st.assume_init() };
+                    let mtime = u64::try_from(st.st_mtime).unwrap_or(u64::MAX);
+                    if (st.st_mode & libc::S_IFMT) == libc::S_IFREG && mtime < cutoff {
+                        // SAFETY: remove stale orphaned temp file inside anchored bucket.
+                        unsafe {
+                            libc::unlinkat(bucket_fd.as_raw_fd(), c_name.as_ptr(), 0);
+                        }
+                    }
+                }
+            }
+            // SAFETY: close DIR stream (also closes duped).
+            unsafe { libc::closedir(dir) };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -762,6 +1232,7 @@ mod tests {
             budget,
             gc_interval: Duration::from_millis(100),
             idle_ttl: None,
+            shared_cache_dir: None,
         }
     }
 
@@ -1030,6 +1501,7 @@ mod tests {
             budget: u64::from(CHUNK_SIZE) * 8,
             gc_interval: Duration::from_millis(100),
             idle_ttl: Some(Duration::ZERO),
+            shared_cache_dir: None,
         };
         let store = open(&temp, expiring).await;
         let a = payload(40, 1000);
@@ -1047,6 +1519,7 @@ mod tests {
             budget: u64::from(CHUNK_SIZE) * 7 / 2,
             gc_interval: Duration::from_millis(100),
             idle_ttl: None,
+            shared_cache_dir: None,
         };
         let store = open(&temp, trimming).await;
         let a = payload(42, CHUNK_SIZE as usize);
@@ -1124,5 +1597,135 @@ mod tests {
         assert!(store.put(&chunk, &data).await.is_err());
         assert!(store.maintain().await.is_err());
         assert!(store.pin(&chunk).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_volume_cas_is_lock_free_verified_and_symlink_safe() {
+        let shared_root = tempfile::tempdir().expect("shared");
+        let shared_path = shared_root.path().canonicalize().expect("canonical");
+        let w1_dir = tempfile::tempdir().expect("w1");
+        let w2_dir = tempfile::tempdir().expect("w2");
+        let w3_dir = tempfile::tempdir().expect("w3");
+
+        let cfg = || {
+            Config::default().with_shared_cache_dir(Some(shared_path.clone()))
+        };
+        let s1 = Arc::new(open(&w1_dir, cfg()).await);
+        let s2 = Arc::new(open(&w2_dir, cfg()).await);
+
+        // Concurrent lock-free puts of overlapping chunks from 2 stores.
+        let mut chunks = Vec::new();
+        for i in 0..16u32 {
+            let bytes = payload(200 + i, 16 * 1024);
+            chunks.push((Chunk::new(&bytes), bytes));
+        }
+        let c1 = chunks.clone();
+        let c2 = chunks.clone();
+        let (r1, r2) = tokio::join!(
+            async {
+                for (c, b) in &c1 {
+                    s1.put_staged(c, b).await.expect("s1 put");
+                }
+                s1.sync().await.expect("s1 sync");
+            },
+            async {
+                for (c, b) in c2.iter().rev() {
+                    s2.put_staged(c, b).await.expect("s2 put");
+                }
+                s2.sync().await.expect("s2 sync");
+            }
+        );
+        let _ = (r1, r2);
+
+        // Fresh ephemeral store with empty local CAS hits 100% from shared volume.
+        let s3 = open(&w3_dir, cfg()).await;
+        for (c, b) in &chunks {
+            assert_eq!(s3.get(c).await.expect("shared hit"), Some(b.clone()));
+        }
+
+        // Corrupt a shared chunk on disk -> fresh store MUST reject it (Ok(None)).
+        let (bad_chunk, _) = &chunks[0];
+        let hex = hex::encode(bad_chunk.blake3);
+        let chunk_file = shared_path.join(&hex[..2]).join(format!("{hex}.chunk"));
+        let mut tampered = std::fs::read(&chunk_file).expect("read chunk");
+        tampered[0] ^= 0xff;
+        std::fs::write(&chunk_file, tampered).expect("tamper");
+        let w4_dir = tempfile::tempdir().expect("w4");
+        let s4 = open(&w4_dir, cfg()).await;
+        assert_eq!(s4.get(bad_chunk).await.expect("corrupt ignored"), None);
+        // Publishing the authentic bytes must repair the same-length corrupt file!
+        s4.put(bad_chunk, &chunks[0].1).await.expect("repair put");
+        let w4b_dir = tempfile::tempdir().expect("w4b");
+        let s4b = open(&w4b_dir, cfg()).await;
+        assert_eq!(
+            s4b.get(bad_chunk).await.expect("repaired hit"),
+            Some(chunks[0].1.clone())
+        );
+        s4b.close().await.expect("close s4b");
+        // Ancestor symlink must be rejected by component-by-component open.
+        let anc_link = shared_root.path().join("ancestor-link");
+        std::os::unix::fs::symlink(&shared_path, &anc_link).expect("ancestor symlink");
+        let w_anc = tempfile::tempdir().expect("w_anc");
+        let s_anc = open(
+            &w_anc,
+            Config::default().with_shared_cache_dir(Some(anc_link.join("nested"))),
+        )
+        .await;
+        assert_eq!(s_anc.get(&chunks[1].0).await.expect("ancestor symlink ignored"), None);
+        s_anc.close().await.expect("close s_anc");
+
+        // Symlinked root or symlinked chunk file MUST be rejected gracefully.
+        #[cfg(unix)]
+        {
+            let link_root = shared_root.path().join("symlink-root");
+            std::os::unix::fs::symlink(&shared_path, &link_root).expect("symlink root");
+            let w5_dir = tempfile::tempdir().expect("w5");
+            let s5 = open(
+                &w5_dir,
+                Config::default().with_shared_cache_dir(Some(link_root)),
+            )
+            .await;
+            assert_eq!(s5.get(&chunks[1].0).await.expect("symlink root ignored"), None);
+            s5.close().await.expect("close s5");
+
+            let (sym_chunk, _) = &chunks[2];
+            let shex = hex::encode(sym_chunk.blake3);
+            let target_file = shared_path.join(&shex[..2]).join(format!("{shex}.chunk"));
+            let decoy = shared_path.join("decoy");
+            std::fs::copy(&target_file, &decoy).expect("copy decoy");
+            std::fs::remove_file(&target_file).expect("rm target");
+            std::os::unix::fs::symlink(&decoy, &target_file).expect("symlink chunk");
+            let w6_dir = tempfile::tempdir().expect("w6");
+            let s6 = open(&w6_dir, cfg()).await;
+            assert_eq!(s6.get(sym_chunk).await.expect("symlink chunk ignored"), None);
+            s6.close().await.expect("close s6");
+
+            // Read-only shared dir must gracefully ignore writes without failing Store::put.
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = tempfile::tempdir().expect("ro");
+            let ro_path = ro_dir.path().canonicalize().expect("ro canon");
+            std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o500))
+                .expect("chmod ro");
+            let w7_dir = tempfile::tempdir().expect("w7");
+            let s7 = open(
+                &w7_dir,
+                Config::default().with_shared_cache_dir(Some(ro_path.clone())),
+            )
+            .await;
+            let extra = payload(999, 4096);
+            let extra_c = Chunk::new(&extra);
+            s7.put(&extra_c, &extra)
+                .await
+                .expect("put succeeds despite read-only shared dir");
+            s7.close().await.expect("close s7");
+            std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o700))
+                .expect("restore perms");
+        }
+
+        s1.close().await.expect("close s1");
+        s2.close().await.expect("close s2");
+        s3.close().await.expect("close s3");
+        s4.close().await.expect("close s4");
     }
 }

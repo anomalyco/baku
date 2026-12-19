@@ -20,6 +20,8 @@
         "gpu": "/gpu/id",
         "cloud": "/cloud",
         "disk_gb": "/disk",
+        "volume_id": "/networkVolumeId",
+        "volume_mount": "/volumeMountPath",
         "private_env": { "map": "/env" },
         "expiry": { "rfc3339": "/stopAt" },
         "constants": {

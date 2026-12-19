@@ -157,6 +157,58 @@ pub fn read_output(output: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Truncates the pre-created `/out/frame.png` inode back to 0 bytes in place
+/// through an anchored, `O_NOFOLLOW` handle so a warm contained Linux child
+/// can write the next frame of the exact same sealed offer without needing
+/// unlink or truncate rights inside its sandbox.
+#[cfg(target_os = "linux")]
+pub fn reset_output(output: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    if !output.is_absolute() {
+        bail!("output directory must be absolute: {}", output.display());
+    }
+    let dir = CString::new(output.as_os_str().as_bytes())
+        .with_context(|| format!("output path contains NUL: {}", output.display()))?;
+    // SAFETY: plain libc calls on valid, NUL-terminated paths.
+    let dir_fd = unsafe {
+        libc::open(
+            dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("opening output directory {}", output.display()));
+    }
+    // SAFETY: the descriptor is owned from here on.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+    let name = CString::new(FRAME_FILE).expect("frame name is static");
+    // SAFETY: dir_fd is live and name is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("opening {FRAME_FILE} in {}", output.display()));
+    }
+    // SAFETY: the descriptor is owned from here on.
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let meta = file.metadata().context("inspecting frame handle")?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 {
+        bail!("{FRAME_FILE} is not a single-link regular file");
+    }
+    file.set_len(0).context("truncating frame handle")?;
+    Ok(())
+}
+
 /// Cheap header check before the bounded home-side decoder runs.
 fn check_png(bytes: &[u8]) -> Result<()> {
     const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];

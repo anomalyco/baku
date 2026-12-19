@@ -127,7 +127,88 @@ struct Work {
     scene: Arc<tempfile::TempPath>,
     recipe: Recipe,
     traffic: Traffic,
-    _seed: Option<crate::swarm::Session>,
+    _seed: Option<Arc<crate::swarm::Session>>,
+}
+
+struct SceneWriter {
+    #[cfg(unix)]
+    file: std::fs::File,
+    #[cfg(not(unix))]
+    file: Mutex<std::fs::File>,
+}
+
+impl SceneWriter {
+    fn new(file: std::fs::File) -> Self {
+        Self {
+            #[cfg(unix)]
+            file,
+            #[cfg(not(unix))]
+            file: Mutex::new(file),
+        }
+    }
+
+    fn write_offsets(&self, offsets: &[u64], bytes: &[u8]) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            for &offset in offsets {
+                self.file.write_all_at(bytes, offset)?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = self.file.lock().unwrap();
+            for &offset in offsets {
+                file.seek(SeekFrom::Start(offset))?;
+                file.write_all(bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_and_tail(
+        &self,
+        expected_len: u64,
+        expected_sha256: Hash,
+    ) -> Result<[u8; ba_protocol::farm::linked::MAGIC.len()]> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Seek, SeekFrom};
+        let mut reader = {
+            #[cfg(unix)]
+            {
+                self.file.try_clone()?
+            }
+            #[cfg(not(unix))]
+            {
+                self.file.lock().unwrap().try_clone()?
+            }
+        };
+        let actual_len = reader.metadata()?.len();
+        ensure!(actual_len == expected_len, "assembled scene mismatch");
+        reader.seek(SeekFrom::Start(0))?;
+        let mut hash = Sha256::new();
+        let mut buf = vec![0u8; 256 << 10];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+            total += n as u64;
+        }
+        ensure!(
+            total == expected_len && Hash::from(hash.finalize()) == expected_sha256,
+            "assembled scene mismatch"
+        );
+        let mut tail = [0u8; ba_protocol::farm::linked::MAGIC.len()];
+        if expected_len >= tail.len() as u64 {
+            reader.seek(SeekFrom::End(-(tail.len() as i64)))?;
+            reader.read_exact(&mut tail)?;
+        }
+        Ok(tail)
+    }
 }
 
 impl<R: Renderer> Worker<R> {
@@ -858,41 +939,70 @@ impl<R: Renderer> Worker<R> {
         );
         // The spool owns the complete scene. CAS retention can evict old leaves
         // while staging a bundle larger than the store, even during this offer.
-        use sha2::{Digest, Sha256};
-        use tokio::io::AsyncWriteExt;
         let (file, path) = tempfile::Builder::new()
             .prefix("scene-")
             .suffix(".blend")
             .tempfile_in(&self.spool)?
             .into_parts();
-        let mut scene = tokio::fs::File::from_std(file);
-        let mut hash = Sha256::new();
+        file.set_len(logical)?;
+        let writer = Arc::new(SceneWriter::new(file));
+
         // Expiry, skew or rejected grants mean home-only staging.
         let home_addr = self
             .pinned_home_addr()
             .unwrap_or_else(|| EndpointAddr::new(link.conn.remote_id()));
-        let mut swarm = grant.as_ref().and_then(|g| {
-            self.swarm
-                .install(
-                    link,
-                    self.id(),
-                    home_addr.clone(),
-                    scope.run,
-                    g,
-                    &manifest.chunks,
-                )
-                .ok()
-        });
-        let mut peer_bytes = 0;
-        // The ephemeral handshake requires a window-capable home. Persistent
-        // LAN pairings may resume against an older single-credit v1 broker.
+        let swarm = grant
+            .as_ref()
+            .and_then(|g| {
+                self.swarm
+                    .install(
+                        link,
+                        self.id(),
+                        home_addr.clone(),
+                        scope.run,
+                        g,
+                        &manifest.chunks,
+                    )
+                    .ok()
+            })
+            .map(Arc::new);
+
+        // Deduplicate unique leaves and record every exact file offset so
+        // concurrent Home and P2P streams write directly in bounded memory.
+        let mut unique_index = std::collections::HashMap::<crate::manifest::Chunk, usize>::new();
+        let mut unique: Vec<(u32, crate::manifest::Chunk, Vec<u64>)> = Vec::new();
+        let mut offset_cursor = 0u64;
+        for (i, &chunk) in manifest.chunks.iter().enumerate() {
+            if let Some(&slot) = unique_index.get(&chunk) {
+                unique[slot].2.push(offset_cursor);
+            } else {
+                let slot = unique.len();
+                unique_index.insert(chunk, slot);
+                unique.push((i as u32, chunk, vec![offset_cursor]));
+            }
+            offset_cursor = offset_cursor
+                .checked_add(u64::from(chunk.len))
+                .context("manifest offset overflow")?;
+        }
+        ensure!(offset_cursor == logical, "manifest length mismatch");
+
+        let mut peer_bytes = 0u64;
+        let mut hits = logical;
         let window = if swarm.is_some() || self.cloud_home.lock().unwrap().is_some() {
             crate::transfer::INPUT_WINDOW
         } else {
             1
         };
-        let mut hits = logical;
-        for (batch, chunks) in manifest.chunks.chunks(window).enumerate() {
+
+        // Pass 0: resolve local + shared-volume CAS hits immediately and
+        // publish them so siblings can start seeding right away.
+        type StageItem = (u32, crate::manifest::Chunk, Arc<Vec<u64>>);
+        let mut my_primaries: Vec<StageItem> = Vec::new();
+        let mut peer_groups: std::collections::BTreeMap<
+            EndpointId,
+            std::collections::VecDeque<StageItem>,
+        > = Default::default();
+        for (index, chunk, offsets) in unique {
             ensure!(
                 link.conn.close_reason().is_none(),
                 "home closed during staging"
@@ -905,138 +1015,335 @@ impl<R: Renderer> Worker<R> {
                 .await?;
                 return Ok(None);
             }
-            // Hold verified hits until this window is spooled: inserting a
-            // miss may evict them. Repeated leaves need only one copy.
-            let base = batch * window;
-            let mut leaves = Vec::with_capacity(chunks.len());
-            let mut missing = Vec::new();
-            for (offset, chunk) in chunks.iter().enumerate() {
-                if chunks[..offset].contains(chunk) {
-                    continue;
+            if let Some((bytes, locally_seedable)) = self.cache.get_staged(&chunk).await? {
+                let offsets = Arc::new(offsets);
+                let w = writer.clone();
+                let o = offsets.clone();
+                tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes)).await??;
+                if locally_seedable && let Some(session) = &swarm {
+                    session.publish(chunk);
                 }
-                if let Some(bytes) = self.cache.get(chunk).await? {
-                    leaves.push((*chunk, bytes));
-                } else {
-                    missing.push((base + offset) as u32);
-                }
-            }
-            // In each bounded window every lane publishes *all* its
-            // primaries before waiting for any peer. There is no barrier
-            // and no holding a credit while waiting for another seeder.
-            let mut remote = Vec::new();
-            if let Some(session) = &swarm {
-                for (chunk, _) in &leaves {
-                    session.publish(*chunk);
-                }
-                missing.retain(|&index| {
-                    if session.primary(&manifest.chunks[index as usize]) {
-                        true
+            } else {
+                let offsets = Arc::new(offsets);
+                if let Some(session) = &swarm {
+                    if session.primary(&chunk) {
+                        my_primaries.push((index, chunk, offsets));
+                    } else if let Some(primary_id) = session.primary_peer(&chunk) {
+                        peer_groups
+                            .entry(primary_id)
+                            .or_default()
+                            .push_back((index, chunk, offsets));
                     } else {
-                        remote.push(index);
-                        false
+                        my_primaries.push((index, chunk, offsets));
                     }
-                });
+                } else {
+                    my_primaries.push((index, chunk, offsets));
+                }
             }
-            for pass in 0..=1 {
-                let cached = leaves.len();
-                if pass == 1 {
-                    if remote.is_empty() {
+        }
+
+        // Interleave peer chunks round-robin across sibling primaries so all
+        // N-1 peer links stay busy concurrently with zero head-of-line stalls.
+        let mut peer_chunks: Vec<(u32, crate::manifest::Chunk, Arc<Vec<u64>>)> = Vec::new();
+        loop {
+            let mut progressed = false;
+            for queue in peer_groups.values_mut() {
+                if let Some(item) = queue.pop_front() {
+                    peer_chunks.push(item);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        // Pipeline B: bounded concurrent multi-stream P2P fetcher running
+        // simultaneously while Pipeline A pulls our disjoint primary stripe
+        // from Home and immediately publishes each chunk upon arrival.
+        enum P2pEvent {
+            Seeded {
+                index: u32,
+                source: Hash,
+                rtt_us: u32,
+                len: u32,
+            },
+            Fallback(u32, crate::manifest::Chunk, Arc<Vec<u64>>),
+            CacheFull,
+            IoError(String),
+        }
+
+        const MAX_P2P_IN_FLIGHT: usize = 8;
+        let (p2p_tx, mut p2p_rx) = tokio::sync::mpsc::channel::<P2pEvent>(MAX_P2P_IN_FLIGHT);
+        let p2p_cancel = CancellationToken::new();
+        let p2p_task = if let Some(session) = swarm.clone()
+            && !peer_chunks.is_empty()
+        {
+            let ep = self.endpoint.clone();
+            let net = self.net;
+            let cache = self.cache.clone();
+            let writer = writer.clone();
+            let cancel = p2p_cancel.clone();
+            Some(tokio::spawn(async move {
+                let mut tasks = tokio::task::JoinSet::new();
+                for (index, chunk, offsets) in peer_chunks {
+                    while tasks.try_join_next().is_some() {}
+                    while tasks.len() >= MAX_P2P_IN_FLIGHT {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                tasks.abort_all();
+                                return;
+                            }
+                            _ = tasks.join_next() => {}
+                        }
+                    }
+                    if cancel.is_cancelled() {
                         break;
                     }
-                    let session = swarm.as_mut().context("missing grant")?;
-                    for index in remote.drain(..) {
-                        let chunk = manifest.chunks[index as usize];
-                        if let Some((bytes, source, rtt_us)) =
-                            session.fetch(&self.endpoint, self.net, chunk).await
-                        {
-                            if link.conn.alpn() == crate::wire::METERED_ALPN {
-                                link.send(Message::Seeded {
-                                    offer,
-                                    source,
-                                    index,
-                                    rtt_us,
-                                })
-                                .await?;
+                    let session = session.clone();
+                    let ep = ep.clone();
+                    let cache = cache.clone();
+                    let writer = writer.clone();
+                    let tx = p2p_tx.clone();
+                    let task_cancel = cancel.clone();
+                    tasks.spawn(async move {
+                        if task_cancel.is_cancelled() {
+                            return;
+                        }
+                        let event = match session.fetch(&ep, net, chunk).await {
+                            Some((bytes, source, rtt_us)) => {
+                                if task_cancel.is_cancelled() {
+                                    return;
+                                }
+                                if cache.put_staged(&chunk, &bytes).await.is_err() {
+                                    P2pEvent::CacheFull
+                                } else {
+                                    session.publish(chunk);
+                                    let w = writer.clone();
+                                    let o = offsets.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        w.write_offsets(&o, &bytes)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(())) => P2pEvent::Seeded {
+                                            index,
+                                            source,
+                                            rtt_us,
+                                            len: chunk.len,
+                                        },
+                                        Ok(Err(e)) => P2pEvent::IoError(e.to_string()),
+                                        Err(e) => P2pEvent::IoError(e.to_string()),
+                                    }
+                                }
                             }
-                            hits -= u64::from(chunk.len);
-                            peer_bytes += u64::from(chunk.len);
-                            leaves.push((chunk, bytes));
+                            None => P2pEvent::Fallback(index, chunk, offsets),
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = task_cancel.cancelled() => {}
+                            _ = tx.send(event) => {}
+                        }
+                    });
+                }
+                while tasks.join_next().await.is_some() {}
+            }))
+        } else {
+            drop(p2p_tx);
+            None
+        };
+
+        struct AbortOnDrop(CancellationToken, Option<tokio::task::JoinHandle<()>>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+                if let Some(handle) = self.1.take() {
+                    handle.abort();
+                }
+            }
+        }
+        let mut p2p_guard = AbortOnDrop(p2p_cancel, p2p_task);
+
+        let metered = link.conn.alpn() == crate::wire::METERED_ALPN;
+        let mut home_queue: std::collections::VecDeque<(u32, crate::manifest::Chunk, Arc<Vec<u64>>)> =
+            my_primaries.into();
+        let mut cache_full = false;
+        let mut p2p_done = p2p_guard.1.is_none();
+
+        loop {
+            // Drain any completed P2P events between Home Need windows so
+            // Message::Seeded never interleaves with an active Need/DataAck exchange.
+            while !p2p_done {
+                match p2p_rx.try_recv() {
+                    Ok(P2pEvent::Seeded {
+                        index,
+                        source,
+                        rtt_us,
+                        len,
+                    }) => {
+                        if metered {
+                            link.send(Message::Seeded {
+                                offer,
+                                source,
+                                index,
+                                rtt_us,
+                            })
+                            .await?;
+                        }
+                        hits -= u64::from(len);
+                        peer_bytes += u64::from(len);
+                    }
+                    Ok(P2pEvent::Fallback(index, chunk, offsets)) => {
+                        home_queue.push_back((index, chunk, offsets));
+                    }
+                    Ok(P2pEvent::CacheFull) => {
+                        cache_full = true;
+                        break;
+                    }
+                    Ok(P2pEvent::IoError(msg)) => {
+                        bail!("staging write failed: {msg}");
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        p2p_done = true;
+                        break;
+                    }
+                }
+            }
+
+            if cache_full {
+                p2p_guard.0.cancel();
+                self.status.lock().unwrap().reason = Some("cache_full");
+                link.send(Message::Decline {
+                    offer,
+                    reason: Reason::CacheFull,
+                })
+                .await?;
+                return Ok(None);
+            }
+
+            ensure!(
+                link.conn.close_reason().is_none(),
+                "home closed during staging"
+            );
+            if self.renderer.busy() {
+                p2p_guard.0.cancel();
+                link.send(Message::Decline {
+                    offer,
+                    reason: Reason::LocalPriority,
+                })
+                .await?;
+                return Ok(None);
+            }
+
+            if !home_queue.is_empty() {
+                let take = home_queue.len().min(window);
+                let mut batch = Vec::with_capacity(take);
+                let mut indices = Vec::with_capacity(take);
+                for _ in 0..take {
+                    let item = home_queue.pop_front().unwrap();
+                    indices.push(item.0);
+                    batch.push(item);
+                }
+                let seq = link
+                    .send(Message::Need {
+                        offer,
+                        kind: Kind::Input,
+                        indices,
+                    })
+                    .await?;
+                #[cfg(feature = "test-hooks")]
+                if self
+                    .hold_input
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tokio::time::sleep(Duration::from_millis(2400)).await;
+                }
+                // Drain every credited stream in this window even if cache_full
+                // hits mid-window so no later offer inherits an outstanding DataAck.
+                for (index, chunk, offsets) in batch {
+                    let bytes = traffic
+                        .receive(
+                            link,
+                            scope.at(Kind::Input, index, seq),
+                            Expected::Chunk(chunk),
+                        )
+                        .await?;
+                    hits -= u64::from(chunk.len);
+                    if !cache_full {
+                        if self.cache.put_staged(&chunk, &bytes).await.is_err() {
+                            cache_full = true;
                         } else {
-                            missing.push(index);
+                            // Publish immediately on each chunk so N-1 siblings
+                            // pull right away without waiting for the rest of the window!
+                            if let Some(session) = &swarm {
+                                session.publish(chunk);
+                            }
+                            let w = writer.clone();
+                            let o = offsets;
+                            tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes))
+                                .await??;
                         }
                     }
                 }
-                if !missing.is_empty() {
-                    let seq = link
-                        .send(Message::Need {
-                            offer,
-                            kind: Kind::Input,
-                            indices: missing.clone(),
-                        })
-                        .await?;
-                    #[cfg(feature = "test-hooks")]
-                    if self
-                        .hold_input
-                        .swap(false, std::sync::atomic::Ordering::Relaxed)
-                    {
-                        tokio::time::sleep(Duration::from_millis(2400)).await;
-                    }
-                    for index in missing.drain(..) {
-                        let chunk = manifest.chunks[index as usize];
-                        let bytes = traffic
-                            .receive(
-                                link,
-                                scope.at(Kind::Input, index, seq),
-                                Expected::Chunk(chunk),
-                            )
+                continue;
+            }
+
+            if p2p_done {
+                break;
+            }
+
+            // Wait for the next P2P event (or check local pressure / link loss).
+            tokio::select! {
+                biased;
+                _ = link.conn.closed() => bail!("home closed during staging"),
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                event = p2p_rx.recv() => match event {
+                    Some(P2pEvent::Seeded { index, source, rtt_us, len }) => {
+                        if metered {
+                            link.send(Message::Seeded {
+                                offer,
+                                source,
+                                index,
+                                rtt_us,
+                            })
                             .await?;
-                        hits -= u64::from(chunk.len);
-                        leaves.push((chunk, bytes));
+                        }
+                        hits -= u64::from(len);
+                        peer_bytes += u64::from(len);
                     }
-                }
-                // Drain every credited stream before a cache error can decline
-                // the offer. No later offer may inherit an outstanding DataAck.
-                for (chunk, bytes) in &leaves[cached..] {
-                    if self.cache.put(chunk, bytes).await.is_err() {
-                        self.status.lock().unwrap().reason = Some("cache_full");
-                        link.send(Message::Decline {
-                            offer,
-                            reason: Reason::CacheFull,
-                        })
-                        .await?;
-                        return Ok(None);
+                    Some(P2pEvent::Fallback(index, chunk, offsets)) => {
+                        home_queue.push_back((index, chunk, offsets));
                     }
-                    if let Some(session) = &swarm {
-                        session.publish(*chunk);
+                    Some(P2pEvent::CacheFull) => {
+                        cache_full = true;
+                    }
+                    Some(P2pEvent::IoError(msg)) => {
+                        bail!("staging write failed: {msg}");
+                    }
+                    None => {
+                        p2p_done = true;
                     }
                 }
             }
-            // Both Store::get and Traffic::receive verify the leaf's dual hashes.
-            for chunk in chunks {
-                let (_, bytes) = leaves
-                    .iter()
-                    .find(|(leaf, _)| leaf == chunk)
-                    .context("missing staged leaf")?;
-                hash.update(bytes);
-                scene.write_all(bytes).await?;
-            }
         }
-        scene.flush().await?;
-        ensure!(
-            scene.metadata().await?.len() == logical
-                && Hash::from(hash.finalize()) == manifest.sha256,
-            "assembled scene mismatch"
-        );
-        let mut tail = [0u8; ba_protocol::farm::linked::MAGIC.len()];
-        if logical >= tail.len() as u64 {
-            use tokio::io::{AsyncReadExt, AsyncSeekExt};
-            scene
-                .seek(std::io::SeekFrom::End(-(tail.len() as i64)))
-                .await?;
-            scene.read_exact(&mut tail).await?;
+
+        if let Some(handle) = p2p_guard.1.take() {
+            let _ = handle.await;
         }
+        // Single durable end-of-stage CAS sync (journal + blob DB).
+        self.cache.sync().await?;
+
+        // Verify the assembled scene end-to-end (length, whole-file SHA-256,
+        // and linked-scene framing magic) before advertising Prepared.
+        let verify_writer = writer;
+        let expected_sha256 = manifest.sha256;
+        let tail = tokio::task::spawn_blocking(move || -> Result<[u8; ba_protocol::farm::linked::MAGIC.len()]> {
+            verify_writer.verify_and_tail(logical, expected_sha256)
+        })
+        .await??;
         manifest.verify_framing(&tail)?;
-        drop(scene);
         if link.conn.alpn() == crate::wire::METERED_ALPN {
             let stats = self.cache.stats().await;
             link.send(Message::Cache {
@@ -1067,8 +1374,36 @@ impl<R: Renderer> Worker<R> {
     }
 
     async fn leases(&self, link: &mut Link, work: &mut Work) -> Result<LeasesOutcome> {
+        if link.conn.alpn() == crate::wire::METERED_ALPN {
+            return self.leases_pipelined(link, work).await;
+        }
+        let mut had_lease = false;
         loop {
-            let msg = link.recv().await?.1;
+            let idle_wait = if had_lease {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(600)
+            };
+            let idle_deadline = tokio::time::Instant::now() + idle_wait;
+            let mut pressure = tokio::time::interval(Duration::from_millis(250));
+            pressure.tick().await;
+            let msg = loop {
+                tokio::select! {
+                    biased;
+                    _ = sleep_until(idle_deadline) => {
+                        self.renderer.retire().await;
+                        bail!("idle offer deadline exceeded");
+                    }
+                    _ = pressure.tick() => {
+                        if self.renderer.busy() || self.is_revoked_local() {
+                            self.renderer.retire().await;
+                            bail!("local priority during idle offer wait");
+                        }
+                    }
+                    m = link.recv() => break m?.1,
+                }
+            };
+            had_lease = true;
             let Message::Lease {
                 run,
                 offer,
@@ -1146,10 +1481,9 @@ impl<R: Renderer> Worker<R> {
                             if self.enqueue_outbox(work, attempt, unit, &png, ms).is_err() {
                                 return Err(err);
                             }
-                            match self
-                                .heal_offline(link, work, attempt, &units[idx + 1..])
-                                .await?
-                            {
+                            let rem: Vec<(Id, Unit)> =
+                                units[idx + 1..].iter().map(|&u| (attempt, u)).collect();
+                            match self.heal_offline(link, work, &rem).await? {
                                 HealOutcome::DirectRestored => return Ok(LeasesOutcome::Released),
                                 HealOutcome::MeshCompleted => {
                                     self.swarm.clear_mesh_grant(Some(work.scope.run));
@@ -1161,10 +1495,9 @@ impl<R: Renderer> Worker<R> {
                     ComputeOutcome::RenderedOffline(png) => {
                         let ms = start.elapsed().as_millis() as u64;
                         self.enqueue_outbox(work, attempt, unit, &png, ms)?;
-                        match self
-                            .heal_offline(link, work, attempt, &units[idx + 1..])
-                            .await?
-                        {
+                        let rem: Vec<(Id, Unit)> =
+                            units[idx + 1..].iter().map(|&u| (attempt, u)).collect();
+                        match self.heal_offline(link, work, &rem).await? {
                             HealOutcome::DirectRestored => return Ok(LeasesOutcome::Released),
                             HealOutcome::MeshCompleted => {
                                 self.swarm.clear_mesh_grant(Some(work.scope.run));
@@ -1173,6 +1506,7 @@ impl<R: Renderer> Worker<R> {
                         }
                     }
                     ComputeOutcome::YieldedOrFailed => {
+                        self.renderer.retire().await;
                         expect_release(link, offer).await?;
                         return Ok(LeasesOutcome::Released);
                     }
@@ -1185,6 +1519,933 @@ impl<R: Renderer> Worker<R> {
         }
     }
 
+    /// Overlapped async frame upload (max 1 pending upload + max 1 ready frame)
+    /// + bounded 1-deep lease prefetch loop for `METERED_ALPN`.
+    ///
+    /// Every upload carries an absolute, non-renewable completion deadline and a
+    /// non-renewable step deadline so a stalled or malicious Home can never pin
+    /// channel permits, buffers, or warm render children. Unclean disconnects
+    /// spill uncommitted uploads to the local verified outbox and carry any
+    /// 1-deep prefetched lease into `heal_offline`.
+    async fn leases_pipelined(&self, link: &mut Link, work: &mut Work) -> Result<LeasesOutcome> {
+        let ttl = Duration::from_millis(u64::from(LEASE_MS) - 1000);
+        let mut prefetched: Option<PrefetchedLease> = None;
+        let mut pending_upload: Option<PendingUpload> = None;
+        let mut ready_to_submit: Option<RenderedFrame> = None;
+        let mut last_attempt: Option<Id> = None;
+
+        let (work_run, work_offer) = (work.scope.run, work.scope.offer);
+        let validate_lease = move |run: Id, offer: Id, units: &[Unit]| -> Result<()> {
+            ensure!(
+                run == work_run
+                    && offer == work_offer
+                    && (1..=64).contains(&units.len())
+                    && units
+                        .iter()
+                        .all(|u| u.recipe_index == 0 && u.frame.unsigned_abs() <= 1_048_574)
+                    && units
+                        .windows(2)
+                        .all(|pair| pair[0].ordinal.checked_add(1) == Some(pair[1].ordinal)),
+                "invalid lease"
+            );
+            Ok(())
+        };
+
+        macro_rules! save_pending_to_outbox {
+            () => {{
+                if let Some(u) = pending_upload.take() {
+                    let _ = self.enqueue_outbox(work, u.attempt, u.unit, &u.png, u.ms);
+                }
+                if let Some(f) = ready_to_submit.take() {
+                    let _ = self.enqueue_outbox(work, f.attempt, f.unit, &f.png, f.ms);
+                }
+            }};
+        }
+
+        macro_rules! try_start_ready {
+            () => {{
+                if pending_upload.is_none()
+                    && let Some(frame) = ready_to_submit.take()
+                {
+                    pending_upload = Some(PendingUpload::spawn_prepare(
+                        work,
+                        self.cohort.profile,
+                        frame.attempt,
+                        frame.unit,
+                        frame.png,
+                        frame.ms,
+                    )?);
+                }
+            }};
+        }
+
+        loop {
+            try_start_ready!();
+
+            // Acquire the next lease (either already prefetched in memory or from link).
+            let (attempt, units, mut deadline) = if let Some(p) = prefetched.take() {
+                let was_busy = self.renderer.busy();
+                if (self.upgrading)() || was_busy {
+                    if was_busy {
+                        self.renderer.retire().await;
+                    }
+                    let max_wait = was_busy.then_some(Duration::from_secs(5));
+                    match self
+                        .drain_uploads(
+                            link,
+                            work,
+                            &mut pending_upload,
+                            &mut ready_to_submit,
+                            &mut prefetched,
+                            max_wait,
+                        )
+                        .await?
+                    {
+                        DrainResult::Done => {
+                            self.renderer.retire().await;
+                            link.send(Message::Yield {
+                                attempt: p.attempt,
+                                reason: Reason::LocalPriority,
+                            })
+                            .await?;
+                            expect_release(link, work_offer).await?;
+                            return Ok(LeasesOutcome::Released);
+                        }
+                        DrainResult::LocalTimedOut => {
+                            self.renderer.retire().await;
+                            drop(pending_upload.take());
+                            drop(ready_to_submit.take());
+                            bail!("home stalled upload during local priority");
+                        }
+                        DrainResult::Disconnected => {
+                            save_pending_to_outbox!();
+                            let rem = collect_remaining(None, Some(p));
+                            return self.finish_heal(link, work, &rem).await;
+                        }
+                    }
+                }
+                (p.attempt, p.units, p.deadline)
+            } else {
+                // Wait for next Lease / Release while servicing any trailing
+                // upload. Enforce an absolute, non-renewable idle deadline AND
+                // local-priority polling even when no upload is pending so a
+                // malicious Home can never pin an idle warm render child.
+                let mut idle_deadline: Option<tokio::time::Instant> = None;
+                let mut idle_pressure = tokio::time::interval(Duration::from_millis(250));
+                idle_pressure.tick().await;
+                loop {
+                    try_start_ready!();
+                    if let Some(upload) = pending_upload.as_mut() {
+                        upload.check_stream_errors()?;
+                        idle_deadline = None;
+                    } else if idle_deadline.is_none() {
+                        let wait = if last_attempt.is_some() {
+                            Duration::from_secs(30)
+                        } else {
+                            Duration::from_secs(600)
+                        };
+                        idle_deadline = Some(tokio::time::Instant::now() + wait);
+                    }
+                    let upload_preparing = pending_upload
+                        .as_ref()
+                        .is_some_and(PendingUpload::is_preparing);
+                    let wait_deadline = pending_upload
+                        .as_ref()
+                        .map(PendingUpload::effective_deadline)
+                        .or(idle_deadline)
+                        .unwrap();
+                    let wait_res = tokio::select! {
+                        biased;
+                        _ = sleep_until(wait_deadline) => {
+                            self.renderer.retire().await;
+                            bail!("deadline exceeded while awaiting next lease");
+                        }
+                        _ = idle_pressure.tick(), if pending_upload.is_none() => {
+                            if self.renderer.busy() || self.is_revoked_local() {
+                                self.renderer.retire().await;
+                                bail!("local priority during idle offer wait");
+                            }
+                            continue;
+                        }
+                        prep_res = async {
+                            pending_upload.as_mut().unwrap().wait_prepare().await
+                        }, if upload_preparing => {
+                            let res = match prep_res {
+                                Ok(prepared) => pending_upload
+                                    .as_mut()
+                                    .unwrap()
+                                    .send_prepared(link, prepared)
+                                    .await,
+                                Err(err) => Err(err),
+                            };
+                            if let Err(err) = res {
+                                if is_revoked(&link.conn) {
+                                    drop(pending_upload.take());
+                                    drop(ready_to_submit.take());
+                                    self.outbox.clear_all();
+                                    self.swarm.clear_mesh_grant(None);
+                                    self.sync_outbox_count();
+                                    return Err(err);
+                                }
+                                if link.conn.close_reason().is_none() {
+                                    return Err(err);
+                                }
+                                save_pending_to_outbox!();
+                                let rem = collect_remaining(None, prefetched.take());
+                                return self.finish_heal(link, work, &rem).await;
+                            }
+                            continue;
+                        }
+                        msg = link.recv() => msg,
+                    };
+                    match wait_res {
+                        Ok((
+                            seq,
+                            Message::Receive {
+                                attempt: a,
+                                ordinal,
+                                kind,
+                                indices,
+                            },
+                        )) => {
+                            let upload = pending_upload
+                                .as_mut()
+                                .context("unsolicited receive without pending upload")?;
+                            ensure!(
+                                a == upload.attempt && ordinal == upload.unit.ordinal,
+                                "wrong upload credit"
+                            );
+                            upload.handle_receive(link, work, seq, kind, &indices)?;
+                        }
+                        Ok((_, Message::DataAck { transfer, hash, status })) => {
+                            let upload = pending_upload
+                                .as_mut()
+                                .context("unsolicited data ack")?;
+                            upload.handle_data_ack(transfer, hash, status)?;
+                        }
+                        Ok((_, Message::Committed { attempt: a, ordinal, sha256 })) => {
+                            let upload = pending_upload
+                                .as_mut()
+                                .context("unsolicited commit")?;
+                            upload.handle_committed(a, ordinal, sha256)?;
+                            pending_upload = None;
+                        }
+                        Ok((_, Message::Renew { .. })) => continue,
+                        Ok((
+                            _,
+                            Message::Lease {
+                                run,
+                                offer,
+                                lane: 0,
+                                attempt,
+                                units,
+                                ttl_ms: LEASE_MS,
+                            },
+                        )) => {
+                            validate_lease(run, offer, &units)?;
+                            if (self.upgrading)() {
+                                prefetched = Some(PrefetchedLease {
+                                    attempt,
+                                    units,
+                                    deadline: tokio::time::Instant::now() + ttl,
+                                });
+                                break (attempt, Vec::new(), tokio::time::Instant::now() + ttl);
+                            }
+                            break (attempt, units, tokio::time::Instant::now() + ttl);
+                        }
+                        Ok((_, Message::Release { offer })) if offer == work_offer => {
+                            ensure!(
+                                pending_upload.is_none() && ready_to_submit.is_none(),
+                                "released with uncommitted upload"
+                            );
+                            return Ok(LeasesOutcome::Released);
+                        }
+                        Ok((_, Message::Cancel { run, attempt: ca })) if run == work_run => {
+                            drop(pending_upload.take());
+                            drop(ready_to_submit.take());
+                            self.outbox.clear_run(run);
+                            self.swarm.clear_mesh_grant(Some(run));
+                            self.sync_outbox_count();
+                            stopped(link, ca.unwrap_or(work_offer)).await?;
+                            bail!("cancelled");
+                        }
+                        Ok(_) => bail!("expected lease"),
+                        Err(err) => {
+                            if is_revoked(&link.conn) {
+                                drop(pending_upload.take());
+                                drop(ready_to_submit.take());
+                                self.outbox.clear_all();
+                                self.swarm.clear_mesh_grant(None);
+                                self.sync_outbox_count();
+                                return Err(err);
+                            }
+                            if pending_upload.is_some() || ready_to_submit.is_some() {
+                                let _ = last_attempt;
+                                save_pending_to_outbox!();
+                                let rem = collect_remaining(None, prefetched.take());
+                                return self.finish_heal(link, work, &rem).await;
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+            };
+            if units.is_empty() {
+                continue;
+            }
+            last_attempt = Some(attempt);
+
+            // Preserve strict wire ordering: if backpressure left the previous
+            // lease's final frame in `ready_to_submit`, drain `pending_upload`
+            // first so `Result(prev_last)` is queued BEFORE `Started(next)`.
+            if ready_to_submit.is_some() {
+                match self
+                    .drain_one_upload(
+                        link,
+                        work,
+                        &mut pending_upload,
+                        &mut prefetched,
+                        Some((attempt, &mut deadline, ttl)),
+                    )
+                    .await?
+                {
+                    DrainResult::Done => {}
+                    DrainResult::LocalTimedOut => bail!("upload timed out before next lease start"),
+                    DrainResult::Disconnected => {
+                        save_pending_to_outbox!();
+                        let rem = collect_remaining(Some((attempt, &units)), prefetched.take());
+                        return self.finish_heal(link, work, &rem).await;
+                    }
+                }
+                try_start_ready!();
+            }
+            if let Some(upload) = pending_upload.as_mut()
+                && upload.is_preparing()
+            {
+                let res = timeout(
+                    upload
+                        .effective_deadline()
+                        .saturating_duration_since(tokio::time::Instant::now()),
+                    upload.finish_prepare(link),
+                )
+                .await;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if is_revoked(&link.conn) {
+                            drop(pending_upload.take());
+                            drop(ready_to_submit.take());
+                            self.outbox.clear_all();
+                            self.swarm.clear_mesh_grant(None);
+                            self.sync_outbox_count();
+                            return Err(err);
+                        }
+                        if link.conn.close_reason().is_none() {
+                            return Err(err);
+                        }
+                        save_pending_to_outbox!();
+                        let rem = collect_remaining(Some((attempt, &units)), prefetched.take());
+                        return self.finish_heal(link, work, &rem).await;
+                    }
+                    Err(_) => bail!("upload prepare deadline exceeded"),
+                }
+            }
+            {
+                let mut s = self.status.lock().unwrap();
+                s.state = "rendering";
+                s.leased = units.iter().map(|u| u.frame).collect();
+            }
+            link.send(Message::Started {
+                attempt,
+                profile: self.cohort.profile,
+            })
+            .await?;
+
+            for (idx, &unit) in units.iter().enumerate() {
+                // Strict backpressure: never hold >1 pending upload + >1 ready frame.
+                if pending_upload.is_some() && ready_to_submit.is_some() {
+                    match self
+                        .drain_one_upload(
+                            link,
+                            work,
+                            &mut pending_upload,
+                            &mut prefetched,
+                            Some((attempt, &mut deadline, ttl)),
+                        )
+                        .await?
+                    {
+                        DrainResult::Done => {}
+                        DrainResult::LocalTimedOut => bail!("upload backpressure deadline exceeded"),
+                        DrainResult::Disconnected => {
+                            save_pending_to_outbox!();
+                            let rem =
+                                collect_remaining(Some((attempt, &units[idx..])), prefetched.take());
+                            return self.finish_heal(link, work, &rem).await;
+                        }
+                    }
+                }
+                try_start_ready!();
+
+                if self.renderer.busy() {
+                    // Release warm child & GPU residency immediately before
+                    // waiting on Home for upload drain or Release ack.
+                    self.renderer.retire().await;
+                    match self
+                        .drain_uploads(
+                            link,
+                            work,
+                            &mut pending_upload,
+                            &mut ready_to_submit,
+                            &mut prefetched,
+                            Some(Duration::from_secs(5)),
+                        )
+                        .await?
+                    {
+                        DrainResult::Done => {
+                            link.send(Message::Yield {
+                                attempt,
+                                reason: Reason::LocalPriority,
+                            })
+                            .await?;
+                            expect_release(link, work_offer).await?;
+                            return Ok(LeasesOutcome::Released);
+                        }
+                        DrainResult::LocalTimedOut => {
+                            drop(pending_upload.take());
+                            drop(ready_to_submit.take());
+                            bail!("home stalled upload during local priority");
+                        }
+                        DrainResult::Disconnected => {
+                            save_pending_to_outbox!();
+                            let rem =
+                                collect_remaining(Some((attempt, &units[idx..])), prefetched.take());
+                            return self.finish_heal(link, work, &rem).await;
+                        }
+                    }
+                }
+
+                let render_start = Instant::now();
+                let stop = CancellationToken::new();
+                let _abort = stop.clone().drop_guard();
+                let mut render = std::pin::pin!(self.renderer.render(
+                    work.scene.clone(),
+                    work.recipe,
+                    unit,
+                    stop.clone(),
+                ));
+                let mut pressure = tokio::time::interval(Duration::from_millis(250));
+                let hard_offline_deadline =
+                    tokio::time::Instant::now() + Duration::from_secs(600);
+                let mut link_dropped = false;
+
+                enum StepResult {
+                    Online(Vec<u8>),
+                    Offline(Vec<u8>),
+                    YieldOrFail(Reason),
+                    Stop(Reason),
+                }
+
+                let step = loop {
+                    if link_dropped {
+                        tokio::select! {
+                            biased;
+                            _ = sleep_until(hard_offline_deadline) => break StepResult::Stop(Reason::Timeout),
+                            _ = pressure.tick() => {
+                                if self.renderer.busy() { break StepResult::Stop(Reason::LocalPriority); }
+                                if self.is_revoked_local() { break StepResult::Stop(Reason::Revoked); }
+                            }
+                            result = &mut render => match result {
+                                Ok(png) => break StepResult::Offline(png),
+                                Err(_) => break StepResult::Stop(Reason::Failed),
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(upload) = pending_upload.as_mut()
+                        && upload.check_stream_errors().is_err()
+                    {
+                        if is_revoked(&link.conn) {
+                            break StepResult::Stop(Reason::Revoked);
+                        }
+                        if link.conn.close_reason().is_some() {
+                            save_pending_to_outbox!();
+                            link_dropped = true;
+                            let mut s = self.status.lock().unwrap();
+                            s.state = "reconnecting";
+                            s.conn = None;
+                            s.path_override = Some("disconnected");
+                            continue;
+                        }
+                        break StepResult::Stop(Reason::Timeout);
+                    }
+                    let preparing = pending_upload
+                        .as_ref()
+                        .is_some_and(PendingUpload::is_preparing);
+                    let upload_deadline = pending_upload
+                        .as_ref()
+                        .map(PendingUpload::effective_deadline);
+                    let effective_deadline = match upload_deadline {
+                        Some(ud) => deadline.min(ud),
+                        None => deadline,
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = sleep_until(effective_deadline) => {
+                            if link.conn.close_reason().is_some() && !is_revoked(&link.conn) {
+                                save_pending_to_outbox!();
+                                link_dropped = true;
+                                let mut s = self.status.lock().unwrap();
+                                s.state = "reconnecting";
+                                s.conn = None;
+                                s.path_override = Some("disconnected");
+                                continue;
+                            }
+                            break StepResult::Stop(Reason::Timeout);
+                        }
+                        prep_res = async {
+                            pending_upload.as_mut().unwrap().wait_prepare().await
+                        }, if preparing => {
+                            let res = match prep_res {
+                                Ok(prepared) => pending_upload
+                                    .as_mut()
+                                    .unwrap()
+                                    .send_prepared(link, prepared)
+                                    .await,
+                                Err(err) => Err(err),
+                            };
+                            if res.is_err() {
+                                if is_revoked(&link.conn) {
+                                    break StepResult::Stop(Reason::Revoked);
+                                }
+                                if link.conn.close_reason().is_none() {
+                                    break StepResult::Stop(Reason::Invalid);
+                                }
+                                save_pending_to_outbox!();
+                                link_dropped = true;
+                                let mut s = self.status.lock().unwrap();
+                                s.state = "reconnecting";
+                                s.conn = None;
+                                s.path_override = Some("disconnected");
+                            }
+                            continue;
+                        }
+                        msg = link.recv() => match msg {
+                            Ok((seq, Message::Receive { attempt: a, ordinal, kind, indices })) => {
+                                if let Some(upload) = pending_upload.as_mut()
+                                    && a == upload.attempt
+                                    && ordinal == upload.unit.ordinal
+                                {
+                                    if upload.handle_receive(link, work, seq, kind, &indices).is_err() {
+                                        break StepResult::Stop(Reason::Invalid);
+                                    }
+                                } else {
+                                    break StepResult::Stop(Reason::Invalid);
+                                }
+                            }
+                            Ok((_, Message::DataAck { transfer, hash, status })) => {
+                                if let Some(upload) = pending_upload.as_mut() {
+                                    if upload.handle_data_ack(transfer, hash, status).is_err() {
+                                        break StepResult::Stop(Reason::Invalid);
+                                    }
+                                } else {
+                                    break StepResult::Stop(Reason::Invalid);
+                                }
+                            }
+                            Ok((_, Message::Committed { attempt: a, ordinal, sha256 })) => {
+                                if let Some(upload) = pending_upload.as_mut() {
+                                    if upload.handle_committed(a, ordinal, sha256).is_err() {
+                                        break StepResult::Stop(Reason::Invalid);
+                                    }
+                                    pending_upload = None;
+                                } else {
+                                    break StepResult::Stop(Reason::Invalid);
+                                }
+                            }
+                            Ok((_, Message::Renew { attempt: a, ttl_ms: LEASE_MS })) => {
+                                if a == attempt {
+                                    deadline = tokio::time::Instant::now() + ttl;
+                                } else if let Some(p) = prefetched.as_mut()
+                                    && p.attempt == a
+                                {
+                                    p.deadline = tokio::time::Instant::now() + ttl;
+                                } else if pending_upload.as_ref().is_some_and(|u| u.attempt == a) {
+                                    // Accepted, but NEVER extends PendingUpload's non-renewable deadline!
+                                } else {
+                                    break StepResult::Stop(Reason::Invalid);
+                                }
+                            }
+                            Ok((_, Message::Lease { run, offer, lane: 0, attempt: next_a, units: next_u, ttl_ms: LEASE_MS })) => {
+                                if validate_lease(run, offer, &next_u).is_err() || prefetched.is_some() {
+                                    break StepResult::Stop(Reason::Invalid);
+                                }
+                                prefetched = Some(PrefetchedLease {
+                                    attempt: next_a,
+                                    units: next_u,
+                                    deadline: tokio::time::Instant::now() + ttl,
+                                });
+                            }
+                            Ok((_, Message::Cancel { run, attempt: a }))
+                                if run == work_run
+                                    && a.is_none_or(|id| {
+                                        id == attempt
+                                            || prefetched.as_ref().is_some_and(|p| p.attempt == id)
+                                            || pending_upload.as_ref().is_some_and(|u| u.attempt == id)
+                                    }) =>
+                            {
+                                break StepResult::Stop(Reason::Cancelled);
+                            }
+                            Ok(_) => break StepResult::Stop(Reason::Invalid),
+                            Err(_) => {
+                                if is_revoked(&link.conn) {
+                                    break StepResult::Stop(Reason::Revoked);
+                                }
+                                // Unclean transport drop: spill uncommitted upload
+                                // into outbox and keep Cycles finishing this frame!
+                                save_pending_to_outbox!();
+                                link_dropped = true;
+                                let mut s = self.status.lock().unwrap();
+                                s.state = "reconnecting";
+                                s.conn = None;
+                                s.path_override = Some("disconnected");
+                            }
+                        },
+                        _ = pressure.tick() => {
+                            if self.renderer.busy() {
+                                break StepResult::Stop(Reason::LocalPriority);
+                            }
+                        }
+                        result = &mut render => match result {
+                            Ok(png) => break StepResult::Online(png),
+                            Err(reason) => break StepResult::YieldOrFail(reason),
+                        }
+                    }
+                };
+
+                match step {
+                    StepResult::Online(png) => {
+                        let ms = render_start.elapsed().as_millis() as u64;
+                        if pending_upload.is_none() {
+                            pending_upload = Some(PendingUpload::spawn_prepare(
+                                work,
+                                self.cohort.profile,
+                                attempt,
+                                unit,
+                                png,
+                                ms,
+                            )?);
+                        } else {
+                            ready_to_submit = Some(RenderedFrame {
+                                attempt,
+                                unit,
+                                png,
+                                ms,
+                            });
+                        }
+                    }
+                    StepResult::Offline(png) => {
+                        let ms = render_start.elapsed().as_millis() as u64;
+                        self.enqueue_outbox(work, attempt, unit, &png, ms)?;
+                        let rem = collect_remaining(
+                            Some((attempt, &units[idx + 1..])),
+                            prefetched.take(),
+                        );
+                        return self.finish_heal(link, work, &rem).await;
+                    }
+                    StepResult::YieldOrFail(reason) => {
+                        self.renderer.retire().await;
+                        let max_wait = (reason == Reason::LocalPriority)
+                            .then_some(Duration::from_secs(5));
+                        match self
+                            .drain_uploads(
+                                link,
+                                work,
+                                &mut pending_upload,
+                                &mut ready_to_submit,
+                                &mut prefetched,
+                                max_wait,
+                            )
+                            .await?
+                        {
+                            DrainResult::Done => {
+                                if reason == Reason::LocalPriority {
+                                    let _ = link.send(Message::Yield { attempt, reason }).await;
+                                } else {
+                                    self.status.lock().unwrap().refusal = render_refusal(reason);
+                                    let _ = link.send(Message::Failed { attempt, reason }).await;
+                                }
+                                expect_release(link, work_offer).await?;
+                                return Ok(LeasesOutcome::Released);
+                            }
+                            DrainResult::LocalTimedOut => {
+                                drop(pending_upload.take());
+                                drop(ready_to_submit.take());
+                                bail!("home stalled upload during yield");
+                            }
+                            DrainResult::Disconnected => {
+                                save_pending_to_outbox!();
+                                let rem = collect_remaining(
+                                    Some((attempt, &units[idx + 1..])),
+                                    prefetched.take(),
+                                );
+                                return self.finish_heal(link, work, &rem).await;
+                            }
+                        }
+                    }
+                    StepResult::Stop(reason) => {
+                        stop.cancel();
+                        let _ = timeout(Duration::from_secs(5), &mut render).await;
+                        if matches!(reason, Reason::LocalPriority) && !link_dropped {
+                            self.renderer.retire().await;
+                            match self
+                                .drain_uploads(
+                                    link,
+                                    work,
+                                    &mut pending_upload,
+                                    &mut ready_to_submit,
+                                    &mut prefetched,
+                                    Some(Duration::from_secs(5)),
+                                )
+                                .await?
+                            {
+                                DrainResult::Done => {
+                                    link.send(Message::Yield { attempt, reason }).await?;
+                                    expect_release(link, work_offer).await?;
+                                    return Ok(LeasesOutcome::Released);
+                                }
+                                DrainResult::LocalTimedOut => {
+                                    drop(pending_upload.take());
+                                    drop(ready_to_submit.take());
+                                    bail!("home stalled upload during local priority");
+                                }
+                                DrainResult::Disconnected => {
+                                    save_pending_to_outbox!();
+                                    let rem = collect_remaining(
+                                        Some((attempt, &units[idx..])),
+                                        prefetched.take(),
+                                    );
+                                    return self.finish_heal(link, work, &rem).await;
+                                }
+                            }
+                        }
+                        if matches!(reason, Reason::Cancelled) {
+                            drop(pending_upload.take());
+                            drop(ready_to_submit.take());
+                            self.outbox.clear_run(work_run);
+                            self.swarm.clear_mesh_grant(Some(work_run));
+                            self.sync_outbox_count();
+                            if !link_dropped {
+                                let _ = stopped(link, attempt).await;
+                            }
+                        }
+                        if matches!(reason, Reason::Revoked) {
+                            drop(pending_upload.take());
+                            drop(ready_to_submit.take());
+                            self.outbox.clear_all();
+                            self.swarm.clear_mesh_grant(None);
+                            self.sync_outbox_count();
+                        }
+                        bail!("lease stopped");
+                    }
+                }
+            }
+            self.status.lock().unwrap().leased.clear();
+        }
+    }
+
+    async fn finish_heal(
+        &self,
+        link: &mut Link,
+        work: &mut Work,
+        rem: &[(Id, Unit)],
+    ) -> Result<LeasesOutcome> {
+        match self.heal_offline(link, work, rem).await? {
+            HealOutcome::DirectRestored => Ok(LeasesOutcome::Released),
+            HealOutcome::MeshCompleted => {
+                self.swarm.clear_mesh_grant(Some(work.scope.run));
+                Ok(LeasesOutcome::MeshCompleted)
+            }
+        }
+    }
+
+    /// Drain the single currently-active `pending_upload` (including finishing
+    /// its background prepare phase if needed), strictly enforcing its
+    /// non-renewable completion/step deadline and honoring `Cancel` and
+    /// transport drops without silently losing frames.
+    async fn drain_one_upload(
+        &self,
+        link: &mut Link,
+        work: &mut Work,
+        pending_upload: &mut Option<PendingUpload>,
+        prefetched: &mut Option<PrefetchedLease>,
+        mut active_lease: Option<(Id, &mut tokio::time::Instant, Duration)>,
+    ) -> Result<DrainResult> {
+        let (work_run, work_offer) = (work.scope.run, work.scope.offer);
+        while let Some(upload) = pending_upload.as_mut() {
+            if upload.check_stream_errors().is_err() {
+                if is_revoked(&link.conn) {
+                    drop(pending_upload.take());
+                    self.outbox.clear_all();
+                    self.swarm.clear_mesh_grant(None);
+                    self.sync_outbox_count();
+                    bail!("revoked during upload");
+                }
+                if link.conn.close_reason().is_some() {
+                    return Ok(DrainResult::Disconnected);
+                }
+                bail!("upload stream failed");
+            }
+            let preparing = upload.is_preparing();
+            let mut wait_until = upload.effective_deadline();
+            if let Some((_, ref lease_deadline, _)) = active_lease {
+                wait_until = wait_until.min(**lease_deadline);
+            }
+            tokio::select! {
+                biased;
+                _ = sleep_until(wait_until) => {
+                    if link.conn.close_reason().is_some() && !is_revoked(&link.conn) {
+                        return Ok(DrainResult::Disconnected);
+                    }
+                    return Ok(DrainResult::LocalTimedOut);
+                }
+                prep_res = upload.wait_prepare(), if preparing => {
+                    let res = match prep_res {
+                        Ok(prepared) => upload.send_prepared(link, prepared).await,
+                        Err(err) => Err(err),
+                    };
+                    if let Err(err) = res {
+                        if is_revoked(&link.conn) {
+                            drop(pending_upload.take());
+                            self.outbox.clear_all();
+                            self.swarm.clear_mesh_grant(None);
+                            self.sync_outbox_count();
+                            return Err(err);
+                        }
+                        if link.conn.close_reason().is_some() {
+                            return Ok(DrainResult::Disconnected);
+                        }
+                        return Err(err);
+                    }
+                }
+                msg = link.recv() => match msg {
+                    Ok((seq, Message::Receive { attempt: a, ordinal, kind, indices }))
+                        if a == upload.attempt && ordinal == upload.unit.ordinal =>
+                    {
+                        upload.handle_receive(link, work, seq, kind, &indices)?;
+                    }
+                    Ok((_, Message::DataAck { transfer, hash, status })) => {
+                        upload.handle_data_ack(transfer, hash, status)?;
+                    }
+                    Ok((_, Message::Committed { attempt: a, ordinal, sha256 })) => {
+                        upload.handle_committed(a, ordinal, sha256)?;
+                        *pending_upload = None;
+                    }
+                    Ok((_, Message::Renew { attempt: a, ttl_ms: LEASE_MS })) => {
+                        if let Some((la, ref mut ld, ttl)) = active_lease
+                            && a == la
+                        {
+                            **ld = tokio::time::Instant::now() + ttl;
+                        } else if let Some(p) = prefetched.as_mut()
+                            && p.attempt == a
+                        {
+                            p.deadline = tokio::time::Instant::now()
+                                + Duration::from_millis(u64::from(LEASE_MS) - 1000);
+                        }
+                    }
+                    Ok((_, Message::Lease { run, offer, lane: 0, attempt: next_a, units: next_u, ttl_ms: LEASE_MS })) => {
+                        ensure!(
+                            run == work_run
+                                && offer == work_offer
+                                && (1..=64).contains(&next_u.len())
+                                && next_u.iter().all(|u| u.recipe_index == 0 && u.frame.unsigned_abs() <= 1_048_574)
+                                && next_u.windows(2).all(|p| p[0].ordinal.checked_add(1) == Some(p[1].ordinal))
+                                && prefetched.is_none(),
+                            "invalid prefetched lease during drain"
+                        );
+                        *prefetched = Some(PrefetchedLease {
+                            attempt: next_a,
+                            units: next_u,
+                            deadline: tokio::time::Instant::now()
+                                + Duration::from_millis(u64::from(LEASE_MS) - 1000),
+                        });
+                    }
+                    Ok((_, Message::Cancel { run, attempt: ca })) if run == work_run => {
+                        drop(pending_upload.take());
+                        self.outbox.clear_run(run);
+                        self.swarm.clear_mesh_grant(Some(run));
+                        self.sync_outbox_count();
+                        stopped(link, ca.unwrap_or(work_offer)).await?;
+                        bail!("cancelled");
+                    }
+                    Ok(_) => bail!("unexpected control frame during upload drain"),
+                    Err(err) => {
+                        if is_revoked(&link.conn) {
+                            drop(pending_upload.take());
+                            self.outbox.clear_all();
+                            self.swarm.clear_mesh_grant(None);
+                            self.sync_outbox_count();
+                            return Err(err);
+                        }
+                        return Ok(DrainResult::Disconnected);
+                    }
+                }
+            }
+        }
+        Ok(DrainResult::Done)
+    }
+
+    /// Drain both `pending_upload` and `ready_to_submit` before yielding/exiting,
+    /// with an optional tight wall-clock cap (`max_wait`) for local priority.
+    async fn drain_uploads(
+        &self,
+        link: &mut Link,
+        work: &mut Work,
+        pending_upload: &mut Option<PendingUpload>,
+        ready_to_submit: &mut Option<RenderedFrame>,
+        prefetched: &mut Option<PrefetchedLease>,
+        max_wait: Option<Duration>,
+    ) -> Result<DrainResult> {
+        let hard_cap = max_wait.map(|d| tokio::time::Instant::now() + d);
+        while pending_upload.is_some() || ready_to_submit.is_some() {
+            if pending_upload.is_none()
+                && let Some(frame) = ready_to_submit.take()
+            {
+                *pending_upload = Some(PendingUpload::spawn_prepare(
+                    work,
+                    self.cohort.profile,
+                    frame.attempt,
+                    frame.unit,
+                    frame.png,
+                    frame.ms,
+                )?);
+            }
+            if let Some(cap) = hard_cap {
+                let Some(rem) = cap.checked_duration_since(tokio::time::Instant::now()) else {
+                    return Ok(DrainResult::LocalTimedOut);
+                };
+                match timeout(
+                    rem,
+                    self.drain_one_upload(link, work, pending_upload, prefetched, None),
+                )
+                .await
+                {
+                    Ok(res) => match res? {
+                        DrainResult::Done => continue,
+                        other => return Ok(other),
+                    },
+                    Err(_) => return Ok(DrainResult::LocalTimedOut),
+                }
+            } else {
+                match self
+                    .drain_one_upload(link, work, pending_upload, prefetched, None)
+                    .await?
+                {
+                    DrainResult::Done => continue,
+                    other => return Ok(other),
+                }
+            }
+        }
+        Ok(DrainResult::Done)
+    }
     fn sync_outbox_count(&self) {
         self.status.lock().unwrap().outbox_frames = self.outbox.len() as u32;
     }
@@ -1561,8 +2822,7 @@ impl<R: Renderer> Worker<R> {
         &self,
         link: &mut Link,
         work: &mut Work,
-        attempt: Id,
-        remaining_units: &[Unit],
+        remaining: &[(Id, Unit)],
     ) -> Result<HealOutcome> {
         link.release_control();
         {
@@ -1596,7 +2856,7 @@ impl<R: Renderer> Worker<R> {
             if let Ok(new_session) = self.connect_with_timeout(None, dial_wait).await {
                 *link = new_session.0;
                 self.flush_outbox_direct(link).await?;
-                for &unit in &remaining_units[next_unit_idx..] {
+                for &(attempt, unit) in &remaining[next_unit_idx..] {
                     if self.renderer.busy() {
                         break;
                     }
@@ -1627,13 +2887,7 @@ impl<R: Renderer> Worker<R> {
                                 s.relay_peer_id = Some(*sibling.id.as_bytes());
                             }
                             let outcome = self
-                                .serve_via_mesh(
-                                    link,
-                                    &mut ch,
-                                    work,
-                                    attempt,
-                                    &remaining_units[next_unit_idx..],
-                                )
+                                .serve_via_mesh(link, &mut ch, work, &remaining[next_unit_idx..])
                                 .await;
                             mesh_conn.close(0u32.into(), b"end");
                             match outcome {
@@ -1667,12 +2921,12 @@ impl<R: Renderer> Worker<R> {
             }
 
             // 3. While still offline, keep Cycles productive on remaining leased
-            // units (up to outbox capacity) with full cancellation/preemption awareness.
-            if next_unit_idx < remaining_units.len()
+            // units (including any prefetched lease) up to outbox capacity.
+            if next_unit_idx < remaining.len()
                 && !self.renderer.busy()
                 && self.outbox.len() < crate::outbox::MAX_OUTBOX_ENTRIES
             {
-                let unit = remaining_units[next_unit_idx];
+                let (attempt, unit) = remaining[next_unit_idx];
                 let start = Instant::now();
                 if let Ok(png) = self.render_offline_cancellable(work, unit).await {
                     let ms = start.elapsed().as_millis() as u64;
@@ -1750,8 +3004,7 @@ impl<R: Renderer> Worker<R> {
         link: &mut Link,
         ch: &mut crate::mesh::MeshChannel<R2, W2>,
         work: &mut Work,
-        initial_attempt: Id,
-        remaining_units: &[Unit],
+        remaining: &[(Id, Unit)],
     ) -> Result<HealOutcome>
     where
         R2: tokio::io::AsyncRead + Unpin,
@@ -1759,15 +3012,15 @@ impl<R: Renderer> Worker<R> {
     {
         self.flush_outbox_mesh(ch, work.scope.run).await?;
 
-        for &unit in remaining_units {
+        for &(attempt, unit) in remaining {
             let start = Instant::now();
             match self
-                .render_mesh_cancellable(ch, work, initial_attempt, unit)
+                .render_mesh_cancellable(ch, work, attempt, unit)
                 .await?
             {
                 MeshRenderResult::Rendered(png) => {
                     let ms = start.elapsed().as_millis() as u64;
-                    self.enqueue_outbox(work, initial_attempt, unit, &png, ms)?;
+                    self.enqueue_outbox(work, attempt, unit, &png, ms)?;
                     self.flush_outbox_mesh(ch, work.scope.run).await?;
                 }
                 MeshRenderResult::Yielded => return Ok(HealOutcome::MeshCompleted),
@@ -1980,7 +3233,11 @@ impl<R: Renderer> Worker<R> {
                 continue;
             };
             let [w, h] = meta.recipe.dimensions().context("outbox dimensions")?;
-            let manifest = Manifest::from_bytes(&png, meta.recipe)?;
+            let manifest = if link.conn.alpn() == crate::wire::METERED_ALPN {
+                Manifest::from_output_bytes(&png, meta.recipe)?
+            } else {
+                Manifest::from_bytes(&png, meta.recipe)?
+            };
             let table = manifest.encode()?;
             let scope = Scope {
                 run: meta.key.run,
@@ -2005,17 +3262,19 @@ impl<R: Renderer> Worker<R> {
                 outbox_remaining: remaining,
             })
             .await?;
-            let (first_seq, first_msg) = match feedback(link, meta.key.attempt).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    if err.to_string().contains("cancelled") {
-                        self.outbox.clear_run(meta.key.run);
-                        self.swarm.clear_mesh_grant(Some(meta.key.run));
-                        self.sync_outbox_count();
+            let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+            let (first_seq, first_msg) =
+                match self.feedback_bounded(link, meta.key.attempt, flush_deadline).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if err.to_string().contains("cancelled") {
+                            self.outbox.clear_run(meta.key.run);
+                            self.swarm.clear_mesh_grant(Some(meta.key.run));
+                            self.sync_outbox_count();
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
-                }
-            };
+                };
             match first_msg {
                 Message::Committed {
                     attempt, ordinal, ..
@@ -2038,11 +3297,15 @@ impl<R: Renderer> Worker<R> {
                     && ordinal == meta.key.ordinal
                     && indices == [0] =>
                 {
-                    traffic
-                        .send(link, scope.at(Kind::Table, 0, first_seq), table.as_slice())
-                        .await?;
+                    tokio::time::timeout_at(
+                        flush_deadline,
+                        traffic.send(link, scope.at(Kind::Table, 0, first_seq), table.as_slice()),
+                    )
+                    .await??;
                     for n in 0..manifest.chunks.len() {
-                        let (seq, msg) = feedback(link, meta.key.attempt).await?;
+                        let (seq, msg) = self
+                            .feedback_bounded(link, meta.key.attempt, flush_deadline)
+                            .await?;
                         let Message::Receive {
                             attempt: a,
                             ordinal: o,
@@ -2059,11 +3322,17 @@ impl<R: Renderer> Worker<R> {
                             "wrong flush chunk credit"
                         );
                         let data = manifest.chunk(n as u32, &png)?;
-                        traffic
-                            .send(link, scope.at(Kind::Output, n as u32, seq), data)
-                            .await?;
+                        tokio::time::timeout_at(
+                            flush_deadline,
+                            traffic.send(link, scope.at(Kind::Output, n as u32, seq), data),
+                        )
+                        .await??;
                     }
-                    match feedback(link, meta.key.attempt).await?.1 {
+                    match self
+                        .feedback_bounded(link, meta.key.attempt, flush_deadline)
+                        .await?
+                        .1
+                    {
                         Message::Committed {
                             attempt: a,
                             ordinal: o,
@@ -2105,6 +3374,7 @@ impl<R: Renderer> Worker<R> {
         let table = manifest.encode()?;
         let ordinal = unit.ordinal;
         let scope = work.scope.result(attempt, ordinal);
+        let upload_deadline = tokio::time::Instant::now() + Duration::from_secs(600);
         link.send(Message::Result {
             run: scope.run,
             attempt,
@@ -2121,7 +3391,9 @@ impl<R: Renderer> Worker<R> {
         })
         .await?;
         for n in 0..=manifest.chunks.len() {
-            let (seq, msg) = feedback(link, attempt).await?;
+            let (seq, msg) = self
+                .feedback_bounded(link, attempt, upload_deadline)
+                .await?;
             if n == 0
                 && matches!(
                     msg,
@@ -2153,19 +3425,400 @@ impl<R: Renderer> Worker<R> {
                 Kind::Output if n == index as usize + 1 => manifest.chunk(index, &png)?,
                 _ => bail!("unsolicited request"),
             };
-            work.traffic
-                .send(link, scope.at(kind, index, seq), data)
-                .await?;
+            tokio::time::timeout_at(
+                upload_deadline,
+                work.traffic.send(link, scope.at(kind, index, seq), data),
+            )
+            .await??;
         }
         ensure!(
-            matches!(feedback(link,attempt).await?.1,
+            matches!(self.feedback_bounded(link, attempt, upload_deadline).await?.1,
             Message::Committed{attempt:a,ordinal:i,sha256} if a==attempt && i==ordinal && sha256==manifest.sha256),
             "missing receipt"
         );
         Ok(())
     }
+
+    /// Bounded control-feedback wait used by legacy `return_image` and
+    /// `flush_outbox_direct`: enforces a single absolute, non-renewable
+    /// `deadline` (never reset by `Renew`) AND polls local pressure/revocation
+    /// every 250 ms, retiring any warm renderer immediately on local priority.
+    async fn feedback_bounded(
+        &self,
+        link: &mut Link,
+        attempt: Id,
+        deadline: tokio::time::Instant,
+    ) -> Result<(u64, Message)> {
+        let mut pressure = tokio::time::interval(Duration::from_millis(250));
+        pressure.tick().await;
+        let mut retired_for_pressure = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => {
+                    self.renderer.retire().await;
+                    bail!("upload feedback deadline exceeded");
+                }
+                _ = pressure.tick() => {
+                    if self.is_revoked_local() {
+                        self.renderer.retire().await;
+                        bail!("revoked during upload feedback");
+                    }
+                    if self.renderer.busy() && !retired_for_pressure {
+                        // Retire warm child & release GPU residency immediately
+                        // rather than letting a stalled Home pin the GPU.
+                        self.renderer.retire().await;
+                        retired_for_pressure = true;
+                    }
+                }
+                msg = link.recv() => match msg? {
+                    (
+                        _,
+                        Message::Renew {
+                            attempt: a,
+                            ttl_ms: LEASE_MS,
+                        },
+                    ) if a == attempt => continue,
+                    (_, Message::Cancel { .. }) => {
+                        self.renderer.retire().await;
+                        stopped(link, attempt).await?;
+                        bail!("cancelled");
+                    }
+                    msg => return Ok(msg),
+                }
+            }
+        }
+    }
 }
 
+struct PrefetchedLease {
+    attempt: Id,
+    units: Vec<Unit>,
+    deadline: tokio::time::Instant,
+}
+
+struct RenderedFrame {
+    attempt: Id,
+    unit: Unit,
+    png: Vec<u8>,
+    ms: u64,
+}
+
+struct PreparedUpload {
+    manifest: Manifest,
+    table: Arc<Vec<u8>>,
+    table_root: Hash,
+    w: u32,
+    h: u32,
+}
+
+enum UploadState {
+    Preparing(tokio::task::JoinHandle<Result<PreparedUpload>>),
+    Active {
+        manifest: Manifest,
+        table: Arc<Vec<u8>>,
+        next_stage: usize,
+        awaiting_acks: std::collections::VecDeque<(Id, Hash, tokio::sync::oneshot::Sender<()>)>,
+    },
+}
+
+enum DrainResult {
+    Done,
+    LocalTimedOut,
+    Disconnected,
+}
+
+fn collect_remaining(
+    current: Option<(Id, &[Unit])>,
+    prefetched: Option<PrefetchedLease>,
+) -> Vec<(Id, Unit)> {
+    let mut out = Vec::new();
+    if let Some((attempt, units)) = current {
+        for &u in units {
+            out.push((attempt, u));
+        }
+    }
+    if let Some(p) = prefetched {
+        for u in p.units {
+            out.push((p.attempt, u));
+        }
+    }
+    out
+}
+
+struct PendingUpload {
+    attempt: Id,
+    unit: Unit,
+    png: Arc<Vec<u8>>,
+    ms: u64,
+    profile: Hash,
+    scope: Scope,
+    /// Absolute, non-renewable completion deadline for this upload (600 s).
+    deadline: tokio::time::Instant,
+    /// Non-renewable step deadline for Home's `Receive` / `DataAck` progress.
+    step_deadline: tokio::time::Instant,
+    state: UploadState,
+    stream_tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
+}
+
+impl Drop for PendingUpload {
+    fn drop(&mut self) {
+        match &mut self.state {
+            UploadState::Preparing(handle) => handle.abort(),
+            UploadState::Active { awaiting_acks, .. } => awaiting_acks.clear(),
+        }
+        for task in self.stream_tasks.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+impl PendingUpload {
+    const STEP_IDLE: Duration = Duration::from_secs(35);
+    const MAX_TOTAL: Duration = Duration::from_secs(600);
+
+    /// Start hashing and manifest preparation on a blocking thread immediately
+    /// so the GPU launches Frame K+1 in < 1 ms without waiting for SHA-256/BLAKE3.
+    fn spawn_prepare(
+        work: &Work,
+        profile: Hash,
+        attempt: Id,
+        unit: Unit,
+        png: Vec<u8>,
+        ms: u64,
+    ) -> Result<Self> {
+        ensure!((1..=MAX_IMAGE).contains(&png.len()), "invalid return size");
+        let [w, h] = work.recipe.dimensions().context("dimensions")?;
+        let recipe = work.recipe;
+        let png = Arc::new(png);
+        let png_for_hash = png.clone();
+        let prep = tokio::task::spawn_blocking(move || {
+            let manifest = Manifest::from_output_bytes(&png_for_hash, recipe)?;
+            let table = manifest.encode()?;
+            let table_root = sha256(&table);
+            Ok(PreparedUpload {
+                manifest,
+                table: Arc::new(table),
+                table_root,
+                w,
+                h,
+            })
+        });
+        let now = tokio::time::Instant::now();
+        Ok(Self {
+            attempt,
+            unit,
+            png,
+            ms,
+            profile,
+            scope: work.scope.result(attempt, unit.ordinal),
+            deadline: now + Self::MAX_TOTAL,
+            step_deadline: now + Self::STEP_IDLE,
+            state: UploadState::Preparing(prep),
+            stream_tasks: Vec::new(),
+        })
+    }
+
+    fn is_preparing(&self) -> bool {
+        matches!(self.state, UploadState::Preparing(_))
+    }
+
+    /// Absolute non-renewable deadline: enforces `STEP_IDLE` while waiting for
+    /// Home's `Receive` / `DataAck`, and `MAX_TOTAL` once all chunks are sent
+    /// and Home is decoding & committing the PNG.
+    fn effective_deadline(&self) -> tokio::time::Instant {
+        match &self.state {
+            UploadState::Preparing(_) => self.step_deadline.min(self.deadline),
+            UploadState::Active {
+                manifest,
+                next_stage,
+                awaiting_acks,
+                ..
+            } => {
+                let all_acked = *next_stage == manifest.chunks.len() + 1 && awaiting_acks.is_empty();
+                if all_acked {
+                    self.deadline
+                } else {
+                    self.step_deadline.min(self.deadline)
+                }
+            }
+        }
+    }
+
+    /// Surface any error or ACK timeout from finished async uni-stream writers.
+    fn check_stream_errors(&mut self) -> Result<()> {
+        let mut i = 0;
+        while i < self.stream_tasks.len() {
+            if self.stream_tasks[i].is_finished() {
+                let handle = self.stream_tasks.swap_remove(i);
+                if let Some(res) = futures_lite::future::block_on(futures_lite::future::poll_once(handle)) {
+                    res??;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    async fn wait_prepare(&mut self) -> Result<PreparedUpload> {
+        let UploadState::Preparing(handle) = &mut self.state else {
+            bail!("upload already prepared");
+        };
+        handle.await?
+    }
+
+    async fn send_prepared(&mut self, link: &Link, prepared: PreparedUpload) -> Result<()> {
+        link.send(Message::Result {
+            run: self.scope.run,
+            attempt: self.attempt,
+            ordinal: self.unit.ordinal,
+            profile: self.profile,
+            w: prepared.w,
+            h: prepared.h,
+            format: 1,
+            len: prepared.manifest.len,
+            sha256: prepared.manifest.sha256,
+            chunk_table_root: prepared.table_root,
+            timing_ms: self.ms,
+            warning_codes: vec![],
+        })
+        .await?;
+        self.step_deadline = (tokio::time::Instant::now() + Self::STEP_IDLE).min(self.deadline);
+        self.state = UploadState::Active {
+            manifest: prepared.manifest,
+            table: prepared.table,
+            next_stage: 0,
+            awaiting_acks: Default::default(),
+        };
+        Ok(())
+    }
+
+    async fn finish_prepare(&mut self, link: &Link) -> Result<()> {
+        if !self.is_preparing() {
+            return Ok(());
+        }
+        let prepared = self.wait_prepare().await?;
+        self.send_prepared(link, prepared).await
+    }
+
+    fn handle_receive(
+        &mut self,
+        link: &Link,
+        work: &mut Work,
+        seq: u64,
+        kind: Kind,
+        indices: &[u32],
+    ) -> Result<()> {
+        ensure!(
+            (1..=crate::transfer::INPUT_WINDOW).contains(&indices.len()),
+            "wrong credit window"
+        );
+        let UploadState::Active {
+            manifest,
+            table,
+            next_stage,
+            awaiting_acks,
+        } = &mut self.state
+        else {
+            bail!("receive before result sent");
+        };
+        // Bound total unacked streams across Receive requests to INPUT_WINDOW.
+        ensure!(
+            awaiting_acks.len() + indices.len() <= crate::transfer::INPUT_WINDOW,
+            "exceeded outstanding upload credit window"
+        );
+        match kind {
+            Kind::Table => {
+                ensure!(*next_stage == 0 && indices == [0], "unsolicited table request");
+                let (acks, handle) = work.traffic.send_window_async(
+                    link,
+                    self.scope,
+                    Kind::Table,
+                    seq,
+                    table.clone(),
+                    &[(0, 0..table.len())],
+                )?;
+                awaiting_acks.extend(acks);
+                self.stream_tasks.push(handle);
+                *next_stage = 1;
+            }
+            Kind::Output => {
+                ensure!(*next_stage >= 1, "output before table");
+                let start_idx = *next_stage - 1;
+                ensure!(
+                    start_idx + indices.len() <= manifest.chunks.len(),
+                    "output index out of bounds"
+                );
+                let mut offset = manifest.chunks[..start_idx]
+                    .iter()
+                    .map(|c| c.len as usize)
+                    .sum::<usize>();
+                let mut items = Vec::with_capacity(indices.len());
+                for (pos, &index) in indices.iter().enumerate() {
+                    let expected = (start_idx + pos) as u32;
+                    ensure!(index == expected, "out-of-order output credit");
+                    let len = manifest.chunks[start_idx + pos].len as usize;
+                    let end = offset + len;
+                    ensure!(end <= self.png.len(), "output chunk out of range");
+                    items.push((index, offset..end));
+                    offset = end;
+                }
+                let (acks, handle) = work.traffic.send_window_async(
+                    link,
+                    self.scope,
+                    Kind::Output,
+                    seq,
+                    self.png.clone(),
+                    &items,
+                )?;
+                awaiting_acks.extend(acks);
+                self.stream_tasks.push(handle);
+                *next_stage += indices.len();
+            }
+            _ => bail!("unsolicited request"),
+        }
+        self.step_deadline = (tokio::time::Instant::now() + Self::STEP_IDLE).min(self.deadline);
+        Ok(())
+    }
+
+    fn handle_data_ack(&mut self, transfer: Id, hash: Hash, status: u8) -> Result<()> {
+        let UploadState::Active { awaiting_acks, .. } = &mut self.state else {
+            bail!("data ack before result sent");
+        };
+        let (expected_id, expected_hash, ack_tx) =
+            awaiting_acks.pop_front().context("unexpected data ack")?;
+        ensure!(
+            status == 0 && transfer == expected_id && hash == expected_hash,
+            "missing transfer acknowledgement"
+        );
+        let _ = ack_tx.send(());
+        self.step_deadline = (tokio::time::Instant::now() + Self::STEP_IDLE).min(self.deadline);
+        Ok(())
+    }
+
+    fn handle_committed(&mut self, attempt: Id, ordinal: u32, sha256: Hash) -> Result<()> {
+        self.check_stream_errors()?;
+        let UploadState::Active {
+            manifest,
+            next_stage,
+            awaiting_acks,
+            ..
+        } = &self.state
+        else {
+            bail!("committed before result sent");
+        };
+        ensure!(
+            attempt == self.attempt
+                && ordinal == self.unit.ordinal
+                && sha256 == manifest.sha256
+                && (*next_stage == 0
+                    || (*next_stage == manifest.chunks.len() + 1 && awaiting_acks.is_empty())),
+            "missing receipt"
+        );
+        Ok(())
+    }
+}
 enum ComputeOutcome {
     RenderedOnline(Vec<u8>),
     RenderedOffline(Vec<u8>),
@@ -2195,24 +3848,7 @@ fn is_revoked(conn: &Connection) -> bool {
     )
 }
 
-async fn feedback(link: &mut Link, attempt: Id) -> Result<(u64, Message)> {
-    loop {
-        match link.recv().await? {
-            (
-                _,
-                Message::Renew {
-                    attempt: a,
-                    ttl_ms: LEASE_MS,
-                },
-            ) if a == attempt => continue,
-            (_, Message::Cancel { .. }) => {
-                stopped(link, attempt).await?;
-                bail!("cancelled");
-            }
-            msg => return Ok(msg),
-        }
-    }
-}
+
 
 async fn stopped(link: &Link, attempt: Id) -> Result<()> {
     link.send(Message::Stopped {
@@ -2223,11 +3859,21 @@ async fn stopped(link: &Link, attempt: Id) -> Result<()> {
     Ok(())
 }
 
+/// Wait for Home's `Release` under a single absolute, non-renewable 15 s
+/// deadline established before the loop so trickled `Renew`/`Lease` frames
+/// can never pin the worker indefinitely.
 async fn expect_release(link: &mut Link, offer: Id) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        match link.recv().await?.1 {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            bail!("release deadline exceeded");
+        };
+        match timeout(remaining, link.recv()).await??.1 {
             Message::Release { offer: id } if id == offer => return Ok(()),
             Message::Renew { .. } => continue,
+            // An in-flight 1-deep prefetched Lease for this same offer may arrive
+            // ahead of Home's Release after a Yield/Failed; Home already reclaimed it.
+            Message::Lease { offer: id, .. } if id == offer => continue,
             _ => bail!("expected release"),
         }
     }
