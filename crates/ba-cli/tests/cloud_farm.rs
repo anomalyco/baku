@@ -672,6 +672,157 @@ fn orphan_after_home_loss() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "real ba CLI, daemon and provider HTTP loopback"]
+fn ineligible_scene_fails_preflight_before_provider_create() -> Result<()> {
+    let t = Trial::new(Api::Runpod)?;
+    t.scene()?;
+    let out_dir = t.home.path().join("preflight-out");
+    let run_cloud = |extra_params: Value| -> Result<Value> {
+        let mut params = json!({
+            "width": 256,
+            "height": 144,
+            "samples": 4,
+            "frame_start": 1,
+            "frame_end": 4,
+            "chunk_size": 2,
+            "out_dir": out_dir,
+        });
+        if let Some(obj) = extra_params.as_object() {
+            for (k, v) in obj {
+                params[k] = v.clone();
+            }
+        }
+        t.invoke(
+            &[
+                "render.sequence",
+                "--provider",
+                "lab",
+                "--preset",
+                t.api.preset(),
+                "--count",
+                "1",
+                "--json",
+                &params.to_string(),
+            ],
+            false,
+        )
+    };
+
+    // 1. Denied `.ssh` credential asset -> refused before any provider call.
+    let fake_ssh = t.home.path().join(".ssh");
+    std::fs::create_dir_all(&fake_ssh)?;
+    let fake_key = fake_ssh.join("id_ed25519");
+    std::fs::write(&fake_key, b"PRIVATE KEY")?;
+    t.ok(&[
+        "script.run",
+        "--json",
+        &json!({
+            "code": "const v = D.volumes.new('Secret'); v.filepath = params.path; v.use_fake_user = true; return true;",
+            "params": {"path": fake_key}
+        })
+        .to_string(),
+    ])?;
+    let err = run_cloud(json!({}))?;
+    let msg = err["error"]["message"].as_str().unwrap_or_default();
+    ensure!(
+        msg.contains("asset_outside_root") && msg.contains("id_ed25519"),
+        "expected asset_outside_root with offending path, got: {err}"
+    );
+    ensure!(
+        t.server.counts()?.creates == 0 && t.server.counts()?.requests == 0,
+        "denied .ssh asset contacted cloud provider: {:?}",
+        t.server.counts()?
+    );
+
+    // 2. Symlink pointing into `.ssh` -> refused before any provider call.
+    #[cfg(unix)]
+    {
+        let link = t.home.path().join("innocent.vdb");
+        std::os::unix::fs::symlink(&fake_key, &link)?;
+        t.ok(&[
+            "script.run",
+            "--json",
+            &json!({
+                "code": "D.volumes.get('Secret').filepath = params.path; return true;",
+                "params": {"path": link}
+            })
+            .to_string(),
+        ])?;
+        let err = run_cloud(json!({}))?;
+        let msg = err["error"]["message"].as_str().unwrap_or_default();
+        ensure!(
+            msg.contains("asset_outside_root") && msg.contains("id_ed25519"),
+            "expected symlink asset_outside_root, got: {err}"
+        );
+        ensure!(
+            t.server.counts()?.creates == 0 && t.server.counts()?.requests == 0,
+            "symlink to .ssh contacted cloud provider: {:?}",
+            t.server.counts()?
+        );
+    }
+
+    // 3. Missing external asset -> refused before any provider call.
+    let missing = t.home.path().join("does-not-exist.vdb");
+    t.ok(&[
+        "script.run",
+        "--json",
+        &json!({
+            "code": "D.volumes.get('Secret').filepath = params.path; return true;",
+            "params": {"path": missing}
+        })
+        .to_string(),
+    ])?;
+    let err = run_cloud(json!({}))?;
+    let msg = err["error"]["message"].as_str().unwrap_or_default();
+    ensure!(
+        msg.contains("missing_data"),
+        "expected missing_data preflight refusal, got: {err}"
+    );
+    ensure!(
+        t.server.counts()?.creates == 0 && t.server.counts()?.requests == 0,
+        "missing asset contacted cloud provider: {:?}",
+        t.server.counts()?
+    );
+
+    // 4. Explicit `--device CPU` on a GPU cloud preset -> refused before any provider call.
+    t.scene()?;
+    let err = run_cloud(json!({"device": "CPU"}))?;
+    let msg = err["error"]["message"].as_str().unwrap_or_default();
+    ensure!(
+        msg.contains("cpu_only_device"),
+        "expected cpu_only_device preflight refusal, got: {err}"
+    );
+    ensure!(
+        t.server.counts()?.creates == 0 && t.server.counts()?.requests == 0,
+        "CPU-only render contacted cloud provider: {:?}",
+        t.server.counts()?
+    );
+
+    // 5. Non-Cycles engine (`BLENDER_EEVEE`) -> refused before any provider call.
+    t.ok(&[
+        "script.run",
+        "--json",
+        &json!({"code": "C.scene.render.engine = 'BLENDER_EEVEE'; return true;"}).to_string(),
+    ])?;
+    let err = run_cloud(json!({}))?;
+    let msg = err["error"]["message"].as_str().unwrap_or_default();
+    ensure!(
+        msg.contains("not_cycles"),
+        "expected not_cycles preflight refusal, got: {err}"
+    );
+    ensure!(
+        t.server.counts()?.creates == 0 && t.server.counts()?.requests == 0,
+        "non-Cycles scene contacted cloud provider: {:?}",
+        t.server.counts()?
+    );
+    ensure!(
+        t.status()?["instances"] == json!([]),
+        "failed preflight must leave zero reservations"
+    );
+    Ok(())
+}
+
 /// Opt-in standalone loopback API for an external, isolated cold-start trial.
 /// `BAKU_CLOUD_SERVE=runpod ... --ignored --exact foreground_provider --nocapture`
 /// Use IMAGE, --namespace isolated and the default 3600 s lifetime. An optional

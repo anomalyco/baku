@@ -483,6 +483,30 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                     }
                 }
             }
+            #[cfg(feature = "farm")]
+            Work::FarmPreflight(admitted, require_gpu) => {
+                let started = Instant::now();
+                let res = ba_commands::eval::flush(&actor.engine, &mut actor.state).and_then(|()| {
+                    let names = actor.handlers.names();
+                    let mut ctx = CommandContext {
+                        engine: &actor.engine,
+                        state: &mut actor.state,
+                        config: &mut actor.config,
+                        registry: &actor.specs,
+                        registered_commands: &names,
+                    };
+                    handlers::render::preflight_farm_sequence(
+                        &mut ctx,
+                        admitted.params(),
+                        *require_gpu,
+                    )
+                });
+                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                match res {
+                    Ok(value) => Response::ok(req.id.clone(), value, elapsed),
+                    Err(e) => Response::err(req.id.clone(), e.to_body(), elapsed),
+                }
+            }
         })
     };
     *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = None;

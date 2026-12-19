@@ -83,8 +83,28 @@ fn cpu_child(dir: &Path, scene: &[u8], task: &Value) -> Option<Vec<u8>> {
     fs::write(&input, scene).unwrap();
     let output = dir.join("out");
     #[cfg(unix)]
+    let linked = {
+        if let Some(index) = ba_protocol::farm::linked::Index::parse(scene).unwrap() {
+            let tree = dir.join("linked");
+            fs::create_dir(&tree).unwrap();
+            let mut rest = scene;
+            for (name, len) in index.entries() {
+                let (file, tail) = rest.split_at(len);
+                let dst = tree.join(name);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(&dst, file).unwrap();
+                rest = tail;
+            }
+            true
+        } else {
+            false
+        }
+    };
+    #[cfg(unix)]
     {
-        let launch = sandbox::command(daemon, lib, &input, &output, Device::Cpu);
+        let launch = sandbox::command_with_tree(daemon, lib, &input, &output, Device::Cpu, linked);
         #[cfg(target_os = "linux")]
         if !sandbox::available(Device::Cpu) && namespaces_denied() {
             assert!(
@@ -222,13 +242,50 @@ fn cpu_child_enforces_containment_pixel_parity_and_export_policy() {
         }
         fs::write(root.path().join("outside.png"), checked).unwrap();
     }
+    // External asset outside any project root (absolute path) is ALLOWED and
+    // staged into a safe relative `_ext/<hash>/<file>` slot under `/in/linked/`.
     edit(
         "script.run",
-        json!({"code":"D.images.load(params.path); return true;","params":{"path":root.path().join("outside.png")}}),
+        json!({"code":"const img=D.images.load(params.path); img.use_fake_user=true; return true;","params":{"path":root.path().join("outside.png")}}),
     );
-    let error = render_export::seal(engine, root.path()).unwrap_err();
-    assert_eq!(error, render_export::ASSET_OUTSIDE_ROOT);
+    let ext_bytes = render_export::seal(engine, root.path()).expect("external asset outside root must be allowed");
+    let ext_index = ba_protocol::farm::linked::Index::parse(&ext_bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ext_index.files.len(), 1);
+    assert!(
+        ext_index.files[0].0.starts_with("_ext/") && ext_index.files[0].0.ends_with("/outside.png"),
+        "expected safe relative _ext slot, got {}",
+        ext_index.files[0].0
+    );
+    // Verify the sandboxed child opens, rechecks inside `/in/linked`, and renders cleanly!
+    {
+        let recipe = Recipe {
+            product: Product::Sequence,
+            device: Device::Cpu,
+            width: 256,
+            height: 144,
+            percentage: 100,
+            samples: 4,
+        };
+        let unit = Unit {
+            ordinal: 2,
+            frame: 3,
+            recipe_index: 0,
+        };
+        let dir = root.path().join("ext-child");
+        fs::create_dir(&dir).unwrap();
+        if let Some(remote) = cpu_child(&dir, &ext_bytes, &json!({"recipe":recipe,"unit":unit})) {
+            let home = render_farm_unit(engine, recipe, unit, &root.path().join("ext-home")).unwrap();
+            assert!(
+                ba_farm::png::canonical(&remote, [256, 144]).unwrap()
+                    == ba_farm::png::canonical(&home, [256, 144]).unwrap(),
+                "external-asset child pixels changed"
+            );
+        }
+    }
 
+    // In-root `//` assets still preserve their clean project-relative paths.
     let project = root.path().canonicalize().unwrap().join("film");
     let shot = project.join("shots/s11/shot.blend");
     fs::create_dir_all(shot.parent().unwrap()).unwrap();
@@ -253,14 +310,148 @@ fn cpu_child_enforces_containment_pixel_parity_and_export_policy() {
     assert_eq!(index.files[0].0, "assets/tex.png");
     let tex = fs::read(texture).unwrap();
     assert_eq!(&bytes[index.scene_len..][..tex.len()], tex);
+
+    // Sibling / parent-traversing regular asset outside project root is ALSO allowed
+    // and rewritten into a safe relative `_ext/<hash>/outside.png` slot (ZERO `..` in Index!).
     edit(
         "script.run",
         json!({"code":"D.images.get('outside.png').filepath='//../../../outside.png';"}),
     );
-    assert_eq!(
-        render_export::seal(engine, root.path()).unwrap_err(),
-        render_export::ASSET_OUTSIDE_ROOT
+    let sib_bytes = render_export::seal(engine, root.path()).expect("sibling outside.png must be allowed");
+    let sib_index = ba_protocol::farm::linked::Index::parse(&sib_bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sib_index.scene, "shots/s11/shot.blend");
+    assert_eq!(sib_index.files.len(), 1);
+    assert!(
+        sib_index.files[0].0.starts_with("_ext/") && sib_index.files[0].0.ends_with("/outside.png"),
+        "expected sandboxed _ext slot, got {}",
+        sib_index.files[0].0
     );
+    {
+        let recipe = Recipe {
+            product: Product::Sequence,
+            device: Device::Cpu,
+            width: 256,
+            height: 144,
+            percentage: 100,
+            samples: 4,
+        };
+        let unit = Unit {
+            ordinal: 3,
+            frame: 3,
+            recipe_index: 0,
+        };
+        let dir = root.path().join("sib-child");
+        fs::create_dir(&dir).unwrap();
+        if let Some(remote) = cpu_child(&dir, &sib_bytes, &json!({"recipe":recipe,"unit":unit})) {
+            let home = render_farm_unit(engine, recipe, unit, &root.path().join("sib-home")).unwrap();
+            assert!(
+                ba_farm::png::canonical(&remote, [256, 144]).unwrap()
+                    == ba_farm::png::canonical(&home, [256, 144]).unwrap(),
+                "sibling-asset child pixels changed"
+            );
+        }
+    }
+
+    // Sensitive credential & system paths (direct AND via symlink) MUST be hard-denied
+    // with `asset_outside_root` and report the exact offending path locally.
+    let fake_ssh = root.path().canonicalize().unwrap().join(".ssh");
+    fs::create_dir_all(&fake_ssh).unwrap();
+    let fake_key = fake_ssh.join("id_ed25519");
+    fs::write(&fake_key, b"PRIVATE KEY").unwrap();
+    let fake_baku = root.path().canonicalize().unwrap().join(".config/baku");
+    fs::create_dir_all(&fake_baku).unwrap();
+    let fake_identity = fake_baku.join("identity.key");
+    fs::write(&fake_identity, b"BAKU IDENTITY").unwrap();
+
+    for denied in [
+        fake_key.to_string_lossy().into_owned(),
+        fake_identity.to_string_lossy().into_owned(),
+        "/proc/self/environ".to_owned(),
+    ] {
+        edit(
+            "script.run",
+            json!({"code":"D.images.get('outside.png').filepath=params.path;","params":{"path":denied}}),
+        );
+        let err = render_export::seal_detailed(engine, root.path()).unwrap_err();
+        assert_eq!(err.reason, render_export::ASSET_OUTSIDE_ROOT, "{denied}");
+        assert!(
+            err.local_detail().is_some_and(|d| d.contains(&denied) || d.contains("id_ed25519") || d.contains("identity.key") || d.contains("/proc/self/environ")),
+            "missing offending path diagnostic for {denied}: {err:?}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let evil_link = root.path().canonicalize().unwrap().join("innocent_albedo.png");
+        std::os::unix::fs::symlink(&fake_key, &evil_link).unwrap();
+        edit(
+            "script.run",
+            json!({"code":"D.images.get('outside.png').filepath=params.path;","params":{"path":evil_link}}),
+        );
+        let err = render_export::seal_detailed(engine, root.path()).unwrap_err();
+        assert_eq!(err.reason, render_export::ASSET_OUTSIDE_ROOT);
+        let detail = err.local_detail().expect("symlink refusal must include local detail");
+        assert!(
+            detail.contains("innocent_albedo.png") && detail.contains("id_ed25519"),
+            "symlink refusal must expose both link and canonical target locally: {detail}"
+        );
+    }
+    // Restore clean image filepath, and verify an external font file outside
+    // the project root (mirroring `/usr/share/fonts/...`) also stages cleanly
+    // into `/in/linked/_ext/...` and opens inside the contained child.
+    edit(
+        "script.run",
+        json!({"code":"D.images.get('outside.png').filepath='//../../assets/tex.png';"}),
+    );
+    let system_font = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        "/Library/Fonts/Arial.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .find(|p| p.is_file());
+    if let Some(font_path) = system_font {
+        edit(
+            "script.run",
+            json!({
+                "code": "const f = D.fonts.load(params.path); f.use_fake_user = true; return f.filepath;",
+                "params": {"path": font_path}
+            }),
+        );
+        let font_bytes = render_export::seal(engine, root.path())
+            .expect("external system font outside root must be allowed");
+        let font_index = ba_protocol::farm::linked::Index::parse(&font_bytes)
+            .unwrap()
+            .unwrap();
+        assert!(
+            font_index
+                .files
+                .iter()
+                .any(|(slot, _)| slot.starts_with("_ext/") && slot.ends_with(".ttf")),
+            "expected external font staged in _ext/, got {:?}",
+            font_index.files
+        );
+        let recipe = Recipe {
+            product: Product::Sequence,
+            device: Device::Cpu,
+            width: 256,
+            height: 144,
+            percentage: 100,
+            samples: 4,
+        };
+        let unit = Unit {
+            ordinal: 4,
+            frame: 3,
+            recipe_index: 0,
+        };
+        let dir = root.path().join("font-child");
+        fs::create_dir(&dir).unwrap();
+        let _ = cpu_child(&dir, &font_bytes, &json!({"recipe":recipe,"unit":unit}));
+    }
 
     sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine);
     });
@@ -652,7 +843,10 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
         .unwrap();
     sibling.bind(engine, 2, &root).unwrap().finish().unwrap();
     assert_eq!(script("return C.scene.render.use_persistent_data;"), true);
-    script(r#"D.objects['Water']["baku_fluid_sequence_dir"]="//../../../outside";"#);
+    // Fluid proxy pointing into a denied credential directory is refused.
+    let denied_dir = root.join(".ssh");
+    fs::create_dir_all(&denied_dir).unwrap();
+    script(r#"D.objects['Water']["baku_fluid_sequence_dir"]="//../../.ssh";"#);
     assert_eq!(
         Bundle::capture(engine, &root, &[1], true).err(),
         Some(render_export::ASSET_OUTSIDE_ROOT)
@@ -669,15 +863,15 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
         .unwrap();
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(
-            cache.join("frame_0001.bfluid"),
-            cache.join("frame_0005.bfluid"),
-        )
-        .unwrap();
+        // A symlink pointing into `.ssh` is still hard-denied after canonicalize!
+        let ssh_key = denied_dir.join("id_ed25519");
+        fs::write(&ssh_key, b"PRIVATE KEY").unwrap();
+        std::os::unix::fs::symlink(&ssh_key, cache.join("frame_0005.bfluid")).unwrap();
         assert!(matches!(
             Bundle::capture(engine, &root, &[5], true),
             Err(render_export::ASSET_OUTSIDE_ROOT)
         ));
+        let _ = fs::remove_file(cache.join("frame_0005.bfluid"));
     }
     let layers = root.join("layers");
     fs::create_dir(&layers).unwrap();

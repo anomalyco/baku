@@ -1,7 +1,7 @@
 //! Fluid tracks ride in the same immutable, chunk-verified farm input. The exact
 //! blend is the prefix (Blender stops at ENDB). Only home resolves source paths.
 //! The child materializes one requested sample at a time under its private scratch.
-use super::linked::Root;
+use super::policy::{self, ExportError};
 use super::{ASSET_OUTSIDE_ROOT, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
 use crate::handlers::asset::{
     Handles,
@@ -335,43 +335,22 @@ impl Scratch {
 }
 
 struct Writer {
-    file: File,
-    root: Root,
-    project: ba_edit::Project,
+    file: Option<File>,
     pos: usize,
     seen: BTreeMap<PathBuf, Span>,
 }
 
 impl Writer {
-    fn check(&self, path: &Path) -> Result<()> {
-        let relative = path
-            .strip_prefix(&self.root.path)
-            .context(ASSET_OUTSIDE_ROOT)?;
-        ensure!(self.root.permits(relative), ASSET_OUTSIDE_ROOT);
-        let mut entry = self.root.path.clone();
-        for part in relative.components() {
-            ensure!(
-                matches!(part, std::path::Component::Normal(_)),
-                ASSET_OUTSIDE_ROOT
-            );
-            entry.push(part);
-            let meta = fs::symlink_metadata(&entry)?;
-            ensure!(!meta.is_symlink(), ASSET_OUTSIDE_ROOT);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                ensure!(meta.file_attributes() & 0x400 == 0, ASSET_OUTSIDE_ROOT);
-            }
-        }
-        Ok(())
+    fn check(&self, path: &Path, require_file: bool) -> Result<PathBuf> {
+        policy::check_home_asset(path, require_file).map_err(anyhow::Error::new)
     }
 
     fn add(&mut self, path: PathBuf) -> Result<Span> {
-        if let Some(span) = self.seen.get(&path) {
+        let canonical = self.check(&path, true)?;
+        if let Some(span) = self.seen.get(&canonical) {
             return Ok(span.clone());
         }
-        self.check(&path)?;
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = fs::metadata(&canonical)?;
         ensure!(meta.is_file() && meta.len() > 0, MISSING_DATA);
         let end = (self.pos as u64)
             .checked_add(meta.len())
@@ -379,39 +358,37 @@ impl Writer {
         ensure!(end <= MAX_EXPORT_BYTES, TOO_LARGE);
         let span = self.pos..end as usize;
         self.pos = span.end;
-        self.seen.insert(path, span.clone());
+        self.seen.insert(canonical, span.clone());
         Ok(span)
     }
 
     /// Preflight the extents first, so an oversized take does not consume
     /// gigabytes of spool space just to determine that it must stay local.
     fn copy(&mut self) -> Result<()> {
+        let out = self.file.as_mut().context("missing staging file")?;
         let mut files: Vec<_> = std::mem::take(&mut self.seen).into_iter().collect();
         files.sort_unstable_by_key(|(_, span)| span.start);
         for (path, span) in files {
-            let relative = path
-                .strip_prefix(&self.root.path)
-                .context(ASSET_OUTSIDE_ROOT)?;
-            let file = self.project.directory().join(relative);
-            self.project.with_file(&file, span.len() as u64, |input| {
-                ensure!(input.limit() == span.len() as u64, "fluid sample changed");
-                let mut header = [0; 8];
-                input.read_exact(&mut header)?;
-                let supported = match path.extension().and_then(|s| s.to_str()) {
-                    Some("bfluid") => header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC),
-                    Some("ba_mseq") => matches!(
-                        &header[..4],
-                        b"WT01" | b"TF01" | b"SW01" | b"TC01" | b"SC01"
-                    ),
-                    Some("scalars") => header.starts_with(b"BSAT"),
-                    Some(ext) if ext.eq_ignore_ascii_case("vdb") => header == *b" BDV\0\0\0\0",
-                    _ => path.file_name().is_some_and(|f| f == MANIFEST),
-                };
-                ensure!(supported, MISSING_DATA);
-                self.file.write_all(&header)?;
-                std::io::copy(input, &mut self.file)?;
-                Ok(())
-            })?;
+            let expected = span.len() as u64;
+            let file = policy::open_verified_file(&path, expected).map_err(anyhow::Error::new)?;
+            ensure!(file.metadata()?.len() == expected, "fluid sample changed");
+            let mut input = file.take(expected);
+            let mut header = [0; 8];
+            input.read_exact(&mut header)?;
+            let supported = match path.extension().and_then(|s| s.to_str()) {
+                Some("bfluid") => header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC),
+                Some("ba_mseq") => matches!(
+                    &header[..4],
+                    b"WT01" | b"TF01" | b"SW01" | b"TC01" | b"SC01"
+                ),
+                Some("scalars") => header.starts_with(b"BSAT"),
+                Some(ext) if ext.eq_ignore_ascii_case("vdb") => header == *b" BDV\0\0\0\0",
+                _ => path.file_name().is_some_and(|f| f == MANIFEST),
+            };
+            ensure!(supported, MISSING_DATA);
+            out.write_all(&header)?;
+            let copied = std::io::copy(&mut input, out)?;
+            ensure!(copied + 8 == expected, "fluid sample changed");
         }
         Ok(())
     }
@@ -421,7 +398,7 @@ impl Writer {
         let layer = source.layer;
         let dir = &location.dir;
         let path = &location.path;
-        self.check(dir)?;
+        self.check(dir, false)?;
         let mut track = Track {
             name: source.name.clone(),
             layer,
@@ -429,8 +406,14 @@ impl Writer {
             frames: BTreeMap::new(),
         };
         let manifest = dir.join(MANIFEST);
-        if manifest.try_exists()? {
-            self.check(&manifest)?;
+        match fs::symlink_metadata(&manifest) {
+            Ok(_) => {
+                self.check(&manifest, true)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                self.check(&manifest, true)?;
+            }
         }
         let sequence = location.sequence(layer)?;
         if sequence.is_some() {
@@ -490,7 +473,77 @@ impl Writer {
     }
 }
 
+fn map_pack_error(e: anyhow::Error) -> ExportError {
+    match e.downcast::<ExportError>() {
+        Ok(err) => err,
+        Err(e) => match e.to_string().as_str() {
+            ASSET_OUTSIDE_ROOT => ExportError::reason(ASSET_OUTSIDE_ROOT),
+            TOO_LARGE => ExportError::reason(TOO_LARGE),
+            STAGING => ExportError::reason(STAGING),
+            _ => ExportError::reason(MISSING_DATA),
+        },
+    }
+}
+
 impl Bundle {
+    /// Fast, read-only Home farm preflight: validates linked/external assets and
+    /// all fluid/VDB tracks (including denylist, existence, and worker scratch
+    /// limits) without saving `.sealed.blend` or copying asset bytes.
+    pub fn preflight(engine: &BlenderEngine, frames: &[i32]) -> Result<(), ExportError> {
+        let inputs = {
+            let _scope = Handles::acquire().map_err(|_| ExportError::reason(LOCAL_ONLY))?;
+            sources(true).map_err(|_| ExportError::reason(LOCAL_ONLY))?
+        };
+        let volumes: Vec<_> = inputs
+            .iter()
+            .filter(|s| s.layer == Layer::Vdb)
+            .map(|s| s.name.as_str())
+            .collect();
+        let plan = super::linked::Plan::capture(engine, &volumes)?;
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let file = PathBuf::from(engine.file_path());
+        let base = file.parent().unwrap_or(Path::new(""));
+        Self::preflight_tracks(base, inputs, frames, plan.external_bytes())
+            .map_err(map_pack_error)
+    }
+
+    fn preflight_tracks(
+        base: &Path,
+        inputs: Vec<Source>,
+        frames: &[i32],
+        linked_bytes: u64,
+    ) -> Result<()> {
+        ensure!(
+            inputs.len().saturating_mul(frames.len()) <= MAX_INDEX / 64,
+            TOO_LARGE
+        );
+        let initial_pos = usize::try_from(linked_bytes).context(TOO_LARGE)?;
+        let mut writer = Writer {
+            file: None,
+            pos: initial_pos,
+            seen: BTreeMap::new(),
+        };
+        let tracks = inputs
+            .into_iter()
+            .map(|s| writer.track(s, base, frames))
+            .collect::<Result<Vec<_>>>()?;
+        for frame in frames {
+            let mut peak = Scratch::default();
+            for track in &tracks {
+                peak.include(track.layer, track.index.as_ref(), &track.frames[frame])?;
+            }
+        }
+        let metadata = serde_json::to_vec(&Index { blend: 0, tracks })?;
+        ensure!(
+            metadata.len() <= MAX_INDEX
+                && (writer.pos + metadata.len() + 12) as u64 <= MAX_EXPORT_BYTES,
+            TOO_LARGE
+        );
+        Ok(())
+    }
+
     /// Seal an export. Local sequence playback uses Local instead.
     pub fn capture(
         engine: &BlenderEngine,
@@ -498,9 +551,20 @@ impl Bundle {
         frames: &[i32],
         farm: bool,
     ) -> Result<Option<Self>, &'static str> {
+        Self::capture_detailed(engine, scratch, frames, farm).map_err(|e| e.reason)
+    }
+
+    /// Like [`Self::capture`], preserving local-only offending host paths when
+    /// an asset is refused by the sensitive-path denylist.
+    pub fn capture_detailed(
+        engine: &BlenderEngine,
+        scratch: &Path,
+        frames: &[i32],
+        farm: bool,
+    ) -> Result<Option<Self>, ExportError> {
         let inputs = {
-            let _scope = Handles::acquire().map_err(|_| LOCAL_ONLY)?;
-            sources(farm).map_err(|_| LOCAL_ONLY)?
+            let _scope = Handles::acquire().map_err(|_| ExportError::reason(LOCAL_ONLY))?;
+            sources(farm).map_err(|_| ExportError::reason(LOCAL_ONLY))?
         };
         if !farm && inputs.is_empty() {
             return Ok(None);
@@ -515,36 +579,35 @@ impl Bundle {
         } else {
             None
         };
-        let blend = farm.then(|| super::exact(engine, scratch)).transpose()?;
+        let blend = farm
+            .then(|| super::exact(engine, scratch).map_err(ExportError::reason))
+            .transpose()?;
         if inputs.is_empty() {
             let bytes = plan
-                .ok_or(LOCAL_ONLY)?
-                .seal(blend.ok_or(LOCAL_ONLY)?, scratch)?;
-            return Self::parse(bytes).map(Some).map_err(|_| MISSING_DATA);
+                .ok_or_else(|| ExportError::reason(LOCAL_ONLY))?
+                .seal(
+                    blend.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?,
+                    scratch,
+                )?;
+            return Self::parse(bytes)
+                .map(Some)
+                .map_err(|_| ExportError::reason(MISSING_DATA));
         }
         let file = PathBuf::from(engine.file_path());
-        let base = file.parent().ok_or(ASSET_OUTSIDE_ROOT)?;
-        let root = std::env::var_os("BAKU_FARM_FLUID_ROOT")
-            .map(|dir| Root::explicit(dir.into()))
-            .or_else(|| super::project_root(&file))
-            .unwrap_or_else(|| Root::explicit(base.to_owned()));
+        let base = file.parent().unwrap_or(Path::new(""));
         let bundle = Self::pack(
             blend.as_deref().unwrap_or_default(),
             scratch,
-            root,
             base,
             inputs,
             frames,
         )
-        .map_err(|e| match e.to_string().as_str() {
-            ASSET_OUTSIDE_ROOT => ASSET_OUTSIDE_ROOT,
-            TOO_LARGE => TOO_LARGE,
-            STAGING => STAGING,
-            _ => MISSING_DATA,
-        })?;
+        .map_err(map_pack_error)?;
         if let Some(plan) = plan {
             let bytes = plan.seal(bundle.bytes, scratch)?;
-            return Self::parse(bytes).map(Some).map_err(|_| MISSING_DATA);
+            return Self::parse(bytes)
+                .map(Some)
+                .map_err(|_| ExportError::reason(MISSING_DATA));
         }
         Ok(Some(bundle))
     }
@@ -552,7 +615,6 @@ impl Bundle {
     fn pack(
         blend: &[u8],
         scratch: &Path,
-        root: Root,
         base: &Path,
         inputs: Vec<Source>,
         frames: &[i32],
@@ -562,11 +624,8 @@ impl Bundle {
             TOO_LARGE
         );
         let file = tempfile::tempfile_in(scratch)?;
-        let (project, root) = root.open(base).context(ASSET_OUTSIDE_ROOT)?;
         let mut writer = Writer {
-            file,
-            root,
-            project,
+            file: Some(file),
             pos: blend.len(),
             seen: BTreeMap::new(),
         };
@@ -591,15 +650,14 @@ impl Bundle {
                 && (writer.pos + metadata.len() + 12) as u64 <= MAX_EXPORT_BYTES,
             TOO_LARGE
         );
-        writer.file.write_all(blend)?;
+        writer.file.as_mut().unwrap().write_all(blend)?;
         writer.copy()?;
-        writer.file.write_all(&metadata)?;
-        writer
-            .file
-            .write_all(&(metadata.len() as u32).to_le_bytes())?;
-        writer.file.write_all(MAGIC)?;
+        let out = writer.file.as_mut().unwrap();
+        out.write_all(&metadata)?;
+        out.write_all(&(metadata.len() as u32).to_le_bytes())?;
+        out.write_all(MAGIC)?;
         // SAFETY: anonymous staging file, no writes after mapping.
-        Self::parse(unsafe { Mmap::map(&writer.file)? })
+        Self::parse(unsafe { Mmap::map(&*out)? })
     }
 
     /// Only called after the worker has verified the entire farm manifest.
@@ -1110,13 +1168,6 @@ fn oversized_vdb_is_refused_before_payload_copy() {
         timing: None,
         frames: None,
     };
-    let result = Bundle::pack(
-        b"BLENDER",
-        &root,
-        Root::explicit(root.clone()),
-        &root,
-        vec![source],
-        &[1],
-    );
+    let result = Bundle::pack(b"BLENDER", &root, &root, vec![source], &[1]);
     assert_eq!(result.err().unwrap().to_string(), STAGING);
 }

@@ -148,9 +148,18 @@ pub fn skip_warning(reason: &str) -> String {
 
 /// Actionable warning for a scene that cannot be sealed exactly for a worker.
 pub fn export_warning(reason: &str) -> String {
+    export_warning_detail(reason, None)
+}
+
+/// Like [`export_warning`], optionally including a local-only diagnostic detail
+/// (such as the offending host path refused by the sensitive-path denylist).
+pub fn export_warning_detail(reason: &str, detail: Option<&str>) -> String {
     let next = match reason {
-        "asset_outside_root" | "library_override" => {
-            "Use // paths and start ba with BAKU_FARM_ASSET_ROOT set to the project directory."
+        "asset_outside_root" => {
+            "Sensitive credential, Baku state, or system paths cannot be shared with farm workers."
+        }
+        "library_override" => {
+            "Linked library overrides require a bundled export; check the linked .blend paths."
         }
         "missing_data" => "Restore missing libraries and assets, then reopen the shot.",
         "simulation" | "cache" => {
@@ -167,5 +176,10 @@ pub fn export_warning(reason: &str) -> String {
         }
         _ => "Check scene.validate and the farm eligibility rules.",
     };
-    format!("Rendered locally: scene export refused ({reason}). {next}")
+    match detail {
+        Some(detail) if !detail.is_empty() => {
+            format!("Rendered locally: scene export refused ({reason}: {detail}). {next}")
+        }
+        _ => format!("Rendered locally: scene export refused ({reason}). {next}"),
+    }
 }

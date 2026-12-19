@@ -1,15 +1,19 @@
 //! Blender has already traversed the library graph on open. Enumerate that
 //! closure (including indirect IDs) rather than opening a second, possibly
 //! different revision of every library or scanning unrelated files on disk.
-use super::{ASSET_OUTSIDE_ROOT, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
+use super::policy::{self, ExportError};
+use super::{ASSET_OUTSIDE_ROOT, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
 use ba_protocol::farm::linked::{Index, MAX_FILES, portable};
 use blender_sys::BlenderEngine;
 use memmap2::Mmap;
 use std::{
-    io::Write,
+    collections::{BTreeMap, BTreeSet},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
+/// Strict root-bounded lexical resolver (used by the sandboxed worker's
+/// `/in/linked` containment check and property tests).
 pub fn resolve(raw: &str, base: &Path, root: Option<&Path>) -> Result<PathBuf, &'static str> {
     // Absolute paths would still name the author's machine in the worker.
     let tail = raw.strip_prefix("//").ok_or(ASSET_OUTSIDE_ROOT)?;
@@ -40,7 +44,24 @@ pub fn resolve(raw: &str, base: &Path, root: Option<&Path>) -> Result<PathBuf, &
     Ok(path)
 }
 
-pub(super) struct Plan(Option<(ba_edit::Project, String, Vec<String>)>);
+struct Entry {
+    slot: String,
+    canonical: PathBuf,
+    owner_blends: Vec<PathBuf>,
+    is_library: bool,
+    rewrites: BTreeMap<String, String>,
+}
+
+struct BundlePlan {
+    blend: PathBuf,
+    scene: String,
+    main_rewrites: BTreeMap<String, String>,
+    library_slots: BTreeMap<PathBuf, String>,
+    entries: Vec<Entry>,
+    external_bytes: u64,
+}
+
+pub(super) struct Plan(Option<BundlePlan>);
 
 pub(crate) struct Root {
     pub(super) path: PathBuf,
@@ -76,14 +97,8 @@ impl Root {
             } else if self.discovered {
                 return None;
             }
-            // An explicit fluid-only directory can be disjoint from the
-            // shot. In that case require its exact spelling for every read.
         }
         Some((project, self))
-    }
-
-    pub(super) fn permits(&self, relative: &Path) -> bool {
-        !self.discovered || studio_asset(relative)
     }
 }
 
@@ -154,80 +169,350 @@ fn studio_root(blend: &Path) -> Option<PathBuf> {
     .then(|| root.to_owned())
 }
 
-/// Discovery is narrower than an operator-supplied directory. Never export
-/// arbitrary project metadata or hidden files just because a marker exists.
-fn studio_asset(relative: &Path) -> bool {
-    ["assets", "caches", "shots"]
-        .iter()
-        .any(|dir| relative.starts_with(dir))
-        && relative
-            .iter()
-            .all(|part| !part.to_string_lossy().starts_with('.'))
+fn sanitize_blend_slot(blend: &Path) -> String {
+    let mut name = policy::sanitize_portable_filename(blend);
+    if !name.to_ascii_lowercase().ends_with(".blend") {
+        name = "scene.blend".to_owned();
+    }
+    if name.starts_with("_ext") || !portable(&name) {
+        "scene.blend".to_owned()
+    } else {
+        name
+    }
+}
+
+pub(crate) fn relative_blender_path(owner_slot: &str, target_slot: &str) -> String {
+    let depth = owner_slot.matches('/').count();
+    format!("//{}{target_slot}", "../".repeat(depth))
+}
+
+pub(crate) fn native_relative_slot(owner_slot: &str, raw: &str) -> Option<String> {
+    let tail = raw.strip_prefix("//")?;
+    if tail.is_empty() || tail.starts_with(['/', '\\']) {
+        return None;
+    }
+    let mut parts: Vec<&str> = match owner_slot.rsplit_once('/') {
+        Some((dir, _)) => dir.split('/').collect(),
+        None => Vec::new(),
+    };
+    for part in tail.split(['/', '\\']) {
+        match part {
+            "." | "" => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p if portable(p) => parts.push(p),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn is_uncompressed_blend(path: &Path) -> bool {
+    let Ok(mut file) = policy::open_verified_file(path, MAX_EXPORT_BYTES) else {
+        return false;
+    };
+    let mut hdr = [0u8; 7];
+    file.read_exact(&mut hdr).is_ok() && &hdr == b"BLENDER"
+}
+
+fn record_rewrite(map: &mut BTreeMap<String, String>, raw: &str, target: String) {
+    map.insert(raw.to_owned(), target);
+}
+
+fn unique_external_slot(canonical: &Path, used_lower: &mut BTreeSet<String>) -> String {
+    let candidate = policy::external_slot(canonical);
+    if used_lower.insert(candidate.to_lowercase()) {
+        return candidate;
+    }
+    let hash = blake3::hash(canonical.as_os_str().as_encoded_bytes());
+    let leaf = policy::sanitize_portable_filename(canonical);
+    let full = format!("_ext/{}/{leaf}", hash.to_hex());
+    used_lower.insert(full.to_lowercase());
+    full
 }
 
 impl Plan {
-    pub(super) fn capture(engine: &BlenderEngine, volumes: &[&str]) -> Result<Self, &'static str> {
+    pub(super) fn capture(engine: &BlenderEngine, volumes: &[&str]) -> Result<Self, ExportError> {
         let blend = PathBuf::from(engine.file_path());
+        let refs = super::eligible_home(engine, volumes)?;
+        if refs.is_empty() {
+            return Ok(Self(None));
+        }
         let grant = project_root(&blend)
             .and_then(|root| root.open(blend.parent()?))
             .filter(|(_, root)| blend.starts_with(&root.path));
-        let files = super::eligible_rooted(
-            engine,
-            grant.as_ref().map(|(_, root)| root.path.as_path()),
-            volumes,
-        )?;
-        if files.is_empty() {
-            return Ok(Self(None));
-        }
-        if files.len() > MAX_FILES {
-            return Err(TOO_LARGE);
-        }
-        let (project, root) = grant.ok_or(ASSET_OUTSIDE_ROOT)?;
-        let relative = |path: &Path| {
-            let name = path
+
+        let (scene_slot, scene_in_root) = match &grant {
+            Some((_, root)) => match blend
                 .strip_prefix(&root.path)
                 .ok()
-                .filter(|relative| root.permits(relative))
                 .and_then(Path::to_str)
-                .ok_or(ASSET_OUTSIDE_ROOT)?
-                .replace(std::path::MAIN_SEPARATOR, "/");
-            portable(&name).then_some(name).ok_or(ASSET_OUTSIDE_ROOT)
+                .map(|s| s.replace(std::path::MAIN_SEPARATOR, "/"))
+                .filter(|s| portable(s) && s != "_ext" && !s.starts_with("_ext/"))
+            {
+                Some(rel) => (rel, true),
+                None => (sanitize_blend_slot(&blend), false),
+            },
+            None => (sanitize_blend_slot(&blend), false),
         };
-        let scene = relative(&blend)?;
-        let names = files
-            .iter()
-            .map(|p| relative(p))
-            .collect::<Result<_, _>>()?;
-        Ok(Self(Some((project, scene, names))))
+
+        let mut used_lower: BTreeSet<String> = BTreeSet::new();
+        used_lower.insert(scene_slot.to_lowercase());
+
+        let mut slot_by_canonical: BTreeMap<PathBuf, (String, bool, bool)> = BTreeMap::new();
+        let mut observed_bases: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+        let mut main_rewrites: BTreeMap<String, String> = BTreeMap::new();
+        let mut lib_rewrites: BTreeMap<PathBuf, BTreeMap<String, String>> = BTreeMap::new();
+
+        // Topologically order library refs via a fixed-point pass (Blender's
+        // `bmain->libraries` is alphabetical, so an indirect library like
+        // `body.blend` can precede its parent `rig.blend`), then append non-libraries.
+        let mut ordered_refs: Vec<&super::ExternalRef> = Vec::with_capacity(refs.len());
+        let mut pending_libs: Vec<&super::ExternalRef> =
+            refs.iter().filter(|r| r.is_library).collect();
+        let mut placed_libs: BTreeSet<&Path> = BTreeSet::new();
+        while !pending_libs.is_empty() {
+            let before = pending_libs.len();
+            let mut next_pending = Vec::new();
+            for ext in pending_libs {
+                let ready = match &ext.owner_library {
+                    None => true,
+                    Some(parent) => placed_libs.contains(parent.as_path()),
+                };
+                if ready {
+                    placed_libs.insert(ext.canonical.as_path());
+                    ordered_refs.push(ext);
+                } else {
+                    next_pending.push(ext);
+                }
+            }
+            if next_pending.len() == before {
+                return Err(ExportError::reason(LOCAL_ONLY));
+            }
+            pending_libs = next_pending;
+        }
+        ordered_refs.extend(refs.iter().filter(|r| !r.is_library));
+
+        for ext in ordered_refs {
+            // Linked `.blend` libraries must be uncompressed so we can scrub
+            // host-path header fields (`FileGlobal.filepath`, `Library.filepath_abs`,
+            // `Library.name_abs`, `ImagePackedFile.filepath`) before shipping to workers.
+            if ext.is_library && !is_uncompressed_blend(&ext.canonical) {
+                return Err(ExportError::reason(LOCAL_ONLY));
+            }
+            if ext.is_library {
+                let bases = observed_bases.entry(ext.canonical.clone()).or_default();
+                if !bases.contains(&ext.resolved) {
+                    bases.push(ext.resolved.clone());
+                }
+            }
+            let (owner_slot, owner_in_root) = match &ext.owner_library {
+                None => (scene_slot.clone(), scene_in_root),
+                Some(lib_canon) => {
+                    let (slot, in_root, _) = slot_by_canonical
+                        .get(lib_canon)
+                        .ok_or_else(|| ExportError::reason(LOCAL_ONLY))?;
+                    (slot.clone(), *in_root)
+                }
+            };
+
+            let slot = if let Some((existing, _, _)) = slot_by_canonical.get(&ext.canonical) {
+                existing.clone()
+            } else {
+                let mut chosen: Option<(String, bool)> = None;
+
+                // Fast path: preserve native project-relative `//` slots for in-root assets.
+                if owner_in_root
+                    && let Some((project, root)) = &grant
+                    && ext.raw.starts_with("//")
+                    && resolve(&ext.raw, &ext.owner_base, Some(&root.path)).is_ok()
+                    && let Ok(rel_lex) = ext.resolved.strip_prefix(&root.path)
+                    && let Ok(rel_canon) = ext.canonical.strip_prefix(project.directory())
+                    && let (Some(lex_s), Some(canon_s)) = (rel_lex.to_str(), rel_canon.to_str())
+                {
+                    let lex_norm = lex_s.replace(std::path::MAIN_SEPARATOR, "/");
+                    let canon_norm = canon_s.replace(std::path::MAIN_SEPARATOR, "/");
+                    if lex_norm == canon_norm
+                        && portable(&lex_norm)
+                        && lex_norm != "_ext"
+                        && !lex_norm.starts_with("_ext/")
+                        && native_relative_slot(&owner_slot, &ext.raw).as_deref()
+                            == Some(lex_norm.as_str())
+                        && used_lower.insert(lex_norm.to_lowercase())
+                    {
+                        chosen = Some((lex_norm, true));
+                    }
+                }
+
+                let (slot, in_root) = chosen.unwrap_or_else(|| {
+                    (unique_external_slot(&ext.canonical, &mut used_lower), false)
+                });
+                slot_by_canonical.insert(
+                    ext.canonical.clone(),
+                    (slot.clone(), in_root, ext.is_library),
+                );
+                slot
+            };
+
+            // Rewrite whenever Blender would not already resolve `ext.raw` to `slot`.
+            if native_relative_slot(&owner_slot, &ext.raw).as_deref() != Some(slot.as_str()) {
+                let target = relative_blender_path(&owner_slot, &slot);
+                if target.len() >= 1024 {
+                    return Err(ExportError::reason(TOO_LARGE));
+                }
+                match &ext.owner_library {
+                    None => record_rewrite(&mut main_rewrites, &ext.raw, target),
+                    Some(lib_canon) => {
+                        record_rewrite(
+                            lib_rewrites.entry(lib_canon.clone()).or_default(),
+                            &ext.raw,
+                            target,
+                        );
+                    }
+                }
+            }
+        }
+
+        if slot_by_canonical.len() > MAX_FILES {
+            return Err(ExportError::reason(TOO_LARGE));
+        }
+
+        let mut external_bytes = 0u64;
+        let mut library_slots: BTreeMap<PathBuf, String> = BTreeMap::new();
+        let mut entries: Vec<Entry> = Vec::with_capacity(slot_by_canonical.len());
+        for (canonical, (slot, _, is_library)) in slot_by_canonical {
+            let meta = std::fs::metadata(&canonical)
+                .map_err(|_| ExportError::reason(MISSING_DATA))?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err(ExportError::reason(MISSING_DATA));
+            }
+            external_bytes = external_bytes
+                .checked_add(meta.len())
+                .ok_or_else(|| ExportError::reason(TOO_LARGE))?;
+            super::export_size(external_bytes).map_err(ExportError::reason)?;
+            let mut owner_blends = observed_bases.remove(&canonical).unwrap_or_default();
+            if !owner_blends.contains(&canonical) {
+                owner_blends.push(canonical.clone());
+            }
+            if is_library {
+                // Verify worst-case DAG relative path from any owner slot fits char[1024].
+                if relative_blender_path(&scene_slot, &slot).len() >= 1024 {
+                    return Err(ExportError::reason(TOO_LARGE));
+                }
+                library_slots.insert(canonical.clone(), slot.clone());
+            }
+            let rewrites = lib_rewrites.remove(&canonical).unwrap_or_default();
+            entries.push(Entry {
+                slot,
+                canonical,
+                owner_blends,
+                is_library,
+                rewrites,
+            });
+        }
+        // Also bound library-to-library relative DAG paths before sealing.
+        for owner_slot in library_slots.values() {
+            for target_slot in library_slots.values() {
+                if relative_blender_path(owner_slot, target_slot).len() >= 1024 {
+                    return Err(ExportError::reason(TOO_LARGE));
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.slot.cmp(&b.slot));
+
+        Ok(Self(Some(BundlePlan {
+            blend,
+            scene: scene_slot,
+            main_rewrites,
+            library_slots,
+            entries,
+            external_bytes,
+        })))
     }
 
-    pub(super) fn seal(self, bytes: Mmap, scratch: &Path) -> Result<Mmap, &'static str> {
-        let Some((project, scene, names)) = self.0 else {
+    pub(super) fn external_bytes(&self) -> u64 {
+        self.0.as_ref().map_or(0, |p| p.external_bytes)
+    }
+
+    pub(super) fn seal(self, bytes: Mmap, scratch: &Path) -> Result<Mmap, ExportError> {
+        let Some(plan) = self.0 else {
             return Ok(bytes);
         };
-        let mut index = Index {
-            scene,
-            scene_len: bytes.len(),
-            files: vec![],
+        let main_blends = [plan.blend];
+        let main_lib_ctx = crate::blend_digest::LibraryRewriteContext {
+            owner_blends: &main_blends,
+            owner_slot: &plan.scene,
+            library_slots: &plan.library_slots,
         };
-        let mut out = tempfile::tempfile_in(scratch).map_err(|_| "export_open_failed")?;
-        out.write_all(&bytes).map_err(|_| "export_open_failed")?;
+        let mut out =
+            tempfile::tempfile_in(scratch).map_err(|_| ExportError::reason("export_open_failed"))?;
+        crate::blend_digest::copy_with_rewritten_paths(
+            &bytes,
+            &plan.main_rewrites,
+            Some(&main_lib_ctx),
+            &mut out,
+        )
+        .map_err(|_| ExportError::reason("export_open_failed"))?;
+        let mut index = Index {
+            scene: plan.scene,
+            scene_len: bytes.len(),
+            files: Vec::with_capacity(plan.entries.len()),
+        };
         let mut total = bytes.len();
-        for name in names {
-            let path = project.directory().join(&name);
-            let len = project
-                .with_file(&path, MAX_EXPORT_BYTES - total as u64, |input| {
-                    std::io::copy(input, &mut out).map_err(Into::into)
-                })
-                .map_err(|_| MISSING_DATA)? as usize;
-            total += len;
-            index.files.push((name, len));
+        for entry in plan.entries {
+            let remaining = MAX_EXPORT_BYTES.saturating_sub(total as u64);
+            let file = policy::open_verified_file(&entry.canonical, remaining)?;
+            let expected = file
+                .metadata()
+                .map_err(|_| ExportError::reason(MISSING_DATA))?
+                .len();
+            let written = if !entry.is_library && entry.rewrites.is_empty() {
+                let copied = std::io::copy(&mut file.take(remaining), &mut out)
+                    .map_err(|_| ExportError::reason(MISSING_DATA))?;
+                if copied == 0 || copied != expected {
+                    return Err(ExportError::reason(MISSING_DATA));
+                }
+                copied as usize
+            } else {
+                let mut buf = Vec::with_capacity(expected as usize);
+                file.take(remaining.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(|_| ExportError::reason(MISSING_DATA))?;
+                if buf.is_empty() || buf.len() as u64 != expected || buf.len() as u64 > remaining {
+                    return Err(ExportError::reason(MISSING_DATA));
+                }
+                let entry_lib_ctx = crate::blend_digest::LibraryRewriteContext {
+                    owner_blends: &entry.owner_blends,
+                    owner_slot: &entry.slot,
+                    library_slots: &plan.library_slots,
+                };
+                crate::blend_digest::copy_with_rewritten_paths(
+                    &buf,
+                    &entry.rewrites,
+                    entry.is_library.then_some(&entry_lib_ctx),
+                    &mut out,
+                )
+                .map_err(|_| ExportError::reason("export_open_failed"))?;
+                buf.len()
+            };
+            total = total
+                .checked_add(written)
+                .ok_or_else(|| ExportError::reason(TOO_LARGE))?;
+            super::export_size(total as u64).map_err(ExportError::reason)?;
+            index.files.push((entry.slot, written));
         }
-        let footer = index.footer(total).map_err(|_| ASSET_OUTSIDE_ROOT)?;
-        super::export_size((total + footer.len()) as u64)?;
-        out.write_all(&footer).map_err(|_| "export_open_failed")?;
+        let footer = index
+            .footer(total)
+            .map_err(|_| ExportError::reason(ASSET_OUTSIDE_ROOT))?;
+        super::export_size((total + footer.len()) as u64).map_err(ExportError::reason)?;
+        out.write_all(&footer)
+            .map_err(|_| ExportError::reason("export_open_failed"))?;
         // SAFETY: private anonymous file; sole writable handle dropped here.
-        unsafe { Mmap::map(&out) }.map_err(|_| "export_map_failed")
+        unsafe { Mmap::map(&out) }.map_err(|_| ExportError::reason("export_map_failed"))
     }
 }
 
@@ -285,9 +570,6 @@ fn studio_siblings_are_scoped_to_the_shot_project() {
     fs::write(root.join("assets/tex.png"), b"texture").unwrap();
     let asset = resolve_shot("//../../assets/tex.png").unwrap();
     assert_eq!(asset, root.join("assets/tex.png"));
-    assert!(studio_asset(Path::new("caches/water/spray.bfluid")));
-    assert!(!studio_asset(Path::new(".ssh/id_rsa")));
-    assert!(!studio_asset(Path::new("assets/.git/config")));
     assert_eq!(
         project.read_scoped("assets/tex.png", 7).unwrap(),
         b"texture"

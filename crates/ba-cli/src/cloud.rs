@@ -378,6 +378,41 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
             return Ok(e.exit);
         }
     };
+    // Fail-fast farm eligibility preflight on the active session BEFORE renting
+    // any cloud pods or consuming a one-shot permit.
+    let mut preflight_params = params.clone();
+    if let Some(s) = &selection {
+        let mock_http =
+            cfg!(feature = "test-hooks") && std::env::var_os("BAKU_FARM_MOCK_HTTP").is_some();
+        let explicit_cpu = params["device"]
+            .as_str()
+            .is_some_and(|d| d.eq_ignore_ascii_case("CPU"));
+        if pool::preset_is_gpu(g, s)?
+            && (explicit_cpu || !mock_http)
+            && let Some(obj) = preflight_params.as_object_mut()
+        {
+            obj.insert("_cloud_require_gpu".to_owned(), Value::Bool(true));
+        }
+    }
+    let preflight_req = ba_protocol::Request {
+        id: None,
+        cmd: "render.farm_preflight".to_owned(),
+        params: preflight_params,
+        token: session.token.clone(),
+        protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: ba_ext::env_extensions_project().map(|p| p.display().to_string()),
+    };
+    match client::Client::connect(&session.socket_path).and_then(|mut c| c.call(&preflight_req)) {
+        Ok(r) if r.ok => {}
+        Ok(r) => {
+            output::print_response_error(&r, &session.session_id, g.pretty);
+            return Ok(ba_mcp::result::EXIT_FAILURE);
+        }
+        Err(e) => {
+            output::print_error(&e, g.pretty);
+            return Ok(e.exit);
+        }
+    }
     let lease = selection
         .as_ref()
         .map(|s| pool::acquire(g, s, true))

@@ -5087,6 +5087,110 @@ pub fn handle_sequence(
     render_console::run_with_chunks(|console| render_sequence(ctx, params, console))
 }
 
+/// Fail-fast farm eligibility preflight for `ba render.sequence --provider ...`,
+/// invoked by the CLI BEFORE provisioning cloud pods so ineligible scenes never
+/// bill provider capacity.
+#[cfg(feature = "farm")]
+pub fn preflight_farm_sequence(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+    require_gpu: bool,
+) -> Result<Value, CommandError> {
+    let eng = ctx.engine;
+    check_freestyle_script_supported(eng)?;
+    if rna_str(eng, "scene.camera.name")
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "Farm preflight refused render (missing_camera): scene has no active camera",
+        )
+        .with_hint("Set scene.camera before rendering on the farm.")
+        .with_details(json!({"reason": "missing_camera"})));
+    }
+    let (frames, _step) = sequence_frames(eng, params)?;
+    let out_dir_raw = get_str(params, "out_dir")?.unwrap_or("");
+    if out_dir_raw.is_empty() {
+        return Err(invalid(
+            "'out_dir' is required for render.sequence",
+            "Pass e.g. {\"out_dir\": \"/tmp/shot\"} to receive frame_####.png files.",
+        ));
+    }
+    let out_dir = abs_path(out_dir_raw);
+    if out_dir.exists() && !out_dir.is_dir() {
+        return Err(invalid(
+            format!("'out_dir' is not a directory: {}", out_dir.display()),
+            "Pass a directory path for out_dir.",
+        ));
+    }
+    match get_str(params, "audio")? {
+        None => {}
+        Some(_) if get_str(params, "encode_mp4")?.is_none_or(str::is_empty) => {
+            return Err(invalid(
+                "'audio' is muxed into the encode_mp4 video, which is not requested",
+                "Pass encode_mp4 too, e.g. {\"encode_mp4\": \"shot.mp4\", \"audio\": \"music.wav\"}.",
+            ));
+        }
+        Some(raw) => {
+            let path = abs_path(raw);
+            if !path.is_file() {
+                return Err(CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("Audio file not found: {}", path.display()),
+                )
+                .with_hint("Pass an existing audio file (WAV, FLAC, MP3, AAC, ...)."));
+            }
+        }
+    }
+    let _ = check_range(
+        "chunk_size",
+        get_i32(params, "chunk_size")?.unwrap_or(10),
+        1,
+        10000,
+    )?;
+    let width = get_i32(params, "width")?.unwrap_or(0);
+    let height = get_i32(params, "height")?.unwrap_or(0);
+    let percentage = get_i32(params, "percentage")?.unwrap_or(0);
+    let samples = get_i32(params, "samples")?.unwrap_or(0);
+    if width != 0 {
+        check_range("width", width, RES_MIN, RES_MAX)?;
+    }
+    if height != 0 {
+        check_range("height", height, RES_MIN, RES_MAX)?;
+    }
+    if percentage != 0 {
+        check_range("percentage", percentage, 1, PERCENTAGE_MAX)?;
+    }
+    if samples != 0 {
+        check_range("samples", samples, 1, SAMPLES_MAX)?;
+    }
+    ensure_cycles_default_device(ctx, None)?;
+    let _device = DeviceOverride::apply(ctx, params, None, "the scene's engine")?;
+    let _bloom = bloom::Bloom::apply(params)?;
+    let _compositor = CpuCompositor::apply(eng, None)?;
+    let engine_name = rna_str(eng, "scene.render.engine").unwrap_or_default();
+    let or_scene = |value: i32, path: &str, default: i32| {
+        if value != 0 {
+            value
+        } else {
+            rna_i32(eng, path).unwrap_or(default)
+        }
+    };
+    let resolution = [
+        or_scene(width, "scene.render.resolution_x", 1920),
+        or_scene(height, "scene.render.resolution_y", 1080),
+        or_scene(percentage, "scene.render.resolution_percentage", 100),
+    ];
+    let effective_samples = match engine_name.as_str() {
+        "CYCLES" => Some(or_scene(samples, "scene.cycles.samples", 0)),
+        "BLENDER_EEVEE" => Some(or_scene(samples, "scene.eevee.taa_render_samples", 0)),
+        _ => None,
+    };
+    farm::preflight_sequence(ctx, &frames, resolution, effective_samples, require_gpu)?;
+    Ok(json!({"eligible": true}))
+}
+
 fn sequence_frames(eng: &BlenderEngine, params: &Value) -> Result<(Vec<i32>, i32), CommandError> {
     let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);

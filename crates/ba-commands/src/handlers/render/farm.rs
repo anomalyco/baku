@@ -544,6 +544,18 @@ impl Report {
         self.warnings.push(warning);
     }
 
+    fn local_export(&mut self, err: &crate::render_export::ExportError) {
+        let detail = err.local_detail();
+        self.ineligibility.get_or_insert_with(|| match &detail {
+            Some(detail) => json!({"reason": err.reason, "detail": detail}),
+            None => json!({"reason": err.reason}),
+        });
+        self.warnings.push(render_plan::export_warning_detail(
+            err.reason,
+            detail.as_deref(),
+        ));
+    }
+
     fn home_only(&mut self, detail: serde_json::Value) {
         let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
         if let (Some(required), Some(available)) = (
@@ -847,16 +859,22 @@ pub(super) fn prepare_sequence(
     report
         .warnings
         .extend(crate::render_export::metal_texture_warnings());
-    let scene = match Bundle::capture(eng, &ctx.state.scratch_dir, frames, true) {
+    let scene = match Bundle::capture_detailed(eng, &ctx.state.scratch_dir, frames, true) {
         Ok(Some(bytes)) => bytes,
         Ok(None) if worker.is_some() => {
             return Err(worker_error(json!({"reason":"scene_unavailable"})));
         }
-        Err(reason) if worker.is_some() => return Err(worker_error(json!({"reason":reason}))),
+        Err(err) if worker.is_some() => {
+            let mut detail = json!({"reason": err.reason});
+            if let Some(path) = err.local_detail() {
+                detail["detail"] = json!(path);
+            }
+            return Err(worker_error(detail));
+        }
         Ok(None) => return Ok(None),
-        Err(reason) => {
-            render_plan::local_only(session, reason);
-            report.local(reason, render_plan::export_warning(reason));
+        Err(err) => {
+            render_plan::local_only(session, err.reason);
+            report.local_export(&err);
             return Ok(None);
         }
     };
@@ -993,9 +1011,9 @@ pub(crate) fn run_sheet(
     prepare_export(ctx)?;
     let scene = match seal(eng, &ctx.state.scratch_dir) {
         Ok(bytes) => bytes,
-        Err(reason) => {
-            render_plan::local_only(&session, reason);
-            report.local(reason, render_plan::export_warning(reason));
+        Err(err) => {
+            render_plan::local_only(&session, err.reason);
+            report.local_export(&err);
             return Ok(None);
         }
     };
@@ -1080,8 +1098,93 @@ fn prepare_export(ctx: &CommandContext<'_>) -> Result<(), CommandError> {
 }
 
 /// Seal the scene for a worker; the one place this crate names the exporter.
-fn seal(eng: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static str> {
-    crate::render_export::seal(eng, scratch)
+fn seal(
+    eng: &BlenderEngine,
+    scratch: &Path,
+) -> Result<memmap2::Mmap, crate::render_export::ExportError> {
+    crate::render_export::seal_detailed(eng, scratch)
+}
+
+/// Fail-fast farm eligibility preflight called BEFORE cloud pods are
+/// provisioned (`ba render.sequence --provider ...`). Runs read-only checks
+/// against the live session without saving `.sealed.blend`, copying assets,
+/// or contacting any cloud provider.
+pub(super) fn preflight_sequence(
+    ctx: &CommandContext<'_>,
+    frames: &[i32],
+    [width, height, percentage]: [i32; 3],
+    samples: Option<i32>,
+    require_gpu: bool,
+) -> Result<(), CommandError> {
+    let eng = ctx.engine;
+    let check_recipe = || -> Result<Recipe, &'static str> {
+        if frames.len() < 2 {
+            return Err("single_frame");
+        }
+        if rna_str(eng, "scene.render.engine").as_deref() != Some("CYCLES") {
+            return Err("not_cycles");
+        }
+        if let Some(reason) = unsupported_scene(eng) {
+            return Err(reason);
+        }
+        sequence_png(
+            rna_str(eng, "scene.render.image_settings.color_depth").as_deref(),
+            rna_str(eng, "scene.render.image_settings.color_mode").as_deref(),
+        )?;
+        let device = effective_device(eng).ok_or("unknown_device")?;
+        if require_gpu && device == Device::Cpu {
+            return Err("cpu_only_device");
+        }
+        let recipe = render_plan::recipe(
+            Product::Sequence,
+            device,
+            width,
+            height,
+            percentage,
+            samples.unwrap_or(0),
+        )
+        .ok_or("settings")?;
+        let [w, h] = recipe.dimensions().ok_or("settings")?;
+        if u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+            return Err("small");
+        }
+        Ok(recipe)
+    };
+    if let Err(reason) = check_recipe() {
+        let message = if reason == "cpu_only_device" {
+            "Farm preflight refused render (cpu_only_device): cloud GPU preset requires Cycles GPU, but this scene resolves to CPU".to_owned()
+        } else {
+            format!(
+                "Farm preflight refused render ({reason}): {}",
+                render_plan::skip_warning(reason)
+            )
+        };
+        let hint = if reason == "cpu_only_device" {
+            "Set scene.cycles.device = 'GPU' or pass --device GPU before renting cloud GPU workers."
+        } else {
+            "Fix the scene or render parameters before renting cloud workers."
+        };
+        return Err(CommandError::new(ErrorCode::InvalidState, message)
+            .with_hint(hint)
+            .with_details(json!({"reason": reason})));
+    }
+    crate::render_flush::prepare(ctx.engine)?;
+    if let Err(err) = crate::render_export::preflight_home(eng, frames) {
+        let local_detail = err.local_detail();
+        let warning = render_plan::export_warning_detail(err.reason, local_detail.as_deref());
+        let mut details = json!({"reason": err.reason});
+        if let Some(detail) = &local_detail {
+            details["detail"] = json!(detail);
+        }
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("Farm preflight refused render ({}): {warning}", err.reason),
+        )
+        .with_hint("Resolve the ineligible scene dependency before renting cloud workers.")
+        .with_details(details));
+    }
+    prepare_export(ctx)?;
+    Ok(())
 }
 
 #[cfg(test)]

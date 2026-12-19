@@ -185,6 +185,15 @@ fn preflight(s: &Selection, session: &str, c: &Config, store: &Store) -> Result<
     Ok((plan, count))
 }
 
+pub(super) fn preset_is_gpu(g: &Globals, s: &Selection) -> Result<bool> {
+    let (c, _store) = registry::open(g, &s.provider, false)?;
+    let preset = c
+        .presets
+        .get(&s.preset)
+        .context("unknown provider preset")?;
+    Ok(preset.vram_gb > 0)
+}
+
 pub(super) fn estimate(g: &Globals, s: &Selection) -> Result<Value> {
     let (c, store) = registry::open(g, &s.provider, false)?;
     let (plan, count) = preflight(s, &g.session_name(), &c, &store)?;

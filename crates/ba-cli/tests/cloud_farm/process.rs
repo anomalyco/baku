@@ -309,7 +309,7 @@ pub fn run(
         ensure!(
             matches!(
                 rejection["error"]["code"].as_str(),
-                Some("VALIDATION_ERROR" | "CONNECTION_ERROR")
+                Some("VALIDATION_ERROR" | "CONNECTION_ERROR" | "INVALID_STATE")
             ),
             "unexpected CLI rejection class"
         );

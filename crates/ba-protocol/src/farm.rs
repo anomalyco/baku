@@ -227,8 +227,11 @@ impl Roster {
             ),
         )
         .with_hint(match reason {
-            "library_override" | "asset_outside_root" => {
-                "Use // paths and start ba with BAKU_FARM_ASSET_ROOT set to the project directory."
+            "asset_outside_root" => {
+                "Sensitive credential, Baku state, or system paths cannot be shared with farm workers."
+            }
+            "library_override" => {
+                "Linked library overrides require a bundled export; check the linked .blend paths."
             }
             "missing_data" => "Restore missing libraries and assets, then reopen the shot.",
             _ => "Check ba status and the session grant; use an unambiguous worker ID.",

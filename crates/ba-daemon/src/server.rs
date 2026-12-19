@@ -49,6 +49,8 @@ pub(crate) enum Work {
     Panel(Admitted),
     Invoke(Admitted),
     SetFrame(i32),
+    #[cfg(feature = "farm")]
+    FarmPreflight(Admitted, bool),
 }
 
 /// Messages the main-thread actor understands.
@@ -906,8 +908,49 @@ fn connection_loop(
             continue;
         }
 
-        let admitted = match admit(&req) {
-            Ok(admitted) => admitted.queued(),
+        #[cfg(feature = "farm")]
+        let work = if req.cmd == "render.farm_preflight" {
+            let mut pf_params = cleaned_params;
+            let require_gpu = pf_params
+                .as_object_mut()
+                .and_then(|obj| obj.remove("_cloud_require_gpu"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let check_req = Request {
+                id: req.id.clone(),
+                cmd: "render.sequence".to_owned(),
+                params: pf_params,
+                token: req.token.clone(),
+                protocol: req.protocol,
+                extensions: req.extensions.clone(),
+            };
+            match admit(&check_req) {
+                Ok(admitted) => Work::FarmPreflight(admitted.queued(), require_gpu),
+                Err(error) => {
+                    let resp = Response::err(request_id, error.to_body(), ms(started));
+                    let resp = with_deprecations(resp, &deprecations).with_build(build());
+                    if write_frame(&mut writer, &resp).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            match admit(&req) {
+                Ok(admitted) => Work::Command(admitted.queued()),
+                Err(error) => {
+                    let resp = Response::err(request_id, error.to_body(), ms(started));
+                    let resp = with_deprecations(resp, &deprecations).with_build(build());
+                    if write_frame(&mut writer, &resp).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        };
+        #[cfg(not(feature = "farm"))]
+        let work = match admit(&req) {
+            Ok(admitted) => Work::Command(admitted.queued()),
             Err(error) => {
                 let resp = Response::err(request_id, error.to_body(), ms(started));
                 let resp = with_deprecations(resp, &deprecations).with_build(build());
@@ -941,7 +984,7 @@ fn connection_loop(
                 let actor_gone = tx
                     .send(ActorMsg::Dispatch {
                         req: Box::new(req),
-                        work: Work::Command(admitted),
+                        work,
                         reply: reply_tx,
                         gone: Arc::clone(&gone),
                         scene_replace,
