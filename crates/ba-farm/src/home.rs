@@ -745,8 +745,16 @@ impl Home {
                             p.state = "rendering";
                         }
                         s.runs.get_mut(&run).is_some_and(|r| {
-                            !r.cancel.is_cancelled()
-                                && r.authority_mut(owner).renew(owner, attempt, self.now())
+                            let now = self.now();
+                            if r.cancel.is_cancelled() {
+                                return false;
+                            }
+                            if r.authority_mut(owner).renew(owner, attempt, now) {
+                                true
+                            } else {
+                                r.scheduler.expire(now);
+                                false
+                            }
                         })
                     };
                     if renewed {
@@ -1935,11 +1943,32 @@ impl Home {
     fn renew(&self, o: &Offer, attempt: Id) -> Result<()> {
         let mut s = self.lock();
         self.authorize(&s, o)?;
+        let now = self.now();
         let r = s.runs.get_mut(&o.scope.run).context("closed")?;
-        ensure!(
-            r.authority_mut(o.owner).renew(o.owner, attempt, self.now()),
-            "stale lease"
-        );
+        if r.authority_mut(o.owner).renew(o.owner, attempt, now) {
+            return Ok(());
+        }
+        // Carbon [P1-RENEW]: if this sibling's 1-unit/final-unit lease was
+        // emptied because a racing outbox flush superseded it via done_by_other,
+        // keep the renewal alive until the sibling finishes & receives Committed.
+        let mut has_units = false;
+        let mut any_other = false;
+        let mut all_done = !r.probing(o.owner);
+        if all_done {
+            for (&(_, ord), &(peer, _)) in
+                r.issued_attempts.range((attempt, 0)..=(attempt, u32::MAX))
+            {
+                has_units = true;
+                if peer != o.owner.peer || !r.scheduler.is_done(ord) {
+                    all_done = false;
+                    break;
+                }
+                if r.scheduler.done_by_other(ord, peer).is_some() {
+                    any_other = true;
+                }
+            }
+        }
+        ensure!(has_units && all_done && any_other, "stale lease");
         Ok(())
     }
 

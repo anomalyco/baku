@@ -30,6 +30,9 @@ use std::time::Instant;
 /// A unit is handed out at most this many times, home fallback included.
 pub const MAX_ATTEMPTS: u8 = 3;
 
+/// Maximum time a lease attempt may renew without committing a unit.
+pub const MAX_PROGRESS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// A slice targets this much render time.
 const TARGET_SLICE_S: f64 = 20.0;
 /// Absolute slice ceiling, independent of the run's `chunk_size`.
@@ -87,6 +90,9 @@ struct Slot {
 struct Live {
     owner: Owner,
     deadline: Instant,
+    /// Authoritative broker-owned deadline without committing a unit (600 s);
+    /// preserved across reconnects and transport changes, reset only on commit.
+    progress_deadline: Instant,
     /// True while held across a transient disconnect grace window.
     suspended: bool,
     /// Hard ceiling for disconnect grace on this attempt (never reset on flap).
@@ -301,6 +307,7 @@ impl Scheduler {
             Live {
                 owner,
                 deadline,
+                progress_deadline: now + MAX_PROGRESS_TTL,
                 suspended: false,
                 grace_ceiling: None,
                 units: ordinals,
@@ -339,10 +346,10 @@ impl Scheduler {
         let Some(live) = self.live.get_mut(&attempt) else {
             return false;
         };
-        if live.owner != owner || live.deadline <= now {
+        if live.owner != owner || live.deadline <= now || live.progress_deadline <= now {
             return false;
         }
-        live.deadline = now + LEASE_TTL;
+        live.deadline = (now + LEASE_TTL).min(live.progress_deadline);
         true
     }
 
@@ -415,6 +422,7 @@ impl Scheduler {
         }
         let empty = if let Some(live) = self.live.get_mut(&attempt) {
             live.units.retain(|held| *held != ordinal);
+            live.progress_deadline = now + MAX_PROGRESS_TTL;
             live.units.is_empty()
         } else {
             false
@@ -589,7 +597,8 @@ impl Scheduler {
         let mut effective: Option<Instant> = None;
         for live in self.live.values_mut() {
             if live.owner == owner && !live.units.is_empty() {
-                let ceiling = *live.grace_ceiling.get_or_insert(grace_deadline);
+                let ceiling = (*live.grace_ceiling.get_or_insert(grace_deadline))
+                    .min(live.progress_deadline);
                 if ceiling <= now {
                     continue;
                 }
@@ -619,10 +628,14 @@ impl Scheduler {
         }
         let mut rebound = Vec::new();
         for (&attempt, live) in &mut self.live {
-            if live.owner == old && live.deadline > now && !live.units.is_empty() {
+            if live.owner == old
+                && live.deadline > now
+                && live.progress_deadline > now
+                && !live.units.is_empty()
+            {
                 live.owner = new;
                 live.suspended = false;
-                live.deadline = live.deadline.max(now + LEASE_TTL);
+                live.deadline = live.deadline.max(now + LEASE_TTL).min(live.progress_deadline);
                 for &ordinal in &live.units {
                     if let Some(slot) = self.slots.get_mut(ordinal as usize) {
                         slot.state = State::Leased {
@@ -644,8 +657,8 @@ impl Scheduler {
         }
         let mut renewed = Vec::new();
         for (&attempt, live) in &mut self.live {
-            if live.owner == owner && live.deadline > now {
-                live.deadline = live.deadline.max(now + LEASE_TTL);
+            if live.owner == owner && live.deadline > now && live.progress_deadline > now {
+                live.deadline = live.deadline.max(now + LEASE_TTL).min(live.progress_deadline);
                 renewed.push(attempt);
             }
         }
@@ -679,7 +692,6 @@ impl Scheduler {
         let Some(slot) = self.slots.get(index) else {
             return Err(Reject::Stale.into());
         };
-        let _ = now;
         match slot.state {
             State::Done { .. } => return Ok(false),
             State::Leased {
@@ -689,8 +701,9 @@ impl Scheduler {
                 let empty = if let Some(live) = self.live.get_mut(&held_attempt) {
                     live.units.retain(|&u| u != ordinal);
                     if held_attempt == attempt {
-                        // A verified commit resets the grace ceiling for remaining units.
+                        // A verified commit resets the grace ceiling and progress deadline.
                         live.grace_ceiling = None;
+                        live.progress_deadline = now + MAX_PROGRESS_TTL;
                     }
                     live.units.is_empty()
                 } else {
@@ -779,7 +792,7 @@ impl Scheduler {
         let expired: Vec<Id> = self
             .live
             .iter()
-            .filter(|(_, live)| live.deadline <= now)
+            .filter(|(_, live)| live.deadline <= now || live.progress_deadline <= now)
             .map(|(attempt, _)| *attempt)
             .collect();
         for attempt in expired {

@@ -959,6 +959,21 @@ async fn regression_6_racing_local_commit_and_grace_flap_ceiling() -> Result<()>
     }
     assert!(raced, "racing flush scenario must have executed");
     assert_eq!(verified.len(), frames.len());
+
+    // Part C (GPT-6 Cyber P1): authoritative 600 s render-progress deadline
+    // expires repeated Renew/ResumeLease calls even if heartbeats arrive every 10 s!
+    let mut sched = ba_farm::scheduler::Scheduler::new(&[1, 2], 1)?;
+    let start = Instant::now();
+    let owner = ba_farm::leases::Owner::new([7; 32], 1);
+    let lease = sched.pull(owner, 1, start).context("pull")?;
+    let mut t = start;
+    for _ in 0..59 {
+        t += Duration::from_secs(10);
+        assert!(sched.renew(owner, lease.attempt, t));
+    }
+    t += Duration::from_secs(10); // 600 s total with zero commits -> MUST refuse renew & expire!
+    assert!(!sched.renew(owner, lease.attempt, t));
+    assert_eq!(sched.expire(t), vec![owner]);
     Ok(())
 }
 /// REGRESSION TEST 7 (Carbon [NEW-P1-1]):
@@ -1000,9 +1015,12 @@ async fn regression_7_remote_sibling_return_image_racing_late_outbox_flush() -> 
     sleep(Duration::from_millis(1400)).await;
     rig.home.tick_grace();
 
-    // Unblock Worker A so it reconnects and flushes its outbox frame right as
-    // Worker B is released to return its frames over QUIC!
+    // Unblock Worker A so it reconnects and flushes its outbox frame while
+    // Worker B stays mid-render past one full 3 s BEAT renewal tick (exercises
+    // Carbon [P1-RENEW] in Home::renew before Worker B sends Message::Result!).
     unblock_direct_link(home_id, a_id);
+    wait_for(Duration::from_secs(5), || worker_a.worker.outbox_len() == 0).await?;
+    sleep(Duration::from_millis(3200)).await;
     worker_b.lane.hold.store(false, SeqCst);
 
     finish_verified(
