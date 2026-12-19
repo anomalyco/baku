@@ -137,14 +137,6 @@ pub(super) fn normal_matrix_for(transform: &Mat4) -> Mat4 {
     }
 }
 
-fn validate_transform(transform: &Mat4) -> Result<()> {
-    ensure!(
-        transform.is_finite() && transform.row(3) == Vec4::W,
-        "expected finite affine instance transform"
-    );
-    Ok(())
-}
-
 /// Instance the prototype at every vertex of `points`, using `transform` as the
 /// prototype's local transform. The per-instance matrix is `T(point) * transform`.
 pub fn instance_on_points(
@@ -153,7 +145,9 @@ pub fn instance_on_points(
     prototype: &Mesh,
     transform: Mat4,
 ) -> Result<Instances> {
-    validate_transform(&transform)?;
+    let transform = crate::affine(transform)?;
+    let points = points.resident(e)?;
+    let prototype = prototype.resident(e)?;
     let count = points.vertex_count();
     check_size(count)?;
     let normal_matrix = normal_matrix_for(&transform);
@@ -258,10 +252,7 @@ pub fn realize(e: &Engine, instances: &Instances) -> Result<Mesh> {
     let total_faces = proto_faces
         .checked_mul(count)
         .ok_or_else(|| anyhow!("instance realization face count overflow"))?;
-    ensure!(
-        total_faces <= MAX_REALIZED_INDICES,
-        "instance realization exceeds {MAX_REALIZED_INDICES} faces"
-    );
+    check_size(total_faces)?;
     ensure!(
         prototype.materials.len() == proto_faces && prototype.smooth.len() == proto_faces,
         "prototype face attributes are not full length"

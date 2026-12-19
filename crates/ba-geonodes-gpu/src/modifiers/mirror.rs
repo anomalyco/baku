@@ -413,7 +413,7 @@ fn snap_and_weld(
         let mut out = Vec::with_capacity(face.len());
         for &v in face {
             let r = remap[v as usize];
-            if out.last().copied() != Some(r) {
+            if !out.contains(&r) {
                 out.push(r);
             }
         }
@@ -430,18 +430,16 @@ fn snap_and_weld(
     let mut used = vec![u32::MAX; pos.len()];
     let mut new_pos = Vec::new();
     let mut new_uv = Vec::new();
-    for face in &mut new_faces {
-        for v in face.iter_mut() {
-            let old = *v as usize;
-            if used[old] == u32::MAX {
-                used[old] = new_pos.len() as u32;
-                new_pos.push(pos[old]);
-                new_uv.push(uv[old]);
-            }
-            *v = used[old];
+    for (old, &root) in remap.iter().enumerate() {
+        if old == root as usize {
+            used[old] = new_pos.len() as u32;
+            new_pos.push(pos[old]);
+            new_uv.push(uv[old]);
         }
     }
-
+    for v in new_faces.iter_mut().flatten() {
+        *v = used[*v as usize];
+    }
     *pos = new_pos;
     *uv = new_uv;
     *faces = new_faces;

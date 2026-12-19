@@ -267,3 +267,95 @@ fn translation_preserves_scattered_normals() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn guarded_fields_and_rounded_affine_inputs() -> Result<()> {
+    use FieldExpr::*;
+    for e in [Engine::cpu(), Engine::auto()] {
+        let mesh = MeshPrimitive::Grid {
+            vertices: [2, 2],
+            size: Vec2::ONE,
+        }
+        .build(&e)?;
+        let value = Clamp(
+            Box::new(Float(0.5)),
+            Box::new(Float(2.)),
+            Box::new(Float(1.)),
+        );
+        let overflow = Multiply(Box::new(Float(2e20)), Box::new(Float(2e20)));
+        let result = set_position(&e, &mesh, &value, &overflow, &Bool(true))?;
+        assert!(
+            e.download(&result.positions)?
+                .iter()
+                .all(|&p| p == Vec4::ONE)
+        );
+        let mut matrix = Mat4::from_scale(Vec3::new(1.7, 1., 1.)).inverse();
+        matrix.w_axis.w = 0.99999994;
+        let result = transform(&e, &mesh, matrix)?;
+        assert!(e.download(&result.positions)?.iter().all(|p| p.w == 1.));
+    }
+    Ok(())
+}
+
+#[test]
+fn welding_drops_collapsed_faces_but_keeps_loose_points() -> Result<()> {
+    let e = Engine::cpu();
+    let mut t = Topology::default();
+    t.push(&[0, 1, 2]);
+    let mesh = Mesh::new(&e, &[Vec3::ZERO, Vec3::X * 0.02, Vec3::Y], t, &[])?;
+    let merged = Array {
+        count: 2,
+        constant: Vec3::X * 0.02,
+        relative: Vec3::ZERO,
+        object: Mat4::IDENTITY,
+        merge: Some(0.03),
+    }
+    .apply(&e, &mesh)?;
+    merged.validate()?;
+    assert_eq!(merged.topology.face_count(), 0);
+    let loose = Mesh::new(&e, &[Vec3::X], Topology::default(), &[])?;
+    let reflected = Mirror {
+        axes: [true, false, false],
+        merge: Some(1e-4),
+        bisect: false,
+    }
+    .apply(&e, &loose)?;
+    assert_eq!(reflected.vertex_count(), 2);
+    Ok(())
+}
+
+#[test]
+fn reflected_array_and_mixed_residency() -> Result<()> {
+    let cpu = Engine::cpu();
+    let e = Engine::auto();
+    let cube = MeshPrimitive::Cube { size: Vec3::ONE }.build(&cpu)?;
+    let plane = MeshPrimitive::Grid {
+        vertices: [2, 2],
+        size: Vec2::ONE,
+    }
+    .build(&e)?;
+    let array = Array {
+        count: 2,
+        object: Mat4::from_scale(Vec3::new(-1., 1., 1.)),
+        relative: Vec3::ZERO,
+        constant: Vec3::X,
+        merge: None,
+    };
+    let reflected = array.apply(&e, &plane)?;
+    assert!(e.download(&reflected.normals)?.iter().all(|v| v.z > 0.999));
+    let tiny = MeshPrimitive::Grid {
+        vertices: [2, 2],
+        size: Vec2::splat(1e-11),
+    }
+    .build(&cpu)?;
+    let op = DistributePoints {
+        count: 8,
+        seed: 0,
+        min_distance: 0.,
+    };
+    let points = op.apply(&e, &tiny.resident(&e)?)?;
+    parity(&e, &op.apply(&cpu, &tiny)?, &points)?;
+    let batch = instance_on_points(&e, &points, &cube, Mat4::IDENTITY)?;
+    assert_eq!(realize(&e, &batch)?.vertex_count(), 64);
+    Ok(())
+}

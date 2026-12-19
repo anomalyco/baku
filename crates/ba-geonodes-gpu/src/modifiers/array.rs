@@ -70,10 +70,7 @@ impl Array {
             self.relative.is_finite(),
             "array relative offset must be finite"
         );
-        ensure!(
-            self.object.is_finite() && self.object.row(3) == Vec4::W,
-            "array object matrix must be finite"
-        );
+        let object = crate::affine(self.object)?;
         if let Some(merge) = self.merge {
             ensure!(
                 merge.is_finite() && merge > 0.0,
@@ -130,10 +127,7 @@ impl Array {
         let total_faces = f_count
             .checked_mul(count)
             .ok_or_else(|| anyhow!("array face count overflow"))?;
-        ensure!(
-            total_faces <= MAX_TOPOLOGY_INDICES,
-            "array face count exceeds maximum"
-        );
+        check_size(total_faces)?;
 
         if f_count > 0 {
             ensure!(m.materials.len() == f_count, "material count mismatch");
@@ -159,6 +153,10 @@ impl Array {
                     for &idx in &orig_indices[start..end] {
                         indices.push(idx + v_off);
                     }
+                    if copy % 2 == 1 && object.determinant() < 0. {
+                        let begin = indices.len() - (end - start);
+                        indices[begin..].reverse();
+                    }
                     offsets.push(indices.len() as u32);
                 }
             }
@@ -175,12 +173,7 @@ impl Array {
                 &[&m.positions, &bounds],
             )?;
 
-            let cols = [
-                self.object.x_axis,
-                self.object.y_axis,
-                self.object.z_axis,
-                self.object.w_axis,
-            ];
+            let cols = [object.x_axis, object.y_axis, object.z_axis, object.w_axis];
             let obj_cols = e.upload(&cols)?;
             let positions = e.alloc::<Vec4>(total_vertices)?;
             e.dispatch(
@@ -222,7 +215,7 @@ impl Array {
             );
 
             let mut out_positions = Vec::with_capacity(total_vertices);
-            let step = Mat4::from_translation(base_offset) * self.object;
+            let step = Mat4::from_translation(base_offset) * object;
             let mut xf = Mat4::IDENTITY;
             for _ in 0..count {
                 out_positions.extend(positions.iter().map(|p| xf * *p));
@@ -239,6 +232,7 @@ impl Array {
                 }
             }
 
+            let mut owners = Vec::with_capacity(total_faces);
             if let Some(threshold) = self.merge {
                 let (welded_pos, welded_uvs, remap) = weld_adjacent(
                     n,
@@ -251,29 +245,30 @@ impl Array {
                 if uvs_present {
                     out_uvs = welded_uvs;
                 }
-                for idx in &mut topology.indices {
-                    *idx = remap[*idx as usize];
+                let mut compact = Topology::default();
+                for (id, face) in topology.faces().enumerate() {
+                    let mut mapped = Vec::with_capacity(face.len());
+                    let mut seen = std::collections::HashSet::new();
+                    for &v in face {
+                        let r = remap[v as usize];
+                        if seen.insert(r) {
+                            mapped.push(r);
+                        }
+                    }
+                    if mapped.len() >= 3 {
+                        compact.push(&mapped);
+                        owners.push((id % f_count) as u32);
+                    }
                 }
+                topology = compact;
+            } else {
+                owners = repeat_ids(f_count, count);
             }
-
             let out_positions = e.upload(&out_positions)?;
             let out_uvs = e.upload(&out_uvs)?;
 
-            let mut out_materials = Vec::new();
-            let mut out_smooth = Vec::new();
-            if f_count > 0 {
-                let mats = m.materials.cpu()?;
-                let smooth = m.smooth.cpu()?;
-                out_materials.reserve(total_faces);
-                out_smooth.reserve(total_faces);
-                for _ in 0..count {
-                    out_materials.extend_from_slice(mats);
-                    out_smooth.extend_from_slice(smooth);
-                }
-            }
-            let out_materials = e.upload(&out_materials)?;
-            let out_smooth = e.upload(&out_smooth)?;
-
+            let out_materials = gather(e, &m.materials, &owners)?;
+            let out_smooth = gather(e, &m.smooth, &owners)?;
             (out_positions, out_uvs, out_materials, out_smooth)
         };
 

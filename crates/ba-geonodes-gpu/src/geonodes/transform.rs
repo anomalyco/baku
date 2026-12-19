@@ -42,11 +42,21 @@ fn reverse_topology(topology: &Topology) -> Topology {
     }
 }
 
+// Inverting an affine matrix can round the homogeneous row by a few ulps.
+pub(crate) fn affine(mut m: Mat4) -> Result<Mat4> {
+    if !m.is_finite() || !m.row(3).abs_diff_eq(Vec4::W, 1e-5) {
+        bail!("expected finite affine matrix");
+    }
+    m.x_axis.w = 0.;
+    m.y_axis.w = 0.;
+    m.z_axis.w = 0.;
+    m.w_axis.w = 1.;
+    Ok(m)
+}
+
 pub fn transform(e: &Engine, m: &Mesh, transform: Mat4) -> Result<Mesh> {
     m.validate()?;
-    if !transform.is_finite() || transform.row(3) != Vec4::W {
-        bail!("transform matrix must be finite and affine");
-    }
+    let transform = affine(transform)?;
     let mut result = m.clone();
     if transform.determinant() < 0. {
         result.topology = Arc::new(reverse_topology(&m.topology));

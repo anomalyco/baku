@@ -79,10 +79,7 @@ fn validate_topology(topology: &Topology, vertex_count: usize) -> Result<()> {
         topology.face_offsets[0] == 0,
         "topology face offsets must start at 0"
     );
-    ensure!(
-        topology.face_offsets.len() <= MAX_INDICES + 1,
-        "topology face count exceeds maximum"
-    );
+    check_size(topology.face_count())?;
 
     let last = topology.face_offsets[topology.face_offsets.len() - 1];
     ensure!(

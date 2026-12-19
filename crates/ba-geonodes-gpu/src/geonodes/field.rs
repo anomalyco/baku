@@ -204,8 +204,11 @@ fn ramp_cpu(t: f32, stops: &[(f32, Vec3)]) -> Vec3 {
     color
 }
 
+fn finite(v: Vec3) -> Vec3 {
+    v.map(|x| if x.is_finite() { x } else { 0. })
+}
 fn eval_cpu(expr: &FieldExpr, ctx: &CpuCtx) -> Vec3 {
-    match expr {
+    finite(match expr {
         FieldExpr::Position => ctx.position,
         FieldExpr::Normal => ctx.normal,
         FieldExpr::Index => Vec3::splat(ctx.index as f32),
@@ -226,7 +229,7 @@ fn eval_cpu(expr: &FieldExpr, ctx: &CpuCtx) -> Vec3 {
         }
         FieldExpr::Min(a, b) => eval_cpu(a, ctx).min(eval_cpu(b, ctx)),
         FieldExpr::Max(a, b) => eval_cpu(a, ctx).max(eval_cpu(b, ctx)),
-        FieldExpr::Clamp(a, b, c) => eval_cpu(a, ctx).clamp(eval_cpu(b, ctx), eval_cpu(c, ctx)),
+        FieldExpr::Clamp(a, b, c) => eval_cpu(a, ctx).max(eval_cpu(b, ctx)).min(eval_cpu(c, ctx)),
         FieldExpr::CombineXYZ(x, y, z) => {
             Vec3::new(eval_cpu(x, ctx).x, eval_cpu(y, ctx).x, eval_cpu(z, ctx).x)
         }
@@ -296,7 +299,7 @@ fn eval_cpu(expr: &FieldExpr, ctx: &CpuCtx) -> Vec3 {
                 eval_cpu(if_false, ctx)
             }
         }
-    }
+    })
 }
 
 fn f32_lit(v: f32) -> String {
@@ -318,7 +321,7 @@ impl WgslCompiler {
         self.body.push_str("    let ");
         self.body.push_str(&name);
         self.body.push_str(" = ");
-        self.body.push_str(&rhs);
+        self.body.push_str(&format!("field_finite({rhs})"));
         self.body.push_str(";\n");
         name
     }
@@ -328,9 +331,9 @@ impl WgslCompiler {
             FieldExpr::Position => "in_pos".to_string(),
             FieldExpr::Normal => "in_norm".to_string(),
             FieldExpr::Index => "vec3<f32>(f32(v_idx))".to_string(),
-            FieldExpr::Float(v) => format!("vec3<f32>({})", f32_lit(*v)),
+            FieldExpr::Float(v) => format!("field_finite(vec3f({}))", f32_lit(*v)),
             FieldExpr::Vector(v) => format!(
-                "vec3<f32>({},{},{})",
+                "field_finite(vec3f({},{},{}))",
                 f32_lit(v.x),
                 f32_lit(v.y),
                 f32_lit(v.z)
@@ -372,7 +375,7 @@ impl WgslCompiler {
                 let a = self.compile(a);
                 let b = self.compile(b);
                 let c = self.compile(c);
-                self.let_expr(format!("clamp({a}, {b}, {c})"))
+                self.let_expr(format!("min(max({a},{b}),{c})"))
             }
             FieldExpr::CombineXYZ(x, y, z) => {
                 let x = self.compile(x);
@@ -504,6 +507,10 @@ fn build_shader(compiler: &WgslCompiler, position: &str, offset: &str, selection
     // division so a constant zero cannot produce an infinite literal.
     src.push_str(
         r#"
+fn field_finite(x:vec3f)->vec3f{
+    let exponent=bitcast<vec3u>(x)&vec3u(0x7f800000u);
+    return select(x,vec3f(0),exponent==vec3u(0x7f800000u));
+}
 fn field_divide(a:vec3f,b:vec3f)->vec3f{
     let valid=abs(b)>vec3f(1e-12);
     return select(vec3f(0),a,valid)/select(vec3f(1),b,valid);
@@ -527,7 +534,7 @@ fn field_unit(a:vec3f)->vec3f{
     src.push_str(&compiler.body);
     src.push_str(&format!("    let sel = ({selection}).x;\n"));
     src.push_str(&format!(
-        "    let new_pos = select(in_pos, ({position}) + ({offset}), sel != 0.0);\n"
+        "    let new_pos = select(in_pos, field_finite(({position}) + ({offset})), sel != 0.0);\n"
     ));
     src.push_str("    f_output[v_idx] = vec4<f32>(new_pos, 1.0);\n");
     src.push_str("}\n");
@@ -595,7 +602,7 @@ pub fn set_position(
             let pos = eval_cpu(position, &ctx);
             let off = eval_cpu(offset, &ctx);
             let sel = eval_cpu(selection, &ctx).x != 0.0;
-            let p = if sel { pos + off } else { orig };
+            let p = if sel { finite(pos + off) } else { orig };
             result.push(Vec4::new(p.x, p.y, p.z, 1.0));
         }
         e.upload(&result)?

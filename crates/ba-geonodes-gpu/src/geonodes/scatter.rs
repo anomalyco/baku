@@ -72,7 +72,7 @@ fn sample_surface(r1: f32, r2: f32, r3: f32, r4: f32) -> SampleHit {
     let face_count = arrayLength(&src_face_offsets) - 1u;
     if (face_count == 0u) { return hit; }
     let total = src_cdf[face_count - 1u];
-    if (total <= 0.0) { return hit; }
+    if (total <= 1e-20) {return SampleHit(src_pos[src_indices[0]].xyz,vec3f(0,0,1),true);}
     var sample_key = r1 * total;
     if (sample_key >= total) { sample_key = total * 0.999999; }
     var lo = 0u;
@@ -261,7 +261,6 @@ impl DistributePoints {
             }
             cdf[f] = accum;
         }
-        ensure!(accum > 1e-20, "source mesh has zero surface area");
 
         let count = self.count as usize;
         let mut out_pos = vec![Vec4::ZERO; count];
@@ -353,8 +352,9 @@ fn sample_cpu(
         return None;
     }
     let total = cdf[face_count - 1];
-    if total <= 0.0 {
-        return None;
+    if total <= 1e-20 {
+        // Preserve fixed cardinality as a surface collapses during playback.
+        return Some((positions[indices[0] as usize].truncate(), Vec3::Z));
     }
     let mut sample_key = r1 * total;
     if sample_key >= total {
