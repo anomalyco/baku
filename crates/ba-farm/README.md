@@ -65,9 +65,9 @@ library, shim patch, platform, colour profile and Cycles device class. CPU profi
 model and instruction flags on Linux. Persistent Linux workers require a working
 `/usr/bin/bwrap`, user namespaces and seccomp. OptiX and CUDA use the
 assigned NVIDIA cards. AMD HIP requires bubblewrap even on a disposable
-worker, a working Vulkan driver and a ROCm runtime in `/opt/rocm` or the system
-library directories. The worker must be able to open `/dev/kfd` and the
-matching DRM render node for reading and writing. KFD must report exactly
+worker, a working Vulkan driver and a ROCm runtime in `/opt/rocm`, the system
+library directories or `/run/opengl-driver/lib`. The worker needs read and write
+access to `/dev/kfd` and the matching DRM render node. KFD must report exactly
 one GPU, including integrated GPUs. Only HIP exposes the read-only KFD
 topology and the selected GPU's PCI attributes to the child. Every GPU
 must pass a contained Cycles reference render. No device substitution occurs on retry.

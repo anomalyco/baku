@@ -4,10 +4,11 @@ use anyhow::{Context, Result, ensure};
 use std::ffi::{CString, OsString};
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const KFD: &str = "/dev/kfd";
 const TOPOLOGY: &str = "/sys/devices/virtual/kfd/kfd/topology";
+const DRIVER_LIB: &str = "/run/opengl-driver/lib";
 
 /// Only model information and the runtime are needed outside the launcher.
 pub struct Card {
@@ -15,6 +16,7 @@ pub struct Card {
     pub device: u16,
     pub revision: u8,
     pub runtime: PathBuf,
+    from_driver: bool,
     minor: u32,
 }
 
@@ -35,11 +37,13 @@ pub fn detect() -> Result<Card> {
     let minor = render_minor(Path::new(TOPOLOGY))?;
     check_node(&render_node(minor), &format!("226:{minor}"))?;
     let (vendor, device, revision) = pci_model(&pci_device(minor))?;
+    let (runtime, from_driver) = runtime()?;
     Ok(Card {
         vendor,
         device,
         revision,
-        runtime: runtime()?,
+        runtime,
+        from_driver,
         minor,
     })
 }
@@ -87,12 +91,13 @@ impl Card {
             runtime.as_os_str().into(),
             "/app/hip/libamdhip64.so".into(),
         ]);
-        if runtime.starts_with("/opt") {
-            args.extend([
-                "--ro-bind".into(),
-                runtime.parent().unwrap().into(),
-                "/opt/rocm/lib".into(),
-            ]);
+        // A driver link authorizes one file, never its package directory.
+        if !self.from_driver
+            && let Some(parent) = runtime.parent()
+            && parent.starts_with("/opt")
+            && runtime_root(parent)
+        {
+            args.extend(["--ro-bind".into(), parent.into(), "/opt/rocm/lib".into()]);
         }
         args
     }
@@ -153,8 +158,8 @@ fn pci_model(pci: &Path) -> Result<(u16, u16, u8)> {
 }
 
 // Never load a driver in the broker or search the user's LD_LIBRARY_PATH.
-// The child uses this file and, for AMD's packages, its sibling libraries.
-fn runtime() -> Result<PathBuf> {
+// Only a system ROCm installation can also supply sibling libraries.
+fn runtime() -> Result<(PathBuf, bool)> {
     for root in [
         "/opt/rocm/lib",
         "/opt/rocm/lib64",
@@ -164,34 +169,83 @@ fn runtime() -> Result<PathBuf> {
         "/usr/lib/x86_64-linux-gnu",
         #[cfg(target_arch = "aarch64")]
         "/usr/lib/aarch64-linux-gnu",
+        DRIVER_LIB,
     ] {
         for name in ["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"] {
             let path = Path::new(root).join(name);
-            if !path.try_exists()? {
-                continue;
+            // A dangling SONAME is an existing, invalid candidate.
+            if let Err(error) = fs::symlink_metadata(&path) {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(error.into());
             }
-            let file = path.canonicalize()?;
-            let dir = Path::new(root).canonicalize()?;
-            ensure!(
-                file.parent() == Some(&dir) && runtime_root(&dir),
-                "unexpected HIP runtime location"
-            );
-            for entry in file.ancestors() {
-                let meta = fs::metadata(entry)?;
+            let file = resolve_runtime(PathBuf::new(), path, 0)?;
+            let from_driver = root == DRIVER_LIB;
+            if !from_driver {
+                let dir = Path::new(root).canonicalize()?;
                 ensure!(
-                    meta.uid() == 0 && meta.mode() & 0o022 == 0,
-                    "untrusted HIP runtime: {}",
-                    entry.display()
+                    file.parent() == Some(&dir) && runtime_root(&dir),
+                    "unexpected HIP runtime location"
                 );
             }
-            ensure!(
-                file.is_file() && fs::File::open(&file)?.metadata()?.len() > 0,
-                "missing HIP runtime"
-            );
-            return Ok(file);
+            fs::File::open(&file)?;
+            return Ok((file, from_driver));
         }
     }
     anyhow::bail!("no system HIP runtime")
+}
+
+fn trusted(meta: &fs::Metadata, uid: u32) -> bool {
+    let mode = meta.mode();
+    // Sticky directories protect existing root-owned entries from group writers.
+    // Linux symlink modes are ignored; ownership and the containing directory matter.
+    meta.uid() == uid
+        && (meta.is_symlink()
+            || mode & 0o022 == 0
+            || (meta.is_dir() && mode & 0o002 == 0 && mode & 0o1000 != 0))
+}
+
+// canonicalize alone loses intermediate links and directories, including
+// those traversed before ".." or an absolute package link. Linux follows
+// at most 40 symlinks per lookup.
+fn resolve_runtime(mut dir: PathBuf, mut path: PathBuf, uid: u32) -> Result<PathBuf> {
+    let candidate = dir.join(&path);
+    'links: for _ in 0..=40 {
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    dir.pop();
+                    continue;
+                }
+                _ => dir.push(part),
+            }
+            let meta = fs::symlink_metadata(&dir)?;
+            ensure!(
+                trusted(&meta, uid),
+                "untrusted HIP runtime: {}",
+                dir.display()
+            );
+            if meta.is_symlink() {
+                let target = fs::read_link(&dir)?;
+                dir.pop();
+                path = target.join(parts.as_path());
+                continue 'links;
+            }
+            if !meta.is_dir() {
+                ensure!(
+                    meta.is_file() && meta.len() > 0 && candidate.canonicalize()? == dir,
+                    "invalid HIP runtime: {}",
+                    dir.display()
+                );
+                return Ok(dir);
+            }
+        }
+        anyhow::bail!("missing HIP runtime")
+    }
+    anyhow::bail!("too many HIP runtime symlinks")
 }
 
 // /opt/rocm often goes through /etc/alternatives. A link must not turn
@@ -217,6 +271,99 @@ fn runtime_root(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+
+    #[test]
+    fn only_trusted_sticky_directories_allow_group_writers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let uid = dir.path().metadata()?.uid();
+        for (mode, allowed) in [(0o1775, true), (0o775, false), (0o1777, false)] {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode))?;
+            let meta = dir.path().metadata()?;
+            assert_eq!(trusted(&meta, uid), allowed, "{mode:o}");
+            assert!(!trusted(&meta, uid + 1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn driver_links_must_be_trusted_all_the_way_to_the_package() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let uid = root.metadata()?.uid();
+        let store = root.join("store");
+        let drivers = store.join("drivers/lib");
+        let package = store.join("clr/lib");
+        let mut dirs = fs::DirBuilder::new();
+        dirs.recursive(true).mode(0o755);
+        dirs.create(root.join("run"))?;
+        dirs.create(&drivers)?;
+        dirs.create(&package)?;
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o1775))?;
+        symlink("../store/drivers", root.join("run/opengl-driver"))?;
+        let link = drivers.join("libamdhip64.so.7");
+        symlink("../../clr/lib/libamdhip64.so.7", &link)?;
+        let soname = package.join("libamdhip64.so.7");
+        symlink("libamdhip64.so.7.2", &soname)?;
+        let file = package.join("libamdhip64.so.7.2");
+        fs::write(&file, "HIP")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+        let resolve = || {
+            resolve_runtime(
+                root.into(),
+                "run/opengl-driver/lib/libamdhip64.so.7".into(),
+                uid,
+            )
+        };
+        assert_eq!(resolve()?, file);
+        assert!(!trusted(&fs::symlink_metadata(&link)?, uid + 1));
+        assert!(!trusted(&file.metadata()?, uid + 1));
+
+        // The intermediate directory disappears from the canonical path.
+        fs::set_permissions(&drivers, fs::Permissions::from_mode(0o775))?;
+        assert!(resolve().is_err());
+        fs::set_permissions(&drivers, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o1775))?;
+        assert!(resolve().is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+        fs::write(&file, "")?;
+        assert!(resolve().is_err());
+        fs::remove_file(&soname)?;
+        assert!(resolve().is_err());
+        symlink("libamdhip64.so.7", &soname)?;
+        assert!(resolve().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn driver_links_bind_only_the_profiled_file() {
+        for (runtime, from_driver) in [
+            ("/nix/store/hash-clr/lib/libamdhip64.so.7.2", true),
+            ("/opt/rocm/lib/libamdhip64.so.7", true),
+            ("/opt/other/lib/libamdhip64.so.7", false),
+            ("/usr/lib/libamdhip64.so.7", false),
+        ] {
+            let card = Card {
+                vendor: 0x1002,
+                device: 0x73bf,
+                revision: 0xc1,
+                minor: 131,
+                runtime: runtime.into(),
+                from_driver,
+            };
+            let args = card.binds();
+            let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
+            assert!(
+                args.windows(3)
+                    .any(|w| w == ["--ro-bind", runtime, "/app/hip/libamdhip64.so"])
+            );
+            assert!(!args.contains(&"/opt/rocm/lib"));
+            assert!(
+                args.iter()
+                    .all(|arg| !arg.starts_with("/nix/store") || *arg == runtime)
+            );
+        }
+    }
 
     #[test]
     fn hip_exposes_only_its_render_node_and_read_only_driver_inputs() {
@@ -226,6 +373,7 @@ mod tests {
             revision: 0xc1,
             minor: 131,
             runtime: "/opt/rocm-7.2/lib/libamdhip64.so.7".into(),
+            from_driver: false,
         };
         let args = card.binds();
         let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
