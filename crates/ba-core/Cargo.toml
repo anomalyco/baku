@@ -6,11 +6,16 @@ license.workspace = true
 publish = false
 
 [dependencies]
+anyhow.workspace = true
+ba-blend = { path = "../ba-blend" }
+ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
 ba-scene-graph = { path = "../ba-scene-graph" }
 ba-ui-rpc = { path = "../ba-ui-rpc" }
 ba-protocol = { path = "../ba-protocol" }
 blake3.workspace = true
 getrandom.workspace = true
+glam = "0.30"
+memmap2 = "0.9"
 serde.workspace = true
 serde_json.workspace = true
 subtle = "2.6"
@@ -28,6 +33,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 ba-spec = { path = "../ba-spec" }
 
 [features]
@@ -37,4 +43,9 @@ standalone-mbt = []
 [[test]]
 name = "mbt_core_mvcc_live"
 path = "../../tear/tests/mbt_core_mvcc_live.rs"
+required-features = ["standalone-mbt"]
+
+[[test]]
+name = "mbt_native_e2e"
+path = "../../tear/tests/mbt_native_e2e.rs"
 required-features = ["standalone-mbt"]

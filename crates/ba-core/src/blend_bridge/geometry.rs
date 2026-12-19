@@ -1,0 +1,775 @@
+//! Geometry conversion between Blender polygon meshes and BSG1 triangles.
+//!
+//! BSG1 stores triangle lists with either one normal per vertex or one normal
+//! per triangle corner, while Blender stores polygons with corner attributes.
+//! Lowering triangulates polygons in corner space, carries UV and material slots, and
+//! expands corner normals only when flat or custom shading needs them.
+
+use anyhow::{Result, anyhow, bail};
+use ba_blend::{
+    mesh::{CustomNormals, Mesh as BlendMesh, MeshDomain},
+    writer::Geometry,
+};
+use ba_scene_graph::{Id, Mesh as SceneMesh, MeshView};
+use std::collections::{HashMap, hash_map::Entry};
+
+/// Blender 5.3 stores flat faces in the optional `sharp_face` boolean layer.
+/// When the layer is absent (or shorter) every face is smooth, matching RNA
+/// `use_smooth` and Cycles' smooth flag.
+fn is_smooth(m: &BlendMesh, face: usize) -> bool {
+    !m.sharp_face.get(face).copied().unwrap_or(false)
+}
+
+fn checked_normal(normal: [f32; 3], what: &str) -> Result<[f32; 3]> {
+    if normal.iter().any(|value| !value.is_finite()) {
+        bail!("non-finite {what}");
+    }
+    let length_squared = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+    if length_squared > 0. && length_squared.is_finite() {
+        Ok(normal)
+    } else {
+        // Degenerate or unreferenced vertices still need a usable normal.
+        Ok([0., 0., 1.])
+    }
+}
+
+fn polygon_normal(positions: &[[f32; 3]], verts: &[i32]) -> [f32; 3] {
+    let mut normal = [0f32; 3];
+    let mut a = positions[verts[verts.len() - 1] as usize];
+    for &vertex in verts {
+        let b = positions[vertex as usize];
+        normal[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        normal[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        normal[2] += (a[0] - b[0]) * (a[1] + b[1]);
+        a = b;
+    }
+    let length_squared = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+    if length_squared > 1e-35 && length_squared.is_finite() {
+        let scale = 1. / length_squared.sqrt();
+        let result = normal.map(|value| value * scale);
+        if result.iter().all(|value| value.is_finite()) {
+            return result;
+        }
+    }
+    [0., 0., 1.]
+}
+
+fn corner_angle(dot: f32) -> f32 {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let m = 1. - (1. - dot.abs().min(1.));
+    let angle =
+        (1. - m).sqrt() * (FRAC_PI_2 + m * (-0.213_300_99 + m * (0.077_980_48 - m * 0.021_640_95)));
+    if dot < 0. { PI - angle } else { angle }
+}
+
+fn normalize(mut vector: [f32; 3]) -> [f32; 3] {
+    let length = (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
+    if length > 0. && length.is_finite() {
+        vector[0] /= length;
+        vector[1] /= length;
+        vector[2] /= length;
+        vector
+    } else {
+        [0.; 3]
+    }
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn compute_vertex_normals(
+    positions: &[[f32; 3]],
+    corner_verts: &[i32],
+    face_offsets: &[i32],
+    face_normals: &[[f32; 3]],
+) -> Vec<[f32; 3]> {
+    let mut sums = vec![[0f32; 3]; positions.len()];
+    let mut used = vec![false; positions.len()];
+    for (face, pair) in face_offsets.windows(2).enumerate() {
+        let start = pair[0] as usize;
+        let end = pair[1] as usize;
+        let verts = &corner_verts[start..end];
+        let normal = face_normals[face];
+        for (i, &vertex) in verts.iter().enumerate() {
+            let index = vertex as usize;
+            let p = positions[index];
+            let prev = positions[verts[(i + verts.len() - 1) % verts.len()] as usize];
+            let next = positions[verts[(i + 1) % verts.len()] as usize];
+            let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))));
+            used[index] = true;
+            for (sum, value) in sums[index].iter_mut().zip(normal) {
+                *sum += value * angle;
+            }
+        }
+    }
+    sums.into_iter()
+        .zip(used)
+        .enumerate()
+        .map(|(index, (sum, used))| {
+            let normal = if used {
+                normalize(sum)
+            } else {
+                normalize(positions[index])
+            };
+            if dot(normal, normal) > 0. {
+                normal
+            } else {
+                [0., 0., 1.]
+            }
+        })
+        .collect()
+}
+
+/// Lower a Blender polygon mesh to a validated BSG1 triangle mesh.
+pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
+    if m.positions.len() > u32::MAX as usize {
+        bail!("mesh too large");
+    }
+    if m.positions
+        .iter()
+        .any(|position| position.iter().any(|value| !value.is_finite()))
+    {
+        bail!("non-finite vertex position");
+    }
+
+    let face_count = if m.face_offsets.is_empty() {
+        if !m.corner_verts.is_empty() {
+            bail!("missing face offsets");
+        }
+        0
+    } else {
+        if m.face_offsets.iter().any(|&offset| offset < 0) {
+            bail!("negative face offset");
+        }
+        if m.face_offsets[0] != 0 {
+            bail!("invalid face offsets");
+        }
+        let last = *m.face_offsets.last().unwrap();
+        if last as usize != m.corner_verts.len() {
+            bail!("invalid face offsets");
+        }
+        for pair in m.face_offsets.windows(2) {
+            if pair[1] < pair[0] || pair[1] - pair[0] < 3 {
+                bail!("invalid face offset span");
+            }
+        }
+        m.face_offsets.len() - 1
+    };
+    if face_count > 0 && slots.is_empty() {
+        bail!("mesh has faces but no material slots");
+    }
+    if !m.material_indices.is_empty() && m.material_indices.len() != face_count {
+        bail!("material index count does not match faces");
+    }
+    for &vertex in &m.corner_verts {
+        if vertex < 0 || vertex as usize >= m.positions.len() {
+            bail!("corner vertex index out of range");
+        }
+    }
+
+    let has_uvs = !m.uvs.is_empty();
+    if has_uvs {
+        if m.uvs.len() != m.corner_verts.len() {
+            bail!("uv count does not match corner count");
+        }
+        if m.uvs
+            .iter()
+            .any(|uv| uv.iter().any(|value| !value.is_finite()))
+        {
+            bail!("non-finite uv");
+        }
+    }
+
+    let mut face_materials = Vec::with_capacity(face_count);
+    for face in 0..face_count {
+        let index = m.material_indices.get(face).copied().unwrap_or(0);
+        if index < 0 || index as usize >= slots.len() {
+            bail!("material slot index out of range");
+        }
+        face_materials.push(index as u32);
+    }
+
+    let mut face_normals = Vec::with_capacity(face_count);
+    for face in 0..face_count {
+        let start = m.face_offsets[face] as usize;
+        let end = m.face_offsets[face + 1] as usize;
+        face_normals.push(polygon_normal(&m.positions, &m.corner_verts[start..end]));
+    }
+
+    let mut custom_corner = None;
+    let mut custom_face = None;
+    let mut custom_point = None;
+    if let Some(custom) = m.custom_normals.as_ref() {
+        match custom {
+            CustomNormals::Float(MeshDomain::Corner, values) => {
+                if values.len() != m.corner_verts.len() {
+                    bail!("custom corner normal count mismatch");
+                }
+                custom_corner = Some(values.as_slice());
+            }
+            CustomNormals::Float(MeshDomain::Face, values) => {
+                if values.len() != face_count {
+                    bail!("custom face normal count mismatch");
+                }
+                custom_face = Some(values.as_slice());
+            }
+            CustomNormals::Float(MeshDomain::Point, values) => {
+                if values.len() != m.positions.len() {
+                    bail!("custom point normal count mismatch");
+                }
+                custom_point = Some(values.as_slice());
+            }
+            CustomNormals::Float(MeshDomain::Edge | MeshDomain::Other, _)
+            | CustomNormals::Encoded(..) => {}
+        }
+    }
+
+    let vertex_normals = if !m.normals.is_empty() {
+        if m.normals.len() != m.positions.len() {
+            bail!("normal count does not match vertices");
+        }
+        m.normals
+            .iter()
+            .map(|&normal| checked_normal(normal, "vertex normal"))
+            .collect::<Result<Vec<_>>>()?
+    } else if let Some(values) = custom_point {
+        values
+            .iter()
+            .map(|&normal| checked_normal(normal, "vertex normal"))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        compute_vertex_normals(
+            &m.positions,
+            &m.corner_verts,
+            &m.face_offsets,
+            &face_normals,
+        )
+    };
+
+    let any_flat = (0..face_count).any(|face| !is_smooth(m, face));
+    let corner_normals =
+        face_count > 0 && (any_flat || custom_corner.is_some() || custom_face.is_some());
+
+    let triangle_capacity = m.face_offsets.windows(2).fold(0usize, |sum, pair| {
+        sum.saturating_add((pair[1] - pair[0]) as usize - 2)
+    });
+    let mut indices = Vec::with_capacity(triangle_capacity);
+    let mut uvs = Vec::new();
+    if has_uvs {
+        uvs.try_reserve_exact(triangle_capacity * 3)?;
+    }
+    let mut tri_material = Vec::with_capacity(triangle_capacity);
+    let mut tri_flags = Vec::with_capacity(triangle_capacity);
+    let mut triangles = Vec::new();
+    let mut corner_normal_values = Vec::new();
+    if corner_normals {
+        corner_normal_values.try_reserve_exact(triangle_capacity * 3)?;
+    }
+
+    for face in 0..face_count {
+        let start = m.face_offsets[face] as usize;
+        let end = m.face_offsets[face + 1] as usize;
+        let smooth = is_smooth(m, face);
+        let flag = u8::from(smooth);
+        let material = face_materials[face];
+        let flat_normal = face_normals[face];
+        crate::triangulate::triangles(
+            end - start,
+            |i| m.positions[m.corner_verts[start + i] as usize],
+            &mut triangles,
+        )?;
+        for triangle in &triangles {
+            let corners = triangle.map(|i| start + i);
+            let verts = [
+                m.corner_verts[corners[0]],
+                m.corner_verts[corners[1]],
+                m.corner_verts[corners[2]],
+            ];
+            if verts[0] == verts[1] || verts[1] == verts[2] || verts[0] == verts[2] {
+                bail!("duplicate vertex in face");
+            }
+            indices.push([
+                u32::try_from(verts[0]).map_err(|_| anyhow!("mesh too large"))?,
+                u32::try_from(verts[1]).map_err(|_| anyhow!("mesh too large"))?,
+                u32::try_from(verts[2]).map_err(|_| anyhow!("mesh too large"))?,
+            ]);
+            tri_material.push(material);
+            tri_flags.push(flag);
+            if has_uvs {
+                for corner in corners {
+                    uvs.push(m.uvs[corner]);
+                }
+            }
+            if corner_normals {
+                for corner in corners {
+                    let normal = if smooth {
+                        if let Some(values) = custom_corner {
+                            checked_normal(values[corner], "corner normal")?
+                        } else if let Some(values) = custom_face {
+                            checked_normal(values[face], "face normal")?
+                        } else {
+                            vertex_normals[m.corner_verts[corner] as usize]
+                        }
+                    } else {
+                        flat_normal
+                    };
+                    corner_normal_values.push(normal);
+                }
+            }
+        }
+    }
+
+    let normals = if corner_normals {
+        corner_normal_values
+    } else {
+        vertex_normals
+    };
+    Ok(SceneMesh {
+        positions: m.positions.clone(),
+        indices,
+        normals,
+        corner_normals,
+        uv: uvs,
+        tri_material,
+        tri_flags,
+        attrs: Vec::new(),
+        slots,
+        author_topology: ba_scene_graph::NULL,
+        deform: ba_scene_graph::NULL,
+    })
+}
+
+fn decode_f32_le(bytes: &[u8]) -> f32 {
+    f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Convert a BSG1 triangle mesh into geometry for Blender's 5.3 writer.
+///
+/// `slot_map` maps the mesh's local material slot index to the global material
+/// index of the file being written.
+pub(super) fn fresh(m: &MeshView<'_>, slot_map: &[i32]) -> Result<Geometry> {
+    let vertex_count = m.positions.len();
+    let triangle_count = m.indices.len();
+    if vertex_count > i32::MAX as usize || triangle_count > (i32::MAX as usize) / 3 {
+        bail!("mesh too large");
+    }
+    if m.tri_material.len() != triangle_count {
+        bail!("material index count does not match triangles");
+    }
+
+    let mut positions = Vec::new();
+    positions.try_reserve_exact(vertex_count)?;
+    for index in 0..vertex_count {
+        positions.push(
+            m.position(index)
+                .ok_or_else(|| anyhow!("invalid vertex position"))?,
+        );
+    }
+
+    let mut face_offsets = Vec::new();
+    let mut corner_verts = Vec::new();
+    let mut edges = Vec::new();
+    let mut edge_lookup = HashMap::new();
+    if triangle_count > 0 {
+        face_offsets.try_reserve_exact(triangle_count + 1)?;
+        corner_verts.try_reserve_exact(triangle_count * 3)?;
+        edges.try_reserve_exact(triangle_count * 3)?;
+        face_offsets.push(0);
+    }
+    for triangle_index in 0..triangle_count {
+        let triangle = m
+            .triangle(triangle_index)
+            .ok_or_else(|| anyhow!("invalid triangle indices"))?;
+        if triangle[0] == triangle[1] || triangle[1] == triangle[2] || triangle[0] == triangle[2] {
+            bail!("duplicate vertex in triangle");
+        }
+        let mut indices = [0i32; 3];
+        for (corner, &vertex) in triangle.iter().enumerate() {
+            if vertex as usize >= vertex_count {
+                bail!("triangle vertex index out of range");
+            }
+            indices[corner] = i32::try_from(vertex).map_err(|_| anyhow!("mesh too large"))?;
+            corner_verts.push(indices[corner]);
+        }
+        for [a, b] in [
+            [indices[0], indices[1]],
+            [indices[1], indices[2]],
+            [indices[2], indices[0]],
+        ] {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Entry::Vacant(slot) = edge_lookup.entry(key) {
+                let edge_index =
+                    i32::try_from(edges.len()).map_err(|_| anyhow!("mesh too large"))?;
+                slot.insert(edge_index);
+                edges.push([a, b]);
+            }
+        }
+        face_offsets
+            .push(i32::try_from(corner_verts.len()).map_err(|_| anyhow!("mesh too large"))?);
+    }
+
+    let mut material_indices = Vec::with_capacity(triangle_count);
+    for row in m.tri_material {
+        let local = usize::try_from(u32::from_le_bytes(*row))
+            .map_err(|_| anyhow!("material slot index out of range"))?;
+        let global = *slot_map
+            .get(local)
+            .ok_or_else(|| anyhow!("local material slot out of range"))?;
+        if global < 0 {
+            bail!("negative global material index");
+        }
+        material_indices.push(global);
+    }
+
+    let mut uvs = Vec::new();
+    if let Some(raw) = m.uv {
+        if raw.len() != triangle_count * 3 {
+            bail!("uv count does not match triangle corners");
+        }
+        uvs.try_reserve_exact(raw.len())?;
+        for row in raw {
+            let uv = [decode_f32_le(&row[..4]), decode_f32_le(&row[4..])];
+            if uv.iter().any(|value| !value.is_finite()) {
+                bail!("non-finite uv");
+            }
+            uvs.push(uv);
+        }
+    }
+
+    Ok(Geometry {
+        positions,
+        edges,
+        face_offsets,
+        corner_verts,
+        uvs,
+        material_indices,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ba_scene_graph::{MeshRecord, NULL};
+
+    fn id(value: u8) -> Id {
+        [value; 16]
+    }
+
+    fn encode3(values: &[[f32; 3]]) -> Vec<[u8; 12]> {
+        values
+            .iter()
+            .map(|value| {
+                let mut bytes = [0u8; 12];
+                for (chunk, number) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(value) {
+                    chunk.copy_from_slice(&number.to_le_bytes());
+                }
+                bytes
+            })
+            .collect()
+    }
+
+    fn encode2(values: &[[f32; 2]]) -> Vec<[u8; 8]> {
+        values
+            .iter()
+            .map(|value| {
+                let mut bytes = [0u8; 8];
+                for (chunk, number) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(value) {
+                    chunk.copy_from_slice(&number.to_le_bytes());
+                }
+                bytes
+            })
+            .collect()
+    }
+
+    fn triangle_indices(values: &[[u32; 3]]) -> Vec<[u8; 12]> {
+        values
+            .iter()
+            .map(|value| {
+                let mut bytes = [0u8; 12];
+                for (chunk, number) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(value) {
+                    chunk.copy_from_slice(&number.to_le_bytes());
+                }
+                bytes
+            })
+            .collect()
+    }
+
+    fn quad_mesh() -> BlendMesh {
+        BlendMesh {
+            name: "Quad".into(),
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
+            edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
+            corner_verts: vec![0, 1, 2, 3],
+            corner_edges: vec![0, 1, 2, 3],
+            face_offsets: vec![0, 4],
+            uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]].into(),
+            material_indices: vec![1],
+            sharp_face: vec![false],
+            normals: vec![[0., 0., 1.]; 4],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lower_smooth_quad_triangulates_and_carries_attributes() {
+        let m = quad_mesh();
+        let slots = vec![id(1), id(2)];
+        let out = lower(&m, slots.clone()).unwrap();
+        assert_eq!(out.positions, m.positions);
+        assert_eq!(out.indices, vec![[0, 1, 2], [0, 2, 3]]);
+        assert_eq!(
+            out.uv,
+            vec![[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]]
+        );
+        assert_eq!(out.tri_material, vec![1, 1]);
+        assert_eq!(out.tri_flags, vec![1, 1]);
+        assert!(!out.corner_normals);
+        assert_eq!(out.normals, m.normals);
+        assert_eq!(out.slots, slots);
+        assert!(out.attrs.is_empty());
+        assert_eq!(out.author_topology, NULL);
+        assert_eq!(out.deform, NULL);
+    }
+
+    #[test]
+    fn lower_flat_face_uses_corner_face_normals() {
+        let m = BlendMesh {
+            positions: vec![
+                [0., 0., 0.],
+                [1., 0., 0.],
+                [1., 1., 0.],
+                [0., 1., 0.],
+                [0., 0., 1.],
+            ],
+            corner_verts: vec![0, 1, 2, 3, 0, 1, 4],
+            face_offsets: vec![0, 4, 7],
+            sharp_face: vec![false, true],
+            normals: vec![[0., 0., 1.]; 5],
+            material_indices: vec![0, 0],
+            ..Default::default()
+        };
+        let out = lower(&m, vec![id(1)]).unwrap();
+        assert_eq!(out.indices, vec![[0, 1, 2], [0, 2, 3], [0, 1, 4]]);
+        assert_eq!(out.tri_flags, vec![1, 1, 0]);
+        assert!(out.corner_normals);
+        assert_eq!(out.normals.len(), 9);
+        // First quad is smooth and keeps supplied vertex normals.
+        for normal in &out.normals[..6] {
+            assert_eq!(*normal, [0., 0., 1.]);
+        }
+        // Flat face normal from (0,0,0),(1,0,0),(0,0,1) points along -Y.
+        for normal in &out.normals[6..] {
+            assert!((normal[0]).abs() < 1e-6);
+            assert!((normal[1] + 1.).abs() < 1e-6);
+            assert!((normal[2]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn lower_missing_sharp_face_is_smooth_in_blender_5_3() {
+        let mut m = quad_mesh();
+        m.sharp_face.clear();
+        let out = lower(&m, vec![id(1), id(2)]).unwrap();
+        assert_eq!(out.tri_flags, vec![1, 1]);
+        assert!(!out.corner_normals);
+    }
+
+    #[test]
+    fn lower_defaults_missing_uv_material_and_normals() {
+        let m = BlendMesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            corner_verts: vec![0, 1, 2],
+            face_offsets: vec![0, 3],
+            ..Default::default()
+        };
+        let out = lower(&m, vec![id(5)]).unwrap();
+        assert_eq!(out.indices, vec![[0, 1, 2]]);
+        assert!(out.uv.is_empty());
+        assert_eq!(out.tri_material, vec![0]);
+        assert_eq!(out.tri_flags, vec![1]);
+        assert_eq!(out.normals, vec![[0., 0., 1.]; 3]);
+    }
+
+    #[test]
+    fn lower_empty_mesh_has_no_triangles() {
+        let m = BlendMesh::default();
+        let out = lower(&m, Vec::new()).unwrap();
+        assert!(out.indices.is_empty());
+        assert!(out.normals.is_empty());
+        assert!(out.uv.is_empty());
+        assert!(out.tri_material.is_empty());
+        assert!(out.tri_flags.is_empty());
+        assert!(!out.corner_normals);
+    }
+
+    #[test]
+    fn lower_uses_custom_corner_normals() {
+        let m = BlendMesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            corner_verts: vec![0, 1, 2],
+            face_offsets: vec![0, 3],
+            normals: vec![[0., 0., 1.]; 3],
+            custom_normals: Some(CustomNormals::Float(
+                MeshDomain::Corner,
+                vec![[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            )),
+            ..Default::default()
+        };
+        let out = lower(&m, vec![id(1)]).unwrap();
+        assert!(out.corner_normals);
+        assert_eq!(out.normals, vec![[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
+    }
+
+    #[test]
+    fn lower_rejects_malformed_meshes() {
+        let mut m = quad_mesh();
+        m.positions[0][0] = f32::NAN;
+        assert!(lower(&m, vec![id(1), id(2)]).is_err());
+
+        let mut m = quad_mesh();
+        m.corner_verts[1] = 9;
+        assert!(lower(&m, vec![id(1), id(2)]).is_err());
+
+        let mut m = quad_mesh();
+        m.material_indices[0] = 3;
+        assert!(lower(&m, vec![id(1), id(2)]).is_err());
+
+        let m = quad_mesh();
+        assert!(lower(&m, Vec::new()).is_err());
+
+        let mut m = quad_mesh();
+        m.uvs = vec![[0., 0.]].into();
+        assert!(lower(&m, vec![id(1), id(2)]).is_err());
+
+        let mut m = quad_mesh();
+        m.normals.pop();
+        assert!(lower(&m, vec![id(1), id(2)]).is_err());
+
+        let mut m = quad_mesh();
+        m.corner_verts = vec![0, 0, 2, 3];
+        assert!(lower(&m, vec![id(1), id(2)]).is_err());
+    }
+
+    fn fresh_view<'a>(
+        positions: &'a [[u8; 12]],
+        indices: &'a [[u8; 12]],
+        uv: Option<&'a [[u8; 8]]>,
+        tri_material: &'a [[u8; 4]],
+        tri_flags: &'a [u8],
+        slots: &'a [Id],
+    ) -> MeshView<'a> {
+        MeshView {
+            record: MeshRecord {
+                subtype: 1,
+                flags: 0,
+                vertices: positions.len() as u32,
+                triangles: indices.len() as u32,
+                positions: NULL,
+                indices: NULL,
+                normals: NULL,
+                uv: NULL,
+                tri_material: NULL,
+                tri_flags: NULL,
+                attrs: NULL,
+                slots: NULL,
+                author_topology: NULL,
+                deform: NULL,
+            },
+            positions,
+            indices,
+            normals: None,
+            uv,
+            tri_material,
+            tri_flags,
+            slots,
+        }
+    }
+
+    #[test]
+    fn fresh_converts_triangles_uv_materials_and_edges() {
+        let positions = encode3(&[[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]]);
+        let indices = triangle_indices(&[[0, 1, 2], [0, 2, 3]]);
+        let uvs = encode2(&[[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]]);
+        let materials = [[0u8; 4], 1u32.to_le_bytes()];
+        let flags = [1u8, 0];
+        let slots = [id(1), id(2)];
+        let view = fresh_view(&positions, &indices, Some(&uvs), &materials, &flags, &slots);
+        let geometry = fresh(&view, &[10, 20]).unwrap();
+        assert_eq!(
+            geometry.positions,
+            vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]]
+        );
+        assert_eq!(geometry.face_offsets, vec![0, 3, 6]);
+        assert_eq!(geometry.corner_verts, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(geometry.edges, vec![[0, 1], [1, 2], [2, 0], [2, 3], [3, 0]]);
+        assert_eq!(geometry.material_indices, vec![10, 20]);
+        assert_eq!(
+            geometry.uvs,
+            vec![[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]]
+        );
+    }
+
+    #[test]
+    fn fresh_handles_empty_and_optional_uv() {
+        let positions = encode3(&[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]);
+        let indices = triangle_indices(&[[0, 1, 2]]);
+        let materials = [[0u8; 4]];
+        let flags = [1u8];
+        let view = fresh_view(&positions, &indices, None, &materials, &flags, &[]);
+        let geometry = fresh(&view, &[7]).unwrap();
+        assert!(geometry.uvs.is_empty());
+        assert_eq!(geometry.material_indices, vec![7]);
+
+        let empty_pos: Vec<[u8; 12]> = Vec::new();
+        let empty_indices: Vec<[u8; 12]> = Vec::new();
+        let empty_materials: Vec<[u8; 4]> = Vec::new();
+        let empty_flags: Vec<u8> = Vec::new();
+        let view = fresh_view(
+            &empty_pos,
+            &empty_indices,
+            None,
+            &empty_materials,
+            &empty_flags,
+            &[],
+        );
+        let geometry = fresh(&view, &[]).unwrap();
+        assert!(geometry.positions.is_empty());
+        assert!(geometry.edges.is_empty());
+        assert!(geometry.face_offsets.is_empty());
+        assert!(geometry.corner_verts.is_empty());
+        assert!(geometry.uvs.is_empty());
+        assert!(geometry.material_indices.is_empty());
+    }
+
+    #[test]
+    fn fresh_rejects_invalid_views() {
+        let positions = encode3(&[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]);
+        let indices = triangle_indices(&[[0, 1, 2]]);
+        let materials = [[0u8; 4]];
+        let flags = [1u8];
+
+        let view = fresh_view(&positions, &indices, None, &materials, &flags, &[]);
+        assert!(fresh(&view, &[]).is_err());
+        assert!(fresh(&view, &[-1]).is_err());
+
+        let bad_indices = triangle_indices(&[[0, 1, 3]]);
+        let view = fresh_view(&positions, &bad_indices, None, &materials, &flags, &[]);
+        assert!(fresh(&view, &[0]).is_err());
+
+        let bad_uvs = encode2(&[[0., 0.]]);
+        let view = fresh_view(
+            &positions,
+            &indices,
+            Some(&bad_uvs),
+            &materials,
+            &flags,
+            &[],
+        );
+        assert!(fresh(&view, &[0]).is_err());
+    }
+}

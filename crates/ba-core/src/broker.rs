@@ -93,8 +93,19 @@ pub struct CoreBroker {
 
 impl CoreBroker {
     pub fn start(initial: impl IntoIterator<Item = (String, Snapshot)>) -> io::Result<Self> {
+        Self::start_stores(
+            initial
+                .into_iter()
+                .map(|(name, scene)| (name, crate::SceneStore::new(scene))),
+        )
+    }
+
+    /// Share stores with native evaluators and renderers, including existing pins.
+    pub fn start_stores(
+        initial: impl IntoIterator<Item = (String, crate::SceneStore)>,
+    ) -> io::Result<Self> {
         let mut registry = Registry::new();
-        for (name, snapshot) in initial {
+        for (name, store) in initial {
             if name.is_empty()
                 || name.len() > 255
                 || name.contains('\0')
@@ -105,7 +116,7 @@ impl CoreBroker {
             registry.insert(
                 name,
                 Entry {
-                    session: Arc::new(Session::new(snapshot)),
+                    session: Arc::new(Session::from_store(store)),
                     control: token()?,
                     watch: token()?,
                     render: token()?,

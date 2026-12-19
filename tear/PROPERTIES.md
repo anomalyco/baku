@@ -689,6 +689,38 @@ worker's reported revision and root to match the lease and verify PNG output.
 Unix passes the arena as an inherited read-only fd. The current Windows
 worker takes a staged file; the broker-to-consumer mapping remains read-only.
 
+### Native `.blend` loop (`mbt_native_e2e`)
+
+`cargo test --release --locked -p ba-core --test mbt_native_e2e` runs in
+the native dependency graph. The isolated Tear target forwards to this
+command. No `.blend` is opened by an authoring runtime during the native run.
+
+| Property | Oracle |
+|---|---|
+| P-NATIVE-1 | Pin the import. Mutate a transform, vertex and Principled color in one revision. The old uncompressed file must be byte-identical; both sidecar and fresh exports must return the edited values. |
+| P-NATIVE-2 | Race an entity writer against whole-scene evaluation. Exactly one wins, slow and fast cursors observe consecutive roots, and deletion tombstones survive resource replacements. |
+| P-NATIVE-3 | Subdivide and displace a UV triangle, distribute 30 points, instance cubes and realize 240 vertices / 360 triangles. Check per-revision BKU1 mesh payloads, shared prototype bindings, LBS/DQS, and immutable pins. |
+| P-NATIVE-4 | Hardware gate: use a real 5.3 file, require a GPU adapter, a material/pose publication through BKU1 decode below 1 ms, increasing progressive samples and convergence at 4 spp. Compare the final AgX RGB display to a dev-76 render of the same saved geometry at ≥60 dB PSNR. On Unix also kill the actual worker and require a replacement to render a new revision. |
+
+Run the full gate from the repository root on macOS or Linux:
+
+```sh
+export BA_CORE_CYCLES_WORKER=/absolute/path/to/package/ba-cycles-worker
+cargo test --release --locked -p ba-core --test mbt_native_e2e --no-run
+# Use the executable path printed by the preceding command.
+python3 crates/ba-core/bench/prove.py "$TEST_EXE"
+```
+
+The harness creates a temporary 64×64 scene in an isolated dev-76 session
+and shuts it down. It times the prebuilt native executable, including GPU
+initialization, the CPU Cycles child, watch and save, then separately times
+dev-76 open, evaluate, render and save. Peak RSS is the largest sampled
+sum across the client and child processes (including the detached daemon);
+shared pages can be counted twice. The two scatter implementations have
+different random sequences. The render oracle therefore reopens the native
+output and checks exact float32 positions, triangle indices, object translation
+and material base color before rendering. It also checks the fresh export.
+The fixture generator and oracle require `ba 0.0.0-dev-76` on `PATH`.
 ## Progressive Cycles (`tests/mbt_cycles_progressive.rs`)
 
 Set `BA_CYCLES_WORKER` to the packaged binary and run `cargo test --locked

@@ -1,12 +1,18 @@
 //! Opt-in local coordinator. Construction, session capabilities and the
 //! compiler backend belong to the host, never to a remote request.
 #![deny(unsafe_op_in_unsafe_fn)]
+pub mod blend_bridge;
 pub mod broker;
 pub mod compiler;
+pub mod cycles_live;
+pub mod geonodes_bridge;
 pub mod ipc;
 pub mod projection;
 pub mod route;
+pub mod scene;
 pub mod session;
+mod store;
+mod triangulate;
 
 #[cfg_attr(unix, path = "unix.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
@@ -15,3 +21,4 @@ mod transport;
 pub use broker::CoreBroker;
 pub use ipc::Client;
 pub use session::{CommitRequest, ConflictError, Edit, Session};
+pub use store::{SceneStore, Subscription};

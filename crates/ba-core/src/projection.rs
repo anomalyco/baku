@@ -159,26 +159,24 @@ fn row(strings: &mut Strings, e: &ba_scene_graph::Entity, kind: u8) -> Entity {
 }
 
 // The directories key camera/light *records*, not necessarily their entities.
-// Only entity records can change in this store, so index these bindings once.
+// Resolve them from the pinned revision, not a potentially newer head.
 pub struct Projection {
     cache: Mutex<Cache>,
+    initial: Bindings,
+}
+
+#[derive(Clone)]
+struct Bindings {
+    directories: [H; 3],
     cameras: std::collections::BTreeMap<Id, ba_scene_graph::Camera>,
     active: Option<Id>,
     lights: HashSet<Id>,
 }
 
-impl Projection {
-    pub fn new(scene: &Snapshot) -> Self {
+impl Bindings {
+    fn new(scene: &Snapshot) -> Self {
         let root = scene.root_record();
-        let directory = |h| {
-            scene
-                .bytes(h)
-                .unwrap()
-                .as_chunks::<48>()
-                .0
-                .iter()
-                .map(|r| Id::try_from(&r[..16]).unwrap())
-        };
+        let directory = |h| crate::scene::ids(scene, h);
         let active = scene
             .camera(scene.render_settings().camera)
             .map(|c| c.entity);
@@ -192,7 +190,7 @@ impl Projection {
             .map(|key| scene.light(key).unwrap().entity)
             .collect();
         Self {
-            cache: Mutex::default(),
+            directories: [root.cameras, root.lights, root.render],
             cameras,
             active,
             lights,
@@ -208,6 +206,24 @@ impl Projection {
             0
         } else {
             6
+        }
+    }
+}
+
+impl Projection {
+    pub fn new(scene: &Snapshot) -> Self {
+        Self {
+            cache: Mutex::default(),
+            initial: Bindings::new(scene),
+        }
+    }
+
+    fn bindings(&self, scene: &Snapshot) -> std::borrow::Cow<'_, Bindings> {
+        let root = scene.root_record();
+        if self.initial.directories == [root.cameras, root.lights, root.render] {
+            std::borrow::Cow::Borrowed(&self.initial)
+        } else {
+            std::borrow::Cow::Owned(Bindings::new(scene))
         }
     }
 
@@ -247,6 +263,7 @@ impl Projection {
         let (frame, prelude) = presentation;
         let patch = prelude.is_some();
         let root = scene.root_record();
+        let bindings = self.bindings(scene);
         let mut strings = Strings::default();
         let mut meshes = vec![];
         let mut seen = HashSet::new();
@@ -283,11 +300,22 @@ impl Projection {
         // BKU1 outliner and camera arrays replace their whole section. The
         // negotiated BCO1 stream instead patches only the addressed IDs.
         let mut layout = false;
-        let mut changed_camera = false;
+        let previous_bindings = previous
+            .filter(|s| {
+                let old = s.root_record();
+                [old.cameras, old.lights, old.render] != bindings.directories
+            })
+            .map(|s| self.bindings(s));
+        let mut changed_camera = previous_bindings
+            .as_ref()
+            .is_some_and(|old| old.directories[0] != root.cameras || old.active != bindings.active);
+        if changed_camera && bindings.active.is_none() {
+            sections |= 32;
+        }
         for key in changed {
             let e = scene.entity(key).ok_or_else(invalid)?;
             let old = previous.and_then(|s| s.entity(key));
-            let kind = self.kind(&e);
+            let kind = bindings.kind(&e);
             let name = strings.sid(key);
             let mut object = Object {
                 name,
@@ -297,7 +325,10 @@ impl Projection {
                 color: None,
                 polygons: None,
             };
-            if kind == 0 && old.as_ref().is_none_or(|old| old.geometry != e.geometry) {
+            if kind == 0
+                && (old.as_ref().is_none_or(|old| old.geometry != e.geometry)
+                    || previous.and_then(|s| s.mesh(e.geometry)) != scene.mesh(e.geometry))
+            {
                 let mesh = self.mesh(scene, e.geometry)?;
                 object.hash = Some(mesh.hash);
                 object.polygons = scene.mesh(e.geometry).map(|m| m.triangles);
@@ -311,7 +342,14 @@ impl Projection {
             }
             objects.push(object);
             changed_camera |= kind == 1;
-            if old.as_ref().is_none_or(|e| self.kind(e) != kind) {
+            if old.as_ref().is_none_or(|prior| {
+                previous_bindings
+                    .as_deref()
+                    .unwrap_or(&bindings)
+                    .kind(prior)
+                    != kind
+                    || prior.parent != e.parent
+            }) {
                 layout = true;
                 entities.push(row(&mut strings, &e, kind));
             }
@@ -323,7 +361,7 @@ impl Projection {
                     return Err(invalid());
                 }
                 let e = scene.entity(key).ok_or_else(invalid)?;
-                entities.push(row(&mut strings, &e, self.kind(&e)));
+                entities.push(row(&mut strings, &e, bindings.kind(&e)));
             }
             layout = true;
         }
@@ -332,11 +370,11 @@ impl Projection {
         }
         if changed_camera {
             sections |= 64;
-            for (&key, c) in &self.cameras {
+            for (&key, c) in &bindings.cameras {
                 if patch && !strings.indices.contains_key(&key) {
                     continue;
                 }
-                let active = Some(key) == self.active;
+                let active = Some(key) == bindings.active;
                 let optics = Camera {
                     name: strings.sid(key),
                     matrix_world: matrix(scene.entity(key).ok_or_else(invalid)?.transform),
@@ -354,14 +392,21 @@ impl Projection {
                 cameras.push(optics);
             }
         }
-        let full = delta.is_none();
+        let timing = delta.is_none()
+            || previous.is_some_and(|s| {
+                let old = s.root_record();
+                (old.frame, old.fps_num, old.fps_den) != (root.frame, root.fps_num, root.fps_den)
+            });
+        if timing {
+            sections |= 4 | 8 | 16;
+        }
         let response = Response::Scene {
             delta: Delta {
                 revision: scene.revision(),
                 frame: frame.unwrap_or_default(),
-                start: if full { root.frame } else { 0 },
-                end: if full { root.frame } else { 0 },
-                fps: if full {
+                start: if timing { root.frame } else { 0 },
+                end: if timing { root.frame } else { 0 },
+                fps: if timing {
                     root.fps_num as f32 / root.fps_den as f32
                 } else {
                     0.
@@ -412,6 +457,7 @@ impl Projection {
         let start = start.unwrap_or(root.frame);
         let end = end.unwrap_or(start);
         let frames = u32::try_from(i64::from(end) - i64::from(start) + 1).map_err(|_| invalid())?;
+        let bindings = self.bindings(scene);
         let mut strings = Strings::default();
         let mut objects = vec![];
         let mut cameras = vec![];
@@ -426,7 +472,7 @@ impl Projection {
             {
                 return Err(invalid());
             }
-            if let Some(c) = self.cameras.get(&key) {
+            if let Some(c) = bindings.cameras.get(&key) {
                 cameras.push(objects.len() as u32);
                 optics.extend(c.lens_mm.to_le_bytes());
                 optics.extend(c.ortho_scale.to_le_bytes());

@@ -1,13 +1,15 @@
 //! Resolve partial edits against the *base*, not a possibly newer head.
 //! SceneStore owns entity stamps, tombstones, validation and the publication CAS.
-use crate::projection::Projection;
-use ba_scene_graph::{
-    self as graph, Affine, Entity, H, Id, SceneStore, Snapshot, Subscription, lease::Epoch,
+use crate::{
+    SceneStore, Subscription,
+    cycles_live::{LiveConfig, LiveRenderer},
+    projection::Projection,
 };
+use ba_scene_graph::{self as graph, Affine, Entity, H, Id, Snapshot, lease::Epoch};
 use serde::{Deserialize, Serialize};
-use std::{
-    sync::{Arc, Condvar, Mutex},
-    time::Duration,
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -85,23 +87,41 @@ pub struct Session {
     store: SceneStore,
     pub(crate) epoch: Epoch,
     pub(crate) projection: Projection,
-    // Only the transition into sleep is serialized. No lock across a
-    // commit, snapshot traversal, lease allocation, projection or socket IO.
-    wake: Condvar,
-    stopped: Mutex<bool>,
+    stopped: AtomicBool,
+    cycles: Mutex<Option<Arc<LiveRenderer>>>,
     timeline: Mutex<Vec<(u64, i32)>>,
 }
 
 impl Session {
     pub fn new(snapshot: Snapshot) -> Self {
-        Self {
-            timeline: Mutex::new(vec![(snapshot.revision(), snapshot.root_record().frame)]),
-            projection: Projection::new(&snapshot),
-            store: SceneStore::new(snapshot),
-            epoch: Epoch::default(),
+        Self::from_store(SceneStore::new(snapshot))
+    }
+    pub fn store(&self) -> &SceneStore {
+        &self.store
+    }
 
-            wake: Condvar::new(),
-            stopped: Mutex::new(false),
+    /// Start the session's warm renderer once. Configuration is supplied by
+    /// the trusted host; subsequent callers share the same progressive stream.
+    pub fn start_cycles(&self, config: LiveConfig) -> anyhow::Result<Arc<LiveRenderer>> {
+        let mut slot = self.cycles.lock().unwrap();
+        anyhow::ensure!(!self.stopped.load(Ordering::Acquire), "session stopped");
+        if let Some(active) = slot.as_ref() {
+            return Ok(active.clone());
+        }
+        let live = Arc::new(LiveRenderer::start(&self.store, config)?);
+        *slot = Some(live.clone());
+        Ok(live)
+    }
+
+    pub fn from_store(store: SceneStore) -> Self {
+        let snapshot = store.head();
+        Self {
+            timeline: Mutex::default(),
+            projection: Projection::new(&snapshot),
+            store,
+            epoch: Epoch::default(),
+            cycles: Mutex::default(),
+            stopped: AtomicBool::new(false),
         }
     }
     pub fn head(&self) -> Arc<Snapshot> {
@@ -175,8 +195,6 @@ impl Session {
             actor_id,
             ops: edits,
         })?;
-        let _guard = self.stopped.lock().unwrap();
-        self.wake.notify_all();
         Ok(Receipt {
             revision: receipt.revision,
             root: receipt.root,
@@ -187,19 +205,12 @@ impl Session {
         self.store.subscribe("ui")
     }
     pub(crate) fn stop(&self) {
-        *self.stopped.lock().unwrap() = true;
-        self.wake.notify_all();
+        self.stopped.store(true, Ordering::Release);
+        self.store.notify();
+        self.cycles.lock().unwrap().take();
     }
     pub(crate) fn wait(&self, cursor: u64) -> bool {
-        let (stopped, _) = self
-            .wake
-            .wait_timeout_while(
-                self.stopped.lock().unwrap(),
-                Duration::from_secs(1),
-                |stop| !*stop && self.head().revision() == cursor,
-            )
-            .unwrap();
-        !*stopped
+        self.store.wait(cursor, &self.stopped)
     }
 }
 
@@ -208,18 +219,9 @@ impl Session {
     // revision for ordering but does not change evaluated geometry or time.
     pub(crate) fn set_frame(&self, frame: i32) -> std::io::Result<u64> {
         let mut timeline = self.timeline.lock().unwrap();
-        let receipt = self
-            .store
-            .commit(graph::CommitRequest {
-                actor_id: "ui.frame".into(),
-                base_revision: self.head().revision(),
-                ops: vec![],
-            })
-            .map_err(crate::ipc::invalid)?;
+        let receipt = self.store.touch("ui.frame").map_err(crate::ipc::invalid)?;
         timeline.push((receipt.revision, frame));
         drop(timeline);
-        let _guard = self.stopped.lock().unwrap();
-        self.wake.notify_all();
         Ok(receipt.revision)
     }
 
@@ -235,7 +237,12 @@ impl Session {
         let frame = {
             let timeline = self.timeline.lock().unwrap();
             let idx = timeline.partition_point(|(revision, _)| *revision <= scene.revision());
-            let (revision, frame) = timeline[idx - 1];
+            let start = self.store.timing(scene.revision());
+            let (revision, frame) = timeline[..idx]
+                .last()
+                .copied()
+                .filter(|(r, _)| *r > start.0)
+                .unwrap_or(start);
             (delta.is_none() || revision == scene.revision()).then_some(frame)
         };
         self.projection

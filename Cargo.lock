@@ -298,12 +298,18 @@ dependencies = [
 name = "ba-core"
 version = "0.7.5"
 dependencies = [
+ "anyhow",
+ "ba-blend",
+ "ba-geonodes-gpu",
  "ba-protocol",
  "ba-scene-graph",
  "ba-spec",
  "ba-ui-rpc",
  "blake3",
  "getrandom 0.4.4",
+ "glam",
+ "image",
+ "memmap2",
  "rustix",
  "serde",
  "serde_json",
