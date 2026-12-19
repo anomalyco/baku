@@ -2,7 +2,7 @@
 //! that billing has stopped. Failed cleanup leaves a durable, non-reusable liability.
 use super::{
     Config, Globals, Launch, Selection,
-    adapter::{Client, Presence},
+    adapter::{Client, Creation, Presence},
     billing::{Instance, Plan, Request, Store},
     key, micro, registry,
 };
@@ -604,9 +604,25 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
                 lifetime_s: policy.max_lifetime_s,
                 budget_micro: plan.unit_micro,
             };
-            let (id, observed_live) = api
+            let (id, observed_live) = match api
                 .create(&launch)
-                .context("create unconfirmed; reserved for reconciliation")?;
+                .context("create unconfirmed; reserved for reconciliation")?
+            {
+                Creation::Accepted { id, observed_live } => (id, observed_live),
+                Creation::Refused(code) => {
+                    // We still hold the ledger lock and this is precisely the
+                    // intent just appended. No machine, hence no elapsed charge.
+                    // Roll back earlier launches normally, even mid-batch.
+                    admin(g, &["revoke", &ticket.id])?;
+                    store.ledger.instances.pop();
+                    store.save()?;
+                    lease.claims.pop();
+                    lease.ids.pop();
+                    lease.created.pop();
+                    let _ = std::fs::remove_file(store.directory().join(format!("{tag}.use")));
+                    bail!("provider refused create (HTTP {code})");
+                }
+            };
             ensure!(
                 !id.contains(&ticket.token) && !id.contains(key(&c.api_key_env)?),
                 "invalid provider identity"

@@ -18,13 +18,14 @@ use tokio::time::timeout;
 
 pub const MAX_SCENE: usize = crate::manifest::MAX_DATA as usize;
 
-/// Keep the existing grace period, then allow one second per MiB.
-/// Each individual stream still has a 30-second deadline.
+/// Hard offer ceiling (including disk work and peer fallback). Independent
+/// progress deadlines below keep a trickle from pinning a window forever.
 pub(crate) fn staging_ms(bytes: u64) -> u32 {
     120_000 + (bytes.div_ceil(1 << 20) * 1000) as u32
 }
 pub const MAX_IMAGE: usize = 256 << 20;
-const STREAM_BUDGET: Duration = Duration::from_secs(30);
+const IDLE: Duration = Duration::from_secs(30);
+const BLOCK: usize = 64 << 10;
 
 /// At most four 4 MiB leaves per Need, including cache hits held for assembly.
 pub(crate) const INPUT_WINDOW: usize = 4;
@@ -118,6 +119,8 @@ pub(crate) struct Traffic {
     pub relay_bytes: Arc<AtomicU64>,
     pub input: u64,
     pub output: u64,
+    #[cfg(feature = "test-hooks")]
+    pub uplink: Option<crate::home::testing::Uplink>,
 }
 
 impl Traffic {
@@ -189,45 +192,48 @@ impl Traffic {
             "invalid credit window"
         );
         while !indices.is_empty() {
-            let sent = timeout(STREAM_BUDGET, async {
-                let mut pending = Vec::with_capacity(indices.len());
-                for &index in indices {
-                    let slot = if pending.is_empty() {
-                        link.control.peer.credited(kind).await?
-                    } else if let Ok(slot) = link.control.peer.acquire(kind.class()) {
-                        slot
-                    } else {
-                        break;
-                    };
-                    let mut stream = link.conn.open_uni().await?;
-                    kind.class().apply(&stream)?;
-                    // Recheck offer authority after any wait for capacity.
-                    let (data, transfer) = payload(index)?;
-                    let chunk = Chunk::new(data);
-                    self.charge(endpoint::path(&link.conn).0, kind, chunk.len, 0)?;
-                    let header = scope.at(kind, index, request).header(link.epoch, chunk);
-                    wire::write_bulk_header(&mut stream, &header).await?;
-                    stream.write_all(data).await?;
-                    stream.finish()?;
-                    pending.push((slot, header.transfer_id, chunk.sha256, transfer));
-                }
-                let sent = pending.len();
-                for (_slot, id, digest, transfer) in pending {
-                    ensure!(
-                        matches!(
-                            link.recv().await?.1,
-                            Message::DataAck { transfer, hash, status: 0 }
-                                if transfer == id && hash == digest
-                        ),
-                        "missing transfer acknowledgement"
-                    );
-                    if let Some(mut meter) = transfer {
-                        meter.complete();
+            let mut pending = Vec::with_capacity(indices.len());
+            for &index in indices {
+                let slot = if pending.is_empty() {
+                    timeout(IDLE, link.control.peer.credited(kind)).await??
+                } else if let Ok(slot) = link.control.peer.acquire(kind.class()) {
+                    slot
+                } else {
+                    break;
+                };
+                let mut stream = timeout(IDLE, link.conn.open_uni()).await??;
+                kind.class().apply(&stream)?;
+                // Recheck offer authority after any wait for capacity.
+                let (data, transfer) = payload(index)?;
+                let chunk = Chunk::new(data);
+                self.charge(endpoint::path(&link.conn).0, kind, chunk.len, 0)?;
+                let header = scope.at(kind, index, request).header(link.epoch, chunk);
+                timeout(IDLE, wire::write_bulk_header(&mut stream, &header)).await??;
+                // Renew only for payload progress, never for heartbeats.
+                for block in data.chunks(BLOCK) {
+                    #[cfg(feature = "test-hooks")]
+                    if let Some(limit) = &self.uplink {
+                        limit.pace(block.len()).await;
                     }
+                    timeout(IDLE, stream.write_all(block)).await??;
                 }
-                Ok::<_, anyhow::Error>(sent)
-            })
-            .await??;
+                stream.finish()?;
+                pending.push((slot, header.transfer_id, chunk.sha256, transfer));
+            }
+            let sent = pending.len();
+            for (_slot, id, digest, transfer) in pending {
+                ensure!(
+                    matches!(
+                        timeout(IDLE, link.recv()).await??.1,
+                        Message::DataAck { transfer, hash, status: 0 }
+                            if transfer == id && hash == digest
+                    ),
+                    "missing transfer acknowledgement"
+                );
+                if let Some(mut meter) = transfer {
+                    meter.complete();
+                }
+            }
             indices = &indices[sent..];
         }
         Ok(())
@@ -277,7 +283,7 @@ impl Traffic {
         expected: Expected,
         reserved: u32,
     ) -> Result<Vec<u8>> {
-        timeout(STREAM_BUDGET, async {
+        let (mut stream, chunk, _slot) = timeout(IDLE, async {
             let _slot = link.control.peer.credited(credit.kind).await?;
             let mut stream = link.conn.accept_uni().await?;
             let header = wire::read_bulk_header(&mut stream).await?;
@@ -307,17 +313,25 @@ impl Traffic {
                 chunk.len,
                 reserved,
             )?;
-            let data = stream.read_to_end(chunk.len as usize).await?;
-            chunk.check(&data)?;
-            link.send(Message::DataAck {
-                transfer: header.transfer_id,
-                hash: chunk.sha256,
-                status: 0,
-            })
-            .await?;
-            Ok(data)
+            Ok::<_, anyhow::Error>((stream, chunk, _slot))
         })
-        .await?
+        .await??;
+        let mut data = vec![0; chunk.len as usize];
+        for block in data.chunks_mut(BLOCK) {
+            timeout(IDLE, stream.read_exact(block)).await??;
+        }
+        ensure!(
+            timeout(IDLE, stream.read(&mut [0])).await??.is_none(),
+            "trailing bulk data"
+        );
+        chunk.check(&data)?;
+        link.send(Message::DataAck {
+            transfer: credit.id(),
+            hash: chunk.sha256,
+            status: 0,
+        })
+        .await?;
+        Ok(data)
     }
 }
 
@@ -389,11 +403,11 @@ mod tests {
         let old = tx.grant([1; 16], vec![1])?;
         rx.recv().await?;
         assert!(rx.fence([2; 16]).is_err());
-        let first = rx.fence([1; 16])?;
+        let first = rx.fence([1; 16])?.cancel;
         let new = tx.grant([2; 16], vec![2])?;
         rx.recv().await?;
         assert!(first.is_cancelled());
-        let second = rx.fence([2; 16])?;
+        let second = rx.fence([2; 16])?.cancel;
         drop(old);
         // A control round trip orders the stale revoke before the assertion.
         tx.send(Message::Routes {

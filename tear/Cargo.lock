@@ -358,6 +358,7 @@ dependencies = [
  "ba-protocol",
  "blake3",
  "fs2",
+ "futures-lite",
  "getrandom 0.4.4",
  "hex",
  "iroh",

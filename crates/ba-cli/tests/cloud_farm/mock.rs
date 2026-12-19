@@ -45,6 +45,7 @@ struct State {
     counts: Counts,
     machines: Vec<Machine>,
     lose_next: bool,
+    create_status: Option<u16>,
     hidden: bool,
     missing_detail: bool,
     delayed_delete: bool,
@@ -125,6 +126,11 @@ impl Server {
 
     pub fn lose_response(&self) -> Result<()> {
         self.state()?.lose_next = true;
+        Ok(())
+    }
+
+    pub fn create_status(&self, code: u16) -> Result<()> {
+        self.state()?.create_status = Some(code);
         Ok(())
     }
 
@@ -217,6 +223,9 @@ impl State {
                 api.quote()
             }
             Operation::Create { tag, token } => {
+                if let Some(code) = self.create_status.take() {
+                    return Ok(Some((code, serde_json::json!({"detail":token}))));
+                }
                 ensure!(self.machines.len() < 32, "mock instance limit reached");
                 ensure!(
                     self.machines

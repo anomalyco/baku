@@ -113,11 +113,11 @@ pub(super) fn open(
     engine: &blender_sys::BlenderEngine,
     bundle: &ba_commands::render_export::fluids::Bundle,
     input: &Path,
-) -> Result<()> {
+) -> Result<i32> {
     use super::child::Failure;
     use ba_farm::wire::Reason;
     let index = Index::parse(&bundle.bytes).map_err(anyhow::Error::msg)?;
-    let root = if let Some(index) = index {
+    let (root, count) = if let Some(index) = index {
         #[cfg(unix)]
         let root = input
             .parent()
@@ -131,20 +131,21 @@ pub(super) fn open(
             root
         };
         // Ordinary open intentionally ignores the author's recovery path.
-        engine
+        let count = engine
             .file_open(root.join(index.scene))
             .context(Failure(Reason::SceneOpen))?;
-        Some(root)
+        (Some(root), count)
     } else {
-        engine
+        let count = engine
             .file_open_copy(input)
             .context(Failure(Reason::SceneOpen))?;
-        None
+        (None, count)
     };
     bundle
         .recheck(engine, root.as_deref())
         .map_err(anyhow::Error::msg)
-        .context(Failure(Reason::SceneIneligible))
+        .context(Failure(Reason::SceneIneligible))?;
+    Ok(count)
 }
 
 #[cfg(test)]

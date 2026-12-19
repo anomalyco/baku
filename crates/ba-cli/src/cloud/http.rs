@@ -318,7 +318,8 @@ fn decode(response: Response<Body>) -> Result<(u16, Value)> {
         "incomplete or paginated provider response"
     );
     match status {
-        404 | 409 => return Ok((status, Value::Null)),
+        // Expose only the status. Error bodies may include the full invite.
+        400 | 403 | 404 | 409 | 422 => return Ok((status, Value::Null)),
         200..=299 => {}
         _ => bail!("provider rejected the request"),
     }
@@ -520,14 +521,14 @@ mod tests {
             decode(response(201, r#"{"id":"abc"}"#)).unwrap().1["id"],
             "abc"
         );
-        for status in [204, 404, 409] {
+        for status in [204, 400, 403, 404, 409, 422] {
             let data = if status == 204 { "" } else { "private-marker" };
             assert_eq!(
                 decode(response(status, data)).unwrap(),
                 (status, Value::Null)
             );
         }
-        for status in [200, 301, 307, 401, 429, 500] {
+        for status in [200, 301, 307, 401, 408, 429, 500] {
             let err = decode(response(status, "private-marker")).unwrap_err();
             assert!(!format!("{err:?}").contains("private-marker"));
         }

@@ -2,7 +2,7 @@
 //! not BlobsProtocol: there is no hash oracle, collection or range API.
 //! The issuer commits to a list of verified leaves, independent of source.
 use crate::{
-    CancellationToken, Hash, Id,
+    Hash, Id,
     endpoint::Network,
     leases::Owner,
     link::{Link, Revoker},
@@ -34,7 +34,7 @@ use tokio::{
 const ALPN: &[u8] = b"baku/seed/1";
 const DOMAIN: &[u8] = b"baku/swarm-grant/v1\0";
 const TTL: u64 = 180;
-const FETCH: Duration = Duration::from_secs(5);
+const FETCH: Duration = Duration::from_secs(30);
 type Selection = (u32, u32, u32);
 
 fn now() -> Result<u64> {
@@ -216,7 +216,7 @@ struct Active {
     signature: [u8; 64],
     deadline: Instant,
     home: Connection,
-    cancel: CancellationToken,
+    fence: crate::link::Fence,
     // Only publish leaves verified during this offer. Unlisted keys never
     // reach the store, even for a valid member with a genuine signature.
     ready: Mutex<BTreeMap<Hash, Chunk>>,
@@ -226,16 +226,18 @@ struct Active {
 
 impl Active {
     fn live(&self) -> bool {
-        !self.cancel.is_cancelled()
+        !self.fence.cancel.is_cancelled()
             && self.home.close_reason().is_none()
             && Instant::now() < self.deadline
-            && self.grant.remaining().is_ok()
+            && Instant::now() < self.fence.deadline()
     }
     async fn stopped(&self) {
-        tokio::select! {
-            _=self.cancel.cancelled()=>(),
-            _=self.home.closed()=>(),
-            _=tokio::time::sleep_until(self.deadline)=>(),
+        while self.live() {
+            tokio::select! {
+                _=self.fence.cancel.cancelled()=>break,
+                _=self.home.closed()=>break,
+                _=tokio::time::sleep_until(self.deadline.min(self.fence.deadline()))=>(),
+            }
         }
     }
     fn permits(&self, id: EndpointId) -> bool {
@@ -440,13 +442,20 @@ impl Service {
                 *slot = i;
             }
         }
+        // Never admit a stale signature. After installation the same
+        // authenticated home may keep *this* run live through staging only.
+        // Even continuous renewals cannot extend the offer's size ceiling.
+        let fence = link.fence(run)?;
+        fence.install(grant.remaining()?);
+        let bytes = chunks.iter().map(|c| u64::from(c.len)).sum();
         let active = Arc::new(Active {
             local,
-            deadline: Instant::now() + grant.remaining()?,
+            deadline: Instant::now()
+                + Duration::from_millis(crate::transfer::staging_ms(bytes).into()),
             grant,
             signature,
             home: link.conn.clone(),
-            cancel: link.fence(run)?,
+            fence,
             ready: Default::default(),
             published: Notify::new(),
             primary,
@@ -458,9 +467,9 @@ impl Service {
             active,
             links: Default::default(),
             failed: Default::default(),
-            // Preserve most of the 120s staging grace for Home even if a
-            // peer trickles many small leaves just under each deadline.
-            wait_left: Duration::from_secs(30),
+            // Only failed probes spend this allowance. Charging successful
+            // transfers here silently turned a slow swarm into N home copies.
+            wait_left: FETCH,
         })
     }
 }
@@ -474,7 +483,7 @@ pub(crate) struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.active.cancel.cancel();
+        self.active.fence.cancel.cancel();
     }
 }
 
@@ -545,7 +554,7 @@ impl Session {
             {
                 c.clone()
             } else {
-                let c = ep.connect(addr, ALPN).await?;
+                let c = timeout(crate::link::HELLO, ep.connect(addr, ALPN)).await??;
                 ensure!(c.remote_id() == peer && c.alpn() == ALPN, "wrong seeder");
                 self.links.insert(peer, c.clone());
                 c
@@ -567,7 +576,6 @@ impl Session {
             _=self.active.stopped()=>return None,
             result=timeout(budget.min(self.wait_left),attempt)=>result,
         };
-        self.wait_left = self.wait_left.saturating_sub(start.elapsed());
         match result {
             Ok(Ok(bytes)) => {
                 self.failed.remove(&peer);
@@ -582,6 +590,7 @@ impl Session {
             }
             Ok(Err(e)) if !primary && e.is::<fsm::AtBlobHeaderNextError>() => None,
             failure => {
+                self.wait_left = self.wait_left.saturating_sub(start.elapsed());
                 // Quarantine a bad Bao proof or a stall immediately. A
                 // transient disconnect gets one new dial on a later leaf.
                 let count = self.failed.entry(peer).or_default();
@@ -699,7 +708,11 @@ mod tests {
             signature,
             home: server.clone(),
             deadline: Instant::now() + FETCH,
-            cancel: CancellationToken::new(),
+            fence: {
+                let fence = crate::link::Fence::default();
+                fence.install(FETCH);
+                fence
+            },
             ready: Default::default(),
             published: Notify::new(),
             primary: BTreeMap::from([(public.blake3, 0)]),
@@ -728,7 +741,7 @@ mod tests {
             (signature, public, false),
         ] {
             if !ok && chunk == public && token == signature {
-                active.cancel.cancel();
+                active.fence.cancel.cancel();
                 assert!(!active.permits(client.remote_id()));
             }
             let send = async {
@@ -769,7 +782,11 @@ mod tests {
                 },
                 home: home.clone(),
                 deadline: Instant::now() + FETCH,
-                cancel: CancellationToken::new(),
+                fence: {
+                    let fence = crate::link::Fence::default();
+                    fence.install(FETCH);
+                    fence
+                },
                 signature: [n; 64],
                 ready: Default::default(),
                 published: Notify::new(),

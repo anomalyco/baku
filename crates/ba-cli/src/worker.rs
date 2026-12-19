@@ -424,7 +424,7 @@ fn join(globals: &Globals, pipe: bool) -> Result<i32, CliError> {
 fn host(globals: &Globals, session: &str, worker: &str) -> Result<i32, CliError> {
     // Said once, here, at the grant: this is what the operator is authorizing.
     eprintln!(
-        "[ba] granting '{session}' render access to worker {worker} shares that session's whole exact copy with that machine, including linked libraries and assets authorized by BAKU_FARM_ASSET_ROOT, packed media, embedded texts, unused datablocks and source-path strings. This named render grant survives session shutdown until unhost or revoke. Grant only machines you control, and keep separate sessions for separate trust groups."
+        "[ba] granting '{session}' render access to worker {worker} shares that session's whole exact copy with that machine, including linked libraries and assets under BAKU_FARM_ASSET_ROOT or the detected shot project, packed media, embedded texts, unused datablocks and source-path strings. This named render grant survives session shutdown until unhost or revoke. Grant only machines you control, and keep separate sessions for separate trust groups."
     );
     let admin = Admin::locate(globals)?;
     let output = admin.capture_ok(&["host", session, worker], "ba-daemon --farm-admin host")?;

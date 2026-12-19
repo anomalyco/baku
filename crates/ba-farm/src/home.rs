@@ -634,6 +634,8 @@ impl Home {
         .await?;
         let mut traffic = Traffic {
             relay_bytes: o.relay.clone(),
+            #[cfg(feature = "test-hooks")]
+            uplink: self.0.uplink.lock().unwrap().clone(),
             ..Default::default()
         };
         let budget = Duration::from_millis(crate::transfer::staging_ms(bundle.manifest.len).into());
@@ -790,9 +792,10 @@ impl Home {
     /// Recheck authorization at each handoff, including a fetch queued
     /// before a revoke or epoch change.
     fn input<'a>(&self, o: &'a Offer, kind: Kind, index: u32) -> Result<&'a [u8]> {
-        self.authorize(&self.lock(), o)?;
-        match kind {
-            Kind::Manifest if index == 0 => Ok(&o.bundle.descriptor),
+        let mut state = self.lock();
+        self.authorize(&state, o)?;
+        let data = match kind {
+            Kind::Manifest if index == 0 => Ok(o.bundle.descriptor.as_slice()),
             Kind::Input if o.bundle.view.is_some() => o
                 .bundle
                 .view
@@ -804,7 +807,11 @@ impl Home {
                 .manifest
                 .validated_chunk(index, o.bundle.scene.as_ref().as_ref()),
             _ => bail!("invalid offer input"),
-        }
+        }?;
+        // Charge at the authorized handoff even if the worker disappears
+        // before Prepared. All transports use this same accounting boundary.
+        state.runs.get_mut(&o.scope.run).context("closed")?.input += data.len() as u64;
+        Ok(data)
     }
 
     fn prepared(&self, o: &Offer, input: u64, misses: u64, peers: u64) -> Result<()> {
@@ -875,12 +882,6 @@ impl Home {
                     traffic
                         .send_window(link, o.scope, kind, seq, &indices, |index| {
                             let data = self.input(o, kind, index)?;
-                            // Charge submitted bulk payload even if the peer vanishes before Prepared.
-                            self.lock()
-                                .runs
-                                .get_mut(&o.scope.run)
-                                .context("closed")?
-                                .input += data.len() as u64;
                             if kind == Kind::Input {
                                 misses += data.len() as u64;
                             }

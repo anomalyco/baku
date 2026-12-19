@@ -399,6 +399,8 @@ pub(crate) struct Shared {
     upgrading: Box<dyn Fn() -> bool + Send + Sync>,
     #[cfg(feature = "test-hooks")]
     pub clock: Option<Mutex<Instant>>,
+    #[cfg(feature = "test-hooks")]
+    pub uplink: Mutex<Option<crate::home::testing::Uplink>>,
 }
 
 #[derive(Clone)]
@@ -446,6 +448,8 @@ impl Home {
             upgrading: Box::new(|| false),
             #[cfg(feature = "test-hooks")]
             clock: None,
+            #[cfg(feature = "test-hooks")]
+            uplink: Mutex::default(),
         })))
     }
 

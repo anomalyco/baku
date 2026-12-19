@@ -1219,77 +1219,135 @@ impl ba_farm::iroh::protocol::ProtocolHandler for CorruptPeer {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_stripes_conserve_payload_and_single_lane_skips_swarm() -> Result<()> {
     for (n, corrupt) in [(1, false), (4, false), (2, true)] {
-        let bad = Arc::new(AtomicUsize::new(0));
-        let rig = Rig::new().await?;
-        let mut clients = vec![];
-        let mut routers = vec![];
-        for i in 0..n {
-            let (worker, lane, ticket) = rig.prepare(&format!("seed{i}"), CPU).await?;
-            let mut router = worker.seed_router();
-            if corrupt {
-                router = router.accept(b"baku/seed/1", CorruptPeer(bad.clone()));
-            }
-            routers.push(router.spawn());
-            let session = worker.connect(Some(&ticket.encode())).await?;
-            let peer = worker.clone();
-            let task = tokio::spawn(async move { peer.serve(session).await });
-            clients.push(Client { worker, lane, task });
+        cold_stripes(n, corrupt, false).await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "512 MiB over one throttled home uplink; uses ~6 GiB of temporary storage"]
+async fn slow_home_six_workers() -> Result<()> {
+    cold_stripes(6, false, true).await
+}
+
+async fn cold_stripes(n: usize, corrupt: bool, large: bool) -> Result<()> {
+    let bad = Arc::new(AtomicUsize::new(0));
+    let rig = Rig::new().await?;
+    let mut clients = vec![];
+    let mut routers = vec![];
+    for i in 0..n {
+        let (worker, lane, ticket) = rig.prepare(&format!("seed{i}"), CPU).await?;
+        let mut router = worker.seed_router();
+        if corrupt {
+            router = router.accept(b"baku/seed/1", CorruptPeer(bad.clone()));
         }
-        wait(|| {
-            rig.home.snapshot()["workers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|p| p["id"] != "home" && p["state"] == "idle")
-                .count()
-                == n
-        })
-        .await?;
-        let mut data = scene();
+        routers.push(router.spawn());
+        let session = worker.connect(Some(&ticket.encode())).await?;
+        let peer = worker.clone();
+        let task = tokio::spawn(async move { peer.serve(session).await });
+        clients.push(Client { worker, lane, task });
+    }
+    wait(|| {
+        rig.home.snapshot()["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["id"] != "home" && p["state"] == "idle")
+            .count()
+            == n
+    })
+    .await?;
+    let mut data = scene();
+    if large {
+        #[cfg(feature = "test-hooks")]
+        ba_farm::home::testing::throttle(&rig.home, 5 << 20);
+        data.resize(512 << 20, 0);
+        for (i, leaf) in data.chunks_mut(1 << 20).enumerate() {
+            leaf[16..24].copy_from_slice(&(i as u64).to_le_bytes());
+        }
+    } else {
         for i in 0u8..8 {
             data.extend(std::iter::repeat_n(i, 32 << 10));
         }
-        let manifest = ba_farm::manifest::Manifest::from_bytes(&data, spec().recipe)?;
-        let descriptors = manifest.encode()?.len() as u64 * n as u64;
-        let run = rig
-            .home
-            .start(spec(), GENERATION, data)?
-            .context("no peers")?;
-        // Give the real workers the whole staging interval without racing
-        // a local lane that can otherwise drain this tiny fixture alone.
-        wait(|| {
-            clients
-                .iter()
-                .all(|c| c.worker.snapshot()["workers"][0]["input_bytes_sent"] != 0)
-        })
-        .await?;
-        finish(run).await?;
-        let job = &rig.home.snapshot()["jobs"][0];
-        assert_eq!(job["cache_hit_bytes"], 0);
-        if corrupt {
-            assert!(bad.load(SeqCst) > 0);
-            assert_eq!(job["peer_bytes_transferred"], 0);
-            assert_eq!(
-                job["home_bytes_sent"],
-                manifest.len * n as u64 + descriptors
-            );
-        } else {
-            assert_eq!(
-                job["peer_bytes_transferred"],
-                (n as u64 - 1) * manifest.len,
-                "{job}"
-            );
-            assert_eq!(job["home_bytes_sent"], manifest.len + descriptors);
-        }
-        assert_eq!(job["retries"], 0);
-        for client in clients {
-            client.stop().await?;
-        }
-        for router in routers {
-            router.shutdown().await?;
-        }
-        rig.server.shutdown().await?;
     }
+    let manifest = ba_farm::manifest::Manifest::from_bytes(&data, spec().recipe)?;
+    let descriptors = manifest.encode()?.len() as u64 * n as u64;
+    let mut run = rig
+        .home
+        .start(spec(), GENERATION, data)?
+        .context("no peers")?;
+    if large {
+        // Home already owns ordinal zero. Commit it before waiting on
+        // staging, just as the live render actor does, or its lease expires.
+        let Event::Render { attempt, unit } = run.next().await? else {
+            anyhow::bail!("missing first home frame")
+        };
+        run.rendered(attempt, unit, pixels(unit.ordinal), 10_000)
+            .await?;
+    }
+    // Give the real workers the whole staging interval without racing
+    // a local lane that can otherwise drain this tiny fixture alone.
+    let started = tokio::time::Instant::now();
+    timeout(
+        if large {
+            Duration::from_secs(360)
+        } else {
+            WAIT
+        },
+        async {
+            while clients
+                .iter()
+                .any(|c| c.worker.snapshot()["workers"][0]["input_bytes_sent"] == 0)
+            {
+                ensure!(
+                    clients.iter().all(|c| !c.task.is_finished()),
+                    "worker disconnected"
+                );
+                sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        },
+    )
+    .await??;
+    if large {
+        assert!(started.elapsed() >= Duration::from_secs(100));
+    }
+    finish(run).await?;
+    let job = &rig.home.snapshot()["jobs"][0];
+    assert_eq!(job["cache_hit_bytes"], 0);
+    if large {
+        eprintln!(
+            "staged {:?}: home={} peer={} descriptors={descriptors}",
+            started.elapsed(),
+            job["home_bytes_sent"],
+            job["peer_bytes_transferred"]
+        );
+        assert!(clients.iter().all(|c| !c.task.is_finished()));
+    }
+    if corrupt {
+        assert!(bad.load(SeqCst) > 0);
+        assert_eq!(job["peer_bytes_transferred"], 0);
+        assert_eq!(
+            job["home_bytes_sent"],
+            manifest.len * n as u64 + descriptors
+        );
+    } else {
+        assert_eq!(
+            job["peer_bytes_transferred"],
+            (n as u64 - 1) * manifest.len,
+            "{job}"
+        );
+        assert_eq!(job["home_bytes_sent"], manifest.len + descriptors);
+    }
+    assert_eq!(job["retries"], 0);
+    for client in clients {
+        client.stop().await?;
+    }
+    for router in routers {
+        router.shutdown().await?;
+    }
+    rig.server.shutdown().await?;
     Ok(())
 }
 

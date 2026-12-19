@@ -228,6 +228,40 @@ fn cpu_child_enforces_containment_pixel_parity_and_export_policy() {
     );
     let error = render_export::seal(&engine, root.path()).unwrap_err();
     assert_eq!(error, render_export::ASSET_OUTSIDE_ROOT);
+
+    let project = root.path().canonicalize().unwrap().join("film");
+    let shot = project.join("shots/s11/shot.blend");
+    fs::create_dir_all(shot.parent().unwrap()).unwrap();
+    fs::create_dir(project.join("assets")).unwrap();
+    let texture = project.join("assets/tex.png");
+    fs::copy(root.path().join("outside.png"), &texture).unwrap();
+    engine.file_save(&shot, false, false).unwrap();
+    edit(
+        "script.run",
+        json!({"code":r#"
+        const image=D.images.get('outside.png');
+        image.use_fake_user=true;
+        image.filepath='//../../assets/tex.png';
+    "#}),
+    );
+    let bytes = render_export::seal(&engine, root.path()).unwrap();
+    let index = ba_protocol::farm::linked::Index::parse(&bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(index.scene, "shots/s11/shot.blend");
+    assert_eq!(index.files.len(), 1);
+    assert_eq!(index.files[0].0, "assets/tex.png");
+    let tex = fs::read(texture).unwrap();
+    assert_eq!(&bytes[index.scene_len..][..tex.len()], tex);
+    edit(
+        "script.run",
+        json!({"code":"D.images.get('outside.png').filepath='//../../../outside.png';"}),
+    );
+    assert_eq!(
+        render_export::seal(&engine, root.path()).unwrap_err(),
+        render_export::ASSET_OUTSIDE_ROOT
+    );
+
     sealed_fluid_take_seeks_out_of_order_and_restores_proxies(&engine);
 }
 
@@ -410,6 +444,38 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
     const v=D.volumes.new("Mist"); s.collection.objects.link(D.objects.new("Smoke",v));
     v.filepath="//take/smoke_0001.vdb"; v.is_sequence=true;
     v.frame_start=1; v.frame_duration=4; v.frame_offset=0;
+    "#,
+    );
+    // A studio shot can use both keyed samples and volumes in a shared
+    // sibling cache. The same parent traversal above the project is invalid.
+    let shot = root.join("shots/s15/shot.blend");
+    fs::create_dir_all(shot.parent().unwrap()).unwrap();
+    fs::create_dir(root.join("edit")).unwrap();
+    fs::write(root.join("edit/project.json"), b"{}").unwrap();
+    fs::rename(&cache, root.join("caches")).unwrap();
+    engine.file_save(&shot, false, false).unwrap();
+    script(
+        r#"
+        D.objects['Water']["baku_fluid_sequence_dir"]="//../../caches";
+        D.volumes['Mist'].filepath="//../../caches/smoke_0001.vdb";
+        C.scene.render.use_persistent_data=true;
+    "#,
+    );
+    let sibling = Bundle::capture(engine, &root, &[1, 2], true)
+        .unwrap()
+        .unwrap();
+    sibling.bind(engine, 2, &root).unwrap().finish().unwrap();
+    assert_eq!(script("return C.scene.render.use_persistent_data;"), true);
+    script(r#"D.objects['Water']["baku_fluid_sequence_dir"]="//../../../outside";"#);
+    assert_eq!(
+        Bundle::capture(engine, &root, &[1], true).err(),
+        Some(render_export::ASSET_OUTSIDE_ROOT)
+    );
+    fs::rename(root.join("caches"), &cache).unwrap();
+    script(
+        r#"
+        D.objects['Water']["baku_fluid_sequence_dir"]="//take";
+        D.volumes['Mist'].filepath="//take/smoke_0001.vdb";
     "#,
     );
     engine

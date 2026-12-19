@@ -37,6 +37,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub mod fluids;
 mod linked;
+pub(crate) use linked::project_root;
 pub use linked::resolve as resolve_linked;
 
 /// Biggest exact copy the broker accepts. A larger scene keeps the ordinary
@@ -53,9 +54,8 @@ fn export_size(len: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// A dependency lives outside every authorized input root. For the home this
-/// is the default for every external file: a root is never inferred from a
-/// scene path.
+/// A dependency lives outside the explicit grant or recognized shot project.
+/// A dependency path itself can never select or widen the boundary.
 pub const ASSET_OUTSIDE_ROOT: &str = "asset_outside_root";
 /// Scene state that cannot be reproduced from the exact copy.
 pub const LOCAL_ONLY: &str = "local_only";

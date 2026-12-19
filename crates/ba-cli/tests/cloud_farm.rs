@@ -432,6 +432,38 @@ fn cold_warm_and_midlease_loss() -> Result<()> {
 
 #[test]
 #[ignore = "real ba workers and provider HTTP loopback"]
+fn only_definitive_create_refusals_void_the_reservation() -> Result<()> {
+    let t = Trial::new(Api::Runpod)?;
+    for code in [400, 403, 404, 409, 422] {
+        t.server.create_status(code)?;
+        let reply = t.up("5m", false)?;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("provider refused create (HTTP {code})"))
+        );
+        let status = t.status()?;
+        assert_eq!(status["instances"], json!([]));
+        assert_eq!(status["spent_micro"], 0);
+    }
+    let remove = ["farm", "provider", "rm", "lab"];
+    t.ok(&remove)?;
+    for code in [408, 500] {
+        let t = Trial::new(Api::Runpod)?;
+        t.server.create_status(code)?;
+        t.up("5m", false)?;
+        let status = t.status()?;
+        let row = &status["instances"][0];
+        assert_eq!(row["retiring"], true);
+        assert!(row["reserved_micro"].as_u64().unwrap() > 0);
+        t.invoke(&remove, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "real ba workers and provider HTTP loopback"]
 fn provider_contracts_and_lost_creates() -> Result<()> {
     for api in Api::ALL {
         eprintln!("testing {}", api.name());

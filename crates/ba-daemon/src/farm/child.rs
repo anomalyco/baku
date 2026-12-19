@@ -12,7 +12,6 @@
 //! backend or oversized frame is an error; the parent discards the scratch.
 
 use anyhow::{Context, Result, anyhow, bail};
-use ba_commands::blend_digest;
 use ba_commands::handlers::render::{
     activate_cycles_device, enabled_cycles_devices, render_farm_unit, retry_cold_metal,
 };
@@ -289,8 +288,7 @@ pub(super) fn serve() -> Result<()> {
     if task.recipe.device == Device::Cpu {
         #[cfg(target_os = "linux")]
         {
-            // Include the verified input mapping, loaded scene and exact
-            // re-save in addition to the fixed render working set.
+            // Bound the sealed mapping, loaded scene and render working set.
             let bytes = std::fs::metadata(prepared.input())?.len();
             let address_space = ba_farm::sandbox::render_memory_limit(bytes);
             let limit = libc::rlimit {
@@ -304,14 +302,14 @@ pub(super) fn serve() -> Result<()> {
         }
     }
 
-    let expected_digest = if task.probe {
+    let input = if task.probe {
         let reference = Task::probe(task.recipe.device);
         if task.recipe != reference.recipe || task.unit != reference.unit {
             bail!("invalid reference probe");
         }
         None
     } else {
-        Some(input_digest(prepared.input()).context(Failure(Reason::SceneInput))?)
+        Some(input_bundle(prepared.input()).context(Failure(Reason::SceneInput))?)
     };
 
     let gpu = !matches!(task.recipe.device, Device::Cpu);
@@ -322,8 +320,7 @@ pub(super) fn serve() -> Result<()> {
             error
         }
     };
-    // Like the local GPU replica, defer viewport evaluation on load. It can
-    // otherwise rewrite Scene.customdata_mask before the exact reload check.
+    // Like the local GPU replica, defer viewport evaluation on load.
     let engine = if cfg!(target_os = "linux") && gpu {
         BlenderEngine::init_render_worker()
     } else {
@@ -334,12 +331,10 @@ pub(super) fn serve() -> Result<()> {
 
     // Baku always compiles auto-run off, but verify what this library reports
     // before opening a file: a mismatched build must not run scene scripts.
-    require_autorun_disabled()?;
-
-    if let Some(digest) = &expected_digest {
-        super::linked::open(&engine, &digest.0, prepared.input())?;
-        verify_reload(&engine, prepared.input(), digest)?;
+    if let Some(bundle) = &input {
+        open_scene(&engine, bundle, prepared.input())?;
     } else {
+        require_autorun_disabled()?;
         // The bundled factory document has a camera and geometry. No peer
         // data is opened on this branch and both RNA keys are fixed.
         engine.rna_set_str("scene.render.engine", "CYCLES")?;
@@ -351,9 +346,9 @@ pub(super) fn serve() -> Result<()> {
 
     #[cfg(target_os = "macos")]
     let started = super::timestamp_us();
-    let bound = expected_digest
+    let bound = input
         .as_ref()
-        .map(|(bundle, _)| bundle.bind(&engine, task.unit.frame, prepared.scratch()))
+        .map(|bundle| bundle.bind(&engine, task.unit.frame, prepared.scratch()))
         .transpose()
         .context(Failure(Reason::FrameAssets))?;
     let frame = task
@@ -452,14 +447,12 @@ mod metal {
                 if let Some((recipe, _)) = &sealed {
                     ensure!(*recipe == task.recipe, "the recipe changed");
                 } else {
-                    let digest =
-                        input_digest(prepared.input()).context(Failure(Reason::SceneInput))?;
-                    super::super::linked::open(engine, &digest.0, prepared.input())?;
-                    require_autorun_disabled()?;
-                    verify_reload(engine, prepared.input(), &digest)?;
+                    let bundle =
+                        input_bundle(prepared.input()).context(Failure(Reason::SceneInput))?;
+                    open_scene(engine, &bundle, prepared.input())?;
                     ensure_backend(engine, task.recipe)
                         .context(Failure(Reason::DeviceActivation))?;
-                    sealed = Some((task.recipe, digest.0));
+                    sealed = Some((task.recipe, bundle));
                 }
                 fs::remove_dir_all(prepared.scratch())?;
                 fs::create_dir(prepared.scratch())?;
@@ -527,32 +520,34 @@ fn validate_task(task: &Task) -> Result<[u32; 2]> {
     Ok(dimensions)
 }
 
-fn input_digest(input: &std::path::Path) -> Result<(Bundle, u64)> {
+fn input_bundle(input: &std::path::Path) -> Result<Bundle> {
     let file = std::fs::File::open(input)?;
     // SAFETY: the launcher has sealed this private read-only input for the
     // lifetime of the child; no writer or peer-supplied path is exposed.
     let bytes = unsafe { memmap2::Mmap::map(&file)? };
-    let bundle = Bundle::parse(bytes)?;
-    let digest = blend_digest::digest_blend(bundle.blend(), &[])
-        .map_err(anyhow::Error::msg)?
-        .global;
-    Ok((bundle, digest))
+    Bundle::parse(bytes)
 }
 
-fn verify_reload(
-    engine: &BlenderEngine,
-    input: &std::path::Path,
-    (bundle, expected): &(Bundle, u64),
-) -> Result<()> {
-    let saved = engine
-        .file_save_exact_against(input, bundle.blend())
-        .context(Failure(Reason::SceneSave))?;
-    let digest = blend_digest::digest_exact(&saved, &[], false)
-        .map_err(anyhow::Error::msg)
-        .context(Failure(Reason::SceneDigest))?;
-    if digest.global != *expected {
-        bail!(Failure(Reason::ReloadMismatch));
+fn open_scene(engine: &BlenderEngine, bundle: &Bundle, path: &std::path::Path) -> Result<()> {
+    require_autorun_disabled()?;
+    let objects = super::linked::open(engine, bundle, path)?;
+    verify_reload(engine, objects).context(Failure(Reason::SceneOpen))
+}
+
+// The spool is already dual-hash verified and linked::open rechecks the
+// complete dependency set inside containment. Check the actual live scene,
+// not a second serialization of Blender's evaluated runtime state.
+fn verify_reload(engine: &BlenderEngine, objects: i32) -> Result<()> {
+    require_autorun_disabled()?;
+    anyhow::ensure!(objects > 0, "empty scene");
+    for key in ["scene.name", "scene.camera.name", "scene.camera.data.name"] {
+        let name: String = serde_json::from_str(&engine.rna_get_json(key)?)?;
+        anyhow::ensure!(!name.is_empty(), "missing scene or camera");
     }
+    anyhow::ensure!(
+        engine.rna_get_json("scene.camera.type")? == "\"CAMERA\"",
+        "invalid camera"
+    );
     Ok(())
 }
 
@@ -574,7 +569,8 @@ fn exact_ik_rig_reload_preserves_authored_pose() {
                     &mut ba_protocol::BaConfig::default(),
                     &ba_spec::SpecRegistry::load_all(),
                 )
-                .unwrap();
+                .unwrap()["result"]
+                .clone()
         };
         run(
             &mut state,
@@ -582,29 +578,37 @@ fn exact_ik_rig_reload_preserves_authored_pose() {
             const arm=D.armatures.new("Skeleton"), rig=D.objects.new("Rig",arm);
             const goal=D.objects.new("Goal",null);
             C.scene.collection.objects.link(rig); C.scene.collection.objects.link(goal);
+            const cam=D.objects.new("Camera",D.cameras.new("Camera"));
+            C.scene.collection.objects.link(cam); C.scene.camera=cam;
             goal.location=[0.4,0.7,0.2];
             C.view_layer.objects.active=rig; rig.select_set(true);
             await bpy.ops.object.mode_set({mode:"EDIT"},{object:rig});
             const bone=arm.edit_bones.new("Joint"); bone.tail=[0,0,1];
             await bpy.ops.object.mode_set({mode:"OBJECT"},{object:rig});
             const joint=rig.pose.bones.get("Joint");
+            joint.location=[0.25,0,0];
             const ik=joint.constraints.new("IK"); ik.target=goal; ik.chain_count=1;
             C.view_layer.update();
         "#,
         );
+        let pose = r#"
+            const joint=D.objects.get("Rig").pose.bones.get("Joint");
+            const ik=joint.constraints[0];
+            return [joint.location[0],ik.type,ik.target.name,ik.chain_count];
+        "#;
+        let authored = run(&mut state, pose);
+        assert_eq!(authored, serde_json::json!([0.25, "IK", "Goal", 1]));
         engine.file_save_exact(&path).unwrap();
-        let digest = input_digest(&path).unwrap();
-        engine.file_open_copy(&path).unwrap();
-        verify_reload(engine, &path, &digest).unwrap();
+        let count = engine.file_open_copy(&path).unwrap();
+        verify_reload(engine, count).unwrap();
+        assert_eq!(run(&mut state, pose), authored);
         run(
             &mut state,
             r#"D.objects.get("Rig").pose.bones.get("Joint").location=[0.125,0,0];"#,
         );
-        let error = verify_reload(engine, &path, &digest).unwrap_err();
-        assert_eq!(
-            error.downcast::<Failure>().unwrap().0,
-            Reason::ReloadMismatch
-        );
+        assert_ne!(run(&mut state, pose), authored);
+        run(&mut state, "C.scene.camera=null;");
+        assert!(verify_reload(engine, count).is_err());
         engine.file_reset(64, 64, 1, 24).unwrap();
     });
 }

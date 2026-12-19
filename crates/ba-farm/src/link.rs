@@ -10,11 +10,14 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
-    time::{MissedTickBehavior, interval, timeout},
+    time::{Instant, MissedTickBehavior, interval, timeout},
 };
 
 pub const HELLO: Duration = Duration::from_secs(5);
@@ -43,7 +46,39 @@ pub(crate) struct Link {
     _tasks: JoinSet<()>,
     // The reader can fence an in-flight peer transfer even while the
     // consumer is blocked on disk, a render or another QUIC stream.
-    swarm: std::sync::Arc<std::sync::Mutex<(Id, crate::CancellationToken)>>,
+    swarm: Arc<Mutex<Fence>>,
+}
+
+// One authenticated control stream per epoch. Only the home can renew
+// an installed grant; neither bulk traffic nor a seeder can extend it.
+#[derive(Clone, Default)]
+pub(crate) struct Fence {
+    run: Id,
+    pub cancel: crate::CancellationToken,
+    expiry: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Fence {
+    pub fn install(&self, remaining: Duration) {
+        *self.expiry.lock().unwrap() = Some(Instant::now() + remaining);
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.expiry.lock().unwrap().unwrap_or_else(Instant::now)
+    }
+
+    fn heartbeat(&self, active: &[Id]) {
+        if active != [self.run] || self.cancel.is_cancelled() {
+            return;
+        }
+        let now = Instant::now();
+        let mut expiry = self.expiry.lock().unwrap();
+        if let Some(until) = expiry.as_mut()
+            && now < *until
+        {
+            *until = (*until).max(now + BEAT * 5);
+        }
+    }
 }
 
 impl Hello {
@@ -80,30 +115,31 @@ impl Hello {
         let (tx, mut queue) = mpsc::channel::<Outbound>(8);
         let (deliver, rx) = mpsc::channel(8);
         let mut tasks = JoinSet::new();
-        let swarm = std::sync::Arc::new(std::sync::Mutex::new((
-            [0; 16],
-            crate::CancellationToken::new(),
-        )));
+        let swarm = Arc::new(Mutex::new(Fence::default()));
         let fence = swarm.clone();
         let replies = tx.clone();
         let closing = conn.clone();
         tasks.spawn(async move {
-            while let Ok(Ok((seq, msg))) = timeout(BEAT * 3, reader.recv(&mut recv)).await {
+            while let Ok(Ok((seq, msg))) = timeout(BEAT * 5, reader.recv(&mut recv)).await {
                 match &msg {
+                    Message::Ping { active, .. } => fence.lock().unwrap().heartbeat(active),
                     Message::Swarm { run, .. } => {
                         let mut token = fence.lock().unwrap();
-                        token.1.cancel();
-                        *token = (*run, crate::CancellationToken::new());
+                        token.cancel.cancel();
+                        *token = Fence {
+                            run: *run,
+                            ..Fence::default()
+                        };
                     }
                     Message::RevokeSwarm { run } => {
                         let token = fence.lock().unwrap();
-                        if token.0 == *run {
-                            token.1.cancel();
+                        if token.run == *run {
+                            token.cancel.cancel();
                         }
                         continue;
                     }
                     Message::Release { .. } | Message::Cancel { .. } => {
-                        fence.lock().unwrap().1.cancel()
+                        fence.lock().unwrap().cancel.cancel()
                     }
                     _ => {}
                 }
@@ -137,15 +173,22 @@ impl Hello {
         });
         let closing = conn.clone();
         tasks.spawn(async move {
+            let mut seeding = None;
             let mut heartbeat = interval(BEAT);
             heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
             heartbeat.tick().await;
             loop {
                 let (msg,ack) = tokio::select! {
                     item = queue.recv() => match item { Some(item)=>item, None=>break },
-                    _ = heartbeat.tick() => (Message::Ping {nonce:u64::from_be_bytes(random()),active:Vec::<Id>::new()},None)
+                    _ = heartbeat.tick() => (Message::Ping {nonce:u64::from_be_bytes(random()),active:seeding.into_iter().collect()},None)
                 };
-                let Ok(Ok(seq)) = timeout(BEAT, writer.send(&mut send,&msg)).await else { break; };
+                match &msg {
+                    Message::Swarm { run, .. } => seeding = Some(*run),
+                    Message::RevokeSwarm { run } if seeding == Some(*run) => seeding = None,
+                    Message::Release { .. } | Message::Cancel { .. } => seeding = None,
+                    _ => {}
+                }
+                let Ok(Ok(seq)) = timeout(BEAT * 3, writer.send(&mut send,&msg)).await else { break; };
                 if let Some(ack) = ack {let _ = ack.send(seq);}
             }
             if closing.close_reason().is_none() {
@@ -190,9 +233,9 @@ impl Link {
         Ok(Revoker(self.tx.clone(), self.conn.clone(), run))
     }
 
-    pub fn fence(&self, run: Id) -> Result<crate::CancellationToken> {
-        let (outer, token) = self.swarm.lock().unwrap().clone();
-        ensure!(outer == run, "unfenced grant");
+    pub fn fence(&self, run: Id) -> Result<Fence> {
+        let token = self.swarm.lock().unwrap().clone();
+        ensure!(token.run == run, "unfenced grant");
         Ok(token)
     }
 
@@ -230,7 +273,7 @@ impl Link {
             self.tx.try_send((msg, Some(ack))).is_ok(),
             "control backpressure"
         );
-        Ok(timeout(BEAT * 2, receipt).await??)
+        Ok(timeout(BEAT * 4, receipt).await??)
     }
 
     pub async fn recv(&mut self) -> Result<(u64, Message)> {
@@ -266,9 +309,28 @@ async fn negotiate(conn: &Connection, home: bool) -> Result<()> {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        self.swarm.lock().unwrap().1.cancel();
+        self.swarm.lock().unwrap().cancel.cancel();
         if self.conn.close_reason().is_none() {
             self.conn.close(0u32.into(), b"end");
         }
     }
+}
+
+#[test]
+fn only_matching_home_heartbeats_can_renew_a_live_grant() {
+    let fence = Fence {
+        run: [7; 16],
+        ..Fence::default()
+    };
+    fence.heartbeat(&[fence.run]);
+    assert!(fence.deadline() <= Instant::now());
+    fence.install(BEAT);
+    let initial = fence.deadline();
+    fence.heartbeat(&[[8; 16]]);
+    assert_eq!(fence.deadline(), initial);
+    fence.heartbeat(&[fence.run]);
+    assert!(fence.deadline() > initial);
+    fence.install(Duration::ZERO);
+    fence.heartbeat(&[fence.run]);
+    assert!(fence.deadline() <= Instant::now());
 }

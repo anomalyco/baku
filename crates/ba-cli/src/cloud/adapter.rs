@@ -34,6 +34,11 @@ pub(super) struct Client<'a> {
     pub(super) key: &'a str,
 }
 
+pub(super) enum Creation {
+    Accepted { id: String, observed_live: bool },
+    Refused(u16),
+}
+
 /// A missing response can be a delayed index. A terminal response has
 /// positively identified both the instance and our launch marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -835,18 +840,23 @@ impl Client<'_> {
         quote.rate(&response, preset)
     }
 
-    pub(super) fn create(&self, launch: &Launch<'_>) -> Result<(String, bool)> {
+    pub(super) fn create(&self, launch: &Launch<'_>) -> Result<Creation> {
         self.adapter.check_preset(launch.preset, launch.namespace)?;
         let create = &self.adapter.create;
         let path = route(&create.path, &[("{namespace}", launch.namespace)])?;
         let now = OffsetDateTime::now_utc().unix_timestamp().try_into()?;
         let body = create.body.render(launch, now)?;
         let (code, row) = self.send("POST", &path, Some(&body))?;
-        ensure!(
-            matches!(code, 200..=202),
-            "provider did not confirm creation"
-        );
-        Ok((self.adapter.created(&row, launch)?, create.echo.is_some()))
+        match code {
+            200..=202 => Ok(Creation::Accepted {
+                id: self.adapter.created(&row, launch)?,
+                observed_live: create.echo.is_some(),
+            }),
+            // Only an explicit refusal of this fresh POST is final. A
+            // timeout (including HTTP 408) or malformed success is not.
+            400 | 403 | 404 | 409 | 422 => Ok(Creation::Refused(code)),
+            _ => anyhow::bail!("provider did not confirm creation"),
+        }
     }
 
     pub(super) fn list(&self, namespace: &str, tag: &str) -> Result<Vec<String>> {

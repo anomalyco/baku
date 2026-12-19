@@ -111,6 +111,46 @@ return true;
         "streamed frames differ from the materialized cache"
     );
 
+    // Production playback: a complex scene takes the materialized path,
+    // replacing mesh IDs on each singleton render, including held frames.
+    // Re-enter that path with persistent Cycles data and a second keyed
+    // proxy. Neither proxy may survive as a transient evaluated mesh.
+    call(
+        "script.run",
+        json!({"code":r#"
+        C.scene.render.use_persistent_data=true;
+        const ob=D.objects.new('SplashDetail',D.meshes.new('DetailProxy'));
+        C.scene.collection.objects.link(ob);
+        ob["baku_fluid_sequence_dir"]=params.cache;
+        ob["baku_fluid_layer"]="liquid";
+        ob["baku_fluid_frames"]="[1,3,3,1]";
+        ob.location.x=0.5;
+        ob.keyframe_insert("location", -1, 1);
+        ob.location.x=1;
+        ob.keyframe_insert("location", -1, 4);
+    "#,"params":{"cache":cache}}),
+    );
+    let repeated = dir.path().join("keyed");
+    let report = call(
+        "render.sequence",
+        json!({
+            "frame_start":1, "frame_end":4, "out_dir":repeated,
+            "device":"GPU", "samples":2, "width":96, "height":64
+        }),
+    );
+    assert_eq!(report["frames_rendered"], 4);
+    assert_eq!(report["chunk_size"], 1);
+    assert_eq!(
+        call(
+            "script.run",
+            json!({"code":r#"
+        return [D.objects['Liquid'].data.name,D.objects['SplashDetail'].data.name,D.meshes.length];
+    "#})
+        )["result"],
+        json!(["LiquidProxy", "DetailProxy", 2])
+    );
+    assert_eq!(ba_commands::render_export::fluids::streamed_frames(), 4);
+
     // A real disk-backed solve should publish one lightweight proxy while
     // editing. Saving must produce a portable track, even after a cache move.
     call("session.reset", json!({"width":96,"height":64}));

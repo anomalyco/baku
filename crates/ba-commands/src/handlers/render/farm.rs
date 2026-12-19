@@ -1068,7 +1068,10 @@ pub(crate) fn run_sheet(
 /// replica. CPU Cycles bypasses the replica's author-side input checks.
 fn prepare_export(ctx: &CommandContext<'_>) -> Result<(), CommandError> {
     crate::render_flush::prepare(ctx.engine)?;
-    if !ctx.state.render_replica && std::env::var_os("BAKU_FARM_ASSET_ROOT").is_some() {
+    if !ctx.state.render_replica
+        && (std::env::var_os("BAKU_FARM_FLUID_ROOT").is_some()
+            || crate::render_export::project_root(Path::new(&ctx.engine.file_path())).is_some())
+    {
         let mut inputs = ctx.state.inputs.clone();
         inputs.refresh(ctx.engine)?;
         inputs.verify_render()?;

@@ -43,6 +43,11 @@ impl Network {
             .secret_key(key)
             .transport_config(
                 QuicTransportConfig::builder()
+                    // Keep both NAT bindings and the connection alive while
+                    // the other lanes supply a window or the CAS verifies it.
+                    .keep_alive_interval(crate::link::BEAT)
+                    .default_path_keep_alive_interval(crate::link::BEAT)
+                    .max_idle_timeout(Some(Duration::from_secs(60).try_into()?))
                     .max_concurrent_bidi_streams(16u32.into())
                     .max_concurrent_uni_streams(8u32.into())
                     .stream_receive_window((2u32 << 20u32).into())

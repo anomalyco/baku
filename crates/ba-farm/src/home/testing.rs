@@ -124,13 +124,6 @@ impl Driver {
             scene.extend_from_slice(bytes);
         }
         manifest.verify(&scene)?;
-        // Mirror the production credit path: charge each submitted descriptor and payload once.
-        self.home
-            .lock()
-            .runs
-            .get_mut(&o.scope.run)
-            .context("closed")?
-            .input += (scene.len() + descriptor.len()) as u64;
         self.home.prepared(
             o,
             (scene.len() + descriptor.len()) as u64,
@@ -216,4 +209,33 @@ pub fn projected_leaves(
     }
     manifest.verify(&spool)?;
     Ok((spool, allowed.iter().map(|c| c.blake3).collect()))
+}
+
+/// One serialized uplink shared by every home-to-worker bulk stream.
+#[derive(Clone)]
+pub(crate) struct Uplink {
+    next: std::sync::Arc<std::sync::Mutex<tokio::time::Instant>>,
+    bytes_per_second: u32,
+}
+
+impl Uplink {
+    pub(crate) async fn pace(&self, bytes: usize) {
+        let due = {
+            let mut next = self.next.lock().unwrap();
+            *next = (*next).max(tokio::time::Instant::now())
+                + std::time::Duration::from_secs_f64(
+                    bytes as f64 / f64::from(self.bytes_per_second),
+                );
+            *next
+        };
+        tokio::time::sleep_until(due).await;
+    }
+}
+
+pub fn throttle(home: &Home, bytes_per_second: u32) {
+    assert!(bytes_per_second > 0);
+    *home.0.uplink.lock().unwrap() = Some(Uplink {
+        next: std::sync::Arc::new(std::sync::Mutex::new(tokio::time::Instant::now())),
+        bytes_per_second,
+    });
 }

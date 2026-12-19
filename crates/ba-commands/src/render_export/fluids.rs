@@ -1,6 +1,7 @@
 //! Fluid tracks ride in the same immutable, chunk-verified farm input. The exact
 //! blend is the prefix (Blender stops at ENDB). Only home resolves source paths.
 //! The child materializes one requested sample at a time under its private scratch.
+use super::linked::Root;
 use super::{ASSET_OUTSIDE_ROOT, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
 use crate::handlers::asset::{
     Handles,
@@ -335,15 +336,19 @@ impl Scratch {
 
 struct Writer {
     file: File,
-    root: PathBuf,
+    root: Root,
+    project: ba_edit::Project,
     pos: usize,
     seen: BTreeMap<PathBuf, Span>,
 }
 
 impl Writer {
     fn check(&self, path: &Path) -> Result<()> {
-        let relative = path.strip_prefix(&self.root).context(ASSET_OUTSIDE_ROOT)?;
-        let mut entry = self.root.clone();
+        let relative = path
+            .strip_prefix(&self.root.path)
+            .context(ASSET_OUTSIDE_ROOT)?;
+        ensure!(self.root.permits(relative), ASSET_OUTSIDE_ROOT);
+        let mut entry = self.root.path.clone();
         for part in relative.components() {
             ensure!(
                 matches!(part, std::path::Component::Normal(_)),
@@ -384,35 +389,29 @@ impl Writer {
         let mut files: Vec<_> = std::mem::take(&mut self.seen).into_iter().collect();
         files.sort_unstable_by_key(|(_, span)| span.start);
         for (path, span) in files {
-            self.check(&path)?;
-            let meta = fs::symlink_metadata(&path)?;
-            ensure!(
-                meta.is_file() && meta.len() == span.len() as u64,
-                MISSING_DATA
-            );
-            let mut input = File::open(&path)?;
-            let mut header = [0; 8];
-            input.read_exact(&mut header)?;
-            let supported = match path.extension().and_then(|s| s.to_str()) {
-                Some("bfluid") => header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC),
-                Some("ba_mseq") => matches!(
-                    &header[..4],
-                    b"WT01" | b"TF01" | b"SW01" | b"TC01" | b"SC01"
-                ),
-                Some("scalars") => header.starts_with(b"BSAT"),
-                Some(ext) if ext.eq_ignore_ascii_case("vdb") => header == *b" BDV\0\0\0\0",
-                _ => path.file_name().is_some_and(|f| f == MANIFEST),
-            };
-            ensure!(supported, MISSING_DATA);
-            self.file.write_all(&header)?;
-            ensure!(
-                std::io::copy(
-                    &mut Read::by_ref(&mut input).take(meta.len() - 8),
-                    &mut self.file
-                )? == meta.len() - 8
-                    && input.metadata()?.len() == meta.len(),
-                "fluid sample changed"
-            );
+            let relative = path
+                .strip_prefix(&self.root.path)
+                .context(ASSET_OUTSIDE_ROOT)?;
+            let file = self.project.directory().join(relative);
+            self.project.with_file(&file, span.len() as u64, |input| {
+                ensure!(input.limit() == span.len() as u64, "fluid sample changed");
+                let mut header = [0; 8];
+                input.read_exact(&mut header)?;
+                let supported = match path.extension().and_then(|s| s.to_str()) {
+                    Some("bfluid") => header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC),
+                    Some("ba_mseq") => matches!(
+                        &header[..4],
+                        b"WT01" | b"TF01" | b"SW01" | b"TC01" | b"SC01"
+                    ),
+                    Some("scalars") => header.starts_with(b"BSAT"),
+                    Some(ext) if ext.eq_ignore_ascii_case("vdb") => header == *b" BDV\0\0\0\0",
+                    _ => path.file_name().is_some_and(|f| f == MANIFEST),
+                };
+                ensure!(supported, MISSING_DATA);
+                self.file.write_all(&header)?;
+                std::io::copy(input, &mut self.file)?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -429,9 +428,13 @@ impl Writer {
             index: None,
             frames: BTreeMap::new(),
         };
+        let manifest = dir.join(MANIFEST);
+        if manifest.try_exists()? {
+            self.check(&manifest)?;
+        }
         let sequence = location.sequence(layer)?;
         if sequence.is_some() {
-            track.index = Some(self.add(dir.join(MANIFEST))?);
+            track.index = Some(self.add(manifest)?);
         }
         for &frame in frames {
             let mut sample = Sample {
@@ -522,11 +525,9 @@ impl Bundle {
         let file = PathBuf::from(engine.file_path());
         let base = file.parent().ok_or(ASSET_OUTSIDE_ROOT)?;
         let root = std::env::var_os("BAKU_FARM_FLUID_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| base.to_owned());
-        if !super::narrow_root(&root) || !base.is_absolute() {
-            return Err(ASSET_OUTSIDE_ROOT);
-        }
+            .map(|dir| Root::explicit(dir.into()))
+            .or_else(|| super::project_root(&file))
+            .unwrap_or_else(|| Root::explicit(base.to_owned()));
         let bundle = Self::pack(
             blend.as_deref().unwrap_or_default(),
             scratch,
@@ -551,7 +552,7 @@ impl Bundle {
     fn pack(
         blend: &[u8],
         scratch: &Path,
-        root: PathBuf,
+        root: Root,
         base: &Path,
         inputs: Vec<Source>,
         frames: &[i32],
@@ -561,9 +562,11 @@ impl Bundle {
             TOO_LARGE
         );
         let file = tempfile::tempfile_in(scratch)?;
+        let (project, root) = root.open(base).context(ASSET_OUTSIDE_ROOT)?;
         let mut writer = Writer {
             file,
             root,
+            project,
             pos: blend.len(),
             seen: BTreeMap::new(),
         };
@@ -680,8 +683,13 @@ impl Bundle {
         Ok(())
     }
 
-    pub fn bind(&self, engine: &BlenderEngine, frame: i32, scratch: &Path) -> Result<BoundFrame> {
-        let mut guard = BoundFrame::default();
+    pub fn bind<'a>(
+        &self,
+        engine: &'a BlenderEngine,
+        frame: i32,
+        scratch: &Path,
+    ) -> Result<BoundFrame<'a>> {
+        let mut guard = BoundFrame::new(engine);
         if !self.external() {
             return Ok(guard);
         }
@@ -744,7 +752,7 @@ impl Bundle {
                     sample.number,
                 )?
             };
-            guard.apply(engine, data, &track.name, track.layer, proxy)?;
+            guard.apply(data, &track.name, track.layer, proxy)?;
         }
         Ok(guard)
     }
@@ -860,47 +868,52 @@ impl Local {
         result
     }
 
-    pub fn bind(&self, engine: &BlenderEngine, frame: i32) -> Result<BoundFrame> {
-        let mut guard = BoundFrame::default();
+    pub fn bind<'a>(&self, engine: &'a BlenderEngine, frame: i32) -> Result<BoundFrame<'a>> {
+        let mut guard = BoundFrame::new(engine);
         let _handles = Handles::acquire().map_err(anyhow::Error::msg)?;
         let data = R::data().map_err(anyhow::Error::msg)?;
         for (source, location, seq) in &self.tracks {
             if seq.as_ref().is_some_and(|seq| source.clipped(seq, frame)) {
                 continue;
             }
-            let frame = source.sample_frame(frame)?;
+            let sample = source.sample_frame(frame)?;
             let proxy = if let Some(seq) = seq {
-                Proxy::indexed(seq, &location.dir, source.layer, frame).with_context(|| {
+                Proxy::indexed(seq, &location.dir, source.layer, sample).with_context(|| {
                     format!(
-                        "{}: sample {frame} in {}",
+                        "{}: frame {frame}, sample {sample} in {}",
                         source.name,
                         location.dir.display()
                     )
                 })?
             } else {
-                let path = location.unindexed(source.layer, frame)?;
+                let path = location.unindexed(source.layer, sample)?;
                 Proxy::liquid(
                     ba_fluid_gpu::export::read_bfluid_file(&path).with_context(|| {
-                        format!("{}: read sample {frame} at {}", source.name, path.display())
+                        format!(
+                            "{}: frame {frame}, read sample {sample} at {}",
+                            source.name,
+                            path.display()
+                        )
                     })?,
-                    u32::try_from(frame)?,
+                    u32::try_from(sample)?,
                 )?
             };
-            guard.apply(engine, data, &source.name, source.layer, proxy)?;
+            guard.apply(data, &source.name, source.layer, proxy)?;
         }
         Ok(guard)
     }
 }
 
-impl BoundFrame {
-    fn apply(
-        &mut self,
-        engine: &BlenderEngine,
-        data: R,
-        object: &str,
-        layer: Layer,
-        proxy: Proxy,
-    ) -> Result<()> {
+impl<'a> BoundFrame<'a> {
+    fn new(engine: &'a BlenderEngine) -> Self {
+        Self {
+            engine,
+            volumes: vec![],
+            proxies: vec![],
+        }
+    }
+
+    fn apply(&mut self, data: R, object: &str, layer: Layer, proxy: Proxy) -> Result<()> {
         let Proxy {
             surface,
             time,
@@ -931,7 +944,7 @@ impl BoundFrame {
         if collection == "pointclouds" {
             playback::upload_points(copy, surface).map_err(anyhow::Error::msg)?;
         } else {
-            playback::upload(engine, object, surface, time, mixed, foam, current)
+            playback::upload(self.engine, object, surface, time, mixed, foam, current)
                 .map_err(anyhow::Error::msg)?;
         }
         Ok(())
@@ -939,13 +952,13 @@ impl BoundFrame {
 }
 
 /// Restore by name: render callbacks may have ended the original RNA scope.
-#[derive(Default)]
-pub struct BoundFrame {
+pub struct BoundFrame<'a> {
+    engine: &'a BlenderEngine,
     volumes: Vec<(String, String, bool, tempfile::TempDir)>,
     proxies: Vec<(String, &'static str, String)>,
 }
 
-impl BoundFrame {
+impl BoundFrame<'_> {
     /// Report a restoration error before the caller publishes this frame.
     /// Drop also restores on early returns and cancellation.
     pub fn finish(mut self) -> Result<(), ba_protocol::CommandError> {
@@ -961,8 +974,25 @@ impl BoundFrame {
         if self.proxies.is_empty() && self.volumes.is_empty() {
             return Ok(());
         }
+        // Native frame-list renders enable persistent Cycles data even for
+        // singleton frames. Retire the graph before unlinking transient IDs
+        // or removing its VDB files, including on early return.
         let _handles = Handles::acquire()?;
         let data = R::data()?;
+        if self.engine.gpu_enabled() {
+            self.engine.gpu_release().map_err(|e| e.message)?;
+        } else {
+            // GPU release is a no-op in CPU-only processes. The RNA update
+            // for disabling persistent data frees the scene's render graph.
+            for scene in data.ptr("scenes")?.items()? {
+                let render = scene.ptr("render")?;
+                let keep = render.boolean("use_persistent_data")?;
+                render.set_bool("use_persistent_data", false)?;
+                if keep {
+                    render.set_bool("use_persistent_data", true)?;
+                }
+            }
+        }
         for (name, raw, seq, _tmp) in self.volumes.drain(..) {
             let volume = data.ptr("volumes")?.named(&name)?.ok_or("missing volume")?;
             volume.set_str("filepath", &raw)?;
@@ -983,7 +1013,7 @@ impl BoundFrame {
     }
 }
 
-impl Drop for BoundFrame {
+impl Drop for BoundFrame<'_> {
     fn drop(&mut self) {
         if let Err(error) = self.restore() {
             eprintln!("ba: restoring fluid playback: {error}");
@@ -1080,6 +1110,13 @@ fn oversized_vdb_is_refused_before_payload_copy() {
         timing: None,
         frames: None,
     };
-    let result = Bundle::pack(b"BLENDER", &root, root.clone(), &root, vec![source], &[1]);
+    let result = Bundle::pack(
+        b"BLENDER",
+        &root,
+        Root::explicit(root.clone()),
+        &root,
+        vec![source],
+        &[1],
+    );
     assert_eq!(result.err().unwrap().to_string(), STAGING);
 }
