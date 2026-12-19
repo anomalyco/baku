@@ -68,6 +68,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .find(|r| r.int("regiontype") == 0)
             .ok_or("window")?;
         let v = match name {
+            // GLOB and REND share an administrative sentinel address.
+            "FileGlobal" => file.ids("GLOB").next(),
             "ARegion" => Some(region),
             "View3D" => area.list("spacedata").next(),
             "RegionView3D" => region.follow("regiondata"),
