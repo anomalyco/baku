@@ -11,7 +11,7 @@ use ba_protocol::platform::{OwnerOnly, replace_file};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -137,7 +137,7 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
 fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        if let Ok(dir) = File::open(path) {
+        if let Ok(dir) = fs::File::open(path) {
             let _ = dir.sync_all();
         }
     }
