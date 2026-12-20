@@ -399,6 +399,7 @@ impl PeerLink {
 }
 
 pub(crate) struct Peer {
+    pub native: Option<crate::bsg::Capabilities>,
     pub cloud: Option<Id>,
     pub meter: telemetry::Meter,
     pub hostname: String,
@@ -919,6 +920,9 @@ impl Home {
                 "health_status":p.health_status.as_str(),
                 "grace_remaining_s":grace_remaining_s
             });
+            if let Some(caps) = &p.native {
+                worker["bsg1"] = json!(caps);
+            }
             if let Some(refusal) = &p.refusal {
                 worker["ineligibility"] = refusal.clone();
             }
@@ -957,6 +961,8 @@ impl Home {
             && run.direct.is_none_or(|target| target == owner)
             && s.peers.get(&id).is_some_and(|p| {
                 p.owner == owner
+                    && p.native.as_ref().map(|caps| caps.ocio_hash)
+                        == run.bundle.manifest.bsg1_ocio()
                     && self.matches(p.cohort, run.spec.recipe.device)
                     && (self.exact(p.cohort, run.spec.recipe.device)
                         || run.spec.recipe.product == crate::Product::Sequence)
@@ -973,10 +979,9 @@ impl Home {
 
     pub fn exact_worker(&self, id: &str, device: Device) -> bool {
         id.parse::<EndpointId>().ok().is_some_and(|id| {
-            self.lock()
-                .peers
-                .get(&id)
-                .is_some_and(|p| p.cloud.is_none() && self.exact(p.cohort, device))
+            self.lock().peers.get(&id).is_some_and(|p| {
+                p.cloud.is_none() && p.native.is_none() && self.exact(p.cohort, device)
+            })
         })
     }
 
@@ -1001,6 +1006,7 @@ impl Home {
         !(self.0.upgrading)()
             && s.peers.iter().any(|(id, p)| {
                 p.cloud.is_none()
+                    && p.native.is_none()
                     && (p.state == "idle"
                         || (warming && p.state == "warming" && p.reason.is_none()))
                     && (sequence || self.exact(p.cohort, device))
@@ -1059,11 +1065,92 @@ impl Home {
         )
     }
 
+    /// Pick the representation before sending an offer. Only a legacy lane
+    /// invokes the save callback. In particular, a mismatched native worker
+    /// never receives a .blend, and failures after dispatch never trigger a retry.
+    pub fn start_negotiated<T: AsRef<[u8]> + Send + Sync + 'static>(
+        &self,
+        spec: RunSpec,
+        generation: Id,
+        descriptor: &[u8],
+        arena: &[u8],
+        ocio_hash: Hash,
+        legacy: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<RunHandle>> {
+        match self.frame_lane(&spec, generation)? {
+            Some(Some(_)) => self.start_bsg1(spec, generation, descriptor, arena, ocio_hash),
+            Some(None) => self.start(spec, generation, legacy()?),
+            None => Ok(None),
+        }
+    }
+
+    // Outer None: no authorized lane. Inner None: legacy scene kind.
+    fn frame_lane(&self, spec: &RunSpec, generation: Id) -> Result<Option<Option<Hash>>> {
+        ensure!(
+            spec.frames.len() == 1 && spec.recipe.product == crate::Product::Sequence,
+            "expected one evaluated sequence frame"
+        );
+        let id: EndpointId = spec.worker.as_deref().context("missing worker")?.parse()?;
+        let state = self.lock();
+        Ok(state
+            .peers
+            .get(&id)
+            .filter(|p| {
+                p.cloud.is_none()
+                    && p.state == "idle"
+                    && p.conn.open()
+                    && self.matches(p.cohort, spec.recipe.device)
+                    && state.trust.allowed(id, generation)
+            })
+            .map(|p| p.native.as_ref().map(|caps| caps.ocio_hash)))
+    }
+
+    /// Submit one evaluated frame to a paired standalone lane. Reuse the
+    /// worker ID for successive revisions to retain its CAS and live session.
+    /// A snapshot cannot stand in for a range of differently evaluated frames.
+    pub fn start_bsg1(
+        &self,
+        spec: RunSpec,
+        generation: Id,
+        descriptor: &[u8],
+        arena: &[u8],
+        ocio_hash: Hash,
+    ) -> Result<Option<RunHandle>> {
+        ensure!(ocio_hash != [0; 32], "missing OCIO identity");
+        if self.frame_lane(&spec, generation)? != Some(Some(ocio_hash)) {
+            return Ok(None);
+        }
+        let [w, h] = spec.recipe.dimensions().context("invalid recipe")?;
+        ensure!(
+            w <= 16384 && h <= 16384 && w * h <= 16 << 20 && arena.len() <= crate::bsg::MAX_ARENA,
+            "snapshot exceeds live worker limits"
+        );
+        self.start_payload(
+            spec,
+            Access {
+                lan: Some(generation),
+                cloud: None,
+            },
+            crate::bsg::pack(descriptor, arena)?,
+            Some(ocio_hash),
+        )
+    }
+
     fn start_scoped(
         &self,
         spec: RunSpec,
         access: Access,
         scene: impl AsRef<[u8]> + Send + Sync + 'static,
+    ) -> Result<Option<RunHandle>> {
+        self.start_payload(spec, access, scene, None)
+    }
+
+    fn start_payload(
+        &self,
+        spec: RunSpec,
+        access: Access,
+        scene: impl AsRef<[u8]> + Send + Sync + 'static,
+        ocio: Option<Hash>,
     ) -> Result<Option<RunHandle>> {
         ensure!(
             spec.recipe.dimensions().is_some()
@@ -1082,12 +1169,21 @@ impl Home {
             .or(access.lan)
             .context("missing run authority")?;
         if !access.current(self, &spec.session)
-            || (access.cloud.is_none() && !self.can_start(generation, &spec))
+            || (ocio.is_none() && access.cloud.is_none() && !self.can_start(generation, &spec))
         {
             return Ok(None);
         }
-        let slices = crate::slices::Index::parse(scene.as_ref())?;
-        let manifest = Manifest::from_bytes(scene.as_ref(), spec.recipe)?;
+        let (slices, manifest) = if let Some(hash) = ocio {
+            (
+                None,
+                Manifest::from_bsg1(scene.as_ref(), spec.recipe, hash)?,
+            )
+        } else {
+            (
+                crate::slices::Index::parse(scene.as_ref())?,
+                Manifest::from_bytes(scene.as_ref(), spec.recipe)?,
+            )
+        };
         let descriptor = manifest.encode()?;
         let digest = sha256(&descriptor);
         let id = random();
@@ -1115,6 +1211,7 @@ impl Home {
             };
             if spec.recipe.product != crate::Product::Sequence
                 || peer.cloud.is_some()
+                || peer.native.as_ref().map(|caps| caps.ocio_hash) != ocio
                 || !access.lan.is_some_and(|g| s.trust.allowed(id, g))
                 || !peer.conn.open()
                 || peer.state != "idle"

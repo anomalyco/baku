@@ -6,6 +6,7 @@
 #include <json.hpp>
 
 #include <atomic>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #ifdef _WIN32
@@ -157,7 +158,13 @@ Header *Slot::prepare(size_t pixels)
     require(data_, "mapping frame failed");
 #else
 #ifdef __linux__
-    std::string name = "/dev/shm/ba-frame-XXXXXX";
+    // A farm parent owns the private temp directory and can reap abandoned
+    // slots even after SIGKILL. Interactive viewers keep the shared-memory path.
+    const auto *private_slots = std::getenv("BA_CYCLES_PRIVATE_SLOTS");
+    const auto dir = private_slots && std::string_view(private_slots) == "1" ?
+                         std::filesystem::temp_directory_path() :
+                         std::filesystem::path("/dev/shm");
+    std::string name = (dir / "ba-frame-XXXXXX").string();
 #else
     std::string name = (std::filesystem::temp_directory_path() / "ba-frame-XXXXXX").string();
 #endif

@@ -94,6 +94,7 @@ impl Driver {
             ("fixture".into(), "linux".into()),
             cloud,
             None,
+            None,
         )
     }
 
@@ -157,6 +158,7 @@ impl Driver {
             link,
             ("fixture".into(), "linux".into()),
             cloud,
+            None,
             None,
         )
     }

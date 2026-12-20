@@ -519,7 +519,21 @@ The test-only hooks are enabled in this isolated workspace. Real QUIC runs separ
   chunk boundaries. Adding an explicit missing external source to the same
   object must identify the proxy, frame and sample before PNG verification.
 
-Run all four farm targets with `cargo test --manifest-path tear/Cargo.toml --locked --test "pbt_farm*" --test "mbt_farm*"`.
+- **M-FARM-9** (`tests/mbt_farm_bsg1.rs`) Four evaluated transform revisions
+  round-trip through FsStore. The exact set of misses matches an independent
+  content inventory, warm frames require less than 16 KiB, and pins return to zero.
+- **M-FARM-10** Reject either digest mismatch, corrupt arena bytes and malformed
+  native framing. Legacy v1 never implies native capabilities.
+- **M-FARM-11** Run the `ba-farm` example `bsg_fleet` with both devices and
+  `BSG_FLEET_DIR` pointing to the four numbered dev-77 PNGs and committed
+  `N.OPTIX.png`, `N.METAL.png` results. Run `fleet_matches_dev77` with
+  `--ignored --nocapture` to require changing frames and RGB PSNR ≥60 dB per device.
+
+- **M-FARM-12** On Unix kill a child after receiving a native request twice
+  over a real paired connection. Require a failed lease, reaped child, no
+  active run, pins or staged scenes, and no Linux spool descriptors.
+
+Run the farm targets with `cargo test --manifest-path tear/Cargo.toml --locked --test "pbt_farm*" --test "mbt_farm*"`.
 The farm properties have fixed default seeds; `PBT_SEED` and Tear's printed replay token
 override them. Trials doing durable writes use bounded case/operation counts instead of the
 pure-code speed check, so storage latency does not determine correctness.

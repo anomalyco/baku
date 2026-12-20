@@ -32,6 +32,11 @@ pub(crate) fn render_refusal(reason: Reason) -> Option<Value> {
 /// Implemented by the local trusted launcher. It must kill and reap the
 /// disposable child on cancellation, including when its future is dropped.
 pub trait Renderer: Send + Sync + 'static {
+    /// Opt in to the native-only transport. Legacy renderers never receive
+    /// an evaluated snapshot, even from a misconfigured home.
+    fn bsg1(&self) -> Option<crate::bsg::Capabilities> {
+        None
+    }
     fn retire(&self) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
@@ -231,6 +236,10 @@ impl<R: Renderer> Worker<R> {
         config: crate::store::Config,
     ) -> Result<Self> {
         ensure!(cohort.valid(), "unknown build");
+        if let Some(caps) = renderer.bsg1() {
+            caps.validate()?;
+            ensure!(caps.gpu == cohort.device.backend(), "backend mismatch");
+        }
         let endpoint = net.bind(trust.key()).await?;
         let spool = cache.clone();
         let cache = Store::open_with(&cache, config).await?;
@@ -268,6 +277,11 @@ impl<R: Renderer> Worker<R> {
                 outbox_frames: initial_outbox,
             }),
         })
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub async fn cache_pins(&self) -> usize {
+        self.cache.stats().await.pinned
     }
 
     /// Pause an issued credit before its first receipt (loopback only).
@@ -468,6 +482,7 @@ impl<R: Renderer> Worker<R> {
     }
 
     async fn connect_with_timeout(&self, ticket: Option<&str>, wait: Duration) -> Result<Session> {
+        let native = self.renderer.bsg1();
         let (addr, message, ephemeral, channels) = {
             let mut t = self.trust.lock().unwrap();
             let mut cloud = self.cloud_home.lock().unwrap();
@@ -475,6 +490,7 @@ impl<R: Renderer> Worker<R> {
                 ensure!(cloud.is_none(), "already pinned");
                 let join = invite::pairing(text, self.id())?;
                 if join.ephemeral {
+                    ensure!(native.is_none(), "native lanes require a paired home");
                     ensure!(
                         t.unused_worker() && !self.net.mdns,
                         "disposable worker required"
@@ -502,7 +518,13 @@ impl<R: Renderer> Worker<R> {
         let peer = addr.id;
         let conn = match self
             .net
-            .connect_timeout(&self.endpoint, addr, self.swarm.enabled(), wait)
+            .connect_timeout(
+                &self.endpoint,
+                addr,
+                self.swarm.enabled(),
+                native.is_some(),
+                wait,
+            )
             .await
         {
             Ok(conn) => conn,
@@ -513,6 +535,10 @@ impl<R: Renderer> Worker<R> {
                 return Err(err);
             }
         };
+        if native.is_some() != (conn.alpn() == crate::wire::BSG1_ALPN) {
+            conn.close(1u32.into(), b"incompatible renderer");
+            bail!("home does not support native rendering");
+        }
         let control = {
             let trust = self.trust.lock().unwrap();
             let pinned = if ephemeral {
@@ -611,6 +637,9 @@ impl<R: Renderer> Worker<R> {
             credit: 0,
         })
         .await?;
+        if let Some(caps) = native {
+            link.send(Message::Bsg1Caps(caps)).await?;
+        }
         if matches!(
             conn.alpn(),
             crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
@@ -837,8 +866,15 @@ impl<R: Renderer> Worker<R> {
                         self.leases(link, &mut work).await
                     }
                     .await;
-                    self.renderer.retire().await;
-                    warmed = false;
+                    // Keep a successful standalone session across offers.
+                    // All other outcomes (disconnect, cancellation, pressure)
+                    // still retire the child before the lane can be reused.
+                    if self.renderer.bsg1().is_none()
+                        || !matches!(result, Ok(LeasesOutcome::Released))
+                    {
+                        self.renderer.retire().await;
+                        warmed = false;
+                    }
                     let outcome = result?;
                     self.cache.maintain().await?;
                     if matches!(outcome, LeasesOutcome::MeshCompleted) {
@@ -907,9 +943,15 @@ impl<R: Renderer> Worker<R> {
             )
             .await?;
         let manifest = Manifest::decode(&table)?;
+        let native = manifest.bsg1_ocio();
+        ensure!(
+            native == self.renderer.bsg1().map(|caps| caps.ocio_hash)
+                && native.is_some() == (link.conn.alpn() == crate::wire::BSG1_ALPN),
+            "unnegotiated scene kind or OCIO mismatch"
+        );
         // The verified spool remains immutable while a private linked tree
         // is materialized. Charge that extra copy before accepting any leaves.
-        if manifest.file_leaves()
+        if (manifest.file_leaves() || native.is_some())
             && let Some((quota, required, available)) = capacity(
                 logical,
                 self.quota,
@@ -941,7 +983,7 @@ impl<R: Renderer> Worker<R> {
         // while staging a bundle larger than the store, even during this offer.
         let (file, path) = tempfile::Builder::new()
             .prefix("scene-")
-            .suffix(".blend")
+            .suffix(if native.is_some() { ".bsg" } else { ".blend" })
             .tempfile_in(&self.spool)?
             .into_parts();
         file.set_len(logical)?;
@@ -1344,6 +1386,21 @@ impl<R: Renderer> Worker<R> {
         })
         .await??;
         manifest.verify_framing(&tail)?;
+        if native.is_some() {
+            let staged = std::fs::File::open(&path)?;
+            let leaves = manifest.chunks;
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                // SAFETY: the private spool has no remaining writers after the
+                // verified stage above and stays open throughout validation.
+                let bytes = unsafe { memmap2::Mmap::map(&staged)? };
+                ensure!(
+                    crate::bsg::chunks(&bytes)? == leaves,
+                    "invalid BSG1 framing"
+                );
+                Ok(())
+            })
+            .await??;
+        }
         if link.conn.alpn() == crate::wire::METERED_ALPN {
             let stats = self.cache.stats().await;
             link.send(Message::Cache {

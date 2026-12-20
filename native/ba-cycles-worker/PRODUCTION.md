@@ -101,3 +101,60 @@ cargo test -j 4 --manifest-path tear/Cargo.toml --test mbt_cycles_production \
 
 Set `BA_PROD_OUTPUT` to retain PNG and EXR files. The Linux lease gate
 uses the real wgpu exporter and `nvidia-smi` on a single persistent worker.
+
+## Relocatable bundles
+
+Use matching Release archives, headers, dependency SDK and installed resources
+from the pinned build. Set `BLENDER_DIR`, `BLENDER_BUILD_DIR`, `BLENDER_LIBDIR`
+and `BAKU_LIB_DIR` if they differ from the build script defaults. Fetch the
+locked Cargo dependencies once for the offline BLAKE3 source.
+
+```sh
+bash tools/build-cycles-worker.sh
+bash tools/pack-cycles-worker.sh --out "$HOME/worker-archives" --install
+ba-cycles-worker --dump-node-registry
+```
+
+`--install` switches `~/.local/bin/ba-cycles-worker` to a content-addressed
+installation. Put that directory on `PATH` for automatic discovery. `--prefix`
+changes the install prefix. Use `--verify DIR` to check an unpacked bundle.
+The packer needs Python 3 on the build host, not on the render machine.
+Archive metadata and ordering are normalized for repeatable repacking.
+On Windows use `tools/build-cycles-worker.ps1` from a VS developer shell;
+the `package` directory contains the executable, adjacent DLLs and data.
+
+The import walk includes the dynamically loaded CPU OIDN plugin. Metal uses
+the source kernel tree. OptiX needs the CUDA utility kernels as well as its
+PTX files. Device drivers are supplied by the target machine. Use `--slim`
+on **both** build and pack (`-Slim` on Windows). To omit OSL and OpenVDB
+libraries, provide a matching Cycles build with `WITH_CYCLES_OSL=OFF` and
+`WITH_OPENVDB=OFF`. Full-featured archives reference those libraries and
+must retain their imports. Slim staging omits OSL-specific OptiX kernels.
+
+## Paired farm proof
+
+Build `cargo build --locked -p ba-farm --example bsg_fleet` on both machines.
+With the dev-77 engine on the reference host, set `BSG_FLEET_DIR` to an
+absolute working directory and run, once per frame:
+
+```sh
+for n in 1 2 3 4; do
+  BSG_FRAME=$n cargo test --manifest-path tear/Cargo.toml --test mbt_farm_bsg1 \
+    -- --ignored --exact make_dev77_reference
+done
+```
+
+Start `target/debug/examples/bsg_fleet metal "$(command -v ba-cycles-worker)"`
+on Apple Silicon. On Linux start
+`target/debug/examples/bsg_fleet home "$(command -v ba-cycles-worker)" "$BSG_FLEET_DIR"`.
+Give Linux the Mac's public ID on stdin, then privately deliver Linux's
+one-use stdout line to the Mac's stdin. Both GPUs render all four revisions
+concurrently for comparison. Each run uses fresh pairing state and an empty
+CAS. Diagnostics report leaf bytes, total input (including manifest), cache
+hits, receipt throughput and the peak RSS of the renderer child on each host.
+Verify committed RGB pixels with:
+
+```sh
+cargo test --manifest-path tear/Cargo.toml --test mbt_farm_bsg1 \
+  -- --ignored --exact fleet_matches_dev77 --nocapture
+```

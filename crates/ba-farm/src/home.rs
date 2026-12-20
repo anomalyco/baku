@@ -247,6 +247,7 @@ impl Home {
         let mesh_handler = MeshUpstreamHandler { home: self.clone() };
         let router = register(
             Router::builder(ep)
+                .accept(crate::wire::BSG1_ALPN, handler.clone())
                 .accept(crate::wire::METERED_ALPN, handler.clone())
                 .accept(crate::wire::SWARM_ALPN, handler.clone())
                 .accept(ALPN, handler)
@@ -289,6 +290,17 @@ impl Home {
         else {
             bail!("expected capabilities")
         };
+        let native = if conn.alpn() == crate::wire::BSG1_ALPN {
+            ensure!(cloud.is_none(), "native lanes require a paired home");
+            let Message::Bsg1Caps(caps) = link.recv().await?.1 else {
+                bail!("missing native capabilities");
+            };
+            caps.validate()?;
+            ensure!(caps.gpu == device.backend(), "backend mismatch");
+            Some(caps)
+        } else {
+            None
+        };
         let route = if matches!(
             conn.alpn(),
             crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
@@ -322,6 +334,7 @@ impl Home {
             },
             cloud,
             route,
+            native,
         )? {
             if cloud.is_none() {
                 link.multiplex(&self.lock().trust, true);
@@ -376,9 +389,20 @@ impl Home {
         (hostname, label): (String, String),
         cloud: Option<Id>,
         route: Option<EndpointAddr>,
+        native: Option<crate::bsg::Capabilities>,
     ) -> Result<bool> {
         let mut s = self.lock();
-        self.register_locked(&mut s, peer, owner, cohort, conn, (hostname, label), cloud, route)
+        self.register_locked(
+            &mut s,
+            peer,
+            owner,
+            cohort,
+            conn,
+            (hostname, label),
+            cloud,
+            route,
+            native,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -392,6 +416,7 @@ impl Home {
         (hostname, label): (String, String),
         cloud: Option<Id>,
         route: Option<EndpointAddr>,
+        native: Option<crate::bsg::Capabilities>,
     ) -> Result<bool> {
         ensure!(self.resume(s, peer)? == cloud, "revoked");
         if !cohort.valid()
@@ -432,6 +457,7 @@ impl Home {
                         || r.swarm.participants.contains_key(&old_owner))
             });
             let upgrading_or_healing = old.cohort == cohort
+                && old.native == native
                 && old.cloud == cloud
                 && (old.state == "reconnecting"
                     || old.conn.relay_peer().is_some()
@@ -484,6 +510,7 @@ impl Home {
         s.peers.insert(
             peer,
             Peer {
+                native,
                 meter: Default::default(),
                 cloud,
                 hostname: preserved_hostname,
@@ -868,7 +895,8 @@ impl Home {
                         .await?;
                     let manifest = Manifest::decode(&table)?;
                     ensure!(
-                        manifest.sha256 == f.sha256
+                        manifest.bsg1_ocio().is_none()
+                            && manifest.sha256 == f.sha256
                             && manifest.len == f.len
                             && manifest.recipe == recipe,
                         "wrong flush table"
@@ -1047,6 +1075,7 @@ impl Home {
                     },
                     Default::default(),
                     cloud,
+                    None,
                     None,
                 )?,
                 "mesh register refused"
@@ -2166,7 +2195,10 @@ impl Home {
                 .await?;
             let manifest = Manifest::decode(&table)?;
             ensure!(
-                manifest.sha256 == sha256 && manifest.len == len && manifest.recipe == recipe,
+                manifest.bsg1_ocio().is_none()
+                    && manifest.sha256 == sha256
+                    && manifest.len == len
+                    && manifest.recipe == recipe,
                 "wrong result table"
             );
             let mut download = self.track(o.owner, "frame_download", len);

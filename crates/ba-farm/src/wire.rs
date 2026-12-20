@@ -28,6 +28,10 @@ pub const METERED_ALPN: &[u8] = b"baku/render+swarm/2";
 pub const SWARM_ALPN: &[u8] = b"baku/render+swarm/1";
 pub const MAX_GRANT: usize = 40 << 10;
 
+/// Opt-in BSG1 extension of render v1. Only a connection that negotiated this
+/// ALPN may carry [`Message::Bsg1Caps`]; legacy ALPNs keep their exact frames.
+pub const BSG1_ALPN: &[u8] = b"baku/render+bsg1/1";
+
 /// Base ALPN for farm v1. A major version change means a new ALPN.
 pub const ALPN: &[u8] = b"baku/render/1";
 
@@ -99,6 +103,9 @@ pub const MAX_ACTIVE: usize = 64;
 
 /// Largest opaque route hint blob.
 pub const MAX_ROUTE_HINTS: usize = 1024;
+
+/// Largest BSG1 backend name in a capabilities message.
+pub const MAX_GPU_NAME: usize = 256;
 
 /// Most warning codes on one result.
 pub const MAX_WARNING_CODES: usize = 64;
@@ -326,6 +333,8 @@ pub enum Message {
         lease_ms: u32,
         route_hints: Vec<u8>,
     },
+    /// Worker capabilities for an opted-in BSG1 ALPN, sent after Welcome.
+    Bsg1Caps(crate::bsg::Capabilities),
     // 5..=8: capabilities, heartbeat and routes.
     Caps {
         /// Optional bounded suffix; older workers are selectable by ID.
@@ -563,6 +572,7 @@ impl Message {
             Self::FlushResult { .. } => 35,
             Self::FlushDiscard { .. } => 36,
             Self::ResumeLease { .. } => 37,
+            Self::Bsg1Caps(_) => 38,
         }
     }
 
@@ -611,6 +621,7 @@ pub fn tag_name(tag: u8) -> Option<&'static str> {
         35 => "FlushResult",
         36 => "FlushDiscard",
         37 => "ResumeLease",
+        38 => "Bsg1Caps",
         _ => return None,
     })
 }
@@ -1022,6 +1033,7 @@ fn validate(msg: &Message) -> Result<()> {
                 bail!("renewal with a zero ttl");
             }
         }
+        Message::Bsg1Caps(caps) => caps.validate()?,
         Message::Result {
             w,
             h,
@@ -1094,6 +1106,12 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.raw(token);
         }
         Message::Resume { client_nonce } => e.raw(client_nonce),
+        Message::Bsg1Caps(caps) => {
+            e.raw(&caps.bsg1_schema_hash);
+            e.u32v(caps.cycles_worker_version);
+            e.raw(&caps.ocio_hash);
+            e.bytes(caps.gpu.as_bytes());
+        }
         Message::Paired {
             heartbeat_ms,
             lease_ms,
@@ -1426,6 +1444,12 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
                 ))
             },
         },
+        38 => Message::Bsg1Caps(crate::bsg::Capabilities {
+            bsg1_schema_hash: d.hash()?,
+            cycles_worker_version: d.u32v()?,
+            ocio_hash: d.hash()?,
+            gpu: String::from_utf8(d.bytes(MAX_GPU_NAME)?)?,
+        }),
         6 => Message::Ping {
             nonce: d.u64v()?,
             active: d.ids(MAX_ACTIVE)?,
@@ -1942,6 +1966,12 @@ mod tests {
                 caps_rev: 7,
                 credit: 2,
             },
+            Message::Bsg1Caps(crate::bsg::Capabilities {
+                bsg1_schema_hash: crate::bsg::SCHEMA_HASH,
+                cycles_worker_version: 1,
+                ocio_hash: hash(6),
+                gpu: "CPU".into(),
+            }),
             Message::Ping {
                 nonce: 9,
                 active: vec![id(6), id(7)],
@@ -2184,10 +2214,10 @@ mod tests {
             seen.push(tag);
         }
         seen.sort_unstable();
-        assert_eq!(seen, (1..=37).filter(|tag| *tag != 9).collect::<Vec<u8>>());
+        assert_eq!(seen, (1..=38).filter(|tag| *tag != 9).collect::<Vec<u8>>());
         assert_eq!(tag_name(0), None);
         assert_eq!(tag_name(9), None);
-        assert_eq!(tag_name(38), None);
+        assert_eq!(tag_name(39), None);
     }
 
     #[test]
@@ -2230,6 +2260,43 @@ mod tests {
             assert!(body.len() <= MAX_CONTROL_FRAME - FRAME_HEADER_LEN);
             assert_eq!(decode_body(msg.tag(), &body).expect("decode"), msg);
         }
+    }
+
+    #[test]
+    fn bsg1_caps_body_is_canonical_and_validated() {
+        let caps = crate::bsg::Capabilities {
+            bsg1_schema_hash: crate::bsg::SCHEMA_HASH,
+            cycles_worker_version: 1,
+            ocio_hash: hash(6),
+            gpu: "CPU".into(),
+        };
+        let body = encode_body(&Message::Bsg1Caps(caps.clone())).expect("encode");
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&crate::bsg::SCHEMA_HASH);
+        expected.push(1);
+        expected.extend_from_slice(&hash(6));
+        expected.push(3);
+        expected.extend_from_slice(b"CPU");
+        assert_eq!(body, expected);
+        assert_eq!(
+            decode_body(38, &body).expect("decode"),
+            Message::Bsg1Caps(caps.clone())
+        );
+        // Trailing bytes are never accepted.
+        let mut trailing = body.clone();
+        trailing.push(0);
+        assert!(decode_body(38, &trailing).is_err());
+
+        // Invalid capabilities are rejected before encoding and after decoding.
+        let mut bad = caps;
+        bad.gpu = "BOGUS".into();
+        assert!(encode_body(&Message::Bsg1Caps(bad)).is_err());
+        let mut e = Enc::new();
+        e.raw(&crate::bsg::SCHEMA_HASH);
+        e.u32v(1);
+        e.raw(&hash(6));
+        e.bytes(b"BOGUS");
+        assert!(decode_body(38, &e.buf).is_err());
     }
 
     #[test]

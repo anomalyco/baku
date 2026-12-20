@@ -149,6 +149,7 @@ impl Network {
         ep: &Endpoint,
         mut addr: EndpointAddr,
         swarm: bool,
+        native: bool,
         wait: Duration,
     ) -> Result<Connection> {
         ensure!(addr.addrs.len() <= 16 && ep.id() != addr.id, "invalid home");
@@ -162,7 +163,20 @@ impl Network {
         let expected = addr.id;
         // Only a completed handshake yields a Connection. No 0-RTT application data.
         let conn = tokio::time::timeout(wait, async {
-            if swarm {
+            if native {
+                let mut fallback = Vec::new();
+                if swarm {
+                    fallback.push(crate::wire::METERED_ALPN.to_vec());
+                    fallback.push(crate::wire::SWARM_ALPN.to_vec());
+                }
+                fallback.push(ALPN.to_vec());
+                let opts = iroh::endpoint::ConnectOptions::new().with_additional_alpns(fallback);
+                Ok::<_, anyhow::Error>(
+                    ep.connect_with_opts(addr, crate::wire::BSG1_ALPN, opts)
+                        .await?
+                        .await?,
+                )
+            } else if swarm {
                 let opts = iroh::endpoint::ConnectOptions::new()
                     .with_additional_alpns(vec![crate::wire::SWARM_ALPN.to_vec(), ALPN.to_vec()]);
                 Ok::<_, anyhow::Error>(
@@ -179,7 +193,9 @@ impl Network {
             conn.remote_id() == expected
                 && matches!(
                     conn.alpn(),
-                    ALPN | crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+                    ALPN | crate::wire::SWARM_ALPN
+                        | crate::wire::METERED_ALPN
+                        | crate::wire::BSG1_ALPN
                 ),
             "wrong home"
         );
@@ -195,4 +211,69 @@ pub(crate) fn path(conn: &Connection) -> (&'static str, Option<Duration>) {
         .find(|p| p.is_selected())
         .map(|p| (if p.is_ip() { "direct" } else { "relay" }, Some(p.rtt())))
         .unwrap_or(("unknown", None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn chosen(
+        server: &Endpoint,
+        client: &Endpoint,
+        net: Network,
+        swarm: bool,
+        native: bool,
+    ) -> Result<Vec<u8>> {
+        let addr = net.address(server)?;
+        let (client, server) = tokio::join!(
+            net.connect_timeout(client, addr, swarm, native, Duration::from_secs(5)),
+            async {
+                let incoming = server
+                    .accept()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("closed"))?;
+                Ok::<_, anyhow::Error>(incoming.await?)
+            }
+        );
+        let client = client?;
+        let server = server?;
+        assert_eq!(client.alpn(), server.alpn());
+        let alpn = client.alpn().to_vec();
+        client.close(0u32.into(), b"end");
+        Ok(alpn)
+    }
+
+    #[tokio::test]
+    async fn native_negotiates_bsg1_with_legacy_fallback() -> Result<()> {
+        let net = Network {
+            loopback: true,
+            ..Default::default()
+        };
+        let client = net.bind(SecretKey::generate()).await?;
+        let modern = net.bind(SecretKey::generate()).await?;
+        modern.set_alpns(vec![
+            crate::wire::BSG1_ALPN.to_vec(),
+            crate::wire::METERED_ALPN.to_vec(),
+            crate::wire::SWARM_ALPN.to_vec(),
+            ALPN.to_vec(),
+        ]);
+        assert_eq!(
+            chosen(&modern, &client, net, true, true).await?,
+            crate::wire::BSG1_ALPN
+        );
+
+        // A legacy home only selects a legacy ALPN; the worker rejects it
+        // itself instead of sending BSG1 frames on that connection.
+        let legacy = net.bind(SecretKey::generate()).await?;
+        legacy.set_alpns(vec![ALPN.to_vec()]);
+        assert_eq!(chosen(&legacy, &client, net, false, true).await?, ALPN);
+
+        // Legacy workers never offer BSG1, even to a modern home.
+        let legacy_worker = net.bind(SecretKey::generate()).await?;
+        assert_eq!(
+            chosen(&modern, &legacy_worker, net, false, false).await?,
+            ALPN
+        );
+        Ok(())
+    }
 }

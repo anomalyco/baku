@@ -624,6 +624,27 @@ pub fn write(dir: &Path, fixture: &str, registry: [u8; 32], bad_node: bool) -> [
     build(dir, fixture, registry, bad_node, 1, 4, Live::default())
 }
 
+/// A shared texture and mesh; only the object transform and revision change.
+#[allow(dead_code)]
+pub fn farm_frame(dir: &Path, revision: u64, shift: f32) {
+    let registry =
+        *blake3::Hash::from_hex("d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8")
+            .unwrap()
+            .as_bytes();
+    build(
+        dir,
+        "plane",
+        registry,
+        false,
+        revision,
+        64,
+        Live {
+            shift,
+            ..Live::default()
+        },
+    );
+}
+
 #[allow(dead_code)]
 pub fn live(
     dir: &Path,

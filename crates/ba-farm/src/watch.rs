@@ -88,9 +88,10 @@ impl Peers {
             let channels = t.channels.peer(id);
             match conn.alpn() {
                 ALPN => channels.session(conn, true)?,
-                crate::wire::ALPN | crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN => {
-                    channels.enable(conn)?
-                }
+                crate::wire::ALPN
+                | crate::wire::SWARM_ALPN
+                | crate::wire::METERED_ALPN
+                | crate::wire::BSG1_ALPN => channels.enable(conn)?,
                 _ => anyhow::bail!("unsupported ALPN"),
             }
             Ok(channels)

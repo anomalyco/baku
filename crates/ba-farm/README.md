@@ -228,3 +228,36 @@ cargo test --manifest-path tear/Cargo.toml --locked --test pbt_farm --test mbt_f
 logical lease clock and a process rendezvous for the mid-frame kill.
 See [the property catalogue](../../tear/PROPERTIES.md) for the invariants.
 `cargo test --locked -p ba-farm --test loopback` exercises the real QUIC path.
+
+## Evaluated frames (BSG1)
+
+The standalone lane is opt-in through the farm library. Use
+`Worker::bind` with `cycles::CyclesRenderer` and a backend matching the lane's
+cohort. The renderer computes `bsg::ocio_hash` from the installed package.
+This lane is for a trusted, paired producer on the LAN. It launches the local
+Cycles executable directly; it does not provide the daemon's Blender sandbox.
+The home supplies bytes, never executable names, paths or device handles.
+
+The `baku/render+bsg1/1` ALPN adds a `Bsg1Caps` frame after `Caps`. The schema
+hash identifies the compact BSG1 v1 registry. The worker also advertises the
+live protocol version, OCIO tree digest and selected backend. Legacy ALPNs
+keep their original frames and descriptor versions. On a selected worker,
+`Home::start_negotiated` invokes the supplied `.blend` save callback only for
+a legacy peer. `Home::start_bsg1` requires a native lane. A mismatch returns
+`None` before a lease, without sending scene data.
+
+Submit one `Product::Sequence` frame per evaluated snapshot. Wait for the
+worker to be idle before its next submission; different workers can proceed
+concurrently. Use increasing descriptor revisions to retain the warm process.
+The live protocol accepts at most 1 GiB of arena data, 16,384 pixels per side,
+and 16,777,216 pixels total. The home verifies and journals the returned PNG.
+
+Manifest v4 starts with byte `4`, a 32-byte OCIO digest and the unchanged
+postcard body. Its payload is `BSGF`, little-endian u16 version 1 and u16
+flags 0, descriptor and arena lengths (u64 each), then the two exact byte
+strings. The prefix and each slab allocation have independent 4 MiB leaf
+boundaries. A translation therefore changes the descriptor and affected
+records without shifting texture or geometry leaves. Cache hits and misses
+are verified with BLAKE3 and SHA-256 before the assembled payload, BSG1 table,
+padding and slab hashes are checked. `input_bytes_sent` includes the encoded
+manifest; subtract its size to measure CAS payload bytes alone.

@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
 project(ba_cycles_worker LANGUAGES C CXX)
 
+option(BA_CYCLES_SLIM
+  "Stage a slim worker package; omit OSL/OpenVDB when the pinned archives allow it" OFF)
+
 # Consume the Release archives produced by tools/build-blender, never its
 # executable, adapter, or umbrella link interface.
 foreach(input BLENDER_DIR BLENDER_BUILD_DIR BLENDER_LIBDIR BAKU_LIB_DIR)
@@ -18,7 +21,7 @@ endif()
 set(deps "${BLENDER_LIBDIR}")
 set(pkg "${CMAKE_BINARY_DIR}/package")
 file(READ "${BLENDER_BUILD_DIR}/CMakeCache.txt" cache)
-set(features EMBREE OPENIMAGEDENOISE CYCLES_OSL CYCLES_PATH_GUIDING OPENVDB OPENSUBDIV)
+set(features EMBREE OPENIMAGEDENOISE CYCLES_PATH_GUIDING OPENSUBDIV)
 if(APPLE)
   list(APPEND features CYCLES_DEVICE_METAL)
 else()
@@ -29,6 +32,39 @@ foreach(feature IN LISTS features)
     message(FATAL_ERROR "Incompatible archive ABI: missing WITH_${feature}")
   endif()
 endforeach()
+
+# OSL and OpenVDB are hard-wired into the pinned Cycles archives when the
+# Blender cache enabled them: libcycles_scene contains OSLManager/OSLNode/
+# OSLCompiler and OpenVDB image/volume references in objects the worker pulls,
+# libcycles_kernel_cpu references the OSL kernel, and volume.cpp calls OpenVDB
+# directly. Never drop a library that the archive ABI still requires. Slim
+# mode mirrors the archive features and can omit them only when the archives
+# themselves were built without them.
+if(cache MATCHES "WITH_CYCLES_OSL:BOOL=ON")
+  set(with_osl ON)
+elseif(cache MATCHES "WITH_CYCLES_OSL:BOOL=OFF" AND BA_CYCLES_SLIM)
+  set(with_osl OFF)
+else()
+  message(FATAL_ERROR "Incompatible archive ABI: missing WITH_CYCLES_OSL")
+endif()
+if(cache MATCHES "WITH_OPENVDB:BOOL=ON")
+  if(NOT cache MATCHES "WITH_OPENVDB_BLOSC:BOOL=ON")
+    message(FATAL_ERROR "Incompatible archive ABI: missing WITH_OPENVDB_BLOSC")
+  endif()
+  set(with_openvdb ON)
+elseif(cache MATCHES "WITH_OPENVDB:BOOL=OFF" AND BA_CYCLES_SLIM)
+  set(with_openvdb OFF)
+else()
+  message(FATAL_ERROR "Incompatible archive ABI: missing WITH_OPENVDB")
+endif()
+if(BA_CYCLES_SLIM)
+  if(with_osl)
+    message(STATUS "BA_CYCLES_SLIM: retaining OSL (archives built with WITH_CYCLES_OSL=ON)")
+  endif()
+  if(with_openvdb)
+    message(STATUS "BA_CYCLES_SLIM: retaining OpenVDB (archives built with WITH_OPENVDB=ON)")
+  endif()
+endif()
 
 # Build the same pinned BLAKE3 implementation as Rust, offline after cargo fetch.
 set(home "$ENV{CARGO_HOME}")
@@ -62,12 +98,23 @@ target_include_directories(ba-cycles-worker PRIVATE
 target_compile_definitions(ba-cycles-worker PRIVATE
   "CCL_NAMESPACE_BEGIN=namespace ccl {" "CCL_NAMESPACE_END=}"
   EMBREE_MAJOR_VERSION=4 PATH_GUIDING_LEVEL=5 WITH_BAKU_LIB WITH_BLENDER_GUARDEDALLOC
-  WITH_EMBREE WITH_NANOVDB WITH_OCIO WITH_OPENIMAGEDENOISE WITH_OPENSUBDIV
-  WITH_OPENVDB WITH_OPENVDB_BLOSC WITH_OSL WITH_PATH_GUIDING WITH_PUGIXML
-  WITH_SYSTEM_PUGIXML WITH_TBB __LITTLE_ENDIAN__)
+  WITH_EMBREE WITH_OCIO WITH_OPENIMAGEDENOISE WITH_OPENSUBDIV
+  WITH_PATH_GUIDING WITH_PUGIXML WITH_SYSTEM_PUGIXML WITH_TBB __LITTLE_ENDIAN__)
+if(NOT BA_CYCLES_SLIM OR cache MATCHES "WITH_NANOVDB:BOOL=ON")
+  target_compile_definitions(ba-cycles-worker PRIVATE WITH_NANOVDB)
+endif()
+if(with_openvdb)
+  target_compile_definitions(ba-cycles-worker PRIVATE WITH_OPENVDB WITH_OPENVDB_BLOSC)
+endif()
+if(with_osl)
+  target_compile_definitions(ba-cycles-worker PRIVATE WITH_OSL)
+endif()
 set(archives cycles_graph cycles_bvh cycles_device cycles_scene cycles_session
-    cycles_subd cycles_kernel_cpu cycles_integrator cycles_kernel_osl cycles_util
-    bf_intern_guardedalloc bf_intern_sky)
+    cycles_subd cycles_kernel_cpu cycles_integrator)
+if(with_osl)
+  list(APPEND archives cycles_kernel_osl)
+endif()
+list(APPEND archives cycles_util bf_intern_guardedalloc bf_intern_sky)
 if(APPLE)
   target_compile_definitions(ba-cycles-worker PRIVATE WITH_METAL WITH_SSE2NEON WITH_METAL_BACKEND)
   target_include_directories(ba-cycles-worker SYSTEM PRIVATE "${deps}/sse2neon")
@@ -119,11 +166,15 @@ dep(openimageio OpenImageIO_Util)
 dep(opencolorio OpenColorIO)
 dep(openimagedenoise OpenImageDenoise)
 dep(embree embree4)
-dep(openvdb openvdb)
+if(with_openvdb)
+  dep(openvdb openvdb)
+endif()
 dep(opensubdiv osdCPU)
-dep(osl oslexec)
-dep(osl oslquery)
-dep(osl oslcomp)
+if(with_osl)
+  dep(osl oslexec)
+  dep(osl oslquery)
+  dep(osl oslcomp)
+endif()
 dep(tbb tbb12 tbb)
 dep(imath Imath)
 target_include_directories(ba-cycles-worker SYSTEM PRIVATE "${deps}/imath/include/Imath")
@@ -147,22 +198,25 @@ endif()
 
 add_custom_target(stage-runtime ALL
   COMMAND "${CMAKE_COMMAND}" "-DROOT=${BAKU_LIB_DIR}" "-DDEST=${pkg}"
-          "-DWORKER=$<TARGET_FILE:ba-cycles-worker>" -P "${CMAKE_CURRENT_SOURCE_DIR}/stage.cmake"
+          "-DWORKER=$<TARGET_FILE:ba-cycles-worker>" "-DSLIM=${BA_CYCLES_SLIM}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/stage.cmake"
   DEPENDS ba-cycles-worker VERBATIM)
 
 # Only the production oracle needs a writable VDB fixture. The generator uses
 # the same pinned OpenVDB ABI, but is not part of the worker executable.
-add_executable(smoke EXCLUDE_FROM_ALL tests/smoke.cpp)
-set_target_properties(smoke PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
-  RUNTIME_OUTPUT_DIRECTORY "${pkg}" BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${rpath}")
-target_include_directories(smoke SYSTEM PRIVATE "${deps}/openvdb/include"
-  "${deps}/imath/include" "${deps}/imath/include/Imath" "${deps}/tbb/include")
-foreach(name openvdb imath tbb)
-  find_library(fixture_dep NAMES ${name} Imath tbb12 PATHS "${deps}/${name}/lib"
-               NO_DEFAULT_PATH NO_CACHE REQUIRED)
-  target_link_libraries(smoke PRIVATE "${fixture_dep}")
-  unset(fixture_dep)
-endforeach()
-if(UNIX AND NOT APPLE)
-  target_link_options(smoke PRIVATE "-Wl,-rpath-link,${BAKU_LIB_DIR}/lib")
+if(with_openvdb)
+  add_executable(smoke EXCLUDE_FROM_ALL tests/smoke.cpp)
+  set_target_properties(smoke PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
+    RUNTIME_OUTPUT_DIRECTORY "${pkg}" BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${rpath}")
+  target_include_directories(smoke SYSTEM PRIVATE "${deps}/openvdb/include"
+    "${deps}/imath/include" "${deps}/imath/include/Imath" "${deps}/tbb/include")
+  foreach(name openvdb imath tbb)
+    find_library(fixture_dep NAMES ${name} Imath tbb12 PATHS "${deps}/${name}/lib"
+                 NO_DEFAULT_PATH NO_CACHE REQUIRED)
+    target_link_libraries(smoke PRIVATE "${fixture_dep}")
+    unset(fixture_dep)
+  endforeach()
+  if(UNIX AND NOT APPLE)
+    target_link_options(smoke PRIVATE "-Wl,-rpath-link,${BAKU_LIB_DIR}/lib")
+  endif()
 endif()

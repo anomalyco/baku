@@ -1471,3 +1471,29 @@ async fn live_telemetry_tracks_verified_fanout_and_frame_ownership() -> Result<(
     }
     rig.server.shutdown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_lane_receives_only_legacy_saves() -> Result<()> {
+    let rig = Rig::new().await?;
+    let client = rig.pair("legacy").await?;
+    let mut job = spec();
+    job.worker = Some(client.worker.id().to_string());
+    job.frames = vec![1];
+    assert!(
+        rig.home
+            .start_bsg1(job.clone(), GENERATION, b"not evaluated", &[], [1; 32])?
+            .is_none()
+    );
+    let mut run = rig
+        .home
+        .start_negotiated(job, GENERATION, b"unused", &[], [1; 32], || Ok(scene()))?
+        .context("legacy lane")?;
+    assert!(matches!(
+        timeout(WAIT, run.next()).await??,
+        Event::Verified { .. }
+    ));
+    assert!(matches!(timeout(WAIT, run.next()).await??, Event::Complete));
+    assert_eq!(client.lane.calls.load(SeqCst), 1);
+    client.stop().await?;
+    rig.server.shutdown().await
+}

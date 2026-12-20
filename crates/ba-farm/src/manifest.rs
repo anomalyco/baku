@@ -55,6 +55,9 @@ pub const MAX_DESCRIPTOR: usize = 2 << 20;
 const VERSION: u8 = 1;
 const FILE_LEAVES: u8 = 2;
 const SLICED: u8 = 3;
+// v4: required OCIO tree digest followed by the unchanged postcard body.
+// The schema and live protocol version are fixed by the negotiated ALPN.
+const BSG1: u8 = 4;
 
 /// Domain separation for [`Manifest::recipe_hash`].
 const RECIPE_DOMAIN: &[u8] = b"baku/recipe/1";
@@ -117,6 +120,8 @@ pub struct Manifest {
     offsets: Option<Vec<usize>>,
     #[serde(skip)]
     sliced: bool,
+    #[serde(skip)]
+    ocio: Option<Hash>,
     /// Total assembled length in bytes.
     pub len: u64,
     /// SHA-256 of the assembled bytes.
@@ -126,6 +131,25 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// Some only for a negotiated native snapshot, never for PNGs or legacy saves.
+    pub fn bsg1_ocio(&self) -> Option<Hash> {
+        self.ocio
+    }
+
+    /// Describe an evaluated snapshot produced by [crate::bsg::pack].
+    pub fn from_bsg1(data: &[u8], recipe: Recipe, ocio: Hash) -> Result<Self> {
+        anyhow::ensure!(ocio != [0; 32], "missing OCIO identity");
+        let mut m = Self::projected(
+            crate::bsg::chunks(data)?,
+            data.len() as u64,
+            sha256(data),
+            recipe,
+            false,
+        )?;
+        m.ocio = Some(ocio);
+        Ok(m)
+    }
+
     pub(crate) fn file_leaves(&self) -> bool {
         self.offsets.is_some() && !self.sliced
     }
@@ -133,7 +157,9 @@ impl Manifest {
     /// The launcher's extraction decision must agree with the disk quota
     /// charged at admission, even when the suffix straddles two leaves.
     pub(crate) fn verify_framing(&self, tail: &[u8]) -> Result<()> {
-        if self.file_leaves() != tail.ends_with(ba_protocol::farm::linked::MAGIC) {
+        if self.ocio.is_none()
+            && self.file_leaves() != tail.ends_with(ba_protocol::farm::linked::MAGIC)
+        {
             bail!("linked scene framing disagrees with manifest");
         }
         Ok(())
@@ -152,6 +178,7 @@ impl Manifest {
             recipe,
             offsets: Some(vec![]),
             sliced: !linked,
+            ocio: None,
         };
         m.structure()?;
         m.index();
@@ -212,6 +239,7 @@ impl Manifest {
         }
         let mut manifest = Self {
             sliced: false,
+            ocio: None,
             offsets: linked.map(|_| vec![]),
             chunks,
             len: data.len() as u64,
@@ -239,19 +267,24 @@ impl Manifest {
         let body = postcard::to_allocvec(self).context("encode manifest")?;
         let size = body
             .len()
-            .checked_add(1)
+            .checked_add(if self.ocio.is_some() { 33 } else { 1 })
             .context("manifest size overflow")?;
         if size > MAX_DESCRIPTOR {
             bail!("manifest descriptor is {size} bytes (max {MAX_DESCRIPTOR})");
         }
         let mut out = Vec::with_capacity(size);
-        out.push(if self.sliced {
-            SLICED
-        } else if self.file_leaves() {
-            FILE_LEAVES
+        if let Some(ocio) = self.ocio {
+            out.push(BSG1);
+            out.extend_from_slice(&ocio);
         } else {
-            VERSION
-        });
+            out.push(if self.sliced {
+                SLICED
+            } else if self.file_leaves() {
+                FILE_LEAVES
+            } else {
+                VERSION
+            });
+        }
         out.extend_from_slice(&body);
         Ok(out)
     }
@@ -271,16 +304,26 @@ impl Manifest {
         let Some((version, body)) = data.split_first() else {
             bail!("empty manifest descriptor");
         };
-        if !matches!(*version, VERSION | FILE_LEAVES | SLICED) {
+        if !matches!(*version, VERSION | FILE_LEAVES | SLICED | BSG1) {
             bail!("unsupported manifest version {version}");
         }
+        let (ocio, body) = if *version == BSG1 {
+            let (hash, body) = body
+                .split_first_chunk::<32>()
+                .context("missing OCIO digest")?;
+            anyhow::ensure!(*hash != [0; 32], "missing OCIO identity");
+            (Some(*hash), body)
+        } else {
+            (None, body)
+        };
         let (count, _) = postcard::take_from_bytes::<u32>(body)?;
         if !(1..=MAX_CHUNKS as u32).contains(&count) {
             bail!("invalid descriptor chunk count");
         }
         let mut manifest: Self = postcard::from_bytes(body).context("decode manifest")?;
         if *version != VERSION {
-            manifest.sliced = *version == SLICED;
+            manifest.ocio = ocio;
+            manifest.sliced = matches!(*version, SLICED | BSG1);
             manifest.offsets = Some(vec![]);
         }
         manifest.structure()?;
@@ -335,6 +378,13 @@ impl Manifest {
         }
         if sha256(data) != self.sha256 {
             bail!("payload sha256 does not match the manifest");
+        }
+        if self.ocio.is_some() {
+            anyhow::ensure!(
+                crate::bsg::chunks(data)? == self.chunks,
+                "invalid BSG1 boundaries"
+            );
+            return Ok(());
         }
         for (index, chunk) in self.chunks.iter().enumerate() {
             let (start, end) = self.bounds(index as u32)?;
@@ -533,7 +583,7 @@ mod tests {
         assert!(Manifest::decode(b"").is_err());
 
         let mut wrong_version = encoded.clone();
-        wrong_version[0] = SLICED + 1;
+        wrong_version[0] = BSG1 + 1;
         assert!(Manifest::decode(&wrong_version).is_err());
 
         assert!(Manifest::decode(&vec![0u8; MAX_DESCRIPTOR + 1]).is_err());
@@ -638,6 +688,7 @@ mod tests {
                 .collect();
             let manifest = Manifest {
                 sliced: false,
+                ocio: None,
                 offsets: None,
                 chunks,
                 len,
@@ -670,6 +721,7 @@ mod tests {
             .collect();
         let manifest = Manifest {
             sliced: false,
+            ocio: None,
             offsets: None,
             chunks,
             len: MAX_DATA,
@@ -695,6 +747,7 @@ mod tests {
             sha256: [0; 32],
             recipe: recipe(8),
             sliced: false,
+            ocio: None,
             offsets: Some(vec![]),
         };
         m.chunks.extend(vec![leaf(17); MAX_TAILS]);

@@ -315,6 +315,10 @@ impl Link {
     }
 
     pub async fn send(&self, msg: Message) -> Result<u64> {
+        ensure!(
+            !matches!(&msg, Message::Bsg1Caps(_)) || self.conn.alpn() == crate::wire::BSG1_ALPN,
+            "BSG1 capabilities require the negotiated ALPN"
+        );
         let (ack, receipt) = oneshot::channel();
         ensure!(
             self.tx.try_send((msg, Some(ack))).is_ok(),
@@ -325,7 +329,14 @@ impl Link {
 
     pub async fn recv(&mut self) -> Result<(u64, Message)> {
         match self.rx.recv().await {
-            Some(item) => Ok(item),
+            Some((seq, msg)) => {
+                ensure!(
+                    !matches!(&msg, Message::Bsg1Caps(_))
+                        || self.conn.alpn() == crate::wire::BSG1_ALPN,
+                    "BSG1 capabilities require the negotiated ALPN"
+                );
+                Ok((seq, msg))
+            }
             None => bail!("connection closed"),
         }
     }

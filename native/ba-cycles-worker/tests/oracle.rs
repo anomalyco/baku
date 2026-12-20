@@ -208,6 +208,17 @@ pub fn render(dir: &Path, fixture: &str, device: &str, denoise: bool) {
 }
 
 pub fn render_samples(dir: &Path, fixture: &str, device: &str, denoise: bool, samples: i32) {
+    render_position(dir, fixture, device, denoise, samples, 0.);
+}
+
+pub fn render_position(
+    dir: &Path,
+    fixture: &str,
+    device: &str,
+    denoise: bool,
+    samples: i32,
+    shift: f32,
+) {
     std::fs::create_dir_all(dir).unwrap();
     if fixture == "plane" {
         assert!(
@@ -237,6 +248,9 @@ pub fn render_samples(dir: &Path, fixture: &str, device: &str, denoise: bool, sa
     drop((xyz, triangles, sizes));
     let mut script = script(fixture, device, denoise, &uv, &dir.join("texture.png"))
         .replace("__SAMPLES__", &samples.to_string());
+    if shift != 0. {
+        script.push_str(&format!("\ncage.location = [{shift}, 0, 0];"));
+    }
     match fixture {
         "motion" => script.push_str(&super::fixture::motion::setup()),
         "hair" => script.push_str(&super::fixture::hair::setup()),

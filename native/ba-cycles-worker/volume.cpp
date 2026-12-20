@@ -4,11 +4,14 @@
 #include "scene/image_vdb.h"
 #include "scene/shader.h"
 #include "scene/shader_nodes.h"
-#include <openvdb/io/Stream.h>
-#include <sstream>
+#ifdef WITH_OPENVDB
+#  include <openvdb/io/Stream.h>
+#  include <sstream>
+#endif
 namespace ba
 {
 using namespace ccl;
+#ifdef WITH_OPENVDB
 Geometry *sync_volume(Scene &scene, Store &store, Reader &r, uint64_t &budget, Geometry *node,
                       bool changed, Shader *&shader, uint64_t &voxels, float seconds)
 {
@@ -86,4 +89,11 @@ Geometry *sync_volume(Scene &scene, Store &store, Reader &r, uint64_t &budget, G
   volume->tag_update(&scene, true);
   return volume;
 }
+#else
+Geometry *sync_volume(Scene &, Store &, Reader &, uint64_t &, Geometry *, bool, Shader *&,
+                      uint64_t &, float)
+{
+  throw std::runtime_error("volume support requires OpenVDB");
+}
+#endif
 } // namespace ba

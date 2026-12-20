@@ -1,7 +1,33 @@
 #!/usr/bin/env bash
+# Build the standalone Cycles worker and stage its relocatable package.
 # Run after tools/build-blender.sh and cargo fetch --locked.
+#
+# usage: tools/build-cycles-worker.sh [--slim|--full]
+#   --slim  configure with -DBA_CYCLES_SLIM=ON (smaller CPU/OptiX package)
+#   --full  configure with -DBA_CYCLES_SLIM=OFF (default full build)
+#
+# Environment overrides: BLENDER_SRC_ROOT, BLENDER_DIR, BLENDER_BUILD_DIR,
+# BLENDER_LIBDIR, BAKU_LIB_DIR, BA_CYCLES_WORKER_OUT, JOBS (default 4),
+# BA_CYCLES_SLIM (1/ON or 0/OFF when no flag is given).
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
+
+slim=OFF
+if [[ "${BA_CYCLES_SLIM:-}" =~ ^(1|ON|on|TRUE|true|YES|yes)$ ]]; then
+  slim=ON
+fi
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --slim) slim=ON; shift ;;
+    --full) slim=OFF; shift ;;
+    -h|--help)
+      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
 out="${BA_CYCLES_WORKER_OUT:-$repo/build/ba-cycles-worker}"
 src="${BLENDER_SRC_ROOT:-$HOME/src}"
 export BLENDER_DIR="${BLENDER_DIR:-$src/blender}"
@@ -14,19 +40,24 @@ else
   platform=linux_x64
 fi
 export BLENDER_LIBDIR="${BLENDER_LIBDIR:-$BLENDER_DIR/lib/$platform}"
+jobs="${JOBS:-4}"
+
 cmake -S "$repo/native/ba-cycles-worker" -B "$out" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DBLENDER_DIR="$BLENDER_DIR" -DBLENDER_BUILD_DIR="$BLENDER_BUILD_DIR" \
-  -DBLENDER_LIBDIR="$BLENDER_LIBDIR" -DBAKU_LIB_DIR="$BAKU_LIB_DIR"
-cmake --build "$out" --parallel "${JOBS:-4}"
+  -DBLENDER_LIBDIR="$BLENDER_LIBDIR" -DBAKU_LIB_DIR="$BAKU_LIB_DIR" \
+  -DBA_CYCLES_SLIM="$slim"
+cmake --build "$out" --parallel "$jobs"
+
 bin="$out/package/ba-cycles-worker"
-if [[ $platform == linux_x64 ]]; then
-  deps="$(unset LD_LIBRARY_PATH; ldd "$bin")"
-else
-  deps="$(otool -L "$bin")"
-fi
-if grep -Ei 'libbaku|libpython|libbf_|not found' <<<"$deps"; then
-  echo "Unexpected worker dependencies" >&2
+if [[ ! -x "$bin" ]]; then
+  echo "Worker was not staged: $bin" >&2
   exit 1
 fi
-"$bin" --dump-node-registry > "$out/registry.json"
+# Verify the staged closure (recursive readelf/otool), forbidden deps and a
+# clean-environment smoke test before returning the package.
+bash "$repo/tools/pack-cycles-worker.sh" --verify "$out/package"
+(
+  unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH
+  "$bin" --dump-node-registry > "$out/registry.json"
+)
 echo "$bin"

@@ -4,6 +4,9 @@
 use {log as _, tracing as _};
 
 pub mod broker;
+pub mod bsg;
+mod capabilities;
+pub mod cycles;
 pub mod channels;
 pub mod endpoint;
 pub mod health;
