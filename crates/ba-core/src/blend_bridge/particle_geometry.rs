@@ -20,7 +20,7 @@ const PART_DRAW_GR: i64 = 8;
 const PART_DRAW_GLOBAL_OB: i64 = 1 << 1;
 const PART_DRAW_COUNT_GR: i64 = 1 << 6;
 const PART_DRAW_ROTATE_OB: i64 = 1 << 7;
-const PART_DRAW_PARENT: i64 = 1 << 8;
+const PSYS_GLOBAL_HAIR: i64 = 1 << 1;
 const PART_DRAW_RAND_GR: i64 = 1 << 10;
 const PART_DRAW_WHOLE_GR: i64 = 1 << 14;
 const PART_DRAW_NO_SCALE_OB: i64 = 1 << 16;
@@ -370,16 +370,23 @@ impl Prototype {
         if !base.colors.is_empty() {
             return None;
         }
-        let mut mesh = super::lower(file, &mut base, &object, slots, None, remaining).ok()?;
+        // Keep duplicates and empty slots in the prototype's domain
+        // through modifier evaluation. Only the final binding deduplicates.
+        let ids = object
+            .material_slots
+            .iter()
+            .map(|s| s.material)
+            .chain(object.material_slots.is_empty().then_some(0));
+        let remap = ids
+            .map(|id| owner.material_slots.iter().position(|s| s.material == id))
+            .collect::<Option<Vec<_>>>()?;
+        let bindings = remap
+            .iter()
+            .map(|&i| slots.get(i).copied())
+            .collect::<Option<Vec<_>>>()?;
+        let mut mesh = super::lower(file, &mut base, &object, &bindings, None, remaining).ok()?;
         for m in &mut mesh.tri_material {
-            let material = object
-                .material_slots
-                .get(*m as usize)
-                .map_or(0, |s| s.material);
-            *m = owner
-                .material_slots
-                .iter()
-                .position(|s| s.material == material)? as u32;
+            *m = *remap.get(*m as usize)? as u32;
         }
         let world = Mat4::from_cols_array_2d(&file.object_world(old)?);
         if !world.is_finite() || world.determinant() == 0. {
@@ -614,6 +621,15 @@ fn hair_particle_world(
     Some((pamat, length))
 }
 
+fn visible_state(alive: i64, settings: i64) -> bool {
+    match alive {
+        3 | 4 => true,
+        2 => settings & (1 << 5) != 0,
+        1 => settings & (1 << 6) != 0,
+        _ => false,
+    }
+}
+
 fn particle_instances(
     owner: &Object,
     system: Value<'_>,
@@ -629,13 +645,19 @@ fn particle_instances(
     ensure!(
         count <= MAX_INSTANCES
             && system.int("flag") & (PSYS_DISABLED | PSYS_HAIR_DYNAMICS) == 0
-            && (system.int("totchild") == 0 || draw & PART_DRAW_PARENT != 0),
+            && system.int("totchild") == 0
+            && part.int("childtype") == 0,
         "unsupported particle system"
     );
     if kind == PART_HAIR {
         ensure!(
-            part.int("from") == 1,
-            "hair instances require face emission"
+            part.int("from") == 1
+                && system.int("flag") & PSYS_GLOBAL_HAIR == 0
+                && source
+                    .face_offsets
+                    .windows(2)
+                    .all(|w| matches!(w[1] - w[0], 3 | 4)),
+            "hair instances require local triangle or quad face emission"
         );
     }
     super::charge(remaining, count)?;
@@ -662,7 +684,8 @@ fn particle_instances(
                 .context("unsupported particle prototype")?,
         );
     }
-    ensure!(!prototypes.is_empty(), "missing particle prototypes"); // Blender BLI_rng_new_srandom: two warm-up draws, then the seeded stream.
+    ensure!(!prototypes.is_empty(), "missing particle prototypes");
+    // Blender BLI_rng_new_srandom: two warm-up draws, then the seeded stream.
     let reseed = |v: u32| {
         ((v.wrapping_add(u32::from(super::noise_geometry::HASH[(v & 255) as usize])) as u64) << 16)
             | 0x330e
@@ -681,7 +704,11 @@ fn particle_instances(
             .next()
             .filter(|v| v.ty() == "ParticleData")
             .context("invalid particle records")?;
-        if pa.int("flag") & 1 != 0 {
+        // PARS_NO_DISP is a viewport-only thinning mask. Render
+        // omission is PARS_UNEXIST plus the saved lifecycle policy.
+        if pa.int("flag") & 1 != 0
+            || (kind == PART_EMITTER && !visible_state(pa.int("alive"), part.int("flag")))
+        {
             continue;
         }
         let size = pa.float("size");
@@ -690,10 +717,8 @@ fn particle_instances(
         }
         let (pamat, path_scale) = if kind == PART_HAIR {
             super::charge(remaining, usize::try_from(pa.int("totkey"))?)?;
-            match hair_particle_world(pa, source, part, &emitter) {
-                Some(v) => v,
-                None => continue,
-            }
+            hair_particle_world(pa, source, part, &emitter)
+                .context("missing particle hair transform")?
         } else {
             let co = pa.floats::<3>("state.co");
             let rot = pa.floats::<4>("state.rot");

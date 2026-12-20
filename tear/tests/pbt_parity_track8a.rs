@@ -52,6 +52,36 @@ mod cases {
         let file = Blend::parse(DATA)?;
         let mut cube = file.mesh(file.objects().find(|o| o.name == "Sculpt").unwrap().data)?;
         cube.material_indices = (0..6).collect();
+        // Extruded L with a diagonal spoke meeting each reflex sector.
+        let mut prism = Mesh {
+            face_offsets: vec![0],
+            ..Default::default()
+        };
+        for z in [0., 1.] {
+            for (x, y) in [(0., 0.), (2., 0.), (2., 1.), (1., 1.), (1., 2.), (0., 2.)] {
+                prism.positions.push([x, y, z]);
+            }
+        }
+        let mut face = |indices: [i32; 4]| {
+            prism.corner_verts.extend(indices);
+            prism.face_offsets.push(prism.corner_verts.len() as i32);
+        };
+        for quad in [[3, 2, 1, 0], [5, 4, 3, 0], [6, 7, 8, 9], [6, 9, 10, 11]] {
+            face(quad);
+        }
+        for j in 0..6 {
+            let k = (j + 1) % 6;
+            face([j, k, k + 6, j + 6]);
+        }
+        stack_geometry::edges(&mut prism)?;
+        prism.uvs = prism
+            .corner_verts
+            .iter()
+            .map(|&v| {
+                let [x, y, z] = prism.positions[v as usize];
+                [0.25 * x + 0.1 * z, 0.25 * y + 0.1 * z]
+            })
+            .collect();
         for i in 0..TRIALS {
             let side = 1. + i as f32 / 512.;
             let offset = i as f32 / 2048.;
@@ -68,6 +98,23 @@ mod cases {
                 })
                 .collect();
             let width = 0.005 + i as f32 / 4096.;
+            let fan =
+                arc_geometry::apply(&prism, width, 0.5, &BevelGeometryOptions::default(), None)
+                    .context("reflex fan")?;
+            assert_eq!(fan.positions.len(), 152);
+            assert_eq!(fan.corner_verts.len(), fan.uvs.len());
+            let mut fan_uv = std::collections::HashMap::new();
+            let mut spread = 0f32;
+            for (&id, &uv) in fan.corner_verts.iter().zip(fan.uvs.iter()) {
+                if let Some(prev) = fan_uv.insert(id, uv) {
+                    assert_eq!(uv, prev);
+                }
+                assert!(uv.iter().all(|c| (-1e-6..=0.600001).contains(c)));
+                if Vec3::from(fan.positions[id as usize]).distance(Vec3::ONE) < 2. * width {
+                    spread = spread.max(glam::Vec2::from(uv).distance(glam::Vec2::splat(0.35)));
+                }
+            }
+            assert!(spread > 0.05 * width);
             let segments = 2 + i % 2;
             let op = ba_geonodes_gpu::Bevel::edges(width, segments as u32);
             let mesh = evaluate(

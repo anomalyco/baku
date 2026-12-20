@@ -96,6 +96,58 @@ fn patch(boundary: &[Boundary], sampling: &Sampling) -> Option<Vec<Vec3>> {
     Some(out)
 }
 
+// Project a generated point onto the closest incident source triangle
+// in its UV island. Work in the original polygon fan, not the fillet's
+// triangulation: corners sharing an island then use the same projection.
+// Barycentric clamping keeps the new value in the original chart hull.
+fn loop_uv(
+    src: &Mesh,
+    loops: &[Loop],
+    disk: &[usize],
+    owner: usize,
+    point: Vec3,
+) -> Option<[f32; 2]> {
+    let anchor = *disk.iter().find(|&&i| loops[i].face == owner)?;
+    let origin = Vec3::from(src.positions[src.corner_verts[anchor] as usize]);
+    let delta = point - origin;
+    let uv = Vec2::from(src.uvs[anchor]);
+    let mut best = f32::INFINITY;
+    let mut value = uv;
+    for &i in disk {
+        if src.uvs[i] != src.uvs[anchor] {
+            continue;
+        }
+        let [j, k] = [loops[i].prev, loops[i].next];
+        let [a, b] =
+            [j, k].map(|l| Vec3::from(src.positions[src.corner_verts[l] as usize]) - origin);
+        let aa = a.dot(a);
+        let ab = a.dot(b);
+        let bb = b.dot(b);
+        let determinant = aa * bb - ab * ab;
+        if determinant <= 1.0e-9 * aa * bb {
+            continue;
+        }
+        let mut x = ((delta.dot(a) * bb - delta.dot(b) * ab) / determinant).max(0.);
+        let mut y = ((delta.dot(b) * aa - delta.dot(a) * ab) / determinant).max(0.);
+        if x == 0. {
+            y = delta.dot(b).max(0.) / bb;
+        }
+        if y == 0. {
+            x = delta.dot(a).max(0.) / aa;
+        }
+        if x + y > 1. {
+            y = ((delta - a).dot(b - a) / (b - a).length_squared()).clamp(0., 1.);
+            x = 1. - y;
+        }
+        let error = (delta - a * x - b * y).length_squared();
+        if error < best {
+            best = error;
+            value = uv * (1. - x - y) + Vec2::from(src.uvs[j]) * x + Vec2::from(src.uvs[k]) * y;
+        }
+    }
+    value.is_finite().then_some(value.to_array())
+}
+
 pub(super) fn apply(
     src: &Mesh,
     width: f32,
@@ -190,11 +242,11 @@ pub(super) fn apply(
         face_offsets: vec![0],
         ..Default::default()
     };
-    let mut tex = Vec::new();
-    let uv = |i: usize| Vec2::from(src.uvs.get(i).copied().unwrap_or_default());
+    let mut parents = Vec::new();
+    let mut owners = Vec::new();
     let mut inset = vec![Vec::<i32>::new(); n];
     let mut paths = vec![[0; 4]; n];
-    let mut emit = |indices: &[i32], owner: usize, generated: bool, values: &[Vec2]| {
+    let mut emit = |indices: &[i32], owner: usize, generated: bool| {
         out.corner_verts.extend(indices);
         out.face_offsets.push(out.corner_verts.len() as i32);
         let source = src.material_indices.get(owner).copied().unwrap_or(0);
@@ -205,9 +257,7 @@ pub(super) fn apply(
         });
         out.sharp_face
             .push(src.sharp_face.get(owner).copied().unwrap_or(false));
-        if !src.uvs.is_empty() {
-            tex.extend(values.iter().map(|p| p.to_array()));
-        }
+        owners.push(owner);
     };
     // BMesh keeps unchanged vertices in the original domain, then
     // appends generated disks in source vertex order.
@@ -215,6 +265,7 @@ pub(super) fn apply(
         if !disk.iter().any(|&i| selected[i] || selected[loops[i].prev]) {
             let base = out.positions.len() as i32;
             out.positions.push(src.positions[v]);
+            parents.push(v);
             for &i in disk {
                 inset[i].push(base);
             }
@@ -308,7 +359,10 @@ pub(super) fn apply(
             let owner = s.loops[0];
             starts.push(boundary.len());
             let mut delta = s.delta;
-            if s.reflex && m >= 3 && !arc {
+            if s.reflex && m >= 3 {
+                if arc {
+                    return None;
+                }
                 arc = true;
                 boundary.push(Boundary {
                     delta: delta + a * a.dot(sectors[prev].delta - delta),
@@ -330,6 +384,7 @@ pub(super) fn apply(
             if loops[start].dir.dot(loops[sectors[1].loops[0]].dir) > -0.5 {
                 return None;
             }
+            parents.extend([v; 4]);
             out.positions.extend(
                 [
                     a,
@@ -349,6 +404,7 @@ pub(super) fn apply(
             continue;
         }
         let points = patch(&boundary, &sampling)?;
+        parents.extend(std::iter::repeat_n(v, points.len()));
         out.positions
             .extend(points.iter().map(|&d| (pos + width * d).to_array()));
         let corner = |j: usize| base + j as i32;
@@ -366,7 +422,9 @@ pub(super) fn apply(
                     return None;
                 }
                 for (idx, &l) in s.loops.iter().rev().enumerate() {
-                    inset[l].extend_from_slice(&row[3 * idx / size..=3 * (idx + 1) / size]);
+                    inset[l].extend_from_slice(
+                        &row[(3 * idx).div_ceil(size)..=(3 * (idx + 1)).div_ceil(size)],
+                    );
                 }
             } else {
                 for &l in &s.loops {
@@ -374,34 +432,18 @@ pub(super) fn apply(
                 }
             }
         }
-        let center = boundary.iter().map(|b| uv(b.owner)).sum::<Vec2>() / len as f32;
         for j in 0..len {
             let next = (j + 1) % len;
-            let owner = boundary[j].owner;
-            let value = uv(owner);
-            let other = uv(boundary[next].owner);
-            let before = uv(boundary[(j + len - 1) % len].owner);
-            let u = value.lerp(other, 1. / 3.);
-            emit(
-                &[corner(j), inner(j), inner(j) + 2, inner(j) + 1],
-                loops[owner].face,
-                true,
-                &[value, u, center, value.lerp(before, 1. / 3.)],
-            );
+            let f = loops[boundary[j].owner].face;
+            emit(&[corner(j), inner(j), inner(j) + 2, inner(j) + 1], f, true);
             emit(
                 &[inner(j), inner(next) + 1, inner(next) + 2, inner(j) + 2],
-                loops[owner].face,
+                f,
                 true,
-                &[u, other.lerp(value, 1. / 3.), center, center],
             );
         }
         let face: Vec<_> = (0..len).map(|j| inner(j) + 2).collect();
-        emit(
-            &face,
-            loops[boundary[0].owner].face,
-            true,
-            &vec![center; len],
-        );
+        emit(&face, loops[boundary[0].owner].face, true);
     }
     if out.positions.iter().flatten().any(|x| !x.is_finite()) {
         return None;
@@ -415,32 +457,50 @@ pub(super) fn apply(
             continue;
         }
         let (left, right) = (paths[a], paths[b]);
-        let ca = |k: usize| uv(a).lerp(uv(loops[b].next), k as f32 / 3.);
-        let cb = |k: usize| uv(loops[a].next).lerp(uv(b), k as f32 / 3.);
         for k in 0..3 {
             emit(
                 &[right[3 - k], left[k], left[k + 1], right[2 - k]],
                 if k < 2 { loops[a].face } else { loops[b].face },
                 true,
-                &[cb(k), ca(k), ca(k + 1), cb(k + 1)],
             );
         }
     }
-    for (f, range) in src.face_offsets.windows(2).enumerate() {
-        let mut ids = Vec::new();
-        let mut values = Vec::new();
-        for (i, row) in inset
-            .iter()
-            .enumerate()
-            .take(range[1] as usize)
-            .skip(range[0] as usize)
-        {
-            ids.extend_from_slice(row);
-            values.extend(std::iter::repeat_n(uv(i), row.len()));
+    // Acute corners can travel much farther than one bevel width.
+    // Decline overlap-clamped fans if either end crossed its peer.
+    if options.clamp_overlap {
+        for (i, l) in loops.iter().enumerate() {
+            let start = *inset[i].last()? as usize;
+            let end = *inset[l.next].first()? as usize;
+            let d = Vec3::from(out.positions[end]) - Vec3::from(out.positions[start]);
+            if d.dot(l.dir) <= 0. {
+                return None;
+            }
         }
-        emit(&ids, f, false, &values);
     }
-    out.uvs = tex.into();
+    for (f, range) in src.face_offsets.windows(2).enumerate() {
+        let ids: Vec<_> = inset[range[0] as usize..range[1] as usize]
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        emit(&ids, f, false);
+    }
+    if !src.uvs.is_empty() {
+        let mut tex = Vec::with_capacity(out.corner_verts.len());
+        for (f, owner) in owners.into_iter().enumerate() {
+            for &id in out.face_verts(f)? {
+                let v = id as usize;
+                tex.push(loop_uv(
+                    src,
+                    &loops,
+                    &disks[parents[v]],
+                    owner,
+                    out.positions[v].into(),
+                )?);
+            }
+        }
+        out.uvs = tex.into();
+    }
     // Inset polygons come last. A reflex corner can add several loops;
     // only the last one continues the original outgoing edge.
     if src.sharp_edge.contains(&true) {

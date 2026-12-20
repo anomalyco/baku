@@ -20,7 +20,14 @@ pub(super) fn apply(raw: Value<'_>, src: &Mesh) -> Option<Mesh> {
         .vertex_groups
         .iter()
         .position(|g| g == raw.string("vgroup"));
-    if src.weights.is_empty() {
+    let has_deform = raw.file().get(src.old).is_some_and(|mesh| {
+        mesh.ptr("dvert") != 0
+            || mesh
+                .array("vert_data.layers")
+                .chain(mesh.array("vdata.layers"))
+                .any(|l| l.int("type") == 2 && l.ptr("data") != 0)
+    });
+    if src.weights.is_empty() || (!has_deform && src.weights.iter().all(Vec::is_empty)) {
         return Some(if invert {
             src.clone()
         } else {
@@ -53,6 +60,7 @@ pub(super) fn apply(raw: Value<'_>, src: &Mesh) -> Option<Mesh> {
 
 fn filter(src: &Mesh, keep: &[bool]) -> Option<Mesh> {
     let mut out = Mesh {
+        old: src.old,
         face_offsets: vec![0],
         vertex_groups: src.vertex_groups.clone(),
         ..Default::default()

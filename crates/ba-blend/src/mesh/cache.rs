@@ -208,7 +208,7 @@ pub fn mdd_positions(
                 }
                 previous = stamp;
             }
-            frame?
+            frame.unwrap_or((frames - 1) as f32)
         }
         _ => time.clamp(0.0, 1.0) * frames as f32,
     };
@@ -255,6 +255,8 @@ pub fn pc2_positions(
             if !sampling.is_finite() || sampling == 0.0 || !fps.is_finite() || fps == 0.0 {
                 return None;
             }
+            // MOD_meshcache_pc2.cc::meshcache_read_pc2_range_from_time
+            // explicitly divides by fps, even for seconds-mode input.
             let mut f = (time / fps - start) / sampling;
             if f >= frames as f32 {
                 f = frames as f32 - 1.0;
@@ -543,6 +545,7 @@ struct PropertyHeader {
     pod: u32,
     extent: u32,
     samples: usize,
+    changes: Option<(usize, usize)>,
     time_sampling: usize,
     name: String,
 }
@@ -560,6 +563,7 @@ fn parse_property_headers(buf: &[u8]) -> Option<Vec<PropertyHeader>> {
             pod: 0,
             extent: 0,
             samples: 0,
+            changes: None,
             time_sampling: 0,
             name: String::new(),
         };
@@ -568,8 +572,15 @@ fn parse_property_headers(buf: &[u8]) -> Option<Vec<PropertyHeader>> {
             out_header.extent = (info & 0xff000) >> 12;
             out_header.samples = read_hint(buf, &mut pos, hint)? as usize;
             if info & 0x200 != 0 {
-                let _ = read_hint(buf, &mut pos, hint)?;
-                let _ = read_hint(buf, &mut pos, hint)?;
+                let first = read_hint(buf, &mut pos, hint)? as usize;
+                let last = read_hint(buf, &mut pos, hint)? as usize;
+                if first > last || last >= out_header.samples {
+                    return None;
+                }
+                out_header.changes = Some((first, last));
+            }
+            if info & 0x800 != 0 {
+                out_header.changes = Some((0, 0));
             }
             if info & 0x100 != 0 {
                 out_header.time_sampling = read_hint(buf, &mut pos, hint)? as usize;
@@ -598,7 +609,7 @@ fn parse_property_headers(buf: &[u8]) -> Option<Vec<PropertyHeader>> {
     Some(out)
 }
 
-fn property_group(data: &[u8], group: usize) -> Option<(usize, Vec<PropertyHeader>)> {
+fn property_group(data: &[u8], group: usize) -> Option<Vec<PropertyHeader>> {
     let n = group_count(data, group)? as usize;
     if n == 0 {
         return None;
@@ -611,8 +622,7 @@ fn property_group(data: &[u8], group: usize) -> Option<(usize, Vec<PropertyHeade
     if headers.len() + 1 != n {
         return None;
     }
-    let props = group_child(data, group, 0)?;
-    Some((props, headers))
+    Some(headers)
 }
 
 fn find_child_group(data: &[u8], group: usize, name: &str) -> Option<usize> {
@@ -722,6 +732,11 @@ impl<'a> Abc<'a> {
         if header.ptype != 2 || header.pod != 10 || header.extent == 0 {
             return None;
         }
+        let index = match header.changes {
+            Some((first, last)) if index < first || last == 0 => 0,
+            Some((first, last)) => index.min(last) - first + 1,
+            None => index,
+        };
         let sample = data_child(self.data, group, index.checked_mul(2)?)?;
         let dims = data_child(self.data, group, index.checked_mul(2)?.checked_add(1)?)?;
         if sample.len() < 16 {
@@ -847,10 +862,10 @@ pub fn alembic_positions(
     let abc = Abc::new(data)?;
     let object = find_object(abc.data, abc.top, object_path)?;
     let props_group = group_child(abc.data, object, 0)?;
-    let (_, props) = property_group(abc.data, props_group)?;
+    let props = property_group(abc.data, props_group)?;
     let geom_index = props.iter().position(|p| p.name == ".geom")?;
     let geom_group = group_child(abc.data, props_group, geom_index)?;
-    let (_, geom_props) = property_group(abc.data, geom_group)?;
+    let geom_props = property_group(abc.data, geom_group)?;
     let p_index = geom_props.iter().rposition(|p| p.name == "P")?;
     let p_header = &geom_props[p_index];
     if p_header.samples > MAX_SAMPLES {

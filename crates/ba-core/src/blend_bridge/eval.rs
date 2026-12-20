@@ -774,8 +774,8 @@ pub(super) fn lower(
     // A skin changes positions, not polygon connectivity. Temporarily
     // replace the position domain instead of cloning the entire cage for
     // each skinned user. Always restore the authored streams on failure.
-    if armature || (cached && skin.is_some()) {
-        let mut positions = skin.context("unresolved armature")?;
+    if armature || cached {
+        let mut positions = skin.context("unresolved armature or saved cache")?;
         ensure!(
             positions.len() == mesh.positions.len(),
             "skin vertex count mismatch"
@@ -1183,6 +1183,18 @@ fn run_stack<'a>(
                 continue;
             }
             if matches!(&op, Modifier::Subsurf(_)) {
+                if stack.is_empty() && current.is_some() && !mesh.edges.is_empty() {
+                    let mut used = vec![false; mesh.edges.len()];
+                    for &edge in &mesh.corner_edges {
+                        *used
+                            .get_mut(edge as usize)
+                            .context("invalid subdivision edge")? = true;
+                    }
+                    ensure!(
+                        !used.contains(&false),
+                        "unsupported loose edges on subdivision cage"
+                    );
+                }
                 // Blender 2.80 migration sets missing quality to min(renderLevels, 3).
                 let quality = raw
                     .field("quality")

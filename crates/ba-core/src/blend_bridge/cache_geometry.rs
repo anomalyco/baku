@@ -1,9 +1,7 @@
 //! Saved-frame simulation and mesh cache application to authored positions.
 //!
-//! Only baked data is read. Missing or unsupported cache files are a
-//! pass-through, matching Blender's modifier error path so following stages
-//! still run; topology-changing caches stay pass-through because this module
-//! only replaces positions on the existing polygon cage.
+//! Only fixed-topology baked positions are supported. A missing sample
+//! causes the complete stack to fall back to its authored cage.
 
 use ba_blend::{
     Blend, Value,
@@ -208,16 +206,33 @@ fn candidate_point_cache_paths(
     if base.contains(['/', '\\']) {
         return Vec::new();
     }
-    let mut folders = Vec::new();
-    let raw_path = c_string(cache_value, "path");
-    if !raw_path.is_empty()
-        && let Some(folder) = resolve_path(&raw_path, dir)
-        && !folders.contains(&folder)
-    {
-        folders.push(folder);
-    }
-    // An unnamed document has no unambiguous blendcache_<stem>.
-    // Never borrow an unrelated sibling's bake.
+    let relative = if external {
+        c_string(cache_value, "path")
+    } else {
+        // Only use the stored document basename. Do not scan siblings
+        // or resolve Blender's original absolute directory.
+        let Some(glob) = cache_value.file().ids("GLOB").next() else {
+            return Vec::new();
+        };
+        let name = glob.string("filepath");
+        let name = if name.is_empty() {
+            glob.string("filename")
+        } else {
+            name
+        };
+        let Some(stem) = name
+            .rsplit(['/', '\\'])
+            .next()
+            .and_then(|s| s.strip_suffix(".blend"))
+            .filter(|s| !s.is_empty())
+        else {
+            return Vec::new();
+        };
+        format!("blendcache_{stem}")
+    };
+    let Some(folder) = resolve_path(&relative, dir) else {
+        return Vec::new();
+    };
     let mut suffixes = Vec::new();
     if external && index < 0 {
         suffixes.push(format!("{base}_{frame:06}.bphys"));
@@ -227,17 +242,10 @@ fn candidate_point_cache_paths(
         suffixes.push(format!("{base}_{frame:06}_00.bphys"));
         suffixes.push(format!("{base}_{frame:06}.bphys"));
     }
-    let mut out = Vec::new();
-    for folder in folders {
-        for name in &suffixes {
-            if let Some(path) = resolve_path(name, &folder)
-                && !out.contains(&path)
-            {
-                out.push(path);
-            }
-        }
-    }
-    out
+    suffixes
+        .into_iter()
+        .filter_map(|name| resolve_path(&name, &folder))
+        .collect()
 }
 
 // BKE_ptcache_blend_write serializes one independently owned float
@@ -309,14 +317,27 @@ fn point_cache_positions(
     }
     let cache_value = point_cache_value(file, object, kind, value)?;
     let verts = mesh.positions.len();
-    let floor = frame.floor() as i32;
-    let frac = frame - floor as f64;
+    let start = cache_value.int("startframe");
+    let end = cache_value.int("endframe");
+    let step = cache_value.int("step").max(1);
+    if start > end {
+        return None;
+    }
+    let frame = frame.clamp(start as f64, end as f64);
+    let floor = start + ((frame.floor() as i64 - start) / step) * step;
+    let ceil = (floor + step).min(end);
+    let frac = if ceil == floor {
+        0.
+    } else {
+        (frame - floor as f64) / (ceil - floor) as f64
+    };
+    let (floor, ceil) = (i32::try_from(floor).ok()?, i32::try_from(ceil).ok()?);
     let at = |number: i32| -> Option<Vec<[f32; 3]>> {
         let positions = read_point_cache_frame(cache_value, kind, object, dir, number)?;
         (positions.len() == verts).then_some(positions)
     };
     if frac > 1e-4 && frac < 1.0 - 1e-4 {
-        match (at(floor), at(floor.checked_add(1)?)) {
+        match (at(floor), at(ceil)) {
             (Some(a), Some(b)) if a.len() == b.len() => {
                 let w = frac as f32;
                 let inv = 1.0 - w;
@@ -338,7 +359,7 @@ fn point_cache_positions(
             _ => None,
         }
     } else {
-        at(frame.round() as i32)
+        at(if frac < 0.5 { floor } else { ceil })
     }
 }
 

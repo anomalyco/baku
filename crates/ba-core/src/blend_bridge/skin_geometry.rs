@@ -135,8 +135,15 @@ pub(super) fn apply(
     let mut prev = usize::MAX;
     let mut at = root;
     let mut tangent = (points[neighbors[root][0]] - points[root]).try_normalize()?;
-    let mut y = Vec3::Z.cross(tangent).try_normalize().unwrap_or(Vec3::X);
-    let mut z = tangent.cross(y).try_normalize()?;
+    // Blender uses the same X/Y fallback at both Z poles; -Z
+    // therefore carries a left-handed frame through the entire chain.
+    let (mut y, mut z) = if tangent.z.abs() >= 1. - f32::EPSILON {
+        (Vec3::X, Vec3::Y)
+    } else {
+        let y = Vec3::Z.cross(tangent).try_normalize()?;
+        (y, tangent.cross(y).try_normalize()?)
+    };
+    let reversed = y.cross(z).dot(tangent) < 0.;
     let mut rank = vec![usize::MAX; points.len()];
     for step in 0..points.len() {
         if rank[at] != usize::MAX {
@@ -186,7 +193,7 @@ pub(super) fn apply(
     for (i, ns) in neighbors.iter().enumerate() {
         if ns.len() == 1 {
             let mut cap = [0, 1, 2, 3].map(|k| 4 * i + k);
-            if i != root {
+            if (i != root) != reversed {
                 cap.reverse();
             }
             emit(cap);
@@ -196,7 +203,7 @@ pub(super) fn apply(
         for j in 0..4 {
             let k = (j + 1) % 4;
             let mut side = [4 * b + j, 4 * b + k, 4 * a + k, 4 * a + j];
-            if rank[b] < rank[a] {
+            if (rank[b] < rank[a]) != reversed {
                 side.reverse();
             }
             emit(side);
