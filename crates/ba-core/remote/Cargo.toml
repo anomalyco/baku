@@ -1,0 +1,37 @@
+# Isolate the optional QUIC host from the coordinator and local client.
+[workspace]
+resolver = "2"
+
+[package]
+name = "ba-core-iroh"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+anyhow = "1"
+ba-core = { path = "..", default-features = false }
+ba-scene-graph = { path = "../../ba-scene-graph" }
+ba-ui-rpc = { path = "../../ba-ui-rpc" }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
+iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-store"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "sync", "time", "io-util", "rt-multi-thread"] }
+
+[patch.crates-io]
+iroh-blobs = { path = "../../../third_party/iroh-blobs-0.105.0" }
+
+[[test]]
+name = "mbt_tandem_iroh_bku1"
+path = "../../../tear/tests/mbt_tandem_iroh_bku1.rs"
+
+[features]
+default = ["standalone-mbt"]
+standalone-mbt = []
+
+[lib]
+path="src/transport.rs"

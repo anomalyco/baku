@@ -170,7 +170,7 @@ pub(crate) fn descriptor(
     b
 }
 
-pub(crate) fn parse(bytes: &[u8]) -> Result<(u64, H, Vec<Entry>), Error> {
+pub fn parse(bytes: &[u8]) -> Result<(u64, H, Vec<Entry>), Error> {
     let mut c = bytes;
     require(
         take(&mut c, 4)? == b"BSG1" && u32::read(&mut c)? == 1 && u64::read(&mut c)? == 0,

@@ -284,14 +284,14 @@ mod types;
 pub use types::*;
 
 #[derive(Clone, Copy, Debug)]
-struct Envelope {
-    op: u8,
-    flags: u8,
-    id: u32,
-    len: usize,
+pub(crate) struct Envelope {
+    pub(crate) op: u8,
+    pub(crate) flags: u8,
+    pub(crate) id: u32,
+    pub(crate) len: usize,
 }
 impl Envelope {
-    fn read(input: &mut dyn Read, limit: usize) -> Result<Self> {
+    pub(crate) fn read(input: &mut dyn Read, limit: usize) -> Result<Self> {
         let mut b = [0; 12];
         input.read_exact(&mut b)?;
         let len = u32::from_le_bytes(b[8..].try_into().unwrap()) as usize;
@@ -303,7 +303,7 @@ impl Envelope {
             len,
         })
     }
-    fn write(self, out: &mut dyn Write) -> Result<()> {
+    pub(crate) fn write(self, out: &mut dyn Write) -> Result<()> {
         check(self.len <= MAX_FRAME_BYTES)?;
         let mut b = [self.op, self.flags, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         b[4..8].copy_from_slice(&self.id.to_le_bytes());

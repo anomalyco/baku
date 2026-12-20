@@ -15,13 +15,17 @@ pub mod scene;
 pub mod session;
 mod store;
 pub mod studio;
+mod tandem;
 mod triangulate;
+pub mod viewport;
 
 #[cfg_attr(unix, path = "unix.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 mod transport;
 
+pub use ba_scene_graph::ActorRole;
 pub use broker::CoreBroker;
 pub use ipc::Client;
 pub use session::{CommitRequest, ConflictError, Edit, Session};
 pub use store::{SceneStore, Subscription};
+pub use tandem::{AgentBatch, ExternalEdit};

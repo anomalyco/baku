@@ -18,12 +18,8 @@
 //! external slab regions and any future history compaction are outside this
 //! module.
 //!
-//! Stale disjoint commits are rebased exactly per entity: a commit based on
-//! an older revision is accepted when none of its operation IDs changed
-//! since that base, and its operations are applied to the current head. It is
-//! rejected with the conflicting IDs otherwise. Per-ID stamps include
-//! tombstones; an ID that has ever been seen and is absent from the head
-//! cannot be created again by `Put`.
+//! Stale writes merge on their field-level write sets. Deletes, reuse of
+//! tombstoned IDs and checkout transitions retain their stronger barriers.
 //!
 //! Checkout swaps in a historical snapshot's root at a fresh monotonic
 //! revision in O(1) via an empty `Snapshot::apply` retag. Its delta carries the
@@ -39,7 +35,10 @@ use std::sync::Arc;
 use arc_swap::{ArcSwap, Guard};
 use im::HashMap;
 
-use crate::{Entity, Error, H, Id, Snapshot};
+use crate::{Entity, Error, FieldEdit, H, Id, Snapshot};
+#[path = "merge.rs"]
+mod merge;
+pub use merge::ActorRole;
 
 /// A single scene mutation accepted by `Snapshot::apply` and the store.
 #[derive(Debug, Clone)]
@@ -148,6 +147,9 @@ impl std::error::Error for ConflictError {}
 /// Ordered notification for one published revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevisionDelta {
+    pub actor_role: ActorRole,
+    pub changed_fields: Vec<(Id, String)>,
+    pub superseded: Vec<(Id, String)>,
     pub revision: u64,
     pub parent_revision: u64,
     pub actor_id: String,
@@ -167,6 +169,7 @@ struct VersionState {
     deltas: HashMap<u64, Arc<RevisionDelta>>,
     /// Last revision that wrote each ID, including delete tombstones.
     last_modified: HashMap<Id, u64>,
+    fields: merge::Stamps,
 }
 
 struct StoreInner {
@@ -193,6 +196,7 @@ impl SceneStore {
             snapshots,
             deltas: HashMap::new(),
             last_modified: HashMap::new(),
+            fields: HashMap::new(),
         };
         Self {
             inner: Arc::new(StoreInner {
@@ -220,6 +224,15 @@ impl SceneStore {
     /// Commits operations against `base_revision`, rebasing disjoint stale
     /// commits onto the current head.
     pub fn commit(&self, request: CommitRequest) -> Result<CommitReceipt, ConflictError> {
+        self.commit_as(request, ActorRole::Other, vec![])
+    }
+
+    pub fn commit_as(
+        &self,
+        request: CommitRequest,
+        role: ActorRole,
+        fields: Vec<FieldEdit>,
+    ) -> Result<CommitReceipt, ConflictError> {
         let CommitRequest {
             base_revision,
             actor_id,
@@ -237,7 +250,7 @@ impl SceneStore {
                 )
             })?;
 
-            check_request(&current, &head_snapshot, base_revision, &ops)?;
+            let plan = current.plan(base_revision, role, &ops, &fields)?;
 
             let new_revision = head.checked_add(1).ok_or_else(|| {
                 ConflictError::new(
@@ -247,11 +260,21 @@ impl SceneStore {
                     ConflictCause::RevisionExhausted,
                 )
             })?;
-            let (added_entities, modified_entities, removed_entities) =
-                collect_changes(&head_snapshot, &ops);
+            let (added_entities, mut modified_entities, removed_entities) =
+                collect_changes(&head_snapshot, &plan.ops);
+            for edit in &plan.fields {
+                if !matches!(edit, FieldEdit::AddMaterial(..))
+                    && head_snapshot.entity(edit.id()).is_some()
+                {
+                    modified_entities.push(edit.id());
+                }
+            }
+            modified_entities.sort_unstable();
+            modified_entities.dedup();
+            let stamps = current.stamped(&plan, new_revision, role);
 
             let (snapshot, changed_slabs, bytes_written) =
-                match head_snapshot.apply(new_revision, &ops) {
+                match head_snapshot.apply_fields(new_revision, &plan.ops, &plan.fields) {
                     Ok(applied) => applied,
                     Err(error) => {
                         return Err(ConflictError::new(
@@ -268,7 +291,10 @@ impl SceneStore {
                 revision: new_revision,
                 parent_revision: head,
                 actor_id: actor_id.clone(),
+                actor_role: role,
                 checkout_from: None,
+                changed_fields: plan.changes,
+                superseded: plan.superseded,
                 root,
                 added_entities,
                 modified_entities,
@@ -281,8 +307,13 @@ impl SceneStore {
             let mut deltas = current.deltas.clone();
             deltas.insert(new_revision, delta);
             let mut last_modified = current.last_modified.clone();
-            for op in &ops {
-                last_modified.insert(op.id(), new_revision);
+            for id in plan.ops.iter().map(SceneOp::id).chain(
+                plan.fields
+                    .iter()
+                    .filter(|edit| !matches!(edit, FieldEdit::AddMaterial(..)))
+                    .map(FieldEdit::id),
+            ) {
+                last_modified.insert(id, new_revision);
             }
             let next = Arc::new(VersionState {
                 head: new_revision,
@@ -290,6 +321,7 @@ impl SceneStore {
                 snapshots,
                 deltas,
                 last_modified,
+                fields: stamps,
             });
             let previous = Guard::into_inner(self.inner.state.compare_and_swap(&current, next));
             if Arc::ptr_eq(&previous, &current) {
@@ -325,7 +357,10 @@ impl SceneStore {
                 revision: new_revision,
                 parent_revision: head,
                 actor_id: "checkout".to_owned(),
+                actor_role: ActorRole::Other,
                 checkout_from: Some(revision),
+                changed_fields: vec![],
+                superseded: vec![],
                 root: snapshot.root(),
                 added_entities: Vec::new(),
                 modified_entities: Vec::new(),
@@ -346,6 +381,7 @@ impl SceneStore {
                 snapshots,
                 deltas,
                 last_modified: current.last_modified.clone(),
+                fields: current.fields.clone(),
             });
             let previous = Guard::into_inner(self.inner.state.compare_and_swap(&current, next));
             if Arc::ptr_eq(&previous, &current) {
@@ -396,53 +432,6 @@ impl Subscription {
         self.cursor = next;
         Some(delta)
     }
-}
-
-fn check_request(
-    state: &VersionState,
-    head_snapshot: &Snapshot,
-    base_revision: u64,
-    ops: &[SceneOp],
-) -> Result<(), ConflictError> {
-    let head = state.head;
-    let fail = |cause, ids| ConflictError::new(base_revision, head, ids, cause);
-    if !state.snapshots.contains_key(&base_revision) {
-        return Err(fail(
-            ConflictCause::StaleBase,
-            ops.iter().map(SceneOp::id).collect(),
-        ));
-    }
-    let mut conflicting = Vec::new();
-    let mut cause = ConflictCause::StaleBase;
-    for op in ops {
-        let id = op.id();
-        let stamp = state.last_modified.get(&id);
-        if matches!(op, SceneOp::Put(_)) && stamp.is_some() && head_snapshot.entity(id).is_none() {
-            cause = ConflictCause::DeletedIdReuse;
-            conflicting.push(id);
-            continue;
-        }
-        // Checkout deliberately doesn't scan the scene. Resolve its write set
-        // lazily, only for stale requests crossing that transition.
-        if stamp.is_some_and(|&rev| rev > base_revision)
-            || state
-                .checkouts
-                .iter()
-                .rev()
-                .take_while(|&&rev| rev > base_revision)
-                .any(|&rev| {
-                    state.snapshots[&(rev - 1)].entity(id) != state.snapshots[&rev].entity(id)
-                })
-        {
-            conflicting.push(id);
-        }
-    }
-    if !conflicting.is_empty() {
-        conflicting.sort_unstable();
-        conflicting.dedup();
-        return Err(fail(cause, conflicting));
-    }
-    Ok(())
 }
 
 fn collect_changes(head: &Snapshot, ops: &[SceneOp]) -> (Vec<Id>, Vec<Id>, Vec<Id>) {
@@ -686,5 +675,84 @@ mod tests {
             assert_eq!(pair[0].0, pair[1].1);
         }
         assert!(sub.try_recv().is_none());
+    }
+
+    #[test]
+    fn put_rebases_only_the_fields_changed_from_base() {
+        let store = empty_store();
+        commit(&store, 0, vec![put(A, 1.)]).unwrap();
+        let mut first = store.head().entity(A).unwrap();
+        let mut second = first.clone();
+        first.transform[3] = 8.;
+        second.visibility = 2;
+        commit(&store, 1, vec![first.into()]).unwrap();
+        commit(&store, 1, vec![second.into()]).unwrap();
+        let result = store.head().entity(A).unwrap();
+        assert_eq!(result.transform[3], 8.);
+        assert_eq!(result.visibility, 2);
+        let mut back = result.clone();
+        back.transform[3] = 0.;
+        commit(&store, 3, vec![back.into()]).unwrap();
+        // Even though the value is back at the original, the writer stamp
+        // still rejects a concurrent agent-agent overwrite.
+        let mut stale = store.pin(1).unwrap().entity(A).unwrap();
+        stale.transform[3] = 99.;
+        assert_eq!(
+            commit(&store, 1, vec![stale.into()])
+                .unwrap_err()
+                .conflicting_entities,
+            [A]
+        );
+    }
+
+    #[test]
+    fn convergent_writes_cannot_transfer_precedence() {
+        let store = empty_store();
+        commit(&store, 0, vec![put(A, 1.)]).unwrap();
+        let edit = |base_revision, role, x| {
+            let mut t = crate::IDENTITY;
+            t[3] = x;
+            store.commit_as(
+                CommitRequest {
+                    base_revision,
+                    actor_id: format!("{role:?}"),
+                    ops: vec![],
+                },
+                role,
+                vec![FieldEdit::Transform(A, t)],
+            )
+        };
+        let mut sub = store.subscribe("w");
+        edit(1, ActorRole::Agent, 2.).unwrap();
+        edit(1, ActorRole::Ui, 2.).unwrap();
+        assert!(edit(1, ActorRole::Agent, 3.).is_err());
+        assert!(sub.try_recv().unwrap().superseded.is_empty());
+        let converged = sub.try_recv().unwrap();
+        assert!(converged.changed_fields.is_empty());
+        assert!(converged.superseded.is_empty());
+        assert!(sub.try_recv().is_none());
+    }
+
+    #[test]
+    fn checkout_of_an_unrelated_material_and_noop_put_are_not_entity_writes() {
+        let store = empty_store();
+        commit(&store, 0, vec![put(A, 1.)]).unwrap();
+        store
+            .commit_as(
+                CommitRequest {
+                    base_revision: 1,
+                    actor_id: "artist".into(),
+                    ops: vec![],
+                },
+                ActorRole::Ui,
+                vec![FieldEdit::AddMaterial(B, [0.25; 3])],
+            )
+            .unwrap();
+        store.checkout_revision(1).unwrap();
+        commit(&store, 2, vec![put(A, 2.)]).expect("unrelated checkout");
+        let mut sub = store.subscribe("viewer");
+        commit(&store, 4, vec![put(A, 2.)]).unwrap();
+        assert!(sub.try_recv().unwrap().modified_entities.is_empty());
+        commit(&store, 4, vec![SceneOp::Delete(A)]).unwrap();
     }
 }

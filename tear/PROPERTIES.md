@@ -957,3 +957,57 @@ For the RTX bake run `cargo run --locked --release -j4 -p ba-fluid-gpu
 --example wake_bake -- --out wake-out --frames 120 --fps 60 --bench`.
 See [the output format](../crates/ba-fluid-gpu/WAKE.md) for signed plane
 encodings and timing definitions.
+
+### Tandem authoring and QUIC (`mbt_tandem_iroh_bku1`)
+
+From the repository root:
+
+```sh
+cargo test --release --locked --manifest-path crates/ba-core/remote/Cargo.toml \
+  --test mbt_tandem_iroh_bku1 -- --nocapture
+```
+
+* The same build and lighting batches run solo (A), across 120 changes
+  to the phone, light and camera (B), and across 120 interactive writes
+  including a competing material assignment (C). Require two successful
+  commits, no retries, all intended values, unchanged solo receipt shape,
+  one sub-120-byte handoff and exact preemption/undo data in C.
+* Two writers race 500 times on different fields of one entity. Also
+  check scoped reservations, independent attributes, material creation
+  and transform keys at different frames.
+* For the cold run, launch a fresh agent per condition with the same
+  scene brief. Supply its first JSON action as `BAKU_BUILD` (object with
+  `parts`: 3–16 XYZ triples, `color`: linear RGB) and `BAKU_MODE=A`, `B`
+  or `C`. Append `cold_agent -- --ignored --nocapture` in place of
+  `-- --nocapture` above. Feed the first `wire:` receipt to the agent;
+  supply its second JSON action (`energy`, `camera_x`, `roughness`) on
+  stdin. `BAKU_FINISH` permits exact replay. The UI writer runs at 60 Hz
+  while the agent considers its second action. Count actual model calls
+  and the UTF-8 receipt payloads after `wire:` (exclude the BKU1 binary
+  framing and test diagnostics).
+* The child-process test uses two real loopback-only iroh endpoints,
+  a watch-only grant and a watch/edit grant. Measure p95 over 40 edits
+  from submission through remote delta decode (<5 ms); verify pinned
+  slab cache reuse, a <150,000-byte 4 spp preview and exact undo data
+  after a concurrent host edit. Shutdown must release all peer session
+  references and mapped lease allocations. Set `BAKU_W4_CYCLES` to a
+  packaged worker path to substitute an actual CPU Cycles 4 spp frame
+  for the portable noisy RGBA8 fixture.
+
+Cold run on M4 (one fresh `opencode/deepseek-v4.1-flash` session per row,
+same brief, typed Build and Finish schemas, live receipt between calls).
+A turn is a model action submission, including any failed submission or
+retry. Tokens below use `o200k_base` as an explicit comparison tokenizer;
+they are not provider billing totals. Bytes exclude the binary envelope.
+Root digest decimal lengths vary, so handoff size is measured by removing
+only the optional member from each response.
+
+| Condition | Actions | Retries | Response bytes | Tokens | Handoff bytes |
+|---|---:|---:|---:|---:|---:|
+| A Solo | 2 | 0 | 274 | 142 | 0 |
+| B Disjoint | 2 | 0 | 394 | 172 | 114 |
+| C Competing material | 2 | 0 | 393 | 172 | 113 |
+
+All three final scene assertions passed. This measures two-stage batch
+authoring, not an open-ended planning task. The deterministic test fixes
+the action inputs across rows; the cold agents each chose their own.

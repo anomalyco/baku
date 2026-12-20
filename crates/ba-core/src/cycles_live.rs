@@ -4,7 +4,7 @@
 //! immutable scene store, stages bounded immutable BSG1 snapshot leases and
 //! copies validated shared-memory frames into owned buffers. Stale revisions
 //! are superseded through the worker's single replaceable pending request.
-use crate::{SceneStore, Subscription};
+use crate::{SceneStore, Subscription, viewport::Viewport};
 use anyhow::{Context, Result, anyhow, bail};
 use ba_scene_graph::Snapshot;
 use serde_json::Value;
@@ -877,6 +877,7 @@ struct Supervisor {
     subscription: Subscription,
     config: Config,
     shared: Arc<Shared>,
+    viewport: Viewport,
     worker: Option<WorkerProc>,
     staged: BTreeMap<u64, StagedInput>,
     pending_revision: Option<u64>,
@@ -899,6 +900,7 @@ impl Supervisor {
         subscription: Subscription,
         config: Config,
         shared: Arc<Shared>,
+        viewport: Viewport,
     ) -> Self {
         let latest_revision = subscription.cursor();
         Self {
@@ -906,6 +908,7 @@ impl Supervisor {
             subscription,
             config,
             shared,
+            viewport,
             worker: None,
             staged: BTreeMap::new(),
             pending_revision: Some(latest_revision),
@@ -1152,6 +1155,13 @@ impl Supervisor {
             Ok(Some(frame)) => {
                 self.last_delivered = Some((frame.revision, frame.samples_done));
                 self.consecutive_failures = 0;
+                // Publish a separate encoded snapshot without removing the
+                // raw frame from the local recv_timeout queue. Local-only
+                // renderers keep the viewport inactive and skip PNG work.
+                let converged = self.config.samples.last().copied() == Some(frame.samples_done);
+                if converged || self.viewport.is_active() {
+                    self.viewport.stage(&frame, converged);
+                }
                 self.shared.push_frame(frame);
             }
             Err(message) => self.report_and_restart(message),
@@ -1276,10 +1286,19 @@ pub struct LiveRenderer {
     shared: Arc<Shared>,
     worker: Mutex<Option<JoinHandle<()>>>,
     config: LiveConfig,
+    viewport: Viewport,
 }
 
 impl LiveRenderer {
     pub fn start(store: &SceneStore, config: LiveConfig) -> Result<Self> {
+        Self::start_with_viewport(store, config, Viewport::default())
+    }
+
+    pub(crate) fn start_with_viewport(
+        store: &SceneStore,
+        config: LiveConfig,
+        viewport: Viewport,
+    ) -> Result<Self> {
         let requested = config.clone();
         let config = prepare_config(config)?;
         let store_for_supervisor = store.clone();
@@ -1288,6 +1307,7 @@ impl LiveRenderer {
         let initial_revision = subscription.cursor();
         let shared = Arc::new(Shared::new(initial_revision));
         let shared_for_thread = Arc::clone(&shared);
+        let viewport_for_thread = viewport.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let handle = thread::Builder::new()
             .name("ba-cycles-live-supervisor".to_owned())
@@ -1297,6 +1317,7 @@ impl LiveRenderer {
                     subscription,
                     config,
                     shared_for_thread,
+                    viewport_for_thread,
                 );
                 match supervisor.start_worker() {
                     Ok(()) => {
@@ -1320,6 +1341,7 @@ impl LiveRenderer {
                 shared,
                 worker: Mutex::new(Some(handle)),
                 config: requested,
+                viewport,
             }),
             Ok(Err(message)) => {
                 let _ = handle.join();
@@ -1338,6 +1360,12 @@ impl LiveRenderer {
 
     pub fn config(&self) -> &LiveConfig {
         &self.config
+    }
+
+    /// Attach a remote viewport consumer. The returned hub is cheap to clone
+    /// and shares the renderer's bounded latest slot.
+    pub fn viewport(&self) -> Viewport {
+        self.viewport.attach()
     }
 
     /// Stop the underlying session even when other readers still hold an Arc.
@@ -1722,6 +1750,63 @@ with open(path, "xb+") as slot:
         assert_eq!((latest.revision, latest.samples_done), (1, 4));
         Ok(())
     }
+    #[test]
+    fn viewport_publishes_without_stealing_local_frames() -> Result<()> {
+        use ba_ui_rpc::live::Event;
+        let temp = tempfile::tempdir()?;
+        let body = format!(
+            "{EMIT}\nimport time\nseq = 0\nfor line in sys.stdin:\n    req = json.loads(line)\n    time.sleep(0.2)\n    for spp in req[\"progressive_samples\"]:\n        seq += 1\n        emit(req[\"revision\"], req[\"width\"], req[\"height\"], spp, seq, spp == req[\"progressive_samples\"][-1])\n"
+        );
+        let worker = script(temp.path(), &body)?;
+        let renderer = LiveRenderer::start(&store(), LiveConfig::new(worker, 8, 6, vec![1, 3]))?;
+        let viewport = renderer.viewport();
+        let first = renderer.recv_timeout(Duration::from_secs(10))?;
+        let second = renderer.recv_timeout(Duration::from_secs(10))?;
+        assert_eq!((first.revision, first.samples_done), (0, 1));
+        assert_eq!((second.revision, second.samples_done), (0, 3));
+        let (seq, event) = viewport.latest(0).expect("published viewport frame");
+        assert!(seq >= 1);
+        let Event::ViewportFrame {
+            revision,
+            samples,
+            width,
+            height,
+            converged,
+            png,
+        } = event.as_ref()
+        else {
+            panic!("expected viewport frame");
+        };
+        assert_eq!(*revision, 0);
+        assert_eq!((*width, *height), (8, 6));
+        assert_eq!(*samples, 3);
+        assert_eq!(*converged, *samples == 3);
+        assert!(png.starts_with(&[137, 80, 78, 71]));
+        assert!(viewport.latest(seq).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn late_subscriber_receives_convergence() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let body = format!(
+            "{EMIT}\nfor line in sys.stdin:\n    req = json.loads(line)\n    emit(req[\"revision\"], req[\"width\"], req[\"height\"], req[\"progressive_samples\"][0], 1, False)\n"
+        );
+        let worker = script(temp.path(), &body)?;
+        let renderer = LiveRenderer::start(&store(), LiveConfig::new(worker, 4, 4, vec![1]))?;
+        let frame = renderer.recv_timeout(Duration::from_secs(10))?;
+        assert_eq!(frame.samples_done, 1);
+        let viewport = renderer.viewport();
+        assert!(matches!(
+            &*viewport.latest(0).unwrap().1,
+            ba_ui_rpc::live::Event::ViewportFrame {
+                converged: true,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
     #[test]
     fn untagged_failure_during_cancellation_does_not_reject_newer_scene() -> Result<()> {
         let temp = tempfile::tempdir()?;

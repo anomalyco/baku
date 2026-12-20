@@ -7,6 +7,7 @@ use crate::{
 };
 use ba_scene_graph::{Snapshot, lease::Alignment};
 use ba_ui_rpc::binary::{self, Call, Response};
+use ba_ui_rpc::live;
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
@@ -22,6 +23,7 @@ use subtle::ConstantTimeEq;
 struct Entry {
     session: Arc<Session>,
     control: String,
+    agent: String,
     watch: String,
     render: String,
 }
@@ -34,8 +36,17 @@ fn token() -> io::Result<String> {
 }
 
 impl Entry {
+    fn role(&self, key: &str, op: u8) -> io::Result<crate::ActorRole> {
+        if bool::from(self.agent.as_bytes().ct_eq(key.as_bytes())) {
+            return Ok(crate::ActorRole::Agent);
+        }
+        self.authorize(key, op)?;
+        Ok(crate::ActorRole::Ui)
+    }
+
     fn authorize(&self, key: &str, op: u8) -> io::Result<&Session> {
-        let write = self.control.as_bytes().ct_eq(key.as_bytes());
+        let write = self.control.as_bytes().ct_eq(key.as_bytes())
+            | self.agent.as_bytes().ct_eq(key.as_bytes());
         let read = self.watch.as_bytes().ct_eq(key.as_bytes());
         let render = self.render.as_bytes().ct_eq(key.as_bytes());
         if bool::from(write)
@@ -118,6 +129,7 @@ impl CoreBroker {
                 Entry {
                     session: Arc::new(Session::from_store(store)),
                     control: token()?,
+                    agent: token()?,
                     watch: token()?,
                     render: token()?,
                 },
@@ -199,6 +211,15 @@ impl CoreBroker {
         })
     }
 
+    /// Dedicated edit capability for trusted agents on the live protocol.
+    pub fn agent(&self, name: &str) -> Option<Client> {
+        Some(Client {
+            endpoint: self.endpoint.clone(),
+            session: name.into(),
+            token: self.sessions.get(name)?.agent.clone(),
+        })
+    }
+
     pub fn client(&self, name: &str, control: bool) -> Option<Client> {
         let entry = self.sessions.get(name)?;
         Some(Client {
@@ -251,7 +272,24 @@ fn serve(mut stream: Stream, sessions: &Registry, admission: Admission) -> io::R
     }
     let magic = read_array::<4>(&mut stream)?;
     if magic == binary::MAGIC || magic == *b"BAKU" && read_array::<1>(&mut stream)? == [1] {
-        let req = binary::Request::read(&mut stream, 4096 - 17)?;
+        let op = read_array::<1>(&mut stream)?;
+        if (live::OP_LIST_SESSIONS..=live::OP_FETCH).contains(&op[0]) {
+            let (req, (entry, role)) = live::Request::read_authorized(
+                &mut binary::MAGIC
+                    .as_slice()
+                    .chain(op.as_slice())
+                    .chain(&mut stream),
+                |name, token, write| {
+                    let entry = sessions.get(name).ok_or(io::ErrorKind::PermissionDenied)?;
+                    let role =
+                        entry.role(token.unwrap_or_default(), if write { WRITE } else { WATCH })?;
+                    Ok((entry, role))
+                },
+            )?;
+            drop(admission);
+            return serve_live(&entry.session, role, req, &mut stream);
+        }
+        let req = binary::Request::read(&mut op.as_slice().chain(&mut stream), 4096 - 17)?;
         if req.peer.is_some() {
             return Err(invalid("peer routing not supported"));
         }
@@ -310,12 +348,11 @@ fn serve(mut stream: Stream, sessions: &Registry, admission: Admission) -> io::R
     let mut name = vec![0; len as usize];
     stream.read_exact(&mut name)?;
     let key = read_array::<64>(&mut stream)?;
-    let session = lookup(
-        sessions,
-        std::str::from_utf8(&name).map_err(invalid)?,
-        std::str::from_utf8(&key).map_err(invalid)?,
-        op,
-    )?;
+    let entry = sessions
+        .get(std::str::from_utf8(&name).map_err(invalid)?)
+        .ok_or(io::ErrorKind::PermissionDenied)?;
+    let role = entry.role(std::str::from_utf8(&key).map_err(invalid)?, op)?;
+    let session = &entry.session;
     drop(admission);
     stream.write_all(&[1])?;
     match op {
@@ -324,7 +361,7 @@ fn serve(mut stream: Stream, sessions: &Registry, admission: Admission) -> io::R
             stream.set_read_timeout(None)?;
             loop {
                 let request = read_json::<CommitRequest>(&mut stream)?;
-                write_json(&mut stream, &session.commit(request))?;
+                write_json(&mut stream, &session.commit_legacy(request, role))?;
             }
         }
         WATCH => watch(session, &mut stream, 0, true),
@@ -386,4 +423,35 @@ fn watch(session: &Session, stream: &mut Stream, id: u32, private: bool) -> io::
         }
     }
     Ok(())
+}
+
+fn serve_live(
+    session: &Session,
+    role: crate::ActorRole,
+    req: live::Request,
+    stream: &mut Stream,
+) -> io::Result<()> {
+    use live::{Call, Event, Reply};
+    let mut send = |event| stream.write_all(&Reply { id: req.id, event }.encode()?);
+    match req.call {
+        Call::ListSessions => send(Event::Sessions(vec![session.info(&req.session)])),
+        Call::Commit(value) => send(session.live_commit(None, role, value)),
+        Call::Subscribe => {
+            let mut sub = session.store().subscribe("live");
+            send(Event::Ready {
+                revision: sub.cursor(),
+            })?;
+            while session.wait(sub.cursor()) {
+                if let Some(delta) = sub.try_recv() {
+                    for event in session.events(&delta) {
+                        send(event)?;
+                    }
+                } else {
+                    send(Event::Heartbeat)?;
+                }
+            }
+            Ok(())
+        }
+        _ => send(Event::Error("use local shared memory for bulk data".into())),
+    }
 }

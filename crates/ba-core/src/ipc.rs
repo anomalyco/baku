@@ -235,3 +235,47 @@ impl Watcher {
         }
     }
 }
+
+/// Live BKU1 response stream. The session token is only sent in the opener.
+pub struct LiveStream {
+    stream: BufReader<Stream>,
+    id: u32,
+}
+impl LiveStream {
+    pub fn recv(&mut self) -> io::Result<ba_ui_rpc::live::Event> {
+        loop {
+            let event = self.recv_raw()?;
+            if event != ba_ui_rpc::live::Event::Heartbeat {
+                return Ok(event);
+            }
+        }
+    }
+    pub fn recv_raw(&mut self) -> io::Result<ba_ui_rpc::live::Event> {
+        let reply = ba_ui_rpc::live::Reply::read(&mut self.stream)?;
+        if reply.id != self.id {
+            return Err(invalid("wrong live response id"));
+        }
+        Ok(reply.event)
+    }
+}
+impl Client {
+    pub fn uri(&self) -> String {
+        let scheme = if cfg!(windows) { "pipe" } else { "unix" };
+        format!("{scheme}://{}", self.endpoint.display())
+    }
+
+    pub fn live(&self, id: u32, call: ba_ui_rpc::live::Call) -> io::Result<LiveStream> {
+        let request = ba_ui_rpc::live::Request {
+            id,
+            call,
+            session: self.session.clone(),
+            token: Some(self.token.clone()),
+        };
+        let mut stream = transport::connect(&self.endpoint)?;
+        stream.write_all(&request.encode()?)?;
+        Ok(LiveStream {
+            stream: BufReader::new(stream),
+            id,
+        })
+    }
+}

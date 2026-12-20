@@ -43,10 +43,13 @@ impl Log {
     }
 }
 
+type Listener = std::sync::Weak<Mutex<Option<std::task::Waker>>>;
+
 struct Inner {
     history: RwLock<History>,
     wake: Condvar,
     sleep: Mutex<()>,
+    listeners: Mutex<Vec<Listener>>,
 }
 
 #[derive(Clone)]
@@ -72,6 +75,7 @@ impl SceneStore {
             }),
             wake: Condvar::new(),
             sleep: Mutex::new(()),
+            listeners: Mutex::default(),
         }))
     }
 
@@ -85,6 +89,13 @@ impl SceneStore {
             state.previous.get(&revision).cloned()
         } else {
             state.editor.pin(revision)
+        }
+    }
+
+    pub(crate) fn since(&self, cursor: u64) -> Subscription {
+        Subscription {
+            store: self.clone(),
+            cursor,
         }
     }
 
@@ -114,6 +125,15 @@ impl SceneStore {
     }
 
     pub fn commit(&self, request: CommitRequest) -> Result<CommitReceipt, ConflictError> {
+        self.commit_as(request, graph::ActorRole::Other, vec![])
+    }
+
+    pub fn commit_as(
+        &self,
+        request: CommitRequest,
+        role: graph::ActorRole,
+        fields: Vec<graph::FieldEdit>,
+    ) -> Result<CommitReceipt, ConflictError> {
         let state = self.0.history.read().unwrap();
         let stale = request.base_revision < state.start;
         let conflicts: Vec<_> = request
@@ -121,6 +141,7 @@ impl SceneStore {
             .iter()
             .filter(|op| stale || matches!(op, SceneOp::Put(e) if state.deleted.contains(&e.id)))
             .map(SceneOp::id)
+            .chain(fields.iter().filter(|_| stale).map(graph::FieldEdit::id))
             .collect();
         if stale || !conflicts.is_empty() {
             return Err(ConflictError {
@@ -134,7 +155,7 @@ impl SceneStore {
                 },
             });
         }
-        let receipt = state.editor.commit(request)?;
+        let receipt = state.editor.commit_as(request, role, fields)?;
         drop(state);
         self.notify();
         Ok(receipt)
@@ -155,6 +176,9 @@ impl SceneStore {
             actor_id: actor.into(),
             root: next.root(),
             checkout_from: None,
+            actor_role: graph::ActorRole::Other,
+            changed_fields: vec![],
+            superseded: vec![],
             added_entities: vec![],
             modified_entities: vec![],
             removed_entities: vec![],
@@ -245,6 +269,16 @@ impl SceneStore {
     pub(crate) fn notify(&self) {
         let _guard = self.0.sleep.lock().unwrap();
         self.0.wake.notify_all();
+        drop(_guard);
+        let listeners = std::mem::take(&mut *self.0.listeners.lock().unwrap());
+        for listener in listeners {
+            if let Some(listener) = listener.upgrade() {
+                let wake = listener.lock().unwrap().take();
+                if let Some(waker) = wake {
+                    waker.wake();
+                }
+            }
+        }
     }
 
     pub(crate) fn wait(&self, cursor: u64, stop: &AtomicBool) -> bool {
@@ -291,6 +325,29 @@ impl Subscription {
     pub fn cursor(&self) -> u64 {
         self.cursor
     }
+    /// Single outstanding waiter per cursor. Register before the final check
+    /// to avoid missing a publication; dropping the future releases its waker.
+    pub async fn recv(&mut self) -> Arc<RevisionDelta> {
+        let slot = Arc::new(Mutex::new(None));
+        std::future::poll_fn(|cx| {
+            if let Some(delta) = self.try_recv() {
+                return std::task::Poll::Ready(delta);
+            }
+            {
+                let mut listeners = self.store.0.listeners.lock().unwrap();
+                let mut wake = slot.lock().unwrap();
+                if wake.is_none() {
+                    listeners.retain(|l| l.strong_count() > 0);
+                    listeners.push(Arc::downgrade(&slot));
+                }
+                *wake = Some(cx.waker().clone());
+            }
+            self.try_recv()
+                .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+        })
+        .await
+    }
+
     pub fn try_recv(&mut self) -> Option<Arc<RevisionDelta>> {
         let next = self.cursor.checked_add(1)?;
         let state = self.store.0.history.read().unwrap();

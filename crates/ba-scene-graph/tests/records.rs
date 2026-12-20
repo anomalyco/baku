@@ -263,3 +263,206 @@ fn nonsingular_endpoints_can_have_singular_midpoint() {
         Err(Error::Invalid("uncertified motion interpolation"))
     ));
 }
+
+#[test]
+fn intermediate_interactive_write_does_not_hide_a_protected_stamp() {
+    let store = SceneStore::new(fixture().build().unwrap());
+    let change = |base_revision, role, value| {
+        store.commit_as(
+            CommitRequest {
+                actor_id: format!("{role:?}"),
+                base_revision,
+                ops: vec![],
+            },
+            role,
+            vec![FieldEdit::Visibility(id(1), value)],
+        )
+    };
+    change(0, ActorRole::Agent, 3).unwrap();
+    change(1, ActorRole::Ui, 4).unwrap();
+    assert_eq!(
+        change(0, ActorRole::Agent, 5).unwrap_err().cause,
+        ConflictCause::StaleBase
+    );
+    assert_eq!(store.head().entity(id(1)).unwrap().visibility, 4);
+    change(1, ActorRole::Agent, 5).unwrap();
+}
+
+#[test]
+fn creation_batches_preserve_the_real_conflict() {
+    let store = SceneStore::new(fixture().build().unwrap());
+    let create = || {
+        store.commit_as(
+            CommitRequest {
+                actor_id: "a".into(),
+                base_revision: 0,
+                ops: vec![Entity::new(id(9)).into()],
+            },
+            ActorRole::Agent,
+            vec![FieldEdit::Name(id(9), "Lamp".into())],
+        )
+    };
+    create().unwrap();
+    assert_eq!(create().unwrap_err().cause, ConflictCause::StaleBase);
+    store
+        .commit(CommitRequest {
+            actor_id: "a".into(),
+            base_revision: 1,
+            ops: vec![SceneOp::Delete(id(9))],
+        })
+        .unwrap();
+    assert_eq!(create().unwrap_err().cause, ConflictCause::DeletedIdReuse);
+}
+
+#[test]
+fn duplicate_material_is_not_a_retryable_stale_base() {
+    let store = SceneStore::new(fixture().build().unwrap());
+    let err = store
+        .commit_as(
+            CommitRequest {
+                actor_id: "a".into(),
+                base_revision: 0,
+                ops: vec![],
+            },
+            ActorRole::Agent,
+            vec![FieldEdit::AddMaterial(id(1), [0.2; 3])],
+        )
+        .unwrap_err();
+    assert!(matches!(err.cause, ConflictCause::Invalid(_)));
+}
+
+#[test]
+fn mesh_replacement_retains_the_concurrent_uniform_material_binding() {
+    for typed in [false, true] {
+        let mut scene = fixture();
+        scene.meshes.get_mut(&id(2)).unwrap().slots.push(id(1));
+        let store = SceneStore::new(scene.build().unwrap());
+        let mut before = store.head().entity(id(1)).unwrap();
+        before.geometry = id(2);
+        let request = |ops| CommitRequest {
+            actor_id: "a".into(),
+            base_revision: 0,
+            ops,
+        };
+        store
+            .commit_as(
+                request(vec![]),
+                ActorRole::Ui,
+                vec![FieldEdit::Material(id(1), id(1))],
+            )
+            .unwrap();
+        if typed {
+            store
+                .commit_as(
+                    request(vec![]),
+                    ActorRole::Agent,
+                    vec![FieldEdit::Mesh(id(1), id(2))],
+                )
+                .unwrap();
+        } else {
+            store.commit(request(vec![before.into()])).unwrap();
+        }
+        let h = store.head();
+        let entity = h.entity(id(1)).unwrap();
+        assert_eq!(entity.geometry, id(2));
+        assert_eq!(h.bytes(entity.override_slots).unwrap(), id(1).repeat(2));
+    }
+}
+
+#[test]
+fn ratified_interactive_write_is_protected_without_a_false_notice() {
+    for explicit in [true, false] {
+        let store = SceneStore::new(fixture().build().unwrap());
+        let write = |role, visibility| {
+            let mut entity = store.pin(0).unwrap().entity(id(1)).unwrap();
+            entity.visibility = visibility;
+            let (ops, fields) = if explicit {
+                (vec![], vec![FieldEdit::Visibility(id(1), visibility)])
+            } else {
+                (vec![entity.into()], vec![])
+            };
+            store.commit_as(
+                CommitRequest {
+                    actor_id: "writer".into(),
+                    base_revision: 0,
+                    ops,
+                },
+                role,
+                fields,
+            )
+        };
+        write(ActorRole::Ui, 2).unwrap();
+        let mut sub = store.subscribe("watch");
+        write(ActorRole::Agent, 2).unwrap();
+        let delta = sub.try_recv().unwrap();
+        assert!(delta.changed_fields.is_empty() && delta.superseded.is_empty());
+        assert_eq!(
+            write(ActorRole::Agent, 4).unwrap_err().cause,
+            ConflictCause::StaleBase
+        );
+    }
+}
+
+#[test]
+fn material_checkout_guards_references_and_reuse() {
+    let store = SceneStore::new(fixture().build().unwrap());
+    let edit = |base_revision, field| {
+        store.commit_as(
+            CommitRequest {
+                actor_id: "a".into(),
+                base_revision,
+                ops: vec![],
+            },
+            ActorRole::Agent,
+            vec![field],
+        )
+    };
+    let add = || FieldEdit::AddMaterial(id(9), [0.5; 3]);
+    edit(0, add()).unwrap();
+    store.checkout_revision(0).unwrap();
+    let err = edit(1, FieldEdit::Material(id(1), id(9))).unwrap_err();
+    assert_eq!(err.cause, ConflictCause::StaleBase);
+    assert_eq!(err.conflicting_entities, [id(1)]);
+    assert_eq!(edit(0, add()).unwrap_err().cause, ConflictCause::StaleBase);
+    assert_eq!(
+        edit(2, add()).unwrap_err().cause,
+        ConflictCause::DeletedIdReuse
+    );
+}
+
+#[test]
+fn disjoint_optics_cross_checkout_and_stale_put_after_deletion() {
+    let mut scene = fixture();
+    scene.entities.insert(id(11), Entity::new(id(11)));
+    let mut second = scene.cameras[&id(3)].clone();
+    second.entity = id(11);
+    scene.cameras.insert(id(12), second);
+    let store = SceneStore::new(scene.build().unwrap());
+    let req = |base_revision, ops| CommitRequest {
+        base_revision,
+        ops,
+        actor_id: "a".into(),
+    };
+    store
+        .commit_as(
+            req(0, vec![]),
+            ActorRole::Ui,
+            vec![FieldEdit::Lens(id(3), 80.)],
+        )
+        .unwrap();
+    store.checkout_revision(0).unwrap();
+    store
+        .commit_as(
+            req(0, vec![]),
+            ActorRole::Agent,
+            vec![FieldEdit::Lens(id(11), 44.)],
+        )
+        .unwrap();
+    assert_eq!(store.head().camera(id(12)).unwrap().lens_mm, 44.);
+    let prior = store.head().entity(id(1)).unwrap();
+    store.commit(req(3, vec![SceneOp::Delete(id(1))])).unwrap();
+    assert_eq!(
+        store.commit(req(3, vec![prior.into()])).unwrap_err().cause,
+        ConflictCause::StaleBase
+    );
+}

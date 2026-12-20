@@ -1,9 +1,10 @@
 //! Resolve partial edits against the *base*, not a possibly newer head.
 //! SceneStore owns entity stamps, tombstones, validation and the publication CAS.
 use crate::{
-    SceneStore, Subscription,
+    ActorRole, SceneStore, Subscription,
     cycles_live::{LiveConfig, LiveRenderer},
     projection::Projection,
+    tandem::{ExternalEdit, Tandem},
 };
 use ba_scene_graph::{self as graph, Affine, Entity, H, Id, Snapshot, lease::Epoch};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,40 @@ pub enum Edit {
     ReplaceMesh {
         id: Id,
         geometry: Id,
+    },
+    SetVisibility {
+        id: Id,
+        visibility: u32,
+    },
+    SetMaterial {
+        id: Id,
+        material: Id,
+    },
+    SetLens {
+        id: Id,
+        lens: f32,
+    },
+    SetEnergy {
+        id: Id,
+        energy: f32,
+    },
+    SetAttribute {
+        id: Id,
+        name: String,
+        value: f32,
+    },
+    SetKeyframe {
+        id: Id,
+        frame: i32,
+        transform: Affine,
+    },
+    AddMaterial {
+        id: Id,
+        color: [f32; 3],
+    },
+    SetName {
+        id: Id,
+        name: String,
     },
     RemoveEntity {
         id: Id,
@@ -81,10 +116,14 @@ impl From<graph::ConflictError> for ConflictError {
 pub struct Receipt {
     pub revision: u64,
     pub root: H,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_edits: Vec<ExternalEdit>,
 }
 
 pub struct Session {
     store: SceneStore,
+    pub(crate) tandem: Tandem,
+    viewport: crate::viewport::Viewport,
     pub(crate) epoch: Epoch,
     pub(crate) projection: Projection,
     stopped: AtomicBool,
@@ -113,7 +152,11 @@ impl Session {
             // configuration always gets a newly configured integrator.
             active.stop();
         }
-        let live = Arc::new(LiveRenderer::start(&self.store, config)?);
+        let live = Arc::new(LiveRenderer::start_with_viewport(
+            &self.store,
+            config,
+            self.viewport.clone(),
+        )?);
         *slot = Some(live.clone());
         Ok(live)
     }
@@ -124,6 +167,8 @@ impl Session {
             timeline: Mutex::default(),
             projection: Projection::new(&snapshot),
             store,
+            tandem: Tandem::default(),
+            viewport: crate::viewport::Viewport::default(),
             epoch: Epoch::default(),
             cycles: Mutex::default(),
             stopped: AtomicBool::new(false),
@@ -139,6 +184,43 @@ impl Session {
         (self.epoch.live_leases(), self.epoch.live_regions())
     }
     pub fn commit(&self, request: CommitRequest) -> Result<Receipt, ConflictError> {
+        self.commit_as(request, ActorRole::Other)
+    }
+
+    // BCO1 promised atomic rejection of multiple legacy operations per
+    // entity. BKU1's explicit field batches have a finer write set.
+    pub(crate) fn commit_legacy(
+        &self,
+        request: CommitRequest,
+        role: ActorRole,
+    ) -> Result<Receipt, ConflictError> {
+        let mut targets = std::collections::HashSet::new();
+        for op in &request.ops {
+            if let Edit::UpdateTransform { id, .. }
+            | Edit::ReplaceMesh { id, .. }
+            | Edit::AddEntity { id, .. }
+            | Edit::RemoveEntity { id } = op
+                && !targets.insert(*id)
+            {
+                return Err(ConflictError {
+                    base_revision: request.base_revision,
+                    head_revision: self.head().revision(),
+                    cause: Cause::Invalid("multiple operations on one ID".into()),
+                    conflicting_entities: vec![*id],
+                });
+            }
+        }
+        self.commit_as(request, role)
+    }
+
+    /// The trusted host selects the role. Neither actor names nor the edit
+    /// JSON grant precedence.
+    pub fn commit_as(
+        &self,
+        request: CommitRequest,
+        role: ActorRole,
+    ) -> Result<Receipt, ConflictError> {
+        use graph::FieldEdit as F;
         let CommitRequest {
             base_revision,
             actor_id,
@@ -160,50 +242,121 @@ impl Session {
         let base = self
             .pin(base_revision)
             .ok_or_else(|| reject(Cause::StaleBase, vec![]))?;
-        let mut edits = Vec::with_capacity(ops.len());
+        let mut edits = Vec::new();
+        let mut fields = Vec::new();
         for op in ops {
-            let invalid = |id, msg: &str| reject(Cause::Invalid(msg.into()), vec![id]);
-            let existing = |id| base.entity(id).ok_or_else(|| invalid(id, "unknown entity"));
-            let edit = match op {
+            let field = match op {
                 Edit::AddEntity {
                     id,
                     geometry,
                     transform,
                 } => {
                     if base.entity(id).is_some() {
-                        return Err(invalid(id, "entity already exists"));
+                        return Err(reject(
+                            Cause::Invalid("entity already exists".into()),
+                            vec![id],
+                        ));
                     }
                     let mut e = Entity::new(id);
                     e.geometry = geometry;
                     e.transform = transform;
-                    e.into()
+                    edits.push(e.into());
+                    continue;
                 }
-                Edit::UpdateTransform { id, transform } => {
-                    let mut e = existing(id)?;
-                    e.transform = transform;
-                    e.into()
+                Edit::RemoveEntity { id } => {
+                    edits.push(graph::SceneOp::Delete(id));
+                    continue;
                 }
+                Edit::UpdateTransform { id, transform } => F::Transform(id, transform),
                 Edit::ReplaceMesh { id, geometry } => {
-                    let mut e = existing(id)?;
                     if base.mesh(geometry).is_none() {
-                        return Err(invalid(id, "unknown mesh"));
+                        return Err(reject(Cause::Invalid("unknown mesh".into()), vec![id]));
                     }
-                    e.geometry = geometry;
-                    e.into()
+                    F::Mesh(id, geometry)
                 }
-                Edit::RemoveEntity { id } => graph::SceneOp::Delete(id),
+                Edit::SetVisibility { id, visibility } => F::Visibility(id, visibility),
+                Edit::SetMaterial { id, material } => F::Material(id, material),
+                Edit::SetLens { id, lens } => F::Lens(id, lens),
+                Edit::SetEnergy { id, energy } => F::Energy(id, energy),
+                Edit::SetAttribute { id, name, value } => F::Attribute(id, name, value),
+                Edit::SetKeyframe {
+                    id,
+                    frame,
+                    transform,
+                } => F::Keyframe(id, frame, transform),
+                Edit::AddMaterial { id, color } => F::AddMaterial(id, color),
+                Edit::SetName { id, name } => F::Name(id, name),
             };
-            edits.push(edit);
+            fields.push(field);
         }
-        let receipt = self.store.commit(graph::CommitRequest {
-            base_revision,
-            actor_id,
-            ops: edits,
-        })?;
+        let cursor = self.tandem.cursor(&actor_id, role);
+        let mut seen = cursor.lock().unwrap();
+        let reservations = matches!(role, ActorRole::Ui | ActorRole::Extension)
+            .then(|| self.tandem.reserved.read().unwrap());
+        if let Some(active) = &reservations {
+            let blocked: std::collections::BTreeSet<_> = fields
+                .iter()
+                .filter(|f| {
+                    active.contains_key(&(f.id(), f.field()))
+                        || (!matches!(f, F::AddMaterial(..))
+                            && active.contains_key(&(f.id(), "removed".into())))
+                })
+                .map(F::id)
+                .chain(edits.iter().map(graph::SceneOp::id).filter(|id| {
+                    active
+                        .keys()
+                        .any(|(key, field)| key == id && field != "material_add")
+                }))
+                .collect();
+            if !blocked.is_empty() {
+                return Err(reject(Cause::StaleBase, blocked.into_iter().collect()));
+            }
+        }
+        let receipt = self.store.commit_as(
+            graph::CommitRequest {
+                base_revision,
+                actor_id: actor_id.clone(),
+                ops: edits,
+            },
+            role,
+            fields,
+        )?;
+        drop(reservations);
+        let external_edits = self.external_edits(
+            &actor_id,
+            role,
+            seen.unwrap_or(base_revision),
+            receipt.revision,
+        );
+        *seen = Some(receipt.revision);
+        self.tandem.mark_active(&actor_id, role);
         Ok(Receipt {
             revision: receipt.revision,
             root: receipt.root,
+            external_edits,
         })
+    }
+
+    pub fn cycles_active(&self) -> bool {
+        self.cycles
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|live| !live.is_closed())
+    }
+
+    /// Publish an external worker frame without registering a reader.
+    pub fn publish_frame(
+        &self,
+        frame: &crate::cycles_live::LiveFrame,
+        converged: bool,
+    ) -> anyhow::Result<()> {
+        self.viewport.publish(frame, converged)
+    }
+
+    /// Subscribe to the latest progressive frame.
+    pub fn viewport(&self) -> crate::viewport::Viewport {
+        self.viewport.attach()
     }
 
     pub(crate) fn subscribe(&self) -> Subscription {

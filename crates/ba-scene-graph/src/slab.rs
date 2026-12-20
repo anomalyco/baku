@@ -342,3 +342,6 @@ pub(crate) fn lookup(bytes: &[u8], id: Id) -> Option<H> {
     let i = rows.binary_search_by(|row| row[..16].cmp(&id)).ok()?;
     rows[i][16..].try_into().ok()
 }
+
+mod fields;
+pub use fields::FieldEdit;
