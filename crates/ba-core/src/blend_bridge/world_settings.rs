@@ -59,7 +59,10 @@ fn view(scene: &mut Scene, settings: Value<'_>) -> Result<()> {
                 | "Low Contrast"
                 | "Very Low Contrast"
         )
-    ) || matches!(look, "AgX - Punchy" | "AgX - Base Contrast") && transform == "AgX"
+    ) || matches!(
+        look,
+        "AgX - Punchy" | "AgX - Base Contrast" | "AgX - Greyscale"
+    ) && transform == "AgX"
         || look == "Medium Contrast" && transform == "Filmic";
     scene.color.view = scene.resources.string(transform)?;
     scene.color.look = if valid {
@@ -90,6 +93,9 @@ pub(super) fn interval(enabled: bool, width: f32, position: i64) -> [f32; 2] {
 }
 
 pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Result<()> {
+    if scene.provenance.contains("\ncycles-v1 ") {
+        return Ok(());
+    }
     let Some(source) = file
         .ids("GLOB")
         .next()
@@ -133,7 +139,7 @@ pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Result<()> {
     let sampling = property(w, "sampling_method").unwrap_or(1.);
     let resolution = if sampling == 2. {
         property(w, "sample_map_resolution")
-            .filter(|v| (1.0..=4096.).contains(v))
+            .filter(|v| (4.0..=8192.).contains(v))
             .unwrap_or(1024.) as u32
     } else {
         0

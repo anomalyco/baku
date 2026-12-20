@@ -157,6 +157,9 @@ void apply_profile(Scene &scene, const CyclesProfile &profile)
     scene.light_manager->tag_update(&scene, LightManager::UPDATE_ALL);
   integrator->tag_update(&scene, Integrator::UPDATE_NONE);
   scene.film->set_exposure(profile.exposure);
+  // Light roulette without the light tree also depends on film exposure.
+  if (scene.film->exposure_is_modified())
+    integrator->tag_modified();
   scene.background->set_transparent(profile.transparent_film);
   scene.background->tag_update(&scene);
 }

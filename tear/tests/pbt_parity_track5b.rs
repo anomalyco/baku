@@ -265,7 +265,14 @@ mod cases {
         let mut rng = Rng(0x2020_0123);
         for i in 0..CASES {
             let (view, look) = [
-                ("AgX", "AgX - Punchy"),
+                (
+                    "AgX",
+                    if i % 8 == 0 {
+                        "AgX - Greyscale"
+                    } else {
+                        "AgX - Punchy"
+                    },
+                ),
                 ("Filmic", "High Contrast"),
                 ("Standard", "None"),
                 ("Khronos PBR Neutral", "None"),
@@ -288,6 +295,9 @@ mod cases {
             field(&mut file, old, "view_settings.gamma", &gamma.to_le_bytes())?;
             let mut scene = Scene::default();
             world_settings::apply(&file, &mut scene)?;
+            let profile = scene.provenance.clone();
+            world_settings::apply(&file, &mut scene)?;
+            assert_eq!(profile, scene.provenance);
             assert_eq!(scene.color.view, scene.resources.string(view)?);
             assert_eq!(
                 scene.color.look,

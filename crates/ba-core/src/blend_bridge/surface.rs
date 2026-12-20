@@ -280,13 +280,13 @@ fn describe(
                     .out("Alpha", "alpha")
             })
         }
-        // Cycles inserts its own scene-linear color-to-float conversion at
-        // the float inlet. Adding zero leaves the scalar result unchanged.
+        // A direct vector-to-float conversion averages components. RGB to
+        // BW instead applies the scene-linear Rec.709 luminance weights.
         "ShaderNodeRGBToBW" => Some(
-            Definition::new("math")
-                .param("math_type", Value::Enum("add".into()))
-                .param("value2", Value::F32(0.))
-                .input("Color", "value1")
+            Definition::new("vector_math")
+                .param("math_type", Value::Enum("dot_product".into()))
+                .param("vector2", Value::F3([0.212_639, 0.715_168_7, 0.072_192_32]))
+                .input("Color", "vector1")
                 .output_at(0, "value"),
         ),
         "ShaderNodeClamp"
@@ -772,7 +772,7 @@ pub(super) fn lower(
     base: &Path,
 ) -> Result<MaterialGraph> {
     // Files without a world node tree still have saved scene settings.
-    if scene.materials.is_empty() && !scene.provenance.contains("\ncycles-v1 ") {
+    if scene.materials.is_empty() {
         world_settings::apply(blend, scene)?;
     }
     if let Some(tree) = m.node_tree()

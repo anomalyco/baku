@@ -1,4 +1,6 @@
 //! Only bytes in the document or beside it may enter a renderer lease.
+#[path = "texture_exr.rs"]
+mod texture_exr;
 use anyhow::{Context, Result, ensure};
 use ba_blend::Blend;
 use ba_scene_graph::{AssetIndex, H, wire};
@@ -26,23 +28,10 @@ fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
     {
         return Ok(bytes);
     }
-    // Only flat, single-part EXRs with bounded dimensions. Do not accept
-    // multipart/deep data as a single texture (EXR version field flags).
-    if bytes.len() >= 33 && bytes.starts_with(&[0x76, 0x2f, 0x31, 1]) {
-        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        ensure!(version & 0x1800 == 0, "unsupported multipart or deep EXR");
-        let reader = image::ImageReader::with_format(
-            Cursor::new(bytes.as_ref()),
-            image::ImageFormat::OpenExr,
-        );
-        let (w, h) = reader.into_dimensions()?;
+    if bytes.starts_with(&[0x76, 0x2f, 0x31, 1]) {
         ensure!(
-            w > 0
-                && h > 0
-                && w <= MAX_IMAGE_DIMENSION
-                && h <= MAX_IMAGE_DIMENSION
-                && u64::from(w) * u64::from(h) * 16 <= MAX_IMAGE_ALLOC,
-            "unsupported EXR dimensions"
+            texture_exr::layout(&bytes).is_some(),
+            "unsupported EXR texture layout"
         );
         return Ok(bytes);
     }

@@ -4,6 +4,7 @@
 #include "sky.h"
 
 #include "scene/scene.h"
+#include "scene/image.h"
 #include "scene/shader.h"
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
@@ -262,7 +263,12 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
         ccl::array<int> tiles;
         for (int tile : asset->tiles)
           tiles.push_back_slow(tile);
-        static_cast<ImageTextureNode *>(v.node)->set_tiles(tiles);
+        // Background-mode Cycles otherwise culls tiles from the first
+        // revision's UVs. Live geometry can change without a shader rebuild.
+        auto *image = static_cast<ImageTextureNode *>(v.node);
+        image->set_tiles(tiles);
+        image->handle = scene.image_manager->add_image(asset->path, image->image_params(),
+                                                       image->get_tiles());
       }
       if (!asset->sky.empty()) {
         require(world && name == "environment_texture" && store.extended_registry && ++skies <= 4,

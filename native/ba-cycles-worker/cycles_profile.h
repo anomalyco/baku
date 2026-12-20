@@ -37,7 +37,7 @@ struct CyclesProfile {
       require(count >= 0 && count <= 1024, "invalid bounce count");
     auto valid = [](float n, float max) { return std::isfinite(n) && n >= 0 && n <= max; };
     require(valid(p.direct, 1e8f) && valid(p.indirect, 1e8f) && valid(p.filter, 100) &&
-                valid(p.exposure, 1e6f) && p.map_resolution >= 0 && p.map_resolution <= 4096,
+                valid(p.exposure, 1e6f) && (p.map_resolution == 0 || (p.map_resolution >= 4 && p.map_resolution <= 8192)),
             "invalid Cycles settings");
     return p;
   }
