@@ -136,18 +136,17 @@ fn camera_definition(camera: &Camera, render: &RenderSettings) -> Result<Value> 
             } else {
                 camera.sensor_x_mm
             };
-            let angle = f64::from(2.0f32 * (sensor / (2.0f32 * camera.lens_mm)).atan());
-            let yfov = if width >= height {
-                if camera.fit != 2 {
-                    2.0 * ((angle * 0.5).tan() / aspect).atan()
-                } else {
-                    angle
-                }
-            } else if camera.fit == 1 {
-                2.0 * ((angle * 0.5).tan() / aspect).atan()
+            // atan(f32) differs by one ULP across libm implementations.
+            // Work directly with the half-angle tangent in f64, rounding
+            // only the final field of view to Blender's scalar precision.
+            let horizontal = camera.fit == 1 || (camera.fit == 0 && width >= height);
+            let tangent = f64::from(sensor) / (2. * f64::from(camera.lens_mm));
+            let vertical = if horizontal {
+                tangent / aspect
             } else {
-                angle
+                tangent
             };
+            let yfov = (2. * vertical.atan()) as f32;
             ensure!(
                 aspect.is_finite() && yfov.is_finite(),
                 "non-finite camera projection"
@@ -571,26 +570,18 @@ mod tests {
         append(&scene, &mut root, &mut nodes).unwrap();
         let aspect = 1080.0 / 1920.0;
         // AUTO portrait uses the sensor width but returns its angle directly.
-        let auto_angle = f64::from(2.0f32 * (32.0f32 / 150.0f32).atan());
-        approx(
-            &root["cameras"][0]["perspective"]["yfov"],
-            auto_angle,
-            1e-12,
-        );
+        let auto_angle = 2. * (32.0f64 / 150.).atan();
+        approx(&root["cameras"][0]["perspective"]["yfov"], auto_angle, 1e-7);
         // VERTICAL also returns its sensor-height angle directly.
-        let vertical_angle = f64::from(2.0f32 * (18.0f32 / 150.0f32).atan());
+        let vertical_angle = 2. * (18.0f64 / 150.).atan();
         approx(
             &root["cameras"][1]["perspective"]["yfov"],
             vertical_angle,
-            1e-12,
+            1e-7,
         );
         // HORIZONTAL converts the sensor-width angle to a vertical FOV.
         let horizontal = 2.0 * ((auto_angle * 0.5).tan() / aspect).atan();
-        approx(
-            &root["cameras"][2]["perspective"]["yfov"],
-            horizontal,
-            1e-12,
-        );
+        approx(&root["cameras"][2]["perspective"]["yfov"], horizontal, 1e-7);
     }
 
     #[test]
