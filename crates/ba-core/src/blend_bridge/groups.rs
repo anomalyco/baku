@@ -5,7 +5,7 @@ use ba_blend::{
     Blend,
     material::{Link, NodeTree, Socket, SocketValue},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct Flat {
     pub tree: NodeTree,
@@ -15,7 +15,7 @@ pub(super) struct Flat {
 const MAX_NODES: usize = 4096;
 const MAX_LINKS: usize = 16384;
 
-pub(super) fn flatten(file: &Blend<'_>, tree: &NodeTree) -> Option<Flat> {
+pub(super) fn flatten(file: &Blend<'_>, tree: &NodeTree, root: u64) -> Option<Flat> {
     if tree.nodes.len() > MAX_NODES
         || tree.links.len() > MAX_LINKS
         || !tree.nodes.iter().any(|n| n.idname == "ShaderNodeGroup")
@@ -29,12 +29,24 @@ pub(super) fn flatten(file: &Blend<'_>, tree: &NodeTree) -> Option<Flat> {
     let mut next = tree.nodes.iter().map(|n| n.old).max()?;
     // Recursive and mutually recursive references exhaust this bound.
     for _ in 0..64 {
-        let Some(index) = flat
-            .tree
-            .nodes
-            .iter()
-            .position(|n| n.idname == "ShaderNodeGroup" && n.flag & (1 << 9) == 0)
-        else {
+        // A disconnected group may have no datablock or no output at all.
+        // Never let such an instance invalidate an unrelated active path.
+        let mut inputs = HashMap::<u64, Vec<u64>>::new();
+        for link in flat.tree.links.iter().filter(|l| !l.muted) {
+            inputs.entry(link.to_node).or_default().push(link.from_node);
+        }
+        let mut reachable = HashSet::new();
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            if reachable.insert(id)
+                && let Some(sources) = inputs.get(&id)
+            {
+                pending.extend(sources);
+            }
+        }
+        let Some(index) = flat.tree.nodes.iter().position(|n| {
+            n.idname == "ShaderNodeGroup" && n.flag & (1 << 9) == 0 && reachable.contains(&n.old)
+        }) else {
             return Some(flat);
         };
         inline(file, &mut flat, index, &mut next)?;
@@ -44,7 +56,7 @@ pub(super) fn flatten(file: &Blend<'_>, tree: &NodeTree) -> Option<Flat> {
 
 enum Source {
     Link(u64, u64),
-    Default(SocketValue),
+    Default(Box<Socket>),
 }
 
 fn port<'a>(sockets: &'a [Socket], identifier: &str) -> Option<&'a Socket> {
@@ -101,7 +113,7 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
         let input = port(&group.inputs, &socket.identifier)?;
         Some(match into.get(&input.old) {
             Some(&(n, s)) => Source::Link(n, s),
-            None => Source::Default(input.default.clone()),
+            None => Source::Default(Box::new(input.clone())),
         })
     };
     let mut defaults = Vec::new();
@@ -111,7 +123,7 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
             link.from_socket = socket;
             tree.links.push(link);
         }
-        Source::Default(value) => defaults.push((link.to_node, link.to_socket, value)),
+        Source::Default(value) => defaults.push((link, *value)),
     };
     for link in inner.links.iter().filter(|l| !l.muted) {
         if let Some(&dst) = remap.get(&link.to_node) {
@@ -129,7 +141,7 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
             .find(|l| !l.muted && l.to_node == output.old && l.to_socket == socket.old)
         {
             Some(l) => source(l)?,
-            None => Source::Default(socket.default.clone()),
+            None => Source::Default(Box::new(socket.clone())),
         };
         connect(link, src);
     }
@@ -139,16 +151,34 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
             tree.nodes.push(node);
         }
     }
-    for (node, socket, value) in defaults {
-        let dest = tree
-            .nodes
-            .iter_mut()
-            .find(|n| n.old == node)?
-            .inputs
-            .iter_mut()
-            .find(|s| s.old == socket)?;
-        dest.default = value;
-        dest.linked = false;
+    // Group defaults are real sources. Deleting the link would bypass
+    // reroutes, muted pass-throughs and numeric-to-emission conversion.
+    let mut template = group;
+    template.inputs.clear();
+    template.outputs.clear();
+    template.flag = 0;
+    template.id = 0;
+    for (mut link, mut socket) in defaults {
+        if tree.nodes.len() >= MAX_NODES || tree.links.len() >= MAX_LINKS {
+            return None;
+        }
+        let kind = match socket.default {
+            SocketValue::Float(_) | SocketValue::Int(_) | SocketValue::Bool(_) => "ShaderNodeValue",
+            SocketValue::Color(_) | SocketValue::Vector(_) => "ShaderNodeRGB",
+            _ => continue,
+        };
+        *next = next.checked_add(1)?;
+        let mut constant = template.clone();
+        constant.idname = kind.into();
+        constant.old = *next;
+        socket.is_input = false;
+        socket.is_output = true;
+        socket.linked = true;
+        link.from_node = *next;
+        link.from_socket = socket.old;
+        constant.outputs.push(socket);
+        tree.nodes.push(constant);
+        tree.links.push(link);
     }
     Some(())
 }

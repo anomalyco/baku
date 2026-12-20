@@ -609,6 +609,95 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     })
 }
 
+// BSG1 raw float slabs require positive zero, just like Codec::put.
+pub(super) fn color_bytes(v: f32) -> [u8; 4] {
+    (if v == 0. { 0. } else { v }).to_le_bytes()
+}
+
+/// Color attributes are optional. Gather named corner streams in the
+/// same loop order as the final triangles, including split seams.
+pub(super) fn colors(
+    mesh: &BlendMesh,
+    lowered: &mut SceneMesh,
+    scene: &mut ba_scene_graph::Scene,
+) -> Result<()> {
+    use ba_scene_graph::{Attribute, shader::Value};
+    let mut requested: std::collections::HashSet<_> = lowered
+        .slots
+        .iter()
+        .flat_map(|id| scene.materials[id].nodes.values())
+        .filter_map(|node| match node.params.get("attribute") {
+            Some(Value::Str(name)) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut loops = None;
+    for color in &mesh.colors {
+        if lowered.attrs.len() == 16 || requested.is_empty() {
+            break;
+        }
+        if !requested.remove(color.name.as_str())
+            || color.values.is_empty()
+            || !color.values.iter().flatten().all(|v| v.is_finite())
+        {
+            continue;
+        }
+        let (domain, bytes) = match color.domain {
+            MeshDomain::Point if color.values.len() == lowered.positions.len() => (
+                1,
+                color
+                    .values
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .flat_map(color_bytes)
+                    .collect(),
+            ),
+            MeshDomain::Corner if color.values.len() == mesh.corner_verts.len() => {
+                if loops.is_none() {
+                    let mut indices = Vec::with_capacity(lowered.indices.len() * 3);
+                    let mut triangles = Vec::new();
+                    for pair in mesh.face_offsets.windows(2) {
+                        let start = pair[0] as usize;
+                        crate::triangulate::triangles(
+                            (pair[1] - pair[0]) as usize,
+                            |i| lowered.positions[mesh.corner_verts[start + i] as usize],
+                            &mut triangles,
+                        )?;
+                        indices.extend(triangles.iter().flatten().map(|&i| start + i));
+                    }
+                    loops = Some(indices);
+                }
+                (
+                    4,
+                    loops
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|&i| color.values[i])
+                        .flat_map(color_bytes)
+                        .collect(),
+                )
+            }
+            _ => continue,
+        };
+        lowered.attrs.push(Attribute {
+            name: scene.resources.string(&color.name)?,
+            domain,
+            format: 8,
+            semantic: 0,
+            flags: 0,
+            count: if domain == 1 {
+                lowered.positions.len() as u64
+            } else {
+                3 * lowered.indices.len() as u64
+            },
+            data: scene.resources.raw(8, bytes)?,
+        });
+    }
+    Ok(())
+}
+
 fn decode_f32_le(bytes: &[u8]) -> f32 {
     f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }

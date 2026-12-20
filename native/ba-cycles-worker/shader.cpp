@@ -154,7 +154,20 @@ struct Vertex {
   };
   std::vector<Edge> dependencies;
   int depth = 0;
-  size_t expanded = 1;
+  size_t extra = 0;
+  bool tangent = false;
+
+  size_t subtree_cost(std::set<const Vertex *> &seen) const
+  {
+    if (!seen.insert(this).second)
+      return 0;
+    // Include possible ConvertNodes on input links. Cycles clones each
+    // unique ancestor only once per tap, even across diamond-shaped DAGs.
+    size_t cost = 1 + dependencies.size() + extra;
+    for (const auto &edge : dependencies)
+      cost += edge.source->subtree_cost(seen);
+    return cost;
+  }
 
   int visit(int level)
   {
@@ -164,11 +177,11 @@ struct Vertex {
       int longest = 0;
       for (auto [dep, height] : dependencies) {
         longest = std::max(longest, dep->visit(level + 1));
-        // Cycles refine_bump_nodes makes two extra copies of each Height
-        // subgraph. Count shared paths conservatively, including a possible
-        // conversion on each edge. A Normal chain is linear, not exponential.
-        expanded += (1 + dep->expanded) * (height ? 3 : 1);
-        require(expanded <= 16384, "shader expansion exceeded");
+        if (height) {
+          std::set<const Vertex *> seen;
+          extra = 2 * (1 + dep->subtree_cost(seen));
+          require(extra <= 16384, "shader bump expansion exceeded");
+        }
       }
       depth = longest + 1;
     }
@@ -183,7 +196,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   auto r = store.get(graph, 6);
   const auto fingerprint = r.hash();
   if (store.extended_registry)
-    require(hex(fingerprint) == "9665f587e316717ed11055c44eebd2d85f53a618f5e0e49582acf3a7165702b2",
+    require(hex(fingerprint) == "48b687296218cec2c29d3feadd7148124a2d439c710e73d31186fdc1f872add9",
             "extended compact shader registry mismatch");
   else if (store.compact_registry)
     require(hex(fingerprint) == "d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8",
@@ -197,7 +210,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   auto g = std::make_unique<ShaderGraph>();
   std::map<uint32_t, Vertex> nodes;
   nodes.emplace(0, Vertex{g->output(), {}, {}});
-  bool generated = false, uv = false;
+  bool generated = false, uv = false, has_assets = false;
   for (uint32_t i = 0; i < count; ++i) {
     const auto id = r.u32();
     require(id > nodes.rbegin()->first, "shader node IDs not increasing");
@@ -232,12 +245,8 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     if (name == "image_texture" || name == "environment_texture") {
       require(v.assigned.contains("filename") && v.assigned.contains("colorspace"),
               "missing texture");
-      uv |= name == "image_texture";
+      has_assets = true;
     }
-    if (name == "noise_texture" || name == "texture_coordinate" || name == "voronoi_texture" ||
-        name == "wave_texture" || name == "brick_texture" || name == "gradient_texture" ||
-        name == "checker_texture" || name == "white_noise_texture")
-      generated = true;
   }
 
   std::pair<uint32_t, uint32_t> previous{};
@@ -258,26 +267,49 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     for (auto *s : b.node->inputs)
       if (socket == s->socket_type.name.c_str() && external(s->socket_type))
         in = s;
-    auto numeric = [](auto t) { return t == SocketType::FLOAT || SocketType::is_float3(t); };
+    auto numeric = [](auto t) { return t == SocketType::FLOAT || t == SocketType::INT || SocketType::is_float3(t); };
     require(out && in && (out->type() == in->type() ||
                           (store.extended_registry && numeric(out->type()) && numeric(in->type()))),
             "incompatible shader sockets");
+    const std::string_view source_type(a.node->type->name.c_str());
+    if (source_type == "texture_coordinate") {
+      generated |= strings.at(output) == "generated";
+      uv |= strings.at(output) == "UV";
+    }
+    generated |= source_type == "geometry" && strings.at(output) == "tangent";
     // ShaderGraph::connect inserts the same ConvertNode used by Blender.
     g->connect(out, in);
     require(in->link != nullptr, "Cycles refused shader link");
+    b.tangent |= socket == "anisotropic" || socket == "anisotropy";
     b.dependencies.push_back({&a, socket == "height" &&
                                      std::string_view(b.node->type->name.c_str()) == "bump"});
   }
   r.end();
   nodes.at(0).visit(0);
+  size_t expanded = count + links;
   for (auto &[id, v] : nodes) {
     require(v.depth > 0, "unreachable shader node");
+    expanded += v.extra;
+    require(expanded <= 16384, "shader bump expansion exceeded");
+    const std::string_view ty(v.node->type->name.c_str());
+    if (!v.assigned.contains("vector")) {
+      uv |= ty == "image_texture";
+      generated |= ty == "noise_texture" || ty == "voronoi_texture" || ty == "wave_texture" ||
+                   ty == "brick_texture" || ty == "gradient_texture" || ty == "checker_texture" ||
+                   ty == "white_noise_texture";
+    }
+    if (!v.assigned.contains("tangent") &&
+        (ty == "principled_bsdf" || ty == "glossy_bsdf" || ty == "glass_bsdf")) {
+      const auto *socket = v.node->type->find_input(
+          ustring(ty == "principled_bsdf" ? "anisotropic" : "anisotropy"));
+      generated |= v.tangent || (socket && v.node->get_float(*socket) != 0.0f);
+    }
     if (store.compact_registry && id)
       check_compact(v.node->type->name.c_str(), v.assigned);
   }
   auto *result = existing ? existing : scene.create_node<Shader>();
   result->set_graph(std::move(g));
   result->tag_update(&scene);
-  return {result, generated, uv};
+  return {result, generated, uv, has_assets};
 }
 } // namespace ba

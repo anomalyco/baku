@@ -72,7 +72,7 @@ struct Mesh {
   uint32_t vertices, triangles;
   bool corner_normals;
   Bytes p, i, n, uv, material, flags;
-  std::map<std::string, Bytes> colors;
+  std::map<std::string, std::pair<bool, Bytes>> colors;
   std::vector<ccl::Shader *> shaders;
   bool generated = false;
 };
@@ -80,6 +80,8 @@ struct Instance {
   Matrix transform;
   uint32_t visibility;
   Hash motion{};
+  std::string name;
+  std::array<float, 4> color{1, 1, 1, 1};
   bool operator==(const Instance &) const = default;
 };
 struct Camera {
@@ -109,7 +111,7 @@ std::string registry_json();
 Hash registry_hash();
 struct Material {
   ccl::Shader *shader;
-  bool generated, uv;
+  bool generated, uv, has_assets;
 };
 using Assets = std::map<Hash, std::string>;
 Material shader(ccl::Scene &scene, Store &store, Hash graph, const Assets &assets, bool world,

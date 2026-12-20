@@ -12,7 +12,15 @@ use glam::Vec3;
 // Bound expansion before allocating, including a sequence of small arrays.
 const MAX_CORNERS: usize = 2_000_000;
 
-fn preflight(op: &Modifier, cage: &Cage) -> Result<()> {
+fn charge(remaining: &mut usize, cost: usize) -> Result<()> {
+    ensure!(cost <= MAX_CORNERS, "modifier expansion limit");
+    *remaining = remaining
+        .checked_sub(cost)
+        .context("scene modifier work limit")?;
+    Ok(())
+}
+
+fn preflight(op: &Modifier, cage: &Cage, remaining: &mut usize) -> Result<()> {
     let factor = match op {
         Modifier::Array(a) => {
             // The merge grid can degenerate to a single bucket of coincident
@@ -51,11 +59,8 @@ fn preflight(op: &Modifier, cage: &Cage) -> Result<()> {
         Modifier::Armature(_) => anyhow::bail!("skinning must precede cage evaluation"),
     };
     let size = cage.vertex_count().max(cage.topology.indices.len());
-    ensure!(
-        factor > 0 && size.saturating_mul(factor) <= MAX_CORNERS,
-        "modifier expansion limit"
-    );
-    Ok(())
+    ensure!(factor > 0, "invalid expansion");
+    charge(remaining, size.saturating_mul(factor))
 }
 
 // The evaluator bevels every edge. Never apply it to coplanar grid
@@ -162,7 +167,9 @@ fn triangulate(
         ba_geonodes_gpu::gather(engine, &cage.smooth, &owners)?,
     )
 }
-fn polygon_mesh(mesh: &Mesh, stack: &[Step]) -> Result<Mesh> {
+fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
+    // Charge every stage before allocating, including unsuccessful attempts.
+    charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
     let engine = Engine::cpu();
     let topo = Topology {
         indices: mesh.corner_verts.iter().map(|&i| i as u32).collect(),
@@ -199,11 +206,23 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step]) -> Result<Mesh> {
         let (op, limit) = match step {
             Step::Geometry(op, limit) => (op, limit),
             Step::Triangulate { min, quad, ngon } => {
+                let corners = cage
+                    .topology
+                    .faces()
+                    .map(|f| {
+                        if f.len() < *min {
+                            f.len()
+                        } else {
+                            3 * (f.len() - 2)
+                        }
+                    })
+                    .sum::<usize>();
+                charge(remaining, corners.max(cage.vertex_count()))?;
                 cage = triangulate(&engine, &cage, &mut uv, *min, *quad, *ngon)?;
                 continue;
             }
         };
-        preflight(op, &cage)?;
+        preflight(op, &cage, remaining)?;
         if let Some(angle) = limit {
             ensure!(
                 all_edges_selected(&cage, *angle)?,
@@ -298,29 +317,13 @@ pub(super) fn lower(
 }
 
 fn finish(mesh: &Mesh, stack: &[Step], slots: &[Id], remaining: &mut usize) -> Result<RenderMesh> {
-    let evaluated;
-    let final_mesh = if stack.is_empty() {
-        mesh
-    } else {
-        ensure!(
-            mesh.corner_verts.len() <= MAX_CORNERS
-                && !mesh.corner_verts.is_empty()
-                && mesh.positions.len() <= MAX_CORNERS
-                && *remaining > 0,
-            "modifier cage limit"
-        );
-        evaluated = polygon_mesh(mesh, stack)?;
-        &evaluated
-    };
-    // Charge per output, even when many instances share a large input.
-    let cost = final_mesh
-        .positions
-        .len()
-        .max(final_mesh.corner_verts.len());
-    ensure!(cost <= *remaining, "scene modifier expansion limit");
-    let result = geometry::lower(final_mesh, slots.to_vec())?;
-    *remaining -= cost;
-    Ok(result)
+    if stack.is_empty() {
+        charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
+        return geometry::lower(mesh, slots.to_vec());
+    }
+    ensure!(!mesh.corner_verts.is_empty(), "empty modifier cage");
+    let evaluated = polygon_mesh(mesh, stack, remaining)?;
+    geometry::lower(&evaluated, slots.to_vec())
 }
 
 #[cfg(test)]
@@ -337,23 +340,26 @@ mod tests {
             uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]].into(),
             ..Mesh::default()
         };
-        let output = polygon_mesh(
-            &mesh,
-            &[
-                Step::Triangulate {
-                    min: 4,
-                    quad: 3,
-                    ngon: 0,
-                },
-                Step::Geometry(
-                    Modifier::Subsurf(ba_geonodes_gpu::Subsurf {
-                        levels: 1,
-                        simple: true,
-                    }),
-                    None,
-                ),
-            ],
-        )?;
+        let steps = [
+            Step::Triangulate {
+                min: 4,
+                quad: 3,
+                ngon: 0,
+            },
+            Step::Geometry(
+                Modifier::Subsurf(ba_geonodes_gpu::Subsurf {
+                    levels: 1,
+                    simple: true,
+                }),
+                None,
+            ),
+        ];
+        let mut budget = 29;
+        assert!(polygon_mesh(&mesh, &steps, &mut budget).is_err());
+        assert_eq!(budget, 19);
+        let mut budget = 34;
+        let output = polygon_mesh(&mesh, &steps, &mut budget)?;
+        assert_eq!(budget, 0);
         assert_eq!(output.face_count(), 6);
         assert_eq!(output.material_indices, [3; 6]);
         assert_eq!(output.sharp_face, [true; 6]);

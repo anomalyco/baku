@@ -13,8 +13,8 @@ pub use registry::REGISTRY;
 const MAX_STRINGS: usize = 4096;
 const MAX_STRING_LEN: usize = 1024;
 const MAX_STRINGS_BYTES: usize = 1 << 20;
-const MAX_NODES: u32 = 1024;
-const MAX_LINKS: u32 = 8192;
+const MAX_NODES: u32 = 64;
+const MAX_LINKS: u32 = 128;
 const MAX_DEPTH: u16 = 64;
 /// Extra references carry distinct stream contracts, even though both
 /// payloads have kind 13. A LUT is not interchangeable with an encoded image.
@@ -43,8 +43,11 @@ enum Ty {
     U64,
 }
 
+/// Linkable socket classes in the compact registry. Non-linkable settings
+/// such as enum properties do not have a link kind.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LinkKind {
+pub enum LinkKind {
+    Integer,
     Float,
     Color,
     Vector,
@@ -88,8 +91,8 @@ impl Ty {
             Ty::Color => Some(LinkKind::Color),
             Ty::Vector => Some(LinkKind::Vector),
             Ty::Closure => Some(LinkKind::Closure),
+            Ty::I32 => Some(LinkKind::Integer),
             Ty::Bool
-            | Ty::I32
             | Ty::U32
             | Ty::F2
             | Ty::Enum
@@ -107,6 +110,7 @@ struct InputSpec {
     name: &'static str,
     ty: Ty,
     required: bool,
+    linkable: bool,
     enums: &'static [&'static str],
 }
 
@@ -133,16 +137,18 @@ const fn input(
     name: &'static str,
     ty: Ty,
     required: bool,
+    linkable: bool,
     enums: &'static [&'static str],
 ) -> InputSpec {
     InputSpec {
         name,
         ty,
         required,
+        linkable,
         enums,
     }
 }
-static OUT_INPUTS: &[InputSpec] = &[input("surface", Ty::Closure, true, &[])];
+static OUT_INPUTS: &[InputSpec] = &[input("surface", Ty::Closure, true, true, &[])];
 
 static OUTPUT_SPEC: NodeSpec = NodeSpec {
     name: "output",
@@ -243,6 +249,21 @@ pub enum Value {
 pub struct Node {
     pub ty: &'static str,
     pub params: BTreeMap<&'static str, Value>,
+}
+
+impl Node {
+    pub fn input_kind(&self, name: &str) -> Option<LinkKind> {
+        explicit_spec(self.ty)?
+            .inputs
+            .iter()
+            .find(|s| s.name == name && s.linkable)?
+            .ty
+            .link_kind()
+    }
+
+    pub fn output_kind(&self, name: &str) -> Option<LinkKind> {
+        explicit_spec(self.ty)?.output(name)?.ty.link_kind()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -586,12 +607,13 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
             .position(|s| s.name == in_name)
             .ok_or(Error::Invalid("unknown input socket"))?;
         let input = &dst_spec.inputs[in_pos];
-        let compatible = match (output.ty.link_kind(), input.ty.link_kind()) {
-            // Cycles ShaderGraph::connect inserts numeric conversion nodes.
-            // Keep closures separate and never coerce enum/property sockets.
-            (Some(a), Some(b)) => (a == LinkKind::Closure) == (b == LinkKind::Closure),
-            _ => false,
-        };
+        let compatible = input.linkable
+            && match (output.ty.link_kind(), input.ty.link_kind()) {
+                // Cycles ShaderGraph::connect inserts numeric conversion nodes.
+                // Keep closures separate and never coerce enum/property sockets.
+                (Some(a), Some(b)) => (a == LinkKind::Closure) == (b == LinkKind::Closure),
+                _ => false,
+            };
         if !compatible {
             return Err(Error::Invalid("incompatible link"));
         }
@@ -632,9 +654,13 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
     let mut adjacency = vec![Vec::new(); total_nodes];
     let mut incoming = vec![Vec::new(); total_nodes];
     let mut indegree = vec![0u32; total_nodes];
-    for &(src, dst) in &links {
+    let mut height = vec![None; total_nodes];
+    for (&(src, dst), link) in links.iter().zip(&decoded.links) {
         let s = node_index(src, &nodes).ok_or(Error::Invalid("link source missing"))?;
         let d = node_index(dst, &nodes).ok_or(Error::Invalid("link destination missing"))?;
+        if link.inlet == "height" && d != 0 && nodes[d - 1].1.name == "bump" {
+            height[d] = Some(s);
+        }
         adjacency[s].push(d);
         incoming[d].push(s);
         indegree[d] = indegree[d].checked_add(1).ok_or(Error::Size)?;
@@ -647,10 +673,29 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
     }
     let mut depth = vec![0u16; total_nodes];
     let mut processed = 0usize;
+    let mut expanded = nodes.len() + links.len();
+    let mut ancestors = vec![0u64; total_nodes];
+    let mut extra = vec![0usize; total_nodes];
     while let Some(u) = queue.pop_front() {
         processed += 1;
+        // Same bound as the standalone worker: each Height branch gets
+        // two extra samples. Count shared ancestors once per branch, not
+        // once per path. Index zero is the implicit output, never a source.
+        if let Some(source) = height[u] {
+            let mut mask = ancestors[source] | (1u64 << (source - 1));
+            let mut cost = 1;
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize + 1;
+                cost += 1 + incoming[i].len() + extra[i];
+                mask &= mask - 1;
+            }
+            extra[u] = 2 * cost;
+            expanded += extra[u];
+            crate::require(expanded <= 16384, "shader bump expansion exceeded")?;
+        }
         let current = depth[u];
         for &v in &adjacency[u] {
+            ancestors[v] |= ancestors[u] | (1u64 << (u - 1));
             let next = current.checked_add(1).ok_or(Error::Size)?;
             if next > depth[v] {
                 if next > MAX_DEPTH {
@@ -1044,9 +1089,36 @@ mod tests {
             vec![(1, "fac", 2, "base_color"), (2, "BSDF", 0, "surface")],
         );
         assert!(converted.encode().is_ok());
+        // Thin Wall is an integer socket, unlike node settings whose
+        // storage happens to use the same numeric types.
+        converted.links.push(Link {
+            src: 1,
+            out: "fac",
+            dst: 2,
+            inlet: "thin_wall",
+        });
+        assert!(converted.encode().is_ok());
+        converted.links.pop();
         converted.links[1].src = 1;
         converted.links[1].out = "fac";
         assert!(converted.encode().is_err());
+
+        let property_link = build(
+            vec![
+                (1, "value", vec![]),
+                (2, "color", vec![]),
+                (3, "emission", vec![]),
+            ],
+            vec![
+                (1, "value", 2, "value"),
+                (2, "color", 3, "color"),
+                (3, "emission", 0, "surface"),
+            ],
+        );
+        assert!(matches!(
+            property_link.encode(),
+            Err(Error::Invalid("incompatible link"))
+        ));
 
         let orphan = build(
             vec![

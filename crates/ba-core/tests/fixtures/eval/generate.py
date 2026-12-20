@@ -73,7 +73,42 @@ def build():
     links.new(bump1.outputs["Normal"], bump2.inputs["Normal"])
     links.new(bump2.outputs["Normal"], principled.inputs["Normal"])
     links.new(principled.outputs["BSDF"], output.inputs["Surface"])
+    value = nodes.new("ShaderNodeValue")
+    value.outputs[0].default_value = 0.25
+    links.new(value.outputs[0], principled.inputs["Roughness"])
     copies_mesh.materials.append(mat)
+
+    # Group default through a reroute. The unconnected outer BSDF must
+    # never be patched by an edit to the inlined inner node.
+    mat = bpy.data.materials.new("Grouped")
+    mat.use_nodes = True
+    mat.use_fake_user = True
+    tree = mat.node_tree
+    tree.nodes.new("ShaderNodeGroup")  # unused, no datablock
+    group = bpy.data.node_groups.new("Surface", "ShaderNodeTree")
+    group.interface.new_socket(name="Gloss", in_out="INPUT", socket_type="NodeSocketFloat")
+    group.interface.new_socket(name="Tint", in_out="INPUT", socket_type="NodeSocketInt")
+    group.interface.new_socket(name="Surface", in_out="OUTPUT", socket_type="NodeSocketShader")
+    inputs = group.nodes.new("NodeGroupInput")
+    outputs = group.nodes.new("NodeGroupOutput")
+    reroute = group.nodes.new("NodeReroute")
+    inner = group.nodes.new("ShaderNodeBsdfPrincipled")
+    group.links.new(inputs.outputs["Gloss"], reroute.inputs[0])
+    group.links.new(reroute.outputs[0], inner.inputs["Roughness"])
+    group.links.new(inputs.outputs["Tint"], inner.inputs["Base Color"])
+    group.links.new(inner.outputs[0], outputs.inputs["Surface"])
+    instance = tree.nodes.new("ShaderNodeGroup")
+    instance.node_tree = group
+    instance.inputs["Gloss"].default_value = 0.375
+    instance.inputs["Tint"].default_value = 1
+    tree.links.new(instance.outputs[0], tree.nodes["Material Output"].inputs["Surface"])
+
+    mat = bpy.data.materials.new("ImplicitEmission")
+    mat.use_nodes = True
+    mat.use_fake_user = True
+    tree = mat.node_tree
+    rgb = tree.nodes.new("ShaderNodeRGB")
+    tree.links.new(rgb.outputs[0], tree.nodes["Material Output"].inputs["Surface"])
 
     # Skin mesh with relative shape key Lift: local Z +1, value 0.5.
     skin_mesh = triangle_mesh("Skin")

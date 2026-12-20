@@ -126,10 +126,13 @@ pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: 
         let Some(&arm) = by_old.get(&id) else {
             continue;
         };
-        if !unique(arm) || arm.ty != ObjectType::Armature || users.iter().any(|o| !unique(o)) {
+        if !unique(arm) || arm.ty != ObjectType::Armature {
             continue;
         }
         let cost = users.iter().try_fold(0usize, |sum, o| {
+            if !unique(o) {
+                return None;
+            }
             let mut data = file.get(o.data)?;
             if data.ty() == "ID" {
                 let (graph, files) = linked.as_ref()?;
@@ -142,18 +145,24 @@ pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: 
                 usize::try_from(data.follow("key").map_or(0, |key| key.int("totkey"))).ok()?;
             sum.checked_add(corners.max(n.checked_mul(keys.checked_add(1)?)?))
         });
-        let Some(left) = cost.and_then(|n| remaining.checked_sub(n)) else {
-            continue;
-        };
-        remaining = left;
-        let mesh_names: Vec<_> = users.iter().map(|o| o.name.as_str()).collect();
         let bind = |meshes: &[&str]| match &linked {
             Some((graph, files)) => Rig::read_linked(graph, files, &arm.name, meshes),
             None => Rig::read(file, &arm.name, meshes),
         };
         // An unsupported skin must not suppress pose evaluation for
         // bone-parented leaf objects.
-        let Ok(rig) = bind(&mesh_names).or_else(|_| bind(&[])) else {
+        let skinned = cost
+            .and_then(|n| remaining.checked_sub(n))
+            .and_then(|left| {
+                if users.is_empty() {
+                    return None;
+                }
+                let names: Vec<_> = users.iter().map(|o| o.name.as_str()).collect();
+                let rig = bind(&names).ok()?;
+                remaining = left;
+                Some(rig)
+            });
+        let Some(rig) = skinned.or_else(|| bind(&[]).ok()) else {
             continue;
         };
         let Ok(mut player) = AnimatedRig::prepare(&engine, rig) else {

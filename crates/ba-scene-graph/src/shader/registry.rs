@@ -4,13 +4,13 @@
 use super::{NodeSpec, OutputSpec, Ty, input};
 
 macro_rules! registry {
-    ($($node:ident { $($key:ident : $ty:ident $( [ $($item:literal),* ] )? $( = $req:literal )?),* $(,)? }
+    ($($node:ident { $($key:ident : $ty:ident $( [ $($item:literal),* ] )? $( = $req:literal )? $( @ $link:literal )?),* $(,)? }
         -> { $($output:ident : $out:ident),* $(,)? };)*) => {
         pub(super) static SPECS: &[NodeSpec] = &[$(
             NodeSpec {
                 name: stringify!($node),
                 inputs: &[$(
-                    input(stringify!($key), Ty::$ty, false $(|| $req)?, &[$($($item),*)?]),
+                    input(stringify!($key), Ty::$ty, false $(|| $req)?, true $(&& $link)?, &[$($($item),*)?]),
                 )*],
                 outputs: &[$(
                     OutputSpec { name: stringify!($output), ty: Ty::$out },
@@ -18,9 +18,9 @@ macro_rules! registry {
             },
         )*];
         pub const REGISTRY: &str = concat!(
-            "BSG1/shader/v2;cycles=5.3.0;options=0;casts=numeric;output(surface:closure);",
+            "BSG1/shader/v2;cycles=5.3.0;options=0;casts=numeric-int;output(surface:closure);",
             $(stringify!($node), "(",
-                $(stringify!($key), ":", stringify!($ty), $("[", $($item, ",",)* "]",)? $("=", stringify!($req),)? ";",)*
+                $(stringify!($key), ":", stringify!($ty), $("[", $($item, ",",)* "]",)? $("=", stringify!($req),)? $("@", stringify!($link),)? ";",)*
                 ")->", $(stringify!($output), ":", stringify!($out), ";",)* ";",
             )*
         );
@@ -29,13 +29,13 @@ macro_rules! registry {
 
 registry! {
     ambient_occlusion {
-        color: Color, distance: F32, inside: Bool, normal: Vector, only_local: Bool, samples: I32,
+        color: Color, distance: F32, inside: Bool, normal: Vector, only_local: Bool, samples: I32 @ false,
     } -> { ao: F32, color: Color };
     attribute {
         attribute: Str = true,
     } -> { alpha: F32, color: Color, fac: F32, vector: Vector };
     bevel {
-        normal: Vector, radius: F32, samples: I32,
+        normal: Vector, radius: F32, samples: I32 @ false,
     } -> { bevel: Vector };
     add_closure {
         closure1: Closure,
@@ -53,12 +53,12 @@ registry! {
         mortar: Color,
         mortar_size: F32,
         mortar_smooth: F32,
-        offset: F32,
-        offset_frequency: I32,
+        offset: F32 @ false,
+        offset_frequency: I32 @ false,
         row_height: F32,
         scale: F32,
-        squash: F32,
-        squash_frequency: I32,
+        squash: F32 @ false,
+        squash_frequency: I32 @ false,
         vector: Vector,
     } -> { color: Color, fac: F32 };
     brightness_contrast {
@@ -84,7 +84,7 @@ registry! {
         vector: Vector,
     } -> { color: Color, fac: F32 };
     color {
-        value: Color,
+        value: Color @ false,
     } -> { color: Color };
     combine_color {
         b: F32,
@@ -122,7 +122,7 @@ registry! {
         gamma: F32,
     } -> { color: Color };
     geometry {
-    } -> { backfacing: F32, incoming: Vector, normal: Vector, parametric: Vector, pointiness: F32, position: Vector, random_per_island: F32, tangent: Vector, true_normal: Vector };
+    } -> { backfacing: F32, incoming: Vector, normal: Vector, parametric: Vector, position: Vector, tangent: Vector, true_normal: Vector };
     glass_bsdf {
         IOR: F32,
         anisotropy: F32,
@@ -162,7 +162,7 @@ registry! {
         filename: Asset = true,
         interpolation: Enum["closest", "cubic", "linear", "smart"],
         projection: Enum["box", "flat", "sphere", "tube"],
-        projection_blend: F32,
+        projection_blend: F32 @ false,
         vector: Vector,
     } -> { alpha: F32, color: Color };
     layer_weight {
@@ -332,7 +332,7 @@ registry! {
         color: Color,
     } -> { BSDF: Closure };
     value {
-        value: F32,
+        value: F32 @ false,
     } -> { value: F32 };
     vector_map_range {
         from_max: Vector,

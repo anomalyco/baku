@@ -143,9 +143,7 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                 .out("True Normal", "true_normal")
                 .out("Incoming", "incoming")
                 .out("Parametric", "parametric")
-                .out("Backfacing", "backfacing")
-                .out("Pointiness", "pointiness")
-                .out("Random Per Island", "random_per_island"),
+                .out("Backfacing", "backfacing"),
         ),
         "ShaderNodeLightPath" => Some(
             Definition::new("light_path")

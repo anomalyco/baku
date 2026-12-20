@@ -354,6 +354,34 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                         .entry(slot)
                         .or_insert_with(|| MaterialGraph::principled([0.8; 3]));
                 }
+                if slots.iter().any(|id| {
+                    scene.materials[id]
+                        .nodes
+                        .values()
+                        .any(|node| node.ty == "object_info")
+                }) && let Some(field) = blend
+                    .get(o.old)
+                    .and_then(|v| v.field("color").or_else(|| v.field("col")))
+                    && field.bytes().len() == 16
+                {
+                    let color = field.floats::<4>("");
+                    if color != [1.; 4] && color.iter().all(|v| v.is_finite()) {
+                        let name = scene.resources.string("color")?;
+                        let data = scene.resources.raw(
+                            8,
+                            color.into_iter().flat_map(geometry::color_bytes).collect(),
+                        )?;
+                        entity.attrs = scene.resources.attributes(&mut [graph::Attribute {
+                            name,
+                            domain: 9,
+                            format: 8,
+                            semantic: 0,
+                            flags: 0,
+                            count: 1,
+                            data,
+                        }])?;
+                    }
+                }
                 // Object-linked slots can differ for users of the same mesh.
                 entity.geometry = if o.modifiers.iter().any(|m| m.show_render) {
                     let id = key(b"evaluated", o.old);
@@ -447,52 +475,26 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
             // worker requires an explicit stream for every textured slot.
             if lowered.uv.is_empty()
                 && lowered.slots.iter().any(|slot| {
-                    scene.materials[slot]
+                    let material = &scene.materials[slot];
+                    material
                         .nodes
                         .values()
                         .any(|n| matches!(n.ty, "image_texture" | "normal_map"))
+                        || material.links.iter().any(|link| link.out == "UV")
                 })
             {
                 lowered.uv.resize(lowered.indices.len() * 3, [0.; 2]);
             }
             generated::project(&mut lowered, &axes);
-            if !mesh.colors.is_empty() && lowered.positions.len() == mesh.positions.len() {
-                let requested: HashSet<_> = lowered
-                    .slots
-                    .iter()
-                    .flat_map(|id| scene.materials[id].nodes.values())
-                    .filter_map(|n| match n.params.get("attribute") {
-                        Some(graph::shader::Value::Str(name)) => Some(name.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                for color in mesh
-                    .colors
-                    .iter()
-                    .filter(|c| {
-                        c.domain == ba_blend::mesh::MeshDomain::Point
-                            && c.values.len() == mesh.positions.len()
-                            && !c.values.is_empty()
-                            && requested.contains(c.name.as_str())
-                    })
-                    .take(16)
-                {
-                    let bytes = color
-                        .values
+            if !mesh.colors.is_empty()
+                && evaluated.get(&id).is_none_or(|o| {
+                    o.modifiers
                         .iter()
-                        .flatten()
-                        .flat_map(|v| v.to_le_bytes())
-                        .collect();
-                    lowered.attrs.push(graph::Attribute {
-                        name: scene.resources.string(&color.name)?,
-                        domain: 1,
-                        format: 8,
-                        semantic: 0,
-                        flags: 0,
-                        count: color.values.len() as u64,
-                        data: scene.resources.raw(8, bytes)?,
-                    });
-                }
+                        .filter(|m| m.show_render)
+                        .all(|m| matches!(m.kind.as_str(), "ARMATURE" | "DISPLACE"))
+                })
+            {
+                geometry::colors(&mesh, &mut lowered, &mut scene)?;
             }
             scene.meshes.insert(id, lowered);
         }

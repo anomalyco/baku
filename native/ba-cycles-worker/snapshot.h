@@ -102,11 +102,22 @@ static Entities entities(Store &store, Hash h)
       const auto visibility = r.u32();
       require(visibility < 64 && !r.u32(), "unsupported entity flags");
       Instance instance{r.matrix(), visibility, r.hash()};
-      absent(r, 1);
+      if (auto attrs = r.hash(); attrs != Hash{}) {
+        auto attr = store.get(attrs, 5, 1, 80);
+        auto label = store.get(attr.hash(), 14);
+        require(store.extended_registry && label.u32() == 1 && label.text() == "color" &&
+                    attr.u16() == 9 && attr.u16() == 8 && !attr.u16() && !attr.u16() &&
+                    attr.u64() == 1, "unsupported instance attribute");
+        label.end();
+        auto color = store.stream(attr.hash(), 8, 1);
+        for (auto &channel : instance.color)
+          channel = color.f32();
+        attr.end();
+      }
       if (auto name = r.hash(); name != Hash{}) {
         auto table = store.get(name, 14);
         require(table.u32() == 1, "invalid entity name");
-        table.text();
+        instance.name = table.text();
         table.end();
       }
       r.end();
@@ -175,7 +186,7 @@ struct Sync {
   Material graph(ccl::Scene &scene, Store &store, Hash hash, Graph &slot, const Assets &assets,
                  bool is_world)
   {
-    if (slot.material.shader && slot.hash == hash && (!slot.material.uv || images == assets)) {
+    if (slot.material.shader && slot.hash == hash && (!slot.material.has_assets || images == assets)) {
       // Each dependency was type checked on first use. A slab's digest
       // includes its kind, stride, count, format, schema and payload.
       for (auto &dep : slot.dependencies)
@@ -223,17 +234,20 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     Hash previous{};
     while (!table.bytes.empty()) {
       const auto name = table.hash();
-      require(name > previous && table.u16() == 1 && table.u16() == 8 && !table.u16() &&
-                  !table.u16() && table.u64() == v && v <= budget, "invalid vertex color");
+      const auto domain = table.u16();
+      const size_t count = domain == 4 ? 3 * size_t(t) : v;
+      require(name > previous && (domain == 1 || domain == 4) && table.u16() == 8 &&
+                  !table.u16() && !table.u16() && table.u64() == count && count <= budget,
+              "invalid color attribute");
       previous = name;
-      budget -= v;
+      budget -= count;
       auto strings = store.get(name, 14);
       require(strings.u32() == 1, "invalid color name table");
       auto label = strings.text();
       strings.end();
-      auto colors = store.stream(table.hash(), 8, v);
+      auto colors = store.stream(table.hash(), 8, count);
       require(!label.empty() && label.size() <= 255 &&
-                  m.colors.emplace("ba:" + label, colors.bytes).second, "invalid color name");
+                  m.colors.emplace("ba:" + label, std::pair{domain == 4, colors.bytes}).second, "invalid color name");
       while (!colors.bytes.empty())
         colors.f32();
     }
