@@ -298,11 +298,20 @@ struct CharCaps {
     contours: Vec<Vec<[f32; 2]>>,
 }
 
-fn triangulate_char(contours: &[Vec<[f32; 2]>], budget: &mut Budget) -> Option<Vec<[usize; 3]>> {
+fn triangulate_char(
+    contours: &[Vec<[f32; 2]>],
+    size: f32,
+    budget: &mut Budget,
+) -> Option<Vec<[usize; 3]>> {
     let count = contours.len();
     if count == 0 {
         return Some(Vec::new());
     }
+    // The shared ear clipper uses absolute tolerances in font units.
+    // Undo layout translation and scale only for geometric predicates;
+    // preserve the exact sampled coordinates in the resulting mesh.
+    let origin = contours.first()?.first()?.map(f64::from);
+    let units = 1000. / f64::from(size);
     let mut points: Vec<[f64; 2]> = Vec::new();
     let mut ids: Vec<Vec<usize>> = Vec::with_capacity(count);
     let mut areas = Vec::with_capacity(count);
@@ -310,20 +319,19 @@ fn triangulate_char(contours: &[Vec<[f32; 2]>], budget: &mut Budget) -> Option<V
         if c.len() < 3 {
             return None;
         }
+        let first = points.len();
         let mut ring = Vec::with_capacity(c.len());
         for &p in c {
             if !p[0].is_finite() || !p[1].is_finite() {
                 return None;
             }
             let id = points.len();
-            points.push([f64::from(p[0]), f64::from(p[1])]);
+            points.push(std::array::from_fn(|i| {
+                (f64::from(p[i]) - origin[i]) * units
+            }));
             ring.push(id);
         }
-        areas.push(signed_area(
-            &c.iter()
-                .map(|p| [f64::from(p[0]), f64::from(p[1])])
-                .collect::<Vec<_>>(),
-        ));
+        areas.push(signed_area(&points[first..]));
         ids.push(ring);
     }
     let mut depths = vec![0usize; count];
@@ -389,7 +397,10 @@ pub fn tessellate(curve: crate::Value<'_>) -> Option<Mesh> {
             return None;
         }
     }
-    let lay = read_layout(curve)?;
+    build(text, read_layout(curve)?)
+}
+
+fn build(text: &str, lay: Layout) -> Option<Mesh> {
     let size = lay.size;
     let cu_offset_x = if size != 0.0 { lay.xof / size } else { 0.0 };
     let cu_offset_y = if size != 0.0 { lay.yof / size } else { 0.0 };
@@ -421,7 +432,10 @@ pub fn tessellate(curve: crate::Value<'_>) -> Option<Mesh> {
             return None;
         }
     }
-    let total_offset = offset_x;
+    // At the line terminator the glyph width is zero. Contracted
+    // spacing is proportional to width; positive tracking is constant
+    // and must be removed once before centering/right justification.
+    let total_offset = offset_x - xtrax.max(0.);
     let shift_x = match lay.spacemode {
         0 => 0.0,
         1 => (cu_offset_x - total_offset) * 0.5,
@@ -528,7 +542,7 @@ pub fn tessellate(curve: crate::Value<'_>) -> Option<Mesh> {
             if local_count < 3 {
                 continue;
             }
-            let tris = triangulate_char(&cap.contours, &mut budget)?;
+            let tris = triangulate_char(&cap.contours, size, &mut budget)?;
             for [a, b, c] in tris {
                 if a >= local_count || b >= local_count || c >= local_count {
                     return None;
@@ -634,41 +648,10 @@ pub fn tessellate(curve: crate::Value<'_>) -> Option<Mesh> {
         face_offsets.push(corner_verts.len() as i32);
     }
 
-    let mut acc = vec![[0.0f32; 3]; positions.len()];
-    for (verts, _) in &faces {
-        let n = verts.len();
-        let base = positions[verts[0] as usize];
-        let mut normal = [0.0f32; 3];
-        for i in 1..n - 1 {
-            let a = positions[verts[i] as usize];
-            let b = positions[verts[i + 1] as usize];
-            let ax = a[0] - base[0];
-            let ay = a[1] - base[1];
-            let az = a[2] - base[2];
-            let bx = b[0] - base[0];
-            let by = b[1] - base[1];
-            let bz = b[2] - base[2];
-            normal[0] += ay * bz - az * by;
-            normal[1] += az * bx - ax * bz;
-            normal[2] += ax * by - ay * bx;
-        }
-        for &index in verts {
-            for k in 0..3 {
-                acc[index as usize][k] += normal[k];
-            }
-        }
-    }
-    let normals = acc
-        .into_iter()
-        .map(|v| {
-            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            if len > 0.0 && len.is_finite() {
-                [v[0] / len, v[1] / len, v[2] / len]
-            } else {
-                [0.0, 0.0, 1.0]
-            }
-        })
-        .collect();
+    // Side quads can have very different widths. Weight by corner
+    // angle, as on ordinary meshes, rather than by the area of the wall.
+    let normals =
+        crate::mesh::vertex_normals(&positions, &corner_verts, &face_offsets, None).ok()?;
 
     let edge_count = edges.len();
     let uv_arc: Arc<[[f32; 2]]> = Arc::from(uvs);
@@ -701,4 +684,73 @@ pub fn tessellate(curve: crate::Value<'_>) -> Option<Mesh> {
         normals,
         colors: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn label() -> Layout {
+        Layout {
+            size: 1.,
+            extrude: 0.02,
+            resolu: 12,
+            spacing: 1.,
+            wordspace: 1.,
+            spacemode: 0,
+            align_y: 0,
+            xof: 0.,
+            yof: 0.,
+            flag: CU_FRONT | CU_BACK,
+        }
+    }
+
+    // Independently evaluated with Blender 5.3.1, default Bfont.
+    #[test]
+    fn tracking_does_not_add_a_trailing_space_and_walls_bisect_the_corner() {
+        for (spacemode, spacing, x) in [
+            (1, 1.5, 0.235),
+            (2, 1.5, -0.01),
+            (1, 0.8, 0.284),
+            (0, 1., 0.48),
+        ] {
+            let mesh = build(
+                "L",
+                Layout {
+                    spacemode,
+                    spacing,
+                    ..label()
+                },
+            )
+            .unwrap();
+            assert!((mesh.positions[0][0] - x).abs() < 1e-6);
+            let [nx, ny, nz] = mesh.normals[12];
+            assert!((nx - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+            assert!((nx - ny).abs() < 1e-6 && nz == 0.);
+        }
+    }
+
+    #[test]
+    fn small_and_finely_sampled_curves_keep_both_caps() {
+        for (text, size, resolu, verts, tris) in [
+            (".", 0.01, 12, 192, 188),
+            ("!", 0.01, 12, 488, 480),
+            ("i", 0.01, 12, 208, 200),
+            ("j", 0.01, 12, 304, 296),
+            ("S", 0.01, 12, 488, 484),
+            (".", 1., 256, 4096, 4092),
+        ] {
+            let mesh = build(
+                text,
+                Layout {
+                    size,
+                    resolu,
+                    ..label()
+                },
+            )
+            .unwrap();
+            assert_eq!(mesh.positions.len(), verts);
+            assert_eq!(mesh.corner_verts.len() - 2 * mesh.face_count(), tris);
+        }
+    }
 }

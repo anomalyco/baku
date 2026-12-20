@@ -1863,7 +1863,7 @@ fn corner_angle(dot: f32) -> f32 {
 
 /// Accumulate once per corner, avoiding a per-vertex adjacency allocation
 /// and quadratic searches for high-valence vertices and large polygons.
-fn vertex_normals(
+pub(crate) fn vertex_normals(
     positions: &[[f32; 3]],
     corners: &[i32],
     offsets: &[i32],
