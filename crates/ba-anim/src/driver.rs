@@ -2,8 +2,9 @@
 //!
 //! Drivers are read from the owning ID's AnimData and evaluated without executing
 //! arbitrary code. Driver variables resolve custom ID properties on their target
-//! IDs through SDNA field views; transform-derived variables are deliberately not
-//! snapshotted and evaluate to zero.
+//! IDs through SDNA views. A rig evaluation can additionally supply sampled
+//! local rotations for swing/twist drivers; unsupported targets retain the
+//! same zero fallback as other unresolved variables.
 
 use crate::action::Values;
 use anyhow::{Context, bail};
@@ -38,6 +39,15 @@ const DTAR_OPTION_USE_FALLBACK: i64 = 1;
 /// every simple expression; evaluation writes the resulting channel values.
 pub struct Drivers {
     drivers: Vec<Driver>,
+    twists: Vec<Twist>,
+}
+
+struct Twist {
+    channel: usize,
+    variable: usize,
+    bone: String,
+    axis: usize,
+    constrained_space: bool,
 }
 
 struct Driver {
@@ -67,10 +77,12 @@ impl Drivers {
         let Some(adt) = owner.follow("adt") else {
             return Ok(Self {
                 drivers: Vec::new(),
+                twists: Vec::new(),
             });
         };
         let curves = list_values(adt, "drivers", MAX_DRIVERS)?;
         let mut drivers = Vec::new();
+        let mut twists = Vec::new();
         let mut budget = Budget::default();
         let mut total_variables = 0usize;
         for curve in curves {
@@ -82,6 +94,10 @@ impl Drivers {
             let driver = some_driver.context("driver FCurve is missing its ChannelDriver")?;
             if driver.ty() != "ChannelDriver" {
                 bail!("driver FCurve references an invalid ChannelDriver");
+            }
+            let path = field_string(curve, &["rna_path", "rna_path_ptr"]);
+            if path.is_empty() {
+                continue;
             }
             let variables = list_values(driver, "variables", MAX_VARIABLES)?;
             total_variables = total_variables
@@ -95,6 +111,25 @@ impl Drivers {
             let mut vars = Vec::with_capacity(variables.len());
             for variable in variables {
                 names.push(variable.string("name").to_owned());
+                // TRANSFORMS variable, same armature, local or raw
+                // transform space. The axial component is a signed angle,
+                // not the Y/X/Z component of an Euler decomposition.
+                if variable.int("type") == 3
+                    && let Some(target) = variable.field("targets").and_then(|v| v.at(0))
+                    && target.ptr("id") == owner.old()
+                    && target.int("flag") & 4 != 0
+                    && (8..=10).contains(&target.int("rotation_mode"))
+                    && target.int("transChan") == target.int("rotation_mode") - 5
+                    && !target.string("pchan_name").is_empty()
+                {
+                    twists.push(Twist {
+                        channel: drivers.len(),
+                        variable: vars.len(),
+                        bone: target.string("pchan_name").to_owned(),
+                        axis: (target.int("rotation_mode") - 8) as usize,
+                        constrained_space: target.int("flag") & 8 != 0,
+                    });
+                }
                 vars.push(read_variable(variable, &mut budget)?);
             }
             let kind = match i32::try_from(driver.int("type")).unwrap_or(-1) {
@@ -121,10 +156,6 @@ impl Drivers {
             } else {
                 None
             };
-            let path = field_string(curve, &["rna_path", "rna_path_ptr"]);
-            if path.is_empty() {
-                continue;
-            }
             let index = i32::try_from(curve.int("array_index")).unwrap_or(0);
             let remap = if curve.int("totvert") > 0 {
                 Some(ba_blend::rig::driver_curve(curve).context("invalid driver remapping curve")?)
@@ -140,13 +171,55 @@ impl Drivers {
                 expr: expression,
             });
         }
-        Ok(Self { drivers })
+        // A driver targeting another driven bone needs a full dependency
+        // schedule. Never substitute a stale action value for that result.
+        let driven: HashSet<String> = drivers
+            .iter()
+            .filter_map(|d| {
+                crate::binding::parse_named(&d.path, "pose.bones")
+                    .ok()
+                    .flatten()
+                    .map(|(name, _)| name)
+            })
+            .collect();
+        twists.retain(|t| !driven.contains(&t.bone));
+        Ok(Self { drivers, twists })
     }
 
     /// Evaluate all driver channels for `frame` and write them into `values`.
     pub fn evaluate(&self, frame: f32, values: &mut Values) -> anyhow::Result<()> {
-        for driver in &self.drivers {
-            let value = driver.evaluate(frame);
+        self.evaluate_with_pose(frame, values, None)
+    }
+
+    pub(crate) fn needs_pose(&self) -> bool {
+        !self.twists.is_empty()
+    }
+
+    pub(crate) fn evaluate_with_pose(
+        &self,
+        frame: f32,
+        values: &mut Values,
+        pose: Option<(&crate::pose::PosePlan, &[crate::armature::Transform])>,
+    ) -> anyhow::Result<()> {
+        let mut targets = self.twists.iter().peekable();
+        for (index, driver) in self.drivers.iter().enumerate() {
+            let mut vars = std::borrow::Cow::Borrowed(driver.vars.as_slice());
+            while let Some(t) = targets.next_if(|t| t.channel == index) {
+                if let Some((plan, local)) = pose
+                    && let Some(&i) = plan.names().get(&t.bone)
+                    && (!t.constrained_space || plan.unconstrained(i))
+                {
+                    let transform = local[i];
+                    let matrix = transform.matrix()?;
+                    let angles = crate::constraints::driver_rotation_channels(
+                        matrix,
+                        transform.rotation_mode,
+                        8 + t.axis as i32,
+                    )?;
+                    vars.to_mut()[t.variable] = f64::from(angles[t.axis]);
+                }
+            }
+            let value = driver.evaluate(frame, &vars);
             let value = if let Some(remap) = &driver.remap {
                 crate::fcurve::evaluate(remap, value)?
             } else {
@@ -160,16 +233,16 @@ impl Drivers {
 }
 
 impl Driver {
-    fn evaluate(&self, frame: f32) -> f32 {
+    fn evaluate(&self, frame: f32, vars: &[f64]) -> f32 {
         match self.kind {
             DriverKind::Python => match &self.expr {
-                Some(expr) => eval_expression(expr, f64::from(frame), &self.vars),
+                Some(expr) => eval_expression(expr, f64::from(frame), vars),
                 None => 0.0,
             },
-            DriverKind::Average => mode_sum(&self.vars, true),
-            DriverKind::Sum => mode_sum(&self.vars, false),
-            DriverKind::Min => mode_min_max(&self.vars, false),
-            DriverKind::Max => mode_min_max(&self.vars, true),
+            DriverKind::Average => mode_sum(vars, true),
+            DriverKind::Sum => mode_sum(vars, false),
+            DriverKind::Min => mode_min_max(vars, false),
+            DriverKind::Max => mode_min_max(vars, true),
             DriverKind::Stored(value) => value,
         }
     }
@@ -1928,6 +2001,7 @@ mod tests {
     fn driver_modes_and_channels_write_values() {
         let expr = compile("x*3");
         let drivers = Drivers {
+            twists: Vec::new(),
             drivers: vec![
                 Driver {
                     remap: None,

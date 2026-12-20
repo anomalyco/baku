@@ -16,9 +16,6 @@ use ba_blend::rig::{Armature, Bone};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 /// `ArmatureModifierData.deformflag` bits used by native skinning.
-pub const ARM_DEF_VGROUP: i32 = 1 << 0;
-pub const ARM_DEF_ENVELOPE: i32 = 1 << 1;
-pub const ARM_DEF_QUATERNION: i32 = 1 << 2;
 pub const ARM_DEF_INVERT_VGROUP: i32 = 1 << 4;
 
 /// Blender Armature modifier vertex-group mask.

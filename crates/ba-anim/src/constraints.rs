@@ -566,7 +566,11 @@ fn mat4_to_quat_blender(m: Mat4) -> [f32; 4] {
 
 /// BKE_driver_target_matrix_to_rot_channels(..., channel = -1, angles = true)
 /// returning the three values placed at dvec (dbuf + 1).
-fn driver_rotation_channels(mat: Mat4, auto_order: i32, mode: i32) -> anyhow::Result<[f32; 3]> {
+pub(crate) fn driver_rotation_channels(
+    mat: Mat4,
+    auto_order: i32,
+    mode: i32,
+) -> anyhow::Result<[f32; 3]> {
     match mode {
         0 => {
             let order = rotation_order_auto(auto_order)?;

@@ -118,8 +118,11 @@ fn all_edges_selected(cage: &Cage, angle: f32) -> Result<bool> {
                 .copied()
                 .zip(face.iter().copied().cycle().skip(1))
         };
+        let origin = pos[face[0] as usize].truncate();
         let normal = edges()
-            .map(|(a, b)| pos[a as usize].truncate().cross(pos[b as usize].truncate()))
+            .map(|(a, b)| {
+                (pos[a as usize].truncate() - origin).cross(pos[b as usize].truncate() - origin)
+            })
             .sum::<Vec3>()
             .normalize_or_zero();
         for (a, b) in edges() {
@@ -489,9 +492,10 @@ pub(super) fn lower(
 ) -> Result<RenderMesh> {
     // Fully disabled objects stay available as authored cages for
     // round-tripping. They have no active viewport or render stack.
-    if object.hide_viewport && object.hide_render {
-        return geometry::lower(mesh, slots.to_vec());
-    }
+    ensure!(
+        !(object.hide_viewport && object.hide_render),
+        "disabled mesh uses the shared authored binding"
+    );
     let mut active = object.modifiers.iter().filter(|m| m.show_render).peekable();
     if let Some(&m) = active.peek()
         && m.kind == "PARTICLE_SYSTEM"
@@ -543,8 +547,26 @@ fn run_stack<'a>(
 ) -> Result<RenderMesh> {
     let mut current: Option<Mesh> = None;
     let mut stack = Vec::new();
-    for (index, m) in active.enumerate() {
+    let mut active = active.enumerate().peekable();
+    while let Some((index, m)) = active.next() {
         ensure!(index < 32 && stack.len() < 32, "modifier stack limit");
+        // A topology planner has no provenance for custom split fans.
+        // Edge Split remaps them; Weighted Normal replaces them.
+        // Subsurf drops them by design unless UseCustomNormals is set
+        // (the decoder rejects that option).
+        if stack.is_empty()
+            && !matches!(
+                m.kind.as_str(),
+                "EDGE_SPLIT" | "WEIGHTED_NORMAL" | "SUBSURF"
+            )
+        {
+            let custom = current.as_ref().unwrap_or(source).custom_normals.as_ref();
+            ensure!(
+                custom.is_none()
+                    || matches!(custom,Some(ba_blend::mesh::CustomNormals::Encoded(_,v)) if v.iter().all(|n| *n==[0,0])),
+                "unsupported custom-normal propagation"
+            );
+        }
         if matches!(
             m.kind.as_str(),
             "EDGE_SPLIT" | "SIMPLE_DEFORM" | "LATTICE" | "WEIGHTED_NORMAL" | "SHRINKWRAP"
@@ -560,14 +582,21 @@ fn run_stack<'a>(
             if matches!(m.kind.as_str(), "EDGE_SPLIT" | "WEIGHTED_NORMAL")
                 && let Some(generated) = current.as_mut()
             {
-                let flags = file.get(m.old).context("missing edge split")?.int("flags");
+                let raw = file.get(m.old).context("missing modifier settings")?;
+                let keep_sharp = if m.kind == "EDGE_SPLIT" {
+                    raw.int("flags") & 4 != 0
+                } else {
+                    raw.int("flag") & 1 != 0
+                };
                 ensure!(
-                    (m.kind == "EDGE_SPLIT" && flags & 4 == 0)
+                    !keep_sharp
                         || !source.sharp_edge.contains(&true)
                         || !generated.sharp_edge.is_empty(),
                     "missing generated sharp edges"
                 );
-                stack_geometry::edges(generated)?;
+                if m.kind == "EDGE_SPLIT" || keep_sharp {
+                    stack_geometry::edges(generated)?;
+                }
             }
             let mesh = current.as_ref().unwrap_or(source);
             charge(remaining, mesh.corner_verts.len().max(mesh.positions.len()))?;
@@ -591,7 +620,7 @@ fn run_stack<'a>(
             );
             continue;
         }
-        if m.kind == "NODES" && index == 0 {
+        if m.kind == "NODES" && index == 0 && active.peek().is_none() {
             if let Some(generated) =
                 surface_geometry::evaluate(file, object, m.old, source, remaining)
             {

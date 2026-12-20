@@ -2,8 +2,8 @@
 //!
 //! `ba_blend::pose::Constraint` does not yet carry the type-specific fields
 //! of `bTransformConstraint`, so binding reads the raw constraint data block
-//! alongside the typed snapshot and keeps the decoded values here. Every field
-//! is required and validated; no layout defaults are fabricated.
+//! alongside the typed snapshot. Rotation and mix selectors absent in
+//! pre-2.90 files migrate to auto rotation and add/add/replace mixing.
 
 use anyhow::{Context, Result, ensure};
 use ba_blend::Value;
@@ -121,6 +121,13 @@ fn float3_field(data: Value<'_>, name: &str) -> Result<[f32; 3]> {
 /// Decode all Transformation constraints of a pose, aligned with `pose.channels`
 /// and each channel's constraint list. Non-Transform constraints map to `None`.
 pub fn decode_pose(owner: Value<'_>, pose: &Pose) -> Result<Vec<Vec<Option<Decoded>>>> {
+    if !pose
+        .channels
+        .iter()
+        .any(|channel| channel.constraints.iter().any(|c| c.kind == KIND))
+    {
+        return Ok(Vec::new());
+    }
     let pose_raw = owner
         .follow("pose")
         .context("missing pose block for constraint decoding")?;
@@ -144,7 +151,7 @@ pub fn decode_pose(owner: Value<'_>, pose: &Pose) -> Result<Vec<Vec<Option<Decod
         );
         let mut row = Vec::with_capacity(channel.constraints.len());
         for (raw, c) in raw_constraints.into_iter().zip(&channel.constraints) {
-            if c.kind == KIND {
+            if c.kind == KIND && c.flags & ((1 << 2) | (1 << 9)) == 0 {
                 row.push(Some(decode_one(raw, c)?));
             } else {
                 row.push(None);
@@ -190,27 +197,37 @@ fn decode_one(raw: Value<'_>, c: &ba_blend::pose::Constraint) -> Result<Decoded>
     }
     let expo = int_field(data, "expo")?;
     ensure!((0..=1).contains(&expo), "invalid transform expo {expo}");
-    let from_rotation_mode = int_field(data, "from_rotation_mode")?;
+    // Before the mix controls existed, location and rotation added
+    // to the input transform and scale replaced it. These are the zero
+    // enum values in the extended DNA; validate any explicitly saved field.
+    let selector = |key: &str| {
+        if data.header().version < 290 && data.field(key).is_none() {
+            Ok(0)
+        } else {
+            int_field(data, key)
+        }
+    };
+    let from_rotation_mode = selector("from_rotation_mode")?;
     ensure!(
         (0..=10).contains(&from_rotation_mode),
         "invalid transform source rotation mode {from_rotation_mode}"
     );
-    let to_euler_order = int_field(data, "to_euler_order")?;
+    let to_euler_order = selector("to_euler_order")?;
     ensure!(
         (0..=6).contains(&to_euler_order),
         "invalid transform output euler order {to_euler_order}"
     );
-    let mix_mode_loc = int_field(data, "mix_mode_loc")?;
+    let mix_mode_loc = selector("mix_mode_loc")?;
     ensure!(
         (0..=1).contains(&mix_mode_loc),
         "invalid transform location mix mode {mix_mode_loc}"
     );
-    let mix_mode_rot = int_field(data, "mix_mode_rot")?;
+    let mix_mode_rot = selector("mix_mode_rot")?;
     ensure!(
         (0..=3).contains(&mix_mode_rot),
         "invalid transform rotation mix mode {mix_mode_rot}"
     );
-    let mix_mode_scale = int_field(data, "mix_mode_scale")?;
+    let mix_mode_scale = selector("mix_mode_scale")?;
     ensure!(
         (0..=1).contains(&mix_mode_scale),
         "invalid transform scale mix mode {mix_mode_scale}"

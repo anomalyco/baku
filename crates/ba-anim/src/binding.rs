@@ -134,7 +134,7 @@ fn is_transform_property(property: &str) -> bool {
 
 /// Parse `head["quoted name"]rest` and return the unescaped name and `rest`.
 /// Returns `Ok(None)` when the path does not start with this head.
-fn parse_named<'a>(path: &'a str, head: &str) -> Result<Option<(String, &'a str)>> {
+pub(crate) fn parse_named<'a>(path: &'a str, head: &str) -> Result<Option<(String, &'a str)>> {
     let Some(rest) = path.strip_prefix(head) else {
         return Ok(None);
     };

@@ -127,7 +127,7 @@ pub(super) fn decode(
                 && v.int("miter_outer") == 0
                 // DNA stores the harden bit in a signed short. It affects
                 // the generated loop normals, not the selected edges.
-                && (v.int("flags") as u16) & !(4 | (1 << 13) | (1 << 15)) == 0
+                && (v.int("flags") as u16) & !(4 | (1 << 15)) == 0
                 && v.float("profile") == 0.5
                 && (1..=64).contains(&m.segments?) =>
         {

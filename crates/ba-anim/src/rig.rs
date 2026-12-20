@@ -568,7 +568,16 @@ impl Rig {
                 Values::new()
             };
             if obj.id == self.id {
-                self.drivers.evaluate(frame, &mut values)?;
+                // Dense actions have already sampled into channels. Sparse
+                // actions must be bound before reading any transform driver.
+                if self.drivers.needs_pose() {
+                    binding::apply_pose(&values, self.pose.names(), &mut channels)?;
+                }
+                self.drivers.evaluate_with_pose(
+                    frame,
+                    &mut values,
+                    Some((&self.pose, &channels)),
+                )?;
                 binding::apply_pose(&values, self.pose.names(), &mut channels)?;
             }
             let local = obj.local(&values)?;

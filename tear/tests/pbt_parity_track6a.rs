@@ -363,7 +363,80 @@ mod pc23 {
             .follow("data")
             .context("constraint data")?
             .old();
+        // Reuse the file's real slotted action (linear X: 0 to 2 over
+        // frames 1..3), retimed by two repetitions of a scaled NLA clip.
+        let actions: Vec<_> = b.actions().collect();
+        let mut nla = ba_anim::action::anim_data(rig_obj).context("rig animation")?;
+        let key = (r#"pose.bones["Bone"].location"#.to_string(), 0);
+        nla.tracks = vec![ba_blend::rig::NlaTrack {
+            flags: 0,
+            strips: vec![ba_blend::rig::NlaStrip {
+                action: nla.action,
+                slot_handle: nla.slot_handle,
+                start: 10.,
+                end: 14.,
+                actstart: 1.,
+                actend: 3.,
+                repeat: 2.,
+                scale: 1.,
+                influence: 1.,
+                blend_mode: 0,
+                extend_mode: 2,
+                flags: 0,
+                blend_in: 0.,
+                blend_out: 0.,
+            }],
+        }];
+        nla.action = 0;
+        let mut twist_file =
+            Blend::parse(include_bytes!("../../crates/ba-blend/tests/surfaces.blend"))?;
+        let owner = twist_file
+            .ids("OB")
+            .find(|o| o.id_name() == "Twist Rig")
+            .context("twist rig")?;
+        let control = owner
+            .follow("pose")
+            .context("twist pose")?
+            .list("chanbase")
+            .find(|c| c.string("name") == "control")
+            .context("control")?;
+        let (owner_id, channel_id, quat) = (
+            owner.old(),
+            control.old(),
+            control.field("quat").context("quaternion")?.offset(),
+        );
         for trial in 0..1024 {
+            let scale = 0.4 + 2. * rng.unit();
+            let phase = 0.01 + 1.98 * rng.unit();
+            let reverse = trial % 2 == 1;
+            let clip = &mut nla.tracks[0].strips[0];
+            clip.scale = scale;
+            clip.end = 10. + 4. * scale;
+            clip.flags = if reverse { 1 << 11 } else { 0 };
+            let time = 10. + (phase + if trial & 2 == 0 { 0. } else { 2. }) * scale;
+            let channels = ba_anim::action::evaluate(&nla, &actions, time, &Default::default())?;
+            let expected = if reverse { 2. - phase } else { phase };
+            ensure!(
+                (channels[&key] - expected).abs() < 1e-5,
+                "trial {trial}: NLA time mapping"
+            );
+            // Swing about X preceding a signed axial twist. The driver
+            // reads swing/twist Y, so independent swing cannot change it.
+            let twist = 6. * rng.unit() - 3.;
+            let swing = 3. * rng.unit() - 1.5;
+            let mut q = glam::Quat::from_rotation_x(swing) * glam::Quat::from_rotation_y(twist);
+            if trial % 2 == 0 {
+                q = -q;
+            }
+            twist_file.patch_in(owner_id, channel_id, quat, &[q.w, q.x, q.y, q.z])?;
+            let twist_rig = Rig::read(&twist_file, "Twist Rig", &[])?;
+            let driven = twist_rig.pose().names()["follow"];
+            let rest = Mat4::from_cols_array_2d(&twist_rig.pose().armature().bones[driven].rest);
+            let actual = twist_rig.evaluate(1.)?.bones[driven];
+            assert!(
+                actual.abs_diff_eq(rest * Mat4::from_rotation_y(-0.375 * twist), 1e-5),
+                "trial {trial}: signed twist {twist}"
+            );
             let frame = 1 + (rng.next() % 2) as i32;
             let sub = rng.unit();
             let curval = rng.unit();

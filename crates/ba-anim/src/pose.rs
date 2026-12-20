@@ -258,6 +258,9 @@ impl PosePlan {
     pub fn names(&self) -> &HashMap<String, usize> {
         &self.names
     }
+    pub(crate) fn unconstrained(&self, bone: usize) -> bool {
+        self.ops[bone].is_empty() && !self.chains.iter().any(|c| c.bones.contains(&bone))
+    }
     pub fn channels(&self) -> &[Transform] {
         &self.local
     }

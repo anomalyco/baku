@@ -249,7 +249,9 @@ pub(super) fn evaluate(
     };
     let base = slot(field.materials[0])?;
     let material = slot(field.materials[1])?;
-    if field.radius <= 0.
+    if field.min.min_element() <= 0.
+        || field.max.min_element() <= 0.
+        || field.radius <= 0.
         || field.density < 0.
         || mesh.custom_normals.is_some()
         || !mesh.uvs.is_empty()

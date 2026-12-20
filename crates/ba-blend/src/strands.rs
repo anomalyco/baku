@@ -20,9 +20,9 @@
 //! identity.
 
 mod particles;
-pub use particles::particle_paths;
 use crate::mesh::Mesh;
 use crate::{Blend, Endian, Value};
+pub use particles::particle_paths;
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 

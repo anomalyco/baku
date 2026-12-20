@@ -39,12 +39,7 @@ fn decode(v: Value<'_>, source: &Mesh) -> Option<(u64, Settings)> {
     let group = if name.is_empty() {
         None
     } else {
-        Some(
-            source
-                .vertex_groups
-                .iter()
-                .position(|g| g == name)?,
-        )
+        Some(source.vertex_groups.iter().position(|g| g == name)?)
     };
     Some((
         v.ptr("target"),
@@ -118,7 +113,7 @@ pub(super) fn apply(
         .checked_add(mesh.positions.len().checked_mul(corners)?)?;
     charge(remaining, work).ok()?;
 
-    let target_mesh = file.mesh(target.data).ok()?;
+    let mut target_mesh = file.mesh(target.data).ok()?;
     if target_mesh
         .positions
         .iter()
@@ -141,6 +136,18 @@ pub(super) fn apply(
         let sharp = &target_mesh.sharp_face;
         if sharp.contains(&true) && sharp.iter().any(|&x| !x) {
             return None;
+        }
+        if target_mesh.normals.is_empty()
+            && target_mesh.custom_normals.is_none()
+            && !sharp.contains(&true)
+        {
+            // Mesh files commonly omit the derived vertex-normal stream.
+            // Rebuild through the same angle-weighted path as the renderer.
+            let lowered = super::geometry::lower(&target_mesh, vec![[1; 16]]).ok()?;
+            if lowered.corner_normals {
+                return None;
+            }
+            target_mesh.normals = lowered.normals;
         }
     }
     deform(mesh, &target_mesh, &settings, to_target, from_target)
@@ -403,16 +410,6 @@ fn snap(
     }
 }
 
-fn signf(x: f32) -> f32 {
-    if x > 0.0 {
-        1.0
-    } else if x < 0.0 {
-        -1.0
-    } else {
-        0.0
-    }
-}
-
 fn snap_with_side(
     point: Vec3,
     hit_co: Vec3,
@@ -429,7 +426,8 @@ fn snap_with_side(
         }
         return hit_co;
     }
-    let dsign = signf(delta.dot(hit_no));
+    // BLI signf assigns a coplanar point to the positive side.
+    let dsign = if delta.dot(hit_no) < 0. { -1. } else { 1. };
     if force_sign == 0.0 {
         force_sign = dsign;
     }
@@ -505,6 +503,11 @@ mod tests {
         )
         .unwrap();
         assert!((offset.positions[0][2] - 0.1).abs() < 1e-5);
+        assert!((offset.positions[1][0] - 1.1).abs() < 1e-5);
+        assert_eq!(
+            snap(2, 0.1, 2. * Vec3::X, Vec3::X, Vec3::Z, None),
+            2. * Vec3::X
+        );
     }
 
     #[test]
