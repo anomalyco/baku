@@ -37,7 +37,7 @@ impl Default for Shader {
             base_color: [0.8, 0.8, 0.8, 1.0],
             roughness: 0.5,
             metallic: 0.0,
-            emission_color: [1.; 3],
+            emission_color: [0.; 3],
             emission_strength: 0.,
             transmission: 0.,
             bump_strength: 1.0,
@@ -388,7 +388,12 @@ pub(crate) fn emit(w: &mut Writer, id: u64, shader: &Shader) -> Result<()> {
     w.emit("DATA", tree, tree_record);
 
     let output_inputs = [w.alloc()];
-    let principled_inputs = w.ids(18);
+    // Native session.open checks byte-for-byte round trips. Keep the original
+    // socket layout (including all later block IDs) for existing materials.
+    let optical = shader.emission_color != [0.; 3]
+        || shader.emission_strength != 0.
+        || shader.transmission != 0.;
+    let principled_inputs = w.ids(if optical { 18 } else { 15 });
     let principled_outputs = [w.alloc()];
     let noise_inputs = w.ids(5);
     let noise_outputs = [w.alloc()];
@@ -461,7 +466,11 @@ pub(crate) fn emit(w: &mut Writer, id: u64, shader: &Shader) -> Result<()> {
         scalar("Emission Strength", shader.emission_strength),
         factor("Transmission Weight", shader.transmission),
     ];
-    emit_sockets(w, &principled_input_specs, &principled_inputs)?;
+    emit_sockets(
+        w,
+        &principled_input_specs[..principled_inputs.len()],
+        &principled_inputs,
+    )?;
     let principled_output_specs =
         [SocketSpec::output("BSDF", "BSDF", 3, "NodeSocketShader").linked(None)];
     emit_sockets(w, &principled_output_specs, &principled_outputs)?;

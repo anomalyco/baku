@@ -119,7 +119,9 @@ mod standalone {
             let a = fs::read(root.join("test.bin")).unwrap();
             let mut offset = 0;
             let slabs: Vec<_> = d[128..]
-                .chunks_exact(64)
+                .as_chunks::<64>()
+                .0
+                .iter()
                 .map(|row| {
                     let len = u64::from_le_bytes(row[48..56].try_into().unwrap()) as usize;
                     let slab = &a[offset..offset + len];

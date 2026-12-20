@@ -29,6 +29,9 @@ pub(crate) fn shader(m: &crate::Material, raw: Option<&Value>) -> Result<Shader>
         }
         if let Some(v) = raw.get("emission_strength") {
             shader.emission_strength = serde_json::from_value(v.clone())?;
+            if shader.emission_strength > 0. && raw.get("emission_color").is_none() {
+                shader.emission_color = [1.; 3];
+            }
         }
         if let Some(v) = raw.get("transmission") {
             shader.transmission = serde_json::from_value(v.clone())?;

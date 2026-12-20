@@ -902,7 +902,6 @@ impl FluidMesh {
         adjacency
     }
 
-    /// Area-weighted smooth normals from the (smoothed) triangle geometry.
     // GPU atomic reservations vary between solves. Order the readback before
     // any floating-point face sums, including volume corrections and normals.
     fn canonicalize(&mut self, near: &mut [bool]) {
@@ -932,6 +931,7 @@ impl FluidMesh {
         faces.sort_unstable();
     }
 
+    /// Area-weighted smooth normals from the (smoothed) triangle geometry.
     fn recompute_normals(&mut self) {
         let mut normals: Vec<[f32; 3]> = vec![[0.0; 3]; self.positions.len()];
 

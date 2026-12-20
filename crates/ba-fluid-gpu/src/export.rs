@@ -593,11 +593,19 @@ pub fn write_obj_file(path: &Path, mesh: &FluidMesh) -> FluidResult<usize> {
     for [x, y, z] in &mesh.normals {
         writeln!(writer, "vn {x:.6} {y:.6} {z:.6}")?;
     }
+    // Offset the cost of canonicalizing OBJ readback: format each remapped
+    // index only once for both the vertex and its matching normal.
+    let mut number = itoa::Buffer::new();
     for corners in mesh.indices.as_chunks::<3>().0 {
-        let a = corners[0] + 1;
-        let b = corners[1] + 1;
-        let c = corners[2] + 1;
-        writeln!(writer, "f {a}//{a} {b}//{b} {c}//{c}")?;
+        writer.write_all(b"f")?;
+        for &corner in corners {
+            let digits = number.format(corner + 1).as_bytes();
+            writer.write_all(b" ")?;
+            writer.write_all(digits)?;
+            writer.write_all(b"//")?;
+            writer.write_all(digits)?;
+        }
+        writer.write_all(b"\n")?;
     }
 
     writer.flush()?;

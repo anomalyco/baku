@@ -516,6 +516,7 @@ dependencies = [
  "exr",
  "glam",
  "half",
+ "itoa",
  "libc",
  "objc2",
  "objc2-metal",

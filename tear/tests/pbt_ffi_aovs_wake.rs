@@ -384,7 +384,11 @@ mod cycles {
         let mse = a
             .iter()
             .zip(b)
-            .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+            .map(|(&x, &y)| {
+                // The FLOAT reference uses Cycles' 1e10 sky sentinel.
+                let expected = if name == "depth" { y.min(65504.) } else { y };
+                (f64::from(x) - f64::from(expected)).powi(2)
+            })
             .sum::<f64>()
             / a.len() as f64;
         let psnr = -10. * mse.log10();
