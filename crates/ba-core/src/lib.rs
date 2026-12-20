@@ -1,4 +1,4 @@
-//! Opt-in local coordinator. Construction, session capabilities and the
+//! Local coordinator. Construction, session capabilities and the
 //! compiler backend belong to the host, never to a remote request.
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod blend_bridge;
@@ -7,11 +7,14 @@ pub mod compiler;
 pub mod cycles_live;
 pub mod geonodes_bridge;
 pub mod ipc;
+pub mod lightmap;
+pub mod lint;
 pub mod projection;
 pub mod route;
 pub mod scene;
 pub mod session;
 mod store;
+pub mod studio;
 mod triangulate;
 
 #[cfg_attr(unix, path = "unix.rs")]

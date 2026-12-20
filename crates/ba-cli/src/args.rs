@@ -37,6 +37,8 @@ pub struct Globals {
     pub no_start: bool,
     pub native: bool,
     pub native_strict: bool,
+    /// Explicitly use the legacy Blender daemon instead of the default path.
+    pub legacy_blender: bool,
     pub extensions: ba_ext::Policy,
 }
 
@@ -111,6 +113,10 @@ pub struct McpArgs {
 }
 
 const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--edit DIR] [--extensions DIR] [--no-output-schema]";
+
+/// Usage of ba bake: one material map of a scene object to an image file.
+/// Distinct from bake.maps, the high-to-low projection baker.
+pub const BAKE_USAGE: &str = "Usage: ba bake --object NAME --path FILE.png|.exr [OPTIONS]\n\nBake one map of a scene object's material to an image.\n  --object NAME        object to bake\n  --path FILE          output image path (.png or .exr)\n  --type TYPE          COMBINED (default), DIFFUSE, EMIT, AO or NORMAL\n  --resolution N       square image size in pixels (default 1024)\n  --samples N          samples per pixel (default 16)\n  --margin N           margin around UV islands in pixels (default 0)\n  --device DEVICE      CPU (default), METAL or OPTIX\n  --unwrap true        unwrap first; only for meshes missing UVs\n  --uv JSON_PAIRS      supply one [u,v] pair per triangle corner instead\n\nExamples:\n  ba bake --object Hero --path hero_ao.png --type AO\n  ba bake --object Hero --path hero_normal.exr --type NORMAL --resolution 1024 --samples 16 --margin 0 --device CPU\n";
 
 /// Usage of "ba rigid <presets|solve>": the rigid-body solve verbs route to rigid.solve and
 /// rigid.presets through the session daemon.
@@ -224,17 +230,40 @@ const VALUE_GLOBALS: &[&str] = &[
     "request-key",
     "disable-extension",
 ];
-const BOOL_GLOBALS: &[&str] = &["pretty", "no-start", "no-default-extensions"];
+const BOOL_GLOBALS: &[&str] = &[
+    "pretty",
+    "no-start",
+    "no-default-extensions",
+    "legacy-blender",
+];
 
 fn is_global_name(name: &str) -> bool {
     VALUE_GLOBALS.contains(&name) || BOOL_GLOBALS.contains(&name)
 }
 
+fn env_enabled(name: &str) -> bool {
+    std::env::var(name).as_deref() == Ok("1")
+}
+
+fn check_backend_conflict(globals: &Globals) -> Result<(), CliError> {
+    if globals.legacy_blender && (globals.native || globals.native_strict) {
+        return Err(CliError::parse(
+            "cannot combine --legacy-blender with --native or --native-strict",
+        )
+        .with_hint(
+            "Choose one backend (BA_LEGACY_BLENDER=1 conflicts with BA_NATIVE=1); omit both for the default.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
     let mut globals = Globals {
-        native: std::env::var("BA_NATIVE").as_deref() == Ok("1"),
+        native: env_enabled("BA_NATIVE"),
+        legacy_blender: env_enabled("BA_LEGACY_BLENDER"),
         ..Globals::default()
     };
+    check_backend_conflict(&globals)?;
     let mut command: Option<String> = None;
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0;
@@ -310,6 +339,13 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
             "--native" | "--native-strict" => {
                 globals.native = true;
                 globals.native_strict |= arg == "--native-strict";
+                check_backend_conflict(&globals)?;
+                i += 1;
+                continue;
+            }
+            "--legacy-blender" => {
+                globals.legacy_blender = true;
+                check_backend_conflict(&globals)?;
                 i += 1;
                 continue;
             }
@@ -487,6 +523,10 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                 }
             }
         }
+        "bake" => Invocation::Run {
+            cmd: "bake".into(),
+            args: rest,
+        },
         "fluid" => Invocation::Fluid(rest),
         "rigid" => match rest.first().map(String::as_str) {
             None => Invocation::SubHelp(RIGID_USAGE),
@@ -630,6 +670,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "Usage: ba gpu status | ba [--session NAME] gpu run -- PROGRAM [ARG...]\nRun an external GPU workload in the host queue. Baku renders and fluid solves already queue.\n"
         }
         "rigid" => RIGID_USAGE,
+        "bake" => BAKE_USAGE,
         "fluid.solve" | "ba.fluid.solve" => concat!(
             "ba fluid solve --scene blood --frames 24 --out-dir /tmp/fluid\n",
             "  Standalone GPU simulation; prints JSON. Choose --preset, --recipe JSON, --res,\n",
@@ -1011,6 +1052,17 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
                     "Use a bare --no-start, or --no-start=true|false (also 1/0, yes/no, on/off).",
                 )
             })?;
+        }
+        "legacy-blender" => {
+            globals.legacy_blender = parse_bool(&value).ok_or_else(|| {
+                CliError::parse(format!(
+                    "--legacy-blender expects true/false, got '{value}'"
+                ))
+                .with_hint(
+                    "Use bare --legacy-blender or --legacy-blender=true|false (also 1/0, yes/no, on/off).",
+                )
+            })?;
+            check_backend_conflict(globals)?;
         }
         other => {
             return Err(CliError::parse(format!("unknown global flag '--{other}'"))
@@ -1543,6 +1595,45 @@ mod tests {
         }
         // No registry command is named "fluid": the MCP catalog gains nothing.
         assert!(ba_spec::SpecRegistry::find_command("fluid").is_none());
+    }
+
+    #[test]
+    fn legacy_blender_flag_conflicts_with_native() {
+        let parsed = parsed_for(&["--legacy-blender", "commands"]);
+        assert!(parsed.globals.legacy_blender);
+        assert!(!parsed.globals.native);
+
+        for argv in [
+            &["--legacy-blender", "--native", "commands"][..],
+            &["--native", "--legacy-blender", "commands"][..],
+            &["--legacy-blender", "--native-strict", "commands"][..],
+        ] {
+            let err = err_for(argv);
+            assert_eq!(err.code, "PARSE_ERROR");
+            assert!(err.message.contains("legacy-blender"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn bake_alias_is_not_bake_maps() {
+        match parsed_for(&["bake", "--object", "Hero", "--path", "hero.png"]).invocation {
+            Invocation::Run { cmd, args } => {
+                assert_eq!(cmd, "bake");
+                assert_eq!(args, vec!["--object", "Hero", "--path", "hero.png"]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parsed_for(&["bake.maps", "--low", "L"]).invocation {
+            Invocation::Run { cmd, args } => {
+                assert_eq!(cmd, "bake.maps");
+                assert_eq!(args, vec!["--low", "L"]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parsed_for(&["bake", "--help"]).invocation {
+            Invocation::SubHelp(text) => assert!(text.contains("--unwrap true")),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[cfg(windows)]

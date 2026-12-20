@@ -789,3 +789,42 @@ Linux (KiB). In a separate empty dev-76 session run `session.open --path
 "$d/moon.blend"`, then `session.reset` and `asset.import --path "$d/moon.glb"`.
 After each load compare `D.objects` mesh names and polygon counts with
 `result.topology` in `result.json`. Timings and RSS are measurements.
+
+## Default CLI engine — `mbt_default_native_cli`
+
+`cargo test --locked -p ba-cli --test mbt_default_native_cli` runs the
+portable lifecycle case. The live gates require packaged binaries, not a
+Blender SDK or any Blender dependency in the CLI test executable:
+
+```sh
+BA_CYCLES_WORKER=/absolute/path/to/ba-cycles-worker \
+BA_DEV77_CLI=/absolute/path/to/dev-77/bin/ba \
+BAKU_DAEMON_BIN=/absolute/path/to/dev-77/bin/ba-daemon \
+cargo test --locked -p ba-cli --test mbt_default_native_cli -- --include-ignored --nocapture
+```
+
+| Property | Observable invariant |
+|---|---|
+| P-DEFAULT-1 | Plain reset, script, save, open, inspect and shutdown use one named authoring head. An unsupported strict draft and a failed `--no-start` migration leave its revision and root unchanged. Reopening a native save restores the geometry and transforms, with no extra authored camera or light. |
+| P-DEFAULT-2 | A real unported `C.view_layer` access transfers both meshes, transforms and active selection once. `status` names `ba-daemon`, reports the reason and entity count, and subsequent scripts remain on that owner until shutdown. |
+| P-DEFAULT-3 | A subpixel UV triangle covers zero texel centers. The worker must reject it and an existing output must survive byte-for-byte. |
+| P-DEFAULT-4 | The plain CLI builds a cratered CSG Moon with camera, material and light, lints, exports GLB, renders and bakes. A separate installed dev-77 loads the same saved scene. CPU AgX frame (4 samples) and raw RGBA16 Combined lightmap (16 samples) must each reach 60 dB RGB PSNR at 128×128 against that independent nonconstant reference. |
+| P-DEFAULT-5 | On macOS/Linux sample the live CLI, warm owner and Cycles worker during rendering, then the CLI and one-shot bake worker. `vmmap`/`/proc` must be readable and show no `libbaku`. Use a host that permits inspection of child processes. |
+
+The standalone studio path admits static scenes. A `.blend` import must
+reproduce its decompressed SDNA bytes before it can replace the native
+document. Blender-only authoring data, unsupported options or a missing
+worker require the compatibility path; `--native-strict` denies it.
+
+The ordinary `zero_flag_lifecycle_and_abort` case also builds the studio Moon
+CSG scene with plain `ba script`, then uses top-level `session.save`,
+`mesh.inspect`, `export.glb`, `lint` and `status` without any worker, daemon
+or oracle binary. The ignored `zero_flag_bake_missing_uv_unwraps_simple_atlas`
+gate runs the exact missing-UV command `ba bake --object Moon --path FILE.png
+--type COMBINED --resolution 64 --samples 4 --unwrap true`: without `--unwrap
+true` it must fail before writing, and with it the result is a 64×64 raw
+RGBA16 PNG with positive `texels` and `uv: "generated"`. The process-map
+gate samples the plain CLI during that CSG script too, as well as the warm
+owner and worker during rendering and the one-shot bake worker: on macOS
+`vmmap -w` and on Linux `/proc/<pid>/maps` must be readable and contain no
+`libbaku`, with `BAKU_DAEMON_BIN` pointed at a nonexistent path.

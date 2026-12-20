@@ -692,3 +692,80 @@ fn fresh(s: &Snapshot) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+
+/// Rendering overrides for the studio writer, whose template otherwise has
+/// fixed resolution and frame rate. Only patch these fields on a freshly
+/// generated document; arbitrary input SDNA never supplies write offsets.
+pub fn studio_bytes(
+    path: &Path,
+    settings: &serde_json::Value,
+    compressed: bool,
+) -> Result<Vec<u8>> {
+    let mut file = Blend::from_reader(File::open(path)?, 2 << 30)?;
+    for (key, field) in [
+        ("width", "r.xsch"),
+        ("height", "r.ysch"),
+        ("fps", "r.frs_sec"),
+    ] {
+        let Some(number) = settings[key].as_u64() else {
+            continue;
+        };
+        let (id, start, len) = {
+            let scene = file.ids("SC").next().context("missing studio scene")?;
+            let value = scene
+                .field(field)
+                .context("missing studio render setting")?;
+            (scene.old(), value.offset(), value.bytes().len())
+        };
+        ensure!(
+            matches!(len, 2 | 4) && number < (1u64 << (len * 8 - 1)),
+            "invalid {key}"
+        );
+        file.data_mut(id)?[start..start + len].copy_from_slice(&number.to_le_bytes()[..len]);
+    }
+    // The schema template requires camera and light IDs. Keep absent
+    // devices hidden and unselectable; importing this exact template
+    // restores their absence instead of fabricating two authored objects.
+    for name in settings["placeholders"].as_array().into_iter().flatten() {
+        let id = file
+            .objects()
+            .find(|o| name == &o.name)
+            .context("missing studio device")?
+            .old;
+        let (offset, len) = {
+            let field = file
+                .get(id)
+                .and_then(|v| {
+                    v.field("visibility_flag")
+                        .or_else(|| v.field("restrictflag"))
+                })
+                .context("missing visibility")?;
+            (field.offset(), field.bytes().len())
+        };
+        ensure!(matches!(len, 1 | 2 | 4), "unexpected visibility size");
+        file.data_mut(id)?[offset..offset + len].copy_from_slice(&7u32.to_le_bytes()[..len]);
+    }
+    Ok(file.to_bytes(if compressed {
+        Compression::Zstd
+    } else {
+        Compression::Raw
+    })?)
+}
+
+pub fn studio_settings(path: &Path) -> Result<serde_json::Value> {
+    let file = Blend::from_reader(File::open(path)?, 2 << 30)?;
+    let sc = file.ids("SC").next().context("no scene")?;
+    let placeholders: Vec<_> = file
+        .objects()
+        .filter(|o| {
+            matches!(o.name.as_str(), "Camera" | "Light")
+                && o.hide_render
+                && o.hide_viewport
+                && o.hide_select
+        })
+        .map(|o| o.name)
+        .collect();
+    Ok(
+        serde_json::json!({"placeholders":placeholders,"width":sc.int("r.xsch"),"height":sc.int("r.ysch"),"fps":sc.int("r.frs_sec")}),
+    )
+}

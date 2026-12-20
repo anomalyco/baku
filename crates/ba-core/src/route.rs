@@ -142,7 +142,10 @@ pub fn classify(request: &Request, caps: &Capabilities) -> Result<Route, Unknown
         BlenderEdit => true,
         Lifecycle => p["digest"] == true || p["producer"] == true,
         NativeDocument => {
-            p["run_scripts"] == true || !p["path"].as_str().is_some_and(|s| s.ends_with(".bsg1"))
+            p["run_scripts"] == true
+                || !p["path"].as_str().is_some_and(|s| {
+                    s.ends_with(".bsg1") || s.to_ascii_lowercase().ends_with(".blend")
+                })
         }
         EvaluatedScene => p["rig"] == true,
         CyclesJob => {
@@ -202,7 +205,11 @@ mod tests {
     #[test]
     fn exact_effects_win() {
         for (name, params, reason) in [
-            ("session.open", json!({"path":"a.blend"}), NativeDocument),
+            (
+                "session.open",
+                json!({"path":"a.blend","run_scripts":true}),
+                NativeDocument,
+            ),
             ("session.info", json!({"digest":true}), Lifecycle),
             ("scene.lint", json!({"rig":true}), EvaluatedScene),
             ("render.frame", json!({"engine":"BLENDER_EEVEE"}), CyclesJob),

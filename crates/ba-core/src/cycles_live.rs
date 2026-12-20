@@ -548,14 +548,14 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
     let view = crate::store::retag(scene.build()?, snapshot.revision())?;
     Ok(std::borrow::Cow::Owned(view))
 }
-struct StagedInput {
+pub(crate) struct StagedInput {
     _dir: tempfile::TempDir,
-    bsg: PathBuf,
-    arena: PathBuf,
+    pub(crate) bsg: PathBuf,
+    pub(crate) arena: PathBuf,
 }
 
 impl StagedInput {
-    fn create(snapshot: &Snapshot) -> Result<Self> {
+    pub(crate) fn create(snapshot: &Snapshot) -> Result<Self> {
         let snapshot = render_view(snapshot)?;
         let descriptor = snapshot.descriptor();
         let max_descriptor = 128 + 64 * MAX_SLABS;
@@ -1412,6 +1412,54 @@ impl LiveRenderer {
 impl Drop for LiveRenderer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Private stream of authoring snapshots for a warm Cycles worker.
+/// Each request advances the worker revision even for identical scenes.
+#[derive(Default)]
+pub struct StudioRenderer {
+    current: Option<(SceneStore, LiveRenderer)>,
+}
+
+impl StudioRenderer {
+    pub fn load(&mut self, blend: &Path, config: LiveConfig) -> Result<()> {
+        // Cap editor history in this private, single-reader stream.
+        if self.current.as_ref().is_some_and(|(s, r)| {
+            r.is_closed() || r.config() != &config || s.head().revision() >= 32
+        }) {
+            self.current = None;
+        }
+        if let Some((store, _)) = &mut self.current {
+            // Import against this stream's revision, not a fresh revision
+            // zero: returning to a prior edit must not reuse tombstoned IDs.
+            crate::blend_bridge::load_blend_to_store(blend, store)?;
+        } else {
+            let mut store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
+            crate::blend_bridge::load_blend_to_store(blend, &mut store)?;
+            let renderer = LiveRenderer::start(&store, config)?;
+            self.current = Some((store, renderer));
+        }
+        Ok(())
+    }
+
+    pub fn next_frame(&mut self, advance: bool) -> Result<LiveFrame> {
+        let (store, renderer) = self.current.as_mut().context("missing render session")?;
+        if advance {
+            // Only static scenes are admitted. Pin the same resources for
+            // the next exposure without another SDNA read or geometry copy.
+            store.touch("render.sequence")?;
+        }
+        let revision = store.head().revision();
+        let result = renderer.recv_timeout(Duration::from_secs(3600));
+        if result.is_err() {
+            self.current = None;
+        }
+        let output = result?;
+        if output.revision != revision {
+            bail!("stale worker output")
+        }
+        Ok(output)
     }
 }
 

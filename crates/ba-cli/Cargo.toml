@@ -27,6 +27,7 @@ ba-ui-rpc = { path = "../ba-ui-rpc", optional = true }
 base64.workspace = true
 semver = "1"
 ba-imaging = { path = "../ba-imaging" }
+image = { workspace = true, features = ["exr"] }
 ba-edit = { path = "../ba-edit" }
 ba-ext = { path = "../ba-ext" }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }
@@ -66,9 +67,12 @@ semver = "1"
 regex-lite = "0.1"
 ba-test-support = { path = "../ba-test-support" }
 libc = { workspace = true }
-image.workspace = true
 hound = "3.5"
 
 [[test]]
 name = "mbt_cli_native_route"
 path = "../../tear/tests/mbt_cli_native_route.rs"
+
+[[test]]
+name = "mbt_default_native_cli"
+path = "../../tear/tests/mbt_default_native_cli.rs"

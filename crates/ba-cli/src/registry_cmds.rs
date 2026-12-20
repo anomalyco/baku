@@ -6,13 +6,39 @@ use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
+pub const STUDIO: &str = r#"Quick start: ba-core studio (default; no Blender installation needed)
+ba script - <<'JS'
+ba.session.reset();
+ba.material.create({name:"Clay", base_color:[0.6,0.25,0.1,1], roughness:0.5});
+ba.mesh.cube({name:"Box", size:2, material:"Clay", location:[0,0,1]});
+ba.camera.add({location:[0,-8,3], rotation:[1.3,0,0], lens:45});
+ba.light.add({type:"SUN", energy:3, rotation:[0.5,0.3,0]});
+JS
+ba lint
+ba render.frame --width 512 --height 512 --samples 8 --path studio.png
+ba export.glb --path studio.glb
+ba status
+
+Studio script API: ba.session.reset() takes no options. Set dimensions and samples
+on render.frame. Mesh primitives: cube/plane({size}), uv_sphere({radius}),
+cylinder({radius,depth}), torus({major_radius,minor_radius}). All accept name,
+location, scale, rotation (XYZ radians) and material (name). Material options:
+name, base_color (linear RGBA), metallic, roughness, noise_scale, bump_strength.
+One camera (location, rotation, lens), one light (POINT|AREA|SUN, location,
+rotation, energy, color, size). Use plain lint and export.glb --path FILE.
+Other APIs, including ba.scene, additional lights and Blender operators, may
+move the session to ba-daemon. Render and bake require ba-cycles-worker.
+
+"#;
+
 pub fn help(globals: &Globals) -> i32 {
     let mut text = String::new();
     text.push_str(&format!(
-        "Baku CLI (ba {}) - agent-first control of an in-process Blender 5.3 daemon.\n\n",
+        "Baku CLI (ba {}) - native scene editing and rendering, with Blender 5.3 compatibility.\n\n",
         env!("BA_BUILD_VERSION")
     ));
-    text.push_str("Agents: on turn 1, load the baku skill if installed or run ba guide.\n\n");
+    text.push_str(STUDIO);
+    text.push_str("For Blender-specific commands and extensions see ba guide.\n\n");
     text.push_str(
         "Beyond one scene (each has --help; guide topics edit, farm, extensions below):\n",
     );
@@ -38,6 +64,9 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("  ba update [--channel stable|dev] [--check | --force]   verify and update this installation\n");
     text.push_str("  ba changelog [--since VER | --version VER | --check VER | --all | --list] [--json]   read release notes\n");
     text.push_str("  ba [GLOBAL FLAGS] script <FILE | -> [--params OBJ] [--module_paths DIRS]\n");
+    text.push_str("  ba [GLOBAL FLAGS] bake --object NAME --path FILE.png|.exr [--type COMBINED|DIFFUSE|EMIT|AO|NORMAL]\n");
+    text.push_str("                     [--resolution 1024] [--samples 16] [--margin 0] [--device CPU|METAL|OPTIX] [--unwrap true | --uv JSON_PAIRS]\n");
+    text.push_str("      bake one material map to an image; --unwrap true only for a mesh with no UVs (separate from bake.maps)\n");
     text.push_str(
         "  ba gpu status | gpu run -- PROGRAM [ARG...]   share GPU admission with external jobs\n",
     );
@@ -75,9 +104,15 @@ pub fn help(globals: &Globals) -> i32 {
     );
     text.push_str("  --runtime-dir PATH  runtime folder (default: $BAKU_RUNTIME_DIR or ~/.baku)\n");
     text.push_str("  --pretty            pretty-print JSON output\n");
-    text.push_str("  --native            use a local ba-core document when supported (BA_NATIVE=1); ba --native status\n");
+    text.push_str(
+        "  --legacy-blender    use the legacy Blender daemon path (BA_LEGACY_BLENDER=1)\n",
+    );
+    text.push_str("  --native            explicitly use the local ba-core document when supported (BA_NATIVE=1); ba --native status\n");
     text.push_str(
         "  --native-strict     report FallbackRequired instead of sending a command to ba-daemon\n",
+    );
+    text.push_str(
+        "                      --legacy-blender conflicts with --native/--native-strict\n",
     );
     text.push_str("  --no-start          never auto-start a daemon\n");
     text.push_str("  --request-key KEY   stable retry key for session.open/session.reset (one logical call, replayed)\n");
@@ -85,7 +120,9 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("Environment:\n");
     text.push_str("  BAKU_GPU=auto|1|0       spawn the daemon with or without a GPU backend, also from ba mcp\n                                   (default: config gpu, auto = when a usable GPU device exists)\n");
     text.push_str("  BAKU_DAEMON_BIN         daemon binary to spawn (default: sibling of ba)\n");
-    text.push_str("  BAKU_CONFIG             config file path override\n\n");
+    text.push_str("  BAKU_CONFIG             config file path override\n");
+    text.push_str("  BA_NATIVE=1             explicitly use the local native path (conflicts with BA_LEGACY_BLENDER=1)\n");
+    text.push_str("  BA_LEGACY_BLENDER=1     explicitly use the legacy Blender daemon path\n\n");
     output::print_text(&text);
     let _ = globals;
     0
