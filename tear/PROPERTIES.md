@@ -828,3 +828,11 @@ gate samples the plain CLI during that CSG script too, as well as the warm
 owner and worker during rendering and the one-shot bake worker: on macOS
 `vmmap -w` and on Linux `/proc/<pid>/maps` must be readable and contain no
 `libbaku`, with `BAKU_DAEMON_BIN` pointed at a nonexistent path.
+
+`scripted_document_effects_are_checked_before_publication` checks that an
+in-script save and reset update the named session, that a computed save
+to a tracked shot cannot publish an earlier staged export, and that strict
+mode refuses background options without changing the scene. The live
+`daemon_generation_owns_checkpoint_and_reason` gate checks the checkpoint
+through a ping, stops the daemon, reuses its name, and checks that neither
+the old file nor its reason survives into the next generation.

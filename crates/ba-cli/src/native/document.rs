@@ -20,7 +20,7 @@ pub(super) fn can_open(p: &Value) -> bool {
     })
 }
 
-fn raw(dir: &Path) -> Result<TempPath> {
+pub(super) fn raw(dir: &Path) -> Result<TempPath> {
     let target = tempfile::Builder::new()
         .suffix(".blend")
         .tempfile_in(dir)?

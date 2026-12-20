@@ -732,6 +732,12 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
     };
     match result {
         Ok(mut value) => {
+            if operation == "stop"
+                && let Err(e) = native::after_stop(globals, &name, all)
+            {
+                out::print_error(&e, globals.pretty);
+                return e.exit;
+            }
             if !local.is_empty() {
                 if all {
                     value["stopped_count"] = serde_json::json!(

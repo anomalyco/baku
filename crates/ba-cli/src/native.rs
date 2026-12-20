@@ -3,6 +3,7 @@
 //! The script host takes its own writer.lock inside this critical section.
 mod document;
 mod frame;
+mod script;
 pub(crate) mod warm;
 
 use crate::{client, error::CliError, output, session};
@@ -79,6 +80,11 @@ pub fn bake_spec() -> ba_spec::CommandSpec {
 }
 
 fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
+    if p["background"] == true || p.get("job_name").is_some() {
+        return Err(fallback(format!(
+            "{cmd}: background jobs require ba-daemon"
+        )));
+    }
     if matches!(cmd, "session.save" | "session.open")
         && let Some(path) = p["path"].as_str()
         && !matches!(ba_edit::lineage::Scene::find(Path::new(path)), Ok(None))
@@ -164,6 +170,7 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                 warm::run(dir, &binary, &blend, cmd, document::render_params(dir, p)?)
             }
         }
+        "script.run" => script::run(dir, p),
         _ => ba_native_script::execute(dir, cmd, p),
     }
 }
@@ -278,7 +285,7 @@ fn handoff(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
             restored["result"] == state["entities"],
             "checkpoint object count changed"
         );
-        write_atomic(&dir.join("daemon.reason"), reason.as_bytes())
+        remember(g, dir, reason)
     };
     if let Err(error) = transfer() {
         let _ = manager.close_if_own(&name, client.token());
@@ -306,11 +313,80 @@ pub fn daemon_status(g: &Globals, value: &mut Value, resolved: &session::Session
     value["revision"] = value["command_count"].clone();
     value["subscribers"] = json!(0);
     if g.socket.is_none()
-        && let Ok(reason) = fs::read_to_string(directory(g).join("daemon.reason"))
+        && let Some(reason) = reason(g)?
     {
         value["fallback_reason"] = json!(reason);
     }
     Ok(())
+}
+
+// A name may be reused by another CLI or MCP after shutdown. Bind
+// diagnostics to the supervisor generation, never to the name alone.
+fn generation(g: &Globals) -> Option<u64> {
+    session::Paths::resolve(g.runtime_dir.as_deref())
+        .manager()
+        .read_record(&g.session_name())
+        .map(|r| r.started_at.to_bits())
+}
+
+fn remember(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
+    write_atomic(
+        &dir.join("daemon.reason"),
+        &serde_json::to_vec(&json!({"generation":generation(g),"reason":reason}))?,
+    )
+}
+
+fn reason(g: &Globals) -> Result<Option<String>> {
+    let marker = directory(g).join("daemon.reason");
+    if !marker.try_exists()? {
+        return Ok(None);
+    }
+    let saved: Value = serde_json::from_slice(&fs::read(marker)?)?;
+    if generation(g).is_some_and(|id| Some(id) == saved["generation"].as_u64()) {
+        Ok(saved["reason"].as_str().map(str::to_owned))
+    } else {
+        Ok(None)
+    }
+}
+
+fn forget(dir: &Path) -> Result<()> {
+    for file in ["handoff.blend", "daemon.reason"] {
+        let file = dir.join(file);
+        if file.try_exists()? {
+            fs::remove_file(file)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn after_stop(g: &Globals, name: &str, all: bool) -> Result<(), CliError> {
+    let clean = || -> Result<()> {
+        let root = session::runtime_root(g).join("native");
+        if !root.try_exists()? {
+            return Ok(());
+        }
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() || !entry.path().join("daemon.reason").is_file() {
+                continue;
+            }
+            let file = entry.file_name();
+            let Some(id) = file.to_str().and_then(|s| s.strip_prefix("session-")) else {
+                continue;
+            };
+            if (!all && name != id) || ba_supervisor::validate_session_id(id).is_err() {
+                continue;
+            }
+            let mut selected = g.clone();
+            selected.session = Some(id.to_owned());
+            let _guard = lock(&entry.path())?;
+            if !reserved(&selected)? {
+                forget(&entry.path())?;
+            }
+        }
+        Ok(())
+    };
+    clean().map_err(|e| CliError::internal(e.to_string()))
 }
 
 fn route(
@@ -345,7 +421,8 @@ fn route(
     if g.request_key.is_some() && !matches!(cmd, "session.open" | "session.reset") {
         return legacy("--request-key only applies to session.open and session.reset");
     }
-    if !active(&dir)
+    if !dir.join("daemon.reason").exists()
+        && !active(&dir)
         && !reserved(g)?
         && !g.legacy_blender
         && !status
@@ -354,7 +431,12 @@ fn route(
     {
         return legacy("daemon metadata probe");
     }
-    if status && !g.legacy_blender && !active(&dir) && !reserved(g)? {
+    if status
+        && !dir.join("daemon.reason").exists()
+        && !g.legacy_blender
+        && !active(&dir)
+        && !reserved(g)?
+    {
         let scratch = tempfile::tempdir()?;
         let mut info = execute(scratch.path(), cmd, p)?;
         info["session_id"] = json!(name);
@@ -375,15 +457,15 @@ fn route(
         }
     };
     let marker = dir.join("daemon.reason");
-    let migrated = marker.try_exists()?;
+    let mut migrated = marker.try_exists()?;
     let native = active(&dir);
     let owned = reserved(g)?;
     // A daemon stopped via the administrative CLI or MCP has no live,
     // parked, pending or recoverable record. Its reason belongs to the
     // previous generation, never to a new session reusing the same name.
-    if migrated && !owned && !native {
-        document::close(&dir)?;
-        fs::remove_file(&marker)?;
+    if migrated && !native && (!owned || (generation(g).is_some() && reason(g)?.is_none())) {
+        forget(&dir)?;
+        migrated = false;
     }
     if owned && (migrated || !native) {
         if cmd != "session.shutdown" {
@@ -392,9 +474,8 @@ fn route(
             return legacy("session belongs to ba-daemon");
         }
         let exit = legacy("session belongs to ba-daemon")?;
-        if exit == 0 && migrated {
-            document::close(&dir)?;
-            fs::remove_file(marker)?;
+        if exit == 0 && migrated && !reserved(g)? {
+            forget(&dir)?;
         }
         return Ok(exit);
     }
@@ -473,11 +554,11 @@ fn route(
             }
             let exit = legacy(&reason)?;
             if cmd == "session.shutdown" && exit == 0 {
-                if marker.try_exists()? {
-                    fs::remove_file(marker)?;
+                if !reserved(g)? {
+                    forget(&dir)?;
                 }
             } else if !marker.try_exists()? && reserved(g)? {
-                write_atomic(&marker, reason.as_bytes())?;
+                remember(g, &dir, &reason)?;
             }
             Ok(exit)
         }

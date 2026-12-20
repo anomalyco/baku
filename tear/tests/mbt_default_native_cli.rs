@@ -679,3 +679,89 @@ fn lint_gap_is_measured_before_truncating_rows() {
     assert_eq!(report["findings"], json!([]));
     assert_eq!(run(dir, &["lint", "--near-gap-mm", "0"])["warnings"], 0);
 }
+
+#[test]
+fn scripted_document_effects_are_checked_before_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    run(dir, &["session.reset", "--width", "320", "--height", "240"]);
+    let script = |source: &str| {
+        ba(dir)
+            .args(["--native-strict", "script", "--root"])
+            .arg(dir)
+            .args(["--code", source])
+            .output()
+            .unwrap()
+    };
+    ok(script(
+        "ba.mesh.cube({name:'Box'});ba.session.save({path:'s.blend'});",
+    ));
+    let status = run(dir, &["status"]);
+    assert_eq!(status["dirty"], false);
+    assert!(status["filepath"].as_str().unwrap().ends_with("s.blend"));
+    let path = dir.join("s.blend");
+    run(dir, &["session.open", "--path", path.to_str().unwrap()]);
+    assert_eq!(run(dir, &["status"])["entities"], 1);
+    ok(script("ba.session.reset();"));
+    let empty = run(dir, &["status"]);
+    assert_eq!(empty["filepath"], "");
+    assert_eq!(empty["entities"], 0);
+    let shot = dir.join("shots/s01/main.blend");
+    std::fs::create_dir_all(shot.parent().unwrap()).unwrap();
+    std::fs::write(dir.join("project.json"), r#"{"schema":"baku.project/1"}"#).unwrap();
+    std::fs::write(&shot, b"other editor").unwrap();
+    let rejected = script(
+        "ba.mesh.cube(); ba.export.glb({path:'early.glb'});const save=ba['session']['save'];save({path:'shots/s01/main.blend'});",
+    );
+    assert!(!rejected.status.success());
+    let body: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+    assert_eq!(body["error"]["code"], "FallbackRequired", "{body}");
+    assert_eq!(std::fs::read(shot).unwrap(), b"other editor");
+    assert!(!dir.join("early.glb").exists());
+    for args in [
+        &[
+            "session.save",
+            "--path",
+            path.to_str().unwrap(),
+            "--background",
+            "true",
+        ][..],
+        &["session.reset", "--background", "true"],
+        &["session.shutdown", "--job_name", "a"],
+    ] {
+        let out = ba(dir).arg("--native-strict").args(args).output().unwrap();
+        let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(body["error"]["code"], "FallbackRequired", "{body}");
+    }
+    assert_eq!(run(dir, &["status"])["root"], empty["root"]);
+}
+
+#[test]
+#[ignore = "requires BAKU_DAEMON_BIN"]
+fn daemon_generation_owns_checkpoint_and_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let daemon = std::env::var_os("BAKU_DAEMON_BIN").expect("set BAKU_DAEMON_BIN");
+    let call = |args: &[&str]| {
+        ok(ba(dir)
+            .env("BAKU_DAEMON_BIN", &daemon)
+            .env("BAKU_GPU", "0")
+            .args(args)
+            .output()
+            .unwrap())
+    };
+    call(&["session.reset"]);
+    call(&["--legacy-blender", "session.ping"]);
+    call(&["session.ping"]);
+    let status = call(&["status"]);
+    let path = Path::new(status["filepath"].as_str().unwrap());
+    assert!(path.is_file());
+    assert!(status["fallback_reason"].is_string());
+    call(&["daemon", "stop"]);
+    assert!(!path.exists());
+    call(&["daemon", "start"]);
+    let next = call(&["status"]);
+    call(&["session.shutdown"]);
+    assert_eq!(next["engine"], "ba-daemon");
+    assert!(next.get("fallback_reason").is_none());
+}
