@@ -272,6 +272,9 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
                           (store.extended_registry && numeric(out->type()) && numeric(in->type()))),
             "incompatible shader sockets");
     const std::string_view source_type(a.node->type->name.c_str());
+    if (source_type == "geometry")
+      require(strings.at(output) != "pointiness" && strings.at(output) != "random_per_island",
+              "unsupported geometry output");
     if (source_type == "texture_coordinate") {
       generated |= strings.at(output) == "generated";
       uv |= strings.at(output) == "UV";
@@ -292,13 +295,20 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     expanded += v.extra;
     require(expanded <= 16384, "shader bump expansion exceeded");
     const std::string_view ty(v.node->type->name.c_str());
-    if (!v.assigned.contains("vector")) {
+    // A constant is an assignment, but Cycles still binds automatic
+    // coordinates unless an actual upstream node is connected.
+    const auto linked = [&](std::string_view socket) {
+      return std::any_of(v.node->inputs.begin(), v.node->inputs.end(), [&](const auto *in) {
+        return in->link && socket == in->socket_type.name.c_str();
+      });
+    };
+    if (!linked("vector")) {
       uv |= ty == "image_texture";
       generated |= ty == "noise_texture" || ty == "voronoi_texture" || ty == "wave_texture" ||
                    ty == "brick_texture" || ty == "gradient_texture" || ty == "checker_texture" ||
                    ty == "white_noise_texture";
     }
-    if (!v.assigned.contains("tangent") &&
+    if (!linked("tangent") &&
         (ty == "principled_bsdf" || ty == "glossy_bsdf" || ty == "glass_bsdf")) {
       const auto *socket = v.node->type->find_input(
           ustring(ty == "principled_bsdf" ? "anisotropic" : "anisotropy"));
