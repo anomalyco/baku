@@ -23,7 +23,15 @@ impl AnimatedRig {
                 weights: skin.weights.clone(),
                 dual_quaternion: skin.dual_quaternion,
             };
-            programs.push(armature.prepare_deform(engine, &mesh, &skin.deltas)?);
+            let mut program = armature.prepare_deform(engine, &mesh, &skin.deltas)?;
+            program.bind_rest(
+                rig.pose()
+                    .armature()
+                    .bones
+                    .iter()
+                    .map(|bone| Mat4::from_cols_array_2d(&bone.rest)),
+            );
+            programs.push(program);
         }
         Ok(Self {
             rig,

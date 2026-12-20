@@ -345,9 +345,17 @@ impl PosePlan {
                     }
                 };
                 let basis = self.basis(i, c.owner_space, &pose, world_inv)?;
-                m = basis
-                    * constraints::apply(c, inverse(basis)? * m, target)
+                let solution = basis
+                    * constraints::evaluate(c, inverse(basis)? * m, target)
                         .with_context(|| format!("{}: {}", b.name, c.name))?;
+                // Influence is applied after converting back to world space.
+                // Blending in local space is not equivalent with scaled parents.
+                m = if c.influence < 1.0 {
+                    world_inv
+                        * constraints::interp_m4_m4m4(world * m, world * solution, c.influence)
+                } else {
+                    solution
+                };
             }
             if b.flag & CONNECTED != 0 {
                 m.w_axis = head;

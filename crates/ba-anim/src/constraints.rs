@@ -174,7 +174,7 @@ pub fn apply(
     Ok(result)
 }
 
-fn evaluate(c: &Constraint, owner: Mat4, target: Option<Mat4>) -> anyhow::Result<Mat4> {
+pub(crate) fn evaluate(c: &Constraint, owner: Mat4, target: Option<Mat4>) -> anyhow::Result<Mat4> {
     match c.kind {
         KIND_NULL => Ok(owner),
         KIND_COPY_LOCATION => copy_location(c, owner, target),
@@ -1310,7 +1310,7 @@ fn interp_m3_m3m3(a: Mat3, b: Mat3, t: f32) -> Mat3 {
     u * p
 }
 
-fn interp_m4_m4m4(a: Mat4, b: Mat4, t: f32) -> Mat4 {
+pub(crate) fn interp_m4_m4m4(a: Mat4, b: Mat4, t: f32) -> Mat4 {
     let loc_a = a.w_axis.truncate();
     let loc_b = b.w_axis.truncate();
     let loc = loc_a.lerp(loc_b, t);

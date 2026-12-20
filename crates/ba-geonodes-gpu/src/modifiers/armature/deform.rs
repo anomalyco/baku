@@ -34,6 +34,7 @@ pub struct DeformProgram {
     backend: Backend,
     output: Option<Mesh>,
     packed: Vec<Mat4>,
+    rest: Vec<(Mat4, Mat4)>,
     vertex_count: usize,
     bone_count: usize,
     required_bones: usize,
@@ -162,6 +163,7 @@ impl Armature {
             backend,
             output: None,
             packed: Vec::new(),
+            rest: Vec::new(),
             vertex_count,
             bone_count,
             required_bones,
@@ -185,10 +187,22 @@ fn validate_palette(bones: &[Mat4], required: usize) -> Result<()> {
 // A DQ palette carries the canonical real quaternion in the unused fourth
 // row of each affine matrix. Compute this once per bone, identically on both
 // backends. The last two entries map points to/from the armature.
-fn pack(packed: &mut Vec<Mat4>, bones: &[Mat4], pre: Mat4, post: Mat4) {
+fn pack(packed: &mut Vec<Mat4>, bones: &[Mat4], rest: &[(Mat4, Mat4)], pre: Mat4, post: Mat4) {
     packed.clear();
-    packed.extend(bones.iter().map(|m| {
-        let mut q = quat_from_mat(m);
+    packed.extend(bones.iter().enumerate().map(|(i, m)| {
+        let (base, inverse) = rest
+            .get(i)
+            .copied()
+            .unwrap_or((Mat4::IDENTITY, Mat4::IDENTITY));
+        // Blender splits scale in the posed bone's basis, preserving the
+        // longitudinal axis. Orthonormalizing the deform matrix itself would
+        // rotate a sheared joint around the wrong axis.
+        let posed = *m * base;
+        let y = posed.y_axis.truncate().normalize_or_zero();
+        let z = posed.x_axis.truncate().cross(y).normalize_or_zero();
+        let x = y.cross(z);
+        let rigid = Mat4::from_cols(x.extend(0.), y.extend(0.), z.extend(0.), Vec4::W) * inverse;
+        let mut q = quat_from_mat(&rigid);
         if q.w < 0.0 {
             q = -q;
         }
@@ -202,6 +216,12 @@ fn pack(packed: &mut Vec<Mat4>, bones: &[Mat4], pre: Mat4, post: Mat4) {
     packed.extend([pre, post]);
 }
 impl DeformProgram {
+    pub(crate) fn bind_rest(&mut self, rest: impl Iterator<Item = Mat4>) {
+        if self.dual_quaternion {
+            self.rest = rest.map(|m| (m, m.inverse())).collect();
+        }
+    }
+
     /// Deform the resident mesh with the current bone palette and shape-key
     /// coefficients. Repeated calls reuse every buffer and the recorded graph.
     /// The returned mesh borrows this plan. GPU buffer handles (including
@@ -233,7 +253,7 @@ impl DeformProgram {
                 pre.is_finite() && post.is_finite(),
                 "nonfinite armature space"
             );
-            pack(&mut self.packed, bones, pre, post);
+            pack(&mut self.packed, bones, &self.rest, pre, post);
             &self.packed[..]
         } else {
             bones
@@ -678,6 +698,55 @@ mod tests {
         assert!(with_key.run(&cpu, &[Mat4::IDENTITY], &[f32::NAN]).is_err());
         let bad_bone = Mat4::from_translation(Vec3::new(f32::INFINITY, 0.0, 0.0));
         assert!(with_key.run(&cpu, &[bad_bone], &[0.0]).is_err());
+        Ok(())
+    }
+    #[test]
+    fn extreme_positions_and_mixed_edge_scales() -> Result<()> {
+        for engine in [Engine::cpu(), Engine::auto()] {
+            let mut topology = Topology::default();
+            topology.push(&[0, 1, 2]);
+            for p in [
+                [
+                    Vec3::new(-2e38, -2e38, 0.),
+                    Vec3::new(2e38, -2e38, 0.),
+                    Vec3::new(-2e38, 2e38, 0.),
+                ],
+                [Vec3::ZERO, Vec3::X, 1e23 * Vec3::Y],
+            ] {
+                let m = Mesh::new(&engine, &p, topology.clone(), &[])?;
+                for normal in engine.download(&m.normals)? {
+                    assert!(
+                        normal.truncate().distance(Vec3::Z) < 1e-5,
+                        "{} {normal:?} {p:?}",
+                        engine.adapter_name()
+                    );
+                }
+            }
+            let mut topology = Topology::default();
+            topology.push(&[0, 1, 2, 3]);
+            topology.push(&[0, 1, 4]);
+            let m = Mesh::new(
+                &engine,
+                &[
+                    Vec3::ZERO,
+                    Vec3::X,
+                    Vec3::new(1e25, 1e25, 0.),
+                    Vec3::new(0.5e25, 0.8660254e25, 0.),
+                    Vec3::Z,
+                    1e20 * Vec3::X,
+                ],
+                topology,
+                &[],
+            )?;
+            let normals = engine.download(&m.normals)?;
+            assert!(normals[5].truncate().distance(Vec3::X) < 1e-5);
+            assert!(
+                normals[0]
+                    .truncate()
+                    .distance(Vec3::new(0., -3., 2.).normalize())
+                    < 1e-4
+            );
+        }
         Ok(())
     }
 }

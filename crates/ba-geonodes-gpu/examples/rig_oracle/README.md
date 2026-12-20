@@ -81,14 +81,14 @@ modifier is included, with the modifier isolation described above.
 
 | Source | Meshes | Vertices per sample | Max position distance | Max bone component |
 | --- | ---: | ---: | ---: | ---: |
-| Ryan | 10 | 6,280 | 0.000000323 | 0.000000536 |
-| Luke | 10 | 5,992 | 0.000000323 | 0.000000536 |
-| Jay | 8 | 3,976 | 0.000000323 | 0.000000536 |
+| Ryan | 10 | 6,280 | 0.000000324 | 0.000000536 |
+| Luke | 10 | 5,992 | 0.000000324 | 0.000000536 |
+| Jay | 8 | 3,976 | 0.000000324 | 0.000000536 |
 | Animated fixture | 1 | 50,000 | 0.000011150 | 0.000029147 |
 
 | 120-frame playback | Elapsed samples (ms) | Median | Peak RSS (KiB) |
 | --- | --- | ---: | ---: |
 | dev-77 | 77, 72, 92, 70, 63 | 72 ms | 385,708 |
-| Native GPU | 2.597, 3.203, 2.508, 2.970, 4.175 | 2.970 ms | 203,332 |
+| Native GPU | 3.299, 3.756, 3.227, 3.847, 4.957 | 3.756 ms | 203,404 |
 
-On this fixture the ratio of medians is 24.24× and peak RSS is 47.3% lower.
+On this fixture the ratio of medians is 19.17× and peak RSS is 47.3% lower.
