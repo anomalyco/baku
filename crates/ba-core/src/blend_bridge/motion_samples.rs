@@ -104,7 +104,7 @@ fn sample_frame(
         skins,
         poses,
         linked,
-    } = rigs::evaluate(file, dir, &objects, frame);
+    } = rigs::evaluate_pose(file, dir, &objects, frame);
     let mut scene = Scene::default();
     for object in &objects {
         if membership.is_some_and(|set| !set.contains(&object.old)) {
@@ -208,7 +208,7 @@ fn normals(
     let mut values = Vec::new();
     for points in positions {
         mesh.positions.clone_from(points);
-        let lowered = crate::blend_bridge::geometry::lower_deformed(&mesh, vec![GEOMETRY]).ok()?;
+        let lowered = crate::blend_bridge::geometry::lower(&mesh, vec![GEOMETRY]).ok()?;
         if lowered.corner_normals || lowered.normals.len() != points.len() {
             return None;
         }

@@ -98,11 +98,25 @@ pub(in crate::blend_bridge) fn stage(
     frame: f32,
     positions: &mut HashMap<u64, Vec<[f32; 3]>>,
 ) {
+    if !objects.iter().any(|o| {
+        o.modifiers
+            .iter()
+            .any(|m| m.show_render && is_cache_modifier(&m.kind))
+    }) {
+        return;
+    }
+    let members = scene(file).and_then(crate::blend_bridge::members);
     let fps = saved_fps(file);
     let frame = f64::from(frame);
     let mut remaining = MAX_CACHE_VERTICES;
     let mut reads = 0;
     for object in objects {
+        if members
+            .as_ref()
+            .is_some_and(|set| !set.contains(&object.old))
+        {
+            continue;
+        }
         let Some(m) = object
             .modifiers
             .iter()

@@ -783,25 +783,7 @@ pub(super) fn lower(
         std::mem::swap(&mut mesh.positions, &mut positions);
         let normals = std::mem::take(&mut mesh.normals);
         let custom = mesh.custom_normals.take();
-        let mixed_motion = armature
-            && active.peek().is_none()
-            && custom.is_none()
-            && mesh.sharp_face.contains(&true)
-            && mesh.sharp_face.contains(&false)
-            && !mesh.sharp_edge.contains(&true)
-            && file.evaluation() == ba_blend::scene::InstanceMode::Render
-            && file
-                .ids("GLOB")
-                .next()
-                .and_then(|v| v.follow("curscene"))
-                .or_else(|| file.ids("SC").next())
-                .is_some_and(|s| s.int("r.mode") & (1 << 14) != 0 && s.float("r.blurfac") > 0.);
-        let result = if mixed_motion {
-            charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))
-                .and_then(|()| geometry::lower_deformed(mesh, slots.to_vec()))
-        } else {
-            run_stack(file, object, mesh, active, slots, remaining)
-        };
+        let result = run_stack(file, object, mesh, active, slots, remaining);
         mesh.custom_normals = custom;
         mesh.normals = normals;
         mesh.positions = positions;
@@ -956,6 +938,11 @@ fn run_stack<'a>(
             let stage = multires_geometry::Multires::decode(file, source, m)?
                 .context("invalid multires modifier")?;
             let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
+            if stage.level(render) == 0 {
+                // Disabled subdivision is an identity. Finish through
+                // the usual cage path (budget and flat cap handling).
+                continue;
+            }
             let output = stage.evaluate(mesh, render, remaining)?;
             if active.peek().is_none() {
                 // The subdivision planner has already checked its 3M
@@ -1316,6 +1303,43 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subdivision_pins_disconnected_fans_and_opposite_winding_junctions() -> Result<()> {
+        let mut mesh = Mesh {
+            positions: vec![
+                [0., 0., 0.],
+                [2., 0., 0.],
+                [2., 2., 0.],
+                [0., 2., 0.],
+                [2., -2., 0.],
+                [0., -2., 0.],
+            ],
+            corner_verts: vec![0, 1, 2, 3, 0, 1, 4, 5],
+            face_offsets: vec![0, 4, 8],
+            ..Default::default()
+        };
+        let op = Step::Subdivision(
+            Modifier::Subsurf(ba_geonodes_gpu::Subsurf {
+                levels: 1,
+                simple: false,
+            }),
+            3,
+        );
+        let result = evaluate(&mesh, std::slice::from_ref(&op), &mut 4096)?;
+        assert_eq!(result.positions[0], [0.; 3]);
+        assert_eq!(result.positions[1], [2., 0., 0.]);
+        assert_eq!(result.positions[6], [1., 0., 0.]);
+        mesh.positions.truncate(4);
+        mesh.positions
+            .extend([[-1., 0., 0.], [0., -1., 0.], [0., 0., 1.]]);
+        mesh.corner_verts = vec![0, 1, 2, 3, 0, 4, 5, 0, 5, 6, 0, 6, 4, 4, 6, 5];
+        mesh.face_offsets = vec![0, 4, 7, 10, 13, 16];
+        let result = evaluate(&mesh, &[op], &mut 4096)?;
+        assert_eq!(result.positions[0], [0.; 3]);
+        assert!((result.positions[4][0] + 5. / 12.).abs() < 1e-6);
+        Ok(())
+    }
 
     #[test]
     fn object_mirror_welds_only_corresponding_seam_vertices() -> Result<()> {

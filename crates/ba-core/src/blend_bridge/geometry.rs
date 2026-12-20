@@ -402,7 +402,7 @@ pub(super) fn face_normals(m: &BlendMesh, workers: usize) -> Vec<[f32; 3]> {
 
 /// Lower a Blender polygon mesh to a validated BSG1 triangle mesh.
 pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
-    let mut output = lower_attributes(m, slots, false)?;
+    let mut output = lower_attributes(m, slots)?;
     output.positions.clone_from(&m.positions);
     Ok(output)
 }
@@ -410,21 +410,12 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
 /// The last modifier owns its evaluated positions. Move that allocation
 /// into the scene after all corner and face lookups finish.
 pub(super) fn lower_owned(m: BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
-    let mut output = lower_attributes(&m, slots, false)?;
+    let mut output = lower_attributes(&m, slots)?;
     output.positions = m.positions;
     Ok(output)
 }
 
-// Cycles stores deformation samples on the vertex-normal attribute.
-// Mixed smooth/flat surfaces without split fans can keep vertex normals:
-// the triangle smooth flags still select geometric normals on flat faces.
-pub(super) fn lower_deformed(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
-    let mut output = lower_attributes(m, slots, true)?;
-    output.positions.clone_from(&m.positions);
-    Ok(output)
-}
-
-fn lower_attributes(m: &BlendMesh, slots: Vec<Id>, motion: bool) -> Result<SceneMesh> {
+fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     if m.positions.len() > i32::MAX as usize {
         bail!("mesh too large");
     }
@@ -540,7 +531,7 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>, motion: bool) -> Result<Scene
     } else {
         None
     };
-    let mut vertex_normals = if let Some(values) =
+    let vertex_normals = if let Some(values) =
         custom_point.or_else(|| (!m.normals.is_empty()).then_some(m.normals.as_slice()))
     {
         if values.len() != m.positions.len() {
@@ -559,37 +550,8 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>, motion: bool) -> Result<Scene
         )
     };
 
-    let mixed_motion =
-        motion && any_flat && any_smooth && fans.is_none() && m.custom_normals.is_none();
-    let mut split_motion = None;
-    if mixed_motion {
-        // Flat faces do not take part in a neighboring smooth fan.
-        let smooth = split_normals(m, &face_normals)?;
-        let mut seen = vec![false; m.positions.len()];
-        for (f, pair) in m.face_offsets.windows(2).enumerate() {
-            if !is_smooth(m, f) {
-                continue;
-            }
-            for i in pair[0] as usize..pair[1] as usize {
-                let v = m.corner_verts[i] as usize;
-                if seen[v] && vertex_normals[v] != smooth[i] {
-                    split_motion = Some(smooth.clone());
-                    break;
-                }
-                vertex_normals[v] = smooth[i];
-                seen[v] = true;
-            }
-            if split_motion.is_some() {
-                break;
-            }
-        }
-    }
-    let fans = fans.or(split_motion);
     let corner_normals = face_count > 0
-        && ((any_flat && (!motion || !any_smooth))
-            || fans.is_some()
-            || custom_corner.is_some()
-            || custom_face.is_some());
+        && (any_flat || fans.is_some() || custom_corner.is_some() || custom_face.is_some());
 
     let triangle_capacity = m.face_offsets.windows(2).fold(0usize, |sum, pair| {
         sum.saturating_add((pair[1] - pair[0]) as usize - 2)

@@ -285,6 +285,8 @@ fn face_graph(
             if bc == 0 {
                 bc = tc;
             }
+            // BMesh bevel uses face_component[1], not the literal
+            // component ID 1 (bmesh_bevel.cc:1556 in Blender 5.3).
             let c1 = comp[1];
             swap_components(&mut comp, c1, bc);
         }

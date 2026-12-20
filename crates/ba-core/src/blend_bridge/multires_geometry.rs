@@ -48,7 +48,12 @@ impl Multires {
             flags & ((1 << 3) | (1 << 4)) == 0,
             "unsupported multires custom normal or sculpt-base flag"
         );
-        let grids = file.multires_displacements(mesh)?;
+        let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
+        let grids = if settings.active_level(render) == 0 {
+            None
+        } else {
+            file.multires_displacements(mesh)?
+        };
         Ok(Some(Self { settings, grids }))
     }
 
@@ -79,6 +84,10 @@ impl Multires {
     ) -> anyhow::Result<Mesh> {
         anyhow::ensure!(level <= 6, "multires level limit");
         if level == 0 {
+            super::charge(
+                remaining,
+                source.positions.len().max(source.corner_verts.len()),
+            )?;
             return Ok(source.clone());
         }
         anyhow::ensure!(!source.corner_verts.is_empty(), "empty multires cage");

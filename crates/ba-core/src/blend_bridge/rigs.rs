@@ -28,8 +28,20 @@ pub(super) struct Sample {
 }
 
 pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32) -> Sample {
-    let mut sample = Sample::default();
+    let mut sample = evaluate_pose(file, dir, objects, frame);
     super::eval::cache_geometry::stage(file, dir, objects, frame, &mut sample.skins);
+    sample
+}
+
+// Shutter samples only consume armature skins. Keep disk cache I/O in
+// the saved-frame evaluation, outside this per-sample hot path.
+pub(super) fn evaluate_pose(
+    file: &Blend<'_>,
+    dir: &Path,
+    objects: &[Object],
+    frame: f32,
+) -> Sample {
+    let mut sample = Sample::default();
     super::eval::nonmesh::collect(file, objects, &mut sample.linked);
     for mesh in sample.linked.values_mut() {
         if mesh.sharp_edge.contains(&true)

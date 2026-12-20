@@ -45,6 +45,8 @@ struct EdgeRec {
     f0: u32,
     f1: u32,
     face_count: u32,
+    first_forward: bool,
+    flipped: bool,
 }
 
 struct Plan {
@@ -147,6 +149,52 @@ fn validate_topology(t: &Topology) -> Result<()> {
     Ok(())
 }
 
+// Find vertices where two separate fans touch but share no edge. A
+// boundary chain meeting a closed fan is a corner, not a smooth rim.
+// Only the original vertex IDs can have disconnected fans: each refined
+// edge and face point belongs to a connected neighborhood.
+pub fn subdivision_junctions(mesh: &Mesh) -> Result<Vec<bool>> {
+    let topology = &mesh.topology;
+    validate_topology(topology)?;
+    let mut parent: Vec<usize> = (0..topology.indices.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut halves = DetHashMap::default();
+    for (f, face) in topology.faces().enumerate() {
+        let n = face.len();
+        let start = topology.face_offsets[f] as usize;
+        for (i, &v) in face.iter().enumerate() {
+            for w in [face[(i + n - 1) % n], face[(i + 1) % n]] {
+                if let Some(&other) = halves.get(&(v, w)) {
+                    let a = root(&mut parent, start + i);
+                    let b = root(&mut parent, other);
+                    parent[a] = b;
+                } else {
+                    halves.insert((v, w), start + i);
+                }
+            }
+        }
+    }
+    let mut seen = vec![None; mesh.vertex_count()];
+    let mut pins = vec![false; mesh.vertex_count()];
+    for (i, &v) in topology.indices.iter().enumerate() {
+        let v = v as usize;
+        ensure!(v < seen.len(), "subsurf: invalid vertex");
+        let component = root(&mut parent, i);
+        if let Some(old) = seen[v].replace(component)
+            && old != component
+        {
+            pins[v] = true;
+        }
+    }
+    Ok(pins)
+}
+
 fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
     let orig_v = m.vertex_count();
     let orig_faces = m.topology.face_count();
@@ -154,6 +202,11 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
     ensure!(orig_v <= u32::MAX as usize, "subsurf: too many vertices");
     ensure!(orig_faces <= u32::MAX as usize, "subsurf: too many faces");
 
+    let pins = if simple {
+        Vec::new()
+    } else {
+        subdivision_junctions(m)?
+    };
     let mut cur_v = orig_v;
     let mut cur_faces = orig_faces;
     let mut cur_indices = m.topology.indices.clone();
@@ -204,6 +257,8 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                         f0: u32::MAX,
                         f1: u32::MAX,
                         face_count: 0,
+                        first_forward: a < b,
+                        flipped: false,
                     });
                     idx
                 };
@@ -214,6 +269,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                     ed.f0 = fi_u;
                 } else if ed.face_count == 1 {
                     ed.f1 = fi_u;
+                    ed.flipped = ed.first_forward == (a < b);
                 }
                 ed.face_count = ed
                     .face_count
@@ -290,7 +346,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
 
         for vi in 0..cur_v {
             let v = vi as u32;
-            let atom = if simple {
+            let atom = if simple || pins.get(vi) == Some(&true) {
                 vec![(v, 1.0)]
             } else {
                 let mut a: Vec<(u32, f32)> = Vec::new();
@@ -307,8 +363,8 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                             .ok_or_else(|| anyhow!("subsurf: invalid edge"))?;
                         // OpenSubdiv treats a non-manifold edge as an
                         // infinitely sharp crease, just like a boundary.
-                        non_manifold += usize::from(ed.face_count > 2);
-                        if ed.face_count != 2 {
+                        non_manifold += usize::from(ed.face_count > 2 || ed.flipped);
+                        if ed.face_count != 2 || ed.flipped {
                             boundary.push(if ed.a == v { ed.b } else { ed.a });
                         }
                     }
@@ -372,7 +428,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                 .ok_or_else(|| anyhow!("subsurf: invalid edge"))?;
             let atom = if simple {
                 vec![(ed.a, 0.5), (ed.b, 0.5)]
-            } else if ed.face_count == 2 {
+            } else if ed.face_count == 2 && !ed.flipped {
                 let mut a = vec![(ed.a, 0.25), (ed.b, 0.25)];
                 let f0 = ed.f0 as usize;
                 let f1 = ed.f1 as usize;

@@ -35,28 +35,33 @@ pub(super) fn project(
             r.valence += 1;
             r.neighbors += positions[b as usize].truncate();
             r.diagonal += positions[face[(i + 2) % 4] as usize].truncate();
-            *incidence.entry(base_edge_key(a, b)).or_insert(0u32) += 1;
+            let (count, balance) = incidence.entry(base_edge_key(a, b)).or_insert((0u32, 0i32));
+            *count += 1;
+            *balance += if a < b { 1 } else { -1 };
         }
     }
-    for ((a, b), count) in incidence {
-        if count == 2 {
+    for ((a, b), (count, balance)) in incidence {
+        if count == 2 && balance == 0 {
             continue;
         }
         for (v, w) in [(a, b), (b, a)] {
             rings[v as usize].ends += 1;
-            rings[v as usize].non_manifold += u32::from(count > 2);
+            rings[v as usize].non_manifold += u32::from(count >= 2);
             rings[v as usize].boundary += positions[w as usize].truncate();
         }
     }
     let mut result = Vec::with_capacity(positions.len());
     let mut controls = None;
+    let mut pins = Vec::new();
     if let Some((coarse, quality)) = corners {
+        pins = ba_geonodes_gpu::subdivision_junctions(coarse)?;
         controls = Some((coarse.positions.cpu()?, 0.25f32.powi(quality as i32)));
     }
     for (index, (p, r)) in positions.iter().zip(rings).enumerate() {
         let p = p.truncate();
         let n = r.valence as f32;
         let point = match r.ends {
+            _ if pins.get(index) == Some(&true) => p,
             0 if r.valence >= 3 => (p * (n * n) + 4. * r.neighbors + r.diagonal) / (n * (n + 5.)),
             // A crease ending at an open edge is a pinned junction,
             // not a smooth two-sided boundary.
