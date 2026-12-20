@@ -9,6 +9,7 @@
 //! and widths come from the file's SDNA views; raw struct bytes are decoded
 //! with the file endianness and pointer width.
 
+pub mod cache;
 mod split;
 
 use crate::{Blend, Dna, Endian, Error, Header, Result, Value};

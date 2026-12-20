@@ -17,6 +17,7 @@ pub mod linked;
 pub mod material;
 pub mod mesh;
 pub mod metaballs;
+pub mod multires;
 pub mod pose;
 pub mod rig;
 pub mod scene;

@@ -15,6 +15,7 @@ struct Ring {
     diagonal: Vec3,
     boundary: Vec3,
     ends: u32,
+    non_manifold: u32,
 }
 
 pub(super) fn project(
@@ -24,7 +25,7 @@ pub(super) fn project(
 ) -> Result<()> {
     let positions = mesh.positions.cpu()?;
     let mut rings = vec![Ring::default(); positions.len()];
-    let mut open = HashMap::new();
+    let mut incidence = HashMap::new();
     for face in mesh.topology.faces() {
         ensure!(face.len() == 4, "invalid subdivision quad");
         for i in 0..4 {
@@ -34,16 +35,16 @@ pub(super) fn project(
             r.valence += 1;
             r.neighbors += positions[b as usize].truncate();
             r.diagonal += positions[face[(i + 2) % 4] as usize].truncate();
-            if open.remove(&(b, a)).is_none() && open.insert((a, b), ()).is_some() {
-                // No unambiguous limit on this non-manifold cage. Retain
-                // the planner's complete, finite refinement.
-                return Ok(());
-            }
+            *incidence.entry(base_edge_key(a, b)).or_insert(0u32) += 1;
         }
     }
-    for ((a, b), ()) in open {
+    for ((a, b), count) in incidence {
+        if count == 2 {
+            continue;
+        }
         for (v, w) in [(a, b), (b, a)] {
             rings[v as usize].ends += 1;
+            rings[v as usize].non_manifold += u32::from(count > 2);
             rings[v as usize].boundary += positions[w as usize].truncate();
         }
     }
@@ -57,7 +58,9 @@ pub(super) fn project(
         let n = r.valence as f32;
         let point = match r.ends {
             0 if r.valence >= 3 => (p * (n * n) + 4. * r.neighbors + r.diagonal) / (n * (n + 5.)),
-            2 => {
+            // A crease ending at an open edge is a pinned junction,
+            // not a smooth two-sided boundary.
+            2 if r.non_manifold != 1 => {
                 let limit = (4. * p + r.boundary) / 6.;
                 // OpenSubdiv terminates a single-face boundary corner at
                 // the requested isolation depth. Its displacement from the

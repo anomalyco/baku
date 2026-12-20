@@ -132,7 +132,7 @@ pub(super) fn decode(
             if v.int("val_flags") == 0
                 && v.int("profile_type") == 0
                 && matches!(v.int("lim_flags"), 0 | 8 | 16)
-                && v.int("mat") < 0
+                && (v.int("mat") < 0 || (v.int("lim_flags")==8 && v.int("affect_type")!=0))
                 && v.int("miter_inner") == 0
                 && matches!(v.int("miter_outer"),0 | 2) && v.int("vmesh_method")==0
                 // DNA stores the harden bit in a signed short. It affects

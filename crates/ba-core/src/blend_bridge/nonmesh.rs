@@ -20,7 +20,9 @@ pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object])
     let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
     if render {
         collection_geometry::bind(file, objects);
+        super::particle_geometry::bind(file, objects);
     }
+    super::nodes_geometry::bind(file, objects);
     let mut bindings = HashMap::new();
     let mut remaining = 1_000_000usize;
     // Shared data with a stack may fall back to the original ME binding.

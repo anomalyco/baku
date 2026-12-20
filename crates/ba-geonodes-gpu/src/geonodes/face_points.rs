@@ -50,3 +50,33 @@ pub fn face_points(
         FacePoint { weights, id }
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blender_random_stream_and_ids_are_bit_exact() {
+        let mut points = face_points(0, 9, 9.257145).unwrap();
+        let first = points.next().unwrap();
+        assert_eq!(
+            first.weights.to_array(),
+            [0.452_387_75, 0.454_553_37, 0.093_058_884]
+        );
+        assert_eq!(first.id, 2643519669);
+        assert_eq!(
+            first.random_vector(3).to_array(),
+            [0.443_321_56, 0.911_683_56, 0.939_036_3]
+        );
+        assert_eq!(points.len(), 8);
+    }
+
+    #[test]
+    fn probabilistic_rounding_consumes_one_draw_before_pairs() {
+        // Same first triangle, but the fractional part decides the count first.
+        assert_eq!(face_points(0, 9, 9.257145).unwrap().len(), 9);
+        assert_eq!(face_points(0, 9, 9.0).unwrap().len(), 9);
+        assert_eq!(face_points(0, 9, 0.0).unwrap().len(), 0);
+        assert!(face_points(0, 9, f32::NAN).is_none());
+    }
+}

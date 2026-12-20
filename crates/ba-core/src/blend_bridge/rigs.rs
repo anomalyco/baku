@@ -29,6 +29,7 @@ pub(super) struct Sample {
 
 pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32) -> Sample {
     let mut sample = Sample::default();
+    super::eval::cache_geometry::stage(file, dir, objects, frame, &mut sample.skins);
     super::eval::nonmesh::collect(file, objects, &mut sample.linked);
     for mesh in sample.linked.values_mut() {
         if mesh.sharp_edge.contains(&true)
@@ -41,6 +42,20 @@ pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: 
     }
     let mut groups = BTreeMap::<u64, Vec<&Object>>::new();
     for o in objects {
+        // A rig can drive an entire hierarchy via a bone target on an
+        // object constraint, without having any skin or parent binding.
+        if let Some(v) = file.get(o.old)
+            && v.ptr("constraints.first") != 0
+        {
+            for constraint in v.list("constraints") {
+                if let Some(data) = constraint.follow("data")
+                    && !data.string("subtarget").is_empty()
+                    && data.ptr("tar") != 0
+                {
+                    groups.entry(data.ptr("tar")).or_default();
+                }
+            }
+        }
         if o.ty != ObjectType::Mesh {
             continue;
         }

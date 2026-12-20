@@ -17,7 +17,7 @@ use manifold_rust::{
     properties::Property,
     types::{Error, MeshGL, OpType},
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[path = "cutters.rs"]
 mod cutters;
@@ -887,42 +887,314 @@ pub(super) fn apply(
         output_vertices <= u32::MAX as usize,
         "boolean result too large"
     );
-    let mut out_positions = Vec::with_capacity(output_vertices);
+    let mut raw_positions = Vec::with_capacity(output_vertices);
     for chunk in output.vert_properties.as_chunks::<3>().0 {
         ensure!(
             chunk.iter().all(|value| value.is_finite()),
             "non-finite boolean result position"
         );
-        out_positions.push(Vec4::new(chunk[0], chunk[1], chunk[2], 1.0));
+        raw_positions.push(*chunk);
+    }
+    // Blender's exact MeshArr solver dissolves new vertices that became
+    // valence-two collinear points when triangles from one input face were
+    // merged back into a polygon. Manifold returns triangles, so rebuild each
+    // source face's pieces and remove the same redundant points.
+    let position_key =
+        |p: [f32; 3]| -> [u32; 3] { p.map(|value| if value == 0.0 { 0 } else { value.to_bits() }) };
+    let mut original_positions = HashMap::new();
+    for (mesh_index, mesh) in std::iter::once(&base)
+        .chain(prepared_ops.iter())
+        .enumerate()
+    {
+        for (vertex_index, position) in mesh.positions.iter().enumerate() {
+            original_positions
+                .entry(position_key(*position))
+                .or_insert((vertex_index, mesh_index));
+        }
+    }
+    let mut edge_tris: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (tri_index, tri) in output.tri_verts.as_chunks::<3>().0.iter().enumerate() {
+        for k in 0..3 {
+            let a = tri[k];
+            let b = tri[(k + 1) % 3];
+            ensure!(
+                (a as usize) < output_vertices && (b as usize) < output_vertices,
+                "boolean result vertex out of range"
+            );
+            edge_tris
+                .entry((a.min(b), a.max(b)))
+                .or_default()
+                .push(tri_index);
+        }
+    }
+    let mut groups: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (tri_index, &face_id) in output.face_id.iter().enumerate() {
+        ensure!(
+            tri_index < output_tris,
+            "boolean result face provenance mismatch"
+        );
+        groups.entry(face_id).or_default().push(tri_index);
+    }
+    let mut polygons: Vec<(Vec<u32>, u32)> = Vec::new();
+    let mut blocked = vec![false; output_vertices];
+    let mut group_keys: Vec<u32> = groups.keys().copied().collect();
+    group_keys.sort_unstable();
+    for face_id in group_keys {
+        let tris = &groups[&face_id];
+        let mut local_of = HashMap::new();
+        for (local, &tri) in tris.iter().enumerate() {
+            local_of.insert(tri, local);
+        }
+        let mut parent: Vec<usize> = (0..tris.len()).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        let tris_ref = tris;
+        for (local, &tri_index) in tris_ref.iter().enumerate() {
+            let tri = &output.tri_verts[tri_index * 3..tri_index * 3 + 3];
+            for k in 0..3 {
+                let a = tri[k];
+                let b = tri[(k + 1) % 3];
+                let key = (a.min(b), a.max(b));
+                if let Some(neighbors) = edge_tris.get(&key) {
+                    for &other in neighbors {
+                        if other == tri_index {
+                            continue;
+                        }
+                        let same_face =
+                            other < output.face_id.len() && output.face_id[other] == face_id;
+                        if same_face && let Some(&other_local) = local_of.get(&other) {
+                            let ra = find(&mut parent, local);
+                            let rb = find(&mut parent, other_local);
+                            if ra != rb {
+                                parent[rb] = ra;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
+        for local in 0..tris.len() {
+            let root = find(&mut parent, local);
+            components.entry(root).or_default().push(local);
+        }
+        let mut component_keys: Vec<usize> = components.keys().copied().collect();
+        component_keys.sort_unstable();
+        for root in component_keys {
+            let component = &components[&root];
+            let mut boundary = Vec::new();
+            for &local in component {
+                let tri_index = tris[local];
+                let tri = &output.tri_verts[tri_index * 3..tri_index * 3 + 3];
+                for k in 0..3 {
+                    let a = tri[k];
+                    let b = tri[(k + 1) % 3];
+                    let key = (a.min(b), a.max(b));
+                    let internal = edge_tris.get(&key).is_some_and(|neighbors| {
+                        neighbors.iter().any(|&other| {
+                            other != tri_index
+                                && other < output.face_id.len()
+                                && output.face_id[other] == face_id
+                        })
+                    });
+                    if !internal {
+                        boundary.push((a, b));
+                    }
+                }
+            }
+            let mut outgoing: HashMap<u32, Vec<u32>> = HashMap::new();
+            // Provenance alone is insufficient for warped source polygons.
+            // Preserve the solver's diagonal when fans are not coplanar.
+            let mut plane = None;
+            let mut valid = boundary.len() >= 3
+                && component.iter().all(|&local| {
+                    let start = tris[local] * 3;
+                    let [a, b, c] = [0, 1, 2].map(|i| {
+                        glam::DVec3::from(
+                            raw_positions[output.tri_verts[start + i] as usize].map(f64::from),
+                        )
+                    });
+                    let Some(normal) = (b - a).cross(c - a).try_normalize() else {
+                        return false;
+                    };
+                    let first = *plane.get_or_insert(normal);
+                    normal.dot(first) > 1. - 1e-9
+                });
+            for &(a, b) in &boundary {
+                let list = outgoing.entry(a).or_default();
+                list.push(b);
+                if list.len() > 1 {
+                    valid = false;
+                }
+            }
+            let mut used = HashSet::new();
+            let mut loop_vertices = Vec::new();
+            if valid {
+                let start = boundary[0].0;
+                let mut current = start;
+                loop {
+                    loop_vertices.push(current);
+                    let Some(next) = outgoing.get(&current).and_then(|v| v.first()).copied() else {
+                        valid = false;
+                        break;
+                    };
+                    if next == start {
+                        break;
+                    }
+                    if !used.insert((current, next)) || loop_vertices.len() > boundary.len() {
+                        valid = false;
+                        break;
+                    }
+                    current = next;
+                }
+                if valid
+                    && (loop_vertices.len() < 3
+                        || loop_vertices.len() != boundary.len()
+                        || used.len() + 1 != boundary.len())
+                {
+                    valid = false;
+                }
+            }
+            if valid {
+                polygons.push((loop_vertices, face_id));
+            } else {
+                for &local in component {
+                    let tri_index = tris[local];
+                    let tri = &output.tri_verts[tri_index * 3..tri_index * 3 + 3];
+                    for &v in tri {
+                        blocked[v as usize] = true;
+                    }
+                    polygons.push((tri.to_vec(), face_id));
+                }
+            }
+        }
+    }
+    let mut dissolve = vec![false; output_vertices];
+    for (v, slot) in dissolve.iter_mut().enumerate() {
+        *slot = !blocked[v] && !original_positions.contains_key(&position_key(raw_positions[v]));
+    }
+    let mut neighbors: Vec<Option<(u32, u32)>> = vec![None; output_vertices];
+    for (poly, _) in &polygons {
+        let len = poly.len();
+        for (i, &v) in poly.iter().enumerate() {
+            let vi = v as usize;
+            if !dissolve[vi] {
+                continue;
+            }
+            let prev = poly[(i + len - 1) % len];
+            let next = poly[(i + 1) % len];
+            let state = neighbors[vi];
+            match state {
+                None => neighbors[vi] = Some((prev, next)),
+                Some((p, q)) => {
+                    if !((prev == p && next == q) || (prev == q && next == p)) {
+                        dissolve[vi] = false;
+                    }
+                }
+            }
+        }
+    }
+    for v in 0..output_vertices {
+        if !dissolve[v] {
+            continue;
+        }
+        let Some((prev, next)) = neighbors[v] else {
+            dissolve[v] = false;
+            continue;
+        };
+        let a = raw_positions[prev as usize].map(f64::from);
+        let b = raw_positions[v].map(f64::from);
+        let c = raw_positions[next as usize].map(f64::from);
+        let v1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let v2 = [c[0] - b[0], c[1] - b[1], c[2] - b[2]];
+        let l1 = (v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2]).sqrt();
+        let l2 = (v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2]).sqrt();
+        if l1 == 0.0 || l2 == 0.0 {
+            dissolve[v] = false;
+            continue;
+        }
+        let cos = ((v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]) / (l1 * l2)).clamp(-1.0, 1.0);
+        if (cos - 1.0).abs() >= 1e-4 {
+            dissolve[v] = false;
+        }
+    }
+    for (poly, _) in &mut polygons {
+        poly.retain(|&v| !dissolve[v as usize]);
+    }
+    polygons.retain(|(poly, _)| poly.len() >= 3);
+    let mut used = vec![false; output_vertices];
+    for (poly, _) in &polygons {
+        for &v in poly {
+            used[v as usize] = true;
+        }
+    }
+    let mut originals = Vec::new();
+    let mut created = Vec::new();
+    for old in 0..output_vertices {
+        if !used[old] {
+            continue;
+        }
+        if let Some(&(local, mesh)) = original_positions.get(&position_key(raw_positions[old])) {
+            originals.push((old as u32, local, mesh));
+        } else {
+            created.push(old as u32);
+        }
+    }
+    originals.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    created.sort_by(|&a, &b| {
+        let pa = raw_positions[a as usize];
+        let pb = raw_positions[b as usize];
+        pa[0]
+            .total_cmp(&pb[0])
+            .then_with(|| pa[1].total_cmp(&pb[1]))
+            .then_with(|| pa[2].total_cmp(&pb[2]))
+    });
+    let mut order: Vec<u32> = originals.into_iter().map(|(old, _, _)| old).collect();
+    order.extend(created);
+    let mut old_to_new = vec![u32::MAX; output_vertices];
+    let mut out_positions = Vec::with_capacity(order.len());
+    for (new, &old) in order.iter().enumerate() {
+        old_to_new[old as usize] = new as u32;
+        let p = raw_positions[old as usize];
+        out_positions.push(Vec4::new(p[0], p[1], p[2], 1.0));
+    }
+    for (poly, _) in &mut polygons {
+        for v in poly.iter_mut() {
+            *v = old_to_new[*v as usize];
+            ensure!(*v != u32::MAX, "boolean compacted vertex missing");
+        }
     }
     let output_has_uv =
         !base.corner_uv.is_empty() || prepared_ops.iter().any(|mesh| !mesh.corner_uv.is_empty());
     let mut out_uv = if output_has_uv {
-        Vec::with_capacity(output_corners)
+        let corners: usize = polygons.iter().map(|(poly, _)| poly.len()).sum();
+        Vec::with_capacity(corners)
     } else {
         Vec::new()
     };
     let mut topology = Topology::default();
-    let mut materials = Vec::with_capacity(output_tris);
-    let mut smooth = Vec::with_capacity(output_tris);
-    for (tri_index, tri) in output.tri_verts.as_chunks::<3>().0.iter().enumerate() {
-        for &index in tri {
-            ensure!(
-                (index as usize) < output_vertices,
-                "boolean result vertex out of range"
-            );
-        }
-        let (source, source_face) =
-            resolve_source(output.face_id[tri_index], &base, &prepared_ops, &op_bases)?;
+    let mut materials = Vec::with_capacity(polygons.len());
+    let mut smooth = Vec::with_capacity(polygons.len());
+    for (poly, face_id) in &polygons {
+        let (source, source_face) = resolve_source(*face_id, &base, &prepared_ops, &op_bases)?;
         let face = source
             .faces
             .get(source_face)
             .context("missing boolean source face")?;
-        topology.push(&tri[..]);
+        topology.push(poly);
         materials.push(face.material);
         smooth.push(face.smooth);
         if output_has_uv {
-            for &index in tri {
+            for &index in poly {
                 let position = out_positions[index as usize].truncate().to_array();
                 let value = source.uv_at(source_face, position)?;
                 ensure!(

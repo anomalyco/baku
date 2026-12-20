@@ -1226,3 +1226,15 @@ executable with `CXX` (default `c++`, or `cl` in a Visual Studio shell).
 | P-PC-38 | Vary the grid payload's placement, precision, clipping, step size, density attribute, blackbody intensity and temperature. Negative clipping must suppress staging. |
 | P-PC-39 | Read strand positions, offsets, radius and poly shape from 5.3 attributes. Verify Chiang/Huang model, parametrization, melanin, redness and radial roughness. |
 | P-PC-40 | Round-trip Principled subsurface, transmission, glass and thin-film inputs through BSG1. Check blood-motion EXR channel separation, finite depth and transmittance on the worker. |
+
+### Blender native geometry and rig parity (Track 8A)
+
+Run `cargo test --locked --release -p ba-core --lib pbt_parity_track8a`. Each property checks 1,024 inputs using the in-process native bridge.
+
+| ID | Invariant |
+|---|---|
+| P-PC-41 | A continuous UV chart stays in its source hull and agrees across shared fillet boundaries. The original faces retain their slots, the fillet gets the requested slot, and the two border edges inherit sharpness. |
+| P-PC-42 | Change the saved Geometry Nodes seed and density on a unit-area emitter. The realized BSG1 snapshot retains instance counts, face materials and instance centers inside the source triangle. |
+| P-PC-43 | Mutate individual legacy 2.93 MVert positions using the file's own SDNA stride. A uniform tangent-space normal displacement moves every shared Multires vertex out by its magnitude without changing connectivity. |
+| P-PC-44 | Child Of inverse and influence plus Damped Track preserve the expected location and tracking direction; render visibility and particle modifier overrides select the intended geometry. |
+| P-PC-45 | Reopen GLB JSON and BIN for multiple transformed instances, including reflections. Verify drawn counts, accessor bounds and indexed triangle winding against independent world-space expectations. |

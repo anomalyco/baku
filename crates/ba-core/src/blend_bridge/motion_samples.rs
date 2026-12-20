@@ -208,7 +208,7 @@ fn normals(
     let mut values = Vec::new();
     for points in positions {
         mesh.positions.clone_from(points);
-        let lowered = crate::blend_bridge::geometry::lower(&mesh, vec![GEOMETRY]).ok()?;
+        let lowered = crate::blend_bridge::geometry::lower_deformed(&mesh, vec![GEOMETRY]).ok()?;
         if lowered.corner_normals || lowered.normals.len() != points.len() {
             return None;
         }

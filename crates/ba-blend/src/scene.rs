@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 mod instances;
-pub use instances::{Collection, Instance, InstanceLimits, InstanceMode};
+pub use instances::{Collection, Instance, InstanceLimits, InstanceMode, LinkedFiles};
 
 /// 4x4 matrix in Blender's stored row-major layout: translation is row 3
 /// (`m[3][0..3]`) and points are transformed as row vectors `p * m`.
@@ -1288,7 +1288,21 @@ impl Light {
         } else {
             v.float("energy_deprecated")
         };
-        let mode = v.int("mode") as u32;
+        // Blender 4.0.9 changed the area emitter's power convention.
+        // Earlier SDNA has only the old energy field; later writers keep
+        // both for compatibility. Never rescale a modern value twice.
+        let version = v.header().version;
+        let energy = if ty == LightType::Area
+            && (version < 400 || (version == 400 && v.field("energy_new").is_none()))
+        {
+            (f64::from(energy) * std::f64::consts::FRAC_PI_4) as f32
+        } else {
+            energy
+        };
+        let mut mode = v.int("mode") as u32;
+        if version < 400 && matches!(ty, LightType::Point | LightType::Spot) {
+            mode |= 1 << 21;
+        }
         let r = f32_any(v, &["r"], 1.0);
         let g = f32_any(v, &["g"], 1.0);
         let b = f32_any(v, &["b"], 1.0);
@@ -1320,7 +1334,8 @@ impl Light {
             r,
             g,
             b,
-            radius: f32_any(v, &["radius"], 0.0),
+            // Until 3.5.7, point/spot shadow radius shared area_size.
+            radius: f32_any(v, &["radius"], if version <= 305 { area_size } else { 0. }),
             spot_size,
             spot_blend,
             spotsize: spot_size,

@@ -1,13 +1,16 @@
-//! Native tessellation of document-packed TrueType font text objects.
+//! Native tessellation of built-in Bfont and packed TrueType text objects.
 //!
 //! Only a deliberately small subset is accepted: a single TrueType sfnt with
 //! glyf/loca outlines, a Unicode cmap (format 4 or 12), horizontal metrics and
-//! no bevel or complex layout. The packed font bytes in the blend file are the
-//! only source of outlines and advances; no host fonts are consulted.
+//! no bevel or complex layout. Built-in text uses the bundled Bfont
+//! outlines. Neither path consults host fonts.
 
 use crate::mesh::Mesh;
 use crate::{Blend, Value};
 use std::collections::HashMap;
+
+mod bfont;
+mod builtin;
 
 const MAX_FONT_BYTES: usize = 64 << 20;
 const MAX_TEXT_BYTES: usize = 64 << 10;
@@ -1239,6 +1242,20 @@ fn curve_value<'a>(file: &'a Blend<'_>, old: u64) -> Option<Value<'a>> {
 pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
     let curve = curve_value(file, old)?;
     let font_value = curve.follow("vfont")?;
+    if font_value.ty() == "VFont" {
+        let filepath = if font_value.field("filepath").is_some() {
+            font_value.string("filepath")
+        } else {
+            font_value.string("name")
+        };
+        let builtin = matches!(filepath, "<builtin>" | ".Bfont");
+        if builtin && packed_font(font_value).is_none() {
+            let mut mesh = bfont::tessellate(curve)?;
+            mesh.old = old;
+            mesh.name = curve.id_name().to_owned();
+            return Some(mesh);
+        }
+    }
     let data = packed_font(font_value)?;
     let font = Font::parse(data)?;
 

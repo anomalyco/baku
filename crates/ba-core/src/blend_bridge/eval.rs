@@ -3,8 +3,12 @@
 //! Unsupported stacks keep the authored mesh, never a partial stack.
 #[path = "adjacent_geometry.rs"]
 mod adjacent_geometry;
+#[path = "arc_geometry.rs"]
+mod arc_geometry;
 #[path = "boolean.rs"]
 mod boolean;
+#[path = "cache_geometry.rs"]
+pub(super) mod cache_geometry;
 #[path = "cap_geometry.rs"]
 pub(super) mod cap_geometry;
 #[path = "clouds.rs"]
@@ -19,8 +23,14 @@ mod even_shell;
 mod grid_bevel;
 #[path = "lattice_geometry.rs"]
 mod lattice_geometry;
+#[path = "mask_geometry.rs"]
+mod mask_geometry;
+#[path = "multires_geometry.rs"]
+mod multires_geometry;
 #[path = "node_curve.rs"]
 mod node_curve;
+#[path = "nodes_geometry.rs"]
+pub(super) mod nodes_geometry;
 #[path = "noise_geometry.rs"]
 mod noise_geometry;
 #[path = "nonmesh.rs"]
@@ -31,6 +41,8 @@ mod particle_geometry;
 mod selective_bevel;
 #[path = "shrinkwrap_geometry.rs"]
 mod shrinkwrap_geometry;
+#[path = "skin_geometry.rs"]
+mod skin_geometry;
 #[path = "smooth_geometry.rs"]
 mod smooth_geometry;
 #[path = "stack_geometry.rs"]
@@ -41,6 +53,8 @@ mod subdivision;
 pub(super) mod surface_geometry;
 #[path = "trihedral.rs"]
 mod trihedral;
+#[path = "../glb/viewport.rs"]
+mod viewport_export;
 #[path = "weighted_geometry.rs"]
 mod weighted_geometry;
 
@@ -59,7 +73,18 @@ impl super::LoadedBlend {
     /// evaluated components, never appended to their emitter's polygons.
     /// Use load_blend_to_store for the complete render scene.
     pub fn viewport_mesh_scene(path: impl AsRef<std::path::Path>) -> Result<ba_scene_graph::Scene> {
-        let path = path.as_ref();
+        Self::viewport_scene(path.as_ref(), false)
+    }
+
+    /// Current-frame glTF projection, including tessellated text, curves
+    /// and drawable instances of evaluated viewport prototypes.
+    pub fn viewport_export_scene(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<ba_scene_graph::Scene> {
+        Self::viewport_scene(path.as_ref(), true)
+    }
+
+    fn viewport_scene(path: &std::path::Path, export: bool) -> Result<ba_scene_graph::Scene> {
         let file = Blend::from_reader(std::fs::File::open(path)?, 2 << 30)?
             .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
         let document = blake3::hash(file.as_bytes()).as_bytes()[..16]
@@ -70,7 +95,11 @@ impl super::LoadedBlend {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."));
-        super::lower(&file, document, namespace, dir)
+        let mut scene = super::lower(&file, document, namespace, dir)?;
+        if export {
+            viewport_export::append(&file, path, namespace, &mut scene)?;
+        }
+        Ok(scene)
     }
 }
 
@@ -191,6 +220,7 @@ enum Step {
         angle: Option<f32>,
         weights: Option<Vec<(u32, u32, f32)>>,
         outer_arc: bool,
+        material: Option<i32>,
     },
     Reflection(glam::Mat4, Option<f32>, bool),
     Shell {
@@ -291,7 +321,7 @@ fn reflect(
     matrix: glam::Mat4,
     tolerance: Option<f32>,
     keep_source: bool,
-    sharp: &mut Vec<[u32; 2]>,
+    streams: [&mut Vec<[u32; 2]>; 2],
 ) -> Result<Cage> {
     ensure!(
         tolerance.is_none_or(|t| t.is_finite() && t >= 0.),
@@ -333,11 +363,14 @@ fn reflect(
     }
     // Carry source edge identity across a reflection, including seam
     // pairs that use the legacy copy as their surviving vertex.
-    for i in 0..sharp.len() {
-        let edge = sharp[i];
-        let reflected = edge.map(|v| remap[v as usize]);
-        if reflected != edge {
-            sharp.push(reflected);
+    let mut streams = streams;
+    for sharp in &mut streams {
+        for i in 0..sharp.len() {
+            let edge = sharp[i];
+            let reflected = edge.map(|v| remap[v as usize]);
+            if reflected != edge {
+                sharp.push(reflected);
+            }
         }
     }
     // Older Mirror records target the copied vertex. Blender compacts
@@ -358,7 +391,7 @@ fn reflect(
         for v in &mut topology.indices {
             *v = order[*v as usize];
         }
-        for edge in sharp {
+        for edge in streams.into_iter().flatten() {
             *edge = edge.map(|v| order[v as usize]);
         }
         positions = compact;
@@ -425,6 +458,20 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
             "excess loose sharp edges"
         );
     }
+    // Mirror duplicates edges in authored order, omitting welded seam
+    // duplicates. Face traversal order cannot reconstruct that ordering.
+    let mut ordered = Vec::new();
+    if stack.iter().all(|s| matches!(s, Step::Reflection(..)))
+        && mesh.edges.len() <= mesh.corner_verts.len()
+    {
+        for &edge in &mesh.edges {
+            ensure!(
+                edge.iter().all(|&i| (i as usize) < mesh.positions.len()),
+                "bad mirror edge"
+            );
+            ordered.push(edge.map(|i| i as u32));
+        }
+    }
     let mut coarse = None;
     for (index, step) in stack.iter().enumerate() {
         match step {
@@ -437,7 +484,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     *matrix,
                     *tolerance,
                     *keep_source,
-                    &mut sharp,
+                    [&mut sharp, &mut ordered],
                 )?;
                 cage.validate()?;
             }
@@ -513,6 +560,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 angle,
                 weights,
                 outer_arc,
+                material,
             } => {
                 let limit = if let Some(weights) = weights {
                     BevelLimit::Weight { weights }
@@ -521,7 +569,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 } else {
                     BevelLimit::None
                 };
-                ensure!(!outer_arc, "outer arc requires a rectangular bevel grid");
+                ensure!(!outer_arc && material.is_none(), "unsupported bevel fan");
                 cage = selective_bevel::apply_with_options(
                     &engine, &cage, &mut uv, op, options, limit, remaining,
                 )?;
@@ -646,6 +694,24 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         uvs: uv.into(),
         ..Mesh::default()
     };
+    if !ordered.is_empty() {
+        let mut lookup = std::collections::HashMap::new();
+        for [a, b] in ordered {
+            let (a, b) = (a as i32, b as i32);
+            lookup.insert((a.min(b), a.max(b)), result.edges.len() as i32);
+            result.edges.push([a, b]);
+        }
+        for w in result.face_offsets.windows(2) {
+            let face = &result.corner_verts[w[0] as usize..w[1] as usize];
+            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                result.corner_edges.push(
+                    *lookup
+                        .get(&(a.min(b), a.max(b)))
+                        .context("unknown mirror edge")?,
+                );
+            }
+        }
+    }
     if !sharp.is_empty() {
         stack_geometry::edges(&mut result)?;
         let key = |[a, b]: [u32; 2]| (a.min(b), a.max(b));
@@ -692,19 +758,23 @@ pub(super) fn lower(
     {
         return particle_geometry::lower(
             file.get(m.old).context("missing particle modifier")?,
+            object,
             mesh,
             slots,
             remaining,
         );
     }
     let armature = active.peek().is_some_and(|m| m.kind == "ARMATURE");
-    if armature {
+    let cached = active
+        .peek()
+        .is_some_and(|m| cache_geometry::is_cache_modifier(&m.kind));
+    if armature || cached {
         active.next();
     }
     // A skin changes positions, not polygon connectivity. Temporarily
     // replace the position domain instead of cloning the entire cage for
     // each skinned user. Always restore the authored streams on failure.
-    if armature {
+    if armature || (cached && skin.is_some()) {
         let mut positions = skin.context("unresolved armature")?;
         ensure!(
             positions.len() == mesh.positions.len(),
@@ -713,7 +783,25 @@ pub(super) fn lower(
         std::mem::swap(&mut mesh.positions, &mut positions);
         let normals = std::mem::take(&mut mesh.normals);
         let custom = mesh.custom_normals.take();
-        let result = run_stack(file, object, mesh, active, slots, remaining);
+        let mixed_motion = armature
+            && active.peek().is_none()
+            && custom.is_none()
+            && mesh.sharp_face.contains(&true)
+            && mesh.sharp_face.contains(&false)
+            && !mesh.sharp_edge.contains(&true)
+            && file.evaluation() == ba_blend::scene::InstanceMode::Render
+            && file
+                .ids("GLOB")
+                .next()
+                .and_then(|v| v.follow("curscene"))
+                .or_else(|| file.ids("SC").next())
+                .is_some_and(|s| s.int("r.mode") & (1 << 14) != 0 && s.float("r.blurfac") > 0.);
+        let result = if mixed_motion {
+            charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))
+                .and_then(|()| geometry::lower_deformed(mesh, slots.to_vec()))
+        } else {
+            run_stack(file, object, mesh, active, slots, remaining)
+        };
         mesh.custom_normals = custom;
         mesh.normals = normals;
         mesh.positions = positions;
@@ -746,7 +834,7 @@ fn run_stack<'a>(
         if stack.is_empty()
             && !matches!(
                 m.kind.as_str(),
-                "EDGE_SPLIT" | "WEIGHTED_NORMAL" | "SUBSURF"
+                "EDGE_SPLIT" | "WEIGHTED_NORMAL" | "SUBSURF" | "MULTIRES"
             )
         {
             let custom = current.as_ref().unwrap_or(source).custom_normals.as_ref();
@@ -763,6 +851,7 @@ fn run_stack<'a>(
                 | "CORRECTIVE_SMOOTH"
                 | "CURVE"
                 | "LATTICE"
+                | "MASK"
                 | "WEIGHTED_NORMAL"
                 | "SHRINKWRAP"
         ) {
@@ -806,6 +895,13 @@ fn run_stack<'a>(
                         )?;
                         Some(output)
                     }
+                    "MASK" => {
+                        ensure!(
+                            current.is_none() || !mesh.weights.is_empty(),
+                            "missing generated mask weights"
+                        );
+                        mask_geometry::apply(file.get(m.old).context("missing mask")?, mesh)
+                    }
                     "CURVE" => curve_geometry::apply(file, object, m.old, mesh),
                     "LATTICE" => lattice_geometry::apply(file, object, m.old, mesh),
                     "SHRINKWRAP" => {
@@ -825,6 +921,51 @@ fn run_stack<'a>(
             );
             continue;
         }
+        if m.kind == "MULTIRES" {
+            // MDisps is indexed by the authored loops. Earlier topology
+            // changes cannot borrow grids from an unrelated cage.
+            ensure!(stack.is_empty(), "multires requires original topology");
+            let mesh = current.as_ref().unwrap_or(source);
+            ensure!(
+                mesh.corner_verts == source.corner_verts
+                    && mesh.face_offsets == source.face_offsets
+                    && mesh.positions.len() == source.positions.len(),
+                "missing multires grid provenance"
+            );
+            let stage = multires_geometry::Multires::decode(file, source, m)?
+                .context("invalid multires modifier")?;
+            let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
+            let output = stage.evaluate(mesh, render, remaining)?;
+            if active.peek().is_none() {
+                // The subdivision planner has already checked its 3M
+                // corner limit. Stream the final cage straight to BSG1.
+                return geometry::lower_owned(output, slots.to_vec());
+            }
+            current = Some(output);
+            continue;
+        }
+        if m.kind == "SKIN" {
+            // On a loose edge Subsurf inserts spline-interpolated
+            // points; there are no polygon stencils to evaluate.
+            let (levels, simple) = match stack.as_slice() {
+                [] => (0, true),
+                [Step::Subdivision(Modifier::Subsurf(s), _)] => (s.levels, s.simple),
+                _ => anyhow::bail!("unsupported pre-skin stack"),
+            };
+            current = Some(
+                skin_geometry::apply(
+                    file,
+                    file.get(m.old).context("missing skin")?,
+                    current.as_ref().unwrap_or(source),
+                    levels,
+                    simple,
+                    remaining,
+                )
+                .context("unsupported skin graph")?,
+            );
+            stack.clear();
+            continue;
+        }
         if m.kind == "NODES"
             && let Some(angle) = smooth_geometry::decode(file, m.old)
         {
@@ -840,13 +981,31 @@ fn run_stack<'a>(
             current = Some(mesh);
             continue;
         }
-        if m.kind == "NODES" && index == 0 && active.peek().is_none() {
+        if m.kind == "NODES" {
+            if !stack.is_empty() {
+                current = Some(evaluate(
+                    current.as_ref().unwrap_or(source),
+                    &stack,
+                    remaining,
+                )?);
+                stack.clear();
+            }
+            let mesh = current.as_ref().unwrap_or(source);
             if let Some(generated) =
-                surface_geometry::evaluate(file, object, m.old, source, remaining)
+                surface_geometry::evaluate(file, object, m.old, mesh, remaining)
             {
                 current = Some(generated);
                 continue;
             }
+            if let Some(generated) = nodes_geometry::evaluate(file, object, m.old, mesh, remaining)
+            {
+                current = Some(generated?);
+                continue;
+            }
+            ensure!(
+                index == 0 && active.peek().is_none(),
+                "unsupported geometry nodes stack"
+            );
             let (mut generated, material) = node_curve::evaluate(file, m.old, remaining)
                 .context("unsupported geometry nodes")?;
             let slot = object
@@ -857,6 +1016,17 @@ fn run_stack<'a>(
             generated.material_indices = vec![slot as i32; generated.face_count()];
             current = Some(generated);
             continue;
+        }
+        if matches!(m.kind.as_str(), "SUBSURF" | "SOLIDIFY")
+            && !stack.is_empty()
+            && stack.iter().all(|s| matches!(s, Step::Reflection(..)))
+        {
+            current = Some(evaluate(
+                current.as_ref().unwrap_or(source),
+                &stack,
+                remaining,
+            )?);
+            stack.clear();
         }
         let mesh = current.as_ref().unwrap_or(source);
         if m.kind == "TRIANGULATE" {
@@ -943,6 +1113,7 @@ fn run_stack<'a>(
                 && (raw.float("profile") != 0.5
                     || raw.int("flags") & (1 << 13) != 0
                     || raw.int("lim_flags") == 16
+                    || raw.int("mat") >= 0
                     || raw.int("miter_outer") != 0)
             {
                 ensure!(
@@ -985,6 +1156,8 @@ fn run_stack<'a>(
                     angle,
                     weights,
                     outer_arc: raw.int("miter_outer") == 2,
+                    material: (raw.int("mat") >= 0 && !slots.is_empty())
+                        .then(|| raw.int("mat").min(slots.len() as i64 - 1) as i32),
                 });
                 if active.peek().is_some() {
                     current = Some(evaluate(
@@ -1018,7 +1191,10 @@ fn run_stack<'a>(
                 // A following Mirror compacts the source and copy in
                 // vertex-index order. Establish Blender's coarse-edge
                 // and face-grid order before it builds those maps.
-                if stack.len() == 1 && active.peek().is_some_and(|(_, next)| next.kind == "MIRROR")
+                if stack.len() == 1
+                    && active.peek().is_some_and(|(_, next)| {
+                        matches!(next.kind.as_str(), "MIRROR" | "SOLIDIFY" | "DISPLACE")
+                    })
                 {
                     current = Some(evaluate(mesh, &stack, remaining)?);
                     stack.clear();
@@ -1068,23 +1244,42 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
             options,
             angle: Some(angle),
             weights: None,
-            ..
+            material,
+            outer_arc,
         },
     ] = stack
         && mesh.corner_verts.len().saturating_mul(16) <= (*remaining).min(MAX_CORNERS)
-        && let Some(grid) =
-            grid_bevel::apply_with_options(mesh, op.width, op.segments as usize, *angle, options)
     {
-        charge(remaining, mesh.corner_verts.len() * 16)?;
-        return Ok(grid);
+        if let Some(mut grid) =
+            grid_bevel::apply_with_options(mesh, op.width, op.segments as usize, *angle, options)
+        {
+            charge(remaining, mesh.corner_verts.len() * 16)?;
+            if let Some(slot) = material {
+                grid.material_indices[mesh.face_count()..].fill(*slot);
+            }
+            arc_geometry::restore_sharp(mesh, &mut grid, 0..mesh.corner_verts.len())
+                .context("invalid bevel edges")?;
+            return Ok(grid);
+        }
+        if *outer_arc
+            && op.segments == 3
+            && mesh.corner_verts.len().saturating_mul(24) <= (*remaining).min(MAX_CORNERS)
+        {
+            charge(remaining, mesh.corner_verts.len() * 24)?;
+            return arc_geometry::apply(mesh, op.width, *angle, options, *material)
+                .context("unsupported outer arc fan");
+        }
     }
     if let [Step::Geometry(Modifier::Bevel(bevel), Some(angle))] = stack
         && bevel.mode == ba_geonodes_gpu::BevelMode::Edges
         && (2..=3).contains(&bevel.segments)
         && mesh.corner_verts.len().saturating_mul(16) <= (*remaining).min(MAX_CORNERS)
-        && let Some(grid) = grid_bevel::apply(mesh, bevel.width, bevel.segments as usize, *angle)
+        && let Some(mut grid) =
+            grid_bevel::apply(mesh, bevel.width, bevel.segments as usize, *angle)
     {
         charge(remaining, mesh.corner_verts.len() * 16)?;
+        arc_geometry::restore_sharp(mesh, &mut grid, 0..mesh.corner_verts.len())
+            .context("invalid bevel edges")?;
         return Ok(grid);
     }
     let mut evaluated = polygon_mesh(mesh, stack, remaining)?;
@@ -1272,3 +1467,7 @@ mod pbt_parity_track6a;
 #[cfg(all(test, feature = "standalone-mbt"))]
 #[path = "../../../../tear/tests/pbt_parity_track7a.rs"]
 mod pbt_parity_track7a;
+
+#[cfg(all(test, feature = "standalone-mbt"))]
+#[path = "../../../../tear/tests/pbt_parity_track8a.rs"]
+mod pbt_parity_track8a;

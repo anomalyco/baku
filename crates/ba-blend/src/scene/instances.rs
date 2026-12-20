@@ -6,13 +6,17 @@
 //! the same collection tree appears once. Collection `instance_offset` is applied
 //! in the Empty's local space before the Empty's world transform. Nested Empties
 //! compose their collection transform with the enclosing collection transform.
+//! Collection members stored in linked libraries are resolved through the same
+//! SDNA address/override graph as other linked IDs.
 //!
 //! This is an opt-in view over authored records: the direct `Blend::objects()`
 //! iterator still returns each authored object once.
 
 use super::{Mat4, Object, Visibility, mat4_identity, mat4_mul};
+use crate::linked::LinkedGraph;
 use crate::{Blend, Error, Result, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// Collection flags from `Collection.flag`.
 pub const COLLECTION_HIDE_VIEWPORT: i64 = 1 << 0;
@@ -103,8 +107,12 @@ pub struct Instance {
     /// Stable address path: each Empty/collection step followed by the object address.
     /// Distinct instances of one source object have distinct paths.
     pub path: Vec<u64>,
+    /// File ordinal for each entry in path. Addresses are only unique within one file.
+    pub path_files: Vec<usize>,
     /// Visibility after combining the source object, collection flags and enclosing Empties.
     pub visibility: Visibility,
+    /// Index of the linked blend file that defines the source object (0 = root).
+    pub file: usize,
 }
 
 impl Instance {
@@ -122,8 +130,57 @@ fn translate_neg(offset: [f32; 3]) -> Mat4 {
     m
 }
 
+/// File-backed collection view. The root stays borrowed; linked files
+/// reuse the same confined loader and decompression budget as rig imports.
+pub struct LinkedFiles<'a> {
+    root: &'a Blend<'a>,
+    libraries: Option<(LinkedGraph, Vec<Blend<'a>>)>,
+}
+
+impl<'a> LinkedFiles<'a> {
+    /// Borrow a document by its graph ordinal.
+    pub fn blend(&self, index: usize) -> Option<&Blend<'a>> {
+        if index == 0 {
+            Some(self.root)
+        } else {
+            self.libraries.as_ref()?.1.get(index)
+        }
+    }
+
+    /// Only ID placeholders cross a file boundary. Keep a local library
+    /// override's own evaluated properties and mesh bindings.
+    pub fn resolve(&self, file: usize, old: u64) -> Option<(usize, u64)> {
+        if old == 0 {
+            return None;
+        }
+        if self.blend(file)?.get(old)?.ty() != "ID" {
+            return Some((file, old));
+        }
+        let loc = self
+            .libraries
+            .as_ref()?
+            .0
+            .id(file, old)?
+            .original
+            .as_ref()?;
+        Some((loc.file, loc.old))
+    }
+
+    /// Resolve nested collection instances over this root and its linked files.
+    pub fn collection_instances_with(
+        &self,
+        objects: &[Object],
+        roots: &HashSet<u64>,
+        mode: InstanceMode,
+        limits: InstanceLimits,
+    ) -> Result<Vec<Instance>> {
+        resolve_all(self, objects, roots, mode, limits)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Member {
+    file: usize,
     old: u64,
     hidden_render: bool,
     hidden_viewport: bool,
@@ -139,35 +196,38 @@ impl Member {
     }
 }
 
-struct CollectionReader<'a> {
-    blend: &'a Blend<'a>,
+struct CollectionReader<'a, 'r> {
+    files: &'r LinkedFiles<'a>,
     budget: usize,
     /// Object addresses in Blender's collection object-cache order.
     order: Vec<Member>,
-    index: HashMap<u64, usize>,
-    path: HashSet<u64>,
+    index: HashMap<(usize, u64), usize>,
+    path: HashSet<(usize, u64)>,
 }
 
-impl<'a> CollectionReader<'a> {
+impl<'a, 'r> CollectionReader<'a, 'r> {
     fn visit(
         &mut self,
+        file: usize,
         old: u64,
         hidden_render: bool,
         hidden_viewport: bool,
         hidden_select: bool,
     ) -> Result<()> {
+        let key = (file, old);
         if self.path.len() >= 64 {
             return Err(Error::Invalid("collection nesting limit"));
         }
-        if old == 0 || !self.path.insert(old) {
+        if old == 0 || !self.path.insert(key) {
             return Ok(());
         }
-        let blend = self.blend;
-        let Some(collection) = blend
-            .get(old)
+        let files = self.files;
+        let Some(collection) = files
+            .blend(file)
+            .and_then(|blend| blend.get(old))
             .filter(|v| matches!(v.ty(), "Collection" | "Group"))
         else {
-            self.path.remove(&old);
+            self.path.remove(&key);
             return Ok(());
         };
         let flag = collection.int("flag");
@@ -184,12 +244,16 @@ impl<'a> CollectionReader<'a> {
             if object == 0 {
                 continue;
             }
-            if let Some(&index) = self.index.get(&object) {
+            let Some(resolved) = files.resolve(file, object) else {
+                continue;
+            };
+            if let Some(&index) = self.index.get(&resolved) {
                 self.order[index].merge(hidden_render, hidden_viewport, hidden_select);
             } else {
-                self.index.insert(object, self.order.len());
+                self.index.insert(resolved, self.order.len());
                 self.order.push(Member {
-                    old: object,
+                    file: resolved.0,
+                    old: resolved.1,
                     hidden_render,
                     hidden_viewport,
                     hidden_select,
@@ -204,14 +268,22 @@ impl<'a> CollectionReader<'a> {
                 continue;
             }
             let child = link.ptr("collection");
-            if child != 0 {
-                children.push(child);
+            if child != 0
+                && let Some(resolved) = files.resolve(file, child)
+            {
+                children.push(resolved);
             }
         }
-        for child in children {
-            self.visit(child, hidden_render, hidden_viewport, hidden_select)?;
+        for (child_file, child) in children {
+            self.visit(
+                child_file,
+                child,
+                hidden_render,
+                hidden_viewport,
+                hidden_select,
+            )?;
         }
-        self.path.remove(&old);
+        self.path.remove(&key);
         Ok(())
     }
 
@@ -224,16 +296,28 @@ impl<'a> CollectionReader<'a> {
     }
 }
 
-struct Resolver<'a> {
-    blend: &'a Blend<'a>,
-    objects: HashMap<u64, &'a Object>,
+struct Resolver<'a, 'r> {
+    files: &'r LinkedFiles<'a>,
+    objects: HashMap<(usize, u64), Object>,
     mode: InstanceMode,
     limits: InstanceLimits,
     work: usize,
     instances: Vec<Instance>,
 }
 
-impl<'a> Resolver<'a> {
+impl<'a, 'r> Resolver<'a, 'r> {
+    fn object_at(&mut self, file: usize, old: u64) -> Option<Object> {
+        if let Some(object) = self.objects.get(&(file, old)) {
+            return Some(object.clone());
+        }
+        if file == 0 {
+            return None;
+        }
+        let object = self.files.blend(file)?.object(old)?;
+        self.objects.insert((file, old), object.clone());
+        Some(object)
+    }
+
     fn tick_work(&mut self) -> Result<()> {
         self.work = self
             .work
@@ -245,8 +329,10 @@ impl<'a> Resolver<'a> {
     fn push(
         &mut self,
         object: &Object,
+        file: usize,
         matrix: Mat4,
         path: Vec<u64>,
+        path_files: Vec<usize>,
         visibility: Visibility,
     ) -> Result<()> {
         if self.instances.len() >= self.limits.max_instances {
@@ -270,7 +356,9 @@ impl<'a> Resolver<'a> {
             object,
             matrix,
             path,
+            path_files,
             visibility,
+            file,
         });
         Ok(())
     }
@@ -311,22 +399,26 @@ impl<'a> Resolver<'a> {
     fn expand_empty(
         &mut self,
         empty: &Object,
+        file: usize,
         prefix: &Mat4,
         path: &mut Vec<u64>,
-        stack: &mut Vec<u64>,
+        stack: &mut Vec<(usize, u64)>,
         inherited: Visibility,
-        depth: usize,
     ) -> Result<()> {
-        if !empty.is_collection_instance() || stack.contains(&empty.old) {
+        if !empty.is_collection_instance() || stack.contains(&(file, empty.old)) {
             return Ok(());
         }
-        if depth >= self.limits.max_depth.min(64) {
+        if stack.len() >= self.limits.max_depth.min(64) {
             return Ok(());
         }
-        let collection_old = empty.instance_collection;
-        let Some(collection) = self
-            .blend
-            .get(collection_old)
+        let collection_raw = empty.instance_collection;
+        let files = self.files;
+        let Some((collection_file, collection_old)) = files.resolve(file, collection_raw) else {
+            return Ok(());
+        };
+        let Some(collection) = files
+            .blend(collection_file)
+            .and_then(|blend| blend.get(collection_old))
             .filter(|v| matches!(v.ty(), "Collection" | "Group"))
         else {
             return Ok(());
@@ -338,37 +430,49 @@ impl<'a> Resolver<'a> {
         let space = mat4_mul(&mat4_mul(&offset, &empty.matrix_world), prefix);
 
         let mut reader = CollectionReader {
-            blend: self.blend,
+            files,
             budget: self.work,
             order: Vec::new(),
             index: HashMap::new(),
             path: HashSet::new(),
         };
-        reader.visit(collection_old, false, false, false)?;
+        reader.visit(collection_file, collection_old, false, false, false)?;
         self.work = reader.budget;
 
-        stack.push(empty.old);
+        stack.push((file, empty.old));
         path.push(empty.old);
-        path.push(collection_old);
+        path.push(collection_raw);
         for member in reader.order {
             self.tick_work()?;
-            let Some(&source) = self.objects.get(&member.old) else {
+            let Some(source) = self.object_at(member.file, member.old) else {
                 continue;
             };
-            if !self.visible(member, source) {
+            if !self.visible(member, &source) {
                 continue;
             }
             // Blender's collection dupli skips the instancing Empty itself.
-            if source.old == empty.old {
+            if member.file == file && member.old == empty.old {
                 continue;
             }
-            let visibility = self.effective_visibility(source, member, &inherited);
+            let visibility = self.effective_visibility(&source, member, &inherited);
             let matrix = mat4_mul(&source.matrix_world, &space);
             let mut instance_path = path.clone();
             instance_path.push(source.old);
-            self.push(source, matrix, instance_path, visibility)?;
+            let path_files = stack
+                .iter()
+                .flat_map(|&(f, _)| [f, f])
+                .chain(std::iter::once(member.file))
+                .collect();
+            self.push(
+                &source,
+                member.file,
+                matrix,
+                instance_path,
+                path_files,
+                visibility,
+            )?;
             if source.is_collection_instance() {
-                self.expand_empty(source, &space, path, stack, visibility, depth + 1)?;
+                self.expand_empty(&source, member.file, &space, path, stack, visibility)?;
             }
         }
         path.truncate(path.len().saturating_sub(2));
@@ -377,7 +481,68 @@ impl<'a> Resolver<'a> {
     }
 }
 
+fn resolve_all(
+    files: &LinkedFiles<'_>,
+    objects: &[Object],
+    roots: &HashSet<u64>,
+    mode: InstanceMode,
+    limits: InstanceLimits,
+) -> Result<Vec<Instance>> {
+    let mut resolver = Resolver {
+        files,
+        objects: objects
+            .iter()
+            .map(|object| ((0usize, object.old), object.clone()))
+            .collect(),
+        mode,
+        limits,
+        work: limits.max_work,
+        instances: Vec::new(),
+    };
+    let mut path = Vec::new();
+    let mut stack = Vec::new();
+    let root_objects: Vec<(u64, Visibility, bool)> = objects
+        .iter()
+        .filter(|object| roots.contains(&object.old) && object.is_collection_instance())
+        .map(|object| {
+            let hidden = match mode {
+                InstanceMode::Render => object.hide_render,
+                InstanceMode::Viewport => object.hide_viewport,
+            };
+            (object.old, object.visibility, hidden)
+        })
+        .collect();
+    for (old, visibility, hidden) in root_objects {
+        if hidden {
+            continue;
+        }
+        let Some(object) = resolver.object_at(0, old) else {
+            continue;
+        };
+        resolver.expand_empty(
+            &object,
+            0,
+            &mat4_identity(),
+            &mut path,
+            &mut stack,
+            visibility,
+        )?;
+    }
+    Ok(resolver.instances)
+}
+
 impl<'a> Blend<'a> {
+    /// Expand linked collection IDs relative to this document's location.
+    pub fn open_linked_files(&self, location: &Path) -> LinkedFiles<'_> {
+        LinkedFiles {
+            root: self,
+            libraries: self
+                .libraries()
+                .next()
+                .and_then(|_| crate::library::resolve_file_libraries(self, location)),
+        }
+    }
+
     /// Iterate typed collections (`GR` IDs) in file order.
     pub fn collections(&self) -> impl Iterator<Item = Collection> + '_ {
         self.ids("GR").map(Collection::from_value)
@@ -411,36 +576,15 @@ impl<'a> Blend<'a> {
         mode: InstanceMode,
         limits: InstanceLimits,
     ) -> Result<Vec<Instance>> {
-        let mut resolver = Resolver {
-            blend: self,
-            objects: objects.iter().map(|o| (o.old, o)).collect(),
+        resolve_all(
+            &LinkedFiles {
+                root: self,
+                libraries: None,
+            },
+            objects,
+            roots,
             mode,
             limits,
-            work: limits.max_work,
-            instances: Vec::new(),
-        };
-        let mut path = Vec::new();
-        let mut stack = Vec::new();
-        for object in objects {
-            if !roots.contains(&object.old) || !object.is_collection_instance() {
-                continue;
-            }
-            let hidden = match mode {
-                InstanceMode::Render => object.hide_render,
-                InstanceMode::Viewport => object.hide_viewport,
-            };
-            if hidden {
-                continue;
-            }
-            resolver.expand_empty(
-                object,
-                &mat4_identity(),
-                &mut path,
-                &mut stack,
-                object.visibility,
-                0,
-            )?;
-        }
-        Ok(resolver.instances)
+        )
     }
 }

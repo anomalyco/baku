@@ -1,10 +1,667 @@
 //! Circular edge profiles on rectangular grids. A subdivision along a
 //! crease has a single profile shared by both strips, not a pair of caps.
 //! Build that profile from the incident edges (never by spatial welding).
-use ba_blend::mesh::Mesh;
-use glam::{Vec2, Vec3};
-
 use super::selective_bevel::bevel_geometry::{BevelGeometryOptions, BevelProfile};
+use ba_blend::mesh::{Mesh, MeshDomain};
+use glam::{DVec3, Vec2, Vec3};
+use std::collections::HashMap;
+
+fn uv_layers(src: &Mesh, corners: usize) -> Vec<usize> {
+    src.uv_maps
+        .iter()
+        .enumerate()
+        .filter(|(_, layer)| layer.domain == MeshDomain::Corner && layer.values.len() == corners)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn layer_value(src: &Mesh, layer: usize, active: bool, i: usize) -> [f32; 2] {
+    if active {
+        src.uvs[i]
+    } else {
+        src.uv_maps[layer].values[i]
+    }
+}
+
+fn contig_across(src: &Mesh, layers: &[usize], active: bool, a: Side, b: Side) -> bool {
+    if !active && layers.is_empty() {
+        return true;
+    }
+    let check = |layer: usize| {
+        let p = layer_value(src, layer, active, a.start);
+        let q = layer_value(src, layer, active, b.end);
+        if p[0].to_bits() != q[0].to_bits() || p[1].to_bits() != q[1].to_bits() {
+            return false;
+        }
+        let p = layer_value(src, layer, active, a.end);
+        let q = layer_value(src, layer, active, b.start);
+        p[0].to_bits() == q[0].to_bits() && p[1].to_bits() == q[1].to_bits()
+    };
+    if active {
+        check(0)
+    } else {
+        layers.iter().all(|&layer| check(layer))
+    }
+}
+
+fn face_pts(src: &Mesh, face: usize) -> Option<[DVec3; 4]> {
+    let start = face.checked_mul(4)?;
+    let mut pts = [DVec3::ZERO; 4];
+    for (k, p) in pts.iter_mut().enumerate() {
+        let v = *src.corner_verts.get(start + k)?;
+        let pos = src.positions.get(usize::try_from(v).ok()?)?;
+        *p = DVec3::new(pos[0] as f64, pos[1] as f64, pos[2] as f64);
+    }
+    Some(pts)
+}
+
+fn face_center_bounds(pts: &[DVec3; 4]) -> [f64; 3] {
+    let mut lo = pts[0];
+    let mut hi = pts[0];
+    for &p in &pts[1..] {
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    ((lo + hi) * 0.5).to_array()
+}
+
+fn mean_value_weights(pts: &[[f64; 2]; 4], co: [f64; 2]) -> [f64; 4] {
+    let mut maxv = 0.0_f64;
+    for p in pts {
+        maxv = maxv.max((p[0] - co[0]).abs()).max((p[1] - co[1]).abs());
+    }
+    let eps = 16.0 * f64::from(f32::EPSILON) * maxv;
+    let eps_sq = eps * eps;
+    let dv = |i: usize| [pts[i][0] - co[0], pts[i][1] - co[1]];
+    let len = |d: [f64; 2]| (d[0] * d[0] + d[1] * d[1]).sqrt();
+    let ht = |dc: [f64; 2], dn: [f64; 2]| {
+        let area = dc[0] * dn[1] - dc[1] * dn[0];
+        if area != 0.0 {
+            let dot = dc[0] * dn[0] + dc[1] * dn[1];
+            let r = (len(dc) * len(dn) - dot) / area;
+            if r.is_finite() {
+                return r;
+            }
+        }
+        0.0
+    };
+    let mut w = [0.0_f64; 4];
+    let mut ic = 3usize;
+    let mut inext = 0usize;
+    let mut dcurr = dv(2);
+    let mut dnext = dv(3);
+    let mut ht_prev = ht(dcurr, dnext);
+    let mut flag = 0u8;
+    while inext < 4 {
+        if len(dnext) < eps {
+            flag = 1;
+            break;
+        }
+        let a = pts[ic];
+        let b = pts[inext];
+        let ab = [b[0] - a[0], b[1] - a[1]];
+        let ap = [co[0] - a[0], co[1] - a[1]];
+        let ab2 = ab[0] * ab[0] + ab[1] * ab[1];
+        let t = if ab2 > 0.0 {
+            ((ap[0] * ab[0] + ap[1] * ab[1]) / ab2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dx = co[0] - (a[0] + ab[0] * t);
+        let dy = co[1] - (a[1] + ab[1] * t);
+        if dx * dx + dy * dy < eps_sq {
+            flag = 2;
+            break;
+        }
+        dcurr = dnext;
+        dnext = dv(inext);
+        let h = ht(dcurr, dnext);
+        let l = len(dcurr);
+        w[ic] = if l == 0.0 { 0.0 } else { (ht_prev + h) / l };
+        ic = inext;
+        inext += 1;
+        ht_prev = h;
+    }
+    if flag != 0 {
+        w = [0.0; 4];
+        if flag & 1 != 0 {
+            w[ic] = 1.0;
+        } else {
+            let a = pts[ic];
+            let b = pts[inext % 4];
+            let ab = [b[0] - a[0], b[1] - a[1]];
+            let ap = [co[0] - a[0], co[1] - a[1]];
+            let ab2 = ab[0] * ab[0] + ab[1] * ab[1];
+            let fac = if ab2 > 0.0 {
+                ((ap[0] * ab[0] + ap[1] * ab[1]) / ab2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            w[ic] = 1.0 - fac;
+            w[inext % 4] = fac;
+        }
+    } else {
+        let tot: f64 = w.iter().sum();
+        if tot != 0.0 {
+            for x in &mut w {
+                *x /= tot;
+            }
+        }
+    }
+    w
+}
+
+fn interp_uv(
+    src: &Mesh,
+    active: bool,
+    layer: usize,
+    face: usize,
+    co: DVec3,
+    snap: Option<(usize, usize)>,
+) -> Option<[f32; 2]> {
+    let mut co = co;
+    if let Some((a, b)) = snap {
+        let pa = src.positions.get(a)?;
+        let pb = src.positions.get(b)?;
+        let a = DVec3::new(pa[0] as f64, pa[1] as f64, pa[2] as f64);
+        let b = DVec3::new(pb[0] as f64, pb[1] as f64, pb[2] as f64);
+        let ab = b - a;
+        let ab2 = ab.length_squared();
+        let t = if ab2 > 0.0 {
+            ((co - a).dot(ab) / ab2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        co = a + ab * t;
+    }
+    let pts = face_pts(src, face)?;
+    let normal = (pts[1] - pts[0])
+        .cross(pts[2] - pts[0])
+        .try_normalize()
+        .unwrap_or(DVec3::Z);
+    let a = if normal.x.abs() < 0.9 {
+        DVec3::X
+    } else {
+        DVec3::Y
+    };
+    let u = normal.cross(a).try_normalize()?;
+    let v = normal.cross(u);
+    let mut pts2 = [[0.0_f64; 2]; 4];
+    for (i, p) in pts.iter().enumerate() {
+        pts2[i] = [p.dot(u), p.dot(v)];
+    }
+    let co2 = [co.dot(u), co.dot(v)];
+    let w = mean_value_weights(&pts2, co2);
+    let start = face * 4;
+    let mut out = [0.0_f64; 2];
+    for (k, weight) in w.into_iter().enumerate() {
+        let uv = layer_value(src, layer, active, start + k);
+        out[0] += weight * uv[0] as f64;
+        out[1] += weight * uv[1] as f64;
+    }
+    Some([out[0] as f32, out[1] as f32])
+}
+
+fn swap_components(comp: &mut [usize], a: usize, b: usize) {
+    if a == b {
+        return;
+    }
+    for c in comp.iter_mut() {
+        if *c == a {
+            *c = b;
+        } else if *c == b {
+            *c = a;
+        }
+    }
+}
+
+fn face_graph(
+    src: &Mesh,
+    sides: &[[Option<Side>; 2]],
+    layers: &[usize],
+    active: bool,
+) -> (Vec<usize>, Vec<bool>) {
+    let faces = src.face_count();
+    let mut seam = vec![false; sides.len()];
+    let mut adj = vec![Vec::new(); faces];
+    for (eid, pair) in sides.iter().enumerate() {
+        let [Some(a), Some(b)] = *pair else {
+            seam[eid] = true;
+            continue;
+        };
+        let ok = contig_across(src, layers, active, a, b);
+        seam[eid] = !ok;
+        if ok {
+            adj[a.face].push(b.face);
+            adj[b.face].push(a.face);
+        }
+    }
+    let mut comp = vec![usize::MAX; faces];
+    let mut count = 0usize;
+    let mut stack = Vec::new();
+    for f in 0..faces {
+        if comp[f] != usize::MAX {
+            continue;
+        }
+        let id = count;
+        count += 1;
+        stack.push(f);
+        while let Some(x) = stack.pop() {
+            if comp[x] != usize::MAX {
+                continue;
+            }
+            comp[x] = id;
+            for &y in &adj[x] {
+                if comp[y] == usize::MAX {
+                    stack.push(y);
+                }
+            }
+        }
+    }
+    if count > 1 {
+        let mut centers = vec![[0.0_f64; 3]; faces];
+        let mut top = 0usize;
+        let mut bot = 0usize;
+        let mut top_z = f64::NEG_INFINITY;
+        let mut bot_z = f64::INFINITY;
+        for (f, c) in centers.iter_mut().enumerate() {
+            if let Some(pts) = face_pts(src, f) {
+                *c = face_center_bounds(&pts);
+            }
+            if c[2] > top_z {
+                top_z = c[2];
+                top = f;
+            }
+            if c[2] < bot_z {
+                bot_z = c[2];
+                bot = f;
+            }
+        }
+        let tc = comp[top];
+        let mut bc = comp[bot];
+        let c0 = comp[0];
+        swap_components(&mut comp, c0, tc);
+        if bc != tc {
+            if bc == 0 {
+                bc = tc;
+            }
+            let c1 = comp[1];
+            swap_components(&mut comp, c1, bc);
+        }
+    }
+    (comp, seam)
+}
+
+fn choose_rep(
+    faces: &[usize],
+    comp: &[usize],
+    centers: &[[f64; 3]],
+    materials: &[i32],
+) -> Option<usize> {
+    // Compare components, slots, then Z/X/Y centroid coordinates.
+    let rank = |f: usize| {
+        let [x, y, z] = centers.get(f).copied().unwrap_or_default();
+        (
+            comp.get(f).copied().unwrap_or(0),
+            materials.get(f).copied().unwrap_or(0),
+            z,
+            x,
+            y,
+        )
+    };
+    faces.iter().copied().min_by(|&a, &b| {
+        rank(a)
+            .partial_cmp(&rank(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
+
+fn base_corner_of(src: &Mesh, face: usize, v: usize) -> Option<usize> {
+    let start = face.checked_mul(4)?;
+    for k in 0..4 {
+        let cv = *src.corner_verts.get(start + k)?;
+        if usize::try_from(cv).ok()? == v {
+            return Some(start + k);
+        }
+    }
+    None
+}
+
+fn pair_edge_id(
+    v: usize,
+    f1: usize,
+    f2: usize,
+    sides: &[[Option<Side>; 2]],
+    incident: &[Vec<usize>],
+) -> Option<usize> {
+    for &eid in incident.get(v)? {
+        if let [Some(a), Some(b)] = *sides.get(eid)?
+            && ((a.face == f1 && b.face == f2) || (a.face == f2 && b.face == f1))
+        {
+            return Some(eid);
+        }
+    }
+    None
+}
+
+fn grid_uvs(
+    src: &Mesh,
+    out: &Mesh,
+    sides: &[[Option<Side>; 2]],
+    disks: &[Disk],
+    selected: &[bool],
+    orig_vertex: &[usize],
+    segments: usize,
+) -> Option<Vec<[f32; 2]>> {
+    let corners = src.corner_verts.len();
+    if segments != 3 || corners == 0 || src.uvs.len() != corners {
+        return None;
+    }
+    if src.face_offsets.len() != src.face_count() + 1
+        || src.face_offsets.windows(2).any(|w| w[1] - w[0] != 4)
+        || out.corner_verts.len() != out.face_offsets.last().copied()? as usize
+    {
+        return None;
+    }
+    let layers = uv_layers(src, corners);
+    let active = layers.is_empty();
+    let (comp, edge_seam) = face_graph(src, sides, &layers, active);
+    let face_count = src.face_count();
+    let mut centers = vec![[0.0_f64; 3]; face_count];
+    for (f, c) in centers.iter_mut().enumerate() {
+        *c = face_center_bounds(&face_pts(src, f)?);
+    }
+    let materials = &src.material_indices;
+    let mut incident = vec![Vec::new(); src.positions.len()];
+    for (eid, edge) in src.edges.iter().enumerate() {
+        for &v in edge {
+            if let Ok(v) = usize::try_from(v)
+                && let Some(list) = incident.get_mut(v)
+            {
+                list.push(eid);
+            }
+        }
+    }
+    let mut corner_bucket = vec![0u32; corners];
+    let mut buckets: Vec<Vec<(u32, [f32; 2])>> = vec![Vec::new(); src.positions.len()];
+    let mut next_bucket = 0u32;
+    for (c, bucket) in corner_bucket.iter_mut().enumerate() {
+        let v = usize::try_from(*src.corner_verts.get(c)?).ok()?;
+        let uv = src.uvs[c];
+        let list = buckets.get_mut(v)?;
+        let mut found = None;
+        for &(id, rep) in list.iter() {
+            if (uv[0] - rep[0]).abs() < 0.0001 && (uv[1] - rep[1]).abs() < 0.0001 {
+                found = Some(id);
+                break;
+            }
+        }
+        let id = if let Some(id) = found {
+            id
+        } else {
+            let id = next_bucket;
+            next_bucket += 1;
+            list.push((id, uv));
+            id
+        };
+        *bucket = id;
+    }
+    let mut pre: Vec<[f32; 2]> = Vec::with_capacity(out.corner_verts.len());
+    let mut keys: Vec<(u32, u32)> = Vec::with_capacity(out.corner_verts.len());
+    let mut cursor = 0usize;
+    {
+        let mut add_loop = |face: &[i32],
+                            li: usize,
+                            src_face: usize,
+                            att_face: usize,
+                            snap: Option<(usize, usize)>|
+         -> Option<()> {
+            let vid = usize::try_from(*face.get(li)?).ok()?;
+            let ov = *orig_vertex.get(vid)?;
+            let p = *out.positions.get(vid)?;
+            let uv = interp_uv(
+                src,
+                true,
+                0,
+                src_face,
+                DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64),
+                snap,
+            )?;
+            let base = base_corner_of(src, att_face, ov)?;
+            pre.push(uv);
+            keys.push((vid as u32, *corner_bucket.get(base)?));
+            Some(())
+        };
+        // Original faces are emitted first, in source order.
+        for f in 0..face_count {
+            let face = out.face_verts(cursor)?;
+            if face.len() != 4 {
+                return None;
+            }
+            for li in 0..4 {
+                add_loop(face, li, f, f, None)?;
+            }
+            cursor += 1;
+        }
+        // Bevel strips for every selected edge.
+        for (eid, pair) in sides.iter().enumerate() {
+            if !selected[eid] {
+                continue;
+            }
+            let [Some(a), Some(b)] = *pair else {
+                return None;
+            };
+            let f1 = a.face;
+            let f2 = b.face;
+            let is_seam = *edge_seam.get(eid)?;
+            let edge_pts = Some((
+                usize::try_from(*src.corner_verts.get(a.start)?).ok()?,
+                usize::try_from(*src.corner_verts.get(a.end)?).ok()?,
+            ));
+            let fch = if is_seam {
+                choose_rep(&[f1, f2], &comp, &centers, materials)?
+            } else {
+                f1
+            };
+            let cak = if fch == f1 { 3usize } else { 1usize };
+            for k in 0..segments {
+                let face = out.face_verts(cursor)?;
+                if face.len() != 4 {
+                    return None;
+                }
+                let mut snaps: [Option<(usize, usize)>; 4] = [None; 4];
+                let (srcs, atts): ([usize; 4], [usize; 4]) = if is_seam {
+                    let kb = k + 1;
+                    if kb == 2 {
+                        if fch == f1 {
+                            snaps[2] = edge_pts;
+                            snaps[3] = edge_pts;
+                        } else {
+                            snaps[0] = edge_pts;
+                            snaps[1] = edge_pts;
+                        }
+                        ([fch; 4], [fch; 4])
+                    } else if kb == cak {
+                        let (src, snap_lo, snap_hi) = if kb == 1 {
+                            (f1, 2usize, 3usize)
+                        } else {
+                            (f2, 0usize, 1usize)
+                        };
+                        snaps[snap_lo] = edge_pts;
+                        snaps[snap_hi] = edge_pts;
+                        ([src; 4], [src; 4])
+                    } else {
+                        let src = if kb <= 1 { f1 } else { f2 };
+                        ([src; 4], [src; 4])
+                    }
+                } else if k == 0 {
+                    ([f1; 4], [f1; 4])
+                } else if k == segments - 1 {
+                    ([f2; 4], [f2; 4])
+                } else {
+                    ([f1, f1, f2, f2], [f1; 4])
+                };
+                for li in 0..4 {
+                    add_loop(face, li, srcs[li], atts[li], snaps[li])?;
+                }
+                cursor += 1;
+            }
+        }
+        // Corner patches, in the same order as the geometry pass.
+        for (v, disk) in disks.iter().enumerate() {
+            if disk.offsets.len() != 3 {
+                continue;
+            }
+            let owners = &disk.owners;
+            if owners.len() != 3 {
+                return None;
+            }
+            let reps = [owners[0], owners[1], owners[2]];
+            let mut edge_ok = [false; 3];
+            let mut edge_snaps: [Option<(usize, usize)>; 3] = [None; 3];
+            for i in 0..3 {
+                let f1 = reps[i];
+                let f2 = reps[(i + 1) % 3];
+                if let Some(eid) = pair_edge_id(v, f1, f2, sides, &incident) {
+                    let ok = *edge_seam.get(eid).unwrap_or(&false);
+                    edge_ok[i] = ok;
+                    if ok {
+                        let [a, b] = src.edges.get(eid).copied()?;
+                        edge_snaps[i] = Some((usize::try_from(a).ok()?, usize::try_from(b).ok()?));
+                    }
+                }
+            }
+            let any_seam = edge_ok.iter().any(|&x| x);
+            let mut beats = [false; 3];
+            for i in 0..3 {
+                beats[i] = choose_rep(&[reps[i], reps[(i + 1) % 3]], &comp, &centers, materials)
+                    == Some(reps[i]);
+            }
+            let cfrep = if any_seam {
+                let mut cand = Vec::new();
+                let mut any = None;
+                for i in 0..3 {
+                    let bmf =
+                        choose_rep(&[reps[i], reps[(i + 1) % 3]], &comp, &centers, materials)?;
+                    any.get_or_insert(bmf);
+                    if !cand.contains(&bmf) {
+                        cand.push(bmf);
+                    }
+                }
+                choose_rep(&cand, &comp, &centers, materials).or(any)
+            } else {
+                None
+            };
+            let center_snap = |i: usize| -> Option<(usize, usize)> {
+                let previ = (i + 2) % 3;
+                let nexti = (i + 1) % 3;
+                if beats[previ] && Some(reps[previ]) == cfrep {
+                    return edge_snaps[previ];
+                }
+                if !beats[i] && Some(reps[nexti]) == cfrep {
+                    return edge_snaps[i];
+                }
+                None
+            };
+            for si in 0..3 {
+                let previ = (si + 2) % 3;
+                let nexti = (si + 1) % 3;
+                // Quad adjacent to this boundvert.
+                {
+                    let face = out.face_verts(cursor)?;
+                    if face.len() != 4 {
+                        return None;
+                    }
+                    let mut snaps: [Option<(usize, usize)>; 4] = [None; 4];
+                    if any_seam {
+                        if !beats[si] {
+                            snaps[1] = edge_snaps[si];
+                        }
+                        snaps[2] = center_snap(si);
+                        if beats[previ] {
+                            snaps[3] = edge_snaps[previ];
+                        }
+                    }
+                    for (li, snap) in snaps.into_iter().enumerate() {
+                        add_loop(face, li, reps[si], reps[si], snap)?;
+                    }
+                    cursor += 1;
+                }
+                // Quad between this boundvert and the next.
+                {
+                    let face = out.face_verts(cursor)?;
+                    if face.len() != 4 {
+                        return None;
+                    }
+                    let fi_face = reps[si];
+                    let fnext = reps[nexti];
+                    let e = edge_ok[si];
+                    let (srcs, atts) = if e {
+                        let fc = if beats[si] { fi_face } else { fnext };
+                        ([fc; 4], [fc; 4])
+                    } else {
+                        ([fi_face, fnext, fnext, fi_face], [fi_face; 4])
+                    };
+                    let mut snaps: [Option<(usize, usize)>; 4] = [None; 4];
+                    if any_seam {
+                        if !beats[si] {
+                            snaps[0] = edge_snaps[si];
+                        }
+                        if beats[si] {
+                            snaps[1] = edge_snaps[si];
+                        }
+                        snaps[2] = center_snap(nexti);
+                        snaps[3] = center_snap(si);
+                    }
+                    for li in 0..4 {
+                        add_loop(face, li, srcs[li], atts[li], snaps[li])?;
+                    }
+                    cursor += 1;
+                }
+            }
+            // Center triangle.
+            {
+                let face = out.face_verts(cursor)?;
+                if face.len() != 3 {
+                    return None;
+                }
+                let mut snaps: [Option<(usize, usize)>; 3] = [None; 3];
+                let (srcs, atts) = if any_seam {
+                    let c = cfrep?;
+                    for (i, s) in snaps.iter_mut().enumerate() {
+                        *s = center_snap(i);
+                    }
+                    ([c; 3], [c; 3])
+                } else {
+                    ([reps[0], reps[1], reps[2]], [reps[0]; 3])
+                };
+                for li in 0..3 {
+                    add_loop(face, li, srcs[li], atts[li], snaps[li])?;
+                }
+                cursor += 1;
+            }
+        }
+    }
+    if cursor != out.face_count() || pre.len() != out.corner_verts.len() {
+        return None;
+    }
+    let mut sums: HashMap<(u32, u32), ([f64; 2], u32)> = HashMap::with_capacity(keys.len());
+    for (uv, &key) in pre.iter().zip(keys.iter()) {
+        let entry = sums.entry(key).or_insert(([0.0; 2], 0));
+        entry.0[0] += uv[0] as f64;
+        entry.0[1] += uv[1] as f64;
+        entry.1 += 1;
+    }
+    let mut out_uv = vec![[0.0_f32; 2]; pre.len()];
+    for (i, key) in keys.iter().enumerate() {
+        let (sum, count) = sums.get(key)?;
+        out_uv[i] = [
+            (sum[0] / f64::from(*count)) as f32,
+            (sum[1] / f64::from(*count)) as f32,
+        ];
+    }
+    Some(out_uv)
+}
 
 #[derive(Default)]
 struct Disk {
@@ -181,6 +838,7 @@ pub(super) fn apply_with_options(
         face_offsets: vec![0],
         ..Default::default()
     };
+    let mut out_orig_vertex = Vec::new();
     let mut corner_uv = src.uvs.to_vec();
     let mut delta = vec![Vec3::ZERO; n];
     for (i, d) in delta.iter_mut().enumerate() {
@@ -219,6 +877,7 @@ pub(super) fn apply_with_options(
         if disk.edges.is_empty() {
             disk.first = out.positions.len() as i32;
             out.positions.push(src.positions[i]);
+            out_orig_vertex.push(i);
         }
     }
     for (i, disk) in disks.iter_mut().enumerate() {
@@ -228,7 +887,10 @@ pub(super) fn apply_with_options(
         disk.first = out.positions.len() as i32;
         let p = pos(i);
         let offsets = &mut disk.offsets;
-        let mut add = |delta: Vec3| out.positions.push((p + width * delta).to_array());
+        let mut add = |delta: Vec3| {
+            out.positions.push((p + width * delta).to_array());
+            out_orig_vertex.push(i);
+        };
         match (disk.edges.as_slice(), offsets.len()) {
             ([a, b], 2) if a.dot(*b) > -0.99999 => return None,
             ([_] | [_, _], 2) => {
@@ -410,6 +1072,20 @@ pub(super) fn apply_with_options(
         }
     }
     out.uvs = uv.into();
+    if segments == 3
+        && !src.uvs.is_empty()
+        && let Some(uv) = grid_uvs(
+            src,
+            &out,
+            &sides,
+            &disks,
+            &selected,
+            &out_orig_vertex,
+            segments,
+        )
+    {
+        out.uvs = uv.into();
+    }
     if out.sharp_face.iter().all(|&x| x) {
         // Suppress round-off seams where successive flat strips meet.
         // Blender's glTF exporter identifies normals at four decimal places.

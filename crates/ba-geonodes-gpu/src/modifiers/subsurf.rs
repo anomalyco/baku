@@ -300,20 +300,24 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                     add_contrib(&mut a, v, 1.0);
                 } else {
                     let mut boundary: Vec<u32> = Vec::new();
+                    let mut non_manifold = 0;
                     for &ei in inc_edges {
                         let ed = edges
                             .get(ei as usize)
                             .ok_or_else(|| anyhow!("subsurf: invalid edge"))?;
-                        if ed.face_count == 1 {
+                        // OpenSubdiv treats a non-manifold edge as an
+                        // infinitely sharp crease, just like a boundary.
+                        non_manifold += usize::from(ed.face_count > 2);
+                        if ed.face_count != 2 {
                             boundary.push(if ed.a == v { ed.b } else { ed.a });
                         }
                     }
                     if !boundary.is_empty() {
-                        if boundary.len() == 2 {
+                        if boundary.len() == 2 && non_manifold != 1 {
                             add_contrib(&mut a, v, 6.0 / 8.0);
                             add_contrib(&mut a, boundary[0], 1.0 / 8.0);
                             add_contrib(&mut a, boundary[1], 1.0 / 8.0);
-                        } else if boundary.len() == 1 {
+                        } else if boundary.len() == 1 && non_manifold == 0 {
                             add_contrib(&mut a, v, 3.0 / 4.0);
                             add_contrib(&mut a, boundary[0], 1.0 / 4.0);
                         } else {
