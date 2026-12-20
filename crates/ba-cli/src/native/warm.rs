@@ -22,11 +22,20 @@ struct Endpoint {
     build: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct CameraMeta {
+    pub name: String,
+    pub source: String,
+    pub auto_selected: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Job {
     blend: PathBuf,
     command: String,
     params: Value,
+    #[serde(default)]
+    camera: Option<CameraMeta>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,10 +124,16 @@ pub(super) fn run(
     blend: &Path,
     cmd: &str,
     mut params: Value,
+    camera: Option<CameraMeta>,
 ) -> Result<Value> {
     for key in ["path", "out_dir"] {
         if let Some(path) = params[key].as_str() {
-            params[key] = serde_json::to_value(std::path::absolute(path)?)?;
+            let dir_hint = key == "path" && (path.ends_with('/') || path.ends_with('\\'));
+            let mut abs = std::path::absolute(path)?.into_os_string();
+            if dir_hint {
+                abs.push(std::path::MAIN_SEPARATOR_STR);
+            }
+            params[key] = serde_json::to_value(PathBuf::from(abs))?;
         }
     }
     let mut stream = match connect(dir, Some(binary)) {
@@ -129,6 +144,7 @@ pub(super) fn run(
         blend: blend.to_owned(),
         command: cmd.to_owned(),
         params,
+        camera,
     };
     write_frame(&mut stream, &Some(job))?;
     // Never resubmit a sent job: output may already have been installed.
@@ -187,7 +203,13 @@ pub(crate) fn serve(binary: &Path) -> Result<()> {
             }
             Ok(None) | Err(_) => continue,
         };
-        let reply = match renderer.run(binary, &job.blend, &job.command, &job.params) {
+        let reply = match renderer.run(
+            binary,
+            &job.blend,
+            &job.command,
+            &job.params,
+            job.camera.as_ref(),
+        ) {
             Ok(v) => Reply::Completed(v),
             Err(e) => match e.downcast_ref::<FallbackRequired>() {
                 Some(f) => Reply::Unsupported(f.reason.clone()),

@@ -189,17 +189,27 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                     }
                 }
             }
-            let blend = document::checkpoint(dir, false)?;
+            let blend = document::checkpoint(dir)?;
             ba_core::lint::lint(&blend, p)
         }
-        "render.frame" | "render.sequence" | "bake" => {
+        "bake" => {
             let binary = worker()?.ok_or_else(|| fallback("ba-cycles-worker is not installed"))?;
-            let blend = document::checkpoint(dir, cmd != "bake")?;
-            if cmd == "bake" {
-                ba_core::lightmap::bake(&binary, &blend, p)
-            } else {
-                warm::run(dir, &binary, &blend, cmd, document::render_params(dir, p)?)
+            let blend = document::checkpoint(dir)?;
+            ba_core::lightmap::bake(&binary, &blend, p)
+        }
+        "render.frame" | "render.sequence" => {
+            let binary = worker()?.ok_or_else(|| fallback("ba-cycles-worker is not installed"))?;
+            let (blend, params, camera) = document::render_job(dir, cmd, p)?;
+            let mut value = warm::run(dir, &binary, &blend, cmd, params, camera)?;
+            if cmd == "render.sequence"
+                && p["detail"] != true
+                && let Some(more) = value.get_mut("more")
+            {
+                let mut detail_params = p.clone();
+                detail_params["detail"] = json!(true);
+                more["params"] = detail_params;
             }
+            Ok(value)
         }
         "script.run" => script::run(dir, p),
         _ => ba_native_script::execute(dir, cmd, p),
@@ -263,7 +273,7 @@ fn handoff(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
         "--no-start prevents starting ba-daemon for this handoff"
     );
     let name = g.session_name();
-    let checkpoint = document::checkpoint(dir, false)?;
+    let checkpoint = document::checkpoint(dir)?;
     let mut state = document::selection(dir)?;
     // Use the original clean save only when it is byte-for-byte the
     // checkpoint. Otherwise retain the private copy for the life of the

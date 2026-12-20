@@ -29,20 +29,93 @@ pub(super) fn raw(dir: &Path) -> Result<TempPath> {
     Ok(target)
 }
 
-pub(super) fn checkpoint(dir: &Path, render: bool) -> Result<TempPath> {
+pub(super) fn checkpoint(dir: &Path) -> Result<TempPath> {
     let tmp = raw(dir)?;
     let state = selection(dir)?;
-    if render
-        && state["placeholders"]
-            .as_array()
-            .is_some_and(|v| v.iter().any(|s| s == "Camera"))
-    {
-        return Err(fallback("render requires an authored camera"));
-    }
     let mut settings = state["settings"].clone();
     settings["placeholders"] = state["placeholders"].clone();
     fs::write(&tmp, blend_bridge::studio_bytes(&tmp, &settings, false)?)?;
     Ok(tmp)
+}
+
+pub(super) fn render_job(
+    dir: &Path,
+    cmd: &str,
+    p: &Value,
+) -> Result<(TempPath, Value, Option<super::warm::CameraMeta>)> {
+    let tmp = raw(dir)?;
+    let state = selection(dir)?;
+    if state["placeholders"]
+        .as_array()
+        .is_some_and(|v| v.iter().any(|s| s == "Camera"))
+    {
+        return Err(fallback("render requires an authored camera"));
+    }
+    if p["engine"].is_null()
+        && state["engine"]
+            .as_str()
+            .is_some_and(|engine| engine != "CYCLES")
+    {
+        return Err(fallback(format!(
+            "{cmd} engine {} requires ba-daemon",
+            state["engine"]
+        )));
+    }
+    let mut settings = state["settings"].clone();
+    settings["placeholders"] = state["placeholders"].clone();
+    fs::write(&tmp, blend_bridge::studio_bytes(&tmp, &settings, false)?)?;
+    let mut params = p.clone();
+    let render = &state["render"];
+    for key in ["width", "height"] {
+        if params[key].is_null() {
+            if settings[key].as_i64().is_some_and(|n| n > 0) {
+                params[key] = settings[key].clone();
+            } else if render[key].as_i64().is_some_and(|n| n > 0) {
+                params[key] = render[key].clone();
+            }
+        }
+    }
+    if params["samples"].is_null() && settings["samples"].as_i64().is_some_and(|n| n > 0) {
+        params["samples"] = settings["samples"].clone();
+    }
+    if params["percentage"].is_null() {
+        let override_size =
+            cmd == "render.frame" && (!p["width"].is_null() || !p["height"].is_null());
+        if override_size {
+            params["percentage"] = json!(100);
+        } else if render["percentage"].as_i64().is_some_and(|n| n > 0) {
+            params["percentage"] = render["percentage"].clone();
+        }
+    }
+    if cmd == "render.frame" {
+        if params["frame"].is_null() && !render["frame"].is_null() {
+            params["frame"] = render["frame"].clone();
+        }
+    } else {
+        for key in ["frame_start", "frame_end"] {
+            if params[key].is_null() && !render[key].is_null() {
+                params[key] = render[key].clone();
+            }
+        }
+    }
+    let camera = if let Some(name) = state["camera"].as_str() {
+        Some(super::warm::CameraMeta {
+            name: name.to_owned(),
+            source: "scene".into(),
+            auto_selected: false,
+        })
+    } else {
+        state["cameras"]
+            .as_array()
+            .and_then(|list| list.first())
+            .and_then(Value::as_str)
+            .map(|name| super::warm::CameraMeta {
+                name: name.to_owned(),
+                source: "override".into(),
+                auto_selected: true,
+            })
+    };
+    Ok((tmp, params, camera))
 }
 
 pub(super) fn open(dir: &Path, p: &Value) -> Result<Value> {
@@ -159,17 +232,6 @@ pub(super) fn settings(dir: &Path) -> Result<Value> {
     }
 }
 
-pub(super) fn render_params(dir: &Path, p: &Value) -> Result<Value> {
-    let mut params = p.clone();
-    let settings = settings(dir)?;
-    for key in ["width", "height", "samples"] {
-        if params[key].is_null() && !settings[key].is_null() {
-            params[key] = settings[key].clone();
-        }
-    }
-    Ok(params)
-}
-
 pub(super) fn selection(dir: &Path) -> Result<Value> {
     let info = execute(
         dir,
@@ -177,6 +239,10 @@ pub(super) fn selection(dir: &Path) -> Result<Value> {
         &json!({"code":r#"
         return {active:C.active_object?.name ?? null,
                 camera:C.scene.camera?.name ?? null,
+                cameras:Array.from(C.scene.objects).filter(o=>o.type==="CAMERA").map(o=>o.name).sort(),
+                render:{width:C.scene.render.resolution_x,height:C.scene.render.resolution_y,
+                        percentage:C.scene.render.resolution_percentage,
+                        frame:C.scene.frame_current,frame_start:C.scene.frame_start,frame_end:C.scene.frame_end},
                 engine:C.scene.render.engine,
                 cycles:{samples:C.scene.cycles.samples,device:C.scene.cycles.device,
                         use_denoising:C.scene.cycles.use_denoising,max_bounces:C.scene.cycles.max_bounces},
