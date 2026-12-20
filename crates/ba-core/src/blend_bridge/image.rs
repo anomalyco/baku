@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use ba_blend::Blend;
 use ba_scene_graph::{AssetIndex, H, wire};
+#[cfg(test)]
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use std::{
     borrow::Cow,
@@ -13,8 +14,8 @@ const MAX_IMAGE: usize = 64 << 20;
 const MAX_IMAGE_DIMENSION: u32 = 8192;
 const MAX_IMAGE_ALLOC: u64 = 256 << 20;
 
-/// Renderer leases only carry PNG or Radiance bytes. Decode JPEG inputs to
-/// PNG so packed and document-relative JPEG textures resolve like Blender.
+/// Preserve the encoded bytes. Transcoding a JPEG to PNG on every
+/// import duplicated the worker's decode and inflated large leases.
 fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_IMAGE,
@@ -36,20 +37,12 @@ fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
     let mut reader =
         image::ImageReader::with_format(Cursor::new(bytes.as_ref()), image::ImageFormat::Jpeg);
     reader.limits(limits);
-    let decoded = reader.decode()?;
-    let (width, height) = (decoded.width(), decoded.height());
+    let (width, height) = reader.into_dimensions()?;
     ensure!(
         width > 0 && height > 0 && width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION,
         "unsupported image dimensions"
     );
-    let rgb = decoded.to_rgb8();
-    let mut png = Vec::new();
-    PngEncoder::new(&mut png).write_image(rgb.as_raw(), width, height, ExtendedColorType::Rgb8)?;
-    ensure!(
-        (33..=MAX_IMAGE).contains(&png.len()),
-        "expected an encoded PNG no larger than 64 MiB"
-    );
-    Ok(Cow::Owned(png))
+    Ok(bytes)
 }
 
 /// Resolve a packed or document-relative image into a BSG1 asset.
@@ -92,7 +85,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jpeg_is_transcoded_to_renderer_png_asset() -> Result<()> {
+    fn jpeg_keeps_original_bytes_in_renderer_lease() -> Result<()> {
         let mut jpeg = Vec::new();
         let pixels = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100).write_image(
@@ -102,10 +95,8 @@ mod tests {
             ExtendedColorType::Rgb8,
         )?;
         let asset = normalized(Cow::Borrowed(&jpeg))?;
-        assert!(asset.starts_with(b"\x89PNG\r\n\x1a\n"));
-        let decoded = image::load_from_memory(&asset)?.to_rgb8();
-        assert_eq!(decoded.dimensions(), (2, 2));
-        assert_eq!(decoded, image::load_from_memory(&jpeg)?.to_rgb8());
+        assert!(matches!(asset, Cow::Borrowed(_)));
+        assert_eq!(asset.as_ref(), jpeg.as_slice());
         Ok(())
     }
 

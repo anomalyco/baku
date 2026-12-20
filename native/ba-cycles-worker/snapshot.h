@@ -53,18 +53,19 @@ static void absent(Reader &r, int count)
 
 // Texture names are derived from verified content only. Fully decode up front:
 // Cycles otherwise silently replaces an unreadable texture with magenta.
-static void texture(Bytes bytes, const fs::path &path, bool hdr)
+static void texture(Bytes bytes, const fs::path &path, bool hdr, bool jpeg)
 {
   constexpr uint8_t signature[]{137, 80, 78, 71, 13, 10, 26, 10};
   require(bytes.size() >= 33 && bytes.size() <= (64 << 20) &&
-              (hdr || std::equal(std::begin(signature), std::end(signature), bytes.begin())),
-          "expected PNG or Radiance asset");
+              (hdr || jpeg || std::equal(std::begin(signature), std::end(signature), bytes.begin())),
+          "expected PNG, JPEG or Radiance asset");
   std::ofstream out(path, std::ios::binary);
   out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
   out.close();
   require(bool(out), "cannot stage image asset");
   auto image = OIIO::ImageInput::open(path.string());
-  require(image && std::string_view(image->format_name()) == (hdr ? "hdr" : "png"), "invalid image");
+  const char *format = hdr ? "hdr" : (jpeg ? "jpeg" : "png");
+  require(image && std::string_view(image->format_name()) == format, "invalid image");
   const auto &s = image->spec();
   require(s.width > 0 && s.height > 0 && s.width <= 8192 && s.height <= 8192 && s.nchannels >= 1 &&
               s.nchannels <= 4 && s.depth == 1 && s.image_bytes() <= (256 << 20) &&
@@ -375,10 +376,11 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     constexpr std::string_view signature = "#?RADIANCE\n";
     bool hdr = data.size() >= signature.size() &&
                std::equal(signature.begin(), signature.end(), data.begin());
-    auto path = scratch / (hex(h) + (hdr ? ".hdr" : ".png"));
+    const bool jpeg = data.size() >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff;
+    auto path = scratch / (hex(h) + (hdr ? ".hdr" : (jpeg ? ".jpg" : ".png")));
     require(assets.emplace(h, path.string()).second, "duplicate asset");
     if (!sync.images.contains(h))
-      texture(data, path, hdr);
+      texture(data, path, hdr, jpeg);
   }
   std::erase_if(sync.graphs, [&](const auto &item) {
     if (graphs.contains(item.first))
