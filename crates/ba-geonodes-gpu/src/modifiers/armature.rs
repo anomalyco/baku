@@ -1,5 +1,8 @@
 use crate::{Buf, Engine, Mat4, Mesh, Program, Result, Vec3, Vec4, anyhow, check_size, ensure};
 
+mod deform;
+pub use deform::DeformProgram;
+
 #[derive(Clone, Debug)]
 pub struct Armature {
     pub bones: Vec<Mat4>,
@@ -44,7 +47,7 @@ fn validate_bones(bones: &[Mat4], required_bones: usize) -> Result<()> {
         bones.len(),
         required_bones
     );
-    for (i, bone) in bones.iter().take(required_bones).enumerate() {
+    for (i, bone) in bones.iter().enumerate() {
         ensure!(bone.is_finite(), "armature: bone {i} matrix is not finite");
     }
     Ok(())
@@ -81,7 +84,8 @@ impl Armature {
                     required_bones = required_bones.max(bi + 1);
                 }
             }
-            if sum.is_finite() && sum > 1e-12 && positive > 0 {
+            ensure!(sum.is_finite(), "armature: weight sum overflow");
+            if sum > 1e-4 && positive > 0 {
                 stride = stride.max(positive);
             }
         }
@@ -102,7 +106,7 @@ impl Armature {
                 .filter(|(_, weight)| *weight > 0.0)
                 .map(|(_, weight)| *weight)
                 .sum();
-            if !(sum.is_finite() && sum > 1e-12) {
+            if sum <= 1e-4 {
                 continue;
             }
             let inv_sum = 1.0 / sum;

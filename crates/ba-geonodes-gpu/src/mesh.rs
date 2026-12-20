@@ -370,24 +370,39 @@ fn compute_normals(
         let mut used = vec![false; n];
         for face in topology.faces() {
             let origin = p[face[0] as usize].truncate();
+            // A common scale keeps cross products finite without changing
+            // the relative areas of a polygon's fan triangles.
+            let extent = face
+                .iter()
+                .map(|&j| (p[j as usize].truncate() - origin).abs().max_element())
+                .fold(0f32, f32::max);
+            let factor = if extent > 1e8 { extent.recip() } else { 1.0 };
             let normal = face[1..]
                 .windows(2)
                 .fold(Vec3::ZERO, |acc, edge| {
                     let a = p[edge[0] as usize].truncate() - origin;
                     let b = p[edge[1] as usize].truncate() - origin;
-                    acc + a.cross(b)
+                    acc + (a * factor).cross(b * factor)
                 })
                 .normalize_or_zero();
             for (i, &id) in face.iter().enumerate() {
                 let v = id as usize;
                 let direction = |j: usize| {
-                    (p[face[j % face.len()] as usize] - p[v])
-                        .truncate()
+                    ((p[face[j % face.len()] as usize] - p[v]).truncate() * factor)
                         .normalize_or_zero()
                 };
-                let dot = direction(i + face.len() - 1).dot(direction(i + 1));
+                let u = direction(i + face.len() - 1);
+                let v_next = direction(i + 1);
+                let dot = u.dot(v_next);
                 let m = 1. - (1. - dot.abs().min(1.));
-                let a = (1. - m).sqrt()
+                // For nearly parallel unit vectors subtracting their dot
+                // from one destroys precision. The half-chord is stable.
+                let half_chord = if m > 0.9 {
+                    (u - v_next * dot.signum()).length() * std::f32::consts::FRAC_1_SQRT_2
+                } else {
+                    (1. - m).sqrt()
+                };
+                let a = half_chord
                     * (std::f32::consts::FRAC_PI_2
                         + m * (-0.213_300_99 + m * (0.077_980_48 - m * 0.021_640_95)));
                 let angle = if dot < 0. {
@@ -457,9 +472,15 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     if f>=arrayLength(&out_n){return;}
     let start=offsets[f];
     let origin=p[idx[start]].xyz;
+    var extent=vec3f(0);
+    for(var j=start+1u;j<offsets[f+1u];j++){
+        extent=max(extent,abs(p[idx[j]].xyz-origin));
+    }
+    let size=max(extent.x,max(extent.y,extent.z));
+    let factor=select(1.,1./size,size>1e8);
     var normal=vec3f(0);
     for(var j=start+1u;j+1u<offsets[f+1u];j++){
-        normal+=cross(p[idx[j]].xyz-origin,p[idx[j+1u]].xyz-origin);
+        normal+=cross((p[idx[j]].xyz-origin)*factor,(p[idx[j+1u]].xyz-origin)*factor);
     }
     out_n[f]=vec4f(select(vec3f(0),normalize(normal),dot(normal,normal)>0.),0.);
 }
@@ -471,10 +492,16 @@ const VERTEX_NORMALS: &str = r#"
 @group(0) @binding(3) var<storage,read> corner:array<u32>;
 @group(0) @binding(4) var<storage,read_write> out_n:array<vec4f>;
 
-fn unit(d:vec3f)->vec3f{return select(vec3f(0),normalize(d),dot(d,d)>0.);}
-fn angle(x:f32)->f32{
+fn unit(d:vec3f)->vec3f{
+    let size=max(abs(d.x),max(abs(d.y),abs(d.z)));
+    let v=select(d,d/size,size>1e8);
+    return select(vec3f(0),normalize(v),dot(v,v)>0.);
+}
+fn angle(u:vec3f,v:vec3f)->f32{
+    let x=dot(u,v);
     let m=1.-(1.-min(abs(x),1.));
-    let a=sqrt(1.-m)*(1.5707963267+m*(-0.213300989+m*(0.077980478-m*0.02164095)));
+    let half_chord=select(sqrt(1.-m),length(u-v*sign(x))*0.70710678,m>0.9);
+    let a=half_chord*(1.5707963267+m*(-0.213300989+m*(0.077980478-m*0.02164095)));
     return select(a,3.141592654-a,x<0.);
 }
 @compute @workgroup_size(64)
@@ -488,7 +515,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     for(var k=start;k<end;k++){
         let a=unit(p[corner[3u*k+1u]].xyz-origin);
         let b=unit(p[corner[3u*k+2u]].xyz-origin);
-        normal+=face[corner[3u*k]].xyz*angle(dot(a,b));
+        normal+=face[corner[3u*k]].xyz*angle(a,b);
     }
     out_n[i]=vec4f(unit(normal),0.);
 }

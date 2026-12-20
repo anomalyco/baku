@@ -1,0 +1,360 @@
+//! Compile bone, target and IK dependencies once, independently of frame time.
+use crate::{
+    armature::{Transform, solve_bone},
+    constraints, ik,
+};
+use anyhow::{Context, Result, bail, ensure};
+use ba_blend::{
+    pose::{Constraint, Pose},
+    rig::Armature,
+};
+use glam::{Mat4, Vec4};
+use std::collections::{HashMap, VecDeque};
+
+const IK: i32 = 3;
+const DISABLED: i32 = (1 << 2) | (1 << 9);
+const CONNECTED: i32 = 1 << 4;
+
+fn inverse(m: Mat4) -> Result<Mat4> {
+    ensure!(
+        m.is_finite() && m.determinant().abs() > 1e-20,
+        "singular transform"
+    );
+    Ok(m.inverse())
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Bone(usize),
+    Object(u64),
+}
+
+struct Operation {
+    path: (String, i32),
+    constraint: Constraint,
+    target: Option<Target>,
+}
+struct Chain {
+    path: (String, i32),
+    bones: Vec<usize>,
+    target: Target,
+    pole: Option<Target>,
+    angle: f32,
+    influence: f32,
+    iterations: usize,
+}
+
+/// Input object transforms. Local is relative to the parent, without parent inverse.
+#[derive(Clone, Copy)]
+pub struct ObjectSpace {
+    pub world: Mat4,
+    pub local: Mat4,
+}
+
+/// Validated dependency schedule. IK runs after its chain's channels, before
+/// reading any affected bone from another branch.
+pub struct PosePlan {
+    armature: Armature,
+    names: HashMap<String, usize>,
+    local: Vec<Transform>,
+    ops: Vec<Vec<Operation>>,
+    chains: Vec<Chain>,
+    schedule: Vec<usize>,
+}
+
+impl PosePlan {
+    pub fn new(armature: Armature, object: u64, pose: &Pose) -> Result<Self> {
+        let n = armature.bones.len();
+        ensure!(n <= 16384, "too many bones");
+        let mut names = HashMap::new();
+        for (i, bone) in armature.bones.iter().enumerate() {
+            ensure!(bone.parent.is_none_or(|p| p < i), "invalid bone parent");
+            ensure!(
+                names.insert(bone.name.clone(), i).is_none(),
+                "duplicate bone"
+            );
+            inverse(Mat4::from_cols_array_2d(&bone.rest))?;
+            ensure!(
+                bone.length.is_finite() && bone.length >= 0.0,
+                "invalid bone length"
+            );
+        }
+        let target = |id: u64, name: &str| -> Result<Option<Target>> {
+            if id == 0 {
+                return Ok(None);
+            }
+            if name.is_empty() {
+                return Ok(Some(Target::Object(id)));
+            }
+            ensure!(
+                id == object,
+                "external armature target {name} requires a separate pose"
+            );
+            Ok(Some(Target::Bone(
+                *names
+                    .get(name)
+                    .with_context(|| format!("missing target bone {name}"))?,
+            )))
+        };
+        let mut local = vec![Transform::default(); n];
+        let mut seen = vec![false; n];
+        let mut ops: Vec<Vec<Operation>> = (0..n).map(|_| Vec::new()).collect();
+        let mut chains = Vec::new();
+        let mut solved_by = vec![None; n];
+        for channel in &pose.channels {
+            let Some(&i) = names.get(&channel.name) else {
+                bail!("missing bone {}", channel.name)
+            };
+            ensure!(!seen[i], "duplicate pose channel");
+            seen[i] = true;
+            local[i] = Transform::from_channel(channel);
+            for c in &channel.constraints {
+                if c.flags & DISABLED != 0 {
+                    continue;
+                }
+                ensure!((0.0..=1.0).contains(&c.influence), "invalid influence");
+                let t = target(c.target, &c.subtarget)?;
+                let path = (
+                    format!(
+                        "pose.bones[{:?}].constraints[{:?}].influence",
+                        channel.name, c.name
+                    ),
+                    0,
+                );
+                if c.kind != IK {
+                    ops[i].push(Operation {
+                        path,
+                        constraint: c.clone(),
+                        target: t,
+                    });
+                    continue;
+                }
+                let mut next = if c.data_flags & 1 != 0 {
+                    Some(i)
+                } else {
+                    armature.bones[i].parent
+                };
+                let mut bones = Vec::new();
+                while let Some(j) = next {
+                    ensure!(
+                        solved_by[j].replace(n + chains.len()).is_none(),
+                        "overlapping IK chains"
+                    );
+                    bones.push(j);
+                    if bones.len() == c.chain_length {
+                        break;
+                    }
+                    next = armature.bones[j].parent;
+                }
+                ensure!(!bones.is_empty(), "empty IK chain");
+                bones.reverse();
+                chains.push(Chain {
+                    path,
+                    bones,
+                    target: t.context("missing IK target")?,
+                    pole: target(c.pole_target, &c.pole_subtarget)?,
+                    angle: c.pole_angle,
+                    influence: c.influence,
+                    iterations: c.iterations,
+                });
+            }
+        }
+        let count = n + chains.len();
+        let mut edges = vec![vec![]; count];
+        let mut incoming = vec![0usize; count];
+        let mut edge = |from: usize, to: usize| {
+            edges[from].push(to);
+            incoming[to] += 1;
+        };
+        for (i, b) in armature.bones.iter().enumerate() {
+            if let Some(p) = b.parent {
+                edge(
+                    if solved_by[i] == solved_by[p] {
+                        p
+                    } else {
+                        solved_by[p].unwrap_or(p)
+                    },
+                    i,
+                );
+            }
+            for op in &ops[i] {
+                if let Some(Target::Bone(j)) = op.target {
+                    edge(solved_by[j].unwrap_or(j), i);
+                }
+            }
+        }
+        for (i, chain) in chains.iter().enumerate() {
+            edge(*chain.bones.last().context("missing IK tip")?, n + i);
+            for t in [Some(chain.target), chain.pole] {
+                if let Some(Target::Bone(j)) = t {
+                    edge(solved_by[j].unwrap_or(j), n + i)
+                }
+            }
+        }
+        let mut ready: VecDeque<_> = (0..count).filter(|&i| incoming[i] == 0).collect();
+        let mut schedule = Vec::with_capacity(count);
+        while let Some(i) = ready.pop_front() {
+            schedule.push(i);
+            for &j in &edges[i] {
+                incoming[j] -= 1;
+                if incoming[j] == 0 {
+                    ready.push_back(j)
+                }
+            }
+        }
+        ensure!(schedule.len() == count, "cyclic pose constraints");
+        Ok(Self {
+            armature,
+            names,
+            local,
+            ops,
+            chains,
+            schedule,
+        })
+    }
+    pub fn armature(&self) -> &Armature {
+        &self.armature
+    }
+    pub fn names(&self) -> &HashMap<String, usize> {
+        &self.names
+    }
+    pub fn channels(&self) -> &[Transform] {
+        &self.local
+    }
+
+    /// Matrix that maps a constraint-space value back to pose space.
+    fn basis(&self, i: usize, space: i32, pose: &[Mat4], world_inv: Mat4) -> Result<Mat4> {
+        let bone = &self.armature.bones[i];
+        match space {
+            0 => Ok(world_inv),
+            1 => solve_bone(
+                &self.armature,
+                i,
+                Transform::default(),
+                bone.parent.map(|p| pose[p]),
+            ),
+            2 => Ok(Mat4::IDENTITY),
+            3 => Ok(Mat4::from_cols_array_2d(&bone.rest)),
+            _ => bail!("unsupported constraint space {space}"),
+        }
+    }
+
+    /// Evaluate in armature space. `objects` contains evaluated object targets,
+    /// including the armature itself when targeted without a bone name.
+    pub fn evaluate(
+        &self,
+        local: &[Transform],
+        world: Mat4,
+        objects: &HashMap<u64, ObjectSpace>,
+        values: &crate::action::Values,
+    ) -> Result<Vec<Mat4>> {
+        let bones = &self.armature.bones;
+        ensure!(local.len() == bones.len(), "pose channel count");
+        let world_inv = inverse(world)?;
+        let mut pose = vec![Mat4::IDENTITY; bones.len()];
+        let object = |id: &u64| objects.get(id).context("missing constraint target object");
+        for &i in &self.schedule {
+            if i >= bones.len() {
+                let chain = &self.chains[i - bones.len()];
+                let influence = values
+                    .get(&chain.path)
+                    .copied()
+                    .unwrap_or(chain.influence)
+                    .clamp(0.0, 1.0);
+                if influence == 0.0 {
+                    continue;
+                }
+                let point = |target: Target| -> Result<_> {
+                    let m = match target {
+                        Target::Bone(j) => pose[j],
+                        Target::Object(id) => world_inv * object(&id)?.world,
+                    };
+                    Ok(m.w_axis.truncate())
+                };
+                let mut mats: Vec<_> = chain.bones.iter().map(|&j| pose[j]).collect();
+                let lengths: Vec<_> = chain
+                    .bones
+                    .iter()
+                    .map(|&j| bones[j].length * pose[j].y_axis.truncate().length())
+                    .collect();
+                let pole = chain.pole.map(point).transpose()?.map(|p| (p, chain.angle));
+                let target = point(chain.target)?;
+                if !crate::planar::solve(&mut mats, &lengths, target, pole, chain.iterations) {
+                    ik::solve(&mut mats, &lengths, target, pole, chain.iterations)?;
+                }
+                for (&j, m) in chain.bones.iter().zip(mats) {
+                    pose[j] = if influence == 1.0 {
+                        m
+                    } else {
+                        let (s, q, t) = pose[j].to_scale_rotation_translation();
+                        let (s2, q2, t2) = m.to_scale_rotation_translation();
+                        let a = influence;
+                        Mat4::from_scale_rotation_translation(
+                            s.lerp(s2, a),
+                            q.slerp(q2, a),
+                            t.lerp(t2, a),
+                        )
+                    };
+                    ensure!(pose[j].is_finite(), "invalid IK result");
+                }
+                continue;
+            }
+            let b = &bones[i];
+            let mut m = solve_bone(&self.armature, i, local[i], b.parent.map(|p| pose[p]))?;
+            let head = m.w_axis;
+            for op in &self.ops[i] {
+                let animated;
+                let c = if let Some(&value) = values.get(&op.path) {
+                    animated = Constraint {
+                        influence: value.clamp(0.0, 1.0),
+                        ..op.constraint.clone()
+                    };
+                    &animated
+                } else {
+                    &op.constraint
+                };
+                if c.influence == 0.0 {
+                    continue;
+                }
+                let target = match op.target {
+                    None => None,
+                    Some(Target::Object(id)) => {
+                        let obj = object(&id)?;
+                        Some(match c.target_space {
+                            0 => obj.world,
+                            1 => obj.local,
+                            2 => world_inv * obj.world,
+                            _ => bail!("invalid object target space"),
+                        })
+                    }
+                    Some(Target::Bone(j)) => {
+                        let mut t = pose[j];
+                        t.w_axis += t.y_axis * (c.head_tail * bones[j].length);
+                        if c.target_space == 6 {
+                            let mut diff = inverse(Mat4::from_cols_array_2d(&b.rest))?
+                                * Mat4::from_cols_array_2d(&bones[j].rest);
+                            diff.w_axis = Vec4::W;
+                            Some(
+                                diff * inverse(self.basis(j, 1, &pose, world_inv)?)?
+                                    * t
+                                    * inverse(diff)?,
+                            )
+                        } else {
+                            Some(inverse(self.basis(j, c.target_space, &pose, world_inv)?)? * t)
+                        }
+                    }
+                };
+                let basis = self.basis(i, c.owner_space, &pose, world_inv)?;
+                m = basis
+                    * constraints::apply(c, inverse(basis)? * m, target)
+                        .with_context(|| format!("{}: {}", b.name, c.name))?;
+            }
+            if b.flag & CONNECTED != 0 {
+                m.w_axis = head;
+            }
+            ensure!(m.is_finite(), "invalid pose matrix");
+            pose[i] = m;
+        }
+        Ok(pose)
+    }
+}

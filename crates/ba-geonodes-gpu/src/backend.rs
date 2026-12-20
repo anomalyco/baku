@@ -92,6 +92,11 @@ impl Engine {
     pub fn auto() -> Self {
         Self::gpu().unwrap_or_else(|_| Self::cpu())
     }
+    pub(crate) fn is_recording(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|device| device.recording.is_some())
+    }
     pub fn is_gpu(&self) -> bool {
         self.0.is_some()
     }

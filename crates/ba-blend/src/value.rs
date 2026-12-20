@@ -36,6 +36,14 @@ impl<'a> Value<'a> {
     pub(crate) fn block_start(self) -> usize {
         self.start
     }
+    /// Owning stream. Serialized addresses are meaningful only in this file.
+    pub fn file(self) -> &'a Blend<'a> {
+        self.file
+    }
+
+    pub(crate) fn is_pointer(self) -> bool {
+        self.pointer
+    }
     pub fn old(self) -> u64 {
         self.old
     }

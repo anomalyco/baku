@@ -8,9 +8,15 @@ description = "Resident mesh modifiers and geometry fields for Baku"
 publish = false
 
 [dependencies]
+ba-anim = { path = "../ba-anim" }
+ba-blend = { path = "../ba-blend" }
 anyhow.workspace = true
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.30", features = ["bytemuck"] }
 pollster = "0.4"
 wgpu = "30"
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true

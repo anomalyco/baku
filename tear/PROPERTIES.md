@@ -234,6 +234,23 @@ on a headless host it exercises the CPU fallback only.
 | P-GN-2 | Closed meshes retain paired, oppositely oriented edges under subdivision, mirror and solidify. A rim closes an open grid; welding near-coincident copies reduces the vertex count without invalid indices. |
 | P-GN-3 | Equal seeds reproduce point coordinates exactly. Cycles, missing links and incompatible sockets produce errors. |
 
+### P-AN native rig animation (`tests/pbt_native_rigs.rs`)
+
+`tests/pbt_native_rigs.rs` supplies Tear-generated seed batches to the
+`ba-geonodes-gpu` `rig_properties` example, keeping the isolated Tear
+workspace independent while compiling the native crates in the root workspace.
+Replay with `cargo run -p ba-geonodes-gpu --example rig_properties -- curve 42`
+(substitute `pose`, `malformed` or `parity`). The parity mode requires a real
+hardware GPU: without one it prints an explicit `skip parity:` line and the
+property skips without a CPU fallback.
+
+| ID | Invariant |
+| --- | --- |
+| P-AN-1 | Generated monotone Bezier F-curves return every key's value, clamp to the first/last key before and after the range, stay within the endpoint interval and never reverse direction. |
+| P-AN-2 | Disabled, off and zero-influence constraints leave the owner unchanged; Copy Transforms returns the target, Copy Location/Rotation/Scale preserve untouched channels, Damped Track and Track To aim the tracked axis at the target, limits clamp only selected components, Child Of composes with its inverse and cancels it. IK reaches reachable targets, extends to full reach for unreachable targets, preserves bone lengths, head-to-tail connectivity and handedness, stays finite for pole points at the root/on-axis/at the target and is invariant under a common rigid transform. |
+| P-AN-3 | For generated shaped meshes (basis, shape deltas and mixed/empty bone weights) LBS and DQS deformation on a real hardware GPU matches CPU skinning within 1e-5 Euclidean distance; geometric normals match CPU recomputation from the same final positions within 1e-5, and updated palettes/coefficients stay live across calls. No CPU fallback; no adapter reports an explicit skip. |
+| P-AN-4 | Malformed curves (non-finite frame/value/handles, unordered keys), constraints (bad influence, kind, mix mode, axes, limits, inverse or non-finite transforms), IK chains (empty, length mismatch, non-positive/non-finite lengths, non-finite target/pole, degenerate bones), rigs (pose channels naming missing bones) and overrides (dangling override pointer reported as a warning, never accepted as an override) fail closed without panicking and leave inputs unmodified where applicable. |
+
 ### P-BAKE GPU mesh-map baking (`tests/pbt_bake_gpu.rs`)
 - **P-BAKE-1** A closed box unwrapped into six UV cells covers every texel, with flat tangent normals and outward axis-aligned object normals at each face centre.
 - **P-BAKE-2** Margin padding includes every pixel within the requested px distance of the covered island, never extends past that band, and leaves distant corners uncovered.

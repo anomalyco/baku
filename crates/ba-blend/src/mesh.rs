@@ -151,6 +151,15 @@ impl Blend<'_> {
         self.ids("ME").map(|id| extract_mesh(self, id))
     }
 
+    /// Read one mesh without materializing unrelated meshes in the same file.
+    pub fn mesh(&self, old: u64) -> Result<Mesh> {
+        let id = self
+            .get(old)
+            .filter(|v| v.ty() == "Mesh")
+            .ok_or(Error::Invalid("missing mesh ID"))?;
+        extract_mesh(self, id)
+    }
+
     /// Replace all vertex positions of the mesh at `old` in place.
     ///
     /// The count must match the mesh vertex count. Contiguous AttributeStorage

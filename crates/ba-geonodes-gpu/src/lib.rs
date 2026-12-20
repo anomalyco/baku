@@ -1,6 +1,8 @@
 //! SoA mesh evaluation. Polygon connectivity is planned on the host; numeric
 //! streams stay on the selected backend until explicitly downloaded.
 #![forbid(unsafe_code)]
+mod animation;
+pub use animation::AnimatedRig;
 mod backend;
 pub mod geonodes;
 mod mesh;

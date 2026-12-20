@@ -3,7 +3,9 @@
 //! Armatures expose bones in depth-first hierarchy order with their local and
 //! armature-space rest data. Actions expose legacy `bAction.curves` F-Curves and
 //! the layered Blender 4.4+/5.3 model (layers, strips, strip data, channel bags,
-//! slots and per-slot channel bags). Everything is an owned snapshot.
+//! slots and per-slot channel bags). Animation data exposes the active action,
+//! slot, action influence and NLA tracks/strips; F-Curves expose extrapolation,
+//! easing and their first cyclic F-Modifier. Everything is an owned snapshot.
 //!
 //! Malformed files are contained: shared/cyclic links are expanded once, and
 //! traversal and keyframe allocation are capped (see the `MAX_*` constants).
@@ -21,6 +23,10 @@ const MAX_GROUPS: usize = 16_384;
 const MAX_FCURVES: usize = 65_536;
 const MAX_KEYS_PER_FCURVE: usize = 262_144;
 const MAX_KEYS_PER_ACTION: usize = 262_144;
+const MAX_MODIFIERS: usize = 1_024;
+const MAX_NLA_TRACKS: usize = 4_096;
+const MAX_NLA_STRIPS: usize = 65_536;
+const FMODIFIER_TYPE_CYCLES: i32 = 4;
 
 fn as_i32(v: Value<'_>, name: &str) -> i32 {
     i32::try_from(v.int(name)).unwrap_or(0)
@@ -59,6 +65,44 @@ fn field_string(v: Value<'_>, names: &[&str]) -> String {
         }
     }
     String::new()
+}
+
+fn field_i32(v: Value<'_>, names: &[&str]) -> i32 {
+    for name in names {
+        if v.field(name).is_some() {
+            return as_i32(v, name);
+        }
+    }
+    0
+}
+
+fn field_f32(v: Value<'_>, names: &[&str]) -> f32 {
+    for name in names {
+        if v.field(name).is_some() {
+            return v.float(name);
+        }
+    }
+    0.0
+}
+
+fn field_ptr(v: Value<'_>, names: &[&str]) -> u64 {
+    for name in names {
+        if v.field(name).is_some() {
+            return v.ptr(name);
+        }
+    }
+    0
+}
+
+/// Follow a pointer field and verify the target's SDNA structure. This also
+/// handles untyped `void *` fields such as `FModifier.data`.
+fn follow_typed<'a>(v: Value<'a>, field: &str, ty: &str) -> Option<Value<'a>> {
+    let old = v.ptr(field);
+    if old == 0 {
+        return None;
+    }
+    let target = v.follow(field).or_else(|| v.get(old))?;
+    (target.ty() == ty).then_some(target)
 }
 
 /// Follow a raw pointer array block using its sibling count field. Iteration is
@@ -151,6 +195,8 @@ pub struct Bone {
     pub flag: i32,
     /// Number of B-Bone segments.
     pub segments: i16,
+    /// Blender scale inheritance mode (full, fix shear, aligned, average or none).
+    pub inherit_scale_mode: i32,
 }
 
 impl Bone {
@@ -318,8 +364,21 @@ pub struct ActionGroup {
     pub fcurve_range_length: i32,
 }
 
+/// Settings of the first cycles F-Modifier on an F-Curve (`FMod_Cycles`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cycles {
+    /// Extrapolation before the keyframe range (`eFMod_Cycles_Mode`).
+    pub before_mode: i32,
+    /// Extrapolation after the keyframe range (`eFMod_Cycles_Mode`).
+    pub after_mode: i32,
+    /// Repeat count before the range (0 = unlimited).
+    pub before_cycles: i32,
+    /// Repeat count after the range (0 = unlimited).
+    pub after_cycles: i32,
+}
+
 /// An F-Curve with its RNA path, array index and keyframes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FCurve {
     /// Address of the F-Curve block (all array elements share their block).
     pub old: u64,
@@ -331,6 +390,10 @@ pub struct FCurve {
     pub group: String,
     /// Raw `eFCurve_Flags` value.
     pub flag: i32,
+    /// Value extrapolation mode (`eFCurve_Extend`).
+    pub extend: i32,
+    /// First cycles F-Modifier settings, if the curve has one.
+    pub cycles: Option<Cycles>,
     /// Keyframes (or sampled points) in curve order.
     pub keyframes: Vec<Keyframe>,
 }
@@ -348,7 +411,7 @@ impl FCurve {
 }
 
 /// One keyframe (BezTriple) or sampled point (FPoint).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Keyframe {
     /// Frame/time coordinate.
     pub frame: f32,
@@ -368,8 +431,75 @@ pub struct Keyframe {
     pub handle_right_type: u8,
     /// `eBezTriple_Easing` value.
     pub easing: u8,
+    /// `BEZT_IPO_BACK` overshoot.
+    pub back: f32,
+    /// `BEZT_IPO_ELASTIC` amplitude.
+    pub amplitude: f32,
+    /// `BEZT_IPO_ELASTIC` period.
+    pub period: f32,
     /// True when produced from a sampled `FPoint` array rather than `BezTriple`.
     pub sampled: bool,
+}
+
+/// Animation data for an ID block (`AnimData`) with its NLA stack.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AnimData {
+    /// Active action address (`AnimData.action`), or 0.
+    pub action: u64,
+    /// Active action slot handle (`AnimData.slot_handle`).
+    pub slot_handle: i32,
+    /// Influence of the active action (`act_influence`).
+    pub influence: f32,
+    /// Blend mode of the active action (`act_blendmode`).
+    pub blend_mode: i32,
+    /// Extrapolation mode of the active action (`act_extendmode`).
+    pub extend_mode: i32,
+    /// Raw `eAnimData_Flag` value.
+    pub flags: i32,
+    /// NLA tracks in list order.
+    pub tracks: Vec<NlaTrack>,
+}
+
+/// One NLA track (`NlaTrack`) containing its strips in list order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NlaTrack {
+    /// Raw `eNlaTrack_Flag` value.
+    pub flags: i32,
+    /// Non-linear animation strips in list order.
+    pub strips: Vec<NlaStrip>,
+}
+
+/// One NLA strip (`NlaStrip`) reusing an action over a frame range.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NlaStrip {
+    /// Referenced action address (`NlaStrip.act`), or 0.
+    pub action: u64,
+    /// Action slot handle used by this strip (`action_slot_handle`).
+    pub slot_handle: i32,
+    /// Start frame on the NLA timeline.
+    pub start: f32,
+    /// End frame on the NLA timeline.
+    pub end: f32,
+    /// Start frame inside the action.
+    pub actstart: f32,
+    /// End frame inside the action.
+    pub actend: f32,
+    /// Number of repeats of the action range.
+    pub repeat: f32,
+    /// Scale applied to the action range.
+    pub scale: f32,
+    /// Strip influence.
+    pub influence: f32,
+    /// Blend mode (`eNlaStrip_Blend_Mode`).
+    pub blend_mode: i32,
+    /// Extrapolation mode (`eNlaStrip_Extrapolate_Mode`).
+    pub extend_mode: i32,
+    /// Raw `eNlaStrip_Flag` value.
+    pub flags: i32,
+    /// Blend-in length in frames.
+    pub blend_in: f32,
+    /// Blend-out length in frames.
+    pub blend_out: f32,
 }
 
 fn parse_armature(v: Value<'_>) -> Armature {
@@ -427,6 +557,7 @@ fn parse_armature(v: Value<'_>) -> Armature {
             length: bv.float("length"),
             flag: as_i32(bv, "flag"),
             segments: as_i16(bv, "segments"),
+            inherit_scale_mode: as_i32(bv, "inherit_scale_mode"),
         });
     }
     Armature {
@@ -443,6 +574,8 @@ struct ParseState {
     seen_key_arrays: HashSet<u64>,
     fcurve_count: usize,
     keys_left: usize,
+    groups_left: usize,
+    bags_left: usize,
 }
 
 impl ParseState {
@@ -453,6 +586,8 @@ impl ParseState {
             seen_key_arrays: HashSet::new(),
             fcurve_count: 0,
             keys_left: MAX_KEYS_PER_ACTION,
+            groups_left: MAX_GROUPS,
+            bags_left: MAX_CHANNELBAGS,
         }
     }
 
@@ -502,6 +637,9 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
                         handle_left_type: as_u8(point, "h1"),
                         handle_right_type: as_u8(point, "h2"),
                         easing: as_u8(point, "easing"),
+                        back: point.float("back"),
+                        amplitude: point.float("amplitude"),
+                        period: point.float("period"),
                         sampled: false,
                     });
                 }
@@ -526,6 +664,9 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
                             handle_left_type: 0,
                             handle_right_type: 0,
                             easing: 0,
+                            back: 0.0,
+                            amplitude: 0.0,
+                            period: 0.0,
                             sampled: true,
                         });
                     }
@@ -541,8 +682,42 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
         array_index: as_i32(v, "array_index"),
         group,
         flag: as_i32(v, "flag"),
+        extend: as_i32(v, "extend"),
+        cycles: parse_cycles(v),
         keyframes,
     })
+}
+
+fn parse_cycles(v: Value<'_>) -> Option<Cycles> {
+    for modifier in v.list("modifiers").take(MAX_MODIFIERS) {
+        if modifier.ty() != "FModifier"
+            || as_i32(modifier, "type") != FMODIFIER_TYPE_CYCLES
+            || modifier.int("flag") & 9 != 0
+        {
+            continue;
+        }
+        let old = modifier.ptr("data");
+        if old == 0 {
+            continue;
+        }
+        let Some(data) = modifier.get(old) else {
+            continue;
+        };
+        // `FModifier.data` is a void pointer; accept the 5.3 block type or a
+        // layout that visibly contains the cycles fields.
+        if data.ty() != "FMod_Cycles"
+            && (data.field("before_mode").is_none() || data.field("after_mode").is_none())
+        {
+            continue;
+        }
+        return Some(Cycles {
+            before_mode: as_i32(data, "before_mode"),
+            after_mode: as_i32(data, "after_mode"),
+            before_cycles: as_i32(data, "before_cycles"),
+            after_cycles: as_i32(data, "after_cycles"),
+        });
+    }
+    None
 }
 
 fn parse_slot(v: Value<'_>) -> ActionSlot {
@@ -551,7 +726,78 @@ fn parse_slot(v: Value<'_>) -> ActionSlot {
         name: field_string(v, &["identifier", "name"]),
         idtype: as_i16(v, "idtype"),
         handle: as_i32(v, "handle"),
-        flag: as_i32(v, "slot_flags"),
+        flag: field_i32(v, &["slot_flags", "flag"]),
+    }
+}
+
+fn parse_nla_strip(v: Value<'_>) -> Option<NlaStrip> {
+    if v.ty() != "NlaStrip" {
+        return None;
+    }
+    Some(NlaStrip {
+        action: field_ptr(v, &["act", "action"]),
+        slot_handle: field_i32(v, &["action_slot_handle", "slot_handle"]),
+        start: v.float("start"),
+        end: v.float("end"),
+        actstart: v.float("actstart"),
+        actend: v.float("actend"),
+        repeat: v.float("repeat"),
+        scale: v.float("scale"),
+        influence: v.float("influence"),
+        blend_mode: field_i32(v, &["blendmode", "blend_mode"]),
+        extend_mode: field_i32(v, &["extendmode", "extend_mode"]),
+        flags: field_i32(v, &["flag", "flags"]),
+        blend_in: field_f32(v, &["blendin", "blend_in"]),
+        blend_out: field_f32(v, &["blendout", "blend_out"]),
+    })
+}
+
+fn parse_nla_track(v: Value<'_>, strips_left: &mut usize) -> Option<NlaTrack> {
+    if v.ty() != "NlaTrack" {
+        return None;
+    }
+    let mut strips = Vec::new();
+    for strip in layered_items(v, "strip_array", "strip_array_num", "strips", *strips_left) {
+        if let Some(strip) = parse_nla_strip(strip) {
+            *strips_left -= 1;
+            strips.push(strip);
+        }
+    }
+    Some(NlaTrack {
+        flags: field_i32(v, &["flag", "flags"]),
+        strips,
+    })
+}
+
+fn parse_nla_tracks(v: Value<'_>, strips_left: &mut usize) -> Vec<NlaTrack> {
+    let mut tracks = Vec::new();
+    for track in layered_items(
+        v,
+        "track_array",
+        "track_array_num",
+        "nla_tracks",
+        MAX_NLA_TRACKS,
+    ) {
+        if tracks.len() >= MAX_NLA_TRACKS {
+            break;
+        }
+        if let Some(track) = parse_nla_track(track, strips_left) {
+            tracks.push(track);
+        }
+    }
+    tracks
+}
+
+fn parse_anim_data(v: Value<'_>) -> AnimData {
+    let mut strips_left = MAX_NLA_STRIPS;
+    AnimData {
+        action: field_ptr(v, &["action"]),
+        slot_handle: field_i32(v, &["slot_handle", "action_slot_handle"]),
+        influence: field_f32(v, &["act_influence", "influence"]),
+        blend_mode: field_i32(v, &["act_blendmode", "blend_mode", "blendmode"]),
+        extend_mode: field_i32(v, &["act_extendmode", "extend_mode", "extendmode"]),
+        flags: field_i32(v, &["flag", "flags"]),
+        tracks: parse_nla_tracks(v, &mut strips_left),
     }
 }
 
@@ -583,10 +829,11 @@ fn parse_channelbag(
         .unwrap_or_default();
     let mut groups = Vec::new();
     for group in layered_items(v, "group_array", "group_array_num", "groups", MAX_GROUPS) {
-        if groups.len() >= MAX_GROUPS {
+        if state.groups_left == 0 {
             break;
         }
         if let Some(group) = parse_group(group, state) {
+            state.groups_left -= 1;
             groups.push(group);
         }
     }
@@ -627,10 +874,11 @@ fn parse_strip_data(
         "channelbags",
         MAX_CHANNELBAGS,
     ) {
-        if bags.len() >= MAX_CHANNELBAGS {
+        if state.bags_left == 0 {
             break;
         }
         if let Some(bag) = parse_channelbag(bag, slots, state) {
+            state.bags_left -= 1;
             bags.push(bag);
         }
     }
@@ -656,7 +904,10 @@ fn parse_action(v: Value<'_>) -> Action {
         "strip_keyframe_data",
         MAX_STRIP_DATA,
     );
-    let mut layers = Vec::new();
+    // Strips can refer to the same data index. Copy the previously decoded
+    // bags only within the same action-wide allocation limits.
+    let mut sources = std::collections::HashMap::<usize, (usize, usize)>::new();
+    let mut layers: Vec<ActionLayer> = Vec::new();
     for layer in layered_items(v, "layer_array", "layer_array_num", "layers", MAX_LAYERS) {
         if layers.len() >= MAX_LAYERS {
             break;
@@ -664,7 +915,7 @@ fn parse_action(v: Value<'_>) -> Action {
         if !state.mark(layer) {
             continue;
         }
-        let mut strips = Vec::new();
+        let mut strips: Vec<ActionStrip> = Vec::new();
         for strip in layered_items(
             layer,
             "strip_array",
@@ -684,7 +935,35 @@ fn parse_action(v: Value<'_>) -> Action {
             if let Ok(index) = usize::try_from(data_index)
                 && let Some(data) = strip_data.get(index).copied()
             {
-                channelbags = parse_strip_data(data, &slots, &mut state);
+                if let Some(&(layer_idx, strip_idx)) = sources.get(&index) {
+                    let source = if layer_idx == layers.len() {
+                        &strips[strip_idx]
+                    } else {
+                        &layers[layer_idx].strips[strip_idx]
+                    };
+                    let bags = &source.channelbags;
+                    let curves: usize = bags.iter().map(|bag| bag.fcurves.len()).sum();
+                    let keys: usize = bags
+                        .iter()
+                        .flat_map(|bag| &bag.fcurves)
+                        .map(|c| c.keys().len())
+                        .sum();
+                    let groups: usize = bags.iter().map(|bag| bag.groups.len()).sum();
+                    if bags.len() <= state.bags_left
+                        && groups <= state.groups_left
+                        && curves <= MAX_FCURVES - state.fcurve_count
+                        && keys <= state.keys_left
+                    {
+                        state.bags_left -= bags.len();
+                        state.groups_left -= groups;
+                        state.fcurve_count += curves;
+                        state.keys_left -= keys;
+                        channelbags = bags.clone();
+                    }
+                } else {
+                    sources.insert(index, (layers.len(), strips.len()));
+                    channelbags = parse_strip_data(data, &slots, &mut state);
+                }
             }
             strips.push(ActionStrip {
                 old: strip.old(),
@@ -726,6 +1005,19 @@ fn parse_action(v: Value<'_>) -> Action {
     }
 }
 
+/// Read the animation data attached to an ID block such as `Object` or `Key`.
+///
+/// Returns `None` when the ID has no `AnimData` pointer. Passing an
+/// `AnimData` value directly is also accepted.
+pub fn anim_data(owner: Value<'_>) -> Option<AnimData> {
+    let adt = if owner.ty() == "AnimData" {
+        owner
+    } else {
+        follow_typed(owner, "adt", "AnimData")?
+    };
+    Some(parse_anim_data(adt))
+}
+
 impl Blend<'_> {
     /// Iterate armature datablocks (`AR`) as owned snapshots.
     pub fn armatures(&self) -> impl Iterator<Item = Armature> + '_ {
@@ -740,5 +1032,570 @@ impl Blend<'_> {
         self.ids("AC")
             .filter(|v| v.ty() == "bAction")
             .map(parse_action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Blend, Block, Dna, Header};
+
+    type FixtureBlock = ([u8; 4], u64, usize, usize, Vec<u8>);
+    struct Fixture {
+        header: Header,
+        dna: Dna,
+        blocks: Vec<FixtureBlock>,
+        next: u64,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let header = Header::parse(b"BLENDER17-01v0503").unwrap();
+            let bytes = crate::compression::decode(include_bytes!("dna.bin.gz"), 1 << 20).unwrap();
+            let dna = Dna::parse(&bytes, header).unwrap();
+            Self {
+                header,
+                dna,
+                blocks: Vec::new(),
+                next: 0x10000,
+            }
+        }
+
+        fn alloc(&mut self) -> u64 {
+            self.next += 0x100;
+            self.next
+        }
+
+        fn structure(&self, ty: &str) -> usize {
+            self.dna
+                .find(ty)
+                .unwrap_or_else(|| panic!("missing DNA {ty}"))
+        }
+
+        fn record(&self, ty: &str) -> Vec<u8> {
+            let index = self.structure(ty);
+            vec![0u8; self.dna.structure(index).unwrap().size]
+        }
+
+        fn offset(&self, ty: &str, path: &str) -> usize {
+            let mut index = self.structure(ty);
+            let mut offset = 0;
+            for part in path.split('.') {
+                let field = self
+                    .dna
+                    .field(index, part)
+                    .unwrap_or_else(|| panic!("missing field {ty}.{part}"));
+                offset += field.offset;
+                index = self
+                    .dna
+                    .find(self.dna.type_name(field.ty))
+                    .unwrap_or(usize::MAX);
+            }
+            offset
+        }
+
+        fn pointer(&self, ty: &str, rec: &mut [u8], path: &str, value: u64) {
+            let offset = self.offset(ty, path);
+            rec[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn list(&self, ty: &str, rec: &mut [u8], path: &str, first: u64, last: u64) {
+            let offset = self.offset(ty, path);
+            rec[offset..offset + 8].copy_from_slice(&first.to_le_bytes());
+            rec[offset + 8..offset + 16].copy_from_slice(&last.to_le_bytes());
+        }
+
+        fn int32(&self, ty: &str, rec: &mut [u8], path: &str, value: i32) {
+            let offset = self.offset(ty, path);
+            rec[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn int16(&self, ty: &str, rec: &mut [u8], path: &str, value: i16) {
+            let offset = self.offset(ty, path);
+            rec[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn byte(&self, ty: &str, rec: &mut [u8], path: &str, value: u8) {
+            let offset = self.offset(ty, path);
+            rec[offset] = value;
+        }
+
+        fn float(&self, ty: &str, rec: &mut [u8], path: &str, value: f32) {
+            let offset = self.offset(ty, path);
+            rec[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn floats(&self, ty: &str, rec: &mut [u8], path: &str, values: &[f32]) {
+            let offset = self.offset(ty, path);
+            for (i, value) in values.iter().enumerate() {
+                let start = offset + i * 4;
+                rec[start..start + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+
+        fn text(&self, ty: &str, rec: &mut [u8], path: &str, value: &str) {
+            let offset = self.offset(ty, path);
+            let bytes = value.as_bytes();
+            rec[offset..offset + bytes.len()].copy_from_slice(bytes);
+            rec[offset + bytes.len()] = 0;
+        }
+
+        fn id(&mut self, code: &str, old: u64, ty: &str, rec: Vec<u8>) {
+            let sdna = self.structure(ty);
+            let mut bytes = [0u8; 4];
+            bytes[..code.len()].copy_from_slice(code.as_bytes());
+            self.blocks.push((bytes, old, sdna, 1, rec));
+        }
+
+        fn data(&mut self, old: u64, ty: &str, count: usize, rec: Vec<u8>) {
+            let sdna = self.structure(ty);
+            self.blocks.push((*b"DATA", old, sdna, count, rec));
+        }
+
+        fn raw(&mut self, old: u64, bytes: Vec<u8>) {
+            self.blocks.push((*b"DATA", old, 0, 1, bytes));
+        }
+
+        fn pointers(values: &[u64]) -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(values.len() * 8);
+            for &value in values {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes
+        }
+
+        fn bytes(self) -> Vec<u8> {
+            let mut out = self.header.encode().unwrap();
+            for (code, old, sdna, count, payload) in self.blocks {
+                let block = Block {
+                    code,
+                    old,
+                    sdna,
+                    count,
+                    len: payload.len(),
+                    start: 0,
+                };
+                out.extend(block.encode(self.header).unwrap());
+                out.extend(payload);
+            }
+            let dna = self.dna.encode().unwrap();
+            let dna_block = Block {
+                code: *b"DNA1",
+                old: 0x7000_0000,
+                sdna: 0,
+                count: 1,
+                len: dna.len(),
+                start: 0,
+            };
+            out.extend(dna_block.encode(self.header).unwrap());
+            out.extend(dna);
+            let end = Block {
+                code: *b"ENDB",
+                old: 0,
+                sdna: 0,
+                count: 0,
+                len: 0,
+                start: 0,
+            };
+            out.extend(end.encode(self.header).unwrap());
+            out
+        }
+    }
+
+    #[test]
+    fn defaults_match_zeroed_animation() {
+        let curve = FCurve::default();
+        assert_eq!(curve.old, 0);
+        assert_eq!(curve.rna_path, "");
+        assert_eq!(curve.extend, 0);
+        assert!(curve.cycles.is_none());
+        assert!(curve.keyframes.is_empty());
+        let key = Keyframe::default();
+        assert_eq!(key.frame, 0.0);
+        assert_eq!(key.back, 0.0);
+        assert_eq!(key.amplitude, 0.0);
+        assert_eq!(key.period, 0.0);
+        assert!(!key.sampled);
+        let cycles = Cycles::default();
+        assert_eq!((cycles.before_mode, cycles.after_mode), (0, 0));
+        assert_eq!((cycles.before_cycles, cycles.after_cycles), (0, 0));
+        let data = AnimData::default();
+        assert_eq!(data.action, 0);
+        assert!(data.tracks.is_empty());
+    }
+
+    #[test]
+    fn animation_data_and_nla_cycle_and_reuse() {
+        let mut fx = Fixture::new();
+        let object_old = fx.alloc();
+        let static_old = fx.alloc();
+        let adt_old = fx.alloc();
+        let track1_old = fx.alloc();
+        let track2_old = fx.alloc();
+        let strip1_old = fx.alloc();
+        let strip2_old = fx.alloc();
+        let action_old = 0x9000_0040;
+
+        let mut object = fx.record("Object");
+        fx.text("Object", &mut object, "id.name", "OBAnimated");
+        fx.pointer("Object", &mut object, "adt", adt_old);
+        let mut static_object = fx.record("Object");
+        fx.text("Object", &mut static_object, "id.name", "OBStatic");
+
+        let mut adt = fx.record("AnimData");
+        fx.pointer("AnimData", &mut adt, "action", action_old);
+        fx.int32("AnimData", &mut adt, "slot_handle", 7);
+        fx.float("AnimData", &mut adt, "act_influence", 0.75);
+        fx.int16("AnimData", &mut adt, "act_blendmode", 2);
+        fx.int16("AnimData", &mut adt, "act_extendmode", 3);
+        fx.int32("AnimData", &mut adt, "flag", 0x55);
+        fx.list("AnimData", &mut adt, "nla_tracks", track1_old, track2_old);
+
+        // Cyclic track and strip links must terminate, and the same strip
+        // blocks reused by both tracks must still be present in each track.
+        let mut track1 = fx.record("NlaTrack");
+        fx.pointer("NlaTrack", &mut track1, "next", track2_old);
+        fx.int32("NlaTrack", &mut track1, "flag", 0x11);
+        fx.list("NlaTrack", &mut track1, "strips", strip1_old, strip2_old);
+        let mut track2 = fx.record("NlaTrack");
+        fx.pointer("NlaTrack", &mut track2, "next", track1_old);
+        fx.int32("NlaTrack", &mut track2, "flag", 0x22);
+        fx.list("NlaTrack", &mut track2, "strips", strip1_old, strip2_old);
+
+        let mut strip1 = fx.record("NlaStrip");
+        fx.pointer("NlaStrip", &mut strip1, "next", strip2_old);
+        fx.pointer("NlaStrip", &mut strip1, "act", action_old);
+        fx.int32("NlaStrip", &mut strip1, "action_slot_handle", 7);
+        fx.float("NlaStrip", &mut strip1, "influence", 0.9);
+        fx.float("NlaStrip", &mut strip1, "start", 1.0);
+        fx.float("NlaStrip", &mut strip1, "end", 10.0);
+        fx.float("NlaStrip", &mut strip1, "actstart", 2.0);
+        fx.float("NlaStrip", &mut strip1, "actend", 8.0);
+        fx.float("NlaStrip", &mut strip1, "repeat", 2.5);
+        fx.float("NlaStrip", &mut strip1, "scale", 0.5);
+        fx.int16("NlaStrip", &mut strip1, "blendmode", 1);
+        fx.int16("NlaStrip", &mut strip1, "extendmode", 4);
+        fx.int32("NlaStrip", &mut strip1, "flag", 0x33);
+        fx.float("NlaStrip", &mut strip1, "blendin", 0.25);
+        fx.float("NlaStrip", &mut strip1, "blendout", 0.5);
+
+        let mut strip2 = fx.record("NlaStrip");
+        fx.pointer("NlaStrip", &mut strip2, "next", strip1_old);
+        fx.pointer("NlaStrip", &mut strip2, "act", action_old);
+        fx.int32("NlaStrip", &mut strip2, "action_slot_handle", 9);
+        fx.float("NlaStrip", &mut strip2, "influence", 0.4);
+        fx.float("NlaStrip", &mut strip2, "start", 20.0);
+        fx.float("NlaStrip", &mut strip2, "end", 30.0);
+        fx.float("NlaStrip", &mut strip2, "actstart", 21.0);
+        fx.float("NlaStrip", &mut strip2, "actend", 29.0);
+        fx.float("NlaStrip", &mut strip2, "repeat", 3.0);
+        fx.float("NlaStrip", &mut strip2, "scale", 0.5);
+        fx.int16("NlaStrip", &mut strip2, "blendmode", 2);
+        fx.int16("NlaStrip", &mut strip2, "extendmode", 1);
+        fx.int32("NlaStrip", &mut strip2, "flag", 0x44);
+        fx.float("NlaStrip", &mut strip2, "blendin", 0.1);
+        fx.float("NlaStrip", &mut strip2, "blendout", 0.2);
+
+        fx.id("OB", object_old, "Object", object);
+        fx.data(adt_old, "AnimData", 1, adt);
+        fx.data(track1_old, "NlaTrack", 1, track1);
+        fx.data(track2_old, "NlaTrack", 1, track2);
+        fx.data(strip1_old, "NlaStrip", 1, strip1);
+        fx.data(strip2_old, "NlaStrip", 1, strip2);
+        fx.id("OB", static_old, "Object", static_object);
+
+        let bytes = fx.bytes();
+        let file = Blend::parse(&bytes).unwrap();
+        let object = file
+            .ids("OB")
+            .find(|v| v.id_name() == "Animated")
+            .expect("animated object");
+        let data = anim_data(object).expect("animation data");
+        assert_eq!(data.action, action_old);
+        assert_eq!(data.slot_handle, 7);
+        assert_eq!(data.influence, 0.75);
+        assert_eq!(data.blend_mode, 2);
+        assert_eq!(data.extend_mode, 3);
+        assert_eq!(data.flags, 0x55);
+        assert_eq!(data.tracks.len(), 2);
+        assert_eq!(data.tracks[0].flags, 0x11);
+        assert_eq!(data.tracks[1].flags, 0x22);
+        assert_eq!(data.tracks[0].strips.len(), 2);
+        assert_eq!(data.tracks[0].strips, data.tracks[1].strips);
+
+        let strip = &data.tracks[0].strips[0];
+        assert_eq!(strip.action, action_old);
+        assert_eq!(strip.slot_handle, 7);
+        assert_eq!(strip.start, 1.0);
+        assert_eq!(strip.end, 10.0);
+        assert_eq!(strip.actstart, 2.0);
+        assert_eq!(strip.actend, 8.0);
+        assert_eq!(strip.repeat, 2.5);
+        assert_eq!(strip.scale, 0.5);
+        assert_eq!(strip.influence, 0.9);
+        assert_eq!(strip.blend_mode, 1);
+        assert_eq!(strip.extend_mode, 4);
+        assert_eq!(strip.flags, 0x33);
+        assert_eq!(strip.blend_in, 0.25);
+        assert_eq!(strip.blend_out, 0.5);
+        assert_eq!(data.tracks[0].strips[1].slot_handle, 9);
+        assert_eq!(data.tracks[0].strips[1].start, 20.0);
+
+        let static_object = file
+            .ids("OB")
+            .find(|v| v.id_name() == "Static")
+            .expect("static object");
+        assert!(anim_data(static_object).is_none());
+    }
+
+    #[test]
+    fn action_slots_fcurve_cycles_and_easing() {
+        let mut fx = Fixture::new();
+        let action_old = fx.alloc();
+        let slot1_old = fx.alloc();
+        let slot2_old = fx.alloc();
+        let slot_array_old = fx.alloc();
+        let group_old = fx.alloc();
+        let group_array_old = fx.alloc();
+        let fcurve_old = fx.alloc();
+        let fcurve_array_old = fx.alloc();
+        let bezt_old = fx.alloc();
+        let path_old = fx.alloc();
+        let noise_old = fx.alloc();
+        let cycles_modifier_old = fx.alloc();
+        let cycles_data_old = fx.alloc();
+        let bag_old = fx.alloc();
+        let bag_array_old = fx.alloc();
+        let strip_data_old = fx.alloc();
+        let strip_data_array_old = fx.alloc();
+        let strip_old = fx.alloc();
+        let strip_array_old = fx.alloc();
+        let layer_old = fx.alloc();
+        let layer_array_old = fx.alloc();
+
+        let mut action = fx.record("bAction");
+        fx.text("bAction", &mut action, "id.name", "ACAction");
+        fx.pointer("bAction", &mut action, "slot_array", slot_array_old);
+        fx.int32("bAction", &mut action, "slot_array_num", 2);
+        fx.pointer("bAction", &mut action, "layer_array", layer_array_old);
+        fx.int32("bAction", &mut action, "layer_array_num", 1);
+        fx.pointer(
+            "bAction",
+            &mut action,
+            "strip_keyframe_data_array",
+            strip_data_array_old,
+        );
+        fx.int32("bAction", &mut action, "strip_keyframe_data_array_num", 1);
+        fx.list("bAction", &mut action, "curves", fcurve_old, fcurve_old);
+        fx.int32("bAction", &mut action, "idroot", 1);
+        fx.float("bAction", &mut action, "frame_start", 1.0);
+        fx.float("bAction", &mut action, "frame_end", 20.0);
+
+        let mut slot1 = fx.record("ActionSlot");
+        fx.text("ActionSlot", &mut slot1, "name", "OBAnimated");
+        fx.int16("ActionSlot", &mut slot1, "idtype", 1);
+        fx.int32("ActionSlot", &mut slot1, "handle", 7);
+        fx.byte("ActionSlot", &mut slot1, "slot_flags", 1);
+        let mut slot2 = fx.record("ActionSlot");
+        fx.text("ActionSlot", &mut slot2, "name", "S2");
+        fx.int16("ActionSlot", &mut slot2, "idtype", 1);
+        fx.int32("ActionSlot", &mut slot2, "handle", 9);
+
+        let mut layer = fx.record("ActionLayer");
+        fx.text("ActionLayer", &mut layer, "name", "Base");
+        fx.float("ActionLayer", &mut layer, "influence", 0.8);
+        fx.byte("ActionLayer", &mut layer, "layer_flags", 3);
+        fx.byte("ActionLayer", &mut layer, "layer_mix_mode", 1);
+        fx.pointer("ActionLayer", &mut layer, "strip_array", strip_array_old);
+        fx.int32("ActionLayer", &mut layer, "strip_array_num", 1);
+
+        let mut strip = fx.record("ActionStrip");
+        fx.byte("ActionStrip", &mut strip, "strip_type", 0);
+        fx.int32("ActionStrip", &mut strip, "data_index", 0);
+        fx.float("ActionStrip", &mut strip, "frame_start", 0.0);
+        fx.float("ActionStrip", &mut strip, "frame_end", 10.0);
+        fx.float("ActionStrip", &mut strip, "frame_offset", 0.25);
+
+        let mut strip_data = fx.record("ActionStripKeyframeData");
+        fx.pointer(
+            "ActionStripKeyframeData",
+            &mut strip_data,
+            "channelbag_array",
+            bag_array_old,
+        );
+        fx.int32(
+            "ActionStripKeyframeData",
+            &mut strip_data,
+            "channelbag_array_num",
+            1,
+        );
+
+        let mut bag = fx.record("ActionChannelBag");
+        fx.int32("ActionChannelBag", &mut bag, "slot_handle", 7);
+        fx.int32("ActionChannelBag", &mut bag, "group_array_num", 1);
+        fx.pointer("ActionChannelBag", &mut bag, "group_array", group_array_old);
+        fx.int32("ActionChannelBag", &mut bag, "fcurve_array_num", 1);
+        fx.pointer(
+            "ActionChannelBag",
+            &mut bag,
+            "fcurve_array",
+            fcurve_array_old,
+        );
+
+        let mut group = fx.record("bActionGroup");
+        fx.text("bActionGroup", &mut group, "name", "Group");
+        fx.int32("bActionGroup", &mut group, "fcurve_range_start", 0);
+        fx.int32("bActionGroup", &mut group, "fcurve_range_length", 1);
+
+        let mut fcurve = fx.record("FCurve");
+        fx.pointer("FCurve", &mut fcurve, "grp", group_old);
+        fx.list(
+            "FCurve",
+            &mut fcurve,
+            "modifiers",
+            noise_old,
+            cycles_modifier_old,
+        );
+        fx.pointer("FCurve", &mut fcurve, "bezt", bezt_old);
+        fx.int32("FCurve", &mut fcurve, "totvert", 2);
+        fx.int32("FCurve", &mut fcurve, "flag", 0x123);
+        fx.int16("FCurve", &mut fcurve, "extend", 2);
+        fx.int32("FCurve", &mut fcurve, "array_index", 1);
+        fx.pointer("FCurve", &mut fcurve, "rna_path", path_old);
+
+        let mut bezt1 = fx.record("BezTriple");
+        fx.floats(
+            "BezTriple",
+            &mut bezt1,
+            "vec",
+            &[-1.0, -0.5, 0.0, 2.0, 3.0, 0.0, 3.5, 4.0, 0.0],
+        );
+        fx.byte("BezTriple", &mut bezt1, "ipo", 2);
+        fx.byte("BezTriple", &mut bezt1, "h1", 1);
+        fx.byte("BezTriple", &mut bezt1, "h2", 2);
+        fx.byte("BezTriple", &mut bezt1, "easing", 3);
+        fx.float("BezTriple", &mut bezt1, "back", 1.5);
+        fx.float("BezTriple", &mut bezt1, "amplitude", 2.5);
+        fx.float("BezTriple", &mut bezt1, "period", 4.5);
+        let mut bezt2 = fx.record("BezTriple");
+        fx.floats(
+            "BezTriple",
+            &mut bezt2,
+            "vec",
+            &[0.0, 0.0, 0.0, 5.0, 6.0, 0.0, 6.0, 7.0, 0.0],
+        );
+        fx.byte("BezTriple", &mut bezt2, "ipo", 3);
+        fx.byte("BezTriple", &mut bezt2, "h1", 2);
+        fx.byte("BezTriple", &mut bezt2, "h2", 1);
+        fx.byte("BezTriple", &mut bezt2, "easing", 4);
+        fx.float("BezTriple", &mut bezt2, "back", -0.25);
+        fx.float("BezTriple", &mut bezt2, "amplitude", 0.5);
+        fx.float("BezTriple", &mut bezt2, "period", 2.0);
+        let mut bezt = bezt1;
+        bezt.extend_from_slice(&bezt2);
+
+        let mut noise = fx.record("FModifier");
+        fx.pointer("FModifier", &mut noise, "next", cycles_modifier_old);
+        fx.int16("FModifier", &mut noise, "type", 5);
+        let mut cycles_modifier = fx.record("FModifier");
+        fx.pointer("FModifier", &mut cycles_modifier, "data", cycles_data_old);
+        fx.int16("FModifier", &mut cycles_modifier, "type", 4);
+        fx.float("FModifier", &mut cycles_modifier, "influence", 1.0);
+        let mut cycles_data = fx.record("FMod_Cycles");
+        fx.int16("FMod_Cycles", &mut cycles_data, "before_mode", 2);
+        fx.int16("FMod_Cycles", &mut cycles_data, "after_mode", 3);
+        fx.int16("FMod_Cycles", &mut cycles_data, "before_cycles", 4);
+        fx.int16("FMod_Cycles", &mut cycles_data, "after_cycles", 5);
+
+        fx.id("AC", action_old, "bAction", action);
+        fx.raw(slot_array_old, Fixture::pointers(&[slot1_old, slot2_old]));
+        fx.data(slot1_old, "ActionSlot", 1, slot1);
+        fx.data(slot2_old, "ActionSlot", 1, slot2);
+        fx.raw(layer_array_old, Fixture::pointers(&[layer_old]));
+        fx.data(layer_old, "ActionLayer", 1, layer);
+        fx.raw(strip_array_old, Fixture::pointers(&[strip_old]));
+        fx.data(strip_old, "ActionStrip", 1, strip);
+        fx.raw(strip_data_array_old, Fixture::pointers(&[strip_data_old]));
+        fx.data(strip_data_old, "ActionStripKeyframeData", 1, strip_data);
+        fx.raw(bag_array_old, Fixture::pointers(&[bag_old]));
+        fx.data(bag_old, "ActionChannelBag", 1, bag);
+        fx.raw(group_array_old, Fixture::pointers(&[group_old]));
+        fx.data(group_old, "bActionGroup", 1, group);
+        fx.raw(fcurve_array_old, Fixture::pointers(&[fcurve_old]));
+        fx.data(fcurve_old, "FCurve", 1, fcurve);
+        fx.raw(path_old, b"location\0".to_vec());
+        fx.data(bezt_old, "BezTriple", 2, bezt);
+        fx.data(noise_old, "FModifier", 1, noise);
+        fx.data(cycles_modifier_old, "FModifier", 1, cycles_modifier);
+        fx.data(cycles_data_old, "FMod_Cycles", 1, cycles_data);
+
+        let bytes = fx.bytes();
+        let file = Blend::parse(&bytes).unwrap();
+        let action = file.actions().next().expect("action");
+        assert_eq!(action.name, "Action");
+        assert_eq!(action.idroot, 1);
+        assert_eq!(action.frame_start, 1.0);
+        assert_eq!(action.frame_end, 20.0);
+        assert_eq!(action.slots.len(), 2);
+        assert_eq!(action.slots[0].name, "OBAnimated");
+        assert_eq!(action.slots[0].identifier(), "OBAnimated");
+        assert_eq!(action.slots[0].idtype, 1);
+        assert_eq!(action.slots[0].handle, 7);
+        assert_eq!(action.slots[0].flag, 1);
+        assert_eq!(action.slot(9).unwrap().name, "S2");
+        assert_eq!(action.slot_named("S2").unwrap().handle, 9);
+        assert_eq!(action.layers.len(), 1);
+        assert_eq!(action.layers[0].name, "Base");
+        assert_eq!(action.layers[0].influence, 0.8);
+        assert_eq!(action.layers[0].flags, 3);
+        assert_eq!(action.layers[0].mix_mode, 1);
+        assert_eq!(action.layers[0].strips.len(), 1);
+        assert_eq!(action.layers[0].strips[0].data_index, 0);
+        assert_eq!(action.layers[0].strips[0].frame_offset, 0.25);
+        assert_eq!(action.channelbags().count(), 1);
+
+        let channels: Vec<_> = action.slot_fcurves(7).collect();
+        assert_eq!(channels.len(), 1);
+        let curve = channels[0];
+        assert_eq!(curve.rna_path, "location");
+        assert_eq!(curve.path(), "location");
+        assert_eq!(curve.array_index, 1);
+        assert_eq!(curve.group, "Group");
+        assert_eq!(curve.flag, 0x123);
+        assert_eq!(curve.extend, 2);
+        assert_eq!(
+            curve.cycles,
+            Some(Cycles {
+                before_mode: 2,
+                after_mode: 3,
+                before_cycles: 4,
+                after_cycles: 5,
+            })
+        );
+        assert_eq!(curve.keys().len(), 2);
+        let key = &curve.keyframes[0];
+        assert_eq!(key.frame, 2.0);
+        assert_eq!(key.value, 3.0);
+        assert_eq!(key.co, [2.0, 3.0]);
+        assert_eq!(key.handle_left, [-1.0, -0.5]);
+        assert_eq!(key.handle_right, [3.5, 4.0]);
+        assert_eq!(key.interpolation, 2);
+        assert_eq!(key.handle_left_type, 1);
+        assert_eq!(key.handle_right_type, 2);
+        assert_eq!(key.easing, 3);
+        assert_eq!(key.back, 1.5);
+        assert_eq!(key.amplitude, 2.5);
+        assert_eq!(key.period, 4.5);
+        assert!(!key.sampled);
+        let key2 = &curve.keyframes[1];
+        assert_eq!(key2.frame, 5.0);
+        assert_eq!(key2.value, 6.0);
+        assert_eq!(key2.easing, 4);
+        assert_eq!(key2.back, -0.25);
+        assert_eq!(key2.amplitude, 0.5);
+        assert_eq!(key2.period, 2.0);
+        // The legacy curves list aliases the channel bag's curve.
+        assert_eq!(action.all_fcurves().count(), 1);
+        assert!(action.fcurves.is_empty());
     }
 }
