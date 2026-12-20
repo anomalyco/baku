@@ -366,6 +366,23 @@ property skips without a CPU fallback.
 - **P-RENDER-5** Packed and referenced images exceeding 16384 pixels on either axis produce a farm
   warning naming the image, dimensions and remedy. Exactly 16384 is valid.
 
+### P-CH farm chaos recovery (`tests/mbt_farm_chaos_fixes.rs`)
+
+- **P-CH-1** Reclaim, reconnect, finish and cancel project the same outstanding
+  frame owners in scheduler, Home status and telemetry. A worker with no
+  outstanding frame cannot remain rendering.
+- **P-CH-2** Cloud eligibility resolves the actual Cycles lane before provider
+  creation. An explicitly disabled GPU cannot incur a rental.
+- **P-CH-3** A full BKU1 v2 roster starts each authorized local or iroh
+  subscription, including reconnects. Concurrent subscribers have independent
+  cursors, ListSessions retains capacity, and revocation ends open streams.
+- **P-CH-4** Full borders, dormant output nodes, packed images and RGB/RGBA
+  8/16-bit sequences pass the real export check. Partial borders and active
+  file outputs are refused. Set `BAKU_CHAOS_CORPUS` to the directory containing
+  the original Italian Flat and Classroom files for read-only corpus checks.
+- **P-CH-5** A healthy warm worker survives successive scenes without re-probing
+  its device. Cancellation and actual child faults still retire unsafe state.
+
 ### P-FARM render farm (`tests/pbt_farm.rs`)
 - **P-FARM-1** Control frames and bulk headers round-trip through the real Writer/Reader and
   header codec with the assigned epoch and sequence; truncated, badly versioned, unknown-tag or
