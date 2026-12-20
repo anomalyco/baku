@@ -170,7 +170,7 @@ mod cases {
         let mat = file.get(obj.data).unwrap().ptr("mat");
         file.data_mut(mat)?[..8].copy_from_slice(&4u64.to_le_bytes());
         let mut tree = material(&file, "Grouped").node_tree.unwrap();
-        tree.nodes.retain(|n| n.name != "Group");
+        // Keep the disconnected group: it must not invalidate the linked instance.
         let instance = tree.node("Group.001").unwrap().clone();
         let default = child
             .get(instance.inputs[0].old)

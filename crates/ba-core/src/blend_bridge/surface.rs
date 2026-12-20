@@ -652,11 +652,9 @@ pub(super) fn graph(
     let Some(active) = output(tree, output_type) else {
         return Ok(None);
     };
-    let libraries = linked_material::Sources::for_tree(file, dir, tree);
-    let (flat, group_source) = match libraries.flatten(file, tree, active.old) {
-        Some((flat, source, base)) => (Some(flat), Some((source, base))),
-        None => (groups::flatten(file, tree, active.old), None),
-    };
+    let mut libraries = linked_material::Sources::for_tree(file, dir, tree);
+    let flat = libraries.flatten(file, tree, active.old);
+    let no_libraries = linked_material::Sources::default();
     let tree = flat.as_ref().map_or(tree, |f| &f.tree);
     let mut staged = Vec::new();
     let mut skies = 0;
@@ -668,9 +666,11 @@ pub(super) fn graph(
             skies += 1;
         }
         let original;
-        let mut owner = (file, dir);
+        let mut owner = (file, dir, &libraries);
         let node = if let Some(&old) = flat.as_ref().and_then(|f| f.original.get(&node.old)) {
-            owner = group_source.unwrap_or(owner);
+            if let Some((source, base)) = libraries.owner(node.old) {
+                owner = (source, base, &no_libraries);
+            }
             original = BlenderNode {
                 old,
                 ..node.clone()
@@ -684,7 +684,7 @@ pub(super) fn graph(
         {
             return Ok(Some(uv));
         }
-        describe_with_sources(owner.0, node, scene, owner.1, &libraries)
+        describe_with_sources(owner.0, node, scene, owner.1, owner.2)
     };
     let sources = Sources {
         nodes: tree.nodes.iter().map(|n| (n.old, n)).collect(),

@@ -79,7 +79,8 @@ fn placeholder<'a>(file: &'a Blend<'_>, old: u64, code: &str) -> Option<Value<'a
 
 #[derive(Default)]
 pub(super) struct Sources {
-    libs: HashMap<u64, Library>,
+    libs: BTreeMap<u64, Library>,
+    owners: HashMap<u64, u64>,
 }
 
 impl Sources {
@@ -116,37 +117,79 @@ impl Sources {
         Some((&lib.file, &lib.base, lib.resolve("IM", v.id_name())?.old()))
     }
 
-    // Inline groups in the owning library, keeping the outer socket IDs.
-    // The caller uses that same owner for storage, ramp and texture lookups.
-    pub(super) fn flatten<'a>(
-        &'a self,
+    // Inline each library's instances in its own address space. Protect
+    // unrelated groups during each pass, without changing their socket links.
+    // The normal flatten pass then resolves remaining local groups.
+    pub(super) fn flatten(
+        &mut self,
         file: &Blend<'_>,
         tree: &NodeTree,
         root: u64,
-    ) -> Option<(groups::Flat, &'a Blend<'static>, &'a Path)> {
-        if self.libs.is_empty() {
-            return None;
+    ) -> Option<groups::Flat> {
+        if self.libs.is_empty() || tree.nodes.len() > 4096 || tree.links.len() > 16384 {
+            return groups::flatten(file, tree, root);
         }
-        let mut tree = tree.clone();
-        let mut owner = None;
-        for node in tree
-            .nodes
-            .iter_mut()
-            .filter(|n| n.idname == "ShaderNodeGroup")
-        {
-            let v = placeholder(file, node.id, "NT")?;
-            let id = v.ptr("lib");
-            if owner.replace(id).is_some_and(|other| other != id) {
-                return None;
+        let mut flat = groups::Flat {
+            tree: tree.clone(),
+            original: HashMap::new(),
+        };
+        let mut expanded = false;
+        for (&lib_id, lib) in &self.libs {
+            let mut masked = HashSet::new();
+            let mut external = false;
+            for node in flat
+                .tree
+                .nodes
+                .iter_mut()
+                .filter(|n| n.idname == "ShaderNodeGroup" && n.flag & 512 == 0)
+            {
+                if let Some(v) = placeholder(file, node.id, "NT")
+                    && v.ptr("lib") == lib_id
+                    && let Some(group) = lib.resolve("NT", v.id_name())
+                {
+                    node.id = group.old();
+                    external = true;
+                } else {
+                    masked.insert(node.old);
+                    node.flag |= 512;
+                }
             }
-            node.id = self.libs.get(&id)?.resolve("NT", v.id_name())?.old();
+            if external {
+                let pass = groups::flatten(&lib.file, &flat.tree, root)?;
+                self.owners
+                    .extend(pass.original.keys().map(|&id| (id, lib_id)));
+                flat.original.extend(pass.original);
+                flat.tree = pass.tree;
+                expanded = true;
+            }
+            for node in &mut flat.tree.nodes {
+                if masked.contains(&node.old) {
+                    node.flag &= !512;
+                }
+            }
         }
-        let lib = self.libs.get(&owner?)?;
-        Some((
-            groups::flatten(&lib.file, &tree, root)?,
-            &lib.file,
-            &lib.base,
-        ))
+        if !expanded {
+            return groups::flatten(file, tree, root);
+        }
+        if flat
+            .tree
+            .nodes
+            .iter()
+            .any(|node| node.idname == "ShaderNodeGroup")
+        {
+            let pass = groups::flatten(file, &flat.tree, root)?;
+            for id in pass.original.keys() {
+                self.owners.remove(id);
+            }
+            flat.original.extend(pass.original);
+            flat.tree = pass.tree;
+        }
+        Some(flat)
+    }
+
+    pub(super) fn owner(&self, node: u64) -> Option<(&Blend<'static>, &Path)> {
+        let lib = self.libs.get(self.owners.get(&node)?)?;
+        Some((&lib.file, &lib.base))
     }
 }
 
