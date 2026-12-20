@@ -2,10 +2,24 @@
 //! SceneStore. Only a successful run may publish its validated BSG1 head and
 //! release its file writes. A caught JS exception cannot clear a fallback.
 #![forbid(unsafe_code)]
+mod action_blocks;
 mod boolean;
 mod commands;
+mod edit;
 mod export;
+mod extra;
+mod fixed;
 mod graph;
+mod images;
+mod imports;
+mod modifiers;
+mod polygons;
+mod primitives;
+mod ramp;
+mod settings;
+mod shader;
+mod studio;
+mod text;
 mod topology;
 mod vm;
 
@@ -26,6 +40,16 @@ pub struct FallbackRequired {
     pub reason: String,
 }
 
+impl FallbackRequired {
+    /// Preserve source compatibility with CLI callers that construct this
+    /// error with a single reason field.
+    pub fn api(&self) -> &str {
+        self.reason
+            .split_once(": ")
+            .map_or(&self.reason, |(api, _)| api)
+    }
+}
+
 fn fallback(reason: impl Into<String>) -> anyhow::Error {
     FallbackRequired {
         reason: reason.into(),
@@ -41,6 +65,10 @@ struct Document {
     materials: Vec<Material>,
     camera: Option<Camera>,
     light: Option<Light>,
+    // JSON-valued RNA metadata is encoded separately: postcard cannot
+    // deserialize self-describing Values. Geometry stays in compact binary.
+    #[serde(skip)]
+    studio: Value,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -177,12 +205,21 @@ pub fn execute(directory: &Path, command: &str, params: &Value) -> Result<Value>
     lock.lock()?;
     let path = directory.join("scene.bin");
     let doc = match fs::read(&path) {
-        Ok(bytes) => postcard::from_bytes(
-            bytes
-                .strip_prefix(b"BANS2")
-                .context("unknown native document version")?,
-        )
-        .map_err(|e| anyhow::anyhow!("native document: {e}"))?,
+        Ok(bytes) => {
+            if let Some(data) = bytes.strip_prefix(b"BANS3") {
+                let (mut doc, studio): (Document, &str) = postcard::from_bytes(data)
+                    .map_err(|e| anyhow::anyhow!("native document: {e}"))?;
+                doc.studio = serde_json::from_str(studio)?;
+                doc
+            } else {
+                postcard::from_bytes(
+                    bytes
+                        .strip_prefix(b"BANS2")
+                        .context("unknown native document version")?,
+                )
+                .map_err(|e| anyhow::anyhow!("native document: {e}"))?
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Document::default(),
         Err(e) => return Err(e.into()),
     };
@@ -202,11 +239,10 @@ pub fn execute(directory: &Path, command: &str, params: &Value) -> Result<Value>
             .checked_add(1)
             .context("revision exhausted")?;
     }
-    let session = graph::session(&draft.doc)?;
+    let evaluated = studio::evaluated(&draft.doc)?;
+    let session = graph::session(&evaluated)?;
     let head = session.head();
-    let entities = draft.doc.meshes.len()
-        + usize::from(draft.doc.camera.is_some())
-        + usize::from(draft.doc.light.is_some());
+    let entities = evaluated.meshes.len() + studio::device_count(&evaluated);
     result["revision"] = json!(draft.doc.revision);
     if matches!(command, "session.info" | "session.ping" | "script.run") {
         result["engine"] = json!("ba-core");
@@ -232,8 +268,11 @@ pub fn execute(directory: &Path, command: &str, params: &Value) -> Result<Value>
         files.push((stage(&dest, &bytes)?, dest, overwrite));
     }
     if draft.dirty {
-        let bytes = postcard::to_extend(&draft.doc, b"BANS2".to_vec())
-            .map_err(|e| anyhow::anyhow!("native document: {e}"))?;
+        let bytes = postcard::to_extend(
+            &(&draft.doc, serde_json::to_string(&draft.doc.studio)?),
+            b"BANS3".to_vec(),
+        )
+        .map_err(|e| anyhow::anyhow!("native document: {e}"))?;
         files.push((stage(&path, &bytes)?, path, true));
     }
     for (file, dest, overwrite) in files {

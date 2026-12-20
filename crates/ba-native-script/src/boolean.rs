@@ -498,6 +498,22 @@ pub(crate) fn gap(doc: &Document, a: &Value, b: &Value, limit: f64) -> Result<f6
 pub(crate) fn primitive(p: &Value) -> Result<Geometry> {
     let shape = Primitive::parse(p)?;
     anyhow::ensure!(shape.triangles() <= MAX_TRIANGLES, "primitive too large");
+    // UV spheres already have indexed, outward-wound connectivity. Avoid
+    // allocating an entire manifold just to download the same buffers.
+    if let Primitive::Sphere {
+        center: [x, y, z],
+        radius,
+        segments,
+        rings,
+    } = shape
+    {
+        return geometry_from_mesh(sphere_mesh(
+            ManifoldVec3::new(x, y, z),
+            radius,
+            segments,
+            rings,
+        ));
+    }
     let solid = shape.solid()?;
     geometry_from_mesh(solid.get_mesh_gl(-1))
 }

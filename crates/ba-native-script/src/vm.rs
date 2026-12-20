@@ -6,11 +6,34 @@ use serde_json::{Value, json};
 use std::{
     io::Read,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Instant,
 };
 
-const PRELUDE: &str = include_str!("api.js");
+// Reuse the daemon's pure JS math implementation, including its Blender
+// pole conventions. Its only host hook is the fast Vector constructor.
+static PRELUDE: LazyLock<String> = LazyLock::new(|| {
+    let math = include_str!("../../ba-commands/src/handlers/mathutils.js");
+    let (body, _) = math
+        .split_once("export const Vector")
+        .expect("mathutils exports");
+    [
+        "const __rna = {Vector: function(...args){ return __makeVector(...args); }};",
+        body,
+        "const mathutils = __MU, {Vector,Matrix,Euler,Quaternion,Color} = __MU;",
+        "Matrix.prototype.mul = Matrix.prototype.matmul;",
+        // A homogeneous 4x4 scale must not scale the implicit w coordinate.
+        "const __scale = Matrix.Scale; Matrix.Scale = (...args) => { const m=__scale(...args); if(m.n===4)m.m[15]=1; return m; };",
+        "const {ba,bpy,D,C,__flush} = (() => {",
+        include_str!("node_api.js"),
+        include_str!("timeline.js"),
+        include_str!("modifier_api.js"),
+        include_str!("api.js"),
+        "})(); const __builtin = {bpy,mathutils};",
+    ].join("\n")
+});
+const START: &str = "\nconst __value = await (async () => {\n";
+const END: &str = "\n})(); __flush(); return __value;";
 const MAX_SOURCE: usize = 4 << 20;
 
 pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
@@ -35,9 +58,37 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
         return Err(fallback("non-atomic scripts"));
     }
     let start = Instant::now();
-    draft.root = p["root"].as_str().map(std::fs::canonicalize).transpose()?;
-    let mut source = String::from(PRELUDE);
-    source.push('\n');
+    draft.root = match &p["root"] {
+        Value::Null => None,
+        Value::String(path) => {
+            let root = std::fs::canonicalize(path)?;
+            ensure!(root.is_dir(), "script root must be a directory");
+            Some(root)
+        }
+        _ => anyhow::bail!("script root must be a path"),
+    };
+    for key in [
+        "timeout_ms",
+        "max_heap_mb",
+        "max_result_mb",
+        "max_output_bytes",
+        "max_objects",
+        "max_strings",
+        "max_array_length",
+    ] {
+        let max = match key {
+            "max_heap_mb" => 65536,
+            "max_result_mb" => 4096,
+            _ => u32::MAX as u64,
+        };
+        if !p[key].is_null() {
+            ensure!(
+                p[key].as_u64().is_some_and(|n| (1..=max).contains(&n)),
+                "invalid {key}"
+            );
+        }
+    }
+    let mut source = String::new();
     match (p["code"].as_str(), p["path"].as_str()) {
         (Some(code), None) => source.push_str(code),
         (None, Some(path)) => {
@@ -64,10 +115,9 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
         }
         _ => anyhow::bail!("expected exactly one of code or path"),
     }
-    ensure!(
-        source.len() <= MAX_SOURCE + PRELUDE.len() + 1,
-        "script exceeds 4 MiB"
-    );
+    ensure!(source.len() <= MAX_SOURCE, "script exceeds 4 MiB");
+    let body = crate::imports::lower(&source)?;
+    let source = format!("{}{START}{body}{END}", PRELUDE.as_str());
     let cap = |k: &str, default: u64| p[k].as_u64().unwrap_or(default).clamp(1, u32::MAX as u64);
     let timeout = cap("timeout_ms", 300_000);
     let limits = Limits {
@@ -75,7 +125,7 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
         max_heap_bytes: Some(cap("max_heap_mb", 4096) << 20),
         max_result_bytes: Some((cap("max_result_mb", 64) << 20) as usize),
         max_output_bytes: Some(cap("max_output_bytes", 4 << 20) as usize),
-        max_source_bytes: Some(MAX_SOURCE + PRELUDE.len() + 1),
+        max_source_bytes: Some(source.len()),
         max_objects: Some(cap("max_objects", 20_000_000) as usize),
         max_strings: Some(cap("max_strings", 24_000_000) as usize),
         max_array_length: Some(cap("max_array_length", 67_108_864) as usize),
@@ -125,24 +175,6 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
     let program = runtime
         .compile(&source)
         .map_err(|e| anyhow::anyhow!("{:?}: {}", e.kind, e.message_lossy()))?;
-    // Use the engine's own grammar, not a text match on comments, strings,
-    // or tokens. Even a caught dynamic import must select the full loader.
-    let body = &source[PRELUDE.len()..];
-    if body.contains("import") {
-        let arena = oxc_allocator::Allocator::default();
-        let parsed = oxc_parser::Parser::new(&arena, body, oxc_span::SourceType::mjs())
-            .with_options(oxc_parser::ParseOptions {
-                allow_return_outside_function: true,
-                ..Default::default()
-            })
-            .parse();
-        if !parsed.diagnostics.is_empty()
-            || parsed.module_record.has_module_syntax
-            || !parsed.module_record.dynamic_imports.is_empty()
-        {
-            return Err(fallback("module imports require the daemon loader"));
-        }
-    }
     let outcome = runtime.execute(&program);
     let mut state = state.lock().unwrap();
     if let Some(reason) = state.1.take() {

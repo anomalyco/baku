@@ -1011,3 +1011,38 @@ only the optional member from each response.
 All three final scene assertions passed. This measures two-stage batch
 authoring, not an open-ended planning task. The deterministic test fixes
 the action inputs across rows; the cold agents each chose their own.
+
+## Native bpy authoring (`tests/mbt_bpy_native_parity.rs`)
+
+`cargo test --release -p ba-native-script --test mbt_bpy_native_parity`
+runs the authoring tests without the daemon dependencies of the Tear package.
+`cargo tree -p ba-native-script --target all` must have no `blender-sys` or
+`libbaku` entry. Use `--all-targets -- -D warnings` with `cargo clippy -p
+ba-native-script` on macOS, Linux and Windows.
+
+| ID | Invariant and oracle |
+|---|---|
+| P-BPY-1 | Track `-Z` at a non-axis-aligned target with `Y` up, rotate back through quaternion/Euler/matrix conversions, and invert an affine transform of a nonzero point. Error < 1e-5. |
+| P-BPY-2 | Unsupported modifier, driver, computed Grease Pencil call or dynamic import, even caught in JS after a staged save, must return typed `FallbackRequired`. Check the sidecar bytes, root, revision and existing destination independently. |
+| P-BPY-3 | Reopen live wrappers, nodes, selection, camera and light data; scrub object, lens, pose, DOF, shader and energy keys in a later transaction. Read layered action keys and all three light IDs from the saved `.blend` with `ba-blend`. |
+| P-BPY-4 | Exercise async wrapper returns, data creation before linking, operator context overrides, mixed device names, input bounds, evaluated text dimensions and unapplied subdivision. |
+| P-BPY-5 | With `BA_BPY_MOON_JS` pointing at the original Moon (`d2d7b673a92860d71fed61c8cdab9c19bc3a9a29731a46f6c1922868f95a6a36` SHA-256), replace only the literal `/data/home/moon/moon_blender.blend` output path. Require < 2500 ms build time, closed highland/maria/rims, matching native triangle total, and only those three render-visible meshes in `.blend`. This is distinct from P-NATIVE-5's adapted fixture. |
+| P-BPY-6 | With `BA_BPY_ORACLE` pointing at dev-77 `ba` and `BA_BPY_SCREEN` at a PNG, run `examples/studio.js` through both engines. Compare transforms to 1e-5 and exact topology counts at frames 1/30/60. Match each serialized phone, floor and screen vertex one-to-one within 1e-5. Reopen both files, render frame 30 in CPU Cycles at 256×144, 4 spp, require nonblank frames, edge distance < 2 px and mean-luma difference < 0.01. This is a similarity gate, not pixel equality. |
+
+Run the external cases serially with `-- --include-ignored --test-threads=1
+--nocapture`. The in-process test's elapsed ratio includes dev-77 process
+launch but not native process startup/teardown. For end-to-end timings,
+build `cargo build --release -p ba-native-script --example native_bpy`.
+Run `target/release/examples/native_bpy SCRIPT OUTPUT_DIR` with a pre-existing
+directory containing `screen.png` for the studio case. For Moon, copy the
+original script with just its destination changed to an absolute file
+inside that directory. Compare the same script in a fresh dev-77 session.
+Measure *both* process lifetimes and the actual daemon's RSS separately from
+the thin CLI. On macOS use `/usr/bin/time -l` (bytes); record the allocator
+configuration, e.g. `MallocSpaceEfficient=1`, for all participants.
+
+The Stage 1 manifold triangulation differs from Blender EXACT. In the
+dev-77 comparison the visible triangle totals were 454,448 native vs
+423,462 oracle. The Moon gate does not assert identical tessellation, render
+pixels, `.blend` bytes or BSG1 roots.
+

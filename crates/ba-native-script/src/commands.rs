@@ -74,7 +74,7 @@ fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)> {
             "major_segments",
             "minor_segments",
         ],
-        _ => return Err(fallback(cmd)),
+        _ => return crate::primitives::primitive(cmd, p),
     });
     only(p, &keys)?;
     let default = |k: &str, d: u32| p.get(k).cloned().unwrap_or(json!(d));
@@ -91,8 +91,22 @@ fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)> {
             ));
         }
         "mesh.primitive_cube_add" => {
-            let s = number(p, "size", 2.)?;
-            ("Cube", json!({"type":"box","size":[s,s,s]}))
+            let s = number(p, "size", 2.)? * 0.5;
+            let positions = vec![
+                [-s, -s, -s],
+                [s, -s, -s],
+                [s, s, -s],
+                [-s, s, -s],
+                [-s, -s, s],
+                [s, -s, s],
+                [s, s, s],
+                [-s, s, s],
+            ];
+            let indices = crate::polygons::CUBE
+                .iter()
+                .flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]])
+                .collect();
+            return Ok(("Cube", Geometry { positions, indices }));
         }
         "mesh.primitive_uv_sphere_add" => (
             "Sphere",
@@ -224,6 +238,7 @@ impl Draft {
     pub(crate) fn call(&mut self, cmd: &str, p: &Value) -> Result<Value> {
         let name = || p["object"].as_str().context("object name required");
         match cmd {
+            _ if cmd.starts_with("studio.") => return self.studio_call(cmd, p),
             "mesh.inspect" => {
                 only(p, &["object", "against", "gap_threshold_mm"])?;
                 let mut report = topology::inspect(&self.doc.meshes[self.doc.index(name()?)?])?;
@@ -484,10 +499,11 @@ impl Draft {
             self.writes.len() < 16 && self.writes.iter().all(|(dest, _, _)| *dest != path),
             "duplicate or excessive outputs"
         );
+        let evaluated = crate::studio::evaluated(&self.doc)?;
         let data = if blend {
-            export::blend(&self.doc)?
+            export::blend(&evaluated)?
         } else {
-            export::glb(&self.doc)?
+            export::glb(&evaluated)?
         };
         let result = json!({"path":path,"bytes":data.len(),"objects":self.doc.meshes.len(),"triangles":self.doc.meshes.iter().map(|m|m.geometry.indices.len()).sum::<usize>()});
         self.writes.push((path, data, p["overwrite"] != false));

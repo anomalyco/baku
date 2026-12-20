@@ -40,7 +40,7 @@ scene. Keep related operations in one script, or explicitly transfer a `.blend`.
 The top-level `session.save` route is governed by core's document policy;
 use `ba.session.save` inside a native script to write Blender files.
 
-## Script subset
+## Native command helpers
 
 Use `ba script FILE`, `ba script -` or `ba script.run --code ...`. `params`,
 `console`, `await` and top-level `return` use Baku's pinned Psychoscript VM.
@@ -63,10 +63,62 @@ File-carried programs, extensions and legacy operations require the daemon.
   and `bpy.data`. Use `ba.object.transform` and `ba.object.remove` by name.
 - `ba.material.create` uses ba-blend's Principled + Noise → ColorRamp → Bump
   recipe (`base_color`, `roughness`, `metallic`, `noise_scale`, `bump_strength`).
-  GLB carries PBR factors. One camera (`lens`, mm) and one light
+  GLB carries PBR factors. Camera (`lens`, mm) and light
   (`POINT`, `SUN`, `AREA`; `energy`, `color`, `size`) via `ba.camera.add`,
   `ba.light.add` or `bpy.ops.object.camera_add` / `light_add`. GLB uses
   `KHR_lights_punctual`; exporting an area light requires fallback.
 - `ba.session.reset()`, `ba.session.save({path})`, `ba.export.glb({path})`.
   Use existing parent directories. Exports capture the scene at call time and
   publish by individual atomic renames after the program succeeds.
+
+## Native bpy and mathutils
+
+`bpy`, `D`, `C`, `mathutils`, `Vector`, `Matrix`, `Euler`, `Quaternion`
+and `Color` are available as globals. Static imports from `bpy` and
+`mathutils` also work. Use `.matmul()` or `.mul()` for matrix multiplication
+in JS. `examples/studio.js` builds and saves an animated product shot.
+
+```js
+bpy.ops.mesh.primitive_cube_add();
+const ob = C.object;
+ob.name = "Housing";
+const bevel = ob.modifiers.new("Edge", "BEVEL");
+bevel.width = 0.04;
+bevel.segments = 1;
+bpy.ops.object.modifier_apply({modifier: bevel.name});
+const paint = D.materials.new("Paint");
+paint.use_nodes = true;
+paint.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.25;
+ob.data.materials.append(paint);
+for (const frame of [1, 60]) {
+  ob.location.x = frame / 60;
+  ob.keyframe_insert("location", {frame});
+}
+C.scene.frame_set(30);
+ba.session.save({path: "product.blend"});
+```
+
+- `D.objects`, `meshes`, `collections`, `materials`, `worlds`, `lights`,
+  `cameras`, `images`, `curves` (FONT) and `actions` expose native records.
+  Link new objects through `C.collection.objects.link(obj)`. `C.scene`
+  includes frame range and evaluation, active camera and world, render,
+  Cycles and view settings. Multiple cameras and POINT, AREA or SUN lights
+  are supported. Mesh objects currently have one material slot.
+- `bpy.ops.mesh` adds ico spheres, cones and grids alongside the original
+  primitives. Object operators include selection, duplicate, delete, join,
+  transform application, shading, lights, cameras, empties and text.
+  BOOLEAN uses manifold CSG, including collection cutters. SUBSURF, MIRROR,
+  ARRAY, SOLIDIFY, BEVEL, DISPLACE and TRIANGULATE use native geometry
+  evaluation. Blender EXACT and native CSG can triangulate differently.
+- The node editor stores sockets, links, image users and ramp stops. The
+  pinned BSG1 registry supports Principled BSDF, noise, image, 257-entry
+  RGB ramp, bump and background. Emission and glass lower through Principled.
+  Other node types can be authored but a connected graph outside the
+  registry's capabilities requires fallback. PNG is the native image format.
+- Key insertion records per-component channels. Frame changes evaluate
+  constant, linear or cubic interpolation. Native pose channels do not
+  create an armature. Text uses a small extruded ASCII font in BSG1 and
+  editable builtin FONT curves in Blender. `.blend` saves layered actions
+  and evaluated geometry. GLB has a smaller material and device subset.
+- A BANS2 document upgrades on the first committed edit. Keep the newer
+  BANS3 sidecar with the newer engine. The `.blend` file remains separate.

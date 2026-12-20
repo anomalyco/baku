@@ -9,6 +9,7 @@ publish = false
 anyhow.workspace = true
 ba-blend = { path = "../ba-blend" }
 ba-core = { path = "../ba-core", default-features = false }
+ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
 ba-scene-graph = { path = "../ba-scene-graph" }
 glam = "0.30"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
@@ -22,3 +23,12 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
+
+[features]
+default = ["native-bpy-mbt"]
+native-bpy-mbt = []
+
+[[test]]
+name = "mbt_bpy_native_parity"
+path = "../../tear/tests/mbt_bpy_native_parity.rs"
+required-features = ["native-bpy-mbt"]

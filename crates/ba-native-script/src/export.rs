@@ -40,13 +40,33 @@ pub(crate) fn blend(doc: &Document) -> Result<Vec<u8>> {
             },
             None => None,
         };
+        let mut geometry = blend_geometry(object, slot)?;
+        geometry.uvs = crate::studio::uv(&doc.studio, object);
+        if let Some(faces) = crate::polygons::faces(doc, &object.name)? {
+            geometry.face_offsets.clear();
+            geometry.face_offsets.push(0);
+            geometry.corner_verts.clear();
+            geometry.material_indices.truncate(faces.len());
+            if !geometry.uvs.is_empty() {
+                geometry.uvs = vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+            }
+            for face in faces {
+                for i in face {
+                    geometry.corner_verts.push(i32::try_from(i)?);
+                }
+                geometry
+                    .face_offsets
+                    .push(i32::try_from(geometry.corner_verts.len())?);
+            }
+        }
         meshes.push(MeshObject {
             name: object.name.clone(),
             transform: blend_transform(&object.transform),
-            geometry: blend_geometry(object, slot)?,
+            geometry,
         });
     }
 
+    let extras = crate::extra::reserve(&doc.studio, &mut meshes)?;
     let defaults = Scene::default();
     let (camera, lens) = match &doc.camera {
         Some(camera) => (blend_transform(&camera.transform), camera.lens),
@@ -66,15 +86,33 @@ pub(crate) fn blend(doc: &Document) -> Result<Vec<u8>> {
         light_color,
         world_color: defaults.world_color,
     };
-    let raw = scene.encode(Compression::Raw)?;
-    let mut file = Blend::parse(&raw)?;
+    let raw = crate::extra::expand(scene.encode(Compression::Raw)?, &extras)?;
+
+    drop(scene);
+    let mut file = Blend::from_reader(raw.as_slice(), raw.len())?;
+    drop(raw);
     if let Some(light) = &doc.light {
         patch_light(&mut file, light)?;
+    }
+    crate::fixed::write(&mut file, &doc.studio)?;
+    crate::studio::visibility(&mut file, &doc.studio)?;
+    let nodes = crate::action_blocks::nodes::write(&file, &doc.studio)?;
+    if nodes.is_some()
+        || doc.studio["curves"]
+            .as_array()
+            .is_some_and(|curves| !curves.is_empty())
+    {
+        let raw = crate::action_blocks::write(
+            nodes.unwrap_or_else(|| file.as_bytes().to_vec()),
+            &doc.studio["curves"],
+        )?;
+        drop(file);
+        return Ok(Blend::parse(&raw)?.to_bytes(Compression::Zstd)?);
     }
     Ok(file.to_bytes(Compression::Zstd)?)
 }
 
-fn blend_transform(transform: &Transform) -> BlendTransform {
+pub(crate) fn blend_transform(transform: &Transform) -> BlendTransform {
     BlendTransform {
         location: transform.location,
         rotation: transform.rotation,
@@ -568,6 +606,7 @@ mod tests {
 
     fn sample(light_kind: &str) -> Document {
         Document {
+            studio: serde_json::Value::Null,
             active: None,
             revision: 1,
             meshes: vec![Object {

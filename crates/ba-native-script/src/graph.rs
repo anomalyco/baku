@@ -13,7 +13,7 @@ const GEOMETRY_ID: u8 = 0x40;
 const MATERIAL_ID: u8 = 0x50;
 const DEFAULT_MATERIAL_ID: bsg::Id = [0x51, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-fn stable_id(prefix: u8, index: u32) -> bsg::Id {
+pub(crate) fn stable_id(prefix: u8, index: u32) -> bsg::Id {
     let mut id = [0u8; 16];
     id[0] = prefix;
     id[1..5].copy_from_slice(&index.to_be_bytes());
@@ -21,7 +21,7 @@ fn stable_id(prefix: u8, index: u32) -> bsg::Id {
 }
 
 /// Row-major 3x4 affine from the authoring transform's column-major matrix.
-fn transform_affine(transform: &Transform) -> bsg::Affine {
+pub(crate) fn transform_affine(transform: &Transform) -> bsg::Affine {
     let m = transform.matrix().to_cols_array_2d();
     [
         m[0][0], m[1][0], m[2][0], m[3][0], m[0][1], m[1][1], m[2][1], m[3][1], m[0][2], m[1][2],
@@ -101,13 +101,94 @@ fn material_graph(material: &Material) -> bsg::MaterialGraph {
     bsg::MaterialGraph { nodes, links }
 }
 
+// Form smooth fans at each vertex, cutting adjacency at sharp and boundary
+// edges. A fan is transitive: e.g. four shallow bevel segments can span
+// more than the threshold angle without introducing a shading seam.
+fn split_normals(g: &crate::Geometry, angle: f32) -> anyhow::Result<Vec<[f32; 3]>> {
+    use glam::Vec3;
+    anyhow::ensure!(
+        (0.0..=std::f32::consts::PI).contains(&angle),
+        "invalid smooth angle"
+    );
+    let count = g
+        .indices
+        .len()
+        .checked_mul(3)
+        .context("corner count overflow")?;
+    let mut parent = (0..u32::try_from(count)?).collect::<Vec<_>>();
+    let mut edges = Vec::with_capacity(count);
+    let mut normals = Vec::with_capacity(g.indices.len());
+    for (i, face) in g.indices.iter().enumerate() {
+        let [a, b, c] = face.map(|v| Vec3::from_array(g.positions[v as usize]));
+        normals.push((b - a).cross(c - a).normalize_or_zero());
+        for j in 0..3 {
+            let (x, y) = (face[j], face[(j + 1) % 3]);
+            edges.push((x.min(y), x.max(y), (3 * i + j) as u32));
+        }
+    }
+    edges.sort_unstable();
+    fn root(p: &mut [u32], mut c: u32) -> u32 {
+        while p[c as usize] != c {
+            p[c as usize] = p[p[c as usize] as usize];
+            c = p[c as usize];
+        }
+        c
+    }
+    let threshold = angle.cos();
+    let next = |i: u32| i / 3 * 3 + (i + 1) % 3;
+    for group in edges.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+        let &[(_, _, i), (_, _, j)] = group else {
+            continue;
+        };
+        if normals[i as usize / 3].dot(normals[j as usize / 3]) < threshold
+            || g.indices[i as usize / 3][i as usize % 3]
+                == g.indices[j as usize / 3][j as usize % 3]
+        {
+            continue;
+        }
+        for (x, y) in [(i, next(j)), (next(i), j)] {
+            let a = root(&mut parent, x);
+            let b = root(&mut parent, y);
+            parent[b as usize] = a;
+        }
+    }
+    drop(edges);
+    let mut totals = vec![Vec3::ZERO; count];
+    for (i, face) in g.indices.iter().enumerate() {
+        let p = face.map(|v| Vec3::from_array(g.positions[v as usize]));
+        for j in 0..3 {
+            let a = (p[(j + 1) % 3] - p[j]).normalize_or_zero();
+            let b = (p[(j + 2) % 3] - p[j]).normalize_or_zero();
+            let weight = a.dot(b).clamp(-1., 1.).acos();
+            let fan = root(&mut parent, (3 * i + j) as u32);
+            totals[fan as usize] += weight * normals[i];
+        }
+    }
+    Ok((0..count)
+        .map(|i| {
+            let fan = root(&mut parent, i as u32);
+            totals[fan as usize]
+                .try_normalize()
+                .unwrap_or(Vec3::Z)
+                .to_array()
+        })
+        .collect())
+}
 pub(crate) fn session(doc: &Document) -> anyhow::Result<ba_core::Session> {
     let mut scene = bsg::Scene::default();
     let mut materials = HashMap::new();
     for (index, material) in doc.materials.iter().enumerate() {
         let index = u32::try_from(index).context("too many materials")?;
         let id = stable_id(MATERIAL_ID, index);
-        scene.materials.insert(id, material_graph(material));
+        let graph = if let Some(raw) =
+            crate::studio::named(&doc.studio["materials"], &material.name)
+            && raw["use_nodes"] == true
+        {
+            crate::shader::compile(&raw["tree"], &doc.studio["images"], &mut scene)?
+        } else {
+            material_graph(material)
+        };
+        scene.materials.insert(id, graph);
         materials.insert(material.name.clone(), id);
     }
     if doc.meshes.iter().any(|object| object.material.is_none()) {
@@ -130,19 +211,34 @@ pub(crate) fn session(doc: &Document) -> anyhow::Result<ba_core::Session> {
             None => DEFAULT_MATERIAL_ID,
         };
         let triangles = object.geometry.indices.len();
+        let meta = crate::studio::named(&doc.studio["objects"], &object.name);
+        let smooth = meta.is_some_and(|o| o["smooth"] == true);
+        let normals = if smooth && let Some(angle) = meta.and_then(|m| m["angle"].as_f64()) {
+            split_normals(&object.geometry, angle as f32)?
+        } else {
+            Vec::new()
+        };
         scene.meshes.insert(
             geometry_id,
             bsg::Mesh {
                 positions: object.geometry.positions.clone(),
                 indices: object.geometry.indices.clone(),
+                uv: crate::studio::uv(&doc.studio, object),
                 tri_material: vec![0; triangles],
-                tri_flags: vec![0; triangles],
+                tri_flags: vec![u8::from(smooth); triangles],
+                corner_normals: !normals.is_empty(),
+                normals,
                 slots: vec![material_id],
                 ..Default::default()
             },
         );
         let mut entity = bsg::Entity::new(entity_id);
         entity.geometry = geometry_id;
+        if crate::studio::named(&doc.studio["objects"], &object.name)
+            .is_some_and(|r| crate::studio::hidden(&doc.studio, r, "hide_render"))
+        {
+            entity.visibility = 0;
+        }
         entity.transform = transform_affine(&object.transform);
         if !object.name.is_empty() {
             entity.name = scene.resources.string(&object.name)?;
@@ -215,6 +311,9 @@ pub(crate) fn session(doc: &Document) -> anyhow::Result<ba_core::Session> {
         );
     }
 
+    if !doc.studio.is_null() {
+        crate::settings::project(&doc.studio, &mut scene)?;
+    }
     let snapshot = scene
         .build()
         .map_err(|error| anyhow::anyhow!("invalid projected scene: {error}"))?;
@@ -250,6 +349,7 @@ mod tests {
         let doc = Document {
             active: None,
             revision: 9,
+            studio: serde_json::Value::Null,
             meshes: vec![Object {
                 name: "Cube".into(),
                 transform: Transform {
