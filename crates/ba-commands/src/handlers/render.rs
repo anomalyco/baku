@@ -5165,8 +5165,15 @@ pub fn preflight_farm_sequence(
     if samples != 0 {
         check_range("samples", samples, 1, SAMPLES_MAX)?;
     }
-    ensure_cycles_default_device(ctx, None)?;
-    let _device = DeviceOverride::apply(ctx, params, None, "the scene's engine")?;
+    let (_guard, selected_device) = if !eng.gpu_enabled() && crate::render_executor::enabled() {
+        (None, Some(preflight_renderer_device(ctx, params)?))
+    } else {
+        ensure_cycles_default_device(ctx, None)?;
+        (
+            DeviceOverride::apply(ctx, params, None, "the scene's engine")?,
+            None,
+        )
+    };
     let _bloom = bloom::Bloom::apply(params)?;
     let _compositor = CpuCompositor::apply(eng, None)?;
     let engine_name = rna_str(eng, "scene.render.engine").unwrap_or_default();
@@ -5187,8 +5194,102 @@ pub fn preflight_farm_sequence(
         "BLENDER_EEVEE" => Some(or_scene(samples, "scene.eevee.taa_render_samples", 0)),
         _ => None,
     };
-    farm::preflight_sequence(ctx, &frames, resolution, effective_samples, require_gpu)?;
-    Ok(json!({"eligible": true}))
+    let warnings = farm::preflight_sequence(
+        ctx,
+        &frames,
+        resolution,
+        effective_samples,
+        require_gpu,
+        selected_device,
+    )?;
+    Ok(json!({"eligible": true, "warnings":warnings}))
+}
+
+/// Resolve and validate the per-call Cycles device in an isolated renderer session.
+///
+/// The authoring daemon deliberately owns no GPU context when a separate renderer process holds
+/// it. Applying DeviceOverride there would read the author's absent GPU and refuse a request
+/// the renderer can satisfy. Instead, probe the real renderer (initialising its isolated GPU)
+/// and ask it for the active Cycles backend. Explicit device GPU resolves through the same
+/// backend order as activate_cycles_gpu_device and restores the session preference afterwards.
+#[cfg(feature = "farm")]
+fn preflight_renderer_device(
+    ctx: &CommandContext<'_>,
+    params: &Value,
+) -> Result<ba_protocol::farm::Device, CommandError> {
+    let eng = ctx.engine;
+    let requested = preflight_requested_device(params)?;
+    let engine = rna_str(eng, "scene.render.engine").unwrap_or_default();
+    if engine != "CYCLES" {
+        // The farm preflight refuses non-Cycles scenes itself, but a request this engine rejects
+        // on the direct path (e.g. device CPU on EEVEE) keeps the same refusal and hint.
+        let _ = DeviceOverride::apply(ctx, params, None, "the scene's engine")?;
+        return Ok(ba_protocol::farm::Device::Cpu);
+    }
+    let scene_device = rna_str(eng, "scene.cycles.device").unwrap_or_else(|| "CPU".to_owned());
+    if !preflight_requests_gpu(&requested, &scene_device) {
+        return Ok(ba_protocol::farm::Device::Cpu);
+    }
+    // Reserve refreshes the worker's status or boots a new worker. Never
+    // infer compute readiness from the author's graphics-context flag.
+    crate::render_executor::probe(ctx.config)?;
+    let backend = || active_renderer_gpu(&super::gpu::state(false, true));
+    if let Some(device) = backend() {
+        return Ok(device);
+    }
+    if requested != "GPU" {
+        return Ok(ba_protocol::farm::Device::Cpu);
+    }
+    // A one-call GPU override may select an accelerator even in a session
+    // configured to prefer CPU. Restore the preference before admitting it.
+    let mut request = ctx.config.clone();
+    request.cycles_device = "AUTO".to_owned();
+    crate::render_executor::configure(&request)?;
+    let chosen = backend();
+    crate::render_executor::configure(ctx.config)?;
+    chosen.ok_or_else(|| {
+        CommandError::new(
+            ErrorCode::InvalidState,
+            "device GPU: the isolated renderer has no usable Cycles GPU",
+        )
+        .with_hint("Use a session with an active Cycles GPU backend before renting cloud workers.")
+    })
+}
+
+#[cfg(feature = "farm")]
+fn preflight_requested_device(params: &Value) -> Result<String, CommandError> {
+    let Some(raw) = get_str(params, "device")? else {
+        return Ok("AUTO".to_owned());
+    };
+    let requested = raw.to_uppercase();
+    if !matches!(requested.as_str(), "AUTO" | "CPU" | "GPU") {
+        return Err(invalid(
+            format!("Unknown device '{requested}'"),
+            "Use AUTO (the scene's device), CPU or GPU.",
+        ));
+    }
+    Ok(requested)
+}
+
+#[cfg(feature = "farm")]
+fn preflight_requests_gpu(requested: &str, scene_device: &str) -> bool {
+    match requested {
+        "CPU" => false,
+        "GPU" => true,
+        _ => scene_device.eq_ignore_ascii_case("GPU"),
+    }
+}
+
+#[cfg(feature = "farm")]
+fn active_renderer_gpu(state: &Value) -> Option<ba_protocol::farm::Device> {
+    if state.get("enabled") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    state
+        .get("cycles_device")
+        .and_then(Value::as_str)
+        .and_then(ba_protocol::farm::Device::from_backend)
+        .filter(|device| *device != ba_protocol::farm::Device::Cpu)
 }
 
 fn sequence_frames(eng: &BlenderEngine, params: &Value) -> Result<(Vec<i32>, i32), CommandError> {
@@ -6808,5 +6909,49 @@ mod tests {
             rna_str(eng, "scene.render.image_settings.file_format").as_deref(),
             Some("PNG")
         );
+    }
+
+    #[cfg(feature = "farm")]
+    #[test]
+    fn preflight_device_selection_distinguishes_auto_cpu_and_gpu_requests() {
+        assert!(!preflight_requests_gpu("CPU", "GPU"));
+        assert!(preflight_requests_gpu("GPU", "CPU"));
+        assert!(preflight_requests_gpu("AUTO", "GPU"));
+        assert!(!preflight_requests_gpu("AUTO", "CPU"));
+        assert_eq!(preflight_requested_device(&json!({})).unwrap(), "AUTO");
+        assert_eq!(
+            preflight_requested_device(&json!({"device": "gpu"})).unwrap(),
+            "GPU"
+        );
+        assert!(preflight_requested_device(&json!({"device": "cpu"})).is_ok());
+        assert_eq!(
+            preflight_requested_device(&json!({"device": "VULKAN"}))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+    }
+
+    #[cfg(feature = "farm")]
+    #[test]
+    fn isolated_renderer_gpu_state_accepts_only_active_gpu_backends() {
+        for (backend, expected) in [
+            ("OPTIX", Some(ba_protocol::farm::Device::Optix)),
+            ("METAL", Some(ba_protocol::farm::Device::Metal)),
+            ("CUDA", Some(ba_protocol::farm::Device::Cuda)),
+        ] {
+            let state = json!({"enabled": true, "cycles_device": backend});
+            assert_eq!(active_renderer_gpu(&state), expected, "{backend}");
+        }
+        for state in [
+            json!({"enabled": true, "cycles_device": "CPU"}),
+            json!({"enabled": true, "cycles_device": "NONE"}),
+            json!({"enabled": true, "cycles_device": "AUTO"}),
+            json!({"enabled": true, "cycles_device": "lazy"}),
+            json!({"enabled": false, "cycles_device": "OPTIX"}),
+            json!({"enabled": true}),
+        ] {
+            assert_eq!(active_renderer_gpu(&state), None, "{state}");
+        }
     }
 }

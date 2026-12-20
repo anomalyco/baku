@@ -1,13 +1,14 @@
 //! Strict, bounded PNG validation for images returned by a render child, plus
 //! a canonical lossless re-encoding for the home side.
 //!
-//! The accepted profile is deliberately small: 8-bit RGB or RGBA, no
-//! interlacing, no palette, no transparency chunk, no animation. Blender's
+//! The accepted profile is deliberately small: 8-bit or 16-bit RGB or RGBA,
+//! no interlacing, no palette, no transparency chunk, no animation. Blender's
 //! bounded sRGB profile is ignored (never decompressed) and dropped by the
 //! decoder. Validation checks every chunk CRC and the exact end of the
 //! stream, then fully decodes the pixels with the `png` crate under a memory
-//! limit. Canonicalisation decodes the same profile and rewrites it with fixed
-//! encoder settings and no ancillary metadata except a present `sRGB` intent.
+//! limit. Canonicalisation decodes the same profile and rewrites it at the exact
+//! same bit depth and channel layout with fixed encoder settings and no
+//! ancillary metadata except a present `sRGB` intent; it never downconverts.
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{self, Write};
 
@@ -27,46 +28,99 @@ const MAX_SAMPLE_LIMIT: u8 = 32;
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Color {
-    Rgb,
-    Rgba,
+pub enum Format {
+    Rgb8,
+    Rgba8,
+    Rgb16,
+    Rgba16,
 }
 
-impl Color {
-    fn channels(self) -> u64 {
+impl Format {
+    /// Number of colour channels, including alpha for RGBA layouts.
+    pub fn channels(self) -> u8 {
         match self {
-            Self::Rgb => 3,
-            Self::Rgba => 4,
+            Self::Rgb8 | Self::Rgb16 => 3,
+            Self::Rgba8 | Self::Rgba16 => 4,
         }
     }
 
-    fn png(self) -> png::ColorType {
+    /// Bits stored per channel: 8 or 16.
+    pub fn bit_depth(self) -> u8 {
         match self {
-            Self::Rgb => png::ColorType::Rgb,
-            Self::Rgba => png::ColorType::Rgba,
+            Self::Rgb8 | Self::Rgba8 => 8,
+            Self::Rgb16 | Self::Rgba16 => 16,
         }
     }
+
+    fn bytes_per_sample(self) -> u64 {
+        u64::from(self.bit_depth() / 8)
+    }
+
+    fn bytes_per_pixel(self) -> u64 {
+        u64::from(self.channels()) * self.bytes_per_sample()
+    }
+
+    fn png_color(self) -> png::ColorType {
+        match self {
+            Self::Rgb8 | Self::Rgb16 => png::ColorType::Rgb,
+            Self::Rgba8 | Self::Rgba16 => png::ColorType::Rgba,
+        }
+    }
+
+    fn png_depth(self) -> png::BitDepth {
+        match self {
+            Self::Rgb8 | Self::Rgba8 => png::BitDepth::Eight,
+            Self::Rgb16 | Self::Rgba16 => png::BitDepth::Sixteen,
+        }
+    }
+
+    /// Native code-value span divided by the 8-bit span (1 or 257).
+    fn sample_scale(self) -> u64 {
+        match self {
+            Self::Rgb8 | Self::Rgba8 => 1,
+            Self::Rgb16 | Self::Rgba16 => 257,
+        }
+    }
+}
+
+/// Canonical shape and format of a validated returned image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub width: u32,
+    pub height: u32,
+    pub format: Format,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Header {
     width: u32,
     height: u32,
-    color: Color,
+    format: Format,
     srgb: Option<u8>,
 }
 
 struct Decoded {
     width: u32,
     height: u32,
-    color: Color,
+    format: Format,
     srgb: Option<u8>,
+    /// Raw PNG sample bytes, big-endian for 16-bit layouts.
     pixels: Vec<u8>,
 }
 
 /// Validate a complete PNG and require its decoded dimensions to match.
 pub fn validate(data: &[u8], dimensions: [u32; 2]) -> Result<()> {
     decode(data, dimensions).map(|_| ())
+}
+
+/// Validate a complete PNG and report its exact channel layout and bit depth.
+pub fn inspect(data: &[u8], dimensions: [u32; 2]) -> Result<ImageInfo> {
+    let decoded = decode(data, dimensions)?;
+    Ok(ImageInfo {
+        width: decoded.width,
+        height: decoded.height,
+        format: decoded.format,
+    })
 }
 
 /// Validate and deterministically re-encode the image without lossy
@@ -77,7 +131,7 @@ pub fn canonical(data: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
     let raw = raw_len(&Header {
         width: decoded.width,
         height: decoded.height,
-        color: decoded.color,
+        format: decoded.format,
         srgb: decoded.srgb,
     })?;
     let limit = usize::try_from(raw + MAX_IDAT_OVERHEAD)
@@ -86,8 +140,8 @@ pub fn canonical(data: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
     let mut out = Bounded::new(limit);
     {
         let mut encoder = png::Encoder::new(&mut out, decoded.width, decoded.height);
-        encoder.set_color(decoded.color.png());
-        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_color(decoded.format.png_color());
+        encoder.set_depth(decoded.format.png_depth());
         encoder.set_compression(png::Compression::Fast);
         encoder.set_filter(png::Filter::Adaptive);
         if let Some(intent) = decoded.srgb {
@@ -107,10 +161,13 @@ pub fn canonical(data: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
 
 /// Sample error between two canonical images of the same shape.
 ///
-/// `mae_milli` is the mean absolute per-sample error in thousandths of one
-/// 8-bit sample, rounded up so a non-zero error never reads as perfect.
-/// `max` is the largest absolute per-sample error. When both images are RGBA
-/// every statistic includes the alpha samples.
+/// Sixteen-bit samples are compared at full precision, then reported
+/// conservatively on the same normalized 8-bit-equivalent scale as the
+/// calibration thresholds: `mae_milli` is the mean absolute per-sample error
+/// in thousandths of one 8-bit sample, rounded up so a non-zero error never
+/// reads as perfect; `max` and `p99_99` are the corresponding per-sample
+/// errors in 0..255 units, rounded up to the next whole unit. When both images
+/// are RGBA every statistic includes the alpha samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metrics {
     pub mae_milli: u32,
@@ -139,8 +196,9 @@ impl Metrics {
 }
 
 /// Compare two canonical PNGs at the given dimensions. Both are decoded with
-/// the same strict profile and memory bound as `validate`; RGB and RGBA are
-/// not interchangeable, and alpha differences count when both carry alpha.
+/// the same strict profile and memory bound as `validate`; channel layout and
+/// bit depth are not interchangeable, and alpha differences count when both
+/// carry alpha.
 pub fn compare(reference: &[u8], candidate: &[u8], dimensions: [u32; 2]) -> Result<Metrics> {
     let reference = decode(reference, dimensions).context("decoding the reference PNG")?;
     let candidate = decode(candidate, dimensions).context("decoding the candidate PNG")?;
@@ -149,41 +207,63 @@ pub fn compare(reference: &[u8], candidate: &[u8], dimensions: [u32; 2]) -> Resu
         "reference and candidate dimensions differ"
     );
     ensure!(
-        reference.color == candidate.color,
-        "reference and candidate channel layouts differ; alpha is not interchangeable"
+        reference.format == candidate.format,
+        "reference and candidate PNG formats differ; channel layout and bit depth are not interchangeable"
     );
     ensure!(
         !reference.pixels.is_empty() && reference.pixels.len() == candidate.pixels.len(),
         "reference and candidate sample counts differ"
     );
 
-    let mut total = 0u64;
-    let mut max = 0u8;
-    // At most 64M pixels x 4 channels. No sorted sample buffer.
+    let format = reference.format;
+    let scale = format.sample_scale();
+    let samples = reference.pixels.len() as u64 / format.bytes_per_sample();
+    // Rounding up is monotonic, so percentiles and maxima need only 256
+    // bins even for 16-bit input. Accumulate the mean before rounding.
     let mut histogram = [0u32; 256];
-    for (&left, &right) in reference.pixels.iter().zip(&candidate.pixels) {
-        let difference = left.abs_diff(right);
-        histogram[difference as usize] += 1;
+    let mut total = 0u64;
+    let mut record = |difference: u16| {
         total += u64::from(difference);
-        max = max.max(difference);
+        histogram[u64::from(difference).div_ceil(scale) as usize] += 1;
+    };
+    if format.bit_depth() == 8 {
+        for (&a, &b) in reference.pixels.iter().zip(&candidate.pixels) {
+            record(u16::from(a.abs_diff(b)));
+        }
+    } else {
+        for (&a, &b) in reference
+            .pixels
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(candidate.pixels.as_chunks::<2>().0)
+        {
+            record(u16::from_be_bytes(a).abs_diff(u16::from_be_bytes(b)));
+        }
     }
-    let samples = reference.pixels.len() as u64;
-    let mae_milli = u32::try_from((total * 1000).div_ceil(samples))
-        .context("mean sample error does not fit in u32")?;
-    // Discard exactly floor(N/10000) highest samples; for N < 10000 use max.
-    let mut tail = samples as u32 / 10_000;
-    let mut p99_99 = max;
-    while histogram[p99_99 as usize] <= tail {
-        tail -= histogram[p99_99 as usize];
-        p99_99 -= 1;
-    }
-    let outliers_gt32 = histogram[MAX_SAMPLE_LIMIT as usize + 1..].iter().sum();
+
+    let max = histogram
+        .iter()
+        .rposition(|&count| count != 0)
+        .context("empty image")? as u8;
     Ok(Metrics {
-        mae_milli,
+        // <= 64M pixels * 4 channels * 65535 * 1000 fits in u64.
+        mae_milli: (total * 1000).div_ceil(samples * scale) as u32,
         max,
-        p99_99,
-        outliers_gt32,
+        p99_99: percentile(&histogram, u32::from(max), samples) as u8,
+        outliers_gt32: histogram[usize::from(MAX_SAMPLE_LIMIT) + 1..].iter().sum(),
     })
+}
+
+// Discard exactly floor(N/10000) highest samples; for N < 10000 use max.
+fn percentile(histogram: &[u32], max: u32, samples: u64) -> u32 {
+    let mut tail = (samples / 10_000) as u32;
+    let mut value = max;
+    while value > 0 && histogram[value as usize] <= tail {
+        tail -= histogram[value as usize];
+        value -= 1;
+    }
+    value
 }
 
 fn decode(data: &[u8], dimensions: [u32; 2]) -> Result<Decoded> {
@@ -192,8 +272,7 @@ fn decode(data: &[u8], dimensions: [u32; 2]) -> Result<Decoded> {
     let limit = usize::try_from(raw)
         .context("PNG does not fit in memory")?
         .checked_add(DECODE_SLACK)
-        .context("PNG decode limit overflow")?
-        .min(MAX_PNG_BYTES);
+        .context("PNG decode limit overflow")?;
 
     let mut options = png::DecodeOptions::default();
     options.set_ignore_adler32(false);
@@ -212,11 +291,11 @@ fn decode(data: &[u8], dimensions: [u32; 2]) -> Result<Decoded> {
         );
         ensure!(!info.interlaced, "interlaced PNG is unsupported");
         ensure!(
-            info.bit_depth == png::BitDepth::Eight,
-            "PNG bit depth is unsupported"
+            info.bit_depth == header.format.png_depth(),
+            "PNG bit depth changed during decoding"
         );
         ensure!(
-            info.color_type == header.color.png(),
+            info.color_type == header.format.png_color(),
             "PNG colour type changed during decoding"
         );
         ensure!(
@@ -236,7 +315,7 @@ fn decode(data: &[u8], dimensions: [u32; 2]) -> Result<Decoded> {
 
     let expected = (header.width as usize)
         .checked_mul(header.height as usize)
-        .and_then(|n| n.checked_mul(header.color.channels() as usize))
+        .and_then(|n| n.checked_mul(header.format.bytes_per_pixel() as usize))
         .context("PNG size overflow")?;
     let size = reader
         .output_buffer_size()
@@ -249,8 +328,8 @@ fn decode(data: &[u8], dimensions: [u32; 2]) -> Result<Decoded> {
     ensure!(
         frame.width == header.width
             && frame.height == header.height
-            && frame.color_type == header.color.png()
-            && frame.bit_depth == png::BitDepth::Eight
+            && frame.color_type == header.format.png_color()
+            && frame.bit_depth == header.format.png_depth()
             && frame.buffer_size() == size,
         "PNG decoded frame shape is unexpected"
     );
@@ -265,7 +344,7 @@ fn decode(data: &[u8], dimensions: [u32; 2]) -> Result<Decoded> {
     Ok(Decoded {
         width: header.width,
         height: header.height,
-        color: header.color,
+        format: header.format,
         srgb: header.srgb,
         pixels,
     })
@@ -340,11 +419,13 @@ fn scan(data: &[u8], dimensions: [u32; 2]) -> Result<Header> {
                     u64::from(width) * u64::from(height) <= MAX_PIXELS,
                     "PNG exceeds the maximum pixel count"
                 );
-                ensure!(body[8] == 8, "PNG bit depth is unsupported");
-                let color = match body[9] {
-                    2 => Color::Rgb,
-                    6 => Color::Rgba,
-                    _ => bail!("PNG colour type is unsupported"),
+                let format = match (body[8], body[9]) {
+                    (8, 2) => Format::Rgb8,
+                    (8, 6) => Format::Rgba8,
+                    (16, 2) => Format::Rgb16,
+                    (16, 6) => Format::Rgba16,
+                    (8 | 16, _) => bail!("PNG colour type is unsupported"),
+                    _ => bail!("PNG bit depth is unsupported"),
                 };
                 ensure!(
                     body[10] == 0 && body[11] == 0 && body[12] == 0,
@@ -353,7 +434,7 @@ fn scan(data: &[u8], dimensions: [u32; 2]) -> Result<Header> {
                 header = Some(Header {
                     width,
                     height,
-                    color,
+                    format,
                     srgb: None,
                 });
             }
@@ -445,7 +526,7 @@ fn scan(data: &[u8], dimensions: [u32; 2]) -> Result<Header> {
 }
 
 fn raw_len(header: &Header) -> Result<u64> {
-    (1 + u64::from(header.width) * header.color.channels())
+    (1 + u64::from(header.width) * header.format.bytes_per_pixel())
         .checked_mul(u64::from(header.height))
         .context("PNG decoded size overflow")
 }
@@ -532,17 +613,28 @@ fn crc32(parts: &[&[u8]]) -> u32 {
 mod tests {
     use super::*;
 
-    fn pixel_bytes(width: u32, height: u32, color: Color) -> Vec<u8> {
-        let len = width as usize * height as usize * color.channels() as usize;
-        (0..len).map(|index| (index * 37 % 251) as u8).collect()
+    fn pixel_bytes(width: u32, height: u32, format: Format) -> Vec<u8> {
+        let len = width as usize
+            * height as usize
+            * format.channels() as usize
+            * (format.bit_depth() / 8) as usize;
+        (0..len)
+            .map(|index| {
+                if format.bit_depth() == 8 {
+                    (index * 37 % 251) as u8
+                } else {
+                    (index * 7919 % 65521) as u8
+                }
+            })
+            .collect()
     }
 
-    fn encode(width: u32, height: u32, color: Color, data: &[u8], srgb: bool) -> Vec<u8> {
+    fn encode(width: u32, height: u32, format: Format, data: &[u8], srgb: bool) -> Vec<u8> {
         let mut out = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut out, width, height);
-            encoder.set_color(color.png());
-            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_color(format.png_color());
+            encoder.set_depth(format.png_depth());
             encoder.set_compression(png::Compression::Fast);
             encoder.set_filter(png::Filter::NoFilter);
             if srgb {
@@ -591,25 +683,31 @@ mod tests {
         out
     }
 
-    fn decoded(data: &[u8]) -> (png::ColorType, Vec<u8>) {
+    fn decoded(data: &[u8]) -> (png::ColorType, png::BitDepth, Vec<u8>) {
         let decoder = png::Decoder::new(std::io::Cursor::new(data));
         let mut reader = decoder.read_info().unwrap();
         let size = reader.output_buffer_size().unwrap();
         let mut pixels = vec![0u8; size];
         reader.next_frame(&mut pixels).unwrap();
-        (reader.info().color_type, pixels)
+        (reader.info().color_type, reader.info().bit_depth, pixels)
     }
 
     #[test]
-    fn validates_and_roundtrips_rgb_and_rgba() {
-        for color in [Color::Rgb, Color::Rgba] {
-            let pixels = pixel_bytes(7, 5, color);
-            let data = encode(7, 5, color, &pixels, true);
+    fn validates_and_roundtrips_all_supported_formats() {
+        for format in [Format::Rgb8, Format::Rgba8, Format::Rgb16, Format::Rgba16] {
+            let pixels = pixel_bytes(7, 5, format);
+            let data = encode(7, 5, format, &pixels, true);
             validate(&data, [7, 5]).unwrap();
+            let info = inspect(&data, [7, 5]).unwrap();
+            assert_eq!(info.width, 7);
+            assert_eq!(info.height, 5);
+            assert_eq!(info.format, format);
             let reencoded = canonical(&data, [7, 5]).unwrap();
             validate(&reencoded, [7, 5]).unwrap();
-            let (decoded_color, decoded_pixels) = decoded(&reencoded);
-            assert_eq!(decoded_color, color.png());
+            assert_eq!(inspect(&reencoded, [7, 5]).unwrap().format, format);
+            let (decoded_color, depth, decoded_pixels) = decoded(&reencoded);
+            assert_eq!(decoded_color, format.png_color());
+            assert_eq!(depth, format.png_depth());
             assert_eq!(decoded_pixels, pixels);
             assert_eq!(canonical(&reencoded, [7, 5]).unwrap(), reencoded);
             assert!(reencoded.windows(4).any(|window| window == b"sRGB"));
@@ -617,9 +715,26 @@ mod tests {
     }
 
     #[test]
+    fn sixteen_bit_canonical_preserves_high_byte_precision_and_metadata_rules() {
+        let mut pixels = pixel_bytes(4, 2, Format::Rgb16);
+        pixels[0] = 0x12;
+        pixels[1] = 0x34;
+        let data = encode(4, 2, Format::Rgb16, &pixels, false);
+        let text = insert_after_ihdr(&data, b"tEXt", b"render\0worker 16");
+        validate(&text, [4, 2]).unwrap();
+        let reencoded = canonical(&text, [4, 2]).unwrap();
+        assert!(!contains(&reencoded, b"tEXt"));
+        assert_eq!(reencoded[24], 16);
+        assert_eq!(reencoded[25], 2);
+        let (_, depth, decoded_pixels) = decoded(&reencoded);
+        assert_eq!(depth, png::BitDepth::Sixteen);
+        assert_eq!(decoded_pixels, pixels);
+    }
+
+    #[test]
     fn dimensions_must_match_exactly() {
-        let pixels = pixel_bytes(4, 4, Color::Rgba);
-        let data = encode(4, 4, Color::Rgba, &pixels, false);
+        let pixels = pixel_bytes(4, 4, Format::Rgba8);
+        let data = encode(4, 4, Format::Rgba8, &pixels, false);
         assert!(validate(&data, [4, 4]).is_ok());
         assert!(validate(&data, [5, 4]).is_err());
         assert!(validate(&data, [4, 5]).is_err());
@@ -627,16 +742,16 @@ mod tests {
 
     #[test]
     fn trailing_bytes_are_rejected() {
-        let pixels = pixel_bytes(4, 4, Color::Rgba);
-        let mut data = encode(4, 4, Color::Rgba, &pixels, false);
+        let pixels = pixel_bytes(4, 4, Format::Rgba8);
+        let mut data = encode(4, 4, Format::Rgba8, &pixels, false);
         data.push(0);
         assert!(validate(&data, [4, 4]).is_err());
     }
 
     #[test]
     fn truncated_and_crc_damaged_streams_are_rejected() {
-        let pixels = pixel_bytes(8, 8, Color::Rgba);
-        let data = encode(8, 8, Color::Rgba, &pixels, false);
+        let pixels = pixel_bytes(8, 8, Format::Rgba8);
+        let data = encode(8, 8, Format::Rgba8, &pixels, false);
         assert!(validate(&data[..data.len() - 4], [8, 8]).is_err());
         assert!(validate(&data[..data.len() / 2], [8, 8]).is_err());
 
@@ -657,8 +772,8 @@ mod tests {
 
     #[test]
     fn zlib_checksum_damage_is_rejected() {
-        let pixels = pixel_bytes(8, 8, Color::Rgba);
-        let data = encode(8, 8, Color::Rgba, &pixels, false);
+        let pixels = pixel_bytes(8, 8, Format::Rgba8);
+        let data = encode(8, 8, Format::Rgba8, &pixels, false);
         let mut damaged = data.clone();
         let mut pos = SIGNATURE.len();
         let mut last = None;
@@ -681,8 +796,8 @@ mod tests {
 
     #[test]
     fn unknown_and_unsupported_chunks_are_rejected() {
-        let pixels = pixel_bytes(4, 4, Color::Rgba);
-        let data = encode(4, 4, Color::Rgba, &pixels, false);
+        let pixels = pixel_bytes(4, 4, Format::Rgba8);
+        let data = encode(4, 4, Format::Rgba8, &pixels, false);
 
         let critical = insert_after_ihdr(&data, b"ZZZZ", b"payload");
         assert!(validate(&critical, [4, 4]).is_err());
@@ -702,23 +817,23 @@ mod tests {
 
     #[test]
     fn metadata_after_image_data_is_rejected() {
-        let pixels = pixel_bytes(4, 4, Color::Rgba);
-        let data = encode(4, 4, Color::Rgba, &pixels, false);
+        let pixels = pixel_bytes(4, 4, Format::Rgba8);
+        let data = encode(4, 4, Format::Rgba8, &pixels, false);
         let late = insert_before_iend(&data, b"tEXt", b"key\0value");
         assert!(validate(&late, [4, 4]).is_err());
     }
 
     #[test]
     fn canonical_strips_text_without_changing_pixels() {
-        let pixels = pixel_bytes(9, 3, Color::Rgba);
-        let data = encode(9, 3, Color::Rgba, &pixels, false);
+        let pixels = pixel_bytes(9, 3, Format::Rgba8);
+        let data = encode(9, 3, Format::Rgba8, &pixels, false);
         let text = insert_after_ihdr(&data, b"tEXt", b"render\0worker 7");
         validate(&text, [9, 3]).unwrap();
 
         let reencoded = canonical(&text, [9, 3]).unwrap();
         validate(&reencoded, [9, 3]).unwrap();
         assert!(!contains(&reencoded, b"tEXt"));
-        assert_eq!(decoded(&reencoded).1, pixels);
+        assert_eq!(decoded(&reencoded).2, pixels);
     }
 
     fn contains(data: &[u8], needle: &[u8]) -> bool {
@@ -729,20 +844,27 @@ mod tests {
     fn unsupported_color_profiles_are_rejected() {
         let palette = ihdr(4, 4, 8, 3, 0);
         let interlaced = ihdr(4, 4, 8, 6, 1);
-        let sixteen_bit = ihdr(4, 4, 16, 6, 0);
+        let four_bit = ihdr(4, 4, 4, 6, 0);
         assert!(validate(&palette, [4, 4]).is_err());
         assert!(validate(&interlaced, [4, 4]).is_err());
-        assert!(validate(&sixteen_bit, [4, 4]).is_err());
+        assert!(validate(&four_bit, [4, 4]).is_err());
 
-        let mut gray = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut gray, 4, 4);
-            encoder.set_color(png::ColorType::Grayscale);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().unwrap();
-            writer.write_image_data(&[7; 16]).unwrap();
+        for depth in [png::BitDepth::Eight, png::BitDepth::Sixteen] {
+            let bytes = if depth == png::BitDepth::Eight {
+                16
+            } else {
+                32
+            };
+            let mut gray = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut gray, 4, 4);
+                encoder.set_color(png::ColorType::Grayscale);
+                encoder.set_depth(depth);
+                let mut writer = encoder.write_header().unwrap();
+                writer.write_image_data(&vec![7; bytes]).unwrap();
+            }
+            assert!(validate(&gray, [4, 4]).is_err());
         }
-        assert!(validate(&gray, [4, 4]).is_err());
     }
 
     #[test]
@@ -755,8 +877,8 @@ mod tests {
 
     #[test]
     fn metadata_is_bounded() {
-        let pixels = pixel_bytes(2, 2, Color::Rgba);
-        let data = encode(2, 2, Color::Rgba, &pixels, false);
+        let pixels = pixel_bytes(2, 2, Format::Rgba8);
+        let data = encode(2, 2, Format::Rgba8, &pixels, false);
         let mut body = b"k\0".to_vec();
         body.resize(MAX_METADATA_BYTES + 1, b'a');
         let bomb = insert_after_ihdr(&data, b"tEXt", &body);
@@ -765,10 +887,10 @@ mod tests {
 
     #[test]
     fn identical_images_have_no_error() {
-        for color in [Color::Rgb, Color::Rgba] {
-            let pixels = pixel_bytes(5, 4, color);
-            let reference = encode(5, 4, color, &pixels, false);
-            let candidate = encode(5, 4, color, &pixels, true);
+        for format in [Format::Rgb8, Format::Rgba8, Format::Rgb16, Format::Rgba16] {
+            let pixels = pixel_bytes(5, 4, format);
+            let reference = encode(5, 4, format, &pixels, false);
+            let candidate = encode(5, 4, format, &pixels, true);
             let metrics = compare(&reference, &candidate, [5, 4]).unwrap();
             assert_eq!(
                 metrics,
@@ -787,8 +909,8 @@ mod tests {
     fn mean_error_is_ceil_in_thousandths() {
         let reference = [10, 20, 30, 40, 50, 60, 70, 80];
         let candidate = [11, 20, 30, 40, 50, 60, 70, 83];
-        let reference = encode(2, 1, Color::Rgba, &reference, false);
-        let candidate = encode(2, 1, Color::Rgba, &candidate, false);
+        let reference = encode(2, 1, Format::Rgba8, &reference, false);
+        let candidate = encode(2, 1, Format::Rgba8, &candidate, false);
         assert_eq!(
             compare(&reference, &candidate, [2, 1]).unwrap(),
             Metrics {
@@ -799,8 +921,8 @@ mod tests {
             }
         );
 
-        let reference = encode(1, 1, Color::Rgb, &[0, 0, 0], false);
-        let candidate = encode(1, 1, Color::Rgb, &[1, 0, 0], false);
+        let reference = encode(1, 1, Format::Rgb8, &[0, 0, 0], false);
+        let candidate = encode(1, 1, Format::Rgb8, &[1, 0, 0], false);
         assert_eq!(
             compare(&reference, &candidate, [1, 1]).unwrap(),
             Metrics {
@@ -814,8 +936,8 @@ mod tests {
 
     #[test]
     fn alpha_samples_are_counted() {
-        let reference = encode(1, 1, Color::Rgba, &[10, 20, 30, 0], false);
-        let candidate = encode(1, 1, Color::Rgba, &[10, 20, 30, 100], false);
+        let reference = encode(1, 1, Format::Rgba8, &[10, 20, 30, 0], false);
+        let candidate = encode(1, 1, Format::Rgba8, &[10, 20, 30, 100], false);
         let metrics = compare(&reference, &candidate, [1, 1]).unwrap();
         assert_eq!(metrics.mae_milli, 25_000);
         assert_eq!(metrics.max, 100);
@@ -824,22 +946,29 @@ mod tests {
 
     #[test]
     fn channel_layout_and_dimensions_must_match() {
-        let rgb = encode(2, 2, Color::Rgb, &[0; 12], false);
-        let rgba = encode(2, 2, Color::Rgba, &[0; 16], false);
+        let rgb = encode(2, 2, Format::Rgb8, &[0; 12], false);
+        let rgba = encode(2, 2, Format::Rgba8, &[0; 16], false);
         assert!(compare(&rgb, &rgba, [2, 2]).is_err());
         assert!(compare(&rgba, &rgb, [2, 2]).is_err());
 
-        let small = encode(2, 2, Color::Rgba, &[0; 16], false);
-        let wide = encode(3, 2, Color::Rgba, &[0; 24], false);
+        let small = encode(2, 2, Format::Rgba8, &[0; 16], false);
+        let wide = encode(3, 2, Format::Rgba8, &[0; 24], false);
         assert!(compare(&small, &wide, [2, 2]).is_err());
         assert!(compare(&small, &small, [3, 2]).is_err());
+
+        let rgb16 = encode(2, 2, Format::Rgb16, &[0; 24], false);
+        let rgba16 = encode(2, 2, Format::Rgba16, &[0; 32], false);
+        assert!(compare(&rgb, &rgb16, [2, 2]).is_err());
+        assert!(compare(&rgb16, &rgb, [2, 2]).is_err());
+        assert!(compare(&rgb16, &rgba16, [2, 2]).is_err());
+        assert!(compare(&rgba, &rgba16, [2, 2]).is_err());
     }
 
     #[test]
     fn preview_bounds_are_inclusive_and_conservative() {
-        let reference = encode(2, 2, Color::Rgba, &[0; 16], false);
-        let at_mae_limit = encode(2, 2, Color::Rgba, &[2; 16], false);
-        let over_mae_limit = encode(2, 2, Color::Rgba, &[3; 16], false);
+        let reference = encode(2, 2, Format::Rgba8, &[0; 16], false);
+        let at_mae_limit = encode(2, 2, Format::Rgba8, &[2; 16], false);
+        let over_mae_limit = encode(2, 2, Format::Rgba8, &[3; 16], false);
         assert_eq!(
             compare(&reference, &at_mae_limit, [2, 2]).unwrap(),
             Metrics {
@@ -860,13 +989,13 @@ mod tests {
                 .acceptable()
         );
 
-        let reference = encode(8, 1, Color::Rgba, &[0; 32], false);
+        let reference = encode(8, 1, Format::Rgba8, &[0; 32], false);
         let mut at_max_limit = [0u8; 32];
         at_max_limit[7] = 32;
         let mut over_max_limit = at_max_limit;
         over_max_limit[7] = 33;
-        let at_max_limit = encode(8, 1, Color::Rgba, &at_max_limit, false);
-        let over_max_limit = encode(8, 1, Color::Rgba, &over_max_limit, false);
+        let at_max_limit = encode(8, 1, Format::Rgba8, &at_max_limit, false);
+        let over_max_limit = encode(8, 1, Format::Rgba8, &over_max_limit, false);
         assert_eq!(
             compare(&reference, &at_max_limit, [8, 1]).unwrap(),
             Metrics {
@@ -886,15 +1015,87 @@ mod tests {
         assert!(!over.acceptable());
     }
 
+    fn encode_samples16(width: u32, height: u32, format: Format, samples: &[u16]) -> Vec<u8> {
+        let bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|sample| sample.to_be_bytes())
+            .collect();
+        encode(width, height, format, &bytes, false)
+    }
+
+    #[test]
+    fn sixteen_bit_metrics_keep_full_precision_without_downconversion() {
+        let zero = encode_samples16(1, 1, Format::Rgba16, &[0; 4]);
+        let at = encode_samples16(1, 1, Format::Rgba16, &[514; 4]);
+        assert_eq!(
+            compare(&zero, &at, [1, 1]).unwrap(),
+            Metrics {
+                mae_milli: 2_000,
+                max: 2,
+                p99_99: 2,
+                outliers_gt32: 0,
+            }
+        );
+        assert!(compare(&zero, &at, [1, 1]).unwrap().acceptable());
+        let over = encode_samples16(1, 1, Format::Rgba16, &[515; 4]);
+        let metrics = compare(&zero, &over, [1, 1]).unwrap();
+        assert_eq!(metrics.mae_milli, 2_004);
+        assert_eq!(metrics.max, 3);
+        assert!(!metrics.acceptable());
+
+        let zero_tail = encode_samples16(8, 1, Format::Rgba16, &[0; 32]);
+        let mut samples = vec![0u16; 32];
+        samples[3] = 8_224;
+        let at = encode_samples16(8, 1, Format::Rgba16, &samples);
+        let metrics = compare(&zero_tail, &at, [8, 1]).unwrap();
+        assert_eq!(
+            (
+                metrics.mae_milli,
+                metrics.max,
+                metrics.p99_99,
+                metrics.outliers_gt32
+            ),
+            (1_000, 32, 32, 0)
+        );
+        assert!(metrics.acceptable());
+        assert!(metrics.passes(ba_protocol::farm::Calibration::Strict));
+
+        samples[3] = 8_225;
+        let over = encode_samples16(8, 1, Format::Rgba16, &samples);
+        let metrics = compare(&zero_tail, &over, [8, 1]).unwrap();
+        assert_eq!(
+            (metrics.max, metrics.p99_99, metrics.outliers_gt32),
+            (33, 33, 1)
+        );
+        assert!(!metrics.acceptable());
+        assert!(!metrics.passes(ba_protocol::farm::Calibration::Strict));
+
+        // A one-code 16-bit difference is not silently rounded to zero.
+        let tiny = encode_samples16(1, 1, Format::Rgba16, &[1, 0, 0, 0]);
+        let metrics = compare(&zero, &tiny, [1, 1]).unwrap();
+        assert_eq!((metrics.max, metrics.p99_99), (1, 1));
+        assert_eq!(metrics.mae_milli, 1);
+    }
+
+    #[test]
+    fn alpha_samples_are_counted_at_sixteen_bits() {
+        let reference = encode_samples16(1, 1, Format::Rgba16, &[10, 20, 30, 0]);
+        let candidate = encode_samples16(1, 1, Format::Rgba16, &[10, 20, 30, 25_700]);
+        let metrics = compare(&reference, &candidate, [1, 1]).unwrap();
+        assert_eq!(metrics.mae_milli, 25_000);
+        assert_eq!(metrics.max, 100);
+        assert!(!metrics.acceptable());
+    }
+
     #[test]
     fn isolated_ray_ties_pass_but_broad_drift_does_not() {
         let pixels = vec![0; 100_000];
-        let baseline = encode(250, 100, Color::Rgba, &pixels, false);
+        let baseline = encode(250, 100, Format::Rgba8, &pixels, false);
         let mut changed = pixels;
         let metrics = |data: &[u8]| {
             compare(
                 &baseline,
-                &encode(250, 100, Color::Rgba, data, false),
+                &encode(250, 100, Format::Rgba8, data, false),
                 [250, 100],
             )
             .unwrap()
@@ -916,7 +1117,7 @@ mod tests {
 
     #[test]
     fn malformed_input_is_an_error() {
-        let data = encode(2, 2, Color::Rgba, &[0; 16], false);
+        let data = encode(2, 2, Format::Rgba8, &[0; 16], false);
         assert!(compare(&data[..data.len() - 5], &data, [2, 2]).is_err());
     }
 }

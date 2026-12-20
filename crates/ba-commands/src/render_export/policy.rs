@@ -15,13 +15,14 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Structured export refusal. `reason` is the closed machine code safe for the
-/// wire and broker snapshots; `offending_path` / `resolved_target` are strictly
-/// local to Home CLI warnings and errors and are NEVER sent over the wire.
+/// wire and broker snapshots; `offending_path`, `resolved_target` and `detail` are
+/// strictly local to Home CLI warnings and errors and are NEVER sent over the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportError {
     pub reason: &'static str,
     pub offending_path: Option<PathBuf>,
     pub resolved_target: Option<PathBuf>,
+    pub detail: Option<String>,
 }
 
 impl ExportError {
@@ -30,6 +31,27 @@ impl ExportError {
             reason,
             offending_path: None,
             resolved_target: None,
+            detail: None,
+        }
+    }
+
+    /// Missing input with a local diagnostic naming the cause and path.
+    pub fn missing(cause: impl Into<String>) -> Self {
+        Self {
+            reason: MISSING_DATA,
+            offending_path: None,
+            resolved_target: None,
+            detail: Some(cause.into()),
+        }
+    }
+
+    /// Missing input tied to the exact path that could not be used.
+    pub fn missing_path(cause: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            reason: MISSING_DATA,
+            offending_path: Some(path.into()),
+            resolved_target: None,
+            detail: Some(cause.into()),
         }
     }
 
@@ -38,6 +60,7 @@ impl ExportError {
             reason: ASSET_OUTSIDE_ROOT,
             offending_path: Some(path.into()),
             resolved_target: None,
+            detail: None,
         }
     }
 
@@ -46,11 +69,47 @@ impl ExportError {
             reason: ASSET_OUTSIDE_ROOT,
             offending_path: Some(path.into()),
             resolved_target: Some(target.into()),
+            detail: None,
         }
+    }
+
+    /// Attach a local-only human diagnostic without changing the machine reason.
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// Keep `MISSING_DATA` and name the owner, raw dependency and resolved target
+    /// that failed, retaining the underlying cause when one was recorded.
+    pub fn with_missing_context(mut self, owner: &str, raw: &str, resolved: Option<&Path>) -> Self {
+        if self.reason != MISSING_DATA {
+            return self;
+        }
+        let cause = self
+            .detail
+            .take()
+            .unwrap_or_else(|| "missing or unusable file".to_owned());
+        let detail = match resolved {
+            Some(path) if raw != path.to_string_lossy().as_ref() => {
+                format!("{owner}: '{raw}' -> {} ({cause})", path.display())
+            }
+            Some(path) => format!("{owner}: {} ({cause})", path.display()),
+            None => format!("{owner}: '{raw}' ({cause})"),
+        };
+        self.offending_path = None;
+        self.resolved_target = None;
+        self.detail = Some(detail);
+        self
     }
 
     /// Human-readable local diagnostic for Home CLI warnings/errors only.
     pub fn local_detail(&self) -> Option<String> {
+        if let Some(detail) = &self.detail {
+            return Some(match &self.offending_path {
+                Some(path) => format!("{}: {detail}", path.display()),
+                None => detail.clone(),
+            });
+        }
         let path = self.offending_path.as_ref()?;
         match &self.resolved_target {
             Some(target) if target != path => {
@@ -404,16 +463,21 @@ pub fn check_home_asset(raw_path: &Path, require_file: bool) -> Result<PathBuf, 
                     ExportError::denied(canonical)
                 });
             }
-            let meta = fs::metadata(&canonical).map_err(|_| ExportError::reason(MISSING_DATA))?;
+            let meta = fs::metadata(&canonical).map_err(|e| {
+                ExportError::missing_path(format!("cannot inspect file: {e}"), lexical.clone())
+            })?;
             if require_file {
                 if !meta.is_file() {
                     return Err(ExportError::denied(lexical));
                 }
                 if meta.len() == 0 {
-                    return Err(ExportError::reason(MISSING_DATA));
+                    return Err(ExportError::missing_path("file is empty", lexical.clone()));
                 }
             } else if !meta.is_dir() {
-                return Err(ExportError::reason(MISSING_DATA));
+                return Err(ExportError::missing_path(
+                    "target is not a directory",
+                    lexical.clone(),
+                ));
             }
             Ok(canonical)
         }
@@ -424,7 +488,12 @@ pub fn check_home_asset(raw_path: &Path, require_file: bool) -> Result<PathBuf, 
             if err.kind() == ErrorKind::PermissionDenied {
                 return Err(ExportError::denied(lexical));
             }
-            Err(ExportError::reason(MISSING_DATA))
+            let cause = if err.kind() == ErrorKind::NotFound {
+                "file not found".to_owned()
+            } else {
+                format!("cannot resolve path: {err}")
+            };
+            Err(ExportError::missing_path(cause, lexical))
         }
     }
 }
@@ -511,12 +580,12 @@ pub fn open_verified_file(canonical: &Path, max_bytes: u64) -> Result<File, Expo
         if e.kind() == ErrorKind::PermissionDenied {
             ExportError::denied(&canonical)
         } else {
-            ExportError::reason(MISSING_DATA)
+            ExportError::missing_path(format!("cannot open file: {e}"), canonical.clone())
         }
     })?;
-    let meta = file
-        .metadata()
-        .map_err(|_| ExportError::reason(MISSING_DATA))?;
+    let meta = file.metadata().map_err(|e| {
+        ExportError::missing_path(format!("cannot inspect file: {e}"), canonical.clone())
+    })?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -537,7 +606,10 @@ pub fn open_verified_file(canonical: &Path, max_bytes: u64) -> Result<File, Expo
     }
     let len = meta.len();
     if len == 0 {
-        return Err(ExportError::reason(MISSING_DATA));
+        return Err(ExportError::missing_path(
+            "file is empty",
+            canonical.clone(),
+        ));
     }
     if len > max_bytes {
         return Err(ExportError::reason(TOO_LARGE));
@@ -618,6 +690,31 @@ pub fn external_slot(canonical: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_errors_keep_local_owner_diagnostic() {
+        let err = ExportError::missing_path("file not found", Path::new("/missing.ies"));
+        assert_eq!(
+            err.local_detail().as_deref(),
+            Some("/missing.ies: file not found")
+        );
+        let err = err.with_missing_context(
+            "light 'Point' node 'IES Texture' (IES profile)",
+            "//../missing.ies",
+            Some(Path::new("/missing.ies")),
+        );
+        assert_eq!(err.reason, MISSING_DATA);
+        assert_eq!(
+            err.local_detail().as_deref(),
+            Some(
+                "light 'Point' node 'IES Texture' (IES profile): '//../missing.ies' -> /missing.ies (file not found)"
+            )
+        );
+        let denied =
+            ExportError::denied("/secret/key").with_missing_context("image 'X'", "//x.png", None);
+        assert_eq!(denied.reason, ASSET_OUTSIDE_ROOT);
+        assert_eq!(denied.local_detail().as_deref(), Some("/secret/key"));
+    }
 
     #[test]
     fn allows_regular_external_assets_and_system_fonts() {

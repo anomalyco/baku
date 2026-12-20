@@ -71,11 +71,12 @@ unsafe extern "C" fn on_farm_frame(
 
 /// Render settings whose output is not one plain image at the recipe's size, or more than one
 /// file per frame: they stay on the ordinary local path, where Blender writes them as it does.
+/// A border that spans the whole frame does not crop or resize the output and is allowed.
 fn unsupported_scene(eng: &BlenderEngine) -> Option<&'static str> {
     if rna_bool(eng, "scene.render.use_multiview") == Some(true) {
         return Some("multiview");
     }
-    if rna_bool(eng, "scene.render.use_border") == Some(true) {
+    if super::window::border(eng).is_some_and(|bounds| bounds != [0., 0., 1., 1.]) {
         return Some("border");
     }
     None
@@ -84,20 +85,74 @@ fn unsupported_scene(eng: &BlenderEngine) -> Option<&'static str> {
 // The native sequence writer preserves depth and planes. Contact sheets
 // use our own RGBA8 encoder, independently of these scene settings.
 fn sequence_png(depth: Option<&str>, mode: Option<&str>) -> Result<(), &'static str> {
-    if depth != Some("8") || !matches!(mode, Some("RGB" | "RGBA")) {
+    if !matches!(depth, Some("8" | "16")) || !matches!(mode, Some("RGB" | "RGBA")) {
         return Err("png_settings");
     }
     Ok(())
 }
 
-#[test]
-fn only_8_bit_colour_sequences_can_be_distributed() {
-    for mode in ["RGB", "RGBA"] {
-        assert!(sequence_png(Some("8"), Some(mode)).is_ok());
-        assert_eq!(sequence_png(Some("16"), Some(mode)), Err("png_settings"));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SequencePng {
+    depth: u8,
+    color_type: u8,
+    mode: &'static str,
+}
+
+fn sequence_png_profile(eng: &BlenderEngine) -> Result<SequencePng, &'static str> {
+    let depth = rna_str(eng, "scene.render.image_settings.color_depth");
+    let mode = rna_str(eng, "scene.render.image_settings.color_mode");
+    sequence_png(depth.as_deref(), mode.as_deref())?;
+    Ok(SequencePng {
+        depth: if depth.as_deref() == Some("16") {
+            16
+        } else {
+            8
+        },
+        color_type: if mode.as_deref() == Some("RGBA") {
+            6
+        } else {
+            2
+        },
+        mode: if mode.as_deref() == Some("RGBA") {
+            "RGBA"
+        } else {
+            "RGB"
+        },
+    })
+}
+
+fn png_ihdr_profile(png: &[u8]) -> Option<(u8, u8)> {
+    (png.len() > 25 && &png[..8] == b"\x89PNG\r\n\x1a\n" && &png[12..16] == b"IHDR")
+        .then(|| (png[24], png[25]))
+}
+
+fn png_color_name(color_type: u8) -> &'static str {
+    match color_type {
+        0 => "grayscale",
+        2 => "RGB",
+        3 => "palette",
+        4 => "grayscale+alpha",
+        6 => "RGBA",
+        _ => "unknown",
     }
-    assert_eq!(sequence_png(Some("8"), Some("BW")), Err("png_settings"));
-    assert!(sequence_png(None, Some("RGBA")).is_err());
+}
+
+#[test]
+fn sequence_png_accepts_rgb_rgba_at_8_and_16_bits_only() {
+    for depth in ["8", "16"] {
+        for mode in ["RGB", "RGBA"] {
+            assert!(sequence_png(Some(depth), Some(mode)).is_ok());
+        }
+    }
+    for (depth, mode) in [
+        (Some("8"), Some("BW")),
+        (Some("16"), Some("BW")),
+        (Some("32"), Some("RGB")),
+        (Some("16"), Some("GRAY")),
+        (None, Some("RGBA")),
+    ] {
+        assert_eq!(sequence_png(depth, mode), Err("png_settings"));
+    }
 }
 
 /// Render one indivisible farm unit and return its PNG bytes.
@@ -313,6 +368,8 @@ pub(crate) struct FarmLane<'a> {
     eng: &'a BlenderEngine,
     recipe: Recipe,
     dims: [u32; 2],
+    /// Requested sequence PNG profile; Tile stays on its own RGBA8 encoder/check.
+    expected_png: Option<SequencePng>,
     frames: Vec<i32>,
     dir: PathBuf,
     elapsed_ms: Vec<u64>,
@@ -346,12 +403,23 @@ impl<'a> FarmLane<'a> {
                 "Check free space in the session scratch directory.",
             )
         })?;
+        let expected_png = if recipe.product == Product::Sequence {
+            Some(sequence_png_profile(eng).map_err(|_| {
+                invalid(
+                    "Farm sequences require 8- or 16-bit RGB or RGBA PNG output",
+                    "Select RGB or RGBA with 8- or 16-bit depth after choosing PNG output.",
+                )
+            })?)
+        } else {
+            None
+        };
         let count = frames.len();
         Ok(Self {
             bundle: None,
             eng,
             recipe,
             dims,
+            expected_png,
             frames,
             dir,
             elapsed_ms: vec![0; count],
@@ -404,6 +472,34 @@ impl<'a> FarmLane<'a> {
             )
             .with_hint("The unit was not committed; the farm retries it or fails the run.")
         })?;
+        if let Some(expected) = self.expected_png {
+            let Some((depth, color_type)) = png_ihdr_profile(png) else {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!(
+                        "A farm result for frame {} has no readable PNG header",
+                        self.frames[ordinal]
+                    ),
+                )
+                .with_hint("The unit was not committed; the farm retries it or fails the run."));
+            };
+            if depth != expected.depth || color_type != expected.color_type {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!(
+                        "A farm result for frame {} is {}-bit {} PNG, but the scene requests {}-bit {} output",
+                        self.frames[ordinal],
+                        depth,
+                        png_color_name(color_type),
+                        expected.depth,
+                        expected.mode
+                    ),
+                )
+                .with_hint(
+                    "The unit was not committed; render with the scene's PNG bit depth and colour mode, or keep it local.",
+                ));
+            }
+        }
         write_bytes(&self.dir.join(format!("{ordinal:010}.png")), png)?;
         self.staged[ordinal] = true;
         Ok(())
@@ -859,7 +955,13 @@ pub(super) fn prepare_sequence(
     report
         .warnings
         .extend(crate::render_export::metal_texture_warnings());
-    let scene = match Bundle::capture_detailed(eng, &ctx.state.scratch_dir, frames, true) {
+    let scene = match Bundle::capture_reporting(
+        eng,
+        &ctx.state.scratch_dir,
+        frames,
+        true,
+        &mut report.warnings,
+    ) {
         Ok(Some(bytes)) => bytes,
         Ok(None) if worker.is_some() => {
             return Err(worker_error(json!({"reason":"scene_unavailable"})));
@@ -1115,7 +1217,8 @@ pub(super) fn preflight_sequence(
     [width, height, percentage]: [i32; 3],
     samples: Option<i32>,
     require_gpu: bool,
-) -> Result<(), CommandError> {
+    selected_device: Option<Device>,
+) -> Result<Vec<String>, CommandError> {
     let eng = ctx.engine;
     let check_recipe = || -> Result<Recipe, &'static str> {
         if frames.len() < 2 {
@@ -1131,7 +1234,10 @@ pub(super) fn preflight_sequence(
             rna_str(eng, "scene.render.image_settings.color_depth").as_deref(),
             rna_str(eng, "scene.render.image_settings.color_mode").as_deref(),
         )?;
-        let device = effective_device(eng).ok_or("unknown_device")?;
+        let device = match selected_device {
+            Some(device) => device,
+            None => effective_device(eng).ok_or("unknown_device")?,
+        };
         if require_gpu && device == Device::Cpu {
             return Err("cpu_only_device");
         }
@@ -1169,22 +1275,22 @@ pub(super) fn preflight_sequence(
             .with_details(json!({"reason": reason})));
     }
     crate::render_flush::prepare(ctx.engine)?;
-    if let Err(err) = crate::render_export::preflight_home(eng, frames) {
+    let warnings = crate::render_export::preflight_home(eng, frames).map_err(|err| {
         let local_detail = err.local_detail();
         let warning = render_plan::export_warning_detail(err.reason, local_detail.as_deref());
         let mut details = json!({"reason": err.reason});
         if let Some(detail) = &local_detail {
             details["detail"] = json!(detail);
         }
-        return Err(CommandError::new(
+        CommandError::new(
             ErrorCode::InvalidState,
             format!("Farm preflight refused render ({}): {warning}", err.reason),
         )
         .with_hint("Resolve the ineligible scene dependency before renting cloud workers.")
-        .with_details(details));
-    }
+        .with_details(details)
+    })?;
     prepare_export(ctx)?;
-    Ok(())
+    Ok(warnings)
 }
 
 #[cfg(test)]
@@ -1258,7 +1364,7 @@ fn worker_failure_is_valid_in_both_render_receipts() {
 fn unsupported_png_settings_stay_local_before_export() {
     with_farm_plan(|ctx| {
         let engine = ctx.engine;
-        for (depth, mode) in [("16", "RGB"), ("8", "BW")] {
+        for (depth, mode) in [("8", "BW"), ("16", "BW")] {
             engine
                 .rna_set_str("scene.render.image_settings.color_depth", depth)
                 .unwrap();
@@ -1308,5 +1414,148 @@ fn farm_plan_names_oversized_texture_before_worker_dispatch() {
         )
         .unwrap();
         assert!(report.warnings.iter().any(|warning|warning.contains("Earth (24000x2) exceeds Metal 16384 px texture limit; resize to <=16384 px for Mac GPU workers")), "{:?}",report.warnings);
+    });
+}
+
+#[test]
+fn sequence_lane_rejects_silent_png_bit_depth_or_mode_downconversion() {
+    with_farm_plan(|ctx| {
+        let engine = ctx.engine;
+        let dir = tempfile::tempdir().unwrap();
+        let rgba = vec![10u8; 8 * 8 * 4];
+        let rgb8 = ba_imaging::encode_png_rgba8(8, 8, &rgba, ba_imaging::PngChannels::Rgb).unwrap();
+        let rgba8 =
+            ba_imaging::encode_png_rgba8(8, 8, &rgba, ba_imaging::PngChannels::Rgba).unwrap();
+        let recipe = |product| Recipe {
+            product,
+            device: Device::Cpu,
+            width: 8,
+            height: 8,
+            percentage: 100,
+            samples: 1,
+        };
+        let unit = |ordinal| Unit {
+            ordinal,
+            frame: 1,
+            recipe_index: 0,
+        };
+        engine
+            .rna_set_str("scene.render.image_settings.color_depth", "16")
+            .unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.color_mode", "RGB")
+            .unwrap();
+        let mut lane = FarmLane::new(
+            engine,
+            recipe(Product::Sequence),
+            vec![1],
+            dir.path().join("seq16"),
+        )
+        .unwrap();
+        let err = lane.verified(unit(0), &rgb8, 1).unwrap_err();
+        assert!(
+            err.message.contains("8-bit RGB") && err.message.contains("16-bit RGB"),
+            "{err:?}"
+        );
+        assert!(lane.read(0).is_err(), "mismatched bytes must not be staged");
+
+        engine
+            .rna_set_str("scene.render.image_settings.color_depth", "8")
+            .unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+            .unwrap();
+        let mut lane = FarmLane::new(
+            engine,
+            recipe(Product::Sequence),
+            vec![1],
+            dir.path().join("seq-rgba"),
+        )
+        .unwrap();
+        let err = lane.verified(unit(0), &rgb8, 1).unwrap_err();
+        assert!(
+            err.message.contains("8-bit RGB") && err.message.contains("8-bit RGBA"),
+            "{err:?}"
+        );
+
+        engine
+            .rna_set_str("scene.render.image_settings.color_depth", "8")
+            .unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.color_mode", "RGB")
+            .unwrap();
+        let mut lane = FarmLane::new(
+            engine,
+            recipe(Product::Sequence),
+            vec![1],
+            dir.path().join("seq-ok"),
+        )
+        .unwrap();
+        lane.verified(unit(0), &rgb8, 1).unwrap();
+        assert_eq!(lane.read(0).unwrap(), rgb8);
+
+        // Tile remains its own RGBA8 path, independent of sequence scene settings.
+        engine
+            .rna_set_str("scene.render.image_settings.color_depth", "16")
+            .unwrap();
+        let mut tile = FarmLane::new(
+            engine,
+            recipe(Product::Tile),
+            vec![1],
+            dir.path().join("tile"),
+        )
+        .unwrap();
+        tile.verified(unit(0), &rgba8, 1).unwrap();
+        assert_eq!(tile.read(0).unwrap(), rgba8);
+    });
+}
+
+#[test]
+fn sequence_farm_unit_keeps_the_scene_png_bit_depth_and_mode() {
+    with_farm_plan(|ctx| {
+        let engine = ctx.engine;
+        engine
+            .op_call_json("OBJECT_OT_camera_add", r#"{"location":[0,0,6]}"#, None)
+            .unwrap();
+        engine
+            .rna_set_any_json("scene.camera", r#""Camera""#)
+            .unwrap();
+        engine.rna_set_str("scene.cycles.device", "CPU").unwrap();
+        engine
+            .rna_set_bool("scene.cycles.use_denoising", false)
+            .unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.color_depth", "16")
+            .unwrap();
+        let recipe = Recipe {
+            product: Product::Sequence,
+            device: Device::Cpu,
+            width: 8,
+            height: 8,
+            percentage: 100,
+            samples: 1,
+        };
+        for (mode, color_type) in [("RGB", 2u8), ("RGBA", 6u8)] {
+            engine
+                .rna_set_str("scene.render.image_settings.color_mode", mode)
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let png = render_farm_unit(
+                engine,
+                recipe,
+                Unit {
+                    ordinal: 0,
+                    frame: 1,
+                    recipe_index: 0,
+                },
+                dir.path(),
+            )
+            .unwrap();
+            assert_eq!(
+                png_ihdr_profile(&png),
+                Some((16, color_type)),
+                "worker sequence PNG lost its requested 16-bit {mode} profile"
+            );
+        }
     });
 }

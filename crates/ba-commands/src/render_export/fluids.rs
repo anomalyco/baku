@@ -476,12 +476,16 @@ impl Writer {
 fn map_pack_error(e: anyhow::Error) -> ExportError {
     match e.downcast::<ExportError>() {
         Ok(err) => err,
-        Err(e) => match e.to_string().as_str() {
-            ASSET_OUTSIDE_ROOT => ExportError::reason(ASSET_OUTSIDE_ROOT),
-            TOO_LARGE => ExportError::reason(TOO_LARGE),
-            STAGING => ExportError::reason(STAGING),
-            _ => ExportError::reason(MISSING_DATA),
-        },
+        Err(e) => {
+            let text = format!("{e:#}");
+            match text.as_str() {
+                ASSET_OUTSIDE_ROOT => ExportError::reason(ASSET_OUTSIDE_ROOT),
+                TOO_LARGE => ExportError::reason(TOO_LARGE),
+                STAGING => ExportError::reason(STAGING),
+                MISSING_DATA => ExportError::reason(MISSING_DATA),
+                _ => ExportError::missing(text),
+            }
+        }
     }
 }
 
@@ -489,7 +493,7 @@ impl Bundle {
     /// Fast, read-only Home farm preflight: validates linked/external assets and
     /// all fluid/VDB tracks (including denylist, existence, and worker scratch
     /// limits) without saving `.sealed.blend` or copying asset bytes.
-    pub fn preflight(engine: &BlenderEngine, frames: &[i32]) -> Result<(), ExportError> {
+    pub fn preflight(engine: &BlenderEngine, frames: &[i32]) -> Result<Vec<String>, ExportError> {
         let inputs = {
             let _scope = Handles::acquire().map_err(|_| ExportError::reason(LOCAL_ONLY))?;
             sources(true).map_err(|_| ExportError::reason(LOCAL_ONLY))?
@@ -500,13 +504,13 @@ impl Bundle {
             .map(|s| s.name.as_str())
             .collect();
         let plan = super::linked::Plan::capture(engine, &volumes)?;
-        if inputs.is_empty() {
-            return Ok(());
+        if !inputs.is_empty() {
+            let file = PathBuf::from(engine.file_path());
+            let base = file.parent().unwrap_or(Path::new(""));
+            Self::preflight_tracks(base, inputs, frames, plan.external_bytes())
+                .map_err(map_pack_error)?;
         }
-        let file = PathBuf::from(engine.file_path());
-        let base = file.parent().unwrap_or(Path::new(""));
-        Self::preflight_tracks(base, inputs, frames, plan.external_bytes())
-            .map_err(map_pack_error)
+        Ok(plan.warnings().to_vec())
     }
 
     fn preflight_tracks(
@@ -562,6 +566,16 @@ impl Bundle {
         frames: &[i32],
         farm: bool,
     ) -> Result<Option<Self>, ExportError> {
+        Self::capture_reporting(engine, scratch, frames, farm, &mut Vec::new())
+    }
+
+    pub(crate) fn capture_reporting(
+        engine: &BlenderEngine,
+        scratch: &Path,
+        frames: &[i32],
+        farm: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<Self>, ExportError> {
         let inputs = {
             let _scope = Handles::acquire().map_err(|_| ExportError::reason(LOCAL_ONLY))?;
             sources(farm).map_err(|_| ExportError::reason(LOCAL_ONLY))?
@@ -575,7 +589,9 @@ impl Bundle {
             .map(|s| s.name.as_str())
             .collect();
         let plan = if farm {
-            Some(super::linked::Plan::capture(engine, &volumes)?)
+            let plan = super::linked::Plan::capture(engine, &volumes)?;
+            warnings.extend_from_slice(plan.warnings());
+            Some(plan)
         } else {
             None
         };

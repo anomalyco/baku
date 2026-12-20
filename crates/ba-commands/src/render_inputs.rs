@@ -725,6 +725,87 @@ fn scan_libraries(blend: &Path) -> Result<Found, String> {
     Ok(found)
 }
 
+/// A private, single-user emitter in an inactive scene's private collection
+/// cannot supply particles to the rendered scene. Only accept a direct child
+/// of an inactive root: each single user is accounted for by that parent.
+/// Instances, shared subtrees, linked IDs and unknown membership fail closed.
+pub(crate) fn inactive_particle_objects(
+    r: &mut Rna,
+    data: f64,
+) -> Result<BTreeSet<String>, String> {
+    let mut names = BTreeSet::new();
+    let scenes = r.items(data, "scenes")?;
+    if scenes.len() <= 1 {
+        return Ok(names);
+    }
+    let context = rna::root(1).map_err(|e| e.message)?;
+    let Some(active) = r.pointer(context, "scene")? else {
+        return Ok(names);
+    };
+    let Some(render) = r.pointer(active, "render")? else {
+        return Ok(names);
+    };
+    if r.optional_flag(render, "use_compositing")? != Some(false)
+        || r.optional_pointer(active, "background_set")?.is_some()
+        || r.optional_pointer(active, "sequence_editor")?.is_some()
+    {
+        return Ok(names);
+    }
+    let uid = r.int(active, "session_uid")?;
+    for scene in scenes {
+        if r.int(scene, "session_uid")? == uid {
+            continue;
+        }
+        let Some(root) = r.pointer(scene, "collection")? else {
+            continue;
+        };
+        for collection in r.items(root, "children")? {
+            if r.int(collection, "users")? != 1 || r.pointer(collection, "library")?.is_some() {
+                continue;
+            }
+            for object in r.items(collection, "objects")? {
+                if r.optional_items(object, "particle_systems")?.is_empty()
+                    || r.int(object, "users")? != 1
+                    || r.pointer(object, "library")?.is_some()
+                    || r.optional_pointer(object, "override_library")?.is_some()
+                {
+                    continue;
+                }
+                // Only embedded, baked emitters. A real external cache must
+                // still be checked even when its scene isn't rendered.
+                let mut embedded = true;
+                for system in r.items(object, "particle_systems")? {
+                    let (Some(cache), Some(settings)) = (
+                        r.pointer(system, "point_cache")?,
+                        r.pointer(system, "settings")?,
+                    ) else {
+                        embedded = false;
+                        break;
+                    };
+                    if r.text(settings, "type")? != "EMITTER"
+                        || !r.flag(cache, "is_baked")?
+                        || r.flag(cache, "use_external")?
+                        || r.flag(cache, "use_disk_cache")?
+                    {
+                        embedded = false;
+                        break;
+                    }
+                }
+                if embedded {
+                    names.insert(r.text(object, "name_full")?);
+                }
+            }
+        }
+    }
+    // Explicitly check membership too: never infer visibility from a name.
+    if !names.is_empty() {
+        for object in r.items(active, "objects")? {
+            names.remove(&r.text(object, "name_full")?);
+        }
+    }
+    Ok(names)
+}
+
 fn scan_except(
     blend: &Path,
     inputs: &Inputs,
@@ -733,6 +814,7 @@ fn scan_except(
     let mut found = scan_libraries(blend)?;
     let data = rna::root(0).map_err(|e| e.message)?;
     let mut r = Rna::default();
+    let inactive_particles = inactive_particle_objects(&mut r, data)?;
     for image in r.items(data, "images")? {
         let name = r.text(image, "name_full")?;
         let label = format!("image {name}");
@@ -871,9 +953,14 @@ fn scan_except(
         }
     }
     for object in r.items(data, "objects")? {
+        let skip_particles = !inactive_particles.is_empty()
+            && inactive_particles.contains(&r.text(object, "name_full")?);
         for modifier in r.items(object, "modifiers")? {
             let kind = r.text(modifier, "type")?;
             if kind != "NODES" && !eligibility::is_simulation_modifier(&kind) {
+                continue;
+            }
+            if skip_particles && kind == "PARTICLE_SYSTEM" {
                 continue;
             }
             let label = format!("object '{}' {kind}", r.text(object, "name")?);
@@ -909,9 +996,11 @@ fn scan_except(
                 _ => found.live(&label),
             }
         }
-        for ps in r.items(object, "particle_systems")? {
-            let label = format!("object '{}' particles", r.text(object, "name")?);
-            found.point_cache(&mut r, ps, &label, blend)?;
+        if !skip_particles {
+            for ps in r.items(object, "particle_systems")? {
+                let label = format!("object '{}' particles", r.text(object, "name")?);
+                found.point_cache(&mut r, ps, &label, blend)?;
+            }
         }
     }
     for scene in r.items(data, "scenes")? {

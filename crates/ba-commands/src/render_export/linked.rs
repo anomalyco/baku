@@ -59,6 +59,7 @@ struct BundlePlan {
     library_slots: BTreeMap<PathBuf, String>,
     entries: Vec<Entry>,
     external_bytes: u64,
+    warnings: Vec<String>,
 }
 
 pub(super) struct Plan(Option<BundlePlan>);
@@ -238,8 +239,9 @@ fn unique_external_slot(canonical: &Path, used_lower: &mut BTreeSet<String>) -> 
 impl Plan {
     pub(super) fn capture(engine: &BlenderEngine, volumes: &[&str]) -> Result<Self, ExportError> {
         let blend = PathBuf::from(engine.file_path());
-        let refs = super::eligible_home(engine, volumes)?;
-        if refs.is_empty() {
+        let collected = super::eligible_with_mode(engine, super::Mode::Home, volumes)?;
+        let refs = collected.refs;
+        if refs.is_empty() && collected.absent_ies.is_empty() {
             return Ok(Self(None));
         }
         let grant = project_root(&blend)
@@ -265,7 +267,11 @@ impl Plan {
 
         let mut slot_by_canonical: BTreeMap<PathBuf, (String, bool, bool)> = BTreeMap::new();
         let mut observed_bases: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-        let mut main_rewrites: BTreeMap<String, String> = BTreeMap::new();
+        let mut main_rewrites: BTreeMap<String, String> = collected
+            .absent_ies
+            .into_iter()
+            .map(|raw| (raw, String::new()))
+            .collect();
         let mut lib_rewrites: BTreeMap<PathBuf, BTreeMap<String, String>> = BTreeMap::new();
 
         // Topologically order library refs via a fixed-point pass (Blender's
@@ -431,7 +437,12 @@ impl Plan {
             library_slots,
             entries,
             external_bytes,
+            warnings: collected.warnings,
         })))
+    }
+
+    pub(super) fn warnings(&self) -> &[String] {
+        self.0.as_ref().map_or(&[], |plan| &plan.warnings)
     }
 
     pub(super) fn external_bytes(&self) -> u64 {
@@ -457,6 +468,13 @@ impl Plan {
             &mut out,
         )
         .map_err(|_| ExportError::reason("export_open_failed"))?;
+        if plan.entries.is_empty() {
+            // Only an absent IES needed rewriting. There is no linked
+            // payload, so the worker receives an ordinary sealed blend.
+            // SAFETY: private anonymous file; no writes after mapping.
+            return unsafe { Mmap::map(&out) }
+                .map_err(|_| ExportError::reason("export_map_failed"));
+        }
         let mut index = Index {
             scene: plan.scene,
             scene_len: bytes.len(),

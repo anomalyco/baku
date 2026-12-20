@@ -1230,10 +1230,21 @@ fn is_ui(g: &Group) -> bool {
 /// Why a saved scene has no content digest at all, if it has none: it depends on caches or
 /// media outside the .blend, or on evaluation history.
 fn uncacheable(blocks: &[Block<'_>], dna: &Sdna) -> Option<String> {
+    uncacheable_except(blocks, dna, |_| false)
+}
+
+fn uncacheable_except(
+    blocks: &[Block<'_>],
+    dna: &Sdna,
+    inactive_cache: impl Fn(usize) -> bool,
+) -> Option<String> {
     let node_idname = dna.member("bNode", &["idname"]);
     let node_size = dna.struct_size("bNode");
-    for b in blocks {
+    for (index, b) in blocks.iter().enumerate() {
         let st = dna.struct_name(b.sdna);
+        if st == "PointCache" && &b.code == b"DATA" && inactive_cache(index) {
+            continue;
+        }
         if let Some((_, why)) = UNCACHEABLE_STRUCTS.iter().find(|(s, _)| *s == st) {
             return Some(format!("the scene uses {why}"));
         }
@@ -1277,6 +1288,28 @@ pub(crate) fn producer_digest(bytes: &[u8]) -> Result<u64, String> {
         Some(why) => Err(format!("Cannot cache a derivative: {why}")),
         None => Ok(scene.global),
     }
+}
+
+/// Ignore only point caches whose serialized owner matches a local,
+/// isolated emitter identified by the live render dependency walk.
+#[cfg(feature = "farm")]
+pub(crate) fn verify_farm_save(bytes: &[u8], inactive: &BTreeSet<String>) -> Result<(), String> {
+    if inactive.is_empty() {
+        return producer_digest(bytes).map(drop);
+    }
+    let save = ExactSave::from(bytes);
+    let scene = parse_scene(&save)?;
+    let why = uncacheable_except(&scene.blocks, &scene.dna, |index| {
+        scene.groups.get(scene.owner[index]).is_some_and(|g| {
+            g.code == *b"OB"
+                && !g.embedded
+                && g.library.is_none()
+                && g.name
+                    .strip_prefix("OB")
+                    .is_some_and(|name| inactive.contains(name))
+        })
+    });
+    why.map_or(Ok(()), Err)
 }
 
 fn digest_scene(
@@ -1681,6 +1714,11 @@ pub(crate) fn copy_with_rewritten_paths(
                         norm_lookup.get(&norm).copied()
                     });
                 if let Some((key, target)) = direct_hit {
+                    // Empty rewrites are the precise missing-profile fallback;
+                    // another datablock may happen to contain the same string.
+                    if target.is_empty() && dna.struct_name(sdna_idx) != "NodeShaderTexIES" {
+                        continue;
+                    }
                     if target.len() + 1 > flen {
                         return Err("rewritten asset path exceeds .blend field width".into());
                     }
@@ -1708,7 +1746,7 @@ pub(crate) fn copy_with_rewritten_paths(
                             );
                             if target.len() + 1 > flen {
                                 return Err(
-                                    "rewritten library DAG path exceeds .blend field width".into()
+                                    "rewritten library DAG path exceeds .blend field width".into(),
                                 );
                             }
                             let mut buf = vec![0u8; flen];

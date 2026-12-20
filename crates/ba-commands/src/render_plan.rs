@@ -134,9 +134,9 @@ pub fn skip_warning(reason: &str) -> String {
         "not_cycles" => {
             "only Cycles renders are distributed; render with engine CYCLES for the farm"
         }
-        "png_settings" => "farm sequences require 8-bit RGB or RGBA PNG output",
+        "png_settings" => "farm sequences require 8- or 16-bit RGB or RGBA PNG output",
         "multiview" => "multiview renders stay local; render one view at a time",
-        "border" => "a render border stays local; disable the border to distribute the frames",
+        "border" => "a partial border stays local; use the full frame to distribute the render",
         "single_frame" => "a one-frame sequence is one unit, so it renders here",
         "small" => "small renders stay local, where transferring them costs more than the render",
         "settings" => "the effective render settings cannot be described as a farm recipe",
