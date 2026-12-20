@@ -134,6 +134,13 @@ pub(super) fn apply(
         };
         let key = id(old);
         let parent = parent_of.get(&old).copied().unwrap_or(0);
+        // A child can inherit only a completely evaluated parent. A
+        // failed constraint invalidates the dependency, not just the
+        // local delta; leave the entire dependent subtree authored.
+        if parent != 0 && valid.get(&parent) != Some(&true) {
+            valid.insert(old, false);
+            continue;
+        }
         let bone_parented = parent != 0
             && object.int("partype") & 15 == 7
             && !object.string("parsubstr").is_empty();
@@ -184,8 +191,6 @@ pub(super) fn apply(
         } else if let Some(shift) = shift {
             pose = shift * original;
         }
-        let parent_valid = parent == 0
-            || (active.contains(&parent) && valid.get(&parent).copied().unwrap_or(false));
         let mut ok = true;
         if object.ptr("constraints.first") != 0 {
             match ba_blend::pose::constraints(object) {
@@ -222,15 +227,13 @@ pub(super) fn apply(
                 }
             }
         }
-        if pose != original && pose.is_finite() && pose.determinant() != 0. {
+        let solved = ok && pose.is_finite() && pose.determinant() != 0.;
+        if solved && pose != original {
             let cols = pose.to_cols_array_2d();
             scene.entities.get_mut(&key).unwrap().transform =
                 std::array::from_fn(|i| cols[i % 4][i / 4]);
         }
-        valid.insert(
-            old,
-            ok && parent_valid && pose.is_finite() && pose.determinant() != 0.,
-        );
+        valid.insert(old, solved);
     }
 }
 
@@ -282,6 +285,9 @@ fn resolve_target(
     if target == 0 {
         return Some(None);
     }
+    if valid.get(&target) != Some(&true) {
+        return None;
+    }
     if !subtarget.is_empty() {
         let rig = rigs.get(&target)?;
         let (bone, length) = rig.bones.get(subtarget)?;
@@ -290,8 +296,7 @@ fn resolve_target(
             local *= Mat4::from_translation(Vec3::new(0., *length * head_tail, 0.));
         }
         let mut world = rig.world * local;
-        if valid.get(&target).copied().unwrap_or(false)
-            && let Some(before) = initial.get(&target)
+        if let Some(before) = initial.get(&target)
             && let Some(entity) = scene.entities.get(&id(target))
         {
             let now = matrix(entity.transform);
@@ -300,9 +305,6 @@ fn resolve_target(
             }
         }
         return Some(Some(world));
-    }
-    if !valid.get(&target).copied().unwrap_or(false) {
-        return None;
     }
     let entity = scene.entities.get(&id(target))?;
     Some(Some(matrix(entity.transform)))

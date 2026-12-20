@@ -8,7 +8,6 @@
 
 use ba_blend::Value;
 use ba_blend::mesh::{CustomNormals, Mesh, MeshDomain};
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 const MAX_ELEMENTS: usize = 2_000_000;
@@ -160,15 +159,12 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
                 pairs.push((angle * face_areas[face_of_corner[corner]], corner));
             }
         }
-        pairs.sort_by(|a, b| {
-            if a.0 < b.0 {
-                Ordering::Greater
-            } else if a.0 > b.0 {
-                Ordering::Less
-            } else {
-                Ordering::Equal
-            }
-        });
+        // Finite input coordinates can still overflow an area cross
+        // product. Never sort a partially ordered set of weights.
+        if pairs.iter().any(|(value, _)| !value.is_finite()) {
+            return None;
+        }
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
 
         let mut weight_factor = weight as f32 / 50.;
         if weight == 100 {
