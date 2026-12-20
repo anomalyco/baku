@@ -358,7 +358,7 @@ pub(super) fn apply(
     // paired endpoint constraint, two points on one unselected edge could
     // cross even though each looks valid individually.
     let mut q_specs: Vec<(u32, usize, f32)> = Vec::new();
-    let mut edge_slide = HashMap::new();
+    let mut edge_slide = vec![[0.0f32; 2]; edges.len()];
     for v in 0..vertex_count {
         if !has_selected[v] {
             continue;
@@ -425,20 +425,16 @@ pub(super) fn apply(
                 "bevel width overlaps an edge"
             );
             q_specs.push((v32, eid, unit_t));
-            *edge_slide.entry(eid).or_insert(0.0) += unit_t;
+            edge_slide[eid][usize::from(edge.b == v32)] = unit_t;
         }
     }
     const CLAMP_MARGIN: f32 = 1e-5;
     let mut max_width = bevel.width;
-    for &(_, _, unit_t) in &q_specs {
-        let limit = (1.0 - CLAMP_MARGIN) / unit_t;
-        ensure!(
-            limit.is_finite() && limit > 0.0,
-            "bevel width overlaps an edge"
-        );
-        max_width = max_width.min(limit);
-    }
-    for &sum in edge_slide.values() {
+    for &[a, b] in &edge_slide {
+        let sum = a + b;
+        if sum == 0. {
+            continue;
+        }
         let limit = (1.0 - CLAMP_MARGIN) / sum;
         ensure!(
             limit.is_finite() && limit > 0.0,
@@ -465,13 +461,18 @@ pub(super) fn apply(
                     let v = face[i];
                     let w = face[other];
                     let adjacent = edge_lookup[&(v.min(w), v.max(w))];
-                    if edges[adjacent].selected {
-                        let p = positions[v as usize];
-                        let q =
-                            corner_point(&positions, face, i, normals[side.face], true, true, 1.)?;
-                        let axis = positions[face[j] as usize] - p;
-                        slide += ((q - p).dot(axis) / axis.length_squared()).max(0.);
-                    }
+                    let p = positions[v as usize];
+                    let shift = if edges[adjacent].selected {
+                        corner_point(&positions, face, i, normals[side.face], true, true, 1.)? - p
+                    } else {
+                        // The mixed corner will use the shared point on
+                        // its unselected neighbor. Its *averaged* travel
+                        // must also fit along the selected edge.
+                        let end = usize::from(edges[adjacent].b == v);
+                        (positions[w as usize] - p) * edge_slide[adjacent][end]
+                    };
+                    let axis = positions[face[j] as usize] - p;
+                    slide += (shift.dot(axis) / axis.length_squared()).max(0.);
                 }
                 if slide > 0. {
                     max_width = max_width.min((1. - CLAMP_MARGIN) / slide);
@@ -902,6 +903,47 @@ mod tests {
             engine.upload(&vec![1u32; faces_n]).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn acute_unselected_neighbor_cannot_invert_short_selected_edge() -> Result<()> {
+        // Extrude a skew quadrilateral down 10 units. The first two
+        // walls are vertical, the others slope outwards by 45 degrees.
+        let a = 10. * 26f32.sqrt();
+        let b = 918. + 10. * 185f32.sqrt();
+        let y2 = (b - 8.) / 91.;
+        let y3 = (b + 8. * a) / 51.;
+        let positions = [
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [101., 10., 0.],
+            [90., 18., 0.],
+            [-a, 0., -10.],
+            [1., 0., -10.],
+            [1. + 10. * y2, y2, -10.],
+            [5. * y3 - a, y3, -10.],
+        ]
+        .map(Vec3::from);
+        let mut faces = vec![vec![0, 1, 2, 3], vec![7, 6, 5, 4]];
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            faces.push(vec![i, i + 4, j + 4, j]);
+        }
+        let cage = cage_from(&positions, &faces, &[]);
+        let out = apply(
+            &Engine::cpu(),
+            &cage,
+            &mut Vec::new(),
+            &Bevel::edges(0.4, 1),
+            PI / 3.,
+            &mut 100_000,
+        )?;
+        let top = out.topology.faces().next().unwrap();
+        let points = out.positions.cpu()?;
+        let (a, b) = (points[top[0] as usize], points[top[1] as usize]);
+        assert!(a.x < b.x, "inverted top edge {a:?} -> {b:?}");
+        assert!(a.y > 0. && b.y > 0.);
+        Ok(())
     }
 
     #[test]
