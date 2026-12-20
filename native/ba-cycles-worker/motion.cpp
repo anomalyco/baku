@@ -153,13 +153,22 @@ void sync_shutter(Scene &scene, Shutter s)
                                                       : MOTION_POSITION_CENTER);
 }
 
+static void set_object_motion(Scene &scene, Object *obj, ccl::array<Transform> transforms)
+{
+  if (obj->get_motion() == transforms)
+    return;
+  // Cycles packs all transforms into one buffer. Changing this count
+  // moves the offsets of otherwise untouched objects. Rebuild the table
+  // so they are decomposed again at their new offsets.
+  if (obj->get_motion().size() != transforms.size())
+    scene.object_manager->tag_update(&scene, ObjectManager::UPDATE_ALL);
+  obj->set_motion(transforms);
+  obj->tag_update(&scene);
+}
+
 void sync_motion(Scene &scene, Object *obj, Store &store, Hash h, Shutter s)
 {
-  auto transforms = poses(store, h, s, false);
-  if (obj->get_motion() != transforms) {
-    obj->set_motion(transforms);
-    obj->tag_update(&scene);
-  }
+  set_object_motion(scene, obj, poses(store, h, s, false));
 }
 
 void sync_camera_motion(Scene &scene, Store &store, Hash h, Shutter s)
@@ -230,11 +239,7 @@ void sync_deform(Scene &scene, ccl::Mesh *mesh, Store &store, Hash h, uint32_t v
 void sync_asset_motion(Scene &scene, Object *obj, const std::vector<float> &times,
                        const std::vector<Matrix> &samples, Shutter s)
 {
-  auto transforms = asset_poses(times, samples, s, false);
-  if (obj->get_motion() != transforms) {
-    obj->set_motion(transforms);
-    obj->tag_update(&scene);
-  }
+  set_object_motion(scene, obj, asset_poses(times, samples, s, false));
 }
 
 void sync_asset_camera_motion(Scene &scene, const std::vector<float> &times,
