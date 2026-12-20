@@ -1478,11 +1478,7 @@ impl<R: Renderer> Worker<R> {
             else {
                 match msg {
                     Message::Release { offer } if offer == work.scope.offer => {
-                        return Ok(if had_lease {
-                            LeasesOutcome::Committed
-                        } else {
-                            LeasesOutcome::Released
-                        });
+                        return Ok(LeasesOutcome::clean_release(had_lease));
                     }
                     Message::Cancel { run, attempt } if run == work.scope.run => {
                         self.outbox.clear_run(run);
@@ -1601,7 +1597,7 @@ impl<R: Renderer> Worker<R> {
         let mut prefetched: Option<PrefetchedLease> = None;
         let mut pending_upload: Option<PendingUpload> = None;
         let mut ready_to_submit: Option<RenderedFrame> = None;
-        let mut last_attempt: Option<Id> = None;
+        let mut had_lease = false;
 
         let (work_run, work_offer) = (work.scope.run, work.scope.offer);
         let validate_lease = move |run: Id, offer: Id, units: &[Unit]| -> Result<()> {
@@ -1708,7 +1704,7 @@ impl<R: Renderer> Worker<R> {
                         upload.check_stream_errors()?;
                         idle_deadline = None;
                     } else if idle_deadline.is_none() {
-                        let wait = if last_attempt.is_some() {
+                        let wait = if had_lease {
                             Duration::from_secs(30)
                         } else {
                             Duration::from_secs(600)
@@ -1827,7 +1823,7 @@ impl<R: Renderer> Worker<R> {
                                 pending_upload.is_none() && ready_to_submit.is_none(),
                                 "released with uncommitted upload"
                             );
-                            return Ok(LeasesOutcome::Released);
+                            return Ok(LeasesOutcome::clean_release(had_lease));
                         }
                         Ok((_, Message::Cancel { run, attempt: ca })) if run == work_run => {
                             drop(pending_upload.take());
@@ -1849,7 +1845,6 @@ impl<R: Renderer> Worker<R> {
                                 return Err(err);
                             }
                             if pending_upload.is_some() || ready_to_submit.is_some() {
-                                let _ = last_attempt;
                                 save_pending_to_outbox!();
                                 let rem = collect_remaining(None, prefetched.take());
                                 return self.finish_heal(link, work, &rem).await;
@@ -1862,7 +1857,7 @@ impl<R: Renderer> Worker<R> {
             if units.is_empty() {
                 continue;
             }
-            last_attempt = Some(attempt);
+            had_lease = true;
 
             // Preserve strict wire ordering: if backpressure left the previous
             // lease's final frame in `ready_to_submit`, drain `pending_upload`
@@ -3903,6 +3898,14 @@ enum LeasesOutcome {
     Committed,
     Released,
     MeshCompleted,
+}
+
+impl LeasesOutcome {
+    /// Only after all credited uploads have committed and Home has
+    /// explicitly released the offer, on either transport.
+    fn clean_release(had_lease: bool) -> Self {
+        if had_lease { Self::Committed } else { Self::Released }
+    }
 }
 
 enum MeshRenderResult {

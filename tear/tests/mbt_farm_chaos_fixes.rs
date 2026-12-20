@@ -400,6 +400,13 @@ mod warm_lane {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn p_ch_5_reuse_child_across_distinct_approved_scenes() -> Result<()> {
+        for metered in [false, true] {
+            exercise_lane(metered).await?;
+        }
+        Ok(())
+    }
+
+    async fn exercise_lane(metered: bool) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let net = Network {
@@ -426,6 +433,9 @@ mod warm_lane {
             Lane(history.clone()),
         )
         .await?;
+        // Production workers register the seed router and negotiate the
+        // pipelined, metered render protocol. Exercise both release paths.
+        let router = metered.then(|| worker.seed_router().spawn());
         let generation = [9; 16];
         let invite = home
             .host(worker.id(), generation, server.address()?)?
@@ -465,7 +475,11 @@ mod warm_lane {
                     [u16::from(revision), 257, 65534, 32769]
                 );
                 ensure!(matches!(run.next().await?, Event::Complete));
-                assert_eq!(history.lock().unwrap().starts, 1, "P-CH-5");
+                assert_eq!(
+                    history.lock().unwrap().starts,
+                    1,
+                    "P-CH-5 metered={metered}"
+                );
             }
             assert_eq!(history.lock().unwrap().scenes, [1, 2, 3, 1]);
             Ok::<_, anyhow::Error>(())
@@ -473,6 +487,9 @@ mod warm_lane {
         tokio::select! {
             result=worker.serve(session)=>anyhow::bail!("worker lost connection: {result:?}"),
             result=tokio::time::timeout(Duration::from_secs(20),drive)=> result??,
+        }
+        if let Some(router) = router {
+            router.shutdown().await?;
         }
         worker.shutdown().await?;
         assert!(!history.lock().unwrap().alive);
