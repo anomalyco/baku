@@ -712,6 +712,11 @@ mod tests {
                     Vec3::new(-2e38, 2e38, 0.),
                 ],
                 [Vec3::ZERO, Vec3::X, 1e23 * Vec3::Y],
+                [Vec3::ZERO, 1e-5 * Vec3::X, 2e38 * Vec3::Y],
+                [Vec3::ZERO, Vec3::X, Vec3::Y].map(|p| p + Vec3::Z * 2e38),
+                [Vec3::ZERO, Vec3::X, Vec3::Y].map(|p| p + Vec3::Z * 1e29),
+                [Vec3::ZERO, Vec3::X, Vec3::Y].map(|p| p * 1e-23 + Vec3::Z),
+                [Vec3::ZERO, Vec3::X, Vec3::Y].map(|p| p * 1e-26 + Vec3::Z * 2e38),
             ] {
                 let m = Mesh::new(&engine, &p, topology.clone(), &[])?;
                 for normal in engine.download(&m.normals)? {

@@ -89,9 +89,9 @@ modifier is included, with the modifier isolation described above.
 | 120-frame playback | Elapsed samples (ms) | Median | Peak RSS (KiB) |
 | --- | --- | ---: | ---: |
 | dev-77 | 77, 72, 92, 70, 63 | 72 ms | 385,708 |
-| Native GPU | 2.727, 3.075, 2.647, 3.132, 4.403 | 3.075 ms | 203,400 |
+| Native GPU | 2.696, 3.276, 3.272, 3.045, 4.373 | 3.272 ms | 243,784 |
 
-On this fixture the ratio of medians is 23.41× and peak RSS is 47.3% lower.
+On this fixture the ratio of medians is 22.00× and peak RSS is 36.8% lower.
 
 ### Extra production motion check
 
