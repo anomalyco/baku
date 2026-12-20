@@ -20,6 +20,30 @@ struct Step {
   float weight;
 };
 
+std::vector<Step> steps_for(const std::vector<float> &samples, Shutter shutter)
+{
+  require(samples.size() >= 1 && samples.size() <= Object::MAX_MOTION_STEPS,
+          "invalid motion sample count");
+  std::vector<Step> steps;
+  if (shutter.open == shutter.close || samples.size() == 1)
+    return steps;
+  const float start = shutter.open * shutter.seconds_per_frame;
+  const float end = shutter.close * shutter.seconds_per_frame;
+  const float eps = (end - start) * 1e-5f;
+  require(samples.front() <= start + eps && samples.back() >= end - eps,
+          "motion does not span shutter");
+  const uint32_t count = uint32_t(samples.size());
+  const uint32_t n = count | 1u;
+  for (uint32_t i = 0; i < n; ++i) {
+    const float time = std::lerp(start, end, float(i) / (n - 1));
+    auto it = std::lower_bound(samples.begin(), samples.end(), time);
+    uint32_t b = std::clamp<uint32_t>(it - samples.begin(), 1, count - 1), a = b - 1;
+    float weight = std::clamp((time - samples[a]) / (samples[b] - samples[a]), 0.f, 1.f);
+    steps.push_back({a, b, weight});
+  }
+  return steps;
+}
+
 // Cycles consumes uniformly spaced samples with an actual middle step. BSG1
 // stores sample times in seconds; the render shutter is expressed in frames.
 struct Motion {
@@ -45,22 +69,7 @@ struct Motion {
     require(std::binary_search(samples.begin(), samples.end(), 0.f), "motion missing time zero");
     values = mode == 1 ? store.stream(r.hash(), 10, count) : store.stream(r.hash(), 1, count * 32);
     r.end();
-    if (shutter.open == shutter.close || count == 1)
-      return;
-
-    const float start = shutter.open * shutter.seconds_per_frame;
-    const float end = shutter.close * shutter.seconds_per_frame;
-    const float eps = (end - start) * 1e-5f;
-    require(samples.front() <= start + eps && samples.back() >= end - eps,
-            "motion does not span shutter");
-    const uint32_t n = count | 1u;
-    for (uint32_t i = 0; i < n; ++i) {
-      const float time = std::lerp(start, end, float(i) / (n - 1));
-      auto it = std::lower_bound(samples.begin(), samples.end(), time);
-      uint32_t b = std::clamp<uint32_t>(it - samples.begin(), 1, count - 1), a = b - 1;
-      float weight = std::clamp((time - samples[a]) / (samples[b] - samples[a]), 0.f, 1.f);
-      steps.push_back({a, b, weight});
-    }
+    steps = steps_for(samples, shutter);
   }
 };
 
@@ -85,6 +94,23 @@ void certify_interpolation(const Matrix &a, const Matrix &b)
           "uncertified motion interpolation");
 }
 
+ccl::array<Transform> interpolate_poses(const std::vector<Matrix> &samples,
+                                         const std::vector<Step> &steps, bool camera)
+{
+  ccl::array<Transform> result;
+  for (auto [a, b, w] : steps) {
+    Matrix m;
+    for (size_t i = 0; i < m.size(); ++i)
+      m[i] = std::lerp(samples[a][i], samples[b][i], w);
+    auto tfm =
+        make_transform(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+    if (camera)
+      tfm = transform_clear_scale(tfm * transform_scale(1, 1, -1));
+    result.push_back_slow(tfm);
+  }
+  return result;
+}
+
 ccl::array<Transform> poses(Store &store, Hash h, Shutter s, bool camera)
 {
   if (h == Hash{})
@@ -97,20 +123,22 @@ ccl::array<Transform> poses(Store &store, Hash h, Shutter s, bool camera)
       certify_interpolation(samples.back(), matrix);
     samples.push_back(matrix);
   }
-  ccl::array<Transform> result;
-  for (auto [a, b, w] : motion.steps) {
-    Matrix m;
-    for (size_t i = 0; i < m.size(); ++i)
-      m[i] = std::lerp(samples[a][i], samples[b][i], w);
-    auto tfm =
-        make_transform(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
-    if (camera)
-      tfm = transform_clear_scale(tfm * transform_scale(1, 1, -1));
-    result.push_back_slow(tfm);
-  }
-  return result;
+  return interpolate_poses(samples, motion.steps, camera);
+}
+
+ccl::array<Transform> asset_poses(const std::vector<float> &times,
+                                  const std::vector<Matrix> &samples, Shutter s, bool camera)
+{
+  require(times.size() == samples.size() && times.size() >= 2 && times.size() <= 9,
+          "invalid asset motion samples");
+  return interpolate_poses(samples, steps_for(times, s), camera);
 }
 } // namespace
+
+void certify_motion_transform(const Matrix &a, const Matrix &b)
+{
+  certify_interpolation(a, b);
+}
 
 void sync_shutter(Scene &scene, Shutter s)
 {
@@ -151,6 +179,8 @@ void sync_deform(Scene &scene, ccl::Mesh *mesh, Store &store, Hash h, uint32_t v
     if (mesh->get_use_motion_blur()) {
       mesh->set_use_motion_blur(false);
       position->remove_motion();
+      if (auto *normal = mesh->attributes.find(ATTR_STD_VERTEX_NORMAL))
+        normal->remove_motion();
       mesh->tag_update(&scene, true);
     }
     return;
@@ -191,6 +221,81 @@ void sync_deform(Scene &scene, ccl::Mesh *mesh, Store &store, Hash h, uint32_t v
           float x = component(), y = component(), z = component();
           dst[j] = make_float3(x, y, z);
         }
+      }
+    }
+  }
+  mesh->tag_update(&scene, true);
+}
+
+void sync_asset_motion(Scene &scene, Object *obj, const std::vector<float> &times,
+                       const std::vector<Matrix> &samples, Shutter s)
+{
+  auto transforms = asset_poses(times, samples, s, false);
+  if (obj->get_motion() != transforms) {
+    obj->set_motion(transforms);
+    obj->tag_update(&scene);
+  }
+}
+
+void sync_asset_camera_motion(Scene &scene, const std::vector<float> &times,
+                              const std::vector<Matrix> &samples, Shutter s)
+{
+  auto transforms = asset_poses(times, samples, s, true);
+  if (scene.camera->get_motion() != transforms) {
+    scene.camera->set_motion(transforms);
+    scene.camera->tag_modified();
+  }
+}
+
+void sync_asset_deform(Scene &scene, ccl::Mesh *mesh, const std::vector<float> &times,
+                       const std::vector<float> &positions, const std::vector<float> &normals,
+                       uint32_t vertices, Shutter s,
+                       uint64_t &budget)
+{
+  require(times.size() >= 2 && times.size() <= 9 && vertices > 0 &&
+              positions.size() == times.size() * size_t(vertices) * 3,
+          "invalid asset deformation samples");
+  auto steps = steps_for(times, s);
+  const uint64_t extra = steps.empty() ? 0 : (steps.size() - 1) * uint64_t(vertices);
+  require(extra <= budget, "deformation budget exceeded");
+  budget -= extra;
+  auto *position = mesh->attributes.find(ATTR_STD_POSITION);
+  require(position != nullptr, "missing mesh positions");
+  if (!steps.empty())
+    for (float v : positions)
+      require(std::abs(v) <= 1e10f, "invalid deformation coordinate");
+  position->remove_motion();
+  const auto n = uint32_t(steps.size());
+  mesh->set_use_motion_blur(n > 1);
+  mesh->set_motion_steps(std::max(n, 1u));
+  auto *normal = mesh->attributes.find(ATTR_STD_VERTEX_NORMAL);
+  if (normal)
+    normal->remove_motion();
+  if (n) {
+    position->add_motion(mesh);
+    if (normal && !normals.empty()) {
+      require(normals.size() == positions.size() && extra <= budget, "invalid motion normals");
+      budget -= extra;
+      normal->add_motion(mesh);
+    } else {
+      normal = nullptr;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+      auto [a, b, w] = steps[i];
+      const auto step = position->time_step_to_attr_step(i, n);
+      auto *dst = position->data_for_write<packed_float3>(step);
+      auto *dst_n = normal ? normal->data_for_write<packed_normal>(step) : nullptr;
+      for (uint32_t j = 0; j < vertices; ++j) {
+        auto sample = [&](const std::vector<float> &data) {
+          auto value = [&](size_t c) {
+            return std::lerp(data[(size_t(a)*vertices+j)*3+c],
+                             data[(size_t(b)*vertices+j)*3+c], w);
+          };
+          return make_float3(value(0), value(1), value(2));
+        };
+        dst[j] = sample(positions);
+        if (dst_n)
+          dst_n[j] = packed_normal(sample(normals));
       }
     }
   }

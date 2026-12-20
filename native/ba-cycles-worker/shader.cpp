@@ -2,6 +2,7 @@
 #include "registry.h"
 #include "compact.h"
 #include "sky.h"
+#include "shader_closure.h"
 
 #include "scene/scene.h"
 #include "scene/image.h"
@@ -215,6 +216,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   nodes.emplace(0, Vertex{g->output(), {}, {}});
   bool generated = false, uv = false, has_assets = false;
   unsigned skies = 0;
+  std::vector<std::pair<ShaderNode *, const TextureAsset *>> closures;
   for (uint32_t i = 0; i < count; ++i) {
     const auto id = r.u32();
     require(id > nodes.rbegin()->first, "shader node IDs not increasing");
@@ -269,6 +271,10 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
         image->set_tiles(tiles);
         image->handle = scene.image_manager->add_image(asset->path, image->image_params(),
                                                        image->get_tiles());
+      }
+      if (!asset->closure.empty() || !asset->curve.empty()) {
+        require(name == "environment_texture" && store.extended_registry, "invalid closure marker");
+        closures.emplace_back(v.node, asset);
       }
       if (!asset->sky.empty()) {
         require(world && name == "environment_texture" && store.extended_registry && ++skies <= 4,
@@ -350,9 +356,17 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
       check_compact(ty == "sky_texture" ? "environment_texture" : v.node->type->name.c_str(),
                     v.assigned);
   }
+  Hash volume_marker{};
+  for (auto [marker, asset] : closures) {
+    if (!asset->curve.empty()) {
+      restore_curve(*g, marker, asset->curve);
+    } else if (restore_closure(*g, marker, asset->closure)) {
+      volume_marker = graph;
+    }
+  }
   auto *result = existing ? existing : scene.create_node<Shader>();
   result->set_graph(std::move(g));
   result->tag_update(&scene);
-  return {result, generated, uv, has_assets};
+  return {result, generated, uv, has_assets, volume_marker};
 }
 } // namespace ba

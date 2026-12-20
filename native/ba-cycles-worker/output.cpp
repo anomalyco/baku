@@ -167,20 +167,19 @@ unsigned char to_uchar(float val)
 }
 
 void transform_row(const float *src, float *row, unsigned char *bytes, int width,
-                   const OCIO::ConstCPUProcessorRcPtr &cpu)
+                   const OCIO::ConstCPUProcessorRcPtr &cpu, const ba::Display &display)
 {
   const size_t count = static_cast<size_t>(width) * 4u;
   for (size_t i = 0; i < count; i += 4) {
     const float alpha = src[i + 3];
+    std::copy_n(src + i, 3, row + i);
+    if (!display.curves.empty())
+      display.apply_curves(row + i);
     if (alpha != 0.0f && alpha != 1.0f) {
       const float inv = 1.0f / alpha;
-      row[i + 0] = src[i + 0] * inv;
-      row[i + 1] = src[i + 1] * inv;
-      row[i + 2] = src[i + 2] * inv;
-    } else {
-      row[i + 0] = src[i + 0];
-      row[i + 1] = src[i + 1];
-      row[i + 2] = src[i + 2];
+      row[i + 0] *= inv;
+      row[i + 1] *= inv;
+      row[i + 2] *= inv;
     }
     row[i + 3] = alpha;
   }
@@ -296,7 +295,7 @@ void write_png(const std::vector<float> &rgba, int width, int height, const ba::
 
   for (int y = 0; y < height; ++y) {
     const float *src = rgba.data() + size_t(height - 1 - y) * size_t(width) * 4u;
-    transform_row(src, row.data(), bytes.data(), width, cpu);
+    transform_row(src, row.data(), bytes.data(), width, cpu, display);
 
     if (!out->write_scanlines(y, y + 1, 0, OIIO::TypeDesc::UINT8, bytes.data())) {
       throw std::runtime_error("ba: cannot write PNG output '" + path + "': " + out->geterror());
@@ -311,6 +310,36 @@ void write_png(const std::vector<float> &rgba, int width, int height, const ba::
 
 namespace ba
 {
+
+float DisplayCurve::evaluate(float x) const
+{
+  if (!std::isfinite(x))
+    throw std::runtime_error("nonfinite display input");
+  if (x <= low)
+    return table.front() + (x - low) * left;
+  if (x >= high)
+    return table.back() + (x - high) * right;
+  const float t = (x - low) * (256.0f / (high - low));
+  const int i = std::min(int(t), 255);
+  return std::lerp(table[i], table[i + 1], t - float(i));
+}
+
+void Display::apply_curves(float *pixel) const
+{
+  for (size_t i = 0; i < 3; ++i)
+    pixel[i] = (pixel[i] - curves[i].black) * curves[i].multiplier;
+  if (film_like) {
+    // Film-like tone applies only the composite curve, preserving hue.
+    const float lo = std::min({pixel[0], pixel[1], pixel[2]});
+    const float hi = std::max({pixel[0], pixel[1], pixel[2]});
+    const float a = curves[0].evaluate(lo), b = curves[0].evaluate(hi);
+    for (int i = 0; i < 3; ++i)
+      pixel[i] = hi == lo ? a : std::lerp(a, b, (pixel[i] - lo) / (hi - lo));
+  } else {
+    for (size_t i = 0; i < 3; ++i)
+      pixel[i] = curves[i].evaluate(pixel[i]);
+  }
+}
 
 void validate_display(const Display &display) { cached_display_processor(display); }
 
@@ -343,7 +372,7 @@ void convert_frame(const std::vector<float> &rgba, int width, int height, const 
           float *dst_linear = linear + size_t(y) * static_cast<size_t>(width) * 4u;
           std::copy(src, src + row_values, dst_linear);
           transform_row(src, row.data(), pixels + size_t(y) * static_cast<size_t>(width) * 4u,
-                        width, cpu);
+                        width, cpu, display);
         }
       });
 }

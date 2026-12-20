@@ -66,7 +66,8 @@ struct Stream final : OutputDriver {
     const bool first = !sync.width;
     auto &scene = *session.scene;
     const auto previous = settings.profile;
-    settings = populate(scene, store, scratch, sync, request.width, request.height);
+    settings = populate(scene, store, scratch, sync, request.width, request.height,
+                        request.lease.empty());
     if (!first && previous != settings.profile)
       apply_profile(scene, settings.profile);
     settings.samples = request.milestones.back();

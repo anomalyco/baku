@@ -143,12 +143,22 @@ DeviceInfo select_device(const std::string &name)
 void apply_profile(Scene &scene, const CyclesProfile &profile)
 {
   auto *integrator = scene.integrator;
+  integrator->set_sampling_pattern(profile.sobol ? SAMPLING_PATTERN_TABULATED_SOBOL :
+                                                   SAMPLING_PATTERN_BLUE_NOISE_PURE);
+  integrator->set_light_sampling_threshold(profile.light_threshold);
+  scene.film->set_filter_type(FilterType(profile.pixel_filter));
+  scene.film->set_filter_width(profile.filter_width);
   integrator->set_max_bounce(profile.total);
   integrator->set_max_diffuse_bounce(profile.diffuse);
   integrator->set_max_glossy_bounce(profile.glossy);
   integrator->set_max_transmission_bounce(profile.transmission);
   integrator->set_transparent_max_bounce(profile.transparent);
   integrator->set_max_volume_bounce(profile.volume);
+  integrator->set_caustics_reflective(profile.reflective);
+  integrator->set_caustics_refractive(profile.refractive);
+  integrator->set_volume_ray_marching(profile.ray_marching);
+  integrator->set_volume_max_steps(profile.volume_steps);
+  integrator->set_volume_step_rate(profile.step_rate);
   integrator->set_sample_clamp_direct(profile.direct);
   integrator->set_sample_clamp_indirect(profile.indirect);
   integrator->set_filter_glossy(profile.filter);
@@ -169,16 +179,12 @@ void configure(Scene &scene, const Settings &job, const AovPlan *aovs)
   auto *integrator = scene.integrator;
   integrator->set_seed(job.seed);
   integrator->set_aa_samples(job.samples);
-  integrator->set_sampling_pattern(SAMPLING_PATTERN_BLUE_NOISE_PURE);
   integrator->set_use_adaptive_sampling(false);
   apply_profile(scene, job.profile);
-  integrator->set_light_sampling_threshold(0.01f);
   integrator->set_use_denoise(job.denoise);
   integrator->set_denoiser_type(DENOISER_OPENIMAGEDENOISE);
   integrator->set_denoise_use_gpu(false);
   integrator->set_denoiser_prefilter(DENOISER_PREFILTER_ACCURATE);
-  scene.film->set_filter_type(FILTER_BLACKMAN_HARRIS);
-  scene.film->set_filter_width(1.5f);
   if (aovs) {
     add_aov_passes(scene, *aovs);
   } else {

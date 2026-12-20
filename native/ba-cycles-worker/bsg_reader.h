@@ -76,12 +76,20 @@ struct Mesh {
   std::vector<ccl::Shader *> shaders;
   bool generated = false;
 };
+struct RaySettings {
+  uint32_t flags = 0, pass = 0;
+  float spread = 3.14159265f;
+  uint8_t receiver = 0, blocker = 0;
+  uint64_t lights = UINT64_MAX, shadows = UINT64_MAX;
+  bool operator==(const RaySettings &) const = default;
+};
 struct Instance {
   Matrix transform;
   uint32_t visibility;
   Hash motion{};
   std::string name;
   std::array<float, 4> color{1, 1, 1, 1};
+  RaySettings rays{};
   bool operator==(const Instance &) const = default;
 };
 struct Camera {
@@ -113,11 +121,12 @@ Hash registry_hash();
 struct Material {
   ccl::Shader *shader;
   bool generated, uv, has_assets;
+  Hash volume_marker{};
 };
 struct TextureAsset {
   std::string path;
   std::vector<int> tiles;
-  std::vector<uint8_t> sky;
+  std::vector<uint8_t> sky, closure, curve;
   uint32_t alpha = 0;
   bool operator==(const TextureAsset &) const = default;
 };

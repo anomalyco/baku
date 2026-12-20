@@ -1168,3 +1168,17 @@ saved fixtures, without a Blender runtime.
 | P-PC-24 | Vary collection instance offsets, instance/local locations and signed nonuniform scales. Check independent row-vector composition, stable instance paths and matrices, and deterministic lowered mesh and transform results. |
 | P-PC-25 | Vary stored parent particle taper and hair-curve radii, legacy curve bevel, packed-font size/extrusion and metaball radius on saved fixtures. Require finite bounded positions and normals, exact strand radius/tangent rings, curve bounds, extruded text extents and metaball field bounds. |
 | P-PC-26 | Vary scene transforms, signed scale, geometry and Principled material. Independently decode the exported GLB for node/mesh/material counts, index accessor counts, world POSITION bounds, oriented triangle consumption and material binding. |
+
+### Render import and worker staging (Track 6B)
+
+Run `cargo test --release --locked -p ba-core --lib pbt_parity_track6b`.
+Each property runs 1,024 trials. The worker test compiles a standalone C++20
+executable with `CXX` (default `c++`, or `cl` in a Visual Studio shell).
+
+| Property | Oracle |
+|---|---|
+| P-PC-27 | Lower a nested group and a separate volume branch. Check the sampled Principled roughness and volume density after socket validation, reject cycles, and check hair parameter tags and vector-handle curve interpolation. |
+| P-PC-28 | Patch object ray visibility, holdout and catcher flags. Check the serialized masks, four procedural sky models, nonfinite rejection, and unnormalized area power under nonuniform reflected scale. |
+| P-PC-29 | Check start, centered and end shutter intervals at 3, 5 and 9 steps. Validate affine interpolation and both transform and deformation records through a snapshot rebuild; reject truncated motion. |
+| P-PC-30 | Patch display, look, exposure and gamma. Check texture color-space and alpha labels, encoded tile order, byte preservation, and duplicate tile rejection. |
+| P-PC-31 | Run eight lanes of 128 randomized C++ trials against the worker's production staging guard, including exception unwinding. Verify the three named normal channels and finite half-range depth for sky, infinities, NaNs and arbitrary floats. |

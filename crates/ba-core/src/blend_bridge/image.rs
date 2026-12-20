@@ -79,18 +79,12 @@ fn relative(base: &Path, name: &str) -> Result<Vec<u8>> {
 /// No filename or directory from the document crosses the renderer boundary.
 fn tiled(blend: &Blend<'_>, base: &Path, image: &ba_blend::library::Image) -> Result<Vec<u8>> {
     let raw = blend.get(image.old).context("missing tiled image")?;
-    let mut tiles: Vec<_> = raw
+    let tiles: Vec<_> = raw
         .list("tiles")
         .take(129)
         .map(|v| v.int("tile_number"))
         .collect();
-    ensure!((1..=128).contains(&tiles.len()), "unsupported tile count");
-    tiles.sort_unstable();
-    ensure!(!tiles.windows(2).any(|t| t[0] == t[1]), "duplicate tile");
-    let mut data = b"BAUDIM01".to_vec();
-    data.extend_from_slice(&(tiles.len() as u32).to_le_bytes());
-    for tile in tiles {
-        ensure!((1001..=2000).contains(&tile), "invalid UDIM number");
+    tile_set(tiles, |tile| {
         let packed = image
             .packed_files
             .iter()
@@ -109,8 +103,42 @@ fn tiled(blend: &Blend<'_>, base: &Path, image: &ba_blend::library::Image) -> Re
                 .replace("<UVTILE>", &uv);
             Cow::Owned(relative(base, &name)?)
         };
+        Ok(bytes)
+    })
+}
+
+pub(super) fn tile_set<'a>(
+    mut tiles: Vec<i64>,
+    mut resolve: impl FnMut(i64) -> Result<Cow<'a, [u8]>>,
+) -> Result<Vec<u8>> {
+    ensure!((1..=128).contains(&tiles.len()), "unsupported tile count");
+    tiles.sort_unstable();
+    ensure!(!tiles.windows(2).any(|t| t[0] == t[1]), "duplicate tile");
+    let mut data = b"BAUDIM01".to_vec();
+    data.extend_from_slice(&(tiles.len() as u32).to_le_bytes());
+    let mut extension: Option<&str> = None;
+    for tile in tiles {
+        ensure!((1001..=2000).contains(&tile), "invalid UDIM number");
+        let bytes = resolve(tile)?;
         let bytes = normalized(bytes)?;
-        ensure!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "expected PNG tile");
+        let kind = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "png"
+        } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            "jpg"
+        } else if bytes.starts_with(&[0x76, 0x2f, 0x31, 1]) {
+            "exr"
+        } else {
+            ensure!(
+                bytes.starts_with(b"#?RADIANCE\n"),
+                "unsupported UDIM tile format"
+            );
+            "hdr"
+        };
+        if let Some(previous) = extension {
+            ensure!(kind == previous, "mixed UDIM tile formats");
+        } else {
+            extension = Some(kind);
+        }
         ensure!(
             data.len() + 8 + bytes.len() <= MAX_IMAGE,
             "UDIM asset too large"

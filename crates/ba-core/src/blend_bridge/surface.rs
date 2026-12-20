@@ -1,11 +1,25 @@
 //! Lower only the active surface DAG. Bind by the actual socket address,
 //! not the (often repeated) UI label. Preserve authoring nodes in SDNA.
+#[path = "light_settings.rs"]
+mod light_settings;
+#[path = "motion_samples.rs"]
+mod motion_samples;
+#[path = "shader_attributes.rs"]
+mod shader_attributes;
+#[path = "shader_closure.rs"]
+mod shader_closure;
+#[path = "shader_hair.rs"]
+mod shader_hair;
 #[path = "sky.rs"]
 mod sky;
 #[path = "spectral.rs"]
 mod spectral;
+#[path = "volume_grid.rs"]
+mod volume_grid;
 #[path = "world_settings.rs"]
 mod world_settings;
+#[path = "world_view.rs"]
+mod world_view;
 
 use super::{
     closures, coordinates, groups, operations,
@@ -126,6 +140,8 @@ impl Port {
 
 pub(super) struct Definition {
     node: Node,
+    closure: Option<Vec<u8>>,
+    curve: Option<Vec<u8>>,
     inputs: Vec<(Port, &'static str)>,
     outputs: Vec<(Port, &'static str)>,
 }
@@ -152,6 +168,8 @@ impl Definition {
         };
         Self {
             node: Node { ty, params },
+            closure: None,
+            curve: None,
             inputs: Vec::new(),
             outputs: Vec::new(),
         }
@@ -267,6 +285,9 @@ fn describe(
     }
     Ok(match n.idname.as_str() {
         "ShaderNodeTexSky" => sky::environment(file, n, scene),
+        "ShaderNodeRGBCurve" | "ShaderNodeVectorCurve" | "ShaderNodeFloatCurve" => {
+            world_view::shader(file, n)
+        }
         "ShaderNodeBlackbody" | "ShaderNodeWavelength" => spectral::constant(n),
         "ShaderNodeVertexColor" => {
             let Some(storage) = file.get(n.old).and_then(|v| v.follow("storage")) else {
@@ -349,7 +370,8 @@ fn describe(
                 .param("value", Value::F32(s.float()))
                 .output_at(0, "value")
         }),
-        _ => closures::describe(file, n)
+        _ => shader_closure::describe(file, n)
+            .or_else(|| closures::describe(file, n))
             .or_else(|| coordinates::describe(file, n))
             .or_else(|| operations::describe(file, n))
             .or_else(|| textures::describe(file, n)),
@@ -581,6 +603,17 @@ fn emit_numeric(graph: &mut MaterialGraph) -> Option<()> {
     Some(())
 }
 
+fn settings(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<()> {
+    if !scene.provenance.contains("\ncycles-v1 ") {
+        world_settings::apply(file, scene)?;
+        light_settings::apply(file, scene);
+        motion_samples::import(file, scene, dir)?;
+        shader_hair::stage(file, scene);
+        world_view::stage(file, scene);
+    }
+    Ok(())
+}
+
 pub(super) fn graph(
     file: &Blend<'_>,
     tree: &NodeTree,
@@ -589,13 +622,14 @@ pub(super) fn graph(
     output_type: &str,
 ) -> Result<Option<MaterialGraph>> {
     if output_type == "ShaderNodeOutputWorld" {
-        world_settings::apply(file, scene)?;
+        settings(file, scene, dir)?;
     }
     let Some(active) = output(tree, output_type) else {
         return Ok(None);
     };
     let flat = groups::flatten(file, tree, active.old);
     let tree = flat.as_ref().map_or(tree, |f| &f.tree);
+    let mut staged = Vec::new();
     let mut skies = 0;
     let mut definition = |node: &BlenderNode, scene: &mut Scene| {
         if node.idname == "ShaderNodeTexSky" {
@@ -604,13 +638,22 @@ pub(super) fn graph(
             }
             skies += 1;
         }
-        if let Some(&old) = flat.as_ref().and_then(|f| f.original.get(&node.old)) {
-            let mut original = node.clone();
-            original.old = old;
-            describe(file, &original, scene, dir)
+        let original;
+        let node = if let Some(&old) = flat.as_ref().and_then(|f| f.original.get(&node.old)) {
+            original = BlenderNode {
+                old,
+                ..node.clone()
+            };
+            &original
         } else {
-            describe(file, node, scene, dir)
+            node
+        };
+        if node.idname == "ShaderNodeUVMap"
+            && let Some(uv) = shader_attributes::named_uv(file, node)
+        {
+            return Ok(Some(uv));
         }
+        describe(file, node, scene, dir)
     };
     let sources = Sources {
         nodes: tree.nodes.iter().map(|n| (n.old, n)).collect(),
@@ -624,145 +667,221 @@ pub(super) fn graph(
     let Some(active) = output(tree, output_type) else {
         return Ok(None);
     };
-    // A volume boundary with no surface must not acquire the opaque
-    // viewport Principled fallback. The compact registry is surface-only.
-    if output_type == "ShaderNodeOutputMaterial"
-        && active
-            .input("Surface")
-            .is_some_and(|s| !sources.links.contains_key(&(active.old, s.old)))
-        && active
-            .input("Volume")
-            .and_then(|s| sources.upstream(active, s))
-            .is_some()
-    {
-        return Ok(Some(MaterialGraph {
-            nodes: BTreeMap::from([(
-                1,
-                Node {
-                    ty: "transparent_bsdf",
-                    params: BTreeMap::from([("color", Value::F3([1.; 3]))]),
-                },
-            )]),
+    let root = |name: &str| active.input(name).and_then(|s| sources.upstream(active, s));
+    let is_volume = |node: &BlenderNode| {
+        matches!(
+            node.idname.as_str(),
+            "ShaderNodeVolumePrincipled" | "ShaderNodeVolumeAbsorption" | "ShaderNodeVolumeScatter"
+        )
+    };
+    let volume = root("Volume").filter(|(node, _)| is_volume(node));
+    let mut lower = |root: Option<(&BlenderNode, &Socket)>| -> Result<Option<MaterialGraph>> {
+        let Some((root, socket)) = root else {
+            return Ok(None);
+        };
+        let pointiness = shader_attributes::pointiness_socket(root, &socket.identifier);
+        let def = if pointiness {
+            Some(shader_attributes::curvature())
+        } else {
+            definition(root, scene)?
+        };
+        let Some(def) = def else {
+            return Ok(None);
+        };
+        let Some(out) = def.outlet(root, socket) else {
+            return Ok(None);
+        };
+        let mut graph = MaterialGraph {
+            nodes: BTreeMap::new(),
             links: vec![Link {
                 src: 1,
-                out: "BSDF",
+                out,
                 dst: 0,
                 inlet: "surface",
             }],
-        }));
-    }
-    let root = active
-        .input("Surface")
-        .and_then(|s| sources.upstream(active, s));
-    let Some((root, socket)) = root else {
-        return Ok(None);
-    };
-    let Some(def) = definition(root, scene)? else {
-        return Ok(None);
-    };
-    let Some(out) = def.outlet(root, socket) else {
-        return Ok(None);
-    };
-    let mut graph = MaterialGraph {
-        nodes: BTreeMap::new(),
-        links: vec![Link {
-            src: 1,
-            out,
-            dst: 0,
-            inlet: "surface",
-        }],
-    };
-    // Keep definitions, not just node IDs: one node can feed several
-    // distinct outputs to different sockets in the same DAG.
-    let mut ids = HashMap::from([(root.old, 1u32)]);
-    let mut pending = vec![(root, def)];
-    let mut index = 0;
-    while index < pending.len() {
-        let (node, def) = &mut pending[index];
-        let node = *node;
-        let inputs = std::mem::take(&mut def.inputs);
-        let mut record = Node {
-            ty: def.node.ty,
-            params: std::mem::take(&mut def.node.params),
         };
-        for (port, inlet) in inputs {
-            let Some(input) = port.resolve(&node.inputs) else {
-                continue;
+        // Keep definitions, not just node IDs: one node can feed several
+        // distinct outputs to different sockets in the same DAG.
+        let mut ids = HashMap::from([((root.old, pointiness), 1u32)]);
+        let mut pending = vec![(root, def)];
+        let mut index = 0;
+        while index < pending.len() {
+            let (node, def) = &mut pending[index];
+            let node = *node;
+            let inputs = std::mem::take(&mut def.inputs);
+            let mut record = Node {
+                ty: def.node.ty,
+                params: std::mem::take(&mut def.node.params),
             };
-            let Some(kind) = record.input_kind(inlet) else {
-                continue;
-            };
-            if let Some(value) = default_value(node, record.ty, inlet, input, kind) {
-                record.params.insert(inlet, value);
-            }
-            let Some((source, socket)) = sources.upstream(node, input) else {
-                continue;
-            };
-            // Fold simple constants, but let Cycles perform all changing
-            // or colour-space-dependent conversions via ShaderGraph::connect.
-            let color = matches!(kind, LinkKind::Color | LinkKind::Vector);
-            let value = match source.idname.as_str() {
-                "NodeReroute" | "ShaderNodeValue" => numeric(socket, kind),
-                "ShaderNodeRGB" if color || matches!(socket.default, SocketValue::Vector(_)) => {
-                    numeric(socket, kind)
+            for (port, inlet) in inputs {
+                let Some(input) = port.resolve(&node.inputs) else {
+                    continue;
+                };
+                let Some(kind) = record.input_kind(inlet) else {
+                    continue;
+                };
+                if let Some(value) = default_value(node, record.ty, inlet, input, kind) {
+                    record.params.insert(inlet, value);
                 }
-                "ShaderNodeMix" | "ShaderNodeMixRGB"
-                    if !matches!(kind, LinkKind::Closure | LinkKind::Integer)
-                        && flat.is_none()
-                        && !source
-                            .inputs
-                            .iter()
-                            .any(|s| sources.links.contains_key(&(source.old, s.old))) =>
-                {
-                    source.mix().and_then(|m| mix_value(m, color))
+                let Some((source, socket)) = sources.upstream(node, input) else {
+                    continue;
+                };
+                if is_volume(source) {
+                    // A volume closure is not a surface or a numeric value.
+                    continue;
                 }
-                _ => None,
-            };
-            if let Some(value) = value {
-                record.params.insert(inlet, value);
-                continue;
-            }
-            let (src, out) = if let Some(&src) = ids.get(&source.old) {
-                let Some(out) = pending[src as usize - 1].1.outlet(source, socket) else {
-                    continue;
+                // Fold simple constants, but let Cycles perform all changing
+                // or colour-space-dependent conversions via ShaderGraph::connect.
+                let color = matches!(kind, LinkKind::Color | LinkKind::Vector);
+                let value = match source.idname.as_str() {
+                    "NodeReroute" | "ShaderNodeValue" => numeric(socket, kind),
+                    "ShaderNodeRGB"
+                        if color || matches!(socket.default, SocketValue::Vector(_)) =>
+                    {
+                        numeric(socket, kind)
+                    }
+                    "ShaderNodeMix" | "ShaderNodeMixRGB"
+                        if !matches!(kind, LinkKind::Closure | LinkKind::Integer)
+                            && flat.is_none()
+                            && !source
+                                .inputs
+                                .iter()
+                                .any(|s| sources.links.contains_key(&(source.old, s.old))) =>
+                    {
+                        source.mix().and_then(|m| mix_value(m, color))
+                    }
+                    _ => None,
                 };
-                (src, out)
-            } else {
-                let Some(def) = definition(source, scene)? else {
+                if let Some(value) = value {
+                    record.params.insert(inlet, value);
                     continue;
+                }
+                let pointiness = shader_attributes::pointiness_socket(source, &socket.identifier);
+                let (src, out) = if let Some(&src) = ids.get(&(source.old, pointiness)) {
+                    let Some(out) = pending[src as usize - 1].1.outlet(source, socket) else {
+                        continue;
+                    };
+                    (src, out)
+                } else {
+                    let definition = if pointiness {
+                        Some(shader_attributes::curvature())
+                    } else {
+                        definition(source, scene)?
+                    };
+                    let Some(def) = definition else {
+                        continue;
+                    };
+                    let Some(out) = def.outlet(source, socket) else {
+                        continue;
+                    };
+                    if pending.len() == 64 {
+                        return Ok(None);
+                    }
+                    pending.push((source, def));
+                    let src = pending.len() as u32;
+                    ids.insert((source.old, pointiness), src);
+                    (src, out)
                 };
-                let Some(out) = def.outlet(source, socket) else {
-                    continue;
-                };
-                if pending.len() == 64 {
+                if graph.links.len() == 128 {
                     return Ok(None);
                 }
-                pending.push((source, def));
-                let src = pending.len() as u32;
-                ids.insert(source.old, src);
-                (src, out)
-            };
-            if graph.links.len() == 128 {
-                return Ok(None);
+                record.params.remove(inlet);
+                graph.links.push(Link {
+                    src,
+                    out,
+                    dst: index as u32 + 1,
+                    inlet,
+                });
             }
-            record.params.remove(inlet);
-            graph.links.push(Link {
-                src,
-                out,
-                dst: index as u32 + 1,
-                inlet,
-            });
+            if record.ty == "principled_bsdf" {
+                apply_legacy_principled(node, &mut record);
+            }
+            graph.nodes.insert(index as u32 + 1, record);
+            index += 1;
         }
-        if record.ty == "principled_bsdf" {
-            apply_legacy_principled(node, &mut record);
+        for (index, (_, def)) in pending.iter_mut().enumerate() {
+            if let Some(bytes) = def.curve.take() {
+                let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+                staged.push((hash, bytes));
+                let marker = graph.nodes.len() as u32 + 1;
+                graph.nodes.insert(
+                    marker,
+                    texture_definition(true, hash, "Linear", None, None).node,
+                );
+                graph.links.push(Link {
+                    src: marker,
+                    out: if def.node.ty == "mix_float" {
+                        "alpha"
+                    } else {
+                        "color"
+                    },
+                    dst: index as u32 + 1,
+                    inlet: "b",
+                });
+            }
+            if let Some(mut bytes) = def.closure.take() {
+                let Some(hash) = shader_closure::attach(&mut graph, index as u32 + 1, &mut bytes)
+                else {
+                    return Ok(None);
+                };
+                staged.push((hash, bytes));
+            }
         }
-        graph.nodes.insert(index as u32 + 1, record);
-        index += 1;
+        // A malformed material must not prevent other objects from importing.
+        // The encoder checks exact socket tags, reachability, cycles and the
+        // worker's bounded bump-refinement budget before publication.
+        Ok((emit_numeric(&mut graph).is_some() && graph.encode().is_ok()).then_some(graph))
+    };
+    let surface = lower(root("Surface").filter(|(node, _)| !is_volume(node)))?;
+    let result = match (surface, lower(volume)?) {
+        (Some(surface), Some(volume)) => {
+            let mut combined = surface.clone();
+            shader_closure::combine(&mut combined, volume);
+            if combined.encode().is_ok() {
+                combined
+            } else {
+                surface
+            }
+        }
+        (Some(graph), None) | (None, Some(graph)) => graph,
+        (None, None)
+            if output_type == "ShaderNodeOutputMaterial"
+                && root("Surface").is_none()
+                && root("Volume").is_some() =>
+        {
+            MaterialGraph {
+                nodes: BTreeMap::from([(
+                    1,
+                    Node {
+                        ty: "transparent_bsdf",
+                        params: BTreeMap::from([("color", Value::F3([1.; 3]))]),
+                    },
+                )]),
+                links: vec![Link {
+                    src: 1,
+                    out: "BSDF",
+                    dst: 0,
+                    inlet: "surface",
+                }],
+            }
+        }
+        _ => return Ok(None),
+    };
+    // Only commit procedural assets reachable from the final validated DAG.
+    for (hash, bytes) in staged {
+        if result
+            .nodes
+            .values()
+            .any(|n| n.params.get("filename") == Some(&Value::Asset(hash)))
+        {
+            scene
+                .assets
+                .0
+                .entry(hash[..16].try_into().unwrap())
+                .or_insert(bytes);
+        }
     }
-    // A malformed material must not prevent other objects from importing.
-    // The encoder checks exact socket tags, reachability, cycles and the
-    // worker's bounded bump-refinement budget before publication.
-    Ok((emit_numeric(&mut graph).is_some() && graph.encode().is_ok()).then_some(graph))
+    Ok(Some(result))
 }
 
 pub(super) fn lower(
@@ -773,11 +892,27 @@ pub(super) fn lower(
 ) -> Result<MaterialGraph> {
     // Files without a world node tree still have saved scene settings.
     if scene.materials.is_empty() {
-        world_settings::apply(blend, scene)?;
+        settings(blend, scene, base)?;
     }
     if let Some(tree) = m.node_tree()
-        && let Some(graph) = graph(blend, tree, scene, base, "ShaderNodeOutputMaterial")?
+        && let Some(mut graph) = graph(blend, tree, scene, base, "ShaderNodeOutputMaterial")?
     {
+        shader_attributes::stage(blend, m, &mut graph, scene);
+        if graph.nodes.values().any(|node| {
+            let Some(Value::Asset(h)) = node.params.get("filename") else {
+                return false;
+            };
+            scene
+                .assets
+                .0
+                .get(&<[u8; 16]>::try_from(&h[..16]).unwrap())
+                .is_some_and(|bytes| {
+                    bytes.starts_with(b"BACL0001") && matches!(bytes.get(8), Some(1..=3))
+                })
+        }) {
+            let hash = scene.resources.material(&graph)?;
+            volume_grid::import(blend, m, scene, base, hash)?;
+        }
         return Ok(graph);
     }
     let [r, g, b, _] = m.base_color;
@@ -1060,3 +1195,7 @@ mod tests {
 #[cfg(all(test, feature = "standalone-mbt"))]
 #[path = "../../../../tear/tests/pbt_parity_track5b.rs"]
 mod pbt_parity_track5b;
+
+#[cfg(all(test, feature = "standalone-mbt"))]
+#[path = "../../../../tear/tests/pbt_parity_track6b.rs"]
+mod pbt_parity_track6b;

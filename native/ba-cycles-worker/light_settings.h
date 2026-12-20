@@ -1,0 +1,63 @@
+#pragma once
+#include "cycles_profile.h"
+#include "scene/light.h"
+#include "scene/object.h"
+
+namespace ba
+{
+inline void read_light_settings(Reader r, CyclesProfile &p, std::map<std::string, RaySettings> &rays)
+{
+  const auto mode = r.u32(), steps = r.u32();
+  const float rate = r.f32();
+  require(mode <= 7 && steps >= 2 && steps <= 65536 && rate >= 0.01f && rate <= 100,
+          "invalid volume and caustic settings");
+  p.reflective = mode & 1;
+  p.refractive = mode & 2;
+  p.ray_marching = mode & 4;
+  p.volume_steps = int(steps);
+  p.step_rate = rate;
+  const auto sobol = r.u32(), filter = r.u32();
+  p.filter_width = r.f32();
+  p.light_threshold = r.f32();
+  require(sobol <= 1 && filter <= 2 && p.filter_width >= 0.01f && p.filter_width <= 10 &&
+              p.light_threshold >= 0.f && p.light_threshold <= 1.f, "invalid sampler settings");
+  p.sobol = sobol;
+  p.pixel_filter = int(filter);
+  while (!r.bytes.empty()) {
+    auto name = r.text();
+    RaySettings a;
+    a.flags = r.u32();
+    a.pass = r.u32();
+    a.spread = r.f32();
+    a.receiver = r.u8();
+    a.lights = r.u64();
+    a.blocker = r.u8();
+    a.shadows = r.u64();
+    require(!name.empty() && name.size() <= 255 && a.flags < 1024 && a.pass <= 32767 &&
+                a.spread >= 0 && a.spread <= 3.141593f && a.receiver < 64 && a.blocker < 64 &&
+                rays.size() < 65536 && rays.emplace(std::move(name), a).second,
+            "invalid object ray settings");
+  }
+}
+
+inline void apply_rays(ccl::Scene &scene, ccl::Object *obj, const RaySettings &a, bool emitter)
+{
+  obj->set_use_holdout(a.flags & 1);
+  obj->set_is_shadow_catcher(a.flags & 2);
+  obj->set_pass_id(int(a.pass));
+  obj->set_receiver_light_set(a.receiver);
+  obj->set_light_set_membership(a.lights);
+  obj->set_blocker_shadow_set(a.blocker);
+  obj->set_shadow_set_membership(a.shadows);
+  if (obj->is_modified())
+    obj->tag_update(&scene);
+  if (emitter) {
+    auto *light = static_cast<ccl::Light *>(obj->get_geometry());
+    light->set_cast_shadow(!(a.flags & 4));
+    light->set_use_mis(!(a.flags & 8));
+    if (auto *area = dynamic_cast<ccl::AreaLight *>(light))
+      area->set_spread(a.spread);
+    light->tag_update(&scene);
+  }
+}
+} // namespace ba

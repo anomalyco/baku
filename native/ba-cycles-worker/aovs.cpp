@@ -54,26 +54,6 @@ int components(AovKind kind)
   return 0;
 }
 
-std::vector<std::string> channel_names(AovKind kind, const std::string &name)
-{
-  switch (kind) {
-    case AovKind::Beauty:
-      return {name + ".R", name + ".G", name + ".B", name + ".A"};
-    case AovKind::Normal:
-    case AovKind::Albedo:
-    case AovKind::Emission:
-    case AovKind::DiffuseDirect:
-    case AovKind::GlossyDirect:
-      return {name + ".R", name + ".G", name + ".B"};
-    case AovKind::Alpha:
-    case AovKind::Depth:
-    case AovKind::Transmittance:
-    case AovKind::Holdout:
-      return {name};
-  }
-  return {};
-}
-
 float bound(float value, float lo, float hi)
 {
   if (!std::isfinite(value)) {
@@ -243,9 +223,7 @@ void AovDriver::write_render_tile(const Tile &tile)
           return;
         }
         for (float &value : output.pixels) {
-          // Cycles returns 1e10 for sky. Even FLOAT plates are often read as HALF.
-          value = !std::isfinite(value) || value >= 1.0e10f ? depth_bg_
-                                                            : std::clamp(value, 0.0f, 65504.0f);
+          value = plate_depth(value, depth_bg_);
         }
         break;
       }

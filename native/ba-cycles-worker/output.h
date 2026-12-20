@@ -1,16 +1,26 @@
 #pragma once
 
+#include <array>
 #include <string>
 #include <vector>
 
 namespace ba
 {
 
+struct DisplayCurve {
+  float black, multiplier, low, high, left, right;
+  std::array<float, 257> table;
+  float evaluate(float x) const;
+};
+
 struct Display {
   float exposure = 0.0f;
   float gamma = 1.0f;
   std::string look;
   std::string view = "AgX";
+  std::vector<DisplayCurve> curves;
+  bool film_like = false;
+  void apply_curves(float *pixel) const;
 };
 
 void validate_display(const Display &display);

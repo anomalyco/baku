@@ -67,6 +67,10 @@ void generated(ccl::Mesh &mesh, const packed_float3 *positions, size_t count)
   for (int axis = 0; axis < 3; ++axis)
     scale[axis] = 0.5f / (scale[axis] == 0 ? 1.0f : std::max(scale[axis], 1e-5f));
   const auto offset = (hi + lo) * 0.5f * scale - make_float3(0.5f);
+  // Volume shaders normalize object-space positions at the ray sample,
+  // rather than interpolating a surface vertex attribute.
+  auto *matrix = mesh.attributes.add(ATTR_STD_GENERATED_TRANSFORM)->data_for_write<Transform>();
+  *matrix = transform_translate(-offset) * transform_scale(scale);
   auto *out = mesh.attributes.add(ATTR_STD_GENERATED)->data_for_write<packed_float3>();
   for (size_t i = 0; i < count; ++i)
     out[i] = float3(positions[i]) * scale - offset;
@@ -153,7 +157,10 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool posi
     while (!r.bytes.empty()) {
       const float x = r.f32(), y = r.f32(), z = r.f32();
       require(x * x + y * y + z * z > 0, "zero mesh normal");
-      *normals++ = packed_normal(normalize(make_float3(x, y, z)));
+      // Blender packs its already normalized mesh normals directly. A
+      // second normalization can round to the adjacent octahedral cell.
+      const auto n = make_float3(x, y, z);
+      *normals++ = packed_normal(std::abs(len_squared(n) - 1.0f) < 1e-6f ? n : normalize(n));
     }
   }
   if (!m.uv.empty()) {

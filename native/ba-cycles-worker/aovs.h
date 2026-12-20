@@ -1,6 +1,7 @@
 #pragma once
 
 #include "session/output_driver.h"
+#include "plate.h"
 
 #include <cstddef>
 #include <string>
@@ -13,19 +14,6 @@ class Scene;
 
 namespace ba
 {
-
-enum class AovKind {
-  Beauty,
-  Alpha,
-  Normal,
-  Depth,
-  Albedo,
-  Emission,
-  DiffuseDirect,
-  GlossyDirect,
-  Transmittance,
-  Holdout,
-};
 
 struct AovRequest {
   AovKind kind;

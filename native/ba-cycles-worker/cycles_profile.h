@@ -15,6 +15,12 @@ struct CyclesProfile {
   float direct = 0, indirect = 10, filter = 1, exposure = 1;
   bool light_tree = true, transparent_film = false, world_mis = true;
   int map_resolution = 0;
+  bool reflective = true, refractive = true, ray_marching = false;
+  int volume_steps = 1024;
+  float step_rate = 1.0f;
+  bool sobol = false;
+  int pixel_filter = 2;
+  float filter_width = 1.5f, light_threshold = 0.01f;
 
   bool operator==(const CyclesProfile &) const = default;
 

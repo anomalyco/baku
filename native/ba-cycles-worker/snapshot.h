@@ -3,8 +3,11 @@
 #include "bsg_reader.h"
 #include "output.h"
 #include "cycles_profile.h"
+#include "light_settings.h"
 #include "motion.h"
+#include "motion_asset.h"
 #include "curves.h"
+#include "strand_keys.h"
 #include "volume.h"
 #include "scene/mesh.h"
 
@@ -75,9 +78,37 @@ static uint64_t texture(Bytes bytes, const fs::path &path, bool hdr, bool jpeg, 
                hdr ? s.format == OIIO::TypeDesc::FLOAT :
                      s.format == OIIO::TypeDesc::UINT8 || s.format == OIIO::TypeDesc::UINT16),
           "unsupported texture format");
-  std::vector<uint8_t> pixels(s.image_bytes());
-  require(image->read_image(0, 0, 0, s.nchannels, s.format, pixels.data()),
-          "invalid texture pixels");
+  const size_t pixel_bytes = s.format.size() * size_t(s.nchannels);
+  constexpr size_t chunk_bytes = 4ull << 20;
+  if (s.x == 0 && s.y == 0 && s.tile_width == 0) {
+    const size_t row_bytes = size_t(s.width) * pixel_bytes;
+    const size_t rows = std::max<size_t>(
+        1, std::min<size_t>(s.height, chunk_bytes / std::max<size_t>(row_bytes, 1)));
+    std::vector<uint8_t> pixels(rows * row_bytes);
+    for (int y = 0; y < s.height; y += int(rows)) {
+      const int yend = std::min<int>(s.height, y + int(rows));
+      require(image->read_scanlines(0, 0, y, yend, 0, 0, s.nchannels, s.format, pixels.data()),
+              "invalid texture pixels");
+    }
+  } else if (s.x == 0 && s.y == 0 && s.tile_width > 0 && s.tile_height > 0) {
+    const size_t row_bytes = size_t(s.width) * size_t(s.tile_height) * pixel_bytes;
+    const size_t tile_rows = std::max<size_t>(
+        1, std::min<size_t>((s.height + s.tile_height - 1) / s.tile_height,
+                            chunk_bytes / std::max<size_t>(row_bytes, 1)));
+    const size_t band_height =
+        std::min<size_t>(s.height, tile_rows * size_t(s.tile_height));
+    std::vector<uint8_t> pixels(band_height * size_t(s.width) * pixel_bytes);
+    for (int y = 0; y < s.height; y += int(band_height)) {
+      const int yend = std::min<int>(s.height, y + int(band_height));
+      require(image->read_tiles(0, 0, 0, s.width, y, yend, 0, 1, 0, s.nchannels, s.format,
+                                pixels.data()),
+              "invalid texture pixels");
+    }
+  } else {
+    std::vector<uint8_t> pixels(s.image_bytes());
+    require(image->read_image(0, 0, 0, s.nchannels, s.format, pixels.data()),
+            "invalid texture pixels");
+  }
   return s.image_bytes();
 }
 
@@ -96,6 +127,13 @@ static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Has
     return bytes.size() >= magic.size() && std::equal(magic.begin(), magic.end(), bytes.begin());
   };
   const auto stem = scratch / hex(hash);
+  if (starts(data, "BACL0001") || starts(data, "BACRV001")) {
+    const bool curve = starts(data, "BACRV001");
+    require(data.size() <= (curve ? 8192u : 1024u), "invalid shader asset length");
+    auto &payload = curve ? result.curve : result.closure;
+    payload.assign(data.begin(), data.end());
+    return result;
+  }
   if (starts(data, "BASKY001")) {
     require(data.size() == 68, "invalid sky asset");
     result.sky.assign(data.begin(), data.end());
@@ -111,14 +149,32 @@ static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Has
     Reader r{data.subspan(8)};
     const auto count = r.u32();
     require(count > 0 && count <= 128, "invalid UDIM tile count");
-    result.path = stem.string() + ".<UDIM>.png";
     uint64_t decoded = 0;
+    std::string extension;
     for (uint32_t i = 0; i < count; ++i) {
       const auto tile = r.u32();
       require(tile >= 1001 && tile <= 2000 && (!i || tile > uint32_t(result.tiles.back())),
               "invalid UDIM tile number");
+      const auto bytes = r.take(r.u32());
+      constexpr uint8_t png[]{137, 80, 78, 71, 13, 10, 26, 10};
+      const bool hdr = starts(bytes, "#?RADIANCE\n");
+      const bool jpeg = bytes.size() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 &&
+                        bytes[2] == 0xff;
+      const bool exr = bytes.size() >= 4 && bytes[0] == 0x76 && bytes[1] == 0x2f &&
+                       bytes[2] == 0x31 && bytes[3] == 0x01;
+      const bool png_tile = bytes.size() >= 8 &&
+                            std::equal(std::begin(png), std::end(png), bytes.begin());
+      const std::string_view ext =
+          exr ? ".exr" : hdr ? ".hdr" : jpeg ? ".jpg" : png_tile ? ".png" : "";
+      require(!ext.empty(), "expected PNG, JPEG, EXR or Radiance UDIM tile");
+      if (i == 0) {
+        extension = std::string(ext);
+        result.path = stem.string() + ".<UDIM>" + extension;
+      } else {
+        require(ext == std::string_view(extension), "mixed UDIM tile formats");
+      }
       result.tiles.push_back(int(tile));
-      decoded += texture(r.take(r.u32()), tile_path(result.path, tile), false, false);
+      decoded += texture(bytes, tile_path(result.path, tile), hdr, jpeg, exr);
       require(decoded <= (256ull << 20), "UDIM decoded size exceeded");
     }
     r.end();
@@ -131,6 +187,28 @@ static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Has
   result.path = stem.string() + (exr ? ".exr" : hdr ? ".hdr" : jpeg ? ".jpg" : ".png");
   texture(data, result.path, hdr, jpeg, exr);
   return result;
+}
+
+// The renderer projection can drop helper objects and unused meshes.
+// Match imported attributes to both an owner and the exact vertex/corner order.
+struct ExtraAttribute {
+  Hash hash, positions, indices;
+  std::string name;
+  bool corners;
+  Bytes values;
+};
+using ExtraAttributes = std::multimap<std::string, ExtraAttribute>;
+
+static void read_attribute(ExtraAttributes &attributes, Hash hash, Reader r)
+{
+  const auto positions = r.hash(), indices = r.hash();
+  auto owner = r.text(), name = r.text();
+  const auto corners = r.u8();
+  require(!owner.empty() && owner.size() <= 255 && name.starts_with(".cycles.") &&
+              name.size() <= 255 && corners <= 1 && r.bytes.size() <= (16 << 20) &&
+              r.bytes.size() % 16 == 0, "invalid auxiliary attribute");
+  attributes.emplace(owner, ExtraAttribute{hash, positions, indices, "ba:" + name,
+                                            bool(corners), r.bytes});
 }
 
 struct Entities {
@@ -206,6 +284,9 @@ struct Sync {
     uint32_t subtype = 1;
     uint64_t voxels = 0;
     ccl::Shader *volume_shader = nullptr;
+    std::vector<Hash> attributes;
+    Hash imported_motion{};
+    Id motion_owner{};
   };
   struct Actor {
     Instance pose{};
@@ -219,6 +300,7 @@ struct Sync {
   // Cycles doesn't support shader deletion. Reuse vacated slots.
   std::vector<ccl::Shader *> spare;
   Assets images;
+  VolumeState volumes;
   Graph world;
   CyclesProfile profile;
   ccl::Object *background = nullptr;
@@ -269,7 +351,9 @@ struct Sync {
 
 static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutter shutter,
                      const std::map<Id, Material> &materials, Sync::Shape &slot,
-                     Sync::Changes &changes, uint64_t &budget)
+                     Sync::Changes &changes, uint64_t &budget, const ExtraAttributes &attributes,
+                     const std::map<Id, Instance> &instances, const StrandKeys *keys,
+                     const MotionAssetRecord *sample, Hash motion_hash)
 {
   const auto flags = r.u32(), v = r.u32(), t = r.u32();
   require(flags <= 1 && v && t && uint64_t(v) + t <= budget, "unsupported mesh size or flags");
@@ -282,8 +366,9 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     auto h = r.hash();
     return h == Hash{} ? Bytes{} : store.stream(h, format, n).bytes;
   };
-  m.p = store.stream(r.hash(), 7, v).bytes;
-  m.i = store.stream(r.hash(), 9, t).bytes;
+  const auto positions = r.hash(), indices_hash = r.hash();
+  m.p = store.stream(positions, 7, v).bytes;
+  m.i = store.stream(indices_hash, 9, t).bytes;
   m.n = optional(7, flags ? 3 * t : v);
   m.uv = optional(6, 3 * t);
   m.material = optional(3, t);
@@ -312,6 +397,30 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
         colors.f32();
     }
   }
+  std::vector<Hash> attribute_hashes;
+  if (!attributes.empty()) {
+    for (const auto &[id, instance] : instances) {
+      const auto [begin, end] = attributes.equal_range(instance.name);
+      for (auto it = begin; it != end; ++it) {
+        const auto &a = it->second;
+        if (a.positions != positions || a.indices != indices_hash || m.colors.contains(a.name))
+          continue;
+        const size_t n = a.corners ? 3 * size_t(t) : v;
+        require(n <= budget && a.values.size() == n * 16 && m.colors.size() < 32,
+                "invalid auxiliary attribute count");
+        budget -= n;
+        Reader values{a.values};
+        while (!values.bytes.empty())
+          require(std::abs(values.f32()) <= 1e10f, "invalid auxiliary attribute value");
+        m.colors.emplace(a.name, std::pair{a.corners, a.values});
+        attribute_hashes.push_back(a.hash);
+      }
+    }
+  }
+  if (slot.attributes != attribute_hashes) {
+    slot.hash = {};
+    slot.layout = {};
+  }
   auto slots = store.get(r.hash(), 13);
   require(!slots.bytes.empty() && slots.bytes.size() <= 4096 * 16, "invalid material slots");
   while (!slots.bytes.empty()) {
@@ -325,9 +434,31 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   r.end();
   require(!flags || !m.n.empty(), "missing corner normals");
   require(!m.material.empty() && !m.flags.empty(), "missing triangle material or flags");
-  auto *existing = static_cast<ccl::Mesh *>(slot.node);
-  if (slot.hash == hash && slot.generated == m.generated) {
-    sync_deform(scene, existing, store, deform, v, shutter, false, budget);
+  if (deform != Hash{} || keys)
+    sample = nullptr;
+  // Rehydrate the original center and normals when a source sample
+  // becomes stale, is removed, or is superseded by explicit BSG1 motion.
+  if (slot.imported_motion != Hash{} &&
+      (!sample || slot.imported_motion != motion_hash || slot.motion_owner != instances.begin()->first ||
+       slot.hash != hash)) {
+    slot.hash = {};
+    slot.layout = {};
+  }
+  auto *existing = keys ? nullptr : static_cast<ccl::Mesh *>(slot.node);
+  if (!keys && slot.hash == hash && slot.generated == m.generated) {
+    if (slot.imported_motion != Hash{}) {
+      const uint64_t cost = uint64_t(v) * (sample->times.size() - 1) *
+                            (sample->normals.empty() ? 1 : 2);
+      require(cost <= budget, "deformation budget exceeded");
+      budget -= cost;
+    } else {
+      sync_deform(scene, existing, store, deform, v, shutter, false, budget);
+      if (sample && MotionBinding::apply_deform(scene, existing, sample, shutter, budget)) {
+        slot.imported_motion = motion_hash;
+        slot.motion_owner = instances.begin()->first;
+        ++changes.meshes;
+      }
+    }
     return;
   }
   for (auto bytes : {m.p, m.uv, m.n}) {
@@ -344,6 +475,16 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     if (!m.flags.empty())
       require(m.flags[j] < 16, "unsupported triangle flags");
   }
+  if (keys) {
+    require(m.shaders.size() == 1 && deform == Hash{}, "unsupported strand proxy binding");
+    const bool changed = slot.hash != hash || slot.layout != keys->hash;
+    slot.node = sync_strands(scene, {keys->keys}, budget, slot.node, m.shaders[0], changed);
+    slot.subtype = 4;
+    slot.hash = hash;
+    slot.layout = keys->hash;
+    changes.meshes += changed;
+    return;
+  }
   // Exclude the position stream from the mesh's fixed slab references.
   const auto refs = store.entries.at(hash).payload.subspan(16 + 32);
   auto layout = digest({reinterpret_cast<const char *>(refs.data()), refs.size()});
@@ -353,17 +494,22 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   auto *mesh = sync_mesh(scene, m, existing, positions_only);
   sync_deform(scene, mesh, store, deform, v, shutter, true, budget);
   slot = {hash, layout, mesh, v, m.generated, m.corner_normals};
+  slot.attributes = std::move(attribute_hashes);
+  if (sample && MotionBinding::apply_deform(scene, mesh, sample, shutter, budget)) {
+    slot.imported_motion = motion_hash;
+    slot.motion_owner = instances.begin()->first;
+  }
   ++changes.meshes;
 }
 
 static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratch, Sync &sync,
-                         int target_width = 0, int target_height = 0)
+                         int target_width = 0, int target_height = 0, bool allow_static = false)
 {
   sync.changes = {};
   auto &changes = sync.changes;
   auto root = store.get(store.root, 1);
   require(root.id() != Id{} && root.id() != Id{}, "null document or scene");
-  root.u32(); // Frame: the snapshot is already evaluated.
+  const auto frame = root.u32();
   const auto fraction = root.f32();
   const auto fps_num = root.u32(), fps_den = root.u32();
   require(fraction >= 0 && fraction < 1 && fps_num && fps_den && root.u64() == store.required,
@@ -376,9 +522,10 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   auto world = store.get(root.hash(), 9);
   auto render = store.get(root.hash(), 10);
   auto color = store.get(root.hash(), 16);
-  auto images = directory(store, root.hash(), 256, true);
+  auto images = directory(store, root.hash(), 4096, true);
   auto provenance = store.get(root.hash(), 15);
-  const auto profile = CyclesProfile::read(provenance.text());
+  const auto source = provenance.text();
+  auto profile = CyclesProfile::read(source);
   provenance.end();
   root.end();
 
@@ -426,17 +573,95 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     settings.height = target_height;
   }
   Assets assets;
+  MotionAsset motion_asset;
+  Hash motion_hash{};
+  std::map<std::string, RaySettings> rays;
+  bool has_lighting = false;
+  ExtraAttributes attributes;
+  std::map<Hash, Bytes> grids;
+  std::map<std::pair<Hash,Hash>,StrandKeys> strands;
   // Permit larger sets of small images without increasing the old
   // aggregate byte budget (32 images of at most 64 MiB each).
+  size_t image_count = 0;
   uint64_t texture_budget = 32ull * (64 << 20);
   for (auto &[id, h] : images) {
     auto data = store.get(h, 13).bytes;
     require(data.size() <= texture_budget, "texture byte budget exceeded");
     texture_budget -= data.size();
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAHAIR01")) {
+      Reader keys{data.subspan(8)};
+      const auto p = keys.hash(), t = keys.hash();
+      require(strands.emplace(std::pair{p,t}, StrandKeys{h, keys.bytes}).second,
+              "ambiguous curve proxy");
+      continue;
+    }
+    if (is_volume_asset(data)) {
+      require(grids.emplace(h, data).second, "duplicate volume asset");
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAVIEW01")) {
+      Reader curves{data.subspan(8)};
+      const auto tone = curves.u32();
+      require(tone <= 1 && settings.display.curves.empty(), "invalid display curve");
+      settings.display.film_like = tone;
+      settings.display.curves.resize(3);
+      auto value = [&]() {
+        const float v = curves.f32();
+        require(std::abs(v) <= 1e10f, "invalid display curve value");
+        return v;
+      };
+      for (auto &c : settings.display.curves) {
+        c.black = value();
+        c.multiplier = value();
+        c.low = value();
+        c.high = value();
+        c.left = value();
+        c.right = value();
+        require(c.high - c.low >= 1e-6f && c.multiplier > 0, "invalid display curve bounds");
+        for (float &y : c.table)
+          y = value();
+      }
+      curves.end();
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAATTR01")) {
+      read_attribute(attributes, h, {data.subspan(8)});
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BALIT001")) {
+      require(!has_lighting, "duplicate light settings");
+      has_lighting = true;
+      read_light_settings({data.subspan(8)}, profile, rays);
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAMOT001")) {
+      read_motion_asset({data.subspan(8)}, shutter, motion_asset, frame, fraction);
+      motion_hash = h;
+      continue;
+    }
+    const bool procedural = data.size() >= 8 &&
+        (std::equal(data.begin(), data.begin() + 8, "BACRV001") ||
+         std::equal(data.begin(), data.begin() + 8, "BACL0001") ||
+         std::equal(data.begin(), data.begin() + 8, "BASKY001"));
+    require(procedural || ++image_count <= 256, "too many image assets");
     auto found = sync.images.find(h);
     require(assets.emplace(h, found == sync.images.end() ? stage_texture(data, scratch, h) :
                                                          found->second).second,
             "duplicate asset");
+  }
+  MotionBinding motions(motion_asset, objects);
+  settings.profile = profile;
+  if (!rays.empty()) {
+    auto resolve = [&](auto &actors) {
+      for (auto &[id, actor] : actors)
+        if (auto it = rays.find(actor.name); it != rays.end()) {
+          actor.rays = it->second;
+          actor.visibility &= ~(actor.rays.flags >> 4);
+        }
+    };
+    resolve(objects.standalone);
+    for (auto &[id, actors] : objects.meshes)
+      resolve(actors);
   }
   std::erase_if(sync.graphs, [&](const auto &item) {
     if (graphs.contains(item.first))
@@ -453,6 +678,27 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     materials.emplace(id, sync.graph(scene, store, h, sync.graphs[id], assets, false));
   require(shapes.size() == objects.meshes.size(), "unbound geometry");
   uint64_t budget = 32000000;
+  // Blender background renders bake single-user meshes into world space.
+  // Reproduce that rounding and emitter sampling for imported jobs. Native
+  // live jobs and external leases keep local-space, refittable BLASes.
+  if (target_width) {
+    bool bake = allow_static && !motions.present() && strands.empty() && grids.empty() && source.starts_with("ba-blend ") &&
+                source.find("\ncycles-v1 ") != std::string::npos;
+    for (const auto &[id, h] : shapes)
+      bake &= store.entries.at(h).payload.size() >= 4 && store.entries.at(h).payload[0] == 1;
+    scene.params.bvh_type = bake ? ccl::BVH_TYPE_STATIC : ccl::BVH_TYPE_DYNAMIC;
+  }
+  if (!grids.empty() || !sync.volumes.entries.empty()) {
+    std::map<Hash, ccl::Shader *> volume_shaders;
+    for (const auto &[id, material] : materials)
+      if (material.volume_marker != Hash{})
+        volume_shaders.emplace(material.volume_marker, material.shader);
+    const auto delta = sync_volume_assets(scene, grids, volume_shaders, budget, sync.volumes,
+        (shutter.close - shutter.open) * shutter.seconds_per_frame);
+    changes.meshes += delta.meshes;
+    changes.objects += delta.objects;
+    changes.structural |= delta.structural;
+  }
   std::set<Id> active;
   std::vector<ccl::Geometry *> retired;
   uint32_t curve_shape = UINT32_MAX;
@@ -462,7 +708,21 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     const auto subtype = r.u32();
     require(subtype >= 1 && subtype <= 3, "unknown geometry subtype");
     auto *previous = shape.node;
-    if (previous && subtype != shape.subtype) {
+    const StrandKeys *keys = nullptr;
+    if (subtype == 1 && !strands.empty()) {
+      auto peek = r;
+      peek.take(12);
+      const auto p = peek.hash(), t = peek.hash();
+      if (auto it = strands.find({p,t}); it != strands.end()) {
+        peek.take(32 * 5);
+        const auto slots = peek.hash();
+        if (store.entries.at(slots).payload.size() == 16 &&
+            peek.hash() == Hash{} && peek.hash() == Hash{})
+          keys = &it->second;
+      }
+    }
+    const auto resident_type = keys ? 4u : subtype;
+    if (previous && resident_type != shape.subtype) {
       if (shape.volume_shader)
         sync.spare.push_back(shape.volume_shader);
       retired.push_back(previous);
@@ -470,11 +730,28 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       changes.structural = true;
     }
     if (subtype == 1) {
+      // After a static build the resident vertices and normals can be in
+      // world space. Restore from verified slabs before a pose, membership,
+      // shader, geometry or lease transition. Position-only updates cannot
+      // overwrite baked normals. A camera-only edit keeps the resident BLAS.
+      if (shape.node && shape.node->transform_applied) {
+        const auto &users = objects.meshes.at(id);
+        const auto previous_actor = sync.objects.find(users.begin()->first);
+        if (scene.params.bvh_type != ccl::BVH_TYPE_STATIC || users.size() != 1 ||
+            previous_actor == sync.objects.end() || previous_actor->second.mesh != id ||
+            previous_actor->second.pose != users.begin()->second || shape.hash != h ||
+            changes.shaders || motions.present() || retime) {
+          shape.hash = {};
+          shape.layout = {};
+          changes.structural = true;
+        }
+      }
       if (retime) {
         shape.hash = {};
         shape.layout = {};
       }
-      geometry(scene, store, h, r, shutter, materials, shape, changes, budget);
+      geometry(scene, store, h, r, shutter, materials, shape, changes, budget, attributes,
+               objects.meshes.at(id), keys, motions.deformation(objects.meshes.at(id)), motion_hash);
     } else {
       const bool changed = shape.hash != h;
       if (subtype == 2) {
@@ -502,10 +779,15 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       auto &obj = sync.objects[key];
       if (!obj.node || obj.mesh != id || obj.pose != pose || previous != shape.node) {
         changes.structural |= !obj.node || obj.mesh != id || obj.pose.visibility != pose.visibility;
+        changes.structural |= obj.pose.rays != pose.rays;
         obj = {pose, sync_instance(scene, shape.node, pose, obj.node), id};
+        apply_rays(scene, obj.node, pose.rays, false);
         ++changes.objects;
       }
-      sync_motion(scene, obj.node, store, pose.motion, shutter);
+      if (auto *sample = motions.match(pose); sample && sample->transform && pose.motion == Hash{})
+        sync_asset_motion(scene, obj.node, sample->times, sample->transforms, shutter);
+      else
+        sync_motion(scene, obj.node, store, pose.motion, shutter);
     }
   }
   std::erase_if(sync.objects, [&](const auto &item) {
@@ -557,7 +839,10 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     ++changes.camera;
   }
 
-  sync_camera_motion(scene, store, pose.motion, shutter);
+  if (auto *sample = motions.match(pose); sample && sample->transform && pose.motion == Hash{})
+    sync_asset_camera_motion(scene, sample->times, sample->transforms, shutter);
+  else
+    sync_camera_motion(scene, store, pose.motion, shutter);
 
   std::erase_if(sync.lights, [&](const auto &item) {
     if (lights.contains(item.first))
@@ -586,6 +871,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       if (slot.node)
         remove_light(scene, slot.node);
       slot = {instance, add_light(scene, light, instance, sync.emission), {}, h};
+      apply_rays(scene, slot.node, instance.rays, true);
       changes.structural = true;
     }
   }
