@@ -740,6 +740,11 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
 
     let (face_offsets, order) =
         extract_face_offsets(blend, id, &attrs, mpoly, faces_n, corners_count, endian)?;
+    // Some schemas omit the face count. Empty/missing offsets still cannot
+    // leave any corners outside the validated polygons.
+    if corners_count != 0 && face_offsets.len() < 2 {
+        return Err(Error::Invalid("corners without faces"));
+    }
     if let Some(expected) = faces_n {
         let actual = if face_offsets.is_empty() {
             0

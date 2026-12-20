@@ -45,7 +45,11 @@ pub(super) fn resolve(m: &mut Mesh) -> Result<()> {
         return Ok(());
     }
     let count = m.corner_verts.len();
-    if m.corner_edges.len() != count || pairs.len() != count {
+    if m.corner_edges.len() != count
+        || pairs.len() != count
+        || m.face_offsets.len() < 2
+        || m.face_offsets.last().copied() != i32::try_from(count).ok()
+    {
         return Err(Error::Invalid("missing custom normal topology"));
     }
     let mut faces = Vec::with_capacity(m.face_count());
@@ -152,10 +156,14 @@ pub(super) fn resolve(m: &mut Mesh) -> Result<()> {
                 .iter()
                 .map(|&i| corner_angle(dot(n, direction(next(i)))))
                 .sum::<f32>();
-            if open {
+            // An open fan can wrap back onto the same radial edge at a
+            // terminating sharp seam. Its direction already contributed.
+            let extra =
+                open && (fan.len() == 1 || m.corner_verts[prev(c)] != m.corner_verts[next(start)]);
+            if extra {
                 alpha += corner_angle(dot(n, last));
             }
-            alpha /= (fan.len() + usize::from(open)) as f32;
+            alpha /= (fan.len() + usize::from(extra)) as f32;
             let value = decode(
                 n,
                 first,
@@ -175,6 +183,63 @@ pub(super) fn resolve(m: &mut Mesh) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corners_without_faces_are_invalid() {
+        let mut m = Mesh {
+            positions: vec![[0.; 3]; 3],
+            edges: vec![[0, 1], [1, 2], [2, 0]],
+            corner_verts: vec![0, 1, 2],
+            corner_edges: vec![0, 1, 2],
+            custom_normals: Some(CustomNormals::Encoded(
+                MeshDomain::Corner,
+                vec![[1000, 0]; 3],
+            )),
+            ..Default::default()
+        };
+        assert!(resolve(&mut m).is_err());
+    }
+
+    #[test]
+    fn terminating_sharp_edge_is_counted_once() {
+        let mut m = Mesh {
+            positions: vec![
+                [0., 0., 0.4],
+                [1., 0., 0.4],
+                [0., 1., -0.5],
+                [-1., 0., -0.5],
+                [0., -1., -0.5],
+            ],
+            face_offsets: vec![0, 3, 6, 9, 12],
+            corner_verts: vec![0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1],
+            edges: vec![
+                [0, 2],
+                [0, 1],
+                [1, 2],
+                [0, 3],
+                [2, 3],
+                [0, 4],
+                [3, 4],
+                [1, 4],
+            ],
+            corner_edges: vec![1, 2, 0, 0, 4, 3, 3, 6, 5, 5, 7, 1],
+            sharp_edge: vec![false, true, false, false, false, false, false, false],
+            custom_normals: Some(CustomNormals::Encoded(
+                MeshDomain::Corner,
+                [[11395, 30757], [0, 0], [0, 0]].repeat(4),
+            )),
+            ..Default::default()
+        };
+        resolve(&mut m).unwrap();
+        let Some(CustomNormals::Float(_, values)) = m.custom_normals else {
+            panic!()
+        };
+        // Stock Blender 5.3.1 corner_normals at the dart vertex.
+        for v in values.iter().step_by(3) {
+            for (actual, expected) in v.iter().zip([0.3509629, -0.25058722, 0.9022367]) {
+                assert!((actual - expected).abs() < 1e-6, "{v:?}");
+            }
+        }
+    }
     #[test]
     fn right_angle_fan() {
         let mut m = Mesh {
