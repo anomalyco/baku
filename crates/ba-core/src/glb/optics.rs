@@ -35,7 +35,7 @@ pub(super) fn append(scene: &Scene, root: &mut Value, nodes: &mut Vec<Value>) ->
         );
         lights.insert(light.entity, light);
     }
-    for entity in scene.entities.values() {
+    for entity in scene.entities.values().filter(|e| super::exportable(e)) {
         if let Some(camera) = cameras.get(&entity.id).copied() {
             append_camera(scene, entity, camera, root, nodes)?;
         } else if let Some(light) = lights.get(&entity.id).copied() {

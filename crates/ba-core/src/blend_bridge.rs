@@ -332,6 +332,74 @@ fn off_scene_light_is_preserved_only_in_source() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn sidecar_cannot_change_a_hidden_shared_user_or_child() -> Result<()> {
+    let mesh = |name: &str| writer::MeshObject {
+        name: name.into(),
+        geometry: writer::Geometry {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            corner_verts: vec![0, 1, 2],
+            face_offsets: vec![0, 3],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let bytes = writer::Scene {
+        meshes: vec![mesh("Parent"), mesh("Other")],
+        ..Default::default()
+    }
+    .encode(Compression::Raw)?;
+    let mut file = Blend::parse(&bytes)?;
+    let parent = file.objects().find(|o| o.name == "Parent").unwrap();
+    let child = file.objects().find(|o| o.name == "Other").unwrap();
+    let master = file
+        .ids("SC")
+        .next()
+        .unwrap()
+        .follow("master_collection")
+        .unwrap();
+    let master_id = master.old();
+    let last = master.list("gobject").nth(2).unwrap().old();
+    for (block, field, value) in [
+        (master_id, "gobject.last", last),
+        (last, "next", 0),
+        (child.old, "parent", parent.old),
+        (child.old, "data", parent.data),
+    ] {
+        let start = file.get(block).unwrap().field(field).unwrap().offset();
+        file.data_mut(block)?[start..start + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("source.blend");
+    std::fs::write(&path, file.as_bytes())?;
+    let mut store = SceneStore::new(Scene::default().build()?);
+    let sidecar = load_blend_to_store(&path, &mut store)?.sidecar;
+    let id = sidecar.object_id("Parent").unwrap();
+    assert!(sidecar.object_id("Other").is_none());
+    let mut moved = scene::rebuild(&store.head())?;
+    moved.entities.get_mut(&id).unwrap().transform[3] += 1.;
+    assert!(
+        patch(&moved.build()?, &sidecar)
+            .unwrap_err()
+            .to_string()
+            .contains("off-scene child")
+    );
+    let mut edited = scene::rebuild(&store.head())?;
+    edited
+        .meshes
+        .get_mut(&edited.entities[&id].geometry)
+        .unwrap()
+        .positions[1][0] += 1.;
+    assert!(
+        patch(&edited.build()?, &sidecar)
+            .unwrap_err()
+            .to_string()
+            .contains("shared with an off-scene")
+    );
+    Ok(())
+}
+
 fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Result<Scene> {
     let key = |domain: &[u8], address| key(namespace, domain, address);
     let mut scene = Scene {
@@ -417,6 +485,8 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
             for i in 0..3 {
                 entity.transform[i * 4 + 3] = o.matrix_world[3][i];
             }
+        } else if entity.visibility == 0 {
+            entity.flags |= Entity::AUTHORED_HIDDEN;
         }
         match o.ty {
             ObjectType::Mesh
@@ -679,10 +749,19 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
         );
     }
     let mut meshes = BTreeMap::new();
+    let mut off_scene_data = HashSet::new();
     for o in sidecar.blend.objects() {
         let id = key(b"OB", o.old);
         let Some(old) = original.entity(id) else {
-            // Off-scene objects have no editable entity in this snapshot.
+            // Off-scene objects cannot be compensated with a new local
+            // transform and have no independent edited mesh in this view.
+            off_scene_data.insert(o.data);
+            let parent = key(b"OB", o.parent_old);
+            ensure!(
+                original.entity(parent).map(|e| e.transform)
+                    == s.entity(parent).map(|e| e.transform),
+                "transform would move an off-scene child: use a fresh export"
+            );
             continue;
         };
         let entity = s.entity(id).context("deleted object: use a fresh export")?;
@@ -807,6 +886,10 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
         if before == *current {
             continue;
         }
+        ensure!(
+            !off_scene_data.contains(&address),
+            "mesh shared with an off-scene object: use a fresh export"
+        );
         ensure!(
             before.attrs == current.attrs && before.deform == current.deform,
             "unsupported mesh attribute or motion edit"

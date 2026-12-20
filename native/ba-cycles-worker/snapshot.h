@@ -100,7 +100,9 @@ static Entities entities(Store &store, Hash h)
       const auto geometry = r.id();
       absent(r, 1);
       const auto visibility = r.u32();
-      require(visibility < 64 && !r.u32(), "unsupported entity flags");
+      // Bit 0 preserves authored render-hidden objects for scene export.
+      // Cycles continues to use the ray visibility mask exclusively.
+      require(visibility < 64 && r.u32() <= 1, "unsupported entity flags");
       Instance instance{r.matrix(), visibility, r.hash()};
       if (auto attrs = r.hash(); attrs != Hash{}) {
         auto attr = store.get(attrs, 5, 1, 80);

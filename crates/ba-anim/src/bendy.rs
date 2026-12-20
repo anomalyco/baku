@@ -34,6 +34,21 @@ fn roll(m: Mat4, axis: Vec3) -> f32 {
     2. * q.y.atan2(q.w)
 }
 
+// BKE ease_handle_axis fades towards the second derivative when the
+// handle is shorter than 10% of it. In particular zero ease does not
+// imply a straight joint when the opposite control point is off-axis.
+fn endpoint(first: Vec3, second: Vec3) -> Vec3 {
+    let d = second.length_squared();
+    let mut axis = first;
+    if d > 0. {
+        let ratio = first.length_squared() / d;
+        if ratio < 0.01 {
+            axis += second * (0.1 - ratio.sqrt());
+        }
+    }
+    axis.try_normalize().unwrap_or(Vec3::Y)
+}
+
 fn spline(
     arm: &Armature,
     pose: &[Mat4],
@@ -107,7 +122,13 @@ fn spline(
         let hi = distances.partition_point(|&v| v < d).clamp(1, 32);
         let span = distances[hi] - distances[hi - 1];
         let t = (hi as f32 - (distances[hi] - d) / span.max(f32::MIN_POSITIVE)) / 32.;
-        let (point, axis) = eval(t);
+        let (point, axis) = if j == 0 {
+            (Vec3::ZERO, endpoint(p, q - 2. * p))
+        } else if j == count {
+            (end, endpoint(end - q, (q - p) - (end - q)))
+        } else {
+            eval(t)
+        };
         let rotation = align_y(axis) * Quat::from_rotation_y(r0 + (r1 - r0) * fraction);
         out.push(matrix * Mat4::from_rotation_translation(rotation, point));
     }
@@ -143,7 +164,10 @@ impl Segments {
             if b.segments > 1 {
                 let n = (b.segments as usize).min(32);
                 ranges.push((rest.len(), n));
-                let bone = data.file().get(b.old).context("missing B-Bone data")?;
+                let bone = data
+                    .get(b.old)
+                    .filter(|v| v.ty() == "Bone")
+                    .context("missing B-Bone data")?;
                 let mut settings =
                     handles::Handles::read(bone, channels.get(b.name.as_str()).copied(), &b.name)?;
                 let rings = spline(arm, &rest, i, n, settings.rest)?;
@@ -227,5 +251,15 @@ impl Segments {
             }
         }
         Ok(palette)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn zero_ease_follows_the_next_control_point() {
+        let tangent = Vec3::new(1., 2., 0.);
+        assert!(endpoint(Vec3::ZERO, tangent).abs_diff_eq(tangent.normalize(), 1e-6));
     }
 }

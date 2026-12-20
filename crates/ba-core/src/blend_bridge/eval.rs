@@ -451,6 +451,41 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn orthogonal_reflex_corner_does_not_use_convex_stencil() -> Result<()> {
+        let mut source = Mesh {
+            face_offsets: vec![0],
+            ..Mesh::default()
+        };
+        let ring = [
+            [-1., -1.],
+            [1., -1.],
+            [1., 0.],
+            [0., 0.],
+            [0., 1.],
+            [-1., 1.],
+        ];
+        for z in [0., 2.] {
+            source.positions.extend(ring.map(|[x, y]| [x, y, z]));
+        }
+        let mut faces = vec![vec![5, 4, 3, 2, 1, 0], vec![6, 7, 8, 9, 10, 11]];
+        for a in 0..6 {
+            let b = (a + 1) % 6;
+            source.edges.extend([[a, b], [a + 6, b + 6], [a, a + 6]]);
+            faces.push(vec![a, b, b + 6, a + 6]);
+        }
+        for face in faces {
+            source.corner_verts.extend(face);
+            source.face_offsets.push(source.corner_verts.len() as i32);
+        }
+        let step = Step::Geometry(Modifier::Bevel(ba_geonodes_gpu::Bevel::edges(0.1, 3)), None);
+        let out = polygon_mesh(&source, &[step], &mut 10000)?;
+        // All 12 corners keep the planner's nine boundary vertices;
+        // do not insert bogus interior points on the two reflex caps.
+        assert_eq!(out.positions.len(), 108);
+        Ok(())
+    }
+
+    #[test]
     fn shortest_diagonal_before_subdivision() -> Result<()> {
         let mesh = Mesh {
             positions: vec![[0., 0., 0.], [1., 0., 0.], [2., 2., 0.], [0., 1., 0.]],

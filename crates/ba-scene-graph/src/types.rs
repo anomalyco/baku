@@ -41,6 +41,10 @@ records! {
 }
 
 impl Entity {
+    /// A real object with all render rays disabled still participates in a
+    /// Blender full-scene export. Synthetic invisible emitters/proxies do not.
+    pub const AUTHORED_HIDDEN: u32 = 1;
+
     pub fn new(id: Id) -> Self {
         Self {
             id,

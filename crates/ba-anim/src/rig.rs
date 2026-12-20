@@ -308,16 +308,26 @@ impl Rig {
             object.ty() == "Object" && object.id_name() == name,
             "rig library mismatch"
         );
+        // Look only in the selected rig's hierarchy; a sibling shot
+        // override must never silently retarget its bones or action.
+        let root = graph
+            .id(original.file, original.old)
+            .and_then(|id| id.override_library.as_ref())
+            .map_or(0, |o| o.hierarchy_root.pointer);
         let mut overrides = HashMap::new();
-        for (file_index, _) in files.iter().enumerate() {
-            for local in graph.local_overrides(file_index) {
-                if let Some(reference) = local
-                    .override_library
-                    .as_ref()
-                    .and_then(|o| o.reference.original.as_ref())
-                {
-                    overrides.insert((reference.file, reference.old), (file_index, local.old));
-                }
+        for local in graph.local_overrides(original.file) {
+            let Some(over) = local.override_library.as_ref() else {
+                continue;
+            };
+            if root != 0 && over.hierarchy_root.pointer != root {
+                continue;
+            }
+            if let Some(reference) = &over.reference.original {
+                let key = (reference.file, reference.old);
+                overrides
+                    .entry(key)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(local.old));
             }
         }
         Self::read_resolved(source, name, meshes, |value| {
@@ -334,11 +344,12 @@ impl Rig {
             } else {
                 (file, value.old())
             };
-            if let Some(&(local_file, local_old)) = overrides.get(&(from, old))
-                && let Some(local) = files.get(local_file).and_then(|f| f.get(local_old))
-                && local.ty() != "ID"
-            {
-                return Ok(local);
+            if let Some(&candidate) = overrides.get(&(from, old)) {
+                let local = candidate.context("ambiguous linked rig override")?;
+                return source
+                    .get(local)
+                    .filter(|v| v.ty() != "ID")
+                    .context("missing local override");
             }
             let target = files
                 .get(from)

@@ -858,7 +858,9 @@ fn evaluate_with(
             let transforms = engine.download(&instances.transforms)?;
             // An instance socket represents the instances, not a union
             // with its point emitter. Retain the input for authoring only.
-            scene.entities.get_mut(&entity).unwrap().visibility = 0;
+            let emitter = scene.entities.get_mut(&entity).unwrap();
+            emitter.visibility = 0;
+            emitter.flags &= !ba_scene_graph::Entity::AUTHORED_HIDDEN;
             if transforms.is_empty() {
                 return store.publish(base, "geonodes", scene.build()?);
             }

@@ -55,6 +55,24 @@ pub(super) fn refine(
     {
         return Ok(());
     }
+    // Orthogonal incident edges alone do not imply a convex corner.
+    // In particular a re-entrant corner on a prism has a local turn
+    // opposite to its polygon's normal. Keep the original cage there.
+    for offsets in source.face_offsets.windows(2) {
+        let face = &source.corner_verts[offsets[0] as usize..offsets[1] as usize];
+        let point = |i: usize| Vec3::from(source.positions[face[i % face.len()] as usize]);
+        let origin = point(0);
+        let normal = (1..face.len() - 1)
+            .map(|i| (point(i) - origin).cross(point(i + 1) - origin))
+            .sum::<Vec3>();
+        for i in 0..face.len() {
+            let incoming = point(i + 1) - point(i);
+            let outgoing = point(i + 2) - point(i + 1);
+            if incoming.cross(outgoing).dot(normal) <= 0. {
+                return Ok(());
+            }
+        }
+    }
     let pos = mesh.positions.cpu()?;
     let first = mesh.topology.face_count() - n;
     let mut new_pos = vec![glam::Vec4::ZERO; 12 * n];
@@ -86,7 +104,9 @@ pub(super) fn refine(
         };
         let at = |k: usize| face[(start + k) % 9];
         let basis = [axis(at(0)), axis(at(3)), axis(at(6))];
-        if basis[0].cross(basis[1]).dot(basis[2]) < 0.9999 {
+        if !basis.iter().all(|v| (v.length_squared() - 1.).abs() < 1e-4)
+            || basis[0].cross(basis[1]).dot(basis[2]) < 0.9999
+        {
             return Ok(());
         }
         let base = v * 12;

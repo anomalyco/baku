@@ -25,7 +25,12 @@ struct Document {
     materials: Vec<Value>,
     bindings: BTreeMap<(Id, bool), usize>,
     images: Vec<Value>,
-    image_ids: BTreeMap<Id, usize>,
+    image_ids: BTreeMap<ba_scene_graph::H, usize>,
+    assets: Option<BTreeMap<ba_scene_graph::H, Id>>,
+}
+
+fn exportable(entity: &Entity) -> bool {
+    entity.visibility != 0 || entity.flags & Entity::AUTHORED_HIDDEN != 0
 }
 
 fn name(scene: &Scene, entity: &Entity) -> Result<Option<String>> {
@@ -303,12 +308,13 @@ fn publish(
         bindings: BTreeMap::new(),
         images: vec![],
         image_ids: BTreeMap::new(),
+        assets: None,
     };
     let mut root = json!({"asset":{"version":"2.0","generator":"ba-core"},"scene":0,"scenes":[{}]});
     let mut meshes = Vec::new();
     let mut nodes = Vec::new();
     for entity in scene.entities.values() {
-        if entity.geometry == [0; 16] {
+        if entity.geometry == [0; 16] || !exportable(entity) {
             continue;
         }
         let mesh = scene
@@ -327,6 +333,13 @@ fn publish(
     }
     if !meshes.is_empty() {
         root["meshes"] = Value::Array(meshes);
+    }
+    if doc
+        .materials
+        .iter()
+        .any(|m| m["extensions"]["KHR_materials_emissive_strength"].is_object())
+    {
+        root["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
     }
     optics::append(scene, &mut root, &mut nodes)?;
     if !nodes.is_empty() {
@@ -404,6 +417,65 @@ mod tests {
     }
 
     #[test]
+    fn exclude_emitter_but_preserve_authored_render_hidden_and_emission() -> Result<()> {
+        let mut scene = Scene::default();
+        for (id, flags) in [(1, 0), (2, Entity::AUTHORED_HIDDEN)] {
+            let mut e = Entity::new([id; 16]);
+            e.geometry = [4; 16];
+            e.visibility = 0;
+            e.flags = flags;
+            e.transform[3] = f32::from(id);
+            scene.entities.insert(e.id, e);
+        }
+        scene.meshes.insert(
+            [4; 16],
+            Mesh {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                indices: vec![[0, 1, 2]],
+                tri_flags: vec![0],
+                tri_material: vec![0],
+                slots: vec![[5; 16]],
+                ..Default::default()
+            },
+        );
+        let node = Node {
+            ty: "emission",
+            params: BTreeMap::from([
+                ("color", Param::F3([0.25, 1., 0.])),
+                ("strength", Param::F32(4.)),
+            ]),
+        };
+        scene.materials.insert(
+            [5; 16],
+            MaterialGraph {
+                nodes: BTreeMap::from([(1, node)]),
+                links: vec![Link {
+                    src: 1,
+                    out: "emission",
+                    dst: 0,
+                    inlet: "surface",
+                }],
+            },
+        );
+        let scene = crate::scene::rebuild(&scene.build()?)?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("emit.glb");
+        let report = export(&scene, &path, true)?;
+        assert_eq!(report["objects"], 1);
+        assert_eq!(report["bounds_yup"]["min"][0], 2.);
+        let data = fs::read(path)?;
+        let len = u32::from_le_bytes(data[12..16].try_into()?) as usize;
+        let root: Value = serde_json::from_slice(&data[20..20 + len])?;
+        let m = &root["materials"][0];
+        assert_eq!(m["emissiveFactor"], json!([0.25, 1., 0.]));
+        assert_eq!(
+            m["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"],
+            4.
+        );
+        Ok(())
+    }
+
+    #[test]
     fn embedded_texture_has_unpadded_view_and_aligned_indices() -> Result<()> {
         let mut scene = Scene::default();
         let mut entity = Entity::new([1; 16]);
@@ -413,13 +485,17 @@ mod tests {
         image::RgbaImage::new(1, 1).write_to(&mut data, image::ImageFormat::Png)?;
         let png = data.into_inner();
         let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, png.len() as u64, &png);
-        scene.assets.0.insert(hash[..16].try_into()?, png.clone());
+        scene.assets.0.insert([73; 16], png.clone());
         let mut mat = MaterialGraph::principled([0.5; 3]);
         mat.nodes.insert(
             2,
             Node {
                 ty: "image_texture",
-                params: BTreeMap::from([("filename", Param::Asset(hash))]),
+                params: BTreeMap::from([
+                    ("filename", Param::Asset(hash)),
+                    ("colorspace", Param::Enum("sRGB".into())),
+                    ("alpha_type", Param::Enum("straight".into())),
+                ]),
             },
         );
         mat.links.push(Link {
@@ -428,6 +504,14 @@ mod tests {
             dst: 1,
             inlet: "base_color",
         });
+        mat.links.push(Link {
+            src: 2,
+            out: "alpha",
+            dst: 1,
+            inlet: "alpha",
+        });
+        mat.nodes.get_mut(&1).unwrap().params.remove("alpha");
+        mat.nodes.get_mut(&1).unwrap().params.remove("base_color");
         scene.materials.insert([3; 16], mat);
         scene.meshes.insert(
             [2; 16],
@@ -435,6 +519,8 @@ mod tests {
                 positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.]],
                 indices: vec![[0, 1, 2]],
                 uv: vec![[0., 0.], [1., 0.], [1., 1.]],
+                tri_material: vec![0],
+                tri_flags: vec![0],
                 slots: vec![[3; 16]],
                 ..Default::default()
             },
@@ -442,9 +528,13 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("texture.glb");
         write(&scene, &path)?;
-        let data = fs::read(path)?;
+        let data = fs::read(&path)?;
+        let scene = crate::scene::rebuild(&scene.build()?)?;
+        write(&scene, &path)?;
+        assert_eq!(fs::read(&path)?, data);
         let len = u32::from_le_bytes(data[12..16].try_into()?) as usize;
         let root: Value = serde_json::from_slice(&data[20..20 + len])?;
+        assert_eq!(root["materials"][0]["alphaMode"], "BLEND");
         let i = root["images"][0]["bufferView"].as_u64().unwrap() as usize;
         let view = &root["bufferViews"][i];
         assert_eq!(view["byteLength"], png.len());
