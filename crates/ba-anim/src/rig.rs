@@ -196,7 +196,7 @@ pub struct Rig {
     drivers: Drivers,
     actions: Vec<Action>,
     dense: Option<crate::dense::DensePose>,
-    inverse_rest: Vec<Mat4>,
+    segments: crate::bendy::Segments,
     skins: Vec<Skin>,
 }
 
@@ -350,18 +350,36 @@ impl Rig {
             .find(|o| o.id == id)
             .and_then(|o| o.animation.as_ref())
             .and_then(|data| crate::dense::DensePose::bind(data, &actions, &pose));
-        let inverse_rest = pose
-            .armature()
-            .bones
-            .iter()
-            .map(|b| Mat4::from_cols_array_2d(&b.rest).inverse())
-            .collect();
+        let segments = crate::bendy::Segments::new(pose.armature())?;
+        if segments.enabled() {
+            let world: HashMap<_, _> = file
+                .objects()
+                .filter(|o| o.old == id || skins.iter().any(|s| s.object == o.old))
+                .map(|o| (o.old, Mat4::from_cols_array_2d(&o.matrix_world)))
+                .collect();
+            let rig = world.get(&id).context("missing armature bind transform")?;
+            ensure!(
+                rig.determinant().abs() > 1e-20,
+                "singular armature bind transform"
+            );
+            for skin in &mut skins {
+                let mesh = world
+                    .get(&skin.object)
+                    .context("missing skin bind transform")?;
+                segments.split(
+                    pose.armature(),
+                    rig.inverse() * *mesh,
+                    &skin.basis,
+                    &mut skin.weights,
+                );
+            }
+        }
         Ok(Self {
             id,
             pose,
             objects,
             skins,
-            inverse_rest,
+            segments,
             actions,
             dense,
             drivers: Drivers::read(owner)?,
@@ -369,6 +387,10 @@ impl Rig {
     }
     pub fn pose(&self) -> &PosePlan {
         &self.pose
+    }
+    /// Palette order includes deformation rings for segmented bones.
+    pub fn palette_rest(&self) -> &[Mat4] {
+        self.segments.rest()
     }
     pub fn skins(&self) -> &[Skin] {
         &self.skins
@@ -413,23 +435,18 @@ impl Rig {
         let bones = self
             .pose
             .evaluate(&channels, world, &objects, &rig_values)?;
+        let deform = self.segments.matrices(self.pose.armature(), &bones)?;
         let mut skins = Vec::with_capacity(self.skins.len());
         for skin in &self.skins {
             let mesh = objects.get(&skin.object).context("missing skin")?.world;
             ensure!(mesh.determinant().abs() > 1e-20, "singular mesh transform");
             let pre = world.inverse() * mesh;
             let post = mesh.inverse() * world;
-            let palette = bones
-                .iter()
-                .zip(&self.inverse_rest)
-                .map(|(&bone, &inv)| {
-                    if skin.dual_quaternion {
-                        bone * inv
-                    } else {
-                        post * (bone * inv) * pre
-                    }
-                })
-                .collect();
+            let palette = if skin.dual_quaternion {
+                deform.clone()
+            } else {
+                deform.iter().map(|&m| post * m * pre).collect()
+            };
             skins.push(SkinFrame {
                 to_armature: pre,
                 to_mesh: post,

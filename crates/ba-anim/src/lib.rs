@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod action;
 pub mod armature;
+mod bendy;
 pub mod binding;
 pub mod constraints;
 mod dense;

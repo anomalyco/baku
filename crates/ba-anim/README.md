@@ -28,6 +28,10 @@ deltas or absolute interpolation coefficients. Deformation computes shape
 and skin in one position kernel, then face and vertex normals from the
 result. The CPU backend can evaluate the same inputs without a GPU.
 
+Segmented bones use automatic connected handles, default ease and
+straight mapping at bind time. Custom handles and remapping after
+shape or object motion are outside this adapter.
+
 The evaluator targets vertex-group armature deformation. A modifier
 stack that creates geometry must supply its resulting topology and weights
 to the deformation stage. Envelope-only deformation, masks on the

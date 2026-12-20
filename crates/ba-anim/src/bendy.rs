@@ -1,0 +1,194 @@
+//! Automatic, connected B-Bone handles and straight rest-space mapping.
+//! Expand a group weight into adjacent spline rings at bind time. The GPU
+//! consumes ordinary palette indices, without another vertex pass.
+use anyhow::{Result, ensure};
+use ba_blend::rig::Armature;
+use glam::{Mat4, Quat, Vec3};
+
+const CONNECTED: i32 = 1 << 4;
+
+pub(super) struct Segments {
+    ranges: Vec<(usize, usize)>,
+    rest: Vec<Mat4>,
+    inverse: Vec<Mat4>,
+}
+
+// Keep sub-milliradian bends that a near-parallel arc shortcut would drop.
+fn align_y(axis: Vec3) -> Quat {
+    let q = Quat::from_xyzw(axis.z, 0., -axis.x, 1. + axis.y);
+    if q.length_squared() > 1e-12 {
+        q.normalize()
+    } else {
+        Quat::from_rotation_z(std::f32::consts::PI)
+    }
+}
+
+fn roll(m: Mat4, axis: Vec3) -> f32 {
+    let swing = align_y(axis);
+    let mut q = swing.conjugate() * m.to_scale_rotation_translation().1;
+    if q.w < 0. {
+        q = -q;
+    }
+    2. * q.y.atan2(q.w)
+}
+
+fn spline(arm: &Armature, pose: &[Mat4], i: usize, count: usize) -> Result<Vec<Mat4>> {
+    let b = &arm.bones[i];
+    let matrix = pose[i];
+    ensure!(
+        matrix.determinant().abs() > 1e-20 && b.length > 0.,
+        "singular bendy bone"
+    );
+    let inv = matrix.inverse();
+    let end = Vec3::Y * b.length;
+    let mut a = Vec3::Y;
+    let mut z = Vec3::Y;
+    let (mut r0, mut r1) = (0., 0.);
+    if b.flag & CONNECTED != 0
+        && let Some(parent) = b.parent
+    {
+        let prev = inv * pose[parent];
+        ensure!(prev.determinant().abs() > 1e-20, "singular previous handle");
+        let joint = arm.bones[parent].segments > 1;
+        a = ((if joint { end } else { Vec3::ZERO }) - prev.w_axis.truncate())
+            .try_normalize()
+            .unwrap_or(Vec3::Y);
+        if !joint {
+            r0 = roll(prev, a);
+        }
+    }
+    if let Some(&child) = b
+        .children
+        .iter()
+        .find(|&&j| arm.bones[j].flag & CONNECTED != 0)
+    {
+        let next = inv * pose[child];
+        ensure!(next.determinant().abs() > 1e-20, "singular next handle");
+        let c = &arm.bones[child];
+        let tail = next.transform_point3(Vec3::Y * c.length);
+        z = (tail - if c.segments > 1 { Vec3::ZERO } else { end })
+            .try_normalize()
+            .unwrap_or(Vec3::Y);
+        r1 = roll(next, z);
+    }
+    let cos = a.dot(z).clamp(-1., 1.);
+    let radius = b.length / (1.5 * (1. + ((1. + cos) * 0.5).sqrt()));
+    let p = a * radius;
+    let q = end - z * radius;
+    let eval = |t: f32| {
+        let mid = p.lerp(q, t);
+        let left = (p * t).lerp(mid, t);
+        let right = mid.lerp(q.lerp(end, t), t);
+        (
+            left.lerp(right, t),
+            (right - left).try_normalize().unwrap_or(Vec3::Y),
+        )
+    };
+    // Equal arc length with Blender's 32-subdivision reference polyline.
+    let mut distances = [0f32; 33];
+    let mut prev = Vec3::ZERO;
+    for j in 1..=32 {
+        let point = eval(j as f32 / 32.).0;
+        distances[j] = distances[j - 1] + point.distance(prev);
+        prev = point;
+    }
+    let mut out = Vec::with_capacity(count + 1);
+    for j in 0..=count {
+        let fraction = j as f32 / count as f32;
+        let d = distances[32] * fraction;
+        let hi = distances.partition_point(|&v| v < d).clamp(1, 32);
+        let span = distances[hi] - distances[hi - 1];
+        let t = (hi as f32 - (distances[hi] - d) / span.max(f32::MIN_POSITIVE)) / 32.;
+        let (point, axis) = eval(t);
+        let rotation = align_y(axis) * Quat::from_rotation_y(r0 + (r1 - r0) * fraction);
+        out.push(matrix * Mat4::from_rotation_translation(rotation, point));
+    }
+    ensure!(
+        out.iter().all(|m| m.is_finite()),
+        "invalid bendy bone transform"
+    );
+    Ok(out)
+}
+
+impl Segments {
+    pub fn new(arm: &Armature) -> Result<Self> {
+        let mut rest: Vec<_> = arm
+            .bones
+            .iter()
+            .map(|b| Mat4::from_cols_array_2d(&b.rest))
+            .collect();
+        let mut ranges = Vec::new();
+        for (i, b) in arm.bones.iter().enumerate() {
+            if b.segments > 1 {
+                let n = (b.segments as usize).min(32);
+                ranges.push((rest.len(), n));
+                rest.extend(spline(arm, &rest, i, n)?);
+            } else {
+                ranges.push((i, 0))
+            }
+        }
+        let inverse = rest.iter().map(|m| m.inverse()).collect();
+        Ok(Self {
+            ranges,
+            rest,
+            inverse,
+        })
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.rest.len() != self.ranges.len()
+    }
+    pub fn rest(&self) -> &[Mat4] {
+        &self.rest
+    }
+    pub fn split(
+        &self,
+        arm: &Armature,
+        to_armature: Mat4,
+        basis: &[Vec3],
+        weights: &mut [Vec<(u32, f32)>],
+    ) {
+        for (&point, entries) in basis.iter().zip(weights) {
+            let co = to_armature.transform_point3(point);
+            let mut out = Vec::new();
+            for &(i, w) in entries.iter() {
+                let (start, n) = self.ranges[i as usize];
+                if n == 0 {
+                    out.push((i, w));
+                    continue;
+                }
+                let y = self.inverse[i as usize].transform_point3(co).y;
+                let index = (y / arm.bones[i as usize].length).clamp(0., 1.) * n as f32;
+                let lower = (index as usize).min(n - 1);
+                let frac = index - lower as f32;
+                out.push(((start + lower) as u32, w * (1. - frac)));
+                out.push(((start + lower + 1) as u32, w * frac));
+            }
+            *entries = out;
+        }
+    }
+    pub fn matrices(&self, arm: &Armature, bones: &[Mat4]) -> Result<Vec<Mat4>> {
+        let mut palette = Vec::with_capacity(self.rest.len());
+        palette.extend(
+            bones
+                .iter()
+                .zip(&self.inverse)
+                .map(|(&bone, &inv)| bone * inv),
+        );
+        if self.enabled() {
+            for (i, &(start, n)) in self.ranges.iter().enumerate() {
+                if n == 0 {
+                    continue;
+                }
+                let segments = spline(arm, bones, i, n)?;
+                palette.extend(
+                    segments
+                        .iter()
+                        .zip(&self.inverse[start..])
+                        .map(|(&m, &inv)| m * inv),
+                );
+            }
+        }
+        Ok(palette)
+    }
+}

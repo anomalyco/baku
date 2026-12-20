@@ -89,6 +89,25 @@ modifier is included, with the modifier isolation described above.
 | 120-frame playback | Elapsed samples (ms) | Median | Peak RSS (KiB) |
 | --- | --- | ---: | ---: |
 | dev-77 | 77, 72, 92, 70, 63 | 72 ms | 385,708 |
-| Native GPU | 3.299, 3.756, 3.227, 3.847, 4.957 | 3.756 ms | 203,404 |
+| Native GPU | 2.583, 2.864, 2.525, 2.992, 4.230 | 2.864 ms | 203,456 |
 
-On this fixture the ratio of medians is 19.17× and peak RSS is 47.3% lower.
+On this fixture the ratio of medians is 25.14× and peak RSS is 47.3% lower.
+
+### Extra production motion check
+
+For a moving comparison as well as the original saved poses, copy each asset
+to the scratch directory first. Use `sign=1` for Ryan and `-1` for Luke.
+
+```sh
+cp "$src" "$out/input.blend"
+ba --session rig-motion session.open --path "$out/input.blend"
+ba --session rig-motion script.run --root "$out" --path "$scripts/motion.js" \
+  --params "{\"rig\":\"ryan_rig\",\"sign\":1,\"out\":\"$out/moving.blend\"}"
+ba --session rig-motion session.shutdown
+```
+
+Capture `moving.blend` in a fresh read-only session using the same procedure
+as above. This adds root translation, root rotation and neck rotation keys
+at frames 1, 23, 47, 83 and 120. Intermediate samples exercise Bezier
+interpolation and connected B-Bone handles. The maximum (vertex, bone)
+errors were `(5.17e-7, 8.34e-7)` for Ryan and `(4.78e-7, 1.073e-6)` for Luke.

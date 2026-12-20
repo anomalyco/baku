@@ -19,18 +19,12 @@ impl AnimatedRig {
             };
             let mesh = Mesh::new(engine, &skin.basis, topology, &[])?;
             let armature = Armature {
-                bones: vec![Mat4::IDENTITY; rig.pose().channels().len()],
+                bones: vec![Mat4::IDENTITY; rig.palette_rest().len()],
                 weights: skin.weights.clone(),
                 dual_quaternion: skin.dual_quaternion,
             };
             let mut program = armature.prepare_deform(engine, &mesh, &skin.deltas)?;
-            program.bind_rest(
-                rig.pose()
-                    .armature()
-                    .bones
-                    .iter()
-                    .map(|bone| Mat4::from_cols_array_2d(&bone.rest)),
-            );
+            program.bind_rest(rig.palette_rest().iter().copied());
             programs.push(program);
         }
         Ok(Self {
