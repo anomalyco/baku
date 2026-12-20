@@ -106,7 +106,7 @@ pub(super) fn decode(
         }
         "SolidifyModifierData"
             if v.int("mode") == 0
-                && flags & !(3 | 32) == 0
+                && flags & !(7 | 32) == 0
                 && v.string("defgrp_name").is_empty()
                 && v.int("mat_ofs") == 0
                 && v.int("mat_ofs_rim") == 0
@@ -125,7 +125,9 @@ pub(super) fn decode(
                 && v.int("mat") < 0
                 && v.int("miter_inner") == 0
                 && v.int("miter_outer") == 0
-                && v.int("flags") & !4 == 0
+                // DNA stores the harden bit in a signed short. It affects
+                // the generated loop normals, not the selected edges.
+                && (v.int("flags") as u16) & !(4 | (1 << 13) | (1 << 15)) == 0
                 && v.float("profile") == 0.5
                 && (1..=64).contains(&m.segments?) =>
         {

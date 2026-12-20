@@ -9,7 +9,10 @@
 //!
 //! Supported constraints are Copy Location, Copy Rotation, Copy Scale, Copy
 //! Transforms, Damped Track, Track To, Limit Location, Limit Rotation, Limit
-//! Scale and Child Of. IK is solved separately.
+//! Scale, Child Of and Transformation (kind 19). IK is solved separately.
+//!
+//! Transformation constraints need the raw `bTransformConstraint` fields via
+//! [`transform_constraint`]; the typed snapshot alone does not carry them.
 //!
 //! The standalone evaluator assumes no owner/target rotation order (auto and Child Of
 //! axes decompose as XYZ) and no object world matrix (the temporary
@@ -17,9 +20,13 @@
 //! factor and its write-back is not performed). Unknown constraints are
 //! reported as errors by [`apply`].
 
-use anyhow::{bail, ensure};
+use anyhow::{Context, bail, ensure};
 use ba_blend::pose::{Constraint, Pose};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
+
+#[path = "transform_constraint.rs"]
+pub mod transform_constraint;
+use transform_constraint::TransformConstraint;
 
 // eBConstraint_Types.
 const KIND_NULL: i32 = 0;
@@ -35,6 +42,7 @@ const KIND_COPY_SCALE: i32 = 10;
 const KIND_DAMPED_TRACK: i32 = 21;
 
 const KIND_COPY_TRANSFORMS: i32 = 23;
+const KIND_TRANSFORM: i32 = 19;
 
 // eBConstraint_Flags.
 const CONSTRAINT_DISABLE: i32 = 1 << 2;
@@ -187,6 +195,7 @@ pub(crate) fn evaluate(c: &Constraint, owner: Mat4, target: Option<Mat4>) -> any
         KIND_LIMIT_ROTATION => limit_rotation(c, owner),
         KIND_LIMIT_SCALE => limit_scale(c, owner),
         KIND_CHILD_OF => child_of(c, owner, target, Mat4::IDENTITY),
+        KIND_TRANSFORM => bail!("Transformation constraint requires decoded constraint data"),
         other => bail!("unsupported constraint kind {other}"),
     }
 }
@@ -503,6 +512,274 @@ fn limit_rotation(c: &Constraint, owner: Mat4) -> anyhow::Result<Mat4> {
         }
     }
     Ok(loc_eul_size_to_mat4(loc, &eul, size, order))
+}
+
+pub(crate) fn evaluate_bone(
+    c: &Constraint,
+    owner: Mat4,
+    target: Option<Mat4>,
+    transform: Option<&TransformConstraint>,
+    owner_rotation_order: i32,
+) -> anyhow::Result<Mat4> {
+    if c.kind == KIND_TRANSFORM {
+        let data = transform.context("missing decoded Transformation constraint data")?;
+        return transform_constraint(c, owner, target, data, owner_rotation_order);
+    }
+    evaluate(c, owner, target)
+}
+
+const TRANS_LOCATION: i32 = 0;
+const TRANS_ROTATION: i32 = 1;
+const TRANS_SCALE: i32 = 2;
+
+fn safe_asin(x: f32) -> f32 {
+    x.clamp(-1.0, 1.0).asin()
+}
+
+/// Blender's mat4_to_quat: normalize the rotation columns, make the matrix
+/// proper, then decompose to a canonical (w >= 0) unit quaternion.
+fn mat4_to_quat_blender(m: Mat4) -> [f32; 4] {
+    let a = mat3_array(mat3_of(m));
+    let mut cols = [Vec3::ZERO; 3];
+    for i in 0..3 {
+        let (norm, _) = normalize_v3(Vec3::from_array(a[i]));
+        cols[i] = norm;
+    }
+    let mut rot = Mat3::from_cols(cols[0], cols[1], cols[2]);
+    let det = rot.determinant();
+    if !det.is_finite() {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    if det < 0.0 {
+        rot = Mat3::from_cols(-rot.x_axis, -rot.y_axis, -rot.z_axis);
+    }
+    let q = Quat::from_mat3(&rot);
+    let q = if q.w < 0.0 { -q } else { q };
+    let len = q.length();
+    if len > 0.0 && len.is_finite() {
+        let q = q / len;
+        [q.w, q.x, q.y, q.z]
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
+    }
+}
+
+/// BKE_driver_target_matrix_to_rot_channels(..., channel = -1, angles = true)
+/// returning the three values placed at dvec (dbuf + 1).
+fn driver_rotation_channels(mat: Mat4, auto_order: i32, mode: i32) -> anyhow::Result<[f32; 3]> {
+    match mode {
+        0 => {
+            let order = rotation_order_auto(auto_order)?;
+            Ok(mat4_to_eul_ordered(mat, order))
+        }
+        1..=6 => Ok(mat3_to_eul_ordered(mat3_of(mat), mode)),
+        7 => {
+            let q = mat4_to_quat_blender(mat);
+            Ok([
+                2.0 * safe_asin(q[1]),
+                2.0 * safe_asin(q[2]),
+                2.0 * safe_asin(q[3]),
+            ])
+        }
+        8..=10 => {
+            let axis = (mode - 8) as usize;
+            let mut q = mat4_to_quat_blender(mat);
+            if q[0] < 0.0 {
+                for x in &mut q {
+                    *x = -*x;
+                }
+            }
+            let t = q[axis + 1].atan2(q[0]);
+            let (sin_t, cos_t) = t.sin_cos();
+            let mut twist_inv = [0.0f32; 4];
+            twist_inv[0] = cos_t;
+            twist_inv[axis + 1] = -sin_t;
+            let swing = Quat::from_xyzw(q[1], q[2], q[3], q[0])
+                * Quat::from_xyzw(twist_inv[1], twist_inv[2], twist_inv[3], twist_inv[0]);
+            let mut out = [
+                2.0 * safe_asin(swing.x),
+                2.0 * safe_asin(swing.y),
+                2.0 * safe_asin(swing.z),
+            ];
+            out[axis] = 2.0 * t;
+            Ok(out)
+        }
+        _ => bail!("invalid transform source rotation mode {mode}"),
+    }
+}
+
+fn transform_constraint(
+    _c: &Constraint,
+    owner: Mat4,
+    target: Option<Mat4>,
+    data: &TransformConstraint,
+    owner_rotation_order: i32,
+) -> anyhow::Result<Mat4> {
+    ensure!(
+        (TRANS_LOCATION..=TRANS_SCALE).contains(&data.from),
+        "invalid transform from {}",
+        data.from
+    );
+    ensure!(
+        (TRANS_LOCATION..=TRANS_SCALE).contains(&data.to),
+        "invalid transform to {}",
+        data.to
+    );
+    ensure!(
+        data.map.iter().all(|&axis| axis < 3),
+        "invalid transform axis map"
+    );
+    ensure!(
+        (0..=6).contains(&data.to_euler_order),
+        "invalid transform output euler order {}",
+        data.to_euler_order
+    );
+    ensure!(
+        (0..=1).contains(&data.mix_mode_loc),
+        "invalid transform location mix mode {}",
+        data.mix_mode_loc
+    );
+    ensure!(
+        (0..=3).contains(&data.mix_mode_rot),
+        "invalid transform rotation mix mode {}",
+        data.mix_mode_rot
+    );
+    ensure!(
+        (0..=1).contains(&data.mix_mode_scale),
+        "invalid transform scale mix mode {}",
+        data.mix_mode_scale
+    );
+    for ranges in [
+        data.from_min,
+        data.from_max,
+        data.to_min,
+        data.to_max,
+        data.from_min_rot,
+        data.from_max_rot,
+        data.to_min_rot,
+        data.to_max_rot,
+        data.from_min_scale,
+        data.from_max_scale,
+        data.to_min_scale,
+        data.to_max_scale,
+    ] {
+        ensure!(
+            ranges.iter().all(|v| v.is_finite()),
+            "non-finite transform constraint range"
+        );
+    }
+    let owner_order = rotation_order_auto(owner_rotation_order)?;
+    let Some(target) = checked_target(target)? else {
+        return Ok(owner);
+    };
+    let rot_order = if data.to == TRANS_ROTATION && data.to_euler_order != 0 {
+        rotation_order_auto(data.to_euler_order)?
+    } else {
+        owner_order
+    };
+
+    let (dvec, from_min, from_max) = match data.from {
+        TRANS_SCALE => {
+            let mut size = mat4_to_size(target);
+            if mat3_of(target).determinant() < 0.0 {
+                size = -size;
+            }
+            (size.to_array(), data.from_min_scale, data.from_max_scale)
+        }
+        TRANS_ROTATION => (
+            driver_rotation_channels(target, owner_order, data.from_rotation_mode)?,
+            data.from_min_rot,
+            data.from_max_rot,
+        ),
+        TRANS_LOCATION => (
+            target.w_axis.truncate().to_array(),
+            data.from_min,
+            data.from_max,
+        ),
+        _ => unreachable!(),
+    };
+
+    let (mut loc, mut rot, mut size) = mat4_to_loc_rot_size(owner);
+
+    let mut sval = [0.0f32; 3];
+    for i in 0..3 {
+        let min = from_min[i];
+        let max = from_max[i];
+        let value = if data.expo {
+            dvec[i]
+        } else if dvec[i] < min {
+            min
+        } else if dvec[i] > max {
+            max
+        } else {
+            dvec[i]
+        };
+        let diff = max - min;
+        sval[i] = if diff != 0.0 {
+            (value - min) / diff
+        } else {
+            0.0
+        };
+    }
+
+    match data.to {
+        TRANS_SCALE => {
+            let mut newsize = [0.0f32; 3];
+            for i in 0..3 {
+                let min = data.to_min_scale[i];
+                let max = data.to_max_scale[i];
+                newsize[i] = min + (sval[data.map[i]] * (max - min));
+            }
+            if data.mix_mode_scale == 1 {
+                size *= Vec3::from_array(newsize);
+            } else {
+                size = Vec3::from_array(newsize);
+            }
+        }
+        TRANS_ROTATION => {
+            let mut neweul = [0.0f32; 3];
+            for i in 0..3 {
+                let min = data.to_min_rot[i];
+                let max = data.to_max_rot[i];
+                neweul[i] = min + (sval[data.map[i]] * (max - min));
+            }
+            match data.mix_mode_rot {
+                1 => rot = eul_ordered_to_mat3(&neweul, rot_order),
+                2 => {
+                    let newrot = eul_ordered_to_mat3(&neweul, rot_order);
+                    rot = newrot * rot;
+                }
+                3 => {
+                    let newrot = eul_ordered_to_mat3(&neweul, rot_order);
+                    rot *= newrot;
+                }
+                0 => {
+                    let oldeul = mat3_to_eul_ordered(rot, rot_order);
+                    for i in 0..3 {
+                        neweul[i] += oldeul[i];
+                    }
+                    rot = eul_ordered_to_mat3(&neweul, rot_order);
+                }
+                _ => unreachable!(),
+            }
+        }
+        TRANS_LOCATION => {
+            let mut newloc = [0.0f32; 3];
+            for i in 0..3 {
+                let min = data.to_min[i];
+                let max = data.to_max[i];
+                newloc[i] = min + (sval[data.map[i]] * (max - min));
+            }
+            if data.mix_mode_loc == 1 {
+                loc = Vec3::from_array(newloc);
+            } else {
+                loc += Vec3::from_array(newloc);
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(loc_rot_size_to_mat4(loc, rot, size))
 }
 
 pub(crate) fn child_of(

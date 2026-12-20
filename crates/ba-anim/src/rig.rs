@@ -125,6 +125,7 @@ pub struct Skin {
     pub face_offsets: Vec<u32>,
     pub weights: Vec<Vec<(u32, f32)>>,
     pub dual_quaternion: bool,
+    pub mask: Option<crate::armature::ArmatureMask>,
     object: u64,
     keys: Option<ShapeKeys>,
     animation: Option<AnimData>,
@@ -165,12 +166,13 @@ impl Skin {
         let modifier = modifier.context("no matching armature modifier")?;
         let flags = modifier.int("deformflag");
         ensure!(flags & 1 != 0, "armature requires vertex groups");
-        ensure!(
-            modifier.string("defgrp_name").is_empty(),
-            "modifier group masks not supported"
-        );
         let data = resolve(object.follow("data").context("missing skinned mesh")?)?;
         let mesh = data.file().mesh(data.old())?;
+        let mask = crate::armature::modifier_mask(
+            &mesh,
+            modifier.string("defgrp_name"),
+            flags & i64::from(crate::armature::ARM_DEF_INVERT_VGROUP) != 0,
+        )?;
         let map: Vec<_> = mesh
             .vertex_groups
             .iter()
@@ -238,6 +240,7 @@ impl Skin {
             keys,
             animation,
             dual_quaternion: flags & 4 != 0,
+            mask,
         })
     }
 
@@ -402,6 +405,21 @@ impl Rig {
             .find(|a| a.old == data.old())
             .context("missing armature data")?;
         let mut source = ba_blend::pose::pose(owner)?.context("missing pose")?;
+        let decoded = crate::constraints::transform_constraint::decode_pose(owner, &source)?;
+        let mut transforms = Vec::with_capacity(decoded.len());
+        for (channel, row) in source.channels.iter_mut().zip(decoded) {
+            let mut out_row = Vec::with_capacity(row.len());
+            for (c, item) in channel.constraints.iter_mut().zip(row) {
+                if let Some(item) = item {
+                    c.target = item.target;
+                    c.subtarget = item.subtarget;
+                    out_row.push(Some(item.transform));
+                } else {
+                    out_row.push(None);
+                }
+            }
+            transforms.push(out_row);
+        }
         let mut required = vec![owner];
         let mut external = external::Sources::default();
         for channel in &mut source.channels {
@@ -428,7 +446,7 @@ impl Rig {
                 }
             }
         }
-        let pose = PosePlan::new(armature, id, &source)?;
+        let pose = PosePlan::new_with_transforms(armature, id, &source, &transforms)?;
         let mut skins = Vec::new();
         for &mesh in meshes {
             let obj = lookup(mesh)?;

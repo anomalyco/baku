@@ -15,6 +15,70 @@ use ba_blend::pose::{Constraint, Pose, PoseChannel};
 use ba_blend::rig::{Armature, Bone};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
+/// `ArmatureModifierData.deformflag` bits used by native skinning.
+pub const ARM_DEF_VGROUP: i32 = 1 << 0;
+pub const ARM_DEF_ENVELOPE: i32 = 1 << 1;
+pub const ARM_DEF_QUATERNION: i32 = 1 << 2;
+pub const ARM_DEF_INVERT_VGROUP: i32 = 1 << 4;
+
+/// Blender Armature modifier vertex-group mask.
+///
+/// `weights[i]` is the raw weight of vertex `i` in the selected vertex group
+/// (`0.0` when absent). `invert` selects `1 - weight` for
+/// `ARM_DEF_INVERT_VGROUP`. Blender scales the deformation delta by this
+/// influence, so masked-out vertices keep their shape-key-evaluated position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArmatureMask {
+    pub weights: Vec<f32>,
+    pub invert: bool,
+}
+
+impl ArmatureMask {
+    /// Effective per-vertex armature influence (Blender's `mask_weight`).
+    pub fn influence(&self, vertex: usize) -> f32 {
+        let raw = self.weights[vertex];
+        if self.invert { 1.0 - raw } else { raw }
+    }
+}
+
+/// Resolve `ArmatureModifierData.defgrp_name` against a saved mesh.
+///
+/// Missing or empty names are ignored by Blender (`BKE_defgroup_name_index`
+/// returns -1) and yield `Ok(None)`. Non-finite weights are rejected instead
+/// of silently falling back to unmasked deformation.
+pub fn modifier_mask(
+    mesh: &ba_blend::mesh::Mesh,
+    defgrp_name: &str,
+    invert: bool,
+) -> Result<Option<ArmatureMask>> {
+    if defgrp_name.is_empty() {
+        return Ok(None);
+    }
+    let Some(group) = mesh
+        .vertex_groups
+        .iter()
+        .position(|name| name == defgrp_name)
+    else {
+        return Ok(None);
+    };
+    let target = u32::try_from(group).map_err(|_| anyhow!("vertex group index overflow"))?;
+    let mut weights = Vec::with_capacity(mesh.positions.len());
+    for vertex in 0..mesh.positions.len() {
+        // BKE_defvert_find_index returns the first stored entry for the group.
+        let raw = mesh
+            .weights
+            .get(vertex)
+            .and_then(|entries| entries.iter().find(|&&(g, _)| g == target))
+            .map_or(0.0f32, |&(_, w)| w);
+        ensure!(
+            raw.is_finite(),
+            "vertex group mask weight at vertex {vertex} is not finite"
+        );
+        weights.push(raw);
+    }
+    Ok(Some(ArmatureMask { weights, invert }))
+}
+
 /// Read an Object's pose snapshot; delegates to `ba_blend::pose::pose`.
 pub fn pose(object: Value<'_>) -> Result<Option<Pose>> {
     ba_blend::pose::pose(object).map_err(anyhow::Error::from)

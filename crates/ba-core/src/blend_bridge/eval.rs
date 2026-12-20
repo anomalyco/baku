@@ -1,8 +1,12 @@
 //! Evaluate on the authored polygon cage. Triangulating first would turn
 //! every quad diagonal into a subdivision edge and split UV seams into cracks.
 //! Unsupported stacks keep the authored mesh, never a partial stack.
+#[path = "adjacent_geometry.rs"]
+mod adjacent_geometry;
 #[path = "boolean.rs"]
 mod boolean;
+#[path = "cap_geometry.rs"]
+pub(super) mod cap_geometry;
 #[path = "clouds.rs"]
 mod clouds;
 #[path = "deform.rs"]
@@ -11,16 +15,28 @@ mod deform;
 mod even_shell;
 #[path = "grid_bevel.rs"]
 mod grid_bevel;
+#[path = "lattice_geometry.rs"]
+mod lattice_geometry;
 #[path = "node_curve.rs"]
 mod node_curve;
 #[path = "nonmesh.rs"]
 pub(super) mod nonmesh;
+#[path = "particle_geometry.rs"]
+mod particle_geometry;
 #[path = "selective_bevel.rs"]
 mod selective_bevel;
+#[path = "shrinkwrap_geometry.rs"]
+mod shrinkwrap_geometry;
+#[path = "stack_geometry.rs"]
+mod stack_geometry;
 #[path = "subdivision.rs"]
 mod subdivision;
+#[path = "surface_geometry.rs"]
+pub(super) mod surface_geometry;
 #[path = "trihedral.rs"]
 mod trihedral;
+#[path = "weighted_geometry.rs"]
+mod weighted_geometry;
 
 use super::{corner_uv, geometry, modifiers};
 use anyhow::{Context, Result, ensure};
@@ -83,7 +99,9 @@ fn preflight(op: &Modifier, cage: &Cage, remaining: &mut usize) -> Result<()> {
             4usize.pow(s.levels)
         }
         Modifier::Displace(_) => 1,
-        Modifier::Armature(_) => anyhow::bail!("skinning must precede cage evaluation"),
+        Modifier::Armature(_) => {
+            anyhow::bail!("skinning must precede cage evaluation")
+        }
     };
     charge_factor(factor, cage, remaining)
 }
@@ -123,6 +141,7 @@ enum Step {
         even: bool,
         flip: bool,
     },
+    QualityShell(Solidify, bool, bool),
     Clouds(clouds::Clouds),
     Triangulate {
         min: usize,
@@ -294,6 +313,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 .collect::<Vec<_>>(),
         )?,
     )?;
+    let mut coarse = None;
     for (index, step) in stack.iter().enumerate() {
         match step {
             Step::Reflection(matrix, tolerance) => {
@@ -326,9 +346,11 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 );
                 continue;
             }
-            Step::Shell { op, even, flip } => {
+            Step::Shell { op, even, flip } | Step::QualityShell(op, even, flip) => {
                 charge_factor(6, &cage, remaining)?;
-                let next = if *even {
+                let next = if matches!(step, Step::QualityShell(..)) {
+                    even_shell::offset_shell(&engine, &cage, op, *flip, *even, true)?
+                } else if *even {
                     if *flip {
                         even_shell::apply_with_flip(&engine, &cage, op, true)?
                     } else {
@@ -375,6 +397,37 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     );
                     continue;
                 }
+                if let Modifier::Bevel(b) = op
+                    && b.mode == ba_geonodes_gpu::BevelMode::Edges
+                    && limit.is_some()
+                    && uv.is_empty()
+                    && (index == 0
+                        || (index == 1
+                            && matches!(
+                                &stack[0],
+                                Step::Shell { .. }
+                                    | Step::QualityShell(..)
+                                    | Step::Geometry(Modifier::Solidify(_), _)
+                            )))
+                    && let Some(next) = adjacent_geometry::apply(
+                        &engine,
+                        mesh,
+                        &cage,
+                        b.width,
+                        b.segments as usize,
+                        index == 1,
+                    )
+                {
+                    next.validate()?;
+                    cage = next;
+                    continue;
+                }
+                if let Modifier::Subsurf(s) = op
+                    && (2..=4).contains(&s.levels)
+                    && index + 1 == stack.len()
+                {
+                    coarse = Some((cage.clone(), s.levels));
+                }
                 let mut next = op.apply(&engine, &cage)?;
                 if let Modifier::Subsurf(s) = op
                     && s.levels > 0
@@ -401,7 +454,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
             }
         }
     }
-    Ok(Mesh {
+    let mut result = Mesh {
         positions: cage
             .positions
             .cpu()?
@@ -419,7 +472,11 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         sharp_face: cage.smooth.cpu()?.iter().map(|&s| s == 0).collect(),
         uvs: uv.into(),
         ..Mesh::default()
-    })
+    };
+    if let Some((base, levels)) = coarse {
+        subdivision::restore_level_order(mesh, &base, levels, &mut result);
+    }
+    Ok(result)
 }
 
 pub(super) fn lower(
@@ -430,19 +487,117 @@ pub(super) fn lower(
     skin: Option<Vec<[f32; 3]>>,
     remaining: &mut usize,
 ) -> Result<RenderMesh> {
+    // Fully disabled objects stay available as authored cages for
+    // round-tripping. They have no active viewport or render stack.
+    if object.hide_viewport && object.hide_render {
+        return geometry::lower(mesh, slots.to_vec());
+    }
     let mut active = object.modifiers.iter().filter(|m| m.show_render).peekable();
+    if let Some(&m) = active.peek()
+        && m.kind == "PARTICLE_SYSTEM"
+        && active.clone().count() == 1
+    {
+        return particle_geometry::lower(
+            file.get(m.old).context("missing particle modifier")?,
+            mesh,
+            slots,
+            remaining,
+        );
+    }
     let armature = active.peek().is_some_and(|m| m.kind == "ARMATURE");
     if armature {
         active.next();
     }
-    let mut replacement = None;
-    if !armature && let Some(m) = active.peek() {
-        if matches!(m.kind.as_str(), "EDGE_SPLIT" | "SIMPLE_DEFORM") {
+    // A skin changes positions, not polygon connectivity. Temporarily
+    // replace the position domain instead of cloning the entire cage for
+    // each skinned user. Always restore the authored streams on failure.
+    if armature {
+        let mut positions = skin.context("unresolved armature")?;
+        ensure!(
+            positions.len() == mesh.positions.len(),
+            "skin vertex count mismatch"
+        );
+        std::mem::swap(&mut mesh.positions, &mut positions);
+        let normals = std::mem::take(&mut mesh.normals);
+        let custom = mesh.custom_normals.take();
+        let result = run_stack(file, object, mesh, active, slots, remaining);
+        mesh.custom_normals = custom;
+        mesh.normals = normals;
+        mesh.positions = positions;
+        result
+    } else {
+        run_stack(file, object, mesh, active, slots, remaining)
+    }
+}
+
+// Flush polygon operations only when the next stage needs a full Mesh
+// domain. The original cage stays borrowed; a failed stage discards the
+// whole replacement rather than publishing a partially evaluated stack.
+fn run_stack<'a>(
+    file: &Blend<'_>,
+    object: &Object,
+    source: &Mesh,
+    active: impl Iterator<Item = &'a ba_blend::scene::ModifierSummary>,
+    slots: &[Id],
+    remaining: &mut usize,
+) -> Result<RenderMesh> {
+    let mut current: Option<Mesh> = None;
+    let mut stack = Vec::new();
+    for (index, m) in active.enumerate() {
+        ensure!(index < 32 && stack.len() < 32, "modifier stack limit");
+        if matches!(
+            m.kind.as_str(),
+            "EDGE_SPLIT" | "SIMPLE_DEFORM" | "LATTICE" | "WEIGHTED_NORMAL" | "SHRINKWRAP"
+        ) {
+            if !stack.is_empty() {
+                current = Some(evaluate(
+                    current.as_ref().unwrap_or(source),
+                    &stack,
+                    remaining,
+                )?);
+                stack.clear();
+            }
+            if matches!(m.kind.as_str(), "EDGE_SPLIT" | "WEIGHTED_NORMAL")
+                && let Some(generated) = current.as_mut()
+            {
+                let flags = file.get(m.old).context("missing edge split")?.int("flags");
+                ensure!(
+                    (m.kind == "EDGE_SPLIT" && flags & 4 == 0)
+                        || !source.sharp_edge.contains(&true)
+                        || !generated.sharp_edge.is_empty(),
+                    "missing generated sharp edges"
+                );
+                stack_geometry::edges(generated)?;
+            }
+            let mesh = current.as_ref().unwrap_or(source);
             charge(remaining, mesh.corner_verts.len().max(mesh.positions.len()))?;
-            replacement =
-                Some(deform::apply(file, m.old, mesh).context("unsupported deformation")?);
-            active.next();
-        } else if m.kind == "NODES" {
+            current = Some(
+                match m.kind.as_str() {
+                    "LATTICE" => lattice_geometry::apply(file, object, m.old, mesh),
+                    "SHRINKWRAP" => {
+                        shrinkwrap_geometry::apply(file, object, m.old, mesh, remaining)
+                    }
+                    "WEIGHTED_NORMAL" => {
+                        let mut output = current.take().unwrap_or_else(|| source.clone());
+                        weighted_geometry::apply(
+                            file.get(m.old).context("missing weighted normal")?,
+                            &mut output,
+                        )
+                        .map(|()| output)
+                    }
+                    _ => deform::apply(file, m.old, mesh),
+                }
+                .context("unsupported deformation")?,
+            );
+            continue;
+        }
+        if m.kind == "NODES" && index == 0 {
+            if let Some(generated) =
+                surface_geometry::evaluate(file, object, m.old, source, remaining)
+            {
+                current = Some(generated);
+                continue;
+            }
             let (mut generated, material) = node_curve::evaluate(file, m.old, remaining)
                 .context("unsupported geometry nodes")?;
             let slot = object
@@ -451,14 +606,10 @@ pub(super) fn lower(
                 .position(|s| s.material == material)
                 .context("missing generated material")?;
             generated.material_indices = vec![slot as i32; generated.face_count()];
-            replacement = Some(generated);
-            active.next();
+            current = Some(generated);
+            continue;
         }
-    }
-    let mesh = replacement.as_mut().unwrap_or(mesh);
-    let mut stack = Vec::new();
-    for m in active {
-        ensure!(stack.len() < 32, "modifier stack limit");
+        let mesh = current.as_ref().unwrap_or(source);
         if m.kind == "TRIANGULATE" {
             let v = file.get(m.old).context("missing triangulate")?;
             ensure!(v.int("flag") & 2 == 0, "keep custom normals");
@@ -505,6 +656,14 @@ pub(super) fn lower(
                 }
             }
         } else if let Modifier::Solidify(ref shell) = op
+            && raw.int("flag") & 4 != 0
+        {
+            stack.push(Step::QualityShell(
+                shell.clone(),
+                raw.int("flag") & 2 != 0,
+                raw.int("flag") & 32 != 0,
+            ));
+        } else if let Modifier::Solidify(ref shell) = op
             && raw.int("flag") & (2 | 32) != 0
         {
             stack.push(Step::Shell {
@@ -515,36 +674,55 @@ pub(super) fn lower(
         } else {
             let angle = (m.kind == "BEVEL" && raw.int("lim_flags") & 8 != 0)
                 .then(|| raw.float("bevel_angle"));
+            if let Modifier::Bevel(bevel) = &op
+                && raw.int("flags") & (1 << 15) != 0
+            {
+                ensure!(
+                    stack.is_empty() && bevel.mode == ba_geonodes_gpu::BevelMode::Edges,
+                    "unsupported hardened bevel stack"
+                );
+                let segments = bevel.segments as usize;
+                let mut output = evaluate(mesh, &[Step::Geometry(op, angle)], remaining)?;
+                stack_geometry::harden(mesh, &mut output, segments)?;
+                current = Some(output);
+                continue;
+            }
             stack.push(Step::Geometry(op, angle));
         }
     }
-    // A skin changes positions, not polygon connectivity. Temporarily
-    // replace the position domain instead of cloning the entire cage for
-    // each skinned user. Always restore the authored streams on failure.
-    if armature {
-        let mut positions = skin.context("unresolved armature")?;
+    if stack.is_empty()
+        && let Some(mesh) = current
+    {
+        // Each mesh-domain operation already reserved this stream. Recheck
+        // its size without charging the shared scene budget a second time.
         ensure!(
-            positions.len() == mesh.positions.len(),
-            "skin vertex count mismatch"
+            mesh.corner_verts.len().max(mesh.positions.len()) <= MAX_CORNERS,
+            "modifier expansion limit"
         );
-        std::mem::swap(&mut mesh.positions, &mut positions);
-        let normals = std::mem::take(&mut mesh.normals);
-        let custom = mesh.custom_normals.take();
-        let result = finish(mesh, &stack, slots, remaining);
-        mesh.custom_normals = custom;
-        mesh.normals = normals;
-        mesh.positions = positions;
-        result
-    } else {
-        finish(mesh, &stack, slots, remaining)
+        return lower_cage(&mesh, slots);
     }
+    finish(current.as_ref().unwrap_or(source), &stack, slots, remaining)
+}
+
+fn lower_cage(mesh: &Mesh, slots: &[Id]) -> Result<RenderMesh> {
+    let mut output = geometry::lower(mesh, slots.to_vec())?;
+    cap_geometry::flat_caps(mesh, &mut output);
+    Ok(output)
 }
 
 fn finish(mesh: &Mesh, stack: &[Step], slots: &[Id], remaining: &mut usize) -> Result<RenderMesh> {
     if stack.is_empty() {
         charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
-        return geometry::lower(mesh, slots.to_vec());
+        return lower_cage(mesh, slots);
     }
+    let mut final_mesh = evaluate(mesh, stack, remaining)?;
+    if matches!(stack.last(), Some(Step::Geometry(Modifier::Bevel(_), _))) {
+        cap_geometry::split(&mut final_mesh);
+    }
+    geometry::lower(&final_mesh, slots.to_vec())
+}
+
+fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
     ensure!(!mesh.corner_verts.is_empty(), "empty modifier cage");
     if let [Step::Geometry(Modifier::Bevel(bevel), Some(angle))] = stack
         && bevel.mode == ba_geonodes_gpu::BevelMode::Edges
@@ -553,7 +731,7 @@ fn finish(mesh: &Mesh, stack: &[Step], slots: &[Id], remaining: &mut usize) -> R
         && let Some(grid) = grid_bevel::apply(mesh, bevel.width, bevel.segments as usize, *angle)
     {
         charge(remaining, mesh.corner_verts.len() * 16)?;
-        return geometry::lower(&grid, slots.to_vec());
+        return Ok(grid);
     }
     let mut evaluated = polygon_mesh(mesh, stack, remaining)?;
     if let [Step::Geometry(Modifier::Subsurf(s), _)] = stack
@@ -561,7 +739,7 @@ fn finish(mesh: &Mesh, stack: &[Step], slots: &[Id], remaining: &mut usize) -> R
     {
         subdivision::restore_order(mesh, &mut evaluated);
     }
-    geometry::lower(&evaluated, slots.to_vec())
+    Ok(evaluated)
 }
 
 #[cfg(test)]
@@ -727,3 +905,7 @@ mod tests {
 #[cfg(all(test, feature = "standalone-mbt"))]
 #[path = "../../../../tear/tests/pbt_parity_track5a.rs"]
 mod pbt_parity_track5a;
+
+#[cfg(all(test, feature = "standalone-mbt"))]
+#[path = "../../../../tear/tests/pbt_parity_track6a.rs"]
+mod pbt_parity_track6a;

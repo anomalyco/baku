@@ -9,6 +9,7 @@
 @group(0) @binding(5) var<storage, read> skin_weights: array<f32>;
 @group(0) @binding(6) var<storage, read> skin_counts: array<u32>;
 @group(0) @binding(7) var<storage, read_write> out_positions: array<vec4<f32>>;
+const MASKED: bool = __MASKED__;
 
 const VERTEX_COUNT: u32 = __VERTEX_COUNT__u;
 const SHAPE_COUNT: u32 = __SHAPE_COUNT__u;
@@ -42,9 +43,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var key = 0u; key < SHAPE_COUNT; key = key + 1u) {
         p += shape_deltas[key * VERTEX_COUNT + i].xyz * shape_coefficients[key];
     }
+    let rest_p = p;
 
     let cnt = min(skin_counts[i], STRIDE);
-    if (cnt > 0u) {
+    var armature_weight = 1.0;
+    if MASKED { armature_weight = shape_deltas[SHAPE_COUNT * VERTEX_COUNT + i].w; }
+    if (cnt > 0u && armature_weight != 0.0) {
         var lbs_p = vec3<f32>(0.0, 0.0, 0.0);
         var dq_real = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         var dq_dual = vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -85,6 +89,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             p = lbs_p;
         }
+        if (armature_weight != 1.0) { p = rest_p + (p - rest_p) * armature_weight; }
     }
 
     out_positions[i] = vec4<f32>(p, 1.0);

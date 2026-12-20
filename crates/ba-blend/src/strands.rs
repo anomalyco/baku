@@ -19,6 +19,8 @@
 //! returns a Mesh with `old == 0` and an empty name; the caller supplies
 //! identity.
 
+mod particles;
+pub use particles::particle_paths;
 use crate::mesh::Mesh;
 use crate::{Blend, Endian, Value};
 use std::collections::HashMap;

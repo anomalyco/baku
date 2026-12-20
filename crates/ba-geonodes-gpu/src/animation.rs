@@ -23,7 +23,8 @@ impl AnimatedRig {
                 weights: skin.weights.clone(),
                 dual_quaternion: skin.dual_quaternion,
             };
-            let mut program = armature.prepare_deform(engine, &mesh, &skin.deltas)?;
+            let mut program =
+                armature.prepare_deform_masked(engine, &mesh, &skin.deltas, skin.mask.as_ref())?;
             program.bind_rest(rig.palette_rest().iter().copied());
             programs.push(program);
         }

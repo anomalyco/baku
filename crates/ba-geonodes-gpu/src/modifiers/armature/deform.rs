@@ -1,5 +1,6 @@
 use super::{Armature, qconj, qmul, qrot, quat_from_mat, validate_bones};
 use crate::{Buf, Engine, Mat4, Mesh, Program, Result, Vec3, Vec4, anyhow, check_size, ensure};
+use ba_anim::armature::ArmatureMask;
 
 const DEFORM_WGSL: &str = include_str!("deform.wgsl");
 
@@ -10,6 +11,7 @@ struct CpuProgram {
     indices: Vec<u32>,
     weights: Vec<f32>,
     counts: Vec<u32>,
+    mask: Vec<f32>,
     stride: usize,
 }
 
@@ -72,6 +74,16 @@ impl Armature {
         mesh: &Mesh,
         deltas: &[Vec<Vec3>],
     ) -> Result<DeformProgram> {
+        self.prepare_deform_masked(e, mesh, deltas, None)
+    }
+
+    pub(crate) fn prepare_deform_masked(
+        &self,
+        e: &Engine,
+        mesh: &Mesh,
+        deltas: &[Vec<Vec3>],
+        mask: Option<&ArmatureMask>,
+    ) -> Result<DeformProgram> {
         ensure!(!e.is_recording(), "cannot nest prepared deformation graphs");
         mesh.validate()?;
         let vertex_count = mesh.vertex_count();
@@ -109,11 +121,34 @@ impl Armature {
 
         let mesh = mesh.resident(e)?;
         let weights = self.prepare_weights(e, vertex_count)?;
+        let mask = if let Some(mask) = mask {
+            ensure!(
+                mask.weights.len() == vertex_count && mask.weights.iter().all(|v| v.is_finite()),
+                "invalid armature mask"
+            );
+            (0..vertex_count)
+                .map(|i| mask.influence(i))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let required_bones = weights.required_bones;
         let bone_count = self.bones.len();
         validate_bones(&self.bones, required_bones)?;
 
         let backend = if e.is_gpu() {
+            // Use the otherwise unused W of a synthetic final delta for
+            // the mask. Keep the fused kernel within eight storage buffers
+            // and retain the unmasked program's original allocation size.
+            let masked = !mask.is_empty();
+            if masked {
+                check_size(
+                    total
+                        .checked_add(vertex_count)
+                        .ok_or_else(|| anyhow!("mask buffer overflow"))?,
+                )?;
+                flat_deltas.extend(mask.iter().map(|&w| Vec4::new(0., 0., 0., w)));
+            }
             let deltas_buf = e.upload::<Vec4>(&flat_deltas)?;
             let coefficients = e.upload::<f32>(&vec![0.0f32; shape_count])?;
             let bones = e.alloc::<Mat4>(bone_count + if self.dual_quaternion { 2 } else { 0 })?;
@@ -123,6 +158,7 @@ impl Armature {
                 weights.stride,
                 self.dual_quaternion,
             );
+            let shader = shader.replace("__MASKED__", if masked { "true" } else { "false" });
             let program = e.prepare(|recorder| {
                 let out_positions = recorder.alloc::<Vec4>(vertex_count)?;
                 let bindings: [&dyn crate::Binding; 8] = [
@@ -155,6 +191,7 @@ impl Armature {
                 indices,
                 weights: flat_weights,
                 counts,
+                mask,
                 stride: weights.stride,
             }))
         };
@@ -306,14 +343,21 @@ impl CpuProgram {
     ) -> Result<Mesh> {
         let n = self.basis.len();
         let stride = self.stride;
+        ensure!(
+            self.mask.is_empty() || self.mask.len() == n,
+            "armature: prepared mask length {} does not match vertex count {n}",
+            self.mask.len()
+        );
         let mut out_positions = Vec::with_capacity(n);
         for i in 0..n {
             let mut p = self.basis[i].truncate();
             for (key, &coefficient) in coefficients.iter().enumerate() {
                 p += self.deltas[key * n + i].truncate() * coefficient;
             }
+            let rest_p = p;
             let cnt = (self.counts[i] as usize).min(stride);
-            if cnt > 0 {
+            let armature_weight = self.mask.get(i).copied().unwrap_or(1.);
+            if cnt > 0 && armature_weight != 0.0 {
                 let base = i * stride;
                 let mut lbs_p = Vec3::ZERO;
                 let mut dq_real = Vec4::ZERO;
@@ -361,6 +405,9 @@ impl CpuProgram {
                     p = bones[bones.len() - 1].transform_point3(p);
                 } else {
                     p = lbs_p;
+                }
+                if armature_weight != 1. {
+                    p = rest_p + (p - rest_p) * armature_weight;
                 }
             }
             out_positions.push(Vec4::new(p.x, p.y, p.z, 1.0));
@@ -465,6 +512,46 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn masked_skin_blends_from_the_shaped_rest_position() -> Result<()> {
+        let weights = [0., 0.25, 0.75, 1.];
+        for engine in [Engine::cpu(), Engine::auto()] {
+            let mesh = quad_mesh(&engine)?;
+            let basis = engine.download(&mesh.positions)?;
+            for invert in [false, true] {
+                let mask = ArmatureMask {
+                    weights: weights.to_vec(),
+                    invert,
+                };
+                for dual_quaternion in [false, true] {
+                    let skin = Armature {
+                        bones: vec![Mat4::IDENTITY],
+                        weights: vec![vec![(0, 1.)]; 4],
+                        dual_quaternion,
+                    };
+                    let mut program = skin.prepare_deform_masked(
+                        &engine,
+                        &mesh,
+                        &[vec![Vec3::Z; 4]],
+                        Some(&mask),
+                    )?;
+                    let transform =
+                        Mat4::from_translation(Vec3::new(2., 1., 0.)) * Mat4::from_rotation_y(0.4);
+                    let result = program.run(&engine, &[transform], &[0.75])?;
+                    for (i, got) in engine.download(&result.positions)?.iter().enumerate() {
+                        let shaped = basis[i].truncate() + 0.75 * Vec3::Z;
+                        let influence = if invert { 1. - weights[i] } else { weights[i] };
+                        let expected = shaped.lerp(transform.transform_point3(shaped), influence);
+                        assert!(
+                            expected.abs_diff_eq(got.truncate(), 1e-5),
+                            "{i}: {got:?} vs {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn shape_keys_and_recomputed_normals_match_geometry() -> Result<()> {
         let cpu = Engine::cpu();

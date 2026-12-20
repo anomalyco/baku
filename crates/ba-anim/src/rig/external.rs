@@ -41,6 +41,7 @@ impl Sources {
                     | pose::COPY_ROTATION
                     | pose::COPY_SCALE
                     | pose::COPY_TRANSFORMS
+                    | crate::constraints::transform_constraint::KIND
             ) && matches!(c.target_space, 0..=2),
             "unsupported external bone target"
         );

@@ -82,6 +82,46 @@ fn vertex_normals(points: &[Vec3], topology: &Topology, face_normals: &[Vec3]) -
     normals
 }
 
+// Blender's high quality solidify normal sums edge bisectors weighted
+// by the fold angle. Coplanar interior edges contribute nothing; an
+// open edge contributes its sole face normal. Preserve edge encounter
+// order so that cancellation does not depend on the hash seed.
+fn quality_normals(topo: &Topology, faces: &[Vec3], normals: &mut [Vec3]) {
+    use std::collections::HashMap;
+    let mut indices = HashMap::new();
+    let mut edges = Vec::new();
+    for (face, &normal) in topo.faces().zip(faces) {
+        for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+            let key = (a.min(b), a.max(b));
+            let index = *indices.entry(key).or_insert_with(|| {
+                edges.push((key, Vec3::ZERO, 0usize));
+                edges.len() - 1
+            });
+            let (_, sum, count) = &mut edges[index];
+            *sum += normal;
+            *count += 1;
+        }
+    }
+    let mut weighted = vec![Vec3::ZERO; normals.len()];
+    for ((a, b), sum, count) in edges {
+        let value = match count {
+            1 => sum,
+            2 => {
+                normalize(sum)
+                    * (2. * std::f32::consts::FRAC_2_PI * (0.5 * sum.length()).min(1.).acos())
+            }
+            _ => continue,
+        };
+        weighted[a as usize] += value;
+        weighted[b as usize] += value;
+    }
+    for (normal, sum) in normals.iter_mut().zip(weighted) {
+        if let Some(n) = sum.try_normalize() {
+            *normal = n;
+        }
+    }
+}
+
 fn shell_distance(a: Vec3, b: Vec3) -> f32 {
     let angle_cos = a.dot(b).abs();
     if angle_cos < SMALL_NUMBER {
@@ -100,6 +140,17 @@ pub(super) fn apply_with_flip(
     cage: &Mesh,
     op: &Solidify,
     flip: bool,
+) -> Result<Mesh> {
+    offset_shell(engine, cage, op, flip, true, false)
+}
+
+pub(super) fn offset_shell(
+    engine: &Engine,
+    cage: &Mesh,
+    op: &Solidify,
+    flip: bool,
+    even: bool,
+    quality: bool,
 ) -> Result<Mesh> {
     let base = if flip {
         op.apply_flipped(engine, cage)?
@@ -130,39 +181,47 @@ pub(super) fn apply_with_flip(
         .faces()
         .map(|face| newell_normal(&points, face))
         .collect();
-    let vert_normals = vertex_normals(&points, topology, &face_normals);
-
-    let mut vert_angles = vec![0f32; v];
-    let mut vert_accum = vec![0f32; v];
-    for (face_index, face) in topology.faces().enumerate() {
-        let face_normal = face_normals[face_index];
-        let len = face.len();
-        ensure!(len >= 3, "invalid solidify face");
-        let mut i_curr = len - 1;
-        let mut i_next = 0usize;
-        let mut nor_prev =
-            normalize(points[face[i_curr - 1] as usize] - points[face[i_curr] as usize]);
-        while i_next < len {
-            let nor_next = normalize(points[face[i_curr] as usize] - points[face[i_next] as usize]);
-            let angle = angle_normalized(nor_prev, nor_next).max(f32::EPSILON);
-            let vidx = face[i_curr] as usize;
-            vert_accum[vidx] += angle;
-            vert_angles[vidx] += shell_distance(vert_normals[vidx], face_normal) * angle;
-            nor_prev = nor_next;
-            i_curr = i_next;
-            i_next += 1;
-        }
+    let mut vert_normals = vertex_normals(&points, topology, &face_normals);
+    if quality {
+        quality_normals(topology, &face_normals, &mut vert_normals);
     }
 
-    let scales: Vec<f32> = (0..v)
-        .map(|i| {
-            if vert_accum[i] != 0.0 {
-                vert_angles[i] / vert_accum[i]
-            } else {
-                0.0
+    let scales = if !even {
+        vec![1.; v]
+    } else {
+        let mut vert_angles = vec![0f32; v];
+        let mut vert_accum = vec![0f32; v];
+        for (face_index, face) in topology.faces().enumerate() {
+            let face_normal = face_normals[face_index];
+            let len = face.len();
+            ensure!(len >= 3, "invalid solidify face");
+            let mut i_curr = len - 1;
+            let mut i_next = 0usize;
+            let mut nor_prev =
+                normalize(points[face[i_curr - 1] as usize] - points[face[i_curr] as usize]);
+            while i_next < len {
+                let nor_next =
+                    normalize(points[face[i_curr] as usize] - points[face[i_next] as usize]);
+                let angle = angle_normalized(nor_prev, nor_next).max(f32::EPSILON);
+                let vidx = face[i_curr] as usize;
+                vert_accum[vidx] += angle;
+                vert_angles[vidx] += shell_distance(vert_normals[vidx], face_normal) * angle;
+                nor_prev = nor_next;
+                i_curr = i_next;
+                i_next += 1;
             }
-        })
-        .collect();
+        }
+
+        (0..v)
+            .map(|i| {
+                if vert_accum[i] != 0.0 {
+                    vert_angles[i] / vert_accum[i]
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
     let (high, low) = if ofs_new >= ofs_orig {
         (ofs_new, ofs_orig)
     } else {

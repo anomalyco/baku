@@ -1156,3 +1156,15 @@ exercise private lowering without a Blender runtime or public test hooks.
 | P-PC-19 | Vary spectral constants and all four sky models. Check finite colors, the procedural environment record, mix/background links, both environment projections, and rejection of non-finite sky fields and invalid enum labels. |
 | P-PC-20 | Patch SDNA view, look, exposure and gamma. Verify exact BSG1 values and texture labels for color space, alpha association, extension and interpolation. |
 | P-PC-21 | Check normalized and unnormalized point, spot, sun and four area shapes under reflected nonuniform scale, mesh emission strength through BSG1, and start/center/end shutter duration and zero containment. |
+
+Run `cargo test --release --locked -p ba-core --lib pbt_parity_track6a`.
+Each property runs 1,024 randomized trials against the evaluated bridge and
+saved fixtures, without a Blender runtime.
+
+| Property | Oracle |
+|---|---|
+| P-PC-22 | Vary array count/offset, mirror reflection, rimmed shell thickness/offset/flip and bevel width/segments, including concave solidified sheets. Require finite meshes, paired directed manifold edges, closed signed volumes matching the stack oracle, analytic bounds and deterministic reruns. |
+| P-PC-23 | Vary saved frame/subframe, Lift shape weight, location limit, B-Bone segments/ease and random two-bone IK chains. Check palette endpoints and monotonic ring order, shape coefficients, skinned and bone-parented transforms, and law-of-cosines/pole-plane IK. |
+| P-PC-24 | Vary collection instance offsets, instance/local locations and signed nonuniform scales. Check independent row-vector composition, stable instance paths and matrices, and deterministic lowered mesh and transform results. |
+| P-PC-25 | Vary stored parent particle taper and hair-curve radii, legacy curve bevel, packed-font size/extrusion and metaball radius on saved fixtures. Require finite bounded positions and normals, exact strand radius/tangent rings, curve bounds, extruded text extents and metaball field bounds. |
+| P-PC-26 | Vary scene transforms, signed scale, geometry and Principled material. Independently decode the exported GLB for node/mesh/material counts, index accessor counts, world POSITION bounds, oriented triangle consumption and material binding. |

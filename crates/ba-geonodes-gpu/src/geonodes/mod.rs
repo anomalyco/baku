@@ -1,7 +1,9 @@
 //! Typed geometry DAG. Node ids index the node array; forward references are
 //! legal. Compilation validates all links before allocating device resources.
 mod density;
+mod face_points;
 pub use density::*;
+pub use face_points::{FacePoint, face_points};
 mod field;
 mod instances;
 mod primitives;

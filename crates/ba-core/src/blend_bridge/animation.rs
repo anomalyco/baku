@@ -1,5 +1,7 @@
 //! Sample action slots at the saved frame before constraint targets, camera
 //! focus and instance transforms are resolved. Keep the SDNA sidecar authored.
+#[path = "layer_geometry.rs"]
+mod layer_geometry;
 use ba_anim::{action, armature::Transform, binding};
 use ba_blend::{Blend, Value, scene::Object};
 use glam::{Mat4, Quat, Vec3};
@@ -79,6 +81,8 @@ fn local(raw: Value<'_>, o: &Object, values: &action::Values) -> Option<Mat4> {
 pub(super) fn sample(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> Influences {
     let influences = sample_actions(file, objects, frame);
     super::eval::nonmesh::prepare(file, objects);
+    super::eval::surface_geometry::bind(file, objects);
+    layer_geometry::apply(file, objects);
     influences
 }
 

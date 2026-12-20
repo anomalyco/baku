@@ -21,85 +21,238 @@ pub(super) fn apply(
     sampled: &animation::Influences,
     id: impl Fn(u64) -> Id,
 ) {
-    let mut parents = HashSet::new();
-    let mut owners = Vec::new();
+    let mut parent_of = HashMap::new();
+    let mut targets = HashMap::new();
+    let mut active = HashSet::new();
     for object in blend.ids("OB") {
+        let old = object.old();
         let parent = object.ptr("parent");
         if parent != 0 {
-            parents.insert(parent);
+            parent_of.insert(old, parent);
         }
+        if object.ptr("constraints.first") != 0
+            && let Some(list) = constraint_targets(object)
+        {
+            targets.insert(old, list);
+        }
+        if scene
+            .entities
+            .get(&id(old))
+            .is_some_and(|e| e.geometry != [0; 16])
+        {
+            active.insert(old);
+        }
+    }
+    // Pull in parents and constraint targets so they are evaluated before
+    // their dependents, including constrained helpers above render meshes.
+    let mut stack: Vec<u64> = active.iter().copied().collect();
+    while let Some(old) = stack.pop() {
+        if let Some(&parent) = parent_of.get(&old)
+            && scene.entities.contains_key(&id(parent))
+            && active.insert(parent)
+        {
+            stack.push(parent);
+        }
+        if let Some(list) = targets.get(&old) {
+            for &target in list {
+                if target != 0 && scene.entities.contains_key(&id(target)) && active.insert(target)
+                {
+                    stack.push(target);
+                }
+            }
+        }
+    }
+    let initial: HashMap<u64, Mat4> = active
+        .iter()
+        .filter_map(|&old| {
+            scene
+                .entities
+                .get(&id(old))
+                .map(|entity| (old, matrix(entity.transform)))
+        })
+        .collect();
+    let mut needs = HashMap::<u64, Vec<u64>>::new();
+    for &old in &active {
+        let mut dependencies = Vec::new();
+        if let Some(&parent) = parent_of.get(&old)
+            && parent != 0
+            && active.contains(&parent)
+        {
+            dependencies.push(parent);
+        }
+        if let Some(list) = targets.get(&old) {
+            dependencies.extend(
+                list.iter()
+                    .copied()
+                    .filter(|target| *target != 0 && active.contains(target)),
+            );
+        }
+        needs.insert(old, dependencies);
+    }
+    let mut dependents = HashMap::<u64, Vec<u64>>::new();
+    let mut indegree = HashMap::<u64, usize>::new();
+    for &old in &active {
+        let mut unique = HashSet::new();
+        let mut count = 0;
+        for &dependency in needs.get(&old).map(Vec::as_slice).unwrap_or(&[]) {
+            if unique.insert(dependency) {
+                count += 1;
+                dependents.entry(dependency).or_default().push(old);
+            }
+        }
+        indegree.insert(old, count);
+    }
+    let mut order = Vec::with_capacity(active.len());
+    let mut ready: Vec<u64> = active
+        .iter()
+        .copied()
+        .filter(|old| indegree.get(old) == Some(&0))
+        .collect();
+    while let Some(old) = ready.pop() {
+        order.push(old);
+        if let Some(next) = dependents.get(&old) {
+            for &child in next {
+                if let Some(remaining) = indegree.get_mut(&child) {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        ready.push(child);
+                    }
+                }
+            }
+        }
+    }
+    // Nodes left with remaining dependencies form parent, bone-parent or
+    // constraint cycles. Leave their saved transforms untouched.
+    let mut valid = HashMap::<u64, bool>::new();
+    let empty = HashMap::new();
+    for old in order {
+        let Some(object) = blend.get(old) else {
+            continue;
+        };
+        let Some(&original) = initial.get(&old) else {
+            continue;
+        };
+        let key = id(old);
+        let parent = parent_of.get(&old).copied().unwrap_or(0);
         let bone_parented = parent != 0
             && object.int("partype") & 15 == 7
             && !object.string("parsubstr").is_empty();
-        if (object.ptr("constraints.first") != 0 || bone_parented)
-            && (parent == 0 || bone_parented)
-            && scene
-                .entities
-                .get(&id(object.old()))
-                .is_some_and(|e| e.geometry != [0; 16])
-        {
-            owners.push(object);
-        }
-    }
-    let empty = HashMap::new();
-    for object in owners {
-        if parents.contains(&object.old()) {
-            continue;
-        }
-        let key = id(object.old());
-        let initial = matrix(scene.entities[&key].transform);
-        let parent = object.ptr("parent");
-        let initial = if parent == 0 {
-            initial
-        } else {
+        let parent_old = (parent != 0 && active.contains(&parent))
+            .then(|| initial.get(&parent).copied())
+            .flatten();
+        let parent_now = (parent != 0 && active.contains(&parent))
+            .then(|| {
+                scene
+                    .entities
+                    .get(&id(parent))
+                    .map(|entity| matrix(entity.transform))
+            })
+            .flatten();
+        let shift = match (parent_old, parent_now) {
+            (Some(before), Some(now)) if now != before => {
+                if before.determinant().abs() > 1e-20 {
+                    Some(now * before.inverse())
+                } else {
+                    valid.insert(old, false);
+                    continue;
+                }
+            }
+            _ => None,
+        };
+        let mut pose = original;
+        if bone_parented {
+            let Some(before) = parent_old else {
+                valid.insert(old, false);
+                continue;
+            };
+            if before.determinant() == 0. {
+                valid.insert(old, false);
+                continue;
+            }
             let Some(rig) = rigs.get(&parent) else {
+                valid.insert(old, false);
                 continue;
             };
             let Some((bone, length)) = rig.bones.get(object.string("parsubstr")) else {
+                valid.insert(old, false);
                 continue;
             };
-            let Some(parent_entity) = scene.entities.get(&id(parent)) else {
-                continue;
-            };
-            let authored = matrix(parent_entity.transform);
-            if authored.determinant() == 0. {
-                continue;
+            pose = bone_parented_initial(rig.world, *bone, *length, before.inverse(), original);
+            if let Some(shift) = shift {
+                pose = shift * pose;
             }
-            bone_parented_initial(rig.world, *bone, *length, authored.inverse(), initial)
-        };
-        let Ok(constraints) = ba_blend::pose::constraints(object) else {
-            continue;
-        };
-        let raw: Vec<_> = object.list("constraints").collect();
-        if raw.len() != constraints.len() {
-            continue;
+        } else if let Some(shift) = shift {
+            pose = shift * original;
         }
-        let influences = sampled.get(&object.old()).unwrap_or(&empty);
-        let resolve = |c: &Constraint, raw: Value<'_>| {
-            if c.kind == KIND_DIST_LIMIT {
-                let data = raw.follow("data")?;
-                resolve_target(
-                    blend,
-                    scene,
-                    rigs,
-                    &id,
-                    data.ptr("tar"),
-                    data.string("subtarget"),
-                    c.head_tail,
-                )
-            } else {
-                resolve_target(blend, scene, rigs, &id, c.target, &c.subtarget, c.head_tail)
+        let parent_valid = parent == 0
+            || (active.contains(&parent) && valid.get(&parent).copied().unwrap_or(false));
+        let mut ok = true;
+        if object.ptr("constraints.first") != 0 {
+            match ba_blend::pose::constraints(object) {
+                Err(_) => ok = false,
+                Ok(constraints) => {
+                    let raw: Vec<_> = object.list("constraints").collect();
+                    if raw.len() != constraints.len() {
+                        ok = false;
+                    } else {
+                        let influences = sampled.get(&old).unwrap_or(&empty);
+                        let resolve = |c: &Constraint, raw: Value<'_>| {
+                            let (target, subtarget, head_tail) = if c.kind == KIND_DIST_LIMIT {
+                                let data = raw.follow("data")?;
+                                (data.ptr("tar"), data.string("subtarget"), c.head_tail)
+                            } else {
+                                (c.target, c.subtarget.as_str(), c.head_tail)
+                            };
+                            resolve_target(
+                                scene,
+                                rigs,
+                                &id,
+                                &initial,
+                                &valid,
+                                (target, subtarget, head_tail),
+                            )
+                        };
+                        match evaluate(&constraints, &raw, influences, pose, resolve) {
+                            Some(solved) if solved.is_finite() && solved.determinant() != 0. => {
+                                pose = solved;
+                            }
+                            _ => ok = false,
+                        }
+                    }
+                }
             }
-        };
-        if let Some(pose) = evaluate(&constraints, &raw, influences, initial, resolve)
-            && pose.is_finite()
-            && pose.determinant() != 0.
-        {
+        }
+        if pose != original && pose.is_finite() && pose.determinant() != 0. {
             let cols = pose.to_cols_array_2d();
             scene.entities.get_mut(&key).unwrap().transform =
                 std::array::from_fn(|i| cols[i % 4][i / 4]);
         }
+        valid.insert(
+            old,
+            ok && parent_valid && pose.is_finite() && pose.determinant() != 0.,
+        );
     }
+}
+
+fn constraint_targets(object: Value<'_>) -> Option<Vec<u64>> {
+    let constraints = ba_blend::pose::constraints(object).ok()?;
+    let raw: Vec<_> = object.list("constraints").collect();
+    if raw.len() != constraints.len() {
+        return None;
+    }
+    Some(
+        constraints
+            .iter()
+            .zip(raw)
+            .map(|(c, raw)| {
+                if c.kind == KIND_DIST_LIMIT {
+                    raw.follow("data").map_or(0, |data| data.ptr("tar"))
+                } else {
+                    c.target
+                }
+            })
+            .collect(),
+    )
 }
 
 fn bone_parented_initial(
@@ -119,13 +272,12 @@ fn bone_parented_initial(
 /// Resolve a constraint target to world space. `None` fails closed when a
 /// referenced object or bone cannot be evaluated in its authored space.
 fn resolve_target(
-    blend: &Blend<'_>,
     scene: &Scene,
     rigs: &HashMap<u64, Pose>,
     id: &impl Fn(u64) -> Id,
-    target: u64,
-    subtarget: &str,
-    head_tail: f32,
+    initial: &HashMap<u64, Mat4>,
+    valid: &HashMap<u64, bool>,
+    (target, subtarget, head_tail): (u64, &str, f32),
 ) -> Option<Option<Mat4>> {
     if target == 0 {
         return Some(None);
@@ -137,13 +289,23 @@ fn resolve_target(
         if head_tail != 0. {
             local *= Mat4::from_translation(Vec3::new(0., *length * head_tail, 0.));
         }
-        return Some(Some(rig.world * local));
+        let mut world = rig.world * local;
+        if valid.get(&target).copied().unwrap_or(false)
+            && let Some(before) = initial.get(&target)
+            && let Some(entity) = scene.entities.get(&id(target))
+        {
+            let now = matrix(entity.transform);
+            if now != *before && before.determinant().abs() > 1e-20 {
+                world = now * before.inverse() * world;
+            }
+        }
+        return Some(Some(world));
     }
-    let object = blend.get(target)?;
-    if object.ptr("constraints.first") != 0 || object.ptr("parent") != 0 {
+    if !valid.get(&target).copied().unwrap_or(false) {
         return None;
     }
-    Some(Some(matrix(scene.entities.get(&id(target))?.transform)))
+    let entity = scene.entities.get(&id(target))?;
+    Some(Some(matrix(entity.transform)))
 }
 
 fn evaluate(

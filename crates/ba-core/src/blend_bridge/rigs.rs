@@ -101,6 +101,15 @@ fn libraries<'a>(file: &'a Blend<'_>, dir: &Path) -> Option<(LinkedGraph, Vec<Bl
 pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32) -> Sample {
     let mut sample = Sample::default();
     super::eval::nonmesh::collect(file, objects, &mut sample.linked);
+    for mesh in sample.linked.values_mut() {
+        if mesh.sharp_edge.contains(&true)
+            && file
+                .get(mesh.old)
+                .is_some_and(|v| v.ty() == "Object" && v.int("type") == 1)
+        {
+            super::eval::cap_geometry::split(mesh);
+        }
+    }
     let mut groups = BTreeMap::<u64, Vec<&Object>>::new();
     for o in objects {
         if o.ty != ObjectType::Mesh {
@@ -123,7 +132,7 @@ pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: 
         if let Some(target) = first.target
             && file
                 .get(first.old)
-                .is_some_and(|m| m.int("deformflag") & 3 == 1 && m.string("defgrp_name").is_empty())
+                .is_some_and(|m| m.int("deformflag") & 3 == 1)
         {
             groups.entry(target).or_default().push(o);
         }

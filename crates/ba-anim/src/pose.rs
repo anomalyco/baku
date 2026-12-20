@@ -33,6 +33,7 @@ struct Operation {
     path: (String, i32),
     constraint: Constraint,
     target: Option<Target>,
+    transform: Option<constraints::transform_constraint::TransformConstraint>,
 }
 struct Chain {
     path: (String, i32),
@@ -65,6 +66,21 @@ pub struct PosePlan {
 
 impl PosePlan {
     pub fn new(armature: Armature, object: u64, pose: &Pose) -> Result<Self> {
+        Self::new_with_transforms(armature, object, pose, &[])
+    }
+
+    /// Build a plan with decoded Transformation constraint data aligned with
+    /// `pose.channels` and each channel's constraint list.
+    pub fn new_with_transforms(
+        armature: Armature,
+        object: u64,
+        pose: &Pose,
+        transforms: &[Vec<Option<constraints::transform_constraint::TransformConstraint>>],
+    ) -> Result<Self> {
+        ensure!(
+            transforms.is_empty() || transforms.len() == pose.channels.len(),
+            "transform constraint channel count mismatch"
+        );
         let n = armature.bones.len();
         ensure!(n <= 16384, "too many bones");
         let mut names = HashMap::new();
@@ -102,14 +118,21 @@ impl PosePlan {
         let mut ops: Vec<Vec<Operation>> = (0..n).map(|_| Vec::new()).collect();
         let mut chains = Vec::new();
         let mut solved_by = vec![None; n];
-        for channel in &pose.channels {
+        for (channel_index, channel) in pose.channels.iter().enumerate() {
             let Some(&i) = names.get(&channel.name) else {
                 bail!("missing bone {}", channel.name)
             };
             ensure!(!seen[i], "duplicate pose channel");
             seen[i] = true;
             local[i] = Transform::from_channel(channel);
-            for c in &channel.constraints {
+            let transform_row = transforms.get(channel_index).map(Vec::as_slice);
+            if let Some(row) = transform_row {
+                ensure!(
+                    row.len() == channel.constraints.len(),
+                    "transform constraint count mismatch"
+                );
+            }
+            for (constraint_index, c) in channel.constraints.iter().enumerate() {
                 if c.flags & DISABLED != 0 {
                     continue;
                 }
@@ -123,10 +146,18 @@ impl PosePlan {
                     0,
                 );
                 if c.kind != IK {
+                    let transform = transform_row.and_then(|row| row[constraint_index].clone());
+                    if c.kind == constraints::transform_constraint::KIND {
+                        ensure!(
+                            transform.is_some(),
+                            "missing decoded Transformation constraint data"
+                        );
+                    }
                     ops[i].push(Operation {
                         path,
                         constraint: c.clone(),
                         target: t,
+                        transform,
                     });
                     continue;
                 }
@@ -401,12 +432,23 @@ impl PosePlan {
                     }
                 };
                 let owner = self.to_space(i, c.owner_space, m, &pose, world_inv)?;
+                let owner_rotation_order = if (1..=6).contains(&local[i].rotation_mode) {
+                    local[i].rotation_mode
+                } else {
+                    1
+                };
                 let solution = if c.kind == ba_blend::pose::CHILD_OF && target.is_some() {
                     // Child Of returns world space directly (SPACEONCE).
                     world_inv * constraints::child_of(c, owner, target, world)?
                 } else {
-                    let solved = constraints::evaluate(c, owner, target)
-                        .with_context(|| format!("{}: {}", b.name, c.name))?;
+                    let solved = constraints::evaluate_bone(
+                        c,
+                        owner,
+                        target,
+                        op.transform.as_ref(),
+                        owner_rotation_order,
+                    )
+                    .with_context(|| format!("{}: {}", b.name, c.name))?;
                     if c.owner_space == 1 {
                         convert_local(&self.armature, i, &pose, solved, false)?
                     } else {
