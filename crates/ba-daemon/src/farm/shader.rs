@@ -149,8 +149,6 @@ fn snapshot(
 ) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     let persistent = state.join(bucket);
-    let tmp = state.join(STAGING);
-    discard(&tmp)?;
     let (from, to) = if save {
         (scratch, persistent.as_path())
     } else {
@@ -164,6 +162,13 @@ fn snapshot(
         }
         (persistent.as_path(), scratch)
     };
+    // Always publish on the destination filesystem. On restore the
+    // staging tree belongs to the new, still-private child scratch.
+    let tmp = to
+        .parent()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .join(STAGING);
+    discard(&tmp)?;
     let cap = budget.min(512 << 20);
     let mut copy = CopyBudget {
         bytes: cap,

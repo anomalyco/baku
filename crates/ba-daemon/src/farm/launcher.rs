@@ -448,18 +448,17 @@ async fn render(
     // direct_command has just created jobs/cache. Only the direct cloud
     // container exposes this tree, never the namespace launcher's tmpfs.
     #[cfg(target_os = "linux")]
-    let optix = (isolation.direct() && task.recipe.device == Device::Optix)
-        .then(|| scratch.path().join("jobs/cache/optix"));
-    #[cfg(target_os = "linux")]
-    if let Some(path) = &optix {
-        super::shader::restore(
-            state,
-            path,
-            super::shader::OPTIX,
-            ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
-            env!("BA_FARM_COMMIT").as_bytes(),
-        );
-    }
+    let cold_optix = (isolation.direct() && task.recipe.device == Device::Optix)
+        .then(|| scratch.path().join("jobs/cache/optix"))
+        .filter(|path| {
+            !super::shader::restore(
+                state,
+                path,
+                super::shader::OPTIX,
+                ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
+                env!("BA_FARM_COMMIT").as_bytes(),
+            )
+        });
     #[cfg(target_os = "macos")]
     let command = sandbox::command_with_tree(
         exe,
@@ -628,7 +627,7 @@ async fn render(
         let png = sandbox::read_output(&output)?;
         #[cfg(target_os = "linux")]
         if task.probe
-            && let Some(path) = optix
+            && let Some(path) = cold_optix
             && ba_farm::png::validate(&png, [64, 64]).is_ok()
         {
             super::shader::save_probe(

@@ -403,8 +403,13 @@ fn p_fr_3_probe_snapshot_survives_sigkill() -> anyhow::Result<()> {
     assert_eq!(worker.wait()?.signal(), Some(libc::SIGKILL));
     assert!(ready);
     fs::remove_dir_all(state.join("render-first"))?;
+    // Exercise a tmpfs child sandbox against disk-backed state when available.
+    #[cfg(target_os = "linux")]
+    let second = tempfile::tempdir_in("/dev/shm").or_else(|_| tempfile::tempdir())?;
+    #[cfg(not(target_os = "linux"))]
+    let second = tempfile::tempdir()?;
     for bucket in ["cycles-metal-cache", "cycles-optix-cache"] {
-        let scratch = state.join("render-second").join(bucket);
+        let scratch = second.path().join(bucket);
         fs::create_dir_all(&scratch)?;
         assert!(!restore_probe_cache(
             state, &scratch, bucket, 1024, b"build-2"

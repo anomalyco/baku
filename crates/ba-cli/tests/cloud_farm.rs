@@ -429,6 +429,15 @@ fn cold_warm_and_midlease_loss() -> Result<()> {
         );
     }
     t.render("retry", 3, true)?;
+    // A dead sibling must not hide the survivor or force a third POST.
+    let survivor = t.up("30s", true)?;
+    ensure!(
+        survivor["created"] == 0
+            && survivor["reused"] == 1
+            && t.server.counts()?.creates == 2
+            && rows.iter().any(|r| r["invite"] == survivor["invites"][0]),
+        "surviving worker was not reused"
+    );
     t.ok(DOWN)?;
     t.wait_deleted(2)
 }
