@@ -313,13 +313,15 @@ impl Rig {
         let root = graph
             .id(original.file, original.old)
             .and_then(|id| id.override_library.as_ref())
-            .map_or(0, |o| o.hierarchy_root.pointer);
+            .map(|o| o.hierarchy_root.pointer);
         let mut overrides = HashMap::new();
         for local in graph.local_overrides(original.file) {
             let Some(over) = local.override_library.as_ref() else {
                 continue;
             };
-            if root != 0 && over.hierarchy_root.pointer != root {
+            // None is a plain local rig. Some(0) is a legacy rootless
+            // override. Neither is a wildcard for sibling hierarchies.
+            if root != Some(over.hierarchy_root.pointer) {
                 continue;
             }
             if let Some(reference) = &over.reference.original {

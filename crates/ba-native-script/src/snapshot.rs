@@ -81,7 +81,12 @@ pub(super) fn open(path: &Path, head: Head, params: &Value) -> Result<Value> {
     );
     let revision = match head {
         Head::Editable(d) => d.revision,
-        Head::Pinned { revision, .. } => revision,
+        Head::Pinned { revision, input } => {
+            // Windows cannot atomically replace a still-open scene.bin.
+            // The writer lock remains held while the old handle is closed.
+            drop(input);
+            revision
+        }
     }
     .checked_add(1)
     .context("revision exhausted")?;

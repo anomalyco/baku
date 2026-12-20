@@ -234,10 +234,13 @@ pub fn execute_staged(
     }
     let doc = match head {
         snapshot::Head::Editable(doc) => *doc,
-        snapshot::Head::Pinned { revision, .. } if command == "session.reset" => Document {
-            revision,
-            ..Default::default()
-        },
+        snapshot::Head::Pinned { revision, input } if command == "session.reset" => {
+            drop(input);
+            Document {
+                revision,
+                ..Default::default()
+            }
+        }
         snapshot::Head::Pinned { revision, input } => {
             return snapshot::execute(input, revision, output_root.as_deref(), command, params);
         }
