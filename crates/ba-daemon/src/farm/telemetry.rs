@@ -25,9 +25,12 @@ pub(super) fn costs() -> Costs {
             costs.spent = costs
                 .spent
                 .saturating_add(amount.min(u64::MAX.into()) as u64);
+            // Unacknowledged POSTs remain liabilities, not live machines.
+            let Some(instance_id) = row.id else { continue };
             costs.pods.insert(
                 row.invite,
                 Pod {
+                    instance_id,
                     provider: provider.clone(),
                     preset: row.preset,
                     hourly: row.rate_micro,

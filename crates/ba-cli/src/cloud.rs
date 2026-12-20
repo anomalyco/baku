@@ -421,7 +421,7 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     } else {
         manual.context("missing invite")?
     };
-    let permit = pool::permit(g, &ids)?;
+    let permit = pool::permit(g, &ids, lease.is_none())?;
     let req = ba_protocol::Request {
         id: Some(format!("cloud:{permit}")),
         cmd: cmd.to_owned(),

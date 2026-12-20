@@ -81,13 +81,23 @@ impl Lane {
         let scene = dir.path().join("scene.blend");
         fs::write(&scene, b"baku/reference/1")?;
         let library = blender_sys::loaded_lib_path();
-        let command = sandbox::command(
+        let mut command = sandbox::command(
             &launcher.exe,
             library.parent().context("runtime")?,
             &scene,
             &dir.path().join("out"),
             Device::Metal,
         )?;
+        if launcher.config.shader_cache_size == 0 {
+            command.env("CYCLES_METAL_DISABLE_BINARY_ARCHIVES", "1");
+        } else {
+            super::shader::restore(
+                &launcher.state,
+                &dir.path().join("out/cache/cycles"),
+                "cycles-metal-cache",
+                launcher.config.shader_cache_size,
+            );
+        }
         let mut child = Command::from(command)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -174,7 +184,10 @@ impl Lane {
             return Ok(None);
         };
         let request = ba_protocol::encode_frame(task)?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        // The first factory probe also serializes the generic pipelines.
+        // Under compiler contention that one-time build can exceed 600 s.
+        let budget = if task.probe { 1200 } else { 600 };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(budget);
         let pressure = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -241,6 +254,14 @@ impl Lane {
         let Some(done) = result? else { return Ok(None) };
         let out = work.join("out");
         let png = sandbox::read_output(&out)?;
+        if task.probe && ba_farm::png::validate(&png, [64, 64]).is_ok() {
+            super::shader::save_probe(
+                &launcher.state,
+                &out.join("cache/cycles"),
+                "cycles-metal-cache",
+                launcher.config.shader_cache_size,
+            );
+        }
         fs::remove_file(out.join(sandbox::FRAME_FILE))?;
         Ok(Some((png, done)))
     }
@@ -426,6 +447,45 @@ impl Pool {
             }
         }
     }
+}
+
+/// P-FR-3: start from an empty worker state. Kill the first child after
+/// its verified probe, discard the launcher, and time a genuine cold PID.
+#[cfg(all(test, feature = "script"))]
+#[tokio::test]
+#[ignore = "requires isolated Metal test capacity and BA_METAL_DAEMON"]
+async fn metal_probe_survives_sigkill() -> Result<()> {
+    use ba_farm::worker::Renderer;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let mut previous = None;
+    for round in 0..2 {
+        let mut launcher = super::worker_launcher(&root, &root, Default::default(), Device::Metal)?;
+        launcher.exe = std::path::PathBuf::from(
+            std::env::var_os("BA_METAL_DAEMON").context("BA_METAL_DAEMON")?,
+        )
+        .canonicalize()?;
+        let start = std::time::Instant::now();
+        launcher
+            .warmup()
+            .await
+            .map_err(|e| anyhow::anyhow!("probe: {e:?}"))?;
+        let elapsed = start.elapsed();
+        let mut slot = launcher.pool.lane.lock().await;
+        let child = &mut slot.lane.as_mut().unwrap().child;
+        let pid = child.id().unwrap();
+        eprintln!("P-FR-3 round={round} pid={pid} warmup={elapsed:?}");
+        assert_ne!(previous, Some(pid));
+        previous = Some(pid);
+        child.kill().await?;
+        drop(slot);
+        launcher.retire().await;
+        assert!(root.join("cycles-metal-cache/kernels").is_dir());
+        if round == 1 {
+            ensure!(elapsed < Duration::from_secs(30), "cold restart");
+        }
+    }
+    Ok(())
 }
 
 /// P-CH-5 physical check: both real sealed inputs must be reopened by the

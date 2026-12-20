@@ -1309,8 +1309,10 @@ impl<R: Renderer> Worker<R> {
                 {
                     tokio::time::sleep(Duration::from_millis(2400)).await;
                 }
-                // Drain every credited stream in this window even if cache_full
-                // hits mid-window so no later offer inherits an outstanding DataAck.
+                // Keep receiving ordered QUIC credits while previous leaves
+                // enter the durable CAS and become seedable. Bound the writers
+                // to this one window and join before requesting more credits.
+                let mut imports = tokio::task::JoinSet::new();
                 for (index, chunk, offsets) in batch {
                     let bytes = traffic
                         .receive(
@@ -1320,21 +1322,23 @@ impl<R: Renderer> Worker<R> {
                         )
                         .await?;
                     hits -= u64::from(chunk.len);
-                    if !cache_full {
-                        if self.cache.put_staged(&chunk, &bytes).await.is_err() {
-                            cache_full = true;
-                        } else {
-                            // Publish immediately on each chunk so N-1 siblings
-                            // pull right away without waiting for the rest of the window!
-                            if let Some(session) = &swarm {
-                                session.publish(chunk);
-                            }
-                            let w = writer.clone();
-                            let o = offsets;
-                            tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes))
-                                .await??;
+                    let cache = self.cache.clone();
+                    let session = swarm.clone();
+                    let w = writer.clone();
+                    imports.spawn(async move {
+                        if cache.put_staged(&chunk, &bytes).await.is_err() {
+                            return Ok::<_, anyhow::Error>(false);
                         }
-                    }
+                        if let Some(session) = session {
+                            session.publish(chunk);
+                        }
+                        tokio::task::spawn_blocking(move || w.write_offsets(&offsets, &bytes))
+                            .await??;
+                        Ok(true)
+                    });
+                }
+                while let Some(import) = imports.join_next().await {
+                    cache_full |= !import??;
                 }
                 continue;
             }

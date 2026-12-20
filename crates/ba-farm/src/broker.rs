@@ -162,6 +162,7 @@ impl Access {
 pub(crate) struct Run {
     pub id: Id,
     access: Access,
+    identities: BTreeMap<Hash, telemetry::Identity>,
     pub spec: RunSpec,
     scene_label: String,
     /// Pin both the authenticated endpoint and this connection epoch.
@@ -314,7 +315,8 @@ impl Run {
     }
 
     fn summary(&self) -> Value {
-        let probes:Vec<_>=self.probes.values().filter_map(|p| p.metrics.map(|m|json!({
+        let probes:Vec<_>=self.probes.iter().filter_map(|(owner,p)| p.metrics.map(|m|json!({
+            "worker":hex::encode(owner.peer),"reference_device":self.spec.recipe.device.backend(),
             "device":p.device.backend(),"frame":self.spec.frames[0],"mae_milli":m.mae_milli,"max":m.max,
             "p99_99":m.p99_99,"outliers_gt32":m.outliers_gt32,"accepted":m.passes(self.spec.calibration)
         }))).collect();
@@ -435,6 +437,15 @@ pub(crate) struct State {
 }
 
 impl State {
+    fn fail_worker(&mut self, peer: EndpointId) -> bool {
+        // A confirmed dead cloud instance must not resume with the old
+        // grant. LAN pairing, by contrast, outlives a failed connection.
+        match self.peers.get(&peer).and_then(|p| p.cloud) {
+            Some(id) => self.remove_grant(id),
+            None => self.evict_reconnecting(peer, "worker_unhealthy"),
+        }
+    }
+
     fn fence(&mut self, peer: EndpointId, code: u32, reason: &[u8]) {
         if let Some(p) = self.peers.remove(&peer) {
             for run in self.runs.values_mut() {
@@ -999,7 +1010,7 @@ impl Home {
                 job
             })
             .collect();
-        let costs = s.live.cost_summary();
+        let costs = s.live.cost_summary(&s);
         json!({"role":"home","epoch":s.trust.epoch(),"workers":workers,"jobs":jobs,"reason":s.reason,"cloud_summary":costs})
     }
 
@@ -1282,11 +1293,13 @@ impl Home {
                 .context("empty run")?;
             (None, queue(first))
         };
+        let identities = telemetry::identities(&s, &access);
         s.runs.insert(
             id,
             Run {
                 id,
                 access,
+                identities,
                 spec,
                 scene_label: String::new(),
                 direct,
@@ -1493,11 +1506,7 @@ impl Home {
             };
             let changed = p.health_status != status;
             p.health_status = status;
-            let evicted = if status.is_dead() {
-                s.evict_reconnecting(peer, "worker_unhealthy")
-            } else {
-                false
-            };
+            let evicted = status.is_dead() && s.fail_worker(peer);
             (evicted, changed || evicted)
         };
         if notify {
@@ -1508,7 +1517,7 @@ impl Home {
 
     /// Push a provider-agnostic health observation for a peer (by EndpointId).
     /// Immediately fails fast and reassigns frames if `status` is `Unhealthy`
-    /// or `Terminated` while the peer is reconnecting.
+    /// or `Terminated` for a cloud grant or a reconnecting LAN peer.
     pub fn report_health(&self, peer: EndpointId, status: HealthStatus) -> bool {
         let changed = {
             let mut s = self.lock();
@@ -1516,8 +1525,8 @@ impl Home {
                 return false;
             };
             p.health_status = status;
-            if status.is_dead() && p.state == "reconnecting" {
-                s.evict_reconnecting(peer, "worker_unhealthy");
+            if status.is_dead() {
+                s.fail_worker(peer);
             }
             true
         };
@@ -1530,11 +1539,24 @@ impl Home {
     /// Push a provider-agnostic health observation for a cloud worker by its
     /// public 32-char lowercase hex invite ID.
     pub fn report_cloud_health(&self, invite_id: &str, status: HealthStatus) -> bool {
-        let peer = {
-            let s = self.lock();
-            s.cloud.peer_for_invite(invite_id)
+        // Apply the verdict to this exact grant while holding the same lock
+        // as revoke/resume. A provider DELETE may beat transport EOF, or
+        // arrive after the last lease was returned and the peer disappeared.
+        let mut s = self.lock();
+        let changed = if status.is_dead() {
+            s.revoke_cloud(invite_id)
+        } else if let Some(id) = s.cloud.peer_for_invite(invite_id)
+            && let Some(peer) = s.peers.get_mut(&id)
+        {
+            peer.health_status = status;
+            true
+        } else {
+            false
         };
-        peer.is_some_and(|id| self.report_health(id, status))
+        if changed {
+            self.0.changed.notify_waiters();
+        }
+        changed
     }
 
     /// Evict any reconnecting peer whose disconnect grace deadline has expired.

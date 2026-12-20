@@ -88,11 +88,16 @@ fn invite(g: &Globals, session: &str, lifetime: u64) -> Result<Invite> {
     Ok(ticket)
 }
 
-pub(super) fn permit(g: &Globals, ids: &str) -> Result<String> {
+pub(super) fn permit(g: &Globals, ids: &str, manual: bool) -> Result<String> {
     ensure!(
         ids.len() <= ba_protocol::farm::MAX_PEERS * 33 && ids.split(',').all(hex_id),
         "expected public invite ID(s)"
     );
+    if manual {
+        // The invite-only path has no provider lease to wait on. In the
+        // gap between the last receipt and Ready the grant is still busy.
+        await_ready(g, ids.split(','))?;
+    }
     let id = admin(g, &["permit", &g.session_name(), ids])?;
     ensure!(hex_id(&id), "invalid operation permit");
     Ok(id)
@@ -101,7 +106,10 @@ pub(super) fn permit(g: &Globals, ids: &str) -> Result<String> {
 fn inspect(g: &Globals, id: &str) -> Result<String> {
     let state = admin(g, &["inspect", id])?;
     ensure!(
-        matches!(state.as_str(), "idle" | "busy" | "reconnecting" | "pending" | "gone"),
+        matches!(
+            state.as_str(),
+            "idle" | "busy" | "reconnecting" | "pending" | "gone"
+        ),
         "unknown broker state"
     );
     Ok(state)
@@ -162,23 +170,26 @@ fn cost<'a>(
     })
 }
 
-fn matching(row: &Instance, s: &Selection, session: &str) -> bool {
-    row.session == session && row.preset == s.preset && row.id.is_some() && !row.due(now_secs())
+#[path = "reuse.rs"]
+mod reuse;
+
+// A pending worker whose token never reached readiness may be reaped after
+// the startup bound. Any row touched after creation has already been leased;
+// pending/warming afterwards is a reconnect or scene switch, not a dead boot.
+fn pending_stale(row: &Instance, now: u64) -> bool {
+    row.last_active == row.started_at && now.saturating_sub(row.started_at) >= BOOT_S
 }
 
 fn preflight(s: &Selection, session: &str, c: &Config, store: &Store) -> Result<(Plan, u32)> {
-    let mut reusable = 0;
-    for row in store
-        .ledger
-        .instances
-        .iter()
-        .filter(|r| matching(r, s, session))
-    {
-        if claim(store, row)?.is_some() {
-            reusable += 1;
-        }
-    }
-    let count = s.count.saturating_sub(reusable);
+    let reusable = reuse::reusable(
+        &store.ledger.instances,
+        session,
+        &s.preset,
+        s.count,
+        now_secs(),
+        |row| Ok::<_, anyhow::Error>(claim(store, row)?.map(|file| (file, 0))),
+    )?;
+    let count = s.count - reusable.len() as u32;
     let plan = store
         .ledger
         .plan(c.policy()?, cost(s, session, c, true, count)?)?;
@@ -309,8 +320,10 @@ fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) 
             || now < row.last_active;
         if !remove {
             match inspect(g, &row.invite).as_deref() {
-                Ok("idle" | "busy") => {
-                    if claim(store, &row)?.is_none() {
+                Ok(state @ ("idle" | "busy")) => {
+                    // An explicit --invite job holds the grant, not a provider
+                    // file lock. Its active lease is not idle time either.
+                    if state == "busy" || claim(store, &row)?.is_none() {
                         let entry = store
                             .ledger
                             .instances
@@ -328,28 +341,34 @@ fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) 
                     // Worker disconnected mid-lease and is in the >= 60 s grace
                     // window. Probe provider health immediately and push verdict
                     // to the broker: dead/unhealthy pods fail fast, healthy pods
-                    // keep their lease while mesh/direct self-healing runs.
+                    // keep their lease while mesh/direct self-healing runs. An
+                    // unclaimed survivor still obeys its idle/hard deadline.
+                    let mut dead = false;
                     if let Some(id) = &row.id
                         && let Ok(client) = api(c)
                     {
                         let verdict = client.health(&c.namespace, id, &row.tag);
                         let _ = admin(g, &["health", &row.invite, verdict.as_str()]);
-                        if matches!(
+                        dead = matches!(
                             verdict,
                             super::adapter::Health::Unhealthy | super::adapter::Health::Terminated
-                        ) {
-                            remove = true;
-                        }
+                        );
                     }
+                    remove = dead || (claim(store, &row)?.is_some() && row.due(now));
                 }
                 Ok("pending") => {
                     // A paired worker may need a new probe after reconnect.
                     // BOOT_S bounds unclaimed startup, not the age of a live
                     // render. acquire() enforces its own readiness deadline.
-                    remove = claim(store, &row)?.is_some()
-                        && (now.saturating_sub(row.started_at) >= BOOT_S || row.due(now));
+                    remove =
+                        claim(store, &row)?.is_some() && (pending_stale(&row, now) || row.due(now));
                 }
-                _ => remove = true,
+                Ok(_) => remove = true,
+                Err(_) => {
+                    // An inaccessible broker is not a confirmed lost grant.
+                    failed = true;
+                    remove = row.due(now) && claim(store, &row)?.is_some();
+                }
             }
         }
         if live
@@ -564,17 +583,24 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
         let preset = c.presets.get(&s.preset).context("unknown preset")?;
         start_watcher(g, &s.provider, &c)?;
         reconcile(g, &mut store, &c, false, true)?;
-        for row in &store.ledger.instances {
-            if matching(row, s, &session)
-                && let Some(file) = claim(&store, row)?
-                && inspect(g, &row.invite)? == "idle"
-            {
-                lease.claims.push(file);
-                lease.ids.push(row.invite.clone());
-                if lease.ids.len() == s.count as usize {
-                    break;
-                }
-            }
+        let candidates = reuse::reusable(
+            &store.ledger.instances,
+            &session,
+            &s.preset,
+            s.count,
+            now_secs(),
+            |row| -> Result<_> {
+                let Some(file) = claim(&store, row)? else {
+                    return Ok(None);
+                };
+                let state = inspect(g, &row.invite)?;
+                let rank = reuse::rank(&state).context("grant lost during admission; reconcile")?;
+                Ok(Some((file, rank)))
+            },
+        )?;
+        for (invite, file) in candidates {
+            lease.claims.push(file);
+            lease.ids.push(invite);
         }
         let count = s.count - lease.ids.len() as u32;
         let req = cost(s, &session, &c, render, count)?;
@@ -663,18 +689,25 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
             store.save()?;
         }
     }
+    await_ready(g, lease.ids.iter().map(String::as_str))?;
+    lease.committed = true;
+    Ok(lease)
+}
+
+fn await_ready<'a>(g: &Globals, ids: impl Iterator<Item = &'a str> + Clone) -> Result<()> {
     let started = Instant::now();
     loop {
         let mut ready = true;
-        for id in &lease.ids {
-            match inspect(g, id)?.as_str() {
+        for id in ids.clone() {
+            let state = inspect(g, id)?;
+            match state.as_str() {
                 "idle" => (),
-                "pending" => ready = false,
+                state if reuse::rank(state).is_some() => ready = false,
                 _ => bail!("cloud worker disappeared or became unavailable"),
             }
         }
         if ready {
-            break;
+            return Ok(());
         }
         ensure!(
             started.elapsed() < Duration::from_secs(BOOT_S),
@@ -682,13 +715,44 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
         );
         thread::sleep(Duration::from_millis(350));
     }
-    lease.committed = true;
-    Ok(lease)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn instance(started: u64, keep_warm_s: u64) -> Instance {
+        Instance {
+            tag: format!("ba-001122334455-{:016x}", started),
+            invite: format!("{:032x}", started),
+            id: Some("pod-1".into()),
+            observed_live: true,
+            recovered: false,
+            preset: "render".into(),
+            session: "shot".into(),
+            rate_micro: 1_000_000,
+            started_at: started,
+            last_active: started,
+            keep_warm_s,
+            keep_warm_until: started + keep_warm_s,
+            expires_at: started + 600,
+            retiring: false,
+            reserved_micro: 1,
+        }
+    }
+
+    #[test]
+    fn pending_startup_is_bounded_only_until_the_first_lease_touch() {
+        let mut pod = instance(100, 360);
+        assert!(!pending_stale(&pod, 100 + BOOT_S - 1));
+        assert!(pending_stale(&pod, 100 + BOOT_S));
+        pod.touch(350);
+        // Reconnect at age 310s: idle for only 60s, not an expired boot.
+        assert!(!pending_stale(&pod, 410));
+        assert!(!pod.due(410));
+        assert!(pod.due(pod.expires_at));
+    }
+
     #[test]
     fn terminal_before_first_live_poll_and_eventually_consistent_reads() {
         assert!(settled(Presence::Terminal, false, false, 1));

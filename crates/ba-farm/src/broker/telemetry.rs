@@ -38,12 +38,43 @@ pub struct Costs {
     pub headroom: Option<u64>,
     pub pods: BTreeMap<String, Pod>,
 }
+#[derive(Clone)]
 pub struct Pod {
+    /// Local provider identifier; not sent to watch clients.
+    pub instance_id: String,
     pub provider: String,
     pub preset: String,
     pub hourly: u64,
     pub ttl: u64,
     pub retiring: bool,
+}
+
+// A frame's public key alone cannot recover its role or backend after EOF.
+// Keep identities only as long as their run, independently of the ledger.
+#[derive(Clone)]
+pub(super) struct Identity {
+    cloud: Option<Id>,
+    device: Device,
+    pod: Option<Pod>,
+}
+
+pub(super) fn identities(s: &State, access: &Access) -> BTreeMap<Hash, Identity> {
+    s.peers
+        .iter()
+        .filter(|(id, p)| access.includes(**id, p.cloud))
+        .map(|(id, p)| {
+            (
+                *id.as_bytes(),
+                Identity {
+                    cloud: p.cloud,
+                    device: p.cohort.device,
+                    pod: p
+                        .cloud
+                        .and_then(|k| s.live.costs.pods.get(&hex::encode(k)).cloned()),
+                },
+            )
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -278,9 +309,9 @@ impl Live {
         }
         rates
     }
-    pub(super) fn cost_summary(&self) -> Value {
+    pub(super) fn cost_summary(&self, s: &State) -> Value {
         let c = &self.costs;
-        json!({"active_pods":c.pods.len(),"usd_per_hour":c.hourly as f64/1e6,"spent_usd":c.spent as f64/1e6,"headroom_micro_hr":c.headroom})
+        json!({"active_pods":s.cloud.active_pods(s,c),"usd_per_hour":c.hourly as f64/1e6,"spent_usd":c.spent as f64/1e6,"headroom_micro_hr":c.headroom})
     }
     fn edge(&mut self, key: Key) -> &mut Counter {
         let now = Instant::now();
@@ -374,7 +405,17 @@ impl Home {
         }
     }
     pub fn update_costs(&self, costs: Costs) {
-        self.lock().live.costs = Arc::new(costs);
+        let mut s = self.lock();
+        for run in s.runs.values_mut() {
+            for identity in run.identities.values_mut() {
+                if identity.pod.is_none()
+                    && let Some(k) = identity.cloud
+                {
+                    identity.pod = costs.pods.get(&hex::encode(k)).cloned();
+                }
+            }
+        }
+        s.live.costs = Arc::new(costs);
     }
     /// Idle subscriptions wake on an offer as well as their heartbeat.
     pub async fn telemetry_changed(&self) {
@@ -387,7 +428,7 @@ impl Home {
         let mut assignments = s.assignments();
         let costs = s.live.costs.clone();
         let mut snapshot = Snapshot {
-            active_pods: costs.pods.len() as u32,
+            active_pods: s.cloud.active_pods(&s, &costs),
             hourly_micro: costs.hourly,
             spent_micro: costs.spent,
             headroom_micro: costs.headroom,
@@ -489,9 +530,17 @@ impl Home {
                 ..Default::default()
             });
         }
+        let mut owners = HashMap::new();
         let mut left = MAX_STRIP;
         for r in runs.values() {
             let job = Job::capture(r, left);
+            if job.stage == "render" {
+                for key in r.contributors.keys() {
+                    if let Some(identity) = r.identities.get(key) {
+                        owners.insert(*key, identity.clone());
+                    }
+                }
+            }
             left -= job.frames.len();
             snapshot.jobs.push(job);
         }
@@ -526,16 +575,31 @@ impl Home {
         for j in &snapshot.jobs {
             for f in j.frames.iter() {
                 let Some(owner) = f.owner else { continue };
-                // Retain disconnected owners in the palette, never reassign
-                // their frames to a new occupant of the same array index.
-                if nodes.len() >= 128 && !ids.contains_key(&owner) {
-                    continue;
-                }
-                let i = *ids.entry(owner).or_insert_with(|| {
+                // Only a still-rendering job can retain an offline owner.
+                // Archived owners encode as NO_NODE, never a reused index.
+                let i = if let Some(i) = ids.get(&owner) {
+                    *i
+                } else {
+                    let Some(identity) = owners.remove(&owner) else {
+                        continue;
+                    };
+                    if nodes.len() >= 128 {
+                        continue;
+                    }
+                    let pod = identity.pod.as_ref();
+                    let index = nodes.len();
+                    ids.insert(owner, index);
                     nodes.push(Node {
                         id: owner,
                         label: hex::encode(&owner[..4]),
-                        role: "lan",
+                        role: if identity.cloud.is_some() {
+                            "cloud"
+                        } else {
+                            "lan"
+                        },
+                        cycles: identity.device.backend(),
+                        provider: pod.map(|p| label(&p.provider, "cloud")).unwrap_or_default(),
+                        preset: pod.map(|p| label(&p.preset, "")).unwrap_or_default(),
                         state: "failed",
                         path: "unknown",
                         congestion: "ok",
@@ -543,8 +607,8 @@ impl Home {
                         health_status: "unknown",
                         ..Default::default()
                     });
-                    nodes.len() - 1
-                });
+                    index
+                };
                 let n = &mut nodes[i];
                 if f.state == 2 {
                     n.verified_frames += 1;
@@ -679,10 +743,7 @@ impl Snapshot {
             ] {
                 nodes.wide(v);
             }
-            let relay_hex = n
-                .relay_peer_id
-                .map(hex::encode)
-                .unwrap_or_default();
+            let relay_hex = n.relay_peer_id.map(hex::encode).unwrap_or_default();
             nodes.text(&relay_hex);
             nodes.text(n.health_status);
             nodes.word(n.outbox_frames);

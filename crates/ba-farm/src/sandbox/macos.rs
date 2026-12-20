@@ -19,6 +19,27 @@ const EXEC: &str = "/usr/bin/sandbox-exec";
 const BASE: &str = include_str!("macos.sb");
 const METAL: &str = include_str!("metal.sb");
 
+// Metal passes scoped extensions to its compiler service. Without the
+// GPUArchiver extension macOS 26 crashes creating an archive; without the
+// output extension it silently discards serialized pipelines. No account
+// cache read/write permission is granted to the renderer itself.
+fn compiler_cache() -> Option<PathBuf> {
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: confstr writes at most buf.len() bytes including its NUL.
+    let len = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_CACHE_DIR,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if len < 2 || len > buf.len() {
+        return None;
+    }
+    let path = Path::new(std::ffi::OsStr::from_bytes(&buf[..len - 1]));
+    path.canonicalize().ok()
+}
+
 pub(super) fn available(device: Device) -> bool {
     matches!(device, Device::Cpu | Device::Metal)
         && fs::symlink_metadata(EXEC)
@@ -97,8 +118,28 @@ fn launch(exe: &Path, lib: &Path, scene: &Path, output: &Path, device: Device) -
         ));
     }
     let mut profile = BASE.to_owned();
+    let mut archives = false;
     if device == Device::Metal {
         profile.push_str(METAL);
+        if let Some(dir) = compiler_cache()
+            && let Some(path) = dir.to_str()
+        {
+            cmd.arg("-D")
+                .arg(format!("ARCHIVER={path}/com.apple.gpuarchiver"));
+            cmd.arg("-D")
+                .arg(format!("METALFE={path}/com.apple.metalfe"));
+            profile.push_str(
+                r#"
+(allow file-read-metadata (path-ancestors (param "ARCHIVER")) (path-ancestors (param "METALFE")))
+(allow file-issue-extension
+    (require-all (extension-class "com.apple.app-sandbox.read-write")
+        (require-any (subpath (param "ARCHIVER"))
+                     (subpath (param "METALFE"))
+                     (subpath (string-append (param "OUT") "/cache/cycles/kernels")))))
+"#,
+            );
+            archives = true;
+        }
     }
     cmd.arg("-p")
         .arg(profile)
@@ -117,11 +158,10 @@ fn launch(exe: &Path, lib: &Path, scene: &Path, output: &Path, device: Device) -
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         cmd.env(var, &dir);
     }
-    // Metal's binary-archive path uses the account-wide Darwin cache even
-    // with TMPDIR and CFFIXED_USER_HOME redirected. Disable only that cache
-    // rather than granting a renderer access to another job's GPU archives.
-    cmd.env("CYCLES_METAL_DISABLE_BINARY_ARCHIVES", "1")
-        .env("CFFIXED_USER_HOME", out.join("home"))
+    if !archives {
+        cmd.env("CYCLES_METAL_DISABLE_BINARY_ARCHIVES", "1");
+    }
+    cmd.env("CFFIXED_USER_HOME", out.join("home"))
         .env("USER", "renderer")
         .env("LOGNAME", "renderer")
         .env("LANG", "en_US.UTF-8")

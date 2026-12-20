@@ -554,14 +554,7 @@ impl ProtocolHandler for MeshRelayHandler {
             conn.close(1u32.into(), b"home_write");
             return Ok(());
         }
-        crate::mesh::pump_1hop(
-            peer_rx,
-            peer_tx,
-            home_rx,
-            home_tx,
-            relay_grant.stopped(),
-        )
-        .await;
+        crate::mesh::pump_1hop(peer_rx, peer_tx, home_rx, home_tx, relay_grant.stopped()).await;
         home_conn.close(0u32.into(), b"end");
         conn.close(0u32.into(), b"end");
         Ok(())
@@ -601,7 +594,7 @@ impl Handler {
         // Fast primaries can race installation at their neighbours. Pending
         // admissions are bounded independently of authenticated send slots.
         let _pending = self.pending.try_acquire().ok()?;
-        timeout(Duration::from_secs(1), installed).await.ok()?;
+        timeout(crate::link::HELLO, installed).await.ok()?;
         current()
     }
 }
@@ -612,7 +605,9 @@ impl ProtocolHandler for Handler {
             let Ok(_handshake) = self.handshakes.try_acquire() else {
                 return Ok(());
             };
-            let Ok(Ok(first)) = timeout(Duration::from_secs(1), request(&conn)).await else {
+            // The requester waits for the direct path before sending the
+            // first header. Keep the bounded handshake alive during punching.
+            let Ok(Ok(first)) = timeout(crate::link::HELLO, request(&conn)).await else {
                 return Ok(());
             };
             first
@@ -629,7 +624,7 @@ impl ProtocolHandler for Handler {
         let per_conn = Arc::new(Semaphore::new(MAX_PEER_STREAMS));
         let mut tasks = tokio::task::JoinSet::new();
         let mut pending = Some(first);
-        loop {
+        'serving: loop {
             while let Some(joined) = tasks.try_join_next() {
                 if !matches!(joined, Ok(Ok(()))) {
                     tasks.abort_all();
@@ -640,18 +635,24 @@ impl ProtocolHandler for Handler {
             let next = match pending.take() {
                 Some(first) => first,
                 None => {
-                    tokio::select! {
-                        biased;
-                        _ = active.stopped() => break,
-                        joined = tasks.join_next(), if !tasks.is_empty() => {
-                            if !matches!(joined, Some(Ok(Ok(())))) {
-                                break;
+                    // request() owns a stream once accept_bi returns. A sibling
+                    // finishing during a fragmented signature must not drop it
+                    // and make the requester quarantine a healthy seeder.
+                    let incoming = timeout(FETCH * 2, request(&conn));
+                    tokio::pin!(incoming);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = active.stopped() => break 'serving,
+                            joined = tasks.join_next(), if !tasks.is_empty() => {
+                                if !matches!(joined, Some(Ok(Ok(())))) {
+                                    break 'serving;
+                                }
                             }
-                            continue;
-                        }
-                        req = timeout(FETCH * 2, request(&conn)) => match req {
-                            Ok(Ok(item)) => item,
-                            _ => break,
+                            req = &mut incoming => match req {
+                                Ok(Ok(item)) => break item,
+                                _ => break 'serving,
+                            }
                         }
                     }
                 }
@@ -856,8 +857,7 @@ impl Service {
         Ok(Session {
             active,
             links: Default::default(),
-            peer_sems: Default::default(),
-            dial: Default::default(),
+            routes: Default::default(),
             state: Mutex::new(SessionState {
                 failed: Default::default(),
                 // Only failed probes spend this allowance. Charging successful
@@ -879,11 +879,15 @@ struct SessionState {
     deducted_until: Option<Instant>,
 }
 
+struct Route {
+    slots: Semaphore,
+    dial: tokio::sync::Mutex<()>,
+}
+
 pub(crate) struct Session {
     active: Arc<Active>,
     links: Mutex<BTreeMap<EndpointId, Connection>>,
-    peer_sems: Mutex<BTreeMap<EndpointId, Arc<Semaphore>>>,
-    dial: tokio::sync::Mutex<()>,
+    routes: Mutex<BTreeMap<EndpointId, Arc<Route>>>,
     state: Mutex<SessionState>,
 }
 
@@ -958,22 +962,32 @@ impl Session {
         }
         // Bound client concurrency per peer to MAX_PEER_STREAMS BEFORE starting
         // the FETCH timer so queued streams don't time out waiting on per_conn.
-        let peer_sem = {
-            self.peer_sems
+        // Coalesce concurrent dials to one primary, not the entire swarm:
+        // an unreachable peer must not serialize other stripes behind it.
+        let route = {
+            self.routes
                 .lock()
                 .unwrap()
                 .entry(peer)
-                .or_insert_with(|| Arc::new(Semaphore::new(MAX_PEER_STREAMS)))
+                .or_insert_with(|| {
+                    Arc::new(Route {
+                        slots: Semaphore::new(MAX_PEER_STREAMS),
+                        dial: Default::default(),
+                    })
+                })
                 .clone()
         };
         let _peer_permit = tokio::select! {
             biased;
             _ = self.active.stopped() => return None,
-            p = peer_sem.acquire_owned() => p.ok()?,
+            p = route.slots.acquire() => p.ok()?,
         };
         let wait_left = {
             let state = self.state.lock().unwrap();
-            if state.failed.get(&peer).is_some_and(|&(count, _)| count >= 2)
+            if state
+                .failed
+                .get(&peer)
+                .is_some_and(|&(count, _)| count >= 2)
                 || state.failed.len() >= 4
                 || state.wait_left.is_zero()
                 || !self.active.live()
@@ -996,7 +1010,7 @@ impl Session {
             let conn = if let Some(c) = existing {
                 c
             } else {
-                let _dial = self.dial.lock().await;
+                let _dial = route.dial.lock().await;
                 let recheck = self
                     .links
                     .lock()
@@ -1266,7 +1280,7 @@ mod tests {
                 },
                 home: home.clone(),
                 deadline: Instant::now() + FETCH,
-                    fence: {
+                fence: {
                     let fence = crate::link::Fence::default();
                     fence.install(FETCH);
                     fence
@@ -1303,6 +1317,77 @@ mod tests {
         let new = install(2);
         assert!(Arc::ptr_eq(&new, &pending.await.unwrap()));
         handler.cache.close().await
+    }
+
+    #[tokio::test]
+    async fn finishing_a_seed_does_not_cancel_the_next_fragmented_request() -> Result<()> {
+        let (a, b, client, server) = crate::channels::loopback().await?;
+        let dir = tempfile::tempdir()?;
+        let cache = Arc::new(Store::open(dir.path()).await?);
+        let leaf = Chunk::new(b"pipeline");
+        cache.put(&leaf, b"pipeline").await?;
+        let service = Service::default();
+        let handler = Handler {
+            cache: cache.clone(),
+            service: service.clone(),
+            handshakes: Semaphore::new(1),
+            pending: Semaphore::new(1),
+            slots: Semaphore::new(1),
+            serve_streams: Arc::new(Semaphore::new(MAX_PEER_STREAMS)),
+        };
+        let fence = crate::link::Fence::default();
+        fence.install(FETCH);
+        let active = Arc::new(Active {
+            local: b.id(),
+            grant: SwarmGrant {
+                run: [1; 16],
+                issued: now()?,
+                peers: vec![(a.addr(), 1), (b.addr(), 2)],
+                allowed_hashes: commitment(&[leaf])?,
+                producer: None,
+            },
+            home: server.clone(),
+            deadline: Instant::now() + FETCH,
+            fence,
+            signature: [7; 64],
+            ready: Default::default(),
+            published: Notify::new(),
+            primary: BTreeMap::from([(leaf.blake3, 1)]),
+        });
+        *service.0.active.lock().unwrap() = Arc::downgrade(&active);
+        let serve = handler.accept(server);
+        let fetch = async {
+            let first = receive(&client, active.signature, leaf);
+            tokio::pin!(first);
+            while handler.serve_streams.available_permits() == MAX_PEER_STREAMS {
+                tokio::select! {
+                    res = &mut first => anyhow::bail!("early response: {res:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+            let (mut tx, rx) = client.open_bi().await?;
+            tx.write_all(&active.signature[..32]).await?;
+            // Fragment the next header across completion of the first Bao stream.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            active.ready.lock().unwrap().insert(leaf.blake3, leaf);
+            active.published.notify_waiters();
+            assert_eq!(first.await?, b"pipeline");
+            tx.write_all(&active.signature[32..]).await?;
+            tx.write_all(&leaf.blake3).await?;
+            let request = GetRequest::blob(iroh_blobs::Hash::from(leaf.blake3));
+            let get = fsm::AtConnected::new(Instant::now(), rx, tx, request, Default::default());
+            let fsm::ConnectedNext::StartRoot(root) = get.next().await? else {
+                anyhow::bail!("missing second leaf")
+            };
+            let (content, _) = root.next().next().await?;
+            let (_, data) = content.concatenate_into_vec().await?;
+            leaf.check(&data)
+        };
+        tokio::select! {
+            result = serve => anyhow::bail!("seeder stopped: {result:?}"),
+            result = timeout(Duration::from_secs(5), fetch) => result??,
+        }
+        cache.close().await
     }
 
     #[tokio::test]

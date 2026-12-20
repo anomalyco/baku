@@ -137,6 +137,28 @@ impl Pool {
         let id = identifier(value)?;
         self.grants.get(&id)?.peer()
     }
+
+    pub(super) fn active_pods(&self, s: &State, costs: &super::telemetry::Costs) -> u32 {
+        // A stale ledger observation must not resurrect a revoked grant.
+        // Include acknowledged boots and preserve reconnect grace, but a
+        // paired grant with no remaining transport or lease is not a lane.
+        self.grants
+            .iter()
+            .filter(|(id, g)| {
+                costs
+                    .pods
+                    .get(&hex::encode(id))
+                    .is_some_and(|pod| !pod.retiring)
+                    && g.peer().is_none_or(|peer| {
+                        s.peers.get(&peer).is_some_and(|p| {
+                            p.cloud == Some(**id)
+                                && !p.health_status.is_dead()
+                                && (p.conn.open() || p.state == "reconnecting")
+                        })
+                    })
+            })
+            .count() as u32
+    }
 }
 
 impl State {
@@ -147,7 +169,7 @@ impl State {
         self.remove_grant(id)
     }
 
-    fn remove_grant(&mut self, id: Id) -> bool {
+    pub(super) fn remove_grant(&mut self, id: Id) -> bool {
         let Some(grant) = self.cloud.grants.remove(&id) else {
             return false;
         };
@@ -232,7 +254,8 @@ impl Home {
             // receipts or rendering rebound work before advertising Ready.
             Some(p) if p.conn.open() => {
                 if matches!(p.state, "staging" | "reserved")
-                    || p.outbox_frames != 0 || s.assignments().contains_key(&p.owner)
+                    || p.outbox_frames != 0
+                    || s.assignments().contains_key(&p.owner)
                 {
                     "busy"
                 } else if p.state == "idle" {

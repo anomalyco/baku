@@ -885,6 +885,9 @@ async fn mixed_gpu_needs_a_matching_abi_and_an_accepted_real_frame() -> Result<(
             );
         } else {
             let m = &job["calibration"][0];
+            assert_eq!(m["worker"], worker.id().to_string());
+            assert_eq!(m["reference_device"], "OPTIX");
+            assert_eq!(m["device"], device.backend());
             assert_eq!(m["accepted"], !drift, "{job}");
             assert_eq!(m["p99_99"], m["max"]);
             assert_eq!(m["outliers_gt32"].as_u64().unwrap() > 0, drift);

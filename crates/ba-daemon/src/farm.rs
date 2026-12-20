@@ -13,6 +13,11 @@ mod metal;
 #[cfg(all(test, target_os = "linux", feature = "script"))]
 mod physical;
 mod scratch;
+#[cfg(unix)]
+mod shader;
+#[cfg(all(unix, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use shader::{restore as restore_probe_cache, save_probe};
 mod telemetry;
 mod watch;
 #[cfg(any(windows, test))]

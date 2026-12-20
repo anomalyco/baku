@@ -293,6 +293,7 @@ impl Launcher {
         ba_supervisor::farm::local_priority(&self.demand)
             || gpu_slot::farm_pressure(&self.config, true)
     }
+
     async fn launch(
         &self,
         scene: Option<Arc<tempfile::TempPath>>,
@@ -511,6 +512,20 @@ async fn render(
     }
     #[cfg(unix)]
     {
+        // The cloud container exposes a private jobs tree. The namespace
+        // launcher instead has a tmpfs that never crosses into the broker.
+        #[cfg(target_os = "linux")]
+        let optix = (task.probe && isolation.direct() && task.recipe.device == Device::Optix)
+            .then(|| scratch.path().join("jobs/cache/optix"));
+        #[cfg(target_os = "linux")]
+        if let Some(path) = &optix {
+            super::shader::restore(
+                state,
+                path,
+                "cycles-optix-cache",
+                ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
+            );
+        }
         #[cfg(target_os = "linux")]
         let wrapped = !isolation.direct();
         #[cfg(target_os = "macos")]
@@ -584,7 +599,19 @@ async fn render(
         drop(slot);
         drop(permit);
         ensure!(success, "render child refused unit");
-        Ok(Some(sandbox::read_output(&output)?))
+        let png = sandbox::read_output(&output)?;
+        #[cfg(target_os = "linux")]
+        if let Some(path) = optix
+            && ba_farm::png::validate(&png, [64, 64]).is_ok()
+        {
+            super::shader::save_probe(
+                state,
+                &path,
+                "cycles-optix-cache",
+                ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
+            );
+        }
+        Ok(Some(png))
     }
 }
 
