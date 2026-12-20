@@ -986,6 +986,10 @@ impl FluidSession {
 
     /// Extract a smooth liquid surface mesh via GPU anisotropic SDF + Marching Cubes.
     pub fn extract_mesh(&mut self) -> FluidResult<FluidMesh> {
+        self.extract_ordered_mesh(false)
+    }
+
+    pub(crate) fn extract_ordered_mesh(&mut self, canonical: bool) -> FluidResult<FluidMesh> {
         if self.is_cancelled() {
             return Err(FluidError::Cancelled);
         }
@@ -1035,6 +1039,7 @@ impl FluidSession {
             &obstacles,
             liquid.grid_interior(),
             &shapes,
+            canonical,
         )?;
         if let Some(box_) = mesher.config().dry_witness
             && self.frame <= box_.through

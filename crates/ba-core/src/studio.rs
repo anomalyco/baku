@@ -36,9 +36,15 @@ pub fn import(path: &Path) -> Result<Value> {
                 .context("missing studio socket")?
                 .float())
         };
+        let bsdf = tree
+            .principled()
+            .and_then(|n| n.principled())
+            .context("missing Principled BSDF")?;
         materials.push(
             json!({"name":mat.name,"base_color":[mat.r,mat.g,mat.b,mat.a],
             "roughness":mat.roughness,"metallic":mat.metallic,
+            "emission_color":&bsdf.emission_color[..3],"emission_strength":bsdf.emission_strength,
+            "transmission":bsdf.transmission_weight,
             "noise_scale":input("ShaderNodeTexNoise","Scale")?,
             "bump_strength":input("ShaderNodeBump","Strength")?}),
         );

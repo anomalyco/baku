@@ -19,6 +19,11 @@ pub struct Shader {
     pub roughness: f32,
     /// Principled BSDF metallic factor.
     pub metallic: f32,
+    /// Linear RGB and multiplier of the Principled emission sockets.
+    pub emission_color: [f32; 3],
+    pub emission_strength: f32,
+    /// Principled transmission weight.
+    pub transmission: f32,
     /// Bump node strength.
     pub bump_strength: f32,
     /// Noise Texture scale.
@@ -32,6 +37,9 @@ impl Default for Shader {
             base_color: [0.8, 0.8, 0.8, 1.0],
             roughness: 0.5,
             metallic: 0.0,
+            emission_color: [0.; 3],
+            emission_strength: 0.,
+            transmission: 0.,
             bump_strength: 1.0,
             noise_scale: 5.0,
         }
@@ -249,6 +257,11 @@ fn validate(shader: &Shader) -> Result<()> {
         shader.metallic,
         shader.bump_strength,
         shader.noise_scale,
+        shader.emission_color[0],
+        shader.emission_color[1],
+        shader.emission_color[2],
+        shader.emission_strength,
+        shader.transmission,
     ];
     if values.iter().any(|value| !value.is_finite()) {
         return Err(Error::Invalid("non-finite shader value"));
@@ -375,7 +388,12 @@ pub(crate) fn emit(w: &mut Writer, id: u64, shader: &Shader) -> Result<()> {
     w.emit("DATA", tree, tree_record);
 
     let output_inputs = [w.alloc()];
-    let principled_inputs = w.ids(15);
+    // Native session.open checks byte-for-byte round trips. Keep the original
+    // socket layout (including all later block IDs) for existing materials.
+    let optical = shader.emission_color != [0.; 3]
+        || shader.emission_strength != 0.
+        || shader.transmission != 0.;
+    let principled_inputs = w.ids(if optical { 18 } else { 15 });
     let principled_outputs = [w.alloc()];
     let noise_inputs = w.ids(5);
     let noise_outputs = [w.alloc()];
@@ -419,6 +437,8 @@ pub(crate) fn emit(w: &mut Writer, id: u64, shader: &Shader) -> Result<()> {
     let factor = |name, value| {
         SocketSpec::input(name, name, 0, "NodeSocketFloatFactor").value(SocketValue::factor(value))
     };
+    let [r, g, b] = shader.emission_color;
+    let emission = [r, g, b, 1.];
     let principled_input_specs = [
         SocketSpec::input("Base Color", "Base Color", 2, "NodeSocketColor")
             .value(SocketValue::color(&shader.base_color)),
@@ -441,8 +461,16 @@ pub(crate) fn emit(w: &mut Writer, id: u64, shader: &Shader) -> Result<()> {
         factor("Sheen Roughness", 0.5),
         scalar("Thin Film IOR", 1.33),
         factor("Weight", 0.),
+        SocketSpec::input("Emission Color", "Emission Color", 2, "NodeSocketColor")
+            .value(SocketValue::color(&emission)),
+        scalar("Emission Strength", shader.emission_strength),
+        factor("Transmission Weight", shader.transmission),
     ];
-    emit_sockets(w, &principled_input_specs, &principled_inputs)?;
+    emit_sockets(
+        w,
+        &principled_input_specs[..principled_inputs.len()],
+        &principled_inputs,
+    )?;
     let principled_output_specs =
         [SocketSpec::output("BSDF", "BSDF", 3, "NodeSocketShader").linked(None)];
     emit_sockets(w, &principled_output_specs, &principled_outputs)?;

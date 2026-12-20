@@ -8,8 +8,8 @@ description = "Pure Rust lossless Blender file reader, editor and scene writer"
 [dependencies]
 thiserror.workspace = true
 flate2.workspace = true
+serde_json.workspace = true
 ruzstd = "0.9.1"
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true

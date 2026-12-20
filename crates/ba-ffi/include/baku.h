@@ -70,6 +70,17 @@ BaStatus ba_fluid_free(BaFluid sim);
  * For beauty-only rendering pass NULL or "" for aovs. */
 BaStatus ba_render_bsg1(const char *worker, const char *descriptor, const char *arena,
                         const char *out_exr, const char *device, const char *aovs);
+/* For ba_scene_export_bsg1 scenes. Zero initialization selects opaque film.
+ * transparent_film (0 or 1) requires named AOVs. holdout_object_id is the
+ * zero-based mesh ordinal + 1 (0 disables); requires the holdout AOV and
+ * opaque film. First mesh: 1. */
+typedef struct {
+  uint32_t transparent_film;
+  uint64_t holdout_object_id;
+} BaRenderOptions;
+BaStatus ba_render_bsg1_with_options(const char *worker, const char *descriptor, const char *arena,
+                                     const char *out_exr, const char *device, const char *aovs,
+                                     const BaRenderOptions *options);
 #ifdef __cplusplus
 }
 #endif

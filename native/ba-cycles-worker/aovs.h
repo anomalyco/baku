@@ -47,7 +47,7 @@ void add_aov_passes(ccl::Scene &scene, const AovPlan &plan);
 
 class AovDriver final : public ccl::OutputDriver {
  public:
-  AovDriver(const AovPlan &plan, size_t pixel_count, bool holdout);
+  AovDriver(const AovPlan &plan, size_t pixel_count, bool holdout, float depth_bg);
 
   void write_render_tile(const Tile &tile) override;
   void write_exr(int width, int height, const std::string &path) const;
@@ -66,6 +66,7 @@ class AovDriver final : public ccl::OutputDriver {
   std::vector<float> combined_;
   size_t pixel_count_ = 0;
   bool holdout_;
+  float depth_bg_;
   bool needs_combined_ = false;
   bool combined_ready_ = false;
   bool complete_ = false;

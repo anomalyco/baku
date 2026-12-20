@@ -165,6 +165,7 @@ mod parity {
                     roughness: r.unit(),
                     bump_strength: r.unit(),
                     noise_scale: 1. + r.unit() * 20.,
+                    ..Default::default()
                 })
                 .collect(),
             ..Default::default()

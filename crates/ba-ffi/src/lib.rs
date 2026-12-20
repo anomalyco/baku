@@ -42,7 +42,7 @@ fn invalid(msg: &str) -> Failure {
     (BaStatus::InvalidArgument, msg.to_owned())
 }
 fn engine(e: impl std::fmt::Display) -> Failure {
-    (BaStatus::Engine, e.to_string())
+    (BaStatus::Engine, format!("{e:#}"))
 }
 fn io(e: std::io::Error) -> Failure {
     (BaStatus::Io, e.to_string())
@@ -145,6 +145,7 @@ unsafe fn text(p: *const c_char) -> Result<String> {
 
 struct Document {
     scene: Scene,
+    textures: scene::Textures,
     source: Option<Vec<u8>>,
     edited: bool,
 }
@@ -160,6 +161,7 @@ pub unsafe extern "C" fn ba_scene_new(out: *mut u64) -> BaStatus {
             &SCENES,
             Document {
                 scene: Scene::default(),
+                textures: scene::Textures::default(),
                 source: None,
                 edited: false,
             },
@@ -178,7 +180,7 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
         let path = unsafe { text(path) }?;
         // Bound the source as well as the blend decoder's inflated input.
         const MAX_SOURCE: u64 = 512 << 20;
-        let file = fs::File::open(path).map_err(io)?;
+        let file = fs::File::open(&path).map_err(io)?;
         let info = file.metadata().map_err(io)?;
         if !info.is_file() || info.len() > MAX_SOURCE {
             return Err(invalid("expected a blend file of at most 512 MiB"));
@@ -190,11 +192,17 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
         if bytes.len() as u64 > MAX_SOURCE {
             return Err(invalid("blend input exceeds 512 MiB"));
         }
-        let scene = scene::import(&bytes).map_err(engine)?;
+        let mut textures = scene::Textures::default();
+        let base = std::path::Path::new(&path)
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join(".");
+        let scene = scene::import_with_textures(&bytes, &base, &mut textures).map_err(engine)?;
         let id = insert(
             &SCENES,
             Document {
                 scene,
+                textures,
                 source: Some(bytes),
                 edited: false,
             },
@@ -215,6 +223,9 @@ pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) ->
                 && let Some(bytes) = &doc.source
             {
                 return fs::write(path, bytes).map_err(io);
+            }
+            if !doc.textures.assets.0.is_empty() {
+                return Err(engine("edited image textures require BSG1 export"));
             }
             let bytes = doc
                 .scene
@@ -391,7 +402,8 @@ pub unsafe extern "C" fn ba_scene_export_bsg1(
             return Err(invalid("descriptor and arena must differ"));
         }
         let (d, a) = with(&SCENES, scene, |doc| {
-            scene::export(&doc.scene, width, height, samples).map_err(engine)
+            scene::export_with_textures(&doc.scene, &doc.textures, width, height, samples)
+                .map_err(engine)
         })?;
         fs::write(arena, a).map_err(io)?;
         fs::write(descriptor, d).map_err(io)
@@ -409,7 +421,40 @@ pub unsafe extern "C" fn ba_render_bsg1(
     device: *const c_char,
     aovs: *const c_char,
 ) -> BaStatus {
+    unsafe {
+        ba_render_bsg1_with_options(
+            worker,
+            descriptor,
+            arena,
+            out_exr,
+            device,
+            aovs,
+            &BaRenderOptions::default(),
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BaRenderOptions {
+    pub transparent_film: u32,
+    pub holdout_object_id: u64,
+}
+
+/// # Safety
+/// As for `ba_render_bsg1`; options must point to a readable BaRenderOptions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_render_bsg1_with_options(
+    worker: *const c_char,
+    descriptor: *const c_char,
+    arena: *const c_char,
+    out_exr: *const c_char,
+    device: *const c_char,
+    aovs: *const c_char,
+    options: *const BaRenderOptions,
+) -> BaStatus {
     boundary(|| {
+        let options = unsafe { pointer(options.cast_mut())?.read() };
         let (worker, descriptor, arena, out, device) = unsafe {
             (
                 text(worker)?,
@@ -436,8 +481,30 @@ pub unsafe extern "C" fn ba_render_bsg1(
             "--device",
             &device,
         ]);
-        if !aovs.is_null() && unsafe { *aovs } != 0 {
-            cmd.arg("--aovs").arg(unsafe { text(aovs) }?);
+        let passes = if !aovs.is_null() && unsafe { *aovs } != 0 {
+            unsafe { text(aovs) }?
+        } else {
+            String::new()
+        };
+        if !passes.is_empty() {
+            cmd.arg("--aovs").arg(&passes);
+        }
+        if options.transparent_film > 1
+            || (options.transparent_film == 1
+                && (passes.is_empty() || options.holdout_object_id != 0))
+        {
+            return Err(invalid("transparent_film requires AOVs and no holdout"));
+        }
+        if options.transparent_film == 1 {
+            cmd.arg("--transparent-film");
+        }
+        if let Some(index) = options.holdout_object_id.checked_sub(1) {
+            if index >= 4096 || !passes.split(',').any(|p| p == "holdout") {
+                return Err(invalid("expected a scene mesh ID + 1 and the holdout AOV"));
+            }
+            let entity = scene::id(3, index as usize);
+            let hex: String = entity.iter().map(|b| format!("{b:02x}")).collect();
+            cmd.arg("--holdout-object").arg(hex);
         }
         let result = cmd.output().map_err(io)?;
         if !result.status.success() {

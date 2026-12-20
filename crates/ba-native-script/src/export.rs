@@ -11,19 +11,53 @@ use glam::{DVec3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path};
 
+// Keep the compact BANS2/3 material layout intact. The studio record
+// carries optional sockets for both native BSG1 and .blend checkpoints.
+pub(crate) fn shader(m: &crate::Material, raw: Option<&Value>) -> Result<Shader> {
+    let mut shader = Shader {
+        name: m.name.clone(),
+        base_color: m.base_color,
+        roughness: m.roughness,
+        metallic: m.metallic,
+        bump_strength: m.bump_strength,
+        noise_scale: m.noise_scale,
+        ..Default::default()
+    };
+    if let Some(raw) = raw {
+        if let Some(v) = raw.get("emission_color") {
+            shader.emission_color = serde_json::from_value(v.clone())?;
+        }
+        if let Some(v) = raw.get("emission_strength") {
+            shader.emission_strength = serde_json::from_value(v.clone())?;
+            if shader.emission_strength > 0. && raw.get("emission_color").is_none() {
+                shader.emission_color = [1.; 3];
+            }
+        }
+        if let Some(v) = raw.get("transmission") {
+            shader.transmission = serde_json::from_value(v.clone())?;
+        }
+        ensure!(
+            shader
+                .emission_color
+                .into_iter()
+                .chain([shader.emission_strength])
+                .all(|x| x.is_finite() && x >= 0.),
+            "invalid emission"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&shader.transmission),
+            "invalid transmission weight"
+        );
+    }
+    Ok(shader)
+}
+
 pub(crate) fn blend(doc: &Document) -> Result<Vec<u8>> {
     let materials: Vec<Shader> = doc
         .materials
         .iter()
-        .map(|m| Shader {
-            name: m.name.clone(),
-            base_color: m.base_color,
-            roughness: m.roughness,
-            metallic: m.metallic,
-            bump_strength: m.bump_strength,
-            noise_scale: m.noise_scale,
-        })
-        .collect();
+        .map(|m| shader(m, crate::studio::named(&doc.studio["materials"], &m.name)))
+        .collect::<Result<_>>()?;
     let slots: HashMap<&str, usize> = doc
         .materials
         .iter()

@@ -10,8 +10,8 @@
 //! mesh objects, one shared ordered material list and procedural materials. It
 //! cannot represent object hierarchies, non-mesh geometry, non-armature modifiers, hidden
 //! objects, multiple cameras/lights, orthographic or panoramic cameras, lens
-//! shift or depth of field, non-point lights, linked shader sockets, or
-//! non-Principled shader nodes. Import rejects these instead of silently
+//! shift or depth of field, non-point lights, or shader links outside the procedural graph
+//! and image colors feeding Principled Base Color or Emission Color. Import rejects these instead of silently
 //! dropping them. Parent hierarchies are flattened through their evaluated
 //! world transform. Mesh sharpness, custom normals, extra UV/color layers and
 //! vertex groups are not stored by the writer geometry. Polygon meshes are
@@ -44,12 +44,24 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 const ALIGNMENT: usize = 64;
 const EPSILON: f32 = 1e-6;
 
+// The writer does not encode image nodes. Retain their bytes and links
+// across pose changes so a render never reopens a mutable external file.
+#[derive(Default)]
+pub(crate) struct Textures {
+    pub assets: ba_scene_graph::AssetIndex,
+    links: Vec<(usize, &'static str, ba_scene_graph::H, &'static str)>,
+}
+
 /// Import a Blender file into a typed writer scene.
 ///
 /// Unsupported authoring features produce an error naming the offending
 /// object, material, camera, light or geometry. Missing cameras or lights keep
 /// the writer defaults because the writer schema always creates both.
-pub fn import(bytes: &[u8]) -> Result<Scene> {
+pub fn import_with_textures(
+    bytes: &[u8],
+    base: &std::path::Path,
+    textures: &mut Textures,
+) -> Result<Scene> {
     let blend = Blend::parse(bytes).context("reading .blend bytes")?;
     let active_world = blend
         .ids("SC")
@@ -61,7 +73,7 @@ pub fn import(bytes: &[u8]) -> Result<Scene> {
     let mut material_map = HashMap::new();
     let mut material_names = HashSet::new();
     for material in blend.materials() {
-        let shader = shader_from_material(&material)
+        let shader = shader_from_material(&material, &blend, base, textures, scene.materials.len())
             .with_context(|| format!("material '{}'", material.name))?;
         ensure!(!shader.name.is_empty(), "material has an empty name");
         ensure!(
@@ -304,7 +316,8 @@ fn import_geometry(
                 .array("attribute_storage.dna_attributes")
                 .any(|attribute| attribute.string("name") == "material_index")
         });
-    let material_indices = if face_count == 0 || !has_material_layer {
+    let implicit = !has_material_layer && object.material_slots.is_empty();
+    let material_indices = if face_count == 0 || implicit {
         Vec::new()
     } else if object.material_slots.is_empty() {
         ensure!(
@@ -359,7 +372,13 @@ fn import_geometry(
     })
 }
 
-fn shader_from_material(material: &Material) -> Result<Shader> {
+fn shader_from_material(
+    material: &Material,
+    blend: &Blend<'_>,
+    base: &std::path::Path,
+    textures: &mut Textures,
+    index: usize,
+) -> Result<Shader> {
     let mut shader = Shader {
         name: material.name.clone(),
         ..Shader::default()
@@ -373,8 +392,9 @@ fn shader_from_material(material: &Material) -> Result<Shader> {
                 | "ShaderNodeTexNoise"
                 | "ShaderNodeValToRGB"
                 | "ShaderNodeBump" => {}
+                "ShaderNodeTexImage" => continue,
                 other => bail!(
-                    "unsupported shader node '{other}'; only Principled, Noise, Color Ramp and Bump are representable"
+                    "unsupported shader node '{other}'; only Principled, Image Texture, Noise, Color Ramp and Bump are representable"
                 ),
             }
             *counts.entry(node.idname.as_str()).or_default() += 1;
@@ -407,9 +427,52 @@ fn shader_from_material(material: &Material) -> Result<Shader> {
             let to_ok = socket_matches(
                 &link.to_socket_name,
                 &link.to_socket_identifier,
-                &["Surface", "Fac", "Factor", "Height", "Normal"],
+                &[
+                    "Surface",
+                    "Fac",
+                    "Factor",
+                    "Height",
+                    "Normal",
+                    "Base Color",
+                    "Emission Color",
+                ],
             );
             let pair_ok = match (from.idname.as_str(), to.idname.as_str()) {
+                ("ShaderNodeTexImage", "ShaderNodeBsdfPrincipled")
+                    if link.from_socket_name == "Color"
+                        && matches!(
+                            link.to_socket_name.as_str(),
+                            "Base Color" | "Emission Color"
+                        ) =>
+                {
+                    let tex = from.image().context("malformed ShaderNodeTexImage")?;
+                    let hash = ba_core::blend_bridge::texture(
+                        blend,
+                        base,
+                        tex.image_old,
+                        &mut textures.assets,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "ShaderNodeTexImage '{}'",
+                            tex.image_name.as_deref().unwrap_or("<missing>")
+                        )
+                    })?;
+                    let space = match blend
+                        .get(tex.image_old)
+                        .map(|im| im.string("colorspace_settings.name"))
+                    {
+                        Some("Non-Color") => "Non-Color",
+                        _ => "sRGB",
+                    };
+                    let inlet = if link.to_socket_name == "Base Color" {
+                        "base_color"
+                    } else {
+                        "emission_color"
+                    };
+                    textures.links.push((index, inlet, hash, space));
+                    true
+                }
                 ("ShaderNodeBsdfPrincipled", "ShaderNodeOutputMaterial") => {
                     socket_matches(
                         &link.from_socket_name,
@@ -467,7 +530,13 @@ fn shader_from_material(material: &Material) -> Result<Shader> {
             );
         }
         for input in &principled.inputs {
-            if input.is_linked() && !socket_matches(&input.name, &input.identifier, &["Normal"]) {
+            if input.is_linked()
+                && !socket_matches(
+                    &input.name,
+                    &input.identifier,
+                    &["Normal", "Base Color", "Emission Color"],
+                )
+            {
                 bail!(
                     "linked Principled input '{}' is not representable",
                     input.name
@@ -480,13 +549,18 @@ fn shader_from_material(material: &Material) -> Result<Shader> {
         shader.base_color = bsdf.base_color;
         shader.roughness = bsdf.roughness;
         shader.metallic = bsdf.metallic;
+        let [r, g, b, _] = bsdf.emission_color;
+        shader.emission_color = [r, g, b];
+        shader.emission_strength = bsdf.emission_strength;
+        shader.transmission = bsdf.transmission_weight;
+        ensure_finite3(shader.emission_color, "emission color")?;
         ensure!(
-            bsdf.emission_strength.abs() <= EPSILON,
-            "emission is not representable"
+            shader.emission_strength.is_finite() && shader.emission_strength >= 0.,
+            "invalid emission strength"
         );
         ensure!(
-            bsdf.transmission_weight.abs() <= EPSILON,
-            "transmission is not representable"
+            (0.0..=1.0).contains(&shader.transmission),
+            "invalid transmission weight"
         );
         ensure!(
             bsdf.coat_weight.abs() <= EPSILON,
@@ -820,6 +894,9 @@ fn material_graph(shader: &Shader) -> Result<MaterialGraph> {
     // Base Color is RGB. The distinct Alpha input was checked during import.
     params.insert("metallic", Value::F32(shader.metallic));
     params.insert("roughness", Value::F32(shader.roughness));
+    params.insert("emission_color", Value::F3(shader.emission_color));
+    params.insert("emission_strength", Value::F32(shader.emission_strength));
+    params.insert("transmission", Value::F32(shader.transmission));
     if shader.bump_strength == 0.0 {
         return Ok(graph);
     }
@@ -877,7 +954,7 @@ fn background_graph(color: [f32; 3]) -> MaterialGraph {
     }
 }
 
-fn id(tag: u8, index: usize) -> [u8; 16] {
+pub(crate) fn id(tag: u8, index: usize) -> [u8; 16] {
     let mut id = [0u8; 16];
     id[0] = tag;
     id[8..].copy_from_slice(&(index as u64).to_le_bytes());
@@ -927,8 +1004,40 @@ fn string_hash(scene: &mut ba_scene_graph::Scene, text: &str, what: &str) -> Res
 /// The descriptor is the canonical BSG1 v1 table and the arena packs the
 /// snapshot's slabs in descriptor order with 64-byte alignment and zero
 /// padding, including a full 64-byte allocation for empty slabs.
-pub fn export(scene: &Scene, width: u32, height: u32, samples: u32) -> Result<(Vec<u8>, Vec<u8>)> {
-    let graph = build_graph(scene, width, height, samples)?;
+pub fn export_with_textures(
+    scene: &Scene,
+    textures: &Textures,
+    width: u32,
+    height: u32,
+    samples: u32,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut graph = build_graph(scene, width, height, samples)?;
+    graph.assets.clone_from(&textures.assets);
+    for &(index, inlet, hash, space) in &textures.links {
+        let mat = graph
+            .materials
+            .get_mut(&id(5, index))
+            .context("missing textured material")?;
+        let src = mat.nodes.len() as u32 + 1;
+        mat.nodes.insert(
+            src,
+            GraphNode {
+                ty: "image_texture",
+                params: BTreeMap::from([
+                    ("filename", Value::Asset(hash)),
+                    ("colorspace", Value::Enum(space.into())),
+                    ("alpha_type", Value::Enum("auto".into())),
+                ]),
+            },
+        );
+        mat.nodes.get_mut(&1).unwrap().params.remove(inlet);
+        mat.links.push(GraphLink {
+            src,
+            out: "color",
+            dst: 1,
+            inlet,
+        });
+    }
     let snapshot = graph.build().context("invalid BSG1 scene")?;
     encode_snapshot(&snapshot)
 }
@@ -1317,6 +1426,13 @@ mod tests {
         }
     }
 
+    fn import(bytes: &[u8]) -> Result<Scene> {
+        import_with_textures(bytes, std::path::Path::new("."), &mut Textures::default())
+    }
+    fn export(scene: &Scene, width: u32, height: u32, samples: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+        export_with_textures(scene, &Textures::default(), width, height, samples)
+    }
+
     fn sample_scene() -> Scene {
         Scene {
             materials: vec![
@@ -1327,6 +1443,7 @@ mod tests {
                     metallic: 0.1,
                     bump_strength: 0.4,
                     noise_scale: 7.0,
+                    ..Default::default()
                 },
                 Shader {
                     name: "Blue".into(),
@@ -1335,6 +1452,7 @@ mod tests {
                     metallic: 0.8,
                     bump_strength: 0.0,
                     noise_scale: 3.0,
+                    ..Default::default()
                 },
             ],
             meshes: vec![triangle_mesh()],

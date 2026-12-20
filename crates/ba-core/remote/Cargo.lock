@@ -145,6 +145,7 @@ version = "0.7.5"
 dependencies = [
  "flate2",
  "ruzstd",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -202,6 +203,7 @@ dependencies = [
  "exr",
  "glam",
  "half",
+ "itoa",
  "libc",
  "objc2",
  "objc2-metal",

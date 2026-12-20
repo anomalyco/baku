@@ -11,6 +11,7 @@ description = "Standalone Baku C ABI for scenes, GPU evaluation, wake masks and 
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ba-core = { path = "../ba-core", default-features = false }
 ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
@@ -20,6 +21,10 @@ anyhow.workspace = true
 glam = "0.30"
 
 [dev-dependencies]
+ba-native-script = { path = "../ba-native-script" }
+serde_json.workspace = true
+image.workspace = true
+sha2.workspace = true
 exr.workspace = true
 tempfile.workspace = true
 
@@ -30,4 +35,9 @@ standalone-pbt = []
 [[test]]
 name = "pbt_ffi_aovs_wake"
 path = "../../tear/tests/pbt_ffi_aovs_wake.rs"
+required-features = ["standalone-pbt"]
+
+[[test]]
+name = "pbt_ffi_motion_interop"
+path = "../../tear/tests/pbt_ffi_motion_interop.rs"
 required-features = ["standalone-pbt"]

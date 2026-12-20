@@ -39,6 +39,11 @@ writes in the current directory. Windows builds produce `ba_ffi.dll`.
   Animation data, constraints, arbitrary node trees and non-mesh authoring
   state are not preserved by the static writer. Rig evaluation samples the
   original file, not a previous deformation.
+* BSG1 preserves packed and document-relative PNG textures feeding Principled
+  Base Color or Emission Color. Use BSG1 after editing textured scenes;
+  the static blend writer cannot retain image nodes. For named passes use
+  `ba_render_bsg1_with_options` with transparent film **or** the mesh
+  ordinal plus one as the holdout ID (see `include/baku.h`).
 * `ba_geonodes_eval` applies a transform and optional subdivision to a mesh,
   replacing its geometry. The geometry engine can fall back to CPU when
   no compatible GPU is found.

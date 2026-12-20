@@ -384,7 +384,11 @@ mod cycles {
         let mse = a
             .iter()
             .zip(b)
-            .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+            .map(|(&x, &y)| {
+                // The FLOAT reference uses Cycles' 1e10 sky sentinel.
+                let expected = if name == "depth" { y.min(65504.) } else { y };
+                (f64::from(x) - f64::from(expected)).powi(2)
+            })
             .sum::<f64>()
             / a.len() as f64;
         let psnr = -10. * mse.log10();
@@ -422,7 +426,7 @@ mod cycles {
                     assert!(b.channels.contains_key(&format!("{pass}.{channel}")));
                 }
             }
-            for axis in ["X", "Y", "Z"] {
+            for axis in ["R", "G", "B"] {
                 assert!(
                     b.channels[&format!("normal.{axis}")]
                         .iter()
@@ -448,7 +452,7 @@ mod cycles {
                     } else {
                         for (rgb, axis) in [("R", "X"), ("G", "Y"), ("B", "Z")] {
                             let ch = if pass == "normal" { axis } else { rgb };
-                            let key = format!("{pass}.{ch}");
+                            let key = format!("{pass}.{rgb}");
                             parity(
                                 &key,
                                 &b.channels[&key],

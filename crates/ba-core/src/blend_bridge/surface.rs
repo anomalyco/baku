@@ -192,7 +192,7 @@ fn describe(
         }
         "ShaderNodeTexImage" | "ShaderNodeTexEnvironment" => {
             let old = n.image().map_or(n.id, |i| i.image_old);
-            let Ok(hash) = super::image::texture(file, dir, old, scene) else {
+            let Ok(hash) = super::image::texture(file, dir, old, &mut scene.assets) else {
                 return Ok(None);
             };
             let space = match file.get(old).map(|v| v.string("colorspace_settings.name")) {

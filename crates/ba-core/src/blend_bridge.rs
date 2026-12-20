@@ -11,6 +11,7 @@ mod generated;
 mod geometry;
 mod groups;
 mod image;
+pub use image::texture;
 mod legacy;
 mod modifiers;
 mod operations;
