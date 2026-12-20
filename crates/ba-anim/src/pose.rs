@@ -327,7 +327,17 @@ impl PosePlan {
                         + mats[tip].y_axis.truncate().normalize_or_zero() * lengths[tip];
                     target = end.lerp(target, influence);
                 }
-                if !crate::planar::solve(&mut mats, &lengths, target, pole, chain.iterations) {
+                if !undo.is_empty() {
+                    ik::solve_with_root(
+                        &mut mats,
+                        &lengths,
+                        target,
+                        pole,
+                        chain.iterations,
+                        Some(original[0]),
+                    )?;
+                } else if !crate::planar::solve(&mut mats, &lengths, target, pole, chain.iterations)
+                {
                     ik::solve(&mut mats, &lengths, target, pole, chain.iterations)?;
                 }
                 for (k, offset) in undo {

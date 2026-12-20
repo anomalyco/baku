@@ -104,7 +104,13 @@ pub(super) fn solve(
     let Some(hinge) = e.cross(pole - start).try_normalize() else {
         return false;
     };
-    let hinge = hinge * angle.sin().signum();
+    // The projected pole-up vector reverses when an overfolded longer
+    // distal bone puts the initial tip behind the first segment.
+    let alignment = dir_a.dot(rest_dir);
+    if alignment.abs() < 1e-6 {
+        return false;
+    }
+    let hinge = hinge * (angle.sin() * alignment).signum();
     let z = hinge.cross(e);
     let initial = |y: Vec3| f64::from(y.dot(rest_z)).atan2(f64::from(y.dot(rest_dir)));
     let result = angles(

@@ -1330,4 +1330,86 @@ mod tests {
             1e-5,
         );
     }
+    #[test]
+    fn pole_reference_survives_disconnected_offsets() {
+        use crate::pose::{ObjectSpace, PosePlan};
+        use ba_blend::pose::{Constraint, IK, Pose};
+        for (offset, pole) in [
+            (Vec3::new(0.5, 1., 0.5), Vec3::X * 2.),
+            (Vec3::new(2., -1.5, 0.), Vec3::Y * 2.),
+        ] {
+            let mut arm = chain();
+            arm.bones[1].flag = 0;
+            arm.bones[1].head = (offset - Vec3::Y).to_array();
+            arm.bones[1].rest = Mat4::from_translation(offset).to_cols_array_2d();
+            let channel = PoseChannel {
+                name: "child".into(),
+                constraints: vec![Constraint {
+                    kind: IK,
+                    target: 2,
+                    pole_target: 3,
+                    chain_length: 2,
+                    iterations: 500,
+                    data_flags: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let space = |p| ObjectSpace {
+                world: Mat4::from_translation(p),
+                local: Mat4::IDENTITY,
+            };
+            let targets =
+                std::collections::HashMap::from([(2, space(offset + Vec3::Y)), (3, space(pole))]);
+            let plan = PosePlan::new(
+                arm,
+                1,
+                &Pose {
+                    channels: vec![channel],
+                },
+            )
+            .unwrap();
+            let m = plan
+                .evaluate(
+                    plan.channels(),
+                    Mat4::IDENTITY,
+                    &targets,
+                    &Default::default(),
+                )
+                .unwrap();
+            assert_mat(m[0], Mat4::IDENTITY, 1e-5);
+            assert_mat(m[1], Mat4::from_translation(offset), 1e-5);
+        }
+    }
+
+    #[test]
+    fn pole_roll_for_single_and_overfolded_chains() {
+        let mut one = [Mat4::IDENTITY];
+        crate::ik::solve(
+            &mut one,
+            &[1.],
+            Vec3::X + Vec3::Z,
+            Some((Vec3::Y * 2., 0.)),
+            500,
+        )
+        .unwrap();
+        assert_vec(one[0].x_axis.truncate(), Vec3::Y, 1e-5);
+        let mut folded = [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::Y) * Mat4::from_rotation_x(150f32.to_radians()),
+        ];
+        assert!(crate::planar::solve(
+            &mut folded,
+            &[1., 3.],
+            -Vec3::Y * 2.5,
+            Some((Vec3::Z * 2., FRAC_PI_2)),
+            500
+        ));
+        assert_vec(folded[0].x_axis.truncate(), Vec3::X, 1e-5);
+        assert_vec(
+            folded[1].w_axis.truncate(),
+            Vec3::new(0., 0.35000062, 0.93674946),
+            1e-5,
+        );
+    }
 }

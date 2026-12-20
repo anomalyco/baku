@@ -68,6 +68,19 @@ pub fn solve(
     pole: Option<(Vec3, f32)>,
     iterations: usize,
 ) -> anyhow::Result<()> {
+    solve_with_root(chain, lengths, target, pole, iterations, None)
+}
+
+/// A disconnected joint can require a virtual link along the offset to its
+/// child. The real root axes still define the pole reference for that chain.
+pub(crate) fn solve_with_root(
+    chain: &mut [Mat4],
+    lengths: &[f32],
+    target: Vec3,
+    pole: Option<(Vec3, f32)>,
+    iterations: usize,
+    root: Option<Mat4>,
+) -> anyhow::Result<()> {
     ensure!(!chain.is_empty(), "IK chain must contain at least one bone");
     ensure!(
         lengths.len() == chain.len(),
@@ -99,10 +112,15 @@ pub fn solve(
         .map(|(index, &matrix)| decompose(matrix, index))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
+    let pole_basis = if let Some(m) = root {
+        decompose(m, 0)?.rotation
+    } else {
+        frames[0].rotation
+    };
     let solved = match frames.len() {
         1 => solve_single(&frames[0], lengths[0], target, pole),
-        2 => solve_two_bone(&frames, lengths, target, pole),
-        _ => solve_fabrik(&frames, lengths, target, pole, iterations),
+        2 => solve_two_bone(&frames, lengths, target, pole, pole_basis),
+        _ => solve_fabrik(&frames, lengths, target, pole, iterations, pole_basis),
     };
 
     ensure!(
@@ -303,15 +321,16 @@ fn chain_pole_frame(
     point: Vec3,
     angle: f32,
     eps: f32,
+    pole_basis: Quat,
 ) -> Option<PoleFrame> {
     let root = frames.first()?;
     let tip = frames.last()?;
     let end = tip.translation + tip.rotation * Vec3::Y * *lengths.last()?;
     let initial = unit(end - root.translation).unwrap_or(axis);
-    let swing = shortest_arc(initial, axis, root.rotation * Vec3::X);
+    let swing = shortest_arc(initial, axis, pole_basis * Vec3::X);
     let mut frame = pole_frame(
         axis,
-        swing * root.rotation,
+        swing * pole_basis,
         point,
         angle,
         root.translation,
@@ -371,7 +390,17 @@ fn solve_single(
     };
     let pole_eps = (length * REL_EPS).max(1e-9);
     let pre_rotation = pole
-        .and_then(|(point, angle)| pole_frame(axis, frame.rotation, point, angle, head, pole_eps))
+        .and_then(|(point, angle)| {
+            chain_pole_frame(
+                std::slice::from_ref(frame),
+                &[length],
+                axis,
+                point,
+                angle,
+                pole_eps,
+                frame.rotation,
+            )
+        })
         .map(|pole_frame| pole_frame.pre_rotation)
         .unwrap_or(Quat::IDENTITY);
     vec![orient_bone(*frame, axis, pre_rotation, head)]
@@ -382,6 +411,7 @@ fn solve_two_bone(
     lengths: &[f32],
     target: Vec3,
     pole: Option<(Vec3, f32)>,
+    pole_basis: Quat,
 ) -> Vec<Mat4> {
     let l1 = lengths[0];
     let l2 = lengths[1];
@@ -401,8 +431,9 @@ fn solve_two_bone(
     let tip = root + axis * distance;
 
     let pole_eps = (total * REL_EPS).max(1e-9);
-    let pole_frame = pole
-        .and_then(|(point, angle)| chain_pole_frame(frames, lengths, axis, point, angle, pole_eps));
+    let pole_frame = pole.and_then(|(point, angle)| {
+        chain_pole_frame(frames, lengths, axis, point, angle, pole_eps, pole_basis)
+    });
     let pre_rotation = pole_frame
         .map(|frame| frame.pre_rotation)
         .unwrap_or(Quat::IDENTITY);
@@ -506,6 +537,7 @@ fn solve_fabrik(
     target: Vec3,
     pole: Option<(Vec3, f32)>,
     iterations: usize,
+    pole_basis: Quat,
 ) -> Vec<Mat4> {
     let count = frames.len();
     let total: f32 = lengths.iter().sum();
@@ -553,8 +585,9 @@ fn solve_fabrik(
         target
     };
 
-    let pole_frame = pole
-        .and_then(|(point, angle)| chain_pole_frame(frames, lengths, axis, point, angle, pole_eps));
+    let pole_frame = pole.and_then(|(point, angle)| {
+        chain_pole_frame(frames, lengths, axis, point, angle, pole_eps, pole_basis)
+    });
     let pre_rotation = pole_frame
         .map(|frame| frame.pre_rotation)
         .unwrap_or(Quat::IDENTITY);
