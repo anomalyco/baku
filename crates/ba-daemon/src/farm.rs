@@ -352,7 +352,10 @@ fn names(root: &Path) -> Result<ba_farm::trust::Names> {
 }
 
 fn purge_cache() -> Result<()> {
-    let dir = state_dir()?.join("cache");
+    let state = state_dir()?;
+    #[cfg(unix)]
+    shader::purge(&state)?;
+    let dir = state.join("cache");
     if dir.try_exists()? {
         ensure!(!dir.is_symlink(), "invalid cache directory");
         fs::remove_dir_all(dir)?;

@@ -82,15 +82,16 @@ async fn p_fr_1_cloud_termination_never_creates_a_lan_node() -> Result<()> {
     d.home.update_costs(costs);
     let mut encoder = Encoder::default();
     let mut watch = Watch::default();
+    let home = d.home.clone();
     let mut check = |active, retired: bool| -> Result<()> {
-        let bytes = encoder.encode(&d.home.telemetry()).context("wire")?;
+        let bytes = encoder.encode(&home.telemetry()).context("wire")?;
         let snapshot = watch.apply(&bytes)?;
         ensure!(
             snapshot.active_pods == active,
             "active pods: {}",
             snapshot.active_pods
         );
-        ensure!(d.home.snapshot()["cloud_summary"]["active_pods"] == active);
+        ensure!(home.snapshot()["cloud_summary"]["active_pods"] == active);
         for n in snapshot.nodes.iter().skip(1) {
             ensure!(
                 n.role == "cloud" && n.cycles == "CPU" && n.provider == "mock",
@@ -122,7 +123,7 @@ async fn p_fr_1_cloud_termination_never_creates_a_lan_node() -> Result<()> {
         .home
         .start_cloud_stream(
             sequence((1..=8).collect()),
-            None,
+            Some(GENERATION),
             &permit,
             scene.len() as u64,
             scene.as_slice(),
@@ -153,6 +154,31 @@ async fn p_fr_1_cloud_termination_never_creates_a_lan_node() -> Result<()> {
         )
         .await
         .is_err()
+    );
+    // A newly paired replacement was absent when the job started. Its
+    // first contribution must retain its own identity through a later EOF.
+    let mut late = peer(2, COHORT);
+    let ticket = d
+        .home
+        .host(late.id, GENERATION, address(d.home.id()))?
+        .context("late invite")?;
+    ensure!(d.connect(&mut late, Some(&ticket.encode()))?);
+    let replacement = d.offer(late)?.context("late offer")?;
+    d.fetch(&replacement)?;
+    let lease = d.take(&replacement)?.context("replacement lease")?;
+    let unit = lease.units[0];
+    d.deliver(&replacement, lease.attempt, unit, png(unit.ordinal))
+        .await?;
+    d.disconnect(late);
+    ensure!(
+        d.home
+            .telemetry()
+            .nodes
+            .iter()
+            .any(|n| n.id == *late.id.as_bytes()
+                && n.role == "lan"
+                && n.cycles == "CPU"
+                && n.verified_frames == 1)
     );
     finish(&d, run).await?;
     check(1, true)?;
@@ -338,10 +364,17 @@ fn p_fr_3_probe_snapshot_survives_sigkill() -> anyhow::Result<()> {
         let state = std::path::Path::new(&dir);
         for bucket in ["cycles-metal-cache", "cycles-optix-cache"] {
             let scratch = state.join("render-first").join(bucket);
-            fs::create_dir_all(scratch.join("kernels"))?;
-            let file = scratch.join("kernels/probe.bin");
+            fs::create_dir_all(scratch.join("kernels/PSO_GENERIC"))?;
+            let file = scratch.join("kernels/PSO_GENERIC/probe.bin");
             fs::write(&file, b"factory pipeline")?;
-            save_probe(state, &scratch, bucket, 1024);
+            if bucket == "cycles-metal-cache" {
+                fs::create_dir_all(scratch.join("kernels/PSO_SPECIALIZED_SHADE"))?;
+                fs::write(
+                    scratch.join("kernels/PSO_SPECIALIZED_SHADE/live.bin"),
+                    b"partial",
+                )?;
+            }
+            save_probe(state, &scratch, bucket, 1024, b"build-1");
             // Changes after opening the remote scene are never published.
             fs::write(&file, b"private scene")?;
         }
@@ -373,16 +406,38 @@ fn p_fr_3_probe_snapshot_survives_sigkill() -> anyhow::Result<()> {
     for bucket in ["cycles-metal-cache", "cycles-optix-cache"] {
         let scratch = state.join("render-second").join(bucket);
         fs::create_dir_all(&scratch)?;
-        restore_probe_cache(state, &scratch, bucket, 1024);
-        let file = scratch.join("kernels/probe.bin");
+        assert!(!restore_probe_cache(
+            state, &scratch, bucket, 1024, b"build-2"
+        ));
+        assert!(restore_probe_cache(
+            state, &scratch, bucket, 1024, b"build-1"
+        ));
+        assert!(!scratch.join("kernels/PSO_SPECIALIZED_SHADE").exists());
+        let file = scratch.join("kernels/PSO_GENERIC/probe.bin");
         assert_eq!(fs::read(&file)?, b"factory pipeline");
+        fs::write(&file, b"")?;
+        save_probe(state, &scratch, bucket, 1024, b"build-2");
         fs::write(&file, b"corrupt")?;
         std::os::unix::fs::symlink(&file, scratch.join("alias"))?;
-        save_probe(state, &scratch, bucket, 1024);
+        save_probe(state, &scratch, bucket, 1024, b"build-1");
         assert_eq!(
-            fs::read(state.join(bucket).join("kernels/probe.bin"))?,
+            fs::read(
+                state
+                    .join(bucket)
+                    .join("data/kernels/PSO_GENERIC/probe.bin")
+            )?,
             b"factory pipeline"
         );
+        fs::remove_file(scratch.join("alias"))?;
+        fs::write(&file, b"new generation")?;
+        save_probe(state, &scratch, bucket, 1024, b"build-2");
+        assert!(!restore_probe_cache(
+            state, &scratch, bucket, 1024, b"build-1"
+        ));
+        assert!(restore_probe_cache(
+            state, &scratch, bucket, 1024, b"build-2"
+        ));
+        assert_eq!(fs::read(&file)?, b"new generation");
     }
     Ok(())
 }

@@ -578,11 +578,30 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
     {
         // Declared after the lease so rollback always runs after this lock is released.
         let (c, mut store) = registry::open(g, &s.provider, true)?;
-        preflight(s, &session, &c, &store)?;
+        if let Err(error) = preflight(s, &session, &c, &store) {
+            // A different session's revoked or expired row can fill the
+            // last slot. Settle it before retrying admission. Never subtract
+            // it speculatively, or contact a provider for a healthy full pool.
+            let now = now_secs();
+            store.ledger.check_clock(now)?;
+            if !store.ledger.instances.iter().any(|row| {
+                row.due(now)
+                    || row.id.is_none()
+                    || matches!(
+                        inspect(g, &row.invite).as_deref(),
+                        Ok("gone" | "reconnecting" | "pending")
+                    )
+            }) {
+                return Err(error);
+            }
+            // The mandatory reconcile and ledger.plan below run under this
+            // same transaction, before inviting or provisioning any worker.
+        }
         let policy = c.policy()?;
         let preset = c.presets.get(&s.preset).context("unknown preset")?;
         start_watcher(g, &s.provider, &c)?;
         reconcile(g, &mut store, &c, false, true)?;
+        let mut gone = Vec::new();
         let candidates = reuse::reusable(
             &store.ledger.instances,
             &session,
@@ -594,10 +613,15 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
                     return Ok(None);
                 };
                 let state = inspect(g, &row.invite)?;
-                let rank = reuse::rank(&state).context("grant lost during admission; reconcile")?;
-                Ok(Some((file, rank)))
+                if state == "gone" {
+                    gone.push(row.tag.clone());
+                }
+                Ok(reuse::rank(&state).map(|rank| (file, rank)))
             },
         )?;
+        for tag in gone {
+            retire(g, &mut store, &c, &tag)?;
+        }
         for (invite, file) in candidates {
             lease.claims.push(file);
             lease.ids.push(invite);

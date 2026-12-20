@@ -645,6 +645,7 @@ impl Home {
             if let Some(route) = route {
                 s.runs.get_mut(&id).unwrap().swarm.join(owner, route);
             }
+            s.remember_lane(id, peer);
             {
                 let p = s.peers.get_mut(&peer).context("fenced")?;
                 // The offer owns this connection until Release. It isn't a

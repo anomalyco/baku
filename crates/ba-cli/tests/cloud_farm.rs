@@ -334,7 +334,10 @@ fn linked_shots_share_cloud_store_leaves() -> Result<()> {
         c.objects.link(D.objects.new('Hero',mesh));
         return await ba.session.save({path:params.path});
     "#;
+    // The standalone core exporter flattens this fixture. Use the same
+    // Blender session as the farm to preserve the linked Hero collection.
     t.ok(&[
+        "--legacy-blender",
         "script.run",
         "--json",
         &json!({"code":code,"params":{"path":master}}).to_string(),

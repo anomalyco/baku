@@ -118,7 +118,7 @@ pub fn command_with_tree(
     #[cfg(target_os = "macos")]
     {
         let _ = linked;
-        platform::command(exe, lib, scene, output, device)
+        platform::command(exe, lib, scene, output, device, false)
     }
 }
 

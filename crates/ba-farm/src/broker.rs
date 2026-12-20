@@ -1293,13 +1293,12 @@ impl Home {
                 .context("empty run")?;
             (None, queue(first))
         };
-        let identities = telemetry::identities(&s, &access);
         s.runs.insert(
             id,
             Run {
                 id,
                 access,
-                identities,
+                identities: BTreeMap::new(),
                 spec,
                 scene_label: String::new(),
                 direct,

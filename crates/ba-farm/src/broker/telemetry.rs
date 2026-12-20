@@ -58,23 +58,24 @@ pub(super) struct Identity {
     pod: Option<Pod>,
 }
 
-pub(super) fn identities(s: &State, access: &Access) -> BTreeMap<Hash, Identity> {
-    s.peers
-        .iter()
-        .filter(|(id, p)| access.includes(**id, p.cloud))
-        .map(|(id, p)| {
-            (
-                *id.as_bytes(),
-                Identity {
-                    cloud: p.cloud,
-                    device: p.cohort.device,
-                    pod: p
-                        .cloud
-                        .and_then(|k| s.live.costs.pods.get(&hex::encode(k)).cloned()),
-                },
-            )
-        })
-        .collect()
+impl State {
+    /// Capture on the first authorized offer, including lanes joining a
+    /// running sequence. Never infer a disconnected owner from its key.
+    pub(crate) fn remember_lane(&mut self, run: Id, peer: EndpointId) {
+        let p = &self.peers[&peer];
+        self.runs
+            .get_mut(&run)
+            .expect("selected run")
+            .identities
+            .entry(*peer.as_bytes())
+            .or_insert_with(|| Identity {
+                cloud: p.cloud,
+                device: p.cohort.device,
+                pod: p
+                    .cloud
+                    .and_then(|k| self.live.costs.pods.get(&hex::encode(k)).cloned()),
+            });
+    }
 }
 
 #[derive(Clone, Debug)]

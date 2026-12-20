@@ -97,26 +97,7 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
     profile.update(native);
     profile.update(device.backend());
     #[cfg(target_os = "macos")]
-    for key in [c"machdep.cpu.brand_string", c"kern.osversion"] {
-        let mut value = [0u8; 256];
-        let mut n = value.len();
-        // SAFETY: the supplied read-only sysctl name and bounded destination
-        // are valid for the call, and no replacement value is passed.
-        ensure!(
-            unsafe {
-                libc::sysctlbyname(
-                    key.as_ptr(),
-                    value.as_mut_ptr().cast(),
-                    &mut n,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            } == 0
-                && n <= value.len(),
-            "unknown Apple GPU profile"
-        );
-        profile.update(&value[..n]);
-    }
+    apple_profile(&mut profile)?;
     #[cfg(target_os = "linux")]
     if device == Device::Cpu {
         let info = fs::read_to_string("/proc/cpuinfo")?;
@@ -161,6 +142,50 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
         device,
         profile: profile.finalize().into(),
     })
+}
+
+#[cfg(target_os = "macos")]
+fn apple_profile(profile: &mut Sha256) -> Result<()> {
+    for key in [c"machdep.cpu.brand_string", c"kern.osversion"] {
+        let mut value = [0u8; 256];
+        let mut n = value.len();
+        // SAFETY: the supplied read-only sysctl name and bounded destination
+        // are valid for the call, and no replacement value is passed.
+        ensure!(
+            unsafe {
+                libc::sysctlbyname(
+                    key.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    &mut n,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } == 0
+                && n <= value.len(),
+            "unknown Apple GPU profile"
+        );
+        profile.update(&value[..n]);
+    }
+    Ok(())
+}
+
+// Invalidate the one retained generation when the runtime or Apple
+// compiler changes, without rehashing hundreds of MB on every reconnect.
+#[cfg(target_os = "macos")]
+pub(super) fn metal_cache_key() -> Result<Hash> {
+    let mut hash = Sha256::new();
+    apple_profile(&mut hash)?;
+    hash.update(blender_sys::lib_patch().context("unknown Blender shim")?);
+    let library = fs::metadata(blender_sys::loaded_lib_path())?;
+    hash.update(library.len().to_le_bytes());
+    hash.update(
+        library
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+            .to_le_bytes(),
+    );
+    Ok(hash.finalize().into())
 }
 
 pub(super) struct Launcher {
@@ -420,6 +445,21 @@ async fn render(
         task.recipe.device,
         linked,
     )?;
+    // direct_command has just created jobs/cache. Only the direct cloud
+    // container exposes this tree, never the namespace launcher's tmpfs.
+    #[cfg(target_os = "linux")]
+    let optix = (isolation.direct() && task.recipe.device == Device::Optix)
+        .then(|| scratch.path().join("jobs/cache/optix"));
+    #[cfg(target_os = "linux")]
+    if let Some(path) = &optix {
+        super::shader::restore(
+            state,
+            path,
+            super::shader::OPTIX,
+            ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
+            env!("BA_FARM_COMMIT").as_bytes(),
+        );
+    }
     #[cfg(target_os = "macos")]
     let command = sandbox::command_with_tree(
         exe,
@@ -512,20 +552,6 @@ async fn render(
     }
     #[cfg(unix)]
     {
-        // The cloud container exposes a private jobs tree. The namespace
-        // launcher instead has a tmpfs that never crosses into the broker.
-        #[cfg(target_os = "linux")]
-        let optix = (task.probe && isolation.direct() && task.recipe.device == Device::Optix)
-            .then(|| scratch.path().join("jobs/cache/optix"));
-        #[cfg(target_os = "linux")]
-        if let Some(path) = &optix {
-            super::shader::restore(
-                state,
-                path,
-                "cycles-optix-cache",
-                ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
-            );
-        }
         #[cfg(target_os = "linux")]
         let wrapped = !isolation.direct();
         #[cfg(target_os = "macos")]
@@ -601,14 +627,16 @@ async fn render(
         ensure!(success, "render child refused unit");
         let png = sandbox::read_output(&output)?;
         #[cfg(target_os = "linux")]
-        if let Some(path) = optix
+        if task.probe
+            && let Some(path) = optix
             && ba_farm::png::validate(&png, [64, 64]).is_ok()
         {
             super::shader::save_probe(
                 state,
                 &path,
-                "cycles-optix-cache",
+                super::shader::OPTIX,
                 ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
+                env!("BA_FARM_COMMIT").as_bytes(),
             );
         }
         Ok(Some(png))
