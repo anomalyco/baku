@@ -338,7 +338,7 @@ impl PosePlan {
                     )?;
                 } else if !crate::planar::solve(&mut mats, &lengths, target, pole, chain.iterations)
                 {
-                    ik::solve(&mut mats, &lengths, target, pole, chain.iterations)?;
+                    ik::solve_with_root(&mut mats, &lengths, target, pole, chain.iterations, None)?;
                 }
                 for (k, offset) in undo {
                     mats[k] *= offset;

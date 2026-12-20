@@ -15,10 +15,18 @@ use std::collections::{HashMap, HashSet};
 /// Resolve a Collection pointer to distinct mesh cutter objects.
 ///
 /// Direct objects are returned before nested child collections, each in
-/// Blender list order; repeated objects are returned once. Transforms come
-/// from the typed `Object` records, including evaluated parent matrices.
-pub(super) fn collection(file: &Blend<'_>, old: u64) -> Result<Vec<Object>> {
+/// Blender list order; repeated objects and collections are visited once,
+/// and `skip` (the modifier target) is omitted as in Blender's collection
+/// cache. At most `limit` cutters are materialized. Transforms come from the
+/// typed `Object` records, including evaluated parent matrices.
+pub(super) fn collection(
+    file: &Blend<'_>,
+    old: u64,
+    skip: u64,
+    limit: usize,
+) -> Result<Vec<Object>> {
     ensure!(old != 0, "missing boolean collection");
+    ensure!(limit > 0, "invalid boolean operand limit");
     let root = file
         .get(old)
         .with_context(|| format!("missing boolean collection {old:#x}"))?;
@@ -76,9 +84,10 @@ pub(super) fn collection(file: &Blend<'_>, old: u64) -> Result<Vec<Object>> {
                 "boolean collection '{}' has a null object link",
                 collection.id_name()
             );
-            if !seen_objects.insert(object_old) {
+            if object_old == skip || !seen_objects.insert(object_old) {
                 continue;
             }
+            ensure!(cutters.len() < limit, "too many boolean operands");
             let value = file.get(object_old).with_context(|| {
                 format!(
                     "boolean collection '{}' references missing object {object_old:#x}",

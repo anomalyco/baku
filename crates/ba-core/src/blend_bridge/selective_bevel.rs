@@ -104,6 +104,10 @@ fn corner_point(
     let out = if denom.abs() > 1e-6 {
         let t = (b - a).cross(d_out).dot(normal) / denom;
         a + d_in * t
+    } else if n_in.dot(n_out) > 0.0 {
+        // Straight collinear edges share one offset line; do not double the
+        // width on a duplicated normal.
+        cur + n_in * off_in.max(off_out)
     } else {
         cur + n_in * off_in + n_out * off_out
     };
@@ -202,6 +206,10 @@ pub(super) fn apply(
     let faces: Vec<&[u32]> = cage.topology.faces().collect();
     let offsets = &cage.topology.face_offsets;
     let input_uv: &[Uv] = if has_uv { uv.as_slice() } else { &[] };
+    ensure!(
+        input_uv.iter().flatten().all(|x| x.is_finite()),
+        "non-finite bevel UV"
+    );
     let corner_uv = |f: usize, k: usize| -> Uv {
         if has_uv {
             input_uv[offsets[f] as usize + k]
@@ -344,8 +352,13 @@ pub(super) fn apply(
 
     // Unselected incident edges at beveled vertices need one shared boundary
     // point, either where an adjacent face's offset meets the edge or slid
-    // along the edge by the width when no selected edge is adjacent.
-    let mut q_points: HashMap<(u32, usize), QPoint> = HashMap::new();
+    // along the edge by the width when no selected edge is adjacent. Compute
+    // each slide per unit width first so Blender's default overlap clamp can
+    // reduce the offset globally before any vertices are emitted. Without the
+    // paired endpoint constraint, two points on one unselected edge could
+    // cross even though each looks valid individually.
+    let mut q_specs: Vec<(u32, usize, f32)> = Vec::new();
+    let mut edge_slide = HashMap::new();
     for v in 0..vertex_count {
         if !has_selected[v] {
             continue;
@@ -391,23 +404,15 @@ pub(super) fn apply(
                     normals[f],
                     edges[prev_eid].selected,
                     edges[next_eid].selected,
-                    bevel.width,
+                    1.0,
                 )?;
                 let t = (p - pv).dot(pw - pv) / len2;
-                ensure!(
-                    t.is_finite() && t > 1e-6 && t < 1.0 - 1e-6,
-                    "bevel width overlaps an edge"
-                );
+                ensure!(t.is_finite(), "bevel width overlaps an edge");
                 ts[tc] = t;
                 tc += 1;
             }
-            let t = if tc == 0 {
-                let t = bevel.width / len;
-                ensure!(
-                    t.is_finite() && t > 1e-6 && t < 1.0 - 1e-6,
-                    "bevel width exceeds an edge length"
-                );
-                t
+            let unit_t = if tc == 0 {
+                1.0 / len
             } else {
                 let mut sum = 0.0f32;
                 for &value in &ts[..tc] {
@@ -415,15 +420,67 @@ pub(super) fn apply(
                 }
                 sum / tc as f32
             };
-            let point = pv.lerp(pw, t);
-            ensure!(point.is_finite(), "non-finite bevel point");
-            let id = positions.len() as u32;
-            positions.push(point);
             ensure!(
-                q_points.insert((v32, eid), QPoint { id, t }).is_none(),
-                "duplicate bevel edge point"
+                unit_t.is_finite() && unit_t > 0.0,
+                "bevel width overlaps an edge"
             );
+            q_specs.push((v32, eid, unit_t));
+            *edge_slide.entry(eid).or_insert(0.0) += unit_t;
         }
+    }
+    const CLAMP_MARGIN: f32 = 1e-5;
+    let mut max_width = bevel.width;
+    for &(_, _, unit_t) in &q_specs {
+        let limit = (1.0 - CLAMP_MARGIN) / unit_t;
+        ensure!(
+            limit.is_finite() && limit > 0.0,
+            "bevel width overlaps an edge"
+        );
+        max_width = max_width.min(limit);
+    }
+    for &sum in edge_slide.values() {
+        let limit = (1.0 - CLAMP_MARGIN) / sum;
+        ensure!(
+            limit.is_finite() && limit > 0.0,
+            "bevel width overlaps an edge"
+        );
+        max_width = max_width.min(limit);
+    }
+    for edge in &edges {
+        if edge.selected {
+            let len = (positions[edge.b as usize] - positions[edge.a as usize]).length();
+            ensure!(len > 1e-16, "bevel edge has zero length");
+            let limit = len * 0.5 * (1.0 - CLAMP_MARGIN);
+            ensure!(
+                limit.is_finite() && limit > 0.0,
+                "bevel width overlaps an edge"
+            );
+            max_width = max_width.min(limit);
+        }
+    }
+    let width = bevel.width.min(max_width);
+    ensure!(
+        width.is_finite() && width > 0.0,
+        "bevel width overlaps an edge"
+    );
+    let mut q_points: HashMap<(u32, usize), QPoint> = HashMap::new();
+    for &(v32, eid, unit_t) in &q_specs {
+        let t = unit_t * width;
+        ensure!(
+            t.is_finite() && t > 0.0 && t < 1.0,
+            "bevel width overlaps an edge"
+        );
+        let edge = &edges[eid];
+        let pv = positions[v32 as usize];
+        let pw = positions[edge.other(v32) as usize];
+        let point = pv.lerp(pw, t);
+        ensure!(point.is_finite(), "non-finite bevel point");
+        let id = positions.len() as u32;
+        positions.push(point);
+        ensure!(
+            q_points.insert((v32, eid), QPoint { id, t }).is_none(),
+            "duplicate bevel edge point"
+        );
     }
 
     let mut cap_order = vec![None; vertex_count];
@@ -447,7 +504,7 @@ pub(super) fn apply(
             let sp = edges[ep].selected;
             let sn = edges[en].selected;
             if sp && sn {
-                let p = corner_point(&positions, face, k, normals[f], true, true, bevel.width)?;
+                let p = corner_point(&positions, face, k, normals[f], true, true, width)?;
                 let id = positions.len() as u32;
                 positions.push(p);
                 cap_order[v as usize] = Some(id);
@@ -667,8 +724,6 @@ pub(super) fn apply(
             };
             ensure!(uv.iter().all(|x| x.is_finite()), "non-finite bevel UV");
             uvs.push(uv);
-            uv_sum[vid as usize] += Vec2::from(uv);
-            uv_count[vid as usize] += 1;
         }
         out_faces.push(OutFace {
             verts: poly,
@@ -1051,6 +1106,99 @@ mod tests {
         assert_eq!(out.topology.face_count(), cage.topology.face_count());
         assert_eq!(out.vertex_count(), cage.vertex_count());
         assert_eq!(uv, expected_uv);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_and_tiny_widths_are_clamped_or_accepted() -> Result<()> {
+        let engine = Engine::cpu();
+        let (positions, faces) = subdivided_cube();
+        let cage = cage_from(&positions, &faces, &vec![[0.0, 0.0]; positions.len()]);
+        let mut uv = Vec::new();
+        let mut budget = usize::MAX;
+        let out = apply(
+            &engine,
+            &cage,
+            &mut uv,
+            &Bevel::edges(10.0, 2),
+            30.0_f32.to_radians(),
+            &mut budget,
+        )?;
+        out.validate()?;
+        let p = out.positions.cpu()?;
+        assert!(
+            p.iter().all(|v| {
+                v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && v.w.is_finite()
+            })
+        );
+        assert!(p.iter().all(|v| v.truncate().abs().max_element() < 2.0));
+        let mut tiny_uv = Vec::new();
+        let mut budget = usize::MAX;
+        let tiny = apply(
+            &engine,
+            &cage,
+            &mut tiny_uv,
+            &Bevel::edges(1e-8, 1),
+            30.0_f32.to_radians(),
+            &mut budget,
+        )?;
+        tiny.validate()?;
+        assert!(tiny.topology.face_count() > faces.len());
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_corner_uv_seams_and_face_winding() -> Result<()> {
+        let engine = Engine::cpu();
+        let positions = vec![
+            Vec3::new(0., 0., 0.),
+            Vec3::new(1., 0., 0.),
+            Vec3::new(1., 1., 0.),
+            Vec3::new(0., 1., 0.),
+            Vec3::new(0., 0., 1.),
+            Vec3::new(1., 0., 1.),
+            Vec3::new(1., 1., 1.),
+            Vec3::new(0., 1., 1.),
+        ];
+        let faces = vec![
+            vec![0, 3, 2, 1],
+            vec![4, 5, 6, 7],
+            vec![0, 1, 5, 4],
+            vec![3, 7, 6, 2],
+            vec![0, 4, 7, 3],
+            vec![1, 2, 6, 5],
+        ];
+        let corner_uv: Vec<[f32; 2]> = (0..24)
+            .map(|i| [i as f32 * 0.125 + 0.01, (i % 5) as f32 * 0.2])
+            .collect();
+        let cage = cage_from(&positions, &faces, &[[0.0, 0.0]; 8]);
+        let mut uv = corner_uv.clone();
+        let mut budget = usize::MAX;
+        let out = apply(
+            &engine,
+            &cage,
+            &mut uv,
+            &Bevel::edges(0.1, 2),
+            30.0_f32.to_radians(),
+            &mut budget,
+        )?;
+        out.validate()?;
+        assert_eq!(uv.len(), out.topology.indices.len());
+        let p = out.positions.cpu()?;
+        let points: Vec<Vec3> = p.iter().map(|v| v.truncate()).collect();
+        // Rebuilt source faces keep their corner UV islands and winding.
+        let out_faces: Vec<&[u32]> = out.topology.faces().collect();
+        for (f, face) in faces.iter().enumerate() {
+            let got = out_faces[f];
+            assert_eq!(got.len(), face.len());
+            for k in 0..face.len() {
+                let offset = out.topology.face_offsets[f] as usize + k;
+                assert_eq!(uv[offset], corner_uv[f * 4 + k]);
+            }
+            let original = face_normal(&positions, face)?;
+            let rebuilt = face_normal(&points, got)?;
+            assert!(original.dot(rebuilt) > 0.99);
+        }
         Ok(())
     }
 }

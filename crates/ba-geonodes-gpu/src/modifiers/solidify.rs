@@ -11,13 +11,18 @@ pub struct Solidify {
 
 impl Solidify {
     pub fn apply(&self, e: &Engine, m: &Mesh) -> Result<Mesh> {
+        self.apply_with_flip(e, m, false)
+    }
+
+    /// Solidify with Blender's MOD_SOLIDIFY_FLIP layer assignment.
+    pub fn apply_flipped(&self, e: &Engine, m: &Mesh) -> Result<Mesh> {
+        self.apply_with_flip(e, m, true)
+    }
+
+    pub fn apply_with_flip(&self, e: &Engine, m: &Mesh, flip: bool) -> Result<Mesh> {
         ensure!(
             self.thickness.is_finite(),
             "solidify thickness must be finite"
-        );
-        ensure!(
-            self.thickness >= 0.0,
-            "solidify thickness must be non-negative"
         );
         ensure!(self.offset.is_finite(), "solidify offset must be finite");
 
@@ -27,6 +32,18 @@ impl Solidify {
             outer_shift.is_finite() && inner_shift.is_finite(),
             "solidify shell offset overflow"
         );
+        // Blender's MOD_solidify_extrude.cc assigns the larger signed offset
+        // to the original face layer and the smaller one to the flipped
+        // copied layer. For positive thickness this is the outer/inner pair;
+        // an inverted (negative) thickness swaps which shell moves outward.
+        let ofs_orig = -inner_shift;
+        let ofs_new = outer_shift;
+        let (high, low) = if ofs_new >= ofs_orig {
+            (ofs_new, ofs_orig)
+        } else {
+            (ofs_orig, ofs_new)
+        };
+        let (first_shift, second_shift) = if flip { (low, high) } else { (high, low) };
 
         let v = m.vertex_count();
         ensure!(m.positions.len() == v, "positions length mismatch");
@@ -41,7 +58,7 @@ impl Solidify {
         check_size(out_len)?;
 
         let (topology, face_ids) = build_shell_topology(m, v, 0, v as u32, self.rim)?;
-        let positions = compute_solidify_positions(e, m, v, out_len, outer_shift, inner_shift)?;
+        let positions = compute_solidify_positions(e, m, v, out_len, first_shift, second_shift)?;
         let uvs = duplicate_uvs(e, m, v, out_len)?;
         let original_faces = m.topology.face_count();
         let materials = copy_face_attr(e, &m.materials, original_faces, &face_ids)?;
@@ -246,12 +263,12 @@ fn compute_solidify_positions(
     m: &Mesh,
     v: usize,
     out_len: usize,
-    outer_shift: f32,
-    inner_shift: f32,
+    first_shift: f32,
+    second_shift: f32,
 ) -> Result<Buf<Vec4>> {
     if e.is_gpu() {
         let out = e.alloc::<Vec4>(out_len)?;
-        let wgsl = solidify_wgsl(v, outer_shift, inner_shift);
+        let wgsl = solidify_wgsl(v, first_shift, second_shift);
         e.dispatch(
             "solidify_positions",
             &wgsl,
@@ -271,13 +288,13 @@ fn compute_solidify_positions(
         for i in 0..v {
             let p = positions[i].truncate();
             let n = normals[i].truncate();
-            let q = p + n * outer_shift;
+            let q = p + n * first_shift;
             out.push(Vec4::new(q.x, q.y, q.z, 1.0));
         }
         for i in 0..v {
             let p = positions[i].truncate();
             let n = normals[i].truncate();
-            let q = p - n * inner_shift;
+            let q = p + n * second_shift;
             out.push(Vec4::new(q.x, q.y, q.z, 1.0));
         }
         e.upload(&out)
@@ -320,11 +337,11 @@ fn wgsl_f32(x: f32) -> String {
     s
 }
 
-fn solidify_wgsl(vertex_count: usize, outer_shift: f32, inner_shift: f32) -> String {
+fn solidify_wgsl(vertex_count: usize, first_shift: f32, second_shift: f32) -> String {
     format!(
         r#"const VERTEX_COUNT: u32 = {vertex_count}u;
-const OUTER_SHIFT: f32 = {outer};
-const INNER_SHIFT: f32 = {inner};
+const FIRST_SHIFT: f32 = {first};
+const SECOND_SHIFT: f32 = {second};
 
 @group(0) @binding(0) var<storage, read> src_positions: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> src_normals: array<vec4<f32>>;
@@ -338,15 +355,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }}
     let pos = src_positions[idx];
     let nrm = src_normals[idx];
-    let pos_outer = pos.xyz + nrm.xyz * OUTER_SHIFT;
-    let pos_inner = pos.xyz - nrm.xyz * INNER_SHIFT;
-    dst_positions[idx] = vec4<f32>(pos_outer, 1.0);
-    dst_positions[idx + VERTEX_COUNT] = vec4<f32>(pos_inner, 1.0);
+    dst_positions[idx] = vec4<f32>(pos.xyz + nrm.xyz * FIRST_SHIFT, 1.0);
+    dst_positions[idx + VERTEX_COUNT] = vec4<f32>(pos.xyz + nrm.xyz * SECOND_SHIFT, 1.0);
 }}
 "#,
         vertex_count = vertex_count,
-        outer = wgsl_f32(outer_shift),
-        inner = wgsl_f32(inner_shift),
+        first = wgsl_f32(first_shift),
+        second = wgsl_f32(second_shift),
     )
 }
 

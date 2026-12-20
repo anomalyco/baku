@@ -10,6 +10,8 @@
 //! use FABRIK, with the intermediate joints kept in the pole plane when a pole
 //! target is supplied. One-bone chains orient the single bone at the target.
 
+mod legacy;
+
 use anyhow::ensure;
 use glam::{Mat3, Mat4, Quat, Vec3};
 
@@ -68,11 +70,11 @@ pub fn solve(
     pole: Option<(Vec3, f32)>,
     iterations: usize,
 ) -> anyhow::Result<()> {
-    solve_with_root(chain, lengths, target, pole, iterations, None)
+    solve_impl(chain, lengths, target, pole, iterations, None, false)
 }
 
-/// A disconnected joint can require a virtual link along the offset to its
-/// child. The real root axes still define the pole reference for that chain.
+/// Blender's saved constraint uses a damped position task. Its stopping
+/// point need not coincide with the analytic solution of an isolated chain.
 pub(crate) fn solve_with_root(
     chain: &mut [Mat4],
     lengths: &[f32],
@@ -80,6 +82,20 @@ pub(crate) fn solve_with_root(
     pole: Option<(Vec3, f32)>,
     iterations: usize,
     root: Option<Mat4>,
+) -> anyhow::Result<()> {
+    solve_impl(chain, lengths, target, pole, iterations, root, true)
+}
+
+/// A disconnected joint can require a virtual link along the offset to its
+/// child. The real root axes still define the pole reference for that chain.
+fn solve_impl(
+    chain: &mut [Mat4],
+    lengths: &[f32],
+    target: Vec3,
+    pole: Option<(Vec3, f32)>,
+    iterations: usize,
+    root: Option<Mat4>,
+    saved_constraint: bool,
 ) -> anyhow::Result<()> {
     ensure!(!chain.is_empty(), "IK chain must contain at least one bone");
     ensure!(
@@ -117,10 +133,21 @@ pub(crate) fn solve_with_root(
     } else {
         frames[0].rotation
     };
-    let solved = match frames.len() {
-        1 => solve_single(&frames[0], lengths[0], target, pole),
-        2 => solve_two_bone(&frames, lengths, target, pole, pole_basis),
-        _ => solve_fabrik(&frames, lengths, target, pole, iterations, pole_basis),
+    let solved = if saved_constraint {
+        legacy::solve(
+            &frames,
+            lengths,
+            target,
+            pole,
+            iterations,
+            root.map(|_| pole_basis),
+        )
+    } else {
+        match frames.len() {
+            1 => solve_single(&frames[0], lengths[0], target, pole),
+            2 => solve_two_bone(&frames, lengths, target, pole, pole_basis),
+            _ => solve_fabrik(&frames, lengths, target, pole, iterations, pole_basis),
+        }
     };
 
     ensure!(

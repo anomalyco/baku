@@ -100,6 +100,7 @@ fn libraries<'a>(file: &'a Blend<'_>, dir: &Path) -> Option<(LinkedGraph, Vec<Bl
 
 pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32) -> Sample {
     let mut sample = Sample::default();
+    super::eval::nonmesh::collect(file, objects, &mut sample.linked);
     let mut groups = BTreeMap::<u64, Vec<&Object>>::new();
     for o in objects {
         if o.ty != ObjectType::Mesh {

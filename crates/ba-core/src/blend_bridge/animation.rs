@@ -77,6 +77,12 @@ fn local(raw: Value<'_>, o: &Object, values: &action::Values) -> Option<Mat4> {
 }
 
 pub(super) fn sample(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> Influences {
+    let influences = sample_actions(file, objects, frame);
+    super::eval::nonmesh::prepare(file, objects);
+    influences
+}
+
+fn sample_actions(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> Influences {
     let mut influences = Influences::new();
     let mut actions = None;
     let mut animated = HashMap::new();

@@ -5,8 +5,16 @@
 mod boolean;
 #[path = "clouds.rs"]
 mod clouds;
+#[path = "deform.rs"]
+mod deform;
 #[path = "even_shell.rs"]
 mod even_shell;
+#[path = "grid_bevel.rs"]
+mod grid_bevel;
+#[path = "node_curve.rs"]
+mod node_curve;
+#[path = "nonmesh.rs"]
+pub(super) mod nonmesh;
 #[path = "selective_bevel.rs"]
 mod selective_bevel;
 #[path = "subdivision.rs"]
@@ -109,9 +117,17 @@ fn all_edges_selected(cage: &Cage, angle: f32) -> Result<bool> {
 
 enum Step {
     Geometry(Modifier, Option<f32>),
-    EvenShell(Solidify),
+    Shell {
+        op: Solidify,
+        even: bool,
+        flip: bool,
+    },
     Clouds(clouds::Clouds),
-    Triangulate { min: usize, quad: i64, ngon: i64 },
+    Triangulate {
+        min: usize,
+        quad: i64,
+        ngon: i64,
+    },
     Boolean(boolean::Operand),
 }
 
@@ -250,9 +266,17 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 );
                 continue;
             }
-            Step::EvenShell(op) => {
+            Step::Shell { op, even, flip } => {
                 charge_factor(6, &cage, remaining)?;
-                let next = even_shell::apply(&engine, &cage, op)?;
+                let next = if *even {
+                    if *flip {
+                        even_shell::apply_with_flip(&engine, &cage, op, true)?
+                    } else {
+                        even_shell::apply(&engine, &cage, op)?
+                    }
+                } else {
+                    op.apply_flipped(&engine, &cage)?
+                };
                 next.validate()?;
                 if !uv.is_empty() {
                     uv = corner_uv::remap(&Modifier::Solidify(op.clone()), &cage, &next, &uv)?;
@@ -351,6 +375,27 @@ pub(super) fn lower(
     if armature {
         active.next();
     }
+    let mut replacement = None;
+    if !armature && let Some(m) = active.peek() {
+        if matches!(m.kind.as_str(), "EDGE_SPLIT" | "SIMPLE_DEFORM") {
+            charge(remaining, mesh.corner_verts.len().max(mesh.positions.len()))?;
+            replacement =
+                Some(deform::apply(file, m.old, mesh).context("unsupported deformation")?);
+            active.next();
+        } else if m.kind == "NODES" {
+            let (mut generated, material) = node_curve::evaluate(file, m.old, remaining)
+                .context("unsupported geometry nodes")?;
+            let slot = object
+                .material_slots
+                .iter()
+                .position(|s| s.material == material)
+                .context("missing generated material")?;
+            generated.material_indices = vec![slot as i32; generated.face_count()];
+            replacement = Some(generated);
+            active.next();
+        }
+    }
+    let mesh = replacement.as_mut().unwrap_or(mesh);
     let mut stack = Vec::new();
     for m in active {
         ensure!(stack.len() < 32, "modifier stack limit");
@@ -376,16 +421,22 @@ pub(super) fn lower(
             stack.push(Step::Clouds(settings));
             continue;
         }
-        let op = modifiers::decode(file, m).context("unsupported modifier")?;
-        let raw = file.get(m.old).context("missing modifier")?;
-        if let Modifier::Solidify(ref shell) = op
-            && raw.int("flag") & 2 != 0
-        {
-            stack.push(Step::EvenShell(shell.clone()));
-        } else {
-            let angle = (m.kind == "BEVEL" && raw.int("lim_flags") & 8 != 0)
-                .then(|| raw.float("bevel_angle"));
-            stack.push(Step::Geometry(op, angle));
+        for op in modifiers::decode_stack(file, object, mesh, m).context("unsupported modifier")? {
+            ensure!(stack.len() < 32, "modifier stack limit");
+            let raw = file.get(m.old).context("missing modifier")?;
+            if let Modifier::Solidify(ref shell) = op
+                && raw.int("flag") & (2 | 32) != 0
+            {
+                stack.push(Step::Shell {
+                    op: shell.clone(),
+                    even: raw.int("flag") & 2 != 0,
+                    flip: raw.int("flag") & 32 != 0,
+                });
+            } else {
+                let angle = (m.kind == "BEVEL" && raw.int("lim_flags") & 8 != 0)
+                    .then(|| raw.float("bevel_angle"));
+                stack.push(Step::Geometry(op, angle));
+            }
         }
     }
     // A skin changes positions, not polygon connectivity. Temporarily
@@ -416,6 +467,15 @@ fn finish(mesh: &Mesh, stack: &[Step], slots: &[Id], remaining: &mut usize) -> R
         return geometry::lower(mesh, slots.to_vec());
     }
     ensure!(!mesh.corner_verts.is_empty(), "empty modifier cage");
+    if let [Step::Geometry(Modifier::Bevel(bevel), Some(angle))] = stack
+        && bevel.mode == ba_geonodes_gpu::BevelMode::Edges
+        && (2..=3).contains(&bevel.segments)
+        && mesh.corner_verts.len().saturating_mul(16) <= (*remaining).min(MAX_CORNERS)
+        && let Some(grid) = grid_bevel::apply(mesh, bevel.width, bevel.segments as usize, *angle)
+    {
+        charge(remaining, mesh.corner_verts.len() * 16)?;
+        return geometry::lower(&grid, slots.to_vec());
+    }
     let mut evaluated = polygon_mesh(mesh, stack, remaining)?;
     if let [Step::Geometry(Modifier::Subsurf(s), _)] = stack
         && s.levels == 1
@@ -534,11 +594,15 @@ mod tests {
             uvs: vec![[0., 0.], [1., 0.], [0., 1.]].into(),
             ..Mesh::default()
         };
-        let steps = [Step::EvenShell(Solidify {
-            thickness: 0.2,
-            offset: 0.0,
-            rim: true,
-        })];
+        let steps = [Step::Shell {
+            even: true,
+            flip: false,
+            op: Solidify {
+                thickness: 0.2,
+                offset: 0.0,
+                rim: true,
+            },
+        }];
         let mut budget = 1000;
         let output = polygon_mesh(&mesh, &steps, &mut budget)?;
         assert_eq!(output.positions.len(), 6);
@@ -549,3 +613,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "standalone-mbt"))]
+#[path = "../../../../tear/tests/pbt_parity_track5a.rs"]
+mod pbt_parity_track5a;

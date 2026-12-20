@@ -823,6 +823,18 @@ P-PC-12 builds and rebuilds BSG1 scenes; P-PC-13 generates SDNA in Rust.
 | P-PC-12 | Export evaluated BSG1 scenes with mirrored and non-mirrored world transforms, UV seams and two materials to native GLB. Require GLB chunk/accessor bounds and counts, world-space POSITION min/max, mirrored index order, UV flip, unit normals, material partition and byte determinism. |
 | P-PC-13 | Vary Principled, emission, bump, noise, world background and light parameters. Require exact finite lowering, deterministic canonical graph encoding, rejection of non-finite inputs and material cycles. |
 
+Run `cargo test --release --locked -p ba-core --lib pbt_parity_track5a`.
+Each property runs 1,024 seeded cases. P-PC-14 uses the Blender 5.3
+`crates/ba-blend/tests/instances.blend` fixture: a two-point poly spline
+and a collection Empty with an offset and an off-scene tetrahedron.
+
+| Property | Oracle |
+|---|---|
+| P-PC-14 | Vary bevel depth, extrusion, translation and signed nonuniform instance scales. Check world bounds, radial winding and determinant-scaled signed volume. |
+| P-PC-15 | Vary cutter scale and reflection, bevel width, shell thickness, offset and flip. Check directed edge pairing, cavity and mirrored shell volumes, UV domains, bevel profile and budget rejection. |
+| P-PC-16 | Vary subframe, shape weight, constraint limit, B-Bone segments and ease. Check the straight spline’s arc-length error bound, bone-parented transform and skinned positions; compare two-link IK against a pole-plane law-of-cosines oracle. |
+| P-PC-17 | Rebuild a BSG1 tetrahedron with a UV seam, shear, signed scale and translation. Decode GLB accessors independently, check exact counts and bounds, and consume each transformed oriented triangle once. |
+
 The in-process generator is separate from the cross-process iroh gate:
 `cargo test --release --locked --manifest-path crates/ba-core/remote/Cargo.toml --test mbt_tandem_iroh_bku1`.
 Run `cargo test --release --locked -p ba-core --lib` for the complementary

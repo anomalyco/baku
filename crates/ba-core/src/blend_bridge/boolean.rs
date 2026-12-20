@@ -272,12 +272,32 @@ fn decode_operand(
         );
         let value = file.get(parent).context("missing boolean operand parent")?;
         ensure!(
+            value.ty() == "Object",
+            "boolean operand '{}' has a non-object parent",
+            operand.name
+        );
+        ensure!(
+            value.ptr("id.lib") == 0,
+            "boolean operand '{}' has a linked parent",
+            operand.name
+        );
+        ensure!(
             value.ptr("adt") == 0 && value.ptr("constraints.first") == 0,
             "boolean operand '{}' has an animated or constrained parent",
             operand.name
         );
+        ensure!(
+            value.int("partype") & 15 == 0,
+            "boolean operand '{}' has an unsupported parent space",
+            operand.name
+        );
         parent = value.ptr("parent");
     }
+    ensure!(
+        raw.int("partype") & 15 == 0,
+        "boolean operand '{}' has an unsupported parent space",
+        operand.name
+    );
     ensure!(
         !operand.modifiers.iter().any(|m| m.show_render),
         "boolean operand '{}' has modifiers",
@@ -329,8 +349,23 @@ fn decode_operand(
         target_raw.ptr("constraints.first") == 0,
         "boolean target has constraints"
     );
-    let target_world = Mat4::from_cols_array_2d(&target.matrix_world);
-    let operand_world = Mat4::from_cols_array_2d(&operand.matrix_world);
+    let (matrix, reflected) = relative_transform(&target.matrix_world, &operand.matrix_world)?;
+
+    let material_remap = material_remap(&target.material_slots, &operand.material_slots);
+    Ok(OperandMesh {
+        mesh,
+        matrix,
+        reflected,
+        material_remap,
+    })
+}
+
+/// Convert Blender's row-vector object matrices to the operand-to-target
+/// transform in glam's column-vector layout. The determinant sign is taken
+/// from the relative transform so reflected operands keep outward winding.
+fn relative_transform(target: &[[f32; 4]; 4], operand: &[[f32; 4]; 4]) -> Result<(Mat4, bool)> {
+    let target_world = Mat4::from_cols_array_2d(target);
+    let operand_world = Mat4::from_cols_array_2d(operand);
     ensure!(target_world.is_finite(), "invalid boolean target transform");
     let target_det = target_world.determinant();
     ensure!(
@@ -355,14 +390,7 @@ fn decode_operand(
         relative_det.is_finite() && relative_det != 0.0,
         "singular boolean operand transform"
     );
-
-    let material_remap = material_remap(&target.material_slots, &operand.material_slots);
-    Ok(OperandMesh {
-        mesh,
-        matrix,
-        reflected: relative_det < 0.0,
-        material_remap,
-    })
+    Ok((matrix, relative_det < 0.0))
 }
 
 pub(super) fn decode(
@@ -415,13 +443,9 @@ pub(super) fn decode(
             "boolean operand references target object"
         );
         operands.push(find_object(file, ptr)?);
-    } else if flag & 4 != 0 || value.ptr("collection") != 0 {
+    } else if flag & 4 != 0 {
         let ptr = value.ptr("collection");
-        operands = cutters::collection(file, ptr)?;
-        ensure!(
-            !operands.iter().any(|o| o.old == object.old),
-            "self-referencing boolean collection"
-        );
+        operands = cutters::collection(file, ptr, object.old, MAX_OPERANDS)?;
     } else {
         bail!("unsupported boolean operand type");
     }
@@ -650,11 +674,11 @@ fn prepare_operand(operand: &OperandMesh) -> Result<PreparedMesh> {
         let mapped = if raw < 0 {
             0
         } else {
-            let index = raw as usize;
-            match operand.material_remap.get(index) {
-                Some(&material) => material,
-                None => u32::try_from(index).unwrap_or(0),
-            }
+            operand
+                .material_remap
+                .get(raw as usize)
+                .copied()
+                .unwrap_or(0)
         };
         face_materials.push(mapped);
     }
@@ -1153,6 +1177,161 @@ mod tests {
             vec![1, 0, 0]
         );
         assert_eq!(material_remap(&[], &[slot(10)]), vec![0]);
+    }
+
+    fn row_translation(x: f32, y: f32, z: f32) -> [[f32; 4]; 4] {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, y, z, 1.0],
+        ]
+    }
+
+    fn row_rotation_z(quarter_turns: i32) -> [[f32; 4]; 4] {
+        match quarter_turns.rem_euclid(4) {
+            0 => [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            1 => [
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            2 => [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            _ => [
+                [0.0, -1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    fn row_scale(x: f32, y: f32, z: f32) -> [[f32; 4]; 4] {
+        [
+            [x, 0.0, 0.0, 0.0],
+            [0.0, y, 0.0, 0.0],
+            [0.0, 0.0, z, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    }
+
+    #[test]
+    fn relative_transform_matches_blender_row_matrices_and_reflection() -> Result<()> {
+        use ba_blend::scene::mat4_mul;
+        let target = mat4_mul(
+            &row_scale(2.0, 1.0, 1.0),
+            &mat4_mul(&row_rotation_z(1), &row_translation(10.0, 0.0, 0.0)),
+        );
+        let operand = mat4_mul(
+            &row_scale(1.0, 3.0, 1.0),
+            &mat4_mul(&row_rotation_z(1), &row_translation(0.0, 5.0, 0.0)),
+        );
+        let (matrix, reflected) = relative_transform(&target, &operand)?;
+        assert!(!reflected);
+        let transformed = matrix.transform_point3(Vec3::new(1.0, 0.0, 0.0));
+        assert!(transformed.abs_diff_eq(Vec3::new(3.0, 10.0, 0.0), 1e-5));
+
+        let mirrored = mat4_mul(&row_scale(-1.0, 1.0, 1.0), &row_translation(0.0, 5.0, 0.0));
+        let (_, reflected) = relative_transform(&target, &mirrored)?;
+        assert!(reflected);
+        assert!(relative_transform(&row_scale(1.0, 0.0, 1.0), &operand).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn real_object_boolean_decodes_and_cuts_closed_solid() -> Result<()> {
+        let bytes = include_bytes!("../../tests/fixtures/eval/track4.blend");
+        let file = Blend::parse(bytes)?;
+        let hollow = file.objects().find(|o| o.name == "Hollow").unwrap();
+        let modifier = hollow
+            .modifiers
+            .iter()
+            .find(|m| m.kind == "BOOLEAN")
+            .unwrap();
+        let mut remaining = 1_000_000;
+        let operand = decode(&file, &hollow, modifier, &mut remaining)?;
+        assert_eq!(operand.operation, Operation::Difference);
+        assert_eq!(operand.meshes.len(), 1);
+        assert!(remaining < 1_000_000);
+        assert!(!operand.meshes[0].reflected);
+
+        let engine = Engine::cpu();
+        let source = file.mesh(hollow.data)?;
+        let positions: Vec<Vec4> = source
+            .positions
+            .iter()
+            .map(|p| Vec3::from_array(*p).extend(1.0))
+            .collect();
+        let mut topology = Topology::default();
+        for face in 0..source.face_count() {
+            let verts = source.face_verts(face).context("boolean source face")?;
+            let face: Vec<u32> = verts.iter().map(|&v| v as u32).collect();
+            topology.push(&face);
+        }
+        let cage = Cage::from_parts(
+            &engine,
+            engine.upload(&positions)?,
+            engine.upload(&[])?,
+            topology,
+            engine.upload(&vec![0u32; source.face_count()])?,
+            engine.upload(&vec![1u32; source.face_count()])?,
+        )?;
+        let mut uv = source.uvs.to_vec();
+        let mut budget = 2_000_000;
+        let result = apply(&engine, &cage, &mut uv, &operand, &mut budget)?;
+        assert!((volume(&result) - 7.875).abs() < 1e-4);
+        assert_eq!(uv.len(), result.topology.indices.len());
+        Ok(())
+    }
+
+    #[test]
+    fn collection_rejects_overflow_non_mesh_and_missing() -> Result<()> {
+        let bytes = include_bytes!("../../tests/fixtures/eval/track4.blend");
+        let file = Blend::parse(bytes)?;
+        let scene = file.ids("SC").next().context("scene")?;
+        let collection = scene.ptr("master_collection");
+        assert!(collection != 0);
+        let copies = file
+            .objects()
+            .find(|o| o.name == "Copies")
+            .context("Copies")?
+            .old;
+        let err = cutters::collection(&file, collection, copies, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too many boolean operands"), "{err}");
+        assert!(cutters::collection(&file, collection, copies, 0).is_err());
+        let err = cutters::collection(&file, collection, 0, 64)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-mesh"), "{err}");
+        assert!(cutters::collection(&file, 0, 0, 64).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn out_of_range_material_index_clamps_to_zero() -> Result<()> {
+        let mut mesh = cube_blend_mesh(0.25, None, 5);
+        let prepared = prepare_operand(&operand_mesh(mesh.clone(), Mat4::IDENTITY))?;
+        assert!(prepared.faces.iter().all(|face| face.material == 0));
+        mesh.material_indices.fill(-1);
+        let prepared = prepare_operand(&operand_mesh(mesh.clone(), Mat4::IDENTITY))?;
+        assert!(prepared.faces.iter().all(|face| face.material == 0));
+        mesh.material_indices.fill(0);
+        let prepared = prepare_operand(&operand_mesh(mesh, Mat4::IDENTITY))?;
+        assert!(prepared.faces.iter().all(|face| face.material == 1));
+        Ok(())
     }
 
     #[test]

@@ -64,7 +64,7 @@ pub fn triangles(
         && (2..count).all(|i| turn(0, 1, i) > 0.)
         && (1..count - 1).all(|i| turn(0, i, i + 1) > 0.)
     {
-        out.extend((1..count - 1).map(|i| [0, i, i + 1]));
+        convex_ears(count, |tri| out.push(tri));
         return Ok(());
     }
     if area == [0.; 3] && (1..count - 1).all(|i| cross(origin, p(i), p(i + 1)) == [0.; 3]) {
@@ -117,4 +117,20 @@ pub fn triangles(
         emit(a, b, c);
     }
     Ok(())
+}
+
+/// Emit local corner triples for a strictly convex n-gon in Blender
+/// polyfill order. After clipping an ear, skip its neighbor, retaining
+/// the original winding and spreading diagonals around the boundary.
+pub fn convex_ears(count: usize, mut emit: impl FnMut([usize; 3])) {
+    if count < 3 {
+        return;
+    }
+    let mut ring: std::collections::VecDeque<_> = (0..count).collect();
+    while ring.len() > 3 {
+        let ear = ring.pop_front().unwrap();
+        emit([ring[ring.len() - 1], ear, ring[0]]);
+        ring.rotate_left(1);
+    }
+    emit([ring[0], ring[1], ring[2]]);
 }

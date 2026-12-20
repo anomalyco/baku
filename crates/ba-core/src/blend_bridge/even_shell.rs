@@ -92,7 +92,20 @@ fn shell_distance(a: Vec3, b: Vec3) -> f32 {
 }
 
 pub(super) fn apply(engine: &Engine, cage: &Mesh, op: &Solidify) -> Result<Mesh> {
-    let base = op.apply(engine, cage)?;
+    apply_with_flip(engine, cage, op, false)
+}
+
+pub(super) fn apply_with_flip(
+    engine: &Engine,
+    cage: &Mesh,
+    op: &Solidify,
+    flip: bool,
+) -> Result<Mesh> {
+    let base = if flip {
+        op.apply_flipped(engine, cage)?
+    } else {
+        op.apply(engine, cage)?
+    };
     let v = cage.vertex_count();
     if v == 0 {
         return Ok(base);
@@ -150,13 +163,19 @@ pub(super) fn apply(engine: &Engine, cage: &Mesh, op: &Solidify) -> Result<Mesh>
             }
         })
         .collect();
+    let (high, low) = if ofs_new >= ofs_orig {
+        (ofs_new, ofs_orig)
+    } else {
+        (ofs_orig, ofs_new)
+    };
+    let (first_offset, second_offset) = if flip { (low, high) } else { (high, low) };
     let mut output = Vec::with_capacity(v * 2);
     for i in 0..v {
-        let p = points[i] + vert_normals[i] * (ofs_new * scales[i]);
+        let p = points[i] + vert_normals[i] * (first_offset * scales[i]);
         output.push(p.extend(1.0));
     }
     for i in 0..v {
-        let p = points[i] + vert_normals[i] * (ofs_orig * scales[i]);
+        let p = points[i] + vert_normals[i] * (second_offset * scales[i]);
         output.push(p.extend(1.0));
     }
     let positions = engine.upload(&output)?;

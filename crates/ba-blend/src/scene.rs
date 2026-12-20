@@ -7,6 +7,9 @@ use crate::{Blend, Endian, Error, Result, Value};
 use std::collections::HashSet;
 use std::fmt;
 
+mod instances;
+pub use instances::{Collection, Instance, InstanceLimits, InstanceMode};
+
 /// 4x4 matrix in Blender's stored row-major layout: translation is row 3
 /// (`m[3][0..3]`) and points are transformed as row vectors `p * m`.
 pub type Mat4 = [[f32; 4]; 4];
@@ -840,6 +843,14 @@ pub struct Object {
     pub data_name: Option<String>,
     pub material_slots: Vec<MaterialSlot>,
     pub modifiers: Vec<ModifierSummary>,
+    /// Raw Object.transflag bits (e.g. collection instancing).
+    pub transflag: i16,
+    /// Raw Object.duplicator_visibility_flag bits.
+    pub duplicator_visibility_flag: u8,
+    /// Object.instance_collection address, or 0.
+    pub instance_collection: u64,
+    /// Legacy Object.instance_type, or -1 when the field is absent.
+    pub instance_type: i32,
 }
 
 impl Object {
@@ -884,6 +895,18 @@ impl Object {
         };
         let material_slots = read_material_slots(blend, v);
         let modifiers = read_modifiers(v);
+        let transflag = int_any(v, &["transflag"], 0) as i16;
+        let duplicator_visibility_flag = int_any(v, &["duplicator_visibility_flag"], 3) as u8;
+        let instance_collection = ["instance_collection", "dup_group", "dupli_group"]
+            .into_iter()
+            .map(|name| v.ptr(name))
+            .find(|&ptr| ptr != 0)
+            .unwrap_or(0);
+        let instance_type = if v.field("instance_type").is_some() {
+            v.int("instance_type") as i32
+        } else {
+            -1
+        };
         let mut path = HashSet::new();
         let matrix_world = world_matrix(blend, v, &mut path, 0);
         Self {
@@ -912,7 +935,19 @@ impl Object {
             data_name,
             material_slots,
             modifiers,
+            transflag,
+            duplicator_visibility_flag,
+            instance_collection,
+            instance_type,
         }
+    }
+
+    /// True for an Empty that Blender expands as a collection instance.
+    pub fn is_collection_instance(&self) -> bool {
+        self.object_type == 0
+            && self.instance_collection != 0
+            && self.transflag & instances::OB_DUPLICOLLECTION != 0
+            && (self.instance_type < 0 || self.instance_type == 3)
     }
 }
 
@@ -1394,6 +1429,29 @@ impl<'a> Blend<'a> {
     /// Iterate typed objects in file order.
     pub fn objects(&self) -> impl Iterator<Item = Object> + '_ {
         self.ids("OB").map(|v| Object::from_value(self, v))
+    }
+
+    /// Resolve a static modifier reference without scanning the entire scene.
+    pub fn object_world(&self, old: u64) -> Option<Mat4> {
+        let v = self.get(old).filter(|v| v.ty() == "Object")?;
+        let mut parent = Some(v);
+        let mut seen = HashSet::new();
+        while let Some(node) = parent {
+            if !seen.insert(node.old())
+                || seen.len() > 64
+                || node.ptr("adt") != 0
+                || node.ptr("constraints.first") != 0
+                || node.int("partype") & 15 != 0
+            {
+                return None;
+            }
+            parent = if node.ptr("parent") == 0 {
+                None
+            } else {
+                Some(node.follow("parent").filter(|v| v.ty() == "Object")?)
+            };
+        }
+        Some(world_matrix(self, v, &mut HashSet::new(), 0))
     }
 
     /// Iterate typed cameras in file order.
