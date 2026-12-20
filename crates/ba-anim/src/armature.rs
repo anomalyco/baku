@@ -48,9 +48,9 @@ pub struct Transform {
     pub rotation_euler: Vec3,
     /// Rotation quaternion (identity by default; glam layout `xyzw`).
     pub rotation_quaternion: Quat,
-    /// Axis for [`rotation_mode`] `-1` (axis-angle).
+    /// Axis for [`Self::rotation_mode`] `-1` (axis-angle).
     pub axis: Vec3,
-    /// Angle in radians for [`rotation_mode`] `-1`.
+    /// Angle in radians for [`Self::rotation_mode`] `-1`.
     pub angle: f32,
     /// Blender `eRotationModes`: `0` = quaternion, `-1` = axis-angle,
     /// `1..=6` = XYZ, XZY, YXZ, YZX, ZXY, ZYX Euler.
