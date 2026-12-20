@@ -28,6 +28,54 @@ For `--serve stdio`, use the [live protocol](LIVE.md) with this control line:
 The reply contains `revision` and `texels`. Each bake uses an isolated
 session so its pass layout cannot interfere with progressive rendering.
 
+## AOVs (multi-pass EXR)
+
+One-shot renders accept a comma-separated `--aovs` subset of the ten exact
+lowercase names below:
+
+```sh
+ba-cycles-worker --scene scene.bsg --arena scene.bin --device CPU \
+  --out-exr passes.exr \
+  --aovs beauty,alpha,normal,depth,albedo,emission,diffuse_direct,glossy_direct,transmittance,holdout
+```
+
+Without `--aovs`, behavior and the RGBA float EXR/PNG outputs are unchanged;
+only the Combined pass is created. With `--aovs`, the EXR is scene-linear
+float32 with named channels in a layer-per-pass convention:
+
+| AOV | EXR channels | Cycles source and semantics |
+|---|---|---|
+| `beauty` | `beauty.R`, `beauty.G`, `beauty.B`, `beauty.A` | Combined pass, RGBA |
+| `alpha` | `alpha` | Combined alpha (coverage), clamped to 0..1 |
+| `normal` | `normal.X`, `normal.Y`, `normal.Z` | Native Normal data pass, components clamped to -1..1 |
+| `depth` | `depth` | Native Depth pass, clamped to 0..1e10 (background is 1e10) |
+| `albedo` | `albedo.R`, `albedo.G`, `albedo.B` | Native Diffuse Color pass |
+| `emission` | `emission.R`, `emission.G`, `emission.B` | Native Emission pass (surface/volume emission, not world background) |
+| `diffuse_direct` | `diffuse_direct.R`, `diffuse_direct.G`, `diffuse_direct.B` | Native Diffuse Direct pass |
+| `glossy_direct` | `glossy_direct.R`, `glossy_direct.G`, `glossy_direct.B` | Native Glossy Direct pass |
+| `transmittance` | `transmittance` | Scalar 0..1, `1 - alpha` (native accumulated transparency) |
+| `holdout` | `holdout` | Scalar 0..1, `1 - alpha` (holdout coverage against the opaque world) |
+
+Use `--holdout-object ID` with `--aovs beauty,alpha,holdout` to mark an
+instance as a Cycles holdout. ID is the lowercase hex entity ID (as in
+`--bake-object`). The worker uses an opaque world, so holdout holes are
+the source of film transparency; `transmittance` and `holdout` coincide
+for this configuration. This is film transmittance, not a spectral
+transmission or absorption coefficient.
+
+Request order selects the requested passes but OpenEXR/OIIO may order channels
+in the file, so consumers must read channels by name. Empty, duplicate or
+unknown names fail before rendering. Only the requested Cycles passes are
+added; channels share the Combined buffer and no extra render passes are
+created for absent AOVs.
+
+RGB channels are non-negative and clamped to finite float range. Missing or
+non-finite samples are clamped into their documented bounds, so every written
+channel is finite. `--aovs` requires a one-shot `--out-exr` render and is
+rejected for `--serve stdio`, bakes, and `--validate` (one-shot device leases
+are accepted). With `--aovs`, `--out-png` requires `beauty` and uses the same
+beauty RGBA for the display PNG.
+
 ## Geometry
 
 `Entity.motion` and `MeshRecord.deform` use the existing BSG1 kind 12

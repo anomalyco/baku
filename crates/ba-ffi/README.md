@@ -1,0 +1,66 @@
+# Baku standalone ABI
+
+Build with Rust's unwinding runtime (the default). `include/baku.h` is the
+public contract. This library uses the Rust scene, blend, geometry, animation
+and fluid engines directly. Rendering invokes a separately installed
+`ba-cycles-worker`; pass the executable path explicitly. A renderer is not
+required for scene, deformation or mask calls.
+
+```sh
+cargo tree --locked -p ba-ffi -p ba-fluid-gpu --target all
+CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin \
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_STRIP=symbols \
+  cargo build --locked --release -p ba-ffi
+ldd target/release/libba_ffi.so   # macOS: otool -L target/release/libba_ffi.dylib
+out="$(mktemp -d)"
+cc -std=c11 -Wall -Wextra -Werror -Icrates/ba-ffi/include \
+  crates/ba-ffi/tests/smoke.c -Ltarget/release -lba_ffi \
+  -Wl,-rpath,"$PWD/target/release" -o "$out/test_ffi"
+(cd "$out" && ./test_ffi)
+```
+
+Run `test_ffi /absolute/path/to/ba-cycles-worker` for beauty and multi-pass
+renders. Append `rig.blend Armature` to exercise rig evaluation. The example
+writes in the current directory. Windows builds produce `ba_ffi.dll`.
+
+## Ownership and evaluation
+
+* Check each returned status. Copy `ba_last_error()` before making the next
+  status call on that thread. No allocation crosses the ABI.
+* Handles are process-local 64-bit IDs. Operations on one handle serialize.
+  A free removes the handle immediately; a call that acquired it first may
+  finish. An engine panic invalidates further work on the affected locked
+  handle; it can still be freed. Caller-owned pointers must obey the header
+  contract; arbitrary non-null addresses cannot be validated by C or Rust.
+* A new scene has a camera and light. Insert triangle meshes, update TRS,
+  then save a `.blend` or export a BSG1 descriptor and its matching arena.
+  Use distinct files. An untouched opened file saves byte-for-byte. After
+  edits the writer exports a **static snapshot**: use a new output path.
+  Animation data, constraints, arbitrary node trees and non-mesh authoring
+  state are not preserved by the static writer. Rig evaluation samples the
+  original file, not a previous deformation.
+* `ba_geonodes_eval` applies a transform and optional subdivision to a mesh,
+  replacing its geometry. The geometry engine can fall back to CPU when
+  no compatible GPU is found.
+* `ba_fluid_step_ns` evaluates absolute time. Request masks from one step
+  before advancing. Serialize that sequence in the host if several threads
+  share a simulation. No display transform is applied. See the fluid crate's
+  wake example for offline sequences.
+
+## Blood
+
+Copy `bindings/blood/baku.blood` into your host and include the C symbols
+from the example manifest in its FFI policy. The checked wrappers use `Baku`
+as an explicit service. The smoke program runs in a scratch directory:
+
+```sh
+libdir="$PWD/target/release"
+out="$(mktemp -d)"
+cp crates/ba-ffi/bindings/blood/*.blood "$out/"
+(cd "$out" && blood load . && blood check &&
+ LIBRARY_PATH="$libdir" blood build baku.main -o smoke &&
+ LD_LIBRARY_PATH="$libdir" DYLD_LIBRARY_PATH="$libdir" ./smoke)
+```
+
+The smoke program exercises mesh creation, transforms, geometry nodes,
+file round trips, export, failure statuses and all five mask reads.

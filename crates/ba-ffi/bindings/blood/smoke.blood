@@ -1,0 +1,114 @@
+namespace baku;
+
+fn run() -> u8 needs { Baku } fails { BaError } {
+    let scene: u64 = scene_new()?
+    let vertices: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0]
+    let faces: [u32; 3] = [0u32, 1u32, 2u32]
+    let id: u32 = scene_add_mesh(scene, c"Triangle", vertices, faces)?
+    if id != 0u32 { return 2u8 }
+    let trs: [f32; 9] = [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    scene_set_transform(scene, id, trs)?
+    let matrix: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.1, 1.0]
+    geonodes_eval(scene, id, matrix, 1u32)?
+    scene_save_blend(scene, c"smoke.blend")?
+    scene_free(scene)?
+    let bad_free: i32 = try {
+        scene_free(scene)?
+        BA_OK
+    } catch {
+        BaError { status } => status
+    }
+    if bad_free != BA_INVALID_HANDLE { return 3u8 }
+    let msg = last_error()
+    if std.ffi.CStr.len(msg) == 0u64 { return 4u8 }
+    let reopened: u64 = scene_open_blend(c"smoke.blend")?
+    let bad_anim: i32 = try {
+        anim_eval_frame(reopened, c"", 30.0)?
+        BA_OK
+    } catch {
+        BaError { status } => status
+    }
+    if bad_anim != BA_INVALID_ARGUMENT { return 5u8 }
+    scene_export_bsg1(reopened, c"smoke.bsg", c"smoke.bin", 64u32, 64u32, 4u32)?
+    scene_free(reopened)?
+
+    let p0 = BaProp { x_offset_m: -0.6, aft_m: 0.2, radius_m: 0.22, immersion: 1.0 }
+    let p1 = BaProp { x_offset_m: 0.6, aft_m: 0.2, radius_m: 0.22, immersion: 0.8 }
+    let cfg = BaWakeConfig {
+        width: 64u32
+        height: 128u32
+        v_boat_m_s: 9.0
+        beam_m: 2.5
+        length_m: 7.0
+        meters_per_px: 0.125
+        transom_px: [32.0, 4.0]
+        prop_count: 2u32
+        props: [p0, p1]
+    }
+    let sim: u64 = fluid_create(cfg)?
+    fluid_step_ns(sim, 250000000u64)?
+    let pass: u32 = 0u32
+    while pass <= BA_NORMAL {
+        let n: u64 = fluid_mask_len(sim, pass)?
+        let lanes: u64 = 1u64
+        if pass == BA_NORMAL { lanes = 3u64 }
+        let expected: u64 = 64u64 * 128u64 * lanes
+        if n != expected { return 6u8 }
+        let buf = std.Vec.with_capacity<f32>(n)
+        let i: u64 = 0u64
+        while i < n {
+            buf.push(0.0)
+            i = i + 1u64
+        }
+        let data: [f32] = std.Vec.view_of_mut(mut buf)
+        let got: u64 = fluid_read_mask(sim, pass, mut data)?
+        if got != n { return 7u8 }
+        let j: u64 = 0u64
+        while j < n {
+            if !std.f32.is_finite(data[j]) { return 8u8 }
+            j = j + 1u64
+        }
+        pass = pass + 1u32
+    }
+    fluid_free(sim)?
+    let bad_fluid: i32 = try {
+        fluid_free(sim)?
+        BA_OK
+    } catch {
+        BaError { status } => status
+    }
+    if bad_fluid != BA_INVALID_HANDLE { return 9u8 }
+    let msg2 = last_error()
+    if std.ffi.CStr.len(msg2) == 0u64 { return 10u8 }
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let tmp: u64 = fluid_create(cfg)?
+        fluid_step_ns(tmp, k * 16666667u64)?
+        fluid_free(tmp)?
+        k = k + 1u64
+    }
+    let bad_render: i32 = try {
+        render_bsg1(c"worker", c"smoke.bsg", c"smoke.bin", c"beauty.exr", c"GPU", Option.None)?
+        BA_OK
+    } catch {
+        BaError { status } => status
+    }
+    if bad_render != BA_INVALID_ARGUMENT { return 11u8 }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { Baku } {
+        try {
+            run()?
+        } catch {
+            BaError { status } => {
+                if status >= 0i32 && status < 100i32 {
+                    100u8 + status.to_u8()
+                } else {
+                    250u8
+                }
+            }
+        }
+    }
+}

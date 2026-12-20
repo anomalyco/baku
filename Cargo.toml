@@ -5,6 +5,7 @@ members = [
     "crates/ba-blend",
     "crates/ba-farm",
     "crates/ba-bl-ops",
+    "crates/ba-ffi",
     "crates/ba-fluid",
     "crates/ba-fluid-gpu",
     "crates/ba-hair-gpu",

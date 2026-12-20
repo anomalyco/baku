@@ -1,0 +1,207 @@
+namespace baku;
+
+/// Status values returned by the Baku C ABI.
+pub const BA_OK: i32 = 0i32;
+pub const BA_INVALID_ARGUMENT: i32 = 1i32;
+pub const BA_INVALID_HANDLE: i32 = 2i32;
+pub const BA_BUFFER_TOO_SMALL: i32 = 3i32;
+pub const BA_IO: i32 = 4i32;
+pub const BA_ENGINE: i32 = 5i32;
+pub const BA_PANIC: i32 = 6i32;
+
+/// Fluid mask passes.
+pub const BA_COVERAGE: u32 = 0u32;
+pub const BA_BUBBLE_OPACITY: u32 = 1u32;
+pub const BA_SPRAY: u32 = 2u32;
+pub const BA_HEIGHT: u32 = 3u32;
+pub const BA_NORMAL: u32 = 4u32;
+
+/// One wake prop.
+@derive(Copy)
+@repr(C)
+pub struct BaProp {
+    pub x_offset_m: f32
+    pub aft_m: f32
+    pub radius_m: f32
+    pub immersion: f32
+}
+
+/// Wake simulation configuration. `prop_count` is 1 or 2.
+@derive(Copy)
+@repr(C)
+pub struct BaWakeConfig {
+    pub width: u32
+    pub height: u32
+    pub v_boat_m_s: f32
+    pub beam_m: f32
+    pub length_m: f32
+    pub meters_per_px: f32
+    pub transom_px: [f32; 2]
+    pub prop_count: u32
+    pub props: [BaProp; 2]
+}
+
+/// Non-OK C ABI status. Read `last_error()` for the borrowed message.
+@derive(Copy)
+pub struct BaError {
+    pub status: i32
+}
+
+/// Raw C ABI operations from `baku.h`. Prefer the wrappers below.
+pub extern service Baku {
+    fn ba_last_error() -> std.ffi.CStr = "ba_last_error";
+    fn ba_scene_new(mut out: u64) -> i32 = "ba_scene_new";
+    fn ba_scene_open_blend(path: std.ffi.CStr, mut out: u64) -> i32 = "ba_scene_open_blend";
+    fn ba_scene_save_blend(scene: u64, path: std.ffi.CStr) -> i32 = "ba_scene_save_blend";
+    fn ba_scene_free(scene: u64) -> i32 = "ba_scene_free";
+    fn ba_scene_add_mesh(scene: u64, name: std.ffi.CStr,
+                         @ptr xyz: [f32], vertex_count: std.ffi.CSize,
+                         @ptr indices: [u32], triangle_count: std.ffi.CSize,
+                         mut mesh_id: u32) -> i32 = "ba_scene_add_mesh";
+    fn ba_scene_set_transform(scene: u64, mesh_id: u32,
+                              @ptr trs: [f32]) -> i32 = "ba_scene_set_transform";
+    fn ba_scene_export_bsg1(scene: u64, descriptor: std.ffi.CStr,
+                            arena: std.ffi.CStr, width: u32, height: u32,
+                            samples: u32) -> i32 = "ba_scene_export_bsg1";
+    fn ba_geonodes_eval(scene: u64, mesh_id: u32,
+                        @ptr matrix: [f32], subdivision_levels: u32) -> i32 = "ba_geonodes_eval";
+    fn ba_anim_eval_frame(scene: u64, armature: std.ffi.CStr, frame: f32) -> i32 = "ba_anim_eval_frame";
+    fn ba_fluid_create(@ptr config: [BaWakeConfig], mut out: u64) -> i32 = "ba_fluid_create";
+    fn ba_fluid_step_ns(sim: u64, t_ns: u64) -> i32 = "ba_fluid_step_ns";
+    fn ba_fluid_read_mask(sim: u64, pass_kind: u32,
+                          @ptr mut out_buf: Option<[f32]>,
+                          capacity: std.ffi.CSize,
+                          mut required: std.ffi.CSize) -> i32 = "ba_fluid_read_mask";
+    fn ba_fluid_free(sim: u64) -> i32 = "ba_fluid_free";
+    fn ba_render_bsg1(worker: std.ffi.CStr, descriptor: std.ffi.CStr,
+                      arena: std.ffi.CStr, out_exr: std.ffi.CStr,
+                      device: std.ffi.CStr,
+                      aovs: Option<std.ffi.CStr>) -> i32 = "ba_render_bsg1";
+}
+
+fn expect_ok(status: i32) fails { BaError } {
+    if status != BA_OK {
+        fail BaError { status: status }
+    }
+}
+
+/// Borrowed error text for the last status call on this thread.
+pub fn last_error() -> std.ffi.CStr needs { Baku } {
+    Baku.ba_last_error()
+}
+
+/// Create an empty scene with a camera and light.
+pub fn scene_new() -> u64 needs { Baku } fails { BaError } {
+    let out: u64 = 0u64
+    expect_ok(Baku.ba_scene_new(mut out))?
+    out
+}
+
+/// Open a `.blend` file as a scene.
+pub fn scene_open_blend(path: std.ffi.CStr) -> u64 needs { Baku } fails { BaError } {
+    let out: u64 = 0u64
+    expect_ok(Baku.ba_scene_open_blend(path, mut out))?
+    out
+}
+
+/// Save a scene to a `.blend` file.
+pub fn scene_save_blend(scene: u64, path: std.ffi.CStr) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_scene_save_blend(scene, path))?
+}
+
+/// Release a scene handle.
+pub fn scene_free(scene: u64) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_scene_free(scene))?
+}
+
+/// Add a triangle mesh from packed XYZ vertices and zero-based triangle indices.
+pub fn scene_add_mesh(scene: u64, name: std.ffi.CStr,
+                      xyz: [f32], indices: [u32]) -> u32 needs { Baku } fails { BaError } {
+    if xyz.len % 3u64 != 0u64 || indices.len % 3u64 != 0u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    let mesh_id: u32 = 0u32
+    expect_ok(Baku.ba_scene_add_mesh(
+        scene, name,
+        xyz, std.ffi.CSize.from_u64(xyz.len / 3u64),
+        indices, std.ffi.CSize.from_u64(indices.len / 3u64),
+        mut mesh_id))?
+    mesh_id
+}
+
+/// Set translation XYZ, XYZ Euler radians and scale XYZ for a mesh.
+pub fn scene_set_transform(scene: u64, mesh_id: u32, trs: [f32]) needs { Baku } fails { BaError } {
+    if trs.len != 9u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    expect_ok(Baku.ba_scene_set_transform(scene, mesh_id, trs))?
+}
+
+/// Export a scene as a BSG1 descriptor and matching arena.
+pub fn scene_export_bsg1(scene: u64, descriptor: std.ffi.CStr,
+                         arena: std.ffi.CStr, width: u32, height: u32,
+                         samples: u32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_scene_export_bsg1(scene, descriptor, arena, width, height, samples))?
+}
+
+/// Apply a column-major 4x4 affine matrix and subdivision levels to a mesh.
+pub fn geonodes_eval(scene: u64, mesh_id: u32, matrix: [f32],
+                     subdivision_levels: u32) needs { Baku } fails { BaError } {
+    if matrix.len != 16u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    expect_ok(Baku.ba_geonodes_eval(scene, mesh_id, matrix, subdivision_levels))?
+}
+
+/// Evaluate a named armature in an opened blend at an absolute frame time.
+pub fn anim_eval_frame(scene: u64, armature: std.ffi.CStr, frame: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_anim_eval_frame(scene, armature, frame))?
+}
+
+/// Create a wake fluid simulation.
+pub fn fluid_create(config: BaWakeConfig) -> u64 needs { Baku } fails { BaError } {
+    let configs: [BaWakeConfig; 1] = [config]
+    let out: u64 = 0u64
+    expect_ok(Baku.ba_fluid_create(configs, mut out))?
+    out
+}
+
+/// Sample the fluid at an absolute timestamp in nanoseconds.
+pub fn fluid_step_ns(sim: u64, t_ns: u64) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_fluid_step_ns(sim, t_ns))?
+}
+
+/// Return the required float count for a mask pass without reading it.
+pub fn fluid_mask_len(sim: u64, pass_kind: u32) -> u64 needs { Baku } fails { BaError } {
+    let none: Option<[f32]> = Option.None
+    let required: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let status: i32 = Baku.ba_fluid_read_mask(sim, pass_kind, mut none,
+        std.ffi.CSize.from_u64(0u64), mut required)
+    if status != BA_OK && status != BA_BUFFER_TOO_SMALL {
+        fail BaError { status: status }
+    }
+    required.to_u64()
+}
+
+/// Fill a caller slice with one mask pass and return the float count.
+pub fn fluid_read_mask(sim: u64, pass_kind: u32, mut out_buf: [f32]) -> u64 needs { Baku } fails { BaError } {
+    let capacity: u64 = out_buf.len
+    let opt: Option<[f32]> = Option.Some { value: out_buf }
+    let required: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    expect_ok(Baku.ba_fluid_read_mask(sim, pass_kind, mut opt,
+        std.ffi.CSize.from_u64(capacity), mut required))?
+    required.to_u64()
+}
+
+/// Release a fluid handle.
+pub fn fluid_free(sim: u64) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_fluid_free(sim))?
+}
+
+/// Run a standalone Cycles worker synchronously.
+pub fn render_bsg1(worker: std.ffi.CStr, descriptor: std.ffi.CStr,
+                   arena: std.ffi.CStr, out_exr: std.ffi.CStr,
+                   device: std.ffi.CStr,
+                   aovs: Option<std.ffi.CStr>) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_render_bsg1(worker, descriptor, arena, out_exr, device, aovs))?
+}

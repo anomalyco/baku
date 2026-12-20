@@ -476,6 +476,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-ffi"
+version = "0.7.5"
+dependencies = [
+ "anyhow",
+ "ba-anim",
+ "ba-blend",
+ "ba-fluid-gpu",
+ "ba-geonodes-gpu",
+ "ba-scene-graph",
+ "exr",
+ "glam",
+ "tempfile",
+]
+
+[[package]]
 name = "ba-fluid"
 version = "0.7.5"
 dependencies = [
@@ -493,11 +508,13 @@ dependencies = [
  "blake3",
  "block2",
  "bytemuck",
+ "exr",
  "glam",
  "half",
  "libc",
  "objc2",
  "objc2-metal",
+ "png",
  "pollster",
  "serde",
  "serde_json",

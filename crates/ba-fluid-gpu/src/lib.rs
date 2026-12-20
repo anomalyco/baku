@@ -63,6 +63,7 @@ pub mod sparse_grid;
 pub mod thin_film;
 pub mod types;
 pub mod vdb_writer;
+pub mod wake;
 pub mod wetting;
 
 // ---------------------------------------------------------------------------

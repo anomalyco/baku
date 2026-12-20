@@ -9,6 +9,8 @@ description = "Cross-platform pure-Rust + standalone WGSL 3D GPU liquid, smoke, 
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
+exr = { workspace = true }
+png = "0.18"
 zlib-rs = "0.6.9"
 tempfile.workspace = true
 glam = "0.30"

@@ -869,3 +869,48 @@ mode refuses background options without changing the scene. The live
 `daemon_generation_owns_checkpoint_and_reason` gate checks the checkpoint
 through a ping, stops the daemon, reuses its name, and checks that neither
 the old file nor its reason survives into the next generation.
+
+## Standalone ABI, render passes and wake — `pbt_ffi_aovs_wake`
+
+`cargo test --locked -j4 -p ba-ffi` runs the portable cases in the
+standalone graph. The Tear target forwards to that graph. Run
+`cargo test --locked -j4 -p ba-ffi --test pbt_ffi_aovs_wake gpu_seek -- --ignored --nocapture`
+on a machine with a compute adapter. Run `cargo test --locked -p ba-fluid-gpu wake`
+for the field and file-format cases.
+
+| Property | Observable invariant |
+|---|---|
+| P-FFI-1 | Null pointers, malformed triangle indices, oversized counts, stale IDs and cross-kind IDs return errors. The error is local to the calling thread. A panic maps to `BA_PANIC`. Two concurrent frees have exactly one winner. |
+| P-FFI-2 | A triangle survives save/open and exports a BSG1 descriptor plus populated arena. The [compiled C example](../crates/ba-ffi/README.md) also invokes deformation, Cycles and mask reads, including 100 create/step/free cycles. |
+| P-WAKE-1 | CPU and GPU plane lengths agree; finite masks lie in [0,1], foam preserves submerged bubbles, normals have unit length, and independent prop immersion changes aeration. Seeking back recovers the exact original sample on the same device. A one-float-short read leaves every sentinel untouched. |
+| P-WAKE-2 | A 120-frame, 60 fps twin-outboard bake writes synchronized float EXR and grayscale PNG planes with exact physical scale and timing metadata. Measure frame computation and encoding separately. |
+| P-AOV-1 | A single CPU or OptiX render yields 23 named finite float channels. Beauty matches a separate Combined render. `BA_AOV_DEV77` enables the independent scene-linear pass comparison (unit-peak PSNR ≥60 dB); the visible holdout gate requires both solid and empty pixels. |
+| P-AOV-2 | With no `--aovs`, the median paired elapsed-time delta versus the base worker is ≤1% per device. Warm both packages, then run 40 pairs in alternating order, including process startup, render and EXR output. |
+
+```sh
+export BA_CYCLES_WORKER=/path/to/current/ba-cycles-worker
+export BA_CYCLES_BASE=/path/to/base/ba-cycles-worker
+export BA_DEV77_CLI=/path/to/dev-77/bin/ba
+export BA_AOV_FIXTURE="$(mktemp -d)"
+export BA_HOLDOUT_DEV77=/absolute/path/to/c-smoke-output
+cargo test --locked -p ba-ffi --lib write_aov_fixture -- --ignored
+native/ba-cycles-worker/tests/capture_aovs.sh "$BA_AOV_FIXTURE" "$BA_HOLDOUT_DEV77"
+export BA_AOV_DEV77="$BA_AOV_FIXTURE" BA_AOV_SCENE="$BA_AOV_FIXTURE/scene.bsg"
+cargo test --locked -p ba-ffi --test pbt_ffi_aovs_wake multipass_exr -- --ignored --nocapture
+cargo test --locked -p ba-ffi --test pbt_ffi_aovs_wake beauty_only_overhead -- --ignored --nocapture
+export BA_HOLDOUT_ENTITY=03000000000000000000000000000000
+export BA_AOV_SCENE="$BA_HOLDOUT_DEV77/smoke.bsg"
+cargo test --locked -p ba-ffi --test pbt_ffi_aovs_wake visible_holdout -- --ignored --nocapture
+```
+
+The cube fixture uses a non-axis-aligned emissive mesh, a perspective
+camera, point light, 512×512 pixels and four samples. The reference script
+uses a separate installed CLI to render each device's float EXRs with the
+same seed and no denoising or adaptive sampling. It renders the C smoke
+triangle as a holdout in a separate scene. The worker's nonempty matte
+must match one minus the independently rendered alpha at ≥60 dB.
+
+For the RTX bake run `cargo run --locked --release -j4 -p ba-fluid-gpu
+--example wake_bake -- --out wake-out --frames 120 --fps 60 --bench`.
+See [the output format](../crates/ba-fluid-gpu/WAKE.md) for signed plane
+encodings and timing definitions.

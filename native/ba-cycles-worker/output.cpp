@@ -238,6 +238,42 @@ void write_exr(const std::vector<float> &rgba, int width, int height, const std:
   }
 }
 
+void write_named_exr_impl(int width, int height, const std::string &path,
+                          const std::vector<std::string> &channel_names,
+                          const std::vector<ba::NamedExrChannel> &channels)
+{
+  const int num_channels = static_cast<int>(channels.size());
+  OIIO::ImageOutput::unique_ptr out = OIIO::ImageOutput::create(path);
+  if (!out) {
+    throw std::runtime_error("ba: cannot create EXR output for '" + path + "'");
+  }
+
+  OIIO::ImageSpec spec(width, height, num_channels, OIIO::TypeDesc::FLOAT);
+  spec.channelnames = channel_names;
+  spec.attribute("colorInteropID", "lin_rec709_scene");
+  if (!out->open(path, spec)) {
+    throw std::runtime_error("ba: cannot open EXR output '" + path + "': " + out->geterror());
+  }
+
+  std::vector<float> row(size_t(width) * size_t(num_channels));
+  for (int y = 0; y < height; ++y) {
+    float *dst = row.data();
+    const size_t source_row = size_t(height - 1 - y) * size_t(width);
+    for (int x = 0; x < width; ++x) {
+      const size_t pixel = source_row + size_t(x);
+      for (const auto &channel : channels) {
+        *dst++ = channel.pixels[pixel * size_t(channel.stride) + size_t(channel.offset)];
+      }
+    }
+    if (!out->write_scanlines(y, y + 1, 0, OIIO::TypeDesc::FLOAT, row.data())) {
+      throw std::runtime_error("ba: cannot write EXR output '" + path + "': " + out->geterror());
+    }
+  }
+  if (!out->close()) {
+    throw std::runtime_error("ba: cannot close EXR output '" + path + "': " + out->geterror());
+  }
+}
+
 void write_png(const std::vector<float> &rgba, int width, int height, const ba::Display &display,
                const std::string &path)
 {
@@ -330,6 +366,18 @@ void write_images(const std::vector<float> &rgba, int width, int height, const D
   if (!png.empty()) {
     write_png(rgba, width, height, display, png);
   }
+}
+
+
+void write_named_exr(int width, int height, const std::string &path,
+                     const std::vector<std::string> &channel_names,
+                     const std::vector<NamedExrChannel> &channels)
+{
+  if (width <= 0 || height <= 0 || channel_names.empty() ||
+      channel_names.size() != channels.size()) {
+    throw std::runtime_error("ba: invalid named EXR channel layout");
+  }
+  write_named_exr_impl(width, height, path, channel_names, channels);
 }
 
 } // namespace ba

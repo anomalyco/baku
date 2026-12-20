@@ -88,7 +88,8 @@ list(GET candidates 0 b3)
 add_subdirectory("${b3}" blake3 EXCLUDE_FROM_ALL)
 
 add_executable(ba-cycles-worker main.cpp control.cpp live.cpp scene.cpp
-  motion.cpp curves.cpp volume.cpp bake.cpp external.cpp shader.cpp output.cpp bsg_reader.cpp)
+  motion.cpp curves.cpp volume.cpp bake.cpp external.cpp shader.cpp output.cpp aovs.cpp
+  bsg_reader.cpp)
 set_target_properties(ba-cycles-worker PROPERTIES
   CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
   BUILD_WITH_INSTALL_RPATH ON RUNTIME_OUTPUT_DIRECTORY "${pkg}")

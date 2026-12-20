@@ -1,0 +1,33 @@
+[package]
+name = "ba-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Standalone Baku C ABI for scenes, GPU evaluation, wake masks and Cycles"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ba-anim = { path = "../ba-anim" }
+ba-blend = { path = "../ba-blend" }
+ba-fluid-gpu = { path = "../ba-fluid-gpu" }
+ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
+ba-scene-graph = { path = "../ba-scene-graph" }
+anyhow.workspace = true
+glam = "0.30"
+
+[dev-dependencies]
+exr.workspace = true
+tempfile.workspace = true
+
+[features]
+default = ["standalone-pbt"]
+standalone-pbt = []
+
+[[test]]
+name = "pbt_ffi_aovs_wake"
+path = "../../tear/tests/pbt_ffi_aovs_wake.rs"
+required-features = ["standalone-pbt"]

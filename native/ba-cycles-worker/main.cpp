@@ -1,10 +1,12 @@
 #include "live.h"
+#include "aovs.h"
 #include "bake.h"
 #include "external.h"
 
 #include "device/device.h"
 #include "scene/film.h"
 #include "scene/integrator.h"
+#include "scene/object.h"
 #include "scene/pass.h"
 #include "scene/scene.h"
 #include "session/output_driver.h"
@@ -136,7 +138,7 @@ DeviceInfo select_device(const std::string &name)
   throw std::runtime_error("requested device unavailable: " + name);
 }
 
-void configure(Scene &scene, const Settings &job)
+void configure(Scene &scene, const Settings &job, const AovPlan *aovs)
 {
   auto *integrator = scene.integrator;
   integrator->set_seed(job.seed);
@@ -156,9 +158,18 @@ void configure(Scene &scene, const Settings &job)
   integrator->set_denoiser_prefilter(DENOISER_PREFILTER_ACCURATE);
   scene.film->set_filter_type(FILTER_BLACKMAN_HARRIS);
   scene.film->set_filter_width(1.5f);
-  auto *pass = scene.create_node<Pass>();
-  pass->set_type(PASS_COMBINED);
-  pass->set_name(ustring("Combined"));
+  if (aovs) {
+    add_aov_passes(scene, *aovs);
+  } else {
+    auto *pass = scene.create_node<Pass>();
+    pass->set_type(PASS_COMBINED);
+    pass->set_name(ustring("Combined"));
+  }
+}
+
+void configure(Scene &scene, const Settings &job)
+{
+  configure(scene, job, nullptr);
 }
 
 int run(int argc, char **argv)
@@ -200,8 +211,10 @@ int run(int argc, char **argv)
     }
     require(i + 1 < argc && (arg == "--scene" || arg == "--arena" || arg == "--out-exr" ||
                              arg == "--out-png" || arg == "--device" || arg == "--serve" ||
-                             arg == "--bake-object" || arg == "--bake-type" ||
-                             arg == "--bake-margin" || arg == "--lease" || arg == "--lease-object"),
+                             arg == "--aovs" || arg == "--holdout-object" ||
+                             arg == "--bake-object" ||
+                             arg == "--bake-type" || arg == "--bake-margin" ||
+                             arg == "--lease" || arg == "--lease-object"),
             "invalid worker arguments");
     require(options.emplace(arg, argv[++i]).second, "duplicate option");
   }
@@ -231,6 +244,20 @@ int run(int argc, char **argv)
                    (validate ? exr.empty() && png.empty() : exr != png)),
           "usage: ba-cycles-worker --scene FILE --arena FILE [--device CPU|OPTIX|METAL] [--oidn] "
           "(--validate | --out-exr FILE | --out-png FILE | both outputs)");
+
+  const bool aov_mode = options.contains("--aovs");
+  require(!aov_mode || (!live && !validate && !baking && !exr.empty()),
+          "--aovs requires a one-shot --out-exr render");
+  AovPlan aovs;
+  if (aov_mode) {
+    aovs = AovPlan::parse(options.at("--aovs"));
+    require(png.empty() || aovs.has(AovKind::Beauty),
+            "--out-png with --aovs requires beauty");
+  }
+
+  const bool holdout = options.contains("--holdout-object");
+  require(!holdout || aovs.has(AovKind::Holdout),
+          "--holdout-object requires the holdout AOV");
 
   require((exr.empty() || fs::path(exr).extension() == ".exr") &&
               (png.empty() || fs::path(png).extension() == ".png"),
@@ -267,8 +294,13 @@ int run(int argc, char **argv)
   if (validate)
     return 0;
 
+  // With the worker's opaque world, Cycles accumulates holdout coverage
+  // in Combined transparency. A mesh ID selects one instance, not its
+  // shared geometry, so other copies remain visible.
+  if (holdout)
+    sync.target(options.at("--holdout-object")).node->set_use_holdout(true);
   settings.denoise = denoise;
-  configure(*session.scene, settings);
+  configure(*session.scene, settings, aov_mode ? &aovs : nullptr);
   if (baking) {
     auto *target = sync.target(options.at("--bake-object")).node;
     auto texels =
@@ -286,19 +318,40 @@ int run(int argc, char **argv)
   BufferParams buffer;
   buffer.width = buffer.full_width = settings.width;
   buffer.height = buffer.full_height = settings.height;
-  auto driver = std::make_unique<Combined>(size_t(settings.width) * settings.height);
-  auto *result = driver.get();
-  session.set_output_driver(std::move(driver));
+  AovDriver *aov_result = nullptr;
+  Combined *combined_result = nullptr;
+  if (aov_mode) {
+    auto driver = std::make_unique<AovDriver>(aovs, size_t(settings.width) * settings.height);
+    aov_result = driver.get();
+    session.set_output_driver(std::move(driver));
+  } else {
+    auto driver = std::make_unique<Combined>(size_t(settings.width) * settings.height);
+    combined_result = driver.get();
+    session.set_output_driver(std::move(driver));
+  }
   session.reset(params, buffer);
   session.start();
   session.wait();
   if (session.progress.get_error())
     throw std::runtime_error(session.progress.get_error_message());
-  require(!session.progress.get_cancel() && !session.device->have_error() && result->complete,
+  require(!session.progress.get_cancel() && !session.device->have_error(),
           "incomplete Cycles render");
-  if (leased)
-    std::cout << lease.stats() << '\n';
-  write_images(result->pixels, settings.width, settings.height, settings.display, exr, png);
+  if (aov_mode) {
+    require(aov_result->complete(), "incomplete Cycles AOV render");
+    if (leased)
+      std::cout << lease.stats() << '\n';
+    aov_result->write_exr(settings.width, settings.height, exr);
+    if (!png.empty()) {
+      write_images(aov_result->beauty_pixels(), settings.width, settings.height, settings.display,
+                   std::string(), png);
+    }
+  } else {
+    require(combined_result->complete, "incomplete Cycles render");
+    if (leased)
+      std::cout << lease.stats() << '\n';
+    write_images(combined_result->pixels, settings.width, settings.height, settings.display, exr,
+                 png);
+  }
   checkpoint("rendered");
   return 0;
 }

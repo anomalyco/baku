@@ -1,0 +1,64 @@
+
+const sc = C.scene;
+const cube = D.objects.get('Cube');
+cube.location=[0,0,0]; cube.rotation_euler=[0,0,0]; cube.scale=[1,1,1];
+for(let i=0;i<cube.data.vertices.length;i++) {
+  const v=cube.data.vertices[i].co;
+  const x=v[0]*Math.cos(0.45)-v[1]*Math.sin(0.45);
+  const y=v[0]*Math.sin(0.45)+v[1]*Math.cos(0.45);
+  cube.data.vertices[i].co=[x,y*Math.cos(0.35)-v[2]*Math.sin(0.35), y*Math.sin(0.35)+v[2]*Math.cos(0.35)];
+}
+for(let i=0;i<cube.data.polygons.length;i++) cube.data.polygons[i].use_smooth=false;
+cube.data.update();
+const cam=D.objects.get('Camera');
+cam.location=[0,0,6]; cam.rotation_euler=[0,0,0]; cam.scale=[1,1,1];
+cam.data.type='PERSP'; cam.data.lens=50; cam.data.sensor_width=36; cam.data.clip_start=0.1; cam.data.clip_end=1000; sc.camera=cam;
+const light=D.objects.get('Light');
+light.location=[4,1,6]; light.rotation_euler=[0,0,0]; light.data.type='POINT'; light.data.energy=1000; light.data.color=[1,1,1]; light.data.shadow_soft_size=0;
+if (!sc.world) sc.world=D.worlds.new('World');
+sc.world.use_nodes=true;
+const wt=sc.world.node_tree; wt.nodes.clear();
+const wbg=wt.nodes.new('ShaderNodeBackground'); wbg.inputs.get('Color').default_value=[0.05,0.05,0.05,1]; wbg.inputs.get('Strength').default_value=1;
+const wout=wt.nodes.new('ShaderNodeOutputWorld'); wt.links.new(wbg.outputs.get('Background'), wout.inputs.get('Surface'));
+const mat=D.materials.new('OracleMat'); mat.use_nodes=true;
+const nt=mat.node_tree; nt.nodes.clear();
+const out=nt.nodes.new('ShaderNodeOutputMaterial');
+const bsdf=nt.nodes.new('ShaderNodeBsdfPrincipled');
+bsdf.inputs.get('Base Color').default_value=[0.8,0.8,0.8,1];
+bsdf.inputs.get('Roughness').default_value=0.5;
+bsdf.inputs.get('Emission Color').default_value=[1.0,0.2,0.1,1];
+bsdf.inputs.get('Emission Strength').default_value=2.0;
+nt.links.new(bsdf.outputs.get('BSDF'), out.inputs.get('Surface'));
+cube.data.materials.clear(); cube.data.materials.append(mat);
+sc.render.engine='CYCLES';
+sc.render.resolution_x=512; sc.render.resolution_y=512; sc.render.resolution_percentage=100;
+sc.render.dither_intensity=0; sc.render.film_transparent=false; sc.render.use_file_extension=false;
+sc.cycles.samples=4; sc.cycles.seed=0; sc.cycles.use_adaptive_sampling=false; sc.cycles.use_denoising=false;
+sc.cycles.device='CPU';
+sc.view_settings.view_transform='AgX'; sc.view_settings.look='None'; sc.view_settings.exposure=0; sc.view_settings.gamma=1;
+sc.display_settings.display_device='sRGB';
+const vl=C.view_layer;
+for (const k of ['use_pass_combined','use_pass_z','use_pass_normal','use_pass_diffuse_color','use_pass_emit','use_pass_diffuse_direct','use_pass_glossy_direct','use_pass_transmission_direct','use_pass_transmission_indirect','use_pass_transmission_color']) vl[k]=true;
+vl.update_render_passes();
+const tree=D.node_groups.new('Baku AOVs','CompositorNodeTree');
+sc.compositing_node_group=tree;
+const rl=tree.nodes.new('CompositorNodeRLayers');
+rl.layer=vl.name;
+const fo=tree.nodes.new('CompositorNodeOutputFile');
+fo.directory=params.dir;
+fo.file_name='';
+fo.format.media_type='IMAGE';
+fo.format.file_format='OPEN_EXR';
+fo.format.color_mode='RGB';
+fo.format.color_depth='32';
+fo.format.exr_codec='ZIP';
+const items=fo.file_output_items;
+const list=[['beauty','Image'],['alpha','Alpha'],['normal','Normal'],['depth','Depth'],['albedo','Diffuse Color'],['emission','Emission'],['diffuse_direct','Diffuse Direct'],['glossy_direct','Glossy Direct'],['transmission_direct','Transmission Direct'],['transmission_indirect','Transmission Indirect'],['transmission_color','Transmission Color']];
+for (const [name, src] of list) {
+  const sock=rl.outputs.get(src);
+  if (!sock) throw new Error('missing output '+src);
+  const item=items.new(sock.type==='VALUE'?'FLOAT':sock.type, name);
+  tree.links.new(sock, fo.inputs.get(name));
+}
+sc.render.use_compositing=true;
+return {dir: fo.directory};
