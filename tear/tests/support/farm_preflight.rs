@@ -148,7 +148,9 @@ fn preflight(depth: &'static str, mode: &'static str, frame: i32, size: u64, kin
 
         // Exercise the actual sequence planner. Make local fallback stop at
         // missing playback data, before Cycles, for unsupported PNG profiles.
-        let supported = depth == "8" && mode != "BW";
+        // The farm now verifies both native PNG depths. Keep the oracle
+        // independent of the production predicate, including BW refusal.
+        let supported = matches!(depth, "8" | "16") && matches!(mode, "RGB" | "RGBA");
         let sidecar = take.join("spray_0001.scalars");
         let saved = fs::read(&sidecar).unwrap();
         if !supported {
