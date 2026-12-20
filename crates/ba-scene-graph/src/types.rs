@@ -79,6 +79,50 @@ pub struct Mesh {
 #[derive(Default, Clone, Debug)]
 pub struct AssetIndex(pub BTreeMap<Id, Vec<u8>>);
 
+impl AssetIndex {
+    /// Hash the encoded container before joining borrowed tiles. The asset ID
+    /// is a truncated digest; never silently alias another value at that ID.
+    pub fn intern_encoded(
+        &mut self,
+        mut parts: Vec<std::borrow::Cow<'_, [u8]>>,
+    ) -> Result<H, Error> {
+        let len = parts
+            .iter()
+            .try_fold(0usize, |n, p| n.checked_add(p.len()))
+            .ok_or(Error::Size)?;
+        let count = i32::try_from(len).map_err(|_| Error::Size)? as u64;
+        let mut hasher = crate::wire::slab_hasher(13, 1, 1, count, count);
+        for part in &parts {
+            hasher.update(part);
+        }
+        let hash: H = hasher.finalize().into();
+        let id = hash[..16].try_into().unwrap();
+        match self.0.entry(id) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let mut remaining = entry.get().as_slice();
+                for part in parts {
+                    remaining = remaining.strip_prefix(part.as_ref()).ok_or(Error::Digest)?;
+                }
+                if !remaining.is_empty() {
+                    return Err(Error::Digest);
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                if parts.len() == 1 {
+                    entry.insert(parts.pop().unwrap().into_owned());
+                } else {
+                    let mut bytes = Vec::with_capacity(len);
+                    for part in parts {
+                        bytes.extend_from_slice(&part);
+                    }
+                    entry.insert(bytes);
+                }
+            }
+        }
+        Ok(hash)
+    }
+}
+
 /// Builder inputs. BTreeMap order is the raw ID byte order, independent of
 /// insertion sequence. Extra streams can be interned in `resources` by hash.
 pub struct Scene {

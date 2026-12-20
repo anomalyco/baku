@@ -3,7 +3,7 @@
 mod texture_exr;
 use anyhow::{Context, Result, ensure};
 use ba_blend::Blend;
-use ba_scene_graph::{AssetIndex, H, wire};
+use ba_scene_graph::{AssetIndex, H};
 #[cfg(test)]
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use std::{
@@ -77,14 +77,18 @@ fn relative(base: &Path, name: &str) -> Result<Vec<u8>> {
 
 /// A single content-addressed asset carries the tile list and encoded pixels.
 /// No filename or directory from the document crosses the renderer boundary.
-fn tiled(blend: &Blend<'_>, base: &Path, image: &ba_blend::library::Image) -> Result<Vec<u8>> {
+fn tiled<'a>(
+    blend: &'a Blend<'_>,
+    base: &Path,
+    image: &ba_blend::library::Image,
+) -> Result<Vec<Cow<'a, [u8]>>> {
     let raw = blend.get(image.old).context("missing tiled image")?;
     let tiles: Vec<_> = raw
         .list("tiles")
         .take(129)
         .map(|v| v.int("tile_number"))
         .collect();
-    tile_set(tiles, |tile| {
+    tile_parts(tiles, |tile| {
         let packed = image
             .packed_files
             .iter()
@@ -107,15 +111,17 @@ fn tiled(blend: &Blend<'_>, base: &Path, image: &ba_blend::library::Image) -> Re
     })
 }
 
-pub(super) fn tile_set<'a>(
+fn tile_parts<'a>(
     mut tiles: Vec<i64>,
     mut resolve: impl FnMut(i64) -> Result<Cow<'a, [u8]>>,
-) -> Result<Vec<u8>> {
+) -> Result<Vec<Cow<'a, [u8]>>> {
     ensure!((1..=128).contains(&tiles.len()), "unsupported tile count");
     tiles.sort_unstable();
     ensure!(!tiles.windows(2).any(|t| t[0] == t[1]), "duplicate tile");
     let mut data = b"BAUDIM01".to_vec();
     data.extend_from_slice(&(tiles.len() as u32).to_le_bytes());
+    let mut len = data.len();
+    let mut parts = vec![Cow::Owned(data)];
     let mut extension: Option<&str> = None;
     for tile in tiles {
         ensure!((1001..=2000).contains(&tile), "invalid UDIM number");
@@ -139,28 +145,49 @@ pub(super) fn tile_set<'a>(
         } else {
             extension = Some(kind);
         }
-        ensure!(
-            data.len() + 8 + bytes.len() <= MAX_IMAGE,
-            "UDIM asset too large"
-        );
-        data.extend_from_slice(&(tile as u32).to_le_bytes());
-        data.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        data.extend_from_slice(&bytes);
+        ensure!(len + 8 + bytes.len() <= MAX_IMAGE, "UDIM asset too large");
+        len += 8 + bytes.len();
+        let mut header = Vec::with_capacity(8);
+        header.extend_from_slice(&(tile as u32).to_le_bytes());
+        header.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        parts.push(Cow::Owned(header));
+        parts.push(bytes);
     }
-    Ok(data)
+    Ok(parts)
+}
+
+#[cfg(test)]
+pub(super) fn tile_set<'a>(
+    tiles: Vec<i64>,
+    resolve: impl FnMut(i64) -> Result<Cow<'a, [u8]>>,
+) -> Result<Vec<u8>> {
+    Ok(tile_parts(tiles, resolve)?.concat())
 }
 /// The compact graph distinguishes straight and premultiplied alpha.
 /// Channel-packed and ignored alpha require a different image loader mode.
-pub(super) fn with_alpha(bytes: Cow<'_, [u8]>, alpha: i64) -> Result<Cow<'_, [u8]>> {
-    if !matches!(alpha, 2 | 3) || bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        return Ok(bytes);
+fn tag_alpha(parts: &mut Vec<Cow<'_, [u8]>>, alpha: i64) -> Result<()> {
+    if !matches!(alpha, 2 | 3) || parts[0].starts_with(&[0xff, 0xd8, 0xff]) {
+        return Ok(());
     }
-    ensure!(bytes.len() <= MAX_IMAGE - 12, "image too large");
-    let mut tagged = Vec::with_capacity(bytes.len() + 12);
-    tagged.extend_from_slice(b"BAALPH01");
-    tagged.extend_from_slice(&(alpha as u32).to_le_bytes());
-    tagged.extend_from_slice(&bytes);
-    Ok(Cow::Owned(tagged))
+    ensure!(
+        parts.iter().map(|p| p.len()).sum::<usize>() <= MAX_IMAGE - 12,
+        "image too large"
+    );
+    let mut tag = b"BAALPH01".to_vec();
+    tag.extend_from_slice(&(alpha as u32).to_le_bytes());
+    parts.insert(0, Cow::Owned(tag));
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn with_alpha(bytes: Cow<'_, [u8]>, alpha: i64) -> Result<Cow<'_, [u8]>> {
+    let mut parts = vec![bytes];
+    tag_alpha(&mut parts, alpha)?;
+    Ok(if parts.len() == 1 {
+        parts.pop().unwrap()
+    } else {
+        Cow::Owned(parts.concat())
+    })
 }
 
 /// Resolve a packed or document-relative image into a BSG1 asset.
@@ -169,19 +196,16 @@ pub fn texture(blend: &Blend<'_>, base: &Path, old: u64, assets: &mut AssetIndex
         .images()
         .find(|img| img.old == old)
         .context("missing image ID")?;
-    let bytes = if image.source == 6 {
-        Cow::Owned(tiled(blend, base, &image)?)
+    let mut parts = if image.source == 6 {
+        tiled(blend, base, &image)?
     } else if let Some(packed) = image.packed_bytes(blend) {
-        normalized(Cow::Borrowed(packed))?
+        vec![normalized(Cow::Borrowed(packed))?]
     } else {
-        normalized(Cow::Owned(relative(base, &image.path)?))?
+        vec![normalized(Cow::Owned(relative(base, &image.path)?))?]
     };
     let alpha = blend.get(old).map_or(0, |v| v.int("alpha_mode"));
-    let bytes = with_alpha(bytes, alpha)?;
-    let hash = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
-    let id = hash[..16].try_into().unwrap();
-    assets.0.entry(id).or_insert_with(|| bytes.into_owned());
-    Ok(hash)
+    tag_alpha(&mut parts, alpha)?;
+    Ok(assets.intern_encoded(parts)?)
 }
 
 #[cfg(test)]

@@ -152,7 +152,7 @@ pub struct Epoch {
 impl Epoch {
     pub fn lease(&self, s: &Snapshot, align: Alignment) -> Result<LeaseGuard, Error> {
         let mut offset = 0u64;
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(s.slabs().len());
         for slab in s.slabs() {
             let allocation_len = rounded(slab.entry.byte_len, align.bytes())?;
             entries.push(Locator {
@@ -176,11 +176,24 @@ impl Epoch {
             root: s.root(),
             entries,
         };
-        let region = Region::create(offset as usize, |b| {
+        let region = Region::create(offset as usize, |mut tail| {
+            // The writable mapping is private until create returns. Split it
+            // at allocation boundaries, leaving all alignment padding zero.
+            let mut copies = Vec::new();
             for (l, slab) in ticket.entries.iter().zip(s.slabs()) {
-                let start = l.offset as usize;
-                b[start..start + slab.bytes().len()].copy_from_slice(slab.bytes());
+                let (allocation, rest) = tail.split_at_mut(l.allocation_len as usize);
+                tail = rest;
+                let src = slab.bytes();
+                let dst = &mut allocation[..src.len()];
+                if src.len() < crate::PARALLEL_BYTES {
+                    dst.copy_from_slice(src);
+                } else {
+                    const CHUNK: usize = 4 << 20;
+                    copies.extend(dst.chunks_mut(CHUNK).zip(src.chunks(CHUNK)));
+                }
             }
+            let count = copies.len();
+            crate::parallel(&mut copies, count, |(dst, src)| dst.copy_from_slice(src));
         })?;
         self.counts.regions.fetch_add(1, Ordering::Relaxed);
         self.counts.leases.fetch_add(1, Ordering::Relaxed);

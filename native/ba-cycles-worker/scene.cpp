@@ -13,13 +13,53 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 
 namespace ba
 {
 using namespace ccl;
 namespace
 {
+// Allocate and tag Cycles nodes on the sync thread. Only disjoint ranges
+// of already-sized arrays are writable by the tasks below.
+template<class F>
+void populate_ranges(size_t count, size_t stride, bool parallel, const F &body)
+{
+  const tbb::blocked_range<size_t> all(0, count, (64 << 10) / stride);
+  if (parallel && count * stride >= (1u << 20))
+    tbb::parallel_for(all, body);
+  else
+    body(all);
+}
+
+void copy_buffer(void *dst, const void *src, size_t bytes, bool parallel)
+{
+  if (!bytes)
+    return;
+  populate_ranges(bytes, 1, parallel, [&](const auto &range) {
+    std::memcpy(static_cast<char *>(dst) + range.begin(),
+                static_cast<const char *>(src) + range.begin(), range.size());
+  });
+}
+
+void write_normals(packed_normal *normals, Bytes bytes, bool parallel)
+{
+  require(bytes.size() % 12 == 0, "incomplete mesh normals");
+  populate_ranges(bytes.size() / 12, 12, parallel, [&](const auto &range) {
+    Reader r{bytes.subspan(range.begin() * 12, range.size() * 12)};
+    for (size_t i = range.begin(); i != range.end(); ++i) {
+      const float x = r.f32(), y = r.f32(), z = r.f32();
+      require(x * x + y * y + z * z > 0, "zero mesh normal");
+      const auto n = make_float3(x, y, z);
+      normals[i] = packed_normal(std::abs(len_squared(n) - 1.0f) < 1e-6f ? n : normalize(n));
+    }
+  });
+}
+
 Transform transform(const Matrix &m)
 {
   return make_transform(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
@@ -56,7 +96,10 @@ Object *instance(Scene &scene, Geometry *geometry, const Instance &i, Object *ex
 
 // Blender's automatic texture space: center and half-extent in local space.
 // Keep zero-width axes centered, including on planar meshes.
-void generated(ccl::Mesh &mesh, const packed_float3 *positions, size_t count)
+void generated(ccl::Mesh &mesh,
+               const packed_float3 *positions,
+               size_t count,
+               bool parallel)
 {
   float3 lo = positions[0], hi = positions[0];
   for (size_t i = 1; i < count; ++i) {
@@ -72,8 +115,10 @@ void generated(ccl::Mesh &mesh, const packed_float3 *positions, size_t count)
   auto *matrix = mesh.attributes.add(ATTR_STD_GENERATED_TRANSFORM)->data_for_write<Transform>();
   *matrix = transform_translate(-offset) * transform_scale(scale);
   auto *out = mesh.attributes.add(ATTR_STD_GENERATED)->data_for_write<packed_float3>();
-  for (size_t i = 0; i < count; ++i)
-    out[i] = float3(positions[i]) * scale - offset;
+  populate_ranges(count, sizeof(packed_float3), parallel, [&](const auto &range) {
+    for (size_t i = range.begin(); i != range.end(); ++i)
+      out[i] = float3(positions[i]) * scale - offset;
+  });
 }
 
 void light_shader(Scene &scene, ccl::Light *light, Shader *shader)
@@ -116,13 +161,14 @@ void remove_light(Scene &scene, Object *object)
 ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool positions_only)
 {
   auto *mesh = existing ? existing : scene.create_node<ccl::Mesh>();
+  const bool parallel = !std::getenv("BA_CYCLES_SERIAL");
   if (positions_only) {
     auto *verts = mesh->get_position_for_write();
-    std::memcpy(verts, m.p.data(), m.p.size());
+    copy_buffer(verts, m.p.data(), m.p.size(), parallel);
     if (m.n.empty())
       mesh->attributes.remove(ATTR_STD_VERTEX_NORMAL);
     if (m.generated) {
-      generated(*mesh, verts, m.vertices);
+      generated(*mesh, verts, m.vertices, parallel);
       mesh->attributes.find(ATTR_STD_GENERATED)->modified = true;
     }
     mesh->tag_update(&scene, false);
@@ -139,43 +185,39 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool posi
   mesh->resize_mesh(m.vertices, m.triangles);
   auto *verts = mesh->attributes.find(ATTR_STD_POSITION)->data_for_write<packed_float3>();
   static_assert(sizeof(packed_float3) == 12 && sizeof(float2) == 8 && sizeof(int) == 4);
-  std::memcpy(verts, m.p.data(), m.p.size());
-  std::memcpy(mesh->get_triangles().data(), m.i.data(), m.i.size());
+  copy_buffer(verts, m.p.data(), m.p.size(), parallel);
+  copy_buffer(mesh->get_triangles().data(), m.i.data(), m.i.size(), parallel);
   auto *material = mesh->get_shader().data();
   if (m.material.empty())
     std::fill_n(material, m.triangles, 0);
   else
-    std::memcpy(material, m.material.data(), m.material.size());
+    copy_buffer(material, m.material.data(), m.material.size(), parallel);
   auto *smooth = mesh->get_smooth().data();
-  for (size_t i = 0; i < m.triangles; ++i)
-    smooth[i] = !m.flags.empty() && (m.flags[i] & 1);
+  populate_ranges(m.triangles, 1, parallel, [&](const auto &range) {
+    for (size_t i = range.begin(); i != range.end(); ++i)
+      smooth[i] = !m.flags.empty() && (m.flags[i] & 1);
+  });
   if (!m.n.empty()) {
     auto *normals =
         mesh->attributes.add(m.corner_normals ? ATTR_STD_CORNER_NORMAL : ATTR_STD_VERTEX_NORMAL)
             ->data_for_write<packed_normal>();
-    Reader r{m.n};
-    while (!r.bytes.empty()) {
-      const float x = r.f32(), y = r.f32(), z = r.f32();
-      require(x * x + y * y + z * z > 0, "zero mesh normal");
-      // Blender packs its already normalized mesh normals directly. A
-      // second normalization can round to the adjacent octahedral cell.
-      const auto n = make_float3(x, y, z);
-      *normals++ = packed_normal(std::abs(len_squared(n) - 1.0f) < 1e-6f ? n : normalize(n));
-    }
+    // Blender packs its already normalized mesh normals directly. A
+    // second normalization can round to the adjacent octahedral cell.
+    write_normals(normals, m.n, parallel);
   }
   if (!m.uv.empty()) {
     auto *uv = mesh->attributes.add(ATTR_STD_UV, ustring("UVMap"))->data_for_write<float2>();
-    std::memcpy(uv, m.uv.data(), m.uv.size());
+    copy_buffer(uv, m.uv.data(), m.uv.size(), parallel);
   }
   for (const auto &[name, color] : m.colors) {
     const auto &[corners, data] = color;
     auto *attr = mesh->attributes.add(ustring(name.c_str()), TypeRGBA,
                                       corners ? ATTR_ELEMENT_CORNER : ATTR_ELEMENT_VERTEX);
     static_assert(sizeof(float4) == 16);
-    std::memcpy(attr->data_for_write<float4>(), data.data(), data.size());
+    copy_buffer(attr->data_for_write<float4>(), data.data(), data.size(), parallel);
   }
   if (m.generated)
-    generated(*mesh, verts, m.vertices);
+    generated(*mesh, verts, m.vertices, parallel);
   if (existing)
     mesh->tag_update(&scene, true);
   return mesh;

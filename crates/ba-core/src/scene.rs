@@ -1,6 +1,6 @@
 //! Lossless BSG1 snapshot rebuilding.
 //!
-//! `rebuild` reconstructs a `Scene` from a valid `Snapshot` and copies all
+//! `rebuild` reconstructs a `Scene` from a valid `Snapshot` and shares immutable
 //! out-of-line resource slabs (names, attributes, motions, raw streams,
 //! assets and standalone material graphs) into `Scene::resources`. Building
 //! that scene again reproduces the original root and slab set.
@@ -132,11 +132,15 @@ fn decode_mesh(s: &Snapshot, view: &ba_scene_graph::MeshView<'_>) -> Result<Mesh
     }
     let record = &view.record;
     Ok(Mesh {
-        positions: (0..view.positions.len())
-            .map(|i| view.position(i).unwrap())
-            .collect(),
-        indices: (0..view.indices.len())
-            .map(|i| view.triangle(i).unwrap())
+        positions: view.positions.iter().map(|row| floats(row)).collect(),
+        indices: view
+            .indices
+            .iter()
+            .map(|row| {
+                std::array::from_fn(|i| {
+                    u32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap())
+                })
+            })
             .collect(),
         normals: view
             .normals
@@ -172,14 +176,9 @@ fn decode_mesh(s: &Snapshot, view: &ba_scene_graph::MeshView<'_>) -> Result<Mesh
     })
 }
 fn copy_raw(s: &Snapshot, r: &mut Resources, h: H, what: &str) -> Result<()> {
-    let slab = slab_of(s, h, 13, what)?;
-    let got = r
-        .raw(slab.entry.format, slab.bytes().to_vec())
-        .with_context(|| format!("cannot copy {what}"))?;
-    if got != h {
-        bail!("{what} slab hash changed while rebuilding");
-    }
-    Ok(())
+    slab_of(s, h, 13, what)?;
+    r.share(s, h)
+        .with_context(|| format!("cannot share {what}"))
 }
 
 fn copy_string(s: &Snapshot, r: &mut Resources, h: H, what: &str) -> Result<()> {
@@ -279,7 +278,7 @@ fn copy_graph(s: &Snapshot, r: &mut Resources, h: H, what: &str) -> Result<()> {
 /// record or resource type.
 pub fn rebuild(s: &Snapshot) -> Result<Scene> {
     let root = s.root_record();
-    let mut resources = Resources::default();
+    let mut resources = Resources::reusing(s);
 
     let mut entities_map = BTreeMap::new();
     for id in page_ids(s) {
@@ -857,6 +856,9 @@ mod tests {
         assert_eq!(again.descriptor(), snap.descriptor());
         assert_eq!(again.slabs().count(), snap.slabs().count());
         for slab in snap.slabs() {
+            if slab.entry.kind == 13 {
+                assert!(std::ptr::eq(again.slab(slab.entry.hash).unwrap(), slab));
+            }
             assert_eq!(
                 again.slab(slab.entry.hash).map(|s| s.bytes()),
                 Some(slab.bytes())

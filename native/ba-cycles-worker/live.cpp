@@ -14,6 +14,7 @@
 
 #include <condition_variable>
 #include <csignal>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -54,6 +55,7 @@ struct Stream final : OutputDriver {
   uint64_t seq = 0;
   size_t index = 0;
   std::exception_ptr error;
+  std::future<void> display_ready;
 
   Stream(Session &session, Mailbox &mail, bool oidn) : session(session), mail(mail), oidn(oidn) {}
 
@@ -73,6 +75,9 @@ struct Stream final : OutputDriver {
     settings.samples = request.milestones.back();
     settings.denoise = true;
     if (first) {
+      // Build the first display LUT while Cycles prepares kernels and BVHs.
+      // Own the key independently of a cancelled/superseded request.
+      display_ready = std::async([display = settings.display] { validate_display(display); });
       configure(scene, settings);
       if (params.device.type == DEVICE_OPTIX && !oidn) {
         scene.integrator->set_denoiser_type(DENOISER_OPTIX);
@@ -126,6 +131,8 @@ struct Stream final : OutputDriver {
                   tile.size.y == settings.height &&
                   tile.get_pass_pixels(denoised ? "Combined" : "Raw", 4, pixels.data()),
               "incomplete progressive tile");
+      if (display_ready.valid())
+        display_ready.wait();
       auto &slot = slots[seq % 2];
       auto *h = slot.prepare(pixels.size() / 4);
       auto *rgba = reinterpret_cast<unsigned char *>(h + 1);

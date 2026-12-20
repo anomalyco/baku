@@ -46,3 +46,41 @@ fn require(test: bool, why: &'static str) -> Result<(), Error> {
         Err(Error::Invalid(why))
     }
 }
+
+const PARALLEL_BYTES: usize = 1 << 20;
+
+// A bounded queue for independent, multi-MiB streams. Small scenes never
+// create threads. The caller drains the queue even if a thread cannot start.
+fn parallel<T: Send>(items: &mut [T], large: usize, f: impl Fn(&mut T) + Sync) {
+    if large < 2 {
+        items.iter_mut().for_each(f);
+        return;
+    }
+    let workers = large
+        .min(8)
+        .min(std::thread::available_parallelism().map_or(1, usize::from));
+    let queue = std::sync::Mutex::new(items.iter_mut());
+    let work = || loop {
+        let Some(item) = queue.lock().unwrap().next() else {
+            break;
+        };
+        f(item);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, work)
+                .is_err()
+            {
+                break;
+            }
+        }
+        work();
+    });
+}
+
+#[cfg(all(test, feature = "standalone-pbt"))]
+extern crate self as ba_scene_graph;
+#[cfg(all(test, feature = "standalone-pbt"))]
+#[path = "../../../tear/tests/pbt_perf_mog.rs"]
+mod pbt_perf_mog;

@@ -22,6 +22,7 @@ pub(super) struct Stamp {
 pub(super) type Stamps = HashMap<Id, HashMap<String, Stamp>>;
 
 pub(super) struct Plan {
+    pub created: BTreeSet<Id>,
     pub ops: Vec<SceneOp>,
     pub fields: Vec<FieldEdit>,
     pub changes: Vec<(Id, String)>,
@@ -80,6 +81,7 @@ impl VersionState {
         let mut conflicts = BTreeSet::new();
         let mut cause = ConflictCause::StaleBase;
         let mut plan = Plan {
+            created: BTreeSet::new(),
             ops: vec![],
             fields: vec![],
             changes: vec![],
@@ -87,7 +89,6 @@ impl VersionState {
             superseded: vec![],
         };
         let mut seen = BTreeSet::new();
-        let mut created = BTreeSet::new();
         // Checkout is a whole-root change, not an interactive field write.
         // Keep its ABA barrier, even for an intervening delete + restore.
         let barrier = |id, field: Option<&FieldEdit>| {
@@ -146,7 +147,12 @@ impl VersionState {
                 conflicts.insert(id);
                 continue;
             }
-            match (op, old.entity(id), after) {
+            let before = if base == self.head {
+                after.clone()
+            } else {
+                old.entity(id)
+            };
+            match (op, before, after) {
                 (SceneOp::Put(want), Some(before), Some(mut current)) => {
                     let start = plan.changes.len();
                     macro_rules! merge {
@@ -168,7 +174,7 @@ impl VersionState {
                     }
                 }
                 (SceneOp::Put(_), None, None) => {
-                    created.insert(id);
+                    plan.created.insert(id);
                     plan.ops.push(op.clone());
                     plan.changes.push((id, "added".into()));
                 }
@@ -213,10 +219,10 @@ impl VersionState {
                 if conflicts.contains(&id) {
                     continue;
                 }
-                if seen.contains(&id) && !created.contains(&id) {
+                if seen.contains(&id) && !plan.created.contains(&id) {
                     return Err(invalid("ambiguous entity edit", id));
                 }
-                if !created.contains(&id) {
+                if !plan.created.contains(&id) {
                     if old.entity(id).is_none() {
                         return Err(invalid("unknown entity", id));
                     }

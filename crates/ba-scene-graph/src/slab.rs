@@ -7,20 +7,68 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Debug)]
 pub struct Slab {
     pub entry: Entry,
-    bytes: Vec<u8>,
+    bytes: Payload,
+}
+
+// Keep the original allocation (including its alignment and destructor) when
+// taking ownership of a numeric mesh stream. Only expose a shared byte view.
+#[derive(Debug)]
+enum Payload {
+    Bytes(Vec<u8>),
+    Words(Vec<u32>),
+    Floats(Vec<f32>),
+}
+impl Payload {
+    fn bytes(&self) -> &[u8] {
+        let (ptr, len) = match self {
+            Self::Bytes(b) => return b,
+            Self::Words(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+            Self::Floats(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+        };
+        // SAFETY: u32 and f32 contain no padding. The initialized range above
+        // is borrowed immutably for at most the lifetime of the owning Vec.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+
+    fn canonicalize(&mut self) {
+        match self {
+            Self::Floats(v) => {
+                for f in v {
+                    // BSG1 has a single encoding for zero. Nonfinite values
+                    // are rejected by the same graph walk as received data.
+                    let bits = if *f == 0. { 0 } else { f.to_bits() };
+                    *f = f32::from_bits(bits.to_le());
+                }
+            }
+            Self::Words(v) if cfg!(target_endian = "big") => {
+                for n in v {
+                    *n = n.to_le();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 impl Slab {
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.bytes()
     }
 }
 
 /// Persistent CAS. Editing the index copies only B-tree paths. Payloads are
 /// never boxed inside those nodes: even a rebalanced node only clones Arcs.
 #[derive(Clone, Default, Debug)]
-pub struct Resources(pub(crate) im::OrdMap<H, Arc<Slab>>);
+pub struct Resources(pub(crate) Slabs, Option<Slabs>);
+type Slabs = im::OrdMap<H, Arc<Slab>>;
 
 impl Resources {
+    /// Candidate allocations for rebuilding an existing scene. Only an exact
+    /// content hash hit can enter the new graph; old entries are neither
+    /// addressable nor counted against the new snapshot's limits.
+    pub fn reusing(source: &Snapshot) -> Self {
+        Self(Slabs::new(), Some(source.slabs.0.clone()))
+    }
+
     /// Borrow an interned stream without consuming the scene to build a snapshot.
     pub fn bytes(&self, hash: H) -> Option<&[u8]> {
         self.0.get(&hash).map(|s| s.bytes())
@@ -38,11 +86,31 @@ impl Resources {
             count,
             byte_len,
         };
-        entry.check()?;
-        self.0
-            .entry(hash)
-            .or_insert_with(|| Arc::new(Slab { entry, bytes }));
+        self.intern(Slab {
+            entry,
+            bytes: Payload::Bytes(bytes),
+        })
+    }
+
+    fn intern(&mut self, slab: Slab) -> Result<H, Error> {
+        slab.entry.check()?;
+        let hash = slab.entry.hash;
+        let prior = &self.1;
+        self.0.entry(hash).or_insert_with(|| {
+            prior
+                .as_ref()
+                .and_then(|map| map.get(&hash))
+                .cloned()
+                .unwrap_or_else(|| Arc::new(slab))
+        });
         Ok(hash)
+    }
+
+    /// Share an immutable validated stream with a rebuilt scene.
+    pub fn share(&mut self, source: &Snapshot, hash: H) -> Result<(), Error> {
+        let slab = source.slabs.0.get(&hash).ok_or(Error::Reference)?;
+        self.0.entry(hash).or_insert_with(|| Arc::clone(slab));
+        Ok(())
     }
     pub fn raw(&mut self, format: u16, bytes: Vec<u8>) -> Result<H, Error> {
         let stride = wire::RAW_STRIDES
@@ -76,39 +144,83 @@ impl Resources {
         self.add(6, 1, 1, graph)
     }
     fn directory(&mut self, entries: &Directory) -> Result<H, Error> {
-        let mut b = Vec::new();
+        let mut b = Vec::with_capacity(entries.len() * 48);
         for (id, h) in entries {
             id.put(&mut b);
             h.put(&mut b)
         }
         self.add(2, 1, 48, b)
     }
-    fn mesh(&mut self, mut mesh: Mesh) -> Result<H, Error> {
+    fn mesh(&mut self, mut mesh: Mesh, threshold: usize) -> Result<H, Error> {
+        let vertices = mesh.positions.len().try_into().map_err(|_| Error::Size)?;
+        let triangles = mesh.indices.len().try_into().map_err(|_| Error::Size)?;
+        let mut streams = [
+            (7, Payload::Floats(mesh.positions.into_flattened())),
+            (9, Payload::Words(mesh.indices.into_flattened())),
+            (7, Payload::Floats(mesh.normals.into_flattened())),
+            (6, Payload::Floats(mesh.uv.into_flattened())),
+            (3, Payload::Words(mesh.tri_material)),
+            (1, Payload::Bytes(mesh.tri_flags)),
+            (1, Payload::Bytes(mesh.slots.into_flattened())),
+        ]
+        .map(|(format, bytes)| {
+            let stride = wire::RAW_STRIDES[usize::from(format) - 1];
+            let byte_len = bytes.bytes().len() as u64;
+            Slab {
+                entry: Entry {
+                    hash: NULL,
+                    kind: 13,
+                    format,
+                    stride,
+                    count: byte_len / u64::from(stride),
+                    byte_len,
+                },
+                bytes,
+            }
+        });
+        let large = streams
+            .iter()
+            .filter(|s| s.bytes().len() >= threshold)
+            .count();
+        crate::parallel(&mut streams, large, |slab| {
+            slab.bytes.canonicalize();
+            let e = slab.entry;
+            slab.entry.hash = wire::slab_hash(e.kind, e.format, e.stride, e.count, slab.bytes());
+        });
+        let [
+            positions,
+            indices,
+            normals,
+            uv,
+            tri_material,
+            tri_flags,
+            slots,
+        ] = streams;
         let record = MeshRecord {
             subtype: 1,
             flags: mesh.corner_normals.into(),
-            vertices: mesh.positions.len().try_into().map_err(|_| Error::Size)?,
-            triangles: mesh.indices.len().try_into().map_err(|_| Error::Size)?,
-            positions: self.raw(7, pack(&mesh.positions))?,
-            indices: self.raw(9, pack(&mesh.indices))?,
-            normals: if mesh.normals.is_empty() {
+            vertices,
+            triangles,
+            positions: self.intern(positions)?,
+            indices: self.intern(indices)?,
+            normals: if normals.bytes().is_empty() {
                 NULL
             } else {
-                self.raw(7, pack(&mesh.normals))?
+                self.intern(normals)?
             },
-            uv: if mesh.uv.is_empty() {
+            uv: if uv.bytes().is_empty() {
                 NULL
             } else {
-                self.raw(6, pack(&mesh.uv))?
+                self.intern(uv)?
             },
-            tri_material: self.raw(3, pack(&mesh.tri_material))?,
-            tri_flags: self.raw(1, mesh.tri_flags)?,
+            tri_material: self.intern(tri_material)?,
+            tri_flags: self.intern(tri_flags)?,
             attrs: if mesh.attrs.is_empty() {
                 NULL
             } else {
                 self.attributes(&mut mesh.attrs)?
             },
-            slots: self.raw(1, pack(&mesh.slots))?,
+            slots: self.intern(slots)?,
             author_topology: mesh.author_topology,
             deform: mesh.deform,
         };
@@ -129,6 +241,10 @@ fn pack<T: Codec>(values: &[T]) -> Vec<u8> {
 
 impl Scene {
     pub fn build(self) -> Result<Snapshot, Error> {
+        self.build_with_threshold(crate::PARALLEL_BYTES)
+    }
+
+    pub(crate) fn build_with_threshold(self, threshold: usize) -> Result<Snapshot, Error> {
         let mut r = self.resources;
         let mut groups = BTreeMap::<u8, Directory>::new();
         for (id, e) in self.entities {
@@ -143,7 +259,7 @@ impl Scene {
         }
         let mut geometry = Directory::new();
         for (id, mesh) in self.meshes {
-            geometry.insert(id, r.mesh(mesh)?);
+            geometry.insert(id, r.mesh(mesh, threshold)?);
         }
         let mut materials = Directory::new();
         for (id, m) in self.materials {
@@ -186,6 +302,7 @@ impl Scene {
             provenance: r.add(15, 1, 1, provenance)?,
         };
         let hash = r.record(1, &root)?;
+        r.1 = None; // No history chain in a published snapshot.
         let mut s = Snapshot {
             revision: 0,
             root: hash,
@@ -223,7 +340,13 @@ impl Snapshot {
             bytes.try_reserve_exact(size).map_err(|_| Error::Size)?;
             bytes.resize(size, 0);
             input.read_exact(&mut bytes)?;
-            slabs.0.insert(entry.hash, Arc::new(Slab { entry, bytes }));
+            slabs.0.insert(
+                entry.hash,
+                Arc::new(Slab {
+                    entry,
+                    bytes: Payload::Bytes(bytes),
+                }),
+            );
         }
         let result = Self {
             revision,
@@ -296,7 +419,8 @@ impl Snapshot {
             groups.entry(id[0]).or_default().push((id, value));
         }
         let mut root = self.root_record();
-        let mut pages = PageDirectory::decode(self.slabs.get(root.pages))?;
+        // A validated page directory is exactly 256 hash-sized rows.
+        let mut pages = self.slabs.get(root.pages).as_chunks::<32>().0.to_vec();
         let mut r = self.slabs.clone();
         r.0.remove(&self.root);
         r.0.remove(&root.pages);
@@ -309,6 +433,26 @@ impl Snapshot {
                 "multiple operations on one ID",
             )?;
             let slot = &mut pages[usize::from(key)];
+            // A single replacement needs no re-sorting or page reconstruction.
+            // Insertions, deletions and batches still take the directory path.
+            if let [(id, Some(entity))] = edits.as_slice()
+                && *slot != NULL
+                && let rows = self.slabs.get(*slot).as_chunks::<48>().0
+                && let Ok(index) = rows.binary_search_by(|row| row[..16].cmp(id))
+            {
+                let previous = rows[index][16..].try_into().unwrap();
+                let old = Entity::decode(self.slabs.get(previous))?;
+                validate::entity_fields(entity)?;
+                structural |= !same_edges(&old, entity);
+                r.0.remove(slot);
+                r.0.remove(&previous);
+                let hash = r.record(3, *entity)?;
+                let mut updated = rows.to_vec();
+                updated[index][16..].copy_from_slice(&hash);
+                *slot = r.add(2, 1, 48, updated.into_flattened())?;
+                changed.extend([hash, *slot]);
+                continue;
+            }
             let mut page = Directory::new();
             if *slot != NULL {
                 let mut c = self.slabs.get(*slot);
@@ -333,12 +477,7 @@ impl Snapshot {
                         None => true,
                         Some(h) => {
                             let prev = Entity::decode(self.slabs.get(h))?;
-                            e.parent != prev.parent
-                                || e.geometry != prev.geometry
-                                || e.override_slots != prev.override_slots
-                                || e.motion != prev.motion
-                                || e.attrs != prev.attrs
-                                || e.name != prev.name
+                            !same_edges(&prev, e)
                         }
                     };
                 } else {
@@ -354,7 +493,7 @@ impl Snapshot {
                 h
             };
         }
-        root.pages = r.record(17, &pages)?;
+        root.pages = r.add(17, 1, 1, pages.into_flattened())?;
         let hash = r.record(1, &root)?;
         changed.extend([root.pages, hash]);
         let mut next = Self {
@@ -370,6 +509,15 @@ impl Snapshot {
         let bytes = changed.iter().map(|h| next.slabs.get(*h).len()).sum();
         Ok((next, changed, bytes))
     }
+}
+
+fn same_edges(a: &Entity, b: &Entity) -> bool {
+    a.parent == b.parent
+        && a.geometry == b.geometry
+        && a.override_slots == b.override_slots
+        && a.motion == b.motion
+        && a.attrs == b.attrs
+        && a.name == b.name
 }
 
 pub(crate) fn lookup(bytes: &[u8], id: Id) -> Option<H> {

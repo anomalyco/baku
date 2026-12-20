@@ -831,10 +831,6 @@ fn le_f64(bytes: &[u8], offset: usize) -> f64 {
     ])
 }
 
-fn le_f32(bytes: &[u8]) -> f32 {
-    f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
-
 fn read_frame(notification: &Notification) -> Result<Option<LiveFrame>, String> {
     let mut file = match File::open(&notification.shm_path) {
         Ok(file) => file,
@@ -883,18 +879,21 @@ fn read_frame(notification: &Notification) -> Result<Option<LiveFrame>, String> 
     let mut header = [0u8; HEADER_LEN];
     let pixel_count = usize::try_from(pixels).map_err(|_| "pixel count overflow".to_owned())?;
     let mut rgba8 = vec![0; pixel_count * 4];
-    let mut linear: Vec<[f32; 4]> = Vec::with_capacity(pixel_count);
+    let mut linear = vec![[0.0f32; 4]; pixel_count];
     file.read_exact(&mut header)
         .and_then(|()| file.read_exact(&mut rgba8))
         .map_err(|e| format!("reading AgX frame: {e}"))?;
-    let mut buffer = [0u8; 16 * 1024];
-    while linear.len() < pixel_count {
-        let n = (pixel_count - linear.len()).min(buffer.len() / 16) * 16;
-        file.read_exact(&mut buffer[..n])
-            .map_err(|e| format!("reading linear frame: {e}"))?;
-        for chunk in buffer[..n].as_chunks::<16>().0 {
-            linear.push(std::array::from_fn(|i| le_f32(&chunk[4 * i..4 * i + 4])));
-        }
+    // Read directly into the final allocation, still between sequence
+    // checks. This buffer is private, never a view into a writable slot.
+    // SAFETY: [f32; 4] has no padding, all bit patterns are valid, and
+    // the exclusive byte borrow ends before the next use of linear.
+    let len = size_of_val(linear.as_slice());
+    let bytes = unsafe { std::slice::from_raw_parts_mut(linear.as_mut_ptr().cast::<u8>(), len) };
+    file.read_exact(bytes)
+        .map_err(|e| format!("reading linear frame: {e}"))?;
+    #[cfg(target_endian = "big")]
+    for value in linear.as_flattened_mut() {
+        *value = f32::from_bits(value.to_bits().swap_bytes());
     }
     fence(Ordering::SeqCst);
     let second = load_sequence();
@@ -930,8 +929,9 @@ fn read_frame(notification: &Notification) -> Result<Option<LiveFrame>, String> 
         return Err("shm elapsed_ms does not match notification".to_owned());
     }
     if linear
+        .as_flattened()
         .iter()
-        .any(|pixel| pixel.iter().any(|component| !component.is_finite()))
+        .fold(false, |bad, value| bad | !value.is_finite())
     {
         return Err("shm linear framebuffer contains a non-finite value".to_owned());
     }

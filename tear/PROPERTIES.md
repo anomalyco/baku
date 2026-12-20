@@ -36,6 +36,21 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 
 ## P: native properties
 
+### P-PM: scene pipeline (`tests/pbt_perf_mog.rs`)
+
+Run `cargo test --locked --release -p ba-scene-graph --lib pbt_perf_mog`.
+On Linux with OptiX, set `BA_CYCLES_WORKER` to the staged binary and append
+`-- --include-ignored --test-threads=1` to exercise the native comparison.
+The Tear workspace forwards the GPU test only when both the worker path
+and an explicit `OPTIX` entry in `BA_CYCLES_DEVICES` are present.
+
+| ID | Invariant |
+| --- | --- |
+| P-PM-1 | 1,024 seeded multi-stream scenes produce identical serial and parallel BSG1 payloads, descriptors and roots, including signed zero. |
+| P-PM-2 | Segmented encoded tiles and contiguous assets share a digest and allocation. A conflicting ID or corrupted payload is rejected. |
+| P-PM-3 | Linux OptiX: the same 204,800-triangle grid and cube produce ≥100 dB PSNR on both 512×512 AgX and linear pixel planes with serial and parallel worker ingestion. |
+| P-PM-4 | Linux: after four warm-ups, 20 more 16 MiB scene loads stay within 32 MiB of warm RSS; lease and region counts return to zero each round. |
+
 ### P-CCL-PRODUCTION standalone Cycles
 - **P-CCL-PRODUCTION** With `BA_CYCLES_WORKER` set, compare the linear RGB
   of a lit UV atlas, transform plus vertex motion, hair strands and a generated

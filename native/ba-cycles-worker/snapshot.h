@@ -13,9 +13,12 @@
 #include "scene/mesh.h"
 
 #include <OpenImageIO/imageio.h>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -336,9 +339,9 @@ struct Sync {
   } changes;
 
   Material graph(ccl::Scene &scene, Store &store, Hash hash, Graph &slot, const Assets &assets,
-                 bool is_world)
+                 bool is_world, bool same_assets)
   {
-    if (slot.material.shader && slot.hash == hash && (!slot.material.has_assets || images == assets)) {
+    if (slot.material.shader && slot.hash == hash && (!slot.material.has_assets || same_assets)) {
       // Each dependency was type checked on first use. A slab's digest
       // includes its kind, stride, count, format, schema and payload.
       for (auto &dep : slot.dependencies)
@@ -631,6 +634,12 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     settings.height = target_height;
   }
   Assets assets;
+  struct PendingTexture {
+    Hash hash;
+    Bytes data;
+    TextureAsset *target;
+  };
+  std::vector<PendingTexture> textures;
   MotionAsset motion_asset;
   Hash motion_hash{};
   std::map<std::string, RaySettings> rays;
@@ -744,11 +753,31 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
          std::equal(data.begin(), data.begin() + 8, "BACL0002") ||
          std::equal(data.begin(), data.begin() + 8, "BASKY001"));
     require(procedural || ++image_count <= 256, "too many image assets");
-    auto found = sync.images.find(h);
-    require(assets.emplace(h, found == sync.images.end() ? stage_texture(data, scratch, h) :
-                                                         found->second).second,
-            "duplicate asset");
+    auto [slot, inserted] = assets.try_emplace(h);
+    require(inserted, "duplicate asset");
+    if (auto found = sync.images.find(h); found != sync.images.end())
+      slot->second = found->second;
+    else if (procedural)
+      slot->second = stage_texture(data, scratch, h);
+    else
+      textures.push_back({h, data, &slot->second});
   }
+  // All budgets, paths and destinations are settled before dispatch. Each
+  // decoder owns one hash-derived file set and one stable map value. Bound
+  // concurrency independently of core count to limit decoded staging RSS.
+  auto stage = [&](size_t i) {
+    const auto &job = textures[i];
+    *job.target = stage_texture(job.data, scratch, job.hash);
+  };
+  if (textures.size() > 1 && !std::getenv("BA_CYCLES_SERIAL")) {
+    tbb::task_arena decoders(3);
+    decoders.execute([&] { tbb::parallel_for(size_t(0), textures.size(), stage); });
+  } else {
+    for (size_t i = 0; i < textures.size(); ++i)
+      stage(i);
+  }
+  // Compare once per revision, not once per textured material.
+  const bool same_assets = sync.images == assets;
   MotionBinding motions(motion_asset, objects);
   settings.profile = profile;
   if (!rays.empty()) {
@@ -775,7 +804,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   });
   std::map<Id, Material> materials;
   for (auto &[id, h] : graphs)
-    materials.emplace(id, sync.graph(scene, store, h, sync.graphs[id], assets, false));
+    materials.emplace(id, sync.graph(scene, store, h, sync.graphs[id], assets, false, same_assets));
   require(shapes.size() == objects.meshes.size(), "unbound geometry");
   uint64_t budget = 32000000;
   // Blender background renders bake single-user meshes into world space.
@@ -1012,7 +1041,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   }
   auto *background = world_graph == Hash{}
                          ? nullptr
-                         : sync.graph(scene, store, world_graph, sync.world, assets, true).shader;
+                         : sync.graph(scene, store, world_graph, sync.world, assets, true, same_assets).shader;
   if (replace) {
     if (sync.background)
       remove_light(scene, sync.background);

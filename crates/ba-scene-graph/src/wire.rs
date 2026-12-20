@@ -126,6 +126,19 @@ impl Entry {
 }
 
 pub fn slab_hash(kind: u16, format: u16, stride: u32, count: u64, bytes: &[u8]) -> H {
+    slab_hasher(kind, format, stride, count, bytes.len() as u64)
+        .update(bytes)
+        .finalize()
+        .into()
+}
+
+pub(crate) fn slab_hasher(
+    kind: u16,
+    format: u16,
+    stride: u32,
+    count: u64,
+    len: u64,
+) -> blake3::Hasher {
     let mut h = blake3::Hasher::new();
     h.update(b"BSG1/slab")
         .update(&*SCHEMA)
@@ -133,9 +146,8 @@ pub fn slab_hash(kind: u16, format: u16, stride: u32, count: u64, bytes: &[u8]) 
         .update(&format.to_le_bytes())
         .update(&stride.to_le_bytes())
         .update(&count.to_le_bytes())
-        .update(&(bytes.len() as u64).to_le_bytes())
-        .update(bytes);
-    h.finalize().into()
+        .update(&len.to_le_bytes());
+    h
 }
 
 fn table_hash(bytes: &[u8]) -> H {

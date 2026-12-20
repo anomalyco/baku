@@ -24,6 +24,10 @@
 #include <iostream>
 #include <random>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -334,6 +338,14 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
               (png.empty() || fs::path(png).extension() == ".png"),
           "output format mismatch");
 
+#if defined(__GLIBC__)
+  // Large sync allocations move between TBB threads on successive frames.
+  // Limit stranded free space in per-thread arenas on long-lived GPU workers.
+  // Leave explicit allocator policies and CPU renders alone.
+  if (live && options.contains("--device") && options.at("--device") == "OPTIX" &&
+      !std::getenv("MALLOC_ARENA_MAX") && !std::getenv("GLIBC_TUNABLES"))
+    mallopt(M_ARENA_MAX, 4);
+#endif
   SessionParams params;
   params.device = select_device(options.contains("--device") ? options.at("--device") : "CPU");
   params.denoise_device =

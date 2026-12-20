@@ -260,8 +260,7 @@ impl SceneStore {
                     ConflictCause::RevisionExhausted,
                 )
             })?;
-            let (added_entities, mut modified_entities, removed_entities) =
-                collect_changes(&head_snapshot, &plan.ops);
+            let (added_entities, mut modified_entities, removed_entities) = collect_changes(&plan);
             for edit in &plan.fields {
                 if !matches!(edit, FieldEdit::AddMaterial(..))
                     && head_snapshot.entity(edit.id()).is_some()
@@ -434,24 +433,20 @@ impl Subscription {
     }
 }
 
-fn collect_changes(head: &Snapshot, ops: &[SceneOp]) -> (Vec<Id>, Vec<Id>, Vec<Id>) {
+fn collect_changes(plan: &merge::Plan) -> (Vec<Id>, Vec<Id>, Vec<Id>) {
     let mut added = Vec::new();
     let mut modified = Vec::new();
     let mut removed = Vec::new();
-    for op in ops {
+    for op in &plan.ops {
         match op {
             SceneOp::Put(entity) => {
-                if head.entity(entity.id).is_some() {
-                    modified.push(entity.id);
-                } else {
+                if plan.created.contains(&entity.id) {
                     added.push(entity.id);
+                } else {
+                    modified.push(entity.id);
                 }
             }
-            SceneOp::Delete(id) => {
-                if head.entity(*id).is_some() {
-                    removed.push(*id);
-                }
-            }
+            SceneOp::Delete(id) => removed.push(*id),
         }
     }
     (added, modified, removed)

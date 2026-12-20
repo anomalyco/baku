@@ -11,6 +11,8 @@ namespace OCIO = OCIO_NAMESPACE;
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -148,14 +150,24 @@ OCIO::ConstCPUProcessorRcPtr build_display_processor(const ba::Display &display)
 
 OCIO::ConstCPUProcessorRcPtr cached_display_processor(const ba::Display &display)
 {
-  thread_local ba::Display current;
-  thread_local OCIO::ConstCPUProcessorRcPtr cpu;
+  // Priming and output can run on different threads. Curves are applied
+  // separately in transform_row and do not affect the processor.
+  static std::mutex mutex;
+  static ba::Display current;
+  static OCIO::ConstCPUProcessorRcPtr cpu;
+  std::lock_guard lock(mutex);
   if (!cpu || current.exposure != display.exposure || current.gamma != display.gamma ||
       current.look != display.look || current.view != display.view) {
-    cpu = build_display_processor(display);
+    auto next = build_display_processor(display);
     current = display;
+    cpu = std::move(next);
   }
   return cpu;
+}
+
+bool serial_processing()
+{
+  return std::getenv("BA_CYCLES_SERIAL") != nullptr;
 }
 
 unsigned char to_uchar(float val)
@@ -286,18 +298,34 @@ void write_png(const std::vector<float> &rgba, int width, int height, const ba::
   OIIO::ImageSpec spec(width, height, 4, OIIO::TypeDesc::UINT8);
   spec.channelnames = {"R", "G", "B", "A"};
   spec.attribute("oiio:UnassociatedAlpha", 1);
+  if (std::string(out->format_name()) == "png") {
+    // Fast lossless deflate; decoded pixels are unchanged.
+    spec.attribute("png:compressionLevel", 1);
+  }
   if (!out->open(path, spec)) {
     throw std::runtime_error("ba: cannot open PNG output '" + path + "': " + out->geterror());
   }
 
-  std::vector<float> row(static_cast<size_t>(width) * 4u);
-  std::vector<unsigned char> bytes(static_cast<size_t>(width) * 4u);
-
-  for (int y = 0; y < height; ++y) {
-    const float *src = rgba.data() + size_t(height - 1 - y) * size_t(width) * 4u;
-    transform_row(src, row.data(), bytes.data(), width, cpu, display);
-
-    if (!out->write_scanlines(y, y + 1, 0, OIIO::TypeDesc::UINT8, bytes.data())) {
+  const size_t row_bytes = static_cast<size_t>(width) * 4u;
+  // Stage a bounded band, not a second full-resolution image.
+  const int band = std::min(128, height);
+  std::vector<unsigned char> pixels(row_bytes * size_t(band));
+  for (int start = 0; start < height; start += band) {
+    const int end = std::min(height, start + band);
+    auto process = [&](const tbb::blocked_range<int> &range) {
+      std::vector<float> row(row_bytes);
+      for (int y = range.begin(); y < range.end(); ++y) {
+        const float *src = rgba.data() + size_t(height - 1 - y) * row_bytes;
+        transform_row(src, row.data(), pixels.data() + size_t(y - start) * row_bytes,
+                      width, cpu, display);
+      }
+    };
+    const tbb::blocked_range<int> rows(start, end, 16);
+    if (serial_processing())
+      process(rows);
+    else
+      tbb::parallel_for(rows, process);
+    if (!out->write_scanlines(start, end, 0, OIIO::TypeDesc::UINT8, pixels.data())) {
       throw std::runtime_error("ba: cannot write PNG output '" + path + "': " + out->geterror());
     }
   }
@@ -358,23 +386,30 @@ void convert_frame(const std::vector<float> &rgba, int width, int height, const 
   }
 
   OCIO::ConstCPUProcessorRcPtr cpu = cached_display_processor(display);
-  const int row_values = width * 4;
-  const size_t row_bytes = static_cast<size_t>(row_values);
+  const size_t row_values = static_cast<size_t>(width) * 4u;
 
-  tbb::parallel_for(
-      tbb::blocked_range<int>(0, height, 16), [&](const tbb::blocked_range<int> &range) {
-        std::vector<float> row(row_bytes);
-        for (int y = range.begin(); y != range.end(); ++y) {
-          const float *src = rgba.data() + size_t(height - 1 - y) * static_cast<size_t>(width) * 4u;
-          if (!std::all_of(src, src + row_values, [](float v) { return std::isfinite(v); })) {
-            throw std::runtime_error("nonfinite scene-linear pass");
-          }
-          float *dst_linear = linear + size_t(y) * static_cast<size_t>(width) * 4u;
-          std::copy(src, src + row_values, dst_linear);
-          transform_row(src, row.data(), pixels + size_t(y) * static_cast<size_t>(width) * 4u,
-                        width, cpu, display);
-        }
-      });
+  auto process_rows = [&](int begin, int end, std::vector<float> &row) {
+    for (int y = begin; y < end; ++y) {
+      const float *src = rgba.data() + size_t(height - 1 - y) * row_values;
+      if (!std::all_of(src, src + row_values, [](float v) { return std::isfinite(v); })) {
+        throw std::runtime_error("nonfinite scene-linear pass");
+      }
+      float *dst_linear = linear + size_t(y) * row_values;
+      std::copy(src, src + row_values, dst_linear);
+      transform_row(src, row.data(), pixels + size_t(y) * row_values, width, cpu, display);
+    }
+  };
+
+  if (serial_processing()) {
+    std::vector<float> row(row_values);
+    process_rows(0, height, row);
+  } else {
+    tbb::parallel_for(
+        tbb::blocked_range<int>(0, height, 16), [&](const tbb::blocked_range<int> &range) {
+          std::vector<float> row(row_values);
+          process_rows(range.begin(), range.end(), row);
+        });
+  }
 }
 
 void write_images(const std::vector<float> &rgba, int width, int height, const Display &display,

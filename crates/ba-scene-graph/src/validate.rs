@@ -24,15 +24,25 @@ impl<'a> Validated<'a> {
         let (revision, root, entries) = wire::parse(descriptor)?;
         let mut iter = payloads.into_iter();
         let mut blocks = Blocks::new();
+        let mut large = Vec::new();
         for e in entries {
             let b = iter.next().ok_or(Error::Reference)?;
             require(e.byte_len == b.len() as u64, "payload length")?;
-            if wire::slab_hash(e.kind, e.format, e.stride, e.count, b) != e.hash {
+            if b.len() >= crate::PARALLEL_BYTES {
+                large.push((e, b, false));
+            } else if wire::slab_hash(e.kind, e.format, e.stride, e.count, b) != e.hash {
                 return Err(Error::Digest);
             }
             blocks.insert(e.hash, (e, b));
         }
         require(iter.next().is_none(), "extra payload")?;
+        let count = large.len();
+        crate::parallel(&mut large, count, |(e, b, ok)| {
+            *ok = wire::slab_hash(e.kind, e.format, e.stride, e.count, b) == e.hash;
+        });
+        if large.iter().any(|job| !job.2) {
+            return Err(Error::Digest);
+        }
         let live = check(root, &blocks)?;
         require(live.len() == blocks.len(), "orphan slab")?;
         Ok(Self {
@@ -60,6 +70,20 @@ pub(crate) fn reachable<'a>(
     check(root, &blocks)
 }
 
+// Called only on validated u32 and u32x3 streams. Empty streams are
+// permitted even for an empty vertex or material table.
+fn in_bounds(bytes: &[u8], limit: usize) -> bool {
+    bytes.is_empty()
+        || (bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .fold(0, u32::max) as usize)
+            < limit
+}
+
 struct Walk<'b, 'a> {
     blocks: &'b Blocks<'a>,
     live: BTreeSet<H>,
@@ -80,10 +104,13 @@ impl<'a> Walk<'_, 'a> {
         if self.live.insert(h) {
             match kind {
                 13 if matches!(e.format, 5..=8 | 10) => {
-                    let mut c = b;
-                    while !c.is_empty() {
-                        f32::read(&mut c)?;
-                    }
+                    // Entry::check guarantees a multiple of four bytes.
+                    // A reduction (rather than a branch per word) vectorizes.
+                    let invalid = b.as_chunks::<4>().0.iter().fold(false, |bad, &word| {
+                        let bits = u32::from_le_bytes(word);
+                        bad | !f32::from_bits(bits).is_finite() | (bits == 0x8000_0000)
+                    });
+                    require(!invalid, "noncanonical float")?;
                 }
                 14 => shader::validate_strings(b)?,
                 _ => {}
@@ -216,10 +243,8 @@ impl<'a> Walk<'_, 'a> {
             return Err(Error::Size);
         }
         self.raw(m.positions, 7, Some(v))?;
-        let mut indices = self.raw(m.indices, 9, Some(t))?;
-        while !indices.is_empty() {
-            require(u32::read(&mut indices)? < m.vertices, "vertex index")?;
-        }
+        let indices = self.raw(m.indices, 9, Some(t))?;
+        require(in_bounds(indices, m.vertices as usize), "vertex index")?;
         if m.normals != NULL {
             self.raw(m.normals, 7, Some(if m.flags == 1 { 3 * t } else { v }))?;
         } else {
@@ -229,15 +254,15 @@ impl<'a> Walk<'_, 'a> {
             self.raw(m.uv, 6, Some(t * 3))?;
         }
         let slots = self.slots(m.slots)?;
-        let mut materials = self.raw(m.tri_material, 3, Some(t))?;
-        while !materials.is_empty() {
-            require(
-                (u32::read(&mut materials)? as usize) < slots,
-                "material index",
-            )?;
-        }
+        let materials = self.raw(m.tri_material, 3, Some(t))?;
+        require(in_bounds(materials, slots), "material index")?;
         require(
-            self.raw(m.tri_flags, 1, Some(t))?.iter().all(|&f| f < 16),
+            self.raw(m.tri_flags, 1, Some(t))?
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                < 16,
             "triangle flags",
         )?;
         self.attrs(m.attrs, Some((v, t)))?;

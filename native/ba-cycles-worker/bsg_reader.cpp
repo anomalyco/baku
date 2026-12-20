@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
+#include <tbb/parallel_for.h>
 #include <cstring>
 
 #include <blake3.h>
@@ -138,6 +140,13 @@ Store::Store(Bytes descriptor, Bytes arena)
           "BSG1 schema mismatch");
   require(r.hash() == hash_parts("BSG1/table", {descriptor.first(96), descriptor.subspan(128)}),
           "BSG1 table digest mismatch");
+  // Only queue large streams. Small metadata records are cheaper to hash
+  // while the descriptor is hot. Both inputs stay immutable until the join.
+  struct Pending {
+    Hash hash;
+    Bytes identity, payload;
+  };
+  std::vector<Pending> pending;
   Hash previous{};
   uint64_t total = 0;
   for (uint32_t i = 0; i < count; ++i) {
@@ -162,11 +171,24 @@ Store::Store(Bytes descriptor, Bytes arena)
     if (i + 1 < count || !data.bytes.empty())
       for (auto byte : data.take(padding))
         require(!byte, "nonzero alignment padding");
-    require(hash_parts("BSG1/slab", {schema, identity, e.payload}) == h,
-            "BSG1 slab digest mismatch");
+    if (size >= (1u << 20))
+      pending.push_back({h, identity, e.payload});
+    else
+      require(hash_parts("BSG1/slab", {schema, identity, e.payload}) == h,
+              "BSG1 slab digest mismatch");
     entries.emplace(h, e);
   }
   data.end();
+  auto verify = [&](size_t i) {
+    const auto &p = pending[i];
+    require(hash_parts("BSG1/slab", {schema, p.identity, p.payload}) == p.hash,
+            "BSG1 slab digest mismatch");
+  };
+  if (pending.size() > 1 && !std::getenv("BA_CYCLES_SERIAL"))
+    tbb::parallel_for(size_t(0), pending.size(), verify);
+  else
+    for (size_t i = 0; i < pending.size(); ++i)
+      verify(i);
 }
 
 Reader Store::get(const Hash &h, uint16_t kind, uint16_t format, uint32_t stride)
