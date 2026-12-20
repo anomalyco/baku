@@ -236,7 +236,7 @@ fn read_rotation(v: Value<'_>, delta: bool) -> Mat3 {
     }
 }
 
-fn local_matrix(v: Value<'_>) -> Mat4 {
+pub(crate) fn local_matrix(v: Value<'_>) -> Mat4 {
     let loc = floats_or::<3>(v, "loc", [0.0; 3]);
     let dloc = floats_or::<3>(v, "dloc", [0.0; 3]);
     let scale = if v.field("scale").is_some() {
@@ -260,7 +260,7 @@ fn local_matrix(v: Value<'_>) -> Mat4 {
     local_from_parts(loc, scale, rot)
 }
 
-fn read_parent_inverse(v: Value<'_>) -> Mat4 {
+pub(crate) fn read_parent_inverse(v: Value<'_>) -> Mat4 {
     let Some(f) = v.field("parentinv") else {
         return mat4_identity();
     };

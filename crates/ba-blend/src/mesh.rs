@@ -1,4 +1,4 @@
-//! Typed polygon-mesh extraction for Blender 4.0 through 5.3 files.
+//! Typed polygon-mesh extraction for Blender 2.7 through 5.3 files.
 //!
 //! Geometry comes from the 5.x `AttributeStorage` or the 4.x named
 //! `CustomData` layers (`position`, `.edge_verts`, `.corner_vert`,
@@ -9,7 +9,9 @@
 //! and widths come from the file's SDNA views; raw struct bytes are decoded
 //! with the file endianness and pointer width.
 
-use crate::{Blend, Endian, Error, Header, Result, Value};
+mod split;
+
+use crate::{Blend, Dna, Endian, Error, Header, Result, Value};
 
 const DT_BOOL: i16 = 0;
 const DT_INT16_2D: i16 = 2;
@@ -36,6 +38,252 @@ const CD_PROP_COLOR: i32 = 47;
 const CD_PROP_FLOAT3: i32 = 48;
 const CD_PROP_FLOAT2: i32 = 49;
 const CD_PROP_BOOL: i32 = 50;
+
+struct LegacyStruct<'a> {
+    dna: &'a Dna,
+    sdna: usize,
+    stride: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LegacyField {
+    offset: usize,
+    size: usize,
+    count: usize,
+}
+
+impl<'a> LegacyStruct<'a> {
+    fn new(dna: &'a Dna, name: &str) -> Result<Self> {
+        let sdna = dna
+            .find(name)
+            .ok_or(Error::Invalid("missing legacy mesh structure"))?;
+        let stride = dna
+            .structure(sdna)
+            .ok_or(Error::Invalid("missing legacy mesh structure"))?
+            .size;
+        if stride == 0 {
+            return Err(Error::Invalid("invalid legacy mesh structure"));
+        }
+        Ok(Self { dna, sdna, stride })
+    }
+
+    fn maybe_field(&self, name: &str, need: usize) -> Result<Option<LegacyField>> {
+        let Some(field) = self
+            .dna
+            .field(self.sdna, name)
+            .or_else(|| self.dna.field(self.sdna, &format!("{name}_legacy")))
+        else {
+            return Ok(None);
+        };
+        if field.pointer || field.size < need {
+            return Err(Error::Invalid("invalid legacy mesh field"));
+        }
+        let end = field
+            .offset
+            .checked_add(need)
+            .ok_or(Error::Invalid("mesh offset overflow"))?;
+        if end > self.stride {
+            return Err(Error::Invalid("legacy mesh field out of bounds"));
+        }
+        Ok(Some(LegacyField {
+            offset: field.offset,
+            size: field.size,
+            count: field.count,
+        }))
+    }
+
+    fn field(&self, name: &str, need: usize) -> Result<LegacyField> {
+        self.maybe_field(name, need)?
+            .ok_or(Error::Invalid("missing legacy mesh field"))
+    }
+
+    fn offset(&self, name: &str, need: usize) -> Result<usize> {
+        Ok(self.field(name, need)?.offset)
+    }
+
+    fn pointer_offset(&self, name: &str, header: Header) -> Result<usize> {
+        let field = self
+            .dna
+            .field(self.sdna, name)
+            .ok_or(Error::Invalid("missing legacy mesh field"))?;
+        if !field.pointer || field.size < header.pointer_size {
+            return Err(Error::Invalid("invalid legacy mesh field"));
+        }
+        let end = field
+            .offset
+            .checked_add(header.pointer_size)
+            .ok_or(Error::Invalid("mesh offset overflow"))?;
+        if end > self.stride {
+            return Err(Error::Invalid("legacy mesh field out of bounds"));
+        }
+        Ok(field.offset)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MvertLayout {
+    stride: usize,
+    co: usize,
+}
+
+impl MvertLayout {
+    fn new(dna: &Dna) -> Result<Self> {
+        let view = LegacyStruct::new(dna, "MVert")?;
+        let co = view.offset("co", 12)?;
+        Ok(Self {
+            stride: view.stride,
+            co,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MedgeLayout {
+    stride: usize,
+    v1: usize,
+    v2: usize,
+    flag: usize,
+    flag_size: usize,
+}
+
+impl MedgeLayout {
+    fn new(dna: &Dna) -> Result<Self> {
+        let view = LegacyStruct::new(dna, "MEdge")?;
+        let (v1, v2) = match (view.maybe_field("v1", 4)?, view.maybe_field("v2", 4)?) {
+            (Some(v1), Some(v2)) => (v1.offset, v2.offset),
+            _ => {
+                let v = view.field("v", 8)?;
+                if v.count < 2 {
+                    return Err(Error::Invalid("invalid legacy mesh field"));
+                }
+                let elem = v.size / v.count;
+                if elem < 4 {
+                    return Err(Error::Invalid("invalid legacy mesh field"));
+                }
+                let second = v
+                    .offset
+                    .checked_add(elem)
+                    .ok_or(Error::Invalid("mesh offset overflow"))?;
+                let end = second
+                    .checked_add(4)
+                    .ok_or(Error::Invalid("mesh offset overflow"))?;
+                let field_end = v
+                    .offset
+                    .checked_add(v.size)
+                    .ok_or(Error::Invalid("mesh offset overflow"))?;
+                if end > field_end || end > view.stride {
+                    return Err(Error::Invalid("legacy mesh field out of bounds"));
+                }
+                (v.offset, second)
+            }
+        };
+        let flag = view.field("flag", 1)?;
+        Ok(Self {
+            stride: view.stride,
+            v1,
+            v2,
+            flag: flag.offset,
+            flag_size: flag.size,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MpolyLayout {
+    stride: usize,
+    loopstart: usize,
+    totloop: usize,
+    mat_nr: usize,
+    mat_nr_size: usize,
+    flag: usize,
+    flag_size: usize,
+}
+
+impl MpolyLayout {
+    fn new(dna: &Dna) -> Result<Self> {
+        let view = LegacyStruct::new(dna, "MPoly")?;
+        let totloop = view.offset("totloop", 4)?;
+        let mat_nr = view.field("mat_nr", 1)?;
+        let flag = view.field("flag", 1)?;
+        Ok(Self {
+            stride: view.stride,
+            loopstart: view.offset("loopstart", 4)?,
+            totloop,
+            mat_nr: mat_nr.offset,
+            mat_nr_size: mat_nr.size,
+            flag: flag.offset,
+            flag_size: flag.size,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MloopLayout {
+    stride: usize,
+    v: usize,
+    e: usize,
+}
+
+impl MloopLayout {
+    fn new(dna: &Dna) -> Result<Self> {
+        let view = LegacyStruct::new(dna, "MLoop")?;
+        let v = view.offset("v", 4)?;
+        let e = view.offset("e", 4)?;
+        Ok(Self {
+            stride: view.stride,
+            v,
+            e,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MloopuvLayout {
+    stride: usize,
+    uv: usize,
+}
+
+impl MloopuvLayout {
+    fn new(dna: &Dna) -> Result<Self> {
+        let view = LegacyStruct::new(dna, "MLoopUV")?;
+        let uv = view.offset("uv", 8)?;
+        Ok(Self {
+            stride: view.stride,
+            uv,
+        })
+    }
+}
+
+struct CustomDataLayerLayout {
+    stride: usize,
+    ty: usize,
+    name: usize,
+    name_size: usize,
+    data: usize,
+}
+
+impl CustomDataLayerLayout {
+    fn new(dna: &Dna, header: Header) -> Result<Self> {
+        let view = LegacyStruct::new(dna, "CustomDataLayer")?;
+        let ty = view.offset("type", 4)?;
+        let name = view.field("name", 1)?;
+        let name_end = name
+            .offset
+            .checked_add(name.size)
+            .ok_or(Error::Invalid("mesh offset overflow"))?;
+        if name_end > view.stride {
+            return Err(Error::Invalid("legacy mesh field out of bounds"));
+        }
+        let data = view.pointer_offset("data", header)?;
+        Ok(Self {
+            stride: view.stride,
+            ty,
+            name: name.offset,
+            name_size: name.size,
+            data,
+        })
+    }
+}
 
 /// Domain of a mesh attribute layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -104,7 +352,7 @@ pub struct Mesh {
     pub uv_maps: Vec<Float2Attribute>,
     /// Every `float2` attribute on any domain.
     pub float2_attributes: Vec<Float2Attribute>,
-    /// One material slot per face (all zero when the mesh has no layer).
+    /// Effective material slot per face, clamped as in Cycles (0 if none).
     pub material_indices: Vec<i32>,
     /// Per-face flat-shading flag.
     pub sharp_face: Vec<bool>,
@@ -116,7 +364,8 @@ pub struct Mesh {
     pub weights: Vec<Vec<(u32, f32)>>,
     pub custom_normals: Option<CustomNormals>,
     /// Angle-weighted vertex normals. For encoded split normals these are
-    /// geometric normals; the original encoded pairs are in custom_normals.
+    /// geometric normals. Nonzero corner pairs are resolved into float
+    /// normals in `custom_normals`; the original file is never patched.
     pub normals: Vec<[f32; 3]>,
     /// All color attributes, byte colors decoded from sRGB to linear.
     pub colors: Vec<ColorAttribute>,
@@ -164,7 +413,8 @@ impl Blend<'_> {
     ///
     /// The count must match the mesh vertex count. Contiguous AttributeStorage
     /// and CustomData `float3` layers are patched in place; legacy `MVert`
-    /// arrays (16-byte stride) are patched field-wise. No block is resized.
+    /// arrays are patched field-wise using their SDNA layout. No block is
+    /// resized.
     pub fn set_positions(&mut self, old: u64, positions: &[[f32; 3]]) -> Result<()> {
         if positions
             .iter()
@@ -210,6 +460,7 @@ impl Blend<'_> {
                     targets.push(PositionTarget {
                         old: attr.old,
                         stride: 12,
+                        offset: 0,
                         single: true,
                     });
                 } else {
@@ -223,6 +474,7 @@ impl Blend<'_> {
                     targets.push(PositionTarget {
                         old: attr.old,
                         stride: 12,
+                        offset: 0,
                         single: false,
                     });
                 }
@@ -235,6 +487,7 @@ impl Blend<'_> {
                     targets.push(PositionTarget {
                         old: layer.old,
                         stride: 12,
+                        offset: 0,
                         single: false,
                     });
                 } else if let Some(layer) = vlayers
@@ -242,17 +495,21 @@ impl Blend<'_> {
                     .find(|layer| layer.name == "position" && layer.layer_type == CD_MVERT)
                     .or_else(|| vlayers.iter().find(|layer| layer.layer_type == CD_MVERT))
                 {
+                    let layout = MvertLayout::new(self.dna())?;
                     targets.push(PositionTarget {
                         old: layer.old,
-                        stride: 16,
+                        stride: layout.stride,
+                        offset: layout.co,
                         single: false,
                     });
                 } else {
                     let ptr = mesh.ptr("mvert");
                     if ptr != 0 {
+                        let layout = MvertLayout::new(self.dna())?;
                         targets.push(PositionTarget {
                             old: ptr,
-                            stride: 16,
+                            stride: layout.stride,
+                            offset: layout.co,
                             single: false,
                         });
                     }
@@ -263,8 +520,15 @@ impl Blend<'_> {
             return Err(Error::Invalid("mesh has no editable positions"));
         }
         for target in targets {
+            let field_end = target
+                .offset
+                .checked_add(12)
+                .ok_or(Error::Invalid("mesh too large"))?;
+            if field_end > target.stride {
+                return Err(Error::Invalid("invalid position layout"));
+            }
             let needed = if target.single {
-                12usize
+                field_end
             } else {
                 positions
                     .len()
@@ -282,12 +546,21 @@ impl Blend<'_> {
                     1
                 };
                 for i in 0..copies {
-                    write_position(dst, i * target.stride, positions[0], endian)?;
+                    let base = i
+                        .checked_mul(target.stride)
+                        .ok_or(Error::Invalid("mesh too large"))?;
+                    let offset = base
+                        .checked_add(target.offset)
+                        .ok_or(Error::Invalid("mesh too large"))?;
+                    write_position(dst, offset, positions[0], endian)?;
                 }
             } else {
                 for (i, position) in positions.iter().enumerate() {
-                    let offset = i
+                    let base = i
                         .checked_mul(target.stride)
+                        .ok_or(Error::Invalid("mesh too large"))?;
+                    let offset = base
+                        .checked_add(target.offset)
                         .ok_or(Error::Invalid("mesh too large"))?;
                     write_position(dst, offset, *position, endian)?;
                 }
@@ -300,6 +573,7 @@ impl Blend<'_> {
 struct PositionTarget {
     old: u64,
     stride: usize,
+    offset: usize,
     single: bool,
 }
 
@@ -316,8 +590,11 @@ fn write_position(dst: &mut [u8], offset: usize, position: [f32; 3], endian: End
             Endian::Little => value.to_le_bytes(),
             Endian::Big => value.to_be_bytes(),
         };
+        let end = at
+            .checked_add(4)
+            .ok_or(Error::Invalid("edit outside block"))?;
         let slot = dst
-            .get_mut(at..at.saturating_add(4))
+            .get_mut(at..end)
             .ok_or(Error::Invalid("edit outside block"))?;
         slot.copy_from_slice(&bytes);
     }
@@ -437,9 +714,23 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
         .map(|layer| layer.bytes)
         .or_else(|| id.data("mloop"));
 
-    let corner_verts = extract_corner_verts(&attrs, &clayers, mloop, corners_expected, endian)?;
+    let corner_verts = extract_corner_verts(
+        &attrs,
+        &clayers,
+        mloop,
+        corners_expected,
+        endian,
+        blend.dna(),
+    )?;
     let corners_count = corner_verts.len();
-    let corner_edges = extract_corner_edges(&attrs, &clayers, mloop, Some(corners_count), endian)?;
+    let corner_edges = extract_corner_edges(
+        &attrs,
+        &clayers,
+        mloop,
+        Some(corners_count),
+        endian,
+        blend.dna(),
+    )?;
 
     let mpoly: Option<&[u8]> = flayers
         .iter()
@@ -447,7 +738,7 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
         .map(|layer| layer.bytes)
         .or_else(|| id.data("mpoly"));
 
-    let face_offsets =
+    let (face_offsets, order) =
         extract_face_offsets(blend, id, &attrs, mpoly, faces_n, corners_count, endian)?;
     if let Some(expected) = faces_n {
         let actual = if face_offsets.is_empty() {
@@ -465,9 +756,18 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
         face_offsets.len() - 1
     };
 
-    let material_indices = extract_material_indices(&attrs, &flayers, mpoly, faces_count, endian)?;
-    let sharp_face = extract_sharp_faces(&attrs, &flayers, mpoly, faces_count, endian)?;
-    let sharp_edge = extract_sharp_edges(&attrs, &elayers, edges.len(), endian)?;
+    let mut material_indices =
+        extract_material_indices(&attrs, &flayers, mpoly, faces_count, endian, blend.dna())?;
+    let mut sharp_face =
+        extract_sharp_faces(&attrs, &flayers, mpoly, faces_count, endian, blend.dna())?;
+    let sharp_edge = extract_sharp_edges(
+        &attrs,
+        &elayers,
+        id.data("medge"),
+        edges.len(),
+        endian,
+        blend.dna(),
+    )?;
 
     let mut float2_attributes: Vec<Float2Attribute> = Vec::new();
     for attr in &attrs {
@@ -527,11 +827,13 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
                     },
                 );
             } else if layer.layer_type == CD_MLOOPUV && domain == MeshDomain::Corner {
-                let count = layer_count(expected, layer, 12, 0)?;
+                let layout = MloopuvLayout::new(blend.dna())?;
+                let count = layer_count(expected, layer, layout.stride, 0)?;
                 let mut values = vec_capacity(count)?;
                 for index in 0..count {
                     let start = index
-                        .checked_mul(12)
+                        .checked_mul(layout.stride)
+                        .and_then(|value| value.checked_add(layout.uv))
                         .ok_or(Error::Invalid("mesh too large"))?;
                     let bytes = slice_at(layer.bytes, start, 8)?;
                     values.push([f32_at(bytes, 0, endian)?, f32_at(bytes, 4, endian)?]);
@@ -561,7 +863,7 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
         .map(|layer| layer.values.clone())
         .unwrap_or_default();
 
-    let colors = extract_colors(
+    let mut colors = extract_colors(
         &attrs,
         &vlayers,
         &elayers,
@@ -576,12 +878,31 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
 
     let vertex_groups = extract_vertex_group_names(id);
     let weights = extract_weights(blend, id, &vlayers, positions.len(), &vertex_groups, endian)?;
-    let custom_normals = custom_normals(
+    let mut custom_normals = custom_normals(
         &attrs,
         [&vlayers, &elayers, &flayers, &clayers],
         [positions.len(), edges.len(), faces_count, corners_count],
         endian,
     )?;
+    if !order.is_empty() {
+        reorder(&mut material_indices, &order)?;
+        reorder(&mut sharp_face, &order)?;
+        for layer in &mut colors {
+            if layer.domain == MeshDomain::Face {
+                reorder(&mut layer.values, &order)?;
+            }
+        }
+        for layer in &mut float2_attributes {
+            if layer.domain == MeshDomain::Face {
+                reorder(std::sync::Arc::make_mut(&mut layer.values), &order)?;
+            }
+        }
+        match &mut custom_normals {
+            Some(CustomNormals::Float(MeshDomain::Face, values)) => reorder(values, &order)?,
+            Some(CustomNormals::Encoded(MeshDomain::Face, values)) => reorder(values, &order)?,
+            _ => {}
+        }
+    }
     let normals = vertex_normals(
         &positions,
         &corner_verts,
@@ -589,7 +910,7 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
         custom_normals.as_ref(),
     )?;
 
-    Ok(Mesh {
+    let mut mesh = Mesh {
         old,
         name,
         positions,
@@ -608,7 +929,20 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
         normals,
         custom_normals,
         colors,
-    })
+    };
+    // Blender permits stale slot numbers after materials are removed.
+    // Resolve them at the typed boundary without rewriting the source layer.
+    if id.field("totcol").is_some() {
+        let last = id
+            .int("totcol")
+            .saturating_sub(1)
+            .clamp(0, i64::from(i32::MAX)) as i32;
+        for index in &mut mesh.material_indices {
+            *index = (*index).clamp(0, last);
+        }
+    }
+    split::resolve(&mut mesh)?;
+    Ok(mesh)
 }
 
 fn extract_positions<'a>(
@@ -644,21 +978,23 @@ fn extract_positions<'a>(
         .find(|layer| layer.name == "position" && layer.layer_type == CD_MVERT)
         .or_else(|| vlayers.iter().find(|layer| layer.layer_type == CD_MVERT))
     {
-        let count = layer_count(verts_n, layer, 16, 0)?;
-        return decode_layer_f32::<3>(layer, count, 16, 0, endian);
+        let layout = MvertLayout::new(blend.dna())?;
+        let count = layer_count(verts_n, layer, layout.stride, 0)?;
+        return decode_layer_f32::<3>(layer, count, layout.stride, layout.co, endian);
     }
     let ptr = id.ptr("mvert");
     if ptr != 0 {
+        let layout = MvertLayout::new(blend.dna())?;
         let bytes = id
             .block(ptr)
             .map(|b| blend.payload(b))
             .ok_or(Error::Invalid("missing mvert array"))?;
         let count = match verts_n {
             Some(count) => count,
-            None => bytes.len() / 16,
+            None => bytes.len() / layout.stride,
         };
         let need = count
-            .checked_mul(16)
+            .checked_mul(layout.stride)
             .ok_or(Error::Invalid("mesh too large"))?;
         if bytes.len() < need {
             return Err(Error::Invalid("truncated mvert array"));
@@ -666,7 +1002,8 @@ fn extract_positions<'a>(
         let mut out = vec_capacity(count)?;
         for index in 0..count {
             let start = index
-                .checked_mul(16)
+                .checked_mul(layout.stride)
+                .and_then(|value| value.checked_add(layout.co))
                 .ok_or(Error::Invalid("mesh too large"))?;
             out.push(decode_f32(slice_at(bytes, start, 12)?, endian)?);
         }
@@ -710,20 +1047,22 @@ fn extract_edges<'a>(
         return Ok(out);
     }
     if let Some(layer) = elayers.iter().find(|layer| layer.layer_type == CD_MEDGE) {
-        let count = layer_count(edges_n, layer, 12, 0)?;
-        return decode_edges_bytes(layer.bytes, count, endian);
+        let layout = MedgeLayout::new(blend.dna())?;
+        let count = layer_count(edges_n, layer, layout.stride, 0)?;
+        return decode_edges_bytes(layer.bytes, count, endian, layout);
     }
     let ptr = id.ptr("medge");
     if ptr != 0 {
+        let layout = MedgeLayout::new(blend.dna())?;
         let bytes = id
             .block(ptr)
             .map(|b| blend.payload(b))
             .ok_or(Error::Invalid("missing medge array"))?;
         let count = match edges_n {
             Some(count) => count,
-            None => bytes.len() / 12,
+            None => bytes.len() / layout.stride,
         };
-        return decode_edges_bytes(bytes, count, endian);
+        return decode_edges_bytes(bytes, count, endian, layout);
     }
     if edges_n.unwrap_or(0) == 0 {
         Ok(Vec::new())
@@ -732,9 +1071,14 @@ fn extract_edges<'a>(
     }
 }
 
-fn decode_edges_bytes(bytes: &[u8], count: usize, endian: Endian) -> Result<Vec<[i32; 2]>> {
+fn decode_edges_bytes(
+    bytes: &[u8],
+    count: usize,
+    endian: Endian,
+    layout: MedgeLayout,
+) -> Result<Vec<[i32; 2]>> {
     let need = count
-        .checked_mul(12)
+        .checked_mul(layout.stride)
         .ok_or(Error::Invalid("mesh too large"))?;
     if bytes.len() < need {
         return Err(Error::Invalid("truncated edge array"));
@@ -742,13 +1086,15 @@ fn decode_edges_bytes(bytes: &[u8], count: usize, endian: Endian) -> Result<Vec<
     let mut out = vec_capacity(count)?;
     for index in 0..count {
         let start = index
-            .checked_mul(12)
+            .checked_mul(layout.stride)
             .ok_or(Error::Invalid("mesh too large"))?;
-        let entry = slice_at(bytes, start, 8)?;
-        out.push([
-            u32_at(entry, 0, endian)? as i32,
-            u32_at(entry, 4, endian)? as i32,
-        ]);
+        let v1 = start
+            .checked_add(layout.v1)
+            .ok_or(Error::Invalid("mesh too large"))?;
+        let v2 = start
+            .checked_add(layout.v2)
+            .ok_or(Error::Invalid("mesh too large"))?;
+        out.push([i32_at(bytes, v1, endian)?, i32_at(bytes, v2, endian)?]);
     }
     Ok(out)
 }
@@ -759,6 +1105,7 @@ fn extract_corner_verts(
     mloop: Option<&[u8]>,
     corners_n: Option<usize>,
     endian: Endian,
+    dna: &Dna,
 ) -> Result<Vec<i32>> {
     if let Some(attr) = attrs
         .iter()
@@ -781,12 +1128,13 @@ fn extract_corner_verts(
         return Ok(out);
     }
     if let Some(bytes) = mloop {
+        let layout = MloopLayout::new(dna)?;
         let count = match corners_n {
             Some(count) => count,
-            None => bytes.len() / 8,
+            None => bytes.len() / layout.stride,
         };
         let need = count
-            .checked_mul(8)
+            .checked_mul(layout.stride)
             .ok_or(Error::Invalid("mesh too large"))?;
         if bytes.len() < need {
             return Err(Error::Invalid("truncated mloop array"));
@@ -794,9 +1142,10 @@ fn extract_corner_verts(
         let mut out = vec_capacity(count)?;
         for index in 0..count {
             let start = index
-                .checked_mul(8)
+                .checked_mul(layout.stride)
+                .and_then(|value| value.checked_add(layout.v))
                 .ok_or(Error::Invalid("mesh too large"))?;
-            out.push(u32_at(bytes, start, endian)? as i32);
+            out.push(i32_at(bytes, start, endian)?);
         }
         return Ok(out);
     }
@@ -813,6 +1162,7 @@ fn extract_corner_edges(
     mloop: Option<&[u8]>,
     corners_n: Option<usize>,
     endian: Endian,
+    dna: &Dna,
 ) -> Result<Vec<i32>> {
     if let Some(attr) = attrs
         .iter()
@@ -835,12 +1185,13 @@ fn extract_corner_edges(
         return Ok(out);
     }
     if let Some(bytes) = mloop {
+        let layout = MloopLayout::new(dna)?;
         let count = match corners_n {
             Some(count) => count,
-            None => bytes.len() / 8,
+            None => bytes.len() / layout.stride,
         };
         let need = count
-            .checked_mul(8)
+            .checked_mul(layout.stride)
             .ok_or(Error::Invalid("mesh too large"))?;
         if bytes.len() < need {
             return Err(Error::Invalid("truncated mloop array"));
@@ -848,9 +1199,10 @@ fn extract_corner_edges(
         let mut out = vec_capacity(count)?;
         for index in 0..count {
             let start = index
-                .checked_mul(8)
+                .checked_mul(layout.stride)
+                .and_then(|value| value.checked_add(layout.e))
                 .ok_or(Error::Invalid("mesh too large"))?;
-            out.push(u32_at(bytes, start + 4, endian)? as i32);
+            out.push(i32_at(bytes, start, endian)?);
         }
         return Ok(out);
     }
@@ -869,12 +1221,12 @@ fn extract_face_offsets(
     faces_n: Option<usize>,
     corners_count: usize,
     endian: Endian,
-) -> Result<Vec<i32>> {
+) -> Result<(Vec<i32>, Vec<usize>)> {
     if faces_n == Some(0) && corners_count != 0 {
         return Err(Error::Invalid("corners without faces"));
     }
     if faces_n == Some(0) && corners_count == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let mut ptr = id.ptr("poly_offset_indices");
     if ptr == 0 {
@@ -911,7 +1263,7 @@ fn extract_face_offsets(
             offsets.push(i32_at(bytes, start, endian)?);
         }
         validate_face_offsets(&offsets, corners_count)?;
-        return Ok(offsets);
+        return Ok((offsets, Vec::new()));
     }
     if let Some(attr) = attrs
         .iter()
@@ -926,19 +1278,20 @@ fn extract_face_offsets(
             if !offsets.is_empty() {
                 validate_face_offsets(&offsets, corners_count)?;
             }
-            return Ok(offsets);
+            return Ok((offsets, Vec::new()));
         } else if mpoly.is_none() {
             let offsets = decode_attr(attr, expected, |bytes| i32_at(bytes, 0, endian))?;
-            return Ok(offsets);
+            return Ok((offsets, Vec::new()));
         }
     }
     if let Some(bytes) = mpoly {
+        let layout = MpolyLayout::new(blend.dna())?;
         let faces = match faces_n {
             Some(count) => count,
-            None => bytes.len() / 12,
+            None => bytes.len() / layout.stride,
         };
         let need = faces
-            .checked_mul(12)
+            .checked_mul(layout.stride)
             .ok_or(Error::Invalid("mesh too large"))?;
         if bytes.len() < need {
             return Err(Error::Invalid("truncated mpoly array"));
@@ -948,29 +1301,44 @@ fn extract_face_offsets(
                 .checked_add(1)
                 .ok_or(Error::Invalid("mesh too large"))?,
         )?;
-        offsets.push(0);
-        let mut total = 0i32;
-        for index in 0..faces {
-            let start = index
-                .checked_mul(12)
-                .ok_or(Error::Invalid("mesh too large"))?;
-            let totloop = i32_at(bytes, start + 4, endian)?;
-            if totloop < 0 {
-                return Err(Error::Invalid("negative polygon loop count"));
-            }
-            total = total
-                .checked_add(totloop)
-                .ok_or(Error::Invalid("mesh too large"))?;
-            offsets.push(total);
+        // MPoly records need not follow loop order. As in Blender's legacy
+        // conversion, reorder face-domain data, never the corner streams.
+        for record in bytes[..need].chunks_exact(layout.stride) {
+            offsets.push(i32_at(record, layout.loopstart, endian)?);
         }
+        let mut order = Vec::new();
+        if !offsets.is_sorted() {
+            order = (0..faces).collect();
+            order.sort_unstable_by_key(|&i| offsets[i]);
+            reorder(&mut offsets, &order)?;
+        }
+        offsets.push(i32::try_from(corners_count).map_err(|_| Error::Invalid("mesh too large"))?);
         validate_face_offsets(&offsets, corners_count)?;
-        return Ok(offsets);
+        for (i, pair) in offsets.windows(2).enumerate() {
+            let original = order.get(i).copied().unwrap_or(i);
+            let count = i32_at(bytes, original * layout.stride + layout.totloop, endian)?;
+            if count != pair[1] - pair[0] {
+                return Err(Error::Invalid("inconsistent polygon loops"));
+            }
+        }
+        return Ok((offsets, order));
     }
     if faces_n.unwrap_or(0) == 0 {
-        Ok(Vec::new())
+        Ok((Vec::new(), Vec::new()))
     } else {
         Err(Error::Invalid("missing mesh face offsets"))
     }
+}
+
+fn reorder<T: Copy>(values: &mut [T], order: &[usize]) -> Result<()> {
+    if values.len() != order.len() {
+        return Err(Error::Invalid("invalid face attribute count"));
+    }
+    let original = values.to_vec();
+    for (v, &src) in values.iter_mut().zip(order) {
+        *v = original[src];
+    }
+    Ok(())
 }
 
 fn validate_face_offsets(offsets: &[i32], corners_count: usize) -> Result<()> {
@@ -997,6 +1365,7 @@ fn extract_material_indices(
     mpoly: Option<&[u8]>,
     faces: usize,
     endian: Endian,
+    dna: &Dna,
 ) -> Result<Vec<i32>> {
     if faces == 0 {
         return Ok(Vec::new());
@@ -1021,16 +1390,22 @@ fn extract_material_indices(
         return Ok(out);
     }
     if let Some(bytes) = mpoly {
+        let layout = MpolyLayout::new(dna)?;
         let need = faces
-            .checked_mul(12)
+            .checked_mul(layout.stride)
             .ok_or(Error::Invalid("mesh too large"))?;
         if bytes.len() >= need {
             let mut out = vec_capacity(faces)?;
             for index in 0..faces {
                 let start = index
-                    .checked_mul(12)
+                    .checked_mul(layout.stride)
+                    .and_then(|value| value.checked_add(layout.mat_nr))
                     .ok_or(Error::Invalid("mesh too large"))?;
-                out.push(i32::from(i16_at(bytes, start + 8, endian)?));
+                let value = read_signed(bytes, start, layout.mat_nr_size, endian)?;
+                out.push(
+                    i32::try_from(value)
+                        .map_err(|_| Error::Invalid("material index out of range"))?,
+                );
             }
             return Ok(out);
         }
@@ -1044,6 +1419,7 @@ fn extract_sharp_faces(
     mpoly: Option<&[u8]>,
     faces: usize,
     endian: Endian,
+    dna: &Dna,
 ) -> Result<Vec<bool>> {
     if faces == 0 {
         return Ok(Vec::new());
@@ -1065,33 +1441,33 @@ fn extract_sharp_faces(
         return Ok(bytes.iter().map(|&byte| byte != 0).collect());
     }
     if let Some(bytes) = mpoly {
+        let layout = MpolyLayout::new(dna)?;
         let need = faces
-            .checked_mul(12)
+            .checked_mul(layout.stride)
             .ok_or(Error::Invalid("mesh too large"))?;
         if bytes.len() >= need {
             let mut out = vec_capacity(faces)?;
             for index in 0..faces {
                 let start = index
-                    .checked_mul(12)
+                    .checked_mul(layout.stride)
+                    .and_then(|value| value.checked_add(layout.flag))
                     .ok_or(Error::Invalid("mesh too large"))?;
-                let flag = bytes
-                    .get(start + 10)
-                    .copied()
-                    .ok_or(Error::Invalid("truncated mpoly array"))?;
+                let flag = read_unsigned(bytes, start, layout.flag_size, endian)?;
                 out.push(flag & 1 == 0);
             }
             return Ok(out);
         }
     }
-    let _ = endian;
     filled_vec(false, faces)
 }
 
 fn extract_sharp_edges(
     attrs: &[RawAttr<'_>],
     elayers: &[RawLayer<'_>],
+    medge: Option<&[u8]>,
     edges: usize,
     endian: Endian,
+    dna: &Dna,
 ) -> Result<Vec<bool>> {
     if edges == 0 {
         return Ok(Vec::new());
@@ -1112,14 +1488,30 @@ fn extract_sharp_edges(
         let bytes = slice_at(layer.bytes, 0, count)?;
         return Ok(bytes.iter().map(|&byte| byte != 0).collect());
     }
-    if let Some(layer) = elayers.iter().find(|layer| layer.layer_type == CD_MEDGE) {
-        let count = layer_count(Some(edges), layer, 12, 0)?;
-        let mut out = vec_capacity(count)?;
-        for index in 0..count {
+    let legacy = elayers
+        .iter()
+        .find(|layer| layer.layer_type == CD_MEDGE)
+        .map(|layer| layer.bytes);
+    let modern_edges = attrs.iter().any(|attr| {
+        attr.name == ".edge_verts" && attr.domain == 1 && attr.data_type == DT_INT32_2D
+    }) || elayers
+        .iter()
+        .any(|layer| layer.name == ".edge_verts" && layer.layer_type == CD_PROP_INT32_2D);
+    if !modern_edges && let Some(bytes) = legacy.or(medge) {
+        let layout = MedgeLayout::new(dna)?;
+        let need = edges
+            .checked_mul(layout.stride)
+            .ok_or(Error::Invalid("mesh too large"))?;
+        if bytes.len() < need {
+            return Err(Error::Invalid("truncated edge array"));
+        }
+        let mut out = vec_capacity(edges)?;
+        for index in 0..edges {
             let start = index
-                .checked_mul(12)
+                .checked_mul(layout.stride)
+                .and_then(|value| value.checked_add(layout.flag))
                 .ok_or(Error::Invalid("mesh too large"))?;
-            let flag = u16_at(layer.bytes, start + 10, endian)?;
+            let flag = read_unsigned(bytes, start, layout.flag_size, endian)?;
             out.push(flag & (1 << 9) != 0);
         }
         return Ok(out);
@@ -1448,7 +1840,7 @@ fn vertex_normals(
     Ok(sums)
 }
 
-fn face_normal(positions: &[[f32; 3]], verts: &[i32]) -> Result<[f32; 3]> {
+pub(crate) fn face_normal(positions: &[[f32; 3]], verts: &[i32]) -> Result<[f32; 3]> {
     // Newell accumulation starts at the closing edge, even for triangles.
     let mut n = [0.; 3];
     let mut a = position_at(positions, verts[verts.len() - 1])?;
@@ -1744,27 +2136,21 @@ fn read_layers<'a>(
         }
         return Ok(layers);
     }
-    let stride = if block.count != 0 && block.count == count && block.len % block.count == 0 {
-        block.len / block.count
-    } else if header.pointer_size == 8 {
-        112
-    } else {
-        104
-    };
+    let layout = CustomDataLayerLayout::new(blend.dna(), header)?;
     let need = count
-        .checked_mul(stride)
+        .checked_mul(layout.stride)
         .ok_or(Error::Invalid("custom data layers too large"))?;
     let bytes = blend.payload(block);
-    if stride < 100 || bytes.len() < need {
+    if bytes.len() < need {
         return Err(Error::Invalid("truncated custom data layers"));
     }
     for index in 0..count {
         let start = index
-            .checked_mul(stride)
+            .checked_mul(layout.stride)
             .ok_or(Error::Invalid("custom data layers too large"))?;
-        let layer = slice_at(bytes, start, stride)?;
-        let layer_type = i32_at(layer, 0, header.endian)?;
-        let name_bytes = slice_at(layer, 24, 68)?;
+        let layer = slice_at(bytes, start, layout.stride)?;
+        let layer_type = i32_at(layer, layout.ty, header.endian)?;
+        let name_bytes = slice_at(layer, layout.name, layout.name_size)?;
         let name = std::str::from_utf8(
             name_bytes
                 .split(|&byte| byte == 0)
@@ -1772,12 +2158,7 @@ fn read_layers<'a>(
                 .unwrap_or_default(),
         )
         .unwrap_or_default();
-        let ptr_offset = if header.pointer_size == 8 || stride >= 104 {
-            96
-        } else {
-            92
-        };
-        let data_ptr = ptr_at(layer, ptr_offset, header)?;
+        let data_ptr = ptr_at(layer, layout.data, header)?;
         let data = if data_ptr == 0 {
             &[][..]
         } else {
@@ -1876,6 +2257,26 @@ fn slice_at(bytes: &[u8], start: usize, len: usize) -> Result<&[u8]> {
     bytes
         .get(start..end)
         .ok_or(Error::Invalid("truncated mesh data"))
+}
+
+fn read_unsigned(bytes: &[u8], at: usize, width: usize, endian: Endian) -> Result<u64> {
+    match width {
+        1 => Ok(u64::from(slice_at(bytes, at, 1)?[0])),
+        2 => Ok(u64::from(u16_at(bytes, at, endian)?)),
+        4 => Ok(u64::from(u32_at(bytes, at, endian)?)),
+        8 => u64_at(bytes, at, endian),
+        _ => Err(Error::Invalid("invalid legacy mesh field width")),
+    }
+}
+
+fn read_signed(bytes: &[u8], at: usize, width: usize, endian: Endian) -> Result<i64> {
+    match width {
+        1 => Ok(i64::from(i8::from_ne_bytes([slice_at(bytes, at, 1)?[0]]))),
+        2 => Ok(i64::from(i16_at(bytes, at, endian)?)),
+        4 => Ok(i64::from(i32_at(bytes, at, endian)?)),
+        8 => i64_at(bytes, at, endian),
+        _ => Err(Error::Invalid("invalid legacy mesh field width")),
+    }
 }
 
 fn u16_at(bytes: &[u8], at: usize, endian: Endian) -> Result<u16> {
