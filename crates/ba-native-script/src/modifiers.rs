@@ -244,38 +244,39 @@ pub(crate) fn apply(doc: &mut Document, name: &str, m: &Value) -> Result<()> {
         | "TRIANGULATE" => {}
         _ => return Err(fallback(format!("modifier type '{kind}' is not supported"))),
     }
-    let bounds = validate_input(&doc.meshes[index].geometry)?;
-    match kind.as_str() {
-        "BOOLEAN" => apply_boolean(doc, index, m),
-        "SUBSURF" => {
-            let plan = parse_subsurf(m, &doc.meshes[index].geometry, bounds)?;
-            apply_plan(doc, index, plan)
-        }
-        "MIRROR" => {
-            let plan = parse_mirror(m, &doc.meshes[index].geometry, bounds)?;
-            apply_plan(doc, index, plan)
-        }
-        "ARRAY" => {
-            let plan = parse_array(doc, index, m, &doc.meshes[index].geometry, bounds)?;
-            apply_plan(doc, index, plan)
-        }
-        "SOLIDIFY" => {
-            let plan = parse_solidify(m, &doc.meshes[index].geometry, bounds)?;
-            apply_plan(doc, index, plan)
-        }
-        "BEVEL" => {
-            let plan = parse_bevel(m, &doc.meshes[index].geometry, bounds)?;
-            apply_plan(doc, index, plan)
-        }
-        "DISPLACE" => {
-            let plan = parse_displace(m, &doc.meshes[index].geometry, bounds)?;
-            apply_plan(doc, index, plan)
-        }
-        "TRIANGULATE" => {
-            let plan = parse_triangulate(m, &doc.meshes[index].geometry, bounds)?;
-            apply_plan(doc, index, plan)
-        }
-        _ => unreachable!(),
+    if kind == "BOOLEAN" {
+        validate_input(&doc.meshes[index].geometry)?;
+        return apply_boolean(doc, index, m);
+    }
+    let plan = mesh_plan(doc, index, m)?;
+    apply_plan(doc, index, plan)
+}
+
+fn mesh_plan(doc: &Document, index: usize, m: &Value) -> Result<Plan> {
+    let g = &doc.meshes[index].geometry;
+    let bounds = validate_input(g)?;
+    match m["type"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "SUBSURF" => parse_subsurf(m, g, bounds),
+        "MIRROR" => parse_mirror(m, g, bounds),
+        "ARRAY" => parse_array(doc, index, m, g, bounds),
+        "SOLIDIFY" => parse_solidify(m, g, bounds),
+        "BEVEL" => parse_bevel(m, g, bounds),
+        "DISPLACE" => parse_displace(m, g, bounds),
+        "TRIANGULATE" => parse_triangulate(m, g, bounds),
+        _ => Err(fallback("unsupported mesh modifier")),
+    }
+}
+
+pub(crate) fn polygon_modifier(doc: &Document, name: &str, m: &Value) -> Result<Modifier> {
+    let index = object_index(doc, name)?;
+    match mesh_plan(doc, index, m)? {
+        Plan::Modifier(modifier) => Ok(modifier),
+        Plan::Triangulate => Err(fallback("unexpected polygon triangulation")),
     }
 }
 

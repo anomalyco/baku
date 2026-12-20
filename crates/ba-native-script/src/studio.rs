@@ -234,11 +234,7 @@ pub(crate) fn evaluated(doc: &Document) -> Result<Cow<'_, Document>> {
                 continue;
             }
             let doc = result.to_mut();
-            let polygons = if m["type"] == "BEVEL" {
-                crate::polygons::bevel(doc, name, m)?
-            } else {
-                None
-            };
+            let polygons = crate::polygons::apply(doc, name, m)?;
             if polygons.is_none() {
                 modifiers::apply(doc, name, m)?;
             }
@@ -295,10 +291,7 @@ impl Draft {
             "studio.cube_faces" => return Ok(json!(crate::polygons::CUBE)),
             "studio.apply" => {
                 let name = string(p, "object")?;
-                if p["modifier"]["type"] == "BEVEL"
-                    && let Some(result) =
-                        crate::polygons::bevel(&mut self.doc, name, &p["modifier"])?
-                {
+                if let Some(result) = crate::polygons::apply(&mut self.doc, name, &p["modifier"])? {
                     self.dirty = true;
                     return Ok(result);
                 }

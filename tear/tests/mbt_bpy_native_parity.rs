@@ -50,6 +50,7 @@ mod native {
             "bpy.ops.gpencil.draw()",
             "C.object.modifiers.new('Unsupported','OCEAN')",
             "C.object.driver_add('location')",
+            "bpy.data.worlds=[]",
             "bpy.ops['gpe'+'ncil'].draw()",
             "await import('bpy')",
         ] {
@@ -446,7 +447,7 @@ mod native {
             bpy.ops.object.text_add();
             const size=C.object.dimensions.x;
             ba.session.save({path:"stack.blend"});
-            return [count>8,size>0];
+            return [count===26,size>0];
         "#,
         )?;
         assert_eq!(value, json!([true, true]));

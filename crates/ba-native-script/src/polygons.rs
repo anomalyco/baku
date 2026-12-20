@@ -2,7 +2,7 @@
 //! triangles. A bevel sees the cube's twelve edges, never its face diagonals.
 use crate::{Document, Geometry, studio::named};
 use anyhow::{Context, Result, ensure};
-use ba_geonodes_gpu::{Bevel, Engine, Mesh, Topology, Vec3};
+use ba_geonodes_gpu::{Engine, Mesh, Topology, Vec3, evaluate_stack};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -43,27 +43,18 @@ pub(crate) fn edge_count(faces: &[Vec<u32>]) -> usize {
     edges.len()
 }
 
-pub(crate) fn bevel(doc: &mut Document, name: &str, m: &Value) -> Result<Option<Value>> {
+pub(crate) fn apply(doc: &mut Document, name: &str, m: &Value) -> Result<Option<Value>> {
     let Some(faces) = faces(doc, name)? else {
         return Ok(None);
     };
-    if m["affect"] != "EDGES" || m["limit_method"] != "ANGLE" {
-        return Err(crate::fallback("BEVEL: unsupported selection mode"));
+    if m["type"] == "BOOLEAN" || m["type"] == "TRIANGULATE" {
+        return Ok(None);
     }
-    let width = m["width"].as_f64().context("bevel width")? as f32;
-    let segments = u32::try_from(m["segments"].as_u64().context("bevel segments")?)?;
-    ensure!(
-        (1..=64).contains(&segments) && width.is_finite() && width > 0.,
-        "invalid bevel settings"
-    );
+    let modifier = crate::modifiers::polygon_modifier(doc, name, m)?;
     let mut topology = Topology::default();
     for f in &faces {
         topology.push(f);
     }
-    ensure!(
-        topology.indices.len() * (segments as usize + 1) <= 2_000_000,
-        "bevel too large"
-    );
     let object = doc
         .meshes
         .iter_mut()
@@ -77,21 +68,22 @@ pub(crate) fn bevel(doc: &mut Document, name: &str, m: &Value) -> Result<Option<
         .map(Vec3::from_array)
         .collect::<Vec<_>>();
     let engine = Engine::auto();
-    let mesh = Mesh::new(&engine, &vertices, topology, &[])?;
-    let beveled = Bevel::edges(width, segments).apply(&engine, &mesh)?;
+    let mesh = Mesh::new(&Engine::cpu(), &vertices, topology, &[])?;
+    let output = evaluate_stack(&engine, &mesh, &[modifier])?;
     let positions = engine
-        .download(&beveled.positions)?
+        .download(&output.positions)?
         .iter()
         .map(|v| v.truncate().to_array())
         .collect();
     let mut indices = Vec::new();
     let mut polygons = Vec::new();
-    for f in beveled.topology.faces() {
+    for f in output.topology.faces() {
         for pair in f[1..].windows(2) {
             indices.push([f[0], pair[0], pair[1]]);
         }
         polygons.push(f.to_vec());
     }
+    ensure!(indices.len() <= 2_000_000, "evaluated modifier too large");
     object.geometry = Geometry { positions, indices };
     Ok(Some(json!({"faces":polygons})))
 }

@@ -8,7 +8,19 @@ const closed = (path,fields,read,write) => {
         return read ? read(key,computed) : reject(key);
     }, write || reject, reject);
 };
-const group = (path,fields) => closed(path,Object.freeze(fields));
+// A write to an existing, frozen JS field may be silently ignored. Use
+// setters so replacing a read-only bpy namespace poisons even caught writes.
+const group = (path,fields) => {
+    for(const key of Object.keys(fields)){
+        const d=Object.getOwnPropertyDescriptor(fields,key);
+        if(!d.set)Object.defineProperty(fields,key,{
+            get:d.get || (()=>d.value),
+            set:()=>unsupported(path+"."+key),
+            enumerable:true
+        });
+    }
+    return closed(path,Object.freeze(fields));
+};
 const check = (path,opts,keys) => {
     for(const k of Object.keys(opts)) if(!keys.includes(k)) unsupported(path+"."+k);
 };
