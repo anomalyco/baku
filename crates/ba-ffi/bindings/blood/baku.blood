@@ -41,6 +41,15 @@ pub struct BaWakeConfig {
     pub props: [BaProp; 2]
 }
 
+/// Named AOVs: transparent_film 0/1, or opaque film and holdout AOV
+/// with holdout_object_id = mesh ordinal + 1 (0 disables).
+@derive(Copy)
+@repr(C)
+pub struct BaRenderOptions {
+    pub transparent_film: u32
+    pub holdout_object_id: u64
+}
+
 /// Non-OK C ABI status. Read `last_error()` for the borrowed message.
 @derive(Copy)
 pub struct BaError {
@@ -77,6 +86,10 @@ pub extern service Baku {
                       arena: std.ffi.CStr, out_exr: std.ffi.CStr,
                       device: std.ffi.CStr,
                       aovs: Option<std.ffi.CStr>) -> i32 = "ba_render_bsg1";
+    fn ba_render_bsg1_with_options(worker: std.ffi.CStr, descriptor: std.ffi.CStr,
+                      arena: std.ffi.CStr, out_exr: std.ffi.CStr, device: std.ffi.CStr,
+                      aovs: Option<std.ffi.CStr>,
+                      @ptr options: [BaRenderOptions]) -> i32 = "ba_render_bsg1_with_options";
 }
 
 fn expect_ok(status: i32) fails { BaError } {
@@ -204,4 +217,12 @@ pub fn render_bsg1(worker: std.ffi.CStr, descriptor: std.ffi.CStr,
                    device: std.ffi.CStr,
                    aovs: Option<std.ffi.CStr>) needs { Baku } fails { BaError } {
     expect_ok(Baku.ba_render_bsg1(worker, descriptor, arena, out_exr, device, aovs))?
+}
+
+/// Render with film or holdout options.
+pub fn render_bsg1_with_options(worker: std.ffi.CStr, descriptor: std.ffi.CStr,
+                   arena: std.ffi.CStr, out_exr: std.ffi.CStr, device: std.ffi.CStr,
+                   aovs: Option<std.ffi.CStr>, options: BaRenderOptions) needs { Baku } fails { BaError } {
+    let opts: [BaRenderOptions; 1] = [options]
+    expect_ok(Baku.ba_render_bsg1_with_options(worker, descriptor, arena, out_exr, device, aovs, opts))?
 }

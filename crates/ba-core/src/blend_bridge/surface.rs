@@ -286,7 +286,8 @@ pub(super) fn lower(
                         &[("Fac", "fac")],
                     )
                 } else if let Some(tex) = src_node.image() {
-                    let Ok(hash) = super::image::texture(blend, base, tex.image_old, scene) else {
+                    let assets = &mut scene.assets;
+                    let Ok(hash) = super::image::texture(blend, base, tex.image_old, assets) else {
                         continue;
                     };
                     let space = blend

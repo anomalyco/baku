@@ -482,11 +482,16 @@ dependencies = [
  "anyhow",
  "ba-anim",
  "ba-blend",
+ "ba-core",
  "ba-fluid-gpu",
  "ba-geonodes-gpu",
+ "ba-native-script",
  "ba-scene-graph",
  "exr",
  "glam",
+ "image",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
 ]
 

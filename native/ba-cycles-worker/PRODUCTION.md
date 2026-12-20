@@ -47,8 +47,8 @@ float32 with named channels in a layer-per-pass convention:
 |---|---|---|
 | `beauty` | `beauty.R`, `beauty.G`, `beauty.B`, `beauty.A` | Combined pass, RGBA |
 | `alpha` | `alpha` | Combined alpha (coverage), clamped to 0..1 |
-| `normal` | `normal.X`, `normal.Y`, `normal.Z` | Native Normal data pass, components clamped to -1..1 |
-| `depth` | `depth` | Native Depth pass, clamped to 0..1e10 (background is 1e10) |
+| `normal` | `normal.R`, `normal.G`, `normal.B` (XYZ) | Native Normal data pass, components clamped to -1..1 |
+| `depth` | `depth` | Native Depth pass, clamped to 0..65504 for HALF readers (sky defaults to 65504; `--depth-bg` overrides sky within this range) |
 | `albedo` | `albedo.R`, `albedo.G`, `albedo.B` | Native Diffuse Color pass |
 | `emission` | `emission.R`, `emission.G`, `emission.B` | Native Emission pass (surface/volume emission, not world background) |
 | `diffuse_direct` | `diffuse_direct.R`, `diffuse_direct.G`, `diffuse_direct.B` | Native Diffuse Direct pass |

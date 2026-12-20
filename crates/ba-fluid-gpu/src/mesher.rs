@@ -903,6 +903,35 @@ impl FluidMesh {
     }
 
     /// Area-weighted smooth normals from the (smoothed) triangle geometry.
+    // GPU atomic reservations vary between solves. Order the readback before
+    // any floating-point face sums, including volume corrections and normals.
+    fn canonicalize(&mut self, near: &mut [bool]) {
+        let mut order: Vec<_> = (0..self.vertex_count()).collect();
+        order.sort_unstable_by_key(|&i| {
+            (
+                self.positions[i].map(f32::to_bits),
+                self.velocities[i].map(f32::to_bits),
+            )
+        });
+        let mut remap = vec![0; order.len()];
+        for (new, &old) in order.iter().enumerate() {
+            remap[old] = new as u32;
+        }
+        self.positions = order.iter().map(|&i| self.positions[i]).collect();
+        self.velocities = order.iter().map(|&i| self.velocities[i]).collect();
+        if !near.is_empty() {
+            let old = near.to_vec();
+            for (dst, &i) in near.iter_mut().zip(&order) {
+                *dst = old[i];
+            }
+        }
+        let faces = self.indices.as_chunks_mut::<3>().0;
+        for face in &mut *faces {
+            *face = face.map(|i| remap[i as usize]);
+        }
+        faces.sort_unstable();
+    }
+
     fn recompute_normals(&mut self) {
         let mut normals: Vec<[f32; 3]> = vec![[0.0; 3]; self.positions.len()];
 
@@ -1906,6 +1935,7 @@ impl GpuMesher {
             &self.no_solids.clone(),
             None,
             &[],
+            false,
         )
     }
 
@@ -1923,6 +1953,7 @@ impl GpuMesher {
         solids: &wgpu::Buffer,
         interior: Option<&wgpu::Buffer>,
         shapes: &[(&ColliderShape, ColliderPose)],
+        canonical: bool,
     ) -> FluidResult<FluidMesh> {
         let started = Instant::now();
 
@@ -2149,6 +2180,7 @@ impl GpuMesher {
                     solids,
                     interior_groups.map(|_| &interior),
                     shapes,
+                    canonical,
                 )?;
                 retry.extract_ms = started.elapsed().as_secs_f64() * 1000.;
                 return Ok(retry);
@@ -2212,6 +2244,7 @@ impl GpuMesher {
                 solids,
                 interior_groups.map(|_| &interior),
                 shapes,
+                canonical,
             )?;
             retry.extract_ms = started.elapsed().as_secs_f64() * 1000.;
             return Ok(retry);
@@ -2240,7 +2273,7 @@ impl GpuMesher {
         let vertex_read_bytes = vertex_count * VERTEX_STRIDE + packed * DROP_STRIDE;
         let index_read_bytes = triangle_count * 3 * INDEX_STRIDE;
         let total_read_bytes = vertex_read_bytes + index_read_bytes;
-        let (positions, velocities, near, indices, mut drops) = if total_read_bytes == 0 {
+        let (positions, velocities, mut near, indices, mut drops) = if total_read_bytes == 0 {
             // A drop-only frame with more records than output slots.
             Default::default()
         } else {
@@ -2330,6 +2363,9 @@ impl GpuMesher {
             triangle_overflow,
             extract_ms: 0.0,
         };
+        if canonical {
+            mesh.canonicalize(&mut near);
+        }
         // Same guard as mc_filter.wgsl: four atomic words per vertex,
         // or an incomplete MC surface that cannot be processed in situ.
         if vertex_overflow || triangle_overflow || vertex_count * 16 > self.sdf_fixed.size() {

@@ -27,9 +27,10 @@ fn fallback(reason: impl Into<String>) -> anyhow::Error {
     .into()
 }
 
-fn worker() -> Option<PathBuf> {
+fn worker() -> Result<Option<PathBuf>> {
     let exe = format!("ba-cycles-worker{}", std::env::consts::EXE_SUFFIX);
-    [
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let candidate = [
         std::env::var_os("BA_CYCLES_WORKER").map(PathBuf::from),
         std::env::current_exe()
             .and_then(fs::canonicalize)
@@ -39,6 +40,11 @@ fn worker() -> Option<PathBuf> {
     ]
     .into_iter()
     .flatten()
+    .chain(
+        std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(&exe)),
+    )
     .find(|p| {
         #[cfg(unix)]
         {
@@ -49,12 +55,37 @@ fn worker() -> Option<PathBuf> {
         #[cfg(not(unix))]
         p.is_file()
     })
-    .and_then(|p| fs::canonicalize(p).ok())
+    .and_then(|p| fs::canonicalize(p).ok());
+    if let Some(binary) = &candidate {
+        let probe = std::process::Command::new(binary)
+            .args(["--version", "--features"])
+            .output()
+            .with_context(|| format!("probing {}", binary.display()))?;
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        let features = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("features="))
+            .unwrap_or_default();
+        ensure!(
+            probe.status.success()
+                && ["aovs", "bake", "serve"]
+                    .iter()
+                    .all(|key| features.split(',').any(|v| v == *key)),
+            "incompatible ba-cycles-worker at {}: expected --version --features with aovs,bake,serve; update the worker or set BA_CYCLES_WORKER",
+            binary.display()
+        );
+    }
+    Ok(candidate)
 }
 
 fn worker_status() -> Value {
-    let path = worker();
-    json!({"available":path.is_some(),"path":path,"mode":if path.is_some() {"serve"} else {"unavailable"}})
+    match worker() {
+        Ok(Some(path)) => json!({"available":true,"path":path,"mode":"serve"}),
+        Ok(None) => json!({"available":false,"path":null,"mode":"unavailable"}),
+        Err(e) => {
+            json!({"available":false,"path":null,"mode":"unavailable","error":format!("{e:#}")})
+        }
+    }
 }
 
 // This is a CLI-only lightmap job. bake.maps is a different (high-to-low
@@ -162,7 +193,7 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             ba_core::lint::lint(&blend, p)
         }
         "render.frame" | "render.sequence" | "bake" => {
-            let binary = worker().ok_or_else(|| fallback("ba-cycles-worker is not installed"))?;
+            let binary = worker()?.ok_or_else(|| fallback("ba-cycles-worker is not installed"))?;
             let blend = document::checkpoint(dir, cmd != "bake")?;
             if cmd == "bake" {
                 ba_core::lightmap::bake(&binary, &blend, p)
@@ -427,11 +458,11 @@ fn route(
         && !g.legacy_blender
         && !status
         && !g.native
-        && matches!(cmd, "session.ping" | "session.info")
+        && cmd == "session.ping"
     {
         return legacy("daemon metadata probe");
     }
-    if status
+    if (status || (cmd == "session.info" && !g.native && !g.no_start))
         && !dir.join("daemon.reason").exists()
         && !g.legacy_blender
         && !active(&dir)
@@ -440,7 +471,12 @@ fn route(
         let scratch = tempfile::tempdir()?;
         let mut info = execute(scratch.path(), cmd, p)?;
         info["session_id"] = json!(name);
-        crate::tasks_cmd::augment_status(g, &mut info).map_err(|e| anyhow::anyhow!(e.message))?;
+        if status {
+            crate::tasks_cmd::augment_status(g, &mut info)
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+        } else {
+            metadata(scratch.path(), cmd, &mut info)?;
+        }
         output::print_json(&info, g.pretty);
         return Ok(0);
     }
@@ -708,7 +744,7 @@ fn metadata(dir: &Path, cmd: &str, value: &mut Value) -> Result<()> {
         value["idle_seconds"] = json!((now - last).max(0.));
         value["pid"] = json!(std::process::id());
         value["blender_version"] = json!("");
-        value["gpu"] = json!({"enabled":worker().is_some() && std::env::var("BAKU_GPU").as_deref()!=Ok("0"),"authoring_enabled":false,"backend":"lazy","cycles_device":"CPU","worker_pid":null});
+        value["gpu"] = json!({"enabled":value["cycles_worker"]["available"] == true && std::env::var("BAKU_GPU").as_deref()!=Ok("0"),"authoring_enabled":false,"backend":"lazy","cycles_device":"CPU","worker_pid":null});
         if cmd == "session.info" {
             let commands = ba_spec::SpecRegistry::load_all().names();
             value["registered_commands"] = json!(commands.len());

@@ -971,8 +971,18 @@ standalone graph. The Tear target forwards to that graph. Run
 on a machine with a compute adapter. Run `cargo test --locked -p ba-fluid-gpu wake`
 for the field and file-format cases.
 
+For [P-FI-1..5](tests/pbt_ffi_motion_interop.rs), build `ba-cli` and `ba-ffi`;
+set `BA_BIN`, `BA_CYCLES_WORKER` (full package) and on macOS `BA_FFI_LIB`
+to absolute paths. Run `cargo test --locked -j4 -p ba-ffi --test pbt_ffi_motion_interop -- --include-ignored`
+with a GPU. P-FI-1 also runs without a worker or GPU.
+
 | Property | Observable invariant |
 |---|---|
+| P-FI-1 | 16 seeded native SDNA scenes: packed (source deleted) and external PNGs bind their exact bytes to Base Color, emission and transmission survive validated BSG1, and unsupported node IDs reach the ABI with material context. |
+| P-FI-2 | Opaque, transparent and isolated holdout CPU renders: finite unit-range alpha and matte, complementary only for a held-out mesh. Invalid modes fail before rendering. |
+| P-FI-3 | An asymmetric emissive sphere verifies top-first associated coverage, HDR, signed RGB normals and HALF-finite depth including sky. |
+| P-FI-4 | Worker help/features, denoise alias and custom sky sentinel, cold native info with compatible and stale executables, and macOS dylib install name. |
+| P-FI-5 | Two independent 60k-particle blood_spray solves have identical SHA-256 for each of four nonempty liquid OBJ frames on the same adapter. |
 | P-FFI-1 | Null pointers, malformed triangle indices, oversized counts, stale IDs and cross-kind IDs return errors. The error is local to the calling thread. A panic maps to `BA_PANIC`. Two concurrent frees have exactly one winner. |
 | P-FFI-2 | A triangle survives save/open and exports a BSG1 descriptor plus populated arena. The [compiled C example](../crates/ba-ffi/README.md) also invokes deformation, Cycles and mask reads, including 100 create/step/free cycles. |
 | P-WAKE-1 | CPU and GPU plane lengths agree; finite masks lie in [0,1], foam preserves submerged bubbles, normals have unit length, and independent prop immersion changes aeration. Seeking back recovers the exact original sample on the same device. A one-float-short read leaves every sentinel untouched. |

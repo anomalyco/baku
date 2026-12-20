@@ -5,6 +5,7 @@ mod constraints;
 mod generated;
 mod geometry;
 mod image;
+pub use image::texture;
 mod legacy;
 mod ramp;
 mod smooth;

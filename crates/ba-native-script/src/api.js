@@ -613,7 +613,9 @@ const ba=group("ba",{
     object:group("ba.object",{transform,remove:p=>{check("object.remove",p,["object"]);remove(byName(p.object));return {};}}),
     material:group("ba.material",{create:p=>{
         __flush();
-        const result=call("material.create",p);
+        // Optical sockets live in the studio record, outside the fixed BANS material layout.
+        const {emission_color,emission_strength,transmission,...base}=p;
+        const result=call("material.create",base);
         state.materials.push({...materialDefaults(),...p,name:result.name,diffuse_color:p.base_color??[0.8,0.8,0.8,1]});
         changed();return result;
     }}),

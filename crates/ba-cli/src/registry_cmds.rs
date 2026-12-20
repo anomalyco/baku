@@ -23,7 +23,8 @@ Studio script API: ba.session.reset() takes no options. Set dimensions and sampl
 on render.frame. Mesh primitives: cube/plane({size}), uv_sphere({radius}),
 cylinder({radius,depth}), torus({major_radius,minor_radius}). All accept name,
 location, scale, rotation (XYZ radians) and material (name). Material options:
-name, base_color (linear RGBA), metallic, roughness, noise_scale, bump_strength.
+name, base_color (linear RGBA), metallic, roughness, noise_scale, bump_strength,
+emission_color (linear RGB), emission_strength, transmission (0..1).
 One camera (location, rotation, lens), one light (POINT|AREA|SUN, location,
 rotation, energy, color, size). Use plain lint and export.glb --path FILE.
 Other APIs, including ba.scene, additional lights and Blender operators, may
@@ -37,6 +38,7 @@ pub fn help(globals: &Globals) -> i32 {
         "Baku CLI (ba {}) - native scene editing and rendering, with Blender 5.3 compatibility.\n\n",
         env!("BA_BUILD_VERSION")
     ));
+    text.push_str("Use --native-strict to prevent fallback to ba-daemon.\n\n");
     text.push_str(STUDIO);
     text.push_str("For Blender-specific commands and extensions see ba guide.\n\n");
     text.push_str(

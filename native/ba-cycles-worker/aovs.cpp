@@ -60,7 +60,6 @@ std::vector<std::string> channel_names(AovKind kind, const std::string &name)
     case AovKind::Beauty:
       return {name + ".R", name + ".G", name + ".B", name + ".A"};
     case AovKind::Normal:
-      return {name + ".X", name + ".Y", name + ".Z"};
     case AovKind::Albedo:
     case AovKind::Emission:
     case AovKind::DiffuseDirect:
@@ -161,8 +160,8 @@ void add_aov_passes(Scene &scene, const AovPlan &plan)
   }
 }
 
-AovDriver::AovDriver(const AovPlan &plan, size_t pixel_count, bool holdout)
-    : pixel_count_(pixel_count), holdout_(holdout)
+AovDriver::AovDriver(const AovPlan &plan, size_t pixel_count, bool holdout, float depth_bg)
+    : pixel_count_(pixel_count), holdout_(holdout), depth_bg_(depth_bg)
 {
   needs_combined_ = plan.has(AovKind::Beauty) || plan.has(AovKind::Alpha) ||
                     plan.has(AovKind::Transmittance) || plan.has(AovKind::Holdout);
@@ -244,7 +243,9 @@ void AovDriver::write_render_tile(const Tile &tile)
           return;
         }
         for (float &value : output.pixels) {
-          value = bound(value, 0.0f, 1.0e10f);
+          // Cycles returns 1e10 for sky. Even FLOAT plates are often read as HALF.
+          value = !std::isfinite(value) || value >= 1.0e10f ? depth_bg_
+                                                            : std::clamp(value, 0.0f, 65504.0f);
         }
         break;
       }

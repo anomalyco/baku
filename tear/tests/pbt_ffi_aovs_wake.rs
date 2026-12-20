@@ -422,7 +422,7 @@ mod cycles {
                     assert!(b.channels.contains_key(&format!("{pass}.{channel}")));
                 }
             }
-            for axis in ["X", "Y", "Z"] {
+            for axis in ["R", "G", "B"] {
                 assert!(
                     b.channels[&format!("normal.{axis}")]
                         .iter()
@@ -448,7 +448,7 @@ mod cycles {
                     } else {
                         for (rgb, axis) in [("R", "X"), ("G", "Y"), ("B", "Z")] {
                             let ch = if pass == "normal" { axis } else { rgb };
-                            let key = format!("{pass}.{ch}");
+                            let key = format!("{pass}.{rgb}");
                             parity(
                                 &key,
                                 &b.channels[&key],

@@ -175,6 +175,32 @@ void configure(Scene &scene, const Settings &job)
 
 int run(int argc, char **argv)
 {
+  const std::string_view arg1 = argc > 1 ? argv[1] : "";
+  if (argc == 2 && (arg1 == "--help" || arg1 == "-h")) {
+    std::cout << R"(ba-cycles-worker --scene FILE --arena FILE [--device CPU|OPTIX|METAL]
+  --validate | --out-exr FILE [--out-png FILE] | --out-png FILE
+  --oidn (alias --denoise)
+  --aovs beauty,alpha,normal,depth,albedo,emission,diffuse_direct,glossy_direct,transmittance,holdout
+    [--transparent-film | --holdout-object HEX_ID] [--depth-bg 0..65504]
+  --bake-object HEX_ID --bake-type TYPE [--bake-margin PX]
+  --lease-object HEX_ID --lease JSON
+ba-cycles-worker --serve stdio [--device CPU|OPTIX|METAL] [--oidn]
+ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h | --help
+)";
+    return 0;
+  }
+  if ((argc == 2 && (arg1 == "--features" || arg1 == "--version")) ||
+      (argc == 3 && arg1 == "--version" && std::string_view(argv[2]) == "--features")) {
+    if (arg1 == "--version")
+      std::cout << "ba-cycles-worker BSG1 Cycles 5.3.0\n";
+    if (arg1 == "--features" || argc == 3)
+      std::cout << "features=aovs,bake,serve,motion,hair,"
+#ifdef WITH_OPENVDB
+                   "volume,"
+#endif
+                   "external_lease\n";
+    return 0;
+  }
   log_init(nullptr);
   const auto base = fs::path(OIIO::Sysutil::this_program_path()).parent_path();
   const auto config = (base / "colormanagement" / "config.ocio").string();
@@ -207,7 +233,7 @@ int run(int argc, char **argv)
       transparent_film = true;
       continue;
     }
-    if (arg == "--oidn") {
+    if (arg == "--oidn" || arg == "--denoise") {
       denoise = true;
       continue;
     }
@@ -218,7 +244,7 @@ int run(int argc, char **argv)
     require(i + 1 < argc && (arg == "--scene" || arg == "--arena" || arg == "--out-exr" ||
                              arg == "--out-png" || arg == "--device" || arg == "--serve" ||
                              arg == "--aovs" || arg == "--holdout-object" ||
-                             arg == "--bake-object" ||
+                             arg == "--depth-bg" || arg == "--bake-object" ||
                              arg == "--bake-type" || arg == "--bake-margin" ||
                              arg == "--lease" || arg == "--lease-object"),
             "invalid worker arguments");
@@ -261,6 +287,14 @@ int run(int argc, char **argv)
             "--out-png with --aovs requires beauty");
   }
 
+  float depth_bg = 65504.0f;
+  if (options.contains("--depth-bg")) {
+    const auto &arg = options.at("--depth-bg");
+    size_t end = 0;
+    depth_bg = std::stof(arg, &end);
+    require(aovs.has(AovKind::Depth) && end == arg.size() && depth_bg >= 0 && depth_bg <= 65504,
+            "--depth-bg requires the depth AOV and a value in 0..65504");
+  }
   const bool holdout = options.contains("--holdout-object");
   require(!transparent_film || (aov_mode && !holdout),
           "--transparent-film requires --aovs and cannot isolate a holdout object");
@@ -333,7 +367,7 @@ int run(int argc, char **argv)
   AovDriver *aov_result = nullptr;
   Combined *combined_result = nullptr;
   if (aov_mode) {
-    auto driver = std::make_unique<AovDriver>(aovs, size_t(settings.width) * settings.height, holdout);
+    auto driver = std::make_unique<AovDriver>(aovs, size_t(settings.width) * settings.height, holdout, depth_bg);
     aov_result = driver.get();
     session.set_output_driver(std::move(driver));
   } else {

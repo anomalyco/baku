@@ -1,7 +1,7 @@
 //! Only bytes in the document or beside it may enter a renderer lease.
 use anyhow::{Context, Result, ensure};
 use ba_blend::Blend;
-use ba_scene_graph::{H, Scene, wire};
+use ba_scene_graph::{AssetIndex, H, wire};
 use std::{
     borrow::Cow,
     io::Read,
@@ -10,7 +10,8 @@ use std::{
 
 const MAX_IMAGE: usize = 64 << 20;
 
-pub(super) fn texture(blend: &Blend<'_>, base: &Path, old: u64, scene: &mut Scene) -> Result<H> {
+/// Resolve a packed or document-relative image into a BSG1 asset.
+pub fn texture(blend: &Blend<'_>, base: &Path, old: u64, assets: &mut AssetIndex) -> Result<H> {
     let image = blend
         .images()
         .find(|img| img.old == old)
@@ -43,10 +44,6 @@ pub(super) fn texture(blend: &Blend<'_>, base: &Path, old: u64, scene: &mut Scen
     );
     let hash = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
     let id = hash[..16].try_into().unwrap();
-    scene
-        .assets
-        .0
-        .entry(id)
-        .or_insert_with(|| bytes.into_owned());
+    assets.0.entry(id).or_insert_with(|| bytes.into_owned());
     Ok(hash)
 }

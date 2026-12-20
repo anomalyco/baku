@@ -1,7 +1,8 @@
 //! Project a native authoring document into a validated BSG1 snapshot.
 
-use crate::{Document, Material, Transform};
+use crate::{Document, Transform};
 use anyhow::Context;
+use ba_blend::writer::Shader;
 use ba_scene_graph as bsg;
 use bsg::shader::{Link, Node, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -30,7 +31,7 @@ pub(crate) fn transform_affine(transform: &Transform) -> bsg::Affine {
 }
 
 /// Procedural material: noise scale -> bump strength -> principled normal.
-fn material_graph(material: &Material) -> bsg::MaterialGraph {
+fn material_graph(material: &Shader) -> bsg::MaterialGraph {
     let bsdf = BTreeMap::from([
         (
             "base_color",
@@ -45,9 +46,9 @@ fn material_graph(material: &Material) -> bsg::MaterialGraph {
         ("roughness", Value::F32(material.roughness)),
         ("ior", Value::F32(1.5)),
         ("coat", Value::F32(0.0)),
-        ("emission_color", Value::F3([0.0; 3])),
-        ("emission_strength", Value::F32(0.0)),
-        ("transmission", Value::F32(0.0)),
+        ("emission_color", Value::F3(material.emission_color)),
+        ("emission_strength", Value::F32(material.emission_strength)),
+        ("transmission", Value::F32(material.transmission)),
     ]);
     let noise = BTreeMap::from([
         ("detail", Value::F32(2.0)),
@@ -180,21 +181,25 @@ pub(crate) fn session(doc: &Document) -> anyhow::Result<ba_core::Session> {
     for (index, material) in doc.materials.iter().enumerate() {
         let index = u32::try_from(index).context("too many materials")?;
         let id = stable_id(MATERIAL_ID, index);
-        let graph = if let Some(raw) =
-            crate::studio::named(&doc.studio["materials"], &material.name)
+        let raw = crate::studio::named(&doc.studio["materials"], &material.name);
+        let graph = if let Some(raw) = raw
             && raw["use_nodes"] == true
         {
             crate::shader::compile(&raw["tree"], &doc.studio["images"], &mut scene)?
         } else {
-            material_graph(material)
+            material_graph(&crate::export::shader(material, raw)?)
         };
         scene.materials.insert(id, graph);
         materials.insert(material.name.clone(), id);
     }
     if doc.meshes.iter().any(|object| object.material.is_none()) {
-        scene
-            .materials
-            .insert(DEFAULT_MATERIAL_ID, material_graph(&Material::default()));
+        scene.materials.insert(
+            DEFAULT_MATERIAL_ID,
+            material_graph(&Shader {
+                bump_strength: 0.,
+                ..Default::default()
+            }),
+        );
     }
 
     for (index, object) in doc.meshes.iter().enumerate() {
@@ -349,7 +354,7 @@ mod tests {
         let doc = Document {
             active: None,
             revision: 9,
-            studio: serde_json::Value::Null,
+            studio: serde_json::json!({"materials":[{"name":"Paint","emission_color":[1.,0.5,0.],"emission_strength":4.,"transmission":0.25}]}),
             meshes: vec![Object {
                 name: "Cube".into(),
                 transform: Transform {
@@ -360,7 +365,7 @@ mod tests {
                 geometry: quad(),
                 material: Some("Paint".into()),
             }],
-            materials: vec![Material {
+            materials: vec![crate::Material {
                 name: "Paint".into(),
                 base_color: [0.2, 0.4, 0.6, 0.8],
                 roughness: 0.3,
@@ -411,6 +416,12 @@ mod tests {
             Some(&Value::F3([0.2, 0.4, 0.6]))
         );
         assert_eq!(graph.nodes[&1].params.get("alpha"), Some(&Value::F32(0.8)));
+        assert_eq!(
+            graph.nodes[&1].params["emission_color"],
+            Value::F3([1., 0.5, 0.])
+        );
+        assert_eq!(graph.nodes[&1].params["emission_strength"], Value::F32(4.));
+        assert_eq!(graph.nodes[&1].params["transmission"], Value::F32(0.25));
         assert_eq!(graph.nodes[&2].params.get("scale"), Some(&Value::F32(4.0)));
         assert_eq!(
             graph.nodes[&3].params.get("strength"),

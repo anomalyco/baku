@@ -746,7 +746,7 @@ impl Sequence {
                 let mesh = if self.output.no_mesh {
                     FluidMesh::default()
                 } else {
-                    session.extract_mesh()?
+                    session.extract_ordered_mesh(self.output.sidecar == Some(Sidecar::Obj))?
                 };
                 if mesh.vertex_overflow || mesh.triangle_overflow {
                     return Err(FluidError::InvalidConfig(format!(
