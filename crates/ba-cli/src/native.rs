@@ -462,14 +462,21 @@ fn route(
     {
         return legacy("daemon metadata probe");
     }
-    if (status || (cmd == "session.info" && !g.native && !g.no_start))
+    if (status || (cmd == "session.info" && (g.native || !g.no_start)))
         && !dir.join("daemon.reason").exists()
         && !g.legacy_blender
         && !active(&dir)
         && !reserved(g)?
     {
         let scratch = tempfile::tempdir()?;
-        let mut info = execute(scratch.path(), cmd, p)?;
+        let mut info = match execute(scratch.path(), cmd, p) {
+            // A digest or producer fingerprint needs the
+            // daemon. A disposable probe has no document to transfer first.
+            Err(e) if !status && !g.native_strict && e.is::<FallbackRequired>() => {
+                return legacy(&e.to_string());
+            }
+            result => result?,
+        };
         info["session_id"] = json!(name);
         if status {
             crate::tasks_cmd::augment_status(g, &mut info)

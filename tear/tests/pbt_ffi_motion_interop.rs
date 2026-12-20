@@ -319,11 +319,18 @@ mod standalone {
                 .take(5)
                 .any(|l| l.contains("--native-strict"))
         );
-        for (exe, available) in [(&worker, true), (&cli, false)] {
+        for (exe, flags, available) in [
+            (&worker, &[][..], true),
+            (&worker, &["--native"], true),
+            (&worker, &["--native-strict"], true),
+            (&worker, &["--native", "--no-start"], true),
+            (&cli, &[], false),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let stdout = run(Command::new(&cli)
                 .env("BA_CYCLES_WORKER", exe)
                 .env("BAKU_RUNTIME_DIR", tmp.path())
+                .args(flags)
                 .args(["--session", "cold", "session.info"]));
             let info: serde_json::Value = serde_json::from_str(&stdout).unwrap();
             assert_eq!(info["libbaku_loaded"], false);
@@ -339,6 +346,32 @@ mod standalone {
                 );
             }
             assert!(!tmp.path().join("native/session-cold/active").exists());
+        }
+        // Explicit daemon-only options must still route, but never in strict
+        // mode. Use a marker executable so this gate needs no legacy runtime.
+        #[cfg(unix)]
+        for option in ["--digest", "--producer"] {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let stub = tmp.path().join("stub");
+            let marker = tmp.path().join("stub.called");
+            fs::write(&stub, "#!/bin/sh\n: > \"$0.called\"\nexit 1\n").unwrap();
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+            for strict in [true, false] {
+                let mut cmd = Command::new(&cli);
+                if strict {
+                    cmd.arg("--native-strict");
+                }
+                let out = cmd
+                    .env("BAKU_DAEMON_BIN", &stub)
+                    .env("BAKU_RUNTIME_DIR", tmp.path())
+                    .args(["--session", "cold", "session.info", option, "true"])
+                    .output()
+                    .unwrap();
+                assert!(!out.status.success());
+                assert_eq!(marker.exists(), !strict);
+                assert!(!tmp.path().join("native/session-cold/active").exists());
+            }
         }
         #[cfg(target_os = "macos")]
         assert!(
