@@ -82,6 +82,25 @@ mod cases {
                 [0.25 * x + 0.1 * z, 0.25 * y + 0.1 * z]
             })
             .collect();
+        let mut plain = Mesh {
+            positions: prism.positions.clone(),
+            face_offsets: vec![0, 6, 12],
+            corner_verts: vec![5, 4, 3, 2, 1, 0, 6, 7, 8, 9, 10, 11],
+            ..Default::default()
+        };
+        plain
+            .corner_verts
+            .extend_from_slice(&prism.corner_verts[16..]);
+        plain.face_offsets.extend((1..=6).map(|i| 12 + i * 4));
+        stack_geometry::edges(&mut plain)?;
+        plain.uvs = plain
+            .corner_verts
+            .iter()
+            .map(|&v| {
+                let [x, y, z] = plain.positions[v as usize];
+                [0.25 * x + 0.1 * z, 0.25 * y + 0.1 * z]
+            })
+            .collect();
         for i in 0..TRIALS {
             let side = 1. + i as f32 / 512.;
             let offset = i as f32 / 2048.;
@@ -98,9 +117,14 @@ mod cases {
                 })
                 .collect();
             let width = 0.005 + i as f32 / 4096.;
-            let fan =
-                arc_geometry::apply(&prism, width, 0.5, &BevelGeometryOptions::default(), None)
-                    .context("reflex fan")?;
+            let fan = arc_geometry::apply(
+                if i % 2 == 0 { &prism } else { &plain },
+                width,
+                0.5,
+                &BevelGeometryOptions::default(),
+                None,
+            )
+            .context("reflex fan")?;
             assert_eq!(fan.positions.len(), 152);
             assert_eq!(fan.corner_verts.len(), fan.uvs.len());
             let mut fan_uv = std::collections::HashMap::new();

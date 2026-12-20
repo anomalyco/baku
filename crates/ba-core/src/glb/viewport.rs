@@ -120,7 +120,17 @@ pub(super) fn append(
             e.geometry = if let Some(&gid) = prototypes.get(&source_key) {
                 gid
             } else {
-                let Some((owner, addr)) = files.resolve(instance.file, object.data) else {
+                // The sampled direct-mesh view can use an OB address
+                // as a synthetic binding for a split n-gon. Off-scene
+                // prototypes must start from the original ID pointer.
+                let Some(data) = files
+                    .blend(instance.file)
+                    .and_then(|doc| doc.get(object.old))
+                    .map(|raw| raw.ptr("data"))
+                else {
+                    continue;
+                };
+                let Some((owner, addr)) = files.resolve(instance.file, data) else {
                     continue;
                 };
                 let Some(doc) = files.blend(owner) else {
@@ -166,6 +176,7 @@ pub(super) fn append(
                         .or_insert_with(|| MaterialGraph::principled([0.8; 3]));
                 }
                 let mut user = object.clone();
+                user.data = data;
                 animation::viewport_stack(&mut user);
                 let evaluated =
                     if instance.file == owner && user.modifiers.iter().any(|m| m.show_render) {

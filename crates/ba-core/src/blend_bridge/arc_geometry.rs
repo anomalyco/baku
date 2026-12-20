@@ -104,45 +104,49 @@ fn loop_uv(
     src: &Mesh,
     loops: &[Loop],
     disk: &[usize],
+    triangles: &[Vec<[usize; 3]>],
     owner: usize,
     point: Vec3,
 ) -> Option<[f32; 2]> {
     let anchor = *disk.iter().find(|&&i| loops[i].face == owner)?;
-    let origin = Vec3::from(src.positions[src.corner_verts[anchor] as usize]);
-    let delta = point - origin;
-    let uv = Vec2::from(src.uvs[anchor]);
     let mut best = f32::INFINITY;
-    let mut value = uv;
+    let mut value = Vec2::from(src.uvs[anchor]);
     for &i in disk {
         if src.uvs[i] != src.uvs[anchor] {
             continue;
         }
-        let [j, k] = [loops[i].prev, loops[i].next];
-        let [a, b] =
-            [j, k].map(|l| Vec3::from(src.positions[src.corner_verts[l] as usize]) - origin);
-        let aa = a.dot(a);
-        let ab = a.dot(b);
-        let bb = b.dot(b);
-        let determinant = aa * bb - ab * ab;
-        if determinant <= 1.0e-9 * aa * bb {
-            continue;
-        }
-        let mut x = ((delta.dot(a) * bb - delta.dot(b) * ab) / determinant).max(0.);
-        let mut y = ((delta.dot(b) * aa - delta.dot(a) * ab) / determinant).max(0.);
-        if x == 0. {
-            y = delta.dot(b).max(0.) / bb;
-        }
-        if y == 0. {
-            x = delta.dot(a).max(0.) / aa;
-        }
-        if x + y > 1. {
-            y = ((delta - a).dot(b - a) / (b - a).length_squared()).clamp(0., 1.);
-            x = 1. - y;
-        }
-        let error = (delta - a * x - b * y).length_squared();
-        if error < best {
-            best = error;
-            value = uv * (1. - x - y) + Vec2::from(src.uvs[j]) * x + Vec2::from(src.uvs[k]) * y;
+        // A reflex loop's two neighbors span the exterior of its
+        // polygon. Project onto the complete source tessellation instead.
+        for &tri in &triangles[loops[i].face] {
+            let p = tri.map(|k| Vec3::from(src.positions[src.corner_verts[k] as usize]));
+            let uv = tri.map(|k| Vec2::from(src.uvs[k]));
+            let a = p[1] - p[0];
+            let b = p[2] - p[0];
+            let d = point - p[0];
+            let normal = a.cross(b);
+            let area = normal.length_squared();
+            let x = d.cross(b).dot(normal) / area;
+            let y = a.cross(d).dot(normal) / area;
+            let mut consider = |q: Vec3, v: Vec2| {
+                let error = point.distance_squared(q);
+                if error < best {
+                    best = error;
+                    value = v;
+                }
+            };
+            if x >= 0. && y >= 0. && x + y <= 1. {
+                consider(
+                    p[0] + a * x + b * y,
+                    uv[0] * (1. - x - y) + uv[1] * x + uv[2] * y,
+                );
+            } else {
+                for j in 0..3 {
+                    let k = (j + 1) % 3;
+                    let edge = p[k] - p[j];
+                    let t = ((point - p[j]).dot(edge) / edge.length_squared()).clamp(0., 1.);
+                    consider(p[j] + t * edge, uv[j].lerp(uv[k], t));
+                }
+            }
         }
     }
     value.is_finite().then_some(value.to_array())
@@ -486,14 +490,34 @@ pub(super) fn apply(
         emit(&ids, f, false);
     }
     if !src.uvs.is_empty() {
+        let mut triangles = Vec::with_capacity(src.face_count());
+        for w in src.face_offsets.windows(2) {
+            let first = w[0] as usize;
+            let mut tris = Vec::new();
+            crate::triangulate::checked_triangles(
+                (w[1] - w[0]) as usize,
+                |i| point(first + i).to_array(),
+                &mut tris,
+            )
+            .ok()?;
+            for t in &mut tris {
+                *t = t.map(|i| first + i);
+            }
+            triangles.push(tris);
+        }
+        let mut work = 32_000_000usize;
         let mut tex = Vec::with_capacity(out.corner_verts.len());
         for (f, owner) in owners.into_iter().enumerate() {
             for &id in out.face_verts(f)? {
                 let v = id as usize;
+                let disk = &disks[parents[v]];
+                work =
+                    work.checked_sub(disk.iter().map(|&i| triangles[loops[i].face].len()).sum())?;
                 tex.push(loop_uv(
                     src,
                     &loops,
-                    &disks[parents[v]],
+                    disk,
+                    &triangles,
                     owner,
                     out.positions[v].into(),
                 )?);

@@ -900,7 +900,28 @@ fn run_stack<'a>(
                             current.is_none() || !mesh.weights.is_empty(),
                             "missing generated mask weights"
                         );
-                        mask_geometry::apply(file.get(m.old).context("missing mask")?, mesh)
+                        let masked =
+                            mask_geometry::apply(file.get(m.old).context("missing mask")?, mesh)
+                                .context("unsupported mask")?;
+                        // A later polygon-only planner cannot carry loose
+                        // domains. Check now, before any buffered step.
+                        if active.peek().is_some() {
+                            let mut vertices = vec![false; masked.positions.len()];
+                            let mut edges = vec![false; masked.edges.len()];
+                            for &v in &masked.corner_verts {
+                                *vertices
+                                    .get_mut(v as usize)
+                                    .context("invalid mask vertex")? = true;
+                            }
+                            for &e in &masked.corner_edges {
+                                *edges.get_mut(e as usize).context("invalid mask edge")? = true;
+                            }
+                            ensure!(
+                                !vertices.contains(&false) && !edges.contains(&false),
+                                "unsupported loose mask topology"
+                            );
+                        }
+                        Some(masked)
                     }
                     "CURVE" => curve_geometry::apply(file, object, m.old, mesh),
                     "LATTICE" => lattice_geometry::apply(file, object, m.old, mesh),
@@ -1183,18 +1204,6 @@ fn run_stack<'a>(
                 continue;
             }
             if matches!(&op, Modifier::Subsurf(_)) {
-                if stack.is_empty() && current.is_some() && !mesh.edges.is_empty() {
-                    let mut used = vec![false; mesh.edges.len()];
-                    for &edge in &mesh.corner_edges {
-                        *used
-                            .get_mut(edge as usize)
-                            .context("invalid subdivision edge")? = true;
-                    }
-                    ensure!(
-                        !used.contains(&false),
-                        "unsupported loose edges on subdivision cage"
-                    );
-                }
                 // Blender 2.80 migration sets missing quality to min(renderLevels, 3).
                 let quality = raw
                     .field("quality")

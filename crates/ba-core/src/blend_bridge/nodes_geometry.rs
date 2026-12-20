@@ -1437,9 +1437,24 @@ pub(in crate::blend_bridge) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
                 required.extend(decoded.materials);
             }
         }
+        if required.is_empty() {
+            continue;
+        }
+        // Mesh extraction already clamps stale indices to Mesh.totcol.
+        // Never bind extra materials onto an incomplete object slot
+        // table: they could otherwise alias a missing authored slot.
+        let Some(data) = file
+            .get(object.data)
+            .filter(|v| v.ty() == "Mesh" && v.field("totcol").is_some())
+        else {
+            continue;
+        };
+        if data.int("totcol") > object.material_slots.len() as i64 {
+            continue;
+        }
         // Slot zero belongs to the untagged input and new primitives.
         // A failed graph must not recolor the authored fallback.
-        if !required.is_empty() && object.material_slots.is_empty() {
+        if object.material_slots.is_empty() {
             object.material_slots.push(MaterialSlot {
                 index: 0,
                 material: 0,
