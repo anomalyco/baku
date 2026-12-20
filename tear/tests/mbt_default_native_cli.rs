@@ -112,7 +112,11 @@ fn zero_flag_lifecycle_and_abort() {
     assert_eq!(lint["ok"], true, "{lint}");
     assert_eq!(lint["errors"], 0, "{lint}");
     let after_moon = run(dir, &["status"]);
-    assert_eq!(after_moon, before_moon);
+    for key in ["root", "revision", "entities", "engine", "libbaku_loaded"] {
+        assert_eq!(after_moon[key], before_moon[key]);
+    }
+    assert_eq!(after_moon["dirty"], false);
+    assert_eq!(after_moon["filepath"], moon_blend_s);
     assert_eq!(run(dir, &["session.shutdown"])["bye"], true);
 }
 
@@ -432,12 +436,14 @@ return await ba.image.save({image:img.name,path:params.path,raw:true,bit_depth:1
 #[ignore = "requires BA_CYCLES_WORKER and permission to inspect same-user process maps"]
 fn no_blender_in_session_process_tree() {
     use std::time::{Duration, Instant};
-    fn child(pid: u32) -> u32 {
+    fn child(pid: u32, name: &str) -> u32 {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let out = Command::new("pgrep")
+                .arg("-f")
                 .arg("-P")
                 .arg(pid.to_string())
+                .arg(name)
                 .output()
                 .unwrap();
             if out.status.success() {
@@ -485,6 +491,8 @@ fn no_blender_in_session_process_tree() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // Sample after exec/dyld, while the script is holding its draft.
+    std::thread::sleep(Duration::from_millis(100));
     trace(job.id());
     let out = job.wait_with_output().unwrap();
     assert!(
@@ -530,10 +538,17 @@ fn no_blender_in_session_process_tree() {
             .spawn()
             .unwrap();
         let mut pids = vec![job.id()];
-        for _ in 0..depth {
-            pids.push(child(*pids.last().unwrap()));
+        for i in 0..depth {
+            pids.push(child(
+                *pids.last().unwrap(),
+                if i + 1 == depth {
+                    "ba-cycles-worker"
+                } else {
+                    "__cycles_serve"
+                },
+            ));
         }
-        for pid in pids {
+        for pid in pids.into_iter().rev() {
             trace(pid);
         }
         assert!(job.wait().unwrap().success());
@@ -608,4 +623,59 @@ fn warm_worker_revisits_a_scene_without_stale_pixels() {
         assert_eq!(std::fs::read(dir.join(name)).unwrap(), first);
     }
     run(dir, &["session.shutdown"]);
+}
+
+#[test]
+fn named_native_lifecycle_is_visible_and_exclusive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let result = run(dir, &["script", "--code", "return 42;"]);
+    assert_eq!(result["result"], 42);
+    assert_eq!(run(dir, &["session.list"])["sessions"], json!(["proof"]));
+    assert_eq!(run(dir, &["session.shutdown"])["bye"], true);
+    run(dir, &["script", "--code", "ba.mesh.cube();"]);
+    let before = run(dir, &["status"]);
+    let missing = ba(dir)
+        .args(["session.open", "--path"])
+        .arg(dir.join("absent.blend"))
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(3));
+    assert_eq!(run(dir, &["status"])["root"], before["root"]);
+    assert!(
+        !ba(dir)
+            .args(["daemon", "start"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(run(dir, &["session.shutdown", "--all"])["stopped_count"], 1);
+    assert_eq!(run(dir, &["session.list"])["sessions"], json!([]));
+}
+
+#[test]
+fn lint_gap_is_measured_before_truncating_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    run(
+        dir,
+        &[
+            "script",
+            "--code",
+            "ba.mesh.cube(); ba.mesh.cube({location:[2.001,0,0]});",
+        ],
+    );
+    let report = run(dir, &["lint"]);
+    assert_eq!(report["findings"][0]["kind"], "near_gap");
+    assert!((report["findings"][0]["gap_mm"].as_f64().unwrap() - 1.).abs() < 0.001);
+    let rejected = ba(dir)
+        .args(["lint", "--fail-on", "warning", "--top", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(6));
+    let report: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(report["warnings"], 1);
+    assert_eq!(report["findings"], json!([]));
+    assert_eq!(run(dir, &["lint", "--near-gap-mm", "0"])["warnings"], 0);
 }

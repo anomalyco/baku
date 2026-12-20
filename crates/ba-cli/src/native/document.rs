@@ -20,13 +20,29 @@ pub(super) fn can_open(p: &Value) -> bool {
     })
 }
 
-pub(super) fn checkpoint(dir: &Path) -> Result<TempPath> {
+fn raw(dir: &Path) -> Result<TempPath> {
     let target = tempfile::Builder::new()
         .suffix(".blend")
         .tempfile_in(dir)?
         .into_temp_path();
     execute(dir, "session.save", &json!({"path":target.to_path_buf()}))?;
     Ok(target)
+}
+
+pub(super) fn checkpoint(dir: &Path, render: bool) -> Result<TempPath> {
+    let tmp = raw(dir)?;
+    let state = selection(dir)?;
+    if render
+        && state["placeholders"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|s| s == "Camera"))
+    {
+        return Err(fallback("render requires an authored camera"));
+    }
+    let mut settings = state["settings"].clone();
+    settings["placeholders"] = state["placeholders"].clone();
+    fs::write(&tmp, blend_bridge::studio_bytes(&tmp, &settings, false)?)?;
+    Ok(tmp)
 }
 
 pub(super) fn open(dir: &Path, p: &Value) -> Result<Value> {
@@ -47,7 +63,7 @@ pub(super) fn open(dir: &Path, p: &Value) -> Result<Value> {
             "script.run",
             &json!({"code":studio::IMPORT_SCRIPT,"params":params}),
         )?;
-        let saved = checkpoint(draft.path())?;
+        let saved = raw(draft.path())?;
         let settings = blend_bridge::studio_settings(&path)?;
         let bytes = blend_bridge::studio_bytes(&saved, &settings, false)?;
         fs::write(&saved, bytes)?;
@@ -57,7 +73,9 @@ pub(super) fn open(dir: &Path, p: &Value) -> Result<Value> {
         );
         Ok((info, settings))
     };
-    let (info, settings) = load().map_err(|e| fallback(format!("NativeDocument: {e:#}")))?;
+    let (info, mut settings) = load().map_err(|e| fallback(format!("NativeDocument: {e:#}")))?;
+    settings["filepath"] = json!(path);
+    settings["clean_revision"] = info["revision"].clone();
     write_atomic(&head, &fs::read(draft.path().join("scene.bin"))?)?;
     write_atomic(&dir.join("settings.json"), &serde_json::to_vec(&settings)?)?;
     Ok(
@@ -81,7 +99,13 @@ pub(super) fn save(dir: &Path, p: &Value) -> Result<Value> {
     let mut settings = settings(dir)?;
     settings["placeholders"] = selection(dir)?["placeholders"].clone();
     let bytes = blend_bridge::studio_bytes(&staged, &settings, p["compress"] == true)?;
+    fs::create_dir_all(path.parent().context("missing parent directory")?)?;
     write_atomic(&path, &bytes)?;
+    if p["copy"] != true {
+        settings["filepath"] = json!(path);
+        settings["clean_revision"] = result["revision"].clone();
+        write_atomic(&dir.join("settings.json"), &serde_json::to_vec(&settings)?)?;
+    }
     result["path"] = json!(path);
     result["bytes"] = json!(bytes.len());
     Ok(result)
@@ -93,7 +117,9 @@ pub(super) fn reset(dir: &Path, p: &Value) -> Result<Value> {
         return Err(fallback("clear_snapshots requires ba-daemon"));
     }
     let info = execute(dir, "session.reset", &json!({}))?;
-    write_atomic(&dir.join("settings.json"), &serde_json::to_vec(p)?)?;
+    let mut params = p.clone();
+    params["clean_revision"] = info["revision"].clone();
+    write_atomic(&dir.join("settings.json"), &serde_json::to_vec(&params)?)?;
     let mut result = settings.result();
     result["revision"] = info["revision"].clone();
     result["engine"] = json!("ba-core");
@@ -109,11 +135,22 @@ fn clear_settings(dir: &Path) -> Result<()> {
 }
 
 pub(super) fn close(dir: &Path) -> Result<()> {
-    fs::remove_file(dir.join("scene.bin"))?;
+    if dir.join("handoff.blend").try_exists()? {
+        fs::remove_file(dir.join("handoff.blend"))?;
+    }
+    retire(dir)
+}
+pub(super) fn retire(dir: &Path) -> Result<()> {
+    for file in ["scene.bin", "active"] {
+        let path = dir.join(file);
+        if path.try_exists()? {
+            fs::remove_file(path)?;
+        }
+    }
     clear_settings(dir)
 }
 
-fn settings(dir: &Path) -> Result<Value> {
+pub(super) fn settings(dir: &Path) -> Result<Value> {
     let path = dir.join("settings.json");
     if path.try_exists()? {
         Ok(serde_json::from_slice(&fs::read(path)?)?)
@@ -144,6 +181,7 @@ pub(super) fn selection(dir: &Path) -> Result<Value> {
     )?;
     let mut state = info["result"].clone();
     state["entities"] = info["entities"].clone();
+    state["revision"] = info["revision"].clone();
     state["settings"] = settings(dir)?;
     Ok(state)
 }
@@ -158,8 +196,6 @@ const target=params.active===null ? null : D.objects.get(params.active);
 if(params.active!==null && !target) throw new Error("missing active object");
 C.view_layer.objects.active=target;
 if(target) target.select_set(true);
-if(params.settings.width) C.scene.render.resolution_x=params.settings.width;
-if(params.settings.height) C.scene.render.resolution_y=params.settings.height;
-if(params.settings.fps) C.scene.render.fps=params.settings.fps;
+if(params.use_gpu) C.scene.cycles.device="GPU";
 return Array.from(D.objects).length;
 "#;

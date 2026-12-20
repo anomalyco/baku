@@ -76,6 +76,14 @@ pub fn bake_spec() -> ba_spec::CommandSpec {
 }
 
 fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
+    if matches!(cmd, "session.save" | "session.open")
+        && let Some(path) = p["path"].as_str()
+        && !matches!(ba_edit::lineage::Scene::find(Path::new(path)), Ok(None))
+    {
+        return Err(fallback(
+            "edit project requires scene checkout and lineage validation",
+        ));
+    }
     let mut request = Request::new(cmd, p.clone());
     request.extensions = ba_ext::env_extensions_project().map(|p| p.display().to_string());
     let verified = match cmd {
@@ -111,6 +119,14 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                 info["pong"] = json!(true);
             }
             info["cycles_worker"] = worker_status();
+            info["protocol"] = json!(ba_protocol::PROTOCOL_VERSION);
+            info["stopping"] = json!(false);
+            let settings = document::settings(dir)?;
+            info["filepath"] = json!(settings["filepath"].as_str().unwrap_or(""));
+            info["dirty"] = json!(
+                settings["clean_revision"].as_u64().unwrap_or(0)
+                    != info["revision"].as_u64().unwrap_or(0)
+            );
             Ok(info)
         }
         "session.open" => document::open(dir, p),
@@ -133,12 +149,12 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                     }
                 }
             }
-            let blend = document::checkpoint(dir)?;
+            let blend = document::checkpoint(dir, false)?;
             ba_core::lint::lint(&blend, p)
         }
         "render.frame" | "render.sequence" | "bake" => {
             let binary = worker().ok_or_else(|| fallback("ba-cycles-worker is not installed"))?;
-            let blend = document::checkpoint(dir)?;
+            let blend = document::checkpoint(dir, cmd != "bake")?;
             if cmd == "bake" {
                 ba_core::lightmap::bake(&binary, &blend, p)
             } else {
@@ -206,8 +222,24 @@ fn handoff(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
         "--no-start prevents starting ba-daemon for this handoff"
     );
     let name = g.session_name();
-    let checkpoint = document::checkpoint(dir)?;
-    let state = document::selection(dir)?;
+    let checkpoint = document::checkpoint(dir, false)?;
+    let mut state = document::selection(dir)?;
+    // Use the original clean save only when it is byte-for-byte the
+    // checkpoint. Otherwise retain the private copy for the life of the
+    // transferred session; never overwrite an edited project file.
+    let source = state["settings"]["filepath"].as_str().map(Path::new);
+    let clean = state["settings"]["clean_revision"] == state["revision"];
+    let path = if let Some(original) = source
+        && clean
+        && original.is_file()
+        && ba_core::studio::equivalent(original, &checkpoint).unwrap_or(false)
+    {
+        original.to_owned()
+    } else {
+        let path = dir.join("handoff.blend");
+        checkpoint.persist(&path)?;
+        path
+    };
     let mut manager = session::Paths::resolve(g.runtime_dir.as_deref()).manager();
     ensure!(
         !reserved(g)?,
@@ -215,6 +247,13 @@ fn handoff(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
     );
     if name != ba_supervisor::DEFAULT_SESSION {
         manager.daemon = manager.daemon.env("BAKU_AUTO_SESSION", &name);
+    }
+    if cfg!(target_os = "macos")
+        && state["settings"]["filepath"].is_null()
+        && matches!(manager.config.cycles_device.as_str(), "AUTO" | "METAL")
+        && std::env::var("BAKU_GPU").as_deref() != Ok("0")
+    {
+        state["use_gpu"] = json!(true);
     }
     let outcome = manager.ensure_running_outcome(&name)?;
     ensure!(
@@ -227,10 +266,7 @@ fn handoff(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
             client.ping()?["protocol"] == ba_protocol::PROTOCOL_VERSION,
             "incompatible daemon protocol"
         );
-        client.call(
-            "session.open",
-            json!({"path":checkpoint.to_path_buf(),"run_scripts":false}),
-        )?;
+        client.call("session.open", json!({"path":path,"run_scripts":false}))?;
         let restored = client.call(
             "script.run",
             json!({"code":document::RESTORE_SELECTION,"params":state}),
@@ -246,7 +282,7 @@ fn handoff(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
         return Err(error);
     }
     warm::stop(dir);
-    fs::remove_file(dir.join("scene.bin"))?;
+    document::retire(dir)?;
     Ok(())
 }
 
@@ -293,7 +329,6 @@ fn route(
         return legacy("explicit daemon connection or invalid session name");
     }
     let dir = directory(g);
-    let scene = dir.join("scene.bin");
     if !dir.exists()
         && (g.no_start && !g.native || cmd == "session.shutdown" || cmd.starts_with("job."))
     {
@@ -306,6 +341,23 @@ fn route(
     }
     if g.request_key.is_some() && !matches!(cmd, "session.open" | "session.reset") {
         return legacy("--request-key only applies to session.open and session.reset");
+    }
+    if !active(&dir)
+        && !reserved(g)?
+        && !g.legacy_blender
+        && !status
+        && !g.native
+        && matches!(cmd, "session.ping" | "session.info")
+    {
+        return legacy("daemon metadata probe");
+    }
+    if status && !g.legacy_blender && !active(&dir) && !reserved(g)? {
+        let scratch = tempfile::tempdir()?;
+        let mut info = execute(scratch.path(), cmd, p)?;
+        info["session_id"] = json!(name);
+        crate::tasks_cmd::augment_status(g, &mut info).map_err(|e| anyhow::anyhow!(e.message))?;
+        output::print_json(&info, g.pretty);
+        return Ok(0);
     }
     let guard = match lock(&dir) {
         Ok(guard) => guard,
@@ -321,12 +373,13 @@ fn route(
     };
     let marker = dir.join("daemon.reason");
     let migrated = marker.try_exists()?;
-    let native = scene.try_exists()?;
+    let native = active(&dir);
     let owned = reserved(g)?;
     // A daemon stopped via the administrative CLI or MCP has no live,
     // parked, pending or recoverable record. Its reason belongs to the
     // previous generation, never to a new session reusing the same name.
     if migrated && !owned && !native {
+        document::close(&dir)?;
         fs::remove_file(&marker)?;
     }
     if owned && (migrated || !native) {
@@ -337,18 +390,40 @@ fn route(
         }
         let exit = legacy("session belongs to ba-daemon")?;
         if exit == 0 && migrated {
+            document::close(&dir)?;
             fs::remove_file(marker)?;
         }
         return Ok(exit);
+    }
+    if owned && native && cmd != "session.shutdown" {
+        anyhow::bail!(
+            "both a native document and a daemon own {name}; use a fixed socket for the daemon or close it before editing"
+        );
     }
     if migrated && native {
         anyhow::bail!("incomplete session handoff; refusing to replay an obsolete checkpoint");
     }
     if cmd.starts_with("job.")
-        || (cmd == "session.shutdown" && !scene.try_exists()?)
-        || (g.no_start && !g.native && !scene.try_exists()?)
+        || (cmd == "session.shutdown" && !native)
+        || (g.no_start && !g.native && !native)
     {
         return legacy("attach-only daemon command");
+    }
+    if !native
+        && logical::reserve_name(&session::runtime_root(g), &name).map_err(anyhow::Error::msg)?
+    {
+        return legacy("reserved generated session");
+    }
+    if !g.native_strict
+        && !g.legacy_blender
+        && cmd == "session.open"
+        && let Some(path) = p["path"].as_str()
+        && path.to_ascii_lowercase().ends_with(".blend")
+        && !Path::new(path).try_exists()?
+    {
+        let error = CliError::not_found(format!("Blend file not found: {path}"));
+        output::print_error(&error, g.pretty);
+        return Ok(error.exit);
     }
     let result = if g.legacy_blender {
         Err(fallback("legacy Blender explicitly selected"))
@@ -359,6 +434,9 @@ fn route(
     };
     match result {
         Ok(mut value) => {
+            if !status && cmd != "session.shutdown" {
+                metadata(&dir, cmd, &mut value)?;
+            }
             if matches!(cmd, "session.info" | "session.ping" | "session.shutdown") {
                 value["session_id"] = json!(name);
             }
@@ -382,6 +460,11 @@ fn route(
             }
             let reason = format!("{cmd}: {}", f.reason);
             eprintln!("ba: {reason}. Using ba-daemon.");
+            if native && g.no_start {
+                let error = CliError::connection(format!("{reason}; --no-start prevents handoff"));
+                output::print_error(&error, g.pretty);
+                return Ok(error.exit);
+            }
             if native {
                 handoff(g, &dir, &reason).context("could not transfer native session")?;
             }
@@ -408,6 +491,13 @@ pub fn dispatch(
     match route(g, cmd, p, status, daemon) {
         Ok(exit) => exit,
         Err(error) => {
+            if error.is::<ba_supervisor::SupervisorError>() {
+                let mapped = session::map_sup_err(
+                    error.downcast::<ba_supervisor::SupervisorError>().unwrap(),
+                );
+                output::print_error(&mapped, g.pretty);
+                return mapped.exit;
+            }
             let error = match error.downcast_ref::<FallbackRequired>() {
                 Some(f) => CliError::new("FallbackRequired", error.to_string())
                     .with_details(json!({"reason":f.reason})),
@@ -424,4 +514,130 @@ pub fn dispatch(
             error.exit
         }
     }
+}
+
+fn active(dir: &Path) -> bool {
+    ["scene.bin", "active", "renderer.json"]
+        .iter()
+        .any(|file| dir.join(file).is_file())
+}
+
+fn sessions(g: &Globals) -> Result<Vec<String>> {
+    let root = session::runtime_root(g).join("native");
+    if !root.try_exists()? {
+        return Ok(vec![]);
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && let Some(name) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("session-"))
+            && ba_supervisor::validate_session_id(name).is_ok()
+            && active(&entry.path())
+            && !entry.path().join("daemon.reason").exists()
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+pub fn list(g: &Globals, mut view: Value) -> Result<Value, CliError> {
+    if g.socket.is_none() {
+        for name in sessions(g).map_err(|e| CliError::internal(e.to_string()))? {
+            if let Some(names) = view["sessions"].as_array_mut() {
+                if names.iter().any(|n| n == &name) {
+                    continue;
+                }
+                names.push(json!(name));
+            }
+            if let Some(entries) = view["entries"].as_array_mut() {
+                entries.push(json!({"session":name,"state":"running","engine":"ba-core"}));
+            }
+        }
+    }
+    Ok(view)
+}
+
+pub fn admin(g: &Globals, operation: &str, name: &str, all: bool) -> Result<Vec<String>, CliError> {
+    if !matches!(operation, "stop" | "start" | "restart") {
+        return Ok(vec![]);
+    }
+    let names = if all {
+        sessions(g).map_err(|e| CliError::internal(e.to_string()))?
+    } else {
+        vec![name.to_owned()]
+    };
+    let mut closed = vec![];
+    for name in names {
+        if ba_supervisor::validate_session_id(&name).is_err() {
+            continue;
+        }
+        let mut selected = g.clone();
+        selected.session = Some(name.clone());
+        let dir = directory(&selected);
+        if !dir.exists() {
+            continue;
+        }
+        let _guard = lock(&dir).map_err(|e| CliError::connection(e.to_string()))?;
+        if !active(&dir) || dir.join("daemon.reason").exists() {
+            continue;
+        }
+        if operation != "stop" {
+            return Err(CliError::new(
+                "INVALID_STATE",
+                format!(
+                    "{name} has a native document; use --legacy-blender with the next command to transfer it first"
+                ),
+            ));
+        }
+        warm::stop(&dir);
+        document::close(&dir).map_err(|e| CliError::internal(e.to_string()))?;
+        closed.push(name);
+    }
+    Ok(closed)
+}
+
+// The process is one-shot, but command accounting belongs to the named
+// document. Keep volatile fields out of the stable `ba status` projection.
+fn metadata(dir: &Path, cmd: &str, value: &mut Value) -> Result<()> {
+    let path = dir.join("active");
+    let mut counts = if path.try_exists()? {
+        serde_json::from_slice::<Value>(&fs::read(&path)?)?
+    } else {
+        json!({})
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs_f64();
+    let started = counts["started"].as_f64().unwrap_or(now);
+    let last = counts["last"].as_f64().unwrap_or(now);
+    let n = counts["count"].as_u64().unwrap_or_default();
+    if matches!(cmd, "session.info" | "session.ping") {
+        value["uptime_s"] = json!((now - started).max(0.));
+        value["idle_seconds"] = json!((now - last).max(0.));
+        value["pid"] = json!(std::process::id());
+        value["blender_version"] = json!("");
+        value["gpu"] = json!({"enabled":worker().is_some() && std::env::var("BAKU_GPU").as_deref()!=Ok("0"),"authoring_enabled":false,"backend":"lazy","cycles_device":"CPU","worker_pid":null});
+        if cmd == "session.info" {
+            let commands = ba_spec::SpecRegistry::load_all().names();
+            value["registered_commands"] = json!(commands.len());
+            value["commands"] = json!(commands);
+            value["command_count"] = json!(n);
+            value["snapshots"] = json!([]);
+            value["snapshots_count"] = json!(0);
+            value["current_snapshot"] = Value::Null;
+            value["build"] = json!({"version":env!("BA_BUILD_VERSION"),"commit":env!("BA_BUILD_COMMIT"),"date":env!("BA_BUILD_DATE"),"lib":"","lib_patch":null});
+        }
+    }
+    counts["started"] = json!(started);
+    if cmd != "session.ping" {
+        counts["last"] = json!(now);
+        counts["count"] = json!(n + 1);
+    }
+    write_atomic(&path, &serde_json::to_vec(&counts)?)
 }

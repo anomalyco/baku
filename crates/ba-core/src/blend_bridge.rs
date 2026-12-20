@@ -706,6 +706,7 @@ pub fn studio_bytes(
         ("width", "r.xsch"),
         ("height", "r.ysch"),
         ("fps", "r.frs_sec"),
+        ("samples", "eevee.taa_render_samples"),
     ] {
         let Some(number) = settings[key].as_u64() else {
             continue;
@@ -766,6 +767,6 @@ pub fn studio_settings(path: &Path) -> Result<serde_json::Value> {
         .map(|o| o.name)
         .collect();
     Ok(
-        serde_json::json!({"placeholders":placeholders,"width":sc.int("r.xsch"),"height":sc.int("r.ysch"),"fps":sc.int("r.frs_sec")}),
+        serde_json::json!({"placeholders":placeholders,"width":sc.int("r.xsch"),"height":sc.int("r.ysch"),"fps":sc.int("r.frs_sec"),"samples":sc.int("eevee.taa_render_samples")}),
     )
 }

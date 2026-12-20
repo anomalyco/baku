@@ -8,7 +8,8 @@ use ba_protocol::{read_frame, transport, write_frame};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -40,7 +41,10 @@ fn connect(dir: &Path, binary: Option<&Path>) -> Option<transport::Stream> {
         serde_json::from_slice(&fs::read(dir.join("renderer.json")).ok()?).ok()?;
     let mut stream = transport::connect(&saved.socket).ok()?;
     if binary != Some(saved.binary.as_path()) || saved.build != crate::output::cli_build() {
-        let _ = write_frame(&mut stream, &None::<Job>);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        if write_frame(&mut stream, &None::<Job>).is_ok() {
+            let _ = stream.read_exact(&mut [0; 1]);
+        }
         return None;
     }
     Some(stream)
@@ -62,12 +66,38 @@ fn start(dir: &Path, binary: &Path) -> Result<transport::Stream> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        spawn.process_group(0);
+        // SAFETY: setsid is async-signal-safe and this runs before exec.
+        unsafe {
+            spawn.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     #[cfg(windows)]
     {
+        use std::os::windows::io::AsRawHandle;
         use std::os::windows::process::CommandExt;
-        spawn.creation_flags(0x08000000);
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+        for handle in [
+            io::stdin().as_raw_handle(),
+            io::stdout().as_raw_handle(),
+            io::stderr().as_raw_handle(),
+        ] {
+            // SAFETY: borrowed handles; prevent inheriting the CLI caller's
+            // original capture pipes into the long-lived child.
+            unsafe {
+                if GetFileType(handle) == FILE_TYPE_PIPE
+                    && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+                {
+                    return Err(io::Error::last_os_error().into());
+                }
+            }
+        }
+        spawn.creation_flags(0x08000200);
     }
     let mut child = spawn.spawn()?;
     let mut ready = child.stdout.take().context("renderer readiness pipe")?;
@@ -128,10 +158,19 @@ pub(crate) fn serve(binary: &Path) -> Result<()> {
     write_frame(&mut io::stdout().lock(), &endpoint)?;
     let mut renderer = frame::Renderer::default();
     let mut last = Instant::now();
-    while last.elapsed() < Duration::from_secs(60) {
+    let mut draining = false;
+    loop {
+        if !draining && last.elapsed() >= Duration::from_secs(60) {
+            // Stop accepting new work first, then drain already connected clients.
+            let _ = transport::remove_endpoint(&endpoint.socket);
+            draining = true;
+        }
         let (mut stream, _) = match listener.accept() {
             Ok(pair) => pair,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if draining {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(15));
                 continue;
             }
@@ -139,8 +178,14 @@ pub(crate) fn serve(binary: &Path) -> Result<()> {
         };
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let Some(Some(job)) = read_frame::<_, Option<Job>>(&mut stream)? else {
-            break;
+        let job = match read_frame::<_, Option<Job>>(&mut stream) {
+            Ok(Some(Some(job))) => job,
+            Ok(Some(None)) => {
+                drop(renderer);
+                let _ = std::io::Write::write_all(&mut stream, &[1]);
+                return Ok(());
+            }
+            Ok(None) | Err(_) => continue,
         };
         let reply = match renderer.run(binary, &job.blend, &job.command, &job.params) {
             Ok(v) => Reply::Completed(v),
@@ -149,7 +194,7 @@ pub(crate) fn serve(binary: &Path) -> Result<()> {
                 None => Reply::Failed(format!("{e:#}")),
             },
         };
-        write_frame(&mut stream, &reply)?;
+        let _ = write_frame(&mut stream, &reply);
         last = Instant::now();
     }
     Ok(())

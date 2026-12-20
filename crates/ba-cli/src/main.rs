@@ -256,6 +256,23 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     // Normalize the same unambiguous scalar strings as the daemon. Keep
     // deprecated keys intact for the daemon's existing warning path.
     ba_spec::coerce_params(&mut params, &spec.params_schema);
+    if matches!(
+        command,
+        "bake"
+            | "session.open"
+            | "session.save"
+            | "export.glb"
+            | "render.frame"
+            | "render.sequence"
+    ) {
+        for key in ["path", "out_dir"] {
+            if let Some(path) = params[key].as_str()
+                && path.starts_with('~')
+            {
+                params[key] = serde_json::json!(ba_protocol::platform::expand_home(path));
+            }
+        }
+    }
     if command == "bake"
         && let Some(path) = params["path"].as_str()
         && let Ok(path) = std::path::absolute(path)
@@ -280,12 +297,24 @@ fn daemon_command(
     spec: &ba_spec::CommandSpec,
     status: bool,
 ) -> i32 {
+    let annotate = |value: &mut Value| -> Result<(), CliError> {
+        if status {
+            let owner = session::resolve_for_call(globals, session::Start::Disabled)?;
+            native::daemon_status(globals, value, &owner)
+                .map_err(|e| CliError::connection(e.to_string()))?;
+        }
+        Ok(())
+    };
     let image_paths = image::CallerPaths::resolve(command, &mut params);
     ba_ext::Policy::forward(command, &mut params);
     // One keyed creation, or a command on a session still pending its reset, goes through the
     // shared logical path; every other call keeps the CLI's direct daemon flow.
     match session::logical_dispatch(globals, command, &params) {
         Ok(Some(mut value)) => {
+            if let Err(e) = annotate(&mut value) {
+                out::print_error(&e, globals.pretty);
+                return e.exit;
+            }
             if let Some(paths) = &image_paths {
                 paths.restore(&mut value);
             }
@@ -382,6 +411,10 @@ fn daemon_command(
             .and_then(|_| session::call_logical(globals, name, command, &params, None));
         return match retried {
             Ok(mut value) => {
+                if let Err(e) = annotate(&mut value) {
+                    out::print_error(&e, globals.pretty);
+                    return e.exit;
+                }
                 if restarted && let Some(obj) = value.as_object_mut() {
                     obj.insert("_restarted_stale_daemon".into(), Value::Bool(true));
                 }
@@ -562,7 +595,7 @@ fn run_session_list(globals: &Globals, args: &[String]) -> i32 {
             }
         }
     }
-    match session::list_logical(globals) {
+    match session::list_logical(globals).and_then(|v| native::list(globals, v)) {
         Ok(value) => {
             out::print_json(&value, pretty);
             0
@@ -672,6 +705,13 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
         }
     }
 
+    let local = match native::admin(globals, &operation, &name, all) {
+        Ok(local) => local,
+        Err(e) => {
+            out::print_error(&e, globals.pretty);
+            return e.exit;
+        }
+    };
     let result: Result<Value, CliError> = match operation.as_str() {
         "list" => Ok(session::list_sessions(&paths)),
         "start" => session::ensure_session(&paths, &name, session::Start::Auto)
@@ -691,7 +731,20 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
         ),
     };
     match result {
-        Ok(value) => {
+        Ok(mut value) => {
+            if !local.is_empty() {
+                if all {
+                    value["stopped_count"] = serde_json::json!(
+                        value["stopped_count"].as_u64().unwrap_or(0) + local.len() as u64
+                    );
+                    if let Some(sessions) = value["sessions"].as_array_mut() {
+                        sessions.extend(local.into_iter().map(|id|serde_json::json!({"session_id":id,"stopped":true,"engine":"ba-core"})));
+                    }
+                } else {
+                    value =
+                        serde_json::json!({"session_id":name,"stopped":true,"engine":"ba-core"});
+                }
+            }
             out::print_json(&value, globals.pretty);
             0
         }

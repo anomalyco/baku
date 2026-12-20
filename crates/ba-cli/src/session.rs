@@ -235,7 +235,7 @@ pub fn park_stale(session: &Session) -> bool {
         .is_ok_and(|r| r.ok && r.result.is_some_and(|v| v["parked"] == true))
 }
 
-fn map_sup_err(err: SupervisorError) -> CliError {
+pub(crate) fn map_sup_err(err: SupervisorError) -> CliError {
     let hint = err.hint();
     match err {
         SupervisorError::InvalidSessionId { session_id } => {
