@@ -161,7 +161,8 @@ void add_aov_passes(Scene &scene, const AovPlan &plan)
   }
 }
 
-AovDriver::AovDriver(const AovPlan &plan, size_t pixel_count) : pixel_count_(pixel_count)
+AovDriver::AovDriver(const AovPlan &plan, size_t pixel_count, bool holdout)
+    : pixel_count_(pixel_count), holdout_(holdout)
 {
   needs_combined_ = plan.has(AovKind::Beauty) || plan.has(AovKind::Alpha) ||
                     plan.has(AovKind::Transmittance) || plan.has(AovKind::Holdout);
@@ -216,8 +217,13 @@ void AovDriver::write_render_tile(const Tile &tile)
           output.pixels[i] = bound(combined_[i * 4 + 3], 0.0f, 1.0f);
         }
         break;
-      case AovKind::Transmittance:
       case AovKind::Holdout:
+        // Empty sky on transparent film is not a held-out object. The
+        // zero-initialized plane stays empty unless an instance was marked.
+        if (!holdout_)
+          break;
+        [[fallthrough]];
+      case AovKind::Transmittance:
         for (size_t i = 0; i < pixel_count_; ++i) {
           output.pixels[i] = bound(1.0f - combined_[i * 4 + 3], 0.0f, 1.0f);
         }

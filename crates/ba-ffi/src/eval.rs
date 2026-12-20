@@ -27,7 +27,7 @@
 //!   object. Linked libraries, external overrides and multi-armature stacks
 //!   are outside this path. `ba_anim::rig` documents the supported rig,
 //!   shape-key, driver, NLA and IK subsets.
-//! - Only vertex positions are copied back from evaluated skins. The scene
+//! - Local vertices and evaluated world transforms are copied back from skins. The scene
 //!   mesh must have the same vertex count/order as its source skin; scene
 //!   topology, edges, UVs and material slots are preserved. Meshes without a
 //!   matching name in the scene are skipped, and at least one scene mesh must
@@ -504,9 +504,9 @@ pub fn animate(scene: &mut Scene, source: &[u8], armature: &str, frame: f32) -> 
 
     let engine = Engine::auto();
     let mut player = AnimatedRig::prepare(&engine, rig)?;
-    let (_, evaluated) = player.evaluate(frame)?;
+    let (pose, evaluated) = player.evaluate(frame)?;
     ensure!(
-        evaluated.len() == targets.len(),
+        evaluated.len() == targets.len() && pose.skins.len() == targets.len(),
         "evaluated skin count mismatch"
     );
     let mut updates = Vec::with_capacity(evaluated.len());
@@ -521,12 +521,17 @@ pub fn animate(scene: &mut Scene, source: &[u8], armature: &str, frame: f32) -> 
             ensure!(point.is_finite(), "non-finite evaluated vertex");
             positions.push([point.x, point.y, point.z]);
         }
-        updates.push((targets[skin_index].clone(), positions));
+        // Skin vertices are returned in animated mesh-local space. The rig
+        // supplies mesh-to-armature and armature-to-world for this sample.
+        let transform =
+            crate::scene::transform_from_mat4(pose.world * pose.skins[skin_index].to_armature)?;
+        updates.push((targets[skin_index].clone(), positions, transform));
     }
     engine.wait()?;
 
-    for (target_meshes, positions) in updates {
+    for (target_meshes, positions, transform) in updates {
         for index in target_meshes {
+            scene.meshes[index].transform.clone_from(&transform);
             scene.meshes[index]
                 .geometry
                 .positions

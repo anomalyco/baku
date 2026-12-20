@@ -4,6 +4,7 @@
 #include "external.h"
 
 #include "device/device.h"
+#include "scene/background.h"
 #include "scene/film.h"
 #include "scene/integrator.h"
 #include "scene/object.h"
@@ -198,9 +199,14 @@ int run(int argc, char **argv)
     return 0;
   }
   std::map<std::string, std::string> options;
-  bool validate = false, denoise = false;
+  bool validate = false, denoise = false, transparent_film = false;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
+    if (arg == "--transparent-film") {
+      require(!transparent_film, "duplicate --transparent-film");
+      transparent_film = true;
+      continue;
+    }
     if (arg == "--oidn") {
       denoise = true;
       continue;
@@ -256,6 +262,8 @@ int run(int argc, char **argv)
   }
 
   const bool holdout = options.contains("--holdout-object");
+  require(!transparent_film || (aov_mode && !holdout),
+          "--transparent-film requires --aovs and cannot isolate a holdout object");
   require(!holdout || aovs.has(AovKind::Holdout),
           "--holdout-object requires the holdout AOV");
 
@@ -294,8 +302,12 @@ int run(int argc, char **argv)
   if (validate)
     return 0;
 
+  if (transparent_film) {
+    session.scene->background->set_transparent(true);
+    session.scene->background->tag_update(session.scene.get());
+  }
   // With the worker's opaque world, Cycles accumulates holdout coverage
-  // in Combined transparency. A mesh ID selects one instance, not its
+  // in Combined transparency. An entity ID selects one instance, not its
   // shared geometry, so other copies remain visible.
   if (holdout)
     sync.target(options.at("--holdout-object")).node->set_use_holdout(true);
@@ -321,7 +333,7 @@ int run(int argc, char **argv)
   AovDriver *aov_result = nullptr;
   Combined *combined_result = nullptr;
   if (aov_mode) {
-    auto driver = std::make_unique<AovDriver>(aovs, size_t(settings.width) * settings.height);
+    auto driver = std::make_unique<AovDriver>(aovs, size_t(settings.width) * settings.height, holdout);
     aov_result = driver.get();
     session.set_output_driver(std::move(driver));
   } else {

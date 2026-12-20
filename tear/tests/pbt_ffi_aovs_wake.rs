@@ -489,6 +489,34 @@ mod cycles {
                 .status()
                 .unwrap();
             assert!(status.success());
+            let foreground = root.path().join("foreground.exr");
+            let status = std::process::Command::new(arg("BA_CYCLES_WORKER"))
+                .arg("--scene")
+                .arg(&scene)
+                .arg("--arena")
+                .arg(scene.with_extension("bin"))
+                .arg("--out-exr")
+                .arg(&foreground)
+                .args([
+                    "--device",
+                    device,
+                    "--transparent-film",
+                    "--aovs",
+                    "beauty,alpha,transmittance,holdout",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let film = read(&foreground);
+            let coverage = &film.channels["alpha"];
+            assert!(coverage.iter().any(|&x| x > 0.99) && coverage.iter().any(|&x| x < 0.01));
+            assert!(film.channels["holdout"].iter().all(|&v| v == 0.));
+            assert!(
+                coverage
+                    .iter()
+                    .zip(&film.channels["transmittance"])
+                    .all(|(a, t)| (1. - a - t).abs() < 1e-6)
+            );
             let pixels = read(&out);
             let holdout = &pixels.channels["holdout"];
             if let Some(dir) = env::var_os("BA_HOLDOUT_DEV77") {

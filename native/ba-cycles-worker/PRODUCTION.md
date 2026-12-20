@@ -56,6 +56,13 @@ float32 with named channels in a layer-per-pass convention:
 | `transmittance` | `transmittance` | Scalar 0..1, `1 - alpha` (native accumulated transparency) |
 | `holdout` | `holdout` | Scalar 0..1, `1 - alpha` (holdout coverage against the opaque world) |
 
+The default film is opaque, matching the ordinary worker and the reference
+render. Add `--transparent-film` to an AOV render for foreground coverage:
+empty sky has alpha 0 and transmittance 1, and the beauty pass has transparent
+background. Without a holdout object, `holdout` stays zero even on empty sky.
+The two options are mutually exclusive: Combined transparency alone cannot
+disambiguate an object matte from transparent sky.
+
 Use `--holdout-object ID` with `--aovs beauty,alpha,holdout` to mark an
 instance as a Cycles holdout. ID is the lowercase hex entity ID (as in
 `--bake-object`). The worker uses an opaque world, so holdout holes are

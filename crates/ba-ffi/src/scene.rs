@@ -79,8 +79,8 @@ pub fn import(bytes: &[u8]) -> Result<Scene> {
         .find(|world| world.old == active_world)
         .or_else(|| worlds.first())
     {
-        ensure_finite3(world.color, "world color")?;
-        scene.world_color = world.color;
+        scene.world_color = world_radiance(&blend, world)?;
+        ensure_finite3(scene.world_color, "world radiance")?;
     }
 
     let meshes: HashMap<u64, BlendMesh> = blend
@@ -229,6 +229,53 @@ pub fn import(bytes: &[u8]) -> Result<Scene> {
         .with_context(|| format!("mesh {index}"))?;
     }
     Ok(scene)
+}
+
+// For node worlds, the viewport swatch is not the rendered background.
+// The writer has a constant unit-strength background: fold strength into RGB.
+fn world_radiance(blend: &Blend<'_>, world: &ba_blend::scene::World) -> Result<[f32; 3]> {
+    let Some(tree) = blend.get(world.old).and_then(|w| w.follow("nodetree")) else {
+        return Ok(world.color);
+    };
+    ensure!(tree.ty() == "bNodeTree", "invalid World node tree");
+    let tree = ba_blend::material::NodeTree::from_value(tree);
+    let output = tree
+        .nodes_of("ShaderNodeOutputWorld")
+        .max_by_key(|n| n.flag & 0x40)
+        .context("missing World output")?;
+    let mut outputs = tree
+        .links
+        .iter()
+        .filter(|l| !l.muted && l.to_node == output.old);
+    let surface = outputs.next().context("missing World surface")?;
+    ensure!(
+        surface.to_socket_name == "Surface" && outputs.next().is_none(),
+        "unsupported World output links"
+    );
+    let background = tree
+        .nodes_of("ShaderNodeBackground")
+        .find(|node| node.old == surface.from_node)
+        .context("only a constant World background is supported")?;
+    ensure!(
+        !tree
+            .links
+            .iter()
+            .any(|l| !l.muted && l.to_node == background.old),
+        "linked World background input"
+    );
+    let [r, g, b, _] = background
+        .input("Color")
+        .context("missing World color")?
+        .color();
+    let strength = background
+        .input("Strength")
+        .context("missing World strength")?
+        .float();
+    ensure!(
+        strength.is_finite() && strength >= 0.,
+        "invalid World strength"
+    );
+    Ok([r * strength, g * strength, b * strength])
 }
 
 fn import_geometry(
@@ -553,7 +600,7 @@ fn transform_from_blend_matrix(matrix: [[f32; 4]; 4]) -> Result<Transform> {
     transform_from_mat4(mat4_from_blend(matrix))
 }
 
-fn transform_from_mat4(matrix: Mat4) -> Result<Transform> {
+pub(crate) fn transform_from_mat4(matrix: Mat4) -> Result<Transform> {
     let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
     ensure!(
         scale.is_finite() && rotation.is_finite() && translation.is_finite(),
@@ -685,6 +732,19 @@ fn export_geometry(geometry: &Geometry, material_ids: &[[u8; 16]], what: &str) -
     validate_geometry(geometry, material_ids.len(), what)?;
     let has_uvs = !geometry.uvs.is_empty();
     let face_count = geometry.face_offsets.len().saturating_sub(1);
+    ensure!(
+        face_count > 0 && !geometry.positions.is_empty(),
+        "{what}: worker requires triangle geometry"
+    );
+    ensure!(
+        geometry
+            .positions
+            .iter()
+            .flatten()
+            .chain(geometry.uvs.iter().flatten())
+            .all(|v| v.abs() <= 1e10),
+        "{what}: coordinate exceeds worker bounds"
+    );
     let mut indices = Vec::with_capacity(geometry.corner_verts.len());
     let mut uvs = if has_uvs {
         Vec::with_capacity(geometry.corner_verts.len())
@@ -757,7 +817,7 @@ fn material_graph(shader: &Shader) -> Result<MaterialGraph> {
         .get_mut(&1)
         .context("missing Principled node")?
         .params;
-    params.insert("alpha", Value::F32(shader.base_color[3]));
+    // Base Color is RGB. The distinct Alpha input was checked during import.
     params.insert("metallic", Value::F32(shader.metallic));
     params.insert("roughness", Value::F32(shader.roughness));
     if shader.bump_strength == 0.0 {
@@ -832,6 +892,10 @@ fn affine_from_transform(transform: &Transform, what: &str) -> Result<[f32; 12]>
         "{what}: singular transform cannot be represented in BSG1"
     );
     let columns = matrix.to_cols_array();
+    ensure!(
+        columns.iter().all(|v| v.abs() <= 1e10),
+        "{what}: transform exceeds worker bounds"
+    );
     Ok([
         columns[0],
         columns[4],
@@ -1015,9 +1079,17 @@ fn build_graph(
         },
     );
 
+    let mut mesh_budget = 32_000_000usize;
     for (index, object) in scene.meshes.iter().enumerate() {
         let what = format!("mesh '{}'", object.name);
-        let geometry = export_geometry(&object.geometry, &material_ids, &what)?;
+        let input = &object.geometry;
+        let faces = input.face_offsets.len().saturating_sub(1);
+        let triangles = input.corner_verts.len().saturating_sub(faces * 2);
+        mesh_budget = mesh_budget
+            .checked_sub(input.positions.len())
+            .and_then(|n| n.checked_sub(triangles))
+            .context("worker geometry budget exceeded")?;
+        let geometry = export_geometry(input, &material_ids, &what)?;
         let mesh_id = id(4, index);
         graph.meshes.insert(mesh_id, geometry);
         let entity_id = id(3, index);
@@ -1465,6 +1537,15 @@ mod tests {
         assert!(export(&scene, 0, 240, 16).is_err());
         assert!(export(&scene, 320, 240, 0).is_err());
 
+        let mut invalid = scene.clone();
+        invalid.meshes[0].geometry = Geometry::default();
+        assert!(export(&invalid, 64, 64, 4).is_err());
+        invalid = scene.clone();
+        invalid.meshes[0].geometry.positions[0][0] = 1e11;
+        assert!(export(&invalid, 64, 64, 4).is_err());
+        invalid = scene.clone();
+        invalid.meshes[0].transform.location[0] = 1e11;
+        assert!(export(&invalid, 64, 64, 4).is_err());
         let mut singular = scene.clone();
         singular.meshes[0].transform.scale = [1.0, 0.0, 1.0];
         assert!(export(&singular, 320, 240, 16).is_err());
@@ -1480,6 +1561,22 @@ mod tests {
         let mut bad_face = scene.clone();
         bad_face.meshes[0].geometry.face_offsets = vec![0, 2, 6];
         assert!(export(&bad_face, 320, 240, 16).is_err());
+    }
+
+    #[test]
+    fn render_sockets_override_viewport_and_base_color_alpha() -> Result<()> {
+        let mut scene = sample_scene();
+        scene.materials[0].base_color[3] = 0.;
+        let graph = material_graph(&scene.materials[0])?;
+        assert!(matches!(graph.nodes[&1].params["alpha"], Value::F32(1.)));
+        let data = scene.encode(Compression::Raw)?;
+        let mut file = Blend::parse(&data)?;
+        let world = file.ids("WO").next().unwrap();
+        let (id, offset) = (world.old(), world.field("horr").unwrap().offset());
+        file.data_mut(id).unwrap()[offset..offset + 4].copy_from_slice(&0.9f32.to_le_bytes());
+        let reopened = import(file.as_bytes())?;
+        assert!(approx3(reopened.world_color, scene.world_color));
+        Ok(())
     }
 
     #[test]
