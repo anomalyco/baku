@@ -480,7 +480,7 @@ impl Draft {
     fn output(&mut self, cmd: &str, p: &Value) -> Result<Value> {
         only(p, &["path", "overwrite"])?;
         let raw = Path::new(p["path"].as_str().context("path required")?);
-        let path = if let Some(root) = &self.root {
+        let path = if let Some(root) = self.output_root.as_ref().or(self.root.as_ref()) {
             let target = root.join(raw);
             let parent = target.parent().context("invalid output")?.canonicalize()?;
             ensure!(parent.starts_with(root), "output escapes script root");
@@ -500,12 +500,25 @@ impl Draft {
             "duplicate or excessive outputs"
         );
         let evaluated = crate::studio::evaluated(&self.doc)?;
-        let data = if blend {
-            export::blend(&evaluated)?
+        let (data, result) = if blend {
+            let data = export::blend(&evaluated)?;
+            let triangles: usize = evaluated
+                .meshes
+                .iter()
+                .map(|m| m.geometry.indices.len())
+                .sum();
+            let result = json!({
+                "path": path,
+                "bytes": data.len(),
+                "objects": evaluated.meshes.len(),
+                "triangles": triangles,
+            });
+            (data, result)
         } else {
-            export::glb(&evaluated)?
+            let data = export::glb(&evaluated)?;
+            let result = export::glb_stats(&evaluated, &path, data.len())?;
+            (data, result)
         };
-        let result = json!({"path":path,"bytes":data.len(),"objects":self.doc.meshes.len(),"triangles":self.doc.meshes.iter().map(|m|m.geometry.indices.len()).sum::<usize>()});
         self.writes.push((path, data, p["overwrite"] != false));
         Ok(result)
     }

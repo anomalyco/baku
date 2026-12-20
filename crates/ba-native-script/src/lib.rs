@@ -178,9 +178,14 @@ impl Default for Light {
 #[derive(Default)]
 struct Draft {
     root: Option<PathBuf>,
+    output_root: Option<PathBuf>,
     doc: Document,
     dirty: bool,
     writes: Vec<(PathBuf, Vec<u8>, bool)>,
+}
+
+pub fn lower_imports(source: &str) -> Result<String> {
+    imports::lower(source)
 }
 
 fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
@@ -195,6 +200,16 @@ fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
 /// The authoring sidecar preserves names and Euler angles across invocations;
 /// the evaluated snapshot is rebuilt because core mesh directories are immutable.
 pub fn execute(directory: &Path, command: &str, params: &Value) -> Result<Value> {
+    execute_staged(directory, None, command, params)
+}
+
+pub fn execute_staged(
+    directory: &Path,
+    output_root: Option<&Path>,
+    command: &str,
+    params: &Value,
+) -> Result<Value> {
+    let output_root = output_root.map(fs::canonicalize).transpose()?;
     fs::create_dir_all(directory)?;
     let lock = File::options()
         .read(true)
@@ -224,6 +239,7 @@ pub fn execute(directory: &Path, command: &str, params: &Value) -> Result<Value>
         Err(e) => return Err(e.into()),
     };
     let mut draft = Draft {
+        output_root,
         doc,
         ..Default::default()
     };

@@ -622,6 +622,7 @@ dependencies = [
  "anyhow",
  "ba-blend",
  "ba-core",
+ "ba-geonodes-gpu",
  "ba-scene-graph",
  "glam",
  "manifold-rust",

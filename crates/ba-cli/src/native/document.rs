@@ -176,7 +176,11 @@ pub(super) fn selection(dir: &Path) -> Result<Value> {
         "script.run",
         &json!({"code":r#"
         return {active:C.active_object?.name ?? null,
-                placeholders:["Camera","Light"].filter(name=>!D.objects.get(name))};
+                camera:C.scene.camera?.name ?? null,
+                engine:C.scene.render.engine,
+                cycles:{samples:C.scene.cycles.samples,device:C.scene.cycles.device,
+                        use_denoising:C.scene.cycles.use_denoising,max_bounces:C.scene.cycles.max_bounces},
+                placeholders:[["Camera","CAMERA"],["Light","LIGHT"]].filter(([,t])=>!Array.from(C.scene.objects).some(o=>o.type===t)).map(([n])=>n)};
     "#}),
     )?;
     let mut state = info["result"].clone();
@@ -192,6 +196,14 @@ pub(super) fn selection(dir: &Path) -> Result<Value> {
 pub(super) const RESTORE_SELECTION: &str = r#"
 for (const name of params.placeholders)
     D.objects.remove(D.objects.get(name),{do_unlink:true});
+if(params.engine) C.scene.render.engine=params.engine;
+if(params.cycles){
+    C.scene.cycles.samples=params.cycles.samples;
+    C.scene.cycles.device=params.cycles.device;
+    C.scene.cycles.use_denoising=params.cycles.use_denoising;
+    C.scene.cycles.max_bounces=params.cycles.max_bounces;
+}
+if(params.camera!==undefined) C.scene.camera=params.camera===null ? null : D.objects.get(params.camera);
 const target=params.active===null ? null : D.objects.get(params.active);
 if(params.active!==null && !target) throw new Error("missing active object");
 C.view_layer.objects.active=target;

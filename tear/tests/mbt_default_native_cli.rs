@@ -59,7 +59,7 @@ fn zero_flag_lifecycle_and_abort() {
             .args([
                 "script",
                 "--code",
-                "ba.mesh.cube(); return C.view_layer.objects.active.name;",
+                "ba.mesh.cube(); return C.view_layer.name;",
             ])
             .output()
             .unwrap();
@@ -143,7 +143,7 @@ fn transparent_handoff_keeps_transforms_and_active_object() {
     let data = call(&[
         "script",
         "--code",
-        r#"return {active:C.view_layer.objects.active.name,objects:Array.from(D.objects,o=>[o.name,Array.from(o.location),Array.from(o.scale)])};"#,
+        r#"void C.view_layer.name; return {active:C.view_layer.objects.active.name,objects:Array.from(D.objects,o=>[o.name,Array.from(o.location),Array.from(o.scale)])};"#,
     ]);
     let status = call(&["status"]);
     let sticky = call(&["script", "--code", "return D.objects.get('Two').name;"]);

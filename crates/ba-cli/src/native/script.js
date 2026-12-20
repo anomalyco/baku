@@ -12,7 +12,7 @@ return await (async (run, api) => {
         if (typeof path !== "string") throw new Error("path required");
         const result = save({...rest, path:outputs.length+"."+kind});
         const placeholders = kind==="blend" ?
-            ["Camera","Light"].filter(n=>!D.objects.get(n)) : [];
+            [["Camera","CAMERA"],["Light","LIGHT"]].filter(([,t])=>!Array.from(C.scene.objects).some(o=>o.type===t)).map(([n])=>n) : [];
         outputs.push({path,kind,overwrite:overwrite!==false,placeholders,resets});
         result.path = path;
         return result;

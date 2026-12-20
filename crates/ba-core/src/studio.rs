@@ -61,8 +61,12 @@ pub fn import(path: &Path) -> Result<Value> {
             ObjectType::Mesh => {
                 let m = meshes.get(&object.data).context("missing mesh")?;
                 ensure!(
-                    m.face_offsets.windows(2).all(|w| w[1] - w[0] == 3),
-                    "non-triangle faces"
+                    m.face_offsets.windows(2).all(|w| {
+                        w[0] >= 0
+                            && w[1] >= w[0].saturating_add(3)
+                            && (w[1] as usize) <= m.corner_verts.len()
+                    }),
+                    "degenerate polygon"
                 );
                 let has_binding = blend
                     .get(m.old)
@@ -75,7 +79,16 @@ pub fn import(path: &Path) -> Result<Value> {
                     .filter(|_| has_binding)
                     .and_then(|i| object.material_slots.get(*i as usize))
                     .map(|s| &s.name);
-                item["mesh"] = json!({"name":object.name,"positions":m.positions,"indices":m.corner_verts,"material":material});
+                if m.face_offsets.windows(2).all(|w| w[1] - w[0] == 3) {
+                    item["mesh"] = json!({"name":object.name,"positions":m.positions,"indices":m.corner_verts,"material":material});
+                } else {
+                    let faces: Vec<&[i32]> = m
+                        .face_offsets
+                        .windows(2)
+                        .map(|w| &m.corner_verts[w[0] as usize..w[1] as usize])
+                        .collect();
+                    item["mesh"] = json!({"name":object.name,"positions":m.positions,"faces":faces,"material":material});
+                }
             }
             ObjectType::Light => {
                 let lamp = blend

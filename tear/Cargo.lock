@@ -145,6 +145,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "ba-anim"
+version = "0.7.5"
+dependencies = [
+ "anyhow",
+ "ba-blend",
+ "glam",
+ "image",
+]
+
+[[package]]
 name = "ba-bake-gpu"
 version = "0.7.5"
 dependencies = [
@@ -165,28 +175,40 @@ name = "ba-bl-ops"
 version = "0.7.5"
 
 [[package]]
+name = "ba-blend"
+version = "0.7.5"
+dependencies = [
+ "flate2",
+ "ruzstd 0.9.1",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ba-cli"
 version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-cloth-gpu",
+ "ba-core",
  "ba-edit",
  "ba-ext",
  "ba-fluid-gpu",
  "ba-imaging",
  "ba-mcp",
+ "ba-native-script",
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
  "ba-ui-rpc",
  "base64 0.22.1",
  "ed25519-dalek",
+ "image",
  "junction",
  "libc",
  "log",
  "lzma-rust2",
  "rpassword",
- "ruzstd",
+ "ruzstd 0.8.1",
  "semver",
  "serde",
  "serde_json",
@@ -257,6 +279,30 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "ufbx-write",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ba-core"
+version = "0.7.5"
+dependencies = [
+ "anyhow",
+ "ba-blend",
+ "ba-geonodes-gpu",
+ "ba-protocol",
+ "ba-scene-graph",
+ "ba-ui-rpc",
+ "blake3",
+ "getrandom 0.4.4",
+ "glam",
+ "image",
+ "memmap2",
+ "rustix",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
  "windows-sys 0.61.2",
 ]
 
@@ -400,11 +446,13 @@ dependencies = [
  "blake3",
  "block2",
  "bytemuck",
+ "exr",
  "glam",
  "half",
  "libc",
  "objc2",
  "objc2-metal",
+ "png",
  "pollster",
  "serde",
  "serde_json",
@@ -438,6 +486,20 @@ dependencies = [
  "libc",
  "psychoscript",
  "psychoscript-std",
+]
+
+[[package]]
+name = "ba-geonodes-gpu"
+version = "0.7.5"
+dependencies = [
+ "anyhow",
+ "ba-anim",
+ "ba-blend",
+ "ba-fluid-gpu",
+ "bytemuck",
+ "glam",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]
@@ -480,6 +542,28 @@ dependencies = [
  "base64 0.22.1",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ba-native-script"
+version = "0.7.5"
+dependencies = [
+ "anyhow",
+ "ba-blend",
+ "ba-core",
+ "ba-geonodes-gpu",
+ "ba-scene-graph",
+ "glam",
+ "manifold-rust",
+ "oxc_allocator",
+ "oxc_parser",
+ "oxc_span",
+ "postcard",
+ "psychoscript",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -535,6 +619,20 @@ dependencies = [
  "bytemuck",
  "glam",
  "wgpu",
+]
+
+[[package]]
+name = "ba-scene-graph"
+version = "0.7.5"
+dependencies = [
+ "arc-swap",
+ "blake3",
+ "im",
+ "libc",
+ "memmap2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -727,6 +825,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "bitmaps"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "031043d04099746d8db04daf1fa424b2bc8bd69d92b25962dcde24da39ab64a2"
+dependencies = [
+ "typenum",
+]
+
+[[package]]
 name = "blake3"
 version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -874,7 +981,7 @@ checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
- "rand_core",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -1110,7 +1217,7 @@ checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "getrandom 0.4.4",
  "hybrid-array",
- "rand_core",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -1142,7 +1249,7 @@ dependencies = [
  "curve25519-dalek-derive",
  "digest 0.11.3",
  "fiat-crypto",
- "rand_core",
+ "rand_core 0.10.1",
  "rustc_version",
  "serde",
  "subtle",
@@ -1402,7 +1509,7 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "rand_core",
+ "rand_core 0.10.1",
  "serde",
  "sha2 0.11.3",
  "signature",
@@ -1761,7 +1868,7 @@ dependencies = [
  "js-sys",
  "libc",
  "r-efi",
- "rand_core",
+ "rand_core 0.10.1",
  "wasm-bindgen",
 ]
 
@@ -1790,6 +1897,9 @@ name = "glam"
 version = "0.30.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19fc433e8437a212d1b6f1e68c7824af3aed907da60afa994e7f542d18d12aa9"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "gloo-timers"
@@ -2261,6 +2371,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11c13906586a4b339310541a274dd927aff6fcbb5b8e3af90634c4b31681c792"
 dependencies = [
  "unicode-joining-type",
+]
+
+[[package]]
+name = "im"
+version = "15.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0acd33ff0285af998aaf9b57342af478078f53492322fafc47450e09397e0e9"
+dependencies = [
+ "bitmaps",
+ "rand_core 0.6.4",
+ "rand_xoshiro",
+ "sized-chunks",
+ "typenum",
+ "version_check",
 ]
 
 [[package]]
@@ -2769,7 +2893,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
 dependencies = [
  "crypto-common 0.2.2",
- "rand_core",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -3013,7 +3137,7 @@ dependencies = [
  "keccak",
  "kem",
  "module-lattice",
- "rand_core",
+ "rand_core 0.10.1",
  "sha3",
  "shake",
  "zeroize",
@@ -4264,8 +4388,14 @@ checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.4",
- "rand_core",
+ "rand_core 0.10.1",
 ]
+
+[[package]]
+name = "rand_core"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 
 [[package]]
 name = "rand_core"
@@ -4279,7 +4409,16 @@ version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
- "rand_core",
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rand_xoshiro"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f97cdb2a36ed4183de61b2f824cc45c9f1037f28afe0a322e9fff4c108b5aaa"
+dependencies = [
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -4648,6 +4787,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4887,7 +5035,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
- "rand_core",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -4925,6 +5073,16 @@ name = "siphasher"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
+
+[[package]]
+name = "sized-chunks"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16d69225bde7a69b235da73377861095455d298f2b970996eec25ddbb42b3d1e"
+dependencies = [
+ "bitmaps",
+ "typenum",
+]
 
 [[package]]
 name = "slab"

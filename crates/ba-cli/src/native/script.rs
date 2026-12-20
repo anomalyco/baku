@@ -50,11 +50,10 @@ pub(super) fn run(dir: &Path, p: &Value) -> Result<Value> {
         .as_object_mut()
         .context("script options")?
         .remove("path");
-    let body = source(p, root.as_deref())?;
-    request["root"] = json!(outputs.path());
+    let body = ba_native_script::lower_imports(&source(p, root.as_deref())?)?;
     let mut execute = |code: &str| {
         request["code"] = Value::String(format!("{}{code}\n}},ba);", include_str!("script.js")));
-        ba_native_script::execute(draft.path(), "script.run", &request)
+        ba_native_script::execute_staged(draft.path(), Some(outputs.path()), "script.run", &request)
     };
     // Psychoscript returns the value of a lone expression. An async
     // function would otherwise discard it. Only a parser rejection (before
@@ -109,7 +108,9 @@ pub(super) fn run(dir: &Path, p: &Value) -> Result<Value> {
         );
         let dest = parent.join(dest.file_name().context("missing filename")?);
         ensure!(
-            destinations.insert(dest.clone()) && !dest.is_dir(),
+            destinations.insert(dest.clone())
+                && !dest.is_dir()
+                && !fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()),
             "duplicate or invalid script destination"
         );
         let overwrite = file["overwrite"] == true;

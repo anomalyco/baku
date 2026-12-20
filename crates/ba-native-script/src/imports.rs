@@ -157,7 +157,7 @@ pub(crate) fn lower(source: &str) -> Result<String> {
         .with_config(oxc_parser::config::TokensParserConfig)
         .parse();
     if !parsed.diagnostics.is_empty() {
-        return Err(fallback("invalid script syntax"));
+        anyhow::bail!("ParseError: {}", parsed.diagnostics[0]);
     }
     let record = &parsed.module_record;
     if !record.dynamic_imports.is_empty() {

@@ -74,7 +74,7 @@ fn native_commit_and_fail_closed_replay() {
     for access in [
         "bpy.ops.object.modifier_add({type:'BOOLEAN'})",
         "bpy['ops']['ri'+'g']",
-        "C.object.modifiers",
+        "C.object.modifiers.new('Ocean','OCEAN')",
         "bpy.data.worlds = []",
         "bpy.ops.object.join()",
         "bpy.ops.object.join({}, {})",

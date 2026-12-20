@@ -543,7 +543,9 @@ fn route(
                 return Err(e);
             }
             let reason = format!("{cmd}: {}", f.reason);
-            eprintln!("ba: {reason}. Using ba-daemon.");
+            if g.native {
+                eprintln!("ba: {reason}. Using ba-daemon.");
+            }
             if native && g.no_start {
                 let error = CliError::connection(format!("{reason}; --no-start prevents handoff"));
                 output::print_error(&error, g.pretty);

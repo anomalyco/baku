@@ -444,8 +444,8 @@ const C=group("bpy.context",{
     get active_object(){return active();},get object(){return active();},
     get selected_objects(){return selected();},get scene(){return scene();},
     get collection(){return collection(state.collections[0]);},
-    view_layer:group("view_layer",{
-        objects:closed("view_layer.objects",{get active(){return active();},set active(o){state.active=o?.name??null;changed();}}),
+    view_layer:group("bpy.context.view_layer",{
+        objects:closed("bpy.context.view_layer.objects",{get active(){return active();},set active(o){state.active=o?.name??null;changed();}}),
         update:__flush
     }),
     evaluated_depsgraph_get:()=>{__flush();return group("Depsgraph",{scene_eval:scene(),objects:scene().objects});}
@@ -466,6 +466,7 @@ function meshAdd(cmd) {
             const o=registerMesh(result.object);
             if(cmd==="mesh.primitive_plane_add"){o.primitive="plane";o.faces=[[0,1,2,3]];}
             if(cmd==="mesh.primitive_cube_add")o.faces=call("studio.cube_faces",{});
+            if(cmd==="mesh.from_buffers" && Array.isArray(p.faces) && p.faces.some(f=>Array.isArray(f) && f.length>3))o.faces=p.faces.map(arrayOf);
             selectOnly(o);
         }
         return result;
