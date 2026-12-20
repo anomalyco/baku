@@ -2,7 +2,7 @@
 //!
 //! The child is created with `--unshare-all` (user, pid, mount, net, ipc, uts
 //! and cgroup namespaces), a fresh private root, a private `/proc`, a minimal
-//! `/dev`, no host home, no `/run`, no `/sys` and no network interfaces, all
+//! `/dev`, no host home, no `/run`, no general sysfs or network access, all
 //! capabilities dropped and `no_new_privs` set from process birth. The only
 //! writable host path is one precreated frame file; scratch is a
 //! quota-limited tmpfs with no access to the broker's files.
@@ -32,7 +32,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, bail, ensure};
 use ba_protocol::platform::{nvidia_cards, usable_device_node};
 
-use super::{CPU_TIME_LIMIT_SECS, Device, SCRATCH_BYTES};
+use super::{CPU_TIME_LIMIT_SECS, Device, SCRATCH_BYTES, hip};
 
 /// Installed bubblewrap launcher.
 const BWRAP: &str = "/usr/bin/bwrap";
@@ -210,6 +210,7 @@ done < /proc/self/status
 [ \"$caps\" = 0000000000000000 ] || exit 13
 [ ! -e /sys ] || exit 14
 [ ! -e /dev/dri ] || exit 15
+[ ! -e /dev/kfd ] || exit 20
 [ ! -e /dev/nvidiactl ] || exit 16
 [ ! -e /home ] || exit 17
 [ ! -e /run ] || exit 18
@@ -261,11 +262,12 @@ fn build_with_info(
         }
     }
 
-    for node in device_binds(device)? {
-        let node = path_str(&node)?.to_owned();
-        arg(&mut args, "--dev-bind");
-        arg(&mut args, &node);
-        arg(&mut args, &node);
+    if device == Device::Hip {
+        args.extend(hip::detect()?.binds());
+    } else {
+        for node in device_binds(device)? {
+            args.extend(["--dev-bind".into(), node.as_os_str().into(), node.into()]);
+        }
     }
     if device == Device::Optix {
         // Recent NVIDIA drivers ship the denoiser models outside libnvoptix.
@@ -463,7 +465,11 @@ const JOB_DIRS: [(&str, &str); 6] = [
 
 fn child_env(device: Device, lib: &Path, jobs: &Path) -> Result<Vec<(&'static str, OsString)>> {
     let mut libraries = vec![lib.to_owned(), lib.join("lib")];
-    if device != Device::Cpu {
+    let hip = device == Device::Hip;
+    if hip {
+        libraries.insert(0, "/app/hip".into());
+        libraries.push("/opt/rocm/lib".into());
+    } else if device != Device::Cpu {
         libraries.extend([
             "/usr/local/nvidia/lib64".into(),
             "/usr/local/nvidia/lib".into(),
@@ -476,8 +482,8 @@ fn child_env(device: Device, lib: &Path, jobs: &Path) -> Result<Vec<(&'static st
         ("TZ", "UTC".into()),
         ("BAKU_LIB_DIR", lib.into()),
         ("LD_LIBRARY_PATH", std::env::join_paths(libraries)?),
-        ("HIP_VISIBLE_DEVICES", OsString::new()),
-        ("ROCR_VISIBLE_DEVICES", OsString::new()),
+        ("HIP_VISIBLE_DEVICES", if hip { "0" } else { "" }.into()),
+        ("ROCR_VISIBLE_DEVICES", if hip { "0" } else { "" }.into()),
         // Cap glibc per-thread 64 MiB arenas on high-core cloud hosts (e.g. 120 CPUs)
         // where Linux 4.7+ charges private anonymous arenas against RLIMIT_DATA.
         ("MALLOC_ARENA_MAX", "8".into()),
@@ -485,7 +491,7 @@ fn child_env(device: Device, lib: &Path, jobs: &Path) -> Result<Vec<(&'static st
     env.extend(JOB_DIRS.map(|(key, dir)| (key, jobs.join(dir).into())));
     // The runtime has already applied NVIDIA_VISIBLE_DEVICES. CUDA enumerates
     // all accessible cards when its ordinal mask is absent, even for sparse minors.
-    if device == Device::Cpu {
+    if device == Device::Cpu || hip {
         env.push(("CUDA_VISIBLE_DEVICES", OsString::new()));
     }
     Ok(env)
@@ -1240,6 +1246,7 @@ mod tests {
         let denied = denied_syscalls();
         for number in [
             libc::SYS_ptrace,
+            libc::SYS_kcmp,
             libc::SYS_mount,
             libc::SYS_unshare,
             libc::SYS_bpf,
@@ -1252,10 +1259,33 @@ mod tests {
 
     #[test]
     fn uncertified_drivers_are_not_advertised() {
-        for device in [Device::Hip, Device::Oneapi, Device::Metal] {
+        for device in [Device::Oneapi, Device::Metal] {
             assert!(!available(device), "{:?} must not be advertised", device);
         }
-        let _ = available(Device::Cpu);
+        // The direct container allowlist cannot expose KFD or its sysfs.
+        assert!(device_binds(Device::Hip).is_err());
+    }
+
+    #[test]
+    fn hip_environment_is_lane_specific() -> Result<()> {
+        for device in [Device::Hip, Device::Cpu, Device::Cuda, Device::Optix] {
+            let env: std::collections::HashMap<_, _> =
+                child_env(device, Path::new("/app/lib"), Path::new("/jobs"))?
+                    .into_iter()
+                    .collect();
+            let visible = if device == Device::Hip { "0" } else { "" };
+            assert_eq!(env["HIP_VISIBLE_DEVICES"], visible);
+            assert_eq!(env["ROCR_VISIBLE_DEVICES"], visible);
+            assert_eq!(env["MALLOC_ARENA_MAX"], "8");
+            if device == Device::Hip {
+                assert!(env["CUDA_VISIBLE_DEVICES"].is_empty());
+                assert_eq!(
+                    env["LD_LIBRARY_PATH"],
+                    "/app/hip:/app/lib:/app/lib/lib:/opt/rocm/lib"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1372,9 +1402,17 @@ mod tests {
             args.windows(2)
                 .any(|window| window[0] == "--symlink" && window[1] == "/jobs/tmp")
         );
-        for forbidden in ["--share-net", "--dev-bind", "/home", "/sys", "/run"] {
+        for forbidden in [
+            "--share-net",
+            "--dev-bind",
+            "/home",
+            "/sys",
+            "/dev/dri",
+            "/dev/kfd",
+            "/run",
+        ] {
             assert!(
-                !args.iter().any(|arg| arg == forbidden),
+                !args.iter().any(|arg| Path::new(arg).starts_with(forbidden)),
                 "{forbidden} must not appear in {args:?}"
             );
         }

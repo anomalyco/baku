@@ -13,6 +13,14 @@ pub struct Isolation {
 
 impl Isolation {
     pub fn ephemeral(device: Device) -> Result<Self> {
+        if device == Device::Hip {
+            hip::detect().context("AMD HIP GPU or runtime unavailable")?;
+            let isolation = Self::default();
+            isolation
+                .verify()
+                .context("HIP requires the bubblewrap sandbox")?;
+            return Ok(isolation);
+        }
         device_binds(device).context("NVIDIA GPU or driver devices unavailable")?;
         Self::select(probed()?, true, check_container)
     }
@@ -37,6 +45,9 @@ impl Isolation {
     }
 
     pub fn available(self, device: Device) -> bool {
+        if device == Device::Hip {
+            return !self.direct && hip::detect().is_ok() && self.verify().is_ok();
+        }
         self.verify().is_ok() && device_binds(device).is_ok()
     }
 
@@ -408,7 +419,9 @@ mod tests {
         ] {
             assert!(select(true, 10001, 10001, invalid).is_err());
         }
-        assert!(select(true, 10001, 10001, ok).unwrap().direct());
+        let direct = select(true, 10001, 10001, ok).unwrap();
+        assert!(direct.direct());
+        assert!(!direct.available(Device::Hip));
     }
 
     #[test]
