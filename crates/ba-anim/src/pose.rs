@@ -432,6 +432,8 @@ impl PosePlan {
                     solution
                 };
             }
+            // BKE_pose_where_is_bone restores the head after solving the
+            // constraint stack so translation cannot break a connected chain.
             if b.flag & CONNECTED != 0 {
                 m.w_axis = head;
             }

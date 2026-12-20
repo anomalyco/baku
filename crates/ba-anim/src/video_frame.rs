@@ -959,6 +959,9 @@ pub fn sequence_frame_info(path: &str) -> Option<(i32, usize)> {
     let basename = &path[start..];
     let extension = extension_index(basename);
     let stem = &basename[..extension];
+    if hash_run(basename).is_some() || printf_run(basename).is_some() {
+        return None;
+    }
     let (begin, end) = digit_run(stem)?;
     let digits = &stem[begin..end];
     let value: i64 = digits.parse().ok()?;
@@ -1301,6 +1304,8 @@ mod tests {
 
     #[test]
     fn expands_sequence_paths_like_blender() {
+        assert_eq!(sequence_frame_info("//frame_%04d.png"), None);
+        assert_eq!(sequence_frame_info("//shot02_####.png"), None);
         assert_eq!(
             expand_sequence_path("frame_0001.png", 12).unwrap(),
             "frame_0012.png"

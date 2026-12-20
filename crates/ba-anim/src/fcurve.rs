@@ -491,8 +491,10 @@ fn eval_samples(keys: &[Keyframe], evaltime: f32) -> f32 {
     }
 
     let t = (evaltime - evaltime.floor()).abs();
-    let index_raw = evaltime.trunc() as i64 - first.frame.trunc() as i64;
-    let index = index_raw.clamp(0, keys.len() as i64 - 1) as usize;
+    // Widen before subtraction: finite f32 endpoints can span more than
+    // the entire signed integer range on malformed sample grids.
+    let offset = f64::from(evaltime.trunc()) - f64::from(first.frame.trunc());
+    let index = offset.clamp(0., (keys.len() - 1) as f64) as usize;
     let point = &keys[index];
 
     if t != 0.0 && t < 1.0 {
@@ -1010,6 +1012,8 @@ mod tests {
 
     #[test]
     fn sampled_points_linearly_interpolate_and_clamp() {
+        let extreme = curve(vec![sample(-1e20, 1.), sample(1., 2.)]);
+        close(evaluate(&extreme, 0.).unwrap(), 2.);
         let fcu = curve(vec![sample(0.0, 0.0), sample(1.0, 10.0), sample(2.0, 20.0)]);
         close(evaluate(&fcu, -1.0).unwrap(), 0.0);
         close(evaluate(&fcu, 1.5).unwrap(), 15.0);

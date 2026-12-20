@@ -67,6 +67,20 @@ pub(super) fn solve(
     {
         return false;
     }
+    // The hinge reconstruction uses a right-handed orthogonal frame.
+    // Preserve mirrored or sheared inputs via the general solver instead.
+    for m in [&*root, &*tip] {
+        let x = m.x_axis.truncate().normalize_or_zero();
+        let y = m.y_axis.truncate().normalize_or_zero();
+        let z = m.z_axis.truncate().normalize_or_zero();
+        if x.cross(y).dot(z) < 0.999999
+            || x.dot(y).abs() > 1e-4
+            || x.dot(z).abs() > 1e-4
+            || y.dot(z).abs() > 1e-4
+        {
+            return false;
+        }
+    }
     let x = root.x_axis.truncate().normalize_or_zero();
     if x.dot(tip.x_axis.truncate().normalize_or_zero()) < 0.999999 {
         return false;
