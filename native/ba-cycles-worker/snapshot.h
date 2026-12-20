@@ -127,6 +127,13 @@ static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Has
     return bytes.size() >= magic.size() && std::equal(magic.begin(), magic.end(), bytes.begin());
   };
   const auto stem = scratch / hex(hash);
+  if (starts(data, "BACL0002")) {
+    require(data.size() >= 56 && data.size() <= 1056, "invalid bound volume closure");
+    result.volume_binding = Reader{data.last(32)}.hash();
+    require(result.volume_binding != Hash{}, "empty volume binding");
+    result.closure.assign(data.begin(), data.end() - 32);
+    return result;
+  }
   if (starts(data, "BACL0001") || starts(data, "BACRV001")) {
     const bool curve = starts(data, "BACRV001");
     require(data.size() <= (curve ? 8192u : 1024u), "invalid shader asset length");
@@ -578,7 +585,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   std::map<std::string, RaySettings> rays;
   bool has_lighting = false;
   ExtraAttributes attributes;
-  std::map<Hash, Bytes> grids;
+  VolumePayloads grids;
   std::map<std::pair<Hash,Hash>,StrandKeys> strands;
   // Permit larger sets of small images without increasing the old
   // aggregate byte budget (32 images of at most 64 MiB each).
@@ -596,7 +603,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       continue;
     }
     if (is_volume_asset(data)) {
-      require(grids.emplace(h, data).second, "duplicate volume asset");
+      grids.emplace(id, std::pair{h, data});
       continue;
     }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAVIEW01")) {
@@ -642,6 +649,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     const bool procedural = data.size() >= 8 &&
         (std::equal(data.begin(), data.begin() + 8, "BACRV001") ||
          std::equal(data.begin(), data.begin() + 8, "BACL0001") ||
+         std::equal(data.begin(), data.begin() + 8, "BACL0002") ||
          std::equal(data.begin(), data.begin() + 8, "BASKY001"));
     require(procedural || ++image_count <= 256, "too many image assets");
     auto found = sync.images.find(h);
@@ -689,11 +697,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     scene.params.bvh_type = bake ? ccl::BVH_TYPE_STATIC : ccl::BVH_TYPE_DYNAMIC;
   }
   if (!grids.empty() || !sync.volumes.entries.empty()) {
-    std::map<Hash, ccl::Shader *> volume_shaders;
-    for (const auto &[id, material] : materials)
-      if (material.volume_marker != Hash{})
-        volume_shaders.emplace(material.volume_marker, material.shader);
-    const auto delta = sync_volume_assets(scene, grids, volume_shaders, budget, sync.volumes,
+    const auto delta = sync_volume_assets(scene, grids, materials, graphs, budget, sync.volumes,
         (shutter.close - shutter.open) * shutter.seconds_per_frame);
     changes.meshes += delta.meshes;
     changes.objects += delta.objects;

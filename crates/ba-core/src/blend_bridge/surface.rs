@@ -820,6 +820,14 @@ pub(super) fn graph(
                 });
             }
             if let Some(mut bytes) = def.closure.take() {
+                if matches!(bytes[8], 1..=3)
+                    && output_type == "ShaderNodeOutputMaterial"
+                    && file.ids("VO").next().is_some()
+                {
+                    let binding = volume_grid::binding(scene, tree.old);
+                    bytes[..8].copy_from_slice(b"BACL0002");
+                    bytes.extend(binding);
+                }
                 let Some(hash) = shader_closure::attach(&mut graph, index as u32 + 1, &mut bytes)
                 else {
                     return Ok(None);
@@ -906,12 +914,10 @@ pub(super) fn lower(
                 .assets
                 .0
                 .get(&<[u8; 16]>::try_from(&h[..16]).unwrap())
-                .is_some_and(|bytes| {
-                    bytes.starts_with(b"BACL0001") && matches!(bytes.get(8), Some(1..=3))
-                })
+                .is_some_and(|bytes| bytes.starts_with(b"BACL0002"))
         }) {
-            let hash = scene.resources.material(&graph)?;
-            volume_grid::import(blend, m, scene, base, hash)?;
+            let binding = volume_grid::binding(scene, tree.old);
+            volume_grid::import(blend, m, scene, base, binding)?;
         }
         return Ok(graph);
     }

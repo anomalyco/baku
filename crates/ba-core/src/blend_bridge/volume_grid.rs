@@ -1,6 +1,6 @@
 //! Bind authored Blender Volume objects to OpenVDB grids for Cycles.
 //!
-//! A BAVDB001 asset travels in the ordinary content-addressed asset index, so
+//! A BAVDB002 asset travels in the ordinary content-addressed asset index, so
 //! render-view projection keeps it without adding synthetic BSG entities. The
 //! worker parses it after shader creation and owns the Cycles volume actors.
 
@@ -9,7 +9,7 @@ use ba_blend::{
     material::Material,
     scene::{Object, ObjectType},
 };
-use ba_scene_graph::{H, Id, Scene, wire};
+use ba_scene_graph::{H, Scene};
 use std::{
     collections::HashSet,
     io::Read,
@@ -19,6 +19,27 @@ use std::{
 const MAX_VDB: usize = 128 << 20;
 const MAX_NAME: usize = 1024;
 const MAX_VELOCITY_GRID: usize = 256;
+const MAX_GRID_BYTES: usize = 256 << 20;
+const MAX_GRID_OBJECTS: usize = 1024;
+
+/// Local Blender node-tree identities survive edits to individual sockets.
+/// Distinct material datablocks may have byte-identical volume graphs.
+pub(super) fn binding(scene: &Scene, tree: u64) -> H {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"ba-blend/volume-tree");
+    hash.update(&scene.scene_id);
+    hash.update(&tree.to_le_bytes());
+    *hash.finalize().as_bytes()
+}
+
+fn grid_budget<'a>(assets: impl Iterator<Item = &'a Vec<u8>>) -> (usize, usize) {
+    assets
+        .filter(|b| b.starts_with(b"BAVDB002") || b.starts_with(b"BAVDB001"))
+        .fold(
+            (MAX_GRID_OBJECTS, MAX_GRID_BYTES),
+            |(slots, bytes), asset| (slots.saturating_sub(1), bytes.saturating_sub(asset.len())),
+        )
+}
 
 fn active_members(blend: &Blend<'_>) -> Option<HashSet<u64>> {
     let source = blend
@@ -31,8 +52,8 @@ fn active_members(blend: &Blend<'_>) -> Option<HashSet<u64>> {
 }
 
 fn shares_material(blend: &Blend<'_>, o: &Object, m: &Material) -> bool {
-    if !o.material_slots.is_empty() {
-        return o.material_slots.iter().any(|slot| slot.material == m.old);
+    if let Some(slot) = o.material_slots.first() {
+        return slot.material == m.old;
     }
     if o.data == 0 {
         return false;
@@ -44,9 +65,8 @@ fn shares_material(blend: &Blend<'_>, o: &Object, m: &Material) -> bool {
     if !(1..=4096).contains(&count) {
         return false;
     }
-    vol.pointers("mat")
-        .take(count as usize)
-        .any(|ptr| ptr == m.old)
+    // Blender renders only the first material on a Volume.
+    vol.pointers("mat").next() == Some(m.old)
 }
 
 fn finite_field(vol: Value<'_>, name: &str, default: f32) -> Option<f32> {
@@ -183,7 +203,7 @@ fn encode(
     name: &str,
     transform: [f32; 12],
     visibility: u32,
-    closure_hash: H,
+    binding_key: H,
 ) -> Option<Vec<u8>> {
     if name.is_empty() || name.len() > MAX_NAME || data.velocity_grid.len() > MAX_VELOCITY_GRID {
         return None;
@@ -192,8 +212,8 @@ fn encode(
     let mut out = Vec::with_capacity(
         116 + 8 + name.len() + 8 + data.velocity_grid.len() + 4 + data.bytes.len(),
     );
-    out.extend_from_slice(b"BAVDB001");
-    out.extend_from_slice(&closure_hash);
+    out.extend_from_slice(b"BAVDB002");
+    out.extend_from_slice(&binding_key);
     out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&data.precision.to_le_bytes());
     put_f32(&mut out, data.clipping)?;
@@ -218,9 +238,9 @@ pub(super) fn import(
     m: &Material,
     scene: &mut Scene,
     base: &Path,
-    closure_hash: H,
+    binding_key: H,
 ) -> anyhow::Result<()> {
-    if closure_hash == [0; 32] {
+    if binding_key == [0; 32] {
         return Ok(());
     }
     if blend.ids("VO").next().is_none() {
@@ -229,8 +249,7 @@ pub(super) fn import(
     let Some(membership) = active_members(blend) else {
         return Ok(());
     };
-    let mut remaining = 256usize << 20;
-    let mut names = HashSet::new();
+    let (mut slots, mut remaining) = grid_budget(scene.assets.0.values());
     for object in blend.objects() {
         if object.ty != ObjectType::Volume || object.data == 0 {
             continue;
@@ -238,12 +257,15 @@ pub(super) fn import(
         if !shares_material(blend, &object, m) {
             continue;
         }
-        if !membership.contains(&object.old) || !names.insert(object.name.clone()) {
+        if !membership.contains(&object.old) {
             continue;
         }
         let Some(vol) = blend.get(object.data).filter(|v| v.ty() == "Volume") else {
             continue;
         };
+        if slots == 0 || remaining == 0 {
+            break;
+        }
         let Some(data) = volume_data(base, vol) else {
             continue;
         };
@@ -252,16 +274,42 @@ pub(super) fn import(
         if visibility == 0 || super::super::matrix(transform).determinant().abs() <= 1e-12 {
             continue;
         }
-        let Some(bytes) = encode(&data, &object.name, transform, visibility, closure_hash) else {
+        let Some(bytes) = encode(&data, &object.name, transform, visibility, binding_key) else {
             continue;
         };
-        if bytes.len() > remaining || scene.assets.0.len() >= 256 {
-            break;
+        if bytes.len() > remaining {
+            continue;
         }
         remaining -= bytes.len();
-        let hash = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
-        let id: Id = hash[..16].try_into().unwrap();
-        scene.assets.0.entry(id).or_insert(bytes);
+        slots -= 1;
+        // Directory keys identify actors, not payloads. The arena still
+        // hashes and verifies the complete bytes independently.
+        let id = super::super::key(scene.scene_id, b"VDB", object.old);
+        scene.assets.0.insert(id, bytes);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_budget_is_shared_and_excludes_images() {
+        let mut assets = vec![vec![1; 12]; 300];
+        assert_eq!(grid_budget(assets.iter()), (1024, 256 << 20));
+        assets.extend([b"BAVDB001".to_vec(), b"BAVDB002".to_vec()]);
+        assert_eq!(grid_budget(assets.iter()), (1022, (256 << 20) - 16));
+    }
+
+    #[test]
+    fn identical_shaders_on_different_trees_have_distinct_bindings() {
+        let mut scene = Scene::default();
+        let key = binding(&scene, 23);
+        assert_ne!(key, binding(&scene, 24));
+        scene
+            .materials
+            .insert([1; 16], ba_scene_graph::MaterialGraph::principled([0.1; 3]));
+        assert_eq!(key, binding(&scene, 23));
+    }
 }

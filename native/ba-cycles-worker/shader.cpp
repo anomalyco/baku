@@ -361,7 +361,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     if (!asset->curve.empty()) {
       restore_curve(*g, marker, asset->curve);
     } else if (restore_closure(*g, marker, asset->closure)) {
-      volume_marker = graph;
+      volume_marker = asset->volume_binding == Hash{} ? graph : asset->volume_binding;
     }
   }
   auto *result = existing ? existing : scene.create_node<Shader>();

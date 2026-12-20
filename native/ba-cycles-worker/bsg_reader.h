@@ -127,6 +127,7 @@ struct TextureAsset {
   std::string path;
   std::vector<int> tiles;
   std::vector<uint8_t> sky, closure, curve;
+  Hash volume_binding{};
   uint32_t alpha = 0;
   bool operator==(const TextureAsset &) const = default;
 };
