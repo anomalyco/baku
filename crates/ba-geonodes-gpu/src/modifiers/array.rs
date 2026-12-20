@@ -597,6 +597,10 @@ fn weld_adjacent(
     threshold: f32,
 ) -> Result<(Vec<Vec4>, Vec<Vec2>, Vec<u32>)> {
     let total = positions.len();
+    ensure!(
+        positions.iter().all(|p| p.is_finite()),
+        "non-finite array weld position"
+    );
     if let Some(uv) = uvs {
         ensure!(uv.len() == total, "uv buffer length mismatch during merge");
     }
@@ -794,6 +798,17 @@ mod tests {
         assert_eq!(got.0, want.0);
         assert_eq!(got.1, want.1);
         assert_eq!(got.2, want.2);
+    }
+
+    #[test]
+    fn weld_rejects_invalid_points_before_bucket_aggregation() {
+        let p = [
+            Vec4::new(f32::NAN, 0., 0., 1.),
+            Vec4::W,
+            Vec4::new(f32::NAN, 0., 0., 1.),
+            Vec4::W,
+        ];
+        assert!(weld_adjacent(2, 2, &p, None, 0.5).is_err());
     }
 
     #[test]

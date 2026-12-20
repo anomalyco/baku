@@ -266,8 +266,10 @@ fn cpu_weld_representatives(positions: &[Vec4], distance: f32) -> Result<Vec<u32
                         cz.wrapping_add(dz),
                     )) {
                         for &j in list {
+                            // Each cell is filled in increasing index
+                            // order. Later candidates cannot win either.
                             if j >= best {
-                                continue;
+                                break;
                             }
                             let q = positions[j as usize];
                             let ox = q.x - p.x;

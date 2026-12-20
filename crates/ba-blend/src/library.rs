@@ -598,14 +598,25 @@ impl LibraryProvider for FileLibraryProvider {
 
 /// Resolve document-relative libraries once and retain the exact decoded
 /// data blocks for Rig::read_linked. Raw and expanded bytes are both bounded.
+/// Pass the document path when available. A directory alone denotes an
+/// unnamed, in-memory root; no sibling filename is reserved in that case.
 pub fn resolve_file_libraries<'a>(
     file: &'a Blend<'_>,
-    dir: &Path,
+    location: &Path,
 ) -> Option<(LinkedGraph, Vec<Blend<'a>>)> {
     const LIMIT: usize = 128 << 20;
+    let (dir, root_path) = if location.is_dir() {
+        (location, None)
+    } else {
+        let dir = location
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        (dir, Some(location.file_name()?.to_str()?.to_owned()))
+    };
     let mut provider = FileLibraryProvider::new(dir, LIMIT)?;
     let options = ResolveOptions {
-        root_path: Some("root.blend".into()),
+        root_path,
         max_depth: 4,
         max_files: 8,
     };
@@ -619,9 +630,13 @@ pub fn resolve_file_libraries<'a>(
     }
     drop(provider);
     let mut files = Vec::with_capacity(graph.files.len());
-    files.push(Blend::parse(file.as_bytes()).ok()?);
+    files.push(
+        Blend::parse(file.as_bytes())
+            .ok()?
+            .with_evaluation(file.evaluation()),
+    );
     for child in views.children {
-        files.push(child?);
+        files.push(child?.with_evaluation(file.evaluation()));
     }
     Some((graph, files))
 }

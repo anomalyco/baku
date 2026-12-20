@@ -546,7 +546,10 @@ impl LinkedGraph {
         provider: &mut P,
         retain: Option<&mut FileViews>,
     ) -> Result<Self, LinkedError> {
+        let anonymous_root =
+            (retain.is_some() && options.root_path.is_none()).then(|| blend.as_bytes());
         let builder = Builder {
+            anonymous_root,
             options,
             provider,
             retain,
@@ -896,6 +899,7 @@ pub(crate) struct FileViews {
 
 struct Builder<'p, P: ?Sized> {
     retain: Option<&'p mut FileViews>,
+    anonymous_root: Option<&'p [u8]>,
     options: ResolveOptions,
     provider: &'p mut P,
     files: Vec<LinkedFile>,
@@ -931,7 +935,14 @@ impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
         self.active.push(0);
         let ids = snapshot_ids(blend, 0, &mut self.warnings);
         self.files[0].ids = ids;
-        let links = self.resolve_file_libraries(blend, 0, &root_path, 0)?;
+        // A directory-only provider needs a nonempty declaring path so
+        // Blender's // prefix becomes relative, but no key in `known`.
+        let base = if self.anonymous_root.is_some() {
+            "<memory>"
+        } else {
+            &root_path
+        };
+        let links = self.resolve_file_libraries(blend, 0, base, 0)?;
         self.files[0].libraries = links;
         self.active.pop();
 
@@ -1130,7 +1141,19 @@ impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
                 }
             }
         };
-        link.status = LibraryStatus::Loaded(child_id);
+        if child_id == 0 {
+            link.status = LibraryStatus::Cycle(0);
+            self.warnings.push(LinkedWarning {
+                file: from_file,
+                id: None,
+                kind: LinkedWarningKind::Cycle {
+                    path: resolved_path,
+                    target: 0,
+                },
+            });
+        } else {
+            link.status = LibraryStatus::Loaded(child_id);
+        }
         Ok(link)
     }
 
@@ -1153,6 +1176,13 @@ impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
                 )));
             }
             let blend = Blend::from_reader(bytes, views.remaining).map_err(invalid)?;
+            // A caller that only knows the document directory has no
+            // basename to compare. Match a back-link by the entire
+            // decoded buffer rather than guessing a filename.
+            if self.anonymous_root == Some(blend.as_bytes()) {
+                self.known.insert(key, 0);
+                return Ok(0);
+            }
             views.remaining -= blend.as_bytes().len().max(bytes.len());
             views.children.push(None);
             let id = self.visit_child(key, path, parent, depth, &blend)?;
@@ -2892,7 +2922,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut child = Builder::new();
         let root_ref = child.alloc();
-        child.library(root_ref, "Root", "//root.blend", 0);
+        child.library(root_ref, "Root", "//shot.blend", 0);
         let child_local = child.alloc();
         child.id(child_local, "OBThing", 0, 0);
         let child_link = child.alloc();
@@ -2901,16 +2931,28 @@ mod tests {
 
         let mut root = Builder::new();
         let lib = root.alloc();
-        root.library(lib, "Lib", "//lib.blend", 0);
+        root.library(lib, "Lib", "//root.blend", 0);
         let link = root.alloc();
         root.id(link, "OBThing", lib, 0);
         let root_loop = root.alloc();
         root.id(root_loop, "OBLoop", lib, 0);
         let root_bytes = root.finish();
 
-        std::fs::write(dir.path().join("root.blend"), &root_bytes).unwrap();
-        std::fs::write(dir.path().join("lib.blend"), &child_bytes).unwrap();
-        let root_blend = Blend::parse(&root_bytes).unwrap();
+        std::fs::write(dir.path().join("shot.blend"), &root_bytes).unwrap();
+        std::fs::write(dir.path().join("root.blend"), &child_bytes).unwrap();
+        let root_blend = Blend::parse(&root_bytes)
+            .unwrap()
+            .with_evaluation(crate::scene::InstanceMode::Viewport);
+        let (named, views) =
+            crate::library::resolve_file_libraries(&root_blend, &dir.path().join("shot.blend"))
+                .unwrap();
+        assert_eq!(named.files[1].libraries[0].status, LibraryStatus::Cycle(0));
+        assert_eq!(named.files.len(), 2);
+        assert!(
+            views
+                .iter()
+                .all(|v| v.evaluation() == crate::scene::InstanceMode::Viewport)
+        );
         let (graph, files) =
             crate::library::resolve_file_libraries(&root_blend, dir.path()).unwrap();
         assert_eq!(files.len(), 2);

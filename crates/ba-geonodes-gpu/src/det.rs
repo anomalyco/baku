@@ -26,7 +26,12 @@ impl DetHasher {
 impl Hasher for DetHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.state
+        // Coordinate keys often vary only in the upper word (Y) or
+        // exponent. Fold high bits into the table's low bucket bits.
+        let mut x = self.state;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -106,3 +111,20 @@ impl BuildHasher for DetBuildHasher {
 }
 
 pub(crate) type DetHashMap<K, V> = HashMap<K, V, DetBuildHasher>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn axis_aligned_seams_spread_over_table() {
+        for axis in 0..3 {
+            let mut used = [false; 8192];
+            for i in 0..4096 {
+                let mut key = [0u32; 3];
+                key[axis] = (i as f32).to_bits();
+                used[(DetBuildHasher.hash_one(key) as usize) & 8191] = true;
+            }
+            assert!(used.into_iter().filter(|&v| v).count() > 2500);
+        }
+    }
+}
