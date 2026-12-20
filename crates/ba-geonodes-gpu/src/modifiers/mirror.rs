@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use crate::det::DetHashMap;
 
 use crate::{Engine, Mesh, Result, Topology, Vec2, Vec4, anyhow, check_size, ensure, gather};
 
@@ -309,7 +309,7 @@ fn clip_axis(
     smooth: &[u32],
     axis: usize,
 ) -> (Vec<Vec<u32>>, Vec<u32>, Vec<u32>) {
-    let mut edge_map: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut edge_map: DetHashMap<(u32, u32), u32> = DetHashMap::default();
     let mut out_faces = Vec::with_capacity(faces.len());
     let mut out_mats = Vec::with_capacity(mats.len());
     let mut out_smooth = Vec::with_capacity(smooth.len());
@@ -393,7 +393,7 @@ fn snap_and_weld(
         seam[i] = is_seam;
     }
 
-    let mut key_map: HashMap<[u32; 4], u32> = HashMap::new();
+    let mut key_map: DetHashMap<[u32; 4], u32> = DetHashMap::default();
     let mut remap: Vec<u32> = (0..pos.len() as u32).collect();
     for i in 0..pos.len() {
         if seam[i] {
@@ -409,11 +409,15 @@ fn snap_and_weld(
     let mut new_faces = Vec::with_capacity(faces.len());
     let mut new_mats = Vec::with_capacity(mats.len());
     let mut new_smooth = Vec::with_capacity(smooth.len());
+    let mut seen = vec![0u32; pos.len()];
+    let mut generation = 0u32;
     for (fi, face) in faces.iter().enumerate() {
+        generation = generation.wrapping_add(1);
         let mut out = Vec::with_capacity(face.len());
         for &v in face {
             let r = remap[v as usize];
-            if !out.contains(&r) {
+            if seen[r as usize] != generation {
+                seen[r as usize] = generation;
                 out.push(r);
             }
         }
@@ -517,5 +521,162 @@ mod tests {
         assert_eq!(out.topology.face_count(), 2);
         let p = out.positions.cpu().unwrap();
         assert!(p.iter().filter(|v| v.x.abs() < 1e-6).count() == 2);
+    }
+}
+
+#[cfg(test)]
+mod equivalence_tests {
+    use super::*;
+
+    fn reference_snap(
+        pos: &mut Vec<Vec4>,
+        uv: &mut Vec<Vec2>,
+        faces: &mut Vec<Vec<u32>>,
+        mats: &mut Vec<u32>,
+        smooth: &mut Vec<u32>,
+        active: &[usize],
+        threshold: f32,
+    ) {
+        let mut seam = vec![false; pos.len()];
+        for (i, p) in pos.iter_mut().enumerate() {
+            let mut is_seam = false;
+            for &ax in active {
+                if coord(*p, ax).abs() <= threshold {
+                    *p = with_coord(*p, ax, 0.0);
+                    is_seam = true;
+                }
+            }
+            seam[i] = is_seam;
+        }
+        let mut key_map: std::collections::HashMap<[u32; 4], u32> =
+            std::collections::HashMap::new();
+        let mut remap: Vec<u32> = (0..pos.len() as u32).collect();
+        for i in 0..pos.len() {
+            if seam[i] {
+                let key = pos_key(pos[i]);
+                if let Some(&r) = key_map.get(&key) {
+                    remap[i] = r;
+                } else {
+                    key_map.insert(key, i as u32);
+                }
+            }
+        }
+        let mut new_faces = Vec::new();
+        let mut new_mats = Vec::new();
+        let mut new_smooth = Vec::new();
+        for (fi, face) in faces.iter().enumerate() {
+            let mut out = Vec::with_capacity(face.len());
+            for &v in face {
+                let r = remap[v as usize];
+                if !out.contains(&r) {
+                    out.push(r);
+                }
+            }
+            if out.len() > 1 && out.first() == out.last() {
+                out.pop();
+            }
+            if out.len() >= 3 {
+                new_faces.push(out);
+                new_mats.push(mats[fi]);
+                new_smooth.push(smooth[fi]);
+            }
+        }
+        let mut used = vec![u32::MAX; pos.len()];
+        let mut new_pos = Vec::new();
+        let mut new_uv = Vec::new();
+        for (old, &root) in remap.iter().enumerate() {
+            if old == root as usize {
+                used[old] = new_pos.len() as u32;
+                new_pos.push(pos[old]);
+                new_uv.push(uv[old]);
+            }
+        }
+        for v in new_faces.iter_mut().flatten() {
+            *v = used[*v as usize];
+        }
+        *pos = new_pos;
+        *uv = new_uv;
+        *faces = new_faces;
+        *mats = new_mats;
+        *smooth = new_smooth;
+    }
+
+    #[test]
+    fn snap_and_weld_matches_reference() {
+        let mut state = 0x0fed_cba9_8765_4321u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) % 9) as f32 * 0.125 - 0.5
+        };
+        for case in 0..32 {
+            let n = (case % 6) + 4;
+            let mut pos: Vec<Vec4> = (0..n)
+                .map(|_| Vec4::new(next(), next(), next(), 1.0))
+                .collect();
+            for (i, p) in pos.iter_mut().enumerate() {
+                if case % 3 == 0 {
+                    p.x = 0.0;
+                } else if i % 4 == 0 {
+                    p.x = 0.05;
+                }
+            }
+            let uv: Vec<Vec2> = (0..n).map(|i| Vec2::new(i as f32 * 0.1, 1.0)).collect();
+            let mut faces = vec![(0..n as u32).collect::<Vec<_>>()];
+            faces.push(vec![0, 1, 2, 1, 3]);
+            let mats = vec![3u32; faces.len()];
+            let smooth = vec![1u32; faces.len()];
+            let mut want = (
+                pos.clone(),
+                uv.clone(),
+                faces.clone(),
+                mats.clone(),
+                smooth.clone(),
+            );
+            let mut got = (
+                pos.clone(),
+                uv.clone(),
+                faces.clone(),
+                mats.clone(),
+                smooth.clone(),
+            );
+            let active = if case % 2 == 0 { vec![0] } else { vec![0, 1] };
+            reference_snap(
+                &mut want.0,
+                &mut want.1,
+                &mut want.2,
+                &mut want.3,
+                &mut want.4,
+                &active,
+                0.125,
+            );
+            snap_and_weld(
+                &mut got.0, &mut got.1, &mut got.2, &mut got.3, &mut got.4, &active, 0.125,
+            );
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn snap_and_weld_large_ngon_is_linear() {
+        let n = 4096usize;
+        let mut pos: Vec<Vec4> = (0..n).map(|i| Vec4::new(0.0, i as f32, 0.0, 1.0)).collect();
+        let mut uv: Vec<Vec2> = (0..n).map(|i| Vec2::new(i as f32, 0.0)).collect();
+        let face: Vec<u32> = (0..n as u32).collect();
+        let mut faces = vec![face.clone()];
+        let mut mats = vec![1u32];
+        let mut smooth = vec![0u32];
+        snap_and_weld(
+            &mut pos,
+            &mut uv,
+            &mut faces,
+            &mut mats,
+            &mut smooth,
+            &[0],
+            0.25,
+        );
+        assert_eq!(pos.len(), n);
+        assert_eq!(faces, vec![face]);
     }
 }

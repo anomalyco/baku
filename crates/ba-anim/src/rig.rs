@@ -420,6 +420,22 @@ impl Rig {
             }
             transforms.push(out_row);
         }
+        let decoded = crate::constraints::stretch_to::decode_pose(owner, &source)?;
+        let mut stretches = Vec::with_capacity(decoded.len());
+        for (channel, row) in source.channels.iter_mut().zip(decoded) {
+            let row = channel
+                .constraints
+                .iter_mut()
+                .zip(row)
+                .map(|(constraint, item)| {
+                    let item = item?;
+                    constraint.target = item.target;
+                    constraint.subtarget = item.subtarget;
+                    Some(item.stretch)
+                })
+                .collect();
+            stretches.push(row);
+        }
         let mut required = vec![owner];
         let mut external = external::Sources::default();
         for channel in &mut source.channels {
@@ -446,7 +462,7 @@ impl Rig {
                 }
             }
         }
-        let pose = PosePlan::new_with_transforms(armature, id, &source, &transforms)?;
+        let pose = PosePlan::new_with_decoded(armature, id, &source, &transforms, &stretches)?;
         let mut skins = Vec::new();
         for &mesh in meshes {
             let obj = lookup(mesh)?;

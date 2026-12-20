@@ -24,6 +24,8 @@ use anyhow::{Context, bail, ensure};
 use ba_blend::pose::{Constraint, Pose};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
+#[path = "stretch_to.rs"]
+pub(crate) mod stretch_to;
 #[path = "transform_constraint.rs"]
 pub mod transform_constraint;
 use transform_constraint::TransformConstraint;
@@ -41,8 +43,9 @@ const KIND_COPY_LOCATION: i32 = 9;
 const KIND_COPY_SCALE: i32 = 10;
 const KIND_DAMPED_TRACK: i32 = 21;
 
-const KIND_COPY_TRANSFORMS: i32 = 23;
+const KIND_STRETCH_TO: i32 = 15;
 const KIND_TRANSFORM: i32 = 19;
+const KIND_COPY_TRANSFORMS: i32 = 23;
 
 // eBConstraint_Flags.
 const CONSTRAINT_DISABLE: i32 = 1 << 2;
@@ -195,6 +198,7 @@ pub(crate) fn evaluate(c: &Constraint, owner: Mat4, target: Option<Mat4>) -> any
         KIND_LIMIT_ROTATION => limit_rotation(c, owner),
         KIND_LIMIT_SCALE => limit_scale(c, owner),
         KIND_CHILD_OF => child_of(c, owner, target, Mat4::IDENTITY),
+        KIND_STRETCH_TO => bail!("Stretch To constraint requires decoded constraint data"),
         KIND_TRANSFORM => bail!("Transformation constraint requires decoded constraint data"),
         other => bail!("unsupported constraint kind {other}"),
     }
@@ -519,11 +523,16 @@ pub(crate) fn evaluate_bone(
     owner: Mat4,
     target: Option<Mat4>,
     transform: Option<&TransformConstraint>,
+    stretch: Option<&stretch_to::StretchTo>,
     owner_rotation_order: i32,
 ) -> anyhow::Result<Mat4> {
     if c.kind == KIND_TRANSFORM {
         let data = transform.context("missing decoded Transformation constraint data")?;
         return transform_constraint(c, owner, target, data, owner_rotation_order);
+    }
+    if c.kind == KIND_STRETCH_TO {
+        let data = stretch.context("missing decoded Stretch To constraint data")?;
+        return stretch_to::evaluate_raw(owner, target, data);
     }
     evaluate(c, owner, target)
 }

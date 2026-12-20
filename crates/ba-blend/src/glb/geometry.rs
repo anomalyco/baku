@@ -130,7 +130,10 @@ impl Document {
                     } else if vertices[source] == v {
                         source
                     } else {
-                        let key = (source, normal.map(f32::to_bits), uv.map(f32::to_bits));
+                        // Equal signed zeros must also compare equal on the
+                        // secondary UV/normal seam lookup.
+                        let bits = |v: f32| if v == 0. { 0 } else { v.to_bits() };
+                        let key = (source, normal.map(bits), uv.map(bits));
                         *seams.entry(key).or_insert_with(|| {
                             vertices.push(v);
                             vertices.len() - 1

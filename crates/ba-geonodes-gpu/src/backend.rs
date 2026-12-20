@@ -20,7 +20,7 @@ pub struct Engine(Option<Arc<Device>>);
 
 #[derive(Clone)]
 enum Storage<T> {
-    Cpu(Arc<[T]>),
+    Cpu(Arc<Vec<T>>),
     Gpu {
         context: Arc<GpuContext>,
         buffer: wgpu::Buffer,
@@ -108,10 +108,20 @@ impl Engine {
     }
     pub fn upload<T: Pod>(&self, data: &[T]) -> Result<Buf<T>> {
         if !self.is_gpu() {
-            return Ok(Buf(Storage::Cpu(data.into())));
+            return self.upload_owned(data.to_vec());
         }
         self.create(data.len(), Some(data))
     }
+    /// Transfer a completed staging vector without copying its elements
+    /// into a second allocation on the CPU backend.
+    pub fn upload_owned<T: Pod>(&self, data: Vec<T>) -> Result<Buf<T>> {
+        if self.is_gpu() {
+            self.create(data.len(), Some(&data))
+        } else {
+            Ok(Buf(Storage::Cpu(Arc::new(data))))
+        }
+    }
+
     pub(crate) fn alloc<T: Pod>(&self, len: usize) -> Result<Buf<T>> {
         if len == 0 && !self.is_gpu() {
             return self.upload(&[]);
@@ -120,7 +130,7 @@ impl Engine {
     }
     pub(crate) fn filled(&self, len: usize, value: u32) -> Result<Buf<u32>> {
         if !self.is_gpu() {
-            return self.upload(&vec![value; len]);
+            return self.upload_owned(vec![value; len]);
         }
         let out = self.alloc(len)?;
         if value != 0 {

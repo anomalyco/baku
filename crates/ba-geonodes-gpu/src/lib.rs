@@ -4,6 +4,7 @@
 mod animation;
 pub use animation::AnimatedRig;
 mod backend;
+mod det;
 pub mod geonodes;
 mod mesh;
 pub mod modifiers;

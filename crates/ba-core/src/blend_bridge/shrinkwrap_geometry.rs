@@ -82,7 +82,7 @@ pub(super) fn apply(
     if target_old == 0 || target_old == owner.old {
         return None;
     }
-    let target = file.objects().find(|o| o.old == target_old)?;
+    let target = file.object(target_old)?;
     if target.ty != ObjectType::Mesh {
         return None;
     }

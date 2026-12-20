@@ -5,6 +5,8 @@
 use ba_blend::{Blend, Value};
 use std::collections::HashSet;
 
+const COLLECTION_HIDE_VIEWPORT: i64 = 1;
+const LAYER_COLLECTION_HIDE: i64 = 1 << 7;
 const COLLECTION_HIDE_RENDER: i64 = 1 << 3;
 const LAYER_COLLECTION_EXCLUDE: i64 = 1 << 4;
 
@@ -33,7 +35,16 @@ impl Membership {
             return None;
         }
         let mut flags = inherited | layer.int("flag");
-        if collection.int("flag") & COLLECTION_HIDE_RENDER != 0 {
+        let restricted = match layer.file().evaluation() {
+            ba_blend::scene::InstanceMode::Render => {
+                collection.int("flag") & COLLECTION_HIDE_RENDER != 0
+            }
+            ba_blend::scene::InstanceMode::Viewport => {
+                collection.int("flag") & COLLECTION_HIDE_VIEWPORT != 0
+                    || flags & LAYER_COLLECTION_HIDE != 0
+            }
+        };
+        if restricted {
             flags |= LAYER_COLLECTION_EXCLUDE;
         }
         for member in collection.list("gobject") {
@@ -89,7 +100,13 @@ pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
         // A collection instance can use objects outside the active scene.
         // Layer exclusion never disables the original prototype.
         let id = object.old;
-        if members.hidden.contains(&id) && !members.visible.contains(&id) {
+        let excluded = members.hidden.contains(&id) && !members.visible.contains(&id);
+        if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {
+            object.visibility.hide_render = excluded || object.hide_viewport;
+            object.visible = !object.visibility.hide_render;
+            continue;
+        }
+        if excluded {
             object.visibility.hide_render = true;
             object.visible = false;
         }

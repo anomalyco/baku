@@ -80,10 +80,32 @@ fn local(raw: Value<'_>, o: &Object, values: &action::Values) -> Option<Mat4> {
 
 pub(super) fn sample(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> Influences {
     let influences = sample_actions(file, objects, frame);
+    if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {
+        for object in objects.iter_mut() {
+            viewport_stack(object);
+        }
+    }
     super::eval::nonmesh::prepare(file, objects);
     super::eval::surface_geometry::bind(file, objects);
     layer_geometry::apply(file, objects);
     influences
+}
+
+// Bind the selected graph once on the sampled copy. This must happen
+// before mesh-user keys, armature groups and modifier budgets are assigned.
+// Particle paths are a separate component in the viewport mesh domain.
+pub(super) fn viewport_stack(object: &mut Object) {
+    object.visibility.hide_render = object.hide_viewport;
+    object.visible = !object.hide_viewport;
+    for modifier in &mut object.modifiers {
+        modifier.show_render = modifier.show_viewport && modifier.kind != "PARTICLE_SYSTEM";
+        if modifier.kind == "SUBSURF" {
+            modifier.render_levels = modifier.levels;
+            if modifier.levels == Some(0) {
+                modifier.show_render = false;
+            }
+        }
+    }
 }
 
 fn sample_actions(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> Influences {

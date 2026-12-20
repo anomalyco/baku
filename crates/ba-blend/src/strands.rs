@@ -659,12 +659,18 @@ fn evaluate_curve(
         return Some((points.to_vec(), radii.to_vec()));
     }
     let n = points.len();
-    let p: Vec<([f32; 3], f32)> = points.iter().copied().zip(radii.iter().copied()).collect();
-    let mut out_p = Vec::new();
-    let mut out_r = Vec::new();
+    let samples = (n - usize::from(!cyclic))
+        .checked_mul(resolution)?
+        .checked_add(usize::from(!cyclic))?;
+    if samples > MAX_TESS_VERTICES / TUBE_SIDES {
+        return None;
+    }
+    let p = |i: usize| (points[i], radii[i]);
+    let mut out_p = Vec::with_capacity(samples);
+    let mut out_r = Vec::with_capacity(samples);
     if n == 2 {
-        let (p0, r0) = p[0];
-        let (p1, r1) = p[1];
+        let (p0, r0) = p(0);
+        let (p1, r1) = p(1);
         push_catmull_segment(
             &mut out_p,
             &mut out_r,
@@ -692,22 +698,22 @@ fn evaluate_curve(
     }
     if cyclic {
         for j in 0..n {
-            let a = p[(j + n - 1) % n];
-            let b = p[j];
-            let c = p[(j + 1) % n];
-            let d = p[(j + 2) % n];
+            let a = p((j + n - 1) % n);
+            let b = p(j);
+            let c = p((j + 1) % n);
+            let d = p((j + 2) % n);
             push_catmull_segment(&mut out_p, &mut out_r, a, b, c, d, resolution)?;
         }
     } else {
         for j in 0..n - 1 {
-            let a = if j == 0 { p[0] } else { p[j - 1] };
-            let b = p[j];
-            let c = p[j + 1];
-            let d = if j + 2 < n { p[j + 2] } else { p[n - 1] };
+            let a = if j == 0 { p(0) } else { p(j - 1) };
+            let b = p(j);
+            let c = p(j + 1);
+            let d = if j + 2 < n { p(j + 2) } else { p(n - 1) };
             push_catmull_segment(&mut out_p, &mut out_r, a, b, c, d, resolution)?;
         }
-        out_p.push(p[n - 1].0);
-        out_r.push(p[n - 1].1);
+        out_p.push(p(n - 1).0);
+        out_r.push(p(n - 1).1);
     }
     Some((out_p, out_r))
 }
@@ -723,7 +729,10 @@ fn add_tube(builder: &mut Builder, points: &[[f32; 3]], radii: &[f32], cyclic: b
     builder.reserve_vertices(count.checked_mul(TUBE_SIDES)?)?;
     let spans = if cyclic { count } else { count - 1 };
     builder.reserve_faces(spans.checked_mul(TUBE_SIDES * 2)?)?;
-    let mut tangents = Vec::with_capacity(count);
+    let mut normal = [0.; 3];
+    let mut base = i32::try_from(builder.positions.len()).ok()?;
+    let circle: [(f32, f32); TUBE_SIDES] =
+        std::array::from_fn(|k| (TAU * k as f32 / TUBE_SIDES as f32).sin_cos());
     for i in 0..count {
         let prev = if i == 0 {
             points[if cyclic { count - 1 } else { 0 }]
@@ -742,21 +751,15 @@ fn add_tube(builder: &mut Builder, points: &[[f32; 3]], radii: &[f32], cyclic: b
         if !tangent.iter().all(|v| v.is_finite()) {
             tangent = [1.0, 0.0, 0.0];
         }
-        tangents.push(tangent);
-    }
-    let mut normal = perpendicular(tangents[0]);
-    let mut base = i32::try_from(builder.positions.len()).ok()?;
-    for i in 0..count {
-        let tangent = tangents[i];
-        if i > 0 {
+        if i == 0 {
+            normal = perpendicular(tangent);
+        } else {
             let projected = sub(normal, mul(tangent, dot(normal, tangent)));
             normal = normalize(projected).unwrap_or_else(|| perpendicular(tangent));
         }
         let binormal = normalize(cross(tangent, normal)).unwrap_or([0.0, 1.0, 0.0]);
         let radius = radii[i].max(0.0);
-        for k in 0..TUBE_SIDES {
-            let angle = TAU * k as f32 / TUBE_SIDES as f32;
-            let (sin, cos) = angle.sin_cos();
+        for (sin, cos) in circle {
             let offset = add(mul(normal, cos), mul(binormal, sin));
             builder.add_vertex(add(points[i], mul(offset, radius)))?;
         }
@@ -822,6 +825,12 @@ fn tessellate_strands(
             1
         };
         builder.reserve_faces(segments.checked_mul(steps)?.checked_mul(2 * TUBE_SIDES)?)?;
+        if curve_types[curve] != 0 {
+            // Polyline control points are already samples. Keep both
+            // attribute streams borrowed all the way through tube emission.
+            add_tube(&mut builder, slice, rslice, cyclic[curve])?;
+            continue;
+        }
         let (eval_p, eval_r) = evaluate_curve(
             slice,
             rslice,

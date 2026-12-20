@@ -18,15 +18,23 @@ pub(super) struct Stats {
 pub(super) struct Weld {
     vertices: HashMap<[u32; 3], u32>,
     edges: HashMap<[u32; 2], u32>,
+    ids: Vec<u32>,
 }
 
 impl Stats {
     pub fn primitive(&mut self, weld: &mut Weld, positions: &[[f32; 3]], indices: &[u32]) {
-        let mut ids = Vec::with_capacity(positions.len());
+        let Weld {
+            vertices,
+            edges,
+            ids,
+        } = weld;
+        ids.clear();
+        ids.reserve(positions.len());
         for &p in positions {
             let key = p.map(|v| if v == 0. { 0 } else { v.to_bits() });
-            let id = weld.vertices.len() as u32;
-            ids.push(*weld.vertices.entry(key).or_insert(id));
+            let next = vertices.len() as u32;
+            let id = *vertices.entry(key).or_insert(next);
+            ids.push(id);
             let v = Vec3::from_array(p);
             if self.vertices == 0 {
                 self.min = v;
@@ -47,7 +55,7 @@ impl Stats {
             let [a, b, c] = tri.map(|i| ids[i as usize]);
             for (x, y) in [(a, b), (b, c), (c, a)] {
                 if x != y {
-                    *weld.edges.entry([x.min(y), x.max(y)]).or_default() += 1;
+                    *edges.entry([x.min(y), x.max(y)]).or_default() += 1;
                 }
             }
             self.triangles += 1;

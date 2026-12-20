@@ -234,9 +234,7 @@ fn material_remap(target: &[MaterialSlot], source: &[MaterialSlot]) -> Vec<u32> 
 }
 
 fn find_object(file: &Blend<'_>, old: u64) -> Result<Object> {
-    file.objects()
-        .find(|object| object.old == old)
-        .context("missing boolean operand object")
+    file.object(old).context("missing boolean operand object")
 }
 
 fn decode_operand(

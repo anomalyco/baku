@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use crate::det::DetHashMap;
+use std::collections::BTreeMap;
 type EdgeUses = BTreeMap<(u32, u32), Vec<(usize, u32, u32)>>;
 
 use crate::{Engine, Mesh, Result, Topology, Vec2, Vec3, Vec4, bail, check_size, ensure};
@@ -90,6 +91,7 @@ impl Bevel {
         match self.mode {
             BevelMode::Edges => build_edge_mode(
                 &faces,
+                orig_n,
                 self.width,
                 self.segments,
                 &mut insts,
@@ -251,6 +253,7 @@ fn corner_info(face: &[u32], v: u32) -> Result<(u32, u32, u32)> {
 
 fn build_edge_mode(
     faces: &[&[u32]],
+    vertex_count: usize,
     width: f32,
     segments: u32,
     insts: &mut Vec<BevelInst>,
@@ -258,15 +261,17 @@ fn build_edge_mode(
     face_src: &mut Vec<u32>,
 ) -> Result<()> {
     let mut edge_occ = EdgeUses::new();
+    let mut seen = vec![0u32; vertex_count];
+    let mut generation = 0u32;
     for (fi, face) in faces.iter().enumerate() {
+        generation = generation.wrapping_add(1);
         let n = face.len();
-        let mut seen = Vec::with_capacity(n);
         for i in 0..n {
             let a = face[i];
-            if seen.contains(&a) {
+            if seen[a as usize] == generation {
                 bail!("bevel requires simple faces without repeated vertices");
             }
-            seen.push(a);
+            seen[a as usize] = generation;
             let b = face[(i + 1) % n];
             let key = if a < b { (a, b) } else { (b, a) };
             edge_occ.entry(key).or_default().push((fi, a, b));
@@ -283,7 +288,7 @@ fn build_edge_mode(
             bail!("bevel requires consistently oriented manifold edges");
         }
     }
-    let mut corner_id: HashMap<(usize, u32), u32> = HashMap::new();
+    let mut corner_id: DetHashMap<(usize, u32), u32> = DetHashMap::default();
     for (fi, face) in faces.iter().enumerate() {
         let n = face.len();
         let mut inset_face = Vec::with_capacity(n);
@@ -396,7 +401,7 @@ fn build_vertex_mode(
     faces_out: &mut Vec<Vec<u32>>,
     face_src: &mut Vec<u32>,
 ) -> Result<()> {
-    let mut point_id = BTreeMap::new();
+    let mut point_id: DetHashMap<(u32, u32), u32> = DetHashMap::default();
     for (fi, face) in faces.iter().enumerate() {
         let n = face.len();
         let mut poly = Vec::new();

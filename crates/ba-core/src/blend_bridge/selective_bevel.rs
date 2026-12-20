@@ -7,11 +7,15 @@
 //! before producing a partial mesh.
 
 use std::collections::{BTreeMap, HashMap};
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::f32::consts::PI;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ba_geonodes_gpu::{Bevel, BevelMode, Engine, Mesh as Cage, Topology};
 use glam::{Vec2, Vec3, Vec4};
+
+#[path = "bevel_geometry.rs"]
+pub(super) mod bevel_geometry;
+use bevel_geometry::{BevelGeometryOptions, BevelProfile, edge_weight_map};
 
 type Uv = [f32; 2];
 
@@ -73,9 +77,8 @@ fn corner_point(
     face: &[u32],
     k: usize,
     normal: Vec3,
-    prev_selected: bool,
-    next_selected: bool,
-    width: f32,
+    off_in: f32,
+    off_out: f32,
 ) -> Result<Vec3> {
     let n = face.len();
     let prev = pos[face[(k + n - 1) % n] as usize];
@@ -87,8 +90,6 @@ fn corner_point(
         d_in.length_squared() > 0.5 && d_out.length_squared() > 0.5,
         "degenerate bevel edge"
     );
-    let off_in = if prev_selected { width } else { 0.0 };
-    let off_out = if next_selected { width } else { 0.0 };
     if off_in == 0.0 && off_out == 0.0 {
         return Ok(cur);
     }
@@ -137,16 +138,6 @@ fn project_to_edge_line(a: Vec3, b: Vec3, p0: Vec3, p1: Vec3) -> Vec3 {
     a + d1 * t
 }
 
-/// Affine superellipse map from Blender's bevel profile. For profile 0.5 the
-/// superellipse is a circle, with parameters sin/cos sampled around a quarter
-/// arc with equal chord spacing.
-fn profile_point(a: Vec3, middle: Vec3, b: Vec3, step: usize, segments: usize) -> Vec3 {
-    let theta = step as f32 * FRAC_PI_2 / segments as f32;
-    let x = theta.sin();
-    let y = theta.cos();
-    a * (1.0 - x) + middle * (x + y - 1.0) + b * (1.0 - y)
-}
-
 fn lerp_uv(a: Uv, b: Uv, t: f32) -> Uv {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
@@ -175,12 +166,39 @@ fn turn_limit(triple: [(Vec3, Vec3); 3], normal: Vec3) -> f32 {
         .fold(f64::INFINITY, f64::min) as f32
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BevelLimit<'a> {
+    Angle(f32),
+    Weight { weights: &'a [(u32, u32, f32)] },
+    None,
+}
+
 pub(super) fn apply(
     engine: &Engine,
     cage: &Cage,
     uv: &mut Vec<Uv>,
     bevel: &Bevel,
     angle: f32,
+    remaining: &mut usize,
+) -> Result<Cage> {
+    apply_with_options(
+        engine,
+        cage,
+        uv,
+        bevel,
+        &BevelGeometryOptions::default(),
+        BevelLimit::Angle(angle),
+        remaining,
+    )
+}
+
+pub(super) fn apply_with_options(
+    engine: &Engine,
+    cage: &Cage,
+    uv: &mut Vec<Uv>,
+    bevel: &Bevel,
+    options: &BevelGeometryOptions,
+    limit: BevelLimit<'_>,
     remaining: &mut usize,
 ) -> Result<Cage> {
     ensure!(
@@ -195,10 +213,18 @@ pub(super) fn apply(
         (1..=64).contains(&bevel.segments),
         "bevel segments must be between 1 and 64"
     );
-    ensure!(
-        angle.is_finite() && (0.0..=PI).contains(&angle),
-        "bevel angle out of range"
-    );
+    options.validate()?;
+    if let BevelLimit::Angle(angle) = limit {
+        ensure!(
+            angle.is_finite() && (0.0..=PI).contains(&angle),
+            "bevel angle out of range"
+        );
+    }
+    let weight_map = match limit {
+        BevelLimit::Weight { weights } => Some(edge_weight_map(weights)?),
+        _ => None,
+    };
+    let profile = BevelProfile::new(options.profile, bevel.segments as usize)?;
     cage.validate()?;
     let has_uv = !uv.is_empty();
     ensure!(
@@ -352,13 +378,29 @@ pub(super) fn apply(
     for face in &faces {
         normals.push(face_normal(&positions, face)?);
     }
-    let threshold = (angle + 0.000000175_f32).cos();
+    let mut unit_width = vec![0.0f32; edges.len()];
     let mut selected_count = 0usize;
-    for edge in &mut edges {
+    for (eid, edge) in edges.iter_mut().enumerate() {
         let fa = edge.occ[0].unwrap().face;
         let fb = edge.occ[1].unwrap().face;
-        edge.selected = normals[fa].dot(normals[fb]) < threshold;
+        let width = match limit {
+            BevelLimit::Angle(angle) => {
+                let threshold = (angle + 0.000000175_f32).cos();
+                if normals[fa].dot(normals[fb]) < threshold {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            BevelLimit::Weight { .. } => weight_map
+                .as_ref()
+                .and_then(|map| map.get(&(edge.a, edge.b)).copied())
+                .unwrap_or(0.0),
+            BevelLimit::None => 1.0,
+        };
+        edge.selected = width > 0.0;
         if edge.selected {
+            unit_width[eid] = width;
             selected_count += 1;
         }
     }
@@ -426,9 +468,8 @@ pub(super) fn apply(
                     face,
                     k,
                     normals[f],
-                    edges[prev_eid].selected,
-                    edges[next_eid].selected,
-                    1.0,
+                    unit_width[prev_eid],
+                    unit_width[next_eid],
                 )?;
                 let t = (p - pv).dot(pw - pv) / len2;
                 ensure!(t.is_finite(), "bevel width overlaps an edge");
@@ -486,8 +527,19 @@ pub(super) fn apply(
                     let w = face[other];
                     let adjacent = edge_lookup[&(v.min(w), v.max(w))];
                     let p = positions[v as usize];
+                    let prev_key = (face[(i + n - 1) % n].min(v), face[(i + n - 1) % n].max(v));
+                    let next_key = (face[(i + 1) % n].min(v), face[(i + 1) % n].max(v));
+                    let prev_eid = edge_lookup[&prev_key];
+                    let next_eid = edge_lookup[&next_key];
                     let shift = if edges[adjacent].selected {
-                        corner_point(&positions, face, i, normals[side.face], true, true, 1.)? - p
+                        corner_point(
+                            &positions,
+                            face,
+                            i,
+                            normals[side.face],
+                            unit_width[prev_eid],
+                            unit_width[next_eid],
+                        )? - p
                     } else {
                         // The mixed corner will use the shared point on
                         // its unselected neighbor. Its *averaged* travel
@@ -533,7 +585,14 @@ pub(super) fn apply(
             if sp && sn {
                 motion.push((
                     p,
-                    corner_point(&positions, face, i, normals[f], true, true, 1.)? - p,
+                    corner_point(
+                        &positions,
+                        face,
+                        i,
+                        normals[f],
+                        unit_width[ep],
+                        unit_width[en],
+                    )? - p,
                 ));
             } else if has_selected[v as usize] {
                 for (edge, w) in [(ep, prev), (en, next)] {
@@ -551,7 +610,11 @@ pub(super) fn apply(
             max_width = max_width.min((1. - CLAMP_MARGIN) * turn_limit(triple, normals[f]));
         }
     }
-    let width = bevel.width.min(max_width);
+    let width = if options.clamp_overlap {
+        bevel.width.min(max_width)
+    } else {
+        bevel.width
+    };
     ensure!(
         width.is_finite() && width > 0.0,
         "bevel width overlaps an edge"
@@ -560,7 +623,7 @@ pub(super) fn apply(
     for &(v32, eid, unit_t) in &q_specs {
         let t = unit_t * width;
         ensure!(
-            t.is_finite() && t > 0.0 && t < 1.0,
+            t.is_finite() && t > 0.0 && (!options.clamp_overlap || t < 1.0),
             "bevel width overlaps an edge"
         );
         let edge = &edges[eid];
@@ -597,7 +660,14 @@ pub(super) fn apply(
             let sp = edges[ep].selected;
             let sn = edges[en].selected;
             if sp && sn {
-                let p = corner_point(&positions, face, k, normals[f], true, true, width)?;
+                let p = corner_point(
+                    &positions,
+                    face,
+                    k,
+                    normals[f],
+                    width * unit_width[ep],
+                    width * unit_width[en],
+                )?;
                 let id = positions.len() as u32;
                 positions.push(p);
                 cap_order[v as usize] = Some(id);
@@ -693,13 +763,7 @@ pub(super) fn apply(
                     positions[a_u.0 as usize],
                     positions[b_u.0 as usize],
                 );
-                let p = profile_point(
-                    positions[a_u.0 as usize],
-                    mid,
-                    positions[b_u.0 as usize],
-                    r,
-                    seg,
-                );
+                let p = profile.point(positions[a_u.0 as usize], mid, positions[b_u.0 as usize], r);
                 ensure!(p.is_finite(), "non-finite bevel profile");
                 let id = positions.len() as u32;
                 positions.push(p);
@@ -718,13 +782,7 @@ pub(super) fn apply(
                     positions[a_v.0 as usize],
                     positions[b_v.0 as usize],
                 );
-                let p = profile_point(
-                    positions[a_v.0 as usize],
-                    mid,
-                    positions[b_v.0 as usize],
-                    r,
-                    seg,
-                );
+                let p = profile.point(positions[a_v.0 as usize], mid, positions[b_v.0 as usize], r);
                 ensure!(p.is_finite(), "non-finite bevel profile");
                 let id = positions.len() as u32;
                 positions.push(p);
@@ -1075,13 +1133,15 @@ mod tests {
     }
 
     #[test]
-    fn profile_uses_circular_midpoint() {
+    fn profile_uses_circular_midpoint() -> Result<()> {
         let a = Vec3::new(0.1, 0.1, 1.0);
         let mid = Vec3::new(0.1, 0.0, 1.0);
         let b = Vec3::new(0.1, 0.0, 0.9);
-        let p = profile_point(a, mid, b, 1, 2);
+        let profile = BevelProfile::new(0.5, 2)?;
+        let p = profile.point(a, mid, b, 1);
         let expected = Vec3::new(0.1, 0.1 - 0.07071068, 0.9 + 0.07071068);
         assert!(p.distance(expected) < 1e-5);
+        Ok(())
     }
 
     #[test]
@@ -1343,6 +1403,180 @@ mod tests {
             let rebuilt = face_normal(&points, got)?;
             assert!(original.dot(rebuilt) > 0.99);
         }
+        Ok(())
+    }
+
+    fn unit_cube() -> (Vec<Vec3>, Vec<Vec<u32>>) {
+        let positions = vec![
+            Vec3::new(0., 0., 0.),
+            Vec3::new(1., 0., 0.),
+            Vec3::new(1., 1., 0.),
+            Vec3::new(0., 1., 0.),
+            Vec3::new(0., 0., 1.),
+            Vec3::new(1., 0., 1.),
+            Vec3::new(1., 1., 1.),
+            Vec3::new(0., 1., 1.),
+        ];
+        let faces = vec![
+            vec![0, 3, 2, 1],
+            vec![4, 5, 6, 7],
+            vec![0, 1, 5, 4],
+            vec![3, 7, 6, 2],
+            vec![0, 4, 7, 3],
+            vec![1, 2, 6, 5],
+        ];
+        (positions, faces)
+    }
+
+    #[test]
+    fn overlap_off_uses_full_width_without_global_clamp() -> Result<()> {
+        let engine = Engine::cpu();
+        let (positions, faces) = unit_cube();
+        let cage = cage_from(&positions, &faces, &[]);
+        let mut uv = Vec::new();
+        let mut budget = usize::MAX;
+        let clamped = apply(
+            &engine,
+            &cage,
+            &mut uv,
+            &Bevel::edges(0.6, 1),
+            30.0_f32.to_radians(),
+            &mut budget,
+        )?;
+        let clamped_points: Vec<Vec3> = clamped
+            .positions
+            .cpu()?
+            .iter()
+            .map(|p| p.truncate())
+            .collect();
+        assert!(!clamped_points.iter().any(|p| (p.x - 0.6).abs() < 1e-4
+            || (p.y - 0.6).abs() < 1e-4
+            || (p.z - 0.6).abs() < 1e-4));
+        let mut uv = Vec::new();
+        let mut budget = usize::MAX;
+        let full = apply_with_options(
+            &engine,
+            &cage,
+            &mut uv,
+            &Bevel::edges(0.6, 1),
+            &BevelGeometryOptions {
+                profile: 0.5,
+                clamp_overlap: false,
+            },
+            BevelLimit::None,
+            &mut budget,
+        )?;
+        full.validate()?;
+        let full_points: Vec<Vec3> = full.positions.cpu()?.iter().map(|p| p.truncate()).collect();
+        assert!(
+            full_points
+                .iter()
+                .any(|p| (p.x - 0.6).abs() < 1e-4 && (p.y - 0.6).abs() < 1e-4)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn weight_limit_scales_and_selects_edges() -> Result<()> {
+        let engine = Engine::cpu();
+        let (positions, faces) = unit_cube();
+        let cage = cage_from(&positions, &faces, &[]);
+        let mut weights = Vec::new();
+        for face in &faces {
+            for k in 0..face.len() {
+                let a = face[k];
+                let b = face[(k + 1) % face.len()];
+                let (za, zb) = (positions[a as usize].z, positions[b as usize].z);
+                let weight = if za == 1.0 && zb == 1.0 {
+                    0.5
+                } else if za == 0.0 && zb == 0.0 {
+                    1.0
+                } else {
+                    0.0
+                };
+                weights.push((a, b, weight));
+            }
+        }
+        let mut uv = Vec::new();
+        let mut budget = usize::MAX;
+        let out = apply_with_options(
+            &engine,
+            &cage,
+            &mut uv,
+            &Bevel::edges(0.1, 1),
+            &BevelGeometryOptions::default(),
+            BevelLimit::Weight { weights: &weights },
+            &mut budget,
+        )?;
+        out.validate()?;
+        let points: Vec<Vec3> = out.positions.cpu()?.iter().map(|p| p.truncate()).collect();
+        assert!(
+            points
+                .iter()
+                .any(|p| p.distance(Vec3::new(0.05, 0.05, 1.0)) < 1e-5)
+        );
+        assert!(
+            points
+                .iter()
+                .any(|p| p.distance(Vec3::new(0.1, 0.1, 0.0)) < 1e-5)
+        );
+        let zero = vec![(0u32, 1u32, 0.0f32); weights.len()];
+        let mut uv = vec![[0.2, 0.4]; cage.topology.indices.len()];
+        let before_uv = uv.clone();
+        let mut budget = usize::MAX;
+        let unchanged = apply_with_options(
+            &engine,
+            &cage,
+            &mut uv,
+            &Bevel::edges(0.1, 1),
+            &BevelGeometryOptions::default(),
+            BevelLimit::Weight { weights: &zero },
+            &mut budget,
+        )?;
+        assert_eq!(unchanged.topology.face_count(), 6);
+        assert_eq!(unchanged.vertex_count(), 8);
+        assert_eq!(uv, before_uv);
+        Ok(())
+    }
+
+    #[test]
+    fn superellipse_profile_is_applied_to_bevel_strips() -> Result<()> {
+        let engine = Engine::cpu();
+        let (positions, faces) = unit_cube();
+        let cage = cage_from(&positions, &faces, &[]);
+        let mut uv = Vec::new();
+        let mut budget = usize::MAX;
+        let out = apply_with_options(
+            &engine,
+            &cage,
+            &mut uv,
+            &Bevel::edges(0.1, 2),
+            &BevelGeometryOptions {
+                profile: 0.7,
+                clamp_overlap: true,
+            },
+            BevelLimit::Angle(30.0_f32.to_radians()),
+            &mut budget,
+        )?;
+        out.validate()?;
+        let points: Vec<Vec3> = out.positions.cpu()?.iter().map(|p| p.truncate()).collect();
+        // Vertical edge at x=y=0 with mid profile 0.7: endpoints are
+        // (0.1, 0.1, z/z-0.1) and the middle bulges toward the original edge.
+        let expected = Vec3::new(0.0, 0.0, 1.0)
+            + Vec3::new(
+                0.1 * (1.0 - 0.7f32.sqrt()) + 0.1 * (1.0 - 0.7f32.sqrt()),
+                0.0,
+                0.0,
+            );
+        // Ensure the generated cloud differs from the circular profile and
+        // contains the expected superellipse midpoint on an edge strip.
+        assert!(
+            points
+                .iter()
+                .any(|p| (p.x - 0.1 * (1.0 - 0.7f32.sqrt())).abs() < 1e-4
+                    && (p.y - 0.1 * (1.0 - 0.7f32.sqrt())).abs() < 1e-4),
+            "missing superellipse midpoint {expected:?}"
+        );
         Ok(())
     }
 }

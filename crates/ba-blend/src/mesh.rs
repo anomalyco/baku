@@ -409,6 +409,67 @@ impl Blend<'_> {
         extract_mesh(self, id)
     }
 
+    /// Fetch an edge-domain bevel mask only for users of a weighted
+    /// modifier. Modern named floats supersede legacy MEdge byte weights.
+    pub fn bevel_weights(&self, mesh: &Mesh, name: &str) -> Result<Option<Vec<f32>>> {
+        let id = self
+            .get(mesh.old)
+            .filter(|v| v.ty() == "Mesh")
+            .ok_or(Error::Invalid("missing bevel cage"))?;
+        let count = mesh.edges.len();
+        let endian = self.header().endian;
+        let name = if name.is_empty() {
+            "bevel_weight_edge"
+        } else {
+            name
+        };
+        let attrs = read_storage_attrs(self, id)?;
+        if let Some(attr) = attrs
+            .iter()
+            .find(|a| a.name == name && a.domain == 1 && a.data_type == 5)
+        {
+            return decode_attr(attr, Some(count), |bytes| f32_at(bytes, 0, endian)).map(Some);
+        }
+        let layers = read_layers(self, id, &["edge_data", "edata"])?;
+        if let Some(layer) = layers.iter().find(|l| {
+            (l.layer_type == 10 && l.name == name)
+                || (l.layer_type == 29 && name == "bevel_weight_edge")
+        }) {
+            layer_count(Some(count), layer, 4, 0)?;
+            return (0..count)
+                .map(|i| f32_at(layer.bytes, i * 4, endian))
+                .collect::<Result<_>>()
+                .map(Some);
+        }
+        if name != "bevel_weight_edge" {
+            return Ok(None);
+        }
+        let Some(bytes) = layers
+            .iter()
+            .find(|l| l.layer_type == CD_MEDGE)
+            .map(|l| l.bytes)
+            .or_else(|| id.data("medge"))
+        else {
+            return Ok(None);
+        };
+        let Some(index) = self.dna().find("MEdge") else {
+            return Ok(None);
+        };
+        let Some(field) = self.dna().field(index, "bweight") else {
+            return Ok(None);
+        };
+        let stride = MedgeLayout::new(self.dna())?.stride;
+        if field.size != 1 || bytes.len() / stride != count {
+            return Err(Error::Invalid("invalid bevel weights"));
+        }
+        Ok(Some(
+            bytes
+                .chunks_exact(stride)
+                .map(|b| f32::from(b[field.offset]) / 255.)
+                .collect(),
+        ))
+    }
+
     /// Replace all vertex positions of the mesh at `old` in place.
     ///
     /// The count must match the mesh vertex count. Contiguous AttributeStorage

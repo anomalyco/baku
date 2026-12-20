@@ -10,7 +10,7 @@ use ba_blend::{
     Blend,
     scene::{Object, ObjectType},
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Resolve a Collection pointer to distinct mesh cutter objects.
 ///
@@ -31,10 +31,6 @@ pub(super) fn collection(
         .get(old)
         .with_context(|| format!("missing boolean collection {old:#x}"))?;
 
-    let mut objects = file
-        .objects()
-        .map(|object| (object.old, object))
-        .collect::<HashMap<_, _>>();
     let mut seen_collections = HashSet::new();
     let mut seen_objects = HashSet::new();
     let mut pending = vec![root];
@@ -106,7 +102,7 @@ pub(super) fn collection(
                 collection.id_name(),
                 value.id_name()
             );
-            let object = objects.remove(&object_old).with_context(|| {
+            let object = file.object(object_old).with_context(|| {
                 format!(
                     "boolean collection '{}' references unsupported object {object_old:#x}",
                     collection.id_name()

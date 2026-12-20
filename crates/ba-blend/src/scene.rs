@@ -1444,6 +1444,17 @@ impl<'a> Blend<'a> {
         self.ids("OB").map(|v| Object::from_value(self, v))
     }
 
+    /// Decode a single object by BHead address. Do not rescan and decode
+    /// every other object's modifiers and parent hierarchy for each target.
+    pub fn object(&self, old: u64) -> Option<Object> {
+        let block = self.global(old)?;
+        if &block.code[..2] != b"OB" {
+            return None;
+        }
+        let value = self.get(old).filter(|v| v.ty() == "Object")?;
+        Some(Object::from_value(self, value))
+    }
+
     /// Resolve a static modifier reference without scanning the entire scene.
     pub fn object_world(&self, old: u64) -> Option<Mat4> {
         let v = self.get(old).filter(|v| v.ty() == "Object")?;

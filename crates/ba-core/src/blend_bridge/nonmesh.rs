@@ -17,7 +17,10 @@ use std::collections::{BTreeMap, HashMap};
 /// blocks have distinct global addresses. Use the first user's OB address
 /// so the ME entry is still available to users with modifiers.
 pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object]) {
-    collection_geometry::bind(file, objects);
+    let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
+    if render {
+        collection_geometry::bind(file, objects);
+    }
     let mut bindings = HashMap::new();
     let mut remaining = 1_000_000usize;
     // Shared data with a stack may fall back to the original ME binding.
@@ -29,6 +32,9 @@ pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object])
         .collect();
     let mut nodes_budget = 2_000_000;
     for o in objects {
+        if !render && o.ty != ObjectType::Mesh {
+            continue;
+        }
         // Resolve material bindings only for a supported complete generator.
         let mut active = o.modifiers.iter().filter(|m| m.show_render);
         if let Some(m) = active.next()
@@ -79,7 +85,9 @@ pub(in crate::blend_bridge) fn collect(
     out: &mut BTreeMap<u64, Mesh>,
 ) {
     let mut remaining = 2_000_000usize;
-    collection_geometry::collect(file, objects, out, &mut remaining);
+    if file.evaluation() == ba_blend::scene::InstanceMode::Render {
+        collection_geometry::collect(file, objects, out, &mut remaining);
+    }
     let mut visited = std::collections::HashSet::new();
     for o in objects {
         if o.ty != ObjectType::Mesh || !visited.insert(o.data) {

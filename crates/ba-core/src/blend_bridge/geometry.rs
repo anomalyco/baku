@@ -371,8 +371,51 @@ fn decode_encoded_normals(
     Ok(result)
 }
 
+// Face normals do not share reductions. Partition only this independent
+// phase: vertex sums below must still run in polygon order on every CPU.
+pub(super) fn face_normals(m: &BlendMesh, workers: usize) -> Vec<[f32; 3]> {
+    let count = m.face_count();
+    let mut result = vec![[0.; 3]; count];
+    let fill = |first: usize, output: &mut [[f32; 3]]| {
+        for (i, normal) in output.iter_mut().enumerate() {
+            let face = first + i;
+            let start = m.face_offsets[face] as usize;
+            let end = m.face_offsets[face + 1] as usize;
+            *normal = polygon_normal(&m.positions, &m.corner_verts[start..end]);
+        }
+    };
+    let workers = workers.clamp(1, 8).min(count);
+    if workers <= 1 {
+        fill(0, &mut result);
+    } else {
+        let chunk = count.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let (first, rest) = result.split_at_mut(chunk);
+            for (i, output) in rest.chunks_mut(chunk).enumerate() {
+                scope.spawn(move || fill((i + 1) * chunk, output));
+            }
+            fill(0, first);
+        });
+    }
+    result
+}
+
 /// Lower a Blender polygon mesh to a validated BSG1 triangle mesh.
 pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
+    let mut output = lower_attributes(m, slots)?;
+    output.positions.clone_from(&m.positions);
+    Ok(output)
+}
+
+/// The last modifier owns its evaluated positions. Move that allocation
+/// into the scene after all corner and face lookups finish.
+pub(super) fn lower_owned(m: BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
+    let mut output = lower_attributes(&m, slots)?;
+    output.positions = m.positions;
+    Ok(output)
+}
+
+fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     if m.positions.len() > i32::MAX as usize {
         bail!("mesh too large");
     }
@@ -431,22 +474,15 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         }
     }
 
-    let mut face_materials = Vec::with_capacity(face_count);
-    // Blender permits stale slot numbers after materials are removed. Cycles
-    // and the draw manager clamp them into the valid slot range.
     let last_slot = slots.len().saturating_sub(1);
-    for face in 0..face_count {
-        let index = m.material_indices.get(face).copied().unwrap_or(0);
-        let index = usize::try_from(index).unwrap_or(0).min(last_slot);
-        face_materials.push(index as u32);
-    }
-
-    let mut face_normals = Vec::with_capacity(face_count);
-    for face in 0..face_count {
-        let start = m.face_offsets[face] as usize;
-        let end = m.face_offsets[face + 1] as usize;
-        face_normals.push(polygon_normal(&m.positions, &m.corner_verts[start..end]));
-    }
+    let workers = if face_count >= 131_072 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(face_count / 65_536)
+    } else {
+        1
+    };
+    let face_normals = face_normals(m, workers);
 
     let resolved_corner;
     let mut custom_corner = None;
@@ -483,6 +519,18 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         }
     }
 
+    let any_smooth = (0..face_count).any(|i| is_smooth(m, i));
+    let any_flat = (0..face_count).any(|face| !is_smooth(m, face));
+    let fans = if custom_point.is_none()
+        && custom_corner.is_none()
+        && custom_face.is_none()
+        && m.sharp_edge.iter().any(|&sharp| sharp)
+        && any_smooth
+    {
+        Some(split_normals(m, &face_normals)?)
+    } else {
+        None
+    };
     let vertex_normals = if let Some(values) =
         custom_point.or_else(|| (!m.normals.is_empty()).then_some(m.normals.as_slice()))
     {
@@ -502,16 +550,6 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         )
     };
 
-    let any_flat = (0..face_count).any(|face| !is_smooth(m, face));
-    let fans = if custom_corner.is_none()
-        && custom_face.is_none()
-        && m.sharp_edge.iter().any(|&sharp| sharp)
-        && (0..face_count).any(|i| is_smooth(m, i))
-    {
-        Some(split_normals(m, &face_normals)?)
-    } else {
-        None
-    };
     let corner_normals = face_count > 0
         && (any_flat || fans.is_some() || custom_corner.is_some() || custom_face.is_some());
 
@@ -539,7 +577,9 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         let end = m.face_offsets[face + 1] as usize;
         let smooth = is_smooth(m, face);
         let flag = u8::from(smooth);
-        let material = face_materials[face];
+        // Blender permits stale indices after slot removal.
+        let material = (m.material_indices.get(face).copied().unwrap_or(0).max(0) as usize)
+            .min(last_slot) as u32;
         let flat_normal = face_normals[face];
         crate::triangulate::triangles(
             end - start,
@@ -595,7 +635,7 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         vertex_normals
     };
     Ok(SceneMesh {
-        positions: m.positions.clone(),
+        positions: Vec::new(),
         indices,
         normals,
         corner_normals,

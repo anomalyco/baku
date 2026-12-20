@@ -88,3 +88,106 @@ pub(super) fn harden(src: &Mesh, mesh: &mut Mesh, segments: usize) -> Result<()>
     mesh.custom_normals = Some(CustomNormals::Float(MeshDomain::Point, values));
     Ok(())
 }
+
+/// A non-welded Array preserves the disk order of each authored copy.
+/// Recover that order for the adjacent corner planner, using the actual
+/// transformed positions rather than recomputing the offset accumulation.
+pub(super) fn array_source(mesh: &Mesh, cage: &super::Cage, copies: usize) -> Option<Mesh> {
+    let n = mesh.positions.len();
+    if n == 0
+        || n.checked_mul(copies)? != cage.vertex_count()
+        || mesh.edges.len().checked_mul(2)? != 3 * n
+        || mesh.corner_verts.len() != 3 * n
+        || cage.topology.indices.len() != 3 * cage.vertex_count()
+    {
+        return None;
+    }
+    let mut edges = Vec::with_capacity(mesh.edges.len() * copies);
+    for i in 0..copies {
+        let start = i32::try_from(n * i).ok()?;
+        for &[a, b] in &mesh.edges {
+            edges.push([start.checked_add(a)?, start.checked_add(b)?]);
+        }
+    }
+    Some(Mesh {
+        positions: cage
+            .positions
+            .cpu()
+            .ok()?
+            .iter()
+            .map(|p| p.truncate().to_array())
+            .collect(),
+        face_offsets: cage
+            .topology
+            .face_offsets
+            .iter()
+            .map(|&i| i as i32)
+            .collect(),
+        corner_verts: cage.topology.indices.iter().map(|&i| i as i32).collect(),
+        edges,
+        ..Default::default()
+    })
+}
+
+/// The Only Smooth mode has no rest/bind correction. Each iteration reads
+/// the preceding complete position stream and accumulates undirected edge
+/// deltas, resetting both the delta and length sum between iterations.
+pub(super) fn corrective(
+    raw: ba_blend::Value<'_>,
+    mesh: &mut Mesh,
+    remaining: &mut usize,
+) -> Result<()> {
+    ensure!(
+        raw.ty() == "CorrectiveSmoothModifierData"
+            && raw.int("flag") == 2
+            && raw.string("defgrp_name").is_empty()
+            && matches!(raw.int("smooth_type"), 0 | 1),
+        "unsupported corrective smooth binding"
+    );
+    let weighted = raw.int("smooth_type") == 1;
+    let iterations = usize::try_from(raw.int("repeat"))?;
+    let factor = raw.float("lambda");
+    ensure!(
+        iterations <= 1000 && factor.is_finite(),
+        "invalid corrective smooth settings"
+    );
+    edges(mesh)?;
+    let n = mesh.positions.len();
+    super::charge(
+        remaining,
+        iterations.saturating_mul(n.max(mesh.edges.len())),
+    )?;
+    let mut degree = vec![0f32; n];
+    for &[a, b] in &mesh.edges {
+        for v in [a, b] {
+            *degree.get_mut(v as usize).context("bad smooth edge")? += 1.;
+        }
+    }
+    let mut delta = vec![glam::Vec4::ZERO; n];
+    for _ in 0..iterations {
+        for &[a, b] in &mesh.edges {
+            let (a, b) = (a as usize, b as usize);
+            let diff = Vec3::from(mesh.positions[b]) - Vec3::from(mesh.positions[a]);
+            let weight = if weighted { diff.length() } else { 1. };
+            let d = diff * weight;
+            delta[a] += d.extend(weight);
+            delta[b] += (-d).extend(weight);
+        }
+        for ((p, &count), sum) in mesh.positions.iter_mut().zip(&degree).zip(&mut delta) {
+            let divisor = if weighted { count * sum.w } else { count };
+            if divisor > 10. * f32::EPSILON {
+                let weight = if weighted {
+                    2. * factor / divisor
+                } else {
+                    factor * divisor.recip()
+                };
+                let q = Vec3::from(*p) + sum.truncate() * weight;
+                ensure!(q.is_finite(), "non-finite smoothing result");
+                *p = q.to_array();
+            }
+            *sum = glam::Vec4::ZERO;
+        }
+    }
+    mesh.normals.clear();
+    Ok(())
+}

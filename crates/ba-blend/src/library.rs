@@ -7,7 +7,13 @@
 //! iterating: [`PackedFile`] records the payload pointer and length, and
 //! [`PackedFile::bytes`] lazily slices the blend buffer.
 
+use crate::linked::{LibraryProvider, LibraryRequest, LinkedGraph, ProviderResult, ResolveOptions};
 use crate::{Blend, Value};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 /// Cap on linked-list traversal so a malformed cyclic or absurd list cannot
 /// allocate without bound. Real UDIM packed lists stay far below this.
@@ -529,4 +535,93 @@ impl Blend<'_> {
             });
         libraries.chain(images).chain(fonts).chain(sounds)
     }
+}
+
+/// Confined, per-import reader. Keep aliases of one canonical file from
+/// racing a second disk read, without caching stale data across imports.
+pub(crate) struct FileLibraryProvider {
+    root: PathBuf,
+    remaining: usize,
+    pub(crate) cache: HashMap<PathBuf, Arc<[u8]>>,
+}
+
+impl FileLibraryProvider {
+    pub(crate) fn new(dir: &Path, limit: usize) -> Option<Self> {
+        Some(Self {
+            root: dir.canonicalize().ok()?,
+            remaining: limit,
+            cache: HashMap::new(),
+        })
+    }
+}
+
+impl LibraryProvider for FileLibraryProvider {
+    fn load(&mut self, request: &LibraryRequest<'_>) -> ProviderResult {
+        let resolved = Path::new(&request.resolved_path);
+        if !request.raw_path.starts_with("//")
+            || !request.raw_path.ends_with(".blend")
+            || !resolved
+                .components()
+                .all(|p| matches!(p, Component::Normal(_)))
+        {
+            return Ok(None);
+        }
+        let Ok(path) = self.root.join(resolved).canonicalize() else {
+            return Ok(None);
+        };
+        if !path.starts_with(&self.root) || !path.is_file() {
+            return Ok(None);
+        }
+        if let Some(bytes) = self.cache.get(&path) {
+            return Ok(Some(bytes.to_vec()));
+        }
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let Ok(file) = File::open(&path) else {
+            return Ok(None);
+        };
+        let mut data = Vec::new();
+        if file
+            .take(self.remaining as u64 + 1)
+            .read_to_end(&mut data)
+            .is_err()
+            || data.len() > self.remaining
+        {
+            return Ok(None);
+        }
+        self.remaining -= data.len();
+        self.cache.insert(path, Arc::from(data.as_slice()));
+        Ok(Some(data))
+    }
+}
+
+/// Resolve document-relative libraries once and retain the exact decoded
+/// data blocks for Rig::read_linked. Raw and expanded bytes are both bounded.
+pub fn resolve_file_libraries<'a>(
+    file: &'a Blend<'_>,
+    dir: &Path,
+) -> Option<(LinkedGraph, Vec<Blend<'a>>)> {
+    const LIMIT: usize = 128 << 20;
+    let mut provider = FileLibraryProvider::new(dir, LIMIT)?;
+    let options = ResolveOptions {
+        root_path: Some("root.blend".into()),
+        max_depth: 4,
+        max_files: 8,
+    };
+    let mut views = crate::linked::FileViews {
+        remaining: LIMIT,
+        children: Vec::new(),
+    };
+    let graph = LinkedGraph::resolve_inner(file, options, &mut provider, Some(&mut views)).ok()?;
+    if graph.files.len() == 1 {
+        return None;
+    }
+    drop(provider);
+    let mut files = Vec::with_capacity(graph.files.len());
+    files.push(Blend::parse(file.as_bytes()).ok()?);
+    for child in views.children {
+        files.push(child?);
+    }
+    Some((graph, files))
 }

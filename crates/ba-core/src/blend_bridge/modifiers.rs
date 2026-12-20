@@ -38,7 +38,7 @@ pub(super) fn decode(
             })
         }
         "ArrayModifierData"
-            if matches!(v.int("fit_type"), 0 | 1)
+            if matches!(v.int("fit_type"), 0..=2)
                 && v.ptr("start_cap") == 0
                 && v.ptr("end_cap") == 0
                 && v.floats::<2>("uv_offset") == [0.; 2]
@@ -76,8 +76,18 @@ pub(super) fn decode(
                     return None;
                 }
                 let size = bounds_size(mesh)?;
+                let length = if v.int("fit_type") == 2 {
+                    let curve = v.ptr("curve_ob");
+                    let matrix = Mat4::from_cols_array_2d(&file.object_world(curve)?);
+                    let scale = matrix
+                        .transform_vector3(Vec3::splat(1. / 3f32.sqrt()))
+                        .length();
+                    ba_blend::curves::DeformPath::read(file, curve)?.length() * scale
+                } else {
+                    v.float("length")
+                };
                 fit_length_count(
-                    v.float("length"),
+                    length,
                     constant + relative * size,
                     object,
                     mesh.positions.len(),
@@ -121,14 +131,14 @@ pub(super) fn decode(
         "BevelModifierData"
             if v.int("val_flags") == 0
                 && v.int("profile_type") == 0
-                && v.int("lim_flags") & !8 == 0
+                && matches!(v.int("lim_flags"), 0 | 8 | 16)
                 && v.int("mat") < 0
                 && v.int("miter_inner") == 0
-                && v.int("miter_outer") == 0
+                && matches!(v.int("miter_outer"),0 | 2) && v.int("vmesh_method")==0
                 // DNA stores the harden bit in a signed short. It affects
                 // the generated loop normals, not the selected edges.
-                && (v.int("flags") as u16) & !(4 | (1 << 15)) == 0
-                && v.float("profile") == 0.5
+                && (v.int("flags") as u16) & !(4 | (1 << 13) | (1 << 15)) == 0
+                && (0.0..=1.0).contains(&v.float("profile"))
                 && (1..=64).contains(&m.segments?) =>
         {
             Modifier::Bevel(

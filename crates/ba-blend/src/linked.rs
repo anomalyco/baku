@@ -537,9 +537,19 @@ impl LinkedGraph {
         options: ResolveOptions,
         provider: &mut P,
     ) -> Result<Self, LinkedError> {
+        Self::resolve_inner(blend, options, provider, None)
+    }
+
+    pub(crate) fn resolve_inner<P: LibraryProvider + ?Sized>(
+        blend: &Blend<'_>,
+        options: ResolveOptions,
+        provider: &mut P,
+        retain: Option<&mut FileViews>,
+    ) -> Result<Self, LinkedError> {
         let builder = Builder {
             options,
             provider,
+            retain,
             files: Vec::new(),
             known: HashMap::new(),
             missing: HashSet::new(),
@@ -876,7 +886,16 @@ fn fill_pointer(
     pointer.id = Some(location);
 }
 
+// File-backed rig evaluation needs the very same SDNA and address
+// namespace used during resolution. Keep each decoded library once,
+// including packed children of external files, in graph index order.
+pub(crate) struct FileViews {
+    pub(crate) remaining: usize,
+    pub(crate) children: Vec<Option<Blend<'static>>>,
+}
+
 struct Builder<'p, P: ?Sized> {
+    retain: Option<&'p mut FileViews>,
     options: ResolveOptions,
     provider: &'p mut P,
     files: Vec<LinkedFile>,
@@ -1123,18 +1142,44 @@ impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
         depth: usize,
         bytes: &[u8],
     ) -> Result<FileId, LinkedError> {
-        let blend = Blend::parse(bytes).map_err(|source| LinkedError::Blend {
+        let invalid = |source| LinkedError::Blend {
             path: path.clone(),
             source,
-        })?;
+        };
+        if let Some(views) = self.retain.as_deref_mut() {
+            if bytes.len() > views.remaining {
+                return Err(invalid(crate::Error::Invalid(
+                    "linked file budget exceeded",
+                )));
+            }
+            let blend = Blend::from_reader(bytes, views.remaining).map_err(invalid)?;
+            views.remaining -= blend.as_bytes().len().max(bytes.len());
+            views.children.push(None);
+            let id = self.visit_child(key, path, parent, depth, &blend)?;
+            self.retain.as_deref_mut().unwrap().children[id - 1] = Some(blend);
+            Ok(id)
+        } else {
+            let blend = Blend::parse(bytes).map_err(invalid)?;
+            self.visit_child(key, path, parent, depth, &blend)
+        }
+    }
+
+    fn visit_child(
+        &mut self,
+        key: String,
+        path: String,
+        parent: FileId,
+        depth: usize,
+        blend: &Blend<'_>,
+    ) -> Result<FileId, LinkedError> {
         let file_id = self.files.len();
         self.files
             .push(empty_file(file_id, path.clone(), Some(parent), depth));
         self.known.insert(key, file_id);
         self.active.push(file_id);
-        let ids = snapshot_ids(&blend, file_id, &mut self.warnings);
+        let ids = snapshot_ids(blend, file_id, &mut self.warnings);
         self.files[file_id].ids = ids;
-        let links = self.resolve_file_libraries(&blend, file_id, &path, depth)?;
+        let links = self.resolve_file_libraries(blend, file_id, &path, depth)?;
         self.files[file_id].libraries = links;
         self.active.pop();
         Ok(file_id)
@@ -2800,5 +2845,143 @@ mod tests {
             }
         )));
         assert_eq!(graph.local_overrides(0).count(), 4);
+    }
+
+    #[test]
+    fn duplicate_normalized_library_paths_share_one_provider_read() {
+        let mut child = Builder::new();
+        let child_ob = child.alloc();
+        child.id(child_ob, "OBThing", 0, 0);
+        let child_bytes = child.finish();
+
+        let mut root = Builder::new();
+        let lib1 = root.alloc();
+        root.library(lib1, "A", "//libs/a.blend", 0);
+        let lib2 = root.alloc();
+        root.library(lib2, "B", "//libs/sub/../a.blend", 0);
+        let thing = root.alloc();
+        root.id(thing, "OBThing", lib2, 0);
+        let root_bytes = root.finish();
+        let root_blend = Blend::parse(&root_bytes).unwrap();
+
+        let mut calls = 0usize;
+        let mut provider = |request: &LibraryRequest<'_>| -> ProviderResult {
+            assert_eq!(request.resolved_path, "/p/libs/a.blend");
+            calls += 1;
+            Ok(Some(child_bytes.clone()))
+        };
+        let graph = LinkedGraph::resolve(
+            &root_blend,
+            ResolveOptions::with_root("/p/root.blend"),
+            &mut provider,
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(graph.files.len(), 2);
+        assert_eq!(graph.files[0].libraries[0].status, LibraryStatus::Loaded(1));
+        assert_eq!(graph.files[0].libraries[1].status, LibraryStatus::Loaded(1));
+        assert_eq!(graph.files[1].path, "/p/libs/a.blend");
+        assert_eq!(graph.files[1].parent, Some(0));
+        let info = graph.find_id_by_name(0, "OB", "Thing").unwrap();
+        assert_eq!(info.resolution, IdResolution::Resolved);
+        assert_eq!(info.original.as_ref().unwrap().file, 1);
+    }
+
+    #[test]
+    fn file_backed_resolution_preserves_cycles_and_file_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Builder::new();
+        let root_ref = child.alloc();
+        child.library(root_ref, "Root", "//root.blend", 0);
+        let child_local = child.alloc();
+        child.id(child_local, "OBThing", 0, 0);
+        let child_link = child.alloc();
+        child.id(child_link, "OBLoop", root_ref, 0);
+        let child_bytes = child.finish();
+
+        let mut root = Builder::new();
+        let lib = root.alloc();
+        root.library(lib, "Lib", "//lib.blend", 0);
+        let link = root.alloc();
+        root.id(link, "OBThing", lib, 0);
+        let root_loop = root.alloc();
+        root.id(root_loop, "OBLoop", lib, 0);
+        let root_bytes = root.finish();
+
+        std::fs::write(dir.path().join("root.blend"), &root_bytes).unwrap();
+        std::fs::write(dir.path().join("lib.blend"), &child_bytes).unwrap();
+        let root_blend = Blend::parse(&root_bytes).unwrap();
+        let (graph, files) =
+            crate::library::resolve_file_libraries(&root_blend, dir.path()).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(graph.files.len(), 2);
+        assert_eq!(graph.files[0].libraries[0].status, LibraryStatus::Loaded(1));
+        assert_eq!(graph.files[1].libraries[0].status, LibraryStatus::Cycle(0));
+        let info = graph.find_id_by_name(0, "OB", "Thing").unwrap();
+        assert_eq!(info.resolution, IdResolution::Resolved);
+        assert_eq!(info.original.as_ref().unwrap().file, 1);
+        assert!(files[1].get(child_local).is_some());
+        assert!(files[1].get(child_link).is_some());
+        let loop_id = graph.find_id_by_name(1, "OB", "Loop").unwrap();
+        assert_eq!(
+            loop_id.resolution,
+            IdResolution::Unresolved(UnresolvedReason::Cycle)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_provider_deduplicates_canonical_alias_reads() {
+        use crate::library::FileLibraryProvider;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Builder::new();
+        let ob = child.alloc();
+        child.id(ob, "OBThing", 0, 0);
+        let bytes = child.finish();
+        std::fs::write(dir.path().join("lib.blend"), &bytes).unwrap();
+        symlink("lib.blend", dir.path().join("alias.blend")).unwrap();
+
+        let mut provider = FileLibraryProvider::new(dir.path(), 1 << 20).unwrap();
+
+        let request = |raw_path: &'static str, resolved_path: &str| LibraryRequest {
+            from_file: 0,
+            library_old: 1,
+            raw_path,
+            declaring_path: None,
+            resolved_path: resolved_path.to_owned(),
+            depth: 1,
+            flag: 0,
+        };
+        let a = provider
+            .load(&request("//lib.blend", "lib.blend"))
+            .unwrap()
+            .unwrap();
+        let b = provider
+            .load(&request("//alias.blend", "alias.blend"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(a, bytes);
+        assert_eq!(b, bytes);
+        assert_eq!(provider.cache.len(), 1);
+        assert!(
+            provider
+                .load(&request("//lib.blend", "../lib.blend"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            provider
+                .load(&request("lib.blend", "lib.blend"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            provider
+                .load(&request("//missing.blend", "missing.blend"))
+                .unwrap()
+                .is_none()
+        );
     }
 }

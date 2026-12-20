@@ -4,7 +4,7 @@
 use ba_anim::rig::Rig;
 use ba_blend::{
     Blend,
-    linked::{LibraryRequest, LinkedGraph, ResolveOptions},
+    library::resolve_file_libraries,
     mesh::Mesh,
     scene::{Object, ObjectType},
 };
@@ -12,8 +12,7 @@ use ba_geonodes_gpu::{AnimatedRig, Engine};
 use glam::Mat4;
 use std::{
     collections::{BTreeMap, HashMap},
-    io::Read,
-    path::{Component, Path},
+    path::Path,
 };
 
 pub(super) struct Pose {
@@ -26,76 +25,6 @@ pub(super) struct Sample {
     pub skins: HashMap<u64, Vec<[f32; 3]>>,
     pub poses: HashMap<u64, Pose>,
     pub linked: BTreeMap<u64, Mesh>,
-}
-
-// Resolve only document-relative libraries confined beneath the document
-// directory. Keep the exact bytes used for ID resolution for the rig bind.
-fn libraries<'a>(file: &'a Blend<'_>, dir: &Path) -> Option<(LinkedGraph, Vec<Blend<'a>>)> {
-    const LIMIT: usize = 128 << 20;
-    let root = dir.canonicalize().ok()?;
-    let mut sources = HashMap::new();
-    let mut remaining = LIMIT;
-    // Packed libraries do not reach the provider callback. Seed their exact
-    // bytes under the key the resolver will use for the loaded file.
-    for library in file.libraries() {
-        let Some(bytes) = library.packed_bytes(file) else {
-            continue;
-        };
-        let resolved = ba_blend::linked::resolve_library_path(Some("root.blend"), &library.path);
-        let key = if resolved.is_empty() {
-            format!("packed:0:{}", library.old)
-        } else {
-            resolved
-        };
-        if sources.len() >= 8 {
-            return None;
-        }
-        let parsed = Blend::parse_with_limit(bytes, remaining).ok()?;
-        remaining = remaining.checked_sub(bytes.len().max(parsed.as_bytes().len()))?;
-        sources.insert(key, bytes.to_vec());
-    }
-    let options = ResolveOptions {
-        root_path: Some("root.blend".into()),
-        max_depth: 4,
-        max_files: 8,
-    };
-    let graph = LinkedGraph::resolve(file, options, &mut |r: &LibraryRequest<'_>| {
-        let path = Path::new(&r.resolved_path);
-        if !r.raw_path.starts_with("//")
-            || !r.raw_path.ends_with(".blend")
-            || !path.components().all(|p| matches!(p, Component::Normal(_)))
-        {
-            return Ok(None);
-        }
-        let Ok(path) = root.join(path).canonicalize() else {
-            return Ok(None);
-        };
-        if !path.starts_with(&root) || !path.is_file() || remaining == 0 {
-            return Ok(None);
-        }
-        let Ok(f) = std::fs::File::open(path) else {
-            return Ok(None);
-        };
-        let mut data = Vec::new();
-        if f.take(remaining as u64 + 1).read_to_end(&mut data).is_err() || data.len() > remaining {
-            return Ok(None);
-        }
-        let Ok(parsed) = Blend::parse_with_limit(&data, remaining) else {
-            return Ok(None);
-        };
-        remaining = remaining.saturating_sub(data.len().max(parsed.as_bytes().len()));
-        sources.insert(r.resolved_path.clone(), data.clone());
-        Ok(Some(data))
-    })
-    .ok()?;
-    if graph.files.len() == 1 {
-        return None;
-    }
-    let mut files = vec![Blend::parse(file.as_bytes()).ok()?];
-    for linked in &graph.files[1..] {
-        files.push(Blend::from_reader(sources.remove(&linked.path)?.as_slice(), LIMIT).ok()?);
-    }
-    Some((graph, files))
 }
 
 pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32) -> Sample {
@@ -146,7 +75,10 @@ pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: 
         *names.entry(&o.name).or_insert(0) += 1;
     }
     let unique = |o: &Object| !o.name.is_empty() && names.get(&o.name) == Some(&1);
-    let linked = file.libraries().next().and_then(|_| libraries(file, dir));
+    let linked = file
+        .libraries()
+        .next()
+        .and_then(|_| resolve_file_libraries(file, dir));
     let engine = Engine::cpu();
     // Rig::read materializes a separate basis and key deltas per skinned
     // object, even for linked users of one cage. Account before binding.

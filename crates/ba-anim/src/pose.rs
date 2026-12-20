@@ -34,6 +34,7 @@ struct Operation {
     constraint: Constraint,
     target: Option<Target>,
     transform: Option<constraints::transform_constraint::TransformConstraint>,
+    stretch: Option<constraints::stretch_to::StretchTo>,
 }
 struct Chain {
     path: (String, i32),
@@ -66,7 +67,7 @@ pub struct PosePlan {
 
 impl PosePlan {
     pub fn new(armature: Armature, object: u64, pose: &Pose) -> Result<Self> {
-        Self::new_with_transforms(armature, object, pose, &[])
+        Self::new_with_decoded(armature, object, pose, &[], &[])
     }
 
     /// Build a plan with decoded Transformation constraint data aligned with
@@ -77,9 +78,24 @@ impl PosePlan {
         pose: &Pose,
         transforms: &[Vec<Option<constraints::transform_constraint::TransformConstraint>>],
     ) -> Result<Self> {
+        Self::new_with_decoded(armature, object, pose, transforms, &[])
+    }
+
+    /// Build a plan with decoded Transformation and Stretch To constraint data.
+    pub(crate) fn new_with_decoded(
+        armature: Armature,
+        object: u64,
+        pose: &Pose,
+        transforms: &[Vec<Option<constraints::transform_constraint::TransformConstraint>>],
+        stretches: &[Vec<Option<constraints::stretch_to::StretchTo>>],
+    ) -> Result<Self> {
         ensure!(
             transforms.is_empty() || transforms.len() == pose.channels.len(),
             "transform constraint channel count mismatch"
+        );
+        ensure!(
+            stretches.is_empty() || stretches.len() == pose.channels.len(),
+            "stretch constraint channel count mismatch"
         );
         let n = armature.bones.len();
         ensure!(n <= 16384, "too many bones");
@@ -132,6 +148,13 @@ impl PosePlan {
                     "transform constraint count mismatch"
                 );
             }
+            let stretch_row = stretches.get(channel_index).map(Vec::as_slice);
+            if let Some(row) = stretch_row {
+                ensure!(
+                    row.len() == channel.constraints.len(),
+                    "stretch constraint count mismatch"
+                );
+            }
             for (constraint_index, c) in channel.constraints.iter().enumerate() {
                 if c.flags & DISABLED != 0 {
                     continue;
@@ -153,11 +176,19 @@ impl PosePlan {
                             "missing decoded Transformation constraint data"
                         );
                     }
+                    let stretch = stretch_row.and_then(|row| row[constraint_index].clone());
+                    if c.kind == constraints::stretch_to::KIND {
+                        ensure!(
+                            stretch.is_some(),
+                            "missing decoded Stretch To constraint data"
+                        );
+                    }
                     ops[i].push(Operation {
                         path,
                         constraint: c.clone(),
                         target: t,
                         transform,
+                        stretch,
                     });
                     continue;
                 }
@@ -449,6 +480,7 @@ impl PosePlan {
                         owner,
                         target,
                         op.transform.as_ref(),
+                        op.stretch.as_ref(),
                         owner_rotation_order,
                     )
                     .with_context(|| format!("{}: {}", b.name, c.name))?;

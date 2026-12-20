@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use crate::det::DetHashMap;
 
 use crate::{Engine, Mesh, Result, Topology, Vec2, Vec4, anyhow, check_size, ensure, gather};
 
@@ -66,17 +66,14 @@ fn add_contrib(atom: &mut Vec<(u32, f32)>, id: u32, w: f32) {
 
 fn normalize_atom(mut atom: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
     atom.sort_unstable_by_key(|&(id, _)| id);
-    let mut out: Vec<(u32, f32)> = Vec::with_capacity(atom.len());
-    for (id, w) in atom {
-        if let Some(last) = out.last_mut()
-            && last.0 == id
-        {
-            last.1 += w;
-            continue;
+    atom.dedup_by(|next, previous| {
+        if next.0 != previous.0 {
+            return false;
         }
-        out.push((id, w));
-    }
-    out
+        previous.1 += next.1;
+        true
+    });
+    atom
 }
 
 fn append_composed(
@@ -113,31 +110,19 @@ fn append_composed(
         }
     }
     entries.sort_unstable_by_key(|&(id, _)| id);
-    let mut merged: Vec<(u32, f32)> = Vec::with_capacity(entries.len());
+    let start = new_ids.len();
     for (id, w) in entries {
-        if let Some(last) = merged.last_mut()
-            && last.0 == id
-        {
-            last.1 += w;
-            continue;
+        if new_ids.len() != start && new_ids.last() == Some(&id) {
+            *new_w.last_mut().unwrap() += w;
+        } else {
+            ensure!(
+                new_ids.len() < 32_000_000,
+                "subsurf stencil table exceeds 32M entries"
+            );
+            new_ids.push(id);
+            new_w.push(w);
         }
-        merged.push((id, w));
     }
-    let projected = new_ids
-        .len()
-        .checked_add(merged.len())
-        .ok_or_else(|| anyhow!("subsurf: stencil table overflow"))?;
-    if projected > 32_000_000 {
-        anyhow::bail!("subsurf stencil table exceeds 32M entries");
-    }
-    for (id, w) in merged {
-        new_ids.push(id);
-        new_w.push(w);
-    }
-    ensure!(
-        new_ids.len() <= u32::MAX as usize,
-        "subsurf: stencil table too large"
-    );
     new_off.push(new_ids.len() as u32);
     Ok(())
 }
@@ -190,7 +175,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
             "subsurf: inconsistent topology face count"
         );
 
-        let mut edge_map: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut edge_map: DetHashMap<(u32, u32), u32> = DetHashMap::default();
         let mut edges: Vec<EdgeRec> = Vec::new();
         for (fi, face) in faces.iter().enumerate() {
             ensure!(
@@ -261,20 +246,43 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
         let cur_v_u = u32::try_from(cur_v).map_err(|_| anyhow!("subsurf: too many vertices"))?;
         let e_count_u = u32::try_from(e_count).map_err(|_| anyhow!("subsurf: too many edges"))?;
 
-        let mut v_edges: Vec<Vec<u32>> = vec![Vec::new(); cur_v];
+        let mut vert_edge_offsets = vec![0u32; cur_v + 1];
+        for ed in &edges {
+            vert_edge_offsets[ed.a as usize + 1] += 1;
+            vert_edge_offsets[ed.b as usize + 1] += 1;
+        }
+        for i in 0..cur_v {
+            vert_edge_offsets[i + 1] += vert_edge_offsets[i];
+        }
+        let mut vert_edge_cursor = vert_edge_offsets[..cur_v].to_vec();
+        let mut vert_edges = vec![0u32; vert_edge_offsets[cur_v] as usize];
         for (ei, ed) in edges.iter().enumerate() {
             let ei_u = u32::try_from(ei).map_err(|_| anyhow!("subsurf: too many edges"))?;
-            v_edges[ed.a as usize].push(ei_u);
-            v_edges[ed.b as usize].push(ei_u);
+            for v in [ed.a, ed.b] {
+                let dst = &mut vert_edge_cursor[v as usize];
+                vert_edges[*dst as usize] = ei_u;
+                *dst += 1;
+            }
         }
-        let mut v_faces: Vec<Vec<u32>> = vec![Vec::new(); cur_v];
+        let mut vert_face_offsets = vec![0u32; cur_v + 1];
+        for face in &faces {
+            for &v in face.iter() {
+                vert_face_offsets[v as usize + 1] += 1;
+            }
+        }
+        for i in 0..cur_v {
+            vert_face_offsets[i + 1] += vert_face_offsets[i];
+        }
+        let mut vert_face_cursor = vert_face_offsets[..cur_v].to_vec();
+        let mut vert_faces = vec![0u32; vert_face_offsets[cur_v] as usize];
         for (fi, face) in faces.iter().enumerate() {
             let fi_u = u32::try_from(fi).map_err(|_| anyhow!("subsurf: too many faces"))?;
             for &v in face.iter() {
-                v_faces[v as usize].push(fi_u);
+                let dst = &mut vert_face_cursor[v as usize];
+                vert_faces[*dst as usize] = fi_u;
+                *dst += 1;
             }
         }
-
         let mut new_off: Vec<u32> = Vec::with_capacity(new_v + 1);
         new_off.push(0);
         let mut new_ids: Vec<u32> = Vec::new();
@@ -286,7 +294,8 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                 vec![(v, 1.0)]
             } else {
                 let mut a: Vec<(u32, f32)> = Vec::new();
-                let inc_edges = &v_edges[vi];
+                let inc_edges =
+                    &vert_edges[vert_edge_offsets[vi] as usize..vert_edge_offsets[vi + 1] as usize];
                 if inc_edges.is_empty() {
                     add_contrib(&mut a, v, 1.0);
                 } else {
@@ -311,7 +320,8 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                             add_contrib(&mut a, v, 1.0);
                         }
                     } else {
-                        let inc_faces = &v_faces[vi];
+                        let inc_faces = &vert_faces
+                            [vert_face_offsets[vi] as usize..vert_face_offsets[vi + 1] as usize];
                         if inc_faces.is_empty() {
                             add_contrib(&mut a, v, 1.0);
                         } else {
@@ -570,7 +580,7 @@ impl Subsurf {
                 out_pos.push(p);
                 out_uv.push(uv);
             }
-            (e.upload(&out_pos)?, e.upload(&out_uv)?)
+            (e.upload_owned(out_pos)?, e.upload_owned(out_uv)?)
         };
 
         let out_materials = gather(e, &m.materials, &plan.face_owner)?;

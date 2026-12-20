@@ -2386,6 +2386,115 @@ fn compute_normals(positions: &[[f32; 3]], corners: &[i32], offsets: &[i32]) -> 
     sums
 }
 
+/// Arc-length table for Array fit and Curve deformation. Blender's path
+/// cache uses the first spline; the render and viewport resolutions can
+/// differ. Rotation samples use Blender's WXYZ convention.
+pub struct DeformPath {
+    points: Vec<BevPoint>,
+    ends: Vec<f32>,
+    cyclic: bool,
+    pub stretch: bool,
+    pub bounds_off: bool,
+    radius: bool,
+}
+
+impl DeformPath {
+    pub fn read(file: &Blend<'_>, object: u64) -> Option<Self> {
+        let ob = file.get(object)?;
+        let cu = ob.follow("data")?;
+        if ob.ty() != "Object"
+            || ob.int("type") != 2
+            || cu.ty() != "Curve"
+            || cu.ptr("key") != 0
+            || cu.ptr("adt") != 0
+            || ob.list("modifiers").next().is_some()
+        {
+            return None;
+        }
+        let flags = cu.int("flag");
+        let render_resolution = if file.evaluation() == crate::scene::InstanceMode::Render {
+            cu.int("resolu_ren")
+        } else {
+            0
+        };
+        let n = cu.list("nurb").next()?;
+        let spec = read_nurb(n, render_resolution)?;
+        let count = usize::try_from(n.int("pntsu")).ok()?;
+        let resolution = spec.resolution as usize;
+        let smooth = cu.float("twist_smooth");
+        if !smooth.is_finite() {
+            return None;
+        }
+        let iterations = (smooth * resolution as f32).clamp(0., MAX_SMOOTH_ITER as f32) as usize;
+        let cost = match spec.kind {
+            NurbKind::Nurbs { order, .. } => count + (order as usize).pow(2),
+            _ => 1,
+        };
+        let samples = count.checked_mul(resolution)?;
+        if samples > MAX_VERTS || samples.checked_mul(cost + iterations)? > 32_000_000 {
+            return None;
+        }
+        let twist = int_field(cu, &["twist_mode"], CU_TWIST_MINIMUM);
+        let three = flags & CU_3D != 0;
+        let (mut points, cyclic) = make_bev_list(&spec, three, true, twist, smooth)??;
+        if points.len() < 2 {
+            return None;
+        }
+        orient_2d_or_3d(&mut points, cyclic, three, twist, smooth, spec.resolution);
+        let segments = points.len() - usize::from(!cyclic);
+        let mut ends = Vec::with_capacity(segments);
+        let mut length = 0.;
+        for i in 0..segments {
+            let d = v_len(v_sub(points[(i + 1) % points.len()].vec, points[i].vec));
+            let next = length + d;
+            if !next.is_finite() || next <= length {
+                return None;
+            }
+            ends.push(next);
+            length = next;
+        }
+        Some(Self {
+            points,
+            ends,
+            cyclic,
+            stretch: flags & (1 << 7) != 0,
+            bounds_off: flags & (1 << 6) != 0,
+            radius: flags & CU_PATH_RADIUS != 0,
+        })
+    }
+
+    pub fn length(&self) -> f32 {
+        *self.ends.last().unwrap()
+    }
+
+    pub fn sample(&self, mut t: f32) -> Option<([f32; 3], [f32; 4], f32)> {
+        if !t.is_finite() {
+            return None;
+        }
+        if self.cyclic {
+            t = t.rem_euclid(1.);
+        }
+        let distance = t * self.length();
+        let i = self
+            .ends
+            .partition_point(|&v| v < distance)
+            .min(self.ends.len() - 1);
+        let prev = if i == 0 { 0. } else { self.ends[i - 1] };
+        let u = (distance - prev) / (self.ends[i] - prev);
+        let a = &self.points[i];
+        let b = &self.points[(i + 1) % self.points.len()];
+        let point = v_add(v_mul(a.vec, 1. - u), v_mul(b.vec, u));
+        let u = u.clamp(0., 1.);
+        let radius = if self.radius {
+            a.radius * (1. - u) + b.radius * u
+        } else {
+            1.
+        };
+        let quat = qt_normalize(qt_interp(a.quat, b.quat, u));
+        Some((point, quat, radius))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,6 +13,7 @@ pub struct Blend<'a> {
     scoped: HashMap<(usize, u64), usize>,
     owners: Vec<usize>,
     dna: Dna,
+    evaluation: crate::scene::InstanceMode,
 }
 
 impl<'a> Blend<'a> {
@@ -106,7 +107,19 @@ impl<'a> Blend<'a> {
             scoped,
             owners,
             dna,
+            evaluation: crate::scene::InstanceMode::Render,
         })
+    }
+
+    /// Select the dependency graph for consumers evaluating this document.
+    /// Authored records and the byte-preserving writer are mode independent.
+    pub fn with_evaluation(mut self, mode: crate::scene::InstanceMode) -> Self {
+        self.evaluation = mode;
+        self
+    }
+
+    pub fn evaluation(&self) -> crate::scene::InstanceMode {
+        self.evaluation
     }
 
     pub fn header(&self) -> Header {

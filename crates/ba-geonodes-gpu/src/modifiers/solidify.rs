@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use crate::det::DetHashMap;
 
 use crate::{Buf, Engine, Mesh, Result, Topology, Vec2, Vec3, Vec4, bail, check_size, ensure};
 
@@ -109,7 +109,7 @@ fn boundary_edges(m: &Mesh, v: usize) -> Result<Vec<(u32, u32, u32)>> {
         m.topology.face_count() <= u32::MAX as usize,
         "too many faces"
     );
-    let mut counts: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut counts: DetHashMap<(u32, u32), u32> = DetHashMap::default();
 
     for face in m.topology.faces() {
         for &idx in face {

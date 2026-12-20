@@ -19,7 +19,7 @@ pub(super) fn lower(
     let strands = ba_blend::strands::particle_paths(modifier, source, remaining)
         .context("unsupported hair system")?;
     let mut mesh = geometry::lower(source, slots.to_vec())?;
-    let hair = geometry::lower(&strands, slots.to_vec())?;
+    let hair = geometry::lower_owned(strands, slots.to_vec())?;
     let start = u32::try_from(mesh.positions.len())?;
     mesh.positions.extend(hair.positions);
     if mesh.corner_normals {

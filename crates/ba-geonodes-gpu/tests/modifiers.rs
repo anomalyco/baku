@@ -359,3 +359,60 @@ fn reflected_array_and_mixed_residency() -> Result<()> {
     assert_eq!(realize(&e, &batch)?.vertex_count(), 64);
     Ok(())
 }
+
+#[test]
+fn cpu_plans_are_deterministic_and_weld_dense_inputs() -> Result<()> {
+    let e = Engine::cpu();
+    let cube = MeshPrimitive::Cube { size: Vec3::ONE }.build(&e)?;
+    let ops = [
+        Modifier::Array(Array {
+            count: 8,
+            constant: Vec3::X * 0.25,
+            relative: Vec3::ZERO,
+            object: Mat4::IDENTITY,
+            merge: Some(0.75),
+        }),
+        Modifier::Mirror(Mirror {
+            axes: [true, true, false],
+            bisect: true,
+            merge: Some(0.5),
+        }),
+        Modifier::Solidify(Solidify {
+            thickness: 0.1,
+            offset: 0.2,
+            rim: true,
+        }),
+        Modifier::Subsurf(Subsurf {
+            levels: 2,
+            simple: false,
+        }),
+        Modifier::Bevel(Bevel::edges(0.05, 2)),
+    ];
+    for op in ops {
+        let first = op.apply(&e, &cube)?;
+        let second = op.apply(&e, &cube)?;
+        assert_eq!(first.topology, second.topology);
+        assert_eq!(
+            e.download(&first.positions)?,
+            e.download(&second.positions)?
+        );
+        assert_eq!(
+            e.download(&first.materials)?,
+            e.download(&second.materials)?
+        );
+        assert_eq!(e.download(&first.smooth)?, e.download(&second.smooth)?);
+    }
+    let n = 4096usize;
+    let points = vec![Vec3::new(1.0, 2.0, 3.0); n];
+    let mesh = Mesh::new(&e, &points, Topology::default(), &[])?;
+    let welded = Array {
+        count: 16,
+        constant: Vec3::ZERO,
+        relative: Vec3::ZERO,
+        object: Mat4::IDENTITY,
+        merge: Some(1.0),
+    }
+    .apply(&e, &mesh)?;
+    assert_eq!(welded.vertex_count(), 1);
+    Ok(())
+}

@@ -54,7 +54,6 @@ pub(super) fn apply(file: &Blend<'_>, owner: &Object, old: u64, mesh: &Mesh) -> 
     let lattice = file.get(data_ptr).filter(|v| v.ty() == "Lattice")?;
     if lattice.ptr("id.lib") != 0
         || lattice.ptr("adt") != 0
-        || lattice.ptr("key") != 0
         || lattice.ptr("editlatt") != 0
         || !lattice.string("vgroup").is_empty()
     {
@@ -113,6 +112,40 @@ pub(super) fn apply(file: &Blend<'_>, owner: &Object, old: u64, mesh: &Mesh) -> 
         return None;
     }
 
+    if lattice.ptr("key") != 0 {
+        // Lattices store one float3 per control point, just like mesh
+        // keys. Do not bind vertex masks against the deformed object.
+        use ba_anim::shape;
+        let key = lattice.follow("key")?;
+        if key.ptr("adt") != 0
+            || usize::try_from(key.int("totkey"))
+                .ok()?
+                .checked_mul(total_points)?
+                > MAX_LATTICE_POINTS
+        {
+            return None;
+        }
+        let keys = shape::shape_keys(lattice).ok()??;
+        if keys.blocks.iter().any(|b| !b.vertex_group.is_empty()) {
+            return None;
+        }
+        let prepared = shape::prepare(
+            &keys,
+            &Mesh {
+                positions: control,
+                ..Mesh::default()
+            },
+        )
+        .ok()?;
+        let weights = keys.blocks.iter().map(|b| b.value).collect::<Vec<_>>();
+        let coefficients = shape::coefficients(&keys, &weights, keys.time).ok()?;
+        control = shape::blend(&prepared, &coefficients)
+            .ok()?
+            .into_iter()
+            .map(|p| p.to_array())
+            .collect();
+    }
+
     if mesh.positions.len() > MAX_ELEMENTS
         || mesh.corner_verts.len() > MAX_ELEMENTS
         || mesh.face_offsets.len() > MAX_ELEMENTS
@@ -131,7 +164,27 @@ pub(super) fn apply(file: &Blend<'_>, owner: &Object, old: u64, mesh: &Mesh) -> 
         return None;
     }
 
-    let target_world = affine_matrix(&file.object_world(owner.old)?)?;
+    // The owner has already been sampled for the current frame. A parent
+    // with a pose action is not a static reference, but ordinary object
+    // parenting still supplies a valid world transform here. Bone parents
+    // and object constraints are resolved later and cannot use this path.
+    let mut parent = file.get(owner.old)?;
+    for depth in 0..64 {
+        if parent.int("partype") & 15 != 0
+            || parent.ptr("constraints.first") != 0
+            || parent.ptr("id.lib") != 0
+        {
+            return None;
+        }
+        if parent.ptr("parent") == 0 {
+            break;
+        }
+        if depth == 63 {
+            return None;
+        }
+        parent = parent.follow("parent").filter(|v| v.ty() == "Object")?;
+    }
+    let target_world = affine_matrix(&owner.matrix_world)?;
     let lattice_world = affine_matrix(&file.object_world(object_ptr)?)?;
     let inv_lattice = invert(lattice_world)?;
     let latmat = inv_lattice * target_world;

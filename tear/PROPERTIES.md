@@ -1157,6 +1157,22 @@ exercise private lowering without a Blender runtime or public test hooks.
 | P-PC-20 | Patch SDNA view, look, exposure and gamma. Verify exact BSG1 values and texture labels for color space, alpha association, extension and interpolation. |
 | P-PC-21 | Check normalized and unnormalized point, spot, sun and four area shapes under reflected nonuniform scale, mesh emission strength through BSG1, and start/center/end shutter duration and zero containment. |
 
+### Mesh evaluation domains (Track 7A)
+
+Run `BA_REQUIRE_GPU=1 cargo test --release --locked -p ba-core --lib pbt_parity_track7a -- --nocapture`.
+Each property covers 1,024 inputs. Without `BA_REQUIRE_GPU`, the device check
+allows the CPU fallback and reports the adapter selected.
+
+| Property | Oracle |
+|---|---|
+| P-PC-32 | Evaluate render-only Mirror and viewport-only Array on a shared cage. Verify independent multiplicities, subdivision level selection, and the single-face boundary recurrence at varying isolation depths. |
+| P-PC-33 | Resolve a Library BHead and linked rig placeholder against a real master. Compare linked and local poses over a retimed NLA strip, check B-Bone palette cardinality, and verify a signed twist driver against the analytic rotation. |
+| P-PC-34 | Check layer exclusion vs viewport hiding, translated collection instances, and the separation of a particle emitter's polygon domain from its render hair. Verify the root diameter of stored paths. |
+| P-PC-35 | Sample a legacy curve inside and beyond the endpoints. Check path length, finite rotations, tube diameter, packed glyph extrusion and finite normals after lowering. |
+| P-PC-36 | Batch 1,024 distinct triangles. Compare each face normal bitwise for serial and 2/3/8-way evaluation. Require identical indices and positions on CPU and the selected device, plus independent copy offsets. |
+
+### Saved-frame geometry (Track 6A)
+
 Run `cargo test --release --locked -p ba-core --lib pbt_parity_track6a`.
 Each property runs 1,024 randomized trials against the evaluated bridge and
 saved fixtures, without a Blender runtime.

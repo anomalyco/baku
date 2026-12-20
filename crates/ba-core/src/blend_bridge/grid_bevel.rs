@@ -4,6 +4,8 @@
 use ba_blend::mesh::Mesh;
 use glam::{Vec2, Vec3};
 
+use super::selective_bevel::bevel_geometry::{BevelGeometryOptions, BevelProfile};
+
 #[derive(Default)]
 struct Disk {
     edges: Vec<Vec3>,
@@ -42,9 +44,59 @@ struct Side {
     normal: Vec3,
 }
 
+// Blender builds a unit octant, refines its two-segment control mesh
+// once and projects the resampled patch onto x^r + y^r + z^r = 1.
+// Symmetry leaves only two distinct points for each corner orientation.
+fn octant(profile: f32, segments: usize) -> Option<(Vec2, Vec2)> {
+    let r = super::selective_bevel::bevel_geometry::profile_exponent(profile).ok()?;
+    if !(1.0..10000.).contains(&r) {
+        return None;
+    }
+    let inv = r.recip();
+    let half = 0.5f32.powf(inv);
+    if segments == 2 {
+        return Some((Vec2::splat(half), Vec2::splat(3f32.powf(-inv))));
+    }
+    let project = |p: Vec3| {
+        let q = p / (p.x.powf(r) + p.y.powf(r) + p.z.powf(r)).powf(inv);
+        Vec2::new(q.x, q.y)
+    };
+    let basis = [Vec3::X, Vec3::Y, Vec3::Z];
+    let mid = [0, 1, 2].map(|i| (basis[i] + basis[(i + 1) % 3]) * half);
+    let adjusted = [0, 1, 2].map(|i| mid[i] + (2. * mid[i] - basis[i] - basis[(i + 1) % 3]) / 6.);
+    let control = Vec3::splat(if r > 1.5 { 1.4 } else { 1.0 }) / 3f32.sqrt();
+    let face = [0, 1, 2].map(|i| (basis[i] + adjusted[i] + adjusted[(i + 2) % 3] + control) * 0.25);
+    let edge = [0, 1, 2].map(|i| (adjusted[i] + control + face[i] + face[(i + 1) % 3]) * 0.25);
+    let center = (edge[0] + edge[1] + edge[2]) / 3.
+        + 0.065_247_58 * (control - (face[0] + face[1] + face[2]) / 3.);
+    // Equal-chord profiles place the first third 1/3 along the
+    // second interval of the four-segment boundary.
+    let q = BevelProfile::new(profile, 4).ok()?.xy(1);
+    let boundary = project(Vec3::new(q.y, q.x, 0.).lerp(mid[0], 1. / 3.));
+    let interior = project((4. * face[0] + 2. * (edge[0] + edge[2]) + center) / 9.);
+    (boundary.is_finite() && interior.is_finite()).then_some((boundary, interior))
+}
+
 pub(super) fn apply(src: &Mesh, width: f32, segments: usize, angle: f32) -> Option<Mesh> {
+    apply_with_options(
+        src,
+        width,
+        segments,
+        angle,
+        &BevelGeometryOptions::default(),
+    )
+}
+
+pub(super) fn apply_with_options(
+    src: &Mesh,
+    width: f32,
+    segments: usize,
+    angle: f32,
+    options: &BevelGeometryOptions,
+) -> Option<Mesh> {
     let n = src.corner_verts.len();
-    if !(2..=3).contains(&segments)
+    if options.validate().is_err()
+        || !(2..=3).contains(&segments)
         || !(0.001..1.57).contains(&angle)
         || !width.is_finite()
         || width <= 0.
@@ -114,7 +166,7 @@ pub(super) fn apply(src: &Mesh, width: f32, segments: usize, angle: f32) -> Opti
         selected[i] = true;
         let [v, w] = src.edges[i].map(|v| v as usize);
         let d = pos(w) - pos(v);
-        if d.length() <= width * 2. {
+        if d.length() <= 1e-9 || (options.clamp_overlap && d.length() <= width * 2.) {
             return None;
         }
         disks[v].edges.push(d.normalize());
@@ -123,6 +175,8 @@ pub(super) fn apply(src: &Mesh, width: f32, segments: usize, angle: f32) -> Opti
     if !selected.contains(&true) {
         return None;
     }
+    let profile = BevelProfile::new(options.profile, segments).ok()?;
+    let shape = octant(options.profile, segments);
     let mut out = Mesh {
         face_offsets: vec![0],
         ..Default::default()
@@ -140,7 +194,7 @@ pub(super) fn apply(src: &Mesh, width: f32, segments: usize, angle: f32) -> Opti
             let edge = src.corner_edges[if next == 1 { i } else { peer }] as usize;
             if selected[edge] {
                 let axis = point(other) - point(i);
-                if axis.length() <= 2. * width {
+                if axis.length() <= 1e-9 || (options.clamp_overlap && axis.length() <= 2. * width) {
                     return None;
                 }
                 *d += axis.normalize();
@@ -193,12 +247,12 @@ pub(super) fn apply(src: &Mesh, width: f32, segments: usize, angle: f32) -> Opti
                 add(a);
                 add(b);
                 for j in 1..segments {
-                    let (s, c) =
-                        (std::f32::consts::FRAC_PI_2 * j as f32 / segments as f32).sin_cos();
-                    add((1. - s) * a + (1. - c) * b);
+                    let q = profile.xy(j);
+                    add((1. - q.x) * a + (1. - q.y) * b);
                 }
             }
             ([a, b, c], 3) => {
+                let (boundary, inner) = shape?;
                 let center = *a + *b + *c;
                 let mut axes = [-*b, -*a, -*c];
                 if axes[0].cross(axes[1]).dot(disk.normal) < 0. {
@@ -218,19 +272,18 @@ pub(super) fn apply(src: &Mesh, width: f32, segments: usize, angle: f32) -> Opti
                 }
                 if segments == 2 {
                     for j in 0..3 {
-                        add(center
-                            + (axes[j] + axes[(j + 1) % 3]) * std::f32::consts::FRAC_1_SQRT_2);
+                        add(center + (axes[j] + axes[(j + 1) % 3]) * boundary.x);
                         if j == 0 {
-                            add(center * (1. - 1. / 3f32.sqrt()));
+                            add(center * (1. - inner.x));
                         }
                     }
                 } else {
                     // Unit-octant adjacent patch, as in trihedral::refine.
                     for j in 0..3 {
                         let (d, s, t) = (axes[j], axes[(j + 1) % 3], axes[(j + 2) % 3]);
-                        add(center + 0.8664038 * d + 0.499344 * s);
-                        add(center + 0.8664038 * d + 0.499344 * t);
-                        add(center + 0.7366326 * d + 0.4782116 * (s + t));
+                        add(center + boundary.x * d + boundary.y * s);
+                        add(center + boundary.x * d + boundary.y * t);
+                        add(center + inner.x * d + inner.y * (s + t));
                     }
                 }
             }
@@ -376,4 +429,84 @@ pub(super) fn apply(src: &Mesh, width: f32, segments: usize, angle: f32) -> Opti
         ));
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superellipse_and_overlap_options_are_safe_on_grids() {
+        let positions = vec![
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [1., 1., 0.],
+            [0., 1., 0.],
+            [0., 0., 1.],
+            [1., 0., 1.],
+            [1., 1., 1.],
+            [0., 1., 1.],
+        ];
+        let faces = [
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [3, 7, 6, 2],
+            [0, 4, 7, 3],
+            [1, 2, 6, 5],
+        ];
+        let mut mesh = Mesh {
+            positions,
+            face_offsets: vec![0],
+            ..Mesh::default()
+        };
+        let mut edge_ids = std::collections::HashMap::new();
+        let mut edges: Vec<[i32; 2]> = Vec::new();
+        for face in faces {
+            for k in 0..4 {
+                let u = face[k];
+                let v = face[(k + 1) % 4];
+                let key = (u.min(v), u.max(v));
+                let id = *edge_ids.entry(key).or_insert_with(|| {
+                    let id = edges.len() as i32;
+                    edges.push([u, v]);
+                    id
+                });
+                mesh.corner_verts.push(u);
+                mesh.corner_edges.push(id);
+            }
+            mesh.face_offsets.push(mesh.corner_verts.len() as i32);
+            mesh.sharp_face.push(false);
+            mesh.material_indices.push(0);
+        }
+        mesh.edges = edges;
+
+        let angle = 30.0_f32.to_radians();
+        assert!(apply(&mesh, 0.1, 2, angle).is_some());
+        let shaped = apply_with_options(
+            &mesh,
+            0.1,
+            2,
+            angle,
+            &BevelGeometryOptions {
+                profile: 0.7,
+                clamp_overlap: true,
+            },
+        );
+        let shaped = shaped.unwrap();
+        assert_eq!(shaped.positions.len(), 56);
+        assert!(shaped.positions.iter().flatten().all(|v| v.is_finite()));
+        assert!(apply(&mesh, 0.6, 2, angle).is_none());
+        let overlap_off = apply_with_options(
+            &mesh,
+            0.6,
+            2,
+            angle,
+            &BevelGeometryOptions {
+                profile: 0.5,
+                clamp_overlap: false,
+            },
+        );
+        assert!(overlap_off.is_some());
+    }
 }

@@ -1,8 +1,6 @@
+use crate::det::DetHashMap;
 use crate::{Engine, Mesh, Result, Topology, Vec2, Vec3, check_size, ensure};
-use std::{
-    collections::HashMap,
-    f32::consts::{PI, TAU},
-};
+use std::f32::consts::{PI, TAU};
 type Profile = Box<dyn Fn(u32) -> (f32, f32)>;
 #[derive(Clone, Debug)]
 pub enum MeshPrimitive {
@@ -140,7 +138,7 @@ impl MeshPrimitive {
                 p.extend(ICO_V.map(|v| Vec3::from_array(v).normalize()));
                 let mut faces = ICO_F.to_vec();
                 for _ in 1..subdivisions {
-                    let mut cache = HashMap::new();
+                    let mut cache: DetHashMap<(u32, u32), u32> = DetHashMap::default();
                     let mut midpoint = |a: u32, b: u32| {
                         *cache.entry((a.min(b), a.max(b))).or_insert_with(|| {
                             p.push((p[a as usize] + p[b as usize]).normalize());

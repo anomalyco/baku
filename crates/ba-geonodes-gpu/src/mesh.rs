@@ -141,8 +141,8 @@ impl Mesh {
         };
 
         let topology = Arc::new(topology);
-        let positions_buf = e.upload(&position_data)?;
-        let uvs_buf = e.upload(&uv_data)?;
+        let positions_buf = e.upload_owned(position_data)?;
+        let uvs_buf = e.upload_owned(uv_data)?;
         let indices_buf = e.upload(&topology.indices)?;
         let face_offsets_buf = e.upload(&topology.face_offsets)?;
         let normals_buf = compute_normals(
@@ -154,8 +154,8 @@ impl Mesh {
         )?;
 
         let face_count = topology.face_count();
-        let materials = e.upload(&vec![0u32; face_count])?;
-        let smooth = e.upload(&vec![1u32; face_count])?;
+        let materials = e.upload_owned(vec![0u32; face_count])?;
+        let smooth = e.upload_owned(vec![1u32; face_count])?;
 
         Ok(Mesh {
             positions: positions_buf,
@@ -183,7 +183,7 @@ impl Mesh {
         validate_topology(topology.as_ref(), vertex_count)?;
 
         let uvs = if vertex_count > 0 && uvs.is_empty() {
-            e.upload(&vec![Vec2::ZERO; vertex_count])?
+            e.upload_owned(vec![Vec2::ZERO; vertex_count])?
         } else {
             ensure!(
                 uvs.len() == vertex_count,
@@ -333,7 +333,7 @@ pub fn gather<T: Pod>(e: &Engine, src: &Buf<T>, ids: &[u32]) -> Result<Buf<T>> {
         for &id in ids {
             output.push(data[id as usize]);
         }
-        return e.upload(&output);
+        return e.upload_owned(output);
     }
 
     let element_size = std::mem::size_of::<T>();
@@ -453,7 +453,7 @@ fn compute_normals(
             }
             *v = unit_normal(v.truncate()).extend(0.);
         }
-        return e.upload(&out);
+        return e.upload_owned(out);
     }
     let face_normals = e.alloc::<Vec4>(f)?;
     e.dispatch(
