@@ -38,8 +38,9 @@ pub(super) fn texture(blend: &Blend<'_>, base: &Path, old: u64, scene: &mut Scen
         Cow::Owned(bytes)
     };
     ensure!(
-        bytes.len() <= MAX_IMAGE && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 33,
-        "expected packed or relative PNG"
+        (33..=MAX_IMAGE).contains(&bytes.len())
+            && (bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"#?RADIANCE\n")),
+        "expected packed or relative PNG or Radiance image"
     );
     let hash = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
     let id = hash[..16].try_into().unwrap();

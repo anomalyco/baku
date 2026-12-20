@@ -53,21 +53,23 @@ static void absent(Reader &r, int count)
 
 // Texture names are derived from verified content only. Fully decode up front:
 // Cycles otherwise silently replaces an unreadable texture with magenta.
-static void texture(Bytes png, const fs::path &path)
+static void texture(Bytes bytes, const fs::path &path, bool hdr)
 {
   constexpr uint8_t signature[]{137, 80, 78, 71, 13, 10, 26, 10};
-  require(png.size() >= 33 && png.size() <= (64 << 20) &&
-              std::equal(std::begin(signature), std::end(signature), png.begin()),
-          "expected PNG asset");
+  require(bytes.size() >= 33 && bytes.size() <= (64 << 20) &&
+              (hdr || std::equal(std::begin(signature), std::end(signature), bytes.begin())),
+          "expected PNG or Radiance asset");
   std::ofstream out(path, std::ios::binary);
-  out.write(reinterpret_cast<const char *>(png.data()), png.size());
+  out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
   out.close();
-  require(bool(out), "cannot stage PNG asset");
+  require(bool(out), "cannot stage image asset");
   auto image = OIIO::ImageInput::open(path.string());
-  require(image && std::string_view(image->format_name()) == "png", "invalid PNG");
+  require(image && std::string_view(image->format_name()) == (hdr ? "hdr" : "png"), "invalid image");
   const auto &s = image->spec();
-  require(s.width > 0 && s.height > 0 && s.width <= 8192 && s.height <= 8192 && s.nchannels >= 3 &&
-              s.nchannels <= 4 && s.format == OIIO::TypeDesc::UINT8,
+  require(s.width > 0 && s.height > 0 && s.width <= 8192 && s.height <= 8192 && s.nchannels >= 1 &&
+              s.nchannels <= 4 && s.depth == 1 && s.image_bytes() <= (256 << 20) &&
+              (hdr ? s.format == OIIO::TypeDesc::FLOAT :
+                     s.format == OIIO::TypeDesc::UINT8 || s.format == OIIO::TypeDesc::UINT16),
           "unsupported texture format");
   std::vector<uint8_t> pixels(s.image_bytes());
   require(image->read_image(0, 0, 0, s.nchannels, s.format, pixels.data()),
@@ -215,7 +217,27 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   m.uv = optional(6, 3 * t);
   m.material = optional(3, t);
   m.flags = optional(1, t);
-  absent(r, 1);
+  if (const auto attributes = r.hash(); attributes != Hash{}) {
+    auto table = store.get(attributes, 5, 1, 80);
+    require(store.extended_registry && table.bytes.size() <= 16 * 80, "unsupported mesh attributes");
+    Hash previous{};
+    while (!table.bytes.empty()) {
+      const auto name = table.hash();
+      require(name > previous && table.u16() == 1 && table.u16() == 8 && !table.u16() &&
+                  !table.u16() && table.u64() == v && v <= budget, "invalid vertex color");
+      previous = name;
+      budget -= v;
+      auto strings = store.get(name, 14);
+      require(strings.u32() == 1, "invalid color name table");
+      auto label = strings.text();
+      strings.end();
+      auto colors = store.stream(table.hash(), 8, v);
+      require(!label.empty() && label.size() <= 255 &&
+                  m.colors.emplace("ba:" + label, colors.bytes).second, "invalid color name");
+      while (!colors.bytes.empty())
+        colors.f32();
+    }
+  }
   auto slots = store.get(r.hash(), 13);
   require(!slots.bytes.empty() && slots.bytes.size() <= 4096 * 16, "invalid material slots");
   while (!slots.bytes.empty()) {
@@ -280,7 +302,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   auto world = store.get(root.hash(), 9);
   auto render = store.get(root.hash(), 10);
   auto color = store.get(root.hash(), 16);
-  auto images = directory(store, root.hash(), 32, true);
+  auto images = directory(store, root.hash(), 256, true);
   auto provenance = store.get(root.hash(), 15);
   provenance.text();
   provenance.end();
@@ -327,12 +349,20 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     settings.height = target_height;
   }
   Assets assets;
+  // Permit larger sets of small images without increasing the old
+  // aggregate byte budget (32 images of at most 64 MiB each).
+  uint64_t texture_budget = 32ull * (64 << 20);
   for (auto &[id, h] : images) {
-    auto path = scratch / (hex(h) + ".png");
-    require(assets.emplace(h, path.string()).second, "duplicate asset");
     auto data = store.get(h, 13).bytes;
+    require(data.size() <= texture_budget, "texture byte budget exceeded");
+    texture_budget -= data.size();
+    constexpr std::string_view signature = "#?RADIANCE\n";
+    bool hdr = data.size() >= signature.size() &&
+               std::equal(signature.begin(), signature.end(), data.begin());
+    auto path = scratch / (hex(h) + (hdr ? ".hdr" : ".png"));
+    require(assets.emplace(h, path.string()).second, "duplicate asset");
     if (!sync.images.contains(h))
-      texture(data, path);
+      texture(data, path, hdr);
   }
   std::erase_if(sync.graphs, [&](const auto &item) {
     if (graphs.contains(item.first))
@@ -433,15 +463,14 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   auto camera = store.get(cameras.begin()->second, 7);
   auto pose = actor(camera.id());
   Camera c{camera.u32(), camera.u32(), camera.f32(), camera.f32(), camera.f32(),
-           camera.f32(), camera.f32(), camera.f32(), camera.f32(), camera.f32()};
+           camera.f32(), camera.f32(), camera.f32(), camera.f32(), camera.f32(),
+           camera.f32(), camera.f32(), camera.f32(), camera.f32(), camera.u32()};
   require((c.projection == 1 || c.projection == 2) && c.fit <= 2 && c.lens > 0 && c.sensor_x > 0 &&
-              c.sensor_y > 0 && c.ortho > 0 && c.near_clip > 0 && c.far_clip > c.near_clip,
+              c.sensor_y > 0 && c.ortho > 0 && c.near_clip > 0 && c.far_clip > c.near_clip &&
+              c.focus >= 0 && c.fstop >= 0 && c.aperture_ratio > 0 &&
+              std::isfinite(1.0f / c.aperture_ratio) &&
+              (c.fstop == 0 || c.blades == 0 || (c.blades >= 3 && c.blades <= 16)),
           "invalid camera");
-  require(camera.f32() >= 0, "negative focus distance");
-  require(camera.f32() == 0, "depth of field unsupported");
-  require(camera.f32() > 0, "invalid aperture ratio");
-  camera.f32();
-  camera.u32();
   absent(camera, 1);
   camera.end();
   if (sync.camera != cameras.begin()->second || sync.matrix != pose.transform ||

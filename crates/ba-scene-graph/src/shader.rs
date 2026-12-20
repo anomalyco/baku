@@ -7,19 +7,8 @@ use crate::wire::{Codec, slab_hash, take};
 use crate::{Error, H};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Pinned reflected shader registry manifest for the allowlisted Cycles 5.3
-/// subset. The graph header stores its BLAKE3 fingerprint.
-pub const REGISTRY: &str = concat!(
-    "BSG1/shader/v1;cycles=5.3.0;options=0;",
-    "output(surface:closure);",
-    "principled_bsdf(base_color:color,metallic:f32,roughness:f32,ior:f32,alpha:f32,",
-    "emission_color:color,emission_strength:f32,transmission:f32,coat:f32,normal:vector)->BSDF:closure;",
-    "noise_texture(dimensions:enum[2D,3D,4D],scale:f32,detail:f32,roughness:f32?,vector:vector?)->fac:f32,color:color;",
-    "rgb_ramp(fac:f32,color_ramp:f32x4[257],interpolate:bool?)->color:color;",
-    "bump(strength:f32,height:f32,normal:vector?)->normal:vector;",
-    "image_texture(filename:asset,colorspace:enum[Linear,Non-Color,sRGB],alpha_type:enum[auto,premul,straight],vector:vector?)->color:color,alpha:f32;",
-    "background_shader(color:color,strength:f32)->background:closure"
-);
+mod registry;
+pub use registry::REGISTRY;
 
 const MAX_STRINGS: usize = 4096;
 const MAX_STRING_LEN: usize = 1024;
@@ -140,10 +129,6 @@ impl NodeSpec {
     }
 }
 
-const ENUM_NOISE_DIM: &[&str] = &["2D", "3D", "4D"];
-const ENUM_COLORSPACE: &[&str] = &["Linear", "Non-Color", "sRGB"];
-const ENUM_ALPHA: &[&str] = &["auto", "premul", "straight"];
-
 const fn input(
     name: &'static str,
     ty: Ty,
@@ -159,138 +144,20 @@ const fn input(
 }
 static OUT_INPUTS: &[InputSpec] = &[input("surface", Ty::Closure, true, &[])];
 
-static PRINCIPLED_INPUTS: &[InputSpec] = &[
-    input("alpha", Ty::F32, true, &[]),
-    input("base_color", Ty::Color, true, &[]),
-    input("coat", Ty::F32, true, &[]),
-    input("emission_color", Ty::Color, true, &[]),
-    input("emission_strength", Ty::F32, true, &[]),
-    input("ior", Ty::F32, true, &[]),
-    input("metallic", Ty::F32, true, &[]),
-    input("normal", Ty::Vector, false, &[]),
-    input("roughness", Ty::F32, true, &[]),
-    input("transmission", Ty::F32, true, &[]),
-];
-
-static PRINCIPLED_OUTPUTS: &[OutputSpec] = &[OutputSpec {
-    name: "BSDF",
-    ty: Ty::Closure,
-}];
-
-static NOISE_INPUTS: &[InputSpec] = &[
-    input("detail", Ty::F32, true, &[]),
-    input("dimensions", Ty::Enum, true, ENUM_NOISE_DIM),
-    input("roughness", Ty::F32, false, &[]),
-    input("scale", Ty::F32, true, &[]),
-    input("vector", Ty::Vector, false, &[]),
-];
-
-static NOISE_OUTPUTS: &[OutputSpec] = &[
-    OutputSpec {
-        name: "color",
-        ty: Ty::Color,
-    },
-    OutputSpec {
-        name: "fac",
-        ty: Ty::F32,
-    },
-];
-
-static RAMP_INPUTS: &[InputSpec] = &[
-    input("color_ramp", Ty::Array, true, &[]),
-    input("fac", Ty::F32, true, &[]),
-    input("interpolate", Ty::Bool, false, &[]),
-];
-
-static RAMP_OUTPUTS: &[OutputSpec] = &[OutputSpec {
-    name: "color",
-    ty: Ty::Color,
-}];
-
-static BUMP_INPUTS: &[InputSpec] = &[
-    input("height", Ty::F32, true, &[]),
-    input("normal", Ty::Vector, false, &[]),
-    input("strength", Ty::F32, true, &[]),
-];
-
-static BUMP_OUTPUTS: &[OutputSpec] = &[OutputSpec {
-    name: "normal",
-    ty: Ty::Vector,
-}];
-
-static IMAGE_INPUTS: &[InputSpec] = &[
-    input("alpha_type", Ty::Enum, true, ENUM_ALPHA),
-    input("colorspace", Ty::Enum, true, ENUM_COLORSPACE),
-    input("filename", Ty::Asset, true, &[]),
-    input("vector", Ty::Vector, false, &[]),
-];
-
-static IMAGE_OUTPUTS: &[OutputSpec] = &[
-    OutputSpec {
-        name: "alpha",
-        ty: Ty::F32,
-    },
-    OutputSpec {
-        name: "color",
-        ty: Ty::Color,
-    },
-];
-
-static BACKGROUND_INPUTS: &[InputSpec] = &[
-    input("color", Ty::Color, true, &[]),
-    input("strength", Ty::F32, true, &[]),
-];
-
-static BACKGROUND_OUTPUTS: &[OutputSpec] = &[OutputSpec {
-    name: "background",
-    ty: Ty::Closure,
-}];
-
 static OUTPUT_SPEC: NodeSpec = NodeSpec {
     name: "output",
     inputs: OUT_INPUTS,
     outputs: &[],
 };
 
-static NODE_SPECS: &[NodeSpec] = &[
-    NodeSpec {
-        name: "principled_bsdf",
-        inputs: PRINCIPLED_INPUTS,
-        outputs: PRINCIPLED_OUTPUTS,
-    },
-    NodeSpec {
-        name: "noise_texture",
-        inputs: NOISE_INPUTS,
-        outputs: NOISE_OUTPUTS,
-    },
-    NodeSpec {
-        name: "rgb_ramp",
-        inputs: RAMP_INPUTS,
-        outputs: RAMP_OUTPUTS,
-    },
-    NodeSpec {
-        name: "bump",
-        inputs: BUMP_INPUTS,
-        outputs: BUMP_OUTPUTS,
-    },
-    NodeSpec {
-        name: "image_texture",
-        inputs: IMAGE_INPUTS,
-        outputs: IMAGE_OUTPUTS,
-    },
-    NodeSpec {
-        name: "background_shader",
-        inputs: BACKGROUND_INPUTS,
-        outputs: BACKGROUND_OUTPUTS,
-    },
-];
-
 fn explicit_spec(name: &str) -> Option<&'static NodeSpec> {
-    NODE_SPECS.iter().find(|spec| spec.name == name)
+    registry::SPECS.iter().find(|spec| spec.name == name)
 }
 
 fn registry_hash() -> H {
-    *blake3::hash(REGISTRY.as_bytes()).as_bytes()
+    static HASH: std::sync::LazyLock<H> =
+        std::sync::LazyLock::new(|| blake3::hash(REGISTRY.as_bytes()).into());
+    *HASH
 }
 
 fn is_zero_h(h: &H) -> bool {
@@ -720,7 +587,9 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
             .ok_or(Error::Invalid("unknown input socket"))?;
         let input = &dst_spec.inputs[in_pos];
         let compatible = match (output.ty.link_kind(), input.ty.link_kind()) {
-            (Some(a), Some(b)) => a == b,
+            // Cycles ShaderGraph::connect inserts numeric conversion nodes.
+            // Keep closures separate and never coerce enum/property sockets.
+            (Some(a), Some(b)) => (a == LinkKind::Closure) == (b == LinkKind::Closure),
             _ => false,
         };
         if !compatible {
@@ -1146,7 +1015,7 @@ mod tests {
         );
         assert!(zero_asset.encode().is_err());
 
-        let incompatible = build(
+        let mut converted = build(
             vec![
                 (
                     1,
@@ -1174,7 +1043,10 @@ mod tests {
             ],
             vec![(1, "fac", 2, "base_color"), (2, "BSDF", 0, "surface")],
         );
-        assert!(incompatible.encode().is_err());
+        assert!(converted.encode().is_ok());
+        converted.links[1].src = 1;
+        converted.links[1].out = "fac";
+        assert!(converted.encode().is_err());
 
         let orphan = build(
             vec![

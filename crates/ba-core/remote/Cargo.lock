@@ -153,6 +153,7 @@ name = "ba-core"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-anim",
  "ba-blend",
  "ba-geonodes-gpu",
  "ba-protocol",

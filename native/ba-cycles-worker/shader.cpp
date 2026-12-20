@@ -1,5 +1,6 @@
 #include "bsg_reader.h"
 #include "registry.h"
+#include "compact.h"
 
 #include "scene/scene.h"
 #include "scene/shader.h"
@@ -55,9 +56,12 @@ void parameter(Store &store, const Strings &strings, const Assets &assets, Shade
     const auto v = value.u8();
     require(v <= 1, "invalid boolean");
     node.set(s, bool(v));
-  } else if (tag == 2 && type == S::INT)
-    node.set(s, std::bit_cast<int32_t>(value.u32()));
-  else if (tag == 3 && type == S::UINT)
+  } else if (tag == 2 && type == S::INT) {
+    const auto v = std::bit_cast<int32_t>(value.u32());
+    if (name == "samples")
+      require(v >= 1 && v <= 128, "invalid shader sample count");
+    node.set(s, v);
+  } else if (tag == 3 && type == S::UINT)
     node.set(s, value.u32());
   else if (tag == 4 && type == S::FLOAT)
     node.set(s, value.f32());
@@ -73,15 +77,19 @@ void parameter(Store &store, const Strings &strings, const Assets &assets, Shade
       if (label != "auto")
         label = label == "straight" ? "unassociated" : "associated";
     }
-    if (store.compact_registry && name == "dimensions")
+    if (store.compact_registry && !store.extended_registry && name == "dimensions")
       require(label != "1D", "unsupported dimensions");
     const ustring key(label.c_str());
     require(s.enum_values && s.enum_values->exists(key), "invalid socket enum");
     node.set(s, (*s.enum_values)[key]);
   } else if (tag == (store.compact_registry ? 7 : 8) && type == S::STRING && name == "colorspace") {
     const auto &space = strings.at(value.u32());
-    require(space == "sRGB" || space == "Non-Color", "unsupported texture space");
-    node.set(s, ustring(space.c_str()));
+    require(space == "sRGB" || space == "Non-Color" || space == "Linear", "unsupported texture space");
+    node.set(s, ustring(space == "Linear" ? "Linear Rec.709" : space.c_str()));
+  } else if (tag == 8 && type == S::STRING && name == "attribute" && store.extended_registry) {
+    const auto &label = strings.at(value.u32());
+    require(label.size() <= 255, "invalid attribute name");
+    node.set(s, ustring(("ba:" + label).c_str()));
   } else if (tag == 10 && type == S::STRING && name == "filename")
     node.set(s, ustring(assets.at(value.hash()).c_str()));
   else if (tag == 11 && type == S::COLOR_ARRAY && name == "ramp") {
@@ -116,17 +124,8 @@ void parameter(Store &store, const Strings &strings, const Assets &assets, Shade
 // registry. '*' denotes a required value or connection, checked after linking.
 void check_compact(const std::string &type, const std::set<std::string> &assigned)
 {
-  static const std::map<std::string, std::vector<std::string>> inputs{
-      {"principled_bsdf",
-       {"*base_color", "*alpha", "*metallic", "*coat", "*transmission", "*emission_color",
-        "*emission_strength", "*roughness", "*ior", "normal"}},
-      {"noise_texture", {"*scale", "*detail", "*dimensions", "roughness", "vector"}},
-      {"rgb_ramp", {"*fac", "*color_ramp", "interpolate"}},
-      {"bump", {"*height", "*strength", "normal"}},
-      {"image_texture", {"*filename", "*alpha_type", "*colorspace", "vector"}},
-      {"background_shader", {"*color", "*strength"}}};
   size_t found = 0;
-  for (auto &field : inputs.at(type)) {
+  for (auto &field : compact_inputs.at(type)) {
     bool required = field[0] == '*';
     bool present = assigned.contains(field.substr(required ? 1 : 0));
     require(!required || present, "missing required shader input");
@@ -149,8 +148,13 @@ std::string input_name(bool compact, std::string name)
 struct Vertex {
   ShaderNode *node;
   std::set<std::string> assigned;
-  std::vector<Vertex *> dependencies;
+  struct Edge {
+    Vertex *source;
+    bool height;
+  };
+  std::vector<Edge> dependencies;
   int depth = 0;
+  size_t expanded = 1;
 
   int visit(int level)
   {
@@ -158,8 +162,14 @@ struct Vertex {
     if (!depth) {
       depth = -1;
       int longest = 0;
-      for (auto *dep : dependencies)
+      for (auto [dep, height] : dependencies) {
         longest = std::max(longest, dep->visit(level + 1));
+        // Cycles refine_bump_nodes makes two extra copies of each Height
+        // subgraph. Count shared paths conservatively, including a possible
+        // conversion on each edge. A Normal chain is linear, not exponential.
+        expanded += (1 + dep->expanded) * (height ? 3 : 1);
+        require(expanded <= 16384, "shader expansion exceeded");
+      }
       depth = longest + 1;
     }
     require(depth + level <= 65, "shader graph depth exceeded");
@@ -172,7 +182,10 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
 {
   auto r = store.get(graph, 6);
   const auto fingerprint = r.hash();
-  if (store.compact_registry)
+  if (store.extended_registry)
+    require(hex(fingerprint) == "9665f587e316717ed11055c44eebd2d85f53a618f5e0e49582acf3a7165702b2",
+            "extended compact shader registry mismatch");
+  else if (store.compact_registry)
     require(hex(fingerprint) == "d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8",
             "compact shader registry mismatch");
   else
@@ -185,7 +198,6 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   std::map<uint32_t, Vertex> nodes;
   nodes.emplace(0, Vertex{g->output(), {}, {}});
   bool generated = false, uv = false;
-  int bumps = 0;
   for (uint32_t i = 0; i < count; ++i) {
     const auto id = r.u32();
     require(id > nodes.rbegin()->first, "shader node IDs not increasing");
@@ -194,7 +206,8 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
         "principled_bsdf", "noise_texture", "rgb_ramp",   "bump",
         "image_texture",   "emission",      "mix",        "mix_color",
         "mix_float",       "mix_vector",    "mix_closure"};
-    require(world ? name == "background_shader" : supported.contains(name),
+    require(store.extended_registry ? compact_inputs.contains(name) && (world || name != "background_shader")
+                                    : (world ? name == "background_shader" : supported.contains(name)),
             "unsupported shader node");
     const NodeType *type = NodeType::find(ustring(name.c_str()));
     require(type && type->type == NodeType::SHADER && type->create, "missing Cycles node type");
@@ -216,15 +229,15 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     }
     if (!store.compact_registry && name == "rgb_ramp")
       require(v.assigned.contains("ramp") && v.assigned.contains("ramp_alpha"), "incomplete ramp");
-    if (name == "image_texture") {
+    if (name == "image_texture" || name == "environment_texture") {
       require(v.assigned.contains("filename") && v.assigned.contains("colorspace"),
               "missing texture");
-      uv = true;
+      uv |= name == "image_texture";
     }
-    if (name == "noise_texture")
+    if (name == "noise_texture" || name == "texture_coordinate" || name == "voronoi_texture" ||
+        name == "wave_texture" || name == "brick_texture" || name == "gradient_texture" ||
+        name == "checker_texture" || name == "white_noise_texture")
       generated = true;
-    if (name == "bump")
-      require(++bumps == 1, "multiple bump operations unsupported");
   }
 
   std::pair<uint32_t, uint32_t> previous{};
@@ -234,6 +247,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     previous = {dst, input};
     auto &a = nodes.at(src), &b = nodes.at(dst);
     const auto &name = strings.at(input);
+    const auto socket = input_name(store.compact_registry, name);
     require((dst || name == "surface") && b.assigned.insert(name).second,
             "unsupported output or duplicate input");
     ShaderOutput *out = nullptr;
@@ -242,13 +256,17 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
       if (strings.at(output) == s->socket_type.name.c_str())
         out = s;
     for (auto *s : b.node->inputs)
-      if (input_name(store.compact_registry, name) == s->socket_type.name.c_str() &&
-          external(s->socket_type))
+      if (socket == s->socket_type.name.c_str() && external(s->socket_type))
         in = s;
-    require(out && in && out->type() == in->type(), "incompatible shader sockets");
+    auto numeric = [](auto t) { return t == SocketType::FLOAT || SocketType::is_float3(t); };
+    require(out && in && (out->type() == in->type() ||
+                          (store.extended_registry && numeric(out->type()) && numeric(in->type()))),
+            "incompatible shader sockets");
+    // ShaderGraph::connect inserts the same ConvertNode used by Blender.
     g->connect(out, in);
-    require(in->link == out, "Cycles refused shader link");
-    b.dependencies.push_back(&a);
+    require(in->link != nullptr, "Cycles refused shader link");
+    b.dependencies.push_back({&a, socket == "height" &&
+                                     std::string_view(b.node->type->name.c_str()) == "bump"});
   }
   r.end();
   nodes.at(0).visit(0);

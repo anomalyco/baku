@@ -770,6 +770,17 @@ independent inputs into one document to keep the test inexpensive.
 | P-PC-4 | Link mirrored users to one two-material mesh. Require one geometry resource, exact signed scales, per-face slots and material IDs. |
 | P-PC-5 | Issue disjoint lens and energy writes from one base. Require two successful submissions with no retries, both BKU1 deltas in order, correct roots and an immutable old pin. |
 
+Run `cargo test --release --locked -p ba-core --test pbt_parity_eval_render`.
+These rows vary a stock Blender 5.3 fixture over 1,024 cases each. Regenerate
+it with `blender -b --factory-startup -P crates/ba-core/tests/fixtures/eval/generate.py`.
+
+| Property | Oracle |
+|---|---|
+| P-PC-6 | Vary an Array's count and signed offset before a render-only Mirror. Check winding, every vertex, unchanged shared cage and identical repeated import roots. |
+| P-PC-7 | Sample a single-bone linear action with a location limit and relative shape key across subframes. Check the clamped translation on all skinned vertices and finite unit normals. |
+| P-PC-8 | Bind shared Noise outputs to two chained Bump nodes. Verify deterministic link encoding, scalar/color socket selection and rejection of a normal back-edge. |
+| P-PC-9 | Round-trip focus, f-stop, aspect, rotation and blade count. Check the thin-lens radius and reject invalid values and blade counts. |
+
 The in-process generator is separate from the cross-process iroh gate:
 `cargo test --release --locked --manifest-path crates/ba-core/remote/Cargo.toml --test mbt_tandem_iroh_bku1`.
 Run `cargo test --release --locked -p ba-core --lib` for the complementary

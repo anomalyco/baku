@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 image = { workspace = true, features = ["exr"] }
+ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
 ba-scene-graph = { path = "../ba-scene-graph" }
@@ -53,4 +54,9 @@ required-features = ["standalone-mbt"]
 [[test]]
 name = "pbt_parity_core"
 path = "../../tear/tests/pbt_parity_core.rs"
+required-features = ["standalone-mbt"]
+
+[[test]]
+name = "pbt_parity_eval_render"
+path = "../../tear/tests/pbt_parity_eval_render.rs"
 required-features = ["standalone-mbt"]

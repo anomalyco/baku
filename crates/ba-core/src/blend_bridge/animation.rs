@@ -1,0 +1,103 @@
+//! Sample action slots at the saved frame before constraint targets, camera
+//! focus and instance transforms are resolved. Keep the SDNA sidecar authored.
+use ba_anim::{action, armature::Transform, binding};
+use ba_blend::{Blend, Value, scene::Object};
+use glam::{Mat4, Quat, Vec3};
+use std::collections::HashMap;
+
+fn local(raw: Value<'_>, o: &Object, values: &action::Values) -> Option<Mat4> {
+    let [w, x, y, z] = o.quat;
+    let mut t = Transform {
+        location: o.loc.into(),
+        rotation_mode: o.rotmode,
+        rotation_euler: o.rot.into(),
+        rotation_quaternion: Quat::from_xyzw(x, y, z, w),
+        axis: raw.floats::<3>("rotAxis").into(),
+        angle: raw.float("rotAngle"),
+        scale: o.scale.into(),
+    };
+    let mut changed = false;
+    for ((name, index), &v) in values {
+        changed |= binding::apply_transform(&mut t, name, *index, v).ok()?;
+    }
+    if !changed {
+        return None;
+    }
+    let [w, x, y, z] = raw.floats("dquat");
+    let delta = Transform {
+        rotation_mode: t.rotation_mode,
+        rotation_euler: raw.floats::<3>("drot").into(),
+        rotation_quaternion: Quat::from_xyzw(x, y, z, w),
+        axis: raw.floats::<3>("drotAxis").into(),
+        angle: raw.float("drotAngle"),
+        ..Transform::default()
+    };
+    t.location += Vec3::from(raw.floats::<3>("dloc"));
+    if raw.field("dscale").is_some() {
+        t.scale *= Vec3::from(raw.floats::<3>("dscale"));
+    }
+    let m = t.matrix().ok()?;
+    let local = Mat4 {
+        w_axis: m.w_axis,
+        ..delta.matrix().ok()? * m
+    };
+    let inv = raw.floats("parentinv");
+    Some(if o.parent.is_some() && inv != [0.; 16] {
+        Mat4::from_cols_array(&inv) * local
+    } else {
+        local
+    })
+}
+
+pub(super) fn sample(file: &Blend<'_>, objects: &mut [Object], frame: f32) {
+    let mut actions = None;
+    let mut animated = HashMap::new();
+    for o in objects.iter() {
+        let Some(raw) = file.get(o.old) else { continue };
+        let Some(data) = action::anim_data(raw) else {
+            continue;
+        };
+        if data.action == 0 && data.tracks.is_empty() {
+            continue;
+        }
+        let actions: &Vec<_> = actions.get_or_insert_with(|| file.actions().collect());
+        if let Ok(values) = action::evaluate(&data, actions, frame, &action::Values::new())
+            && let Some(m) = local(raw, o, &values)
+            && m.is_finite()
+        {
+            animated.insert(o.old, m);
+        }
+    }
+    if animated.is_empty() {
+        return;
+    }
+    // Walk parent before child, skipping cycles. Descendants without an
+    // action inherit just the parent's change of world space.
+    let mut children = HashMap::<u64, Vec<usize>>::new();
+    let mut stack = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        if let Some(parent) = o.parent {
+            children.entry(parent).or_default().push(i)
+        } else {
+            stack.push((i, Mat4::IDENTITY, None));
+        }
+    }
+    while let Some((index, parent, change)) = stack.pop() {
+        let o = &mut objects[index];
+        let old = Mat4::from_cols_array_2d(&o.matrix_world);
+        let pose = if let Some(local) = animated.get(&o.old) {
+            parent * *local
+        } else if let Some(delta) = change {
+            delta * old
+        } else {
+            old
+        };
+        let pose = if pose.is_finite() { pose } else { old };
+        o.matrix_world = pose.to_cols_array_2d();
+        if let Some(indices) = children.remove(&o.old) {
+            let change =
+                (pose != old && old.determinant().abs() > 1e-20).then(|| pose * old.inverse());
+            stack.extend(indices.into_iter().map(|i| (i, pose, change)));
+        }
+    }
+}

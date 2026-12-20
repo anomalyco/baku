@@ -11,6 +11,7 @@
 #include "scene/shader_nodes.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace ba
@@ -154,6 +155,11 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool posi
     auto *uv = mesh->attributes.add(ATTR_STD_UV, ustring("UVMap"))->data_for_write<float2>();
     std::memcpy(uv, m.uv.data(), m.uv.size());
   }
+  for (const auto &[name, data] : m.colors) {
+    auto *attr = mesh->attributes.add(ustring(name.c_str()), TypeRGBA, ATTR_ELEMENT_VERTEX);
+    static_assert(sizeof(float4) == 16);
+    std::memcpy(attr->data_for_write<float4>(), data.data(), data.size());
+  }
   if (m.generated)
     generated(*mesh, verts, m.vertices);
   if (existing)
@@ -171,7 +177,8 @@ void add_camera(Scene &scene, const Camera &c, const Matrix &m, int w, int h)
   float ratio = horizontal ? float(w) / h : float(h) / w;
   float2 extent = horizontal ? make_float2(ratio, 1) : make_float2(1, ratio);
   cam->set_camera_type(CAMERA_PERSPECTIVE);
-  if (c.projection == 2) {
+  const bool ortho = c.projection == 2;
+  if (ortho) {
     extent *= c.ortho / (ratio * 2);
     ratio = c.ortho / 2;
     cam->set_camera_type(CAMERA_ORTHOGRAPHIC);
@@ -182,6 +189,22 @@ void add_camera(Scene &scene, const Camera &c, const Matrix &m, int w, int h)
   cam->set_viewplane_bottom(offset.y - extent.y);
   cam->set_viewplane_top(offset.y + extent.y);
   cam->set_fov(2 * atanf((.5f * sensor) / c.lens / ratio));
+  if (c.fstop > 0) {
+    const float fstop = std::max(c.fstop, 1e-5f);
+    const float aperture = ortho ? 1.0f / (2.0f * fstop) : (c.lens * 1e-3f) / (2.0f * fstop);
+    require(std::isfinite(aperture), "invalid camera aperture");
+    cam->set_aperturesize(aperture);
+    cam->set_focaldistance(c.focus);
+    cam->set_blades(c.blades);
+    cam->set_bladesrotation(c.blade_rotation);
+    cam->set_aperture_ratio(c.aperture_ratio);
+  } else {
+    cam->set_aperturesize(0.0f);
+    cam->set_focaldistance(0.0f);
+    cam->set_blades(0);
+    cam->set_bladesrotation(0.0f);
+    cam->set_aperture_ratio(1.0f);
+  }
   cam->set_matrix(transform_clear_scale(transform(m) * transform_scale(1, 1, -1)));
   cam->set_nearclip(c.near_clip);
   cam->set_farclip(c.far_clip);

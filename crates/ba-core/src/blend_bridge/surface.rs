@@ -1,65 +1,33 @@
-//! The v1 worker registry is deliberately smaller than Blender's node graph.
-//! Follow the active surface only; keep unrepresented authoring nodes in SDNA.
-use super::ramp::ramp;
+//! Lower only the active surface DAG. Bind by the actual socket address,
+//! not the (often repeated) UI label. Preserve authoring nodes in SDNA.
+use super::{closures, coordinates, groups, operations, ramp::ramp, textures};
 use anyhow::{Context, Result, ensure};
 use ba_blend::{
     Blend,
-    material::{Material, Mix, Node as BlenderNode, NodeTree, SOCK_FLOAT, SOCK_RGBA, SOCK_VECTOR},
+    material::{
+        Material, Mix, Node as BlenderNode, NodeTree, SOCK_FLOAT, SOCK_RGBA, SOCK_VECTOR, Socket,
+        SocketValue,
+    },
     writer::Shader,
 };
 use ba_scene_graph::{
     MaterialGraph, Scene,
     shader::{Link, Node, Value},
 };
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
 
 fn rgb([r, g, b, _]: [f32; 4]) -> Value {
     Value::F3([r, g, b])
 }
 
-pub(super) fn output<'a>(tree: &'a NodeTree, ty: &str) -> Option<&'a BlenderNode> {
-    // Prefer the Cycles target over ALL, and the active output within each.
+fn output<'a>(tree: &'a NodeTree, ty: &str) -> Option<&'a BlenderNode> {
     tree.nodes
         .iter()
         .filter(|n| n.idname == ty && matches!(n.custom1, 0 | 2))
         .max_by_key(|n| (n.custom1, n.flag & 0x40))
-}
-
-pub(super) fn linked<'a>(
-    tree: &'a NodeTree,
-    to: u64,
-    socket: &str,
-) -> Option<(&'a BlenderNode, &'a str)> {
-    let mut link = tree.links.iter().find(|l| {
-        !l.muted
-            && l.to_node == to
-            && (l.to_socket_identifier == socket || l.to_socket_name == socket)
-    })?;
-    // Reroutes are transparent. Only bypass a muted node if there is
-    // exactly one compatible input. Bound traversal even for cyclic SDNA.
-    for _ in 0..64 {
-        let node = tree.nodes.iter().find(|n| n.old == link.from_node)?;
-        if node.idname == "NodeReroute" {
-            link = tree
-                .links
-                .iter()
-                .find(|l| !l.muted && l.to_node == node.old)?;
-        } else if node.flag & (1 << 9) != 0 {
-            let ty = node.output(&link.from_socket_identifier)?.type_code;
-            let mut candidates = node.inputs.iter().filter(|s| s.type_code == ty);
-            let input = candidates.next()?;
-            if candidates.next().is_some() {
-                return None;
-            }
-            link = tree
-                .links
-                .iter()
-                .find(|l| !l.muted && l.to_node == node.old && l.to_socket == input.old)?;
-        } else {
-            return Some((node, &link.from_socket_name));
-        }
-    }
-    None
 }
 
 // Resolve the source's active socket bank before converting to the destination.
@@ -114,218 +82,418 @@ const BSDF_INPUTS: &[(&str, &str)] = &[
     ("Normal", "normal"),
 ];
 
+enum Port {
+    Name(&'static str),
+    Index(usize),
+}
+impl Port {
+    fn resolve<'a>(&self, sockets: &'a [Socket]) -> Option<&'a Socket> {
+        match self {
+            Self::Index(i) => sockets.get(*i),
+            Self::Name(name) => sockets
+                .iter()
+                .find(|s| s.identifier == *name)
+                .or_else(|| sockets.iter().find(|s| s.name == *name))
+                .or_else(|| {
+                    let legacy = match *name {
+                        "Factor" => "Fac",
+                        "Emission Color" => "Emission",
+                        "Coat Weight" => "Clearcoat",
+                        "Coat Roughness" => "Clearcoat Roughness",
+                        "Coat Normal" => "Clearcoat Normal",
+                        "Transmission Weight" => "Transmission",
+                        "Sheen Weight" => "Sheen",
+                        _ => return None,
+                    };
+                    sockets.iter().find(|s| s.identifier == legacy)
+                }),
+        }
+    }
+}
+
+pub(super) struct Definition {
+    node: Node,
+    inputs: Vec<(Port, &'static str)>,
+    outputs: Vec<(Port, &'static str)>,
+}
+impl Definition {
+    pub(super) fn new(ty: &'static str) -> Self {
+        let params = match ty {
+            "principled_bsdf" => {
+                MaterialGraph::principled([0.8; 3])
+                    .nodes
+                    .remove(&1)
+                    .unwrap()
+                    .params
+            }
+            // Older files can omit socket value blocks altogether.
+            "background_shader" => {
+                BTreeMap::from([("color", Value::F3([0.8; 3])), ("strength", Value::F32(1.))])
+            }
+            "noise_texture" => {
+                BTreeMap::from([("detail", Value::F32(2.)), ("scale", Value::F32(5.))])
+            }
+            "bump" => BTreeMap::from([("height", Value::F32(0.)), ("strength", Value::F32(1.))]),
+            "rgb_ramp" => BTreeMap::from([("fac", Value::F32(0.5))]),
+            _ => BTreeMap::new(),
+        };
+        Self {
+            node: Node { ty, params },
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        }
+    }
+    pub(super) fn input(mut self, source: &'static str, key: &'static str) -> Self {
+        self.inputs.push((Port::Name(source), key));
+        self
+    }
+    pub(super) fn at(mut self, index: usize, key: &'static str) -> Self {
+        self.inputs.push((Port::Index(index), key));
+        self
+    }
+    pub(super) fn out(mut self, source: &'static str, key: &'static str) -> Self {
+        self.outputs.push((Port::Name(source), key));
+        self
+    }
+    pub(super) fn output_at(mut self, index: usize, key: &'static str) -> Self {
+        self.outputs.push((Port::Index(index), key));
+        self
+    }
+    pub(super) fn param(mut self, key: &'static str, value: Value) -> Self {
+        self.node.params.insert(key, value);
+        self
+    }
+    fn outlet(&self, node: &BlenderNode, socket: &Socket) -> Option<&'static str> {
+        self.outputs.iter().find_map(|(port, key)| {
+            (port.resolve(&node.outputs)?.old == socket.old).then_some(*key)
+        })
+    }
+}
+
+fn describe(
+    file: &Blend<'_>,
+    n: &BlenderNode,
+    scene: &mut Scene,
+    dir: &Path,
+) -> Result<Option<Definition>> {
+    Ok(match n.idname.as_str() {
+        "ShaderNodeValToRGB" => {
+            let Some(band) = n.ramp() else {
+                return Ok(None);
+            };
+            Some(
+                Definition::new("rgb_ramp")
+                    .input("Fac", "fac")
+                    .param("color_ramp", ramp(scene, band)?)
+                    .param("interpolate", Value::Bool(band.interpolation != 4))
+                    .out("Color", "color")
+                    .out("Alpha", "alpha"),
+            )
+        }
+        "ShaderNodeTexImage" | "ShaderNodeTexEnvironment" => {
+            let old = n.image().map_or(n.id, |i| i.image_old);
+            let Ok(hash) = super::image::texture(file, dir, old, scene) else {
+                return Ok(None);
+            };
+            let space = match file.get(old).map(|v| v.string("colorspace_settings.name")) {
+                Some("Non-Color" | "Non-Colour") => "Non-Color",
+                Some("Linear" | "Linear Rec.709") => "Linear",
+                _ => "sRGB",
+            };
+            let ty = if n.idname == "ShaderNodeTexEnvironment" {
+                "environment_texture"
+            } else {
+                "image_texture"
+            };
+            let alpha = match file
+                .get(old)
+                .and_then(|v| v.field("alpha_mode"))
+                .map(|v| v.int(""))
+            {
+                Some(0) => "straight",
+                Some(1) => "premul",
+                _ => "auto",
+            };
+            let mut def = Definition::new(ty)
+                .param("filename", Value::Asset(hash))
+                .param("colorspace", Value::Enum(space.into()))
+                .param("alpha_type", Value::Enum(alpha.into()))
+                .input("Vector", "vector")
+                .out("Color", "color")
+                .out("Alpha", "alpha");
+            if let Some(storage) = file.get(n.old).and_then(|v| v.follow("storage")) {
+                let label = |key, choices: &[&'static str]| {
+                    let index = storage.int(key) as usize;
+                    Value::Enum(choices.get(index).unwrap_or(&choices[0]).to_string())
+                };
+                def = def.param(
+                    "interpolation",
+                    label("interpolation", &["linear", "closest", "cubic", "smart"]),
+                );
+                def = if ty == "image_texture" {
+                    def.param(
+                        "projection",
+                        label("projection", &["flat", "box", "sphere", "tube"]),
+                    )
+                    .param(
+                        "projection_blend",
+                        Value::F32(storage.float("projection_blend")),
+                    )
+                    .param(
+                        "extension",
+                        label("extension", &["periodic", "clamp", "black", "mirror"]),
+                    )
+                } else {
+                    def.param(
+                        "projection",
+                        label("projection", &["equirectangular", "mirror_ball"]),
+                    )
+                };
+            }
+            Some(def)
+        }
+        "ShaderNodeRGB" => n.outputs.first().map(|s| {
+            Definition::new("color")
+                .param("value", rgb(s.color()))
+                .output_at(0, "color")
+        }),
+        "ShaderNodeValue" => n.outputs.first().map(|s| {
+            Definition::new("value")
+                .param("value", Value::F32(s.float()))
+                .output_at(0, "value")
+        }),
+        _ => closures::describe(file, n)
+            .or_else(|| coordinates::describe(file, n))
+            .or_else(|| operations::describe(file, n))
+            .or_else(|| textures::describe(file, n)),
+    })
+}
+
+struct Sources<'a> {
+    nodes: HashMap<u64, &'a BlenderNode>,
+    links: HashMap<(u64, u64), &'a ba_blend::material::Link>,
+}
+impl<'a> Sources<'a> {
+    fn upstream(
+        &self,
+        mut node: &'a BlenderNode,
+        mut input: &'a Socket,
+    ) -> Option<(&'a BlenderNode, &'a Socket)> {
+        for _ in 0..64 {
+            let link = self.links.get(&(node.old, input.old))?;
+            node = *self.nodes.get(&link.from_node)?;
+            let socket = node.outputs.iter().find(|s| s.old == link.from_socket)?;
+            if node.idname == "NodeReroute" {
+                input = node.inputs.first()?;
+            } else if node.flag & (1 << 9) != 0 {
+                // Muted nodes pass through the first compatible linked socket.
+                input = node.inputs.iter().find(|s| {
+                    s.type_code == socket.type_code && self.links.contains_key(&(node.old, s.old))
+                })?;
+            } else {
+                return Some((node, socket));
+            }
+        }
+        None
+    }
+}
+
+fn default_value(node: &BlenderNode, ty: &str, inlet: &str, socket: &Socket) -> Option<Value> {
+    if matches!(inlet, "normal" | "coat_normal" | "tangent")
+        || (inlet == "vector" && ty.ends_with("_texture"))
+    {
+        // Leave implicit Geometry.Normal and generated/UV coordinates to Cycles.
+        return None;
+    }
+    // Blender 4.0 changed both Principled tint sockets from scalar to
+    // color. Apply versioning_400.cc's conversion for fixed inputs.
+    if ty == "principled_bsdf" && socket.type_code == SOCK_FLOAT {
+        match inlet {
+            "specular_tint" => {
+                let base = node.input("Base Color")?.vector();
+                let t = socket.float() * (1. - node.input("Metallic")?.float());
+                return Some(Value::F3(base.map(|c| 1. + t * (c - 1.))));
+            }
+            "sheen_tint" => {
+                let shade = if node.input("Sheen").is_some_and(|s| !s.linked) {
+                    1.
+                } else {
+                    0.2
+                };
+                return Some(Value::F3([shade; 3]));
+            }
+            "sheen_weight" if socket.identifier == "Sheen" => {
+                return Some(Value::F32(0.2 * socket.float()));
+            }
+            _ => {}
+        }
+    }
+    // A group input can supply a scalar default to a color socket.
+    Some(match socket.default {
+        SocketValue::Float(v)
+            if matches!(socket.type_code, SOCK_RGBA | SOCK_VECTOR)
+                || matches!(inlet, "color1" | "color2") =>
+        {
+            Value::F3([v; 3])
+        }
+        SocketValue::Color(c) | SocketValue::Vector(c) => rgb(c),
+        SocketValue::Float(v) => Value::F32(v),
+        SocketValue::Int(v) => Value::I32(v),
+        SocketValue::Bool(v) => Value::I32(i32::from(v)),
+        _ => return None,
+    })
+}
+
+pub(super) fn graph(
+    file: &Blend<'_>,
+    tree: &NodeTree,
+    scene: &mut Scene,
+    dir: &Path,
+    output_type: &str,
+) -> Result<Option<MaterialGraph>> {
+    let flat = groups::flatten(file, tree);
+    let tree = flat.as_ref().map_or(tree, |f| &f.tree);
+    let definition = |node: &BlenderNode, scene: &mut Scene| {
+        if let Some(&old) = flat.as_ref().and_then(|f| f.original.get(&node.old)) {
+            let mut original = node.clone();
+            original.old = old;
+            describe(file, &original, scene, dir)
+        } else {
+            describe(file, node, scene, dir)
+        }
+    };
+    let sources = Sources {
+        nodes: tree.nodes.iter().map(|n| (n.old, n)).collect(),
+        links: tree
+            .links
+            .iter()
+            .filter(|l| !l.muted)
+            .map(|l| ((l.to_node, l.to_socket), l))
+            .collect(),
+    };
+    let root = output(tree, output_type).and_then(|n| sources.upstream(n, n.input("Surface")?));
+    let Some((root, socket)) = root else {
+        return Ok(None);
+    };
+    let Some(def) = definition(root, scene)? else {
+        return Ok(None);
+    };
+    let Some(out) = def.outlet(root, socket) else {
+        return Ok(None);
+    };
+    let mut graph = MaterialGraph {
+        nodes: BTreeMap::new(),
+        links: vec![Link {
+            src: 1,
+            out,
+            dst: 0,
+            inlet: "surface",
+        }],
+    };
+    // Keep definitions, not just node IDs: one node can feed several
+    // distinct outputs to different sockets in the same DAG.
+    let mut ids = HashMap::from([(root.old, 1u32)]);
+    let mut pending = vec![(root, def)];
+    let mut index = 0;
+    while index < pending.len() {
+        let (node, def) = &mut pending[index];
+        let node = *node;
+        let inputs = std::mem::take(&mut def.inputs);
+        let mut record = Node {
+            ty: def.node.ty,
+            params: std::mem::take(&mut def.node.params),
+        };
+        for (port, inlet) in inputs {
+            let Some(input) = port.resolve(&node.inputs) else {
+                continue;
+            };
+            if let Some(value) = default_value(node, record.ty, inlet, input) {
+                record.params.insert(inlet, value);
+            }
+            let Some((source, socket)) = sources.upstream(node, input) else {
+                continue;
+            };
+            // Fold simple constants, but let Cycles perform all changing
+            // or colour-space-dependent conversions via ShaderGraph::connect.
+            let color = matches!(input.type_code, SOCK_RGBA | SOCK_VECTOR)
+                || matches!(inlet, "specular_tint" | "sheen_tint" | "color1" | "color2");
+            let value = match source.idname.as_str() {
+                "ShaderNodeRGB" if color => Some(rgb(socket.color())),
+                "ShaderNodeValue" => Some(if color {
+                    Value::F3([socket.float(); 3])
+                } else {
+                    Value::F32(socket.float())
+                }),
+                "ShaderNodeMix" | "ShaderNodeMixRGB"
+                    if flat.is_none()
+                        && !source
+                            .inputs
+                            .iter()
+                            .any(|s| sources.links.contains_key(&(source.old, s.old))) =>
+                {
+                    source.mix().and_then(|m| mix_value(m, color))
+                }
+                _ => None,
+            };
+            if let Some(value) = value {
+                record.params.insert(inlet, value);
+                continue;
+            }
+            let (src, out) = if let Some(&src) = ids.get(&source.old) {
+                let Some(out) = pending[src as usize - 1].1.outlet(source, socket) else {
+                    continue;
+                };
+                (src, out)
+            } else {
+                let Some(def) = definition(source, scene)? else {
+                    continue;
+                };
+                let Some(out) = def.outlet(source, socket) else {
+                    continue;
+                };
+                if pending.len() == 64 {
+                    return Ok(None);
+                }
+                pending.push((source, def));
+                let src = pending.len() as u32;
+                ids.insert(source.old, src);
+                (src, out)
+            };
+            if graph.links.len() == 128 {
+                return Ok(None);
+            }
+            record.params.remove(inlet);
+            graph.links.push(Link {
+                src,
+                out,
+                dst: index as u32 + 1,
+                inlet,
+            });
+        }
+        graph.nodes.insert(index as u32 + 1, record);
+        index += 1;
+    }
+    Ok(Some(graph))
+}
+
 pub(super) fn lower(
     blend: &Blend<'_>,
     m: &Material,
     scene: &mut Scene,
     base: &Path,
 ) -> Result<MaterialGraph> {
+    if let Some(tree) = m.node_tree()
+        && let Some(graph) = graph(blend, tree, scene, base, "ShaderNodeOutputMaterial")?
+    {
+        return Ok(graph);
+    }
     let [r, g, b, _] = m.base_color;
     let mut graph = MaterialGraph::principled([r, g, b]);
     let params = &mut graph.nodes.get_mut(&1).unwrap().params;
     params.insert("metallic", Value::F32(m.metallic));
     params.insert("roughness", Value::F32(m.roughness));
-    let Some(tree) = m.node_tree() else {
-        return Ok(graph);
-    };
-    let surface = output(tree, "ShaderNodeOutputMaterial")
-        .and_then(|n| linked(tree, n.old, "Surface"))
-        .map(|(n, _)| n)
-        .or_else(|| tree.principled());
-    let Some(root) = surface else {
-        return Ok(graph);
-    };
-    let inputs: &[(&str, &str)] = if let Some(p) = root.principled() {
-        params.extend([
-            ("metallic", Value::F32(p.metallic)),
-            ("roughness", Value::F32(p.roughness)),
-            ("ior", Value::F32(p.ior)),
-            ("alpha", Value::F32(p.alpha)),
-            ("base_color", rgb(p.base_color)),
-            ("emission_color", rgb(p.emission_color)),
-            ("emission_strength", Value::F32(p.emission_strength)),
-            ("coat", Value::F32(p.coat_weight)),
-            ("transmission", Value::F32(p.transmission_weight)),
-        ]);
-        BSDF_INPUTS
-    } else if root.idname == "ShaderNodeEmission" {
-        // A black, index-matched surface adds no diffuse/specular component.
-        params.insert("base_color", Value::F3([0.; 3]));
-        params.insert("ior", Value::F32(1.));
-        params.insert(
-            "emission_color",
-            rgb(root.input("Color").context("emission color")?.color()),
-        );
-        params.insert(
-            "emission_strength",
-            Value::F32(root.input("Strength").context("emission strength")?.float()),
-        );
-        &[
-            ("Color", "emission_color"),
-            ("Strength", "emission_strength"),
-        ]
-    } else {
-        return Ok(graph);
-    };
-    let mut ids = BTreeMap::from([(root.old, 1u32)]);
-    let mut pending = vec![(root, 1, inputs)];
-    while let Some((node, dst, sockets)) = pending.pop() {
-        for &(socket, inlet) in sockets {
-            let Some((src_node, output)) = linked(tree, node.old, socket) else {
-                continue;
-            };
-            let color = matches!(inlet, "base_color" | "emission_color");
-            // Blender implicitly takes luminance when an identity grayscale
-            // ramp feeds Bump.Height. The v1 registry has no color→float cast.
-            let (src_node, output) = if !color
-                && inlet != "normal"
-                && output == "Color"
-                && src_node.ramp().is_some_and(|r| {
-                    r.stops.is_empty()
-                        || (r.interpolation == 0
-                            && r.stops.len() == 2
-                            && r.stops[0].position == 0.
-                            && r.stops[1].position == 1.
-                            && r.stops[0].color[..3] == [0.; 3]
-                            && r.stops[1].color[..3] == [1.; 3])
-                }) {
-                linked(tree, src_node.old, "Fac").unwrap_or((src_node, output))
-            } else {
-                (src_node, output)
-            };
-            if inlet != "normal" {
-                let value = match src_node.idname.as_str() {
-                    "ShaderNodeRGB" if color => src_node.output(output).map(|s| rgb(s.color())),
-                    "ShaderNodeValue" => src_node.output(output).map(|s| {
-                        if color {
-                            Value::F3([s.float(); 3])
-                        } else {
-                            Value::F32(s.float())
-                        }
-                    }),
-                    "ShaderNodeMix" | "ShaderNodeMixRGB"
-                        if !tree
-                            .links
-                            .iter()
-                            .any(|l| !l.muted && l.to_node == src_node.old) =>
-                    {
-                        src_node.mix().and_then(|m| mix_value(m, color))
-                    }
-                    _ => None,
-                };
-                if let Some(value) = value {
-                    graph
-                        .nodes
-                        .get_mut(&dst)
-                        .unwrap()
-                        .params
-                        .insert(inlet, value);
-                    continue;
-                }
-            }
-            let out = match (src_node.idname.as_str(), output) {
-                ("ShaderNodeBump", "Normal") if inlet == "normal" => "normal",
-                ("ShaderNodeTexNoise", "Fac" | "Factor") if !color && inlet != "normal" => "fac",
-                ("ShaderNodeTexImage", "Alpha") if !color && inlet != "normal" => "alpha",
-                ("ShaderNodeTexNoise" | "ShaderNodeTexImage" | "ShaderNodeValToRGB", "Color")
-                    if color =>
-                {
-                    "color"
-                }
-                _ => continue,
-            };
-            let src = if let Some(&id) = ids.get(&src_node.old) {
-                id
-            } else {
-                let id = u32::try_from(ids.len() + 1)?;
-                ensure!(id <= 1024, "shader node limit");
-                let (ty, params, incoming): (_, BTreeMap<_, _>, &[(&str, &str)]) = if let Some(n) =
-                    src_node.noise()
-                {
-                    (
-                        "noise_texture",
-                        BTreeMap::from([
-                            (
-                                "dimensions",
-                                Value::Enum(format!("{}D", n.dimensions.clamp(2, 4))),
-                            ),
-                            ("scale", Value::F32(n.scale)),
-                            ("detail", Value::F32(n.detail)),
-                            ("roughness", Value::F32(n.roughness)),
-                        ]),
-                        &[
-                            ("Scale", "scale"),
-                            ("Detail", "detail"),
-                            ("Roughness", "roughness"),
-                        ],
-                    )
-                } else if let Some(b) = src_node.bump() {
-                    (
-                        "bump",
-                        BTreeMap::from([
-                            ("height", Value::F32(b.height)),
-                            ("strength", Value::F32(b.strength)),
-                        ]),
-                        &[
-                            ("Height", "height"),
-                            ("Strength", "strength"),
-                            ("Normal", "normal"),
-                        ],
-                    )
-                } else if let Some(band) = src_node.ramp() {
-                    (
-                        "rgb_ramp",
-                        BTreeMap::from([
-                            (
-                                "fac",
-                                Value::F32(src_node.input("Fac").map_or(0.5, |s| s.float())),
-                            ),
-                            ("color_ramp", ramp(scene, band)?),
-                            ("interpolate", Value::Bool(band.interpolation != 4)),
-                        ]),
-                        &[("Fac", "fac")],
-                    )
-                } else if let Some(tex) = src_node.image() {
-                    let Ok(hash) = super::image::texture(blend, base, tex.image_old, scene) else {
-                        continue;
-                    };
-                    let space = blend
-                        .get(tex.image_old)
-                        .map(|im| im.string("colorspace_settings.name"));
-                    let space = if space == Some("Non-Color") {
-                        "Non-Color"
-                    } else {
-                        "sRGB"
-                    };
-                    (
-                        "image_texture",
-                        BTreeMap::from([
-                            ("filename", Value::Asset(hash)),
-                            ("colorspace", Value::Enum(space.into())),
-                            ("alpha_type", Value::Enum("auto".into())),
-                        ]),
-                        &[],
-                    )
-                } else {
-                    continue;
-                };
-                ids.insert(src_node.old, id);
-                graph.nodes.insert(id, Node { ty, params });
-                pending.push((src_node, id, incoming));
-                id
-            };
-            graph.nodes.get_mut(&dst).unwrap().params.remove(inlet);
-            graph.links.push(Link {
-                src,
-                out,
-                dst,
-                inlet,
-            });
-        }
-    }
     Ok(graph)
 }
-
 pub(super) fn world(w: &ba_blend::scene::World, scene: &mut Scene) -> Result<()> {
     scene.world.shader = scene.resources.material(&MaterialGraph {
         nodes: BTreeMap::from([(

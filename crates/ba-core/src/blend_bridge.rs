@@ -1,14 +1,25 @@
 //! Authoring and evaluated data have different lifetimes. The original SDNA
 //! document stays here, never in the BSG1 lease or on the UI wire.
+mod animation;
 mod camera_light;
+mod closures;
 mod constraints;
+mod coordinates;
+mod corner_uv;
+mod eval;
 mod generated;
 mod geometry;
+mod groups;
 mod image;
 mod legacy;
+mod modifiers;
+mod operations;
 mod ramp;
+mod rigs;
+mod shapes;
 mod smooth;
 mod surface;
+mod textures;
 mod topology;
 
 use crate::{SceneStore, scene};
@@ -136,9 +147,28 @@ fn key(namespace: Id, domain: &[u8], address: u64) -> Id {
     h.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
-fn camera(entity: Id, c: &Camera, camera_world: Mat4, focus_world: Option<Mat4>) -> graph::Camera {
+fn camera(
+    entity: Id,
+    c: &Camera,
+    camera_world: Mat4,
+    focus_world: Option<Mat4>,
+) -> Result<graph::Camera> {
+    if c.use_dof {
+        ensure!(
+            c.aperture_fstop.is_finite()
+                && c.aperture_fstop > 0.
+                && c.aperture_ratio > 0.
+                && c.aperture_ratio.is_finite()
+                && c.aperture_ratio.recip().is_finite()
+                && c.aperture_rotation.is_finite()
+                && matches!(c.aperture_blades, 0 | 3..=16)
+                && (focus_world.is_some()
+                    || (c.focus_distance.is_finite() && c.focus_distance >= 0.)),
+            "invalid depth of field"
+        );
+    }
     let near = c.clip_start.max(1e-6);
-    graph::Camera {
+    Ok(graph::Camera {
         entity,
         projection: if c.is_ortho() { 2 } else { 1 },
         fit: match c.sensor_fit {
@@ -160,7 +190,7 @@ fn camera(entity: Id, c: &Camera, camera_world: Mat4, focus_world: Option<Mat4>)
         blade_rotation: c.aperture_rotation,
         blades: c.aperture_blades.max(0) as u32,
         options: NULL,
-    }
+    })
 }
 fn light(entity: Id, l: &Light, pose: Mat4) -> graph::Light {
     graph::Light {
@@ -210,68 +240,24 @@ fn visibility(o: &Object) -> u32 {
     .fold(0, |mask, (bit, hide)| mask | (u32::from(!hide) << bit))
 }
 
-fn background(blend: &Blend<'_>, world: &ba_blend::scene::World, scene: &mut Scene) -> Result<()> {
-    use graph::shader::{Link, Node, Value};
-    // The typed World view only carries viewport color. Resolve the linked
-    // Background on the embedded tree for actual render color and strength.
-    let Some(tree) = blend
+fn background(
+    blend: &Blend<'_>,
+    world: &ba_blend::scene::World,
+    scene: &mut Scene,
+    dir: &Path,
+) -> Result<()> {
+    if let Some(tree) = blend
         .get(world.old)
         .and_then(|w| w.follow("nodetree"))
         .map(ba_blend::material::NodeTree::from_value)
-    else {
-        return surface::world(world, scene);
-    };
-    let source = surface::output(&tree, "ShaderNodeOutputWorld")
-        .and_then(|out| surface::linked(&tree, out.old, "Surface"))
-        .map(|(node, _)| node)
-        .filter(|n| n.idname == "ShaderNodeBackground");
-    let Some(node) = source else {
-        return surface::world(world, scene);
-    };
-    // Constant RGB and Value outputs carry their authored values on the
-    // source socket. Do not read a linked input's stale default.
-    let input = |name: &str| {
-        let Some(link) = tree
-            .links
-            .iter()
-            .find(|l| !l.muted && l.to_node == node.old && l.to_socket_identifier == name)
-        else {
-            return node.input(name);
-        };
-        let source = tree.nodes.iter().find(|n| n.old == link.from_node)?;
-        match (name, source.idname.as_str()) {
-            ("Color", "ShaderNodeRGB" | "ShaderNodeValue") | ("Strength", "ShaderNodeValue") => {
-                source.output(&link.from_socket_identifier)
-            }
-            _ => None,
-        }
-    };
-    let (Some(color), Some(strength)) = (input("Color"), input("Strength")) else {
-        return surface::world(world, scene);
-    };
-    let [r, g, b, _] = color.color();
-    let strength = strength.float();
-    let graph = MaterialGraph {
-        nodes: BTreeMap::from([(
-            1,
-            Node {
-                ty: "background_shader",
-                params: BTreeMap::from([
-                    ("color", Value::F3([r, g, b])),
-                    ("strength", Value::F32(strength)),
-                ]),
-            },
-        )]),
-        links: vec![Link {
-            src: 1,
-            out: "background",
-            dst: 0,
-            inlet: "surface",
-        }],
-    };
-    scene.world.shader = scene.resources.material(&graph)?;
-    Ok(())
+        && let Some(graph) = surface::graph(blend, &tree, scene, dir, "ShaderNodeOutputWorld")?
+    {
+        scene.world.shader = scene.resources.material(&graph)?;
+        return Ok(());
+    }
+    surface::world(world, scene)
 }
+
 fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Result<Scene> {
     let key = |domain: &[u8], address| key(namespace, domain, address);
     let mut scene = Scene {
@@ -302,7 +288,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         }
     }
     if let Some(w) = blend.worlds().find(|w| w.old == world || source.is_none()) {
-        background(blend, &w, &mut scene)?;
+        background(blend, &w, &mut scene, dir)?;
     }
     let mut axes = HashMap::new();
     for m in blend.materials() {
@@ -320,16 +306,26 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
     let cameras: HashMap<_, _> = blend.cameras().map(|c| (c.old, c)).collect();
     let lights: HashMap<_, _> = blend.lights().map(|l| (l.old, l)).collect();
     let mut camera_objects = Vec::new();
-    for o in blend.objects() {
+    let mut objects: Vec<_> = blend.objects().collect();
+    scene.subframe = source.map_or(0., |sc| sc.float("r.subframe"));
+    let frame = scene.frame as f32 + scene.subframe;
+    animation::sample(blend, &mut objects, frame);
+    let rigs::Sample {
+        mut skins,
+        poses,
+        linked,
+    } = rigs::evaluate(blend, dir, &objects, frame);
+    let mut evaluated = HashMap::new();
+    for o in &objects {
         let id = key(b"OB", o.old);
         let mut entity = Entity::new(id);
         if !o.name.is_empty() {
             entity.name = scene.resources.string(&o.name)?;
         }
-        entity.visibility = visibility(&o);
+        entity.visibility = visibility(o);
         // BSG1 transforms are evaluated world matrices. Keep parent links in
         // the authoring sidecar: Cycles consumes flattened instances.
-        entity.transform = world_transform(&o);
+        entity.transform = world_transform(o);
         if matrix(entity.transform).determinant() == 0. {
             // A zero-scale helper has no renderable volume. Preserve its
             // original authored transform in the sidecar.
@@ -340,7 +336,10 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
             }
         }
         match o.ty {
-            ObjectType::Mesh if blend.get(o.data).is_some_and(|v| v.ty() == "Mesh") => {
+            ObjectType::Mesh
+                if linked.contains_key(&o.data)
+                    || blend.get(o.data).is_some_and(|v| v.ty() == "Mesh") =>
+            {
                 let mut slots: Vec<Id> = o
                     .material_slots
                     .iter()
@@ -356,7 +355,11 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                         .or_insert_with(|| MaterialGraph::principled([0.8; 3]));
                 }
                 // Object-linked slots can differ for users of the same mesh.
-                entity.geometry = if o.material_slots.iter().any(|s| s.linked_to_object) {
+                entity.geometry = if o.modifiers.iter().any(|m| m.show_render) {
+                    let id = key(b"evaluated", o.old);
+                    evaluated.insert(id, o);
+                    id
+                } else if o.material_slots.iter().any(|s| s.linked_to_object) {
                     key(b"override", o.old)
                 } else {
                     key(b"ME", o.data)
@@ -382,7 +385,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         }
         scene.entities.insert(id, entity);
     }
-    constraints::apply(blend, &mut scene, |old| key(b"OB", old));
+    constraints::apply(blend, &mut scene, &poses, |old| key(b"OB", old));
     for (id, c) in camera_objects {
         let focus = c
             .focus_object
@@ -390,17 +393,56 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
             .and_then(|old| scene.entities.get(&key(b"OB", old)))
             .map(|e| matrix(e.transform));
         let pose = matrix(scene.entities[&id].transform);
-        scene.cameras.insert(id, camera(id, c, pose, focus));
+        scene.cameras.insert(id, camera(id, c, pose, focus)?);
     }
-    for mesh in blend.meshes() {
+    let mut remaining = 8_000_000;
+    for mesh in blend.meshes().chain(linked.into_values().map(Ok)) {
         let mut mesh = mesh?;
         let Some(users) = bindings.remove(&mesh.old) else {
             continue;
         };
         legacy::restore(blend, &mut mesh)?;
-        for (id, slots) in users {
-            let mut lowered =
-                geometry::lower(&mesh, slots).with_context(|| format!("mesh {}", mesh.name))?;
+        if blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
+            && users.keys().any(|id| {
+                !evaluated
+                    .get(id)
+                    .is_some_and(|o| skins.contains_key(&o.old))
+            })
+            && let Ok(positions) = shapes::positions(blend, &mesh, frame)
+        {
+            mesh.positions = positions;
+            mesh.normals.clear();
+            mesh.custom_normals = None;
+        }
+        for (mut id, slots) in users {
+            let mut lowered = if let Some(owner) = evaluated.get(&id)
+                && let Ok(result) = eval::lower(
+                    blend,
+                    &mut mesh,
+                    owner,
+                    &slots,
+                    skins.remove(&owner.old),
+                    &mut remaining,
+                ) {
+                result
+            } else {
+                // Reuse the original geometry when an unsupported stack
+                // cannot produce a complete result for this instance.
+                if let Some(owner) = evaluated.get(&id)
+                    && !owner.material_slots.iter().any(|s| s.linked_to_object)
+                {
+                    id = key(b"ME", mesh.old);
+                    scene
+                        .entities
+                        .get_mut(&key(b"OB", owner.old))
+                        .context("missing mesh user")?
+                        .geometry = id;
+                }
+                if scene.meshes.contains_key(&id) {
+                    continue;
+                }
+                geometry::lower(&mesh, slots).with_context(|| format!("mesh {}", mesh.name))?
+            };
             // Cycles reads absent UV attributes as zero. The standalone
             // worker requires an explicit stream for every textured slot.
             if lowered.uv.is_empty()
@@ -408,12 +450,50 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                     scene.materials[slot]
                         .nodes
                         .values()
-                        .any(|n| n.ty == "image_texture")
+                        .any(|n| matches!(n.ty, "image_texture" | "normal_map"))
                 })
             {
                 lowered.uv.resize(lowered.indices.len() * 3, [0.; 2]);
             }
             generated::project(&mut lowered, &axes);
+            if !mesh.colors.is_empty() && lowered.positions.len() == mesh.positions.len() {
+                let requested: HashSet<_> = lowered
+                    .slots
+                    .iter()
+                    .flat_map(|id| scene.materials[id].nodes.values())
+                    .filter_map(|n| match n.params.get("attribute") {
+                        Some(graph::shader::Value::Str(name)) => Some(name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                for color in mesh
+                    .colors
+                    .iter()
+                    .filter(|c| {
+                        c.domain == ba_blend::mesh::MeshDomain::Point
+                            && c.values.len() == mesh.positions.len()
+                            && !c.values.is_empty()
+                            && requested.contains(c.name.as_str())
+                    })
+                    .take(16)
+                {
+                    let bytes = color
+                        .values
+                        .iter()
+                        .flatten()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect();
+                    lowered.attrs.push(graph::Attribute {
+                        name: scene.resources.string(&color.name)?,
+                        domain: 1,
+                        format: 8,
+                        semantic: 0,
+                        flags: 0,
+                        count: color.values.len() as u64,
+                        data: scene.resources.raw(8, bytes)?,
+                    });
+                }
+            }
             scene.meshes.insert(id, lowered);
         }
     }
@@ -541,6 +621,12 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
                 "cannot write evaluated transform to constrained object {}",
                 o.name
             );
+            let raw = blend.get(o.old).context("missing transform owner")?;
+            ensure!(
+                raw.ptr("adt") == 0 && raw.int("partype") & 15 != 7,
+                "cannot write evaluated transform to animated or bone-parented object {}",
+                o.name
+            );
             let mut local = matrix(entity.transform);
             if let Some(pose) = parent_pose(s) {
                 let inv = blend.get(o.old).unwrap().floats::<16>("parentinv");
@@ -563,6 +649,17 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
                 original.mesh(old.geometry).unwrap().slots == view.record.slots,
                 "material slot rebinding requires a fresh export"
             );
+            // Evaluated vertices are not editable cage coordinates. A
+            // transform-only save must not write them into a shared Mesh ID.
+            if old.geometry == key(b"evaluated", o.old)
+                || blend.get(o.data).is_some_and(|v| v.ptr("key") != 0)
+            {
+                ensure!(
+                    original.mesh(old.geometry).as_ref() == Some(&view.record),
+                    "editing evaluated geometry requires a fresh export"
+                );
+                continue;
+            }
             if let Some(&(_, other)) = meshes.get(&o.data) {
                 let a = s.mesh(other).context("missing shared mesh")?;
                 ensure!(
@@ -580,8 +677,11 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
     for o in blend.objects() {
         let id = key(b"OB", o.old);
         let expected = s.entity(id).unwrap().transform;
+        let parent = key(b"OB", o.parent_old);
         if expected == original.entity(id).unwrap().transform
-            && matrix(world_transform(&o)).determinant() == 0.
+            && (matrix(world_transform(&o)).determinant() == 0.
+                || s.entity(parent).map(|e| e.transform)
+                    == original.entity(parent).map(|e| e.transform))
         {
             continue;
         }

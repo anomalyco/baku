@@ -60,6 +60,7 @@ struct Store {
   std::vector<Hash> visited;
   Hash root;
   bool compact_registry = false;
+  bool extended_registry = false;
   uint64_t revision, required;
   Store(Bytes descriptor, Bytes arena);
   Reader get(const Hash &h, uint16_t kind, uint16_t format = 1, uint32_t stride = 1);
@@ -71,6 +72,7 @@ struct Mesh {
   uint32_t vertices, triangles;
   bool corner_normals;
   Bytes p, i, n, uv, material, flags;
+  std::map<std::string, Bytes> colors;
   std::vector<ccl::Shader *> shaders;
   bool generated = false;
 };
@@ -83,6 +85,8 @@ struct Instance {
 struct Camera {
   uint32_t projection, fit;
   float lens, sensor_x, sensor_y, shift_x, shift_y, ortho, near_clip, far_clip;
+  float focus, fstop, aperture_ratio, blade_rotation;
+  uint32_t blades;
 };
 struct Light {
   uint32_t kind, flags;

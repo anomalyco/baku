@@ -500,8 +500,7 @@ impl WorkerProc {
     }
 }
 
-// The worker rejects determinants <= 1e-12, even for well-conditioned
-// miniature models. Rebalance a static mesh's local units by a power of
+// Rebalance a miniature static mesh's local units by a power of
 // two in the private view. Translation, world positions and winding persist.
 fn unit_scale(m: &ba_scene_graph::Affine) -> f32 {
     let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8])
@@ -569,17 +568,20 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
     scene.cameras.retain(|id, _| Some(*id) == active);
     scene.render.camera = active.unwrap_or_default();
     scene.meshes.retain(|id, _| used.contains_key(id));
-    // Only image textures consume UVs in the compact worker registry.
+    // Explicit UV output links can feed procedural nodes without an
+    // Image Texture. Tangent-space normal maps also request the UV layer.
     // Exclude unused layers from this private projection: some authored
     // meshes carry UVs outside the worker's numeric range even though no
     // shader reads them. Keep the source snapshot and its UV seams intact.
     for mesh in scene.meshes.values_mut() {
         if !mesh.uv.is_empty()
             && !mesh.slots.iter().any(|slot| {
-                scene.materials[slot]
+                let graph = &scene.materials[slot];
+                graph
                     .nodes
                     .values()
-                    .any(|node| node.ty == "image_texture")
+                    .any(|node| matches!(node.ty, "image_texture" | "normal_map"))
+                    || graph.links.iter().any(|link| link.out == "UV")
             })
         {
             mesh.uv = Vec::new();
@@ -603,7 +605,7 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
                 scene.materials[id]
                     .nodes
                     .values()
-                    .any(|n| n.ty == "noise_texture")
+                    .any(|n| n.ty.ends_with("_texture") || n.ty == "texture_coordinate")
             })
         {
             continue;

@@ -75,7 +75,16 @@ Matrix Reader::matrix()
   }
   const float det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) +
                     m[2] * (m[4] * m[9] - m[5] * m[8]);
-  require(std::abs(det) > 1e-12f, "singular transform");
+  // A uniformly scaled object at 1e-6 has determinant 1e-18 but a
+  // perfectly conditioned basis. Distinguish this from a collapsed axis.
+  if (std::abs(det) <= 1e-12f) {
+    float scale = 0;
+    for (int i = 0; i < 12; ++i)
+      if (i % 4 != 3)
+        scale = std::max(scale, std::abs(m[i]));
+    require(std::abs(det) > std::max(1e-24f, 1e-6f * scale * scale * scale),
+            "singular transform");
+  }
   return m;
 }
 
@@ -122,7 +131,8 @@ Store::Store(Bytes descriptor, Bytes arena)
   // The compact v1 producer fingerprints its layout + reduced socket vocabulary.
   // Require the corresponding graph fingerprint as well; never infer a dialect
   // from a socket that failed to resolve.
-  compact_registry =
+  extended_registry = hex(schema) == "b1e1b717807b710c1217e8e247f9a70905385423db0502558345854dc98182a5";
+  compact_registry = extended_registry ||
       hex(schema) == "ad6a2330d40d50ae7cc03d1aed12ea804522791d3bf0f8983d04660e2a270e1f";
   require(compact_registry || schema == hash_parts("BSG1/3B/1", {registry}),
           "BSG1 schema mismatch");
