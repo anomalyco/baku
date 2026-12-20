@@ -378,7 +378,19 @@ function collection(raw) {
     }));
 }
 function image(r) {
-    return wrap(r,raw=>bag("bpy.types.Image",raw,{pack:()=>{raw.packed=true;changed();}}));
+    return wrap(r,raw=>bag("bpy.types.Image",raw,{
+        get name(){return raw.name;},
+        set name(v){
+            const old=raw.name;
+            if(v===old)return;
+            raw.name=unique(state.images,v);
+            for(const owner of [...state.materials,...state.worlds]){
+                for(const n of owner.tree.nodes??[])if(n.image===old)n.image=raw.name;
+            }
+            changed();
+        },
+        pack:()=>{raw.packed=true;changed();}
+    }));
 }
 const fontDefaults=()=>({body:"Text",extrude:0,size:1,align_x:"LEFT",align_y:"TOP_BASELINE",space_character:1,
     bevel_depth:0,bevel_resolution:0,resolution_u:12});
