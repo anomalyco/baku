@@ -114,10 +114,6 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
         .and_then(|g| g.follow("curscene"))
         .or_else(|| file.ids("SC").next())
         .and_then(super::super::members);
-    let mut budget = 1_000_000usize;
-    let mut staged = Vec::new();
-    let mut auxiliary = BTreeSet::new();
-    let mut failed = BTreeSet::new();
     let mut objects: Vec<_> = file
         .objects()
         .filter(|o| {
@@ -126,6 +122,48 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                 && o.material_slots.iter().any(|s| s.material == m.old)
         })
         .collect();
+    // A named socket may use the native UV stream only if the requested
+    // layer is active on every user with UVs. Classify the original meshes
+    // before splitting caps, applying modifiers or spending staging budget.
+    let mut present = BTreeSet::new();
+    let mut auxiliary = BTreeSet::new();
+    if wanted.iter().any(|key| key.starts_with(UV)) {
+        let mut seen = HashSet::new();
+        for o in &objects {
+            if !seen.insert(o.data) {
+                continue;
+            }
+            let Ok(mut mesh) = file.mesh(o.data) else {
+                continue;
+            };
+            if super::super::legacy::restore(file, &mut mesh).is_err() {
+                continue;
+            }
+            classify_uvs(&mesh, &wanted, &mut present, &mut auxiliary);
+        }
+    }
+    let active = |label: &str| present.contains(label) && !auxiliary.contains(label);
+    for (&id, node) in &mut graph.nodes {
+        if let Some(Value::Str(name)) = node.params.get("attribute")
+            && active(name)
+        {
+            *node = Definition::new("texture_coordinate").node;
+            for link in graph.links.iter_mut().filter(|l| l.src == id) {
+                link.out = "UV";
+            }
+        }
+    }
+    // A missing name stays an unbound attribute (zero). Never let a failed
+    // user switch the graph back to the active map for successful users.
+    let wanted: Vec<_> = wanted
+        .iter()
+        .filter(|name| name.as_str() == POINTINESS || (present.contains(*name) && !active(name)))
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let mut budget = 1_000_000usize;
+    let mut count = 0;
     // Use the same convex-polygon loop order as the main mesh pipeline.
     super::super::eval::nonmesh::prepare(file, &mut objects);
     let mut evaluated = BTreeMap::new();
@@ -143,29 +181,29 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
         }
         let cost = mesh.positions.len() + mesh.corner_verts.len() + mesh.edges.len();
         if cost > budget {
-            failed.extend(wanted.iter().cloned());
-            break;
+            continue;
         }
         budget -= cost;
         for name in &wanted {
             let label = name.as_str();
-            if staged.len() >= 256 {
-                failed.insert(name.clone());
-                continue;
-            }
-            if label.starts_with(UV) && file.get(o.data).is_some_and(|v| v.ptr("key") != 0) {
-                failed.insert(name.clone());
-                continue;
+            if count >= 256 {
+                return;
             }
             let mut mesh = mesh.clone();
             if let Some(name) = label.strip_prefix(UV) {
                 let Some(map) = mesh.uv_map(name) else {
                     continue;
                 };
-                if !std::sync::Arc::ptr_eq(&mesh.uvs, &map.values) {
-                    auxiliary.insert(label.to_owned());
-                }
                 mesh.uvs = map.values.clone();
+                if file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
+                    let frame = scene.frame as f32 + scene.subframe;
+                    let Ok(positions) = super::super::shapes::positions(file, &mesh, frame) else {
+                        continue;
+                    };
+                    mesh.positions = positions;
+                    mesh.normals.clear();
+                    mesh.custom_normals = None;
+                }
             } else {
                 mesh.sharp_face.fill(false);
                 mesh.sharp_edge.fill(false);
@@ -178,11 +216,9 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                 super::super::geometry::lower(&mesh, slots)
             };
             let Ok(lowered) = lowered else {
-                failed.insert(label.to_owned());
                 continue;
             };
             if lowered.indices.is_empty() {
-                failed.insert(name.clone());
                 continue;
             }
             let corners = label != POINTINESS;
@@ -238,30 +274,74 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                     .flat_map(super::super::geometry::color_bytes),
             );
             let h = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
-            staged.push((name.clone(), h, data));
-        }
-    }
-    // Keep active UVs on the native stream. They follow mesh revisions,
-    // including deformation. Use auxiliary corners only for a distinct layer.
-    let active =
-        |name: &str| name.starts_with(UV) && (!auxiliary.contains(name) || failed.contains(name));
-    for (&id, node) in &mut graph.nodes {
-        if let Some(Value::Str(name)) = node.params.get("attribute")
-            && active(name)
-        {
-            *node = Definition::new("texture_coordinate").node;
-            for link in graph.links.iter_mut().filter(|l| l.src == id) {
-                link.out = "UV";
-            }
-        }
-    }
-    for (label, hash, bytes) in staged {
-        if !active(&label) {
             scene
                 .assets
                 .0
-                .entry(hash[..16].try_into().unwrap())
-                .or_insert(bytes);
+                .entry(h[..16].try_into().unwrap())
+                .or_insert(data);
+            count += 1;
+        }
+    }
+}
+
+fn classify_uvs(
+    mesh: &Mesh,
+    wanted: &BTreeSet<String>,
+    present: &mut BTreeSet<String>,
+    auxiliary: &mut BTreeSet<String>,
+) {
+    for label in wanted {
+        let Some(name) = label.strip_prefix(UV) else {
+            continue;
+        };
+        if let Some(map) = mesh.uv_map(name) {
+            present.insert(label.clone());
+            if !std::sync::Arc::ptr_eq(&mesh.uvs, &map.values) {
+                auxiliary.insert(label.clone());
+            }
+        } else if !mesh.uvs.is_empty() {
+            auxiliary.insert(label.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ba_blend::mesh::{Float2Attribute, MeshDomain};
+    #[test]
+    fn shared_uv_names_require_agreement_across_meshes() {
+        let a = Float2Attribute {
+            name: "UVMap".into(),
+            domain: MeshDomain::Corner,
+            values: vec![[0.9, 0.1]].into(),
+        };
+        let b = Float2Attribute {
+            name: "Second".into(),
+            domain: MeshDomain::Corner,
+            values: vec![[0.1, 0.9]].into(),
+        };
+        let first = Mesh {
+            uvs: a.values.clone(),
+            uv_maps: vec![a.clone(), b.clone()],
+            ..Mesh::default()
+        };
+        let other = Mesh {
+            uvs: b.values.clone(),
+            uv_maps: vec![b],
+            ..Mesh::default()
+        };
+        let labels = ["UVMap", "Second", "Absent"].map(|name| format!("{UV}{name}"));
+        let wanted = BTreeSet::from(labels.clone());
+        for users in [[&first, &other], [&other, &first]] {
+            let mut present = BTreeSet::new();
+            let mut aux = BTreeSet::new();
+            for mesh in users {
+                classify_uvs(mesh, &wanted, &mut present, &mut aux);
+            }
+            assert!(!present.contains(&labels[2]));
+            assert!(present.contains(&labels[0]) && aux.contains(&labels[0]));
+            assert!(present.contains(&labels[1]) && aux.contains(&labels[1]));
         }
     }
 }
