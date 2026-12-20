@@ -13,7 +13,7 @@ use std::{
 };
 
 fn source(p: &Value, root: Option<&Path>) -> Result<String> {
-    let mut source = include_str!("script.js").to_owned();
+    let mut source = String::new();
     match (p["code"].as_str(), p["path"].as_str()) {
         (Some(code), None) => source.push_str(code),
         (None, Some(entry)) => {
@@ -33,7 +33,6 @@ fn source(p: &Value, root: Option<&Path>) -> Result<String> {
         }
         _ => anyhow::bail!("expected exactly one of code or path"),
     }
-    source.push_str("\n},ba);");
     Ok(source)
 }
 
@@ -51,9 +50,24 @@ pub(super) fn run(dir: &Path, p: &Value) -> Result<Value> {
         .as_object_mut()
         .context("script options")?
         .remove("path");
-    request["code"] = json!(source(p, root.as_deref())?);
+    let body = source(p, root.as_deref())?;
     request["root"] = json!(outputs.path());
-    let mut reply = ba_native_script::execute(draft.path(), "script.run", &request)?;
+    let mut execute = |code: &str| {
+        request["code"] = Value::String(format!("{}{code}\n}},ba);", include_str!("script.js")));
+        ba_native_script::execute(draft.path(), "script.run", &request)
+    };
+    // Psychoscript returns the value of a lone expression. An async
+    // function would otherwise discard it. Only a parser rejection (before
+    // any host call) can select the statement form; never retry execution.
+    let expression = body.trim().trim_end_matches(';');
+    let mut reply = if !expression.contains(';') && !expression.is_empty() {
+        match execute(&format!("return (\n{expression}\n);")) {
+            Err(e) if e.to_string().starts_with("ParseError:") => execute(&body)?,
+            other => other?,
+        }
+    } else {
+        execute(&body)?
+    };
     let mut effects = reply["result"].take();
     let resets = effects["resets"]
         .as_u64()

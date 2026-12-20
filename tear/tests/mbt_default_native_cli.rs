@@ -629,7 +629,7 @@ fn warm_worker_revisits_a_scene_without_stale_pixels() {
 fn named_native_lifecycle_is_visible_and_exclusive() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let result = run(dir, &["script", "--code", "return 42;"]);
+    let result = run(dir, &["script", "--code", "6*7;"]);
     assert_eq!(result["result"], 42);
     assert_eq!(run(dir, &["session.list"])["sessions"], json!(["proof"]));
     assert_eq!(run(dir, &["session.shutdown"])["bye"], true);
