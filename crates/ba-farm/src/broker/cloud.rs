@@ -230,7 +230,7 @@ impl Home {
             Some(p) if p.state == "reconnecting" => "reconnecting",
             Some(p) if p.conn.open() => match p.state {
                 "idle" => "idle",
-                "staging" | "calibrating" | "rendering" => "busy",
+                "staging" | "reserved" => "busy",
                 _ => "pending",
             },
             _ => "pending",

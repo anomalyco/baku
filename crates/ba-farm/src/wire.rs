@@ -410,6 +410,9 @@ pub enum Message {
     RevokeSwarm {
         run: Id,
     },
+    /// No outstanding work remains on this connection. Unlike Ready this
+    /// releases any prior epoch's leases without granting new render credit.
+    Warming,
     // 10..=15: offers, staging and receipts.
     Ready {
         lane: u8,
@@ -573,6 +576,7 @@ impl Message {
             Self::FlushDiscard { .. } => 36,
             Self::ResumeLease { .. } => 37,
             Self::Bsg1Caps(_) => 38,
+            Self::Warming => 39,
         }
     }
 
@@ -622,6 +626,7 @@ pub fn tag_name(tag: u8) -> Option<&'static str> {
         36 => "FlushDiscard",
         37 => "ResumeLease",
         38 => "Bsg1Caps",
+        39 => "Warming",
         _ => return None,
     })
 }
@@ -1232,6 +1237,7 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.u32v(*ordinal);
             e.u32v(*outbox_frames);
         }
+        Message::Warming => {}
         Message::Ready {
             lane,
             caps_rev,
@@ -1461,6 +1467,7 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
         8 => Message::Routes {
             route_hints: d.bytes(MAX_ROUTE_HINTS)?,
         },
+        39 => Message::Warming,
         10 => Message::Ready {
             lane: d.byte()?,
             caps_rev: d.u64v()?,
@@ -2031,6 +2038,7 @@ mod tests {
             Message::Routes {
                 route_hints: vec![9; 10],
             },
+            Message::Warming,
             Message::Ready {
                 lane: 1,
                 caps_rev: 7,
@@ -2214,10 +2222,10 @@ mod tests {
             seen.push(tag);
         }
         seen.sort_unstable();
-        assert_eq!(seen, (1..=38).filter(|tag| *tag != 9).collect::<Vec<u8>>());
+        assert_eq!(seen, (1..=39).filter(|tag| *tag != 9).collect::<Vec<u8>>());
         assert_eq!(tag_name(0), None);
         assert_eq!(tag_name(9), None);
-        assert_eq!(tag_name(39), None);
+        assert_eq!(tag_name(40), None);
     }
 
     #[test]

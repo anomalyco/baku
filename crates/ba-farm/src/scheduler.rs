@@ -556,6 +556,16 @@ impl Scheduler {
             && self.queue.len() > other_idle_lanes
     }
 
+    /// Project the live attempts directly. Release, completion, expiry and
+    /// cancellation already remove these units; no other roster owns a copy.
+    pub(crate) fn assignments(&self) -> impl Iterator<Item = (Owner, i32)> + '_ {
+        self.live.values().flat_map(|live| {
+            live.units
+                .iter()
+                .map(|&ordinal| (live.owner, self.slots[ordinal as usize].unit.frame))
+        })
+    }
+
     /// Units presently leased to `owner`, ascending.
     pub fn held_by(&self, owner: Owner) -> Vec<u32> {
         let mut out: Vec<u32> = self

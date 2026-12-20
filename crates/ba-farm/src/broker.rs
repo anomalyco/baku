@@ -189,7 +189,6 @@ pub(crate) struct Run {
     mixed: Option<Device>,
     trace: VecDeque<Value>,
     pub started: Instant,
-    pub local_frame: Option<i32>,
     contributors: BTreeMap<Hash, u32>,
     /// Every `(attempt, ordinal)` issued by Home in this run, mapped to its
     /// authorized peer key and unit so reconnect outbox flushes stay verifiable.
@@ -410,7 +409,6 @@ pub(crate) struct Peer {
     pub state: &'static str,
     pub reason: Option<&'static str>,
     pub refusal: Option<Value>,
-    pub leased: Vec<i32>,
     pub hits: u64,
     pub input: u64,
     pub last_scene: Option<Hash>,
@@ -478,6 +476,52 @@ impl State {
             run.release(owner);
         }
         true
+    }
+
+    /// One projection under the broker lock for status and BKU1. Use the
+    /// full connection epoch; prefetched batches and calibration attempts
+    /// share the same owner but not necessarily the same scheduler.
+    fn assignments(&self) -> BTreeMap<Owner, Assignment> {
+        let mut by_owner = BTreeMap::<Owner, Assignment>::new();
+        for r in self.runs.values().filter(|r| !r.cancel.is_cancelled()) {
+            let mut append = |scheduler: &Scheduler, calibrating| {
+                for (owner, frame) in scheduler.assignments() {
+                    let entry = by_owner.entry(owner).or_default();
+                    entry.frames.push(frame);
+                    entry.calibrating = calibrating;
+                    entry.run = Some(r.id);
+                }
+            };
+            append(&r.scheduler, false);
+            for probe in r.probes.values().filter(|p| p.metrics.is_none()) {
+                append(&probe.scheduler, true);
+            }
+        }
+        for entry in by_owner.values_mut() {
+            entry.frames.sort_unstable();
+        }
+        by_owner
+    }
+}
+
+#[derive(Default)]
+struct Assignment {
+    frames: Vec<i32>,
+    calibrating: bool,
+    run: Option<Id>,
+}
+
+impl Assignment {
+    /// Availability belongs to the transport: a reserved offer with no
+    /// pending frames is idle on screen, but only Ready grants new credit.
+    fn state(&self, availability: &'static str) -> &'static str {
+        match availability {
+            "staging" | "reconnecting" | "unavailable" | "yielded" => availability,
+            _ if self.calibrating => "calibrating",
+            _ if !self.frames.is_empty() => "rendering",
+            "reserved" => "idle",
+            other => other,
+        }
     }
 }
 
@@ -881,7 +925,8 @@ impl Home {
         let mut s = self.lock();
         let rates = s.live.rates();
         let home_rate = rates.get(&[0; 32]).copied().unwrap_or_default();
-        let frames: Vec<_> = s.runs.values().filter_map(|r| r.local_frame).collect();
+        let mut assignments = s.assignments();
+        let frames = assignments.remove(&LOCAL).unwrap_or_default().frames;
         let backend = s
             .runs
             .values()
@@ -905,10 +950,13 @@ impl Home {
             } else {
                 0
             };
+            let assignment = assignments
+                .remove(&p.reconnecting_owner.unwrap_or(p.owner))
+                .unwrap_or_default();
             let mut worker = json!({
-                "id":id.to_string(), "hostname":p.hostname, "label":p.label, "state":p.state, "cycles":p.cohort.device.backend(),
+                "id":id.to_string(), "hostname":p.hostname, "label":p.label, "state":assignment.state(p.state), "cycles":p.cohort.device.backend(),
                 "path":path,"rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
-                "reason":p.reason, "leased":p.leased,
+                "reason":p.reason, "leased":assignment.frames,
                 "role":if p.cloud.is_some(){"cloud"}else{"lan"},
                 "rtt_baseline_us":p.meter.baseline,"congestion":congestion,
                 "tx_bps":tx,"rx_bps":rx,"peer_tx_bps":peer_tx,"peer_rx_bps":peer_rx,
@@ -930,8 +978,9 @@ impl Home {
         }
         for id in s.trust.peers() {
             if !s.peers.contains_key(&id) {
-                workers
-                    .push(json!({"id":id.to_string(),"state":"offline","reason":"worker_offline"}));
+                workers.push(json!({
+                    "id":id.to_string(),"state":"offline","reason":"worker_offline","leased":[]
+                }));
             }
         }
         let jobs: Vec<_> = s
@@ -1271,7 +1320,6 @@ impl Home {
                 mixed: None,
                 trace: Default::default(),
                 started: self.now(),
-                local_frame: None,
                 issued_attempts: local
                     .iter()
                     .map(|&(attempt, unit)| ((attempt, unit.ordinal), (LOCAL.peer, unit)))
@@ -1517,25 +1565,6 @@ impl Home {
         evicted
     }
 
-    /// Release any un-flushed rebound leases still held by `owner` once a
-    /// reconnected worker advertises `Ready` (meaning its outbox is empty).
-    pub(crate) fn release_unflushed(&self, id: EndpointId, owner: Owner) {
-        let mut s = self.lock();
-        if s.peers.get(&id).is_none_or(|p| p.owner != owner) {
-            return;
-        }
-        for run in s.runs.values_mut() {
-            if !run.authority(owner).held_by(owner).is_empty() {
-                run.release(owner);
-            }
-        }
-        if let Some(p) = s.peers.get_mut(&id) {
-            p.leased.clear();
-            p.outbox_frames = 0;
-        }
-        self.0.changed.notify_waiters();
-    }
-
     /// Check whether a flushed frame `(run, attempt, ordinal)` is authorized,
     /// already committed (idempotent duplicate), or needs its PNG bytes pulled.
     pub(crate) fn classify_flush(
@@ -1663,8 +1692,8 @@ impl Home {
                         peer_cohort.device,
                         !this.exact(peer_cohort, r.spec.recipe.device),
                     );
-                    let r = s.runs.get_mut(&run).context("run closed")?;
                     let now = this.now();
+                    let r = s.runs.get_mut(&run).context("run closed")?;
                     ensure!(
                         !stopped.is_cancelled()
                             && !r.cancel.is_cancelled()
@@ -1755,7 +1784,7 @@ impl Home {
         let mut work = tokio::task::spawn_blocking(move || {
             let received = this.now();
             let (dimensions, journal, probe) = {
-                let mut s = this.lock();
+                let s = this.lock();
                 let r = s.runs.get(&run).context("run closed")?;
                 if let Some(id) = remote {
                     ensure!(this.allowed(&s, id, owner, r), "grant closed");
@@ -1777,11 +1806,7 @@ impl Home {
                         .done_by_other(unit.ordinal, owner.peer)
                         .is_some()
                 {
-                    if owner == LOCAL
-                        && let Some(r_mut) = s.runs.get_mut(&run)
-                    {
-                        r_mut.local_frame = None;
-                    }
+                    this.0.changed.notify_waiters();
                     return Ok(sha256(&bytes));
                 }
                 ensure!(
@@ -1816,8 +1841,8 @@ impl Home {
             };
             journal.access(|j| {
                 if probe.is_none() && j.contains(unit.ordinal) {
-                    let mut s = this.lock();
-                    if let Some(r) = s.runs.get_mut(&run)
+                    let s = this.lock();
+                    if let Some(r) = s.runs.get(&run)
                         && !r.cancel.is_cancelled()
                         && r.issued_attempts
                             .get(&(attempt, unit.ordinal))
@@ -1826,9 +1851,8 @@ impl Home {
                             .done_by_other(unit.ordinal, owner.peer)
                             .is_some()
                     {
-                        if owner == LOCAL {
-                            r.local_frame = None;
-                        }
+
+                        this.0.changed.notify_waiters();
                         return Ok(digest);
                     }
                 }
@@ -1842,8 +1866,8 @@ impl Home {
                 } else {
                     (r.spec.recipe.device, false)
                 };
-                let r = s.runs.get_mut(&run).context("run closed")?;
                 let now = this.now();
+                let r = s.runs.get_mut(&run).context("run closed")?;
                 ensure!(
                     !stopped.is_cancelled()
                         && !r.cancel.is_cancelled()
@@ -1891,7 +1915,6 @@ impl Home {
                     }
                     r.receipts.push_back((unit.ordinal, elapsed_ms));
                     if owner == LOCAL {
-                        r.local_frame = None;
                         r.local_count += 1;
                     } else {
                         *r.contributors.entry(owner.peer).or_default() += 1;
@@ -2044,9 +2067,10 @@ impl RunHandle {
             let receipt = {
                 self.home.tick_grace();
                 let mut s = self.home.lock();
+                let now = self.home.now();
+
                 let r = s.runs.get(&self.id).context("run closed")?;
                 let ready = r.lanes(&s);
-                let now = self.home.now();
                 if let Some(target) = r.direct
                     && !r.scheduler.complete()
                 {
@@ -2071,6 +2095,9 @@ impl RunHandle {
                     "generation closed"
                 );
                 let expired = r.scheduler.expire(now);
+                if !expired.is_empty() {
+                    self.home.0.changed.notify_waiters();
+                }
                 if r.direct.is_some()
                     && (!expired.is_empty()
                         || (r.scheduler.pending() > 0 && !r.scheduler.can_delegate()))
@@ -2099,7 +2126,7 @@ impl RunHandle {
                             r.scheduler.current(LOCAL, attempt, unit.ordinal, now),
                             "expired local attempt"
                         );
-                        r.local_frame = Some(unit.frame);
+                        self.home.0.changed.notify_waiters();
                         return Ok(Event::Render { attempt, unit });
                     }
                     None
@@ -2190,6 +2217,10 @@ impl Drop for RunHandle {
             r.swarm.revoke();
             if !r.scheduler.complete() {
                 r.cancel.cancel();
+                r.scheduler.cancel();
+                for probe in r.probes.values_mut() {
+                    probe.scheduler.cancel();
+                }
             }
             s.prune_idle_reconnecting();
             s.live.finish(&r);

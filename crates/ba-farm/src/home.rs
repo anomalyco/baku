@@ -462,12 +462,14 @@ impl Home {
         let mut preserved_peer_bytes = 0u64;
         let mut preserved_route = route.clone();
         let mut preserved_health = crate::health::HealthStatus::Unknown;
-        let mut preserved_leased = Vec::new();
         let mut preserved_hostname = hostname;
         let mut preserved_label = label;
-        let mut rebound_any = false;
         if let Some(old) = s.peers.remove(&peer) {
-            let old_owner = old.reconnecting_owner.unwrap_or(old.owner);
+            let old_owner = if old.state == "reconnecting" {
+                old.reconnecting_owner.unwrap_or(old.owner)
+            } else {
+                old.owner
+            };
             let has_live_work = s.runs.values().any(|r| {
                 !r.cancel.is_cancelled()
                     && !r.scheduler.complete()
@@ -498,20 +500,20 @@ impl Home {
                 }
                 for r in s.runs.values_mut() {
                     r.drop_probe(old_owner);
-                    let rebound = r.scheduler.rebind_owner(old_owner, owner, now);
-                    if !rebound.is_empty() {
-                        rebound_any = true;
-                        for (_, ordinals) in &rebound {
-                            for &ord in ordinals {
-                                if let Some(&frame) = r.spec.frames.get(ord as usize) {
-                                    preserved_leased.push(frame);
-                                }
-                            }
-                        }
+                    if old.owner != old_owner {
+                        r.drop_probe(old.owner);
+                    }
+                    let _ = r.scheduler.rebind_owner(old_owner, owner, now);
+                    // A valid grace lease was rebound above. Anything still
+                    // bound to the dead epoch is expired and must be reclaimed
+                    // now, never left as a ghost visible to the new epoch.
+                    r.release(old_owner);
+                    if old.owner != old_owner {
+                        r.release(old.owner);
                     }
                     r.swarm
                         .rebind_participant(old_owner, owner, preserved_route.clone());
-                    if r.direct == Some(old_owner) {
+                    if r.direct == Some(old_owner) || r.direct == Some(old.owner) {
                         r.direct = Some(owner);
                     }
                 }
@@ -521,6 +523,10 @@ impl Home {
                 for r in s.runs.values_mut() {
                     r.swarm.leave(old.owner);
                     r.release(old.owner);
+                    if old.owner != old_owner {
+                        r.swarm.leave(old_owner);
+                        r.release(old_owner);
+                    }
                 }
             }
         }
@@ -536,10 +542,9 @@ impl Home {
                 owner,
                 conn,
                 cohort,
-                state: if rebound_any { "rendering" } else { "warming" },
+                state: "warming",
                 reason: None,
                 refusal: None,
-                leased: preserved_leased,
                 hits: preserved_hits,
                 input: preserved_input,
                 last_scene: preserved_last_scene,
@@ -640,16 +645,16 @@ impl Home {
             if let Some(route) = route {
                 s.runs.get_mut(&id).unwrap().swarm.join(owner, route);
             }
-            let p = s.peers.get_mut(&peer).context("fenced")?;
-            // The offer owns this connection until Release. It isn't a
-            // free warming lane while staging or waiting for a reference.
-            if let Some(lease) = &offer.reserved {
-                p.leased = lease.units.iter().map(|u| u.frame).collect();
+            {
+                let p = s.peers.get_mut(&peer).context("fenced")?;
+                // The offer owns this connection until Release. It isn't a
+                // free warming lane while staging or waiting for a reference.
+                p.state = "staging";
+                p.meter.run = Some(id);
+                p.reason = None;
+                p.refusal = None;
             }
-            p.state = "staging";
-            p.meter.run = Some(id);
-            p.reason = None;
-            p.refusal = None;
+            self.0.changed.notify_waiters();
             return Ok(Some(offer));
         }
         Ok(None)
@@ -705,14 +710,12 @@ impl Home {
                     offer: offer.scope.offer,
                 })
                 .await?;
-                if let Some(p) = self
-                    .lock()
-                    .peers
-                    .get_mut(&peer)
-                    .filter(|p| p.owner == owner)
                 {
-                    p.state = "warming";
-                    p.leased.clear();
+                    let mut s = self.lock();
+                    if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                        p.state = "warming";
+                    }
+                    self.0.changed.notify_waiters();
                 }
                 ready = None;
                 continue;
@@ -725,18 +728,21 @@ impl Home {
                 Message::Error {
                     reason: reason @ (Reason::NoSandbox | Reason::CacheFull),
                 } => {
-                    let mut s = self.lock();
-                    let p = s
-                        .peers
-                        .get_mut(&peer)
-                        .filter(|p| p.owner == owner)
-                        .context("fenced")?;
-                    p.state = "unavailable";
-                    p.reason = Some(if reason == Reason::CacheFull {
-                        "cache_full"
-                    } else {
-                        "no_sandbox"
-                    });
+                    {
+                        let mut s = self.lock();
+                        let p = s
+                            .peers
+                            .get_mut(&peer)
+                            .filter(|p| p.owner == owner)
+                            .context("fenced")?;
+                        p.state = "unavailable";
+                        p.reason = Some(if reason == Reason::CacheFull {
+                            "cache_full"
+                        } else {
+                            "no_sandbox"
+                        });
+                        self.0.changed.notify_waiters();
+                    }
                     return Ok(());
                 }
                 Message::FlushResult {
@@ -787,23 +793,25 @@ impl Home {
                 } => {
                     let renewed = {
                         let mut s = self.lock();
+                        let now = self.now();
                         if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
                             p.outbox_frames =
                                 outbox_frames.min(crate::outbox::MAX_OUTBOX_ENTRIES as u32);
-                            p.state = "rendering";
                         }
-                        s.runs.get_mut(&run).is_some_and(|r| {
-                            let now = self.now();
+                        let renewed = s.runs.get_mut(&run).is_some_and(|r| {
                             if r.cancel.is_cancelled() {
                                 return false;
                             }
-                            if r.authority_mut(owner).renew(owner, attempt, now) {
+                            let sched = r.authority_mut(owner);
+                            if sched.renew(owner, attempt, now) {
                                 true
                             } else {
-                                r.scheduler.expire(now);
+                                sched.expire(now);
                                 false
                             }
-                        })
+                        });
+                        self.0.changed.notify_waiters();
+                        renewed
                     };
                     if renewed {
                         link.send(Message::Renew {
@@ -825,11 +833,12 @@ impl Home {
                     caps_rev: 1,
                     credit: credit @ 0..=1,
                 } => {
-                    // Worker finished flushing outbox (or restarted clean). Release
-                    // any remaining un-flushed leases from the previous epoch.
-                    self.release_unflushed(peer, owner);
                     ready = Some(credit == 1);
-                    self.credit(peer, owner, credit == 1)?;
+                    self.credit(peer, owner, Some(credit == 1))?;
+                }
+                Message::Warming => {
+                    ready = None;
+                    self.credit(peer, owner, None)?;
                 }
                 _ => bail!("expected ready"),
             }
@@ -846,16 +855,13 @@ impl Home {
         let clamped_outbox = f
             .outbox_remaining
             .min(crate::outbox::MAX_OUTBOX_ENTRIES as u32);
-        if let Some(p) = self
-            .lock()
-            .peers
-            .get_mut(&peer)
-            .filter(|p| p.owner == owner)
         {
-            p.outbox_frames = clamped_outbox;
-            p.state = "rendering";
+            let mut s = self.lock();
+            if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                p.outbox_frames = clamped_outbox;
+            }
+            self.0.changed.notify_waiters();
         }
-        self.0.changed.notify_waiters();
         match self.classify_flush(peer, owner, f.run, f.attempt, f.ordinal, f.profile) {
             crate::broker::FlushCheck::Discard(reason) => {
                 link.send(Message::FlushDiscard {
@@ -975,14 +981,12 @@ impl Home {
                 if let Some(r) = self.lock().runs.get_mut(&f.run) {
                     r.output += traffic.output - before;
                 }
-                if let Some(p) = self
-                    .lock()
-                    .peers
-                    .get_mut(&peer)
-                    .filter(|p| p.owner == owner)
                 {
-                    p.leased.retain(|&fr| fr != unit.frame);
-                    p.outbox_frames = clamped_outbox.saturating_sub(1);
+                    let mut s = self.lock();
+                    if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                        p.outbox_frames = clamped_outbox.saturating_sub(1);
+                    }
+                    self.0.changed.notify_waiters();
                 }
                 link.send(Message::Committed {
                     attempt: f.attempt,
@@ -1261,14 +1265,12 @@ impl Home {
                     ensure!(run == run_id, "wrong mesh run");
                     let clamped_outbox =
                         outbox_remaining.min(crate::outbox::MAX_OUTBOX_ENTRIES as u32);
-                    if let Some(p) = self
-                        .lock()
-                        .peers
-                        .get_mut(&peer)
-                        .filter(|p| p.owner == owner)
                     {
-                        p.outbox_frames = clamped_outbox;
-                        p.state = "rendering";
+                        let mut s = self.lock();
+                        if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                            p.outbox_frames = clamped_outbox;
+                        }
+                        self.0.changed.notify_waiters();
                     }
                     match self.classify_flush(peer, owner, run, attempt, ordinal, profile) {
                         crate::broker::FlushCheck::Discard(reason) => {
@@ -1386,9 +1388,9 @@ impl Home {
                                 if let Some(p) =
                                     s.peers.get_mut(&peer).filter(|p| p.owner == owner)
                                 {
-                                    p.leased.retain(|&fr| fr != unit.frame);
                                     p.outbox_frames = clamped_outbox.saturating_sub(1);
                                 }
+                                self.0.changed.notify_waiters();
                                 holding
                             };
                             render_deadline = if still_holding {
@@ -1414,10 +1416,11 @@ impl Home {
                         outbox_frames.min(crate::outbox::MAX_OUTBOX_ENTRIES as u32);
                     let lease = {
                         let mut s = self.lock();
+                        let now = self.now();
                         if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
                             p.outbox_frames = clamped_outbox;
                         }
-                        if grant_cancel.is_cancelled()
+                        let lease = if grant_cancel.is_cancelled()
                             || s.runs.get(&run_id).is_none_or(|r| {
                                 r.cancel.is_cancelled()
                                     || r.scheduler.complete()
@@ -1437,17 +1440,21 @@ impl Home {
                             if needs_calibration {
                                 None
                             } else {
-                                let r = s.runs.get_mut(&run_id).context("run closed")?;
-                                let lease = r.pull(owner, cohort.device, false, lanes, self.now())?;
-                                if let Some(ref l) = lease
-                                    && let Some(p) = s.peers.get_mut(&peer)
+                                let lease = {
+                                    let r = s.runs.get_mut(&run_id).context("run closed")?;
+                                    r.pull(owner, cohort.device, false, lanes, now)?
+                                };
+                                if lease.is_some()
+                                    && let Some(p) =
+                                        s.peers.get_mut(&peer).filter(|p| p.owner == owner)
                                 {
-                                    p.leased = l.units.iter().map(|u| u.frame).collect();
-                                    p.state = "rendering";
+                                    p.state = "reserved";
                                 }
                                 lease
                             }
-                        }
+                        };
+                        self.0.changed.notify_waiters();
+                        lease
                     };
                     if let Some(lease) = lease {
                         let units: Vec<crate::mesh::MeshUnit> =
@@ -1485,9 +1492,9 @@ impl Home {
                         r.release(owner);
                     }
                     if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
-                        p.leased.clear();
                         p.state = "yielded";
                     }
+                    self.0.changed.notify_waiters();
                     return Ok(());
                 }
                 other => bail!("unexpected mesh message: {other:?}"),
@@ -1495,7 +1502,9 @@ impl Home {
         }
     }
 
-    fn credit(&self, peer: EndpointId, owner: Owner, ready: bool) -> Result<()> {
+    // Warming and Ready both follow outbox reconciliation. Reclaim any
+    // unflushed lease in the same critical section that updates availability.
+    fn credit(&self, peer: EndpointId, owner: Owner, ready: Option<bool>) -> Result<()> {
         let mut s = self.lock();
         if s.peers.get(&peer).is_none_or(|p| p.owner != owner) {
             bail!("fenced");
@@ -1510,11 +1519,14 @@ impl Home {
             .get_mut(&peer)
             .filter(|p| p.owner == owner)
             .context("fenced")?;
-        p.leased.clear();
         p.outbox_frames = 0;
         p.meter.run = None;
-        p.state = if ready { "idle" } else { "yielded" };
-        p.reason = (!ready).then_some("local_priority");
+        p.state = match ready {
+            None => "warming",
+            Some(true) => "idle",
+            Some(false) => "yielded",
+        };
+        p.reason = (ready == Some(false)).then_some("local_priority");
         self.0.changed.notify_waiters();
         Ok(())
     }
@@ -1733,21 +1745,9 @@ impl Home {
                 if !ok {
                     return Ok(());
                 }
-                if let Some(p) = self
-                    .lock()
-                    .peers
-                    .get_mut(&o.peer)
-                    .filter(|p| p.owner == o.owner)
-                    && let Some(pos) = p.leased.iter().position(|&fr| fr == unit.frame)
-                {
-                    p.leased.remove(pos);
-                }
             }
-            let mut s = self.lock();
             if prefetched.is_none() {
-                if let Some(p) = s.peers.get_mut(&o.peer).filter(|p| p.owner == o.owner) {
-                    p.leased.clear();
-                }
+                let s = self.lock();
                 // A new offer gives another waiting run an opportunity.
                 if s.order.len() > 1 || o.slices.is_some() {
                     return Ok(());
@@ -1771,12 +1771,11 @@ impl Home {
             lanes,
             self.now(),
         )?;
-        let probing = r.probing(o.owner);
-        if let Some(l) = &lease {
+        if lease.is_some() {
             let p = s.peers.get_mut(&o.peer).context("peer gone")?;
-            p.leased = l.units.iter().map(|u| u.frame).collect();
-            p.state = if probing { "calibrating" } else { "rendering" };
+            p.state = "reserved";
         }
+        self.0.changed.notify_waiters();
         Ok(lease)
     }
 
@@ -1812,12 +1811,11 @@ impl Home {
             lanes,
             self.now(),
         )?;
-        if let Some(l) = &lease {
+        if lease.is_some() {
             let p = s.peers.get_mut(&o.peer).context("peer gone")?;
-            for u in &l.units {
-                p.leased.push(u.frame);
-            }
+            p.state = "reserved";
         }
+        self.0.changed.notify_waiters();
         Ok(lease)
     }
 
@@ -1857,7 +1855,6 @@ impl Home {
             }
         }
         if let Some(p) = s.peers.get_mut(&o.peer) {
-            p.leased.clear();
             p.state = "yielded";
             p.reason = Some(code);
             p.refusal = failure;

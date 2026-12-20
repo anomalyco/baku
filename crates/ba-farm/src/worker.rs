@@ -37,6 +37,11 @@ pub trait Renderer: Send + Sync + 'static {
     fn bsg1(&self) -> Option<crate::bsg::Capabilities> {
         None
     }
+    /// Whether the admitted renderer is still resident and can safely load
+    /// another sealed scene. Only the launcher owns that lifecycle.
+    fn warm_after_offer(&self) -> bool {
+        false
+    }
     fn retire(&self) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
@@ -708,6 +713,9 @@ impl<R: Renderer> Worker<R> {
         if !self.outbox.is_empty() {
             self.flush_outbox_direct(link).await?;
         }
+        // Report the empty outbox once per connection. Home can reclaim a
+        // dead epoch before the cold probe; retries must not clear Yielded.
+        link.send(Message::Warming).await?;
         let mut previous = None;
         let mut warmed = false;
         let mut pressure = tokio::time::interval(Duration::from_millis(250));
@@ -866,17 +874,14 @@ impl<R: Renderer> Worker<R> {
                         self.leases(link, &mut work).await
                     }
                     .await;
-                    // Keep a successful standalone session across offers.
-                    // All other outcomes (disconnect, cancellation, pressure)
-                    // still retire the child before the lane can be reused.
-                    if self.renderer.bsg1().is_none()
-                        || !matches!(result, Ok(LeasesOutcome::Committed))
-                    {
+                    // Retain a healthy scene-switching child only after a clean
+                    // release. Pressure can retire it even during a successful
+                    // upload; never infer readiness from the receipt alone.
+                    let committed = matches!(result, Ok(LeasesOutcome::Committed));
+                    warmed = committed && self.renderer.warm_after_offer();
+                    if !committed || (!warmed && self.renderer.bsg1().is_none()) {
                         self.renderer.retire().await;
                     }
-                    // Even a committed upload may have retired its renderer
-                    // under local pressure. Recheck readiness before credit.
-                    warmed = false;
                     let outcome = result?;
                     self.cache.maintain().await?;
                     if matches!(outcome, LeasesOutcome::MeshCompleted) {

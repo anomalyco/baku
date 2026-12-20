@@ -86,7 +86,7 @@ impl Driver {
         let (_, cloud) = self.home.authenticate(lane.id, message, Vec::new(), false)?;
         self.epoch += 1;
         lane.owner.epoch = self.epoch;
-        self.home.register(
+        let accepted = self.home.register(
             lane.id,
             lane.owner,
             lane.cohort,
@@ -95,11 +95,15 @@ impl Driver {
             cloud,
             None,
             None,
-        )
+        )?;
+        if accepted {
+            self.home.credit(lane.id, lane.owner, None)?;
+        }
+        Ok(accepted)
     }
 
     pub fn credit(&self, lane: Participant, ready: bool) -> Result<()> {
-        self.home.credit(lane.id, lane.owner, ready)
+        self.home.credit(lane.id, lane.owner, Some(ready))
     }
 
     pub fn disconnect(&self, lane: Participant) {
@@ -203,8 +207,14 @@ impl Driver {
 
     pub fn expire(&self, run: Id) -> Result<Vec<Owner>> {
         let mut state = self.home.lock();
-        let run = state.runs.get_mut(&run).context("no live run")?;
-        Ok(run.scheduler.expire(self.home.now()))
+        let now = self.home.now();
+        let owners = {
+            let run = state.runs.get_mut(&run).context("no live run")?;
+            run.scheduler.expire(now)
+        };
+        drop(state);
+        self.home.0.changed.notify_waiters();
+        Ok(owners)
     }
 
     pub fn yield_to_local(&self, envelope: &Envelope) {

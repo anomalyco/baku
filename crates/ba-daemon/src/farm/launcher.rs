@@ -183,6 +183,12 @@ pub(super) struct Launcher {
 }
 
 impl Renderer for Launcher {
+    fn warm_after_offer(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.device == Device::Metal
+            && self.ready.load(Ordering::Acquire)
+    }
+
     async fn retire(&self) {
         let _drained = self.reaping.lock().await;
         #[cfg(target_os = "linux")]
@@ -252,6 +258,7 @@ impl Renderer for Launcher {
                 recipe,
                 unit,
                 probe: false,
+                reload: false,
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 retain: cfg!(target_os = "linux") || self.device == Device::Metal,
                 #[cfg(target_os = "macos")]

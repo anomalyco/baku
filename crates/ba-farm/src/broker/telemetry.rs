@@ -383,6 +383,8 @@ impl Home {
 
     pub fn telemetry(&self) -> Snapshot {
         let mut s = self.lock();
+        let now_clock = self.now();
+        let mut assignments = s.assignments();
         let costs = s.live.costs.clone();
         let mut snapshot = Snapshot {
             active_pods: costs.pods.len() as u32,
@@ -393,21 +395,29 @@ impl Home {
         };
         let nodes = &mut snapshot.nodes;
         let home = *s.trust.id().as_bytes();
+        let cycles = s
+            .runs
+            .values()
+            .next()
+            .map(|r| r.spec.recipe.device)
+            .unwrap_or_else(|| self.0.cohorts.last().unwrap().device)
+            .backend();
+        let local = assignments.remove(&LOCAL).unwrap_or_default();
         nodes.push(Node {
             id: home,
             label: "Home".into(),
             role: "home",
-            cycles: s
-                .runs
-                .values()
-                .next()
-                .map(|r| r.spec.recipe.device)
-                .unwrap_or_else(|| self.0.cohorts.last().unwrap().device)
-                .backend(),
-            state: "idle",
+            cycles,
+            state: local.state("idle"),
+            active_job_session: local
+                .run
+                .and_then(|id| s.runs.get(&id))
+                .map(|r| label(&r.spec.session, "session"))
+                .unwrap_or_default(),
             path: "local",
             congestion: "ok",
             health_status: "healthy",
+            leased_frames: local.frames,
             ..Default::default()
         });
         let State {
@@ -428,17 +438,19 @@ impl Home {
                 .find(|(_, peer)| **peer == key)
                 .map(|(name, _)| name)
                 .unwrap_or(&p.hostname);
-            let now_clock = self.now();
             let grace_remaining_s = if p.state == "reconnecting" {
                 p.grace_deadline
                     .map_or(0, |d| d.saturating_duration_since(now_clock).as_secs())
             } else {
                 0
             };
+            let assignment = assignments
+                .remove(&p.reconnecting_owner.unwrap_or(p.owner))
+                .unwrap_or_default();
             let state = if pod.is_some_and(|c| c.retiring) {
                 "draining"
             } else {
-                match p.state {
+                match assignment.state(p.state) {
                     "unavailable" => "failed",
                     "yielded" if p.reason.is_some() => "failed",
                     "yielded" => "idle",
@@ -453,8 +465,9 @@ impl Home {
                 state,
                 path,
                 congestion,
-                active_job_session: m
+                active_job_session: assignment
                     .run
+                    .or(m.run)
                     .and_then(|k| runs.get(&k))
                     .map(|r| label(&r.spec.session, "session"))
                     .unwrap_or_default(),
@@ -472,6 +485,7 @@ impl Home {
                 outbox_frames: p.outbox_frames,
                 health_status: p.health_status.as_str(),
                 grace_remaining_s,
+                leased_frames: assignment.frames,
                 ..Default::default()
             });
         }
@@ -540,12 +554,6 @@ impl Home {
                     } else {
                         (3 * n.frame_ms_ema + ms) / 4
                     };
-                } else if f.state == 1 && j.stage == "render" {
-                    n.leased_frames.push(f.number);
-                    if i == 0 {
-                        n.state = "rendering";
-                        n.active_job_session = j.session.clone();
-                    }
                 }
             }
         }
@@ -750,7 +758,7 @@ impl Encoder {
     }
     pub fn delta(&mut self, sections: &Sections) -> Option<Vec<u8>> {
         let mut out = Bytes::default();
-        out.word(1);
+        out.word(2);
         out.wide(self.seq);
         out.word(0);
         out.word(sections.summary[0] as u32);

@@ -7,9 +7,10 @@
 //! starts another process. The parent owns admission, transfer and cancellation.
 //!
 //! Every unit writes the same fixed output basename in a private job
-//! directory. Only Metal retains its factory probe process for more units
-//! of one offer. Any failed proof, malformed task, unsupported scene, wrong
-//! backend or oversized frame is an error; the parent discards the scratch.
+//! directory. Only Metal retains its factory probe process across units and
+//! launcher-replaced sealed scenes. Any failed proof, malformed task,
+//! unsupported scene, wrong backend or oversized frame is an error; the
+//! parent discards the scratch.
 
 use anyhow::{Context, Result, anyhow, bail};
 use ba_commands::handlers::render::{
@@ -33,6 +34,11 @@ pub(super) struct Task {
     /// Only the local launcher constructs the fixed factory-scene probe.
     #[serde(default)]
     pub probe: bool,
+    /// The trusted launcher replaced the private sealed input in place. A
+    /// retained Metal child must drop its previous scene and reopen the new
+    /// bytes before rendering. Never accepted on other lanes.
+    #[serde(default)]
+    pub reload: bool,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[serde(default)]
     pub retain: bool,
@@ -75,6 +81,7 @@ impl Task {
                 recipe_index: 0,
             },
             probe: true,
+            reload: false,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             retain: cfg!(target_os = "macos") && device == Device::Metal,
             #[cfg(target_os = "macos")]
@@ -638,7 +645,7 @@ mod linux_warm {
                 let task = self.tasks.recv().context("launcher closed")?;
                 let dimensions = validate_task(&task)?;
                 ensure!(
-                    !task.probe && task.retain && task.recipe == first.recipe,
+                    !task.probe && task.retain && !task.reload && task.recipe == first.recipe,
                     "invalid retained task"
                 );
                 fs::remove_dir_all(prepared.scratch())?;
@@ -678,9 +685,10 @@ mod linux_warm {
 }
 
 /// The only long-lived lane is a Metal child, since compiling a cold
-/// Metal library can take minutes. It can transition once from the bundled
-/// reference scene to a single sealed job. No second open, recipe change,
-/// new path or arbitrary daemon invocation is possible on this channel.
+/// Metal library can take minutes. It starts on the bundled reference scene
+/// and opens the fixed sealed input path once per launcher-announced reload.
+/// No path, settings or arbitrary daemon invocation travels on this channel;
+/// every reopened scene is verified and reset before another unit renders.
 #[cfg(target_os = "macos")]
 mod metal {
     use super::*;
@@ -742,7 +750,7 @@ mod metal {
                 "expected trusted warmup"
             );
             self.reply(first.unit, started)?;
-            let mut sealed = None;
+            let mut sealed: Option<Bundle> = None;
             loop {
                 let task = self.tasks.recv().context("launcher closed")?;
                 let dimensions = validate_task(&task)?;
@@ -750,15 +758,18 @@ mod metal {
                     !task.probe && task.retain && task.recipe.device == Device::Metal,
                     "invalid retained task"
                 );
-                if let Some((recipe, _)) = &sealed {
-                    ensure!(*recipe == task.recipe, "the recipe changed");
-                } else {
+                if task.reload || sealed.is_none() {
+                    // Drop the old mmap before replacing anything, clear old
+                    // scratch, then reset and open the launcher's new sealed
+                    // input. A failed reopen exits the child; the parent kills
+                    // and reaps it and a later demand performs a true restart.
+                    drop(sealed.take());
                     let bundle =
                         input_bundle(prepared.input()).context(Failure(Reason::SceneInput))?;
                     open_scene(engine, &bundle, prepared.input())?;
                     ensure_backend(engine, task.recipe)
                         .context(Failure(Reason::DeviceActivation))?;
-                    sealed = Some((task.recipe, bundle));
+                    sealed = Some(bundle);
                 }
                 fs::remove_dir_all(prepared.scratch())?;
                 fs::create_dir(prepared.scratch())?;
@@ -766,7 +777,6 @@ mod metal {
                 let bound = sealed
                     .as_ref()
                     .context("missing scene")?
-                    .1
                     .bind(engine, task.unit.frame, prepared.scratch())
                     .context(Failure(Reason::FrameAssets))?;
                 let png = task
@@ -799,6 +809,11 @@ mod metal {
 }
 
 fn validate_task(task: &Task) -> Result<[u32; 2]> {
+    if task.reload
+        && (cfg!(not(target_os = "macos")) || task.recipe.device != Device::Metal || task.probe)
+    {
+        bail!("scene reload is only supported for retained Metal children");
+    }
     let dimensions = task.recipe.dimensions().ok_or_else(|| {
         anyhow!(
             "recipe is outside the farm budget: {}x{} at {}% and {} samples",

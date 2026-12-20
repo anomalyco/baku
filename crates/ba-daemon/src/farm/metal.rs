@@ -1,8 +1,10 @@
-//! One warm Metal process per sealed offer. All mutable resource decisions
-//! are made here, outside Seatbelt. No live document or CAS is mounted.
+//! One warm Metal process, reused across scenes and offers. All mutable
+//! resource decisions are made here, outside Seatbelt. No live document or
+//! CAS is mounted: the child sees one private work directory whose sealed
+//! scene and linked tree are replaced between offers, never the worker spool.
 use super::{child::Task, launcher::Launcher};
 use anyhow::{Context, Result, ensure};
-use ba_farm::{CancellationToken, Device, Recipe, Unit, sandbox, wire::Reason};
+use ba_farm::{CancellationToken, Device, Unit, sandbox, wire::Reason};
 use ba_supervisor::{Permit, gpu_slot};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -51,7 +53,9 @@ struct Lane {
     output: ChildStdout,
     dir: tempfile::TempDir,
     permit: Permit,
-    sealed: Option<(Arc<tempfile::TempPath>, Recipe)>,
+    /// Identity of the verified scene bytes currently staged in this private
+    /// work directory. None right after a fresh probe, before the first scene.
+    scene: Option<Arc<tempfile::TempPath>>,
 }
 
 // Connection loss can drop the warm-up future while the Metal compiler
@@ -102,7 +106,7 @@ impl Lane {
             output,
             dir,
             permit,
-            sealed: None,
+            scene: None,
         }))
     }
 
@@ -115,28 +119,54 @@ impl Lane {
         let _ = self.child.wait().await;
     }
 
+    /// Replace the one private sealed input and its linked tree before the
+    /// child is told to reopen. The old linked tree is removed first so even
+    /// a malicious replacement cannot reach a sibling offer's assets through
+    /// Seatbelt's fixed LINKED path. A failure here poisons this lane: the
+    /// caller stops it and a later demand performs a true restart.
+    async fn prepare_scene(&mut self, scene: &Arc<tempfile::TempPath>) -> Result<()> {
+        let work = self.dir.path();
+        let linked = work.join("linked");
+        match tokio::fs::symlink_metadata(&linked).await {
+            Ok(meta) => {
+                ensure!(
+                    meta.file_type().is_dir() && !meta.file_type().is_symlink(),
+                    "invalid linked input tree"
+                );
+                tokio::fs::remove_dir_all(&linked).await?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let next = work.join("scene.next");
+        match tokio::fs::remove_file(&next).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        tokio::fs::copy(&**scene, &next).await?;
+        let metadata = tokio::fs::metadata(&next).await?;
+        ensure!(
+            metadata.is_file() && metadata.len() > 0 && metadata.len() <= ba_farm::MAX_SCENE as u64,
+            "invalid sealed scene copy"
+        );
+        tokio::fs::rename(&next, work.join("scene.blend")).await?;
+        super::linked::stage(&work.join("scene.blend"), work).await?;
+        Ok(())
+    }
+
     async fn run(
         &mut self,
         launcher: &Launcher,
-        scene: Option<Arc<tempfile::TempPath>>,
         task: &Task,
         stop: CancellationToken,
     ) -> Result<Option<(Vec<u8>, Done)>> {
-        let work = self.dir.path();
-        if let Some(bytes) = scene {
-            if let Some((previous, recipe)) = &self.sealed {
-                ensure!(
-                    Arc::ptr_eq(previous, &bytes) && *recipe == task.recipe,
-                    "different sealed job"
-                );
-            } else {
-                tokio::fs::copy(&*bytes, work.join("scene.blend")).await?;
-                super::linked::stage(&work.join("scene.blend"), work).await?;
-                self.sealed = Some((bytes, task.recipe));
-            }
+        if task.probe {
+            ensure!(self.scene.is_none(), "duplicate warmup");
         } else {
-            ensure!(task.probe && self.sealed.is_none(), "duplicate warmup");
+            ensure!(self.scene.is_some(), "missing sealed scene");
         }
+        let work = self.dir.path();
         let pid = self.child.id().context("child exited")?;
         let Some(slot) =
             gpu_slot::farm_try_acquire(&launcher.config, true, pid).map_err(anyhow::Error::msg)?
@@ -242,13 +272,23 @@ impl Pool {
     ) -> Result<Vec<u8>, Reason> {
         if task.probe {
             self.retire().await;
+        } else if scene.is_none() {
+            return Err(Reason::Failed);
         }
         let mut slot = self.lane.lock().await;
         if task.probe {
-            slot.lane = Lane::start(launcher).map_err(|_| Reason::NoSandbox)?;
+            slot.lane = match Lane::start(launcher) {
+                Ok(lane) => lane,
+                Err(_) => {
+                    launcher.ready.store(false, Ordering::Release);
+                    return Err(Reason::NoSandbox);
+                }
+            };
             if slot.lane.is_none() {
+                launcher.ready.store(false, Ordering::Release);
                 return Err(Reason::LocalPriority);
             }
+            task.reload = false;
         } else if let Some(current_scene) = &scene {
             let same_offer = slot
                 .offer_scene
@@ -265,10 +305,44 @@ impl Pool {
         launcher.running.store(true, Ordering::Release);
         let _running = Running(&launcher.running);
         loop {
-            let lane = slot.lane.as_mut().ok_or(Reason::Warming)?;
-            let result = lane
-                .run(launcher, scene.clone(), &task, stop.clone())
-                .await;
+            if stop.is_cancelled() {
+                if let Some(lane) = slot.lane.as_mut() {
+                    lane.stop().await;
+                }
+                slot.lane = None;
+                launcher.ready.store(false, Ordering::Release);
+                return Err(Reason::LocalPriority);
+            }
+            let Some(lane) = slot.lane.as_mut() else {
+                launcher.ready.store(false, Ordering::Release);
+                return Err(Reason::Warming);
+            };
+            if let Some(current_scene) = &scene {
+                if !lane
+                    .scene
+                    .as_ref()
+                    .is_some_and(|prev| Arc::ptr_eq(prev, current_scene))
+                {
+                    let replaced = lane.scene.is_some();
+                    if let Err(error) = lane.prepare_scene(current_scene).await {
+                        lane.stop().await;
+                        slot.lane = None;
+                        launcher.ready.store(false, Ordering::Release);
+                        return Err(if super::launcher::disk_full(&error) {
+                            Reason::CacheFull
+                        } else {
+                            Reason::Failed
+                        });
+                    }
+                    lane.scene = Some(Arc::clone(current_scene));
+                    task.reload = replaced;
+                } else {
+                    task.reload = false;
+                }
+            } else {
+                task.reload = false;
+            }
+            let result = lane.run(launcher, &task, stop.clone()).await;
             match result {
                 Ok(Some((bytes, done))) => {
                     if !task.probe {
@@ -288,10 +362,13 @@ impl Pool {
                 {
                     lane.stop().await;
                     slot.lane = None;
-                    let Some(next_cap) = ba_commands::handlers::render::metal_watchdog::retry_tile_cap(
-                        initial_tile_cap,
-                        retry_index,
-                    ) else {
+                    launcher.ready.store(false, Ordering::Release);
+                    let Some(next_cap) =
+                        ba_commands::handlers::render::metal_watchdog::retry_tile_cap(
+                            initial_tile_cap,
+                            retry_index,
+                        )
+                    else {
                         return Err(Reason::CyclesRender);
                     };
                     eprintln!(
@@ -307,9 +384,10 @@ impl Pool {
                         Err(_) => return Err(Reason::NoSandbox),
                     };
                     let probe = Task::probe(Device::Metal);
-                    match fresh.run(launcher, None, &probe, stop.clone()).await {
+                    match fresh.run(launcher, &probe, stop.clone()).await {
                         Ok(Some(_)) => {
                             slot.lane = Some(fresh);
+                            launcher.ready.store(true, Ordering::Release);
                             continue;
                         }
                         other => {
@@ -329,6 +407,7 @@ impl Pool {
                 other => {
                     lane.stop().await;
                     slot.lane = None;
+                    launcher.ready.store(false, Ordering::Release);
                     return Err(match other {
                         Err(error)
                             if task.probe && !error.is::<super::child::BackendUnavailable>() =>
@@ -347,4 +426,101 @@ impl Pool {
             }
         }
     }
+}
+
+/// P-CH-5 physical check: both real sealed inputs must be reopened by the
+/// same Seatbelt child. Run alone with BA_METAL_DAEMON set to the sibling
+/// ba-daemon binary and a free Metal slot.
+#[cfg(all(test, feature = "script"))]
+#[tokio::test]
+#[ignore = "requires isolated Metal test capacity and BA_METAL_DAEMON"]
+async fn retained_child_reopens_distinct_sealed_inputs() -> Result<()> {
+    use ba_commands::{HandlerRegistry, SessionState, render_export};
+    use ba_farm::{Product, Recipe, worker::Renderer};
+    use serde_json::json;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let mut launcher = super::worker_launcher(&root, &root, Default::default(), Device::Metal)?;
+    launcher.exe =
+        std::path::PathBuf::from(std::env::var_os("BA_METAL_DAEMON").context("BA_METAL_DAEMON")?)
+            .canonicalize()?;
+    let scenes = {
+        let engine = blender_sys::BlenderEngine::init_default(false)?;
+        let registry = HandlerRegistry::new();
+        let specs = ba_spec::SpecRegistry::load_all();
+        let mut scenes = vec![];
+        for transparent in [false, true] {
+            engine.file_reset(64, 64, 1, 24)?;
+            registry
+                .dispatch(
+                    "script.run",
+                    &json!({"params":{"transparent":transparent}, "code":r#"
+                const sc=C.scene;
+                sc.render.engine='CYCLES';
+                sc.cycles.device='GPU';
+                sc.cycles.use_denoising=false;
+                sc.render.film_transparent=params.transparent;
+                sc.render.image_settings.file_format='PNG';
+                sc.render.image_settings.color_mode='RGBA';
+                const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+                sc.collection.objects.link(cam);
+                sc.camera=cam;
+                return true;"#}),
+                    &engine,
+                    &mut SessionState::new("metal-reload"),
+                    &mut Default::default(),
+                    &specs,
+                )
+                .unwrap();
+            let bytes = render_export::seal_detailed(&engine, &root)?;
+            let path = tempfile::NamedTempFile::new_in(&root)?.into_temp_path();
+            fs::write(&path, bytes)?;
+            scenes.push(Arc::new(path));
+        }
+        scenes
+    };
+    launcher
+        .warmup()
+        .await
+        .map_err(|e| anyhow::anyhow!("probe: {e:?}"))?;
+    let pid = || {
+        launcher
+            .pool
+            .lane
+            .try_lock()
+            .unwrap()
+            .lane
+            .as_ref()
+            .unwrap()
+            .child
+            .id()
+            .unwrap()
+    };
+    let original = pid();
+    let recipe = Recipe {
+        product: Product::Sequence,
+        device: Device::Metal,
+        width: 64,
+        height: 64,
+        percentage: 100,
+        samples: 1,
+    };
+    let unit = Unit {
+        ordinal: 0,
+        frame: 1,
+        recipe_index: 0,
+    };
+    for i in [0, 1, 0] {
+        let bytes = launcher
+            .render(scenes[i].clone(), recipe, unit, CancellationToken::new())
+            .await
+            .map_err(|e| anyhow::anyhow!("render {i}: {e:?}"))?;
+        assert_eq!(pid(), original);
+        assert!(launcher.warm_after_offer());
+        let pixels = image::load_from_memory(&bytes)?.to_rgba8();
+        assert_eq!(pixels.get_pixel(0, 0).0[3], if i == 0 { 255 } else { 0 });
+        eprintln!("P-CH-5 Metal pid {original}, scene {i}, verified alpha");
+    }
+    launcher.retire().await;
+    Ok(())
 }
