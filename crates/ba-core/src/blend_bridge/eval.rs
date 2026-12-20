@@ -1,10 +1,23 @@
 //! Evaluate on the authored polygon cage. Triangulating first would turn
 //! every quad diagonal into a subdivision edge and split UV seams into cracks.
 //! Unsupported stacks keep the authored mesh, never a partial stack.
+#[path = "boolean.rs"]
+mod boolean;
+#[path = "clouds.rs"]
+mod clouds;
+#[path = "even_shell.rs"]
+mod even_shell;
+#[path = "selective_bevel.rs"]
+mod selective_bevel;
+#[path = "subdivision.rs"]
+mod subdivision;
+#[path = "trihedral.rs"]
+mod trihedral;
+
 use super::{corner_uv, geometry, modifiers};
 use anyhow::{Context, Result, ensure};
 use ba_blend::{Blend, mesh::Mesh, scene::Object};
-use ba_geonodes_gpu::{Engine, Mesh as Cage, Modifier, Topology};
+use ba_geonodes_gpu::{Engine, Mesh as Cage, Modifier, Solidify, Topology};
 use ba_scene_graph::{Id, Mesh as RenderMesh};
 use glam::Vec3;
 
@@ -18,6 +31,12 @@ fn charge(remaining: &mut usize, cost: usize) -> Result<()> {
         .checked_sub(cost)
         .context("scene modifier work limit")?;
     Ok(())
+}
+
+fn charge_factor(factor: usize, cage: &Cage, remaining: &mut usize) -> Result<()> {
+    let size = cage.vertex_count().max(cage.topology.indices.len());
+    ensure!(factor > 0, "invalid expansion");
+    charge(remaining, size.saturating_mul(factor))
 }
 
 fn preflight(op: &Modifier, cage: &Cage, remaining: &mut usize) -> Result<()> {
@@ -58,9 +77,7 @@ fn preflight(op: &Modifier, cage: &Cage, remaining: &mut usize) -> Result<()> {
         Modifier::Displace(_) => 1,
         Modifier::Armature(_) => anyhow::bail!("skinning must precede cage evaluation"),
     };
-    let size = cage.vertex_count().max(cage.topology.indices.len());
-    ensure!(factor > 0, "invalid expansion");
-    charge(remaining, size.saturating_mul(factor))
+    charge_factor(factor, cage, remaining)
 }
 
 // The evaluator bevels every edge. Never apply it to coplanar grid
@@ -92,7 +109,10 @@ fn all_edges_selected(cage: &Cage, angle: f32) -> Result<bool> {
 
 enum Step {
     Geometry(Modifier, Option<f32>),
+    EvenShell(Solidify),
+    Clouds(clouds::Clouds),
     Triangulate { min: usize, quad: i64, ngon: i64 },
+    Boolean(boolean::Operand),
 }
 
 // A Triangulate modifier changes the cage seen by *subsequent* modifiers.
@@ -167,6 +187,7 @@ fn triangulate(
         ba_geonodes_gpu::gather(engine, &cage.smooth, &owners)?,
     )
 }
+
 fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
     // Charge every stage before allocating, including unsuccessful attempts.
     charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
@@ -202,9 +223,8 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 .collect::<Vec<_>>(),
         )?,
     )?;
-    for step in stack {
-        let (op, limit) = match step {
-            Step::Geometry(op, limit) => (op, limit),
+    for (index, step) in stack.iter().enumerate() {
+        match step {
             Step::Triangulate { min, quad, ngon } => {
                 let corners = cage
                     .topology
@@ -221,24 +241,81 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 cage = triangulate(&engine, &cage, &mut uv, *min, *quad, *ngon)?;
                 continue;
             }
-        };
-        preflight(op, &cage, remaining)?;
-        if let Some(angle) = limit {
-            ensure!(
-                all_edges_selected(&cage, *angle)?,
-                "partial bevel edge mask"
-            );
+            Step::Boolean(operand) => {
+                cage = boolean::apply(&engine, &cage, &mut uv, operand, remaining)?;
+                cage.validate()?;
+                ensure!(
+                    uv.is_empty() || uv.len() == cage.topology.indices.len(),
+                    "UV topology mismatch"
+                );
+                continue;
+            }
+            Step::EvenShell(op) => {
+                charge_factor(6, &cage, remaining)?;
+                let next = even_shell::apply(&engine, &cage, op)?;
+                next.validate()?;
+                if !uv.is_empty() {
+                    uv = corner_uv::remap(&Modifier::Solidify(op.clone()), &cage, &next, &uv)?;
+                    ensure!(
+                        uv.len() == next.topology.indices.len(),
+                        "UV topology mismatch"
+                    );
+                }
+                cage = next;
+            }
+            Step::Clouds(settings) => {
+                charge_factor(1 + settings.detail as usize, &cage, remaining)?;
+                let next = clouds::apply(&engine, &cage, settings)?;
+                next.validate()?;
+                ensure!(
+                    uv.is_empty() || uv.len() == next.topology.indices.len(),
+                    "UV topology mismatch"
+                );
+                cage = next;
+                continue;
+            }
+            Step::Geometry(op, limit) => {
+                preflight(op, &cage, remaining)?;
+                if let Some(angle) = limit
+                    && !all_edges_selected(&cage, *angle)?
+                {
+                    let Modifier::Bevel(bevel) = op else {
+                        anyhow::bail!("partial bevel edge mask");
+                    };
+                    cage =
+                        selective_bevel::apply(&engine, &cage, &mut uv, bevel, *angle, remaining)?;
+                    cage.validate()?;
+                    ensure!(
+                        uv.is_empty() || uv.len() == cage.topology.indices.len(),
+                        "UV topology mismatch"
+                    );
+                    continue;
+                }
+                let mut next = op.apply(&engine, &cage)?;
+                if let Modifier::Subsurf(s) = op
+                    && s.levels > 0
+                    && !s.simple
+                {
+                    subdivision::project(&engine, &mut next)?;
+                }
+                next.validate()?;
+                if !uv.is_empty() {
+                    uv = corner_uv::remap(op, &cage, &next, &uv)?;
+                    ensure!(
+                        uv.len() == next.topology.indices.len(),
+                        "UV topology mismatch"
+                    );
+                }
+                if let Modifier::Bevel(bevel) = op
+                    && bevel.mode == ba_geonodes_gpu::BevelMode::Edges
+                    && bevel.segments == 3
+                    && index == 0
+                {
+                    trihedral::refine(&engine, mesh, &mut next, &mut uv, bevel.width)?;
+                }
+                cage = next;
+            }
         }
-        let next = op.apply(&engine, &cage)?;
-        next.validate()?;
-        if !uv.is_empty() {
-            uv = corner_uv::remap(op, &cage, &next, &uv)?;
-            ensure!(
-                uv.len() == next.topology.indices.len(),
-                "UV topology mismatch"
-            );
-        }
-        cage = next;
     }
     Ok(Mesh {
         positions: cage
@@ -287,12 +364,29 @@ pub(super) fn lower(
             });
             continue;
         }
+        if m.kind == "BOOLEAN" {
+            let operand =
+                boolean::decode(file, object, m, remaining).context("unsupported boolean")?;
+            stack.push(Step::Boolean(operand));
+            continue;
+        }
+        if m.kind == "DISPLACE"
+            && let Some(settings) = clouds::decode(file, m)
+        {
+            stack.push(Step::Clouds(settings));
+            continue;
+        }
         let op = modifiers::decode(file, m).context("unsupported modifier")?;
-        let angle = file
-            .get(m.old)
-            .filter(|v| m.kind == "BEVEL" && v.int("lim_flags") & 8 != 0)
-            .map(|v| v.float("bevel_angle"));
-        stack.push(Step::Geometry(op, angle));
+        let raw = file.get(m.old).context("missing modifier")?;
+        if let Modifier::Solidify(ref shell) = op
+            && raw.int("flag") & 2 != 0
+        {
+            stack.push(Step::EvenShell(shell.clone()));
+        } else {
+            let angle = (m.kind == "BEVEL" && raw.int("lim_flags") & 8 != 0)
+                .then(|| raw.float("bevel_angle"));
+            stack.push(Step::Geometry(op, angle));
+        }
     }
     // A skin changes positions, not polygon connectivity. Temporarily
     // replace the position domain instead of cloning the entire cage for
@@ -322,13 +416,40 @@ fn finish(mesh: &Mesh, stack: &[Step], slots: &[Id], remaining: &mut usize) -> R
         return geometry::lower(mesh, slots.to_vec());
     }
     ensure!(!mesh.corner_verts.is_empty(), "empty modifier cage");
-    let evaluated = polygon_mesh(mesh, stack, remaining)?;
+    let mut evaluated = polygon_mesh(mesh, stack, remaining)?;
+    if let [Step::Geometry(Modifier::Subsurf(s), _)] = stack
+        && s.levels == 1
+    {
+        subdivision::restore_order(mesh, &mut evaluated);
+    }
     geometry::lower(&evaluated, slots.to_vec())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_cuboid_has_spherical_corners_and_no_flat_caps() -> Result<()> {
+        let file = Blend::parse(include_bytes!("../../tests/fixtures/eval/track4.blend"))?;
+        let mut input = file.mesh(file.objects().find(|o| o.name == "Hollow").unwrap().data)?;
+        for point in &mut input.positions {
+            point[1] *= 1.25;
+            point[2] *= 2.;
+        }
+        for width in [0.01, 0.1, 0.375] {
+            let op = Modifier::Bevel(ba_geonodes_gpu::Bevel::edges(width, 3));
+            let result = polygon_mesh(&input, &[Step::Geometry(op, Some(0.5))], &mut 10000)?;
+            assert_eq!(result.positions.len(), 96);
+            assert_eq!(result.face_count(), 6 + 12 * 3 + 8 * 7);
+            assert_eq!(result.uvs.len(), result.corner_verts.len());
+            for p in result.positions {
+                let offset = Vec3::from(p).abs() - Vec3::new(1., 1.25, 2.) + Vec3::splat(width);
+                assert!((offset.length() - width).abs() < 1e-5);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn shortest_diagonal_before_subdivision() -> Result<()> {
         let mesh = Mesh {
@@ -365,6 +486,31 @@ mod tests {
         assert_eq!(output.sharp_face, [true; 6]);
         assert_eq!(output.uvs.len(), 24);
         assert!(output.positions.contains(&[0.5, 0.5, 0.]));
+        Ok(())
+    }
+
+    #[test]
+    fn solidify_even_and_rim_preserve_budget_and_uv() -> Result<()> {
+        let mesh = Mesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            corner_verts: vec![0, 1, 2],
+            face_offsets: vec![0, 3],
+            material_indices: vec![0],
+            uvs: vec![[0., 0.], [1., 0.], [0., 1.]].into(),
+            ..Mesh::default()
+        };
+        let steps = [Step::EvenShell(Solidify {
+            thickness: 0.2,
+            offset: 0.0,
+            rim: true,
+        })];
+        let mut budget = 1000;
+        let output = polygon_mesh(&mesh, &steps, &mut budget)?;
+        assert_eq!(output.positions.len(), 6);
+        assert_eq!(output.face_count(), 5);
+        assert_eq!(output.uvs.len(), 18);
+        assert_eq!(budget, 1000 - 3 - 18);
+        assert!(output.positions.iter().flatten().all(|v| v.is_finite()));
         Ok(())
     }
 }

@@ -61,7 +61,7 @@ pub(super) fn decode(file: &Blend<'_>, m: &ModifierSummary) -> Option<Modifier> 
         }
         "SolidifyModifierData"
             if v.int("mode") == 0
-                && flags & !1 == 0
+                && flags & !3 == 0
                 && v.string("defgrp_name").is_empty()
                 && v.int("mat_ofs") == 0
                 && v.int("mat_ofs_rim") == 0

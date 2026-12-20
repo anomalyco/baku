@@ -242,6 +242,8 @@ Object *add_light(Scene &scene, const Light &l, const Instance &i, Shader *&shad
       point = scene.create_light_node<PointLight>();
     }
     point->set_radius(l.radius);
+    // Blender's default LA_USE_SOFT_FALLOFF mode turns off sphere emission.
+    point->set_is_sphere(!(l.flags & 1));
     light = point;
   }
   // Cycles converts power (sun: irradiance) in copy_to_kernel. Its default
@@ -274,6 +276,8 @@ Object *add_world(Scene &scene, Shader *sh, uint32_t visibility)
   auto *light = scene.create_light_node<BackgroundLight>();
   light->set_map_resolution(0);
   light_shader(scene, light, sh);
-  return instance(scene, light, Instance{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}, 63});
+  auto *object = instance(scene, light, Instance{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}, 63});
+  object->set_is_shadow_catcher(true);
+  return object;
 }
 } // namespace ba

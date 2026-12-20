@@ -38,6 +38,47 @@ fn status(dir: &Path) -> Value {
 }
 
 #[test]
+fn evaluated_read_only_export_is_pinned_and_never_hands_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let blend = dir.join("source.blend");
+    let glb = dir.join("frame.glb");
+    let run = |command: &str, params: Value| {
+        cli(dir)
+            .args(["--native-strict", command, "--json", &params.to_string()])
+            .output()
+            .unwrap()
+    };
+    ok(run(
+        "script.run",
+        json!({"code":"ba.mesh.cube({name:'Pinned'})"}),
+    ));
+    ok(run("session.save", json!({"path":blend})));
+    let opened = ok(run("session.open", json!({"path":blend,"read_only":true})));
+    std::fs::remove_file(&blend).unwrap();
+    let info = status(dir);
+    assert_eq!(info["libbaku_loaded"], false);
+    assert_eq!(info["revision"], opened["revision"]);
+    assert!(!run("session.save", json!({"path":blend})).status.success());
+    assert!(!blend.exists());
+    ok(run("export.glb", json!({"path":glb})));
+    let bytes = std::fs::read(glb).unwrap();
+    assert_eq!(&bytes[..8], b"glTF\x02\0\0\0");
+    let n = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let root: Value = serde_json::from_slice(&bytes[20..20 + n]).unwrap();
+    assert!(
+        root["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["name"] == "Pinned" && n["mesh"].is_number())
+    );
+    assert_eq!(status(dir)["revision"], opened["revision"]);
+    ok(run("session.reset", json!({})));
+    assert_eq!(status(dir)["entities"], 0);
+}
+
+#[test]
 fn native_commit_and_fail_closed_replay() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

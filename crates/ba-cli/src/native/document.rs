@@ -15,7 +15,9 @@ pub(super) fn can_open(p: &Value) -> bool {
         Path::new(path).is_file() && path.to_ascii_lowercase().ends_with(".blend")
     }) && p.as_object().is_some_and(|m| {
         m.iter().all(|(k, v)| {
-            k == "path" || (matches!(k.as_str(), "read_only" | "run_scripts") && v == false)
+            k == "path"
+                || (k == "read_only" && v.is_boolean())
+                || (k == "run_scripts" && v == false)
         })
     })
 }
@@ -123,11 +125,23 @@ pub(super) fn open(dir: &Path, p: &Value) -> Result<Value> {
         return Err(fallback("session.open requires NativeDocument"));
     }
     let path = std::path::absolute(p["path"].as_str().context("missing path")?)?;
+    // An explicit read-only open needs no editable SDNA round trip. Pin the
+    // evaluated frame, including linked data, for subsequent native exports.
+    if p["read_only"] == true {
+        let result = execute(dir, "session.open", &json!({"path":path}))?;
+        let settings =
+            json!({"filepath":path,"read_only":true,"clean_revision":result["revision"]});
+        write_atomic(&dir.join("settings.json"), &serde_json::to_vec(&settings)?)?;
+        return Ok(result);
+    }
     let draft = tempfile::tempdir_in(dir)?;
     // Keep the revision monotone even when replacing a populated document.
     let head = dir.join("scene.bin");
     if head.try_exists()? {
         fs::copy(&head, draft.path().join("scene.bin"))?;
+        if settings(dir)?["read_only"] == true {
+            execute(draft.path(), "session.reset", &json!({}))?;
+        }
     }
     let load = || -> Result<(Value, Value)> {
         let params = studio::import(&path)?;

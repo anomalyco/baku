@@ -1,6 +1,10 @@
 //! Lower only the active surface DAG. Bind by the actual socket address,
 //! not the (often repeated) UI label. Preserve authoring nodes in SDNA.
-use super::{closures, coordinates, groups, operations, ramp::ramp, textures};
+use super::{
+    closures, coordinates, groups, operations,
+    ramp::{interpolate, ramp},
+    textures,
+};
 use anyhow::{Context, Result, ensure};
 use ba_blend::{
     Blend,
@@ -101,6 +105,8 @@ impl Port {
                         "Coat Weight" => "Clearcoat",
                         "Coat Roughness" => "Clearcoat Roughness",
                         "Coat Normal" => "Clearcoat Normal",
+                        "Specular IOR Level" => "Specular",
+                        "Subsurface Weight" => "Subsurface",
                         "Transmission Weight" => "Transmission",
                         "Sheen Weight" => "Sheen",
                         _ => return None,
@@ -176,6 +182,11 @@ fn describe(
     scene: &mut Scene,
     dir: &Path,
 ) -> Result<Option<Definition>> {
+    if n.idname == "ShaderNodeGeometry" {
+        let mut node = n.clone();
+        node.idname = "ShaderNodeNewGeometry".into();
+        return describe(file, &node, scene, dir);
+    }
     Ok(match n.idname.as_str() {
         "ShaderNodeValToRGB" => {
             let Some(band) = n.ramp() else {
@@ -185,7 +196,7 @@ fn describe(
                 Definition::new("rgb_ramp")
                     .input("Fac", "fac")
                     .param("color_ramp", ramp(scene, band)?)
-                    .param("interpolate", Value::Bool(band.interpolation != 4))
+                    .param("interpolate", Value::Bool(interpolate(band)))
                     .out("Color", "color")
                     .out("Alpha", "alpha"),
             )
@@ -352,10 +363,75 @@ fn default_value(
             "sheen_weight" if socket.identifier == "Sheen" => {
                 return Some(Value::F32(0.2 * socket.float()));
             }
+            "coat" if socket.identifier == "Clearcoat" => {
+                return Some(Value::F32(legacy_coat_weight(socket.float())));
+            }
             _ => {}
         }
     }
     numeric(socket, kind)
+}
+
+fn legacy_coat_weight(value: f32) -> f32 {
+    // Blender 4.0 quarters the legacy Clearcoat intensity for Coat Weight.
+    value * 0.25
+}
+
+fn legacy_coat_ior(linked: bool) -> f32 {
+    // A fixed Clearcoat keeps the 1.5 coat IOR; a dynamic input uses 1.2 to
+    // roughly match the old reflectivity without inserting a multiply node.
+    if linked { 1.2 } else { 1.5 }
+}
+
+/// Apply the Blender 4.0 Principled BSDF fixed-value socket conversions that
+/// are not plain renames. Linked legacy subsurface graphs still fall back to
+/// the weight mapping rather than building extra nodes here.
+fn apply_legacy_principled(node: &BlenderNode, record: &mut Node) {
+    if record.ty != "principled_bsdf" {
+        return;
+    }
+    let has = |name: &str| {
+        node.inputs
+            .iter()
+            .any(|s| s.identifier == name || s.name == name)
+    };
+    if !has("Coat IOR") && has("Clearcoat") {
+        let linked = node.input("Clearcoat").is_some_and(|s| s.linked);
+        record
+            .params
+            .insert("coat_ior", Value::F32(legacy_coat_ior(linked)));
+    }
+    if !has("Subsurface Scale")
+        && has("Subsurface")
+        && let Some(sub) = node.input("Subsurface")
+        && !sub.linked
+    {
+        let weight = sub.float();
+        if weight == 0.0 {
+            record.params.insert("subsurface_scale", Value::F32(0.05));
+        } else {
+            record.params.insert("subsurface_weight", Value::F32(1.0));
+            record.params.insert("subsurface_scale", Value::F32(weight));
+            if let (Some(base), Some(color)) =
+                (node.input("Base Color"), node.input("Subsurface Color"))
+                && !base.linked
+                && !color.linked
+            {
+                let base = base.vector();
+                let color = color.vector();
+                record.params.insert(
+                    "base_color",
+                    Value::F3(std::array::from_fn(|i| {
+                        base[i] + weight * (color[i] - base[i])
+                    })),
+                );
+            }
+        }
+    }
+    // Blender 3.x files that predate Emission Strength default it to 1.0.
+    if has("Emission") && !has("Emission Strength") {
+        record.params.insert("emission_strength", Value::F32(1.0));
+    }
 }
 
 // ShaderGraph::connect promotes a numeric Surface or Mix Shader input to
@@ -533,6 +609,9 @@ pub(super) fn graph(
                 inlet,
             });
         }
+        if record.ty == "principled_bsdf" {
+            apply_legacy_principled(node, &mut record);
+        }
         graph.nodes.insert(index as u32 + 1, record);
         index += 1;
     }
@@ -708,6 +787,86 @@ pub(super) fn patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn socket(name: &str, default: SocketValue) -> Socket {
+        Socket {
+            old: 0,
+            identifier: name.into(),
+            name: name.into(),
+            idname: "NodeSocketFloat".into(),
+            type_code: SOCK_FLOAT,
+            flag: 0,
+            in_out: 0,
+            is_input: true,
+            is_output: false,
+            linked: false,
+            default,
+        }
+    }
+
+    #[test]
+    fn legacy_principled_defaults_follow_blender_4_conversions() -> Result<()> {
+        let file = Blend::parse(include_bytes!("../../tests/fixtures/eval/eval.blend"))?;
+        let material = file.materials().find(|m| m.name == "BumpMat").unwrap();
+        let tree = material.node_tree().unwrap();
+        let mut node = tree
+            .nodes
+            .iter()
+            .find(|n| n.idname == "ShaderNodeBsdfPrincipled")
+            .unwrap()
+            .clone();
+        node.inputs = vec![
+            socket("Base Color", SocketValue::Color([0.2, 0.4, 0.6, 1.0])),
+            socket("Subsurface", SocketValue::Float(0.5)),
+            socket("Subsurface Color", SocketValue::Color([1.0, 0.0, 0.0, 1.0])),
+            socket("Metallic", SocketValue::Float(0.0)),
+            socket("Roughness", SocketValue::Float(0.5)),
+            socket("Specular", SocketValue::Float(0.25)),
+            socket("Clearcoat", SocketValue::Float(0.8)),
+            socket("Emission", SocketValue::Color([0.1, 0.2, 0.3, 1.0])),
+        ];
+        assert_eq!(legacy_coat_weight(0.8), 0.2);
+        assert_eq!(legacy_coat_ior(false), 1.5);
+        assert_eq!(legacy_coat_ior(true), 1.2);
+        assert_eq!(
+            Port::Name("Specular IOR Level")
+                .resolve(&node.inputs)
+                .unwrap()
+                .identifier,
+            "Specular"
+        );
+        assert_eq!(
+            Port::Name("Subsurface Weight")
+                .resolve(&node.inputs)
+                .unwrap()
+                .identifier,
+            "Subsurface"
+        );
+        let coat = default_value(
+            &node,
+            "principled_bsdf",
+            "coat",
+            node.input("Clearcoat").unwrap(),
+            LinkKind::Float,
+        );
+        assert_eq!(coat, Some(Value::F32(0.2)));
+        let mut record = Node {
+            ty: "principled_bsdf",
+            params: BTreeMap::new(),
+        };
+        apply_legacy_principled(&node, &mut record);
+        assert_eq!(record.params["coat_ior"], Value::F32(1.5));
+        assert_eq!(record.params["subsurface_weight"], Value::F32(1.0));
+        assert_eq!(record.params["subsurface_scale"], Value::F32(0.5));
+        let Value::F3(base) = record.params["base_color"] else {
+            panic!("missing mixed base color");
+        };
+        for (actual, expected) in base.into_iter().zip([0.6, 0.2, 0.3]) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+        assert_eq!(record.params["emission_strength"], Value::F32(1.0));
+        Ok(())
+    }
 
     #[test]
     fn sidecar_never_patches_a_folded_link_or_an_outer_namesake() -> Result<()> {

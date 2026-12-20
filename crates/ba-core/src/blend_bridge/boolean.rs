@@ -1,0 +1,1170 @@
+//! Saved Blender Boolean modifiers evaluated with the manifold library.
+//! Only closed, consistently wound solid inputs on the exact/manifold solvers
+//! are accepted; everything else rejects the modifier stack before allocating
+//! the CSG work buffers. UVs are interpolated from the source face recorded in
+//! manifold's face provenance, and materials follow Blender's index-based
+//! slot remap.
+use anyhow::{Context, Result, bail, ensure};
+use ba_blend::{
+    Blend,
+    mesh::Mesh as BlendMesh,
+    scene::{MaterialSlot, ModifierSummary, Object, ObjectType},
+};
+use ba_geonodes_gpu::{Engine, Mesh as Cage, Topology};
+use glam::{DVec3, Mat4, Vec2, Vec3, Vec4};
+use manifold_rust::{
+    manifold::Manifold,
+    properties::Property,
+    types::{Error, MeshGL, OpType},
+};
+use std::collections::HashSet;
+
+#[path = "cutters.rs"]
+mod cutters;
+const MAX_OPERANDS: usize = 64;
+const WORK_FACTOR: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    Intersect,
+    Union,
+    Difference,
+}
+
+pub(super) struct Operand {
+    operation: Operation,
+    meshes: Vec<OperandMesh>,
+}
+
+struct OperandMesh {
+    mesh: BlendMesh,
+    matrix: Mat4,
+    reflected: bool,
+    material_remap: Vec<u32>,
+}
+
+struct FaceInfo {
+    corner_start: u32,
+    corner_count: u32,
+    tri_start: u32,
+    tri_count: u32,
+    material: u32,
+    smooth: u32,
+}
+
+struct TriInfo {
+    face: u32,
+    corners: [u32; 3],
+}
+
+struct PreparedMesh {
+    positions: Vec<[f32; 3]>,
+    faces: Vec<FaceInfo>,
+    corner_vertex: Vec<u32>,
+    corner_uv: Vec<[f32; 2]>,
+    triangles: Vec<TriInfo>,
+    reflected: bool,
+}
+
+impl PreparedMesh {
+    fn to_mesh_gl(&self, face_base: u32, run_id: u32) -> Result<MeshGL> {
+        let mut vert_properties = Vec::with_capacity(self.positions.len().saturating_mul(3));
+        for p in &self.positions {
+            vert_properties.extend_from_slice(p);
+        }
+        let mut tri_verts = Vec::with_capacity(self.triangles.len().saturating_mul(3));
+        let mut face_id = Vec::with_capacity(self.triangles.len());
+        for tri in &self.triangles {
+            let a = self.corner_vertex[tri.corners[0] as usize];
+            let b = self.corner_vertex[tri.corners[1] as usize];
+            let c = self.corner_vertex[tri.corners[2] as usize];
+            if self.reflected {
+                tri_verts.extend_from_slice(&[a, c, b]);
+            } else {
+                tri_verts.extend_from_slice(&[a, b, c]);
+            }
+            face_id.push(
+                face_base
+                    .checked_add(tri.face)
+                    .context("boolean face count overflow")?,
+            );
+        }
+        Ok(MeshGL {
+            num_prop: 3,
+            vert_properties,
+            tri_verts,
+            face_id,
+            run_original_id: vec![run_id],
+            ..Default::default()
+        })
+    }
+
+    fn uv_at(&self, face_index: usize, point: [f32; 3]) -> Result<[f32; 2]> {
+        if self.corner_uv.is_empty() {
+            return Ok([0.0, 0.0]);
+        }
+        let face = self
+            .faces
+            .get(face_index)
+            .context("missing boolean source face")?;
+        let start = face.corner_start as usize;
+        let end = start
+            .checked_add(face.corner_count as usize)
+            .context("boolean face range overflow")?;
+        for c in start..end {
+            let v = self.corner_vertex[c] as usize;
+            if self.positions[v] == point {
+                return Ok(self.corner_uv[c]);
+            }
+        }
+        let p = DVec3::from_array(point.map(f64::from));
+        let tri_start = face.tri_start as usize;
+        let tri_end = tri_start
+            .checked_add(face.tri_count as usize)
+            .context("boolean face range overflow")?;
+        let tris = self
+            .triangles
+            .get(tri_start..tri_end)
+            .context("invalid boolean face triangles")?;
+        let mut best: Option<(f64, [f32; 2])> = None;
+        for tri in tris {
+            let c = tri.corners.map(|i| i as usize);
+            let corner_pos = |i: usize| {
+                let v = self.corner_vertex[c[i]] as usize;
+                DVec3::from_array(self.positions[v].map(f64::from))
+            };
+            let (a, b, d) = (corner_pos(0), corner_pos(1), corner_pos(2));
+            let weights = barycentric(p, a, b, d);
+            let min = weights.0.min(weights.1).min(weights.2);
+            let uv = weighted_uv(
+                weights,
+                [
+                    self.corner_uv[c[0]],
+                    self.corner_uv[c[1]],
+                    self.corner_uv[c[2]],
+                ],
+            );
+            if min.is_finite() && min >= -1e-5 {
+                return Ok(uv);
+            }
+            if best.is_none_or(|(score, _)| min > score) {
+                best = Some((min, uv));
+            }
+        }
+        if let Some((_, uv)) = best {
+            return Ok(uv);
+        }
+        let mut nearest = start;
+        let mut nearest_distance = f64::INFINITY;
+        for c in start..end {
+            let v = self.corner_vertex[c] as usize;
+            let q = DVec3::from_array(self.positions[v].map(f64::from));
+            let distance = (q - p).length_squared();
+            if distance < nearest_distance {
+                nearest_distance = distance;
+                nearest = c;
+            }
+        }
+        Ok(self.corner_uv[nearest])
+    }
+}
+
+fn barycentric(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> (f64, f64, f64) {
+    let v0 = b - a;
+    let v1 = c - a;
+    let v2 = p - a;
+    let d00 = v0.dot(v0);
+    let d01 = v0.dot(v1);
+    let d11 = v1.dot(v1);
+    let denom = d00 * d11 - d01 * d01;
+    if denom <= 0.0 || !denom.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let d20 = v2.dot(v0);
+    let d21 = v2.dot(v1);
+    let v = (d11 * d20 - d01 * d21) / denom;
+    let w = (d00 * d21 - d01 * d20) / denom;
+    if !v.is_finite() || !w.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    (1.0 - v - w, v, w)
+}
+
+fn weighted_uv(weights: (f64, f64, f64), uvs: [[f32; 2]; 3]) -> [f32; 2] {
+    let mut w = [weights.0, weights.1, weights.2];
+    for value in &mut w {
+        if !value.is_finite() || *value < 0.0 {
+            *value = 0.0;
+        }
+    }
+    let sum = w[0] + w[1] + w[2];
+    if sum <= 0.0 || !sum.is_finite() {
+        w = [1.0, 0.0, 0.0];
+    } else {
+        for value in &mut w {
+            *value /= sum;
+        }
+    }
+    let x = (uvs[0][0] as f64 * w[0] + uvs[1][0] as f64 * w[1] + uvs[2][0] as f64 * w[2]) as f32;
+    let y = (uvs[0][1] as f64 * w[0] + uvs[1][1] as f64 * w[1] + uvs[2][1] as f64 * w[2]) as f32;
+    [x, y]
+}
+
+fn material_remap(target: &[MaterialSlot], source: &[MaterialSlot]) -> Vec<u32> {
+    if source.is_empty() {
+        return vec![0];
+    }
+    let mut remap = Vec::with_capacity(source.len());
+    for i in 0..source.len() {
+        remap.push(if i < target.len() { i as u32 } else { 0 });
+    }
+    let mut by_material = std::collections::HashMap::new();
+    for (i, slot) in target.iter().enumerate() {
+        by_material.entry(slot.material).or_insert(i as u32);
+    }
+    for (i, slot) in source.iter().enumerate() {
+        if i < target.len() && target[i].material == slot.material {
+            continue;
+        }
+        if let Some(&mapped) = by_material.get(&slot.material) {
+            remap[i] = mapped;
+        }
+    }
+    remap
+}
+
+fn find_object(file: &Blend<'_>, old: u64) -> Result<Object> {
+    file.objects()
+        .find(|object| object.old == old)
+        .context("missing boolean operand object")
+}
+
+fn decode_operand(
+    file: &Blend<'_>,
+    target: &Object,
+    operand: &Object,
+    remaining: &mut usize,
+) -> Result<OperandMesh> {
+    ensure!(
+        operand.ty == ObjectType::Mesh,
+        "boolean operand '{}' is not a mesh",
+        operand.name
+    );
+    let raw = file
+        .get(operand.old)
+        .context("missing boolean operand object")?;
+    ensure!(
+        raw.ptr("constraints.first") == 0,
+        "boolean operand '{}' has constraints",
+        operand.name
+    );
+    ensure!(
+        raw.ptr("adt") == 0,
+        "boolean operand '{}' is animated",
+        operand.name
+    );
+    let mut parent = raw.ptr("parent");
+    let mut seen = HashSet::new();
+    while parent != 0 {
+        ensure!(
+            seen.len() < 256 && seen.insert(parent),
+            "invalid boolean operand parent chain"
+        );
+        let value = file.get(parent).context("missing boolean operand parent")?;
+        ensure!(
+            value.ptr("adt") == 0 && value.ptr("constraints.first") == 0,
+            "boolean operand '{}' has an animated or constrained parent",
+            operand.name
+        );
+        parent = value.ptr("parent");
+    }
+    ensure!(
+        !operand.modifiers.iter().any(|m| m.show_render),
+        "boolean operand '{}' has modifiers",
+        operand.name
+    );
+    let data = file
+        .get(operand.data)
+        .filter(|value| value.ty() == "Mesh")
+        .context("missing boolean operand mesh")?;
+    ensure!(
+        data.ptr("key") == 0,
+        "boolean operand '{}' has shape keys",
+        operand.name
+    );
+    // Account for shared cutters at every use, before decoding any
+    // variable-size mesh streams into the stack.
+    let points = usize::try_from(data.int("verts_num").max(data.int("totvert")))?;
+    let corners = usize::try_from(data.int("corners_num").max(data.int("totloop")))?;
+    super::charge(
+        remaining,
+        points.saturating_add(corners).saturating_mul(WORK_FACTOR),
+    )?;
+    let mesh = file
+        .mesh(operand.data)
+        .with_context(|| format!("boolean operand mesh '{}'", operand.name))?;
+    ensure!(
+        mesh.positions.len() <= u32::MAX as usize && mesh.corner_verts.len() <= u32::MAX as usize,
+        "boolean operand too large"
+    );
+    ensure!(
+        mesh.uvs.is_empty() || mesh.uvs.len() == mesh.corner_verts.len(),
+        "invalid boolean operand UV domain"
+    );
+    ensure!(
+        mesh.positions
+            .iter()
+            .all(|p| p.iter().all(|value| value.is_finite())),
+        "non-finite boolean operand position"
+    );
+    ensure!(
+        mesh.uvs.iter().flatten().all(|value| value.is_finite()),
+        "non-finite boolean operand UV"
+    );
+
+    let target_raw = file
+        .get(target.old)
+        .context("missing boolean target object")?;
+    ensure!(
+        target_raw.ptr("constraints.first") == 0,
+        "boolean target has constraints"
+    );
+    let target_world = Mat4::from_cols_array_2d(&target.matrix_world);
+    let operand_world = Mat4::from_cols_array_2d(&operand.matrix_world);
+    ensure!(target_world.is_finite(), "invalid boolean target transform");
+    let target_det = target_world.determinant();
+    ensure!(
+        target_det.is_finite() && target_det != 0.0,
+        "singular boolean target transform"
+    );
+    let inverse = target_world.inverse();
+    ensure!(inverse.is_finite(), "singular boolean target transform");
+    ensure!(
+        operand_world.is_finite(),
+        "invalid boolean operand transform"
+    );
+    let operand_det = operand_world.determinant();
+    ensure!(
+        operand_det.is_finite() && operand_det != 0.0,
+        "singular boolean operand transform"
+    );
+    let matrix = inverse * operand_world;
+    ensure!(matrix.is_finite(), "invalid boolean operand transform");
+    let relative_det = matrix.determinant();
+    ensure!(
+        relative_det.is_finite() && relative_det != 0.0,
+        "singular boolean operand transform"
+    );
+
+    let material_remap = material_remap(&target.material_slots, &operand.material_slots);
+    Ok(OperandMesh {
+        mesh,
+        matrix,
+        reflected: relative_det < 0.0,
+        material_remap,
+    })
+}
+
+pub(super) fn decode(
+    file: &Blend<'_>,
+    object: &Object,
+    m: &ModifierSummary,
+    remaining: &mut usize,
+) -> Result<Operand> {
+    let value = file.get(m.old).context("missing boolean modifier")?;
+    ensure!(value.ty() == "BooleanModifierData", "unsupported modifier");
+    let operation = match if value.field("operation").is_some() {
+        value.int("operation")
+    } else {
+        2
+    } {
+        0 => Operation::Intersect,
+        1 => Operation::Union,
+        2 => Operation::Difference,
+        _ => bail!("unsupported boolean operation"),
+    };
+    let solver = if value.field("solver").is_some() {
+        value.int("solver")
+    } else {
+        1
+    };
+    ensure!(matches!(solver, 1 | 2), "unsupported boolean solver");
+    let material_mode = if value.field("material_mode").is_some() {
+        value.int("material_mode")
+    } else {
+        0
+    };
+    ensure!(material_mode == 0, "unsupported boolean material mode");
+    let flag = if value.field("flag").is_some() {
+        value.int("flag")
+    } else {
+        2
+    };
+    ensure!(
+        flag & (1 | 8) == 0,
+        "unsupported boolean self-intersection or hole-tolerant option"
+    );
+    ensure!(flag & !(1 | 2 | 4 | 8) == 0, "unsupported boolean flag");
+
+    let mut operands = Vec::new();
+    if flag & 2 != 0 {
+        let ptr = value.ptr("object");
+        ensure!(ptr != 0, "boolean modifier has no object operand");
+        ensure!(
+            ptr != object.old,
+            "boolean operand references target object"
+        );
+        operands.push(find_object(file, ptr)?);
+    } else if flag & 4 != 0 || value.ptr("collection") != 0 {
+        let ptr = value.ptr("collection");
+        operands = cutters::collection(file, ptr)?;
+        ensure!(
+            !operands.iter().any(|o| o.old == object.old),
+            "self-referencing boolean collection"
+        );
+    } else {
+        bail!("unsupported boolean operand type");
+    }
+    ensure!(operands.len() <= MAX_OPERANDS, "too many boolean operands");
+    let mut meshes = Vec::with_capacity(operands.len());
+    for operand in &operands {
+        meshes.push(decode_operand(file, object, operand, remaining)?);
+    }
+    Ok(Operand { operation, meshes })
+}
+
+fn build_prepared(
+    positions: Vec<[f32; 3]>,
+    face_offsets: &[u32],
+    corner_vertex: Vec<u32>,
+    corner_uv: Vec<[f32; 2]>,
+    face_materials: Vec<u32>,
+    face_smooth: Vec<u32>,
+    reflected: bool,
+) -> Result<PreparedMesh> {
+    ensure!(
+        !face_offsets.is_empty()
+            && face_offsets[0] == 0
+            && face_offsets.last().copied().unwrap_or_default() as usize == corner_vertex.len(),
+        "invalid boolean topology"
+    );
+    let face_count = face_offsets.len() - 1;
+    ensure!(
+        face_materials.len() == face_count && face_smooth.len() == face_count,
+        "invalid boolean face attributes"
+    );
+    ensure!(
+        corner_uv.is_empty() || corner_uv.len() == corner_vertex.len(),
+        "invalid boolean UV domain"
+    );
+    ensure!(
+        corner_vertex
+            .iter()
+            .all(|&v| (v as usize) < positions.len()),
+        "boolean vertex out of range"
+    );
+    let mut faces = Vec::with_capacity(face_count);
+    let mut triangles = Vec::new();
+    let mut local = Vec::new();
+    for (face_index, pair) in face_offsets.windows(2).enumerate() {
+        let start = pair[0] as usize;
+        let end = pair[1] as usize;
+        ensure!(end >= start && end - start >= 3, "invalid boolean face");
+        let len = end - start;
+        crate::triangulate::triangles(
+            len,
+            |i| positions[corner_vertex[start + i] as usize],
+            &mut local,
+        )?;
+        let tri_start = u32::try_from(triangles.len()).context("too many boolean triangles")?;
+        for triangle in &local {
+            ensure!(
+                triangle.iter().all(|&i| i < len),
+                "invalid boolean triangulation"
+            );
+            let corners = [
+                u32::try_from(start + triangle[0]).context("boolean topology too large")?,
+                u32::try_from(start + triangle[1]).context("boolean topology too large")?,
+                u32::try_from(start + triangle[2]).context("boolean topology too large")?,
+            ];
+            let verts = corners.map(|i| corner_vertex[i as usize]);
+            ensure!(
+                verts[0] != verts[1] && verts[1] != verts[2] && verts[0] != verts[2],
+                "degenerate boolean face"
+            );
+            ensure!(
+                triangles.len() < u32::MAX as usize,
+                "too many boolean triangles"
+            );
+            triangles.push(TriInfo {
+                face: u32::try_from(face_index).context("boolean topology too large")?,
+                corners,
+            });
+        }
+        let tri_count = u32::try_from(triangles.len())
+            .context("too many boolean triangles")?
+            .checked_sub(tri_start)
+            .context("boolean triangulation overflow")?;
+        faces.push(FaceInfo {
+            corner_start: u32::try_from(start).context("boolean topology too large")?,
+            corner_count: u32::try_from(len).context("boolean topology too large")?,
+            tri_start,
+            tri_count,
+            material: face_materials[face_index],
+            smooth: face_smooth[face_index],
+        });
+    }
+    Ok(PreparedMesh {
+        positions,
+        faces,
+        corner_vertex,
+        corner_uv,
+        triangles,
+        reflected,
+    })
+}
+
+fn prepare_target(cage: &Cage, uv: &[[f32; 2]]) -> Result<PreparedMesh> {
+    let raw_positions = cage.positions.cpu()?;
+    let mut positions = Vec::with_capacity(raw_positions.len());
+    for p in raw_positions {
+        let position = p.truncate().to_array();
+        ensure!(
+            position.iter().all(|value| value.is_finite()),
+            "non-finite cage position"
+        );
+        positions.push(position);
+    }
+    let materials = cage.materials.cpu()?;
+    let smooth = cage.smooth.cpu()?;
+    let face_count = cage.topology.face_count();
+    ensure!(
+        materials.len() == face_count && smooth.len() == face_count,
+        "invalid cage attribute domain"
+    );
+    let corner_vertex = cage.topology.indices.clone();
+    ensure!(
+        corner_vertex.len() <= u32::MAX as usize,
+        "boolean cage too large"
+    );
+    let corner_uv = if uv.is_empty() {
+        Vec::new()
+    } else {
+        ensure!(uv.len() == corner_vertex.len(), "invalid UV domain");
+        ensure!(
+            uv.iter().flatten().all(|value| value.is_finite()),
+            "non-finite UV"
+        );
+        uv.to_vec()
+    };
+    let face_offsets = cage.topology.face_offsets.clone();
+    ensure!(
+        !face_offsets.is_empty()
+            && face_offsets[0] == 0
+            && face_offsets.last().copied().unwrap_or_default() as usize == corner_vertex.len(),
+        "invalid cage topology"
+    );
+    build_prepared(
+        positions,
+        &face_offsets,
+        corner_vertex,
+        corner_uv,
+        materials.to_vec(),
+        smooth.to_vec(),
+        false,
+    )
+}
+
+fn prepare_operand(operand: &OperandMesh) -> Result<PreparedMesh> {
+    let mesh = &operand.mesh;
+    ensure!(
+        mesh.positions.len() <= u32::MAX as usize && mesh.corner_verts.len() <= u32::MAX as usize,
+        "boolean operand too large"
+    );
+    let mut positions = Vec::with_capacity(mesh.positions.len());
+    for p in &mesh.positions {
+        let transformed = operand.matrix.transform_point3(Vec3::from_array(*p));
+        let position = transformed.to_array();
+        ensure!(
+            position.iter().all(|value| value.is_finite()),
+            "boolean operand transform produced a non-finite position"
+        );
+        positions.push(position);
+    }
+    let mut face_offsets = Vec::with_capacity(mesh.face_offsets.len().max(1));
+    if mesh.face_offsets.is_empty() {
+        ensure!(
+            mesh.corner_verts.is_empty(),
+            "missing boolean operand face offsets"
+        );
+        face_offsets.push(0);
+    } else {
+        ensure!(
+            mesh.face_offsets[0] == 0,
+            "invalid boolean operand face offsets"
+        );
+        ensure!(
+            *mesh.face_offsets.last().unwrap() >= 0
+                && *mesh.face_offsets.last().unwrap() as usize == mesh.corner_verts.len(),
+            "invalid boolean operand face offsets"
+        );
+        let mut previous = 0;
+        for &offset in &mesh.face_offsets {
+            ensure!(offset >= previous, "invalid boolean operand face offsets");
+            previous = offset;
+            face_offsets.push(u32::try_from(offset).context("boolean operand topology too large")?);
+        }
+    }
+    let face_count = face_offsets.len() - 1;
+    let mut corner_vertex = Vec::with_capacity(mesh.corner_verts.len());
+    for &vertex in &mesh.corner_verts {
+        ensure!(vertex >= 0, "boolean operand vertex out of range");
+        let vertex = u32::try_from(vertex).context("boolean operand topology too large")?;
+        ensure!(
+            (vertex as usize) < positions.len(),
+            "boolean operand vertex out of range"
+        );
+        corner_vertex.push(vertex);
+    }
+    ensure!(
+        face_offsets.last().copied().unwrap_or_default() as usize == corner_vertex.len(),
+        "invalid boolean operand face offsets"
+    );
+    let corner_uv = if mesh.uvs.is_empty() {
+        Vec::new()
+    } else {
+        ensure!(
+            mesh.uvs.len() == corner_vertex.len(),
+            "invalid boolean operand UV domain"
+        );
+        let uv: Vec<[f32; 2]> = mesh.uvs.iter().copied().collect();
+        ensure!(
+            uv.iter().flatten().all(|value| value.is_finite()),
+            "non-finite boolean operand UV"
+        );
+        uv
+    };
+    let mut face_materials = Vec::with_capacity(face_count);
+    for face in 0..face_count {
+        let raw = mesh.material_indices.get(face).copied().unwrap_or(0);
+        let mapped = if raw < 0 {
+            0
+        } else {
+            let index = raw as usize;
+            match operand.material_remap.get(index) {
+                Some(&material) => material,
+                None => u32::try_from(index).unwrap_or(0),
+            }
+        };
+        face_materials.push(mapped);
+    }
+    let face_smooth: Vec<u32> = (0..face_count)
+        .map(|face| u32::from(!mesh.sharp_face.get(face).copied().unwrap_or(false)))
+        .collect();
+    build_prepared(
+        positions,
+        &face_offsets,
+        corner_vertex,
+        corner_uv,
+        face_materials,
+        face_smooth,
+        operand.reflected,
+    )
+}
+
+fn build_solid(mesh: &PreparedMesh, face_base: u32, run_id: u32) -> Result<Option<Manifold>> {
+    if mesh.triangles.is_empty() {
+        return Ok(None);
+    }
+    let gl = mesh.to_mesh_gl(face_base, run_id)?;
+    let solid = Manifold::from_mesh_gl(&gl);
+    ensure!(
+        solid.status() == Error::NoError,
+        "boolean requires closed manifold geometry: {}",
+        solid.status()
+    );
+    ensure!(!solid.is_empty(), "boolean input has no solid volume");
+    let volume = solid.as_impl().get_property(Property::Volume);
+    ensure!(
+        volume.is_finite() && volume > 0.0,
+        "boolean requires closed outward-facing solids"
+    );
+    Ok(Some(solid))
+}
+
+fn combine(a: Manifold, b: &Manifold, op: OpType) -> Result<Manifold> {
+    let result = a.boolean(b, op);
+    ensure!(
+        result.status() == Error::NoError,
+        "boolean operation failed: {}",
+        result.status()
+    );
+    Ok(result)
+}
+
+fn resolve_source<'a>(
+    face_id: u32,
+    base: &'a PreparedMesh,
+    ops: &'a [PreparedMesh],
+    op_bases: &[u32],
+) -> Result<(&'a PreparedMesh, usize)> {
+    let id = face_id as usize;
+    if id < base.faces.len() {
+        return Ok((base, id));
+    }
+    for (op, &base_face) in ops.iter().zip(op_bases) {
+        let start = base_face as usize;
+        let end = start
+            .checked_add(op.faces.len())
+            .context("boolean face range overflow")?;
+        if id >= start && id < end {
+            return Ok((op, id - start));
+        }
+    }
+    bail!("boolean result face provenance out of range")
+}
+
+fn empty_cage(engine: &Engine) -> Result<Cage> {
+    Cage::from_parts(
+        engine,
+        engine.upload::<Vec4>(&[])?,
+        engine.upload::<Vec2>(&[])?,
+        Topology::default(),
+        engine.upload::<u32>(&[])?,
+        engine.upload::<u32>(&[])?,
+    )
+}
+
+pub(super) fn apply(
+    engine: &Engine,
+    cage: &Cage,
+    uv: &mut Vec<[f32; 2]>,
+    operand: &Operand,
+    remaining: &mut usize,
+) -> Result<Cage> {
+    cage.validate()?;
+    ensure!(
+        uv.is_empty() || uv.len() == cage.topology.indices.len(),
+        "invalid UV domain"
+    );
+    let base_vertices = cage.vertex_count();
+    let base_corners = cage.topology.indices.len();
+    let mut operand_vertices = 0usize;
+    let mut operand_corners = 0usize;
+    for mesh in &operand.meshes {
+        operand_vertices = operand_vertices.saturating_add(mesh.mesh.positions.len());
+        operand_corners = operand_corners.saturating_add(mesh.mesh.corner_verts.len());
+    }
+    let input_work = base_vertices
+        .saturating_add(base_corners)
+        .saturating_add(operand_vertices)
+        .saturating_add(operand_corners)
+        .saturating_mul(WORK_FACTOR);
+    super::charge(remaining, input_work)?;
+
+    let base = prepare_target(cage, uv)?;
+    let mut prepared_ops = Vec::with_capacity(operand.meshes.len());
+    for mesh in &operand.meshes {
+        prepared_ops.push(prepare_operand(mesh)?);
+    }
+
+    let mut next_face = u32::try_from(base.faces.len()).context("too many boolean faces")?;
+    ensure!(next_face <= i32::MAX as u32, "too many boolean faces");
+    let mut op_bases = Vec::with_capacity(prepared_ops.len());
+    for op in &prepared_ops {
+        let faces = u32::try_from(op.faces.len()).context("too many boolean faces")?;
+        let end = next_face
+            .checked_add(faces)
+            .context("too many boolean faces")?;
+        ensure!(end <= i32::MAX as u32, "too many boolean faces");
+        op_bases.push(next_face);
+        next_face = end;
+    }
+
+    let base_solid = build_solid(&base, 0, 0)?;
+    let mut op_solids = Vec::with_capacity(prepared_ops.len());
+    for (index, op) in prepared_ops.iter().enumerate() {
+        op_solids.push(build_solid(
+            op,
+            op_bases[index],
+            u32::try_from(index + 1).context("too many boolean operands")?,
+        )?);
+    }
+
+    let result = match operand.operation {
+        Operation::Union => {
+            let mut accumulated = base_solid;
+            for solid in op_solids.into_iter().flatten() {
+                accumulated = Some(match accumulated {
+                    Some(current) => combine(current, &solid, OpType::Add)?,
+                    None => solid,
+                });
+            }
+            accumulated
+        }
+        Operation::Difference => {
+            let mut accumulated = base_solid;
+            for solid in op_solids.into_iter().flatten() {
+                let Some(current) = accumulated else {
+                    break;
+                };
+                accumulated = Some(combine(current, &solid, OpType::Subtract)?);
+            }
+            accumulated
+        }
+        Operation::Intersect => {
+            if operand.meshes.is_empty() {
+                base_solid
+            } else {
+                let mut accumulated = base_solid;
+                for solid in op_solids {
+                    accumulated = match (accumulated, solid) {
+                        (Some(current), Some(cutter)) => {
+                            Some(combine(current, &cutter, OpType::Intersect)?)
+                        }
+                        _ => None,
+                    };
+                    if accumulated.is_none() {
+                        break;
+                    }
+                }
+                accumulated
+            }
+        }
+    };
+
+    let output = match &result {
+        Some(solid) => {
+            ensure!(
+                solid.status() == Error::NoError,
+                "boolean result invalid: {}",
+                solid.status()
+            );
+            solid.get_mesh_gl(-1)
+        }
+        None => MeshGL {
+            num_prop: 3,
+            ..Default::default()
+        },
+    };
+    ensure!(
+        output.num_prop == 3
+            && output.vert_properties.len().is_multiple_of(3)
+            && output.tri_verts.len().is_multiple_of(3)
+            && output.face_id.len() == output.tri_verts.len() / 3,
+        "unexpected boolean result mesh layout"
+    );
+    let output_vertices = output.vert_properties.len() / 3;
+    let output_tris = output.tri_verts.len() / 3;
+    let output_corners = output_tris
+        .checked_mul(3)
+        .context("boolean result too large")?;
+    super::charge(remaining, output_vertices.saturating_add(output_corners))?;
+
+    if output_tris == 0 {
+        *uv = Vec::new();
+        return empty_cage(engine);
+    }
+    ensure!(
+        output_vertices <= u32::MAX as usize,
+        "boolean result too large"
+    );
+    let mut out_positions = Vec::with_capacity(output_vertices);
+    for chunk in output.vert_properties.as_chunks::<3>().0 {
+        ensure!(
+            chunk.iter().all(|value| value.is_finite()),
+            "non-finite boolean result position"
+        );
+        out_positions.push(Vec4::new(chunk[0], chunk[1], chunk[2], 1.0));
+    }
+    let output_has_uv =
+        !base.corner_uv.is_empty() || prepared_ops.iter().any(|mesh| !mesh.corner_uv.is_empty());
+    let mut out_uv = if output_has_uv {
+        Vec::with_capacity(output_corners)
+    } else {
+        Vec::new()
+    };
+    let mut topology = Topology::default();
+    let mut materials = Vec::with_capacity(output_tris);
+    let mut smooth = Vec::with_capacity(output_tris);
+    for (tri_index, tri) in output.tri_verts.as_chunks::<3>().0.iter().enumerate() {
+        for &index in tri {
+            ensure!(
+                (index as usize) < output_vertices,
+                "boolean result vertex out of range"
+            );
+        }
+        let (source, source_face) =
+            resolve_source(output.face_id[tri_index], &base, &prepared_ops, &op_bases)?;
+        let face = source
+            .faces
+            .get(source_face)
+            .context("missing boolean source face")?;
+        topology.push(&tri[..]);
+        materials.push(face.material);
+        smooth.push(face.smooth);
+        if output_has_uv {
+            for &index in tri {
+                let position = out_positions[index as usize].truncate().to_array();
+                let value = source.uv_at(source_face, position)?;
+                ensure!(
+                    value.iter().all(|part| part.is_finite()),
+                    "invalid boolean result UV"
+                );
+                out_uv.push(value);
+            }
+        }
+    }
+    let positions = engine.upload(&out_positions)?;
+    let uvs = engine.upload::<Vec2>(&[])?;
+    let materials = engine.upload(&materials)?;
+    let smooth = engine.upload(&smooth)?;
+    let result = Cage::from_parts(engine, positions, uvs, topology, materials, smooth)?;
+    result.validate()?;
+    *uv = out_uv;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const FACES: [[u32; 4]; 6] = [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 0, 4, 7],
+    ];
+
+    fn cube_vertices(half: f32) -> Vec<[f32; 3]> {
+        let h = half;
+        vec![
+            [-h, -h, -h],
+            [h, -h, -h],
+            [h, h, -h],
+            [-h, h, -h],
+            [-h, -h, h],
+            [h, -h, h],
+            [h, h, h],
+            [-h, h, h],
+        ]
+    }
+
+    fn cube_cage(half: f32) -> Cage {
+        let engine = Engine::cpu();
+        let positions: Vec<Vec4> = cube_vertices(half)
+            .into_iter()
+            .map(|p| Vec3::from_array(p).extend(1.0))
+            .collect();
+        let mut topology = Topology::default();
+        for face in FACES {
+            topology.push(&face);
+        }
+        Cage::from_parts(
+            &engine,
+            engine.upload(&positions).unwrap(),
+            engine.upload(&[]).unwrap(),
+            topology,
+            engine.upload(&[0u32; 6]).unwrap(),
+            engine.upload(&[1u32; 6]).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn cube_blend_mesh(half: f32, uv: Option<[f32; 2]>, material: i32) -> BlendMesh {
+        let mut corner_verts = Vec::new();
+        let mut face_offsets = vec![0];
+        for face in FACES {
+            corner_verts.extend(face.map(|v| v as i32));
+            face_offsets.push(corner_verts.len() as i32);
+        }
+        let uvs: Option<Arc<[[f32; 2]]>> =
+            uv.map(|value| Arc::from(vec![value; corner_verts.len()]));
+        BlendMesh {
+            positions: cube_vertices(half),
+            corner_verts,
+            face_offsets,
+            material_indices: vec![material; 6],
+            sharp_face: vec![false; 6],
+            uvs: uvs.unwrap_or_else(|| Arc::from(Vec::<[f32; 2]>::new())),
+            ..Default::default()
+        }
+    }
+
+    fn operand_mesh(mesh: BlendMesh, matrix: Mat4) -> OperandMesh {
+        OperandMesh {
+            mesh,
+            matrix,
+            reflected: matrix.determinant() < 0.0,
+            material_remap: vec![1],
+        }
+    }
+
+    fn operand(operation: Operation, meshes: Vec<OperandMesh>) -> Operand {
+        Operand { operation, meshes }
+    }
+
+    fn volume(cage: &Cage) -> f64 {
+        let positions = cage.positions.cpu().unwrap();
+        let point = |index: u32| {
+            let p = positions[index as usize];
+            DVec3::new(p.x as f64, p.y as f64, p.z as f64)
+        };
+        let mut sum = 0.0;
+        for face in cage.topology.faces() {
+            let a = point(face[0]);
+            for i in 1..face.len() - 1 {
+                let b = point(face[i]);
+                let c = point(face[i + 1]);
+                sum += a.dot(b.cross(c)) / 6.0;
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn difference_union_and_intersection_with_transform_and_uv_material() -> Result<()> {
+        let engine = Engine::cpu();
+        let cage = cube_cage(1.0);
+        let mut uv = vec![[1.0, 2.0]; 24];
+        let mut budget = 2_000_000;
+        let cut = operand(
+            Operation::Difference,
+            vec![operand_mesh(
+                cube_blend_mesh(0.25, Some([7.0, 8.0]), 0),
+                Mat4::IDENTITY,
+            )],
+        );
+        let result = apply(&engine, &cage, &mut uv, &cut, &mut budget)?;
+        assert!((volume(&result) - (8.0 - 0.125)).abs() < 1e-4);
+        assert_eq!(uv.len(), result.topology.indices.len());
+        let materials = result.materials.cpu()?;
+        assert!(materials.contains(&1));
+        for (face_index, face) in result.topology.faces().enumerate() {
+            let material = materials[face_index];
+            let start = result.topology.face_offsets[face_index] as usize;
+            for corner in 0..face.len() {
+                let value = uv[start + corner];
+                let expected = if material == 1 {
+                    [7.0, 8.0]
+                } else {
+                    [1.0, 2.0]
+                };
+                assert!((value[0] - expected[0]).abs() < 1e-4);
+                assert!((value[1] - expected[1]).abs() < 1e-4);
+            }
+        }
+
+        let moved = || {
+            operand(
+                Operation::Union,
+                vec![operand_mesh(
+                    cube_blend_mesh(1.0, None, 0),
+                    Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+                )],
+            )
+        };
+        let mut uv = Vec::new();
+        let mut budget = 2_000_000;
+        let union = apply(&engine, &cage, &mut uv, &moved(), &mut budget)?;
+        assert!((volume(&union) - 12.0).abs() < 1e-4);
+        assert!(uv.is_empty());
+
+        let mut uv = Vec::new();
+        let mut budget = 2_000_000;
+        let mut intersect_operand = moved();
+        intersect_operand.operation = Operation::Intersect;
+        let intersection = apply(&engine, &cage, &mut uv, &intersect_operand, &mut budget)?;
+        assert!((volume(&intersection) - 4.0).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn reflected_operand_keeps_outward_winding() -> Result<()> {
+        let engine = Engine::cpu();
+        let cage = cube_cage(1.0);
+        let matrix = Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0))
+            * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let op = operand(
+            Operation::Intersect,
+            vec![operand_mesh(cube_blend_mesh(1.0, None, 0), matrix)],
+        );
+        let mut uv = Vec::new();
+        let mut budget = 2_000_000;
+        let result = apply(&engine, &cage, &mut uv, &op, &mut budget)?;
+        assert!(budget < 2_000_000);
+        assert!((volume(&result) - 4.0).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_and_non_manifold_operands_and_budget() -> Result<()> {
+        let engine = Engine::cpu();
+        let cage = cube_cage(1.0);
+        let mut uv = vec![[0.0; 2]; 24];
+        let empty = operand(
+            Operation::Intersect,
+            vec![operand_mesh(BlendMesh::default(), Mat4::IDENTITY)],
+        );
+        let mut budget = 2_000_000;
+        let result = apply(&engine, &cage, &mut uv, &empty, &mut budget)?;
+        assert_eq!(result.vertex_count(), 0);
+        assert_eq!(result.topology.face_count(), 0);
+        assert!(uv.is_empty());
+
+        let mut open = cube_blend_mesh(0.5, None, 0);
+        open.corner_verts.truncate(open.corner_verts.len() - 4);
+        open.face_offsets.pop();
+        let bad = operand(
+            Operation::Difference,
+            vec![operand_mesh(open, Mat4::IDENTITY)],
+        );
+        let mut uv = Vec::new();
+        let mut budget = 2_000_000;
+        assert!(apply(&engine, &cage, &mut uv, &bad, &mut budget).is_err());
+
+        let mut uv = Vec::new();
+        let mut budget = 0;
+        let cut = operand(
+            Operation::Difference,
+            vec![operand_mesh(cube_blend_mesh(0.25, None, 0), Mat4::IDENTITY)],
+        );
+        assert!(apply(&engine, &cage, &mut uv, &cut, &mut budget).is_err());
+        assert_eq!(budget, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn material_remap_matches_blender_index_rules() {
+        let slot = |material| MaterialSlot {
+            index: 0,
+            material,
+            name: String::new(),
+            linked_to_object: false,
+        };
+        let target = vec![slot(10), slot(20)];
+        assert_eq!(material_remap(&target, &[slot(20)]), vec![1]);
+        assert_eq!(material_remap(&target, &[slot(30)]), vec![0]);
+        assert_eq!(
+            material_remap(&target, &[slot(20), slot(10), slot(30)]),
+            vec![1, 0, 0]
+        );
+        assert_eq!(material_remap(&[], &[slot(10)]), vec![0]);
+    }
+
+    #[test]
+    fn decode_rejects_non_boolean_modifier() -> Result<()> {
+        let bytes = include_bytes!("../../tests/fixtures/eval/eval.blend");
+        let blend = Blend::parse(bytes)?;
+        let objects: Vec<_> = blend.objects().collect();
+        let copies = objects.iter().find(|o| o.name == "Copies").unwrap();
+        let array = &copies.modifiers[0];
+        let mut remaining = 1000;
+        assert!(decode(&blend, copies, array, &mut remaining).is_err());
+        assert_eq!(remaining, 1000);
+        Ok(())
+    }
+}

@@ -1,9 +1,9 @@
 //! Carry face-varying UVs alongside the evaluator's shared vertices. Splitting
 //! the cage on attribute seams would introduce open edges in Solidify/Bevel.
 use anyhow::{Context, Result, bail, ensure};
-use ba_geonodes_gpu::{Bevel, BevelMode, Mesh, Modifier};
+use ba_geonodes_gpu::{Array, Bevel, BevelMode, Mat4, Mesh, Mirror, Modifier, Vec3, Vec4};
 use glam::Vec2;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 type Uv = [f32; 2];
 
@@ -27,18 +27,36 @@ pub(super) fn remap(op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv]) -> Re
                 }
                 _ => bail!("bisected UV domain"),
             };
-            ensure!(
-                src.indices.len().checked_mul(copies) == Some(dst.indices.len())
-                    && dst.indices.starts_with(&src.indices),
-                "weld changed face domain"
-            );
-            for i in 0..copies {
-                if (mirror && i.count_ones() % 2 == 1) || (flip && i % 2 == 1) {
-                    for face in corners() {
-                        out.extend(face.iter().rev().copied());
+            // Neither planner reorders faces during welding. Replay its
+            // corner mapping only if a collapsed face actually lost loops.
+            if src.indices.len().checked_mul(copies) != Some(dst.indices.len()) {
+                let values = match op {
+                    Modifier::Array(a) => welded_array(a, before, uv)?,
+                    Modifier::Mirror(m) if !m.bisect => welded_mirror(m, before, uv)?,
+                    _ => bail!("bisected UV domain"),
+                };
+                ensure!(
+                    values.len() == dst.indices.len(),
+                    "weld changed face domain"
+                );
+                out = values;
+            } else {
+                if matches!(op, Modifier::Array(a) if a.merge.is_none())
+                    || matches!(op, Modifier::Mirror(m) if m.merge.is_none())
+                {
+                    ensure!(
+                        dst.indices.starts_with(&src.indices),
+                        "changed source topology"
+                    );
+                }
+                for i in 0..copies {
+                    if (mirror && i.count_ones() % 2 == 1) || (flip && i % 2 == 1) {
+                        for face in corners() {
+                            out.extend(face.iter().rev().copied());
+                        }
+                    } else {
+                        out.extend_from_slice(uv);
                     }
-                } else {
-                    out.extend_from_slice(uv);
                 }
             }
         }
@@ -138,6 +156,255 @@ pub(super) fn remap(op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv]) -> Re
     );
     Ok(out)
 }
+fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
+    while parent[x as usize] != x {
+        let p = parent[x as usize];
+        parent[x as usize] = parent[p as usize];
+        x = p;
+    }
+    x
+}
+
+fn uf_union(parent: &mut [u32], rank: &mut [u8], a: u32, b: u32) {
+    let mut ra = uf_find(parent, a);
+    let mut rb = uf_find(parent, b);
+    if ra == rb {
+        return;
+    }
+    let ia = ra as usize;
+    let ib = rb as usize;
+    if rank[ia] < rank[ib] {
+        std::mem::swap(&mut ra, &mut rb);
+    }
+    parent[rb as usize] = ra;
+    if rank[ia] == rank[ib] {
+        rank[ia] = rank[ia].saturating_add(1);
+    }
+}
+
+fn welded_array(a: &Array, before: &Mesh, uv: &[Uv]) -> Result<Vec<Uv>> {
+    let threshold = a.merge.context("missing array merge")?;
+    ensure!(
+        threshold.is_finite() && threshold > 0.0,
+        "array merge threshold must be positive"
+    );
+    let n = before.vertex_count();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let count = a.count as usize;
+    let pos = before.positions.cpu()?;
+    let mut lo = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let mut hi = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for p in pos {
+        let v = p.truncate();
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    let size = hi - lo;
+    let base_offset = a.constant + a.relative * size;
+    let step = Mat4::from_translation(base_offset) * a.object;
+    let mut out_pos = Vec::with_capacity(pos.len() * count);
+    let mut xf = Mat4::IDENTITY;
+    for _ in 0..count {
+        out_pos.extend(pos.iter().map(|p| xf * *p));
+        xf *= step;
+    }
+    let total = out_pos.len();
+    let mut parent: Vec<u32> = (0..total as u32).collect();
+    let mut rank = vec![0u8; total];
+    let th2 = threshold * threshold;
+    for copy in 0..count.saturating_sub(1) {
+        let prev_base = copy * n;
+        let next_base = prev_base + n;
+        let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+        for (j, p) in out_pos[prev_base..prev_base + n].iter().enumerate() {
+            let key = (
+                (p.x / threshold).floor() as i64,
+                (p.y / threshold).floor() as i64,
+                (p.z / threshold).floor() as i64,
+            );
+            grid.entry(key).or_default().push((prev_base + j) as u32);
+        }
+        for (j, p) in out_pos[next_base..next_base + n].iter().enumerate() {
+            let cx = (p.x / threshold).floor() as i64;
+            let cy = (p.y / threshold).floor() as i64;
+            let cz = (p.z / threshold).floor() as i64;
+            for dx in -1i64..=1 {
+                for dy in -1i64..=1 {
+                    for dz in -1i64..=1 {
+                        let key = (
+                            cx.saturating_add(dx),
+                            cy.saturating_add(dy),
+                            cz.saturating_add(dz),
+                        );
+                        if let Some(cell) = grid.get(&key) {
+                            for &prev_idx in cell {
+                                let q = out_pos[prev_idx as usize];
+                                let d = *p - q;
+                                if d.length_squared() <= th2 {
+                                    uf_union(
+                                        &mut parent,
+                                        &mut rank,
+                                        prev_idx,
+                                        (next_base + j) as u32,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut remap = vec![0u32; total];
+    for (old, slot) in remap.iter_mut().enumerate() {
+        *slot = uf_find(&mut parent, old as u32);
+    }
+    let src_corners: Vec<&[Uv]> = src_corners(before, uv);
+    let flip = a.object.determinant() < 0.0;
+    let mut out = Vec::with_capacity(uv.len() * count);
+    for copy in 0..count {
+        let v_off = (copy * n) as u32;
+        let reversed = copy % 2 == 1 && flip;
+        for (fi, face) in before.topology.faces().enumerate() {
+            let values = src_corners[fi];
+            let len = face.len();
+            let mut seen = HashSet::new();
+            let mut kept = Vec::with_capacity(len);
+            for k in 0..len {
+                let j = if reversed { len - 1 - k } else { k };
+                let root = remap[(v_off + face[j]) as usize];
+                if seen.insert(root) {
+                    kept.push(values[j]);
+                }
+            }
+            if kept.len() >= 3 {
+                out.extend(kept);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn welded_mirror(m: &Mirror, before: &Mesh, uv: &[Uv]) -> Result<Vec<Uv>> {
+    let threshold = m.merge.context("missing mirror merge")?;
+    ensure!(
+        threshold.is_finite() && threshold >= 0.0,
+        "mirror merge threshold must be non-negative"
+    );
+    let active: Vec<usize> = m
+        .axes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &on)| on.then_some(i))
+        .collect();
+    let n = before.vertex_count();
+    if active.is_empty() || n == 0 {
+        return Ok(if active.is_empty() {
+            uv.to_vec()
+        } else {
+            Vec::new()
+        });
+    }
+    let copies = 1usize << active.len();
+    let pos = before.positions.cpu()?;
+    let mut out_pos = Vec::with_capacity(n * copies);
+    for copy in 0..copies {
+        let mut signs = [1.0f32; 3];
+        for (bit, &ax) in active.iter().enumerate() {
+            if (copy >> bit) & 1 == 1 {
+                signs[ax] = -1.0;
+            }
+        }
+        for p in pos {
+            out_pos.push(Vec4::new(
+                p.x * signs[0],
+                p.y * signs[1],
+                p.z * signs[2],
+                p.w,
+            ));
+        }
+    }
+    let mut seam = vec![false; out_pos.len()];
+    for (i, p) in out_pos.iter_mut().enumerate() {
+        for &ax in &active {
+            let c = match ax {
+                0 => p.x,
+                1 => p.y,
+                _ => p.z,
+            };
+            if c.abs() <= threshold {
+                match ax {
+                    0 => p.x = 0.0,
+                    1 => p.y = 0.0,
+                    _ => p.z = 0.0,
+                }
+                seam[i] = true;
+            }
+        }
+    }
+    let key = |p: Vec4| {
+        let bits = |x: f32| {
+            if x == 0.0 {
+                0.0f32.to_bits()
+            } else {
+                x.to_bits()
+            }
+        };
+        [bits(p.x), bits(p.y), bits(p.z), bits(p.w)]
+    };
+    let mut map: HashMap<[u32; 4], u32> = HashMap::new();
+    let mut remap: Vec<u32> = (0..out_pos.len() as u32).collect();
+    for i in 0..out_pos.len() {
+        if seam[i] {
+            let k = key(out_pos[i]);
+            if let Some(&root) = map.get(&k) {
+                remap[i] = root;
+            } else {
+                map.insert(k, i as u32);
+            }
+        }
+    }
+    let src_corners = src_corners(before, uv);
+    let mut out = Vec::new();
+    for copy in 0..copies {
+        let base = (copy * n) as u32;
+        let odd = copy.count_ones() % 2 == 1;
+        for (fi, face) in before.topology.faces().enumerate() {
+            let values = src_corners[fi];
+            let len = face.len();
+            let mut roots = Vec::with_capacity(len);
+            let mut kept = Vec::with_capacity(len);
+            for k in 0..len {
+                let j = if odd { len - 1 - k } else { k };
+                let r = remap[(base + face[j]) as usize];
+                if !roots.contains(&r) {
+                    roots.push(r);
+                    kept.push(values[j]);
+                }
+            }
+            if roots.len() > 1 && roots.first() == roots.last() {
+                roots.pop();
+                kept.pop();
+            }
+            if roots.len() >= 3 {
+                out.extend(kept);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn src_corners<'a>(before: &'a Mesh, uv: &'a [Uv]) -> Vec<&'a [Uv]> {
+    before
+        .topology
+        .face_offsets
+        .windows(2)
+        .map(|pair| &uv[pair[0] as usize..pair[1] as usize])
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

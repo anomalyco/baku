@@ -21,6 +21,11 @@ impl Slab {
 pub struct Resources(pub(crate) im::OrdMap<H, Arc<Slab>>);
 
 impl Resources {
+    /// Borrow an interned stream without consuming the scene to build a snapshot.
+    pub fn bytes(&self, hash: H) -> Option<&[u8]> {
+        self.0.get(&hash).map(|s| s.bytes())
+    }
+
     fn add(&mut self, kind: u16, format: u16, stride: u32, bytes: Vec<u8>) -> Result<H, Error> {
         let byte_len = bytes.len() as u64;
         let count = byte_len / u64::from(stride);
@@ -199,6 +204,36 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Read concatenated slabs in descriptor order. Validate the complete
+    /// graph, including every content hash, before exposing any typed view.
+    pub fn read_payloads(
+        descriptor: &[u8],
+        mut input: impl std::io::Read,
+        len: u64,
+    ) -> Result<Self, Error> {
+        let (revision, root, entries) = wire::parse(descriptor)?;
+        require(
+            entries.iter().map(|e| e.byte_len).sum::<u64>() == len,
+            "snapshot payload length",
+        )?;
+        let mut slabs = Resources::default();
+        for entry in entries {
+            let size = usize::try_from(entry.byte_len).map_err(|_| Error::Size)?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|_| Error::Size)?;
+            bytes.resize(size, 0);
+            input.read_exact(&mut bytes)?;
+            slabs.0.insert(entry.hash, Arc::new(Slab { entry, bytes }));
+        }
+        let result = Self {
+            revision,
+            root,
+            slabs,
+        };
+        Validated::new(descriptor, result.slabs().map(Slab::bytes))?;
+        Ok(result)
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }

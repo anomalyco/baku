@@ -809,6 +809,20 @@ it with `blender -b --factory-startup -P crates/ba-core/tests/fixtures/eval/gene
 | P-PC-8 | Bind shared Noise outputs to two chained Bump nodes. Verify deterministic link encoding, scalar/color socket selection and rejection of a normal back-edge. |
 | P-PC-9 | Round-trip focus, f-stop, aspect, rotation and blade count. Check the thin-lens radius and reject invalid values and blade counts. |
 
+Run `cargo test --release --locked -p ba-core --test pbt_parity_track4`.
+These rows vary the stock 5.3 fixture `track4.blend` (regenerate it from
+`eval.blend` with `blender -b --factory-startup -P
+crates/ba-core/tests/fixtures/eval/track4.py`) over 1,024 cases each, with no
+Blender runtime in the test. Modifier, rig, GLB and shader properties all
+check repeated import determinism.
+
+| Property | Oracle |
+|---|---|
+| P-PC-10 | Vary Array count after a Boolean difference and Bevel width on the angle-limited cylinder caps. Require watertight manifold edges, exact triangle/vertex counts, signed volume and bounds, cap bevel position and deterministic roots. |
+| P-PC-11 | Vary the saved subframe and a linked library mesh's relative shape weight across the pose constraint clamp. Require exact bone-parented Tip transform, skinned positions and finite unit normals. |
+| P-PC-12 | Export evaluated BSG1 scenes with mirrored and non-mirrored world transforms, UV seams and two materials to native GLB. Require GLB chunk/accessor bounds and counts, world-space POSITION min/max, mirrored index order, UV flip, unit normals, material partition and byte determinism. |
+| P-PC-13 | Vary Principled, emission, bump, noise, world background, world strength and light parameters. Require exact finite lowering, deterministic canonical graph encoding, rejection of non-finite inputs and material cycles. |
+
 The in-process generator is separate from the cross-process iroh gate:
 `cargo test --release --locked --manifest-path crates/ba-core/remote/Cargo.toml --test mbt_tandem_iroh_bku1`.
 Run `cargo test --release --locked -p ba-core --lib` for the complementary

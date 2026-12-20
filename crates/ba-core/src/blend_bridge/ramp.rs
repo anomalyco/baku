@@ -232,6 +232,13 @@ fn eval(stops: &[Stop], interpolation: u8, ipotype_hue: u8, color_mode: u8, x: f
     }
 }
 
+/// Whether the baked 257-entry LUT should be sampled linearly by Cycles.
+/// Cycles BlenderSync samples a constant ramp with nearest-neighbour
+/// filtering even if BKE uses linear interpolation to bake HSV/HSL stops.
+pub(super) fn interpolate(band: &ColorRamp) -> bool {
+    band.interpolation != INTERP_CONSTANT
+}
+
 pub(super) fn ramp(scene: &mut Scene, band: &ColorRamp) -> Result<Value> {
     ensure!(!band.stops.is_empty(), "empty color ramp");
     let stops = sorted_stops(band);
@@ -296,6 +303,37 @@ mod tests {
                 "channel {i}: {actual:?} != {expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn lut_interpolation_respects_color_mode_and_constant() {
+        let rgb_constant = band(INTERP_CONSTANT, HUE_NEAR, BLEND_RGB, &[]);
+        assert!(!interpolate(&rgb_constant));
+        for ipotype in [INTERP_LINEAR, INTERP_EASE, INTERP_B_SPLINE, INTERP_CARDINAL] {
+            assert!(interpolate(&band(ipotype, HUE_NEAR, BLEND_RGB, &[])));
+        }
+        // CPU stop evaluation and GPU table filtering are separate.
+        for mode in [BLEND_HSV, BLEND_HSL] {
+            for ipotype in [
+                INTERP_LINEAR,
+                INTERP_EASE,
+                INTERP_B_SPLINE,
+                INTERP_CARDINAL,
+                INTERP_CONSTANT,
+            ] {
+                assert_eq!(
+                    interpolate(&band(ipotype, HUE_NEAR, mode, &[])),
+                    ipotype != INTERP_CONSTANT
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn far_hue_makes_a_full_turn_for_identical_stops() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let far = band(INTERP_LINEAR, HUE_FAR, BLEND_HSV, &[(0.0, red), (1.0, red)]);
+        close(sample(&far, 0.5), [0.0, 1.0, 1.0, 1.0]);
     }
 
     #[test]

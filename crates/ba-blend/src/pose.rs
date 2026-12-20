@@ -341,18 +341,24 @@ fn parse_constraint(value: Value<'_>) -> Result<Constraint> {
         out.subtarget = string_field(data, &["subtarget"], "missing constraint subtarget")?;
     }
 
+    // Pre-2.8 files predate these sockets. Use the historic defaults
+    // only for absent fields, never for malformed contemporary values.
+    let legacy = |name: &str, error, default| legacy_i32(data, name, error, default);
     match kind {
         COPY_LOCATION => {
             out.data_flags = i32_field(data, &["flag"], "missing copy location flags")?;
         }
         COPY_ROTATION => {
             out.data_flags = i32_field(data, &["flag"], "missing copy rotation flags")?;
-            out.mix_mode = i32_field(data, &["mix_mode"], "missing copy rotation mix mode")?;
+            out.mix_mode = legacy(
+                "mix_mode",
+                "missing copy rotation mix mode",
+                i32::from(out.data_flags & (1 << 7) != 0),
+            )?;
             if !(0..=4).contains(&out.mix_mode) {
                 return Err(Error::Invalid("invalid copy rotation mix mode"));
             }
-            out.euler_order =
-                i32_field(data, &["euler_order"], "missing copy rotation euler order")?;
+            out.euler_order = legacy("euler_order", "missing copy rotation euler order", 0)?;
             validate_euler_order(out.euler_order)?;
         }
         COPY_SCALE => {
@@ -362,8 +368,8 @@ fn parse_constraint(value: Value<'_>) -> Result<Constraint> {
             }
         }
         COPY_TRANSFORMS => {
-            out.data_flags = i32_field(data, &["flag"], "missing copy transforms flags")?;
-            out.mix_mode = i32_field(data, &["mix_mode"], "missing copy transforms mix mode")?;
+            out.data_flags = legacy("flag", "missing copy transforms flags", 0)?;
+            out.mix_mode = legacy("mix_mode", "missing copy transforms mix mode", 0)?;
             if !(0..=6).contains(&out.mix_mode) {
                 return Err(Error::Invalid("invalid copy transforms mix mode"));
             }
@@ -403,8 +409,7 @@ fn parse_constraint(value: Value<'_>) -> Result<Constraint> {
                 floats_field::<1>(data, &["zmax"], "missing limit zmax")?[0],
             ];
             if kind == LIMIT_ROTATION {
-                out.euler_order =
-                    i32_field(data, &["euler_order"], "missing limit rotation euler order")?;
+                out.euler_order = legacy("euler_order", "missing limit rotation euler order", 0)?;
                 validate_euler_order(out.euler_order)?;
             }
         }
@@ -491,6 +496,14 @@ fn int_field(value: Value<'_>, names: &[&str], error: &'static str) -> Result<i6
 fn i32_field(value: Value<'_>, names: &[&str], error: &'static str) -> Result<i32> {
     let value = int_field(value, names, error)?;
     i32::try_from(value).map_err(|_| Error::Invalid(error))
+}
+
+fn legacy_i32(value: Value<'_>, name: &str, error: &'static str, default: i32) -> Result<i32> {
+    if value.header().version < 280 && value.field(name).is_none() {
+        Ok(default)
+    } else {
+        i32_field(value, &[name], error)
+    }
 }
 
 fn usize_field(value: Value<'_>, names: &[&str], error: &'static str) -> Result<usize> {
@@ -1389,5 +1402,33 @@ mod tests {
         let raw = parse_sample(&s);
         let file = Blend::parse(&raw).unwrap();
         assert!(constraints(file.get(s.data).unwrap()).is_err());
+    }
+
+    #[test]
+    fn legacy_only_defaults_absent_pre_280_constraint_fields() {
+        let mut fx = Fixture::new();
+        fx.header = Header::parse(b"BLENDER-v279").unwrap();
+        let owner = fx.alloc();
+        fx.push(*b"OB\0\0", owner, "Object", fx.empty("Object"));
+        let data = fx.alloc();
+        let bytes = fx.empty("bConstraint");
+        fx.push(*b"DATA", data, "bConstraint", bytes);
+        let raw = fx.finish();
+        let file = Blend::parse(&raw).unwrap();
+        let value = file.get(data).unwrap();
+        assert_eq!(
+            legacy_i32(value, "mix_mode", "missing mix mode", 3).unwrap(),
+            3
+        );
+        let mut fx = Fixture::new();
+        let owner = fx.alloc();
+        fx.push(*b"OB\0\0", owner, "Object", fx.empty("Object"));
+        let data = fx.alloc();
+        let bytes = fx.empty("bConstraint");
+        fx.push(*b"DATA", data, "bConstraint", bytes);
+        let raw = fx.finish();
+        let file = Blend::parse(&raw).unwrap();
+        let value = file.get(data).unwrap();
+        assert!(legacy_i32(value, "mix_mode", "missing mix mode", 3).is_err());
     }
 }

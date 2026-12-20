@@ -64,7 +64,7 @@ fn raw_of<'a>(s: &'a Snapshot, h: H, what: &str) -> Result<&'a [u8]> {
     Ok(slab_of(s, h, 13, what)?.bytes())
 }
 
-fn decode_string(bytes: &[u8], what: &str) -> Result<String> {
+pub(crate) fn decode_string(bytes: &[u8], what: &str) -> Result<String> {
     if bytes.len() < 8 {
         bail!("truncated {what}");
     }

@@ -1,7 +1,8 @@
-//! Automatic, connected B-Bone handles and straight rest-space mapping.
+//! Automatic, connected B-Bone handles and rest-space mapping.
 //! Expand a group weight into adjacent spline rings at bind time. The GPU
 //! consumes ordinary palette indices, without another vertex pass.
-use anyhow::{Result, ensure};
+mod handles;
+use anyhow::{Context, Result, ensure};
 use ba_blend::rig::Armature;
 use glam::{Mat4, Quat, Vec3};
 
@@ -9,6 +10,7 @@ const CONNECTED: i32 = 1 << 4;
 
 pub(super) struct Segments {
     ranges: Vec<(usize, usize)>,
+    handles: std::collections::HashMap<usize, handles::Handles>,
     rest: Vec<Mat4>,
     inverse: Vec<Mat4>,
 }
@@ -32,7 +34,13 @@ fn roll(m: Mat4, axis: Vec3) -> f32 {
     2. * q.y.atan2(q.w)
 }
 
-fn spline(arm: &Armature, pose: &[Mat4], i: usize, count: usize) -> Result<Vec<Mat4>> {
+fn spline(
+    arm: &Armature,
+    pose: &[Mat4],
+    i: usize,
+    count: usize,
+    ease: [f32; 2],
+) -> Result<Vec<Mat4>> {
     let b = &arm.bones[i];
     let matrix = pose[i];
     ensure!(
@@ -73,8 +81,8 @@ fn spline(arm: &Armature, pose: &[Mat4], i: usize, count: usize) -> Result<Vec<M
     }
     let cos = a.dot(z).clamp(-1., 1.);
     let radius = b.length / (1.5 * (1. + ((1. + cos) * 0.5).sqrt()));
-    let p = a * radius;
-    let q = end - z * radius;
+    let p = a * (radius * ease[0]);
+    let q = end - z * (radius * ease[1]);
     let eval = |t: f32| {
         let mid = p.lerp(q, t);
         let left = (p * t).lerp(mid, t);
@@ -111,7 +119,20 @@ fn spline(arm: &Armature, pose: &[Mat4], i: usize, count: usize) -> Result<Vec<M
 }
 
 impl Segments {
-    pub fn new(arm: &Armature) -> Result<Self> {
+    pub fn new(
+        arm: &Armature,
+        data: ba_blend::Value<'_>,
+        owner: ba_blend::Value<'_>,
+    ) -> Result<Self> {
+        let mut handles = std::collections::HashMap::new();
+        let mut channels = std::collections::HashMap::new();
+        if arm.bones.iter().any(|b| b.segments > 1)
+            && let Some(pose) = owner.follow("pose")
+        {
+            for channel in pose.list("chanbase") {
+                channels.insert(channel.string("name"), channel);
+            }
+        }
         let mut rest: Vec<_> = arm
             .bones
             .iter()
@@ -122,7 +143,13 @@ impl Segments {
             if b.segments > 1 {
                 let n = (b.segments as usize).min(32);
                 ranges.push((rest.len(), n));
-                rest.extend(spline(arm, &rest, i, n)?);
+                let bone = data.file().get(b.old).context("missing B-Bone data")?;
+                let mut settings =
+                    handles::Handles::read(bone, channels.get(b.name.as_str()).copied(), &b.name)?;
+                let rings = spline(arm, &rest, i, n, settings.rest)?;
+                settings.bind(&rings)?;
+                handles.insert(i, settings);
+                rest.extend(rings);
             } else {
                 ranges.push((i, 0))
             }
@@ -130,6 +157,7 @@ impl Segments {
         let inverse = rest.iter().map(|m| m.inverse()).collect();
         Ok(Self {
             ranges,
+            handles,
             rest,
             inverse,
         })
@@ -157,8 +185,12 @@ impl Segments {
                     out.push((i, w));
                     continue;
                 }
-                let y = self.inverse[i as usize].transform_point3(co).y;
-                let index = (y / arm.bones[i as usize].length).clamp(0., 1.) * n as f32;
+                let index = if let Some(mapping) = &self.handles[&(i as usize)].mapping {
+                    mapping.index(co)
+                } else {
+                    let y = self.inverse[i as usize].transform_point3(co).y;
+                    (y / arm.bones[i as usize].length).clamp(0., 1.) * n as f32
+                };
                 let lower = (index as usize).min(n - 1);
                 let frac = index - lower as f32;
                 out.push(((start + lower) as u32, w * (1. - frac)));
@@ -167,7 +199,12 @@ impl Segments {
             *entries = out;
         }
     }
-    pub fn matrices(&self, arm: &Armature, bones: &[Mat4]) -> Result<Vec<Mat4>> {
+    pub fn matrices(
+        &self,
+        arm: &Armature,
+        bones: &[Mat4],
+        values: &crate::action::Values,
+    ) -> Result<Vec<Mat4>> {
         let mut palette = Vec::with_capacity(self.rest.len());
         palette.extend(
             bones
@@ -180,7 +217,7 @@ impl Segments {
                 if n == 0 {
                     continue;
                 }
-                let segments = spline(arm, bones, i, n)?;
+                let segments = spline(arm, bones, i, n, self.handles[&i].sample(values))?;
                 palette.extend(
                     segments
                         .iter()

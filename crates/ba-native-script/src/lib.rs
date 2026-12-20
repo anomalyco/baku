@@ -18,6 +18,7 @@ mod primitives;
 mod ramp;
 mod settings;
 mod shader;
+mod snapshot;
 mod studio;
 mod text;
 mod topology;
@@ -195,6 +196,14 @@ fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     Ok(file)
 }
 
+fn document_bytes(doc: &Document) -> Result<Vec<u8>> {
+    postcard::to_extend(
+        &(doc, serde_json::to_string(&doc.studio)?),
+        b"BANS3".to_vec(),
+    )
+    .map_err(|e| anyhow::anyhow!("native document: {e}"))
+}
+
 /// Execute one command under the named native document's exclusive writer
 /// lock. `directory` is a private runtime directory selected by the host.
 /// The authoring sidecar preserves names and Euler angles across invocations;
@@ -219,24 +228,19 @@ pub fn execute_staged(
         .open(directory.join("writer.lock"))?;
     lock.lock()?;
     let path = directory.join("scene.bin");
-    let doc = match fs::read(&path) {
-        Ok(bytes) => {
-            if let Some(data) = bytes.strip_prefix(b"BANS3") {
-                let (mut doc, studio): (Document, &str) = postcard::from_bytes(data)
-                    .map_err(|e| anyhow::anyhow!("native document: {e}"))?;
-                doc.studio = serde_json::from_str(studio)?;
-                doc
-            } else {
-                postcard::from_bytes(
-                    bytes
-                        .strip_prefix(b"BANS2")
-                        .context("unknown native document version")?,
-                )
-                .map_err(|e| anyhow::anyhow!("native document: {e}"))?
-            }
+    let head = snapshot::read(&path)?;
+    if command == "session.open" {
+        return snapshot::open(&path, head, params);
+    }
+    let doc = match head {
+        snapshot::Head::Editable(doc) => *doc,
+        snapshot::Head::Pinned { revision, .. } if command == "session.reset" => Document {
+            revision,
+            ..Default::default()
+        },
+        snapshot::Head::Pinned { revision, input } => {
+            return snapshot::execute(input, revision, output_root.as_deref(), command, params);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Document::default(),
-        Err(e) => return Err(e.into()),
     };
     let mut draft = Draft {
         output_root,
@@ -284,11 +288,7 @@ pub fn execute_staged(
         files.push((stage(&dest, &bytes)?, dest, overwrite));
     }
     if draft.dirty {
-        let bytes = postcard::to_extend(
-            &(&draft.doc, serde_json::to_string(&draft.doc.studio)?),
-            b"BANS3".to_vec(),
-        )
-        .map_err(|e| anyhow::anyhow!("native document: {e}"))?;
+        let bytes = document_bytes(&draft.doc)?;
         files.push((stage(&path, &bytes)?, path, true));
     }
     for (file, dest, overwrite) in files {

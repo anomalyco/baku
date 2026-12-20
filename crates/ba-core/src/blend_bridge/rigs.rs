@@ -35,6 +35,25 @@ fn libraries<'a>(file: &'a Blend<'_>, dir: &Path) -> Option<(LinkedGraph, Vec<Bl
     let root = dir.canonicalize().ok()?;
     let mut sources = HashMap::new();
     let mut remaining = LIMIT;
+    // Packed libraries do not reach the provider callback. Seed their exact
+    // bytes under the key the resolver will use for the loaded file.
+    for library in file.libraries() {
+        let Some(bytes) = library.packed_bytes(file) else {
+            continue;
+        };
+        let resolved = ba_blend::linked::resolve_library_path(Some("root.blend"), &library.path);
+        let key = if resolved.is_empty() {
+            format!("packed:0:{}", library.old)
+        } else {
+            resolved
+        };
+        if sources.len() >= 8 {
+            return None;
+        }
+        let parsed = Blend::parse_with_limit(bytes, remaining).ok()?;
+        remaining = remaining.checked_sub(bytes.len().max(parsed.as_bytes().len()))?;
+        sources.insert(key, bytes.to_vec());
+    }
     let options = ResolveOptions {
         root_path: Some("root.blend".into()),
         max_depth: 4,

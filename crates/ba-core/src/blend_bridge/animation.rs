@@ -5,6 +5,33 @@ use ba_blend::{Blend, Value, scene::Object};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 
+// Store only animated influences, not the full sampled action for each object.
+pub(super) type Influences = HashMap<u64, HashMap<String, f32>>;
+
+fn constraint_influence_name(path: &str) -> Option<String> {
+    let mut input = path.strip_prefix("constraints[\"")?;
+    let mut name = String::new();
+    loop {
+        let mut chars = input.char_indices();
+        let (at, ch) = chars.next()?;
+        match ch {
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                name.push(escaped);
+                input = &input[at + 1 + escaped.len_utf8()..];
+            }
+            '"' => {
+                let after = input[at + 1..].strip_prefix("].")?;
+                return (after == "influence").then_some(name);
+            }
+            _ => {
+                name.push(ch);
+                input = &input[at + ch.len_utf8()..];
+            }
+        }
+    }
+}
+
 fn local(raw: Value<'_>, o: &Object, values: &action::Values) -> Option<Mat4> {
     let [w, x, y, z] = o.quat;
     let mut t = Transform {
@@ -49,7 +76,8 @@ fn local(raw: Value<'_>, o: &Object, values: &action::Values) -> Option<Mat4> {
     })
 }
 
-pub(super) fn sample(file: &Blend<'_>, objects: &mut [Object], frame: f32) {
+pub(super) fn sample(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> Influences {
+    let mut influences = Influences::new();
     let mut actions = None;
     let mut animated = HashMap::new();
     for o in objects.iter() {
@@ -61,15 +89,26 @@ pub(super) fn sample(file: &Blend<'_>, objects: &mut [Object], frame: f32) {
             continue;
         }
         let actions: &Vec<_> = actions.get_or_insert_with(|| file.actions().collect());
-        if let Ok(values) = action::evaluate(&data, actions, frame, &action::Values::new())
-            && let Some(m) = local(raw, o, &values)
+        let Ok(values) = action::evaluate(&data, actions, frame, &action::Values::new()) else {
+            continue;
+        };
+        if raw.ptr("constraints.first") != 0 {
+            for ((path, index), &value) in &values {
+                if matches!(*index, 0 | -1)
+                    && let Some(name) = constraint_influence_name(path)
+                {
+                    influences.entry(o.old).or_default().insert(name, value);
+                }
+            }
+        }
+        if let Some(m) = local(raw, o, &values)
             && m.is_finite()
         {
             animated.insert(o.old, m);
         }
     }
     if animated.is_empty() {
-        return;
+        return influences;
     }
     // Walk parent before child, skipping cycles. Descendants without an
     // action inherit just the parent's change of world space.
@@ -99,5 +138,31 @@ pub(super) fn sample(file: &Blend<'_>, objects: &mut [Object], frame: f32) {
                 (pose != old && old.determinant().abs() > 1e-20).then(|| pose * old.inverse());
             stack.extend(indices.into_iter().map(|i| (i, pose, change)));
         }
+    }
+    influences
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constraint_influence_paths_unescape_quoted_names() {
+        assert_eq!(
+            constraint_influence_name("constraints[\"ChildOf_A\"].influence"),
+            Some("ChildOf_A".into())
+        );
+        assert_eq!(
+            constraint_influence_name("constraints[\"A\\\"B\"].influence"),
+            Some("A\"B".into())
+        );
+        assert_eq!(
+            constraint_influence_name("constraints[\"A\"].owner_space"),
+            None
+        );
+        assert_eq!(
+            constraint_influence_name("pose.bones[\"Bone\"].location"),
+            None
+        );
     }
 }

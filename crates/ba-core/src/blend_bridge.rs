@@ -58,7 +58,13 @@ impl BlendSidecar {
     pub fn object_id(&self, name: &str) -> Option<Id> {
         self.blend
             .objects()
-            .find(|o| o.name == name)
+            .find(|o| {
+                o.name == name
+                    && self
+                        .original
+                        .entity(key(self.namespace, b"OB", o.old))
+                        .is_some()
+            })
             .map(|o| key(self.namespace, b"OB", o.old))
     }
     pub fn material_id(&self, name: &str) -> Option<Id> {
@@ -202,7 +208,12 @@ fn light(entity: Id, l: &Light, pose: Mat4) -> graph::Light {
             LightType::Area => 4,
             _ => 1,
         },
-        flags: 0,
+        // Bit zero selects the alternative emitter shape for the light kind.
+        flags: u32::from(match l.ty {
+            LightType::Area => matches!(l.area_shape_id, 4 | 5),
+            LightType::Point | LightType::Spot => l.mode & (1 << 21) != 0,
+            _ => false,
+        }),
         rgb: l.rgb,
         energy: camera_light::power(l, pose),
         size_x: l.area_size_x,
@@ -259,6 +270,68 @@ fn background(
     surface::world(world, scene)
 }
 
+// File-level OB blocks include other scenes, library helpers, and unlinked
+// datablocks. Traverse membership, not view-layer visibility: a hidden
+// Boolean operand still belongs to the scene. Older files use Scene.base.
+fn members(scene: ba_blend::Value<'_>) -> Option<HashSet<u64>> {
+    let mut out = HashSet::new();
+    if scene.field("master_collection").is_none() {
+        scene.field("base")?;
+        for base in scene.list("base") {
+            out.insert(base.ptr("object"));
+        }
+    } else {
+        let mut pending = vec![scene.follow("master_collection")?];
+        let mut visited = HashSet::new();
+        let mut budget = scene.file().blocks().len();
+        while let Some(collection) = pending.pop() {
+            if !visited.insert(collection.old()) {
+                continue;
+            }
+            if collection.ty() != "Collection" {
+                // A library placeholder is not an empty collection.
+                return None;
+            }
+            for link in collection.list("gobject") {
+                budget = budget.checked_sub(1)?;
+                out.insert(link.ptr("ob"));
+            }
+            for child in collection.list("children") {
+                budget = budget.checked_sub(1)?;
+                pending.push(child.follow("collection")?);
+            }
+        }
+    }
+    (!out.contains(&0)).then_some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn off_scene_light_is_preserved_only_in_source() -> Result<()> {
+    let bytes = writer::Scene::default().encode(Compression::Raw)?;
+    let mut file = Blend::parse(&bytes)?;
+    let master = file
+        .ids("SC")
+        .next()
+        .unwrap()
+        .follow("master_collection")
+        .unwrap();
+    let first = master.list("gobject").next().unwrap();
+    let (collection, tail, link, next) = (
+        master.old(),
+        master.field("gobject.last").unwrap().offset(),
+        first.old(),
+        first.field("next").unwrap().offset(),
+    );
+    file.data_mut(collection)?[tail..tail + 8].copy_from_slice(&link.to_le_bytes());
+    file.data_mut(link)?[next..next + 8].fill(0);
+    let scene = lower(&file, [1; 16], [2; 16], Path::new("."))?;
+    assert_eq!(scene.cameras.len(), 1);
+    assert!(scene.lights.is_empty());
+    assert_eq!(file.lights().count(), 1);
+    Ok(())
+}
+
 fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Result<Scene> {
     let key = |domain: &[u8], address| key(namespace, domain, address);
     let mut scene = Scene {
@@ -267,7 +340,13 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         ..Scene::default()
     };
     scene.color.view = scene.resources.string("AgX")?;
-    let source = blend.ids("SC").next();
+    let source = blend
+        .ids("GLOB")
+        .next()
+        .and_then(|v| v.follow("curscene"))
+        .filter(|v| v.ty() == "Scene")
+        .or_else(|| blend.ids("SC").next());
+    let membership = source.and_then(members);
     let mut active = 0;
     let mut world = 0;
     if let Some(sc) = source {
@@ -291,12 +370,16 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
     if let Some(w) = blend.worlds().find(|w| w.old == world || source.is_none()) {
         background(blend, &w, &mut scene, dir)?;
     }
+    let mut objects: Vec<_> = blend.objects().collect();
+    scene.subframe = source.map_or(0., |sc| sc.float("r.subframe"));
+    let frame = scene.frame as f32 + scene.subframe;
+    let influences = animation::sample(blend, &mut objects, frame);
     let mut axes = HashMap::new();
     for m in blend.materials() {
         let mut graph = surface::lower(blend, &m, &mut scene, dir)
             .with_context(|| format!("material {}", m.name))?;
         let id = key(b"MA", m.old);
-        if let Some(axis) = generated::lower(&m, &mut graph, &mut scene)? {
+        if let Some(axis) = generated::lower(&m, &mut graph, &mut scene, &objects)? {
             axes.insert(id, axis);
         }
         scene.materials.insert(id, graph);
@@ -307,10 +390,6 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
     let cameras: HashMap<_, _> = blend.cameras().map(|c| (c.old, c)).collect();
     let lights: HashMap<_, _> = blend.lights().map(|l| (l.old, l)).collect();
     let mut camera_objects = Vec::new();
-    let mut objects: Vec<_> = blend.objects().collect();
-    scene.subframe = source.map_or(0., |sc| sc.float("r.subframe"));
-    let frame = scene.frame as f32 + scene.subframe;
-    animation::sample(blend, &mut objects, frame);
     let rigs::Sample {
         mut skins,
         poses,
@@ -318,6 +397,9 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
     } = rigs::evaluate(blend, dir, &objects, frame);
     let mut evaluated = HashMap::new();
     for o in &objects {
+        if membership.as_ref().is_some_and(|ids| !ids.contains(&o.old)) {
+            continue;
+        }
         let id = key(b"OB", o.old);
         let mut entity = Entity::new(id);
         if !o.name.is_empty() {
@@ -414,7 +496,9 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         }
         scene.entities.insert(id, entity);
     }
-    constraints::apply(blend, &mut scene, &poses, |old| key(b"OB", old));
+    constraints::apply(blend, &mut scene, &poses, &influences, |old| {
+        key(b"OB", old)
+    });
     for (id, c) in camera_objects {
         let focus = c
             .focus_object
@@ -597,7 +681,10 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
     let mut meshes = BTreeMap::new();
     for o in sidecar.blend.objects() {
         let id = key(b"OB", o.old);
-        let old = original.entity(id).context("unknown original object")?;
+        let Some(old) = original.entity(id) else {
+            // Off-scene objects have no editable entity in this snapshot.
+            continue;
+        };
         let entity = s.entity(id).context("deleted object: use a fresh export")?;
         ensure!(
             (old.geometry == [0; 16]) == (entity.geometry == [0; 16])
@@ -631,6 +718,10 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
                 o.name
             );
             let mut local = matrix(entity.transform);
+            ensure!(
+                o.parent_old == 0 || parent_pose(s).is_some(),
+                "cannot reconstruct an off-scene parent transform"
+            );
             if let Some(pose) = parent_pose(s) {
                 let inv = blend.get(o.old).unwrap().floats::<16>("parentinv");
                 let inverse = if inv == [0.; 16] {
@@ -679,6 +770,9 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
     }
     for o in blend.objects() {
         let id = key(b"OB", o.old);
+        if original.entity(id).is_none() {
+            continue;
+        }
         let expected = s.entity(id).unwrap().transform;
         let parent = key(b"OB", o.parent_old);
         if expected == original.entity(id).unwrap().transform

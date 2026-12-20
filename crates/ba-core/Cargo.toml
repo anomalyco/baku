@@ -18,6 +18,7 @@ blake3.workspace = true
 getrandom.workspace = true
 glam = "0.30"
 memmap2 = "0.9"
+manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 serde.workspace = true
 serde_json.workspace = true
 subtle = "2.6"
@@ -59,4 +60,9 @@ required-features = ["standalone-mbt"]
 [[test]]
 name = "pbt_parity_eval_render"
 path = "../../tear/tests/pbt_parity_eval_render.rs"
+required-features = ["standalone-mbt"]
+
+[[test]]
+name = "pbt_parity_track4"
+path = "../../tear/tests/pbt_parity_track4.rs"
 required-features = ["standalone-mbt"]

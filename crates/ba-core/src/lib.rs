@@ -6,6 +6,7 @@ pub mod broker;
 pub mod compiler;
 pub mod cycles_live;
 pub mod geonodes_bridge;
+pub mod glb;
 pub mod ipc;
 pub mod lightmap;
 pub mod lint;

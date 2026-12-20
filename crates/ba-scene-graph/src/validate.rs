@@ -314,7 +314,8 @@ impl<'a> Walk<'_, 'a> {
             require(
                 parents.contains_key(&l.entity)
                     && (1..=4).contains(&l.kind)
-                    && l.flags == 0
+                    // Alternate emitter shape: disk/ellipse (area), soft falloff (point/spot).
+                    && (l.flags == 0 || (l.flags == 1 && l.kind != 2))
                     && l.energy >= 0.
                     && l.size_x >= 0.
                     && l.size_y >= 0.

@@ -1,16 +1,24 @@
 //! Saved-frame world constraints for mesh leaves. Applying a partial stack,
 //! reusing an unevaluated constrained target, or moving a parent without
 //! recomputing its children would give a different space to later operations.
+use super::animation;
 use super::rigs::Pose;
 use super::{Id, Scene, matrix};
+use ba_blend::pose::Constraint;
 use ba_blend::{Blend, Value};
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{Mat4, Vec3};
 use std::collections::{HashMap, HashSet};
+
+const KIND_DIST_LIMIT: i32 = 14;
+const CONSTRAINT_DISABLE: i32 = 1 << 2;
+const CONSTRAINT_OFF: i32 = 1 << 9;
+const LIMITDIST_USESOFT: i32 = 1 << 0;
 
 pub(super) fn apply(
     blend: &Blend<'_>,
     scene: &mut Scene,
     rigs: &HashMap<u64, Pose>,
+    sampled: &animation::Influences,
     id: impl Fn(u64) -> Id,
 ) {
     let mut parents = HashSet::new();
@@ -33,22 +41,12 @@ pub(super) fn apply(
             owners.push(object);
         }
     }
+    let empty = HashMap::new();
     for object in owners {
         if parents.contains(&object.old()) {
             continue;
         }
         let key = id(object.old());
-        let target = |data: Value<'_>| {
-            let addr = data.ptr("tar");
-            let obj = blend.get(addr)?;
-            if !data.string("subtarget").is_empty()
-                || obj.ptr("constraints.first") != 0
-                || obj.ptr("parent") != 0
-            {
-                return None;
-            }
-            Some(matrix(scene.entities.get(&id(addr))?.transform))
-        };
         let initial = matrix(scene.entities[&key].transform);
         let parent = object.ptr("parent");
         let initial = if parent == 0 {
@@ -69,7 +67,31 @@ pub(super) fn apply(
             }
             bone_parented_initial(rig.world, *bone, *length, authored.inverse(), initial)
         };
-        if let Some(pose) = evaluate(object, initial, target)
+        let Ok(constraints) = ba_blend::pose::constraints(object) else {
+            continue;
+        };
+        let raw: Vec<_> = object.list("constraints").collect();
+        if raw.len() != constraints.len() {
+            continue;
+        }
+        let influences = sampled.get(&object.old()).unwrap_or(&empty);
+        let resolve = |c: &Constraint, raw: Value<'_>| {
+            if c.kind == KIND_DIST_LIMIT {
+                let data = raw.follow("data")?;
+                resolve_target(
+                    blend,
+                    scene,
+                    rigs,
+                    &id,
+                    data.ptr("tar"),
+                    data.string("subtarget"),
+                    c.head_tail,
+                )
+            } else {
+                resolve_target(blend, scene, rigs, &id, c.target, &c.subtarget, c.head_tail)
+            }
+        };
+        if let Some(pose) = evaluate(&constraints, &raw, influences, initial, resolve)
             && pose.is_finite()
             && pose.determinant() != 0.
         {
@@ -94,8 +116,179 @@ fn bone_parented_initial(
         * initial
 }
 
+/// Resolve a constraint target to world space. `None` fails closed when a
+/// referenced object or bone cannot be evaluated in its authored space.
+fn resolve_target(
+    blend: &Blend<'_>,
+    scene: &Scene,
+    rigs: &HashMap<u64, Pose>,
+    id: &impl Fn(u64) -> Id,
+    target: u64,
+    subtarget: &str,
+    head_tail: f32,
+) -> Option<Option<Mat4>> {
+    if target == 0 {
+        return Some(None);
+    }
+    if !subtarget.is_empty() {
+        let rig = rigs.get(&target)?;
+        let (bone, length) = rig.bones.get(subtarget)?;
+        let mut local = *bone;
+        if head_tail != 0. {
+            local *= Mat4::from_translation(Vec3::new(0., *length * head_tail, 0.));
+        }
+        return Some(Some(rig.world * local));
+    }
+    let object = blend.get(target)?;
+    if object.ptr("constraints.first") != 0 || object.ptr("parent") != 0 {
+        return None;
+    }
+    Some(Some(matrix(scene.entities.get(&id(target))?.transform)))
+}
+
+fn evaluate(
+    constraints: &[Constraint],
+    raw: &[Value<'_>],
+    influences: &HashMap<String, f32>,
+    mut pose: Mat4,
+    resolve: impl Fn(&Constraint, Value<'_>) -> Option<Option<Mat4>>,
+) -> Option<Mat4> {
+    for (mut c, raw) in constraints.iter().cloned().zip(raw.iter().copied()) {
+        if let Some(&influence) = influences.get(&c.name) {
+            if !influence.is_finite() || !(0.0..=1.0).contains(&influence) {
+                return None;
+            }
+            c.influence = influence;
+        }
+        if c.flags & (CONSTRAINT_DISABLE | CONSTRAINT_OFF) != 0 || c.influence <= 0.0 {
+            continue;
+        }
+        if !c.influence.is_finite() || c.influence > 1.0 {
+            return None;
+        }
+        // The saved-frame bridge works in world space; a partial space stack
+        // would need the parent and pose spaces around every constraint.
+        if c.owner_space != 0 || c.target_space != 0 {
+            return None;
+        }
+        if c.kind == KIND_DIST_LIMIT {
+            let target = resolve(&c, raw)?;
+            pose = distance_limit(&c, &raw, pose, target)?;
+        } else {
+            let target = resolve(&c, raw)?;
+            pose = ba_anim::constraints::apply(&c, pose, target).ok()?;
+        }
+        if !pose.is_finite() {
+            return None;
+        }
+    }
+    Some(pose)
+}
+
+fn distance_limit(
+    c: &Constraint,
+    raw: &Value<'_>,
+    pose: Mat4,
+    target: Option<Mat4>,
+) -> Option<Mat4> {
+    let data = raw.follow("data")?;
+    apply_distance_limit(
+        pose,
+        target,
+        data.int("flag"),
+        data.int("mode"),
+        data.float("dist"),
+        data.float("soft"),
+        c.influence,
+    )
+}
+
+fn apply_distance_limit(
+    pose: Mat4,
+    target: Option<Mat4>,
+    flags: i64,
+    mode: i64,
+    distance: f32,
+    soft: f32,
+    influence: f32,
+) -> Option<Mat4> {
+    if !(0..=2).contains(&mode)
+        || !distance.is_finite()
+        || distance < 0.0
+        || !soft.is_finite()
+        || soft < 0.0
+        || !influence.is_finite()
+        || !(0.0..=1.0).contains(&influence)
+    {
+        return None;
+    }
+    let Some(target) = target else {
+        return Some(pose);
+    };
+    let center = target.w_axis.truncate();
+    let offset = pose.w_axis.truncate() - center;
+    let dist = offset.length();
+    if distance == 0.0 {
+        return Some(pose);
+    }
+    let mut sfac = 1.0f32;
+    let mut clamp = false;
+    match mode {
+        0 => {
+            if dist >= distance {
+                clamp = true;
+                if dist != 0.0 {
+                    sfac = distance / dist;
+                }
+            } else if soft > 0.0
+                && flags & i64::from(LIMITDIST_USESOFT) != 0
+                && dist >= distance - soft
+            {
+                sfac = soft * (1.0 - (-(dist - distance) / soft).exp()) + distance;
+                if dist != 0.0 {
+                    sfac /= dist;
+                }
+                clamp = true;
+            }
+        }
+        1 => {
+            if dist <= distance {
+                clamp = true;
+                if dist != 0.0 {
+                    sfac = distance / dist;
+                }
+            }
+        }
+        _ => {
+            if dist != distance {
+                clamp = true;
+                if dist != 0.0 {
+                    sfac = distance / dist;
+                }
+            }
+        }
+    }
+    let mut solved = pose;
+    if clamp {
+        let location = center + offset * sfac;
+        solved.w_axis = location.extend(pose.w_axis.w);
+    }
+    if influence < 1.0 {
+        let location = pose
+            .w_axis
+            .truncate()
+            .lerp(solved.w_axis.truncate(), influence);
+        let mut blended = pose;
+        blended.w_axis = location.extend(pose.w_axis.w);
+        Some(blended)
+    } else {
+        Some(solved)
+    }
+}
+
+#[cfg(test)]
 fn damped_track(pose: Mat4, target: Mat4, track_axis: i32) -> Option<Mat4> {
-    let constraint = ba_blend::pose::Constraint {
+    let constraint = Constraint {
         kind: ba_blend::pose::DAMPED_TRACK,
         track_axis,
         ..Default::default()
@@ -103,85 +296,10 @@ fn damped_track(pose: Mat4, target: Mat4, track_axis: i32) -> Option<Mat4> {
     ba_anim::constraints::apply(&constraint, pose, Some(target)).ok()
 }
 
-fn evaluate(
-    object: Value<'_>,
-    mut pose: Mat4,
-    target: impl Fn(Value<'_>) -> Option<Mat4>,
-) -> Option<Mat4> {
-    for c in object.list("constraints") {
-        // CONSTRAINT_DISABLE | CONSTRAINT_OFF
-        if c.int("flag") & ((1 << 2) | (1 << 9)) != 0 || c.float("enforce") == 0. {
-            continue;
-        }
-        if c.float("enforce") != 1. || c.int("ownspace") != 0 || c.int("tarspace") != 0 {
-            return None;
-        }
-        let data = c.follow("data")?;
-        let flags = data.int("flag");
-        match data.ty() {
-            // All nine channels, with an already computed inverse.
-            "bChildOfConstraint" if flags == 0x1ff => {
-                let inv = Mat4::from_cols_array(&data.floats("invmat"));
-                pose = target(data)? * inv * pose;
-            }
-            "bDampTrackConstraint" => {
-                let track_axis = data.int("trackflag") as i32;
-                pose = damped_track(pose, target(data)?, track_axis)?;
-            }
-            "bDistLimitConstraint" if flags == 0 && data.int("mode") == 0 => {
-                let distance = data.float("dist");
-                if distance > 0. {
-                    let center = target(data)?.w_axis.truncate();
-                    let delta = pose.w_axis.truncate() - center;
-                    pose.w_axis = (center + delta.clamp_length_max(distance)).extend(1.);
-                }
-            }
-            "bRotLimitConstraint" if data.int("euler_order") == 1 && flags & !7 == 0 => {
-                let min = Vec3::new(data.float("xmin"), data.float("ymin"), data.float("zmin"));
-                let max = Vec3::new(data.float("xmax"), data.float("ymax"), data.float("zmax"));
-                pose = limit_xyz(pose, flags, min, max)?;
-            }
-            _ => return None,
-        }
-    }
-    Some(pose)
-}
-
-fn limit_xyz(pose: Mat4, flags: i64, min: Vec3, max: Vec3) -> Option<Mat4> {
-    use std::f32::consts::FRAC_PI_2;
-    if pose.determinant() <= 0. {
-        return None;
-    }
-    let (scale, rot, loc) = pose.to_scale_rotation_translation();
-    if !Mat4::from_scale_rotation_translation(scale, rot, loc).abs_diff_eq(pose, 1e-5) {
-        return None;
-    }
-    // Blender's XYZ order is extrinsic. Restrict to the principal octant
-    // where decomposition and clamping don't cross an Euler wrap.
-    let (z, y, x) = rot.to_euler(EulerRot::ZYX);
-    let mut angles = [x, y, z];
-    for i in 0..3 {
-        if angles[i].abs() >= FRAC_PI_2 {
-            return None;
-        }
-        if flags & (1 << i) != 0 {
-            if !(min[i] >= -FRAC_PI_2 && min[i] <= max[i] && max[i] <= FRAC_PI_2) {
-                return None;
-            }
-            angles[i] = angles[i].clamp(min[i], max[i]);
-        }
-    }
-    let [x, y, z] = angles;
-    Some(Mat4::from_scale_rotation_translation(
-        scale,
-        Quat::from_euler(EulerRot::ZYX, z, y, x),
-        loc,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::{Quat, Vec3};
 
     fn mat(rows: [[f32; 4]; 4]) -> Mat4 {
         Mat4::from_cols_array_2d(&std::array::from_fn(|c| {
@@ -205,10 +323,46 @@ mod tests {
             let translate = Mat4::from_translation(Vec3::new(scalar(), scalar(), scalar()));
             let pose = translate * rotation(xyz) * scale;
             let expected = translate * rotation(xyz.map(|a| a.clamp(-0.45, 0.45))) * scale;
-            let actual = limit_xyz(pose, 7, Vec3::splat(-0.45), Vec3::splat(0.45)).unwrap();
+            let constraint = Constraint {
+                kind: ba_blend::pose::LIMIT_ROTATION,
+                data_flags: 7,
+                euler_order: 1,
+                min: [-0.45; 3],
+                max: [0.45; 3],
+                ..Default::default()
+            };
+            let actual = ba_anim::constraints::apply(&constraint, pose, None).unwrap();
             assert!(actual.abs_diff_eq(expected, 3e-6));
         }
-        assert!(limit_xyz(Mat4::from_rotation_y(2.), 7, Vec3::ZERO, Vec3::ONE).is_none());
+    }
+
+    #[test]
+    fn child_of_influence_blends_from_previous_transform() {
+        let pose = Mat4::from_translation(Vec3::new(1., 2., 3.));
+        let target = Mat4::from_translation(Vec3::new(5., 0., 0.));
+        let constraint = Constraint {
+            kind: ba_blend::pose::CHILD_OF,
+            data_flags: 0x1ff,
+            inverse: Mat4::from_translation(Vec3::new(-1., 0., 0.)).to_cols_array_2d(),
+            influence: 0.5,
+            ..Default::default()
+        };
+        let actual = ba_anim::constraints::apply(&constraint, pose, Some(target)).unwrap();
+        assert!(actual.w_axis.truncate().distance(Vec3::new(3., 2., 3.)) < 1e-5);
+    }
+
+    #[test]
+    fn distance_limit_modes_and_influence_match_blender() {
+        let center = Mat4::from_translation(Vec3::new(2., 3., 4.));
+        let pose = Mat4::from_translation(Vec3::new(5., 3., 4.));
+        let inside = apply_distance_limit(pose, Some(center), 0, 0, 1.0, 0.0, 1.0).unwrap();
+        assert!(inside.w_axis.truncate().distance(Vec3::new(3., 3., 4.)) < 1e-5);
+        let half = apply_distance_limit(pose, Some(center), 0, 0, 1.0, 0.0, 0.5).unwrap();
+        assert!(half.w_axis.truncate().distance(Vec3::new(4., 3., 4.)) < 1e-5);
+        let outside = apply_distance_limit(pose, Some(center), 0, 1, 5.0, 0.0, 1.0).unwrap();
+        assert!(outside.w_axis.truncate().distance(Vec3::new(7., 3., 4.)) < 1e-5);
+        let inside_kept = apply_distance_limit(pose, Some(center), 0, 0, 5.0, 0.0, 1.0).unwrap();
+        assert_eq!(inside_kept, pose);
     }
 
     #[test]

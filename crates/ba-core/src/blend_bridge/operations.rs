@@ -222,9 +222,15 @@ fn vector_math(n: &Node) -> Option<Definition> {
 
 fn map_range(file: &Blend<'_>, n: &Node) -> Option<Definition> {
     let storage = file.get(n.old).and_then(|value| value.follow("storage"));
-    let integer = |name: &str| storage.map_or(0, |value| value.int(name));
-    let range = range_type(integer("interpolation_type"))?;
-    if integer("data_type") == CD_PROP_FLOAT3 {
+    let field = |name: &str, default: i64| match storage {
+        Some(value) => value.field(name).map_or(default, |field| field.int("")),
+        None => default,
+    };
+    let range = range_type(field("interpolation_type", 0))?;
+    // NodeMapRange::init defaults clamp to true; Cycles defaults its socket to
+    // false, so supply the Blender default when storage is absent.
+    let clamp = field("clamp", 1) != 0;
+    if field("data_type", 0) == CD_PROP_FLOAT3 {
         Some(
             Definition::new("vector_map_range")
                 .at(6, "vector")
@@ -234,7 +240,7 @@ fn map_range(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                 .at(10, "to_max")
                 .at(11, "steps")
                 .param("range_type", Value::Enum(range.to_owned()))
-                .param("use_clamp", Value::Bool(integer("clamp") != 0))
+                .param("use_clamp", Value::Bool(clamp))
                 .output_at(1, "vector"),
         )
     } else {
@@ -247,7 +253,7 @@ fn map_range(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                 .at(4, "to_max")
                 .at(5, "steps")
                 .param("range_type", Value::Enum(range.to_owned()))
-                .param("clamp", Value::Bool(integer("clamp") != 0))
+                .param("clamp", Value::Bool(clamp))
                 .output_at(0, "result"),
         )
     }
@@ -281,8 +287,16 @@ fn separate_color(file: &Blend<'_>, n: &Node) -> Option<Definition> {
     )
 }
 
+fn canonical_idname(idname: &str) -> &str {
+    match idname {
+        "ShaderNodeCombineRGB" => "ShaderNodeCombineColor",
+        "ShaderNodeSeparateRGB" => "ShaderNodeSeparateColor",
+        other => other,
+    }
+}
+
 pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
-    match n.idname.as_str() {
+    match canonical_idname(n.idname.as_str()) {
         "ShaderNodeMix" | "ShaderNodeMixRGB" => mix(n),
         "ShaderNodeMath" => math(n),
         "ShaderNodeVectorMath" => vector_math(n),
@@ -319,6 +333,44 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
         ),
         "ShaderNodeCombineColor" => combine_color(file, n),
         "ShaderNodeSeparateColor" => separate_color(file, n),
+        "ShaderNodeGamma" => Some(
+            Definition::new("gamma")
+                .at(0, "color")
+                .at(1, "gamma")
+                .output_at(0, "color"),
+        ),
+        // Invert is mix(color, white, fac) with the legacy difference blend.
+        "ShaderNodeInvert" => Some(
+            Definition::new("mix")
+                .at(0, "fac")
+                .at(1, "color1")
+                .param("color2", Value::F3([1.; 3]))
+                .param("mix_type", Value::Enum("difference".into()))
+                .param("use_clamp", Value::Bool(false))
+                .output_at(0, "color"),
+        ),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_rgb_and_color_nodes_share_definitions() {
+        assert_eq!(
+            canonical_idname("ShaderNodeCombineRGB"),
+            "ShaderNodeCombineColor"
+        );
+        assert_eq!(
+            canonical_idname("ShaderNodeSeparateRGB"),
+            "ShaderNodeSeparateColor"
+        );
+        assert_eq!(canonical_idname("ShaderNodeGamma"), "ShaderNodeGamma");
+        assert_eq!(range_type(0), Some("linear"));
+        assert_eq!(range_type(3), Some("smootherstep"));
+        assert_eq!(color_type(0), Some("rgb"));
+        assert_eq!(blend_type(6), Some("difference"));
     }
 }
