@@ -39,6 +39,11 @@ inline std::vector<std::string> channel_names(AovKind kind, const std::string &n
   return {};
 }
 
+inline float plate_transmittance(float alpha)
+{
+  return std::isfinite(alpha) ? std::clamp(1.0f - alpha, 0.0f, 1.0f) : 0.0f;
+}
+
 // Cycles returns 1e10 for sky. Even FLOAT plates are often read as HALF.
 inline float plate_depth(float value, float background)
 {

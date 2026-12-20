@@ -204,7 +204,7 @@ void AovDriver::write_render_tile(const Tile &tile)
         [[fallthrough]];
       case AovKind::Transmittance:
         for (size_t i = 0; i < pixel_count_; ++i) {
-          output.pixels[i] = bound(1.0f - combined_[i * 4 + 3], 0.0f, 1.0f);
+          output.pixels[i] = plate_transmittance(combined_[i * 4 + 3]);
         }
         break;
       case AovKind::Normal: {

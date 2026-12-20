@@ -26,6 +26,37 @@ namespace ba
 {
 using namespace ccl;
 #ifdef WITH_OPENVDB
+namespace
+{
+// BKE_volume_min_max merges the padded leaf bounds of all grids, not
+// just active density voxels. Transform the entire box for rotated grids.
+template<typename Grids> void add_generated_transform(Scene &scene, Volume &volume, const Grids &grids)
+{
+  if (!volume.need_attribute(&scene, ATTR_STD_GENERATED_TRANSFORM))
+    return;
+  BoundBox box;
+  for (const auto &grid : grids) {
+    openvdb::CoordBBox bounds;
+    if (!grid || !grid->baseTree().evalLeafBoundingBox(bounds))
+      continue;
+    require(grid->transform().isLinear(), "nonlinear VDB transform");
+    openvdb::BBoxd index(bounds.min().asVec3d(), bounds.max().asVec3d());
+    index.expand(0.5);
+    const auto world = grid->transform().indexToWorld(index);
+    for (const auto &p : {world.min(), world.max()}) {
+      for (int axis = 0; axis < 3; ++axis)
+        require(std::isfinite(p[axis]) && std::abs(p[axis]) <= 1e10, "invalid VDB bounds");
+      box.grow(make_float3(float(p[0]), float(p[1]), float(p[2])));
+    }
+  }
+  if (box.valid()) {
+    auto *attr = volume.attributes.add(ATTR_STD_GENERATED_TRANSFORM);
+    *attr->data_for_write<Transform>() =
+        transform_scale(safe_divide(one_float3(), box.size())) * transform_translate(-box.min);
+  }
+}
+} // namespace
+
 Geometry *sync_volume(Scene &scene, Store &store, Reader &r, uint64_t &budget, Geometry *node,
                       bool changed, Shader *&shader, uint64_t &voxels, float seconds)
 {
@@ -241,6 +272,7 @@ void load_volume_grids(Scene &scene,
     attr->data_voxel_for_write() =
         scene.image_manager->add_image(std::move(loader), ImageParams(), false);
   }
+  add_generated_transform(scene, volume, *grids);
   voxels = count;
 }
 } // namespace
@@ -283,7 +315,8 @@ VolumeDelta sync_volume_assets(Scene &scene,
     ccl::Shader *shader = shaders.at(p.shader);
     auto &entry = state.entries[name];
     auto *volume = static_cast<Volume *>(entry.geometry);
-    if (!volume || entry.asset != p.asset || entry.shader != shader) {
+    if (!volume || entry.asset != p.asset || entry.shader != shader ||
+        (volume->transform_applied && scene.params.bvh_type != BVH_TYPE_STATIC)) {
       if (!volume)
         volume = scene.create_node<Volume>();
       else

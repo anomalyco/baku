@@ -1,7 +1,13 @@
 //! Lower only the active surface DAG. Bind by the actual socket address,
 //! not the (often repeated) UI label. Preserve authoring nodes in SDNA.
+#[path = "hair_shape.rs"]
+mod hair_shape;
 #[path = "light_settings.rs"]
 mod light_settings;
+#[path = "linked_material.rs"]
+mod linked_material;
+#[path = "linked_shading.rs"]
+mod linked_shading;
 #[path = "motion_samples.rs"]
 mod motion_samples;
 #[path = "shader_attributes.rs"]
@@ -10,6 +16,8 @@ mod shader_attributes;
 mod shader_closure;
 #[path = "shader_hair.rs"]
 mod shader_hair;
+#[path = "shader_normals.rs"]
+mod shader_normals;
 #[path = "sky.rs"]
 mod sky;
 #[path = "spectral.rs"]
@@ -272,16 +280,27 @@ fn texture_definition(
     def
 }
 
+#[cfg(test)]
 fn describe(
     file: &Blend<'_>,
     n: &BlenderNode,
     scene: &mut Scene,
     dir: &Path,
 ) -> Result<Option<Definition>> {
+    describe_with_sources(file, n, scene, dir, &linked_material::Sources::default())
+}
+
+fn describe_with_sources(
+    file: &Blend<'_>,
+    n: &BlenderNode,
+    scene: &mut Scene,
+    dir: &Path,
+    libraries: &linked_material::Sources,
+) -> Result<Option<Definition>> {
     if n.idname == "ShaderNodeGeometry" {
         let mut node = n.clone();
         node.idname = "ShaderNodeNewGeometry".into();
-        return describe(file, &node, scene, dir);
+        return describe_with_sources(file, &node, scene, dir, libraries);
     }
     Ok(match n.idname.as_str() {
         "ShaderNodeTexSky" => sky::environment(file, n, scene),
@@ -342,10 +361,11 @@ fn describe(
         }
         "ShaderNodeTexImage" | "ShaderNodeTexEnvironment" => {
             let old = n.image().map_or(n.id, |i| i.image_old);
-            let Ok(hash) = super::image::texture(file, dir, old, &mut scene.assets) else {
+            let (source, base, old) = libraries.image(file, old).unwrap_or((file, dir, old));
+            let Ok(hash) = super::image::texture(source, base, old, &mut scene.assets) else {
                 return Ok(None);
             };
-            let image = file.get(old);
+            let image = source.get(old);
             let storage = file.get(n.old).and_then(|v| v.follow("storage"));
             Some(texture_definition(
                 n.idname == "ShaderNodeTexEnvironment",
@@ -609,7 +629,12 @@ fn settings(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<()> {
         light_settings::apply(file, scene);
         motion_samples::import(file, scene, dir)?;
         shader_hair::stage(file, scene);
+        hair_shape::stage(file, scene);
+        shader_normals::stage(file, scene);
+        super::camera_light::stage_camera(file, scene);
         world_view::stage(file, scene);
+        linked_material::stage(file, scene, dir)?;
+        linked_shading::stage(file, dir, scene);
     }
     Ok(())
 }
@@ -627,7 +652,11 @@ pub(super) fn graph(
     let Some(active) = output(tree, output_type) else {
         return Ok(None);
     };
-    let flat = groups::flatten(file, tree, active.old);
+    let libraries = linked_material::Sources::for_tree(file, dir, tree);
+    let (flat, group_source) = match libraries.flatten(file, tree, active.old) {
+        Some((flat, source, base)) => (Some(flat), Some((source, base))),
+        None => (groups::flatten(file, tree, active.old), None),
+    };
     let tree = flat.as_ref().map_or(tree, |f| &f.tree);
     let mut staged = Vec::new();
     let mut skies = 0;
@@ -639,7 +668,9 @@ pub(super) fn graph(
             skies += 1;
         }
         let original;
+        let mut owner = (file, dir);
         let node = if let Some(&old) = flat.as_ref().and_then(|f| f.original.get(&node.old)) {
+            owner = group_source.unwrap_or(owner);
             original = BlenderNode {
                 old,
                 ..node.clone()
@@ -649,11 +680,11 @@ pub(super) fn graph(
             node
         };
         if node.idname == "ShaderNodeUVMap"
-            && let Some(uv) = shader_attributes::named_uv(file, node)
+            && let Some(uv) = shader_attributes::named_uv(owner.0, node)
         {
             return Ok(Some(uv));
         }
-        describe(file, node, scene, dir)
+        describe_with_sources(owner.0, node, scene, owner.1, &libraries)
     };
     let sources = Sources {
         nodes: tree.nodes.iter().map(|n| (n.old, n)).collect(),
@@ -894,6 +925,15 @@ pub(super) fn lower(
     if scene.materials.is_empty() {
         settings(blend, scene, base)?;
     }
+    material_graph(blend, m, scene, base)
+}
+
+fn material_graph(
+    blend: &Blend<'_>,
+    m: &Material,
+    scene: &mut Scene,
+    base: &Path,
+) -> Result<MaterialGraph> {
     if let Some(tree) = m.node_tree()
         && let Some(mut graph) = graph(blend, tree, scene, base, "ShaderNodeOutputMaterial")?
     {
@@ -1199,3 +1239,7 @@ mod pbt_parity_track5b;
 #[cfg(all(test, feature = "standalone-mbt"))]
 #[path = "../../../../tear/tests/pbt_parity_track6b.rs"]
 mod pbt_parity_track6b;
+
+#[cfg(all(test, feature = "standalone-mbt"))]
+#[path = "../../../../tear/tests/pbt_parity_track7b.rs"]
+mod pbt_parity_track7b;

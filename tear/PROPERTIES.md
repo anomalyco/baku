@@ -1182,3 +1182,14 @@ executable with `CXX` (default `c++`, or `cl` in a Visual Studio shell).
 | P-PC-29 | Check start, centered and end shutter intervals at 3, 5 and 9 steps. Validate affine interpolation and both transform and deformation records through a snapshot rebuild; reject truncated motion. |
 | P-PC-30 | Patch display, look, exposure and gamma. Check texture color-space and alpha labels, encoded tile order, byte preservation, and duplicate tile rejection. |
 | P-PC-31 | Run eight lanes of 128 randomized C++ trials against the worker's production staging guard, including exception unwinding. Verify the three named normal channels and finite half-range depth for sky, infinities, NaNs and arbitrary floats. |
+
+### Imported Cycles materials and shading (P-PC-37–40)
+
+`cargo test --locked -p ba-core --lib pbt_parity_track7b` exercises 1,024 seeded trials per property. P-PC-40 also compiles a C++20 check of the worker's EXR plate helpers.
+
+| Property | Oracle |
+|---|---|
+| P-PC-37 | Resolve a packed library with colliding root and child addresses. Verify material slots, independent group instance defaults, packed image bytes and alpha modes. |
+| P-PC-38 | Vary the grid payload's placement, precision, clipping, step size, density attribute, blackbody intensity and temperature. Negative clipping must suppress staging. |
+| P-PC-39 | Read strand positions, offsets, radius and poly shape from 5.3 attributes. Verify Chiang/Huang model, parametrization, melanin, redness and radial roughness. |
+| P-PC-40 | Round-trip Principled subsurface, transmission, glass and thin-film inputs through BSG1. Check blood-motion EXR channel separation, finite depth and transmittance on the worker. |

@@ -1,5 +1,6 @@
 #include "curves.h"
 #include "scene/hair.h"
+#include "util/hash.h"
 #include "scene/shader.h"
 #include "scene/scene.h"
 namespace ba
@@ -37,7 +38,9 @@ Geometry *sync_curves(Scene &scene, Store &store, Reader &r,
   }
   uint32_t prev = off.u32();
   require(prev == 0, "first strand must start at zero");
+  auto *random = hair->attributes.add(ATTR_STD_CURVE_RANDOM)->data_for_write<float>();
   for (uint32_t i = 0; i < strands; i++) {
+    random[i] = hash_uint2_to_float(i, 0);
     auto next = off.u32();
     require(next <= keys && next >= prev + 2, "invalid strand offset");
     hair->get_curve_first_key()[i] = int(prev);

@@ -8,6 +8,7 @@
 #include "motion_asset.h"
 #include "curves.h"
 #include "strand_keys.h"
+#include "imported_bindings.h"
 #include "volume.h"
 #include "scene/mesh.h"
 
@@ -285,6 +286,8 @@ struct Sync {
     uint64_t voxels = 0;
     ccl::Shader *volume_shader = nullptr;
     std::vector<Hash> attributes;
+    std::vector<Id> bindings;
+    bool use_face_normals = false;
     Hash imported_motion{};
     Id motion_owner{};
   };
@@ -353,7 +356,8 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
                      const std::map<Id, Material> &materials, Sync::Shape &slot,
                      Sync::Changes &changes, uint64_t &budget, const ExtraAttributes &attributes,
                      const std::map<Id, Instance> &instances, const StrandKeys *keys,
-                     const MotionAssetRecord *sample, Hash motion_hash)
+                     const MotionAssetRecord *sample, Hash motion_hash,
+                     const ImportedBindings &imported, const Directory &graphs)
 {
   const auto flags = r.u32(), v = r.u32(), t = r.u32();
   require(flags <= 1 && v && t && uint64_t(v) + t <= budget, "unsupported mesh size or flags");
@@ -417,17 +421,49 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
       }
     }
   }
-  if (slot.attributes != attribute_hashes) {
-    slot.hash = {};
-    slot.layout = {};
-  }
   auto slots = store.get(r.hash(), 13);
   require(!slots.bytes.empty() && slots.bytes.size() <= 4096 * 16, "invalid material slots");
+  std::vector<Id> bindings;
+  const auto owner = imported.slots.find(instances.begin()->second.name);
+  const bool bound = owner != imported.slots.end() &&
+      std::all_of(instances.begin(), instances.end(), [&](const auto &item) {
+        const auto other = imported.slots.find(item.second.name);
+        return other != imported.slots.end() && other->second == owner->second;
+      });
   while (!slots.bytes.empty()) {
-    auto mat = materials.at(slots.id());
+    bool linked = false;
+    auto id = slots.id();
+    if (bound && graphs.at(id) == imported.fallback) {
+      const auto it = owner->second.find(m.shaders.size());
+      if (it != owner->second.end() && materials.contains(it->second)) {
+        id = it->second;
+        linked = true;
+      }
+    }
+    if (bound)
+      bindings.push_back(id);
+    auto mat = materials.at(id);
     m.shaders.push_back(mat.shader);
     m.generated |= mat.generated;
-    require(!mat.uv || !m.uv.empty(), "texture requires UVs");
+    if (linked && mat.uv && m.uv.empty()) {
+      auto it = imported.uv.find(owner->first);
+      if (it != imported.uv.end() && it->second.indices == indices_hash) {
+        require(it->second.values.size() == size_t(t) * 24, "invalid linked UV size");
+        m.uv = it->second.values;
+        attribute_hashes.push_back(it->second.asset);
+      }
+      // With no source layer Cycles supplies its zero UV default.
+    }
+    require(linked || !mat.uv || !m.uv.empty(), "texture requires UVs");
+  }
+  const bool use_face_normals = imported.blender && m.corner_normals &&
+      std::none_of(instances.begin(), instances.end(), [&](const auto &user) {
+        return imported.split_normals.contains(user.second.name);
+      });
+  if (slot.bindings != bindings || slot.attributes != attribute_hashes ||
+      slot.use_face_normals != use_face_normals) {
+    slot.hash = {};
+    slot.layout = {};
   }
   absent(r, 1);
   const auto deform = r.hash();
@@ -477,13 +513,26 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   }
   if (keys) {
     require(m.shaders.size() == 1 && deform == Hash{}, "unsupported strand proxy binding");
-    const bool changed = slot.hash != hash || slot.layout != keys->hash;
-    slot.node = sync_strands(scene, {keys->keys}, budget, slot.node, m.shaders[0], changed);
+    const bool poly = imported.poly.contains(instances.begin()->second.name);
+    const auto shape = poly ?
+                           ccl::CURVE_THICK_LINEAR : ccl::CurveShapeType(imported.shape);
+    const bool changed = changes.shaders || !slot.node || slot.hash != hash || slot.layout != keys->hash ||
+                         static_cast<ccl::Hair *>(slot.node)->curve_shape != shape;
+    slot.node = sync_strands(scene, {keys->keys}, budget, slot.node, m.shaders[0], changed,
+                             shape, poly);
+    scene.params.hair_shape = ccl::CurveShapeType(imported.shape);
+    scene.params.hair_subdivisions = imported.subdivisions;
+    slot.use_face_normals = use_face_normals;
+    slot.bindings = std::move(bindings);
     slot.subtype = 4;
     slot.hash = hash;
     slot.layout = keys->hash;
     changes.meshes += changed;
     return;
+  }
+  if (use_face_normals && geometric_faces(m)) {
+    m.n = {};
+    m.corner_normals = false;
   }
   // Exclude the position stream from the mesh's fixed slab references.
   const auto refs = store.entries.at(hash).payload.subspan(16 + 32);
@@ -494,7 +543,9 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   auto *mesh = sync_mesh(scene, m, existing, positions_only);
   sync_deform(scene, mesh, store, deform, v, shutter, true, budget);
   slot = {hash, layout, mesh, v, m.generated, m.corner_normals};
+  slot.use_face_normals = use_face_normals;
   slot.attributes = std::move(attribute_hashes);
+  slot.bindings = std::move(bindings);
   if (sample && MotionBinding::apply_deform(scene, mesh, sample, shutter, budget)) {
     slot.imported_motion = motion_hash;
     slot.motion_owner = instances.begin()->first;
@@ -578,6 +629,10 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   std::map<std::string, RaySettings> rays;
   bool has_lighting = false;
   ExtraAttributes attributes;
+  ImportedBindings imported;
+  imported.blender = source.starts_with("ba-blend ");
+  std::string camera_owner;
+  Matrix authored{}, evaluated{};
   std::map<Hash, Bytes> grids;
   std::map<std::pair<Hash,Hash>,StrandKeys> strands;
   // Permit larger sets of small images without increasing the old
@@ -593,6 +648,43 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       const auto p = keys.hash(), t = keys.hash();
       require(strands.emplace(std::pair{p,t}, StrandKeys{h, keys.bytes}).second,
               "ambiguous curve proxy");
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BALINK01")) {
+      imported.read_links({data.subspan(8)});
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAHAIR02")) {
+      imported.read_curves({data.subspan(8)});
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BACAM001")) {
+      Reader camera_pose{data.subspan(8)};
+      require(camera_owner.empty(), "duplicate tracked camera");
+      camera_owner = camera_pose.text();
+      require(!camera_owner.empty() && camera_owner.size() <= 255, "invalid tracked camera");
+      authored = camera_pose.matrix();
+      evaluated = camera_pose.matrix();
+      camera_pose.end();
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BACNR001")) {
+      Reader owners{data.subspan(8)};
+      require(imported.split_normals.empty(), "duplicate normal settings");
+      for (size_t n = 0; !owners.bytes.empty(); ++n) {
+        const auto name = owners.text();
+        require(n < 65536 && !name.empty() && name.size() <= 255, "invalid split normal owner");
+        imported.split_normals.insert(name);
+      }
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BALUV001")) {
+      Reader uv{data.subspan(8)};
+      const auto indices = uv.hash();
+      const auto name = uv.text();
+      require(!name.empty() && name.size() <= 255 && uv.bytes.size() % 24 == 0 &&
+                  imported.uv.emplace(name, ImportedBindings::UV{h, indices, uv.bytes}).second,
+              "invalid linked UV binding");
       continue;
     }
     if (is_volume_asset(data)) {
@@ -682,7 +774,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   // Reproduce that rounding and emitter sampling for imported jobs. Native
   // live jobs and external leases keep local-space, refittable BLASes.
   if (target_width) {
-    bool bake = allow_static && !motions.present() && strands.empty() && grids.empty() && source.starts_with("ba-blend ") &&
+    bool bake = allow_static && imported.blender &&
                 source.find("\ncycles-v1 ") != std::string::npos;
     for (const auto &[id, h] : shapes)
       bake &= store.entries.at(h).payload.size() >= 4 && store.entries.at(h).payload[0] == 1;
@@ -751,7 +843,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
         shape.layout = {};
       }
       geometry(scene, store, h, r, shutter, materials, shape, changes, budget, attributes,
-               objects.meshes.at(id), keys, motions.deformation(objects.meshes.at(id)), motion_hash);
+               objects.meshes.at(id), keys, motions.deformation(objects.meshes.at(id)), motion_hash,
+               imported, graphs);
     } else {
       const bool changed = shape.hash != h;
       if (subtype == 2) {
@@ -829,13 +922,28 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
           "invalid camera");
   absent(camera, 1);
   camera.end();
+  if (!camera_owner.empty() && camera_owner == pose.name && authored == pose.transform &&
+      pose.motion == Hash{} && !motions.match(pose))
+    pose.transform = evaluated;
   if (sync.camera != cameras.begin()->second || sync.matrix != pose.transform ||
       sync.width != settings.width || sync.height != settings.height) {
     sync.camera = cameras.begin()->second;
     sync.matrix = pose.transform;
     sync.width = settings.width;
     sync.height = settings.height;
-    add_camera(scene, c, sync.matrix, sync.width, sync.height);
+    Matrix camera_matrix = sync.matrix;
+    if (imported.blender) {
+      // BKE_camera_multiview_model_matrix normalizes each basis vector
+      // before Cycles applies its own transform_clear_scale. These round
+      // differently: BLI multiplies by the reciprocal of the length.
+      for (size_t i = 0; i < 3; ++i) {
+        const float x = camera_matrix[i], y = camera_matrix[i + 4], z = camera_matrix[i + 8];
+        const float inv = 1.0f / std::sqrt(x * x + y * y + z * z);
+        for (size_t j = i; j < 12; j += 4)
+          camera_matrix[j] *= inv;
+      }
+    }
+    add_camera(scene, c, camera_matrix, sync.width, sync.height);
     ++changes.camera;
   }
 

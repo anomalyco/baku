@@ -1,5 +1,6 @@
 #pragma once
 #include "bsg_reader.h"
+#include "hair_attributes.h"
 #include "scene/hair.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
@@ -15,7 +16,8 @@ struct StrandKeys {
 // A saved Curves data-block supplies the original control points. Retain
 // the triangle proxy for authoring, but use Cycles curve intersections.
 inline ccl::Geometry *sync_strands(ccl::Scene &scene, Reader r, uint64_t &budget,
-                                   ccl::Geometry *existing, ccl::Shader *shader, bool changed)
+                                   ccl::Geometry *existing, ccl::Shader *shader, bool changed,
+                                   ccl::CurveShapeType shape, bool poly)
 {
   using namespace ccl;
   const auto keys = r.u32(), count = r.u32();
@@ -27,8 +29,7 @@ inline ccl::Geometry *sync_strands(ccl::Scene &scene, Reader r, uint64_t &budget
   auto *hair = existing ? static_cast<Hair *>(existing) : scene.create_node<Hair>();
   if (existing)
     hair->clear(true);
-  scene.params.hair_shape = hair->curve_shape = CURVE_RIBBON;
-  scene.params.hair_subdivisions = 2;
+  hair->curve_shape = shape;
   hair->resize_curves(count, keys);
   auto *p = hair->get_position_for_write();
   auto *radius = hair->get_radius_for_write();
@@ -59,6 +60,20 @@ inline ccl::Geometry *sync_strands(ccl::Scene &scene, Reader r, uint64_t &budget
   ccl::array<Node *> shaders;
   shaders.push_back_slow(shader);
   hair->set_used_shaders(shaders);
+  if (hair->need_attribute(&scene, ATTR_STD_VERTEX_NORMAL)) {
+    // Huang's elliptical cross-section needs the transported curve frame.
+    std::vector<std::array<float, 3>> positions(keys);
+    std::vector<uint32_t> offsets(count + 1);
+    for (uint32_t i = 0; i < keys; ++i)
+      positions[i] = {p[i].x, p[i].y, p[i].z};
+    for (uint32_t i = 0; i < count; ++i)
+      offsets[i] = hair->get_curve_first_key()[i];
+    offsets[count] = keys;
+    const auto normals = hair_detail::point_normals(positions, offsets, poly);
+    auto *attr = hair->attributes.add(ATTR_STD_VERTEX_NORMAL)->data_for_write<packed_normal>();
+    for (uint32_t i = 0; i < keys; ++i)
+      attr[i] = packed_normal(make_float3(normals[i][0], normals[i][1], normals[i][2]));
+  }
   hair->tag_update(&scene, true);
   return hair;
 }
