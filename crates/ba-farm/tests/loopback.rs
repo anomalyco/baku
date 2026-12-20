@@ -1484,6 +1484,20 @@ async fn legacy_lane_receives_only_legacy_saves() -> Result<()> {
             .start_bsg1(job.clone(), GENERATION, b"not evaluated", &[], [1; 32])?
             .is_none()
     );
+    rig.upgrading.store(true, SeqCst);
+    assert!(
+        rig.home
+            .start_negotiated(
+                job.clone(),
+                GENERATION,
+                &[],
+                &[],
+                [1; 32],
+                || -> Result<Vec<u8>> { panic!("saving while draining") }
+            )?
+            .is_none()
+    );
+    rig.upgrading.store(false, SeqCst);
     let mut run = rig
         .home
         .start_negotiated(job, GENERATION, b"unused", &[], [1; 32], || Ok(scene()))?

@@ -143,11 +143,43 @@ async fn crash_fences_a_real_native_lease() -> Result<()> {
         cycles::CyclesRenderer,
         endpoint::Network,
         trust::{Role, Trust},
-        worker::Worker,
+        wire::Reason,
+        worker::{Renderer, Worker},
     };
     use ba_protocol::farm::RunSpec;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
     use tokio::time::timeout;
+
+    // A retired lane must be probed again before advertising new credit.
+    struct Probed(CyclesRenderer, AtomicBool);
+    impl Renderer for Probed {
+        fn busy(&self) -> bool {
+            false
+        }
+        fn bsg1(&self) -> Option<bsg::Capabilities> {
+            self.0.bsg1()
+        }
+        async fn warmup(&self) -> Result<(), Reason> {
+            self.0.warmup().await?;
+            self.1.store(true, SeqCst);
+            Ok(())
+        }
+        async fn retire(&self) {
+            self.1.store(false, SeqCst);
+            self.0.retire().await;
+        }
+        async fn render(
+            &self,
+            scene: Arc<tempfile::TempPath>,
+            recipe: Recipe,
+            unit: ba_farm::Unit,
+            stop: ba_farm::CancellationToken,
+        ) -> Result<Vec<u8>, Reason> {
+            assert!(self.1.load(SeqCst), "credit without a fresh probe");
+            self.0.render(scene, recipe, unit, stop).await
+        }
+    }
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let exe = root.join("crash");
@@ -183,7 +215,10 @@ async fn crash_fences_a_real_native_lease() -> Result<()> {
             net,
             cas.clone(),
             cpu,
-            CyclesRenderer::new(exe, "CPU".into())?,
+            Probed(
+                CyclesRenderer::new(exe, "CPU".into())?,
+                AtomicBool::new(false),
+            ),
         )
         .await?,
     );
@@ -305,5 +340,75 @@ fn make_dev77_reference() -> Result<()> {
     }
     oracle::render_position(&dir, "plane", "OPTIX", false, 64, shift);
     fs::copy(dir.join("oracle.png"), dir.join(format!("{frame}.png")))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn aborting_a_live_request_reaps_before_reuse() -> Result<()> {
+    use ba_farm::{CancellationToken, Unit, cycles::CyclesRenderer, worker::Renderer};
+    use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let spool = root.join("spool");
+    fs::create_dir(&spool)?;
+    fs::create_dir(root.join("colormanagement"))?;
+    fs::write(root.join("colormanagement/config.ocio"), "test")?;
+    let exe = root.join("hold");
+    fs::write(
+        &exe,
+        r#"#!/bin/sh
+read -r request || exit 2
+echo "$request" > "${0%/*}/line"
+echo "$$" > "${0%/*}/pid"
+read -r next
+"#,
+    )?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+    let renderer = Arc::new(CyclesRenderer::new(exe, "CPU".into())?);
+    let path = tempfile::NamedTempFile::new_in(&spool)?.into_temp_path();
+    fs::write(&path, scene(root, 1)?)?;
+    let active = renderer.clone();
+    let task = tokio::spawn(async move {
+        active
+            .render(
+                Arc::new(path),
+                recipe(),
+                Unit {
+                    frame: 1,
+                    ordinal: 0,
+                    recipe_index: 0,
+                },
+                CancellationToken::new(),
+            )
+            .await
+    });
+    let pid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = fs::read_to_string(root.join("pid"))
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let msg: serde_json::Value = serde_json::from_slice(&fs::read(root.join("line"))?)?;
+    for key in ["bsg_path", "arena_path"] {
+        let path = Path::new(msg[key].as_str().unwrap());
+        assert!(path.starts_with(spool.canonicalize()?));
+        assert!(path.metadata()?.permissions().readonly());
+    }
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    // SAFETY: signal zero only queries process existence.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert_eq!(fs::read_dir(&spool)?.count(), 0);
+    renderer.retire().await;
     Ok(())
 }

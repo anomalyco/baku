@@ -531,7 +531,9 @@ The test-only hooks are enabled in this isolated workspace. Real QUIC runs separ
 
 - **M-FARM-12** On Unix kill a child after receiving a native request twice
   over a real paired connection. Require a failed lease, reaped child, no
-  active run, pins or staged scenes, and no Linux spool descriptors.
+  active run, pins or staged scenes, a fresh readiness probe, and no Linux
+  spool descriptors. Aborting an in-flight future must reap the renderer
+  before reuse and remove the private read-only inputs on the spool volume.
 
 Run the farm targets with `cargo test --manifest-path tear/Cargo.toml --locked --test "pbt_farm*" --test "mbt_farm*"`.
 The farm properties have fixed default seeds; `PBT_SEED` and Tear's printed replay token

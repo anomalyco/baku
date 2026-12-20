@@ -31,6 +31,8 @@ const DESCRIPTOR_ENTRY: usize = 64;
 const DESCRIPTOR_STRIDE: u32 = 64;
 const MAX_ENTRIES: usize = 262_144;
 pub(crate) const MAX_ARENA: usize = 1 << 30;
+pub(crate) const MAX_FRAME: usize =
+    FRAME_HEADER + DESCRIPTOR_HEADER + MAX_ENTRIES * DESCRIPTOR_ENTRY + MAX_ARENA;
 const ALIGNMENT: usize = 64;
 const RAW_STRIDES: [u32; 10] = [1, 2, 4, 4, 4, 8, 12, 16, 12, 48];
 const LEAF: usize = crate::manifest::CHUNK_SIZE as usize;

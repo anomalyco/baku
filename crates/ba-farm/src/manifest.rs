@@ -139,14 +139,17 @@ impl Manifest {
     /// Describe an evaluated snapshot produced by [crate::bsg::pack].
     pub fn from_bsg1(data: &[u8], recipe: Recipe, ocio: Hash) -> Result<Self> {
         anyhow::ensure!(ocio != [0; 32], "missing OCIO identity");
-        let mut m = Self::projected(
-            crate::bsg::chunks(data)?,
-            data.len() as u64,
-            sha256(data),
+        let mut m = Self {
+            chunks: crate::bsg::chunks(data)?,
+            len: data.len() as u64,
+            sha256: sha256(data),
             recipe,
-            false,
-        )?;
-        m.ocio = Some(ocio);
+            offsets: Some(vec![]),
+            sliced: true,
+            ocio: Some(ocio),
+        };
+        m.structure()?;
+        m.index();
         Ok(m)
     }
 
@@ -414,8 +417,19 @@ impl Manifest {
                 self.chunks.len()
             );
         }
-        if self.recipe.dimensions().is_none() {
-            bail!("manifest recipe is not renderable");
+        let [w, h] = self
+            .recipe
+            .dimensions()
+            .context("manifest recipe is not renderable")?;
+        if self.ocio.is_some() {
+            anyhow::ensure!(
+                self.recipe.product == crate::Product::Sequence
+                    && w <= 16_384
+                    && h <= 16_384
+                    && w * h <= 16 << 20
+                    && self.len <= crate::bsg::MAX_FRAME as u64,
+                "BSG1 manifest exceeds live worker limits"
+            );
         }
         let mut total: u64 = 0;
         let mut tails = 0;
@@ -434,7 +448,7 @@ impl Manifest {
             if self.offsets.is_none() && index + 1 < self.chunks.len() && chunk.len != stride {
                 bail!("chunk {index} is short before the final chunk");
             }
-            if self.offsets.is_some() && chunk.len < CHUNK_SIZE {
+            if self.ocio.is_none() && self.offsets.is_some() && chunk.len < CHUNK_SIZE {
                 tails += 1;
                 if tails > MAX_TAILS {
                     bail!("too many short file leaves");
@@ -766,5 +780,37 @@ mod tests {
         m.chunks.push(leaf(1));
         m.len += 1;
         assert!(m.encode().is_err());
+    }
+    #[test]
+    fn native_bounds_are_independent_of_linked_file_tails() {
+        // More than MAX_TAILS small slabs still fit one bounded descriptor.
+        let mut m = Manifest {
+            chunks: vec![Chunk::new(&[1; 64]); MAX_TAILS + 1],
+            len: (MAX_TAILS as u64 + 1) * 64,
+            sha256: [1; 32],
+            recipe: recipe(1),
+            sliced: true,
+            offsets: Some(Vec::new()),
+            ocio: Some([7; 32]),
+        };
+        assert!(Manifest::decode(&m.encode().unwrap()).is_ok());
+        let rejected = |m: &Manifest| {
+            let mut wire = vec![BSG1];
+            wire.extend_from_slice(&m.ocio.unwrap());
+            wire.extend(postcard::to_allocvec(m).unwrap());
+            assert!(Manifest::decode(&wire).is_err());
+        };
+        m.recipe.width = 32_768;
+        rejected(&m);
+        m.recipe = recipe(1);
+        m.chunks = vec![
+            Chunk {
+                len: CHUNK_SIZE,
+                ..m.chunks[0]
+            };
+            300
+        ];
+        m.len = u64::from(CHUNK_SIZE) * 300;
+        rejected(&m);
     }
 }

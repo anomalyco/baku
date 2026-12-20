@@ -80,7 +80,7 @@ impl ProtocolHandler for Handler {
         };
         {
             let mut s = self.home.lock();
-            if !self.home.can_handshake(&s, peer) {
+            if !self.home.accepts_render(&s, peer, conn.alpn()) {
                 conn.close(2u32.into(), b"denied");
                 return Ok(());
             }
@@ -257,6 +257,14 @@ impl Home {
         Ok(Server { router, network })
     }
 
+    fn accepts_render(&self, s: &State, peer: EndpointId, alpn: &[u8]) -> bool {
+        if alpn == crate::wire::BSG1_ALPN {
+            s.trust.admitted(peer) || s.trust.pending(peer)
+        } else {
+            self.can_handshake(s, peer)
+        }
+    }
+
     async fn handshake(
         &self,
         conn: Connection,
@@ -265,7 +273,7 @@ impl Home {
         let peer = conn.remote_id();
         let control = {
             let s = self.lock();
-            ensure!(self.can_handshake(&s, peer), "denied");
+            ensure!(self.accepts_render(&s, peer, conn.alpn()), "denied");
             s.trust.channels.peer(peer).render(&conn)?
         };
         let mut hello = Hello::new(conn.clone(), false, control).await?;
@@ -275,7 +283,8 @@ impl Home {
             peer: *peer.as_bytes(),
             epoch,
         };
-        let (reply, cloud) = self.authenticate(peer, message, route_hints)?;
+        let native_lane = conn.alpn() == crate::wire::BSG1_ALPN;
+        let (reply, cloud) = self.authenticate(peer, message, route_hints, native_lane)?;
         hello.writer.set_epoch(epoch);
         hello.writer.send(&mut hello.send, &reply).await?;
         let mut link = hello.finish(epoch);
@@ -290,8 +299,7 @@ impl Home {
         else {
             bail!("expected capabilities")
         };
-        let native = if conn.alpn() == crate::wire::BSG1_ALPN {
-            ensure!(cloud.is_none(), "native lanes require a paired home");
+        let native = if native_lane {
             let Message::Bsg1Caps(caps) = link.recv().await?.1 else {
                 bail!("missing native capabilities");
             };
@@ -353,9 +361,19 @@ impl Home {
         peer: EndpointId,
         message: Message,
         route_hints: Vec<u8>,
+        native: bool,
     ) -> Result<(Message, Option<Id>)> {
         let mut s = self.lock();
         let (pairing, cloud) = match message {
+            // Never consult or consume a cloud grant on the LAN-only ALPN.
+            Message::Pair { invite_id, token } if native => {
+                s.trust.redeem(peer, invite_id, token)?;
+                (true, None)
+            }
+            Message::Resume { .. } if native => {
+                ensure!(s.trust.admitted(peer), "no LAN grant");
+                (false, None)
+            }
             Message::Pair { invite_id, token } => {
                 (true, self.pair(&mut s, peer, invite_id, token)?)
             }
@@ -2328,4 +2346,23 @@ async fn slow_chunks_renew_without_extending_the_transfer_budget() {
     .unwrap_err();
     assert!(err.to_string().contains("transfer timeout"));
     assert!(beats >= 3);
+}
+
+#[test]
+fn native_handshake_never_redeems_an_ephemeral_invite() -> Result<()> {
+    use crate::trust::{Role, Trust};
+    let root = tempfile::tempdir()?;
+    let home = Home::new(
+        Trust::open(&root.path().join("home"), Role::Home)?,
+        root.path().join("jobs"),
+        vec![Cohort { abi: [1; 32], profile: [2; 32], device: crate::Device::Cpu }],
+    )?.with_document_check(|_, _| true);
+    let peer = iroh::SecretKey::generate().public();
+    let addr = EndpointAddr::new(home.id()).with_ip_addr("127.0.0.1:3750".parse()?);
+    let (_, ticket) = home.invite("film", [3; 16], addr, 600)?;
+    let pair = crate::invite::pairing(&ticket, peer)?.message;
+    assert!(!home.accepts_render(&home.lock(), peer, crate::wire::BSG1_ALPN));
+    assert!(home.authenticate(peer, pair.clone(), vec![], true).is_err());
+    assert!(home.authenticate(peer, pair, vec![], false)?.1.is_some());
+    Ok(())
 }

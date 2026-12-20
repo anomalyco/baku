@@ -1091,6 +1091,9 @@ impl Home {
             "expected one evaluated sequence frame"
         );
         let id: EndpointId = spec.worker.as_deref().context("missing worker")?.parse()?;
+        if (self.0.upgrading)() || !(self.0.check)(&spec.session, generation) {
+            return Ok(None);
+        }
         let state = self.lock();
         Ok(state
             .peers
@@ -1100,6 +1103,8 @@ impl Home {
                     && p.state == "idle"
                     && p.conn.open()
                     && self.matches(p.cohort, spec.recipe.device)
+                    && (spec.calibration != ba_protocol::farm::Calibration::Strict
+                        || self.exact(p.cohort, spec.recipe.device))
                     && state.trust.allowed(id, generation)
             })
             .map(|p| p.native.as_ref().map(|caps| caps.ocio_hash)))

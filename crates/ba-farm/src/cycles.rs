@@ -6,13 +6,13 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Child, Command, Stdio},
     sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdout, Command},
+    process::{ChildStdin, ChildStdout},
     sync::Mutex,
     time::timeout,
 };
@@ -22,54 +22,64 @@ pub struct CyclesRenderer {
     caps: bsg::Capabilities,
     idle: Mutex<Option<Session>>,
 }
+// Reap synchronously even if Tokio drops a pending frame (including timeout
+// and runtime teardown). Do this before releasing the scratch and lane lock.
+struct Reap(Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 struct Session {
-    child: Child,
+    _child: Reap,
+    stdin: ChildStdin,
     replies: BufReader<ChildStdout>,
-    scratch: tempfile::TempDir,
+    scratch: Arc<tempfile::TempDir>,
     last: Option<u64>,
 }
-fn private_dir() -> std::io::Result<tempfile::TempDir> {
+fn private_dir(spool: &Path) -> std::io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    builder.prefix("ba-farm-cycles-").tempdir()
+    builder
+        .prefix("ba-farm-cycles-")
+        .tempdir_in(spool.canonicalize()?)
 }
 
 impl Session {
-    fn spawn(exe: &Path, device: &str) -> Result<Self> {
-        let scratch = private_dir()?;
-        let mut child = Command::new(exe)
-            .args(["--serve", "stdio", "--device", device])
-            .current_dir(scratch.path())
-            .env("BA_CYCLES_PRIVATE_SLOTS", "1")
-            .env("TMPDIR", scratch.path())
-            .env("TMP", scratch.path())
-            .env("TEMP", scratch.path())
-            .env_remove("LD_LIBRARY_PATH")
-            .env_remove("DYLD_LIBRARY_PATH")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let replies = BufReader::new(child.stdout.take().context("no stdout")?);
+    fn spawn(exe: &Path, device: &str, spool: &Path) -> Result<Self> {
+        let scratch = Arc::new(private_dir(spool)?);
+        let mut child = Reap(
+            Command::new(exe)
+                .args(["--serve", "stdio", "--device", device])
+                .current_dir(scratch.path())
+                .env("BA_CYCLES_PRIVATE_SLOTS", "1")
+                .env("TMPDIR", scratch.path())
+                .env("TMP", scratch.path())
+                .env("TEMP", scratch.path())
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("DYLD_LIBRARY_PATH")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?,
+        );
+        let stdin = ChildStdin::from_std(child.0.stdin.take().context("no stdin")?)?;
+        let replies = BufReader::new(ChildStdout::from_std(
+            child.0.stdout.take().context("no stdout")?,
+        )?);
         Ok(Self {
-            child,
+            _child: child,
+            stdin,
             replies,
             scratch,
             last: None,
         })
-    }
-    async fn stop(mut self) {
-        self.child.stdin.take();
-        if timeout(Duration::from_secs(2), self.child.wait())
-            .await
-            .is_err()
-        {
-            let _ = self.child.kill().await;
-        }
     }
     async fn request(
         &mut self,
@@ -92,7 +102,7 @@ impl Session {
         let mut line = serde_json::to_vec(&request)?;
         ensure!(line.len() <= 16382, "oversized request");
         line.push(b'\n');
-        let stdin = self.child.stdin.as_mut().context("closed worker")?;
+        let stdin = &mut self.stdin;
         stdin.write_all(&line).await?;
         stdin.flush().await?;
         line.clear();
@@ -120,9 +130,13 @@ impl Session {
                 == self.scratch.path().canonicalize()?,
             "foreign frame"
         );
-        let png =
-            tokio::task::spawn_blocking(move || read_frame(&path, seq, revision, w, h, samples))
-                .await??;
+        let scratch = self.scratch.clone();
+        let png = tokio::task::spawn_blocking(move || {
+            // An aborted caller cannot remove the slot from a running read.
+            let _keep_alive = scratch;
+            read_frame(&path, seq, revision, w, h, samples)
+        })
+        .await??;
         self.last = Some(revision);
         Ok(png)
     }
@@ -178,7 +192,7 @@ fn prepare(scene: Arc<tempfile::TempPath>) -> Result<Inputs> {
     let bytes = unsafe { memmap2::Mmap::map(&file)? };
     let (desc, arena) = bsg::unpack(&bytes)?;
     let inputs = Inputs {
-        path: private_dir()?,
+        path: private_dir(scene.parent().context("no spool")?)?,
         revision: u64::from_le_bytes(desc[16..24].try_into()?),
     };
     for (name, data) in [("scene.bsg", desc), ("scene.bin", arena)] {
@@ -199,6 +213,9 @@ impl Drop for Inputs {
             let path = self.path.path().join(name);
             if let Ok(meta) = path.metadata() {
                 let mut permissions = meta.permissions();
+                // Windows-only: restore the file attribute for deletion. This
+                // cannot change Unix mode bits.
+                #[expect(clippy::permissions_set_readonly_false)]
                 permissions.set_readonly(false);
                 let _ = std::fs::set_permissions(path, permissions);
             }
@@ -235,21 +252,26 @@ impl CyclesRenderer {
             return Err(Reason::Invalid);
         }
         let mut slot = self.idle.lock().await;
+        let spool = scene.parent().ok_or(Reason::FrameAssets)?.to_owned();
         let inputs = tokio::task::spawn_blocking(move || prepare(scene))
             .await
             .map_err(|_| Reason::Failed)?
-            .map_err(|_| Reason::Invalid)?;
+            .map_err(|err| match err.downcast_ref::<std::io::Error>() {
+                Some(io) if io.kind() == std::io::ErrorKind::StorageFull => Reason::CacheFull,
+                Some(_) => Reason::FrameAssets,
+                None => Reason::Invalid,
+            })?;
         if slot
             .as_ref()
             .and_then(|s| s.last)
             .is_some_and(|n| n >= inputs.revision)
-            && let Some(old) = slot.take()
         {
-            old.stop().await;
+            *slot = None;
         }
         let mut session = match slot.take() {
             Some(s) => s,
-            None => Session::spawn(&self.exe, &self.caps.gpu).map_err(|_| Reason::RenderCrash)?,
+            None => Session::spawn(&self.exe, &self.caps.gpu, &spool)
+                .map_err(|_| Reason::RenderCrash)?,
         };
         let result = tokio::select! {
             biased;
@@ -258,8 +280,6 @@ impl CyclesRenderer {
         };
         if result.is_ok() {
             *slot = Some(session);
-        } else {
-            session.stop().await;
         }
         result
     }
@@ -272,9 +292,7 @@ impl Renderer for CyclesRenderer {
         Some(self.caps.clone())
     }
     async fn retire(&self) {
-        if let Some(s) = self.idle.lock().await.take() {
-            s.stop().await;
-        }
+        *self.idle.lock().await = None;
     }
     async fn render(
         &self,

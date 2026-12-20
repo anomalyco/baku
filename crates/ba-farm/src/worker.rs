@@ -870,11 +870,13 @@ impl<R: Renderer> Worker<R> {
                     // All other outcomes (disconnect, cancellation, pressure)
                     // still retire the child before the lane can be reused.
                     if self.renderer.bsg1().is_none()
-                        || !matches!(result, Ok(LeasesOutcome::Released))
+                        || !matches!(result, Ok(LeasesOutcome::Committed))
                     {
                         self.renderer.retire().await;
-                        warmed = false;
                     }
+                    // Even a committed upload may have retired its renderer
+                    // under local pressure. Recheck readiness before credit.
+                    warmed = false;
                     let outcome = result?;
                     self.cache.maintain().await?;
                     if matches!(outcome, LeasesOutcome::MeshCompleted) {
@@ -1460,7 +1462,6 @@ impl<R: Renderer> Worker<R> {
                     m = link.recv() => break m?.1,
                 }
             };
-            had_lease = true;
             let Message::Lease {
                 run,
                 offer,
@@ -1472,7 +1473,11 @@ impl<R: Renderer> Worker<R> {
             else {
                 match msg {
                     Message::Release { offer } if offer == work.scope.offer => {
-                        return Ok(LeasesOutcome::Released);
+                        return Ok(if had_lease {
+                            LeasesOutcome::Committed
+                        } else {
+                            LeasesOutcome::Released
+                        });
                     }
                     Message::Cancel { run, attempt } if run == work.scope.run => {
                         self.outbox.clear_run(run);
@@ -1487,6 +1492,7 @@ impl<R: Renderer> Worker<R> {
             ensure!(
                 run == work.scope.run
                     && offer == work.scope.offer
+                    && (self.renderer.bsg1().is_none() || (!had_lease && units.len() == 1))
                     && (1..=64).contains(&units.len())
                     && units
                         .iter()
@@ -1569,6 +1575,7 @@ impl<R: Renderer> Worker<R> {
                     }
                 }
             }
+            had_lease = true;
             self.status.lock().unwrap().leased.clear();
             if (self.upgrading)() {
                 return Ok(LeasesOutcome::Released);
@@ -3888,6 +3895,7 @@ enum HealOutcome {
 }
 
 enum LeasesOutcome {
+    Committed,
     Released,
     MeshCompleted,
 }
