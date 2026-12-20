@@ -49,3 +49,8 @@ required-features = ["standalone-mbt"]
 name = "mbt_native_e2e"
 path = "../../tear/tests/mbt_native_e2e.rs"
 required-features = ["standalone-mbt"]
+
+[[test]]
+name = "pbt_parity_core"
+path = "../../tear/tests/pbt_parity_core.rs"
+required-features = ["standalone-mbt"]

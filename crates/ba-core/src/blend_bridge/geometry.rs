@@ -199,6 +199,178 @@ fn split_normals(m: &BlendMesh, faces: &[[f32; 3]]) -> Result<Vec<[f32; 3]>> {
     Ok(normals)
 }
 
+const CUSTOM_NORMAL_NONE: u32 = u32::MAX;
+const CUSTOM_NORMAL_SHARP: u32 = CUSTOM_NORMAL_NONE - 1;
+
+fn decode_corner_normal(
+    n: [f32; 3],
+    first: [f32; 3],
+    last: [f32; 3],
+    alpha: f32,
+    pair: [i16; 2],
+) -> [f32; 3] {
+    use std::f32::consts::TAU;
+    const LIMIT: f32 = 1. - 1e-4;
+    let a = dot(n, first);
+    let b = dot(n, last);
+    if pair[0] == 0 || a.abs() >= LIMIT || b.abs() >= LIMIT || alpha == 0. {
+        return n;
+    }
+    let x = normalize(sub(first, n.map(|v| v * a)));
+    let y = normalize([
+        n[1] * x[2] - n[2] * x[1],
+        n[2] * x[0] - n[0] * x[2],
+        n[0] * x[1] - n[1] * x[0],
+    ]);
+    let end = normalize(sub(last, n.map(|v| v * b)));
+    let cos = dot(x, end);
+    let beta = if cos >= LIMIT {
+        TAU
+    } else if dot(y, end) < 0. {
+        TAU - corner_angle(cos)
+    } else {
+        corner_angle(cos)
+    };
+    let angle =
+        |q: i16, limit: f32| f32::from(q) / 32767. * if q > 0 { limit } else { TAU - limit };
+    let (sa, ca) = angle(pair[0], alpha).sin_cos();
+    let (sb, cb) = angle(pair[1], beta).sin_cos();
+    std::array::from_fn(|k| ca * n[k] + sa * (cb * x[k] + sb * y[k]))
+}
+
+/// Decode Blender's compact corner custom normals. Each signed short pair stores
+/// angles relative to the ordered smooth fan at the corner, not an octahedral
+/// direction; zero pairs are no-ops left to the normal shading path.
+fn decode_encoded_normals(
+    m: &BlendMesh,
+    face_normals: &[[f32; 3]],
+    pairs: &[[i16; 2]],
+) -> Result<Vec<[f32; 3]>> {
+    let count = m.corner_verts.len();
+    if m.corner_edges.len() != count || pairs.len() != count {
+        bail!("missing custom normal topology");
+    }
+    let mut owner = vec![0u32; count];
+    let mut sides = vec![[CUSTOM_NORMAL_NONE; 2]; m.edges.len()];
+    for (f, pair) in m.face_offsets.windows(2).enumerate() {
+        let start = pair[0] as usize;
+        let end = pair[1] as usize;
+        owner[start..end].fill(f as u32);
+        for c in start..end {
+            let edge = m.corner_edges[c] as usize;
+            let side = sides
+                .get_mut(edge)
+                .ok_or_else(|| anyhow!("invalid custom normal edge"))?;
+            if m.sharp_face.get(f) == Some(&true)
+                || m.sharp_edge.get(edge) == Some(&true)
+                || side[1] != CUSTOM_NORMAL_NONE
+            {
+                *side = [CUSTOM_NORMAL_SHARP; 2];
+            } else if side[0] == CUSTOM_NORMAL_NONE {
+                side[0] = c as u32;
+            } else {
+                side[1] = c as u32;
+            }
+        }
+    }
+    let next = |c: usize| {
+        let f = owner[c] as usize;
+        if c + 1 == m.face_offsets[f + 1] as usize {
+            m.face_offsets[f] as usize
+        } else {
+            c + 1
+        }
+    };
+    let prev = |c: usize| {
+        let f = owner[c] as usize;
+        if c == m.face_offsets[f] as usize {
+            m.face_offsets[f + 1] as usize - 1
+        } else {
+            c - 1
+        }
+    };
+    // Link a corner across its incoming edge to the adjacent face. Walking
+    // from an outgoing boundary gives Blender's reference edge; a closed fan
+    // starts at the smallest corner number.
+    let mut link = vec![CUSTOM_NORMAL_NONE; count];
+    let mut boundary = vec![true; count];
+    for [a, b] in sides {
+        if b >= CUSTOM_NORMAL_SHARP {
+            continue;
+        }
+        let (a, b) = (a as usize, b as usize);
+        if m.corner_verts[a] == m.corner_verts[next(b)]
+            && m.corner_verts[b] == m.corner_verts[next(a)]
+        {
+            link[next(a)] = b as u32;
+            link[next(b)] = a as u32;
+            boundary[a] = false;
+            boundary[b] = false;
+        }
+    }
+    let point = |i: usize| m.positions[m.corner_verts[i] as usize];
+    let mut result = vec![[0.; 3]; count];
+    let mut fan = Vec::new();
+    for open in [true, false] {
+        for (start, &outside) in boundary.iter().enumerate() {
+            if outside != open || link[start] == CUSTOM_NORMAL_SHARP {
+                continue;
+            }
+            let center = point(start);
+            let direction = |i: usize| normalize(sub(point(i), center));
+            fan.clear();
+            let mut c = start;
+            let mut n = [0.; 3];
+            let mut sum = [0i64; 2];
+            loop {
+                fan.push(c);
+                let angle = corner_angle(dot(direction(prev(c)), direction(next(c))));
+                let normal = face_normals[owner[c] as usize];
+                for k in 0..3 {
+                    n[k] += normal[k] * angle;
+                }
+                for (s, q) in sum.iter_mut().zip(pairs[c]) {
+                    *s += i64::from(q);
+                }
+                let other = std::mem::replace(&mut link[c], CUSTOM_NORMAL_SHARP);
+                if other == CUSTOM_NORMAL_NONE || other as usize == start {
+                    break;
+                }
+                if other == CUSTOM_NORMAL_SHARP || fan.len() > count {
+                    bail!("invalid corner fan");
+                }
+                c = other as usize;
+            }
+            n = if fan.len() == 1 || dot(n, n) == 0. {
+                face_normals[owner[start] as usize]
+            } else {
+                normalize(n)
+            };
+            let first = direction(next(start));
+            let last = direction(prev(c));
+            let mut alpha = fan
+                .iter()
+                .map(|&i| corner_angle(dot(n, direction(next(i)))))
+                .sum::<f32>();
+            if open {
+                alpha += corner_angle(dot(n, last));
+            }
+            alpha /= (fan.len() + usize::from(open)) as f32;
+            let value = decode_corner_normal(
+                n,
+                first,
+                last,
+                alpha,
+                sum.map(|x| (x / fan.len() as i64) as i16),
+            );
+            for &i in &fan {
+                result[i] = value;
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Lower a Blender polygon mesh to a validated BSG1 triangle mesh.
 pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     if m.positions.len() > i32::MAX as usize {
@@ -260,11 +432,12 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     }
 
     let mut face_materials = Vec::with_capacity(face_count);
+    // Blender permits stale slot numbers after materials are removed. Cycles
+    // and the draw manager clamp them into the valid slot range.
+    let last_slot = slots.len().saturating_sub(1);
     for face in 0..face_count {
         let index = m.material_indices.get(face).copied().unwrap_or(0);
-        if index < 0 || index as usize >= slots.len() {
-            bail!("material slot index out of range");
-        }
+        let index = usize::try_from(index).unwrap_or(0).min(last_slot);
         face_materials.push(index as u32);
     }
 
@@ -275,6 +448,7 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         face_normals.push(polygon_normal(&m.positions, &m.corner_verts[start..end]));
     }
 
+    let resolved_corner;
     let mut custom_corner = None;
     let mut custom_face = None;
     let mut custom_point = None;
@@ -297,6 +471,12 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
                     bail!("custom point normal count mismatch");
                 }
                 custom_point = Some(values.as_slice());
+            }
+            CustomNormals::Encoded(MeshDomain::Corner, pairs) => {
+                if pairs.iter().any(|p| *p != [0, 0]) {
+                    resolved_corner = decode_encoded_normals(m, &face_normals, pairs)?;
+                    custom_corner = Some(resolved_corner.as_slice());
+                }
             }
             CustomNormals::Encoded(_, pairs) if pairs.iter().all(|p| *p == [0, 0]) => (),
             _ => bail!("unsupported split-normal encoding"),
@@ -323,12 +503,15 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     };
 
     let any_flat = (0..face_count).any(|face| !is_smooth(m, face));
-    let fans =
-        if m.sharp_edge.iter().any(|&sharp| sharp) && (0..face_count).any(|i| is_smooth(m, i)) {
-            Some(split_normals(m, &face_normals)?)
-        } else {
-            None
-        };
+    let fans = if custom_corner.is_none()
+        && custom_face.is_none()
+        && m.sharp_edge.iter().any(|&sharp| sharp)
+        && (0..face_count).any(|i| is_smooth(m, i))
+    {
+        Some(split_normals(m, &face_normals)?)
+    } else {
+        None
+    };
     let corner_normals = face_count > 0
         && (any_flat || fans.is_some() || custom_corner.is_some() || custom_face.is_some());
 
@@ -690,6 +873,60 @@ mod tests {
     }
 
     #[test]
+    fn lower_clamps_out_of_range_material_indices() {
+        let mut m = quad_mesh();
+        m.material_indices[0] = 7;
+        let out = lower(&m, vec![id(1), id(2)]).unwrap();
+        assert_eq!(out.tri_material, vec![1, 1]);
+
+        m.material_indices[0] = -3;
+        let out = lower(&m, vec![id(1), id(2)]).unwrap();
+        assert_eq!(out.tri_material, vec![0, 0]);
+
+        m.material_indices[0] = 4;
+        let out = lower(&m, vec![id(1)]).unwrap();
+        assert_eq!(out.tri_material, vec![0, 0]);
+    }
+
+    #[test]
+    fn lower_decodes_encoded_corner_normals() {
+        let m = BlendMesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
+            edges: vec![[0, 1], [1, 2], [2, 0], [2, 3], [3, 0]],
+            corner_verts: vec![0, 1, 2, 0, 2, 3],
+            corner_edges: vec![0, 1, 2, 2, 3, 4],
+            face_offsets: vec![0, 3, 6],
+            custom_normals: Some(CustomNormals::Encoded(
+                MeshDomain::Corner,
+                vec![
+                    [32767, 32767],
+                    [0, 0],
+                    [0, 0],
+                    [32767, 32767],
+                    [0, 0],
+                    [0, 0],
+                ],
+            )),
+            ..Default::default()
+        };
+        let out = lower(&m, vec![id(1)]).unwrap();
+        assert!(out.corner_normals);
+        assert_eq!(out.normals.len(), 6);
+        assert_eq!(out.normals[0], out.normals[3]);
+        assert!(out.normals[0][1] > 0.99999);
+        assert_eq!(out.normals[1], [0., 0., 1.]);
+    }
+
+    #[test]
+    fn lower_ignores_zero_encoded_corner_normals() {
+        let mut m = quad_mesh();
+        m.custom_normals = Some(CustomNormals::Encoded(MeshDomain::Corner, vec![[0, 0]; 4]));
+        let out = lower(&m, vec![id(1), id(2)]).unwrap();
+        assert!(!out.corner_normals);
+        assert_eq!(out.normals, m.normals);
+    }
+
+    #[test]
     fn lower_uses_custom_corner_normals() {
         let m = BlendMesh {
             positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
@@ -741,7 +978,7 @@ mod tests {
         assert!(lower(&m, vec![id(1), id(2)]).is_err());
 
         let mut m = quad_mesh();
-        m.material_indices[0] = 3;
+        m.material_indices.push(0);
         assert!(lower(&m, vec![id(1), id(2)]).is_err());
 
         let m = quad_mesh();

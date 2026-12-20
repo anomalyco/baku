@@ -1,9 +1,10 @@
 //! The v1 worker registry is deliberately smaller than Blender's node graph.
 //! Follow the active surface only; keep unrepresented authoring nodes in SDNA.
+use super::ramp::ramp;
 use anyhow::{Context, Result, ensure};
 use ba_blend::{
     Blend,
-    material::{ColorRamp, Material, Node as BlenderNode, NodeTree},
+    material::{Material, Mix, Node as BlenderNode, NodeTree, SOCK_FLOAT, SOCK_RGBA, SOCK_VECTOR},
     writer::Shader,
 };
 use ba_scene_graph::{
@@ -16,44 +17,88 @@ fn rgb([r, g, b, _]: [f32; 4]) -> Value {
     Value::F3([r, g, b])
 }
 
-fn ramp(scene: &mut Scene, band: &ColorRamp) -> Result<Value> {
-    ensure!(!band.stops.is_empty(), "empty color ramp");
-    let mut stops = band.stops.clone();
-    stops.sort_by(|a, b| a.position.total_cmp(&b.position));
-    let mut bytes = Vec::with_capacity(257 * 16);
-    for i in 0..=256 {
-        let x = i as f32 / 256.;
-        let j = stops.partition_point(|s| s.position <= x);
-        let a = &stops[j.saturating_sub(1)];
-        let b = &stops[j.min(stops.len() - 1)];
-        let mut t = if b.position > a.position {
-            (x - a.position) / (b.position - a.position)
-        } else {
-            0.
-        };
-        match band.interpolation {
-            1 => t = t * t * (3. - 2. * t),
-            4 => t = 0.,
-            _ => (),
-        }
-        for (start, end) in a.color.into_iter().zip(b.color) {
-            let v = start + (end - start) * t;
-            bytes.extend_from_slice(&(if v == 0. { 0. } else { v }).to_le_bytes());
-        }
-    }
-    Ok(Value::Array(scene.resources.raw(8, bytes)?))
+pub(super) fn output<'a>(tree: &'a NodeTree, ty: &str) -> Option<&'a BlenderNode> {
+    // Prefer the Cycles target over ALL, and the active output within each.
+    tree.nodes
+        .iter()
+        .filter(|n| n.idname == ty && matches!(n.custom1, 0 | 2))
+        .max_by_key(|n| (n.custom1, n.flag & 0x40))
 }
 
-fn linked<'a>(tree: &'a NodeTree, to: u64, socket: &str) -> Option<(&'a BlenderNode, &'a str)> {
-    let link = tree.links.iter().find(|l| {
+pub(super) fn linked<'a>(
+    tree: &'a NodeTree,
+    to: u64,
+    socket: &str,
+) -> Option<(&'a BlenderNode, &'a str)> {
+    let mut link = tree.links.iter().find(|l| {
         !l.muted
             && l.to_node == to
             && (l.to_socket_identifier == socket || l.to_socket_name == socket)
     })?;
-    Some((
-        tree.nodes.iter().find(|n| n.old == link.from_node)?,
-        &link.from_socket_name,
-    ))
+    // Reroutes are transparent. Only bypass a muted node if there is
+    // exactly one compatible input. Bound traversal even for cyclic SDNA.
+    for _ in 0..64 {
+        let node = tree.nodes.iter().find(|n| n.old == link.from_node)?;
+        if node.idname == "NodeReroute" {
+            link = tree
+                .links
+                .iter()
+                .find(|l| !l.muted && l.to_node == node.old)?;
+        } else if node.flag & (1 << 9) != 0 {
+            let ty = node.output(&link.from_socket_identifier)?.type_code;
+            let mut candidates = node.inputs.iter().filter(|s| s.type_code == ty);
+            let input = candidates.next()?;
+            if candidates.next().is_some() {
+                return None;
+            }
+            link = tree
+                .links
+                .iter()
+                .find(|l| !l.muted && l.to_node == node.old && l.to_socket == input.old)?;
+        } else {
+            return Some((node, &link.from_socket_name));
+        }
+    }
+    None
+}
+
+// Resolve the source's active socket bank before converting to the destination.
+// Inactive Mix sockets still carry defaults in SDNA.
+fn mix_value(m: &Mix, color: bool) -> Option<Value> {
+    let mix = |a: f32, b: f32, f: f32| {
+        let t = if m.clamp_factor { f.clamp(0., 1.) } else { f };
+        a * (1. - t) + b * t
+    };
+    match m.data_type {
+        SOCK_FLOAT => {
+            let v = mix(m.a_float, m.b_float, m.factor);
+            Some(if color {
+                Value::F3([v; 3])
+            } else {
+                Value::F32(v)
+            })
+        }
+        SOCK_RGBA if m.blend_type == 0 && color => Some(Value::F3(std::array::from_fn(|i| {
+            let v = mix(m.a_color[i], m.b_color[i], m.factor);
+            if m.clamp_result { v.clamp(0., 1.) } else { v }
+        }))),
+        SOCK_VECTOR => {
+            let v = std::array::from_fn(|i| {
+                let factor = if m.factor_mode == 0 {
+                    m.factor
+                } else {
+                    m.factor_vector[i]
+                };
+                mix(m.a_vector[i], m.b_vector[i], factor)
+            });
+            Some(if color {
+                Value::F3(v)
+            } else {
+                Value::F32(v.iter().sum::<f32>() / 3.)
+            })
+        }
+        _ => None,
+    }
 }
 
 const BSDF_INPUTS: &[(&str, &str)] = &[
@@ -83,8 +128,7 @@ pub(super) fn lower(
     let Some(tree) = m.node_tree() else {
         return Ok(graph);
     };
-    let surface = tree
-        .output()
+    let surface = output(tree, "ShaderNodeOutputMaterial")
         .and_then(|n| linked(tree, n.old, "Surface"))
         .map(|(n, _)| n)
         .or_else(|| tree.principled());
@@ -149,39 +193,35 @@ pub(super) fn lower(
             } else {
                 (src_node, output)
             };
-            if let Some(mix) = src_node.mix() {
-                if mix.blend_type == 0
-                    && !tree
-                        .links
-                        .iter()
-                        .any(|l| !l.muted && l.to_node == src_node.old)
-                {
-                    let t = if mix.clamp_factor {
-                        mix.factor.clamp(0., 1.)
-                    } else {
-                        mix.factor
-                    };
-                    let interpolate = |a: f32, b: f32| {
-                        let v = a + (b - a) * t;
-                        if mix.clamp_result { v.clamp(0., 1.) } else { v }
-                    };
-                    let value = if color {
-                        Value::F3(std::array::from_fn(|i| {
-                            interpolate(mix.a_color[i], mix.b_color[i])
-                        }))
-                    } else if inlet != "normal" {
-                        Value::F32(interpolate(mix.a_float, mix.b_float))
-                    } else {
-                        continue;
-                    };
+            if inlet != "normal" {
+                let value = match src_node.idname.as_str() {
+                    "ShaderNodeRGB" if color => src_node.output(output).map(|s| rgb(s.color())),
+                    "ShaderNodeValue" => src_node.output(output).map(|s| {
+                        if color {
+                            Value::F3([s.float(); 3])
+                        } else {
+                            Value::F32(s.float())
+                        }
+                    }),
+                    "ShaderNodeMix" | "ShaderNodeMixRGB"
+                        if !tree
+                            .links
+                            .iter()
+                            .any(|l| !l.muted && l.to_node == src_node.old) =>
+                    {
+                        src_node.mix().and_then(|m| mix_value(m, color))
+                    }
+                    _ => None,
+                };
+                if let Some(value) = value {
                     graph
                         .nodes
                         .get_mut(&dst)
                         .unwrap()
                         .params
                         .insert(inlet, value);
+                    continue;
                 }
-                continue;
             }
             let out = match (src_node.idname.as_str(), output) {
                 ("ShaderNodeBump", "Normal") if inlet == "normal" => "normal",

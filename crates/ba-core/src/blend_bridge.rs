@@ -1,7 +1,12 @@
 //! Authoring and evaluated data have different lifetimes. The original SDNA
 //! document stays here, never in the BSG1 lease or on the UI wire.
+mod camera_light;
+mod constraints;
+mod generated;
 mod geometry;
 mod image;
+mod legacy;
+mod ramp;
 mod smooth;
 mod surface;
 mod topology;
@@ -131,7 +136,7 @@ fn key(namespace: Id, domain: &[u8], address: u64) -> Id {
     h.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
-fn camera(entity: Id, c: &Camera) -> graph::Camera {
+fn camera(entity: Id, c: &Camera, camera_world: Mat4, focus_world: Option<Mat4>) -> graph::Camera {
     let near = c.clip_start.max(1e-6);
     graph::Camera {
         entity,
@@ -149,7 +154,7 @@ fn camera(entity: Id, c: &Camera) -> graph::Camera {
         ortho_scale: c.ortho_scale.max(1e-6),
         near,
         far: c.clip_end.max(near.next_up()),
-        focus_m: c.focus_distance.max(0.),
+        focus_m: camera_light::focus_distance(c, camera_world, focus_world),
         fstop: if c.use_dof { c.aperture_fstop } else { 0. },
         aperture_ratio: c.aperture_ratio.max(1e-6),
         blade_rotation: c.aperture_rotation,
@@ -157,7 +162,7 @@ fn camera(entity: Id, c: &Camera) -> graph::Camera {
         options: NULL,
     }
 }
-fn light(entity: Id, l: &Light) -> graph::Light {
+fn light(entity: Id, l: &Light, pose: Mat4) -> graph::Light {
     graph::Light {
         entity,
         kind: match l.ty {
@@ -168,12 +173,12 @@ fn light(entity: Id, l: &Light) -> graph::Light {
         },
         flags: 0,
         rgb: l.rgb,
-        energy: l.energy.max(0.) * l.exposure.exp2(),
+        energy: camera_light::power(l, pose),
         size_x: l.area_size_x,
-        size_y: if matches!(l.area_shape_id, 1 | 5) {
-            l.area_size_y
-        } else {
+        size_y: if matches!(l.area_shape_id, 0 | 4) {
             l.area_size_x
+        } else {
+            l.area_size_y
         },
         radius: l.radius,
         spot_angle: l.spot_size.clamp(0., std::f32::consts::PI),
@@ -216,33 +221,36 @@ fn background(blend: &Blend<'_>, world: &ba_blend::scene::World, scene: &mut Sce
     else {
         return surface::world(world, scene);
     };
-    let source = tree
-        .nodes_of("ShaderNodeOutputWorld")
-        .max_by_key(|n| n.flag & 0x40)
-        .and_then(|out| {
-            tree.links
-                .iter()
-                .find(|l| !l.muted && l.to_node == out.old && l.to_socket_name == "Surface")
-        })
-        .and_then(|link| {
-            tree.nodes
-                .iter()
-                .find(|n| n.old == link.from_node && n.idname == "ShaderNodeBackground")
-        });
+    let source = surface::output(&tree, "ShaderNodeOutputWorld")
+        .and_then(|out| surface::linked(&tree, out.old, "Surface"))
+        .map(|(node, _)| node)
+        .filter(|n| n.idname == "ShaderNodeBackground");
     let Some(node) = source else {
         return surface::world(world, scene);
     };
-    if tree.links.iter().any(|l| !l.muted && l.to_node == node.old) {
+    // Constant RGB and Value outputs carry their authored values on the
+    // source socket. Do not read a linked input's stale default.
+    let input = |name: &str| {
+        let Some(link) = tree
+            .links
+            .iter()
+            .find(|l| !l.muted && l.to_node == node.old && l.to_socket_identifier == name)
+        else {
+            return node.input(name);
+        };
+        let source = tree.nodes.iter().find(|n| n.old == link.from_node)?;
+        match (name, source.idname.as_str()) {
+            ("Color", "ShaderNodeRGB" | "ShaderNodeValue") | ("Strength", "ShaderNodeValue") => {
+                source.output(&link.from_socket_identifier)
+            }
+            _ => None,
+        }
+    };
+    let (Some(color), Some(strength)) = (input("Color"), input("Strength")) else {
         return surface::world(world, scene);
-    }
-    let [r, g, b, _] = node
-        .input("Color")
-        .context("missing background color")?
-        .color();
-    let strength = node
-        .input("Strength")
-        .context("missing background strength")?
-        .float();
+    };
+    let [r, g, b, _] = color.color();
+    let strength = strength.float();
     let graph = MaterialGraph {
         nodes: BTreeMap::from([(
             1,
@@ -296,17 +304,22 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
     if let Some(w) = blend.worlds().find(|w| w.old == world || source.is_none()) {
         background(blend, &w, &mut scene)?;
     }
+    let mut axes = HashMap::new();
     for m in blend.materials() {
-        let graph = surface::lower(blend, &m, &mut scene, dir)
+        let mut graph = surface::lower(blend, &m, &mut scene, dir)
             .with_context(|| format!("material {}", m.name))?;
-        scene.materials.insert(key(b"MA", m.old), graph);
+        let id = key(b"MA", m.old);
+        if let Some(axis) = generated::lower(&m, &mut graph, &mut scene)? {
+            axes.insert(id, axis);
+        }
+        scene.materials.insert(id, graph);
     }
-    let meshes = blend
-        .meshes()
-        .map(|m| m.map(|m| (m.old, m)))
-        .collect::<ba_blend::Result<HashMap<_, _>>>()?;
+    // Resolve instance bindings first. Decode one source mesh at a time,
+    // sharing its polygon buffers across all object material overrides.
+    let mut bindings = HashMap::<u64, BTreeMap<Id, Vec<Id>>>::new();
     let cameras: HashMap<_, _> = blend.cameras().map(|c| (c.old, c)).collect();
     let lights: HashMap<_, _> = blend.lights().map(|l| (l.old, l)).collect();
+    let mut camera_objects = Vec::new();
     for o in blend.objects() {
         let id = key(b"OB", o.old);
         let mut entity = Entity::new(id);
@@ -327,8 +340,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
             }
         }
         match o.ty {
-            ObjectType::Mesh if meshes.contains_key(&o.data) => {
-                let m = &meshes[&o.data];
+            ObjectType::Mesh if blend.get(o.data).is_some_and(|v| v.ty() == "Mesh") => {
                 let mut slots: Vec<Id> = o
                     .material_slots
                     .iter()
@@ -349,27 +361,63 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                 } else {
                     key(b"ME", o.data)
                 };
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    scene.meshes.entry(entity.geometry)
-                {
-                    entry.insert(
-                        geometry::lower(m, slots).with_context(|| format!("mesh {}", m.name))?,
-                    );
-                }
+                bindings
+                    .entry(o.data)
+                    .or_default()
+                    .entry(entity.geometry)
+                    .or_insert(slots);
             }
             ObjectType::Camera if cameras.contains_key(&o.data) => {
-                scene.cameras.insert(id, camera(id, &cameras[&o.data]));
+                camera_objects.push((id, &cameras[&o.data]));
                 if o.old == active || scene.render.camera == [0; 16] {
                     scene.render.camera = id;
                 }
             }
             ObjectType::Light if lights.contains_key(&o.data) => {
-                scene.lights.insert(id, light(id, &lights[&o.data]));
+                scene
+                    .lights
+                    .insert(id, light(id, &lights[&o.data], matrix(entity.transform)));
             }
             _ => {}
         }
         scene.entities.insert(id, entity);
     }
+    constraints::apply(blend, &mut scene, |old| key(b"OB", old));
+    for (id, c) in camera_objects {
+        let focus = c
+            .focus_object
+            .filter(|_| c.use_dof && c.focus_subtarget.is_empty())
+            .and_then(|old| scene.entities.get(&key(b"OB", old)))
+            .map(|e| matrix(e.transform));
+        let pose = matrix(scene.entities[&id].transform);
+        scene.cameras.insert(id, camera(id, c, pose, focus));
+    }
+    for mesh in blend.meshes() {
+        let mut mesh = mesh?;
+        let Some(users) = bindings.remove(&mesh.old) else {
+            continue;
+        };
+        legacy::restore(blend, &mut mesh)?;
+        for (id, slots) in users {
+            let mut lowered =
+                geometry::lower(&mesh, slots).with_context(|| format!("mesh {}", mesh.name))?;
+            // Cycles reads absent UV attributes as zero. The standalone
+            // worker requires an explicit stream for every textured slot.
+            if lowered.uv.is_empty()
+                && lowered.slots.iter().any(|slot| {
+                    scene.materials[slot]
+                        .nodes
+                        .values()
+                        .any(|n| n.ty == "image_texture")
+                })
+            {
+                lowered.uv.resize(lowered.indices.len() * 3, [0.; 2]);
+            }
+            generated::project(&mut lowered, &axes);
+            scene.meshes.insert(id, lowered);
+        }
+    }
+    ensure!(bindings.is_empty(), "unresolved mesh bindings");
     Ok(scene)
 }
 
@@ -488,6 +536,11 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
                 "cannot edit a singular transform proxy"
             );
         } else if old.transform != entity.transform || parent_pose(s) != parent_pose(original) {
+            ensure!(
+                blend.get(o.old).unwrap().ptr("constraints.first") == 0,
+                "cannot write evaluated transform to constrained object {}",
+                o.name
+            );
             let mut local = matrix(entity.transform);
             if let Some(pose) = parent_pose(s) {
                 let inv = blend.get(o.old).unwrap().floats::<16>("parentinv");
@@ -599,7 +652,7 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
             let positions: Vec<_> = (0..after.positions.len())
                 .map(|i| after.position(i).unwrap())
                 .collect();
-            blend.set_positions(address, &positions)?;
+            legacy::set_positions(&mut blend, address, &positions)?;
         } else {
             replacements.push((address, after));
         }

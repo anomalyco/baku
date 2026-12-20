@@ -363,7 +363,7 @@ fn lower_parts(
                 "geometry index {index} out of range for {vertex_count} vertices"
             );
         }
-        crate::triangulate::triangles(
+        crate::triangulate::checked_triangles(
             face.len(),
             |i| positions[face[i] as usize].truncate().to_array(),
             &mut triangles,

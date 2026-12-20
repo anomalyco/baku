@@ -755,6 +755,28 @@ ba-scene-graph --test bench -- --include-ignored --nocapture --test-threads=1`.
 Bytes written count new logical CAS payload, excluding allocator and persistent
 index overhead. Timings and RSS are observations, not fixed CI thresholds.
 
+### Blender import and live parity (`pbt_parity_core`)
+
+Run `cargo test --release --locked -p ba-core --test pbt_parity_core`.
+The Tear entry point forwards to this same native-only target. Each row
+uses 1,024 reproducible cases. The geometry and material generators batch
+independent inputs into one document to keep the test inexpensive.
+
+| Property | Oracle |
+|---|---|
+| P-PC-1 | Project concave, collinear, coincident and collapsed rings with either winding on three planes. Require Blender's n−2 loop triangles, signed area, exact directed boundary cancellation and unique corner UVs. |
+| P-PC-2 | Import randomized authored Noise → Bump → Principled graphs twice, check identical roots, socket values, connectivity and canonical graph decode. |
+| P-PC-3 | Vary lens, RGB, energy and exposure in SDNA. Check the perspective half-angle tangent and power against a double-precision reference. |
+| P-PC-4 | Link mirrored users to one two-material mesh. Require one geometry resource, exact signed scales, per-face slots and material IDs. |
+| P-PC-5 | Issue disjoint lens and energy writes from one base. Require two successful submissions with no retries, both BKU1 deltas in order, correct roots and an immutable old pin. |
+
+The in-process generator is separate from the cross-process iroh gate:
+`cargo test --release --locked --manifest-path crates/ba-core/remote/Cargo.toml --test mbt_tandem_iroh_bku1`.
+Run `cargo test --release --locked -p ba-core --lib` for the complementary
+normal fan, color-ramp, world-limit, generated-coordinate and tiny-instance
+projection checks. The corpus render gate compares each image against
+stock independently; successful import alone is not a render pass.
+
 ### Native session broker (`mbt_core_mvcc_live`)
 
 Run `cargo test --locked --release -p ba-core -- --nocapture` at the workspace

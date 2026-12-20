@@ -500,6 +500,21 @@ impl WorkerProc {
     }
 }
 
+// The worker rejects determinants <= 1e-12, even for well-conditioned
+// miniature models. Rebalance a static mesh's local units by a power of
+// two in the private view. Translation, world positions and winding persist.
+fn unit_scale(m: &ba_scene_graph::Affine) -> f32 {
+    let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8])
+        + m[2] * (m[4] * m[9] - m[5] * m[8]);
+    let mut d = det.abs();
+    let mut scale = 1.;
+    while d > 0. && d <= 1e-12 {
+        d *= 8.;
+        scale *= 2.;
+    }
+    scale
+}
+
 /// The editor retains reusable meshes after their last instance is removed.
 /// The worker accepts only bound shapes, one active camera and light actors.
 /// Project that subset on a private pin; never delete reusable data from MVCC.
@@ -518,7 +533,7 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
     if let Some(id) = active {
         actors.insert(snapshot.camera(id).unwrap().entity);
     }
-    let mut used = HashSet::new();
+    let mut used = std::collections::HashMap::new();
     let mut project = ids(snapshot, root.cameras).count() > 1;
     for entity in entities(snapshot) {
         project |= entity.parent != [0; 16];
@@ -528,7 +543,12 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
             .mesh(entity.geometry)
             .is_some_and(|m| m.triangles != 0)
         {
-            used.insert(entity.geometry);
+            let scale = unit_scale(&entity.transform);
+            project |= scale != 1.;
+            // Leave shared geometry and motion streams in their original space.
+            used.entry(entity.geometry)
+                .and_modify(|v| *v = 1.)
+                .or_insert(scale);
         } else {
             project = true;
         }
@@ -539,12 +559,55 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
     let mut scene = rebuild(snapshot)?;
     scene.cameras.retain(|id, _| Some(*id) == active);
     scene.render.camera = active.unwrap_or_default();
-    scene.meshes.retain(|id, _| used.contains(id));
+    scene.meshes.retain(|id, _| used.contains_key(id));
+    // Only image textures consume UVs in the compact worker registry.
+    // Exclude unused layers from this private projection: some authored
+    // meshes carry UVs outside the worker's numeric range even though no
+    // shader reads them. Keep the source snapshot and its UV seams intact.
+    for mesh in scene.meshes.values_mut() {
+        if !mesh.uv.is_empty()
+            && !mesh.slots.iter().any(|slot| {
+                scene.materials[slot]
+                    .nodes
+                    .values()
+                    .any(|node| node.ty == "image_texture")
+            })
+        {
+            mesh.uv = Vec::new();
+        }
+    }
     scene.entities.retain(|id, e| {
         // BSG1 transforms are already world space.
         e.parent = [0; 16];
-        actors.contains(id) || used.contains(&e.geometry)
+        actors.contains(id) || used.contains_key(&e.geometry)
     });
+    for e in scene.entities.values_mut() {
+        let Some(&scale) = used.get(&e.geometry) else {
+            continue;
+        };
+        if scale == 1. || e.motion != ba_scene_graph::NULL {
+            continue;
+        }
+        let mesh = scene.meshes.get_mut(&e.geometry).unwrap();
+        if mesh.deform != ba_scene_graph::NULL
+            || mesh.slots.iter().any(|id| {
+                scene.materials[id]
+                    .nodes
+                    .values()
+                    .any(|n| n.ty == "noise_texture")
+            })
+        {
+            continue;
+        }
+        for p in mesh.positions.iter_mut().flatten() {
+            *p /= scale;
+        }
+        for row in e.transform.as_chunks_mut::<4>().0 {
+            for x in &mut row[..3] {
+                *x *= scale;
+            }
+        }
+    }
     let view = crate::store::retag(scene.build()?, snapshot.revision())?;
     Ok(std::borrow::Cow::Owned(view))
 }
@@ -1834,6 +1897,70 @@ else:
         })?;
         let frame = renderer.recv_timeout(Duration::from_secs(5))?;
         assert_eq!((frame.revision, frame.samples_done), (1, 4));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use ba_scene_graph::{Entity, MaterialGraph, Mesh, Scene};
+
+    #[test]
+    fn miniature_instances_preserve_world_space_on_a_private_pin() -> Result<()> {
+        let mut scene = Scene::default();
+        scene
+            .materials
+            .insert([3; 16], MaterialGraph::principled([0.8; 3]));
+        let mut seed = 0xbde0_367au32;
+        for index in 1u32..=1024 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let scale = (1. + (seed >> 16) as f32 / 65536.) * 1e-6;
+            let mut shape = [4; 16];
+            shape[..4].copy_from_slice(&index.to_le_bytes());
+            let mut id = shape;
+            id[15] = 5;
+            let mut e = Entity::new(id);
+            e.geometry = shape;
+            e.transform[0] = if seed & 1 == 0 { scale } else { -scale };
+            e.transform[5] = scale;
+            e.transform[10] = scale;
+            e.transform[3] = 0.5;
+            scene.entities.insert(id, e);
+            scene.meshes.insert(
+                shape,
+                Mesh {
+                    positions: vec![[0., 0., 1.], [1., 0., 1.], [0., 1., 1.]],
+                    indices: vec![[0, 1, 2]],
+                    slots: vec![[3; 16]],
+                    tri_flags: vec![0],
+                    tri_material: vec![0],
+                    uv: vec![[1e12, 0.]; 3],
+                    ..Default::default()
+                },
+            );
+        }
+        let pin = scene.build()?;
+        let staged = render_view(&pin)?;
+        for original in crate::scene::entities(&pin) {
+            let actor = staged.entity(original.id).unwrap();
+            let source = pin.mesh_view(original.geometry).unwrap();
+            let projected = staged.mesh_view(actor.geometry).unwrap();
+            assert!(source.uv.is_some() && projected.uv.is_none());
+            assert_eq!(unit_scale(&actor.transform), 1.);
+            assert_eq!(actor.transform[0].signum(), original.transform[0].signum());
+            let world = |e: &Entity, p: [f32; 3]| {
+                let [x, y, z] = p;
+                let m = e.transform;
+                [m[0] * x + m[3], m[5] * y, m[10] * z]
+            };
+            for i in 0..3 {
+                assert_eq!(
+                    world(&original, source.position(i).unwrap()),
+                    world(&actor, projected.position(i).unwrap())
+                );
+            }
+        }
         Ok(())
     }
 }
