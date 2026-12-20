@@ -1131,3 +1131,16 @@ dev-77 comparison the visible triangle totals were 454,448 native vs
 423,462 oracle. The Moon gate does not assert identical tessellation, render
 pixels, `.blend` bytes or BSG1 roots.
 
+
+### Blender shader, display and light parity (Track 5B)
+
+Run `cargo test --release --locked -p ba-core --lib pbt_parity_track5b`.
+Each property runs 1,024 deterministic trials inside the bridge so it can
+exercise private lowering without a Blender runtime or public test hooks.
+
+| Property | Oracle |
+|---|---|
+| P-PC-18 | Nest the real Grouped fixture inside a second shader group. Vary its socket default and insert zero to seven reroutes and muted nodes. Check that the active BSDF, roughness and surface link survive, and encoding is deterministic and acyclic. |
+| P-PC-19 | Vary spectral constants and all four sky models. Check finite colors, the procedural environment record, mix/background links, both environment projections, and rejection of non-finite sky fields and invalid enum labels. |
+| P-PC-20 | Patch SDNA view, look, exposure and gamma. Verify exact BSG1 values and texture labels for color space, alpha association, extension and interpolation. |
+| P-PC-21 | Check normalized and unnormalized point, spot, sun and four area shapes under reflected nonuniform scale, mesh emission strength through BSG1, and start/center/end shutter duration and zero containment. |

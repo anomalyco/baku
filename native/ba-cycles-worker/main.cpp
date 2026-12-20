@@ -7,6 +7,7 @@
 #include "scene/background.h"
 #include "scene/film.h"
 #include "scene/integrator.h"
+#include "scene/light.h"
 #include "scene/object.h"
 #include "scene/pass.h"
 #include "scene/scene.h"
@@ -139,6 +140,27 @@ DeviceInfo select_device(const std::string &name)
   throw std::runtime_error("requested device unavailable: " + name);
 }
 
+void apply_profile(Scene &scene, const CyclesProfile &profile)
+{
+  auto *integrator = scene.integrator;
+  integrator->set_max_bounce(profile.total);
+  integrator->set_max_diffuse_bounce(profile.diffuse);
+  integrator->set_max_glossy_bounce(profile.glossy);
+  integrator->set_max_transmission_bounce(profile.transmission);
+  integrator->set_transparent_max_bounce(profile.transparent);
+  integrator->set_max_volume_bounce(profile.volume);
+  integrator->set_sample_clamp_direct(profile.direct);
+  integrator->set_sample_clamp_indirect(profile.indirect);
+  integrator->set_filter_glossy(profile.filter);
+  integrator->set_use_light_tree(profile.light_tree);
+  if (integrator->use_light_tree_is_modified())
+    scene.light_manager->tag_update(&scene, LightManager::UPDATE_ALL);
+  integrator->tag_update(&scene, Integrator::UPDATE_NONE);
+  scene.film->set_exposure(profile.exposure);
+  scene.background->set_transparent(profile.transparent_film);
+  scene.background->tag_update(&scene);
+}
+
 void configure(Scene &scene, const Settings &job, const AovPlan *aovs)
 {
   auto *integrator = scene.integrator;
@@ -146,12 +168,7 @@ void configure(Scene &scene, const Settings &job, const AovPlan *aovs)
   integrator->set_aa_samples(job.samples);
   integrator->set_sampling_pattern(SAMPLING_PATTERN_BLUE_NOISE_PURE);
   integrator->set_use_adaptive_sampling(false);
-  integrator->set_max_bounce(12);
-  integrator->set_max_diffuse_bounce(4);
-  integrator->set_max_glossy_bounce(4);
-  integrator->set_max_transmission_bounce(12);
-  integrator->set_transparent_max_bounce(8);
-  integrator->set_max_volume_bounce(0);
+  apply_profile(scene, job.profile);
   integrator->set_light_sampling_threshold(0.01f);
   integrator->set_use_denoise(job.denoise);
   integrator->set_denoiser_type(DENOISER_OPENIMAGEDENOISE);
@@ -336,10 +353,10 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
   if (validate)
     return 0;
 
-  if (transparent_film) {
-    session.scene->background->set_transparent(true);
-    session.scene->background->tag_update(session.scene.get());
-  }
+  // AOV coverage is defined against an opaque world unless the caller
+  // explicitly selects transparent film, regardless of source settings.
+  if (aov_mode)
+    settings.profile.transparent_film = transparent_film;
   // With the worker's opaque world, Cycles accumulates holdout coverage
   // in Combined transparency. An entity ID selects one instance, not its
   // shared geometry, so other copies remain visible.

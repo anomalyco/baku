@@ -1,6 +1,7 @@
 #include "bsg_reader.h"
 #include "registry.h"
 #include "compact.h"
+#include "sky.h"
 
 #include "scene/scene.h"
 #include "scene/shader.h"
@@ -47,7 +48,7 @@ bool external(const SocketType &s)
 }
 
 void parameter(Store &store, const Strings &strings, const Assets &assets, ShaderNode &node,
-               const SocketType &s, uint16_t tag, Reader value)
+               const SocketType &s, uint16_t tag, Reader value, const TextureAsset *&asset)
 {
   using S = SocketType;
   const auto type = s.type;
@@ -90,9 +91,10 @@ void parameter(Store &store, const Strings &strings, const Assets &assets, Shade
     const auto &label = strings.at(value.u32());
     require(label.size() <= 255, "invalid attribute name");
     node.set(s, ustring(("ba:" + label).c_str()));
-  } else if (tag == 10 && type == S::STRING && name == "filename")
-    node.set(s, ustring(assets.at(value.hash()).c_str()));
-  else if (tag == 11 && type == S::COLOR_ARRAY && name == "ramp") {
+  } else if (tag == 10 && type == S::STRING && name == "filename") {
+    asset = &assets.at(value.hash());
+    node.set(s, ustring(asset->path.c_str()));
+  } else if (tag == 11 && type == S::COLOR_ARRAY && name == "ramp") {
     auto data = store.stream(value.hash(), store.compact_registry ? 8 : 7, 257);
     ccl::array<packed_float3> lut(257);
     ccl::array<float> alpha(257);
@@ -211,6 +213,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   std::map<uint32_t, Vertex> nodes;
   nodes.emplace(0, Vertex{g->output(), {}, {}});
   bool generated = false, uv = false, has_assets = false;
+  unsigned skies = 0;
   for (uint32_t i = 0; i < count; ++i) {
     const auto id = r.u32();
     require(id > nodes.rbegin()->first, "shader node IDs not increasing");
@@ -225,6 +228,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     const NodeType *type = NodeType::find(ustring(name.c_str()));
     require(type && type->type == NodeType::SHADER && type->create, "missing Cycles node type");
     auto &v = nodes.emplace(id, Vertex{g->create_node(type), {}, {}}).first->second;
+    const TextureAsset *asset = nullptr;
     const auto params = r.u32();
     require(params <= type->inputs.size(), "too many shader parameters");
     uint32_t last = 0;
@@ -237,7 +241,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
       require(input && external(*input), "unknown or internal socket");
       const auto tag = r.u16();
       require(!r.u16(), "unsupported socket flags");
-      parameter(store, strings, assets, *v.node, *input, tag, {r.take(r.u32())});
+      parameter(store, strings, assets, *v.node, *input, tag, {r.take(r.u32())}, asset);
       require(v.assigned.insert(strings.at(sid)).second, "duplicate socket");
     }
     if (!store.compact_registry && name == "rgb_ramp")
@@ -245,6 +249,28 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     if (name == "image_texture" || name == "environment_texture") {
       require(v.assigned.contains("filename") && v.assigned.contains("colorspace"),
               "missing texture");
+      require(asset != nullptr, "missing texture asset");
+      if (asset->alpha) {
+        const auto alpha = asset->alpha == 2 ? IMAGE_ALPHA_CHANNEL_PACKED : IMAGE_ALPHA_IGNORE;
+        if (name == "image_texture")
+          static_cast<ImageTextureNode *>(v.node)->set_alpha_type(alpha);
+        else
+          static_cast<EnvironmentTextureNode *>(v.node)->set_alpha_type(alpha);
+      }
+      if (!asset->tiles.empty()) {
+        require(name == "image_texture", "UDIM requires an image texture");
+        ccl::array<int> tiles;
+        for (int tile : asset->tiles)
+          tiles.push_back_slow(tile);
+        static_cast<ImageTextureNode *>(v.node)->set_tiles(tiles);
+      }
+      if (!asset->sky.empty()) {
+        require(world && name == "environment_texture" && store.extended_registry && ++skies <= 4,
+                "unsupported procedural sky");
+        // Replace before resolving links; the only shared sockets are
+        // Vector and Color. The unlinked file node is pruned by Cycles.
+        v.node = sky_node(*g, asset->sky);
+      }
       has_assets = true;
     }
   }
@@ -315,7 +341,8 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
       generated |= v.tangent || (socket && v.node->get_float(*socket) != 0.0f);
     }
     if (store.compact_registry && id)
-      check_compact(v.node->type->name.c_str(), v.assigned);
+      check_compact(ty == "sky_texture" ? "environment_texture" : v.node->type->name.c_str(),
+                    v.assigned);
   }
   auto *result = existing ? existing : scene.create_node<Shader>();
   result->set_graph(std::move(g));

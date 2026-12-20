@@ -65,7 +65,10 @@ struct Stream final : OutputDriver {
     require(request.revision == store.revision, "control/BSG1 revision mismatch");
     const bool first = !sync.width;
     auto &scene = *session.scene;
+    const auto previous = settings.profile;
     settings = populate(scene, store, scratch, sync, request.width, request.height);
+    if (!first && previous != settings.profile)
+      apply_profile(scene, settings.profile);
     settings.samples = request.milestones.back();
     settings.denoise = true;
     if (first) {

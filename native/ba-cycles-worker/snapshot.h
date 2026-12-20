@@ -2,6 +2,7 @@
 
 #include "bsg_reader.h"
 #include "output.h"
+#include "cycles_profile.h"
 #include "motion.h"
 #include "curves.h"
 #include "volume.h"
@@ -23,6 +24,7 @@ struct Settings {
   int width, height, samples, seed;
   bool denoise;
   Display display;
+  CyclesProfile profile;
 };
 
 using Directory = std::map<Id, Hash>;
@@ -53,28 +55,82 @@ static void absent(Reader &r, int count)
 
 // Texture names are derived from verified content only. Fully decode up front:
 // Cycles otherwise silently replaces an unreadable texture with magenta.
-static void texture(Bytes bytes, const fs::path &path, bool hdr, bool jpeg)
+static uint64_t texture(Bytes bytes, const fs::path &path, bool hdr, bool jpeg, bool exr = false)
 {
   constexpr uint8_t signature[]{137, 80, 78, 71, 13, 10, 26, 10};
   require(bytes.size() >= 33 && bytes.size() <= (64 << 20) &&
-              (hdr || jpeg || std::equal(std::begin(signature), std::end(signature), bytes.begin())),
-          "expected PNG, JPEG or Radiance asset");
+              (hdr || jpeg || exr || std::equal(std::begin(signature), std::end(signature), bytes.begin())),
+          "expected PNG, JPEG, EXR or Radiance asset");
   std::ofstream out(path, std::ios::binary);
   out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
   out.close();
   require(bool(out), "cannot stage image asset");
   auto image = OIIO::ImageInput::open(path.string());
-  const char *format = hdr ? "hdr" : (jpeg ? "jpeg" : "png");
+  const char *format = exr ? "openexr" : hdr ? "hdr" : (jpeg ? "jpeg" : "png");
   require(image && std::string_view(image->format_name()) == format, "invalid image");
   const auto &s = image->spec();
   require(s.width > 0 && s.height > 0 && s.width <= 8192 && s.height <= 8192 && s.nchannels >= 1 &&
-              s.nchannels <= 4 && s.depth == 1 && s.image_bytes() <= (256 << 20) &&
-              (hdr ? s.format == OIIO::TypeDesc::FLOAT :
+              s.nchannels <= 4 && s.depth == 1 && !s.deep && s.image_bytes() <= (256 << 20) &&
+              (exr ? s.format == OIIO::TypeDesc::HALF || s.format == OIIO::TypeDesc::FLOAT :
+               hdr ? s.format == OIIO::TypeDesc::FLOAT :
                      s.format == OIIO::TypeDesc::UINT8 || s.format == OIIO::TypeDesc::UINT16),
           "unsupported texture format");
   std::vector<uint8_t> pixels(s.image_bytes());
   require(image->read_image(0, 0, 0, s.nchannels, s.format, pixels.data()),
           "invalid texture pixels");
+  return s.image_bytes();
+}
+
+// Only content hashes and numeric tile identifiers can become paths.
+static std::string tile_path(const std::string &pattern, int tile)
+{
+  auto result = pattern;
+  result.replace(result.find("<UDIM>"), 6, std::to_string(tile));
+  return result;
+}
+
+static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Hash &hash)
+{
+  TextureAsset result;
+  const auto starts = [](Bytes bytes, std::string_view magic) {
+    return bytes.size() >= magic.size() && std::equal(magic.begin(), magic.end(), bytes.begin());
+  };
+  const auto stem = scratch / hex(hash);
+  if (starts(data, "BASKY001")) {
+    require(data.size() == 68, "invalid sky asset");
+    result.sky.assign(data.begin(), data.end());
+    return result;
+  }
+  if (starts(data, "BAALPH01")) {
+    Reader r{data.subspan(8)};
+    result.alpha = r.u32();
+    require(result.alpha == 2 || result.alpha == 3, "invalid packed image alpha mode");
+    data = r.bytes;
+  }
+  if (starts(data, "BAUDIM01")) {
+    Reader r{data.subspan(8)};
+    const auto count = r.u32();
+    require(count > 0 && count <= 128, "invalid UDIM tile count");
+    result.path = stem.string() + ".<UDIM>.png";
+    uint64_t decoded = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto tile = r.u32();
+      require(tile >= 1001 && tile <= 2000 && (!i || tile > uint32_t(result.tiles.back())),
+              "invalid UDIM tile number");
+      result.tiles.push_back(int(tile));
+      decoded += texture(r.take(r.u32()), tile_path(result.path, tile), false, false);
+      require(decoded <= (256ull << 20), "UDIM decoded size exceeded");
+    }
+    r.end();
+    return result;
+  }
+  const bool hdr = starts(data, "#?RADIANCE\n");
+  const bool jpeg = data.size() >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff;
+  const bool exr = data.size() >= 4 && data[0] == 0x76 && data[1] == 0x2f &&
+                   data[2] == 0x31 && data[3] == 0x01;
+  result.path = stem.string() + (exr ? ".exr" : hdr ? ".hdr" : jpeg ? ".jpg" : ".png");
+  texture(data, result.path, hdr, jpeg, exr);
+  return result;
 }
 
 struct Entities {
@@ -164,6 +220,7 @@ struct Sync {
   std::vector<ccl::Shader *> spare;
   Assets images;
   Graph world;
+  CyclesProfile profile;
   ccl::Object *background = nullptr;
   ccl::Shader *emission = nullptr;
   uint32_t visibility = 63;
@@ -321,7 +378,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   auto color = store.get(root.hash(), 16);
   auto images = directory(store, root.hash(), 256, true);
   auto provenance = store.get(root.hash(), 15);
-  provenance.text();
+  const auto profile = CyclesProfile::read(provenance.text());
   provenance.end();
   root.end();
 
@@ -340,7 +397,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
               height <= 16384 && spp && spp <= 65536 && seed <= INT32_MAX,
           "unsupported render settings");
   render.end();
-  Settings settings{int(width), int(height), int(spp), int(seed), false, {}};
+  Settings settings{int(width), int(height), int(spp), int(seed), false, {}, profile};
   auto name = [&](Hash h) {
     auto table = store.get(h, 14);
     require(table.u32() == 1, "expected one color name");
@@ -349,9 +406,12 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     return result;
   };
   absent(color, 1); // Pinned build configuration, no per-job overrides.
-  require(name(color.hash()) == "scene_linear" && name(color.hash()) == "sRGB" &&
-              name(color.hash()) == "AgX",
+  require(name(color.hash()) == "scene_linear" && name(color.hash()) == "sRGB",
           "unsupported color management");
+  settings.display.view = name(color.hash());
+  const auto &view = settings.display.view;
+  require(view == "AgX" || view == "Standard" || view == "Filmic" || view == "Khronos PBR Neutral",
+          "unsupported display view");
   if (auto look = color.hash(); look != Hash{})
     settings.display.look = name(look);
   settings.display.exposure = color.f32();
@@ -373,14 +433,10 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     auto data = store.get(h, 13).bytes;
     require(data.size() <= texture_budget, "texture byte budget exceeded");
     texture_budget -= data.size();
-    constexpr std::string_view signature = "#?RADIANCE\n";
-    bool hdr = data.size() >= signature.size() &&
-               std::equal(signature.begin(), signature.end(), data.begin());
-    const bool jpeg = data.size() >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff;
-    auto path = scratch / (hex(h) + (hdr ? ".hdr" : (jpeg ? ".jpg" : ".png")));
-    require(assets.emplace(h, path.string()).second, "duplicate asset");
-    if (!sync.images.contains(h))
-      texture(data, path, hdr, jpeg);
+    auto found = sync.images.find(h);
+    require(assets.emplace(h, found == sync.images.end() ? stage_texture(data, scratch, h) :
+                                                         found->second).second,
+            "duplicate asset");
   }
   std::erase_if(sync.graphs, [&](const auto &item) {
     if (graphs.contains(item.first))
@@ -544,22 +600,34 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   absent(world, 1);
   world.end();
   require(world_graph != Hash{} || visibility == 63, "unsupported visibility on empty world");
-  bool replace = world_graph != sync.world.hash || visibility != sync.visibility;
+  bool replace = world_graph != sync.world.hash || visibility != sync.visibility ||
+                 profile.world_mis != sync.profile.world_mis ||
+                 profile.map_resolution != sync.profile.map_resolution;
+  if (sync.profile != profile) {
+    changes.structural = true;
+    sync.profile = profile;
+  }
   auto *background = world_graph == Hash{}
                          ? nullptr
                          : sync.graph(scene, store, world_graph, sync.world, assets, true).shader;
   if (replace) {
     if (sync.background)
       remove_light(scene, sync.background);
-    sync.background = add_world(scene, background, visibility);
+    sync.background = add_world(scene, background, visibility, profile.world_mis,
+                                profile.map_resolution);
     sync.visibility = visibility;
     sync.world.hash = world_graph;
     changes.structural = true;
   }
   store.finish();
-  for (const auto &[hash, path] : sync.images)
-    if (!assets.contains(hash))
-      fs::remove(path);
+  for (const auto &[hash, asset] : sync.images) {
+    if (!assets.contains(hash) && !asset.path.empty()) {
+      if (asset.tiles.empty())
+        fs::remove(asset.path);
+      for (int tile : asset.tiles)
+        fs::remove(tile_path(asset.path, tile));
+    }
+  }
   sync.images = std::move(assets);
   return settings;
 }

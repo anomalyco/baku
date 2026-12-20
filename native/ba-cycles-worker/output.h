@@ -10,6 +10,7 @@ struct Display {
   float exposure = 0.0f;
   float gamma = 1.0f;
   std::string look;
+  std::string view = "AgX";
 };
 
 void validate_display(const Display &display);

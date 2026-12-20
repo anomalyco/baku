@@ -43,7 +43,7 @@ OCIO::ConstCPUProcessorRcPtr build_display_processor(const ba::Display &display)
     }
 
     const char *display_name = "sRGB";
-    const char *view_name = "AgX";
+    const char *view_name = display.view.c_str();
 
     OCIO::ConstColorSpaceRcPtr scene_linear = config->getColorSpace(OCIO::ROLE_SCENE_LINEAR);
     if (!scene_linear) {
@@ -151,7 +151,7 @@ OCIO::ConstCPUProcessorRcPtr cached_display_processor(const ba::Display &display
   thread_local ba::Display current;
   thread_local OCIO::ConstCPUProcessorRcPtr cpu;
   if (!cpu || current.exposure != display.exposure || current.gamma != display.gamma ||
-      current.look != display.look) {
+      current.look != display.look || current.view != display.view) {
     cpu = build_display_processor(display);
     current = display;
   }

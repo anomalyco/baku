@@ -1,5 +1,12 @@
 //! Lower only the active surface DAG. Bind by the actual socket address,
 //! not the (often repeated) UI label. Preserve authoring nodes in SDNA.
+#[path = "sky.rs"]
+mod sky;
+#[path = "spectral.rs"]
+mod spectral;
+#[path = "world_settings.rs"]
+mod world_settings;
+
 use super::{
     closures, coordinates, groups, operations,
     ramp::{interpolate, ramp},
@@ -176,6 +183,77 @@ impl Definition {
     }
 }
 
+struct TextureSettings {
+    interpolation: i64,
+    projection: i64,
+    blend: f32,
+    extension: i64,
+}
+
+fn texture_definition(
+    env: bool,
+    hash: ba_scene_graph::H,
+    space: &str,
+    alpha: Option<i64>,
+    storage: Option<TextureSettings>,
+) -> Definition {
+    let space = match space {
+        "Non-Color" | "Non-Colour" | "Raw" | "Non-Color Data" => "Non-Color",
+        "Linear" | "Linear Rec.709" => "Linear",
+        _ => "sRGB",
+    };
+    let alpha = match alpha {
+        Some(0) => "straight",
+        Some(1) => "premul",
+        _ => "auto",
+    };
+    let mut def = Definition::new(if env {
+        "environment_texture"
+    } else {
+        "image_texture"
+    })
+    .param("filename", Value::Asset(hash))
+    .param("colorspace", Value::Enum(space.into()))
+    .param("alpha_type", Value::Enum(alpha.into()))
+    .input("Vector", "vector")
+    .out("Color", "color")
+    .out("Alpha", "alpha");
+    if let Some(storage) = storage {
+        let label = |index: i64, choices: &[&str]| {
+            Value::Enum(
+                choices
+                    .get(index as usize)
+                    .unwrap_or(&choices[0])
+                    .to_string(),
+            )
+        };
+        def = def.param(
+            "interpolation",
+            label(
+                storage.interpolation,
+                &["linear", "closest", "cubic", "smart"],
+            ),
+        );
+        def = if env {
+            def.param(
+                "projection",
+                label(storage.projection, &["equirectangular", "mirror_ball"]),
+            )
+        } else {
+            def.param(
+                "projection",
+                label(storage.projection, &["flat", "box", "sphere", "tube"]),
+            )
+            .param("projection_blend", Value::F32(storage.blend))
+            .param(
+                "extension",
+                label(storage.extension, &["periodic", "clamp", "black", "mirror"]),
+            )
+        };
+    }
+    def
+}
+
 fn describe(
     file: &Blend<'_>,
     n: &BlenderNode,
@@ -188,6 +266,46 @@ fn describe(
         return describe(file, &node, scene, dir);
     }
     Ok(match n.idname.as_str() {
+        "ShaderNodeTexSky" => sky::environment(file, n, scene),
+        "ShaderNodeBlackbody" | "ShaderNodeWavelength" => spectral::constant(n),
+        "ShaderNodeVertexColor" => {
+            let Some(storage) = file.get(n.old).and_then(|v| v.follow("storage")) else {
+                return Ok(None);
+            };
+            let name = storage.string("layer_name");
+            (!name.is_empty() && name.len() <= 255).then(|| {
+                Definition::new("attribute")
+                    .param("attribute", Value::Str(name.into()))
+                    .out("Color", "color")
+                    .out("Alpha", "alpha")
+            })
+        }
+        // Cycles inserts its own scene-linear color-to-float conversion at
+        // the float inlet. Adding zero leaves the scalar result unchanged.
+        "ShaderNodeRGBToBW" => Some(
+            Definition::new("math")
+                .param("math_type", Value::Enum("add".into()))
+                .param("value2", Value::F32(0.))
+                .input("Color", "value1")
+                .output_at(0, "value"),
+        ),
+        "ShaderNodeClamp"
+            if n.inputs.get(1..3).is_some_and(|limits| {
+                !limits[0].linked
+                    && !limits[1].linked
+                    && limits[0].float() == 0.
+                    && limits[1].float() == 1.
+            }) =>
+        {
+            Some(
+                Definition::new("math")
+                    .param("math_type", Value::Enum("add".into()))
+                    .param("value2", Value::F32(0.))
+                    .param("use_clamp", Value::Bool(true))
+                    .at(0, "value1")
+                    .output_at(0, "value"),
+            )
+        }
         "ShaderNodeValToRGB" => {
             let Some(band) = n.ramp() else {
                 return Ok(None);
@@ -206,62 +324,20 @@ fn describe(
             let Ok(hash) = super::image::texture(file, dir, old, &mut scene.assets) else {
                 return Ok(None);
             };
-            let space = match file.get(old).map(|v| v.string("colorspace_settings.name")) {
-                Some("Non-Color" | "Non-Colour") => "Non-Color",
-                Some("Linear" | "Linear Rec.709") => "Linear",
-                _ => "sRGB",
-            };
-            let ty = if n.idname == "ShaderNodeTexEnvironment" {
-                "environment_texture"
-            } else {
-                "image_texture"
-            };
-            let alpha = match file
-                .get(old)
-                .and_then(|v| v.field("alpha_mode"))
-                .map(|v| v.int(""))
-            {
-                Some(0) => "straight",
-                Some(1) => "premul",
-                _ => "auto",
-            };
-            let mut def = Definition::new(ty)
-                .param("filename", Value::Asset(hash))
-                .param("colorspace", Value::Enum(space.into()))
-                .param("alpha_type", Value::Enum(alpha.into()))
-                .input("Vector", "vector")
-                .out("Color", "color")
-                .out("Alpha", "alpha");
-            if let Some(storage) = file.get(n.old).and_then(|v| v.follow("storage")) {
-                let label = |key, choices: &[&'static str]| {
-                    let index = storage.int(key) as usize;
-                    Value::Enum(choices.get(index).unwrap_or(&choices[0]).to_string())
-                };
-                def = def.param(
-                    "interpolation",
-                    label("interpolation", &["linear", "closest", "cubic", "smart"]),
-                );
-                def = if ty == "image_texture" {
-                    def.param(
-                        "projection",
-                        label("projection", &["flat", "box", "sphere", "tube"]),
-                    )
-                    .param(
-                        "projection_blend",
-                        Value::F32(storage.float("projection_blend")),
-                    )
-                    .param(
-                        "extension",
-                        label("extension", &["periodic", "clamp", "black", "mirror"]),
-                    )
-                } else {
-                    def.param(
-                        "projection",
-                        label("projection", &["equirectangular", "mirror_ball"]),
-                    )
-                };
-            }
-            Some(def)
+            let image = file.get(old);
+            let storage = file.get(n.old).and_then(|v| v.follow("storage"));
+            Some(texture_definition(
+                n.idname == "ShaderNodeTexEnvironment",
+                hash,
+                image.map_or("", |v| v.string("colorspace_settings.name")),
+                image.and_then(|v| v.field("alpha_mode")).map(|v| v.int("")),
+                storage.map(|v| TextureSettings {
+                    interpolation: v.int("interpolation"),
+                    projection: v.int("projection"),
+                    blend: v.float("projection_blend"),
+                    extension: v.int("extension"),
+                }),
+            ))
         }
         "ShaderNodeRGB" => n.outputs.first().map(|s| {
             Definition::new("color")
@@ -278,6 +354,21 @@ fn describe(
             .or_else(|| operations::describe(file, n))
             .or_else(|| textures::describe(file, n)),
     })
+}
+
+// Blender's node_tree_update.cc: generic internal links prefer the
+// highest compatible socket type, with linked sockets breaking ties.
+fn mute_priority(from: i32, to: i32) -> Option<usize> {
+    use ba_blend::material::SOCK_BOOLEAN;
+    const SOCK_INT: i32 = 6;
+    let order: &[i32] = match to {
+        SOCK_RGBA | SOCK_VECTOR => &[SOCK_BOOLEAN, SOCK_INT, SOCK_FLOAT, to],
+        SOCK_FLOAT => &[SOCK_VECTOR, SOCK_RGBA, SOCK_BOOLEAN, SOCK_INT, SOCK_FLOAT],
+        SOCK_INT => &[SOCK_VECTOR, SOCK_RGBA, SOCK_BOOLEAN, SOCK_FLOAT, SOCK_INT],
+        SOCK_BOOLEAN => &[SOCK_VECTOR, SOCK_RGBA, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN],
+        _ => &[to],
+    };
+    order.iter().position(|&v| v == from)
 }
 
 struct Sources<'a> {
@@ -300,10 +391,21 @@ impl<'a> Sources<'a> {
                     return Some((node, input));
                 }
             } else if node.flag & (1 << 9) != 0 {
-                // Muted nodes pass through the first compatible linked socket.
-                input = node.inputs.iter().find(|s| {
-                    s.type_code == socket.type_code && self.links.contains_key(&(node.old, s.old))
-                })?;
+                let mut best = None;
+                for s in &node.inputs {
+                    // SOCK_UNAVAIL and legacy SOCK_NO_INTERNAL_LINK.
+                    if s.flag & ((1 << 3) | (1 << 9)) != 0 {
+                        continue;
+                    }
+                    let Some(rank) = mute_priority(s.type_code, socket.type_code) else {
+                        continue;
+                    };
+                    let linked = self.links.contains_key(&(node.old, s.old));
+                    if best.is_none_or(|(r, l, _): (usize, bool, _)| rank > r || (linked && !l)) {
+                        best = Some((rank, linked, s));
+                    }
+                }
+                input = best?.2;
             } else {
                 return Some((node, socket));
             }
@@ -486,12 +588,22 @@ pub(super) fn graph(
     dir: &Path,
     output_type: &str,
 ) -> Result<Option<MaterialGraph>> {
+    if output_type == "ShaderNodeOutputWorld" {
+        world_settings::apply(file, scene)?;
+    }
     let Some(active) = output(tree, output_type) else {
         return Ok(None);
     };
     let flat = groups::flatten(file, tree, active.old);
     let tree = flat.as_ref().map_or(tree, |f| &f.tree);
-    let definition = |node: &BlenderNode, scene: &mut Scene| {
+    let mut skies = 0;
+    let mut definition = |node: &BlenderNode, scene: &mut Scene| {
+        if node.idname == "ShaderNodeTexSky" {
+            if output_type != "ShaderNodeOutputWorld" || skies >= 4 {
+                return Ok(None);
+            }
+            skies += 1;
+        }
         if let Some(&old) = flat.as_ref().and_then(|f| f.original.get(&node.old)) {
             let mut original = node.clone();
             original.old = old;
@@ -509,7 +621,39 @@ pub(super) fn graph(
             .map(|l| ((l.to_node, l.to_socket), l))
             .collect(),
     };
-    let root = output(tree, output_type).and_then(|n| sources.upstream(n, n.input("Surface")?));
+    let Some(active) = output(tree, output_type) else {
+        return Ok(None);
+    };
+    // A volume boundary with no surface must not acquire the opaque
+    // viewport Principled fallback. The compact registry is surface-only.
+    if output_type == "ShaderNodeOutputMaterial"
+        && active
+            .input("Surface")
+            .is_some_and(|s| !sources.links.contains_key(&(active.old, s.old)))
+        && active
+            .input("Volume")
+            .and_then(|s| sources.upstream(active, s))
+            .is_some()
+    {
+        return Ok(Some(MaterialGraph {
+            nodes: BTreeMap::from([(
+                1,
+                Node {
+                    ty: "transparent_bsdf",
+                    params: BTreeMap::from([("color", Value::F3([1.; 3]))]),
+                },
+            )]),
+            links: vec![Link {
+                src: 1,
+                out: "BSDF",
+                dst: 0,
+                inlet: "surface",
+            }],
+        }));
+    }
+    let root = active
+        .input("Surface")
+        .and_then(|s| sources.upstream(active, s));
     let Some((root, socket)) = root else {
         return Ok(None);
     };
@@ -627,6 +771,10 @@ pub(super) fn lower(
     scene: &mut Scene,
     base: &Path,
 ) -> Result<MaterialGraph> {
+    // Files without a world node tree still have saved scene settings.
+    if scene.materials.is_empty() && !scene.provenance.contains("\ncycles-v1 ") {
+        world_settings::apply(blend, scene)?;
+    }
     if let Some(tree) = m.node_tree()
         && let Some(graph) = graph(blend, tree, scene, base, "ShaderNodeOutputMaterial")?
     {
@@ -908,3 +1056,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "standalone-mbt"))]
+#[path = "../../../../tear/tests/pbt_parity_track5b.rs"]
+mod pbt_parity_track5b;

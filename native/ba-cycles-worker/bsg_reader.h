@@ -106,14 +106,22 @@ void add_camera(ccl::Scene &scene, const Camera &camera, const Matrix &matrix, i
                 int height);
 ccl::Object *add_light(ccl::Scene &scene, const Light &light, const Instance &instance,
                        ccl::Shader *&emission);
-ccl::Object *add_world(ccl::Scene &scene, ccl::Shader *shader, uint32_t visibility);
+ccl::Object *add_world(ccl::Scene &scene, ccl::Shader *shader, uint32_t visibility,
+                      bool mis, int resolution);
 std::string registry_json();
 Hash registry_hash();
 struct Material {
   ccl::Shader *shader;
   bool generated, uv, has_assets;
 };
-using Assets = std::map<Hash, std::string>;
+struct TextureAsset {
+  std::string path;
+  std::vector<int> tiles;
+  std::vector<uint8_t> sky;
+  uint32_t alpha = 0;
+  bool operator==(const TextureAsset &) const = default;
+};
+using Assets = std::map<Hash, TextureAsset>;
 Material shader(ccl::Scene &scene, Store &store, Hash graph, const Assets &assets, bool world,
                 ccl::Shader *existing);
 } // namespace ba
