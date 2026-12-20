@@ -27,11 +27,70 @@
 //! 0a SceneLint         s include_static:bool top:u32 rig:bool
 //! 20..27 EditPeers, EditListProjects, EditSnapshot, EditFrame, EditApply,
 //! EditBuild, EditBuildStatus, EditPeerNames; a0..a7 replies. See REMOTE-EDIT.md.
-//! 30 FarmWatch empty, owner-local watch socket only, reply b0.
-//! FarmWatch v1 packed payload, <=4 MiB: version:u32 sequence:u64
-//! mask:u32 pods:u32 hourly,spent,headroom:u64 (micro USD, MAX unknown).
-//! First mask 7; bits 1 nodes, 2 links, 4 jobs replace entire vectors.
-//! See ba_farm::broker::telemetry::Encoder for packed field order.
+//! 30 FarmWatch empty; replies b0, 80 on error. A Blood client on a
+//! paired worker writes watch.sock.cap (32 raw bytes), then BKU1 with flag
+//! 2 + peer:str (full Home ID or local alias). The local broker strips the
+//! route and writes BKU1, op 30, flags 0, body_bytes 0, then FIN on one iroh
+//! bidirectional stream (ALPN baku/session-watch/1 or negotiated render link).
+//! Home requires the authenticated peer to be paired and listed in
+//! farm-policy.json: {"farm_peers":{"<peer public ID>":"watch"}}.
+//! "farm-admin" also permits control of granted sessions. Op 01 lists only
+//! authorized sessions on a separate stream. ba-ui-bridge --peer ID
+//! farm-watch|list-sessions writes the same reply bytes to stdout, id=1.
+//! Farm watch v2 packed payload <= 4 MiB:
+//!
+//! Common header (44 bytes, all little endian, packed):
+//!   0  version:u32 = 2 (only version accepted)
+//!   4  sequence:u64 (stream starts at 0; each reply increments by one)
+//!   12 mask:u32 (bits 0 nodes, 1 links/edges, 2 jobs; no other bits)
+//!   16 active_pods:u32 hourly_micro:u64 spent_micro:u64
+//!   36 headroom_micro:u64 (u64::MAX means unknown/None)
+//! Sections follow in bit order only when their mask bit is set. An absent
+//! section means unchanged from the previous reply; the first reply must
+//! have mask 7 and include all three vectors (which may be empty). All text
+//! is u32 byte length + UTF-8 bytes, with no per-string cap beyond 4 MiB.
+//! Counts are u32, each <= 65536 and aggregate vector counts <= 262144.
+//! Nodes are indexed by the following u8 values: 0..=254 is a zero-based
+//! index into the current nodes vector (len <= 255), 0xff is NO_NODE and is
+//! valid only for frame/calibration owners (not link endpoints). Node ids
+//! are 64 lowercase hex characters; relay_peer_id is empty or 64 lowercase
+//! hex; health_status is healthy, unhealthy, terminated or unknown.
+//!
+//! Nodes section (label = display hostname or alias; cycles = Cycles backend;
+//! rtt_us / 1000 = rtt_ms; rates are bytes per second):
+//!   count:u32
+//!   Node: id:text label:text role:text cycles:text state:text path:text
+//!   congestion:text active_job_session:text provider:text preset:text
+//!   last_error:text [leased_frame:i32] (encoded as u32 two's complement)
+//!   verified_frames:u32
+//!   frame_ms_ema:u64 rtt_us:u64 rtt_baseline_us:u64
+//!   tx_bps:u64 rx_bps:u64 peer_tx_bps:u64 peer_rx_bps:u64
+//!   cache_used_bytes:u64 cache_budget_bytes:u64 cache_hit_bytes:u64
+//!   warm_remaining_s:u64 rate_micro_hr:u64
+//!   relay_peer_id:text health_status:text outbox_frames:u32
+//!   grace_remaining_s:u64
+//! Links/edges section:
+//!   count:u32
+//!   Edge: from:u8 to:u8 kind:text path:text bytes_per_sec:u64
+//!   bytes_transferred:u64 bytes_total:u64 rtt_us:u64 congested:bool(u8 0/1)
+//!   active:bool(u8 0/1)
+//! Jobs section:
+//!   count:u32
+//!   Job: session:text scene_label:text stage:text
+//!   verified:u32 total:u32 in_flight:u32 retries:u32
+//!   eta_s:u64 elapsed_s:u64 home_bytes_sent:u64
+//!   peer_bytes_transferred:u64 p2p_saved_bytes:u64 cache_hit_bytes:u64
+//!   fluid_sample_bytes:u64 output_bytes:u64 relay_bytes:u64
+//!   calibration: [owner:u8 mae_milli:u32 max:u8 ok:bool(u8 0/1)]
+//!   frames: [number:i32 (u32 two's complement) state:u8 (0 waiting,
+//!   1 leased, 2 accepted, 3 retrying) owner:u8 (index or 0xff) ms:u32]
+//! Encoding must reject unknown versions/mask bits, bad booleans, invalid
+//! indices, invalid UTF-8, invalid health/hex values, over-limit counts and
+//! trailing bytes. This layout matches ba-farm/src/broker/telemetry.rs
+//! byte for byte with its version word set to 2. The typed codec is
+//! `binary::farm` (Update for one reply, Watch for an accumulated stream);
+//! `Response::FarmWatch {}` keeps zero metadata and delivers this payload
+//! in `Frame.buffers[0]`.
 //! V = tag:u8 + 0 nothing, 1 bool, 2 i64, 3 f64, 4 str, 5 u32 byte count
 //! + raw bytes, 6 [V], 7 [(key:str,V)] (unique keys).
 //!
@@ -282,6 +341,7 @@ pub use edit::*;
 mod scene;
 mod types;
 pub use types::*;
+pub mod farm;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Envelope {

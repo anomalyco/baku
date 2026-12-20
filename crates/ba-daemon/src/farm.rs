@@ -18,6 +18,10 @@ mod watch;
 #[cfg(any(windows, test))]
 mod windows_gpu;
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use watch::Service as WatchService;
+
 use admin::{Admin, Reply};
 use anyhow::{Context, Result, bail, ensure};
 use ba_farm::{
@@ -109,6 +113,7 @@ impl BrokerOptions {
 #[serde(default, deny_unknown_fields)]
 struct Policy {
     control_peers: ba_farm::watch::ControlGrants,
+    farm_peers: ba_farm::watch::FarmGrants,
     edit_projects: Vec<PathBuf>,
     read_only: bool,
     peer_names: std::collections::BTreeMap<String, String>,
@@ -187,6 +192,7 @@ impl Policy {
     fn watch_service(&self, root: PathBuf, peers: ba_farm::watch::Peers) -> Result<watch::Service> {
         watch::Service::new(root, peers)
             .with_control(self.control_peers.clone())
+            .with_farm_grants(self.farm_peers.clone())
             .with_edits(&self.edit_projects, self.read_only)
             .context(Permanent("invalid farm edit project configuration"))
     }
@@ -585,6 +591,7 @@ impl Broker {
         respond_ready(self.activate)?;
         let mut draining = false;
         let mut clock = interval(Duration::from_secs(1));
+        let mut published = Instant::now();
         let mut grace = Instant::now() + Duration::from_secs(30);
         loop {
             let request = tokio::select! {
@@ -595,6 +602,12 @@ impl Broker {
                     if !home.active() && Instant::now() >= grace { break; }
                     None
                 }
+                // Roster transitions also drive the local status file. Coalesce
+                // bursts without delaying admin requests or ticking grace early.
+                _ = async {
+                    home.telemetry_changed().await;
+                    sleep_until(published + Duration::from_millis(100)).await;
+                } => None,
                 request = self.requests.recv() => {
                     let Some(request) = request else { break };
                     Some(request)
@@ -672,11 +685,13 @@ impl Broker {
                 request.respond(result.unwrap_or(Reply::Rejected));
             }
             farm::publish(&self.root, &home.snapshot())?;
+            published = Instant::now();
             if stopping {
                 break;
             }
         }
         withdraw_admin(&self.root, &mut self.requests);
+        reads.shutdown().await?;
         server.shutdown().await?;
         let _ = tokio::time::timeout(Duration::from_secs(620), home.drain()).await;
         if !home.active() {
@@ -857,6 +872,7 @@ impl Broker {
             let _ = tokio::time::timeout(Duration::from_secs(5), attempts.join_next()).await;
         }
         attempts.shutdown().await;
+        reads.shutdown().await?;
         let stopped = router.shutdown().await;
         worker.shutdown().await?;
         stopped?;

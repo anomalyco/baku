@@ -49,6 +49,8 @@ pub struct ChannelLimiter {
     // The render connection owns the original Control permit for its lifetime.
     // Reserve a bounded UI control lane independently of that connection.
     ui_control: Arc<Semaphore>,
+    // A persistent roster must never consume an interactive session slot.
+    rosters: Arc<Semaphore>,
     routes: Mutex<Routes>,
     pub(crate) dial: tokio::sync::Mutex<()>,
 }
@@ -57,7 +59,7 @@ pub struct ChannelLimiter {
 struct Routes {
     render: Option<Connection>,
     ready: bool,
-    incoming: Option<Connection>,
+    incoming: Vec<Connection>,
     outgoing: Option<Connection>,
 }
 
@@ -71,6 +73,7 @@ impl Default for ChannelLimiter {
             }),
             opening: Arc::new(Semaphore::new(16)),
             ui_control: Arc::new(Semaphore::new(4)),
+            rosters: Arc::new(Semaphore::new(16)),
             routes: Mutex::default(),
             dial: Default::default(),
         }
@@ -90,6 +93,12 @@ impl ChannelLimiter {
             .clone()
             .try_acquire_owned()
             .context("peer busy")
+    }
+    pub fn roster(&self) -> Result<OwnedSemaphorePermit> {
+        self.rosters
+            .clone()
+            .try_acquire_owned()
+            .context("farm watch busy")
     }
     pub fn ui(&self, class: StreamClass) -> Result<OwnedSemaphorePermit> {
         if class == StreamClass::Control {
@@ -166,13 +175,19 @@ impl ChannelLimiter {
 
     pub(crate) fn session(&self, conn: &Connection, incoming: bool) -> Result<()> {
         let mut routes = self.registration(conn)?;
-        let slot = if incoming {
-            &mut routes.incoming
+        if incoming {
+            // Independent UI processes may dial concurrently. They share the
+            // same identity budgets and are all closed together on revocation.
+            routes.incoming.retain(live);
+            ensure!(routes.incoming.len() < 16, "too many session routes");
+            routes.incoming.push(conn.clone());
         } else {
-            &mut routes.outgoing
-        };
-        ensure!(!slot.as_ref().is_some_and(live), "duplicate route");
-        *slot = Some(conn.clone());
+            ensure!(
+                !routes.outgoing.as_ref().is_some_and(live),
+                "duplicate route"
+            );
+            routes.outgoing = Some(conn.clone());
+        }
         Ok(())
     }
 
@@ -181,14 +196,17 @@ impl ChannelLimiter {
             let mut routes = self.routes.lock().unwrap();
             self.opening.close();
             self.ui_control.close();
+            self.rosters.close();
             for slot in &self.slots {
                 slot.close();
             }
             std::mem::take(&mut *routes)
         };
-        for conn in [routes.render, routes.incoming, routes.outgoing]
+        for conn in routes
+            .incoming
             .into_iter()
-            .flatten()
+            .chain(routes.render)
+            .chain(routes.outgoing)
         {
             if revoked {
                 conn.close(2u32.into(), b"revoked");

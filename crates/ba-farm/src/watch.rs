@@ -20,6 +20,29 @@ impl ControlGrants {
     }
 }
 
+/// A session pairing alone never grants the entire roster (other sessions,
+/// node identities and provider spend). Home policy uses exact public keys:
+/// `{"farm_peers":{"<64 hex>":"watch"}}`. Neither role bypasses pairing or
+/// generation checks. Farm admins can also control their granted sessions.
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FarmRole {
+    Watch,
+    FarmAdmin,
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(transparent)]
+pub struct FarmGrants(std::collections::BTreeMap<EndpointId, FarmRole>);
+impl FarmGrants {
+    pub fn watches(&self, id: EndpointId) -> bool {
+        self.0.contains_key(&id)
+    }
+    pub fn administers(&self, id: EndpointId) -> bool {
+        matches!(self.0.get(&id), Some(FarmRole::FarmAdmin))
+    }
+}
+
 #[derive(Clone)]
 pub struct Peers(Source);
 
@@ -159,6 +182,20 @@ impl Peers {
 mod tests {
     use super::*;
     use crate::trust::Role;
+
+    #[test]
+    fn farm_roles_use_exact_public_keys_and_dont_grant_each_other_control() {
+        let admin = iroh::SecretKey::generate().public();
+        let viewer = iroh::SecretKey::generate().public();
+        let roles: FarmGrants = serde_json::from_value(serde_json::json!({
+            admin.to_string(): "farm-admin", viewer.to_string(): "watch"
+        }))
+        .unwrap();
+        assert!(roles.watches(admin) && roles.administers(admin));
+        assert!(roles.watches(viewer) && !roles.administers(viewer));
+        assert!(!roles.watches(iroh::SecretKey::generate().public()));
+        assert!(serde_json::from_str::<FarmGrants>(r#"{"short":"watch"}"#).is_err());
+    }
 
     #[test]
     fn unknown_pending_and_revoked_are_not_session_peers() {

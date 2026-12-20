@@ -260,12 +260,22 @@ impl Listener {
     }
 
     pub fn accept(&self) -> Result<Stream> {
+        self.accept_pending()?()
+    }
+
+    /// Accept the connection now, but let a bounded handler do the blocking
+    /// capability read. A partial handshake must not stall the UI listener.
+    /// A caller never obtains the stream before both checks succeed.
+    pub fn accept_pending(&self) -> Result<impl FnOnce() -> Result<Stream> + use<>> {
         let (mut s, _) = self.inner.accept()?;
-        check_owner(&s)?;
-        let mut given = [0; 32];
-        s.read_exact(&mut given)?;
-        ensure!(given == self.cap, "invalid broker capability");
-        Ok(s)
+        let cap = self.cap;
+        Ok(move || {
+            check_owner(&s)?;
+            let mut given = [0; 32];
+            s.read_exact(&mut given)?;
+            ensure!(given == cap, "invalid broker capability");
+            Ok(s)
+        })
     }
 
     pub fn sessions(self, root: PathBuf, home: Home) {

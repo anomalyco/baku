@@ -357,10 +357,14 @@ async fn paired_edit(render: bool) -> Result<()> {
     );
     assert_eq!(native.buffers, [pixels]);
 
+    // Each live link owns one Control permit and keeps a second for a
+    // reconnect. Saturate both ends before checking the independent UI lane.
+    let mut reconnect = Vec::new();
     if render {
-        // The live farm owns both Control permits. UI control still gets through.
-        assert!(channels.acquire(StreamClass::Control).is_err());
-        assert!(peers.channels(id)?.acquire(StreamClass::Control).is_err());
+        for limiter in [channels.clone(), peers.channels(id)?] {
+            reconnect.push(limiter.acquire(StreamClass::Control)?);
+            assert!(limiter.acquire(StreamClass::Control).is_err());
+        }
     }
     let response = proxy.request(peer, flag(project_id)).await?.response;
     assert!(
@@ -490,7 +494,7 @@ async fn paired_control_revoke_interrupts_frame_and_denies_further_edits() -> Re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn farm_watch_requires_owner_cap_and_never_routes_to_a_peer() -> Result<()> {
+async fn farm_watch_requires_owner_cap_and_strips_local_credentials() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let (net, cohort) = loopback();
@@ -514,7 +518,9 @@ async fn farm_watch_requires_owner_cap_and_never_routes_to_a_peer() -> Result<()
     });
     let call = Call::FarmWatch {};
     let request = call.request(42, None, None)?;
-    assert!(Routed::remote(&request).is_err());
+    assert!(Routed::remote(&request).is_ok());
+    assert!(Routed::remote(&call.request(42, None, Some("peer"))?).is_err());
+    assert!(Routed::remote(&call.request(42, Some("token"), None)?).is_err());
     let mut wrong = transport::connect(&path)?;
     wrong.write_all(&[1; 32])?;
     drop(wrong);
@@ -524,7 +530,7 @@ async fn farm_watch_requires_owner_cap_and_never_routes_to_a_peer() -> Result<()
         let frame = Frame::read(&mut stream, 42)?;
         assert_eq!(frame.response, Response::FarmWatch {});
         let b = &frame.buffers[0];
-        assert_eq!(b[..4], 1u32.to_le_bytes());
+        assert_eq!(b[..4], 2u32.to_le_bytes());
         assert_eq!(b[4..12], seq.to_le_bytes());
         assert_eq!(b[12], if seq == 0 { 7 } else { 0 });
         assert!(!b.windows(5).any(|w| w == b"bkt1_"));

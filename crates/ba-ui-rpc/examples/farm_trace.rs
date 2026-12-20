@@ -1,7 +1,7 @@
 //! `cargo run -p ba-ui-rpc --example farm_trace -- trace.bku [sample-count]`
 //! Records replies only, never the request or local capability. Replaying a
 //! file starts at its first full roster and applies frames in sequence.
-use ba_ui_rpc::binary::{self, Call, Frame, Response};
+use ba_ui_rpc::binary::{self, Call, Frame, Response, farm};
 use std::{
     env,
     fs::OpenOptions,
@@ -39,11 +39,13 @@ fn main() -> io::Result<()> {
     }
     let mut output = options.open(path)?;
     let mut left = 64usize << 20;
+    let mut watch = farm::Watch::new();
     for seq in 0..count {
         let frame = Frame::read(&mut input, 1)?;
-        if !matches!(frame.response, Response::FarmWatch {}) {
+        if !matches!(frame.response, Response::FarmWatch {}) || frame.buffers.len() != 1 {
             return Err(io::Error::other("farm watch unavailable"));
         }
+        watch.apply(&frame.buffers[0])?;
         let size = frame.buffers[0].len() + 12;
         if size > left {
             eprintln!("trace full after {seq} samples");

@@ -105,6 +105,7 @@ impl Call {
             || op == 0x81
             || op
                 == match self {
+                    Self::FarmWatch {} => 0xb0,
                     Self::List {} => 0x82,
                     Self::Watch { .. } => 0x83,
                     _ => self.op() | 0x80,

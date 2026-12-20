@@ -87,6 +87,14 @@ impl Routed {
             _ => StreamClass::Interactive,
         }
     }
+    fn permit(&self, channels: &ChannelLimiter) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        if matches!(self, Self::Binary(_, Call::FarmWatch {})) {
+            channels.roster()
+        } else {
+            channels.ui(self.class())
+        }
+    }
+
     fn request(&self) -> Result<Vec<u8>> {
         Ok(match self {
             Self::Legacy(q) => binary::bridge::request(q)?,
@@ -108,10 +116,7 @@ impl Routed {
         }
         let r = binary::Request::read(&mut input, LIMIT)?;
         ensure!(
-            input.is_empty()
-                && r.peer.is_none()
-                && r.token.is_none()
-                && !matches!(r.call, Call::FarmWatch {}),
+            input.is_empty() && r.peer.is_none() && r.token.is_none(),
             "invalid route"
         );
         Ok(Self::Binary(r.id, r.call))
@@ -147,7 +152,9 @@ impl Routed {
                     let op = meta.response.op();
                     ensure!(q.accepts(op), "unexpected response");
                     reply.send(|mut socket| meta.relay(*id, &mut source, &mut socket))?;
-                    if op == 0x80 || (op != 0x81 && !matches!(q, binary::Call::Watch { .. })) {
+                    if op == 0x80
+                        || (op != 0x81 && !matches!(q, Call::Watch { .. } | Call::FarmWatch {}))
+                    {
                         return Ok(());
                     }
                 }
@@ -190,13 +197,48 @@ impl Sampler {
     }
 }
 
+// The sampler shares immutable sections, but cursors and backpressure belong
+// to a single stream. Opening a stream always starts at sequence 0, mask 7.
+const ROSTERS: usize = 32;
+const IPC_SLOTS: usize = ROSTERS + 8 + 8; // watch + control
+const LISTENERS: usize = 2;
+const PERIOD: Duration = Duration::from_millis(100);
+struct Feed<'a> {
+    home: &'a ba_farm::broker::Home,
+    sampler: &'a Sampler,
+    encoder: Encoder,
+    next: tokio::time::Instant,
+    idle: bool,
+    _permit: tokio::sync::SemaphorePermit<'a>,
+}
+
+impl Feed<'_> {
+    async fn next(&mut self, id: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+        // Register before the rate-limit delay: a Ready or reclaim while the
+        // stream is cooling down should not cost a whole idle heartbeat.
+        let changed = self.home.telemetry_changed();
+        if self.idle {
+            let _ = tokio::time::timeout_at(self.next + 9 * PERIOD, changed).await;
+        }
+        tokio::time::sleep_until(self.next).await;
+        self.next = tokio::time::Instant::now() + PERIOD;
+        let sample = self.sampler.sample(self.home);
+        self.idle = sample.idle;
+        let body = self.encoder.delta(&sample).context("telemetry limit")?;
+        Ok((binary::Response::FarmWatch {}.prefix(id, body.len())?, body))
+    }
+}
+
 #[derive(Clone)]
-pub(super) struct Service {
+pub struct Service {
     telemetry: Arc<Sampler>,
     subscribers: Arc<Semaphore>,
+    stopping: ba_farm::CancellationToken,
+    handlers: Arc<Semaphore>,
     root: PathBuf,
     peers: Peers,
     control: ba_farm::watch::ControlGrants,
+    farm_grants: ba_farm::watch::FarmGrants,
     incoming: Arc<Semaphore>,
     edits: Arc<Edits>,
     local_slots: Arc<ClientSlots>,
@@ -214,12 +256,14 @@ impl Service {
             root,
             peers,
             control: Default::default(),
+            farm_grants: Default::default(),
             incoming: Arc::new(Semaphore::new(64)),
             edits: Edits::open(&[], true, String::new()).expect("empty registry"),
             local_slots: Arc::default(),
             telemetry: Arc::default(),
-            // Leave at least five local slots for the chooser, scene and edit RPCs.
-            subscribers: Arc::new(Semaphore::new(3)),
+            subscribers: Arc::new(Semaphore::new(ROSTERS)),
+            handlers: Arc::new(Semaphore::new(IPC_SLOTS + LISTENERS)),
+            stopping: Default::default(),
         }
     }
     pub fn with_edits(mut self, roots: &[PathBuf], read_only: bool) -> Result<Self> {
@@ -232,6 +276,26 @@ impl Service {
     pub fn with_control(mut self, control: ba_farm::watch::ControlGrants) -> Self {
         self.control = control;
         self
+    }
+
+    pub fn with_farm_grants(mut self, grants: ba_farm::watch::FarmGrants) -> Self {
+        self.farm_grants = grants;
+        self
+    }
+
+    fn controls_session(&self, id: EndpointId) -> bool {
+        self.control.contains(id) || (self.peers.is_home() && self.farm_grants.administers(id))
+    }
+
+    fn subscribe(&self) -> Result<Feed<'_>> {
+        Ok(Feed {
+            home: self.peers.broker().context("no home")?,
+            sampler: &self.telemetry,
+            encoder: Encoder::default(),
+            next: tokio::time::Instant::now(),
+            idle: false,
+            _permit: self.subscribers.try_acquire()?,
+        })
     }
 
     pub fn register(self, r: RouterBuilder) -> RouterBuilder {
@@ -267,13 +331,27 @@ impl Service {
 
     /// This is a separate capability from broker administration. It works
     /// for local subscriptions even when there is no current route to a peer.
-    pub fn proxy(self, endpoint: Endpoint, names: BTreeMap<String, String>) -> Result<()> {
+    pub fn proxy(&self, endpoint: Endpoint, names: BTreeMap<String, String>) -> Result<()> {
         let watch = ipc::Listener::bind(farm::watch_path(&self.root), ba_farm::random())?;
         let control = ipc::Listener::bind(farm::control_path(&self.root), ba_farm::random())?;
         let names = Arc::new(names);
         self.clone()
             .listen(watch, false, endpoint.clone(), names.clone());
-        self.listen(control, true, endpoint, names);
+        self.clone().listen(control, true, endpoint, names);
+        Ok(())
+    }
+
+    /// A local handler may be inside Handle::block_on. Stop the listeners
+    /// and drain those threads before releasing the endpoint or its runtime.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.stopping.cancel();
+        for path in [farm::watch_path(&self.root), farm::control_path(&self.root)] {
+            let _ = transport::connect(&path);
+        }
+        let _all = self
+            .handlers
+            .acquire_many((IPC_SLOTS + LISTENERS) as u32)
+            .await?;
         Ok(())
     }
 
@@ -284,21 +362,38 @@ impl Service {
         endpoint: Endpoint,
         names: Arc<BTreeMap<String, String>>,
     ) {
-        let slots = Arc::new(Semaphore::new(8));
+        // Long-lived watches cannot use up the eight chooser/control lanes.
+        let slots = Arc::new(Semaphore::new(if control { 8 } else { ROSTERS + 8 }));
         let rt = Handle::current();
+        let listener_slot = self
+            .handlers
+            .clone()
+            .try_acquire_owned()
+            .expect("listener slot");
         std::thread::spawn(move || {
-            loop {
-                let Ok(mut stream) = listener.accept() else {
+            let _listener = listener_slot;
+            while !self.stopping.is_cancelled() {
+                let Ok(authenticate) = listener.accept_pending() else {
                     continue;
                 };
+                if self.stopping.is_cancelled() {
+                    break;
+                }
                 let Ok(slot) = slots.clone().try_acquire_owned() else {
                     continue;
+                };
+                let Ok(handler) = self.handlers.clone().try_acquire_owned() else {
+                    break;
                 };
                 let (service, ep, rt, names) =
                     (self.clone(), endpoint.clone(), rt.clone(), names.clone());
                 std::thread::spawn(move || {
-                    let _slot = slot;
-                    service.answer(&mut stream, ep, &rt, &names, control);
+                    let _slot = (slot, handler);
+                    if let Ok(mut stream) = authenticate()
+                        && !service.stopping.is_cancelled()
+                    {
+                        service.answer(&mut stream, ep, &rt, &names, control);
+                    }
                 });
             }
         });
@@ -332,40 +427,34 @@ impl Service {
             return Ok(());
         }
         if let Routed::Binary(id, Call::FarmWatch {}) = &q {
-            ensure!(peer.is_none() && !control, "local watch only");
-            let home = self.peers.broker().context("no home")?;
-            let _subscription = self.subscribers.try_acquire()?;
+            ensure!(!control, "watch capability required");
             reply
                 .socket
                 .set_write_timeout(Some(Duration::from_secs(2)))?;
-            let mut encoder = Encoder::default();
-            loop {
-                if crate::server::peer_closed(reply.socket) {
-                    return Ok(());
-                }
-                let start = std::time::Instant::now();
-                let sample = self.telemetry.sample(home);
-                let body = encoder.delta(&sample).context("telemetry limit")?;
-                let header = binary::Response::FarmWatch {}.prefix(*id, body.len())?;
-                reply.send(|mut socket| {
-                    socket.write_all(&header)?;
-                    socket.write_all(&body)
-                })?;
-                let period = Duration::from_millis(100);
-                std::thread::sleep(period.saturating_sub(start.elapsed()));
-                if sample.idle {
-                    rt.block_on(async {
-                        let wake = home.telemetry_changed();
-                        tokio::pin!(wake);
-                        for _ in 0..9 {
-                            if crate::server::peer_closed(reply.socket)
-                                || timeout(period, &mut wake).await.is_ok()
-                            {
-                                break;
+            if peer.is_none() {
+                let mut feed = self.subscribe()?;
+                while !crate::server::peer_closed(reply.socket) {
+                    let next = rt.block_on(async {
+                        let tick = feed.next(*id);
+                        tokio::pin!(tick);
+                        loop {
+                            tokio::select! {
+                                _ = self.stopping.cancelled() => return None,
+                                frame = &mut tick => return Some(frame),
+                                _ = tokio::time::sleep(PERIOD) => {
+                                    if crate::server::peer_closed(reply.socket) { return None; }
+                                }
                             }
                         }
                     });
+                    let Some(frame) = next else { return Ok(()) };
+                    let (header, body) = frame?;
+                    reply.send(|mut socket| {
+                        socket.write_all(&header)?;
+                        socket.write_all(&body)
+                    })?;
                 }
+                return Ok(());
             }
         }
         if let Routed::Binary(id, Call::EditPeerNames {}) = &q {
@@ -427,7 +516,7 @@ impl Service {
         let request = q.request()?;
         ensure!(request.len() <= LIMIT, "oversize request");
         let channels = self.peers.channels(id)?;
-        let _slot = channels.ui(q.class())?;
+        let _slot = q.permit(&channels)?;
         let recv = rt.block_on(async {
             timeout(OPEN, async {
                 let conn = self.peers.connect(&ep, addr, &channels).await?;
@@ -447,6 +536,7 @@ impl Service {
             client: reply.socket,
             peers: &self.peers,
             pairing: &channels,
+            stopping: &self.stopping,
             id,
         };
         q.relay(reply, &mut source, true)
@@ -490,13 +580,35 @@ impl Service {
         id: EndpointId,
         channels: Arc<ChannelLimiter>,
         session: Arc<ClientSlots>,
+        opening: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<()> {
         let bytes = timeout(OPEN, recv.read_to_end(LIMIT)).await??;
+        drop(opening);
         let query = Routed::remote(&bytes)?;
-        let _slot = channels.ui(query.class())?;
+        let _slot = query.permit(&channels)?;
         query.class().apply(&send)?;
         ensure!(self.peers.admitted(id), "denied");
-        if let Routed::Binary(request_id, call) = &query
+        if let Routed::Binary(request_id, Call::FarmWatch {}) = &query {
+            if !self.peers.is_home() || !self.farm_grants.watches(id) {
+                let bytes = query.response(&serde_json::json!({"error":"PERMISSION_DENIED"}))?;
+                timeout(OPEN, send.write_all(&bytes)).await??;
+            } else {
+                let mut feed = self.subscribe()?;
+                loop {
+                    let (header, body) = tokio::select! {
+                        _ = send.stopped() => return Ok(()),
+                        _ = self.stopping.cancelled() => return Ok(()),
+                        result = feed.next(*request_id) => result?,
+                    };
+                    ensure!(!channels.revoked() && self.peers.admitted(id), "revoked");
+                    timeout(Duration::from_secs(2), async {
+                        send.write_all(&header).await?;
+                        send.write_all(&body).await
+                    })
+                    .await??;
+                }
+            }
+        } else if let Routed::Binary(request_id, call) = &query
             && call.is_edit()
         {
             let pairing = channels.clone();
@@ -537,7 +649,7 @@ impl Service {
             })
             .await??;
         } else if let Some(name) = query.session() {
-            if !self.allowed(id, name) || query.requires_control() && !self.control.contains(id) {
+            if !self.allowed(id, name) || query.requires_control() && !self.controls_session(id) {
                 let bytes = query.response(&serde_json::json!({"error":"PERMISSION_DENIED"}))?;
                 timeout(OPEN, send.write_all(&bytes)).await??;
                 send.finish()?;
@@ -555,7 +667,7 @@ impl Service {
                 ensure!(
                     service.allowed(id, &checked)
                         && !pairing.revoked()
-                        && (!mutable || service.control.contains(id)),
+                        && (!mutable || service.controls_session(id)),
                     "denied"
                 );
                 Ok::<_, anyhow::Error>(LocalSource(Arc::new(query.open(&root)?)))
@@ -564,7 +676,7 @@ impl Service {
             forward(&mut send, source, bridge, || {
                 self.allowed(id, &session)
                     && !channels.revoked()
-                    && (!mutable || self.control.contains(id))
+                    && (!mutable || self.controls_session(id))
             })
             .await?;
         } else {
@@ -572,7 +684,7 @@ impl Service {
             let mut view = tokio::task::spawn_blocking(move || svc.list(Some(id))).await??;
             if let Routed::Binary(..) = query {
                 for entry in view["entries"].as_array_mut().context("invalid view")? {
-                    entry["readonly"] = (!self.control.contains(id)).into();
+                    entry["readonly"] = (!self.controls_session(id)).into();
                 }
             }
             let bytes = query.response(&view)?;
@@ -661,6 +773,7 @@ struct RemoteReader<'a> {
     client: &'a Stream,
     peers: &'a Peers,
     pairing: &'a ChannelLimiter,
+    stopping: &'a ba_farm::CancellationToken,
     id: EndpointId,
 }
 
@@ -668,13 +781,14 @@ impl Read for RemoteReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(40)
+            && !self.stopping.is_cancelled()
             && !crate::server::peer_closed(self.client)
             && self.peers.admitted(self.id)
             && !self.pairing.revoked()
         {
             let result = self
                 .rt
-                .block_on(async { timeout(Duration::from_millis(250), self.recv.read(buf)).await });
+                .block_on(async { timeout(PERIOD, self.recv.read(buf)).await });
             if let Ok(n) = result
                 && self.peers.admitted(self.id)
                 && !self.pairing.revoked()
@@ -722,8 +836,8 @@ impl ProtocolHandler for Service {
                     let peer = channels.clone();
                     let slots=slots.clone();
                     tasks.spawn(async move {
-                        let (_slot, _opening) = (slot, opening);
-                        let _ = service.serve(send, recv, id, peer,slots).await;
+                        let _slot = slot;
+                        let _ = service.serve(send, recv, id, peer,slots, opening).await;
                     });
                 }
             }
