@@ -99,6 +99,7 @@ fn shading() {
             metallic: rng.unit(),
             bump_strength: rng.range(0.0, 2.0),
             noise_scale: rng.range(0.1, 25.0),
+            ..Default::default()
         });
     }
 
