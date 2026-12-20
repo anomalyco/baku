@@ -32,7 +32,7 @@ pub(super) fn object_offset_matrix(target_world: Mat4, offset_world: Mat4) -> Op
 
 /// Blender mirrors in the reference object's space: inverse of the transform
 /// from object space to mirror space, axis flip, then back to object space.
-pub(super) fn mirror_axis_matrix(
+pub(in crate::blend_bridge) fn mirror_axis_matrix(
     target_world: Mat4,
     mirror_world: Mat4,
     axis: usize,
@@ -47,26 +47,6 @@ pub(super) fn mirror_axis_matrix(
         _ => return None,
     }
     affine(itmp * flip * tmp)
-}
-
-/// True when the conjugated transform is just the local-coordinate sign flip
-/// already represented by the built-in Mirror modifier.
-pub(super) fn is_axis_flip(matrix: Mat4, axes: [bool; 3]) -> bool {
-    let mut expected = Mat4::IDENTITY;
-    if axes[0] {
-        expected.x_axis.x = -1.0;
-    }
-    if axes[1] {
-        expected.y_axis.y = -1.0;
-    }
-    if axes[2] {
-        expected.z_axis.z = -1.0;
-    }
-    let matrix = match affine(matrix) {
-        Some(matrix) => matrix,
-        None => return false,
-    };
-    matrix.abs_diff_eq(expected, 1e-5)
 }
 
 pub(super) fn bounds_size(mesh: &BlendMesh) -> Option<Vec3> {

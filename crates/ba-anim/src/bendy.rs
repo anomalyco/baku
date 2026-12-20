@@ -27,7 +27,10 @@ fn align_y(axis: Vec3) -> Quat {
 
 fn roll(m: Mat4, axis: Vec3) -> f32 {
     let swing = align_y(axis);
-    let mut q = swing.conjugate() * m.to_scale_rotation_translation().1;
+    // Extract twist after removing the tangent frame. Converting the
+    // whole sheared matrix to a quaternion first loses part of the roll.
+    let relative = Mat4::from_quat(swing.conjugate()) * m;
+    let mut q = relative.to_scale_rotation_translation().1;
     if q.w < 0. {
         q = -q;
     }
@@ -62,8 +65,23 @@ fn spline(
         matrix.determinant().abs() > 1e-20 && b.length > 0.,
         "singular bendy bone"
     );
-    let inv = matrix.inverse();
-    let end = Vec3::Y * b.length;
+    // A non-uniformly scaled pose is fitted in the normalized bone
+    // frame at the scaled length. Restore the scale on the right of
+    // every segment, including its endpoints (BKE armature.cc).
+    let size = Vec3::new(
+        matrix.x_axis.truncate().length(),
+        matrix.y_axis.truncate().length(),
+        matrix.z_axis.truncate().length(),
+    );
+    let scale = if (size.x - size.y).abs() > 1e-6 || (size.y - size.z).abs() > 1e-6 {
+        size
+    } else {
+        Vec3::ONE
+    };
+    let length = b.length * scale.y;
+    let frame = matrix * Mat4::from_scale(scale.recip());
+    let inv = frame.inverse();
+    let end = Vec3::Y * length;
     let mut a = Vec3::Y;
     let mut z = Vec3::Y;
     let (mut r0, mut r1) = (0., 0.);
@@ -95,7 +113,7 @@ fn spline(
         r1 = roll(next, z);
     }
     let cos = a.dot(z).clamp(-1., 1.);
-    let radius = b.length / (1.5 * (1. + ((1. + cos) * 0.5).sqrt()));
+    let radius = length / (1.5 * (1. + ((1. + cos) * 0.5).sqrt()));
     let p = a * (radius * ease[0]);
     let q = end - z * (radius * ease[1]);
     let eval = |t: f32| {
@@ -130,7 +148,9 @@ fn spline(
             eval(t)
         };
         let rotation = align_y(axis) * Quat::from_rotation_y(r0 + (r1 - r0) * fraction);
-        out.push(matrix * Mat4::from_rotation_translation(rotation, point));
+        out.push(
+            frame * Mat4::from_rotation_translation(rotation, point) * Mat4::from_scale(scale),
+        );
     }
     ensure!(
         out.iter().all(|m| m.is_finite()),

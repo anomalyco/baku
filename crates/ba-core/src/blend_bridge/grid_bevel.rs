@@ -10,7 +10,7 @@ struct Disk {
     offsets: Vec<Vec3>,
     normal: Vec3,
     first: i32,
-    owner: usize,
+    owners: Vec<usize>,
 }
 
 impl Disk {
@@ -154,7 +154,7 @@ pub(super) fn apply(src: &Mesh, width: f32, segments: usize, angle: f32) -> Opti
         }
         if !disk.offsets.iter().any(|o| d.abs_diff_eq(*o, 1e-5)) {
             disk.offsets.push(*d);
-            disk.owner = i / 4;
+            disk.owners.push(i / 4);
             let p = point(i);
             disk.normal += (point(i / 4 * 4 + (i + 1) % 4) - p)
                 .cross(point(i / 4 * 4 + (i + 3) % 4) - p)
@@ -187,6 +187,7 @@ pub(super) fn apply(src: &Mesh, width: f32, segments: usize, angle: f32) -> Opti
                 }
                 if offsets[1].cross(offsets[0]).dot(disk.edges[0]) < 0. {
                     offsets.swap(0, 1);
+                    disk.owners.swap(0, 1);
                 }
                 let (a, b) = (offsets[0], offsets[1]);
                 add(a);
@@ -212,6 +213,7 @@ pub(super) fn apply(src: &Mesh, width: f32, segments: usize, angle: f32) -> Opti
                         .iter()
                         .position(|d| d.abs_diff_eq(target, 1e-5))?;
                     offsets.swap(j, j + k);
+                    disk.owners.swap(j, j + k);
                     add(target);
                 }
                 if segments == 2 {
@@ -295,7 +297,11 @@ pub(super) fn apply(src: &Mesh, width: f32, segments: usize, angle: f32) -> Opti
         for k in 0..segments {
             emit(
                 &[end[k], start[k], start[k + 1], end[k + 1]],
-                a.face,
+                if k < segments.div_ceil(2) {
+                    a.face
+                } else {
+                    b.face
+                },
                 &[
                     at(a.end, b.start, k),
                     at(a.start, b.end, k),
@@ -326,7 +332,11 @@ pub(super) fn apply(src: &Mesh, width: f32, segments: usize, angle: f32) -> Opti
             for (k, &i) in face.iter().enumerate() {
                 attr[k] = boundary[i as usize];
             }
-            emit(&ids, disk.owner, &attr);
+            let sector = match face[0] {
+                0..=2 => face[0] as usize,
+                i => (i as usize - 3) / 3,
+            };
+            emit(&ids, disk.owners[sector], &attr);
         };
         if segments == 2 {
             for f in [[0, 3, 4, 6], [1, 5, 4, 3], [2, 6, 4, 5]] {

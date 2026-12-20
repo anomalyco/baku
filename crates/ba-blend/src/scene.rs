@@ -838,7 +838,9 @@ pub struct Object {
     pub shadow_catcher: bool,
     /// Visible in both viewport and render.
     pub visible: bool,
-    /// Data block address (`Object.data`), or 0.
+    /// Effective data block address. Collection-instancing Empties use
+    /// their collection ID instead of the null `Object.data` pointer.
+    /// Use `Value::ptr("data")` for the exact authored pointer.
     pub data: u64,
     pub data_name: Option<String>,
     pub material_slots: Vec<MaterialSlot>,
@@ -902,6 +904,17 @@ impl Object {
             .map(|name| v.ptr(name))
             .find(|&ptr| ptr != 0)
             .unwrap_or(0);
+        // Keep distinct collection prototypes distinct when a sidecar
+        // groups geometry by data ID. These are never Mesh IDs: both
+        // fixed-position writes and topology replacement must reject them.
+        let data = if ty == ObjectType::Empty
+            && data == 0
+            && transflag & instances::OB_DUPLICOLLECTION != 0
+        {
+            instance_collection
+        } else {
+            data
+        };
         let instance_type = if v.field("instance_type").is_some() {
             v.int("instance_type") as i32
         } else {
@@ -1439,6 +1452,7 @@ impl<'a> Blend<'a> {
         while let Some(node) = parent {
             if !seen.insert(node.old())
                 || seen.len() > 64
+                || node.ptr("id.lib") != 0
                 || node.ptr("adt") != 0
                 || node.ptr("constraints.first") != 0
                 || node.int("partype") & 15 != 0

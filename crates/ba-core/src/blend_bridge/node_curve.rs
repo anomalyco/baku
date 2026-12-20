@@ -539,10 +539,14 @@ pub(super) fn evaluate(
         return None;
     }
     let fill_caps = socket_bool(reader.unlinked(curve_to_mesh, "Fill Caps")?)?;
-    if socket_bool(reader.unlinked(curve_to_mesh, "Miter Scale")?)? {
+    if input(curve_to_mesh, "Miter Scale").is_some()
+        && socket_bool(reader.unlinked(curve_to_mesh, "Miter Scale")?)?
+    {
         return None;
     }
-    let _miter_limit = reader.unlinked(curve_to_mesh, "Miter Scale Limit")?;
+    if input(curve_to_mesh, "Miter Scale Limit").is_some() {
+        reader.unlinked(curve_to_mesh, "Miter Scale Limit")?;
+    }
 
     let circle_raw = file.get(circle.old)?;
     let circle_storage = circle_raw

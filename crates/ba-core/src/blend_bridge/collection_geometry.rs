@@ -10,11 +10,29 @@ use glam::Mat4;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn prototypes(file: &Blend<'_>, objects: &[Object]) -> BTreeMap<u64, Vec<Instance>> {
+    if !objects.iter().any(Object::is_collection_instance) {
+        return BTreeMap::new();
+    }
+    let scene = file
+        .ids("GLOB")
+        .next()
+        .and_then(|v| v.follow("curscene"))
+        .filter(|v| v.ty() == "Scene")
+        .or_else(|| file.ids("SC").next());
+    let Some(direct) = scene.and_then(crate::blend_bridge::members) else {
+        return BTreeMap::new();
+    };
     let mut seen = HashSet::new();
     let roots: HashSet<_> = objects
         .iter()
         .filter(|o| {
-            o.is_collection_instance() && !o.hide_render && seen.insert(o.instance_collection)
+            o.is_collection_instance()
+                && direct.contains(&o.old)
+                && !o.hide_render
+                && Mat4::from_cols_array_2d(&o.matrix_world)
+                    .inverse()
+                    .is_finite()
+                && seen.insert(o.instance_collection)
         })
         .map(|o| o.old)
         .collect();
@@ -39,6 +57,35 @@ fn prototypes(file: &Blend<'_>, objects: &[Object]) -> BTreeMap<u64, Vec<Instanc
             }
         }
     }
+    // The current editable sidecar has no way to propagate an edit of
+    // a direct source into its baked copies. Only realize self-contained
+    // prototypes. The raw instance API still exposes the complete graph.
+    let parents: HashMap<_, _> = objects.iter().map(|o| (o.old, o.parent_old)).collect();
+    let self_contained = |mut old: u64| {
+        for _ in 0..64 {
+            if old == 0 {
+                return true;
+            }
+            if direct.contains(&old) {
+                return false;
+            }
+            let Some(&parent) = parents.get(&old) else {
+                return false;
+            };
+            old = parent;
+        }
+        false
+    };
+    groups.retain(|_, members| {
+        members.iter().all(|m| {
+            m.path
+                .iter()
+                .skip(2)
+                .step_by(2)
+                .copied()
+                .all(self_contained)
+        })
+    });
     groups
 }
 

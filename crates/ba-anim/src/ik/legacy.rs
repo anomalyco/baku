@@ -168,7 +168,6 @@ pub(super) fn solve(
     target: Vec3,
     pole: Option<(Vec3, f32)>,
     iterations: usize,
-    root_override: Option<Quat>,
 ) -> Vec<Mat4> {
     let count = frames.len();
     let rotations: Vec<DMat3> = frames
@@ -231,9 +230,7 @@ pub(super) fn solve(
         let rootpos = segments[0].global_start;
         let endpos = segments[count - 1].global_end;
         let direction = normalize(endpos - rootpos);
-        let pole_basis = root_override
-            .map(rotation_from_quat)
-            .unwrap_or(segments[0].global_rotation);
+        let pole_basis = segments[0].global_rotation;
         let rootx = pole_basis.x_axis;
         let rootz = pole_basis.z_axis;
         let (sin_angle, cos_angle) = pole_angle.sin_cos();
@@ -383,15 +380,8 @@ mod tests {
     #[test]
     fn three_link_position_task_matches_saved_constraint() {
         let mut chain = [0., 1., 2.].map(|y| Mat4::from_translation(Vec3::Y * y));
-        super::super::solve_with_root(
-            &mut chain,
-            &[1.; 3],
-            Vec3::new(1.6, 1.7, 0.7),
-            None,
-            32,
-            None,
-        )
-        .unwrap();
+        super::super::solve_saved(&mut chain, &[1.; 3], Vec3::new(1.6, 1.7, 0.7), None, 32)
+            .unwrap();
         for (bone, tail) in chain.into_iter().zip([
             [0.01353049, 0.9998909, 0.00591959],
             [0.6841261, 1.6812326, 0.2993051],

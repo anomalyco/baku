@@ -349,6 +349,9 @@ fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
             edge_source.push(edge);
             new_sharp.push(sharp);
         } else if tagged[edge] && loops.len() >= 2 {
+            // An alternate path through the fan can leave both endpoints
+            // connected. Splice loops with identical endpoints back together.
+            let mut pairs = std::collections::HashMap::new();
             for &corner in loops {
                 let a = new_corner_verts[corner];
                 let b = new_corner_verts[next_corner[corner]];
@@ -356,7 +359,13 @@ fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
                 {
                     return None;
                 }
+                let pair = (a.min(b), a.max(b));
+                if let Some(&index) = pairs.get(&pair) {
+                    new_corner_edges[corner] = index;
+                    continue;
+                }
                 let index = new_edges.len() as i32;
+                pairs.insert(pair, index);
                 new_edges.push([a, b]);
                 edge_source.push(edge);
                 new_sharp.push(sharp);

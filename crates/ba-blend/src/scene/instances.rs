@@ -8,7 +8,7 @@
 //! compose their collection transform with the enclosing collection transform.
 //!
 //! This is an opt-in view over authored records: the direct `Blend::objects()`
-//! iterator, object edit sidecar and unfaithful save paths are unchanged.
+//! iterator still returns each authored object once.
 
 use super::{Mat4, Object, Visibility, mat4_identity, mat4_mul};
 use crate::{Blend, Error, Result, Value};
@@ -320,7 +320,7 @@ impl<'a> Resolver<'a> {
         if !empty.is_collection_instance() || stack.contains(&empty.old) {
             return Ok(());
         }
-        if depth >= self.limits.max_depth {
+        if depth >= self.limits.max_depth.min(64) {
             return Ok(());
         }
         let collection_old = empty.instance_collection;
@@ -437,7 +437,7 @@ impl<'a> Blend<'a> {
                 &mat4_identity(),
                 &mut path,
                 &mut stack,
-                Visibility::default(),
+                object.visibility,
                 0,
             )?;
         }

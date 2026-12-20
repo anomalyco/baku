@@ -20,39 +20,32 @@ pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object])
     collection_geometry::bind(file, objects);
     let mut bindings = HashMap::new();
     let mut remaining = 1_000_000usize;
+    // Shared data with a stack may fall back to the original ME binding.
+    // Keep that same cage for every unmodified user in this case.
+    let stacked: std::collections::HashSet<_> = objects
+        .iter()
+        .filter(|o| o.modifiers.iter().any(|m| m.show_render))
+        .map(|o| o.data)
+        .collect();
+    let mut nodes_budget = 2_000_000;
     for o in objects {
-        // Geometry generated from an empty input has no authored slots.
-        // Bind the single supported Set Material before allocating BSG1 IDs.
-        if o.material_slots.is_empty()
-            && let Some(m) = o.modifiers.iter().find(|m| m.show_render)
+        // Resolve material bindings only for a supported complete generator.
+        let mut active = o.modifiers.iter().filter(|m| m.show_render);
+        if let Some(m) = active.next()
             && m.kind == "NODES"
-            && let Some(group) = file.get(m.old).and_then(|v| v.follow("node_group"))
+            && active.next().is_none()
+            && let Some((_, old)) = super::node_curve::evaluate(file, m.old, &mut nodes_budget)
+            && !o.material_slots.iter().any(|slot| slot.material == old)
         {
-            use ba_blend::material::{NodeTree, SocketValue};
-            let tree = NodeTree::from_value(group);
-            let mut nodes = tree
-                .nodes
-                .iter()
-                .filter(|n| n.idname == "GeometryNodeSetMaterial");
-            if let Some(node) = nodes.next()
-                && nodes.next().is_none()
-                && let Some(SocketValue::Material(old)) = node
-                    .inputs
-                    .iter()
-                    .find(|s| s.name == "Material")
-                    .map(|s| &s.default)
-                && *old != 0
-            {
-                o.material_slots.push(ba_blend::scene::MaterialSlot {
-                    index: 0,
-                    material: *old,
-                    name: String::new(),
-                    linked_to_object: true,
-                });
-            }
+            o.material_slots.push(ba_blend::scene::MaterialSlot {
+                index: o.material_slots.len(),
+                material: old,
+                name: String::new(),
+                linked_to_object: true,
+            });
         }
         match o.ty {
-            ObjectType::Mesh if !o.modifiers.iter().any(|m| m.show_render) => {
+            ObjectType::Mesh if !stacked.contains(&o.data) => {
                 let key = bindings.entry(o.data).or_insert_with(|| {
                     let data = file.get(o.data)?;
                     let corners =

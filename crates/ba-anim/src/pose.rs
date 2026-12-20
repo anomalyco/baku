@@ -293,28 +293,19 @@ impl PosePlan {
                 };
                 let mut mats: Vec<_> = chain.bones.iter().map(|&j| pose[j]).collect();
                 let original = mats.clone();
-                let mut lengths: Vec<_> = chain
+                let lengths: Vec<_> = chain
                     .bones
                     .iter()
                     .map(|&j| bones[j].length * pose[j].y_axis.truncate().length())
                     .collect();
-                // Treat a disconnected child head as the endpoint of a
-                // virtual link; remove the temporary alignment after solving.
-                let mut undo = Vec::new();
-                for k in 0..mats.len() - 1 {
-                    let offset = (mats[k + 1].w_axis - mats[k].w_axis).truncate();
-                    let y = mats[k].y_axis.truncate().normalize_or_zero();
-                    if offset.distance(y * lengths[k]) > 1e-5 {
-                        ensure!(offset.length() > 1e-8, "coincident IK joints");
-                        lengths[k] = offset.length();
-                        let mut aligned =
-                            Mat4::from_quat(glam::Quat::from_rotation_arc(y, offset.normalize()))
-                                * mats[k];
-                        aligned.w_axis = mats[k].w_axis;
-                        undo.push((k, inverse(aligned)? * mats[k]));
-                        mats[k] = aligned;
-                    }
-                }
+                // SDLS accounts for the offset from each parent tail
+                // to its child's head. A virtual bone changes both the
+                // reach clamp and the task Jacobian.
+                let disconnected = mats.windows(2).zip(&lengths).any(|(pair, &length)| {
+                    let tail = pair[0].w_axis.truncate()
+                        + pair[0].y_axis.truncate().normalize_or_zero() * length;
+                    tail.distance(pair[1].w_axis.truncate()) > 1e-5
+                });
                 let pole = chain
                     .pole
                     .map(|t| point(t, 0.))
@@ -327,21 +318,10 @@ impl PosePlan {
                         + mats[tip].y_axis.truncate().normalize_or_zero() * lengths[tip];
                     target = end.lerp(target, influence);
                 }
-                if !undo.is_empty() {
-                    ik::solve_with_root(
-                        &mut mats,
-                        &lengths,
-                        target,
-                        pole,
-                        chain.iterations,
-                        Some(original[0]),
-                    )?;
-                } else if !crate::planar::solve(&mut mats, &lengths, target, pole, chain.iterations)
+                if disconnected
+                    || !crate::planar::solve(&mut mats, &lengths, target, pole, chain.iterations)
                 {
-                    ik::solve_with_root(&mut mats, &lengths, target, pole, chain.iterations, None)?;
-                }
-                for (k, offset) in undo {
-                    mats[k] *= offset;
+                    ik::solve_saved(&mut mats, &lengths, target, pole, chain.iterations)?;
                 }
                 for (k, &j) in chain.bones.iter().enumerate() {
                     pose[j] = if influence == 1.0 || pole.is_none() {

@@ -70,31 +70,27 @@ pub fn solve(
     pole: Option<(Vec3, f32)>,
     iterations: usize,
 ) -> anyhow::Result<()> {
-    solve_impl(chain, lengths, target, pole, iterations, None, false)
+    solve_impl(chain, lengths, target, pole, iterations, false)
 }
 
 /// Blender's saved constraint uses a damped position task. Its stopping
 /// point need not coincide with the analytic solution of an isolated chain.
-pub(crate) fn solve_with_root(
+pub(crate) fn solve_saved(
     chain: &mut [Mat4],
     lengths: &[f32],
     target: Vec3,
     pole: Option<(Vec3, f32)>,
     iterations: usize,
-    root: Option<Mat4>,
 ) -> anyhow::Result<()> {
-    solve_impl(chain, lengths, target, pole, iterations, root, true)
+    solve_impl(chain, lengths, target, pole, iterations, true)
 }
 
-/// A disconnected joint can require a virtual link along the offset to its
-/// child. The real root axes still define the pole reference for that chain.
 fn solve_impl(
     chain: &mut [Mat4],
     lengths: &[f32],
     target: Vec3,
     pole: Option<(Vec3, f32)>,
     iterations: usize,
-    root: Option<Mat4>,
     saved_constraint: bool,
 ) -> anyhow::Result<()> {
     ensure!(!chain.is_empty(), "IK chain must contain at least one bone");
@@ -128,21 +124,10 @@ fn solve_impl(
         .map(|(index, &matrix)| decompose(matrix, index))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let pole_basis = if let Some(m) = root {
-        decompose(m, 0)?.rotation
-    } else {
-        frames[0].rotation
-    };
     let solved = if saved_constraint {
-        legacy::solve(
-            &frames,
-            lengths,
-            target,
-            pole,
-            iterations,
-            root.map(|_| pole_basis),
-        )
+        legacy::solve(&frames, lengths, target, pole, iterations)
     } else {
+        let pole_basis = frames[0].rotation;
         match frames.len() {
             1 => solve_single(&frames[0], lengths[0], target, pole),
             2 => solve_two_bone(&frames, lengths, target, pole, pole_basis),

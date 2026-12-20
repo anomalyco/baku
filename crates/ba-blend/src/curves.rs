@@ -391,7 +391,7 @@ fn read_nurb(n: Value<'_>, resolu_ren: i64) -> Option<NurbSpec> {
                 }
                 pts.push(BPointData {
                     vec,
-                    tilt: v.float("tilt"),
+                    tilt: float_field(v, &["tilt", "alfa"], 0.),
                     radius: v.float("radius"),
                 });
             }
@@ -414,7 +414,7 @@ fn read_nurb(n: Value<'_>, resolu_ren: i64) -> Option<NurbSpec> {
                         [raw[3], raw[4], raw[5]],
                         [raw[6], raw[7], raw[8]],
                     ],
-                    tilt: v.float("tilt"),
+                    tilt: float_field(v, &["tilt", "alfa"], 0.),
                     radius: v.float("radius"),
                     h1: v.int("h1"),
                     h2: v.int("h2"),
@@ -450,7 +450,7 @@ fn read_nurb(n: Value<'_>, resolu_ren: i64) -> Option<NurbSpec> {
                 }
                 pts.push(BPointData {
                     vec,
-                    tilt: v.float("tilt"),
+                    tilt: float_field(v, &["tilt", "alfa"], 0.),
                     radius: v.float("radius"),
                 });
             }
@@ -1524,7 +1524,7 @@ fn make_bevel_list_segment_2d(bl: &mut [BevPoint]) {
 fn make_bevel_list_2d(bl: &mut [BevPoint], cyclic: bool) {
     let n = bl.len();
     if cyclic {
-        let i0 = n - 1;
+        let mut i0 = n - 1;
         let mut i1 = 0usize;
         let mut i2 = 1usize;
         for _ in 0..n {
@@ -1537,6 +1537,7 @@ fn make_bevel_list_2d(bl: &mut [BevPoint], cyclic: bool) {
             bl[i1].cosa = c;
             bl[i1].dir = bisect(bl[i0].vec, bl[i1].vec, bl[i2].vec);
             bl[i1].quat = qt_vec_to_quat_zup(bl[i1].dir);
+            i0 = i1;
             i1 = i2;
             i2 = (i2 + 1) % n;
         }
@@ -1569,9 +1570,10 @@ fn bevel_list_calc_bisect(bl: &mut [BevPoint], cyclic: bool) {
     if cyclic {
         let mut i2 = 0usize;
         let mut i1 = n - 1;
-        let i0 = i1 - 1;
+        let mut i0 = i1 - 1;
         for _ in 0..n {
             bl[i1].dir = bisect(bl[i0].vec, bl[i1].vec, bl[i2].vec);
+            i0 = i1;
             i1 = i2;
             i2 = (i2 + 1) % n;
         }
@@ -1735,20 +1737,18 @@ fn bevel_list_smooth(bl: &mut [BevPoint], cyclic: bool, smooth_iter: usize) {
     let zaxis = [0.0f32, 0.0, 1.0];
     for _ in 0..smooth_iter {
         if cyclic {
-            let mut i0 = n - 2;
+            let i0 = n - 2;
             let mut i1 = n - 1;
             let mut i2 = 0usize;
             let mut left = bl[i0].quat;
             for _ in 0..n {
                 let mut q = qt_normalize(qt_interp(left, bl[i2].quat, 0.5));
-                let _ = qt_mul_vec(q, zaxis);
-                let cross = v_cross(zaxis, bl[i1].dir);
-                let q2 = qt_normalize(qt_axis_angle(cross, v_angle(zaxis, bl[i1].dir)));
+                let axis = qt_mul_vec(q, zaxis);
+                let cross = v_cross(axis, bl[i1].dir);
+                let q2 = qt_normalize(qt_axis_angle(cross, v_angle(axis, bl[i1].dir)));
                 left = bl[i1].quat;
                 q = qt_mul(q2, q);
                 bl[i1].quat = qt_normalize(qt_interp(bl[i1].quat, q, 0.5));
-                i0 = i1;
-                let _ = i0;
                 i1 = i2;
                 i2 = (i2 + 1) % n;
             }
@@ -1756,9 +1756,9 @@ fn bevel_list_smooth(bl: &mut [BevPoint], cyclic: bool, smooth_iter: usize) {
             let mut left = bl[0].quat;
             for i in 1..n - 1 {
                 let mut q = qt_normalize(qt_interp(left, bl[i + 1].quat, 0.5));
-                let _ = qt_mul_vec(q, zaxis);
-                let cross = v_cross(zaxis, bl[i].dir);
-                let q2 = qt_normalize(qt_axis_angle(cross, v_angle(zaxis, bl[i].dir)));
+                let axis = qt_mul_vec(q, zaxis);
+                let cross = v_cross(axis, bl[i].dir);
+                let q2 = qt_normalize(qt_axis_angle(cross, v_angle(axis, bl[i].dir)));
                 left = bl[i].quat;
                 q = qt_mul(q2, q);
                 bl[i].quat = qt_normalize(qt_interp(bl[i].quat, q, 0.5));
@@ -1810,57 +1810,22 @@ fn leftmost_info(points: &[BevPoint]) -> (f32, i32) {
     (min, if inp > 0.0 { 1 } else { 0 })
 }
 
-fn cu_isect_ll(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> Option<(f32, f32)> {
-    let deler = (a[0] - b[0]) * (c[1] - d[1]) - (c[0] - d[0]) * (a[1] - b[1]);
-    if deler == 0.0 {
-        return None;
-    }
-    let lambda = -((a[1] - c[1]) * (c[0] - d[0]) - (a[0] - c[0]) * (c[1] - d[1])) / deler;
-    let denom = if c[1] - d[1] == 0.0 {
-        c[0] - d[0]
-    } else {
-        c[1] - d[1]
-    };
-    if denom == 0.0 {
-        return None;
-    }
-    let mu = -(lambda * (b[0] - a[0]) + a[0] - c[0]) / denom;
-    let x = lambda * (b[0] - a[0]) + a[0];
-    if (0.0..=1.0).contains(&lambda) && (0.0..=1.0).contains(&mu) {
-        Some((lambda, x))
-    } else {
-        None
-    }
-}
-
+// Half-open ray crossing: count each vertex only once, even when the
+// probe lies on the same horizontal line. No arbitrary ray length.
 fn bevel_inside(outer: &[BevPoint], hole: &[BevPoint]) -> bool {
-    if hole.is_empty() || outer.len() < 2 {
+    let Some(p) = hole.first() else {
         return false;
-    }
-    let hvec1 = [hole[0].vec[0], hole[0].vec[1], 0.0];
-    let hvec2 = [hole[0].vec[0] + 1000.0, hole[0].vec[1], 0.0];
-    let n = outer.len();
-    let mut links = 0;
-    let mut rechts = 0;
-    for i in 0..n {
-        let a = outer[i].vec;
-        let b = outer[(i + 1) % n].vec;
-        let min = a[1].min(b[1]);
-        let max = a[1].max(b[1]);
-        if min != max
-            && min <= hvec1[1]
-            && max >= hvec1[1]
-            && let Some((lab, x)) = cu_isect_ll(a, b, hvec1, hvec2)
-            && lab != 0.0
-        {
-            if x < hvec1[0] {
-                links += 1;
-            } else {
-                rechts += 1;
-            }
+    };
+    let [x, y, _] = p.vec;
+    let mut inside = false;
+    for (a, b) in outer.iter().zip(outer.iter().cycle().skip(1)) {
+        let [x0, y0, _] = a.vec;
+        let [x1, y1, _] = b.vec;
+        if (y0 > y) != (y1 > y) && x < x0 + (y - y0) * (x1 - x0) / (y1 - y0) {
+            inside = !inside;
         }
     }
-    (links & 1) != 0 && (rechts & 1) != 0
+    inside
 }
 
 fn apply_2d_winding(lists: &mut [(usize, Vec<BevPoint>, bool)], nurbs: &[NurbSpec]) -> Vec<bool> {
@@ -1903,7 +1868,6 @@ fn apply_2d_winding(lists: &mut [(usize, Vec<BevPoint>, bool)], nurbs: &[NurbSpe
             }
         }
     }
-    let _ = &mut poly_idx;
     out
 }
 
@@ -2073,10 +2037,9 @@ fn fill_2d_disp(disp: &mut Vec<DispList>, cu_flag: i64, budget: &mut Budget) -> 
                         verts.push(*v);
                     }
                 }
-                if let Some(t) = triangulate_disp_raw(&verts, d.col, d.rt, true) {
-                    budget.add_disp(&t)?;
-                    front_caps.push(t);
-                }
+                let t = triangulate_disp_raw(&verts, d.col, d.rt, true)?;
+                budget.add_disp(&t)?;
+                back_caps.push(t);
             }
             if cu_flag & CU_FRONT != 0 && d.flags & DL_FRONT_CURVE != 0 {
                 let mut verts = Vec::with_capacity(d.parts);
@@ -2085,10 +2048,9 @@ fn fill_2d_disp(disp: &mut Vec<DispList>, cu_flag: i64, budget: &mut Budget) -> 
                         verts.push(*v);
                     }
                 }
-                if let Some(t) = triangulate_disp_raw(&verts, d.col, d.rt, false) {
-                    budget.add_disp(&t)?;
-                    back_caps.push(t);
-                }
+                let t = triangulate_disp_raw(&verts, d.col, d.rt, false)?;
+                budget.add_disp(&t)?;
+                front_caps.push(t);
             }
         }
     }
@@ -2097,20 +2059,15 @@ fn fill_2d_disp(disp: &mut Vec<DispList>, cu_flag: i64, budget: &mut Budget) -> 
         if d.kind != Kind::Poly || d.nr < 3 {
             continue;
         }
-        if let Some(t) = triangulate_disp_raw(&d.verts, d.col, d.rt, false) {
-            budget.add_disp(&t)?;
-            filled.push(t);
-        }
+        let t = triangulate_disp_raw(&d.verts, d.col, d.rt, false)?;
+        budget.add_disp(&t)?;
+        filled.push(t);
     }
-    for t in filled.into_iter().rev() {
-        disp.insert(0, t);
-    }
-    for t in back_caps.into_iter().rev() {
-        disp.insert(0, t);
-    }
-    for t in front_caps.into_iter().rev() {
-        disp.insert(0, t);
-    }
+    disp.retain(|d| d.kind != Kind::Poly || d.nr < 3);
+    front_caps.append(&mut back_caps);
+    front_caps.append(&mut filled);
+    front_caps.append(disp);
+    *disp = front_caps;
     Some(())
 }
 
@@ -2180,13 +2137,13 @@ fn disp_to_mesh(disp: Vec<DispList>) -> Option<Mesh> {
                     let b = start + tri[1] as usize;
                     let c = start + tri[2] as usize;
                     corner_verts.push(to_i32(a)?);
-                    corner_verts.push(to_i32(c)?);
                     corner_verts.push(to_i32(b)?);
+                    corner_verts.push(to_i32(c)?);
                     face_offsets.push(to_i32(corner_verts.len())?);
                     material_indices.push(dl.col);
                     sharp_face.push(!is_smooth);
                     let denom = dl.nr.saturating_sub(1).max(1) as f32;
-                    for &v in &[a, c, b] {
+                    for &v in &[a, b, c] {
                         let local = (v - start) as f32;
                         uvs.push([local / denom, 0.0]);
                     }
@@ -2312,7 +2269,8 @@ fn disp_to_mesh(disp: Vec<DispList>) -> Option<Mesh> {
                 corner_edges[c] = idx;
             }
         }
-    } else {
+    }
+    {
         for &e in &raw_edges {
             let key = if e[0] < e[1] {
                 (e[0], e[1])
@@ -2431,6 +2389,69 @@ fn compute_normals(positions: &[[f32; 3]], corners: &[i32], offsets: &[i32]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tilt_rotates_one_end_and_closed_bisectors_follow_the_ring() -> crate::Result<()> {
+        let mut file = Blend::parse(include_bytes!("../tests/instances.blend"))?;
+        let cu = file.ids("CU").next().unwrap();
+        let id = cu.old();
+        let p = cu.list("nurb").next().unwrap().array("bp").next().unwrap();
+        let addr = p.old();
+        let tilt = p
+            .field("alfa")
+            .or_else(|| p.field("tilt"))
+            .unwrap()
+            .offset();
+        let original = tessellate(&file, id).unwrap();
+        file.patch_in(id, addr, tilt, &[std::f32::consts::FRAC_PI_2])?;
+        let rotated = tessellate(&file, id).unwrap();
+        let half = rotated.positions.len() / 2;
+        for (&a, &b) in original.positions[..half].iter().zip(&rotated.positions) {
+            assert!(v_len(v_sub([-a[1], a[0], a[2]], b)) < 1e-5);
+        }
+        assert_eq!(original.positions[half..], rotated.positions[half..]);
+
+        let mut square =
+            [[1., 1., 0.], [-1., 1., 0.], [-1., -1., 0.], [1., -1., 0.]].map(|vec| BevPoint {
+                vec,
+                ..Default::default()
+            });
+        bevel_list_calc_bisect(&mut square, true);
+        for point in square {
+            assert!(v_dot(point.vec, point.dir).abs() < 1e-6);
+            assert!(v_cross(point.vec, point.dir)[2] > 1.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extruded_front_and_back_faces_point_outward() {
+        let points = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
+        let verts = points
+            .into_iter()
+            .flat_map(|[x, y]| [[x, y, -0.2], [x, y, 0.2]])
+            .collect();
+        let mut list = vec![DispList {
+            kind: Kind::Surf,
+            verts,
+            parts: 4,
+            nr: 2,
+            flags: DL_FRONT_CURVE | DL_BACK_CURVE | DL_CYCL_V,
+            col: 0,
+            rt: 0,
+            tris: vec![],
+        }];
+        fill_2d_disp(&mut list, CU_FRONT | CU_BACK, &mut Budget::default()).unwrap();
+        let mesh = disp_to_mesh(list).unwrap();
+        assert_eq!(mesh.face_count(), 8);
+        assert!(mesh.positions[0][2] > 0.);
+        for f in 0..mesh.face_count() {
+            let face = mesh.face_verts(f).unwrap();
+            let [a, b, c] = [0, 1, 2].map(|i| mesh.positions[face[i] as usize]);
+            let n = v_cross(v_sub(b, a), v_sub(c, a));
+            assert!(v_dot(n, v_sub(a, [0.5, 0.5, 0.])) > 0.);
+        }
+    }
 
     #[test]
     fn closed_profile_reuses_rings_and_preserves_winding() -> crate::Result<()> {

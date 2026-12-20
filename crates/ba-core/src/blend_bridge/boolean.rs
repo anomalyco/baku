@@ -342,14 +342,10 @@ fn decode_operand(
         "non-finite boolean operand UV"
     );
 
-    let target_raw = file
-        .get(target.old)
-        .context("missing boolean target object")?;
-    ensure!(
-        target_raw.ptr("constraints.first") == 0,
-        "boolean target has constraints"
-    );
-    let (matrix, reflected) = relative_transform(&target.matrix_world, &operand.matrix_world)?;
+    let target_world = file
+        .object_world(target.old)
+        .context("unsupported Boolean target transform")?;
+    let (matrix, reflected) = relative_transform(&target_world, &operand.matrix_world)?;
 
     let material_remap = material_remap(&target.material_slots, &operand.material_slots);
     Ok(OperandMesh {

@@ -446,8 +446,37 @@ pub(super) fn apply(
         );
         max_width = max_width.min(limit);
     }
+    // Selected edges shorten from both ends. At acute corners the
+    // projected slide can be greater than the bevel width itself.
     for edge in &edges {
         if edge.selected {
+            for side in edge.occ.iter().flatten() {
+                let face = faces[side.face];
+                let n = face.len();
+                let mut slide = 0.;
+                for (i, j, other) in [
+                    (
+                        side.corner,
+                        (side.corner + 1) % n,
+                        (side.corner + n - 1) % n,
+                    ),
+                    ((side.corner + 1) % n, side.corner, (side.corner + 2) % n),
+                ] {
+                    let v = face[i];
+                    let w = face[other];
+                    let adjacent = edge_lookup[&(v.min(w), v.max(w))];
+                    if edges[adjacent].selected {
+                        let p = positions[v as usize];
+                        let q =
+                            corner_point(&positions, face, i, normals[side.face], true, true, 1.)?;
+                        let axis = positions[face[j] as usize] - p;
+                        slide += ((q - p).dot(axis) / axis.length_squared()).max(0.);
+                    }
+                }
+                if slide > 0. {
+                    max_width = max_width.min((1. - CLAMP_MARGIN) / slide);
+                }
+            }
             let len = (positions[edge.b as usize] - positions[edge.a as usize]).length();
             ensure!(len > 1e-16, "bevel edge has zero length");
             let limit = len * 0.5 * (1.0 - CLAMP_MARGIN);
