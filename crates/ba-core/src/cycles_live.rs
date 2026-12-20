@@ -539,16 +539,25 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
         project |= entity.parent != [0; 16];
         if entity.geometry == [0; 16] {
             project |= !actors.contains(&entity.id);
-        } else if snapshot
-            .mesh(entity.geometry)
-            .is_some_and(|m| m.triangles != 0)
-        {
+        } else if let Some(mesh) = snapshot.mesh(entity.geometry).filter(|m| m.triangles != 0) {
             let scale = unit_scale(&entity.transform);
             project |= scale != 1.;
             // Leave shared geometry and motion streams in their original space.
             used.entry(entity.geometry)
                 .and_modify(|v| *v = 1.)
-                .or_insert(scale);
+                .or_insert_with(|| {
+                    // Check only the first user and only if the borrowed fast
+                    // path is still possible. A worker validates even unused UVs.
+                    if !project && mesh.uv != ba_scene_graph::NULL {
+                        project = snapshot.bytes(mesh.uv).is_some_and(|uv| {
+                            uv.as_chunks::<4>()
+                                .0
+                                .iter()
+                                .any(|&v| f32::from_le_bytes(v).abs() > 1e10)
+                        });
+                    }
+                    scale
+                });
         } else {
             project = true;
         }
@@ -1908,6 +1917,15 @@ mod projection_tests {
 
     #[test]
     fn miniature_instances_preserve_world_space_on_a_private_pin() -> Result<()> {
+        verify_projection(true)
+    }
+
+    #[test]
+    fn unused_uv_outside_worker_range_forces_projection_at_unit_scale() -> Result<()> {
+        verify_projection(false)
+    }
+
+    fn verify_projection(miniature: bool) -> Result<()> {
         let mut scene = Scene::default();
         scene
             .materials
@@ -1915,7 +1933,11 @@ mod projection_tests {
         let mut seed = 0xbde0_367au32;
         for index in 1u32..=1024 {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let scale = (1. + (seed >> 16) as f32 / 65536.) * 1e-6;
+            let scale = if miniature {
+                (1. + (seed >> 16) as f32 / 65536.) * 1e-6
+            } else {
+                1.
+            };
             let mut shape = [4; 16];
             shape[..4].copy_from_slice(&index.to_le_bytes());
             let mut id = shape;
