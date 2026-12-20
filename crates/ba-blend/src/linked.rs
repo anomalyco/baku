@@ -1163,12 +1163,11 @@ fn list_first<'a>(owner: Value<'a>, field: &str) -> (Option<Value<'a>>, u64) {
 fn walk_list<'a>(
     first: Option<Value<'a>>,
     max: usize,
+    seen: &mut HashSet<u64>,
     expected: &str,
     mut visit: impl FnMut(Value<'a>),
 ) -> ListEnd {
     let mut next = first;
-    let mut seen = HashSet::new();
-    let mut count = 0usize;
     while let Some(item) = next.take() {
         if !seen.insert(item.old()) {
             return ListEnd::Cycle;
@@ -1176,11 +1175,10 @@ fn walk_list<'a>(
         if item.ty() != expected {
             return ListEnd::Invalid(item.ty().to_owned());
         }
-        if count >= max {
+        if seen.len() > max {
             return ListEnd::Limit;
         }
         visit(item);
-        count += 1;
         let pointer = item.ptr("next");
         if pointer == 0 {
             next = None;
@@ -1251,9 +1249,14 @@ fn parse_override(
             },
         });
     }
+    // An operation node can belong to one property only. Share the
+    // traversal budget across properties so malformed shared tails cannot
+    // amplify one list into thousands of copied operation lists.
+    let mut seen_operations = HashSet::new();
     let end = walk_list(
         first,
         MAX_OVERRIDE_PROPERTIES,
+        &mut HashSet::new(),
         "IDOverrideLibraryProperty",
         |item| {
             let rna_path = item.string("rna_path").to_owned();
@@ -1275,6 +1278,7 @@ fn parse_override(
             let op_end = walk_list(
                 first_op,
                 MAX_OVERRIDE_OPERATIONS,
+                &mut seen_operations,
                 "IDOverrideLibraryPropertyOperation",
                 |op| {
                     operations.push(parse_operation(op));
@@ -2540,6 +2544,46 @@ mod tests {
                 .iter()
                 .any(|warning| matches!(warning.kind, LinkedWarningKind::EmptyLibraryPath))
         );
+    }
+
+    #[test]
+    fn shared_override_operations_are_not_expanded_twice() {
+        let mut b = Builder::new();
+        let obj = b.alloc();
+        let data = b.alloc();
+        b.id(obj, "OBShared", 0, data);
+        let (props, ops) = b.override_data(
+            data,
+            0,
+            obj,
+            0,
+            &[
+                PropSpec {
+                    path: "a",
+                    operations: vec![OpSpec::default()],
+                    ..Default::default()
+                },
+                PropSpec {
+                    path: "b",
+                    ..Default::default()
+                },
+            ],
+        );
+        b.patch_ptr(props[1], "operations.first", ops[0][0]);
+        b.patch_ptr(props[1], "operations.last", ops[0][0]);
+        let bytes = b.finish();
+        let file = Blend::parse(&bytes).unwrap();
+        let graph =
+            LinkedGraph::resolve(&file, ResolveOptions::default(), &mut HashMap::new()).unwrap();
+        let props = &graph
+            .id(0, obj)
+            .unwrap()
+            .override_library
+            .as_ref()
+            .unwrap()
+            .properties;
+        assert_eq!(props[0].operations.len(), 1);
+        assert!(props[1].operations.is_empty() && props[1].operations_truncated);
     }
 
     #[test]
