@@ -513,7 +513,10 @@ impl RenderExecutor for Local {
     fn configure(&mut self, device: &str) -> Result<(), CommandError> {
         // Configuration never leases a renderer. Validate on the running
         // device if there is one, otherwise resolve the preference at boot.
-        self.tick();
+        // A reserved lane must stay reserved across a preflight override.
+        if !self.working {
+            self.tick();
+        }
         if self.lane.is_none() {
             if !matches!(device, "AUTO" | "CPU") {
                 return Err(CommandError::new(ErrorCode::InvalidState,format!("No running renderer to verify Cycles backend '{device}'"))

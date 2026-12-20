@@ -1547,13 +1547,7 @@ impl<R: Renderer> Worker<R> {
                             }
                             let rem: Vec<(Id, Unit)> =
                                 units[idx + 1..].iter().map(|&u| (attempt, u)).collect();
-                            match self.heal_offline(link, work, &rem).await? {
-                                HealOutcome::DirectRestored => return Ok(LeasesOutcome::Released),
-                                HealOutcome::MeshCompleted => {
-                                    self.swarm.clear_mesh_grant(Some(work.scope.run));
-                                    return Ok(LeasesOutcome::MeshCompleted);
-                                }
-                            }
+                            return self.finish_heal(link, work, &rem).await;
                         }
                     }
                     ComputeOutcome::RenderedOffline(png) => {
@@ -1561,13 +1555,7 @@ impl<R: Renderer> Worker<R> {
                         self.enqueue_outbox(work, attempt, unit, &png, ms)?;
                         let rem: Vec<(Id, Unit)> =
                             units[idx + 1..].iter().map(|&u| (attempt, u)).collect();
-                        match self.heal_offline(link, work, &rem).await? {
-                            HealOutcome::DirectRestored => return Ok(LeasesOutcome::Released),
-                            HealOutcome::MeshCompleted => {
-                                self.swarm.clear_mesh_grant(Some(work.scope.run));
-                                return Ok(LeasesOutcome::MeshCompleted);
-                            }
-                        }
+                        return self.finish_heal(link, work, &rem).await;
                     }
                     ComputeOutcome::YieldedOrFailed => {
                         self.renderer.retire().await;
@@ -2323,7 +2311,12 @@ impl<R: Renderer> Worker<R> {
         rem: &[(Id, Unit)],
     ) -> Result<LeasesOutcome> {
         match self.heal_offline(link, work, rem).await? {
-            HealOutcome::DirectRestored => Ok(LeasesOutcome::Released),
+            HealOutcome::DirectRestored { complete } => {
+                // The healed connection bypassed pull's initial handshake.
+                // Fence abandoned work before any potentially slow re-probe.
+                link.send(Message::Warming).await?;
+                Ok(LeasesOutcome::clean_release(complete))
+            }
             HealOutcome::MeshCompleted => {
                 self.swarm.clear_mesh_grant(Some(work.scope.run));
                 Ok(LeasesOutcome::MeshCompleted)
@@ -2920,8 +2913,10 @@ impl<R: Renderer> Worker<R> {
             if let Ok(new_session) = self.connect_with_timeout(None, dial_wait).await {
                 *link = new_session.0;
                 self.flush_outbox_direct(link).await?;
+                let mut complete = true;
                 for &(attempt, unit) in &remaining[next_unit_idx..] {
                     if self.renderer.busy() {
+                        complete = false;
                         break;
                     }
                     let start = Instant::now();
@@ -2933,7 +2928,7 @@ impl<R: Renderer> Worker<R> {
                     self.flush_outbox_direct(link).await?;
                 }
                 self.status.lock().unwrap().leased.clear();
-                return Ok(HealOutcome::DirectRestored);
+                return Ok(HealOutcome::DirectRestored { complete });
             }
 
             // 2. Direct/relay failed: try authenticated 1-hop mesh relay through
@@ -3105,7 +3100,7 @@ impl<R: Renderer> Worker<R> {
                     let _ = ch.send_msg(&crate::mesh::MeshMsg::UpgradeDirect).await;
                     *link = new_session.0;
                     self.flush_outbox_direct(link).await?;
-                    return Ok(HealOutcome::DirectRestored);
+                    return Ok(HealOutcome::DirectRestored { complete: true });
                 }
             }
             ch.send_msg(&crate::mesh::MeshMsg::RequestWork {
@@ -3890,7 +3885,7 @@ enum ComputeOutcome {
 }
 
 enum HealOutcome {
-    DirectRestored,
+    DirectRestored { complete: bool },
     MeshCompleted,
 }
 

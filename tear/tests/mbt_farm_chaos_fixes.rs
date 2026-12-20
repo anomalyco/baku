@@ -356,7 +356,12 @@ mod warm_lane {
         alive: bool,
         scenes: Vec<u8>,
     }
-    struct Lane(Arc<Mutex<Child>>);
+    #[derive(Default)]
+    struct Disconnect {
+        rendering: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    struct Lane(Arc<Mutex<Child>>, Arc<Disconnect>);
     impl Renderer for Lane {
         fn warm_after_offer(&self) -> bool {
             self.0.lock().unwrap().alive
@@ -384,6 +389,10 @@ mod warm_lane {
         ) -> Result<Vec<u8>, Reason> {
             let scene = std::fs::read(&*scene).unwrap();
             let revision = *scene.last().unwrap();
+            if revision == 2 {
+                self.1.rendering.notify_one();
+                self.1.resume.notified().await;
+            }
             let mut child = self.0.lock().unwrap();
             assert!(child.alive, "P-CH-5: lease without a warm child");
             child.scenes.push(revision);
@@ -425,12 +434,13 @@ mod warm_lane {
         )?;
         let server = home.listen(net).await?;
         let history = Arc::new(Mutex::new(Child::default()));
+        let fault = Arc::new(Disconnect::default());
         let worker = Worker::bind(
             Trust::open(&root.join("worker"), Role::Worker)?,
             net,
             root.join("cache"),
             cohort,
-            Lane(history.clone()),
+            Lane(history.clone(), fault.clone()),
         )
         .await?;
         // Production workers register the seed router and negotiate the
@@ -465,6 +475,21 @@ mod warm_lane {
                 let mut scene = b"BLENDER".to_vec();
                 scene.push(revision);
                 let mut run = home.start(spec, generation, scene)?.context("no worker")?;
+                // Lose the transport mid-render. A clean outbox flush over
+                // the rebound epoch must not throw the warm process away.
+                if revision == 2 {
+                    fault.rendering.notified().await;
+                    ensure!(worker.drop_link_unclean());
+                    while !home
+                        .telemetry()
+                        .nodes
+                        .iter()
+                        .any(|n| n.state == "reconnecting")
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    fault.resume.notify_one();
+                }
                 let Event::Verified { png, .. } = run.next().await? else {
                     anyhow::bail!("did not receive worker pixels")
                 };
@@ -594,7 +619,7 @@ fn p_ch_2_real_provider_gpu_preflight() -> anyhow::Result<()> {
                 );
                 eprintln!("P-CH-2 isolated Cycles: {backend:?}");
             }
-            let sequence = || {
+            let sequence = |device: &str| {
                 invoke(
                     &[
                         "render.sequence",
@@ -607,7 +632,7 @@ fn p_ch_2_real_provider_gpu_preflight() -> anyhow::Result<()> {
                         "--max-usd",
                         "0.01",
                         "--device",
-                        "GPU",
+                        device,
                         "--frame_start",
                         "1",
                         "--frame_end",
@@ -620,15 +645,57 @@ fn p_ch_2_real_provider_gpu_preflight() -> anyhow::Result<()> {
                     false,
                 )
             };
-            let response = sequence()?;
+            let response = sequence("GPU")?;
             let message = response["error"]["message"].as_str().unwrap_or_default();
             if gpu {
                 ensure!(
                     message.contains("--max-usd"),
                     "unexpected preflight failure: {response}"
                 );
-                invoke(&["script.run","--json",&serde_json::json!({"code":"C.scene.render.use_border=true; C.scene.render.border_max_x=0.5; return true;"}).to_string()],true)?;
-                let refused = sequence()?;
+                // A deferred preference must override a previously warm
+                // OptiX/Metal replica on AUTO, but not an explicit GPU call.
+                let script = |code: &str| {
+                    invoke(
+                        &[
+                            "script.run",
+                            "--json",
+                            &serde_json::json!({"code":code}).to_string(),
+                        ],
+                        true,
+                    )
+                };
+                script("C.scene.cycles.device='GPU'; return true;")?;
+                invoke(
+                    &[
+                        "config.set",
+                        "--json",
+                        r#"{"cycles_device":"CPU","apply_engine":false}"#,
+                    ],
+                    true,
+                )?;
+                let auto = sequence("AUTO")?;
+                ensure!(
+                    auto["error"]["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("cpu_only_device")),
+                    "stale replica admitted: {auto}"
+                );
+                let temporary = sequence("GPU")?;
+                ensure!(
+                    temporary["error"]["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("--max-usd")),
+                    "explicit GPU override failed: {temporary}"
+                );
+                let restored = invoke(&["status"], true)?;
+                ensure!(
+                    restored.get("data").unwrap_or(&restored)["gpu"]["cycles_device"] == "CPU",
+                    "GPU override leaked into the session: {restored}"
+                );
+                script(
+                    "C.scene.render.use_border=true; C.scene.render.border_max_x=0.5; return true;",
+                )?;
+                let refused = sequence("GPU")?;
                 ensure!(
                     refused["error"]["message"]
                         .as_str()

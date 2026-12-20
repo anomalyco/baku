@@ -332,6 +332,10 @@ async fn real_probe_resume_selection_and_mid_lease_fencing() -> Result<()> {
     })
     .await?;
     assert_eq!(home.invite_state(&first), "busy");
+    // A reconnected transport can have no new credit while its rebound
+    // scheduler attempt is still live. It must not re-enter the boot timeout.
+    home.lock().peers.get_mut(&a.id()).unwrap().state = "warming";
+    assert_eq!(home.invite_state(&first), "busy");
     assert_eq!(home.invite_state(&second), "idle");
     assert_eq!(b.snapshot()["workers"][0]["input_bytes_sent"], 0);
     assert!(home.revoke(&first)?);

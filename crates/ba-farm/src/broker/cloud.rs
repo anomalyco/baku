@@ -228,11 +228,19 @@ impl Home {
         };
         match grant.peer().and_then(|peer| s.peers.get(&peer)) {
             Some(p) if p.state == "reconnecting" => "reconnecting",
-            Some(p) if p.conn.open() => match p.state {
-                "idle" => "idle",
-                "staging" | "reserved" => "busy",
-                _ => "pending",
-            },
+            // A new transport epoch may still be flushing the old epoch's
+            // receipts or rendering rebound work before advertising Ready.
+            Some(p) if p.conn.open() => {
+                if matches!(p.state, "staging" | "reserved")
+                    || p.outbox_frames != 0 || s.assignments().contains_key(&p.owner)
+                {
+                    "busy"
+                } else if p.state == "idle" {
+                    "idle"
+                } else {
+                    "pending"
+                }
+            }
             _ => "pending",
         }
     }

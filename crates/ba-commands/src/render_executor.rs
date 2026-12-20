@@ -159,6 +159,27 @@ fn using<T>(
 pub fn identity() -> Option<Option<Value>> {
     EXECUTOR.with_borrow(|e| e.as_ref().map(|e| e.identity()))
 }
+/// Resolve the same preference that the next render task will apply. Keep
+/// the reservation through any temporary override and status read: using()
+/// otherwise returns the lane to the idle eviction pool between operations.
+#[cfg(feature = "farm")]
+pub(crate) fn farm_device(config: &BaConfig, force_gpu: bool) -> Result<Value, CommandError> {
+    using(|e| {
+        e.reserve(config)?;
+        // A warm replica can predate config.set(apply_engine=false).
+        e.configure(&config.cycles_device)?;
+        let override_device = force_gpu && config.cycles_device != "AUTO";
+        if override_device {
+            e.configure("AUTO")?;
+        }
+        let state = crate::handlers::gpu::state(false, true);
+        if override_device {
+            e.configure(&config.cycles_device)?;
+        }
+        Ok(state)
+    })
+}
+
 pub fn probe(config: &BaConfig) -> Result<(), CommandError> {
     using(|e| e.reserve(config).map(|_| ()))
 }

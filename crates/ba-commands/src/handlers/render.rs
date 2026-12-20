@@ -5230,23 +5230,11 @@ fn preflight_renderer_device(
     if !preflight_requests_gpu(&requested, &scene_device) {
         return Ok(ba_protocol::farm::Device::Cpu);
     }
-    // Reserve refreshes the worker's status or boots a new worker. Never
-    // infer compute readiness from the author's graphics-context flag.
-    crate::render_executor::probe(ctx.config)?;
-    let backend = || active_renderer_gpu(&super::gpu::state(false, true));
-    if let Some(device) = backend() {
-        return Ok(device);
-    }
+    let status = crate::render_executor::farm_device(ctx.config, requested == "GPU")?;
+    let chosen = active_renderer_gpu(&status);
     if requested != "GPU" {
-        return Ok(ba_protocol::farm::Device::Cpu);
+        return Ok(chosen.unwrap_or(ba_protocol::farm::Device::Cpu));
     }
-    // A one-call GPU override may select an accelerator even in a session
-    // configured to prefer CPU. Restore the preference before admitting it.
-    let mut request = ctx.config.clone();
-    request.cycles_device = "AUTO".to_owned();
-    crate::render_executor::configure(&request)?;
-    let chosen = backend();
-    crate::render_executor::configure(ctx.config)?;
     chosen.ok_or_else(|| {
         CommandError::new(
             ErrorCode::InvalidState,

@@ -343,8 +343,11 @@ fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) 
                     }
                 }
                 Ok("pending") => {
-                    remove = now.saturating_sub(row.started_at) >= BOOT_S
-                        || (claim(store, &row)?.is_some() && row.due(now))
+                    // A paired worker may need a new probe after reconnect.
+                    // BOOT_S bounds unclaimed startup, not the age of a live
+                    // render. acquire() enforces its own readiness deadline.
+                    remove = claim(store, &row)?.is_some()
+                        && (now.saturating_sub(row.started_at) >= BOOT_S || row.due(now));
                 }
                 _ => remove = true,
             }

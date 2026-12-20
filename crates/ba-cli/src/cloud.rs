@@ -384,11 +384,10 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     if let Some(s) = &selection {
         let mock_http =
             cfg!(feature = "test-hooks") && std::env::var_os("BAKU_FARM_MOCK_HTTP").is_some();
-        let explicit_cpu = params["device"]
-            .as_str()
-            .is_some_and(|d| d.eq_ignore_ascii_case("CPU"));
+        // Mock fleets may use CPU-only fixtures with no device request.
+        // Explicit device selections always exercise real GPU eligibility.
         if pool::preset_is_gpu(g, s)?
-            && (explicit_cpu || !mock_http)
+            && (params["device"].is_string() || !mock_http)
             && let Some(obj) = preflight_params.as_object_mut()
         {
             obj.insert("_cloud_require_gpu".to_owned(), Value::Bool(true));
