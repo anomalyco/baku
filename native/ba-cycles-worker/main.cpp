@@ -181,6 +181,9 @@ void configure(Scene &scene, const Settings &job, const AovPlan *aovs)
   integrator->set_aa_samples(job.samples);
   integrator->set_use_adaptive_sampling(false);
   apply_profile(scene, job.profile);
+  // Match Blender's combined-pass catcher compositing. Explicit AOV
+  // plates retain their separate coverage and transparent-film contract.
+  scene.film->set_use_approximate_shadow_catcher(aovs == nullptr);
   integrator->set_use_denoise(job.denoise);
   integrator->set_denoiser_type(DENOISER_OPENIMAGEDENOISE);
   integrator->set_denoise_use_gpu(false);
