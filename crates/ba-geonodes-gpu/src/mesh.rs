@@ -485,6 +485,14 @@ fn compute_normals(
 }
 
 const FACE_NORMALS: &str = r#"
+// Divide by 2^64 before subtracting near-limit endpoints. Adjust the
+// exponent of large components explicitly: DX12 fast math can factor
+// ordinary products out of subtraction, overflowing the unscaled edge.
+fn shrink(v:vec3f)->vec3f {
+    let bits=bitcast<vec3u>(v);
+    return select(v*5.421010862427522e-20,bitcast<vec3f>(bits-vec3u(0x20000000u)),abs(v)>vec3f(1e-10));
+}
+
 @group(0) @binding(0) var<storage,read> p:array<vec4f>;
 @group(0) @binding(1) var<storage,read> idx:array<u32>;
 @group(0) @binding(2) var<storage,read> offsets:array<u32>;
@@ -494,18 +502,27 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     let f=id.x;
     if f>=arrayLength(&out_n){return;}
     let start=offsets[f];
-    let origin=0.5*p[idx[start]].xyz;
-    var extent=vec3f(0);
+    let origin=p[idx[start]].xyz;
+    var extent=abs(origin);
     for(var j=start+1u;j<offsets[f+1u];j++){
-        extent=max(extent,abs(0.5*p[idx[j]].xyz-origin));
+        extent=max(extent,abs(p[idx[j]].xyz));
     }
     let size=max(extent.x,max(extent.y,extent.z));
-    var factor=1.;
-    if size>1e30 {factor=1e-32;} else if size>1e8 {factor=1e6/size;}
-    if size>0. && size<1e-8 {factor=1./max(size,1.17549435e-38);}
     var normal=vec3f(0);
-    for(var j=start+1u;j+1u<offsets[f+1u];j++){
-        normal+=cross((0.5*p[idx[j]].xyz-origin)*factor,(0.5*p[idx[j+1u]].xyz-origin)*factor);
+    if size>1e30 {
+        let base=shrink(origin);
+        for(var j=start+1u;j+1u<offsets[f+1u];j++){
+            let a=shrink(p[idx[j]].xyz)-base;
+            let b=shrink(p[idx[j+1u]].xyz)-base;
+            normal+=cross(a*1e-14,b*1e-14);
+        }
+    } else {
+        var factor=1.;
+        if size>1e8 {factor=1e6/size;}
+        if size>0. && size<1e-8 {factor=1./max(size,1.17549435e-38);}
+        for(var j=start+1u;j+1u<offsets[f+1u];j++){
+            normal+=cross((p[idx[j]].xyz-origin)*factor,(p[idx[j+1u]].xyz-origin)*factor);
+        }
     }
     let peak=max(abs(normal.x),max(abs(normal.y),abs(normal.z)));
     if peak>0. && (peak<1e-8 || peak>1e8){normal=normal/peak;}
@@ -513,6 +530,14 @@ fn main(@builtin(global_invocation_id) id:vec3u){
 }
 "#;
 const VERTEX_NORMALS: &str = r#"
+// Divide by 2^64 before subtracting near-limit endpoints. Adjust the
+// exponent of large components explicitly: DX12 fast math can factor
+// ordinary products out of subtraction, overflowing the unscaled edge.
+fn shrink(v:vec3f)->vec3f {
+    let bits=bitcast<vec3u>(v);
+    return select(v*5.421010862427522e-20,bitcast<vec3f>(bits-vec3u(0x20000000u)),abs(v)>vec3f(1e-10));
+}
+
 @group(0) @binding(0) var<storage,read> p:array<vec4f>;
 @group(0) @binding(1) var<storage,read> face:array<vec4f>;
 @group(0) @binding(2) var<storage,read> offsets:array<u32>;
@@ -525,6 +550,10 @@ fn unit(d:vec3f)->vec3f{
     if size==0. {return vec3f(0);}
     let v=select(a,a/size,size>1e8 || size<1e-8);
     return select(vec3f(0),normalize(v),dot(v,v)>0.);
+}
+fn edge(a:vec3f,b:vec3f)->vec3f{
+    if any(max(abs(a),abs(b))>vec3f(1e30)) {return unit(shrink(a)-shrink(b));}
+    return unit(a-b);
 }
 fn angle(u:vec3f,v:vec3f)->f32{
     let x=dot(u,v);
@@ -546,8 +575,8 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     let origin=p[i].xyz;
     var normal=select(vec3f(0),origin,start==end);
     for(var k=start;k<end;k++){
-        let a=unit(0.5*p[corner[3u*k+1u]].xyz-0.5*origin);
-        let b=unit(0.5*p[corner[3u*k+2u]].xyz-0.5*origin);
+        let a=edge(p[corner[3u*k+1u]].xyz,origin);
+        let b=edge(p[corner[3u*k+2u]].xyz,origin);
         normal+=face[corner[3u*k]].xyz*angle(a,b);
     }
     out_n[i]=vec4f(unit(normal),0.);

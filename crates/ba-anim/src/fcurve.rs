@@ -70,6 +70,7 @@ pub fn evaluate(curve: &FCurve, frame: f32) -> Result<f32> {
     if curve.flag & FCURVE_INT_VALUES != 0 {
         value = (value + 0.5).floor();
     }
+    ensure!(value.is_finite(), "nonfinite F-Curve result");
     Ok(value)
 }
 
@@ -80,6 +81,9 @@ fn validate(curve: &FCurve, frame: f32) -> Result<()> {
         ensure!(
             key.frame.is_finite()
                 && key.value.is_finite()
+                && key.back.is_finite()
+                && key.amplitude.is_finite()
+                && key.period.is_finite()
                 && key.handle_left[0].is_finite()
                 && key.handle_left[1].is_finite()
                 && key.handle_right[0].is_finite()

@@ -63,10 +63,12 @@ pub fn prepare(keys: &ShapeKeys, mesh: &Mesh) -> Result<Shapes> {
         keys.basis < keys.blocks.len(),
         "shape key basis index out of range"
     );
+    ensure!(keys.time.is_finite(), "invalid shape time");
     let vertex_count = mesh.positions.len();
     for block in &keys.blocks {
         ensure!(
-            block.positions.len() == vertex_count,
+            block.positions.len() == vertex_count
+                && block.positions.iter().flatten().all(|x| x.is_finite()),
             "shape key vertex count mismatch"
         );
     }
@@ -121,6 +123,10 @@ pub fn prepare(keys: &ShapeKeys, mesh: &Mesh) -> Result<Shapes> {
             deltas.push(delta);
         }
     }
+    ensure!(
+        deltas.iter().flatten().all(|v| v.is_finite()),
+        "shape delta overflow"
+    );
     Ok(Shapes { basis, deltas })
 }
 
@@ -315,6 +321,10 @@ pub fn blend(shapes: &Shapes, coefficients: &[f32]) -> Result<Vec<Vec3>> {
             *position += *delta * coefficient;
         }
     }
+    ensure!(
+        out.iter().all(|p| p.is_finite()),
+        "invalid blended shape position"
+    );
     Ok(out)
 }
 

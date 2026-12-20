@@ -43,6 +43,7 @@ pub struct Drivers {
 struct Driver {
     path: String,
     index: i32,
+    remap: Option<ba_blend::rig::FCurve>,
     kind: DriverKind,
     vars: Vec<f64>,
     expr: Option<Expr>,
@@ -125,7 +126,13 @@ impl Drivers {
                 continue;
             }
             let index = i32::try_from(curve.int("array_index")).unwrap_or(0);
+            let remap = if curve.int("totvert") > 0 {
+                Some(ba_blend::rig::driver_curve(curve).context("invalid driver remapping curve")?)
+            } else {
+                None
+            };
             drivers.push(Driver {
+                remap,
                 path,
                 index,
                 kind,
@@ -140,6 +147,12 @@ impl Drivers {
     pub fn evaluate(&self, frame: f32, values: &mut Values) -> anyhow::Result<()> {
         for driver in &self.drivers {
             let value = driver.evaluate(frame);
+            let value = if let Some(remap) = &driver.remap {
+                crate::fcurve::evaluate(remap, value)?
+            } else {
+                value
+            };
+            anyhow::ensure!(value.is_finite(), "nonfinite driver result");
             values.insert((driver.path.clone(), driver.index), value);
         }
         Ok(())
@@ -1917,6 +1930,7 @@ mod tests {
         let drivers = Drivers {
             drivers: vec![
                 Driver {
+                    remap: None,
                     path: "pose.bones[\"a\"].location".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
@@ -1924,6 +1938,7 @@ mod tests {
                     expr: Some(expr),
                 },
                 Driver {
+                    remap: None,
                     path: "sum".to_owned(),
                     index: 0,
                     kind: DriverKind::Sum,
@@ -1931,6 +1946,7 @@ mod tests {
                     expr: None,
                 },
                 Driver {
+                    remap: None,
                     path: "avg".to_owned(),
                     index: 1,
                     kind: DriverKind::Average,
@@ -1938,6 +1954,7 @@ mod tests {
                     expr: None,
                 },
                 Driver {
+                    remap: None,
                     path: "min".to_owned(),
                     index: 0,
                     kind: DriverKind::Min,
@@ -1945,6 +1962,7 @@ mod tests {
                     expr: None,
                 },
                 Driver {
+                    remap: None,
                     path: "max".to_owned(),
                     index: 0,
                     kind: DriverKind::Max,
@@ -1952,6 +1970,7 @@ mod tests {
                     expr: None,
                 },
                 Driver {
+                    remap: None,
                     path: "stored".to_owned(),
                     index: 0,
                     kind: DriverKind::Stored(0.25),
@@ -1959,6 +1978,7 @@ mod tests {
                     expr: None,
                 },
                 Driver {
+                    remap: None,
                     path: "frame".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
@@ -1966,6 +1986,7 @@ mod tests {
                     expr: Some(compile("frame*2")),
                 },
                 Driver {
+                    remap: None,
                     path: "error".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
@@ -1973,6 +1994,7 @@ mod tests {
                     expr: Some(compile("1/0")),
                 },
                 Driver {
+                    remap: None,
                     path: "nonfinite".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
@@ -1980,6 +2002,7 @@ mod tests {
                     expr: Some(compile("1e999")),
                 },
                 Driver {
+                    remap: None,
                     path: "empty".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,

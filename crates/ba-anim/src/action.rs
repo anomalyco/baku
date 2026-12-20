@@ -77,6 +77,23 @@ pub fn anim_data(owner: ba_blend::Value<'_>) -> Option<AnimData> {
 pub fn evaluate(data: &AnimData, actions: &[Action], frame: f32, base: &Values) -> Result<Values> {
     ensure!(frame.is_finite(), "non-finite animation frame");
 
+    ensure!(
+        data.influence.is_finite()
+            && data.tracks.iter().flat_map(|t| &t.strips).all(|s| [
+                s.influence,
+                s.start,
+                s.end,
+                s.scale,
+                s.repeat,
+                s.actstart,
+                s.actend,
+                s.blend_in,
+                s.blend_out
+            ]
+            .iter()
+            .all(|x| x.is_finite())),
+        "nonfinite NLA data"
+    );
     let nla_enabled = !data.tracks.is_empty() && !has_flag(data.flags, ADT_NLA_EVAL_OFF);
     if !nla_enabled {
         if data.action == 0 {
@@ -92,9 +109,17 @@ pub fn evaluate(data: &AnimData, actions: &[Action], frame: f32, base: &Values) 
 /// Evaluate one layered action slot at frame, overlaid on base.
 pub fn evaluate_action(action: &Action, slot: i32, frame: f32, base: &Values) -> Result<Values> {
     ensure!(frame.is_finite(), "non-finite animation frame");
+    ensure!(
+        action.layers.iter().all(|l| l.influence.is_finite()),
+        "nonfinite layer influence"
+    );
     let evaluated = evaluate_layers(action, slot, frame)?;
     let mut values = base.clone();
     values.extend(evaluated);
+    ensure!(
+        values.values().all(|x| x.is_finite()),
+        "nonfinite animation result"
+    );
     Ok(values)
 }
 
@@ -126,6 +151,10 @@ fn evaluate_fcurves(curves: &[FCurve], frame: f32) -> Result<Values> {
         let value = fcurve::evaluate(curve, frame)?;
         values.insert((curve.rna_path.clone(), curve.array_index), value);
     }
+    ensure!(
+        values.values().all(|x| x.is_finite()),
+        "nonfinite animation result"
+    );
     Ok(values)
 }
 
@@ -339,6 +368,10 @@ fn evaluate_nla(data: &AnimData, actions: &[Action], frame: f32, base: &Values) 
             .unwrap_or_else(|| base_default(base, &key));
         values.insert(key, value);
     }
+    ensure!(
+        values.values().all(|x| x.is_finite()),
+        "nonfinite animation result"
+    );
     Ok(values)
 }
 

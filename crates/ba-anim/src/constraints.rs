@@ -186,7 +186,7 @@ pub(crate) fn evaluate(c: &Constraint, owner: Mat4, target: Option<Mat4>) -> any
         KIND_LIMIT_LOCATION => limit_location(c, owner),
         KIND_LIMIT_ROTATION => limit_rotation(c, owner),
         KIND_LIMIT_SCALE => limit_scale(c, owner),
-        KIND_CHILD_OF => child_of(c, owner, target),
+        KIND_CHILD_OF => child_of(c, owner, target, Mat4::IDENTITY),
         other => bail!("unsupported constraint kind {other}"),
     }
 }
@@ -505,7 +505,12 @@ fn limit_rotation(c: &Constraint, owner: Mat4) -> anyhow::Result<Mat4> {
     Ok(loc_eul_size_to_mat4(loc, &eul, size, order))
 }
 
-fn child_of(c: &Constraint, owner: Mat4, target: Option<Mat4>) -> anyhow::Result<Mat4> {
+pub(crate) fn child_of(
+    c: &Constraint,
+    owner: Mat4,
+    target: Option<Mat4>,
+    world: Mat4,
+) -> anyhow::Result<Mat4> {
     let Some(target) = checked_target(target)? else {
         return Ok(owner);
     };
@@ -578,7 +583,7 @@ fn child_of(c: &Constraint, owner: Mat4, target: Option<Mat4>) -> anyhow::Result
             det.is_finite() && det != 0.0,
             "singular Child Of parent matrix"
         );
-        inverse_matrix = parmat.inverse();
+        inverse_matrix = parmat.inverse() * world;
     }
     let mut out = parmat * inverse_matrix * owner;
     if flags & CHILDOF_LOCX == 0 {

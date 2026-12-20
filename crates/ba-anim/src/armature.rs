@@ -580,7 +580,23 @@ pub fn solve_bone(
         chan_mat.w_axis = Vec4::W;
     }
 
-    let (rotscale_mat, loc_mat, post_scale) = if let Some(parent_index) = bone.parent {
+    let (rotscale_mat, loc_mat, post_scale) = channel_basis(armature, index, parent_pose)?;
+    let pose_mat = apply_parent_transform(chan_mat, rotscale_mat, loc_mat, post_scale);
+    ensure!(
+        pose_mat.is_finite(),
+        "bone {} pose matrix is not finite",
+        bone.name
+    );
+    Ok(pose_mat)
+}
+
+fn channel_basis(
+    armature: &Armature,
+    index: usize,
+    parent_pose: Option<Mat4>,
+) -> Result<(Mat4, Mat4, Vec3)> {
+    let bone = &armature.bones[index];
+    let parts = if let Some(parent_index) = bone.parent {
         let parent = armature
             .bones
             .get(parent_index)
@@ -600,13 +616,39 @@ pub fn solve_bone(
         root_transform(bone, rest)
     };
 
-    let pose_mat = apply_parent_transform(chan_mat, rotscale_mat, loc_mat, post_scale);
-    ensure!(
-        pose_mat.is_finite(),
-        "bone {} pose matrix is not finite",
-        bone.name
-    );
-    Ok(pose_mat)
+    Ok(parts)
+}
+
+/// Local location and orientation have distinct parent spaces. Aligned
+/// inheritance also applies a diagonal scale on the right of the rotation.
+pub(crate) fn convert_local(
+    armature: &Armature,
+    index: usize,
+    pose: &[Mat4],
+    m: Mat4,
+    to_local: bool,
+) -> Result<Mat4> {
+    let (rot, loc, scale) = channel_basis(
+        armature,
+        index,
+        armature.bones[index].parent.map(|p| pose[p]),
+    )?;
+    if to_local {
+        ensure!(
+            rot.determinant().abs() > 1e-20
+                && loc.determinant().abs() > 1e-20
+                && scale.abs().min_element() > 1e-20,
+            "singular local bone space"
+        );
+        Ok(apply_parent_transform(
+            m,
+            rot.inverse(),
+            loc.inverse(),
+            scale.recip(),
+        ))
+    } else {
+        Ok(apply_parent_transform(m, rot, loc, scale))
+    }
 }
 
 /// Evaluate the pose hierarchy without constraints.
@@ -1131,6 +1173,161 @@ mod tests {
                 Mat4::IDENTITY
             )
             .is_err()
+        );
+    }
+    #[test]
+    fn pose_child_of_returns_world_only_once() {
+        use crate::pose::{ObjectSpace, PosePlan};
+        use ba_blend::pose::{CHILD_OF, Constraint, Pose};
+        let world = Mat4::from_translation(Vec3::X * 10.);
+        let targets = std::collections::HashMap::from([(
+            2,
+            ObjectSpace {
+                world,
+                local: world,
+            },
+        )]);
+        for data_flags in [511, 1023] {
+            let channel = PoseChannel {
+                name: "root".into(),
+                constraints: vec![Constraint {
+                    kind: CHILD_OF,
+                    owner_space: 2,
+                    target: 2,
+                    data_flags,
+                    influence: 0.5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let plan = PosePlan::new(
+                chain(),
+                1,
+                &Pose {
+                    channels: vec![channel],
+                },
+            )
+            .unwrap();
+            let matrices = plan
+                .evaluate(plan.channels(), world, &targets, &Default::default())
+                .unwrap();
+            assert_mat(matrices[0], Mat4::IDENTITY, 1e-6);
+        }
+    }
+
+    #[test]
+    fn limit_location_uses_parent_scale_even_without_rotation_scale_inheritance() {
+        use crate::pose::PosePlan;
+        use ba_blend::pose::{Constraint, LIMIT_LOCATION, Pose};
+        let mut arm = chain();
+        arm.bones[1].flag = 0;
+        arm.bones[1].inherit_scale_mode = INHERIT_NONE;
+        let root = PoseChannel {
+            name: "root".into(),
+            scale: [2., 1., 1.],
+            ..Default::default()
+        };
+        let channel = PoseChannel {
+            name: "child".into(),
+            location: [1., 0., 0.],
+            constraints: vec![Constraint {
+                kind: LIMIT_LOCATION,
+                owner_space: 1,
+                data_flags: 2,
+                max: [0.5, 0., 0.],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let plan = PosePlan::new(
+            arm,
+            1,
+            &Pose {
+                channels: vec![root, channel],
+            },
+        )
+        .unwrap();
+        let matrices = plan
+            .evaluate(
+                plan.channels(),
+                Mat4::IDENTITY,
+                &Default::default(),
+                &Default::default(),
+            )
+            .unwrap();
+        assert_vec(matrices[1].w_axis.truncate(), Vec3::new(1., 1., 0.), 1e-6);
+    }
+
+    #[test]
+    fn partial_ik_keeps_joints_connected_and_accepts_pre_ik_targets() {
+        use crate::pose::{ObjectSpace, PosePlan};
+        use ba_blend::pose::{COPY_ROTATION, Constraint, IK, Pose};
+        let channel = PoseChannel {
+            name: "child".into(),
+            constraints: vec![
+                Constraint {
+                    kind: COPY_ROTATION,
+                    target: 1,
+                    subtarget: "root".into(),
+                    data_flags: 7,
+                    ..Default::default()
+                },
+                Constraint {
+                    kind: IK,
+                    target: 2,
+                    pole_target: 3,
+                    chain_length: 2,
+                    iterations: 32,
+                    data_flags: 1,
+                    influence: 0.5,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let space = |x, y| ObjectSpace {
+            world: Mat4::from_translation(Vec3::new(x, y, 0.)),
+            local: Mat4::IDENTITY,
+        };
+        let targets = std::collections::HashMap::from([(2, space(-2., 0.)), (3, space(-1., -1.))]);
+        let plan = PosePlan::new(
+            chain(),
+            1,
+            &Pose {
+                channels: vec![channel],
+            },
+        )
+        .unwrap();
+        let m = plan
+            .evaluate(
+                plan.channels(),
+                Mat4::IDENTITY,
+                &targets,
+                &Default::default(),
+            )
+            .unwrap();
+        assert_vec(m[1].w_axis.truncate(), m[0].transform_point3(Vec3::Y), 1e-6);
+    }
+
+    #[test]
+    fn pole_roll_preserves_the_existing_bend_plane() {
+        let root = Mat4::from_rotation_x(0.2);
+        let mut chain = [
+            root,
+            Mat4::from_translation(root.y_axis.truncate()) * Mat4::from_rotation_x(-0.2),
+        ];
+        crate::ik::solve(
+            &mut chain,
+            &[1., 1.],
+            Vec3::Y * 1.4,
+            Some((Vec3::X * 2., 0.)),
+            64,
+        )
+        .unwrap();
+        assert_vec(
+            chain[1].w_axis.truncate(),
+            Vec3::new(0., 0.7, 0.51f32.sqrt()),
+            1e-5,
         );
     }
 }

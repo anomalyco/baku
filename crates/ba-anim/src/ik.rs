@@ -293,6 +293,46 @@ fn pole_frame(
     })
 }
 
+/// Align the original root-to-tip ray first. Pole roll operates around
+/// that aligned ray, not around the root's local X axis. Preserve the
+/// actual pre-bend (for example a hinge whose elbow is in local Z).
+fn chain_pole_frame(
+    frames: &[BoneFrame],
+    lengths: &[f32],
+    axis: Vec3,
+    point: Vec3,
+    angle: f32,
+    eps: f32,
+) -> Option<PoleFrame> {
+    let root = frames.first()?;
+    let tip = frames.last()?;
+    let end = tip.translation + tip.rotation * Vec3::Y * *lengths.last()?;
+    let initial = unit(end - root.translation).unwrap_or(axis);
+    let swing = shortest_arc(initial, axis, root.rotation * Vec3::X);
+    let mut frame = pole_frame(
+        axis,
+        swing * root.rotation,
+        point,
+        angle,
+        root.translation,
+        eps,
+    )?;
+    frame.pre_rotation *= swing;
+    for joint in &frames[1..] {
+        let bend = project_perp(
+            frame.pre_rotation * (joint.translation - root.translation),
+            axis,
+        );
+        if bend.length() > eps
+            && let Some(bend) = unit(bend)
+        {
+            frame.bend = bend;
+            break;
+        }
+    }
+    Some(frame)
+}
+
 /// Bending direction without a usable pole target: preserve the current bend
 /// if there is one, otherwise prefer the root bone's local `+X` reference.
 fn default_bend(axis: Vec3, root_rotation: Quat, current_bend: Vec3, eps: f32) -> Vec3 {
@@ -361,9 +401,8 @@ fn solve_two_bone(
     let tip = root + axis * distance;
 
     let pole_eps = (total * REL_EPS).max(1e-9);
-    let pole_frame = pole.and_then(|(point, angle)| {
-        pole_frame(axis, frames[0].rotation, point, angle, root, pole_eps)
-    });
+    let pole_frame = pole
+        .and_then(|(point, angle)| chain_pole_frame(frames, lengths, axis, point, angle, pole_eps));
     let pre_rotation = pole_frame
         .map(|frame| frame.pre_rotation)
         .unwrap_or(Quat::IDENTITY);
@@ -514,9 +553,8 @@ fn solve_fabrik(
         target
     };
 
-    let pole_frame = pole.and_then(|(point, angle)| {
-        pole_frame(axis, frames[0].rotation, point, angle, root, pole_eps)
-    });
+    let pole_frame = pole
+        .and_then(|(point, angle)| chain_pole_frame(frames, lengths, axis, point, angle, pole_eps));
     let pre_rotation = pole_frame
         .map(|frame| frame.pre_rotation)
         .unwrap_or(Quat::IDENTITY);
@@ -548,7 +586,7 @@ fn solve_fabrik(
         // the root-target / pole plane; without one, preserve the 3D shape.
         if pole_frame.is_some() {
             for joint in &mut joints[1..count] {
-                let relative = *joint - root;
+                let relative = pre_rotation * (*joint - root);
                 let along = relative.dot(axis);
                 let lateral = relative.dot(bend);
                 *joint = root + axis * along + bend * lateral;

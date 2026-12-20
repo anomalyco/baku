@@ -1,6 +1,6 @@
 //! Compile bone, target and IK dependencies once, independently of frame time.
 use crate::{
-    armature::{Transform, solve_bone},
+    armature::{Transform, convert_local, solve_bone},
     constraints, ik,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -40,6 +40,7 @@ struct Chain {
     target: Target,
     pole: Option<Target>,
     angle: f32,
+    head_tail: f32,
     influence: f32,
     iterations: usize,
 }
@@ -154,6 +155,7 @@ impl PosePlan {
                     target: t.context("missing IK target")?,
                     pole: target(c.pole_target, &c.pole_subtarget)?,
                     angle: c.pole_angle,
+                    head_tail: c.head_tail,
                     influence: c.influence,
                     iterations: c.iterations,
                 });
@@ -179,7 +181,14 @@ impl PosePlan {
             }
             for op in &ops[i] {
                 if let Some(Target::Bone(j)) = op.target {
-                    edge(solved_by[j].unwrap_or(j), i);
+                    edge(
+                        if solved_by[i] == solved_by[j] {
+                            j
+                        } else {
+                            solved_by[j].unwrap_or(j)
+                        },
+                        i,
+                    );
                 }
             }
         }
@@ -223,22 +232,29 @@ impl PosePlan {
     }
 
     /// Matrix that maps a constraint-space value back to pose space.
-    fn basis(&self, i: usize, space: i32, pose: &[Mat4], world_inv: Mat4) -> Result<Mat4> {
+    fn basis(&self, i: usize, space: i32, world_inv: Mat4) -> Result<Mat4> {
         let bone = &self.armature.bones[i];
         match space {
             0 => Ok(world_inv),
-            1 => solve_bone(
-                &self.armature,
-                i,
-                Transform::default(),
-                bone.parent.map(|p| pose[p]),
-            ),
             2 => Ok(Mat4::IDENTITY),
             3 => Ok(Mat4::from_cols_array_2d(&bone.rest)),
             _ => bail!("unsupported constraint space {space}"),
         }
     }
 
+    fn to_space(
+        &self,
+        i: usize,
+        space: i32,
+        m: Mat4,
+        pose: &[Mat4],
+        world_inv: Mat4,
+    ) -> Result<Mat4> {
+        if space == 1 {
+            return convert_local(&self.armature, i, pose, m, true);
+        }
+        Ok(inverse(self.basis(i, space, world_inv)?)? * m)
+    }
     /// Evaluate in armature space. `objects` contains evaluated object targets,
     /// including the armature itself when targeted without a bone name.
     pub fn evaluate(
@@ -264,36 +280,77 @@ impl PosePlan {
                 if influence == 0.0 {
                     continue;
                 }
-                let point = |target: Target| -> Result<_> {
+                let point = |target: Target, head_tail: f32| -> Result<_> {
                     let m = match target {
-                        Target::Bone(j) => pose[j],
+                        Target::Bone(j) => {
+                            let mut t = pose[j];
+                            t.w_axis += t.y_axis * (bones[j].length * head_tail);
+                            t
+                        }
                         Target::Object(id) => world_inv * object(&id)?.world,
                     };
                     Ok(m.w_axis.truncate())
                 };
                 let mut mats: Vec<_> = chain.bones.iter().map(|&j| pose[j]).collect();
-                let lengths: Vec<_> = chain
+                let original = mats.clone();
+                let mut lengths: Vec<_> = chain
                     .bones
                     .iter()
                     .map(|&j| bones[j].length * pose[j].y_axis.truncate().length())
                     .collect();
-                let pole = chain.pole.map(point).transpose()?.map(|p| (p, chain.angle));
-                let target = point(chain.target)?;
+                // Treat a disconnected child head as the endpoint of a
+                // virtual link; remove the temporary alignment after solving.
+                let mut undo = Vec::new();
+                for k in 0..mats.len() - 1 {
+                    let offset = (mats[k + 1].w_axis - mats[k].w_axis).truncate();
+                    let y = mats[k].y_axis.truncate().normalize_or_zero();
+                    if offset.distance(y * lengths[k]) > 1e-5 {
+                        ensure!(offset.length() > 1e-8, "coincident IK joints");
+                        lengths[k] = offset.length();
+                        let mut aligned =
+                            Mat4::from_quat(glam::Quat::from_rotation_arc(y, offset.normalize()))
+                                * mats[k];
+                        aligned.w_axis = mats[k].w_axis;
+                        undo.push((k, inverse(aligned)? * mats[k]));
+                        mats[k] = aligned;
+                    }
+                }
+                let pole = chain
+                    .pole
+                    .map(|t| point(t, 0.))
+                    .transpose()?
+                    .map(|p| (p, chain.angle));
+                let mut target = point(chain.target, chain.head_tail)?;
+                if pole.is_none() && influence < 1.0 {
+                    let tip = mats.len() - 1;
+                    let end = mats[tip].w_axis.truncate()
+                        + mats[tip].y_axis.truncate().normalize_or_zero() * lengths[tip];
+                    target = end.lerp(target, influence);
+                }
                 if !crate::planar::solve(&mut mats, &lengths, target, pole, chain.iterations) {
                     ik::solve(&mut mats, &lengths, target, pole, chain.iterations)?;
                 }
-                for (&j, m) in chain.bones.iter().zip(mats) {
-                    pose[j] = if influence == 1.0 {
-                        m
+                for (k, offset) in undo {
+                    mats[k] *= offset;
+                }
+                for (k, &j) in chain.bones.iter().enumerate() {
+                    pose[j] = if influence == 1.0 || pole.is_none() {
+                        mats[k]
                     } else {
-                        let (s, q, t) = pose[j].to_scale_rotation_translation();
-                        let (s2, q2, t2) = m.to_scale_rotation_translation();
-                        let a = influence;
-                        Mat4::from_scale_rotation_translation(
-                            s.lerp(s2, a),
-                            q.slerp(q2, a),
-                            t.lerp(t2, a),
-                        )
+                        let (base, solved, parent) = if k == 0 {
+                            (original[k], mats[k], Mat4::IDENTITY)
+                        } else {
+                            (
+                                inverse(original[k - 1])? * original[k],
+                                inverse(mats[k - 1])? * mats[k],
+                                pose[chain.bones[k - 1]],
+                            )
+                        };
+                        let mut delta = inverse(base)? * solved;
+                        delta.w_axis = Vec4::W;
+                        parent
+                            * base
+                            * constraints::interp_m4_m4m4(Mat4::IDENTITY, delta, influence)
                     };
                     ensure!(pose[j].is_finite(), "invalid IK result");
                 }
@@ -313,6 +370,19 @@ impl PosePlan {
                 } else {
                     &op.constraint
                 };
+                let ordered;
+                let c = if c.euler_order == 0
+                    && matches!(c.kind, 5 | 8)
+                    && (1..=6).contains(&local[i].rotation_mode)
+                {
+                    ordered = Constraint {
+                        euler_order: local[i].rotation_mode,
+                        ..c.clone()
+                    };
+                    &ordered
+                } else {
+                    c
+                };
                 if c.influence == 0.0 {
                     continue;
                 }
@@ -323,7 +393,7 @@ impl PosePlan {
                         Some(match c.target_space {
                             0 => obj.world,
                             1 => obj.local,
-                            2 => world_inv * obj.world,
+                            2 => obj.world,
                             _ => bail!("invalid object target space"),
                         })
                     }
@@ -334,20 +404,25 @@ impl PosePlan {
                             let mut diff = inverse(Mat4::from_cols_array_2d(&b.rest))?
                                 * Mat4::from_cols_array_2d(&bones[j].rest);
                             diff.w_axis = Vec4::W;
-                            Some(
-                                diff * inverse(self.basis(j, 1, &pose, world_inv)?)?
-                                    * t
-                                    * inverse(diff)?,
-                            )
+                            Some(diff * self.to_space(j, 1, t, &pose, world_inv)? * inverse(diff)?)
                         } else {
-                            Some(inverse(self.basis(j, c.target_space, &pose, world_inv)?)? * t)
+                            Some(self.to_space(j, c.target_space, t, &pose, world_inv)?)
                         }
                     }
                 };
-                let basis = self.basis(i, c.owner_space, &pose, world_inv)?;
-                let solution = basis
-                    * constraints::evaluate(c, inverse(basis)? * m, target)
+                let owner = self.to_space(i, c.owner_space, m, &pose, world_inv)?;
+                let solution = if c.kind == ba_blend::pose::CHILD_OF && target.is_some() {
+                    // Child Of returns world space directly (SPACEONCE).
+                    world_inv * constraints::child_of(c, owner, target, world)?
+                } else {
+                    let solved = constraints::evaluate(c, owner, target)
                         .with_context(|| format!("{}: {}", b.name, c.name))?;
+                    if c.owner_space == 1 {
+                        convert_local(&self.armature, i, &pose, solved, false)?
+                    } else {
+                        self.basis(i, c.owner_space, world_inv)? * solved
+                    }
+                };
                 // Influence is applied after converting back to world space.
                 // Blending in local space is not equivalent with scaled parents.
                 m = if c.influence < 1.0 {

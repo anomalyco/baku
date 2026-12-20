@@ -17,6 +17,55 @@ use ba_blend::{
 use glam::{Mat4, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
 
+// BHead addresses are only unique within one file. Intern each resolved
+// (file, address) pair into a compact rig-local ID during binding.
+#[derive(Default)]
+struct Scope {
+    ids: HashMap<(usize, u64), u64>,
+    actions: Vec<Action>,
+}
+impl Scope {
+    fn id(&mut self, v: Value<'_>) -> u64 {
+        let next = self.ids.len() as u64 + 1;
+        *self
+            .ids
+            .entry((std::ptr::from_ref(v.file()) as usize, v.old()))
+            .or_insert(next)
+    }
+    fn animation<'a>(
+        &mut self,
+        owner: Value<'a>,
+        resolve: &impl Fn(Value<'a>) -> Result<Value<'a>>,
+    ) -> Result<Option<AnimData>> {
+        let Some(mut data) = anim_data(owner) else {
+            return Ok(None);
+        };
+        for pointer in std::iter::once(&mut data.action).chain(
+            data.tracks
+                .iter_mut()
+                .flat_map(|t| &mut t.strips)
+                .map(|s| &mut s.action),
+        ) {
+            if *pointer == 0 {
+                continue;
+            }
+            let source = resolve(
+                owner
+                    .file()
+                    .get(*pointer)
+                    .context("missing animation source")?,
+            )?;
+            *pointer = self.id(source);
+            if self.actions.iter().all(|a| a.old != *pointer) {
+                let mut action = ba_blend::rig::action(source).context("expected linked action")?;
+                action.old = *pointer;
+                self.actions.push(action);
+            }
+        }
+        Ok(Some(data))
+    }
+}
+
 struct Object {
     id: u64,
     parent: u64,
@@ -89,14 +138,24 @@ fn indices(src: &[i32]) -> Result<Vec<u32>> {
 impl Skin {
     fn read<'a>(
         object: Value<'a>,
+        scope: &mut Scope,
         armature: u64,
         pose: &PosePlan,
         resolve: &impl Fn(Value<'a>) -> Result<Value<'a>>,
     ) -> Result<Self> {
-        let modifier = object
+        let mut modifier = None;
+        for m in object
             .list("modifiers")
-            .find(|m| m.ty() == "ArmatureModifierData" && m.ptr("object") == armature)
-            .context("no matching armature modifier")?;
+            .filter(|m| m.ty() == "ArmatureModifierData")
+        {
+            if let Some(target) = m.follow("object")
+                && scope.id(resolve(target)?) == armature
+            {
+                modifier = Some(m);
+                break;
+            }
+        }
+        let modifier = modifier.context("no matching armature modifier")?;
         let flags = modifier.int("deformflag");
         ensure!(flags & 1 != 0, "armature requires vertex groups");
         ensure!(
@@ -138,8 +197,12 @@ impl Skin {
             weights.push(mapped);
         }
         weights.resize_with(mesh.positions.len(), Vec::new);
-        let mut keys = shape_keys(data)?;
-        let animation = data.follow("key").and_then(anim_data);
+        let (mut keys, animation) = if data.ptr("key") != 0 {
+            let key = resolve(data.follow("key").context("missing linked shape key")?)?;
+            (shape_keys(key)?, scope.animation(key, resolve)?)
+        } else {
+            (None, None)
+        };
         let (basis, deltas) = if let Some(k) = &mut keys {
             let s = shape::prepare(k, &mesh)?;
             // Per-frame sampling needs only the interpolation metadata.
@@ -159,7 +222,7 @@ impl Skin {
         };
         Ok(Self {
             name: object.id_name().to_owned(),
-            object: object.old(),
+            object: scope.id(object),
             indices: indices(&mesh.corner_verts)?,
             face_offsets: if mesh.face_offsets.is_empty() && mesh.corner_verts.is_empty() {
                 vec![0]
@@ -241,23 +304,38 @@ impl Rig {
             object.ty() == "Object" && object.id_name() == name,
             "rig library mismatch"
         );
-        Self::read_resolved(source, name, meshes, |value| {
-            if value.ty() != "ID" {
-                return Ok(value);
+        let mut overrides = HashMap::new();
+        for local in graph.local_overrides(original.file) {
+            if let Some(reference) = local
+                .override_library
+                .as_ref()
+                .and_then(|o| o.reference.original.as_ref())
+            {
+                overrides.insert((reference.file, reference.old), local.old);
             }
-            let loc = graph
-                .id(original.file, value.old())
-                .and_then(|id| id.original.as_ref())
-                .context("unresolved rig data link")?;
+        }
+        Self::read_resolved(source, name, meshes, |value| {
+            let file = files
+                .iter()
+                .position(|f| std::ptr::eq(f, value.file()))
+                .context("unknown source library")?;
+            let (from, old) = if value.ty() == "ID" {
+                let loc = graph
+                    .id(file, value.old())
+                    .and_then(|id| id.original.as_ref())
+                    .context("unresolved rig data link")?;
+                (loc.file, loc.old)
+            } else {
+                (file, value.old())
+            };
+            if let Some(&local) = overrides.get(&(from, old)) {
+                return source.get(local).context("missing local override");
+            }
             let target = files
-                .get(loc.file)
-                .and_then(|f| f.get(loc.old))
+                .get(from)
+                .and_then(|f| f.get(old))
                 .context("missing linked data")?;
-            ensure!(
-                target.id_name() == loc.key.name
-                    && target.string("id.name").starts_with(&loc.key.code),
-                "linked data mismatch"
-            );
+            ensure!(target.id_name() == value.id_name(), "linked data mismatch");
             Ok(target)
         })
     }
@@ -271,26 +349,37 @@ impl Rig {
         resolve: impl Fn(Value<'a>) -> Result<Value<'a>>,
     ) -> Result<Self> {
         let lookup = |name: &str| {
-            file.ids("OB")
-                .find(|v| v.id_name() == name)
-                .with_context(|| format!("missing object {name}"))
+            let raw = file
+                .ids("OB")
+                .find(|o| o.id_name() == name)
+                .or_else(|| {
+                    file.linked_ids()
+                        .find(|id| id.code == "OB" && id.name == name)
+                        .and_then(|id| file.get(id.old))
+                })
+                .with_context(|| format!("missing object {name}"))?;
+            resolve(raw)
         };
+        let mut scope = Scope::default();
         let owner = lookup(name)?;
-        let id = owner.old();
+        let id = scope.id(owner);
         let data = resolve(owner.follow("data").context("missing armature ID")?)?;
         let armature = data
             .file()
             .armatures()
             .find(|a| a.old == data.old())
             .context("missing armature data")?;
-        let source = ba_blend::pose::pose(owner)?.context("missing pose")?;
-        let mut required = vec![id];
-        for channel in &source.channels {
-            for c in &channel.constraints {
-                for target in [c.target, c.pole_target] {
-                    if target != 0 {
-                        required.push(target)
+        let mut source = ba_blend::pose::pose(owner)?.context("missing pose")?;
+        let mut required = vec![owner];
+        for channel in &mut source.channels {
+            for c in &mut channel.constraints {
+                for target in [&mut c.target, &mut c.pole_target] {
+                    if *target == 0 {
+                        continue;
                     }
+                    let obj = resolve(owner.file().get(*target).context("missing target ID")?)?;
+                    *target = scope.id(obj);
+                    required.push(obj);
                 }
             }
         }
@@ -298,53 +387,47 @@ impl Rig {
         let mut skins = Vec::new();
         for &mesh in meshes {
             let obj = lookup(mesh)?;
-            required.push(obj.old());
+            required.push(obj);
             skins.push(
-                Skin::read(obj, id, &pose, &resolve).with_context(|| format!("binding {mesh}"))?,
+                Skin::read(obj, &mut scope, id, &pose, &resolve)
+                    .with_context(|| format!("binding {mesh}"))?,
             );
         }
         let mut objects = Vec::new();
         let mut done = HashSet::new();
-        for mut current in required {
+        for required_object in required {
+            let mut current = Some(required_object);
             let mut path = Vec::new();
-            while current != 0 && !done.contains(&current) {
+            while let Some(v) = current {
+                let object_id = scope.id(v);
+                if done.contains(&object_id) {
+                    break;
+                }
+                ensure!(v.ty() == "Object", "expected object parent or target");
                 ensure!(
-                    path.len() < 256 && !path.iter().any(|v: &Object| v.id == current),
+                    path.len() < 256 && path.iter().all(|o: &Object| o.id != object_id),
                     "cyclic or too deep object parenting"
                 );
-                let v = file
-                    .get(current)
-                    .filter(|v| v.ty() == "Object")
-                    .context("missing object parent or target")?;
-                let parent = v.ptr("parent");
+                current = if v.ptr("parent") == 0 {
+                    None
+                } else {
+                    Some(resolve(v.follow("parent").context("missing parent")?)?)
+                };
                 path.push(Object {
-                    id: current,
-                    parent,
+                    id: object_id,
+                    parent: current.map_or(0, |parent| scope.id(parent)),
                     parent_inverse: Mat4::from_cols_array(&v.floats("parentinv")),
                     base: transform(v, false),
                     delta: transform(v, true),
-                    animation: anim_data(v),
+                    animation: scope.animation(v, &resolve)?,
                 });
-                current = parent;
             }
             for obj in path.into_iter().rev() {
                 done.insert(obj.id);
                 objects.push(obj);
             }
         }
-        let mut actions: Vec<_> = file.actions().collect();
-        for link in file.linked_ids().filter(|link| link.code == "AC") {
-            let source = resolve(file.get(link.old).context("missing action link")?)?;
-            let mut action = source
-                .file()
-                .actions()
-                .find(|a| a.old == source.old())
-                .context("unresolved action link")?;
-            // AnimData in the shot names the local placeholder, not the
-            // serialized address used by the master.
-            action.old = link.old;
-            actions.push(action);
-        }
+        let actions = scope.actions;
         let dense = objects
             .iter()
             .find(|o| o.id == id)
@@ -352,11 +435,18 @@ impl Rig {
             .and_then(|data| crate::dense::DensePose::bind(data, &actions, &pose));
         let segments = crate::bendy::Segments::new(pose.armature())?;
         if segments.enabled() {
-            let world: HashMap<_, _> = file
-                .objects()
-                .filter(|o| o.old == id || skins.iter().any(|s| s.object == o.old))
-                .map(|o| (o.old, Mat4::from_cols_array_2d(&o.matrix_world)))
-                .collect();
+            let mut world = HashMap::<u64, Mat4>::new();
+            for obj in &objects {
+                let local = obj.local(&Values::new())?;
+                let w = if obj.parent == 0 {
+                    local
+                } else {
+                    *world.get(&obj.parent).context("missing bind parent")?
+                        * obj.parent_inverse
+                        * local
+                };
+                world.insert(obj.id, w);
+            }
             let rig = world.get(&id).context("missing armature bind transform")?;
             ensure!(
                 rig.determinant().abs() > 1e-20,
@@ -429,6 +519,22 @@ impl Rig {
                     * local
             };
             ensure!(world.is_finite(), "invalid object transform");
+            // Blender defines LOCAL for an unparented object relative to
+            // its own rotated axes, with scale retained.
+            let local = if obj.parent == 0 {
+                let axes = glam::Mat3::from_cols(
+                    local.x_axis.truncate().normalize_or_zero(),
+                    local.y_axis.truncate().normalize_or_zero(),
+                    local.z_axis.truncate().normalize_or_zero(),
+                );
+                if axes.determinant().abs() > 1e-20 {
+                    Mat4::from_mat3(axes.inverse()) * world
+                } else {
+                    local
+                }
+            } else {
+                local
+            };
             objects.insert(obj.id, ObjectSpace { world, local });
         }
         let world = objects.get(&self.id).context("missing rig")?.world;

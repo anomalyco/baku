@@ -62,21 +62,24 @@ pub struct KeyBlock {
 /// `key` pointer that cannot be resolved to a `Key` block is an error, as are
 /// malformed block lists, unsupported element sizes and truncated data arrays.
 pub fn shape_keys(mesh: Value<'_>) -> Result<Option<ShapeKeys>> {
-    let Some(key_field) = mesh.field("key") else {
-        return Ok(None);
+    let key = if mesh.ty() == "Key" {
+        mesh
+    } else {
+        if mesh.ptr("key") == 0 {
+            return Ok(None);
+        }
+        mesh.follow("key")
+            .ok_or(Error::Invalid("missing shape key data"))?
     };
-    if key_field.ptr("") == 0 {
-        return Ok(None);
-    }
-    let key = mesh
-        .follow("key")
-        .ok_or(Error::Invalid("missing shape key data"))?;
     if key.ty() != "Key" {
         return Err(Error::Invalid("invalid shape key data"));
     }
 
     let relative = field_int(key, &["type", "relative"]) == KEY_RELATIVE;
     let time = field_float(key, &["ctime", "time"]);
+    if !time.is_finite() {
+        return Err(Error::Invalid("invalid shape time"));
+    }
     let elemsize = field_int(key, &["elemsize", "elem_size"]);
     if elemsize != 0 && elemsize != FLOAT3_SIZE {
         return Err(Error::Invalid("unsupported shape key element size"));
@@ -209,6 +212,9 @@ fn read_positions(
             endian.f32([chunk[4], chunk[5], chunk[6], chunk[7]]),
             endian.f32([chunk[8], chunk[9], chunk[10], chunk[11]]),
         ]);
+    }
+    if !positions.iter().flatten().all(|x| x.is_finite()) {
+        return Err(Error::Invalid("invalid shape position"));
     }
     *budget = remaining;
     Ok(positions)

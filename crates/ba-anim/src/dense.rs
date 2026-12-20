@@ -109,6 +109,13 @@ impl DensePose {
         }
         let lower = offset as usize;
         let frac = offset - lower as f32;
+        let frac = if frac <= 1e-4 {
+            0.
+        } else if 1. - frac <= 1e-4 {
+            1.
+        } else {
+            frac
+        };
         let cols = self.bindings.len();
         let lo = &self.samples[lower * cols..][..cols];
         let hi = &self.samples[(lower + 1).min(self.rows - 1) * cols..][..cols];

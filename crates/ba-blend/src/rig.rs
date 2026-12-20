@@ -596,6 +596,12 @@ impl ParseState {
     }
 }
 
+/// Decode a driver F-Curve's optional mapping of driver output to property value.
+pub fn driver_curve(value: Value<'_>) -> Option<FCurve> {
+    let curve = parse_fcurve(value, &mut ParseState::new())?;
+    (usize::try_from(value.int("totvert")).ok()? == curve.keyframes.len()).then_some(curve)
+}
+
 fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
     if v.ty() != "FCurve" {
         return None;
@@ -883,6 +889,11 @@ fn parse_strip_data(
         }
     }
     bags
+}
+
+/// Read a resolved action without decoding unrelated actions in the file.
+pub fn action(value: Value<'_>) -> Option<Action> {
+    (value.ty() == "bAction").then(|| parse_action(value))
 }
 
 fn parse_action(v: Value<'_>) -> Action {
