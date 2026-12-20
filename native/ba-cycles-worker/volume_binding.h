@@ -17,13 +17,18 @@ inline bool is_volume_asset(Bytes bytes)
 // Persistent worker-side state for one Sync/session. Owns no Cycles nodes:
 // the Scene owns them and remove_object/remove_geometry clean them up.
 struct VolumeState {
+  struct GridKey {
+    Hash payload{}, graph{};
+    bool motion = false;
+    bool operator==(const GridKey &) const = default;
+  };
   struct Entry {
     ccl::Geometry *geometry = nullptr;
     ccl::Object *object = nullptr;
     ccl::Shader *shader = nullptr;
-    Hash asset{}, binding{}, graph{};
+    GridKey asset;
+    Hash binding{};
     Id material{};
-    bool motion = false;
     uint64_t voxels = 0;
   };
   std::map<Id, Entry> entries;

@@ -585,7 +585,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   std::map<std::string, RaySettings> rays;
   bool has_lighting = false;
   ExtraAttributes attributes;
-  VolumePayloads grids;
+  std::map<Hash, Bytes> grids;
   std::map<std::pair<Hash,Hash>,StrandKeys> strands;
   // Permit larger sets of small images without increasing the old
   // aggregate byte budget (32 images of at most 64 MiB each).
@@ -603,7 +603,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       continue;
     }
     if (is_volume_asset(data)) {
-      grids.emplace(id, std::pair{h, data});
+      grids.emplace(h, data);
       continue;
     }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAVIEW01")) {
@@ -697,7 +697,12 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     scene.params.bvh_type = bake ? ccl::BVH_TYPE_STATIC : ccl::BVH_TYPE_DYNAMIC;
   }
   if (!grids.empty() || !sync.volumes.entries.empty()) {
-    const auto delta = sync_volume_assets(scene, grids, materials, graphs, budget, sync.volumes,
+    // Several actors can share one verified grid slab.
+    VolumePayloads actors;
+    for (const auto &[id, h] : images)
+      if (const auto payload = grids.find(h); payload != grids.end())
+        actors.emplace(id, std::pair{h, payload->second});
+    const auto delta = sync_volume_assets(scene, actors, materials, graphs, budget, sync.volumes,
         (shutter.close - shutter.open) * shutter.seconds_per_frame);
     changes.meshes += delta.meshes;
     changes.objects += delta.objects;

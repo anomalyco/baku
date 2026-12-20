@@ -143,7 +143,7 @@ int grid_channels(const openvdb::GridBase::ConstPtr &grid)
 }
 
 struct ParsedVolume {
-  Hash asset{};
+  VolumeState::GridKey asset;
   Hash binding{};
   Id material{};
   std::string name;
@@ -159,7 +159,7 @@ ParsedVolume parse_volume(const Hash &asset, Bytes payload)
   require(is_volume_asset(payload), "invalid volume asset");
   Reader r{payload.subspan(8)};
   ParsedVolume p;
-  p.asset = asset;
+  p.asset.payload = asset;
   p.binding = r.hash();
   p.flags = r.u32();
   require(p.flags <= 1, "unsupported volume flags");
@@ -296,11 +296,13 @@ VolumeDelta sync_volume_assets(Scene &scene,
   }
   for (auto &[actor, p] : active) {
     auto *shader = materials.at(p.material).shader;
-    const auto graph = graphs.at(p.material);
+    p.asset.graph = graphs.at(p.material);
+    p.asset.motion = motion;
     auto &entry = state.entries[actor];
     auto *volume = static_cast<Volume *>(entry.geometry);
-    if (!volume || entry.asset != p.asset || entry.shader != shader ||
-        entry.graph != graph || entry.motion != motion) {
+    if (!volume || entry.asset != p.asset || entry.shader != shader) {
+      if (!volume)
+        delta.structural = true;
       // Build into a fresh geometry. Never clear an actor's current grids
       // before the replacement is validated, uploaded and merged.
       auto *next = scene.create_node<Volume>();
@@ -331,11 +333,8 @@ VolumeDelta sync_volume_assets(Scene &scene,
       entry.shader = shader;
       entry.binding = p.binding;
       entry.material = p.material;
-      entry.graph = graph;
-      entry.motion = motion;
       ++delta.meshes;
       ++delta.objects;
-      delta.structural = true;
     } else {
       require(entry.voxels <= budget, "volume exceeds voxel budget");
       budget -= entry.voxels;
