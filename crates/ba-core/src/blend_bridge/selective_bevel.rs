@@ -151,6 +151,30 @@ fn lerp_uv(a: Uv, b: Uv, t: f32) -> Uv {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
+// A corner travels linearly with width. Its signed projected area is
+// quadratic. Limit at the *first* positive root, since a face can invert
+// and invert again before the requested width.
+fn turn_limit(triple: [(Vec3, Vec3); 3], normal: Vec3) -> f32 {
+    let [(p, dp), (q, dq), (r, dr)] = triple.map(|(p, d)| (p.as_dvec3(), d.as_dvec3()));
+    let (u, v) = (q - p, r - q);
+    let (du, dv) = (dq - dp, dr - dq);
+    let n = normal.as_dvec3();
+    let a = du.cross(dv).dot(n);
+    let b = (du.cross(v) + u.cross(dv)).dot(n);
+    let c = u.cross(v).dot(n);
+    let disc = b * b - 4. * a * c;
+    if disc < 0. {
+        return f32::INFINITY;
+    }
+    // Stable quadratic roots; zero denominators yield a non-finite
+    // candidate and the other expression handles a linear polynomial.
+    let h = -0.5 * (b + disc.sqrt().copysign(b));
+    [h / a, c / h]
+        .into_iter()
+        .filter(|&w| w > 0. && w.is_finite())
+        .fold(f64::INFINITY, f64::min) as f32
+}
+
 pub(super) fn apply(
     engine: &Engine,
     cage: &Cage,
@@ -486,6 +510,45 @@ pub(super) fn apply(
                 "bevel width overlaps an edge"
             );
             max_width = max_width.min(limit);
+        }
+    }
+    // A mixed corner slides along an unselected edge by an averaged
+    // distance. This can rotate the shortened edge across its neighbor
+    // without reversing its projection. Reconstruct the same boundary
+    // paths used below, including the two-point splits at untouched fans.
+    let mut motion = Vec::new();
+    for (f, face) in faces.iter().enumerate() {
+        let n = face.len();
+        let side = |a: u32, b: u32| edge_lookup[&(a.min(b), a.max(b))];
+        if !(0..n).any(|i| edges[side(face[i], face[(i + 1) % n])].selected) {
+            continue;
+        }
+        motion.clear();
+        for (i, &v) in face.iter().enumerate() {
+            let p = positions[v as usize];
+            let prev = face[(i + n - 1) % n];
+            let next = face[(i + 1) % n];
+            let (ep, en) = (side(v, prev), side(v, next));
+            let (sp, sn) = (edges[ep].selected, edges[en].selected);
+            if sp && sn {
+                motion.push((
+                    p,
+                    corner_point(&positions, face, i, normals[f], true, true, 1.)? - p,
+                ));
+            } else if has_selected[v as usize] {
+                for (edge, w) in [(ep, prev), (en, next)] {
+                    if !edges[edge].selected {
+                        let t = edge_slide[edge][usize::from(edges[edge].b == v)];
+                        motion.push((p, (positions[w as usize] - p) * t));
+                    }
+                }
+            } else {
+                motion.push((p, Vec3::ZERO));
+            }
+        }
+        for i in 0..motion.len() {
+            let triple = std::array::from_fn(|j| motion[(i + j) % motion.len()]);
+            max_width = max_width.min((1. - CLAMP_MARGIN) * turn_limit(triple, normals[f]));
         }
     }
     let width = bevel.width.min(max_width);
@@ -943,6 +1006,16 @@ mod tests {
         let (a, b) = (points[top[0] as usize], points[top[1] as usize]);
         assert!(a.x < b.x, "inverted top edge {a:?} -> {b:?}");
         assert!(a.y > 0. && b.y > 0.);
+        let vertex = |i: usize| points[top[i % top.len()] as usize].truncate().as_dvec3();
+        for i in 0..top.len() {
+            let (prev, cur, next) = (vertex(i), vertex(i + 1), vertex(i + 2));
+            let turn = (cur - prev).cross(next - cur).z;
+            assert!(
+                turn > 0.,
+                "inverted top corner: {prev:?}, {cur:?}, {next:?}, turn={turn}"
+            );
+        }
+        assert!(b.x > 5. * b.y, "crossed the unselected wall: {b:?}");
         Ok(())
     }
 
