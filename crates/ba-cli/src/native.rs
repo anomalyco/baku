@@ -30,7 +30,10 @@ fn worker() -> Option<PathBuf> {
     let exe = format!("ba-cycles-worker{}", std::env::consts::EXE_SUFFIX);
     [
         std::env::var_os("BA_CYCLES_WORKER").map(PathBuf::from),
-        std::env::current_exe().ok().map(|p| p.with_file_name(&exe)),
+        std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .ok()
+            .map(|p| p.with_file_name(&exe)),
         std::env::home_dir().map(|p| p.join(".local/share/baku/current/bin").join(&exe)),
     ]
     .into_iter()
@@ -45,7 +48,7 @@ fn worker() -> Option<PathBuf> {
         #[cfg(not(unix))]
         p.is_file()
     })
-    .and_then(|p| std::path::absolute(p).ok())
+    .and_then(|p| fs::canonicalize(p).ok())
 }
 
 fn worker_status() -> Value {
