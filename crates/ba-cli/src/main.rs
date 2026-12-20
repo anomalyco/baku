@@ -262,7 +262,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     {
         params["path"] = serde_json::json!(path);
     }
-    native::dispatch(globals, command, &params, || {
+    native::dispatch(globals, command, &params, status, || {
         if command == "bake" {
             let script = ba_spec::SpecRegistry::find_command("script.run").unwrap();
             let request =

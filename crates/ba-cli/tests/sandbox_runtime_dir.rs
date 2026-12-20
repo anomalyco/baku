@@ -49,7 +49,7 @@ impl Drop for Scratch {
 /// `ba --session w-sbx session.ping` with `runtime` as BAKU_RUNTIME_DIR: its JSON reply or error.
 fn ping(runtime: &Path, config: &Path) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_ba"))
-        .args(["--session", "w-sbx", "session.ping"])
+        .args(["--legacy-blender", "--session", "w-sbx", "session.ping"])
         .env("BAKU_RUNTIME_DIR", runtime)
         .env("BAKU_GPU", "0")
         .env("BAKU_CONFIG", config)

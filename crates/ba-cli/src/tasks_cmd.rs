@@ -380,6 +380,30 @@ fn run_inner(
     }
 }
 
+/// Plain status also describes the selected engine. Preserve the task
+/// board and farm lanes without replacing any daemon device information.
+pub fn augment_status(g: &Globals, info: &mut Value) -> Result<(), CliError> {
+    let config = config()?;
+    let enabled = config.tasks;
+    #[cfg(feature = "farm")]
+    let enabled = enabled || config.farm;
+    if enabled && let Value::Object(fields) = run_inner(g, "status", &[], &config)? {
+        for (key, value) in fields {
+            if let (Some(existing), Some(extra)) = (
+                info.get_mut(&key).and_then(Value::as_object_mut),
+                value.as_object(),
+            ) {
+                for (name, v) in extra {
+                    existing.entry(name).or_insert_with(|| v.clone());
+                }
+            } else if info.get(&key).is_none() {
+                info[key] = value;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run `ba <word> ...` and return the exit status.
 pub fn run(globals: &Globals, word: &str, tokens: &[String], config: &BaConfig) -> i32 {
     match run_inner(globals, word, tokens, config) {

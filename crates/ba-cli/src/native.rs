@@ -259,6 +259,7 @@ pub fn daemon_status(g: &Globals, value: &mut Value, resolved: &session::Session
         .map_err(|e| anyhow::anyhow!(e.message))?
         .result
         .context("missing daemon scene counts")?;
+    crate::tasks_cmd::augment_status(g, value).map_err(|e| anyhow::anyhow!(e.message))?;
     value["entities"] = scene["objects_total"].clone();
     value["engine"] = json!("ba-daemon");
     value["libbaku_loaded"] = json!(true);
@@ -273,7 +274,13 @@ pub fn daemon_status(g: &Globals, value: &mut Value, resolved: &session::Session
     Ok(())
 }
 
-fn route(g: &Globals, cmd: &str, p: &Value, daemon: impl FnOnce() -> i32) -> Result<i32> {
+fn route(
+    g: &Globals,
+    cmd: &str,
+    p: &Value,
+    status: bool,
+    daemon: impl FnOnce() -> i32,
+) -> Result<i32> {
     let legacy = |reason: &str| {
         if g.native_strict {
             return Err(fallback(reason));
@@ -300,7 +307,18 @@ fn route(g: &Globals, cmd: &str, p: &Value, daemon: impl FnOnce() -> i32) -> Res
     if g.request_key.is_some() && !matches!(cmd, "session.open" | "session.reset") {
         return legacy("--request-key only applies to session.open and session.reset");
     }
-    let guard = lock(&dir)?;
+    let guard = match lock(&dir) {
+        Ok(guard) => guard,
+        Err(e) => {
+            let error = CliError::connection(format!(
+                "cannot lock native session at {}: {e}",
+                dir.display()
+            ))
+            .with_hint(ba_protocol::platform::RUNTIME_DIR_HINT);
+            output::print_error(&error, g.pretty);
+            return Ok(error.exit);
+        }
+    };
     let marker = dir.join("daemon.reason");
     let migrated = marker.try_exists()?;
     let native = scene.try_exists()?;
@@ -344,6 +362,10 @@ fn route(g: &Globals, cmd: &str, p: &Value, daemon: impl FnOnce() -> i32) -> Res
             if matches!(cmd, "session.info" | "session.ping" | "session.shutdown") {
                 value["session_id"] = json!(name);
             }
+            if status {
+                crate::tasks_cmd::augment_status(g, &mut value)
+                    .map_err(|e| anyhow::anyhow!(e.message))?;
+            }
             output::print_json(&value, g.pretty);
             Ok(if value["ok"] == false {
                 ba_mcp::result::EXIT_CHECK_FAILED
@@ -376,8 +398,14 @@ fn route(g: &Globals, cmd: &str, p: &Value, daemon: impl FnOnce() -> i32) -> Res
     }
 }
 
-pub fn dispatch(g: &Globals, cmd: &str, p: &Value, daemon: impl FnOnce() -> i32) -> i32 {
-    match route(g, cmd, p, daemon) {
+pub fn dispatch(
+    g: &Globals,
+    cmd: &str,
+    p: &Value,
+    status: bool,
+    daemon: impl FnOnce() -> i32,
+) -> i32 {
+    match route(g, cmd, p, status, daemon) {
         Ok(exit) => exit,
         Err(error) => {
             let error = match error.downcast_ref::<FallbackRequired>() {
