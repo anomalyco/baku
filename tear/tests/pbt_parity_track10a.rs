@@ -490,11 +490,11 @@ mod cases {
         }
 
         // A thousand ears stacked over 400 collinear corners, in front of
-        // ten wound circles: no ear is ever free and every test walks the
-        // whole kd-tree. The exact clipping must stop at its work budget
-        // and leave the face to the bounded triangulator, which declines.
+        // ten wound circles: no ear is free and every test walks the whole
+        // kd-tree. Blender's polyfill has no work ceiling, so the face is
+        // clipped completely and the native mesh path emits the same order.
         #[test]
-        fn p_pc_52_stalled_ring_declines_like_the_bounded_triangulator() {
+        fn p_pc_52_stalled_ring_completes_without_a_work_limit() -> Result<()> {
             let mut stalled: Vec<[f32; 3]> = Vec::new();
             for i in 0..400 {
                 let (high, middle) = (0.255 - i as f32 / 32768., 0.19 - i as f32 / 65536.);
@@ -507,13 +507,14 @@ mod cases {
                 let (sin, cos) = (std::f32::consts::TAU * i as f32 / 390.).sin_cos();
                 stalled.push([2. + 0.5 * cos, 3.5 + 0.5 * sin, 0.]);
             }
-            let bounded =
-                crate::triangulate::triangles(stalled.len(), |i| stalled[i], &mut Vec::new());
-            let lowered = lowered(&stalled, &[stalled.len()]);
-            assert_eq!(
-                lowered.unwrap_err().to_string(),
-                bounded.unwrap_err().to_string()
-            );
+            let mut expected = Vec::new();
+            crate::triangulate::triangles(stalled.len(), |i| stalled[i], &mut expected)?;
+            assert_eq!(expected.len(), stalled.len() - 2);
+            let lowered = lowered(&stalled, &[stalled.len()])?;
+            assert_eq!(lowered.len(), expected.len());
+            let native: Vec<[u32; 3]> = expected.iter().map(|tri| tri.map(|i| i as u32)).collect();
+            assert_eq!(lowered, native);
+            Ok(())
         }
 
         // Blender ear clips a face of any size. Edge directions of every
