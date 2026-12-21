@@ -494,6 +494,12 @@ fn create(args: Vec<HostValue>) -> Host {
         run.touched = true;
         let made = match &reference {
             RnaRef::Ids(Kind::Object) => {
+                // The object's data or null, said: an argument that is not there is not null.
+                if matches!(args.get(2), None | Some(HostValue::Undefined)) {
+                    return Err(ShimError::value(
+                        "D.objects.new(name, object_data): object_data is a data-block or null",
+                    ));
+                }
                 let data = match reference_of(run, args.get(2))? {
                     Some(RnaRef::Record(handle)) => Some(handle),
                     Some(_) => return Err(ShimError::value("expected object data or null")),
@@ -520,16 +526,26 @@ fn create(args: Vec<HostValue>) -> Host {
             RnaRef::Ids(Kind::Light) => {
                 // A light of a type that is none leaves no light behind.
                 let name = text(&args, 1)?;
-                let kind = optional_text(&args, 2);
+                let Some(kind) = optional_text(&args, 2) else {
+                    return Err(ShimError::value(
+                        "D.lights.new(name, type): type is POINT, SUN, SPOT or AREA",
+                    ));
+                };
                 run.engine.transaction(|engine| {
                     let light = engine.create(Kind::Light, &name)?;
-                    if let Some(kind) = &kind {
-                        engine.set_json(light, "type", json!(kind))?;
-                    }
+                    engine.set_json(light, "type", json!(kind))?;
                     Ok(light)
                 })?
             }
             RnaRef::Ids(Kind::ShaderNodeTree) => {
+                if !matches!(
+                    args.get(2),
+                    None | Some(HostValue::Undefined | HostValue::String(_))
+                ) {
+                    return Err(ShimError::value(
+                        "D.node_groups.new(name, type): type is the name of a node tree type",
+                    ));
+                }
                 match optional_text(&args, 2).as_deref() {
                     None | Some("ShaderNodeTree") => {}
                     Some(
@@ -1080,7 +1096,7 @@ fn material_slot_set(args: Vec<HostValue>) -> Host {
         let material = match args.get(2) {
             Some(HostValue::Null) => None,
             Some(HostValue::Number(id)) => {
-                let material = run.refs.record(*id)?;
+                let material = run.refs.record(*id).map_err(|_| not_material())?;
                 run.engine.value(material)?;
                 if run.engine.kind(material)? != Kind::Material {
                     return Err(not_material());
@@ -1089,15 +1105,30 @@ fn material_slot_set(args: Vec<HostValue>) -> Host {
             }
             _ => return Err(not_material()),
         };
+        // Slots are a mesh's, and a mesh object's: no other object holds one.
+        let owner = run.engine.value(handle)?;
+        if run.engine.kind(handle)? == Kind::Object && owner.int("type") != 1 {
+            return Err(ShimError::read_only(
+                "only a mesh object holds material slots",
+            ));
+        }
+        let linked = owner.ptr("id.lib") != 0;
         match args.get(1) {
             Some(HostValue::Number(index)) if *index >= 0. && index.fract() == 0. => {
                 run.engine
                     .set_material_slot(handle, *index as usize, material)?;
             }
-            Some(HostValue::Null) => {
-                run.engine
-                    .append_material(handle, material.ok_or_else(not_material)?)?;
-            }
+            Some(HostValue::Null) => match material {
+                Some(material) => run.engine.append_material(handle, material)?,
+                // No slot to clear: nothing is written, but a linked object is still not
+                // one to write.
+                None if linked => {
+                    return Err(ShimError::linked(
+                        "linked datablock: create a local override first",
+                    ));
+                }
+                None => return Ok(HostValue::Undefined),
+            },
             _ => return Err(ShimError::value("a material slot is a whole number")),
         }
         run.touched = true;

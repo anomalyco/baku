@@ -1840,3 +1840,21 @@ fn half_done_work_is_not_left_behind() {
         (&json!(true), &json!(["/takes/b.blend"]))
     );
 }
+
+#[test]
+fn an_argument_that_is_not_there_is_not_a_default() {
+    let mut bench = Bench::new();
+    let before = bench.engine.exact_save().to_vec();
+    assert_eq!(
+        bench.result("const m = D.materials.get('nope'); const out = []; for (const f of [() => { C.view_layer.objects.active = D.objects.get('Missing') === null ? undefined : null; }, () => D.objects.new('Hero'), () => D.objects.new('Hero', undefined), () => D.lights.new('Key'), () => D.lights.new('Key', {type: 'SUN'}), () => D.node_groups.new('GN', 123), () => { D.objects.get('Camera').active_material = D.materials.get('nope') === null ? D.objects.get('Cube') : m; }, () => { D.objects.get('Cube').active_material = D.materials; }]) { try { f(); out.push('ran'); } catch (e) { out.push(e.code); } } return [out, C.view_layer.objects.active.name, D.objects.length, D.lights.keys(), D.node_groups.length];"),
+        json!([["RNA_VALUE", "RNA_VALUE", "RNA_VALUE", "RNA_VALUE", "RNA_VALUE", "RNA_VALUE", "RNA_VALUE", "RNA_VALUE"], "Camera", 3, ["Light"], 0])
+    );
+    assert_eq!(bench.engine.exact_save(), before);
+    // Only a mesh object holds material slots; a linked object's are not written, even to
+    // clear what is already clear.
+    let (_dir, lib) = library();
+    assert_eq!(
+        bench.result(&format!("const m = D.materials.new('M'); const out = []; const linked = D.libraries.load('{lib}', {{objects: ['Cube'], link: true}}).objects[0]; for (const f of [() => {{ D.objects.get('Camera').active_material = m; }}, () => {{ D.objects.new('E', null).active_material = m; }}, () => {{ linked.active_material = null; }}, () => {{ D.objects.get('Cube').active_material = null; }}]) {{ try {{ f(); out.push('ran'); }} catch (e) {{ out.push(e.code); }} }} return [out, D.objects.get('Camera').material_slots.length, D.objects.get('Cube').material_slots.length];")),
+        json!([["RNA_READ_ONLY", "RNA_READ_ONLY", "RNA_LINKED", "ran"], 0, 0])
+    );
+}

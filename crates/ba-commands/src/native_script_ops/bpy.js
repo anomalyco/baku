@@ -235,7 +235,7 @@ function __object_members(p) {
   __member(p, "children_recursive", function () { const out = []; const walk = (parent) => { for (const child of parent.children) { out.push(child); walk(child); } }; walk(this); return out; });
   /* A slot holds a material or none; the object's slots are its data's. */
   __member(p, "material_slots", function () { const ob = this; return __host.mslots(ob.__h).map((e, i) => { const slot = {}; __member(slot, "material", function () { const now = __host.mslots(ob.__h)[i]; return now === null || now === undefined ? null : __wrap(now); }, function (m) { __host.msset(ob.__h, i, m === null ? null : m === undefined ? undefined : m.__h); }); __member(slot, "name", function () { const m = this.material; return m === null ? "" : m.name; }); __member(slot, "link", function () { return "DATA"; }); return slot; }); });
-  __member(p, "active_material", function () { const slots = __host.mslots(this.__h); if (slots.length === 0) return null; const e = slots[Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1)]; return e === null || e === undefined ? null : __wrap(e); }, function (m) { const slots = __host.mslots(this.__h); const h = m === null ? null : m === undefined ? undefined : m.__h; if (slots.length === 0) { if (h !== null) { __host.msset(this.__h, null, h); } return; } __host.msset(this.__h, Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1), h); });
+  __member(p, "active_material", function () { const slots = __host.mslots(this.__h); if (slots.length === 0) return null; const e = slots[Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1)]; return e === null || e === undefined ? null : __wrap(e); }, function (m) { const slots = __host.mslots(this.__h); const h = m === null ? null : m === undefined ? undefined : m.__h; if (slots.length === 0) { __host.msset(this.__h, null, h); return; } __host.msset(this.__h, Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1), h); });
 }
 function __scene_members(p) {
   __method(p, "frame_set", function (frame, opts) { const sub = opts !== null && typeof opts === "object" ? opts.subframe : opts; __host.frame(frame, sub === undefined ? 0 : sub); });
@@ -251,7 +251,7 @@ function __view_layer_members(p) {
     if (o === undefined) {
       o = __host.hi(Object.getPrototypeOf(all), __CG, __CS, __CD);
       __hidden(o, "__h", all.__h);
-      __member(o, "active", function () { return __wrap(__host.active()); }, function (ob) { __host.setactive(ob === null || ob === undefined ? null : __unwrap(ob)); });
+      __member(o, "active", function () { return __wrap(__host.active()); }, function (ob) { if (ob === undefined) { throw __err(TypeError, "C.view_layer.objects.active = undefined: assign an object, or null for none", "RNA_VALUE"); } __host.setactive(ob === null ? null : __unwrap(ob)); });
       __member(o, "selected", function () { return this.filter((ob) => ob.select_get()); });
       __VL.set(all.__h, o);
     }
