@@ -549,6 +549,19 @@ fn simple_custom_property_path(path: &str) -> Option<String> {
     Some(out)
 }
 
+/// Animatable channels that evaluation samples but the typed property table
+/// does not describe.
+fn untyped_channel(ty: &str, leaf: &str) -> bool {
+    matches!(
+        (ty, leaf),
+        (
+            "Object",
+            "rotation_axis_angle" | "delta_rotation_quaternion"
+        ) | ("Camera", "dof.focus_distance" | "dof.aperture_fstop")
+            | ("KeyBlock", "value")
+    )
+}
+
 fn driver_curve_path(curve: Value<'_>) -> String {
     if let Some(bytes) = curve.data("rna_path") {
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
@@ -786,9 +799,15 @@ impl NativeEngine {
 
     /// Resolve the block that holds animation data for `h`, its namespace
     /// owner, and the full RNA path for `path` relative to that block.
+    fn driver_full_path(&self, h: Handle, path: &str) -> Result<DriverTargetInfo> {
+        validate_data_path(path)?;
+        let h = self.driver_base(h, path);
+        self.driver_record_path(h, path)
+    }
+
     /// A material or world addresses its nodes through the embedded tree,
     /// which owns their animation data.
-    fn driver_base(&self, h: Handle, path: &str) -> Handle {
+    pub(super) fn driver_base(&self, h: Handle, path: &str) -> Handle {
         if path.starts_with("nodes[")
             && let Ok(Some(tree)) = self.node_tree(h)
         {
@@ -802,14 +821,24 @@ impl NativeEngine {
     /// into another ID or an element subscript is refused.
     fn driver_property(&self, h: Handle, path: &str) -> Result<(Handle, String, DriverTargetInfo)> {
         let h = self.driver_base(h, path);
-        let target = self.driver_full_path(h, path)?;
-        let (record, leaf) = match self.resolve_record(h, path) {
-            Ok((record, leaf)) if record.key != h.key => (record, leaf),
-            _ => (h, path.to_owned()),
+        let (record, leaf) = self.resolve_record(h, path).unwrap_or((h, path.to_owned()));
+        // The path is stored as given; only a property of `h` itself is
+        // normalized, so that quoting variants name one channel.
+        let target = if record.key == h.key {
+            self.driver_full_path(h, &leaf)?
+        } else {
+            self.driver_full_path(h, path)?
         };
-        if record.key != h.key
-            && self.driver_full_path(record, &leaf)?.target_key != target.target_key
-        {
+        let inside = record.key == h.key
+            || match self.node_tree_path(record)? {
+                Some((tree, _)) => tree == target.target_key,
+                None => {
+                    record.owner() == h.owner()
+                        && record.old() != record.owner()
+                        && self.value(record)?.ty() != "bNodeTree"
+                }
+            };
+        if !inside {
             return Err(ShimError::new(
                 BA_ERR_BLENDER,
                 RNA_TYPE,
@@ -852,21 +881,21 @@ impl NativeEngine {
 
     /// Whether the stored driver path `stored` names `path` on `h`.
     pub(super) fn driver_names(&self, h: Handle, path: &str, stored: &str) -> bool {
+        let h = self.driver_base(h, path);
         let Ok(target) = self.driver_full_path(h, path) else {
             return false;
         };
         let Ok(owner) = self.handle(target.target_key) else {
             return false;
         };
+        let (record, leaf) = self.resolve_record(h, path).unwrap_or((h, path.to_owned()));
         stored == target.full_path
             || self
                 .resolve_record(owner, stored)
-                .is_ok_and(|(found, rest)| found.key == h.key && rest == path)
+                .is_ok_and(|(found, rest)| found.key == record.key && rest == leaf)
     }
 
-    fn driver_full_path(&self, h: Handle, path: &str) -> Result<DriverTargetInfo> {
-        validate_data_path(path)?;
-        let h = self.driver_base(h, path);
+    fn driver_record_path(&self, h: Handle, path: &str) -> Result<DriverTargetInfo> {
         let value = self.value(h)?;
         let ty = value.ty();
         if h.old() == h.owner() || ty == "bNodeTree" || value.field("adt").is_some() {
@@ -1085,10 +1114,18 @@ impl NativeEngine {
                 if let Some(key) = simple_custom_property_path(&leaf) {
                     self.idprop_get(record, &key)?
                 } else {
-                    match self.pose_property_values(record, self.value(record)?, &leaf) {
-                        Some(values) if values.len() == 1 => json!(values[0]),
-                        Some(values) => json!(values),
+                    let value = self.value(record)?;
+                    let values = match self.pose_property_values(record, value, &leaf) {
+                        Some(values) => values,
+                        None if untyped_channel(value.ty(), &leaf) => {
+                            self.property_values(record, &leaf)?
+                        }
                         None => return Err(error),
+                    };
+                    if values.len() == 1 {
+                        json!(values[0])
+                    } else {
+                        json!(values)
                     }
                 }
             }
@@ -2318,5 +2355,88 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn driven_checks_see_node_drivers_from_the_tree_and_its_owner() {
+        let mut engine = factory_engine();
+        let material = engine.create(Kind::Material, "Mat").unwrap();
+        let tree = engine.create_node_tree(material, "Tree").unwrap();
+        let node = engine
+            .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
+            .unwrap();
+        let socket = engine
+            .create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")
+            .unwrap();
+        engine.driver_add(socket, "default_value", 0).unwrap();
+        let indexed = "nodes[\"Principled BSDF\"].inputs[0].default_value";
+        for owner in [tree, material] {
+            assert_eq!(
+                engine.check_driven(owner, indexed).unwrap_err().kind,
+                RNA_DRIVEN
+            );
+        }
+    }
+
+    #[test]
+    fn driver_add_accepts_evaluated_channels_and_owned_records() {
+        let mut engine = factory_engine();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let camera = engine.find(Kind::Camera, "Camera").unwrap();
+        let light = engine.find(Kind::Light, "Light").unwrap();
+        for (handle, path, curves) in [
+            (cube, "rotation_axis_angle", 4),
+            (cube, "rotation_quaternion", 4),
+            (cube, "delta_location", 3),
+            (cube, "delta_rotation_euler", 3),
+            (cube, "delta_rotation_quaternion", 4),
+            (cube, "delta_scale", 3),
+            (camera, "lens", 1),
+            (camera, "ortho_scale", 1),
+            (camera, "clip_start", 1),
+            (camera, "clip_end", 1),
+            (camera, "shift_x", 1),
+            (camera, "shift_y", 1),
+            (camera, "sensor_width", 1),
+            (camera, "sensor_height", 1),
+            (camera, "dof.focus_distance", 1),
+            (camera, "dof.aperture_fstop", 1),
+            (light, "energy", 1),
+            (light, "color", 3),
+            (light, "shadow_soft_size", 1),
+            (light, "spot_size", 1),
+            (light, "spot_blend", 1),
+            (light, "size", 1),
+            (light, "size_y", 1),
+            (light, "angle", 1),
+        ] {
+            let added = engine
+                .driver_add(handle, path, -1)
+                .unwrap_or_else(|error| panic!("{path}: {}", error.message));
+            assert_eq!(added.len(), curves, "{path}");
+        }
+        engine.idprop_set(cube, "gain", json!(1.0)).unwrap();
+        engine.driver_add(cube, "['gain']", 0).unwrap();
+        assert_eq!(
+            engine.check_driven(cube, "[\"gain\"]").unwrap_err().kind,
+            RNA_DRIVEN
+        );
+        assert!(engine.driver_remove(cube, "[\"gain\"]", 0).unwrap());
+        let arm = engine.create(Kind::Armature, "Arm").unwrap();
+        engine
+            .create_bone(arm, "B", [0., 0., 0.], [0., 0., 1.], None)
+            .unwrap();
+        engine.create_object("Rig", Some(arm)).unwrap();
+        engine.driver_add(arm, "bones[\"B\"].roll", 0).unwrap();
+        let stored = engine
+            .document()
+            .get(arm.old())
+            .unwrap()
+            .follow("adt")
+            .unwrap()
+            .list("drivers")
+            .map(driver_curve_path)
+            .collect::<Vec<_>>();
+        assert_eq!(stored, ["bones[\"B\"].roll"]);
     }
 }

@@ -294,6 +294,7 @@ fn name_path(v: Record<'_>) -> &'static str {
 }
 impl NativeEngine {
     fn driven_adt_and_path(&self, h: Handle, path: &str) -> Result<Option<(Record<'_>, String)>> {
+        let h = self.driver_base(h, path);
         let value = self.value(h)?;
         let ty = value.ty();
         if matches!(ty, "bNode" | "bNodeSocket") {
