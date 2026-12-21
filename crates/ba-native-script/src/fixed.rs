@@ -58,6 +58,15 @@ pub(crate) fn write(file: &mut Blend<'_>, studio: &Value) -> Result<()> {
     );
     let scene = &studio["scene"];
     let id = file.ids("SC").next().context("missing scene")?.old();
+    if let Some(view) = scene["view_settings"]["view_transform"].as_str() {
+        let dst = field(file, id, "view_settings.view_transform")?;
+        ensure!(
+            view.len() < dst.len() && !view.contains('\0'),
+            "invalid view transform"
+        );
+        dst.fill(0);
+        dst[..view.len()].copy_from_slice(view.as_bytes());
+    }
     for (r, src, dst) in [
         (scene, "frame_current", "r.cfra"),
         (scene, "frame_start", "r.sfra"),

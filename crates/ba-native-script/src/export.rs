@@ -124,6 +124,7 @@ pub(crate) fn blend(doc: &Document) -> Result<Vec<u8>> {
     let raw = crate::extra::expand(scene.encode(Compression::Raw)?, &extras)?;
 
     drop(scene);
+    let raw = crate::shape_blend::write(raw, doc)?;
     let mut file = Blend::from_reader(raw.as_slice(), raw.len())?;
     drop(raw);
     if let Some(light) = &doc.light {

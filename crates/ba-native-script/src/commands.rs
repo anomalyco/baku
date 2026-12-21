@@ -55,7 +55,7 @@ fn torus(p: &Value) -> Result<Geometry> {
     Ok(g)
 }
 
-fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)> {
+pub(crate) fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)> {
     let mut keys = vec![
         "name",
         "location",
@@ -212,7 +212,7 @@ impl Document {
 }
 
 impl Draft {
-    fn add(&mut self, name: &str, p: &Value, geometry: Geometry) -> Result<Value> {
+    pub(crate) fn add(&mut self, name: &str, p: &Value, geometry: Geometry) -> Result<Value> {
         let name = self.doc.unique(p["name"].as_str().unwrap_or(name))?;
         let object = Object {
             name: name.clone(),
@@ -514,6 +514,20 @@ impl Draft {
                 "triangles": triangles,
             });
             (data, result)
+        } else if evaluated.studio["objects"]
+            .as_array()
+            .is_some_and(|objects| {
+                objects
+                    .iter()
+                    .any(|obj| obj["shape"] == true || obj["studioRig"] == true)
+            })
+        {
+            // Export to a private path: the draft can still fail after this call.
+            let tmp = tempfile::tempdir()?;
+            let file = tmp.path().join("model.glb");
+            let mut report = ba_core::glb::export(&crate::graph::model(&evaluated)?, &file, false)?;
+            report["path"] = json!(path);
+            (std::fs::read(file)?, report)
         } else {
             let data = export::glb(&evaluated)?;
             let result = export::glb_stats(&evaluated, &path, data.len())?;

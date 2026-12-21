@@ -44,16 +44,30 @@ pub(super) fn glyph(codepoint: u32) -> Option<&'static Glyph> {
                         let points = (0..len)
                             .map(|_| {
                                 let p = read(24).as_chunks::<4>().0;
-                                let xy = |i: usize| {
+                                let raw = |i: usize| {
                                     [f32::from_le_bytes(p[i]), f32::from_le_bytes(p[i + 1])]
                                 };
                                 let flags = read(1)[0];
+                                let vl = flags & 1 != 0;
+                                let vr = flags & 2 != 0;
+                                // Blender's evaluated VChar keeps the PFB outline on its
+                                // integer 1/1000-em grid. Curve conversion used to extract
+                                // bfont.bin aligned near-collinear handles, moving them off
+                                // that grid (e.g. glyph '2' point 8's left handle). Restore
+                                // the lattice for non-vector handles; vector handles are not
+                                // sampled and keep their authored values.
+                                let snap = |v: f32| {
+                                    (f64::from(v) * 1000.0).round() as i32 as f32 * 0.001f32
+                                };
+                                let hl = raw(0);
+                                let co = raw(2);
+                                let hr = raw(4);
                                 Point {
-                                    hl: xy(0),
-                                    co: xy(2),
-                                    hr: xy(4),
-                                    vl: flags & 1 != 0,
-                                    vr: flags & 2 != 0,
+                                    hl: if vl { hl } else { hl.map(snap) },
+                                    co,
+                                    hr: if vr { hr } else { hr.map(snap) },
+                                    vl,
+                                    vr,
                                 }
                             })
                             .collect();

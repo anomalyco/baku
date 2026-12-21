@@ -43,6 +43,9 @@ pub enum FieldExpr {
     Cross(Box<FieldExpr>, Box<FieldExpr>),
     Normalize(Box<FieldExpr>),
     Length(Box<FieldExpr>),
+    Absolute(Box<FieldExpr>),
+    Sine(Box<FieldExpr>),
+    Cosine(Box<FieldExpr>),
     MapRange {
         value: Box<FieldExpr>,
         from_min: Box<FieldExpr>,
@@ -50,6 +53,14 @@ pub enum FieldExpr {
         to_min: Box<FieldExpr>,
         to_max: Box<FieldExpr>,
         clamp: bool,
+    },
+    MapRangeSmooth {
+        value: Box<FieldExpr>,
+        from_min: Box<FieldExpr>,
+        from_max: Box<FieldExpr>,
+        to_min: Box<FieldExpr>,
+        to_max: Box<FieldExpr>,
+        smoother: bool,
     },
     ColorRamp {
         fac: Box<FieldExpr>,
@@ -116,9 +127,20 @@ fn validate(expr: &FieldExpr, depth: u32, count: &mut u32) -> Result<()> {
         }
         FieldExpr::Normalize(v)
         | FieldExpr::Length(v)
+        | FieldExpr::Absolute(v)
+        | FieldExpr::Sine(v)
+        | FieldExpr::Cosine(v)
         | FieldExpr::SeparateXYZ(v, _)
         | FieldExpr::Voronoi3D { position: v } => validate(v, next, count),
         FieldExpr::MapRange {
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            ..
+        }
+        | FieldExpr::MapRangeSmooth {
             value,
             from_min,
             from_max,
@@ -238,6 +260,18 @@ fn eval_cpu(expr: &FieldExpr, ctx: &CpuCtx) -> Vec3 {
         FieldExpr::Cross(a, b) => eval_cpu(a, ctx).cross(eval_cpu(b, ctx)),
         FieldExpr::Length(a) => Vec3::splat(eval_cpu(a, ctx).length()),
         FieldExpr::Normalize(a) => eval_cpu(a, ctx).normalize_or_zero(),
+        FieldExpr::Absolute(a) => {
+            let v = eval_cpu(a, ctx);
+            Vec3::new(v.x.abs(), v.y.abs(), v.z.abs())
+        }
+        FieldExpr::Sine(a) => {
+            let v = eval_cpu(a, ctx);
+            Vec3::new(v.x.sin(), v.y.sin(), v.z.sin())
+        }
+        FieldExpr::Cosine(a) => {
+            let v = eval_cpu(a, ctx);
+            Vec3::new(v.x.cos(), v.y.cos(), v.z.cos())
+        }
         FieldExpr::MapRange {
             value,
             from_min,
@@ -261,6 +295,33 @@ fn eval_cpu(expr: &FieldExpr, ctx: &CpuCtx) -> Vec3 {
                 t = t.clamp(0.0, 1.0);
             }
             Vec3::splat(tmin + t * (tmax - tmin))
+        }
+        FieldExpr::MapRangeSmooth {
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            smoother,
+        } => {
+            let v = eval_cpu(value, ctx).x;
+            let fmin = eval_cpu(from_min, ctx).x;
+            let fmax = eval_cpu(from_max, ctx).x;
+            let tmin = eval_cpu(to_min, ctx).x;
+            let tmax = eval_cpu(to_max, ctx).x;
+            let denom = fmax - fmin;
+            let raw = if denom.abs() > 1e-12 {
+                (v - fmin) / denom
+            } else {
+                0.0
+            };
+            let t = raw.clamp(0.0, 1.0);
+            let factor = if *smoother {
+                t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+            } else {
+                (3.0 - 2.0 * t) * (t * t)
+            };
+            Vec3::splat(tmin + factor * (tmax - tmin))
         }
         FieldExpr::ColorRamp { fac, stops } => ramp_cpu(eval_cpu(fac, ctx).x, stops),
         FieldExpr::Noise3D {
@@ -405,6 +466,18 @@ impl WgslCompiler {
                 let a = self.compile(v);
                 self.let_expr(format!("vec3f(length({a}))"))
             }
+            FieldExpr::Absolute(v) => {
+                let a = self.compile(v);
+                self.let_expr(format!("abs({a})"))
+            }
+            FieldExpr::Sine(v) => {
+                let a = self.compile(v);
+                self.let_expr(format!("sin({a})"))
+            }
+            FieldExpr::Cosine(v) => {
+                let a = self.compile(v);
+                self.let_expr(format!("cos({a})"))
+            }
             FieldExpr::MapRange {
                 value,
                 from_min,
@@ -424,6 +497,33 @@ impl WgslCompiler {
                     t = format!("clamp({t}, 0.0, 1.0)");
                 }
                 self.let_expr(format!("vec3<f32>({tmin}.x + {t} * ({tmax}.x - {tmin}.x))"))
+            }
+            FieldExpr::MapRangeSmooth {
+                value,
+                from_min,
+                from_max,
+                to_min,
+                to_max,
+                smoother,
+            } => {
+                let v = self.compile(value);
+                let fmin = self.compile(from_min);
+                let fmax = self.compile(from_max);
+                let tmin = self.compile(to_min);
+                let tmax = self.compile(to_max);
+                let denom = format!("({fmax}.x - {fmin}.x)");
+                let raw = format!(
+                    "clamp(field_divide(vec3f({v}.x - {fmin}.x), vec3f({denom})).x, 0.0, 1.0)"
+                );
+                let t = self.let_expr(format!("vec3<f32>({raw})"));
+                let factor = if *smoother {
+                    format!("({t}.x * {t}.x * {t}.x * ({t}.x * ({t}.x * 6.0 - 15.0) + 10.0))")
+                } else {
+                    format!("((3.0 - 2.0 * {t}.x) * ({t}.x * {t}.x))")
+                };
+                self.let_expr(format!(
+                    "vec3<f32>({tmin}.x + {factor} * ({tmax}.x - {tmin}.x))"
+                ))
             }
             FieldExpr::ColorRamp { fac, stops } => {
                 let fac = self.compile(fac);

@@ -29,6 +29,8 @@ struct Record {
     transform: Option<Vec<[f32; 12]>>,
     deform: Option<(u32, Vec<f32>)>,
     normals: Vec<f32>,
+    // Triangle corners per step, or zero for one normal per vertex.
+    corners: u32,
     stride: u8,
 }
 
@@ -191,12 +193,15 @@ pub(super) fn sample_offsets([open, close]: [f32; 2], steps: usize) -> Vec<f32> 
 
 // Cycles otherwise derives off-center normals by averaging triangles.
 // Blender recomputes angle-weighted normals from the original polygons.
-fn normals(
+// Without a moving corner stream Cycles also discards the static corner
+// normals of a flat or split mesh and shades it as one smooth surface.
+pub(in crate::blend_bridge) fn normals(
     file: &Blend<'_>,
     object: &Object,
     positions: &[&Vec<[f32; 3]>],
+    center: usize,
     limit: usize,
-) -> Option<Vec<f32>> {
+) -> Option<(u32, Vec<f32>)> {
     let mut mesh = file.mesh(object.data).ok()?;
     if mesh.positions.len() != positions.first()?.len()
         || mesh.positions.len() * positions.len() * 12 > limit
@@ -205,18 +210,101 @@ fn normals(
     }
     mesh.normals.clear();
     mesh.custom_normals = None;
-    let mut values = Vec::new();
-    for points in positions {
+    let offsets = mesh.face_offsets.clone();
+    let corner_verts = mesh.corner_verts.clone();
+    let mut lower = |points: &Vec<[f32; 3]>| {
         mesh.positions.clone_from(points);
-        let lowered = crate::blend_bridge::geometry::lower(&mesh, vec![GEOMETRY]).ok()?;
-        if lowered.corner_normals || lowered.normals.len() != points.len() {
+        crate::blend_bridge::geometry::lower(&mesh, vec![GEOMETRY]).ok()
+    };
+    // The worker's static triangles come from the center sample.
+    let reference = lower(positions.get(center)?)?;
+    let corner = reference.corner_normals;
+    let expected = if corner {
+        reference.indices.len() * 3
+    } else {
+        positions[center].len()
+    };
+    if reference.normals.len() != expected || expected * positions.len() * 12 > limit {
+        return None;
+    }
+    // Lowering validated the polygon spans. For a corner stream, each
+    // entry is a polygon's triangle count and whether one vertex appears
+    // at several corners. A vertex is stamped with the polygon last seen.
+    let vertices = if corner { positions[center].len() } else { 0 };
+    let mut stamp = vec![0usize; vertices];
+    let mut first = vec![[0f32; 3]; vertices];
+    let mut faces: Vec<(usize, bool)> = Vec::new();
+    if corner {
+        for (index, pair) in offsets.windows(2).enumerate() {
+            let face = corner_verts.get(pair[0] as usize..pair[1] as usize)?;
+            let mut repeated = false;
+            for &vertex in face {
+                let slot = stamp.get_mut(usize::try_from(vertex).ok()?)?;
+                repeated |= *slot == index + 1;
+                *slot = index + 1;
+            }
+            faces.push((face.len().checked_sub(2)?, repeated));
+        }
+    }
+    let mut generation = faces.len();
+    let mut values = Vec::with_capacity(expected * positions.len() * 3);
+    for points in positions {
+        let lowered = lower(points)?;
+        if lowered.corner_normals != corner
+            || lowered.normals.len() != expected
+            || lowered.indices.len() != reference.indices.len()
+        {
             return None;
         }
-        values.extend(lowered.normals.into_iter().flatten());
+        if !corner || lowered.indices == reference.indices {
+            values.extend(lowered.normals.into_iter().flatten());
+            continue;
+        }
+        // A corner stream is indexed by triangle, and a deforming quad may
+        // change its diagonal. A loop normal belongs to the polygon corner,
+        // so look it up by vertex inside the same polygon's triangles.
+        let mut start = 0;
+        for &(count, repeated) in &faces {
+            let end = start + count;
+            if lowered.indices.get(start..end)? == reference.indices.get(start..end)? {
+                let same = lowered.normals.get(3 * start..3 * end)?;
+                values.extend(same.iter().flatten());
+                start = end;
+                continue;
+            }
+            // Two corners on one vertex cannot be told apart by vertex.
+            if repeated {
+                return None;
+            }
+            // The first corner that carries each vertex in this polygon.
+            generation += 1;
+            for t in start..end {
+                for (k, &vertex) in lowered.indices[t].iter().enumerate() {
+                    let slot = stamp.get_mut(vertex as usize)?;
+                    if *slot != generation {
+                        *slot = generation;
+                        first[vertex as usize] = lowered.normals[3 * t + k];
+                    }
+                }
+            }
+            for tri in reference.indices.get(start..end)? {
+                for &vertex in tri {
+                    if *stamp.get(vertex as usize)? != generation {
+                        return None;
+                    }
+                    values.extend(first[vertex as usize]);
+                }
+            }
+            start = end;
+        }
     }
-    Some(values)
+    let corners = if corner {
+        u32::try_from(expected).ok()?
+    } else {
+        0
+    };
+    Some((corners, values))
 }
-
 pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<()> {
     let [open, close] = scene.render.shutter;
     if !(open.is_finite() && close.is_finite())
@@ -375,6 +463,7 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         };
         let mut deform = None;
         let mut shading = Vec::new();
+        let mut corners = 0;
         if deform_enabled
             && let Some(center_positions) = frames[zero].deform.get(&object.old)
             && !center_positions.is_empty()
@@ -404,9 +493,17 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
                 if extra <= work && size.saturating_add(bytes) <= MAX_PAYLOAD {
                     work -= extra;
                     let mut flat = Vec::with_capacity(samples.len() * vertices * 3);
-                    shading = normals(file, object, &samples_positions, MAX_PAYLOAD - size - bytes)
-                        .unwrap_or_default();
-                    size += 4 * shading.len();
+                    (corners, shading) = normals(
+                        file,
+                        object,
+                        &samples_positions,
+                        zero / stride,
+                        // Optional normals must leave room for this
+                        // record's name, poses and counts.
+                        (MAX_PAYLOAD - size - bytes).saturating_sub(1024),
+                    )
+                    .unwrap_or_default();
+                    size += 4 * shading.len() + if corners != 0 { 4 } else { 0 };
                     for positions in samples_positions {
                         for point in positions {
                             flat.extend_from_slice(point);
@@ -425,7 +522,7 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         }
         let record_bytes = 4usize
             .saturating_add(object.name.len())
-            .saturating_add(1)
+            .saturating_add(2)
             .saturating_add(48)
             .saturating_add(if transform.is_some() {
                 times.len().saturating_mul(48)
@@ -440,6 +537,7 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         records.push(Record {
             name: object.name.clone(),
             normals: shading,
+            corners,
             stride: stride as u8,
             center,
             transform,
@@ -462,7 +560,11 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         payload.extend_from_slice(&(record.name.len() as u32).to_le_bytes());
         payload.extend_from_slice(record.name.as_bytes());
         let flags = u8::from(record.transform.is_some()) | (u8::from(record.deform.is_some()) << 1);
-        payload.push(flags | (u8::from(!record.normals.is_empty()) << 2));
+        payload.push(
+            flags
+                | (u8::from(!record.normals.is_empty()) << 2)
+                | (u8::from(record.corners != 0) << 3),
+        );
         payload.push(record.stride);
         put_affine(&mut payload, &record.center);
         if let Some(affines) = record.transform {
@@ -472,7 +574,13 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         }
         if let Some((vertices, positions)) = record.deform {
             payload.extend_from_slice(&vertices.to_le_bytes());
-            for value in positions.into_iter().chain(record.normals) {
+            for value in positions {
+                put_f32(&mut payload, value);
+            }
+            if record.corners != 0 {
+                payload.extend_from_slice(&record.corners.to_le_bytes());
+            }
+            for value in record.normals {
                 put_f32(&mut payload, value);
             }
         }

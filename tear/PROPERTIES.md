@@ -895,6 +895,19 @@ normal fan, color-ramp, world-limit, generated-coordinate and tiny-instance
 projection checks. The corpus render gate compares each image against
 stock independently; successful import alone is not a render pass.
 
+### Native modeling — `pbt_shape_dsl`
+
+Run `cargo test --locked -p ba-native-script --test pbt_shape_dsl` (1,024 seeded trials per property).
+Set `BA_CYCLES_WORKER` to the worker executable to require pixel checks in P-SH-4.
+
+| ID | Property |
+|---|---|
+| P-SH-1 | Closed primitives, lathe, holed extrusion, variable-radius spline tube, arc, sweep, loft and smooth SDF have finite bounds, oriented closed topology and positive volume. |
+| P-SH-2 | Chain union, subtraction, intersection, rim fillet, chamfer, shell and subdivision. Check closed, nondegenerate results, including open-top shells and thickened sheets. |
+| P-SH-3 | Ground, stack and align reflected, rotated parts against scalar and shape anchors within 1e-5 on each axis. |
+| P-SH-4 | Commit all 24 presets with randomized overrides, project to BSG1, reload saved swatches into a SceneStore and check each rendered tile for finite, nonblank output with the worker. |
+| P-SH-5 | Bad radii, masks, profiles, axes and presets throw single-line diagnostics naming a correction. |
+
 ### Native session broker (`mbt_core_mvcc_live`)
 
 Run `cargo test --locked --release -p ba-core -- --nocapture` at the workspace
@@ -1324,3 +1337,15 @@ Run `cargo test --locked -p ba-core --test pbt_oblit_pr4`. Each property runs 1,
 | P-OB-4 | Open a factory document byte-exactly, change the cube transform, save and reopen. Compare authored coordinates, evaluated world translation, BSG1 descriptor/payload round-trip and rebuilt graph roots. A rejected transaction preserves the edit; restoring the initial checkpoint recovers the original bytes and graph. |
 | P-OB-5 | Create and resolve named objects, reject non-finite, out-of-range and read-only writes without changing bytes, seek and update the graph, then remove the object. Check frame, evaluated coordinates, membership and stale-handle rejection. |
 | P-OB-6 | Import the same root twice in one request, varying transforms, path and append/link/override mode. Check name collisions, deduplicated closure counts, zero dangling pointers and each object → mesh → material → node tree → link endpoint, library identity and override reference. Unrelated lights are excluded. |
+
+### Blender native geometry, normals and motion parity (Track 9A)
+
+Run `cargo test --locked --release -p ba-core --lib pbt_parity_track9a`. Each property checks 1,024 generated inputs against an independent model of the Blender 5.3 rule.
+
+| ID | Invariant |
+|---|---|
+| P-PC-46 | Edge Split on random quad grids with random sharp edges. Every corner's vertex matches a plain-list model of Blender's BMesh walk, which itself reproduces 18 Blender 5.3.1 results: fans leave in disk-cycle order and the last one keeps the original vertex. Original edges keep their slots and flags. One trial in eight stacks a second face on a quad, and a fixed case with three faces on one edge matches Blender. |
+| P-PC-47 | Solidify followed by Subsurf. The rebuilt edge domain lists source edges, their offset copies, then one rim edge per boundary vertex. The reversed shell keeps corner zero, rim quads follow source edge order, and materials, flat flags and UVs follow their owning face. |
+| P-PC-48 | Smooth fans stop at flat faces and sharp edges, a lone corner takes its face normal unchanged, and fan normals match an angle-weighted reference, with or without a stored edge domain. Moving loop normals of a deforming flat cube equal each sample's polygon normal, indexed by the center sample's triangles even when a quad flips its diagonal. |
+| P-PC-49 | Catmull-Clark limit tangents on the refined cage. On an affine image of a regular grid they point along the grid axes and opposite neighbors cancel. They ignore translation, scale linearly, are absent on an open boundary, and sum to zero around a valence-three corner. On uneven fans of valence 3, 5 and 8 each tangent and the normal lie within 1e-4 degrees of the ring subdivided to convergence. |
+| P-PC-50 | Sine, Cosine and Absolute field nodes match `f32` math. Smoothstep and Smootherstep Map Range match Blender's clamped polynomials, stay inside the target range, are monotone in the input, and return the lower bound for an empty source range. |

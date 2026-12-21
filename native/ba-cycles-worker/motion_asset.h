@@ -21,6 +21,8 @@ struct MotionAssetRecord {
   bool deform = false;
   std::vector<Matrix> transforms;
   uint32_t vertices = 0;
+  // Triangle corners per step, or zero for one normal per vertex.
+  uint32_t corners = 0;
   std::vector<float> positions, normals, times;
   size_t zero = 0;
 };
@@ -68,7 +70,8 @@ inline void read_motion_asset(Reader r, Shutter shutter, MotionAsset &asset, uin
     auto name = r.text();
     require(!name.empty() && name.size() <= 255, "invalid motion asset name");
     const auto flags = r.u8();
-    require(flags == 1 || flags == 2 || flags == 3 || flags == 6 || flags == 7,
+    require(flags == 1 || flags == 2 || flags == 3 || flags == 6 || flags == 7 || flags == 14 ||
+                flags == 15,
             "invalid motion asset flags");
     const auto stride = r.u8();
     require(stride && stride <= 4 && (count - 1) % stride == 0 && asset.zero % stride == 0 &&
@@ -102,6 +105,13 @@ inline void read_motion_asset(Reader r, Shutter shutter, MotionAsset &asset, uin
         require(std::abs(value) <= 1e10f, "invalid motion asset position");
       }
       if (flags & 4) {
+        uint64_t total = uint64_t(steps) * record.vertices * 3;
+        if (flags & 8) {
+          record.corners = r.u32();
+          require(record.corners > 0 && record.corners % 3 == 0 && record.corners <= (3u << 24),
+                  "invalid motion asset corner count");
+          total = uint64_t(steps) * record.corners * 3;
+        }
         require(total <= r.bytes.size() / 4, "truncated motion normals");
         record.normals.resize(size_t(total));
         for (auto &v : record.normals) {
@@ -162,7 +172,8 @@ class MotionBinding {
         return false;
     }
     sync_asset_deform(
-        scene, mesh, record->times, record->positions, record->normals, record->vertices, shutter, budget);
+        scene, mesh, record->times, record->positions, record->normals, record->vertices,
+        record->corners, shutter, budget);
     return true;
   }
 

@@ -408,6 +408,9 @@ pub(crate) fn visibility(file: &mut ba_blend::Blend<'_>, studio: &Value) -> Resu
 /// Default planar UVs are corner attributes, not per-vertex data. Preserve
 /// the winding of both triangles even after an object transform is baked.
 pub(crate) fn uv(studio: &Value, o: &crate::Object) -> Vec<[f32; 2]> {
+    if named(&studio["objects"], &o.name).is_some_and(|r| r["shape"] == true) {
+        return crate::shape::uv(&o.geometry);
+    }
     if !named(&studio["objects"], &o.name).is_some_and(|r| r["primitive"] == "plane")
         || o.geometry.positions.len() != 4
         || o.geometry.indices.len() != 2

@@ -23,6 +23,11 @@ const MAX_TREE_LINKS: usize = 8192;
 const MAX_FIELD_DEPTH: usize = 48;
 const MAX_FIELD_NODES: usize = 512;
 
+const SOCK_FLOAT: i32 = 0;
+const SOCK_VECTOR: i32 = 1;
+const SOCK_RGBA: i32 = 2;
+const SOCK_BOOLEAN: i32 = 4;
+const SOCK_INT: i32 = 6;
 const SOCK_GEOMETRY: i32 = 10;
 
 fn is_geometry_socket(socket: &Socket) -> bool {
@@ -79,10 +84,21 @@ fn is_constant(expr: &FieldExpr) -> bool {
         FieldExpr::Clamp(a, b, c) | FieldExpr::CombineXYZ(a, b, c) => {
             is_constant(a) && is_constant(b) && is_constant(c)
         }
-        FieldExpr::SeparateXYZ(v, _) | FieldExpr::Normalize(v) | FieldExpr::Length(v) => {
-            is_constant(v)
-        }
+        FieldExpr::SeparateXYZ(v, _)
+        | FieldExpr::Normalize(v)
+        | FieldExpr::Length(v)
+        | FieldExpr::Absolute(v)
+        | FieldExpr::Sine(v)
+        | FieldExpr::Cosine(v) => is_constant(v),
         FieldExpr::MapRange {
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            ..
+        }
+        | FieldExpr::MapRangeSmooth {
             value,
             from_min,
             from_max,
@@ -140,6 +156,18 @@ fn eval_constant(expr: &FieldExpr) -> Option<Vec3> {
         FieldExpr::Cross(a, b) => eval_constant(a)?.cross(eval_constant(b)?),
         FieldExpr::Normalize(v) => eval_constant(v)?.normalize_or_zero(),
         FieldExpr::Length(v) => Vec3::splat(eval_constant(v)?.length()),
+        FieldExpr::Absolute(v) => {
+            let v = eval_constant(v)?;
+            Vec3::new(v.x.abs(), v.y.abs(), v.z.abs())
+        }
+        FieldExpr::Sine(v) => {
+            let v = eval_constant(v)?;
+            Vec3::new(v.x.sin(), v.y.sin(), v.z.sin())
+        }
+        FieldExpr::Cosine(v) => {
+            let v = eval_constant(v)?;
+            Vec3::new(v.x.cos(), v.y.cos(), v.z.cos())
+        }
         FieldExpr::MapRange {
             value,
             from_min,
@@ -163,6 +191,33 @@ fn eval_constant(expr: &FieldExpr) -> Option<Vec3> {
                 t = t.clamp(0.0, 1.0);
             }
             Vec3::splat(tmin + t * (tmax - tmin))
+        }
+        FieldExpr::MapRangeSmooth {
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            smoother,
+        } => {
+            let v = eval_constant(value)?.x;
+            let fmin = eval_constant(from_min)?.x;
+            let fmax = eval_constant(from_max)?.x;
+            let tmin = eval_constant(to_min)?.x;
+            let tmax = eval_constant(to_max)?.x;
+            let denom = fmax - fmin;
+            let raw = if denom.abs() > 1e-12 {
+                (v - fmin) / denom
+            } else {
+                0.0
+            };
+            let t = raw.clamp(0.0, 1.0);
+            let factor = if *smoother {
+                t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+            } else {
+                (3.0 - 2.0 * t) * (t * t)
+            };
+            Vec3::splat(tmin + factor * (tmax - tmin))
         }
         FieldExpr::Compare { a, b, op } => {
             let a = eval_constant(a)?.x;
@@ -290,13 +345,34 @@ impl<'f, 'a> Decoder<'f, 'a> {
             })
     }
 
-    fn decode_input_link(&mut self, link: &Link, depth: usize) -> Option<FieldExpr> {
+    fn decode_input_link(&mut self, link: &Link, to: &Socket, depth: usize) -> Option<FieldExpr> {
         let from = *self.nodes.get(&link.from_node)?;
         if from.flag & 512 != 0 {
             return None;
         }
         let from_socket = from.outputs.iter().find(|s| s.old == link.from_socket)?;
-        self.decode_field(from, from_socket, depth)
+        let value = self.decode_field(from, from_socket, depth)?;
+        // Fields carry scalars as a splat. A vector entering a float
+        // socket becomes the mean of its components, and a number entering
+        // a boolean socket is true when positive, as Blender converts
+        // them. Colors and vectors into integers or booleans decline.
+        match (from_socket.type_code, to.type_code) {
+            (SOCK_FLOAT | SOCK_INT, SOCK_BOOLEAN) => Some(FieldExpr::Compare {
+                a: Box::new(value),
+                b: Box::new(FieldExpr::Float(0.0)),
+                op: CompareOp::Gt,
+            }),
+            // One dot product, so a chain of such links stays linear.
+            (SOCK_VECTOR, SOCK_FLOAT) => Some(FieldExpr::Divide(
+                Box::new(FieldExpr::Dot(
+                    Box::new(value),
+                    Box::new(FieldExpr::Vector(Vec3::ONE)),
+                )),
+                Box::new(FieldExpr::Float(3.0)),
+            )),
+            (SOCK_VECTOR | SOCK_RGBA, SOCK_BOOLEAN | SOCK_INT) | (SOCK_RGBA, SOCK_FLOAT) => None,
+            _ => Some(value),
+        }
     }
 
     fn input_field(&mut self, node: &'f Node, ids: &[&str], depth: usize) -> Option<FieldExpr> {
@@ -312,7 +388,7 @@ impl<'f, 'a> Decoder<'f, 'a> {
         if link.to_node != node.old || link.to_socket != socket.old {
             return None;
         }
-        self.decode_input_link(link, depth + 1)
+        self.decode_input_link(link, socket, depth + 1)
     }
 
     fn constant_vector_input(
@@ -344,7 +420,7 @@ impl<'f, 'a> Decoder<'f, 'a> {
         if links.len() != 1 || links[0].to_node != node.old || links[0].to_socket != socket.old {
             return None;
         }
-        let field = self.decode_input_link(links[0], 1)?;
+        let field = self.decode_input_link(links[0], socket, 1)?;
         self.constant_field_vector(&field)
     }
 
@@ -420,26 +496,53 @@ impl<'f, 'a> Decoder<'f, 'a> {
                 Some(FieldExpr::Index)
             }
             "ShaderNodeMath" => {
-                if !output_is(socket, "Value") || node.custom2 != 0 {
-                    return None;
-                }
-                if !matches!(node.custom1, 0 | 1 | 2 | 3 | 12 | 13) {
+                if !output_is(socket, "Value") {
                     return None;
                 }
                 let a = self.input_field(node, &["Value"], depth)?;
-                let b = self.input_field(node, &["Value_001"], depth)?;
-                Some(match node.custom1 {
-                    0 => FieldExpr::Add(Box::new(a), Box::new(b)),
-                    1 => FieldExpr::Subtract(Box::new(a), Box::new(b)),
-                    2 => FieldExpr::Multiply(Box::new(a), Box::new(b)),
-                    3 => FieldExpr::Divide(Box::new(a), Box::new(b)),
-                    12 => FieldExpr::Min(Box::new(a), Box::new(b)),
-                    13 => FieldExpr::Max(Box::new(a), Box::new(b)),
+                let value = match node.custom1 {
+                    0 | 1 | 2 | 3 | 12 | 13 | 15 | 16 => {
+                        let b = self.input_field(node, &["Value_001"], depth)?;
+                        match node.custom1 {
+                            0 => FieldExpr::Add(Box::new(a), Box::new(b)),
+                            1 => FieldExpr::Subtract(Box::new(a), Box::new(b)),
+                            2 => FieldExpr::Multiply(Box::new(a), Box::new(b)),
+                            3 => FieldExpr::Divide(Box::new(a), Box::new(b)),
+                            12 => FieldExpr::Min(Box::new(a), Box::new(b)),
+                            13 => FieldExpr::Max(Box::new(a), Box::new(b)),
+                            15 => FieldExpr::Compare {
+                                a: Box::new(a),
+                                b: Box::new(b),
+                                op: CompareOp::Lt,
+                            },
+                            16 => FieldExpr::Compare {
+                                a: Box::new(a),
+                                b: Box::new(b),
+                                op: CompareOp::Gt,
+                            },
+                            _ => return None,
+                        }
+                    }
+                    4 => FieldExpr::Sine(Box::new(a)),
+                    5 => FieldExpr::Cosine(Box::new(a)),
+                    18 => FieldExpr::Absolute(Box::new(a)),
                     _ => return None,
+                };
+                Some(if node.custom2 != 0 {
+                    FieldExpr::Clamp(
+                        Box::new(value),
+                        Box::new(FieldExpr::Float(0.0)),
+                        Box::new(FieldExpr::Float(1.0)),
+                    )
+                } else {
+                    value
                 })
             }
             "ShaderNodeVectorMath" => {
-                if !output_is(socket, "Vector") && !output_is(socket, "Value") {
+                // Dot, Distance and Length expose only the scalar output;
+                // every other operation only the vector one.
+                let scalar = matches!(node.custom1, 7..=9);
+                if !output_is(socket, if scalar { "Value" } else { "Vector" }) {
                     return None;
                 }
                 let a = self.input_field(node, &["Vector"], depth)?;
@@ -478,6 +581,9 @@ impl<'f, 'a> Decoder<'f, 'a> {
                         FieldExpr::Multiply(Box::new(a), Box::new(scale))
                     }
                     11 => FieldExpr::Normalize(Box::new(a)),
+                    17 => FieldExpr::Absolute(Box::new(a)),
+                    21 => FieldExpr::Sine(Box::new(a)),
+                    22 => FieldExpr::Cosine(Box::new(a)),
                     18 => {
                         let b = self.input_field(node, &["Vector_001"], depth)?;
                         FieldExpr::Min(Box::new(a), Box::new(b))
@@ -529,10 +635,12 @@ impl<'f, 'a> Decoder<'f, 'a> {
                     return None;
                 }
                 let storage = self.file.get(node.old)?.follow("storage")?;
-                if storage.ty() != "NodeMapRange"
-                    || storage.int("data_type") != 0
-                    || storage.int("interpolation_type") != 0
-                {
+                // The storage holds an eCustomDataType: 10 is CD_PROP_FLOAT.
+                if storage.ty() != "NodeMapRange" || storage.int("data_type") != 10 {
+                    return None;
+                }
+                let interpolation = storage.int("interpolation_type");
+                if !matches!(interpolation, 0 | 2 | 3) {
                     return None;
                 }
                 let clamp = storage.int("clamp") != 0;
@@ -541,13 +649,24 @@ impl<'f, 'a> Decoder<'f, 'a> {
                 let from_max = self.input_field(node, &["From Max", "From_Max"], depth)?;
                 let to_min = self.input_field(node, &["To Min", "To_Min"], depth)?;
                 let to_max = self.input_field(node, &["To Max", "To_Max"], depth)?;
-                Some(FieldExpr::MapRange {
-                    value: Box::new(value),
-                    from_min: Box::new(from_min),
-                    from_max: Box::new(from_max),
-                    to_min: Box::new(to_min),
-                    to_max: Box::new(to_max),
-                    clamp,
+                Some(if interpolation == 0 {
+                    FieldExpr::MapRange {
+                        value: Box::new(value),
+                        from_min: Box::new(from_min),
+                        from_max: Box::new(from_max),
+                        to_min: Box::new(to_min),
+                        to_max: Box::new(to_max),
+                        clamp,
+                    }
+                } else {
+                    FieldExpr::MapRangeSmooth {
+                        value: Box::new(value),
+                        from_min: Box::new(from_min),
+                        from_max: Box::new(from_max),
+                        to_min: Box::new(to_min),
+                        to_max: Box::new(to_max),
+                        smoother: interpolation == 3,
+                    }
                 })
             }
             "FunctionNodeCompare" => {

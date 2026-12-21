@@ -32,6 +32,6 @@ void sync_asset_camera_motion(ccl::Scene &scene, const std::vector<float> &times
                               const std::vector<Matrix> &samples, Shutter shutter);
 void sync_asset_deform(ccl::Scene &scene, ccl::Mesh *mesh, const std::vector<float> &times,
                        const std::vector<float> &positions, const std::vector<float> &normals,
-                       uint32_t vertices, Shutter shutter,
+                       uint32_t vertices, uint32_t corners, Shutter shutter,
                        uint64_t &budget);
 } // namespace ba

@@ -32,3 +32,8 @@ native-bpy-mbt = []
 name = "mbt_bpy_native_parity"
 path = "../../tear/tests/mbt_bpy_native_parity.rs"
 required-features = ["native-bpy-mbt"]
+
+[[test]]
+name = "pbt_shape_dsl"
+path = "../../tear/tests/pbt_shape_dsl.rs"
+required-features = ["native-bpy-mbt"]

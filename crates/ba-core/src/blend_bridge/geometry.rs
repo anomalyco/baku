@@ -123,82 +123,6 @@ fn compute_vertex_normals(
         .collect()
 }
 
-/// Accumulate angle-weighted normals in smooth, manifold corner fans.
-/// Adjacent corners sharing a point are connected only across a soft edge.
-fn split_normals(m: &BlendMesh, faces: &[[f32; 3]]) -> Result<Vec<[f32; 3]>> {
-    use glam::DVec3;
-    let n = m.corner_verts.len();
-    if m.corner_edges.len() != n {
-        bail!("missing corner-edge mapping");
-    }
-    let mut edges = vec![Vec::new(); m.edges.len()];
-    let mut weighted = vec![DVec3::ZERO; n];
-    let position =
-        |i: usize| DVec3::from_array(m.positions[m.corner_verts[i] as usize].map(f64::from));
-    for (face, pair) in m.face_offsets.windows(2).enumerate() {
-        let [start, end] = [pair[0] as usize, pair[1] as usize];
-        for (i, value) in weighted.iter_mut().enumerate().take(end).skip(start) {
-            let prev = if i == start { end - 1 } else { i - 1 };
-            let next = if i + 1 == end { start } else { i + 1 };
-            let p = position(i);
-            let angle = (position(prev) - p)
-                .normalize_or_zero()
-                .dot((position(next) - p).normalize_or_zero())
-                .clamp(-1., 1.)
-                .acos();
-            *value = DVec3::from_array(faces[face].map(f64::from)) * angle;
-            edges
-                .get_mut(m.corner_edges[i] as usize)
-                .ok_or_else(|| anyhow!("edge index out of range"))?
-                .push((i, next, is_smooth(m, face)));
-        }
-    }
-    let mut neighbors = vec![Vec::new(); n];
-    for (id, edge) in edges.iter().enumerate() {
-        if m.sharp_edge.get(id) == Some(&true) {
-            continue;
-        }
-        if let &[(a, b, true), (c, d, true)] = edge.as_slice()
-            && m.corner_verts[a] == m.corner_verts[d]
-            && m.corner_verts[b] == m.corner_verts[c]
-        {
-            for (i, j) in [(a, d), (b, c)] {
-                neighbors[i].push(j);
-                neighbors[j].push(i);
-            }
-        }
-    }
-    let mut seen = vec![false; n];
-    let mut normals = vec![[0.; 3]; n];
-    let mut fan = Vec::new();
-    for start in 0..n {
-        if seen[start] {
-            continue;
-        }
-        fan.clear();
-        fan.push(start);
-        seen[start] = true;
-        let mut sum = DVec3::ZERO;
-        let mut cursor = 0;
-        while cursor < fan.len() {
-            let i = fan[cursor];
-            cursor += 1;
-            sum += weighted[i];
-            for &j in &neighbors[i] {
-                if !seen[j] {
-                    seen[j] = true;
-                    fan.push(j);
-                }
-            }
-        }
-        let normal = sum.try_normalize().unwrap_or(DVec3::Z).as_vec3().to_array();
-        for &i in &fan {
-            normals[i] = normal;
-        }
-    }
-    Ok(normals)
-}
-
 const CUSTOM_NORMAL_NONE: u32 = u32::MAX;
 const CUSTOM_NORMAL_SHARP: u32 = CUSTOM_NORMAL_NONE - 1;
 
@@ -238,26 +162,50 @@ fn decode_corner_normal(
     std::array::from_fn(|k| ca * n[k] + sa * (cb * x[k] + sb * y[k]))
 }
 
-/// Decode Blender's compact corner custom normals. Each signed short pair stores
+/// Walk sharp-edge fans in Blender order, optionally decoding custom normals. Each signed short pair stores
 /// angles relative to the ordered smooth fan at the corner, not an octahedral
 /// direction; zero pairs are no-ops left to the normal shading path.
-fn decode_encoded_normals(
+fn fan_normals(
     m: &BlendMesh,
     face_normals: &[[f32; 3]],
-    pairs: &[[i16; 2]],
+    pairs: Option<&[[i16; 2]]>,
 ) -> Result<Vec<[f32; 3]>> {
     let count = m.corner_verts.len();
-    if m.corner_edges.len() != count || pairs.len() != count {
+    // An evaluated cage may carry no edge domain. Plain fans only need to
+    // know which corners share an edge, so number the vertex pairs.
+    let numbered;
+    let (corner_edges, edges): (&[i32], usize) = if m.corner_edges.len() == count {
+        (&m.corner_edges, m.edges.len())
+    } else if m.corner_edges.is_empty() && pairs.is_none() && !m.sharp_edge.contains(&true) {
+        let mut ids = HashMap::new();
+        let mut list = Vec::with_capacity(count);
+        for pair in m.face_offsets.windows(2) {
+            let (start, end) = (pair[0] as usize, pair[1] as usize);
+            for c in start..end {
+                let (a, b) = (
+                    m.corner_verts[c],
+                    m.corner_verts[if c + 1 == end { start } else { c + 1 }],
+                );
+                let next = ids.len() as i32;
+                list.push(*ids.entry((a.min(b), a.max(b))).or_insert(next));
+            }
+        }
+        numbered = list;
+        (&numbered, ids.len())
+    } else {
+        bail!("missing custom normal topology");
+    };
+    if pairs.is_some_and(|p| p.len() != count) {
         bail!("missing custom normal topology");
     }
     let mut owner = vec![0u32; count];
-    let mut sides = vec![[CUSTOM_NORMAL_NONE; 2]; m.edges.len()];
+    let mut sides = vec![[CUSTOM_NORMAL_NONE; 2]; edges];
     for (f, pair) in m.face_offsets.windows(2).enumerate() {
         let start = pair[0] as usize;
         let end = pair[1] as usize;
         owner[start..end].fill(f as u32);
-        for c in start..end {
-            let edge = m.corner_edges[c] as usize;
+        for (c, &edge) in corner_edges.iter().enumerate().take(end).skip(start) {
+            let edge = edge as usize;
             let side = sides
                 .get_mut(edge)
                 .ok_or_else(|| anyhow!("invalid custom normal edge"))?;
@@ -329,8 +277,10 @@ fn decode_encoded_normals(
                 for k in 0..3 {
                     n[k] += normal[k] * angle;
                 }
-                for (s, q) in sum.iter_mut().zip(pairs[c]) {
-                    *s += i64::from(q);
+                if let Some(pairs) = pairs {
+                    for (s, q) in sum.iter_mut().zip(pairs[c]) {
+                        *s += i64::from(q);
+                    }
                 }
                 let other = std::mem::replace(&mut link[c], CUSTOM_NORMAL_SHARP);
                 if other == CUSTOM_NORMAL_NONE || other as usize == start {
@@ -346,6 +296,12 @@ fn decode_encoded_normals(
             } else {
                 normalize(n)
             };
+            if sum == [0, 0] {
+                for &i in &fan {
+                    result[i] = n;
+                }
+                continue;
+            }
             let first = direction(next(start));
             let last = direction(prev(c));
             let mut alpha = fan
@@ -510,7 +466,7 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
             }
             CustomNormals::Encoded(MeshDomain::Corner, pairs) => {
                 if pairs.iter().any(|p| *p != [0, 0]) {
-                    resolved_corner = decode_encoded_normals(m, &face_normals, pairs)?;
+                    resolved_corner = fan_normals(m, &face_normals, Some(pairs))?;
                     custom_corner = Some(resolved_corner.as_slice());
                 }
             }
@@ -524,10 +480,10 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     let fans = if custom_point.is_none()
         && custom_corner.is_none()
         && custom_face.is_none()
-        && m.sharp_edge.iter().any(|&sharp| sharp)
+        && (m.sharp_edge.contains(&true) || any_flat)
         && any_smooth
     {
-        Some(split_normals(m, &face_normals)?)
+        Some(fan_normals(m, &face_normals, None)?)
     } else {
         None
     };

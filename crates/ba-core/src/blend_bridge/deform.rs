@@ -5,6 +5,8 @@
 //! Unsupported options return `None` so the caller can fall back to the stack
 //! instead of applying a partial or silently different modifier.
 
+use std::collections::VecDeque;
+
 use ba_blend::{
     Blend, Value,
     mesh::{ColorAttribute, CustomNormals, Float2Attribute, Mesh, MeshDomain},
@@ -41,10 +43,10 @@ pub(super) fn apply(file: &Blend<'_>, modifier: u64, mesh: &Mesh) -> Option<Mesh
 }
 
 #[derive(Clone, Copy, Debug)]
-struct EdgeSplit {
-    from_angle: bool,
-    from_flag: bool,
-    split_angle: f32,
+pub(super) struct EdgeSplit {
+    pub(super) from_angle: bool,
+    pub(super) from_flag: bool,
+    pub(super) split_angle: f32,
 }
 
 fn decode_edge_split(v: Value<'_>) -> Option<EdgeSplit> {
@@ -104,35 +106,15 @@ fn decode_simple_deform(v: Value<'_>) -> Option<SimpleDeform> {
     })
 }
 
-struct DisjointSet {
-    parent: Vec<usize>,
+fn fan_root(parent: &mut [usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        parent[index] = parent[parent[index]];
+        index = parent[index];
+    }
+    index
 }
 
-impl DisjointSet {
-    fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
-        }
-    }
-
-    fn find(&mut self, mut index: usize) -> usize {
-        while self.parent[index] != index {
-            self.parent[index] = self.parent[self.parent[index]];
-            index = self.parent[index];
-        }
-        index
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let a = self.find(a);
-        let b = self.find(b);
-        if a != b {
-            self.parent[b] = a;
-        }
-    }
-}
-
-fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
+pub(super) fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
     if !settings.from_angle && !settings.from_flag {
         return Some(mesh.clone());
     }
@@ -221,10 +203,10 @@ fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
     let mut vertex_touched = vec![false; vertex_count];
     for edge in 0..edge_count {
         let loops = &edge_loops[edge];
-        if loops.len() < 2 {
+        if loops.is_empty() {
             continue;
         }
-        let angle = if do_split_angle {
+        let angle = if do_split_angle && loops.len() >= 2 {
             if loops.len() >= 3 || do_split_all {
                 true
             } else {
@@ -249,145 +231,285 @@ fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
         return Some(mesh.clone());
     }
 
-    let mut sets = DisjointSet::new(corner_count);
-    for edge in 0..edge_count {
-        let loops = &edge_loops[edge];
-        if tagged[edge] || loops.len() < 2 {
-            continue;
+    // BM_mesh_edgesplit with tag_only, literally. Tagged edges are visited
+    // in mesh order, v1 before v2. A visit first moves all but one loop of
+    // every tagged edge at the vertex onto new edges. It then walks the
+    // vertex's disk cycle: the fan found from the first remaining edge
+    // leaves on a new vertex, and the last fan keeps the original. Loops
+    // that still share both end points afterwards are spliced back.
+    let mut prev_corner = vec![0usize; corner_count];
+    for (corner, &next) in next_corner.iter().enumerate() {
+        prev_corner[next] = corner;
+    }
+    let mut edge_start = vec![0usize; vertex_count + 1];
+    let mut corner_start = vec![0usize; vertex_count + 1];
+    for edge in &mesh.edges {
+        edge_start[edge[0] as usize + 1] += 1;
+        if edge[0] != edge[1] {
+            edge_start[edge[1] as usize + 1] += 1;
         }
-        let first = loops[0];
-        let a = mesh.corner_verts[first] as usize;
-        let b = mesh.corner_verts[next_corner[first]] as usize;
-        if a == b {
-            continue;
-        }
-        let mut at_a = None;
-        let mut at_b = None;
-        for &corner in loops {
-            let other = next_corner[corner];
-            let start = mesh.corner_verts[corner] as usize;
-            let end = mesh.corner_verts[other] as usize;
-            let corner_a = if start == a {
-                Some(corner)
-            } else if end == a {
-                Some(other)
-            } else {
-                None
-            };
-            let corner_b = if start == b {
-                Some(corner)
-            } else if end == b {
-                Some(other)
-            } else {
-                None
-            };
-            if let Some(corner_a) = corner_a {
-                if let Some(first) = at_a {
-                    sets.union(first, corner_a);
-                } else {
-                    at_a = Some(corner_a);
-                }
-            }
-            if let Some(corner_b) = corner_b {
-                if let Some(first) = at_b {
-                    sets.union(first, corner_b);
-                } else {
-                    at_b = Some(corner_b);
-                }
+    }
+    for &vertex in &mesh.corner_verts {
+        corner_start[vertex as usize + 1] += 1;
+    }
+    for vertex in 0..vertex_count {
+        edge_start[vertex + 1] += edge_start[vertex];
+        corner_start[vertex + 1] += corner_start[vertex];
+    }
+    // A disk cycle lists the original edges in mesh order, then the new
+    // edges in creation order.
+    let mut incident = vec![0usize; edge_start[vertex_count]];
+    let mut around = vec![0usize; corner_count];
+    let mut fill = edge_start.clone();
+    for (index, edge) in mesh.edges.iter().enumerate() {
+        for (side, &vertex) in edge.iter().enumerate() {
+            if side == 0 || edge[0] != edge[1] {
+                incident[fill[vertex as usize]] = index;
+                fill[vertex as usize] += 1;
             }
         }
     }
-    let mut first_untouched = vec![None; vertex_count];
-    for (corner, &v) in mesh.corner_verts.iter().enumerate() {
-        let vertex = v as usize;
-        if vertex_touched[vertex] {
-            continue;
-        }
-        if let Some(first) = first_untouched[vertex] {
-            sets.union(first, corner);
-        } else {
-            first_untouched[vertex] = Some(corner);
-        }
+    let mut fill = corner_start.clone();
+    for (corner, &vertex) in mesh.corner_verts.iter().enumerate() {
+        around[fill[vertex as usize]] = corner;
+        fill[vertex as usize] += 1;
     }
-
+    // The radial cycle of an edge, ending at its first loop pointer. A
+    // holder below edge_count is an original edge, otherwise a new one.
+    let mut radial: Vec<VecDeque<usize>> = edge_loops.into_iter().map(VecDeque::from).collect();
+    let mut holder: Vec<usize> = mesh.corner_edges.iter().map(|&e| e as usize).collect();
+    let mut created: Vec<(usize, VecDeque<usize>, usize)> = Vec::new();
+    // Blender's edge pool hands out the slot it freed last.
+    let mut slots: Vec<Option<usize>> = Vec::new();
+    let mut free: Vec<usize> = Vec::new();
+    let mut wire_ends = mesh.edges.clone();
+    let mut new_corner_verts = mesh.corner_verts.clone();
     let mut vertices_orig: Vec<usize> = (0..vertex_count).collect();
-    let mut vertex_used = vec![false; vertex_count];
-    let mut root_owner = vec![usize::MAX; corner_count];
-    let mut new_corner_verts = vec![0i32; corner_count];
-    for (corner, dest) in new_corner_verts.iter_mut().enumerate() {
-        let vertex = mesh.corner_verts[corner] as usize;
-        let root = sets.find(corner);
-        if root_owner[root] == usize::MAX {
-            let id = if !vertex_used[vertex] {
-                vertex_used[vertex] = true;
-                vertex
-            } else {
-                if vertices_orig.len() >= MAX_ELEMENTS || vertices_orig.len() >= i32::MAX as usize {
-                    return None;
-                }
-                let id = vertices_orig.len();
-                vertices_orig.push(vertex);
-                id
-            };
-            root_owner[root] = id;
-        }
-        *dest = root_owner[root] as i32;
-    }
-
-    let mut new_edges: Vec<[i32; 2]> = Vec::new();
-    let mut edge_source: Vec<usize> = Vec::new();
-    let mut new_sharp = Vec::new();
-    let mut new_corner_edges = vec![0i32; corner_count];
-    for (edge, loops) in edge_loops.iter().enumerate() {
-        let sharp = mesh.sharp_edge.get(edge).copied().unwrap_or(false);
-        if loops.is_empty() {
-            let points = *mesh.edges.get(edge)?;
-            if new_edges.len() >= MAX_ELEMENTS || new_edges.len() >= i32::MAX as usize {
-                return None;
-            }
-            new_edges.push(points);
-            edge_source.push(edge);
-            new_sharp.push(sharp);
-        } else if tagged[edge] && loops.len() >= 2 {
-            // An alternate path through the fan can leave both endpoints
-            // connected. Splice loops with identical endpoints back together.
-            let mut pairs = std::collections::HashMap::new();
-            for &corner in loops {
-                let a = new_corner_verts[corner];
-                let b = new_corner_verts[next_corner[corner]];
-                if a == b || new_edges.len() >= MAX_ELEMENTS || new_edges.len() >= i32::MAX as usize
-                {
-                    return None;
-                }
-                let pair = (a.min(b), a.max(b));
-                if let Some(&index) = pairs.get(&pair) {
-                    new_corner_edges[corner] = index;
-                    continue;
-                }
-                let index = new_edges.len() as i32;
-                pairs.insert(pair, index);
-                new_edges.push([a, b]);
-                edge_source.push(edge);
-                new_sharp.push(sharp);
-                new_corner_edges[corner] = index;
-            }
+    let mut groups: Vec<(usize, usize, usize)> = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    // New edges that came to carry more than one loop, filed under both
+    // end points of their source edge.
+    let mut shared: Vec<Vec<usize>> = vec![Vec::new(); vertex_count];
+    let mut buckets: Vec<Vec<usize>> = Vec::new();
+    let mut pairs = std::collections::HashMap::new();
+    // The end points of an edge, starting with its copy of `vertex`.
+    let ends = |loops: &VecDeque<usize>, vertex: usize, verts: &[i32]| {
+        let &corner = loops.front()?;
+        let next = next_corner[corner];
+        Some(if mesh.corner_verts[corner] as usize == vertex {
+            [verts[corner], verts[next]]
         } else {
-            let corner = loops[0];
-            let a = new_corner_verts[corner];
-            let b = new_corner_verts[next_corner[corner]];
-            if a == b || new_edges.len() >= MAX_ELEMENTS || new_edges.len() >= i32::MAX as usize {
-                return None;
+            [verts[next], verts[corner]]
+        })
+    };
+    for (index, edge) in mesh.edges.iter().enumerate() {
+        if !tagged[index] {
+            continue;
+        }
+        for vertex in edge.map(|v| v as usize) {
+            if !std::mem::take(&mut vertex_touched[vertex]) {
+                continue;
             }
-            let index = new_edges.len() as i32;
-            new_edges.push([a, b]);
-            edge_source.push(edge);
-            new_sharp.push(sharp);
-            for &corner in loops {
-                new_corner_edges[corner] = index;
+            let edges_here = &incident[edge_start[vertex]..edge_start[vertex + 1]];
+            let corners_here = &around[corner_start[vertex]..corner_start[vertex + 1]];
+            // A new edge copies the tag of its source and sits later in
+            // the disk cycle. It needs separating again when an earlier
+            // visit spliced several loops onto it.
+            let mut candidates: Vec<usize> =
+                edges_here.iter().copied().filter(|&e| tagged[e]).collect();
+            let mut again = std::mem::take(&mut shared[vertex]);
+            again.retain(|&id| created[id].1.len() >= 2);
+            again.sort_unstable();
+            again.dedup();
+            candidates.extend(again.into_iter().map(|id| edge_count + id));
+            let mut lists: Vec<Vec<usize>> = Vec::new();
+            for other in candidates {
+                let source = if other < edge_count {
+                    other
+                } else {
+                    created[other - edge_count].0
+                };
+                let mut list = vec![other];
+                loop {
+                    let ring = if other < edge_count {
+                        &mut radial[other]
+                    } else {
+                        &mut created[other - edge_count].1
+                    };
+                    if ring.len() < 2 {
+                        break;
+                    }
+                    let moved = ring.pop_back()?;
+                    ring.rotate_left(1);
+                    let id = created.len();
+                    if edge_count + id >= MAX_ELEMENTS {
+                        return None;
+                    }
+                    holder[moved] = edge_count + id;
+                    let slot = free.pop().unwrap_or_else(|| {
+                        slots.push(None);
+                        slots.len() - 1
+                    });
+                    slots[slot] = Some(id);
+                    created.push((source, VecDeque::from([moved]), slot));
+                    list.push(edge_count + id);
+                }
+                if list.len() > 1 {
+                    // Blender prepends each new edge behind the first.
+                    list[1..].reverse();
+                    lists.push(list);
+                }
+            }
+            // Fans are the corners joined through a shared edge. Each is
+            // found from its first edge in the disk cycle.
+            let mut parent: Vec<usize> = (0..corners_here.len()).collect();
+            // Clearing a map costs its capacity, so one large fan must not
+            // tax every later vertex.
+            if seen.capacity() > 4 * corners_here.len().max(16) {
+                seen = std::collections::HashMap::new();
+            } else {
+                seen.clear();
+            }
+            for (i, &corner) in corners_here.iter().enumerate() {
+                for edge in [holder[corner], holder[prev_corner[corner]]] {
+                    if let Some(&j) = seen.get(&edge) {
+                        let (a, b) = (fan_root(&mut parent, i), fan_root(&mut parent, j));
+                        parent[a.max(b)] = a.min(b);
+                    } else {
+                        seen.insert(edge, i);
+                    }
+                }
+            }
+            groups.clear();
+            let mut group_of = vec![usize::MAX; corners_here.len()];
+            for (i, &corner) in corners_here.iter().enumerate() {
+                let root = fan_root(&mut parent, i);
+                let key = holder[corner].min(holder[prev_corner[corner]]);
+                if group_of[root] == usize::MAX {
+                    group_of[root] = groups.len();
+                    groups.push((key, root, usize::MAX));
+                } else {
+                    let group = &mut groups[group_of[root]];
+                    group.0 = group.0.min(key);
+                }
+            }
+            // An edge without faces is a fan of its own.
+            for &other in edges_here {
+                if radial[other].is_empty() {
+                    groups.push((other, usize::MAX, other));
+                }
+            }
+            groups.sort_unstable();
+            let mut copy = vec![-1; corners_here.len()];
+            for &(_, root, wire) in groups.iter().take(groups.len().saturating_sub(1)) {
+                let id = vertices_orig.len();
+                if id >= MAX_ELEMENTS || id >= i32::MAX as usize {
+                    return None;
+                }
+                vertices_orig.push(vertex);
+                if wire == usize::MAX {
+                    copy[root] = id as i32;
+                } else {
+                    let end = wire_ends[wire]
+                        .iter_mut()
+                        .find(|v| **v as usize == vertex)?;
+                    *end = id as i32;
+                }
+            }
+            for (i, &corner) in corners_here.iter().enumerate() {
+                let id = copy[fan_root(&mut parent, i)];
+                if id >= 0 {
+                    new_corner_verts[corner] = id;
+                }
+            }
+            // Blender prepends each list, so the last edge is cleaned first.
+            // Edges with the same end points join the first of them, one
+            // set of end points after another in the order first met.
+            for list in lists.into_iter().rev() {
+                if pairs.capacity() > 4 * list.len().max(16) {
+                    pairs = std::collections::HashMap::new();
+                } else {
+                    pairs.clear();
+                }
+                let mut used = 0;
+                for &edge in &list {
+                    let loops = if edge < edge_count {
+                        &radial[edge]
+                    } else {
+                        &created[edge - edge_count].1
+                    };
+                    let key = ends(loops, vertex, &new_corner_verts)?;
+                    let at = *pairs.entry(key).or_insert(used);
+                    if at == used {
+                        if buckets.len() == used {
+                            buckets.push(Vec::new());
+                        }
+                        buckets[used].clear();
+                        used += 1;
+                    }
+                    buckets[at].push(edge);
+                }
+                for bucket in &buckets[..used] {
+                    let target = bucket[0];
+                    for &edge in &bucket[1..] {
+                        let source = edge - edge_count;
+                        let loops = std::mem::take(&mut created[source].1);
+                        slots[created[source].2] = None;
+                        free.push(created[source].2);
+                        for &corner in &loops {
+                            holder[corner] = target;
+                        }
+                        if target < edge_count {
+                            radial[target].extend(loops);
+                        } else {
+                            created[target - edge_count].1.extend(loops);
+                            for end in mesh.edges[created[target - edge_count].0] {
+                                shared[end as usize].push(target - edge_count);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
+    let total = edge_count + created.len();
+    let mut new_edges: Vec<[i32; 2]> = Vec::with_capacity(total);
+    let mut edge_source: Vec<usize> = Vec::with_capacity(total);
+    let mut new_sharp = Vec::with_capacity(total);
+    let mut edge_index = vec![0usize; created.len()];
+    let original = radial
+        .iter()
+        .enumerate()
+        .map(|(source, loops)| (source, loops, None));
+    let split = slots
+        .iter()
+        .flatten()
+        .map(|&id| (created[id].0, &created[id].1, Some(id)));
+    for (source, loops, id) in original.chain(split) {
+        let stored = mesh.edges[source][0] as usize;
+        let points = match ends(loops, stored, &new_corner_verts) {
+            Some(points) if points[0] != points[1] => points,
+            None if id.is_none() => wire_ends[source],
+            _ => return None,
+        };
+        if let Some(id) = id {
+            edge_index[id] = new_edges.len();
+        }
+        new_edges.push(points);
+        edge_source.push(source);
+        new_sharp.push(mesh.sharp_edge.get(source).copied().unwrap_or(false));
+    }
+    let new_corner_edges: Vec<i32> = holder
+        .iter()
+        .map(|&edge| {
+            if edge < edge_count {
+                edge as i32
+            } else {
+                edge_index[edge - edge_count] as i32
+            }
+        })
+        .collect();
     let positions: Vec<_> = vertices_orig
         .iter()
         .map(|&vertex| mesh.positions[vertex])
@@ -936,20 +1058,46 @@ mod tests {
         assert_eq!(result.face_offsets, mesh.face_offsets);
         assert_eq!(result.corner_verts.len(), mesh.corner_verts.len());
         assert_eq!(result.edges.len(), 8);
-        let first = result.face_verts(0).unwrap().to_vec();
-        let second = result.face_verts(1).unwrap().to_vec();
-        assert_ne!(first[1], second[0]);
-        assert_ne!(first[2], second[1]);
-        assert_eq!(first[1], 1);
-        assert_eq!(first[2], 2);
-        assert_eq!(result.positions[second[0] as usize], mesh.positions[1]);
-        assert_eq!(result.positions[second[1] as usize], mesh.positions[2]);
+        // Blender leaves the last fan it finds on the original vertex.
+        assert_eq!(result.face_verts(0).unwrap(), [0, 6, 7, 3]);
+        assert_eq!(result.face_verts(1).unwrap(), [1, 2, 4, 5]);
+        assert_eq!(result.edges[1], [6, 7]);
+        assert_eq!(result.edges[7], [1, 2]);
+        assert_eq!(result.positions[6..], mesh.positions[1..3]);
         assert_eq!(result.uvs.as_ref(), mesh.uvs.as_ref());
         assert_eq!(result.weights.len(), 8);
-        assert_eq!(result.weights[second[0] as usize], mesh.weights[1]);
-        assert_eq!(result.weights[second[1] as usize], mesh.weights[2]);
+        assert_eq!(result.weights[6..], mesh.weights[1..3]);
         assert!(result.sharp_edge.iter().all(|&sharp| !sharp));
         assert_eq!(result.normals.len(), 8);
+    }
+
+    #[test]
+    fn edge_split_rejoins_a_large_stack_of_faces_on_one_edge() {
+        // Every triangle stays in one fan through the two smooth edges, so
+        // all loops return to the sharp edge. The walk is linear in them.
+        let faces = 200_000;
+        let mesh = Mesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            edges: vec![[0, 1], [1, 2], [2, 0]],
+            corner_verts: [0, 1, 2].repeat(faces),
+            corner_edges: [0, 1, 2].repeat(faces),
+            face_offsets: (0..=faces as i32).map(|face| 3 * face).collect(),
+            sharp_edge: vec![true, false, false],
+            ..Mesh::default()
+        };
+        let result = split_edges(
+            &EdgeSplit {
+                from_angle: false,
+                from_flag: true,
+                split_angle: 0.,
+            },
+            &mesh,
+        )
+        .unwrap();
+        assert_eq!(result.positions, mesh.positions);
+        assert_eq!(result.edges, mesh.edges);
+        assert_eq!(result.corner_verts, mesh.corner_verts);
+        assert_eq!(result.corner_edges, mesh.corner_edges);
     }
 
     #[test]

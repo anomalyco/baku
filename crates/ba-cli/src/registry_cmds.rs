@@ -42,6 +42,7 @@ Quick start: native studio (no Blender installation needed)
   echo 'ba.mesh.cube({{name:"Box", size:2}});' | ba script -
   ba lint
   ba export.glb --path box.glb
+  Model with ba.shape: ba guide shape
   Native rendering and baking require ba-cycles-worker.
 
 Capabilities
@@ -131,12 +132,11 @@ fn topics() -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 fn topic(name: &str) -> Result<String, CliError> {
-    if name.eq_ignore_ascii_case("CLI") {
-        let guide = ba_spec::guide::guide();
-        let (_, body) = guide
-            .split_once("\nCLI\n")
-            .expect("guide has a CLI section");
-        return Ok(format!("CLI\n{body}"));
+    let local = ["CLI", "shape"];
+    if let Some(k) = local.iter().find(|k| k.eq_ignore_ascii_case(name)) {
+        let guide = ba_spec::guide::guide().replace("\r\n", "\n");
+        let pos = guide.find(&format!("\n{k}\n")).expect("CLI guide section");
+        return Ok(guide[pos + 1..].to_owned());
     }
     // The loop covers stills, contact sheets and sequences.
     let key = if name.eq_ignore_ascii_case("Renders") {
@@ -149,7 +149,8 @@ fn topic(name: &str) -> Result<String, CliError> {
     }
     let names = topics()
         .map(|(title, _)| title)
-        .chain(["CLI", "Renders"])
+        .chain(local)
+        .chain(["Renders"])
         .collect::<Vec<_>>();
     Err(
         CliError::unknown_command(format!("Unknown topic or command '{name}'")).with_hint(format!(

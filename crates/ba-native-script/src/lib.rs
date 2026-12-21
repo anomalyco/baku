@@ -18,6 +18,8 @@ mod primitives;
 mod ramp;
 mod settings;
 mod shader;
+mod shape;
+mod shape_blend;
 mod snapshot;
 mod studio;
 mod text;
