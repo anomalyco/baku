@@ -631,6 +631,10 @@ const ba=group("ba",{
             if(opts[k]!=null){state.scene.render[key]=opts[k];changed();}
         return result;
     }}),
+    cloth:group("ba.cloth",{solve:(p={})=>__shapeApi.cloth(p.object??p.target??p.cloth??p,p),presets:()=>__call("shape",{kind:"cloth_presets"})}),
+    fluid:group("ba.fluid",{solve:(p={})=>__shapeApi.fluid(p),presets:()=>__call("shape",{kind:"fluid_presets"})}),
+    rigid:group("ba.rigid",{solve:(p={})=>__shapeApi.rigid(p.bodies??[],p)}),
+    asset:group("ba.asset",{import:(p={})=>__shapeApi.import(typeof p==="string"?p:p.path,typeof p==="object"?p:{})}),
     export:group("ba.export",{glb:p=>{shapeFinish();return call("export.glb",p);}})
 });
 __facets.set(ba.mesh,{shape:ba.shape,mat:ba.mat,studio:ba.studio});

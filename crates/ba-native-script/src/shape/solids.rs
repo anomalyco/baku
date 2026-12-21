@@ -549,18 +549,63 @@ pub(super) fn build(kind: &str, a: &[Value], o: &Value) -> Result<Geometry> {
     let n = count(&o["segs"], 48, 3, usize::MAX, "segs")?;
     let rings = count(&o["rings"], 24, 3, usize::MAX, "rings")?;
     match kind {
-        "box" | "plane" => {
+        "box" => {
             let sx = positive(&a[0], "width")?;
             let sy = a.get(1).map(|v| positive(v, "depth")).transpose()?.unwrap_or(sx);
             let sz = a.get(2).map(|v| positive(v, "height")).transpose()?.unwrap_or(sy);
-            let cmd = if kind == "box" { "mesh.primitive_cube_add" } else { "mesh.primitive_plane_add" };
-            let (_, mut g) = crate::commands::primitive(cmd, &json!({"size": 1.}))?;
+            let (_, mut g) = crate::commands::primitive("mesh.primitive_cube_add", &json!({"size": 1.}))?;
             for [x, y, z] in &mut g.positions {
                 *x *= sx;
                 *y *= sy;
                 *z *= sz;
             }
             Ok(g)
+        }
+        "plane" => {
+            let sx = positive(&a[0], "width")?;
+            let sy = a.get(1).map(|v| positive(v, "depth")).transpose()?.unwrap_or(sx);
+            let nx = if !o["nx"].is_null() {
+                count(&o["nx"], 1, 1, usize::MAX, "nx")?
+            } else {
+                count(&o["segs"], 1, 1, usize::MAX, "segs")?
+            };
+            let ny = if !o["ny"].is_null() {
+                count(&o["ny"], 1, 1, usize::MAX, "ny")?
+            } else {
+                count(&o["segs"], 1, 1, usize::MAX, "segs")?
+            };
+            if nx == 1 && ny == 1 {
+                let (_, mut g) = crate::commands::primitive("mesh.primitive_plane_add", &json!({"size": 1.}))?;
+                for [x, y, _] in &mut g.positions {
+                    *x *= sx;
+                    *y *= sy;
+                }
+                return Ok(g);
+            }
+            let vx = nx.checked_add(1).context("plane nx overflow")?;
+            let vy = ny.checked_add(1).context("plane ny overflow")?;
+            let total_v = vx.checked_mul(vy).context("plane vertex count overflow")?;
+            ensure!(u32::try_from(total_v).is_ok(), "plane exceeds u32 vertex index space");
+            let mut positions = Vec::with_capacity(total_v);
+            for iy in 0..vy {
+                let y = -0.5 * sy + (iy as f32 / ny as f32) * sy;
+                for ix in 0..vx {
+                    let x = -0.5 * sx + (ix as f32 / nx as f32) * sx;
+                    positions.push([x, y, 0.0]);
+                }
+            }
+            let mut indices = Vec::with_capacity(nx * ny * 2);
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let i0 = (iy * vx + ix) as u32;
+                    let i1 = i0 + 1;
+                    let i2 = ((iy + 1) * vx + ix) as u32;
+                    let i3 = i2 + 1;
+                    indices.push([i0, i1, i3]);
+                    indices.push([i0, i3, i2]);
+                }
+            }
+            Ok(Geometry { positions, indices })
         }
         "rbox" => {
             let sx = positive(&a[0], "width")?;

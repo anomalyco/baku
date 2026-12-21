@@ -8,9 +8,13 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 ba-blend = { path = "../ba-blend" }
+ba-cloth-gpu = { path = "../ba-cloth-gpu" }
 ba-core = { path = "../ba-core", default-features = false }
+ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
+ba-rigid-gpu = { path = "../ba-rigid-gpu" }
 ba-scene-graph = { path = "../ba-scene-graph" }
+base64.workspace = true
 glam = "0.30"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 # Psychoscript's own parser; use its module record before executing imports.

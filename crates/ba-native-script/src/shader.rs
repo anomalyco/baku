@@ -32,6 +32,7 @@ enum ShaderKind {
     TexCoord,
     Mapping,
     TexImage,
+    TexSky,
     TexNoise,
     TexVoronoi,
     TexWave,
@@ -105,6 +106,7 @@ fn kind_of(node_type: &str) -> ShaderKind {
         "TexCoord" => ShaderKind::TexCoord,
         "Mapping" => ShaderKind::Mapping,
         "TexImage" => ShaderKind::TexImage,
+        "TexSky" => ShaderKind::TexSky,
         "TexNoise" => ShaderKind::TexNoise,
         "TexVoronoi" => ShaderKind::TexVoronoi,
         "TexWave" => ShaderKind::TexWave,
@@ -138,6 +140,7 @@ fn is_representable(kind: ShaderKind) -> bool {
             | ShaderKind::Glass
             | ShaderKind::Background
             | ShaderKind::TexImage
+            | ShaderKind::TexSky
             | ShaderKind::TexNoise
             | ShaderKind::ValToRGB
             | ShaderKind::Bump
@@ -161,6 +164,10 @@ fn output_socket(kind: ShaderKind, out_name: &str) -> Option<(&'static str, Kind
         },
         ShaderKind::Background => match out_name {
             "Background" => Some(("background", Kind::Closure)),
+            _ => None,
+        },
+        ShaderKind::TexSky => match out_name {
+            "Color" => Some(("color", Kind::Color)),
             _ => None,
         },
         ShaderKind::TexImage => match out_name {
@@ -454,6 +461,55 @@ impl<'a> Compiler<'a> {
             ShaderKind::Glass => self.lower_glass(dst, node),
             ShaderKind::Background => self.lower_background(dst, node),
             ShaderKind::TexImage => self.lower_image(dst, node),
+            ShaderKind::TexSky => {
+                let model: u32 = match node.prop("sky_type").and_then(Json::as_str).unwrap_or("NISHITA") {
+                    "PREETHAM" => 0,
+                    "HOSEK_WILKIE" => 1,
+                    "MULTIPLE_SCATTERING" => 3,
+                    _ => 2,
+                };
+                let sun_disc = node.prop("sun_disc").and_then(Json::as_bool).unwrap_or(true);
+                let f = |k: &str, def: f32| node.prop(k).and_then(Json::as_f64).map_or(def, |x| x as f32);
+                let elev = f("sun_elevation", 0.261_799);
+                let rot = f("sun_rotation", 0.0);
+                let dir = node.prop("sun_direction").and_then(Json::as_array).filter(|a| a.len() == 3).map(|a| {
+                    [
+                        a[0].as_f64().unwrap_or(0.0) as f32,
+                        a[1].as_f64().unwrap_or(0.0) as f32,
+                        a[2].as_f64().unwrap_or(1.0) as f32,
+                    ]
+                }).unwrap_or_else(|| [rot.sin() * elev.cos(), -rot.cos() * elev.cos(), elev.sin()]);
+                let dust = node.prop("dust_density").or_else(|| node.prop("aerosol_density")).and_then(Json::as_f64).map_or(1.0f32, |x| x as f32);
+                let vals = [
+                    dir[0], dir[1], dir[2],
+                    f("turbidity", 2.2).clamp(1.0, 10.0),
+                    f("ground_albedo", 0.3).clamp(0.0, 1.0),
+                    f("sun_size", 0.009_512).clamp(0.0, std::f32::consts::TAU),
+                    f("sun_intensity", 1.0).clamp(0.0, 1e8),
+                    elev.clamp(-1e6, 1e6),
+                    rot.clamp(-1e6, 1e6),
+                    f("altitude", 0.0).clamp(0.0, 1e5),
+                    f("air_density", 1.0).clamp(0.0, 1000.0),
+                    dust.clamp(0.0, 1000.0),
+                    f("ozone_density", 1.0).clamp(0.0, 1000.0),
+                ];
+                let mut bytes = b"BASKY001".to_vec();
+                bytes.extend_from_slice(&model.to_le_bytes());
+                bytes.extend_from_slice(&u32::from(sun_disc).to_le_bytes());
+                for v in vals {
+                    bytes.extend_from_slice(&if v == 0.0 || !v.is_finite() { 0.0f32 } else { v }.to_le_bytes());
+                }
+                let h = bsg::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+                self.scene.assets.0.entry(h[..16].try_into().unwrap()).or_insert(bytes);
+                let mut params = Params::new();
+                params.insert("filename", Value::Asset(h));
+                params.insert("colorspace", Value::Enum("Linear".to_owned()));
+                params.insert("alpha_type", Value::Enum("auto".to_owned()));
+                if let Some(v) = self.bind_vector_opt(node, &["Vector"], "Sky Vector")? {
+                    self.put_binding(dst, "vector", v, &mut params);
+                }
+                Ok(("environment_texture", params))
+            }
             ShaderKind::TexNoise => self.lower_noise(dst, node),
             ShaderKind::ValToRGB => self.lower_ramp(dst, node),
             ShaderKind::Bump => self.lower_bump(dst, node),

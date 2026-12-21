@@ -17,6 +17,7 @@ use std::{
 
 struct Opts {
     script: String,
+    inputs: Vec<PathBuf>,
     root: Option<PathBuf>,
     params: Map<String, Value>,
     render: Option<PathBuf>,
@@ -49,6 +50,7 @@ fn parse_size(s: &str) -> Result<(u32, u32)> {
 fn parse_opts(args: &[String]) -> Result<Opts> {
     let mut opts = Opts {
         script: String::new(),
+        inputs: Vec::new(),
         root: None,
         params: Map::new(),
         render: None,
@@ -77,6 +79,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
         };
         match a {
             "-h" | "--help" => bail!("{}", crate::shape_guide::lookup("cli").unwrap_or_default()),
+            "--in" | "--open" => opts.inputs.push(PathBuf::from(next(&mut i, a)?)),
             "--root" => opts.root = Some(PathBuf::from(next(&mut i, "--root")?)),
             "--set" => {
                 let kv = next(&mut i, "--set")?;
@@ -126,8 +129,8 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
         i += 1;
     }
     ensure!(
-        !opts.script.is_empty(),
-        "error[BA404]: missing script path (or `-` for stdin)\n  fix:  ba run scene.js --render hero.png"
+        !opts.script.is_empty() || !opts.inputs.is_empty(),
+        "error[BA404]: missing script path (or `-` for stdin / `--in file.blend`)\n  fix:  ba run scene.js --render hero.png"
     );
     Ok(opts)
 }
@@ -143,7 +146,7 @@ fn view_angles(preset: &str) -> Result<(usize, Vec<ViewSpec>)> {
     }
 }
 
-fn compose_sheet(tiles: &[PathBuf], cols: usize, out: &Path) -> Result<(u32, u32)> {
+pub(crate) fn compose_sheet(tiles: &[PathBuf], cols: usize, out: &Path) -> Result<(u32, u32)> {
     let first = image::open(&tiles[0])?.to_rgba8();
     let (tw, th) = first.dimensions();
     let rows = tiles.len().div_ceil(cols);
@@ -162,6 +165,111 @@ fn compose_sheet(tiles: &[PathBuf], cols: usize, out: &Path) -> Result<(u32, u32
     }
     canvas.save(out)?;
     Ok((cw, ch))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_custom_sheet(
+    dir: &Path,
+    root: &Path,
+    scripts: &[String],
+    cols: usize,
+    out_path: &Path,
+    tile_size: (u32, u32),
+    spp: u32,
+    device: &str,
+    denoise: bool,
+) -> Result<Value> {
+    ensure!(!scripts.is_empty(), "error[BA301]: contact sheet requires at least one tile");
+    struct StopTile(PathBuf);
+    impl Drop for StopTile {
+        fn drop(&mut self) { native::run_stop(&self.0); }
+    }
+    let tile_tmp = tempfile::Builder::new().prefix("baku-sheet-").tempdir()?;
+    let view_dir = tile_tmp.path().join("session");
+    fs::create_dir_all(&view_dir)?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_file() && name != "renderer.json" && name != "writer.lock" && name != "routing.lock" {
+            fs::copy(entry.path(), view_dir.join(name))?;
+        }
+    }
+    let _view_stop = StopTile(view_dir.clone());
+    let (tw, th) = tile_size;
+    let mut tile_paths = Vec::with_capacity(scripts.len());
+    for (idx, code) in scripts.iter().enumerate() {
+        native::run_script(&view_dir, &json!({ "code": format!("ba.shape._setRes({tw},{th});{code}"), "root": root }))?;
+        let tp = tile_tmp.path().join(format!("tile_{idx}.png"));
+        native::run_render(&view_dir, "render.frame", &json!({ "path": tp, "width": tw, "height": th, "samples": spp, "device": device, "denoise": denoise }))?;
+        tile_paths.push(tp);
+    }
+    let (cw, ch) = compose_sheet(&tile_paths, cols.max(1).min(tile_paths.len()), out_path)?;
+    Ok(json!({ "path": out_path, "width": cw, "height": ch, "tiles": tile_paths.len(), "spp": spp, "denoise": denoise }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_contact_sheet(
+    dir: &Path,
+    root: &Path,
+    views_name: &str,
+    out_path: &Path,
+    tile_size: (u32, u32),
+    spp: u32,
+    device: &str,
+    denoise: bool,
+) -> Result<Value> {
+    struct StopTile(PathBuf);
+    impl Drop for StopTile {
+        fn drop(&mut self) {
+            native::run_stop(&self.0);
+        }
+    }
+    let (cols, angles) = view_angles(views_name)?;
+    let tile_tmp = tempfile::Builder::new().prefix("baku-sheet-").tempdir()?;
+    let view_dir = tile_tmp.path().join("session");
+    fs::create_dir_all(&view_dir)?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_file()
+            && name != "renderer.json"
+            && name != "writer.lock"
+            && name != "routing.lock"
+        {
+            fs::copy(entry.path(), view_dir.join(name))?;
+        }
+    }
+    let _view_stop = StopTile(view_dir.clone());
+    let (tw, th) = tile_size;
+    let mut tile_paths = Vec::with_capacity(angles.len());
+    for (idx, (_label, az, el)) in angles.iter().enumerate() {
+        native::run_script(
+            &view_dir,
+            &json!({
+                "code": format!("ba.shape._setRes({tw},{th});ba.shape.frame('all', {{ azimuth: {az}, elevation: {el}, fill: 0.82 }});"),
+                "root": root,
+            }),
+        )?;
+        let tp = tile_tmp.path().join(format!("tile_{idx}.png"));
+        native::run_render(
+            &view_dir,
+            "render.frame",
+            &json!({
+                "path": tp,
+                "width": tw,
+                "height": th,
+                "samples": spp,
+                "device": device,
+                "denoise": denoise,
+            }),
+        )?;
+        tile_paths.push(tp);
+    }
+    let (cw, ch) = compose_sheet(&tile_paths, cols, out_path)?;
+    Ok(json!({
+        "path": out_path, "width": cw, "height": ch,
+        "views": views_name, "tiles": angles.len(), "spp": spp, "denoise": denoise,
+    }))
 }
 
 fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
@@ -191,7 +299,9 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         p
     };
 
-    let (code, default_root) = if opts.script == "-" {
+    let (code, default_root) = if opts.script.is_empty() {
+        (String::new(), std::env::current_dir()?)
+    } else if opts.script == "-" {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf)?;
         (buf, std::env::current_dir()?)
@@ -206,7 +316,23 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
             .unwrap_or_else(|| PathBuf::from("."));
         (text, parent)
     };
+    let explicit_root = opts.root.clone();
     let root = opts.root.unwrap_or(default_root);
+    let cwd = std::env::current_dir()?;
+    for inp in &opts.inputs {
+        let abs = if inp.is_absolute() { inp.clone() } else { cwd.join(inp) };
+        let import_root = explicit_root.clone().unwrap_or_else(|| {
+            abs.parent().map(Path::to_path_buf).unwrap_or_else(|| cwd.clone())
+        });
+        let quoted = serde_json::to_string(&abs.display().to_string())?;
+        native::run_script(
+            &dir,
+            &json!({
+                "code": format!("ba.shape.import({quoted});"),
+                "root": import_root,
+            }),
+        )?;
+    }
 
     let (rw, rh) = opts.size.unwrap_or(if opts.preview { (400, 400) } else { (960, 960) });
     let mut wrapped = format!("ba.shape._setRes({rw},{rh});\n");
@@ -226,54 +352,33 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
     let spp = opts.spp.unwrap_or(if opts.preview { 8 } else { 32 });
     let mut artifacts = Map::new();
 
+    let needs_gpu_render = opts.device != "CPU" && (opts.views.is_some() || opts.render.is_some() || opts.frames.is_some());
+    let slot_already_held = std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty());
+    let gpu_admission = if needs_gpu_render && !slot_already_held {
+        crate::gpu_cmd::acquire(globals, "ba-run")
+            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?
+    } else {
+        None
+    };
+    let gpu_wait_ms = crate::gpu_cmd::wait_ms(&gpu_admission);
+
     let t_render = Instant::now();
     if let Some(ref views_name) = opts.views {
         let out_path = opts
             .render
             .clone()
             .unwrap_or_else(|| PathBuf::from("contact_sheet.png"));
-        let (cols, angles) = view_angles(views_name)?;
-        let tile_tmp = tempfile::Builder::new().prefix("baku-sheet-").tempdir()?;
-        let view_dir = tile_tmp.path().join("session");
-        fs::create_dir_all(&view_dir)?;
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if entry.file_type()?.is_file() && name != "renderer.json" && name != "writer.lock" && name != "routing.lock" {
-                let _ = fs::copy(entry.path(), view_dir.join(name));
-            }
-        }
-        let _view_stop = StopOnDrop(Some(view_dir.clone()));
-        let (tw, th) = opts.size.unwrap_or((480, 480));
-        let mut tile_paths = Vec::with_capacity(angles.len());
-        for (idx, (_label, az, el)) in angles.iter().enumerate() {
-            native::run_script(
-                &view_dir,
-                &json!({
-                    "code": format!("ba.shape._setRes({tw},{th});ba.shape.frame('all', {{ azimuth: {az}, elevation: {el}, fill: 0.82 }});"),
-                    "root": root,
-                }),
-            )?;
-            let tp = tile_tmp.path().join(format!("tile_{idx}.png"));
-            native::run_render(
-                &view_dir,
-                "render.frame",
-                &json!({
-                    "path": tp,
-                    "width": tw,
-                    "height": th,
-                    "samples": spp,
-                    "device": opts.device,
-                    "denoise": opts.denoise,
-                }),
-            )?;
-            tile_paths.push(tp);
-        }
-        let (cw, ch) = compose_sheet(&tile_paths, cols, &out_path)?;
-        artifacts.insert(
-            "contact_sheet".into(),
-            json!({ "path": out_path, "width": cw, "height": ch, "views": views_name, "tiles": angles.len(), "spp": spp, "denoise": opts.denoise }),
-        );
+        let sheet = render_contact_sheet(
+            &dir,
+            &root,
+            views_name,
+            &out_path,
+            opts.size.unwrap_or((480, 480)),
+            spp,
+            &opts.device,
+            opts.denoise,
+        )?;
+        artifacts.insert("contact_sheet".into(), sheet);
     } else if let Some(ref render_path) = opts.render {
         let r = native::run_render(
             &dir,
@@ -337,6 +442,7 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         artifacts.insert("sequence".into(), json!({ "out_dir": out_dir, "frames": frames, "animated": animated, "files": rendered }));
     }
     let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
+    drop(gpu_admission);
 
     let t_export = Instant::now();
     if let Some(ref glb) = opts.out_glb {
@@ -359,6 +465,7 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         "legacy_loaded": false,
         "elapsed_ms": {
             "script": round2(script_ms),
+            "gpu_wait": round2(gpu_wait_ms),
             "render": round2(render_ms),
             "export": round2(export_ms),
             "total": round2(t_all.elapsed().as_secs_f64() * 1000.0),

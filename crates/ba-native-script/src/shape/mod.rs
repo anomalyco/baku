@@ -3,7 +3,9 @@
 mod diag;
 mod edges;
 mod extrude;
+mod import;
 mod modify;
+mod physics;
 mod placement;
 mod qa;
 mod round;
@@ -410,6 +412,13 @@ impl Arena {
                 let a = p["args"].as_array().context("expected args")?;
                 return sweep::spline(a);
             }
+            "cloth" => return physics::cloth(draft, &p["opts"]),
+            "fluid" => return physics::fluid(draft, &p["opts"]),
+            "rigid" => return physics::rigid(draft, &p["opts"]),
+            "cloth_presets" => return Ok(physics::cloth_presets()),
+            "fluid_presets" => return Ok(physics::fluid_presets()),
+            "import" => return import::import_file(draft, &p["opts"]),
+            "compare" => return import::compare_meshes(draft, &p["opts"]),
             _ => {}
         }
 

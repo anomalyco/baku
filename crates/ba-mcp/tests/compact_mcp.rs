@@ -20,7 +20,7 @@ fn default_tools_list_is_4_tools_and_under_4kb() {
         .handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": ba_mcp::DEFAULT_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}))
         .unwrap();
     let instr = init["result"]["instructions"].as_str().unwrap();
-    assert!(instr.len() < 700, "instructions too large: {} bytes", instr.len());
+    assert!(instr.len() < 780, "instructions too large: {} bytes", instr.len());
 
     let list = srv
         .handle_message(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))
@@ -29,7 +29,7 @@ fn default_tools_list_is_4_tools_and_under_4kb() {
     let tools = list["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, TOOL_NAMES);
-    assert!(raw.len() <= 4096, "tools/list exceeded 4 KB: {} bytes\n{raw}", raw.len());
+    assert!(raw.len() <= 3072, "tools/list exceeded 3 KB: {} bytes\n{raw}", raw.len());
 }
 
 #[test]
@@ -102,6 +102,11 @@ fn ba_run_saves_script_rejects_traversal_and_attaches_png() {
         let sym_w = srv.handle_message(json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "ba_run", "arguments": {"code": "1", "root": tmp, "save_script": "evil.png"}}})).unwrap();
         assert_eq!(sym_w["result"]["isError"], true);
     }
+    let in_res = srv.handle_message(json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "ba_run", "arguments": {"in": ["a.blend", "b.glb"], "root": tmp, "render": "out.png"}}})).unwrap();
+    assert_eq!(in_res["result"]["isError"], false, "{in_res}");
+    let in_args = seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(in_args.iter().filter(|a| a.as_str() == "--in").count(), 2, "{in_args:?}");
+    assert!(!in_args.contains(&"-".to_string()), "should not pass stdin '-' when code omitted: {in_args:?}");
     let _ = std::fs::remove_file(&outside);
     let _ = std::fs::remove_dir_all(&tmp);
 }

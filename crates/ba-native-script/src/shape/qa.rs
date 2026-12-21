@@ -187,8 +187,17 @@ pub(crate) fn inspect_scene(draft: &Draft, opts: &Value) -> Result<Value> {
         .map_or(usize::from(draft.doc.light.is_some()), |arr| {
             arr.iter().filter(|o| o["type"] == "LIGHT" && o["linked"] != false).count()
         });
-    if lights == 0 {
-        warnings.push(json!({"code": "BA506", "message": "scene has no lights", "fix": "call studio(\"product\") or add light(...)"}));
+    let has_sky_world = draft.doc.studio["worlds"]
+        .as_array()
+        .is_some_and(|ws| {
+            ws.iter().any(|w| {
+                w["tree"]["nodes"]
+                    .as_array()
+                    .is_some_and(|ns| ns.iter().any(|n| n["type"] == "ShaderNodeTexSky"))
+            })
+        });
+    if lights == 0 && !has_sky_world {
+        warnings.push(json!({"code": "BA506", "message": "scene has no lights", "fix": "call studio(\"product\"), sky(\"nishita\"), or add light(...)"}));
     }
     if !non_watertight.is_empty() {
         warnings.push(json!({"code": "BA504", "message": format!("{} non-watertight part(s) without boundary edges", non_watertight.len()), "fix": "inspect degenerate/sliver triangles or overlapping boolean copies"}));

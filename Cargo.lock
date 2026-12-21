@@ -631,9 +631,13 @@ version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-blend",
+ "ba-cloth-gpu",
  "ba-core",
+ "ba-fluid-gpu",
  "ba-geonodes-gpu",
+ "ba-rigid-gpu",
  "ba-scene-graph",
+ "base64 0.22.1",
  "glam",
  "manifold-rust",
  "oxc_allocator",

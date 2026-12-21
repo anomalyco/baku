@@ -102,7 +102,7 @@ const __SHAPE_PRESETS = {
     brass:            ["#d4a84f", 1.0, 0.20, 0.0, 0.03, 0.0, 2.5, 0.0, 0.0, 0.0,  0.006, 120, "none", null],
     brushed_brass:    ["#cfa248", 1.0, 0.28, 0.0, 0.03, 0.0, 2.5, 0.0, 0.0, 0.55, 0.012, 180, "brushed", null],
     copper:           ["#e08a6c", 1.0, 0.22, 0.0, 0.03, 0.0, 2.5, 0.0, 0.0, 0.0,  0.006, 120, "none", null],
-    cast_iron:        ["#36383c", 0.9, 0.52, 0.0, 0.03, 0.0, 2.5, 0.0, 0.0, 0.0,  0.035, 90,  "noise", null],
+    cast_iron:        ["#36383c", 0.9, 0.52, 0.0, 0.03, 0.0, 2.5, 0.0, 0.0, 0.0,  0.045, 90,  "noise", "#222428"],
     // Glass & Liquid (4)
     glass:            ["#f2faf8", 0.0, 0.02, 0.0, 0.02, 1.0, 1.50, 0.0, 0.0, 0.0, 0.0,   1,   "none", null],
     frosted_glass:    ["#edf4f2", 0.0, 0.24, 0.0, 0.05, 0.92,1.50, 0.0, 0.0, 0.0, 0.006, 220, "noise", null],
@@ -113,8 +113,8 @@ const __SHAPE_PRESETS = {
     gloss_plastic:    ["#c82828", 0.0, 0.16, 0.4, 0.03, 0.0, 1.46, 0.0, 0.0, 0.0, 0.002, 160, "none", null],
     rubber:           ["#202226", 0.0, 0.78, 0.0, 0.03, 0.0, 1.52, 0.0, 0.0, 0.0, 0.022, 140, "noise", null],
     leather:          ["#5c2d16", 0.0, 0.46, 0.12,0.18, 0.0, 1.50, 0.0, 0.08,0.0, 0.032, 180, "pebble", "#3d1c0c"],
-    fabric:           ["#4a586e", 0.0, 0.86, 0.0, 0.03, 0.0, 1.45, 0.0, 0.45,0.0, 0.04,  180, "noise", null],
-    velvet:           ["#5a2030", 0.0, 0.72, 0.0, 0.03, 0.0, 1.45, 0.0, 0.90,0.0, 0.02,  240, "noise", null],
+    fabric:           ["#4a586e", 0.0, 0.86, 0.0, 0.03, 0.0, 1.45, 0.0, 0.45,0.0, 0.055, 180, "noise", "#323d4f"],
+    velvet:           ["#5a2030", 0.0, 0.72, 0.0, 0.03, 0.0, 1.45, 0.0, 0.90,0.0, 0.03,  240, "noise", "#38101c"],
     carbon:           ["#222428", 0.25,0.28, 0.85,0.04, 0.0, 1.52, 0.0, 0.0, 0.0, 0.015, 220, "carbon", "#14161a"],
     // Coatings & Ceramics (4)
     car_paint:        ["#b5121b", 0.30,0.22, 1.0, 0.02, 0.0, 1.50, 0.0, 0.0, 0.0, 0.002, 160, "none", null],
@@ -122,14 +122,14 @@ const __SHAPE_PRESETS = {
     ceramic:          ["#f0ece1", 0.0, 0.16, 0.65,0.05, 0.0, 1.52, 0.08,0.0, 0.0, 0.006, 140, "none", null],
     matte_ceramic:    ["#dfd8cc", 0.0, 0.62, 0.05,0.25, 0.0, 1.52, 0.06,0.0, 0.0, 0.018, 120, "noise", null],
     // Natural (9)
-    wood:             ["#8c542c", 0.0, 0.50, 0.12,0.22, 0.0, 1.50, 0.0, 0.0, 0.0, 0.024, 14,  "wood", "#5a3216"],
-    walnut:           ["#5e3820", 0.0, 0.40, 0.24,0.16, 0.0, 1.50, 0.0, 0.0, 0.0, 0.018, 18,  "wood", "#341c0d"],
-    oak:              ["#b3824c", 0.0, 0.54, 0.08,0.25, 0.0, 1.50, 0.0, 0.0, 0.0, 0.024, 14,  "wood", "#7d562d"],
-    plywood:          ["#c9a675", 0.0, 0.56, 0.05,0.25, 0.0, 1.50, 0.0, 0.0, 0.0, 0.018, 28,  "stripes", "#8f693e"],
-    marble:           ["#eceae4", 0.0, 0.16, 0.40,0.05, 0.0, 1.52, 0.05,0.0, 0.0, 0.006, 6,   "marble", "#7c7e84"],
-    concrete:         ["#8f8e88", 0.0, 0.84, 0.0, 0.03, 0.0, 1.50, 0.0, 0.0, 0.0, 0.045, 24,  "noise", null],
-    terracotta:       ["#b85d3b", 0.0, 0.70, 0.04,0.20, 0.0, 1.50, 0.04,0.0, 0.0, 0.032, 40,  "noise", null],
-    stone:            ["#6e6d68", 0.0, 0.78, 0.0, 0.03, 0.0, 1.50, 0.0, 0.0, 0.0, 0.040, 20,  "noise", null],
+    wood:             ["#8f552b", 0.0, 0.46, 0.14,0.20, 0.0, 1.50, 0.0, 0.0, 0.0, 0.032, 18,  "wood", "#42210b"],
+    walnut:           ["#63391e", 0.0, 0.36, 0.28,0.14, 0.0, 1.50, 0.0, 0.0, 0.0, 0.026, 22,  "wood", "#231006"],
+    oak:              ["#b8864e", 0.0, 0.50, 0.10,0.24, 0.0, 1.50, 0.0, 0.0, 0.0, 0.030, 18,  "wood", "#63401c"],
+    plywood:          ["#c9a675", 0.0, 0.54, 0.06,0.25, 0.0, 1.50, 0.0, 0.0, 0.0, 0.024, 32,  "stripes", "#7d5830"],
+    marble:           ["#f0eee8", 0.0, 0.14, 0.45,0.04, 0.0, 1.52, 0.05,0.0, 0.0, 0.008, 7,   "marble", "#52565e"],
+    concrete:         ["#96948d", 0.0, 0.82, 0.0, 0.03, 0.0, 1.50, 0.0, 0.0, 0.0, 0.065, 18,  "noise", "#66645e"],
+    terracotta:       ["#bc5e3b", 0.0, 0.68, 0.04,0.20, 0.0, 1.50, 0.04,0.0, 0.0, 0.045, 36,  "noise", "#80371e"],
+    stone:            ["#76736c", 0.0, 0.78, 0.0, 0.03, 0.0, 1.50, 0.0, 0.0, 0.0, 0.065, 16,  "voronoi", "#4a4741"],
     wax:              ["#f2e4c8", 0.0, 0.36, 0.10,0.12, 0.0, 1.44, 0.65,0.0, 0.0, 0.008, 60,  "none", null],
     // Emissive (2)
     neon:             ["#34d399", 0.0, 0.25, 0.30,0.05, 0.0, 1.50, 0.0, 0.0, 0.0, 0.0,   1,   "none", null],
@@ -214,7 +214,8 @@ function __shapeCompileMat(spec) {
     const p = __SHAPE_PRESETS[spec.preset];
     const baseHex = p[0];
     const color = spec.color ?? __parseColor(baseHex);
-    const color2 = spec.color2 ?? (!spec.color && p[13] ? __parseColor(p[13]) : color.map(c => c * 0.55));
+    const hasColor2 = !!(spec.color2 || p[13]);
+    const color2 = spec.color2 ?? (!spec.color && p[13] ? __parseColor(p[13]) : color.map(c => c * 0.48));
     const metallic = spec.metallic ?? p[1];
     const roughness = spec.roughness ?? p[2];
     const coat = spec.coat ?? p[3];
@@ -236,7 +237,8 @@ function __shapeCompileMat(spec) {
     const dirt = spec.dirt ?? 0;
     const dirtColor = spec.dirtColor ?? __parseColor("#1a1410");
     const dirtDist = spec.dirtDist ?? 0.04;
-    const roughVar = spec.roughVar ?? (spec.wear ? spec.wear * 0.18 : 0);
+    const defRoughVar = pattern === "none" ? 0 : (pattern === "wood" || pattern === "marble" ? 0.14 : (pattern === "voronoi" || pattern === "pebble" || pattern === "noise" ? 0.12 : 0.06));
+    const roughVar = spec.roughVar ?? (spec.wear ? spec.wear * 0.18 : defRoughVar);
     const defEmit = spec.preset === "neon" ? 8 : (spec.preset === "emissive" ? 4 : 0);
     const emitColor = spec.emission?.color ?? color;
     const emitStrength = spec.emission?.strength ?? defEmit;
@@ -315,10 +317,11 @@ function __shapeCompileMat(spec) {
                 ramp.ramp = {
                     interpolation: "LINEAR", color_mode: "RGB",
                     elements: [
-                        { position: 0.25, color: [...color2, 1] },
-                        { position: 0.48, color: [...color, 1] },
-                        { position: 0.62, color: [...__lerp(color2, color, 0.35), 1] },
-                        { position: 0.80, color: [...color.map(c => Math.min(1, c * 1.18)), 1] },
+                        { position: 0.34, color: [...color2, 1] },
+                        { position: 0.44, color: [...color, 1] },
+                        { position: 0.52, color: [...__lerp(color2, color, 0.25), 1] },
+                        { position: 0.60, color: [...color.map(c => Math.min(1, c * 1.22)), 1] },
+                        { position: 0.70, color: [...color2, 1] },
                     ],
                 };
                 link(ns, "Fac", ramp, "Fac");
@@ -360,24 +363,24 @@ function __shapeCompileMat(spec) {
             facSrc = [ck, "Fac"];
         } else if (pattern === "voronoi" || pattern === "pebble") {
             const vn = add("TexVoronoi", { Scale: scale, Randomness: pattern === "pebble" ? 0.85 : 1.0 }, -640, 100);
-            if (spec.color2) {
+            if (hasColor2) {
                 const ramp = add("ValToRGB", {}, -400, 180);
                 ramp.ramp = {
                     interpolation: "LINEAR", color_mode: "RGB",
-                    elements: [{ position: 0.15, color: [...color2, 1] }, { position: 0.75, color: [...color, 1] }],
+                    elements: [{ position: 0.18, color: [...color2, 1] }, { position: 0.72, color: [...color, 1] }],
                 };
                 link(vn, "Distance", ramp, "Fac");
                 colorSrc = [ramp, "Color"];
             }
             facSrc = [vn, "Distance"];
         } else {
-            const ns = add("TexNoise", { Scale: scale, Detail: 3, Roughness: 0.55 }, -640, 100);
+            const ns = add("TexNoise", { Scale: scale, Detail: 4, Roughness: 0.6 }, -640, 100);
             facSrc = [ns, "Fac"];
-            if (spec.color2) {
+            if (hasColor2) {
                 const ramp = add("ValToRGB", {}, -400, 180);
                 ramp.ramp = {
                     interpolation: "LINEAR", color_mode: "RGB",
-                    elements: [{ position: 0.3, color: [...color2, 1] }, { position: 0.7, color: [...color, 1] }],
+                    elements: [{ position: 0.35, color: [...color2, 1] }, { position: 0.65, color: [...color, 1] }],
                 };
                 link(ns, "Fac", ramp, "Fac");
                 colorSrc = [ramp, "Color"];
@@ -1074,7 +1077,41 @@ function __shapeWorld(opts = {}) {
         input_index: b.inputs.findIndex(i => i.name === inp),
     });
     const out = add("OutputWorld", {}, 300, 0);
-    if (opts.top || opts.horizon || opts.bottom) {
+    if (opts.sky) {
+        const sc = typeof opts.sky === "object" ? opts.sky : opts;
+        const modelRaw = String(typeof opts.sky === "string" ? opts.sky : (sc.model ?? "nishita")).toUpperCase();
+        const sky_type = modelRaw === "PREETHAM" ? "PREETHAM" : modelRaw === "HOSEK" || modelRaw === "HOSEK_WILKIE" ? "HOSEK_WILKIE" : modelRaw === "MULTIPLE_SCATTERING" ? "MULTIPLE_SCATTERING" : "NISHITA";
+        const elevDeg = sc.sunElevation ?? sc.elevation ?? 18;
+        const rotDeg = sc.sunRotation ?? sc.rotation ?? sc.azimuth ?? 35;
+        const elev = elevDeg * Math.PI / 180;
+        const rot = rotDeg * Math.PI / 180;
+        const ce = Math.cos(elev);
+        const skyNode = add("TexSky", {}, -360, 0);
+        skyNode.props = {
+            ...skyNode.props,
+            sky_type,
+            sun_disc: sc.sunDisc ?? sc.sun_disc ?? true,
+            sun_size: (sc.sunSize ?? 0.545) * Math.PI / 180,
+            sun_intensity: sc.sunIntensity ?? 1.0,
+            sun_elevation: elev,
+            sun_rotation: rot,
+            sun_direction: [Math.sin(rot) * ce, -Math.cos(rot) * ce, Math.sin(elev)],
+            altitude: sc.altitude ?? 0,
+            air_density: sc.air ?? sc.airDensity ?? 1.0,
+            dust_density: sc.dust ?? sc.aerosol ?? sc.dustDensity ?? 1.2,
+            aerosol_density: sc.dust ?? sc.aerosol ?? sc.dustDensity ?? 1.2,
+            ozone_density: sc.ozone ?? sc.ozoneDensity ?? 1.2,
+            turbidity: sc.turbidity ?? 2.2,
+            ground_albedo: sc.groundAlbedo ?? 0.3,
+        };
+        const bg = add("Background", { Strength: opts.strength ?? sc.strength ?? 0.35 }, 0, 0);
+        link(skyNode, "Color", bg, "Color");
+        link(bg, "Background", out, "Surface");
+        state.scene.view_settings.view_transform = "AgX";
+        if (opts.exposure !== undefined || sc.exposure !== undefined) {
+            state.scene.view_settings.exposure = opts.exposure ?? sc.exposure;
+        }
+    } else if (opts.top || opts.horizon || opts.bottom) {
         const top = __parseColor(opts.top ?? "#1c2430", "world.top");
         const mid = __parseColor(opts.horizon ?? "#3b424c", "world.horizon");
         const bot = __parseColor(opts.bottom ?? "#121418", "world.bottom");
@@ -1104,6 +1141,14 @@ function __shapeWorld(opts = {}) {
     w.tree = tree;
     state.scene.world = name;
     changed();
+}
+
+function __shapeSky(modelOrOpts = "nishita", opts = {}) {
+    if (modelOrOpts && typeof modelOrOpts === "object") {
+        __shapeWorld({ ...modelOrOpts, sky: modelOrOpts.model ?? "nishita" });
+    } else {
+        __shapeWorld({ ...opts, sky: String(modelOrOpts) });
+    }
 }
 
 const __aimRot = (from, to) => {
@@ -1167,7 +1212,22 @@ function __shapeFrame(target = "all", opts = {}) {
             throw __shapeErr("BA205", "frame offset must be [dx, dy, dz]", JSON.stringify(opts.offset), "pass 3 world-space meter offsets", "frame(\"all\", { offset: [0, 0, 0.05] })");
         offset = opts.offset.slice();
     }
-    __shapeView = { box, deferred: target === "all" || target == null, azimuth, elevation, fov, fill, offset };
+    __shapeView = { box, deferred: target === "all" || target == null, azimuth, elevation, fov, fill, offset, dof: opts.dof ?? null, exclude: opts.exclude ?? null };
+}
+
+function __applyDof(camData, dof, at, defaultDist) {
+    if (!dof) return;
+    if (dof === false) { camData.dof = { use_dof: false, focus_distance: 10, aperture_fstop: 2.8 }; return; }
+    const d = typeof dof === "number" ? { fstop: dof, focus: "auto" } : dof;
+    const fstop = __numRange(d.fstop ?? d.aperture_fstop ?? 2.8, "dof.fstop", 0.1, 64, "BA205");
+    let focus = defaultDist;
+    if (typeof d.focus === "number") focus = __numRange(d.focus, "dof.focus", 0.001, 1e6, "BA205");
+    else if (typeof d.focus_distance === "number") focus = __numRange(d.focus_distance, "dof.focus_distance", 0.001, 1e6, "BA205");
+    else if (d.focus && d.focus !== "auto") {
+        const tp = (d.focus instanceof __Shape || d.focus?.__shapePart) ? d.focus.center : (typeof d.focus === "string" ? __targetBbox(d.focus).center : __toPt(d.focus));
+        focus = Math.hypot(tp[0] - at[0], tp[1] - at[1], tp[2] - at[2]);
+    }
+    camData.dof = { use_dof: true, focus_distance: Math.max(0.001, focus), aperture_fstop: fstop };
 }
 
 function __shapeCamera(opts = {}) {
@@ -1177,16 +1237,23 @@ function __shapeCamera(opts = {}) {
         : [0, 0, 0];
     const rotation = __aimRot(at, lp);
     const lens = opts.lens ?? (18 / Math.tan(__numRange(opts.fov ?? 36, "fov", 5, 160, "BA205") * Math.PI / 360));
-    for (const item of state.objects.filter(o => o.studioView)) remove(item);
-    const cam = addSpecial("CAMERA", { name: "Studio Camera", location: at, rotation, lens });
-    state.scene.camera = cam.object;
-    find(state.objects, cam.object).studioView = true;
+    const name = opts.name ?? "Studio Camera";
+    if (!opts.name) for (const item of state.objects.filter(o => o.studioView)) remove(item);
+    else { const ex = state.objects.find(o => o.name === name); if (ex) remove(ex); }
+    const cam = addSpecial("CAMERA", { name, location: at, rotation, lens });
+    if (opts.active !== false) state.scene.camera = cam.object;
+    if (!opts.name) find(state.objects, cam.object).studioView = true;
+    const cData = find(state.cameras, find(state.objects, cam.object).data);
+    __applyDof(cData, opts.dof, at, Math.hypot(lp[0] - at[0], lp[1] - at[1], lp[2] - at[2]));
     __shapeView = null;
     changed();
     return cam.object;
 }
 
 function __shapeFinish() {
+    if (state.shapePhysics && Object.values(state.shapePhysics).some(e => !e.solved && (e.kind === "cloth" || e.kind === "rigid"))) {
+        __solvePhysics();
+    }
     if (!__shapeRig && !__shapeView) return;
     if (__shapeTargetRes) {
         state.scene.render.resolution_x = __shapeTargetRes[0];
@@ -1242,8 +1309,14 @@ function __shapeFinish() {
         changed();
     }
     if (__shapeView) {
-        const { box, azimuth, elevation, fov, fill, offset } = __shapeView;
-        const b = box ?? all;
+        const { box, azimuth, elevation, fov, fill, offset, dof, exclude } = __shapeView;
+        let b = box ?? all;
+        if (!box && Array.isArray(exclude) && exclude.length) {
+            const keep = state.objects
+                .filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal && o.linked !== false && !exclude.includes(o.name))
+                .map(o => o.name);
+            if (keep.length) b = __doc.bounds(keep) ?? all;
+        }
         const c = [(b.min[0] + b.max[0]) / 2 + offset[0], (b.min[1] + b.max[1]) / 2 + offset[1], (b.min[2] + b.max[2]) / 2 + offset[2]];
         const yaw = azimuth * Math.PI / 180, pitch = elevation * Math.PI / 180;
         const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
@@ -1263,6 +1336,7 @@ function __shapeFinish() {
         const data = find(state.cameras, find(state.objects, cam.object).data);
         data.clip_start = Math.max(1e-4, dist * 0.0005);
         data.clip_end = dist * 100;
+        __applyDof(data, dof, loc, dist);
         if (!__shapeView.deferred) __shapeView = null;
         changed();
     }
@@ -1395,16 +1469,121 @@ function __turntable(frames = 24, opts = {}) {
     }
 }
 
+function __cloth(target, opts = {}) {
+    __flush();
+    const name = typeof target === "string" ? target : (target?.name ?? opts.target ?? opts.object);
+    const o = { ...(typeof target === "object" && !target?.__shapePart && !(target instanceof __Shape) ? target : opts), target: name };
+    if (Array.isArray(o.colliders)) o.colliders = o.colliders.map(c => typeof c === "string" ? c : c.name);
+    const res = __call("shape", { kind: "cloth", opts: o });
+    const rec = state.objects.find(x => x.name === name);
+    if (rec) { rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1]; rec.smooth = true; changed(); }
+    return res;
+}
+
+function __fluid(opts = {}) {
+    __flush();
+    const o = { ...opts };
+    if (Array.isArray(o.colliders)) o.colliders = o.colliders.map(c => typeof c === "string" ? c : c.name);
+    const res = __call("shape", { kind: "fluid", opts: o });
+    const name = res.object;
+    let rec = state.objects.find(x => x.name === name);
+    if (!rec) rec = registerMesh(name);
+    rec.shape = true;
+    rec.smooth = true;
+    rec.angle = 60 * Math.PI / 180;
+    rec.material = __shapeCompileMat(__shapeMat(o.mat ?? "water"));
+    changed();
+    return res;
+}
+
+function __rigid(bodies, opts = {}) {
+    __flush();
+    const list = (Array.isArray(bodies) ? bodies : (opts.bodies ?? [])).map(b =>
+        typeof b === "string" ? { name: b } : (b?.__shapePart ? { name: b.name } : { ...b, name: typeof b.name === "string" ? b.name : b.name?.name })
+    );
+    const res = __call("shape", { kind: "rigid", opts: { ...opts, bodies: list } });
+    if (opts.apply !== false) {
+        for (const b of list) {
+            const rec = state.objects.find(x => x.name === b.name);
+            if (rec) { rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1]; }
+        }
+        changed();
+    }
+    return res;
+}
+
 function __physics(target, opts = {}) {
     const kind = opts.kind;
-    if (!["rigid", "cloth", "fluid"].includes(kind))
-        throw __shapeUnknown("BA301", "physics kind", String(kind), ["rigid", "cloth", "fluid"]);
+    if (!["rigid", "cloth", "fluid", "collider"].includes(kind))
+        throw __shapeUnknown("BA301", "physics kind", String(kind), ["rigid", "cloth", "fluid", "collider"]);
     const name = typeof target === "string" ? target : target.name;
     const r = state.objects.find(o => o.name === name);
     if (!r) throw __shapeUnknown("BA202", "part", name, state.objects.map(o => o.name));
     if (!state.shapePhysics) state.shapePhysics = {};
-    state.shapePhysics[name] = { ...opts, target: name };
+    state.shapePhysics[name] = { ...opts, target: name, solved: false };
     changed();
+    if (kind === "cloth" && opts.solve !== false && opts.frames) {
+        state.shapePhysics[name].solved = true;
+        return __cloth(name, opts);
+    }
+}
+
+function __solvePhysics(opts = {}) {
+    const entries = Object.values(state.shapePhysics ?? {}).filter(e => !e.solved);
+    if (!entries.length) return [];
+    const results = [];
+    const colliders = Object.values(state.shapePhysics ?? {}).filter(e => e.kind === "collider").map(e => e.target);
+    const rigids = [];
+    for (const e of entries) {
+        if (e.kind === "cloth") {
+            e.solved = true;
+            results.push(__cloth(e.target, { ...e, ...(colliders.length && !e.colliders ? { colliders } : {}), ...opts }));
+        } else if (e.kind === "rigid") {
+            e.solved = true;
+            rigids.push({ name: e.target, ...e });
+        }
+    }
+    if (rigids.length) results.push(__rigid(rigids, opts));
+    return results;
+}
+
+function __rgbToHex(c) {
+    const to = v => Math.round(__clamp(v, 0, 1) * 255).toString(16).padStart(2, "0");
+    return "#" + to(c[0]) + to(c[1]) + to(c[2]);
+}
+
+function __import(path, opts = {}) {
+    __flush();
+    const res = __call("shape", { kind: "import", opts: { ...opts, path: String(path) } });
+    const names = [];
+    for (const item of res.parts) {
+        let rec = state.objects.find(x => x.name === item.name);
+        if (!rec) rec = registerMesh(item.name);
+        rec.shape = true;
+        if (!opts.keepStudioGround && /^Studio Ground(\.\d+)?$/.test(item.name)) rec.studioRig = true;
+        rec.smooth = opts.smooth !== false;
+        rec.angle = (opts.smoothAngle ?? 35) * Math.PI / 180;
+        rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1];
+        const m = item.mat;
+        if (m) {
+            const spec = {
+                color: __rgbToHex(m.base_color),
+                metallic: __clamp(m.metallic ?? 0, 0, 1),
+                roughness: __clamp(m.roughness ?? 0.5, 0.02, 1),
+            };
+            if ((m.transmission ?? 0) > 0.01) spec.transmission = __clamp(m.transmission, 0, 1);
+            if ((m.emission_strength ?? 0) > 0.01) spec.emission = { color: __rgbToHex(m.emission ?? [1, 1, 1]), strength: m.emission_strength };
+            rec.material = __shapeCompileMat(__shapeMat("matte_plastic", spec));
+        }
+        names.push(item.name);
+    }
+    changed();
+    return { ...res, names };
+}
+
+function __compare(a, b) {
+    __flush();
+    return __call("shape", { kind: "compare", opts: { a: typeof a === "string" ? a : a.name, b: typeof b === "string" ? b : b.name } });
 }
 
 const __doc = {
@@ -1414,6 +1593,7 @@ const __doc = {
             .map(o => ({ name: o.name, kind: "part", mat: o.material, visible: o.linked !== false, bbox: __call("shape", { kind: "obj_bounds", name: o.name }) }));
     },
     has: name => state.objects.some(o => o.name === name) || !!__ensureGroups()[name],
+    import: __import,
     get(name) {
         if (!state.objects.some(o => o.name === name)) {
             const names = state.objects.filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal).map(o => o.name);
@@ -1528,10 +1708,12 @@ const __shapeApi = Object.freeze({
     sketch: __sketch, spline: __spline, bezier: __bezier, path: __path, stack: __stack,
     V: __V, seq: __seq, lerp: __lerp, clamp: __clamp, smoothstep: __smoothstep,
     cm: __cm, mm: __mm, deg: __deg, rad: __rad, rgb: __rgb, linear: __linear,
-    mat: __shapeMat, studio: __shapeStudio, world: __shapeWorld, light: __shapeLight,
+    mat: __shapeMat, studio: __shapeStudio, world: __shapeWorld, sky: __shapeSky, light: __shapeLight,
     frame: __shapeFrame, camera: __shapeCamera,
     group: __shapeGroup, inst: __shapeInst, key: __key, turntable: __turntable,
-    timeline: __timeline, physics: __physics, doc: __doc, qa: __qa, clearance: __clearance,
+    timeline: __timeline, physics: __physics, cloth: __cloth, fluid: __fluid, rigid: __rigid,
+    solvePhysics: __solvePhysics, import: __import, compare: __compare,
+    doc: __doc, qa: __qa, clearance: __clearance,
     _setRes: (w, h) => { __shapeTargetRes = [w, h]; state.scene.render.resolution_x = w; state.scene.render.resolution_y = h; },
     _evalFrame: (f) => {
         if (!state.curves || !state.curves.length) return false;

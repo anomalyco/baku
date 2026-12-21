@@ -1,6 +1,6 @@
 ---
 name: baku
-description: Native agent-first 3D engine. Use `ba run` and the unified `ba.shape` JS API for solid modeling, PBR materials, decals, animation, physics, GPU rendering and media editing.
+description: Native agent-first 3D engine. Use `ba run` and `ba.shape` for modeling, PBR, decals, animation, GPU physics, rendering and media.
 ---
 
 # Baku
@@ -10,12 +10,12 @@ Author 3D scenes in JS with `ba.shape` (alias `shape`) — Z-up, meters (`cm()`,
 ## Discovery (tiered)
 
 ```sh
-ba guide --list               # List all `ba.shape` guide topics
-ba guide shape                # Unified solids, freeform, ops, anchors & placement (~4.6 KB)
-ba guide materials            # 36 sRGB PBR presets, modifiers, decals, studio & framing
-ba guide scene                # Groups, pivots, instancing, keyframes, turntable & doc edits
-ba guide qa                   # Inline QA, clearances, contact sheets & BA1xx-BA5xx errors
-ba guide run                  # All `ba run` flags & examples
+ba guide --list               # List guide topics
+ba guide shape                # Solids, freeform, ops, anchors & placement
+ba guide materials            # 36 PBR presets, decals, studio, sky & framing
+ba guide scene                # Groups, pivots, keyframes, physics, import & doc edits
+ba guide qa                   # QA, clearances, contact sheets & BA1xx-BA5xx errors
+ba guide run                  # `ba run` flags & examples
 ba commands | ba search <q>   # Full CLI/MCP command index
 ba describe <cmd> [--full]    # Command signature, schema & examples
 ```
@@ -53,7 +53,8 @@ ba run scene.js --render final.png --spp 32 --size 960x960 --out model.glb --dev
 | Area | Commands |
 | --- | --- |
 | Textures & baking | `ba texture extract \| delight \| project`, `ba bake`, `ba bake.maps`, `ba bake.physics` |
-| Physics solvers | `ba fluid`, `ba rigid`, `ba cloth`, `ba softbody` |
+| Physics (native) | `cloth()`, `fluid()`, `rigid()`, `ba.cloth/fluid/rigid.solve` (GPU, in `ba run`) |
+| Import / sky / DOF | `--in file.{blend,glb,obj,stl}` / `doc.import()`, `sky("nishita")`, `dof: {focus, fstop}` |
 | Video & audio | `ba edit` (PNG/audio to MP4) |
 | Farm & jobs | `ba farm`, `ba worker`, `ba status`, `ba job.wait` |
 | QA, lint & diff | `render.contact_sheet`, `image.diff/stats`, `scene.lint/overlaps/validate`, `spatial.clearance/section`, `mesh.compare`, `snapshot.save/diff/restore`, `camera.fit/project` |

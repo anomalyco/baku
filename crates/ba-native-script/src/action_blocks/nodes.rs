@@ -107,6 +107,7 @@ impl Blocks<'_> {
             "ShaderNodeTexWave" => self.record("NodeTexWave")?,
             "ShaderNodeTexChecker" => self.record("NodeTexChecker")?,
             "ShaderNodeTexGradient" => self.record("NodeTexGradient")?,
+            "ShaderNodeTexSky" => self.record("NodeTexSky")?,
             "ShaderNodeValToRGB" => self.record("ColorBand")?,
             _ => return Ok(0),
         };
@@ -168,6 +169,48 @@ impl Blocks<'_> {
                 let _ = storage.set("wave_profile", 0);
             } else if ty == "ShaderNodeTexGradient" {
                 let _ = storage.set("gradient_type", 0);
+            } else if ty == "ShaderNodeTexSky" {
+                let props = &n["props"];
+                let model = match props["sky_type"].as_str().unwrap_or("NISHITA") {
+                    "PREETHAM" => 0,
+                    "HOSEK_WILKIE" => 1,
+                    "MULTIPLE_SCATTERING" => 3,
+                    _ => 2, // NISHITA
+                };
+                let _ = storage.set("sky_model", model);
+                let disc = u64::from(props["sun_disc"].as_bool().unwrap_or(true));
+                let _ = storage.set("sun_disc", disc);
+                let elev = props["sun_elevation"].as_f64().unwrap_or(0.261_799) as f32;
+                let rot = props["sun_rotation"].as_f64().unwrap_or(0.0) as f32;
+                let dir = props["sun_direction"]
+                    .as_array()
+                    .filter(|a| a.len() == 3)
+                    .map(|a| [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(1.0) as f32])
+                    .unwrap_or_else(|| {
+                        let ce = elev.cos();
+                        [rot.sin() * ce, -rot.cos() * ce, elev.sin()]
+                    });
+                let _ = storage.floats("sun_direction", &dir);
+                for (key, def) in [
+                    ("turbidity", 2.2f32),
+                    ("ground_albedo", 0.3),
+                    ("sun_size", 0.009_512),
+                    ("sun_intensity", 1.0),
+                    ("sun_elevation", elev),
+                    ("sun_rotation", rot),
+                    ("altitude", 0.0),
+                    ("air_density", 1.0),
+                    ("ozone_density", 1.0),
+                ] {
+                    let v = props[key].as_f64().map_or(def, |x| x as f32);
+                    let _ = storage.float(key, v);
+                }
+                let dust = props["dust_density"]
+                    .as_f64()
+                    .or_else(|| props["aerosol_density"].as_f64())
+                    .map_or(1.0f32, |x| x as f32);
+                let _ = storage.float("dust_density", dust);
+                let _ = storage.float("aerosol_density", dust);
             } else if ty == "ShaderNodeTexImage" {
                 storage.set(
                     "iuser.frames",
@@ -213,6 +256,7 @@ fn node_type(s: &str) -> Result<u64> {
         // Upstream Blender BKE_node_legacy_types.hh SH_NODE_* integer IDs.
         "ShaderNodeMixRGB" => 103,
         "ShaderNodeMapping" => 109,
+        "ShaderNodeTexSky" => 145,
         "ShaderNodeTexGradient" => 146,
         "ShaderNodeTexVoronoi" => 147,
         "ShaderNodeTexWave" => 149,

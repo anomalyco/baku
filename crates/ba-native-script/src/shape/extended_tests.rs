@@ -238,3 +238,106 @@ fn frame_then_turntable_keeps_camera_keyframes() -> Result<()> {
     assert_eq!(ev2["result"], true, "frame 2 should evaluate camera curves");
     Ok(())
 }
+
+#[test]
+fn sky_nishita_roundtrips_to_blend_and_dof_sets_camera() -> Result<()> {
+    let mut draft = Draft::default();
+    let out = run_session(&mut draft, r##"
+        const { box, sky, frame, camera } = ba.shape;
+        box(0.4).z0(0).mat("stone").put("Rock");
+        sky("nishita", { sunElevation: 14, sunRotation: 35, air: 1.0, dust: 1.4, ozone: 1.2, strength: 0.35 });
+        frame("all", { azimuth: 30, elevation: 15, dof: { focus: "auto", fstop: 2.0 } });
+        camera({ name: "CloseCam", at: [0, -1.5, 0.2], look: [0, 0, 0.2], dof: { focus: 1.5, fstop: 1.4 }, active: false });
+        return { world: C.scene.world?.name, cams: Array.from(C.scene.objects).filter(o => o.type === "CAMERA").map(o => o.name) };
+    "##)?;
+    assert_eq!(out["result"]["world"], "ShapeWorld");
+    let bsg_scene = crate::graph::model(&draft.doc)?;
+    let _ = bsg_scene.build()?;
+    let blend = crate::export::blend(&draft.doc)?;
+    let tmp = tempfile::Builder::new().suffix(".blend").tempfile()?;
+    std::fs::write(tmp.path(), &blend)?;
+    let mut store = ba_core::SceneStore::new(ba_scene_graph::Scene::default().build()?);
+    let loaded = ba_core::blend_bridge::load_blend_to_store(tmp.path(), &mut store)?;
+    assert!(loaded.sidecar.blend().objects().count() >= 1);
+    let raw_dof = &draft.doc.studio["cameras"];
+    let any_dof = raw_dof.as_array().into_iter().flatten().any(|c| c["dof"]["use_dof"] == true);
+    assert!(any_dof, "expected camera with use_dof=true: {raw_dof}");
+    Ok(())
+}
+
+#[test]
+fn import_blend_glb_obj_stl_and_confines_root() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let outside = tempfile::NamedTempFile::new()?;
+    std::fs::write(outside.path(), "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")?;
+
+    let mut src = Draft {
+        root: Some(dir.path().to_path_buf()),
+        output_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    run_session(&mut src, r##"ba.shape.box(0.2).z0(0).mat("brass").put("Fixture");"##)?;
+    let blend_path = dir.path().join("f.blend");
+    let glb_path = dir.path().join("f.glb");
+    std::fs::write(&blend_path, crate::export::blend(&src.doc)?)?;
+    std::fs::write(&glb_path, crate::export::glb(&src.doc)?)?;
+    std::fs::write(dir.path().join("f.obj"), "o Tri\nv 0 0 0\nv 0.2 0 0\nv 0 0.2 0\nf 1 2 3\n")?;
+    std::fs::write(dir.path().join("f.stl"), "solid s\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 0.1 0 0\nvertex 0 0.1 0\nendloop\nendfacet\nendsolid s\n")?;
+
+    let mut dst = Draft {
+        root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let out = vm::run(&mut dst, &json!({
+        "root": dir.path(),
+        "code": r##"
+        const a = ba.shape.import("f.blend", { prefix: "B_" });
+        const b = ba.shape.import("f.glb", { prefix: "G_" });
+        const c = ba.shape.import("f.obj", { prefix: "O_" });
+        const d = ba.shape.import("f.stl", { prefix: "S_" });
+        const cmp = ba.shape.compare("B_Fixture", "G_Fixture");
+        return { a: a.names, b: b.names, c: c.names, d: d.names, cmp };
+    "## }))?;
+    assert_eq!(out["result"]["a"][0], "B_Fixture");
+    assert_eq!(out["result"]["b"][0], "G_Fixture");
+    assert_eq!(out["result"]["c"][0], "O_Tri");
+    assert_eq!(out["result"]["d"][0], "S_f");
+    assert!(out["result"]["cmp"]["hausdorff_mm"].as_f64().unwrap() < 0.05, "{out}");
+
+    let esc_code = format!("ba.shape.import({});", serde_json::to_string(&outside.path().display().to_string())?);
+    let err = vm::run(&mut dst, &json!({ "root": dir.path(), "code": esc_code })).unwrap_err().to_string();
+    assert!(err.contains("escapes root"), "expected root confinement error, got: {err}");
+    Ok(())
+}
+
+#[test]
+fn cloth_and_rigid_physics_execute_natively() -> Result<()> {
+    let mut draft = Draft::default();
+    let res = run_session(&mut draft, r##"
+        const { box, plane, cloth, rigid, doc } = ba.shape;
+        box(0.2, 0.2, 0.2).z0(0).put("Pedestal");
+        plane(0.4, 0.4, { segs: 12 }).z0(0.24).put("Drape");
+        const beforeC = doc.bounds(["Drape"]).min[2];
+        const cr = cloth("Drape", { preset: "linen", frames: 12 });
+        const afterC = doc.bounds(["Drape"]).min[2];
+        box(0.1).z0(0.6).put("Drop");
+        const beforeR = doc.bounds(["Drop"]).min[2];
+        const rr = rigid([{ name: "Drop", mass: 1.0 }], { frames: 20, floorZ: 0.0 });
+        const afterR = doc.bounds(["Drop"]).min[2];
+        return { cr, beforeC, afterC, rr, beforeR, afterR, presets: ba.cloth.presets().length };
+    "##);
+    match res {
+        Ok(val) => {
+            assert_eq!(val["result"]["cr"]["ok"], true);
+            assert_eq!(val["result"]["rr"]["ok"], true);
+            assert!(val["result"]["afterC"].as_f64().unwrap() < val["result"]["beforeC"].as_f64().unwrap(), "cloth did not fall: {val}");
+            assert!(val["result"]["afterR"].as_f64().unwrap() < val["result"]["beforeR"].as_f64().unwrap(), "rigid box did not fall: {val}");
+            assert_eq!(val["result"]["presets"], 7);
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            assert!(msg.contains("BA403"), "unexpected physics error (not GPU-unavailable): {msg}");
+        }
+    }
+    Ok(())
+}

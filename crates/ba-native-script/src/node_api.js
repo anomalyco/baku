@@ -41,7 +41,8 @@ const catalog={
     AmbientOcclusion:["Ambient Occlusion",[["Color",white],["Distance",1],"Normal"],["Color","AO"],{samples:16,inside:false,only_local:false}],
     Bevel:["Bevel",[["Radius",0.05],"Normal"],["Normal"],{samples:4}],
     TexChecker:["Checker Texture",["Vector",["Color1",white],["Color2",[0.2,0.2,0.2,1]],["Scale",5]],["Color","Fac"],{}],
-    TexGradient:["Gradient Texture",["Vector"],["Color","Fac"],{gradient_type:"LINEAR"}]
+    TexGradient:["Gradient Texture",["Vector"],["Color","Fac"],{gradient_type:"LINEAR"}],
+    TexSky:["Sky Texture",["Vector"],["Color"],{sky_type:"NISHITA",sun_disc:true,sun_size:0.009512,sun_intensity:1,sun_elevation:0.261799,sun_rotation:0,altitude:0,air_density:1,dust_density:1,aerosol_density:1,ozone_density:1,turbidity:2.2,ground_albedo:0.3,sun_direction:[0,0,1]}]
 };
 function nodeTree(owner,raw,world=false){
     const path="bpy.types.ShaderNodeTree";

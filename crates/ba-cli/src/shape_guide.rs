@@ -19,7 +19,7 @@ Global: `ba.shape` (alias `shape`; also `ba.mat`, `ba.studio`, `ba.camera.frame`
     sheet, sdf, sketch, spline, bezier, path, stack, V, seq, lerp, clamp,
     cm, mm, mat, studio, frame, doc } = ba.shape;
 
-QUICK START (run: ba run scene.js --render hero.png --spp 32 --out model.glb)
+QUICK START (run: ba run [--in file.blend|model.glb|part.obj|part.stl] scene.js --render hero.png --spp 32 --out model.glb)
   const { rbox, cyl, studio, frame, doc, cm, mm } = ba.shape;
   doc.clear();
   const base = rbox(cm(32), cm(24), cm(3), { xy: cm(2), top: mm(5) }).z0(0).mat("walnut").put("Base");
@@ -126,7 +126,7 @@ STUDIO, WORLD, LIGHTS & FRAMING (zero-trig; call after or before committing part
   camera({ at, look, fov: 36, lens })
 "##;
 
-const SCENE: &str = r##"ba.shape scene hierarchy, animation, physics & surgical live edits
+const SCENE: &str = r##"ba.shape scene hierarchy, animation, GPU physics, sky/DOF & native import
 Destructure from `ba.shape`: group, inst, key, turntable, timeline, physics, doc.
 
 GROUPS & INSTANCING:
@@ -172,7 +172,15 @@ INLINE QA (auto-appended to `ba run` and `ba script` JSON when `ba.shape` is use
       Thresholds: < -0.0005 intersecting | <= 0.0005 contact | <= 0.005 near | else clear.
   clearance(a, b) -> { a, b, gap_m, status }
 
-MULTI-ANGLE CONTACT SHEETS, LINT, DIFF & SNAPSHOTS (CLI or MCP `ba_call`; attaches PNGs):
+NATIVE IMPORT, SKY, DOF & GPU PHYSICS (all pure-Rust inside ba run / ba_run, zero daemon fallback):
+  doc.import("model.glb" | "scene.blend" | "part.obj" | "part.stl", { prefix, at, scale })  // or CLI: ba run --in a.blend --in b.glb edit.js
+  sky("nishita", { sunElevation: 14, sunRotation: 35, air: 1, dust: 1.2, ozone: 1.2, strength: 0.35 })
+  frame("all", { azimuth: 32, elevation: 18, dof: { focus: "auto" | "Part" | 1.5, fstop: 2.0 } })
+  plane(0.9, 0.9, { segs: 48 }).z0(0.85).put("Cloth"); cloth("Cloth", { preset: "linen"|"silk"|"cotton_twill"|"wool_coat"|"denim"|"leather"|"jersey", frames: 60, colliders: [...] })
+  fluid({ preset: "water"|"honey"|"oil"|"milk", resolution: 48, frames: 24, center: [0,0,0.5], size: 0.6, colliders: [...] })
+  rigid([{ name: "Box", mass: 1.0 }, { name: "Table", static: true }], { frames: 60 })  // also ba.cloth.solve / ba.fluid.solve / ba.rigid.solve
+
+MULTI-ANGLE CONTACT SHEETS, LINT, DIFF & SNAPSHOTS (CLI or MCP `ba_call`; native on ba-core, attaches PNGs):
   ba run scene.js --views four_angles|orbit|ortho3 --render sheet.png --spp 16
   Visual QA:  render.contact_sheet | image.diff (PSNR/SSIM + diff heatmap) | image.stats
   Audits:     scene.lint | scene.overlaps | scene.validate | scene.inspect | spatial.clearance | spatial.section | mesh.compare | mesh.inspect

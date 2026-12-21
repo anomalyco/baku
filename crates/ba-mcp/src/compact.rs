@@ -23,7 +23,7 @@ pub const TOOL_GUIDE: &str = "ba_guide";
 pub const TOOL_STATUS: &str = "ba_status";
 pub const TOOL_NAMES: [&str; 4] = [TOOL_RUN, TOOL_CALL, TOOL_GUIDE, TOOL_STATUS];
 
-pub const COMPACT_INSTRUCTIONS: &str = "Baku 3D MCP (4 tools, native ba-core). Start with ba_guide({topic:'shape'}). Use ba_run({code,render,views:'four_angles'|'orbit'|'ortho3',device:'GPU'}) to build/QA/render/export (attaches PNG). Use ba_call({command,params,args}) for QA/diff/lint (render.contact_sheet, image.diff, image.stats, scene.lint, scene.overlaps, scene.validate, scene.inspect, spatial.clearance, spatial.section, mesh.compare, mesh.inspect, snapshot.save/diff/restore, camera.fit/project) plus asset/fluid/cloth/rigid/softbody/bake/texture/edit/farm/ext/session. Use ba_status for status/sessions/gpu/jobs/wait/cancel/image/ls/read.";
+pub const COMPACT_INSTRUCTIONS: &str = "Baku 3D MCP (4 tools, native ba-core). Start with ba_guide({topic:'shape'}). Use ba_run({code,in,render,views:'four_angles'|'orbit'|'ortho3',device:'GPU'}) to import (.blend/.glb/.obj/.stl), build, run native GPU cloth/fluid/rigid, QA, and render (attaches PNG). Use ba_call({command,params,args}) for QA/diff/lint (render.contact_sheet, image.diff, image.stats, scene.lint, scene.overlaps, scene.validate, scene.inspect, spatial.clearance, spatial.section, mesh.compare, mesh.inspect, snapshot.save/diff/restore, camera.fit/project) plus asset/fluid/cloth/rigid/softbody/bake/texture/edit/farm/ext/session. Use ba_status for status/sessions/gpu/jobs/wait/cancel/image/ls/read.";
 
 #[derive(Debug, Clone)]
 pub struct CliOutput {
@@ -97,6 +97,7 @@ pub fn definitions() -> Vec<Value> {
                 "properties": {
                     "code": {"type": "string"},
                     "path": {"type": "string"},
+                    "in": {"type": ["string", "array"]},
                     "session": {"type": "string"},
                     "root": {"type": "string"},
                     "params": {"type": "object"},
@@ -392,8 +393,16 @@ pub fn call(
 fn handle_run(args: &Value, exec: &CliExec, runtime_dir: Option<&Path>) -> Value {
     let code = args.get("code").and_then(Value::as_str);
     let path = args.get("path").and_then(Value::as_str);
-    if code.is_none() == path.is_none() {
-        return err_text("VALIDATION_ERROR", "ba_run requires exactly one of 'code' or 'path'");
+    let inputs: Vec<String> = match args.get("in") {
+        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
+        _ => Vec::new(),
+    };
+    if code.is_some() && path.is_some() {
+        return err_text("VALIDATION_ERROR", "ba_run accepts either 'code' or 'path', not both");
+    }
+    if code.is_none() && path.is_none() && inputs.is_empty() {
+        return err_text("VALIDATION_ERROR", "ba_run requires 'code', 'path', or 'in'");
     }
     let root = args.get("root").and_then(Value::as_str).map(PathBuf::from);
     if let (Some(text), Some(save_rel)) = (code, args.get("save_script").and_then(Value::as_str)) {
@@ -410,7 +419,15 @@ fn handle_run(args: &Value, exec: &CliExec, runtime_dir: Option<&Path>) -> Value
     let mut cli = Vec::new();
     push_runtime(&mut cli, runtime_dir, args.get("session").and_then(Value::as_str));
     cli.push("run".into());
-    cli.push(path.unwrap_or("-").to_owned());
+    if let Some(p) = path {
+        cli.push(p.to_owned());
+    } else if code.is_some() {
+        cli.push("-".into());
+    }
+    for inp in &inputs {
+        cli.push("--in".into());
+        cli.push(inp.clone());
+    }
     if let Some(r) = &root {
         cli.push("--root".into());
         cli.push(r.display().to_string());
