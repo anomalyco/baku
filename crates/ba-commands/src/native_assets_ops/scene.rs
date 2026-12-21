@@ -18,11 +18,19 @@ pub struct Selection {
     pub apply_modifiers: bool,
 }
 
+/// A BSG1 string resource: a count of one, a length, then UTF-8.
+pub(super) fn resource_name(bytes: Option<&[u8]>) -> Option<String> {
+    let bytes = bytes?;
+    let len = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    String::from_utf8(bytes.get(8..8usize.checked_add(len)?)?.to_vec()).ok()
+}
+
+/// The objects of the evaluated scene. A data-block no scene uses is not one.
 fn object_names(engine: &NativeEngine) -> Vec<String> {
-    engine
-        .items(Kind::Object)
-        .into_iter()
-        .filter_map(|h| engine.value(h).ok().map(|v| v.id_name().to_owned()))
+    let snapshot = engine.snapshot();
+    ba_core::scene::entities(&snapshot)
+        .filter(|entity| entity.name != ba_scene_graph::NULL)
+        .filter_map(|entity| resource_name(snapshot.bytes(entity.name)))
         .collect()
 }
 
@@ -220,7 +228,31 @@ fn shaded_normals(mesh: &Mesh, sharp_face: &[bool]) -> Vec<[f32; 3]> {
     out
 }
 
-/// The authored polygons, when they are what the object evaluates to.
+/// Whether the evaluated triangles are the polygons' own fans: face after
+/// face, each triangle on its face's vertices in the face's winding.
+fn fans(mesh: &Mesh, em: &EvaluatedMesh) -> bool {
+    if em.triangles.len() != mesh.triangle_count() {
+        return false;
+    }
+    let mut triangle = 0;
+    for face in mesh.faces() {
+        let ring = &mesh.corners[face.clone()];
+        for _ in 0..face.len() - 2 {
+            let at = em.triangles[triangle].map(|v| ring.iter().position(|&r| r == v));
+            let [Some(a), Some(b), Some(c)] = at else {
+                return false;
+            };
+            if !((a < b && b < c) || (b < c && c < a) || (c < a && a < b)) {
+                return false;
+            }
+            triangle += 1;
+        }
+    }
+    true
+}
+
+/// The authored polygons: the base mesh, or with `apply_modifiers` only when
+/// they are exactly what the object evaluates to.
 fn polygons(
     engine: &NativeEngine,
     object: Handle,
@@ -231,8 +263,8 @@ fn polygons(
     if geometry.face_offsets.len() < 2 {
         return None;
     }
-    let evaluated = geometry.positions == em.positions;
-    if apply_modifiers && !evaluated {
+    let same_points = geometry.positions == em.positions;
+    if apply_modifiers && !same_points {
         return None;
     }
     let mut mesh = Mesh::named(em.name.as_str());
@@ -248,6 +280,10 @@ fn polygons(
             .iter()
             .map(|&slot| slot.max(0) as u32)
             .collect();
+    }
+    let evaluated = same_points && fans(&mesh, em);
+    if apply_modifiers && !evaluated {
+        return None;
     }
     mesh.normals = evaluated
         .then(|| evaluated_normals(&mesh, em))
@@ -295,16 +331,18 @@ pub fn collect(
     let mut materials: HashMap<u64, usize> = HashMap::new();
     for em in engine.evaluated_meshes()? {
         let exportable = em.visibility != 0 || em.flags & AUTHORED_HIDDEN != 0;
-        if !exportable
-            || em.triangles.is_empty()
-            || wanted.as_ref().is_some_and(|w| !w.contains(&em.name))
-        {
+        if !exportable || wanted.as_ref().is_some_and(|w| !w.contains(&em.name)) {
             continue;
         }
         let object = engine.find(Kind::Object, &em.name).ok();
-        let mut mesh = object
-            .and_then(|object| polygons(engine, object, &em, selection.apply_modifiers))
-            .unwrap_or_else(|| triangles(&em));
+        let authored =
+            object.and_then(|object| polygons(engine, object, &em, selection.apply_modifiers));
+        // A base mesh is exported even when its modifiers leave nothing.
+        let mut mesh = match authored {
+            Some(mesh) => mesh,
+            None if em.triangles.is_empty() => continue,
+            None => triangles(&em),
+        };
         mesh.transform = em.transform;
         let slots = match object {
             Some(object) => engine.material_slots(object)?,
@@ -349,16 +387,18 @@ fn decompose(m: Mat4) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
     if !m.is_finite() || m.determinant() <= 0. {
         return None;
     }
-    let (scale, rotation, translation) = m.to_scale_rotation_translation();
-    let again = Mat4::from_scale_rotation_translation(scale, rotation, translation);
-    let size = m
-        .to_cols_array()
-        .iter()
-        .fold(1.0_f32, |max, v| max.max(v.abs()));
-    if !again.abs_diff_eq(m, 1e-5 * size) {
+    // Rotation and scale reproduce the matrix only when its axes are perpendicular.
+    let axes = [m.x_axis, m.y_axis, m.z_axis].map(|axis| axis.truncate().as_dvec3());
+    if axes.iter().any(|axis| axis.length() < 1e-12) {
         return None;
     }
-    let (z, y, x) = Quat::to_euler(rotation, EulerRot::ZYX);
+    for (a, b) in [(0, 1), (1, 2), (0, 2)] {
+        if axes[a].dot(axes[b]).abs() > 1e-5 * axes[a].length() * axes[b].length() {
+            return None;
+        }
+    }
+    let (scale, rotation, translation) = m.to_scale_rotation_translation();
+    let (z, y, x) = Quat::to_euler(rotation.normalize(), EulerRot::ZYX);
     Some((translation.to_array(), [x, y, z], scale.to_array()))
 }
 
@@ -475,9 +515,10 @@ fn create_material(engine: &mut NativeEngine, material: &Material) -> DomResult<
             finite(value, 0.5).clamp(0., 1.),
         )?;
     }
-    let strength = material.emissive.iter().fold(0.0_f32, |max, &c| max.max(c));
-    if strength.is_finite() && strength > 0. {
-        let [r, g, b] = material.emissive.map(|c| c / strength.max(1.));
+    let emissive = material.emissive.map(|c| finite(c, 0.).clamp(0., 1e6));
+    let strength = emissive.iter().fold(0.0_f32, |max, &c| max.max(c));
+    if strength > 0. {
+        let [r, g, b] = emissive.map(|c| c / strength.max(1.));
         engine.set_socket_color(engine.find_socket(node, "Emission Color")?, [r, g, b, 1.])?;
         engine.set_socket_float(
             engine.find_socket(node, "Emission Strength")?,
@@ -516,7 +557,6 @@ pub fn build(
             }
             materials.push(handle);
         }
-        let mut fallback = None;
         let mut objects = Vec::new();
         let mut meshes = Vec::new();
         for source in &model.meshes {
@@ -533,19 +573,14 @@ pub fn build(
             let name = id_name(&mesh.name, "Mesh");
             let data = engine.create(Kind::Mesh, &name)?;
             let object = engine.create_object(&name, Some(data))?;
+            // A slot without a material stays empty; a mesh with no material
+            // at all has no slots.
             let mut slot_map = Vec::with_capacity(mesh.slots.len());
-            let mut used: Vec<Handle> = Vec::new();
+            let mut used: Vec<Option<Handle>> = Vec::new();
+            let filler = mesh.slots.iter().flatten().next().map(|&index| materials[index]);
             for slot in &mesh.slots {
-                let material = match slot {
-                    Some(index) => materials[*index],
-                    None => match fallback {
-                        Some(handle) => handle,
-                        None => {
-                            let handle = create_material(engine, &Material::named("Material"))?;
-                            materials.push(handle);
-                            *fallback.insert(handle)
-                        }
-                    },
+                let (Some(filler), material) = (filler, slot.map(|index| materials[index])) else {
+                    break;
                 };
                 let position = used
                     .iter()
@@ -554,7 +589,10 @@ pub fn build(
                 slot_map.push(match position {
                     Some(position) => position as i32,
                     None => {
-                        engine.append_material(data, material)?;
+                        engine.append_material(data, material.unwrap_or(filler))?;
+                        if material.is_none() {
+                            engine.set_material_slot(data, used.len(), None)?;
+                        }
                         used.push(material);
                         used.len() as i32 - 1
                     }

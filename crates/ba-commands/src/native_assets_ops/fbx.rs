@@ -1,11 +1,52 @@
 //! FBX through the vendored writer and the `ufbx` reader. Geometry is written
-//! in world space, Y up, one unit a metre, and read back into Z-up metres.
+//! in world space, Y up, in centimetres as FBX tools expect, and read back
+//! into Z-up metres whatever the file's own axes and units are.
 use super::model::{Material, Mesh, Model, z_up_to_y_up};
+use glam::Mat4;
+use std::collections::HashMap;
 use std::path::Path;
 use ufbx_write::{
     AttributeMapping, BLENDER_COMPAT_CREATOR, CoordinateAxes, CoordinateAxis, FBX_VERSION_7400,
-    MaterialType, Scene, Vec2, Vec3,
+    MaterialType, PropType, Scene, Vec2, Vec3,
 };
+
+/// Memory the reader may take for one file: its own arenas, twice.
+const MAX_MEMORY: usize = 1 << 30;
+
+fn phong(fbx: &mut Scene, material: &Material) -> Result<ufbx_write::Material, String> {
+    let handle = fbx.create_material(MaterialType::FbxPhong, &material.name);
+    let id = handle.0;
+    let [r, g, b, a] = material.base_color.map(f64::from);
+    let [er, eg, eb] = material.emissive.map(f64::from);
+    let color = Vec3 { x: r, y: g, z: b };
+    let white = Vec3 {
+        x: 1.0,
+        y: 1.0,
+        z: 1.0,
+    };
+    fbx.set_vec3(id, "DiffuseColor", color)?;
+    fbx.set_real(id, "DiffuseFactor", 1.0)?;
+    fbx.set_vec3(
+        id,
+        "EmissiveColor",
+        Vec3 {
+            x: er,
+            y: eg,
+            z: eb,
+        },
+    )?;
+    fbx.set_real(id, "EmissiveFactor", 1.0)?;
+    fbx.set_vec3(id, "TransparentColor", white)?;
+    fbx.set_real(id, "TransparencyFactor", 1.0 - a)?;
+    fbx.add_real(id, "Opacity", PropType::Number, a)?;
+    // Blender's Phong mapping: shininess from roughness, reflection from metallic.
+    let shininess = ((1.0 - f64::from(material.roughness)) * 10.0).powi(2);
+    fbx.add_real(id, "Shininess", PropType::Number, shininess)?;
+    fbx.set_real(id, "ShininessExponent", shininess)?;
+    fbx.set_vec3(id, "ReflectionColor", color)?;
+    fbx.set_real(id, "ReflectionFactor", f64::from(material.metallic))?;
+    Ok(handle)
+}
 
 /// Write every mesh as one node each to `path`; returns the file's bytes.
 pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
@@ -15,40 +56,19 @@ pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
         up: CoordinateAxis::PositiveY,
         front: CoordinateAxis::PositiveZ,
     });
-    // FBX units are centimetres; 100 makes one unit a metre.
-    fbx.set_unit_scale_factor(100.0);
-    let settings = fbx.global_settings_id();
-    let _ = fbx.set_real(settings, "OriginalUnitScaleFactor", 100.0);
-    let _ = fbx.set_save_info("", "Baku", "Baku", "5.3.0");
+    fbx.set_unit_scale_factor(1.0);
+    fbx.set_save_info("", "Baku", "Baku", "5.3.0")?;
     let mut materials = Vec::with_capacity(model.materials.len());
     for material in &model.materials {
-        let handle = fbx.create_material(MaterialType::FbxPhong, &material.name);
-        let [r, g, b, a] = material.base_color.map(f64::from);
-        let [er, eg, eb] = material.emissive.map(f64::from);
-        fbx.set_vec3(handle.0, "DiffuseColor", Vec3 { x: r, y: g, z: b })?;
-        fbx.set_real(handle.0, "DiffuseFactor", 1.0)?;
-        fbx.set_real(handle.0, "TransparencyFactor", 1.0 - a)?;
-        fbx.set_vec3(
-            handle.0,
-            "EmissiveColor",
-            Vec3 {
-                x: er,
-                y: eg,
-                z: eb,
-            },
-        )?;
-        fbx.set_real(handle.0, "EmissiveFactor", 1.0)?;
-        // Blender's Phong mapping: shininess from roughness, reflection from metallic.
-        let shininess = ((1.0 - f64::from(material.roughness)) * 10.0).powi(2);
-        fbx.set_real(handle.0, "Shininess", shininess)?;
-        fbx.set_real(handle.0, "ShininessExponent", shininess)?;
-        fbx.set_real(handle.0, "ReflectionFactor", f64::from(material.metallic))?;
-        materials.push(handle);
+        materials.push(phong(&mut fbx, material)?);
     }
+    // Faces without a material share one neutral material where others have one.
+    let mut neutral = None;
+    let to_centimetres = Mat4::from_scale(glam::Vec3::splat(100.0)) * z_up_to_y_up();
     for source in &model.meshes {
         let mut mesh = source.clone();
         mesh.bake();
-        mesh.apply(z_up_to_y_up());
+        mesh.apply(to_centimetres);
         if mesh.face_count() == 0 {
             continue;
         }
@@ -79,26 +99,38 @@ pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
                 .collect();
             fbx.mesh_set_uvs(data, 0, "UVMap", &uvs, AttributeMapping::PolygonVertex);
         }
-        // Node materials are dense: only the slots that name a material.
-        let mut dense = Vec::with_capacity(mesh.slots.len());
-        let mut count = 0;
-        for slot in &mesh.slots {
-            dense.push(slot.map(|material| {
-                fbx.node_set_material(node, count, materials[material]);
-                count += 1;
-                count as i32 - 1
-            }));
-        }
-        if count > 0 {
-            let per_face: Vec<i32> = (0..mesh.face_count())
-                .map(|face| {
-                    dense
-                        .get(mesh.slot_of(face) as usize)
-                        .copied()
-                        .flatten()
-                        .unwrap_or(0)
-                })
-                .collect();
+        // A node lists each material once, in the order faces first use it.
+        if mesh.slots.iter().any(Option::is_some) {
+            let mut on_node: HashMap<Option<usize>, i32> = HashMap::new();
+            let mut per_face = Vec::with_capacity(mesh.face_count());
+            for face in 0..mesh.face_count() {
+                let material = mesh
+                    .slots
+                    .get(mesh.slot_of(face) as usize)
+                    .copied()
+                    .flatten();
+                let next = on_node.len() as i32;
+                let index = match on_node.get(&material) {
+                    Some(&index) => index,
+                    None => {
+                        let handle = match material {
+                            Some(material) => materials[material],
+                            None => match neutral {
+                                Some(handle) => handle,
+                                None => {
+                                    let handle =
+                                        phong(&mut fbx, &Material::named("DefaultMaterial"))?;
+                                    *neutral.insert(handle)
+                                }
+                            },
+                        };
+                        fbx.node_set_material(node, next as usize, handle);
+                        on_node.insert(material, next);
+                        next
+                    }
+                };
+                per_face.push(index);
+            }
             fbx.mesh_set_face_material(data, &per_face);
         }
         fbx.mesh_add_instance(data, node);
@@ -113,9 +145,18 @@ pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
 
 /// Read every mesh instance of a binary or ASCII FBX file.
 pub fn read(bytes: &[u8]) -> Result<Model, String> {
+    let limit = || ufbx::AllocatorOpts {
+        memory_limit: MAX_MEMORY,
+        ..Default::default()
+    };
     let options = ufbx::LoadOpts {
+        temp_allocator: limit(),
+        result_allocator: limit(),
         target_axes: ufbx::CoordinateAxes::right_handed_z_up(),
         target_unit_meters: 1.0,
+        // Geometry is converted, so nodes carry only their own transforms.
+        space_conversion: ufbx::SpaceConversion::ModifyGeometry,
+        index_error_handling: ufbx::IndexErrorHandling::AbortLoading,
         use_blender_pbr_material: true,
         ignore_animation: true,
         ..Default::default()
@@ -123,15 +164,23 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
     let scene = ufbx::load_memory(bytes, options)
         .map_err(|e| format!("cannot read FBX: {}", e.description.as_ref() as &str))?;
     let mut model = Model::default();
+    let mut textured = 0usize;
     for source in scene.materials.iter() {
         let mut material = Material::named(source.element.name.as_ref() as &str);
         let pbr = &source.pbr;
         if pbr.base_color.has_value {
+            let factor = if pbr.base_factor.has_value {
+                pbr.base_factor.value_vec4.x
+            } else {
+                1.0
+            };
             let c = &pbr.base_color.value_vec4;
-            material.base_color = [c.x as f32, c.y as f32, c.z as f32, 1.0];
+            material.base_color = [c.x * factor, c.y * factor, c.z * factor, 1.0].map(|v| v as f32);
         }
         if pbr.opacity.has_value {
             material.base_color[3] = pbr.opacity.value_vec4.x as f32;
+        } else if pbr.transmission_factor.has_value {
+            material.base_color[3] = (1.0 - pbr.transmission_factor.value_vec4.x) as f32;
         }
         if pbr.roughness.has_value {
             material.roughness = pbr.roughness.value_vec4.x as f32;
@@ -148,7 +197,13 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
             let c = &pbr.emission_color.value_vec4;
             material.emissive = [c.x, c.y, c.z].map(|v| (v * factor) as f32);
         }
+        textured += usize::from(pbr.base_color.texture.is_some());
         model.materials.push(material);
+    }
+    if textured > 0 {
+        model
+            .warnings
+            .push(format!("{textured} FBX texture(s) not imported"));
     }
     let material_index = |material: &ufbx::Material| {
         scene
@@ -212,9 +267,10 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
             model.meshes.push(mesh);
         }
     }
+    model.sanitize()?;
+    model.meshes.retain(|mesh| mesh.face_count() > 0);
     if model.meshes.is_empty() {
         return Err("the FBX file has no polygon meshes".into());
     }
-    model.sanitize()?;
     Ok(model)
 }

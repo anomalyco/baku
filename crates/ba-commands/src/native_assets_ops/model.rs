@@ -2,9 +2,12 @@
 //!
 //! Coordinates are Blender's: right-handed, Z up, metres. Normals and UVs are
 //! per face corner, so a format's own seams survive; UV v points up.
-use glam::{Mat3, Mat4, Vec3};
+use glam::{DMat3, Mat4, Vec3};
 
 pub const IDENTITY: [f32; 12] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
+
+/// Vertices and face corners one imported scene may hold in total.
+pub const MAX_ELEMENTS: usize = 1 << 27;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
@@ -128,17 +131,18 @@ impl Mesh {
         for p in &mut self.positions {
             *p = m.transform_point3(Vec3::from_array(*p)).to_array();
         }
-        let linear = Mat3::from_mat4(m);
+        // Normals follow the cofactor matrix: the inverse transpose without its
+        // division, so a millimetre scale does not underflow.
+        let linear = DMat3::from_mat4(m.as_dmat4());
         let det = linear.determinant();
         if !self.normals.is_empty() {
-            let normal = if det.abs() > f32::EPSILON {
-                linear.inverse().transpose()
-            } else {
-                linear
-            };
+            let (x, y, z) = (linear.x_axis, linear.y_axis, linear.z_axis);
+            let sign = if det < 0. { -1.0 } else { 1.0 };
+            let normal = DMat3::from_cols(y.cross(z), z.cross(x), x.cross(y)) * sign;
             for n in &mut self.normals {
-                *n = (normal * Vec3::from_array(*n))
+                *n = (normal * Vec3::from_array(*n).as_dvec3())
                     .normalize_or_zero()
+                    .as_vec3()
                     .to_array();
             }
         }
@@ -179,6 +183,32 @@ impl Mesh {
     pub fn sanitize(&mut self) -> Result<usize, String> {
         if self.positions.iter().flatten().any(|v| !v.is_finite()) {
             return Err(format!("mesh '{}' has a non-finite position", self.name));
+        }
+        if self.transform.iter().any(|v| !v.is_finite()) {
+            return Err(format!("mesh '{}' has a non-finite transform", self.name));
+        }
+        if self.normals.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(format!("mesh '{}' has a non-finite normal", self.name));
+        }
+        if self.slots.is_empty() {
+            self.face_slots.clear();
+        } else if let Some(slot) = self
+            .face_slots
+            .iter()
+            .find(|&&slot| slot as usize >= self.slots.len())
+        {
+            return Err(format!(
+                "mesh '{}' uses material slot {slot} of {}",
+                self.name,
+                self.slots.len()
+            ));
+        }
+        for n in &mut self.normals {
+            *n = Vec3::from_array(*n)
+                .as_dvec3()
+                .normalize_or_zero()
+                .as_vec3()
+                .to_array();
         }
         if self.face_offsets.is_empty() && !self.corners.is_empty() {
             return Err(format!("mesh '{}' has corners without faces", self.name));
@@ -278,6 +308,26 @@ impl Model {
     }
 
     pub fn sanitize(&mut self) -> Result<(), String> {
+        if let Some(material) = self
+            .materials
+            .iter()
+            .find(|m| m.texture.is_some_and(|t| t >= self.textures.len()))
+        {
+            return Err(format!(
+                "material '{}' names a texture the file has not got",
+                material.name
+            ));
+        }
+        let elements: usize = self
+            .meshes
+            .iter()
+            .map(|mesh| mesh.positions.len() + mesh.corners.len())
+            .sum();
+        if elements > MAX_ELEMENTS {
+            return Err(format!(
+                "the scene has {elements} vertices and corners, more than {MAX_ELEMENTS}"
+            ));
+        }
         for mesh in &mut self.meshes {
             let dropped = mesh.sanitize()?;
             if dropped > 0 {

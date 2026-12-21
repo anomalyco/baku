@@ -2,15 +2,23 @@
 //! split a GLB into .gltf + .bin.
 use super::{
     ktx2,
-    model::{Material, Mesh, Model, Texture, y_up_to_z_up},
+    model::{MAX_ELEMENTS, Material, Mesh, Model, Texture, y_up_to_z_up},
 };
 use base64::Engine;
 use glam::Mat4;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-/// Required extensions this reader has no decoder for.
-const UNDECODED: &[&str] = &["KHR_draco_mesh_compression", "EXT_meshopt_compression"];
+/// Required extensions a file stays readable without: its core data is whole.
+const OPTIONAL: &[&str] = &[
+    "KHR_texture_basisu",
+    "EXT_texture_webp",
+    "KHR_texture_transform",
+    "KHR_lights_punctual",
+];
+
+/// Bytes of buffers and images one file may bring in.
+const MAX_BYTES: usize = 1 << 30;
 
 pub struct Container {
     pub json: Value,
@@ -96,8 +104,8 @@ fn resource(uri: &str, load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result
 
 /// Elements one accessor may declare, and one without a buffer view (which
 /// costs the file nothing to declare) may expand to.
-const MAX_ELEMENTS: u64 = 1 << 28;
-const MAX_IMPLICIT_ELEMENTS: u64 = 1 << 24;
+const MAX_ACCESSOR: u64 = 1 << 28;
+const MAX_IMPLICIT: u64 = 1 << 24;
 
 /// The attribute accessors this reader decodes must have the types glTF gives
 /// them: the accessor iterators assume it.
@@ -159,14 +167,21 @@ fn check_ranges(json: &Value, buffers: &[Vec<u8>]) -> Result<(), String> {
             .as_u64()
             .and_then(|v| views.get(v as usize))
             .ok_or_else(|| format!("{what} names a missing bufferView"))?;
-        let stride = number(&view["byteStride"]).max(size);
-        let needed = match count {
-            0 => Some(0),
-            n => stride
-                .checked_mul(n - 1)
-                .and_then(|span| span.checked_add(size))
-                .and_then(|span| span.checked_add(offset)),
+        // The accessor iterators assume at least one element, each a whole stride.
+        if count == 0 {
+            return Err(format!("{what} has no elements"));
+        }
+        let stride = match number(&view["byteStride"]) {
+            0 => size,
+            stride if stride < size => {
+                return Err(format!("{what} has a byteStride smaller than its elements"));
+            }
+            stride => stride,
         };
+        let needed = stride
+            .checked_mul(count - 1)
+            .and_then(|span| span.checked_add(size))
+            .and_then(|span| span.checked_add(offset));
         if needed.is_none_or(|needed| needed > number(&view["byteLength"])) {
             return Err(format!("{what} lies outside its bufferView"));
         }
@@ -189,9 +204,9 @@ fn check_ranges(json: &Value, buffers: &[Vec<u8>]) -> Result<(), String> {
         let size = width * component(number(&accessor["componentType"]));
         let count = number(&accessor["count"]);
         let limit = if accessor["bufferView"].is_null() {
-            MAX_IMPLICIT_ELEMENTS
+            MAX_IMPLICIT
         } else {
-            MAX_ELEMENTS
+            MAX_ACCESSOR
         };
         if count > limit {
             return Err(format!("accessor {index} declares {count} elements"));
@@ -205,10 +220,13 @@ fn check_ranges(json: &Value, buffers: &[Vec<u8>]) -> Result<(), String> {
                 format!("accessor {index}"),
             )?;
         }
+        if count == 0 {
+            return Err(format!("accessor {index} has no elements"));
+        }
         let sparse = &accessor["sparse"];
         if sparse.is_object() {
             let n = number(&sparse["count"]);
-            if n > count {
+            if n == 0 || n > count {
                 return Err(format!(
                     "accessor {index} has more sparse items than elements"
                 ));
@@ -230,6 +248,17 @@ fn check_ranges(json: &Value, buffers: &[Vec<u8>]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The checks a reader needs before it iterates accessors: byte ranges where
+/// the binary chunk is the only buffer, and attribute types always.
+pub fn precheck(bytes: &[u8]) -> Result<(), String> {
+    let Container { json, bin } = container(bytes)?;
+    let buffers = json["buffers"].as_array().map_or(0, Vec::len);
+    if let Some(bin) = bin.filter(|_| buffers == 1 && json["buffers"][0]["uri"].is_null()) {
+        check_ranges(&json, &[bin])?;
+    }
+    check_primitives(&json)
 }
 
 fn image_name(image: &Value, index: usize) -> String {
@@ -258,10 +287,10 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
         .collect();
     if let Some(name) = required
         .iter()
-        .find(|name| UNDECODED.contains(&name.as_str()))
+        .find(|name| !OPTIONAL.contains(&name.as_str()) && !name.starts_with("KHR_materials_"))
     {
         return Err(format!(
-            "the file requires {name}, which the native reader does not decode; re-export it without mesh compression"
+            "the file requires {name}, which the native reader does not decode; re-export it without that extension"
         ));
     }
     // The validator refuses required extensions it does not know by name.
@@ -272,14 +301,31 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
         serde_json::from_value(json.clone()).map_err(|e| format!("invalid glTF: {e}"))?;
     let document = gltf::Document::from_json(root).map_err(|e| format!("invalid glTF: {e}"))?;
 
+    let mut bin = bin;
+    let mut held = 0usize;
+    let mut charge = |bytes: usize| {
+        held = held.saturating_add(bytes);
+        if held > MAX_BYTES {
+            return Err(format!(
+                "the file's buffers and images exceed {} MiB",
+                MAX_BYTES >> 20
+            ));
+        }
+        Ok(())
+    };
     let mut buffers = Vec::new();
     for buffer in document.buffers() {
         let data = match buffer.source() {
-            gltf::buffer::Source::Bin => bin.clone().ok_or("the GLB has no binary chunk")?,
+            // Only the first buffer may be the GLB's binary chunk.
+            gltf::buffer::Source::Bin => (buffer.index() == 0)
+                .then(|| bin.take())
+                .flatten()
+                .ok_or_else(|| format!("buffer {} has no data", buffer.index()))?,
             gltf::buffer::Source::Uri(uri) => {
                 resource(uri, load).map_err(|e| format!("buffer {}: {e}", buffer.index()))?
             }
         };
+        charge(data.len())?;
         if data.len() < buffer.length() {
             return Err(format!(
                 "buffer {} is shorter than it declares",
@@ -312,6 +358,7 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
             },
         };
         let decoded = data.and_then(|data| {
+            charge(data.len())?;
             if ktx2::is_ktx2(&data) {
                 ktx2::to_png(&data).map_err(|e| format!("KTX2: {e}"))
             } else if matches!(
@@ -377,8 +424,20 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
         .or_else(|| document.scenes().next());
     let mut stack: Vec<(gltf::Node<'_>, Mat4)> = match &scene {
         Some(scene) => scene.nodes().map(|node| (node, Mat4::IDENTITY)).collect(),
-        None => Vec::new(),
+        // A file without scenes draws its root nodes.
+        None => {
+            let children: BTreeSet<usize> = document
+                .nodes()
+                .flat_map(|node| node.children().map(|child| child.index()))
+                .collect();
+            document
+                .nodes()
+                .filter(|node| !children.contains(&node.index()))
+                .map(|node| (node, Mat4::IDENTITY))
+                .collect()
+        }
     };
+    let mut elements = 0usize;
     let up = y_up_to_z_up();
     let mut visited = BTreeSet::new();
     let (mut skins, mut loose, mut cameras) = (0usize, 0usize, 0usize);
@@ -387,6 +446,9 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
             return Err("a node is reachable more than once".into());
         }
         let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+        if !world.is_finite() {
+            return Err(format!("node {} has a non-finite transform", node.index()));
+        }
         stack.extend(node.children().map(|child| (child, world)));
         cameras += usize::from(node.camera().is_some());
         let Some(source) = node.mesh() else { continue };
@@ -397,13 +459,19 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("Mesh_{}", source.index())),
         );
-        let mut all_normals = true;
-        let mut all_uvs = true;
+        // Faces whose primitive carried no normals, and whether any carried UVs.
+        let mut unlit = Vec::new();
+        let mut any_uvs = false;
         for primitive in source.primitives() {
             let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
             let Some(positions) = reader.read_positions() else {
                 continue;
             };
+            // Each node expands its mesh again: the scene as a whole is bounded.
+            elements = elements.saturating_add(positions.len());
+            if elements > MAX_ELEMENTS {
+                return Err(format!("the scene has more than {MAX_ELEMENTS} vertices"));
+            }
             let base = mesh.positions.len() as u32;
             mesh.positions.extend(positions);
             let count = mesh.positions.len() as u32 - base;
@@ -446,25 +514,38 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
             };
             let slot = mesh.slots.len() as u32;
             mesh.slots.push(primitive.material().index());
+            elements = elements.saturating_add(triangles.len() * 3);
+            if elements > MAX_ELEMENTS {
+                return Err(format!("the scene has more than {MAX_ELEMENTS} corners"));
+            }
+            any_uvs |= uvs.is_some();
             for triangle in triangles {
+                if normals.is_none() {
+                    unlit.push(mesh.face_count());
+                }
                 mesh.push_face(&triangle.map(|i| i + base));
                 mesh.face_slots.push(slot);
                 for i in triangle {
                     let n = normals.as_ref().and_then(|n| n.get(i as usize));
-                    all_normals &= n.is_some();
                     mesh.normals.push(n.copied().unwrap_or_default());
                     let uv = uvs.as_ref().and_then(|uv| uv.get(i as usize));
-                    all_uvs &= uv.is_some();
                     // glTF's v axis points down.
                     mesh.uvs
                         .push(uv.map(|uv| [uv[0], 1.0 - uv[1]]).unwrap_or_default());
                 }
             }
         }
-        if !all_normals {
+        // A primitive without normals is flat; one without UVs maps to the origin.
+        if unlit.len() == mesh.face_count() {
             mesh.normals.clear();
+        } else {
+            for face in unlit {
+                let corners = face * 3..face * 3 + 3;
+                let normal = mesh.face_normal(corners.clone()).to_array();
+                mesh.normals[corners].fill(normal);
+            }
         }
-        if !all_uvs {
+        if !any_uvs {
             mesh.uvs.clear();
         }
         if mesh.slots.iter().all(Option::is_none) {
@@ -496,19 +577,6 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
     }
     model.sanitize()?;
     Ok(model)
-}
-
-/// Resident GPU bytes of a full RGBA8 mip chain.
-fn mip_chain_bytes(width: u32, height: u32) -> u64 {
-    let (mut w, mut h, mut total) = (u64::from(width.max(1)), u64::from(height.max(1)), 0);
-    loop {
-        total += w * h * 4;
-        if w == 1 && h == 1 {
-            return total;
-        }
-        w = (w / 2).max(1);
-        h = (h / 2).max(1);
-    }
 }
 
 /// What the written file makes a renderer draw and hold: `asset.export`'s
@@ -596,8 +664,11 @@ pub fn measure(json: &Value, bin: &[u8], total_bytes: u64) -> Result<Value, Stri
     texture_indices(&json["materials"], &mut textures);
     for texture in textures {
         let texture = &json["textures"][texture as usize];
-        if let Some(image) = texture["extensions"]["KHR_texture_basisu"]["source"]
+        // An extension's image is what a renderer holds, over its fallback.
+        let extensions = &texture["extensions"];
+        if let Some(image) = extensions["KHR_texture_basisu"]["source"]
             .as_u64()
+            .or(extensions["EXT_texture_webp"]["source"].as_u64())
             .or(texture["source"].as_u64())
         {
             sampled.insert(image);
@@ -611,17 +682,21 @@ pub fn measure(json: &Value, bin: &[u8], total_bytes: u64) -> Result<Value, Stri
             as usize];
         let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
         let len = view["byteLength"].as_u64().unwrap_or(0) as usize;
-        let data = bin
-            .get(start..start + len)
+        let data = start
+            .checked_add(len)
+            .and_then(|end| bin.get(start..end))
             .ok_or_else(|| format!("image {image} lies outside the binary chunk"))?;
-        let (width, height) = if ktx2::is_ktx2(data) {
+        // PNG, JPEG and WebP decode to RGBA8 with a full mip chain; a KTX2
+        // image is held as its format and level count say.
+        let (width, height, resident) = if ktx2::is_ktx2(data) {
             let header = ktx2::header(data)?;
-            (header.width, header.height.max(1))
+            (header.width, header.height.max(1), header.resident_bytes())
         } else {
-            ba_imaging::texture_cap::encoded_dimensions(data)
-                .map_err(|e| format!("image {image}: {e}"))?
+            let (width, height) = ba_imaging::texture_cap::encoded_dimensions(data)
+                .map_err(|e| format!("image {image}: {e}"))?;
+            (width, height, ktx2::level_bytes(width, height, 0, 1, 1, 4))
         };
-        texture_bytes += mip_chain_bytes(width, height);
+        texture_bytes += resident;
         max_edge = max_edge.max(width.max(height));
     }
     Ok(json!({
@@ -643,7 +718,17 @@ pub fn split(glb: &[u8], bin_name: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
     let bin = bin.unwrap_or_default();
     match json["buffers"].as_array_mut().and_then(|b| b.first_mut()) {
         Some(buffer) => {
-            buffer["uri"] = json!(bin_name);
+            // A URI reference: everything outside the unreserved set is escaped.
+            let uri: String = bin_name
+                .bytes()
+                .map(|byte| match byte {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        char::from(byte).to_string()
+                    }
+                    _ => format!("%{byte:02X}"),
+                })
+                .collect();
+            buffer["uri"] = json!(uri);
             buffer["byteLength"] = json!(bin.len());
         }
         None if bin.is_empty() => {}

@@ -5,7 +5,7 @@
 //! are refused by name, as is anything else this writer would silently drop.
 use super::{
     NativeContext, elapsed_ms, failed, fbx,
-    files::{Output, Payload, stage_beside},
+    files::{Output, Payload, absolute, stage_beside},
     flag, gltf, invalid, names, obj, required_text,
     scene::{self, Selection},
     stl, text,
@@ -243,13 +243,6 @@ fn frame(params: &Value, key: &str) -> Result<Option<i64>, CommandError> {
     }
 }
 
-/// A BSG1 string resource: a count of one, a length, then UTF-8.
-fn resource_name(bytes: Option<&[u8]>) -> Option<String> {
-    let bytes = bytes?;
-    let len = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
-    String::from_utf8(bytes.get(8..8 + len)?.to_vec()).ok()
-}
-
 /// Write the evaluated frame as a GLB beside `destination`; returns the staged
 /// file, `ba_core::glb`'s measurements and the names of the entities written.
 fn stage_glb(
@@ -259,28 +252,40 @@ fn stage_glb(
 ) -> Result<(tempfile::TempPath, Value, Vec<String>), CommandError> {
     let error = |e: anyhow::Error| failed(format!("glTF export failed: {e:#}"));
     let snapshot = engine.snapshot();
-    let mut written = Vec::new();
-    let mut keep = HashSet::new();
-    for entity in ba_core::scene::entities(&snapshot) {
-        let name = (entity.name != ba_scene_graph::NULL)
-            .then(|| resource_name(snapshot.bytes(entity.name)))
+    let name_of = |name| {
+        (name != ba_scene_graph::NULL)
+            .then(|| scene::resource_name(snapshot.bytes(name)))
             .flatten()
-            .unwrap_or_default();
-        if wanted.is_some_and(|wanted| !wanted.contains(&name)) {
-            continue;
-        }
-        keep.insert(entity.id);
-        if !name.is_empty() && (entity.visibility != 0 || entity.flags & 1 != 0) {
-            written.push(name);
-        }
-    }
+            .unwrap_or_default()
+    };
     let mut scene = ba_core::scene::rebuild(&snapshot).map_err(error)?;
-    if wanted.is_some() {
-        scene.entities.retain(|id, _| keep.contains(id));
+    if let Some(wanted) = wanted {
+        scene
+            .entities
+            .retain(|_, entity| wanted.contains(&name_of(entity.name)));
+        let kept = &scene.entities;
         scene
             .cameras
-            .retain(|_, camera| keep.contains(&camera.entity));
-        scene.lights.retain(|_, light| keep.contains(&light.entity));
+            .retain(|_, camera| kept.contains_key(&camera.entity));
+        scene
+            .lights
+            .retain(|_, light| kept.contains_key(&light.entity));
+    }
+    // What the writer makes a node of: a triangle mesh, a camera or a light.
+    let mut written = Vec::new();
+    for entity in scene.entities.values() {
+        let drawn = entity.geometry != [0; 16]
+            && scene
+                .meshes
+                .get(&entity.geometry)
+                .is_some_and(|mesh| !mesh.indices.is_empty());
+        let optic = scene.cameras.values().any(|c| c.entity == entity.id)
+            || scene.lights.values().any(|l| l.entity == entity.id);
+        let name = name_of(entity.name);
+        if (entity.visibility != 0 || entity.flags & 1 != 0) && (drawn || optic) && !name.is_empty()
+        {
+            written.push(name);
+        }
     }
     let staged = stage_beside(destination)?;
     let report = ba_core::glb::export(&scene, &staged, true).map_err(error)?;
@@ -295,6 +300,40 @@ fn violations(receipt: &Value, budget: &Map<String, Value>) -> Vec<Value> {
             (actual > max).then(|| json!({"limit": limit, "max": max, "actual": actual}))
         })
         .collect()
+}
+
+/// Follow an existing chain of links, never create what a dangling one names.
+fn dangling(path: &Path) -> Result<(), CommandError> {
+    let given = absolute(path)?;
+    if given.is_symlink() && !given.exists() {
+        return Err(failed(format!(
+            "'{}' is a symbolic link to nothing; export to its target or remove it",
+            given.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Where a sidecar of `path` goes. It must be a file of its own.
+fn sidecar(
+    ctx: &NativeContext<'_>,
+    path: &Path,
+    extension: &str,
+) -> Result<(std::path::PathBuf, String), CommandError> {
+    let beside = path.with_extension(extension);
+    let name = beside
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    dangling(&beside)?;
+    let destination = ctx.files.destination(&beside)?;
+    if destination == path {
+        return Err(invalid(
+            format!("'{}' is a link to the export's own file", beside.display()),
+            "Remove the link, or export under another name.",
+        ));
+    }
+    Ok((destination, name))
 }
 
 pub fn asset_export(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
@@ -312,13 +351,8 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         "path",
         "Pass the absolute file path, e.g. {\"path\": \"/tmp/hero.glb\"}.",
     )?;
-    let given = ctx.files.source(Path::new(path_text))?;
-    // Follow an existing chain of links, never create what a dangling one names.
-    if !qa && given.is_symlink() && !given.exists() {
-        return Err(failed(format!(
-            "'{}' is a symbolic link to nothing; export to its target or remove it",
-            given.display()
-        )));
+    if !qa {
+        dangling(Path::new(path_text))?;
     }
     let path = ctx.files.destination(Path::new(path_text))?;
     if qa && Format::from_path(&path) != Some(Format::Glb) {
@@ -340,15 +374,23 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         Some(_) => Some(flag(params, "export_animations", true)?),
     };
     let range = (frame(params, "frame_start")?, frame(params, "frame_end")?);
-    if let (Some(start), Some(end)) = range
-        && start > end
-    {
-        return Err(invalid(
-            format!("frame_start {start} is after frame_end {end}"),
-            "Pass frame_start <= frame_end.",
-        ));
-    }
     let ranged = range.0.is_some() || range.1.is_some();
+    if ranged {
+        // A bound left out is the scene's.
+        let scene = ctx.engine.active_scene()?;
+        let of = |key: &str, fallback: i64| {
+            let stored = ctx.engine.get_json(scene, key).ok();
+            stored.and_then(|v| v.as_i64()).unwrap_or(fallback)
+        };
+        let start = range.0.unwrap_or_else(|| of("frame_start", 1));
+        let end = range.1.unwrap_or_else(|| of("frame_end", 250));
+        if start > end {
+            return Err(invalid(
+                format!("frame_start {start} is after frame_end {end}"),
+                "Pass frame_start <= frame_end.",
+            ));
+        }
+    }
     if !selection.objects.is_empty() && selection.selected_only {
         return Err(invalid(
             "Pass either objects or selected_only, not both",
@@ -379,6 +421,15 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         return Err(invalid(
             "stl files hold no animation",
             "Omit export_animations and frame_start/frame_end, or export to glb/gltf, fbx, usd, abc or obj.",
+        ));
+    }
+    if matches!(format, Format::Usd | Format::Abc) && !selection.apply_modifiers {
+        return Err(invalid(
+            format!(
+                "The {} exporter always writes modifier results",
+                format.name()
+            ),
+            "Omit apply_modifiers, or export to glb/gltf, fbx, obj or stl to keep modifiers unapplied.",
         ));
     }
     let wanted = scene::wanted(ctx.engine, &selection)?;
@@ -421,22 +472,27 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
     let bytes;
     let objects;
     if is_gltf {
+        let (staged, report, written) = stage_glb(ctx.engine, wanted.as_ref(), &path)?;
         if !selection.apply_modifiers {
-            let modified = ctx.engine.items(Kind::Object).into_iter().any(|object| {
-                let named = ctx
-                    .engine
-                    .value(object)
-                    .is_ok_and(|v| wanted.as_ref().is_none_or(|w| w.contains(v.id_name())));
-                named && ctx.engine.modifiers(object).is_ok_and(|m| !m.is_empty())
+            // The frame is evaluated: an object it changes cannot be left unapplied.
+            let evaluated = written.iter().find(|name| {
+                ctx.engine.find(Kind::Object, name).is_ok_and(|object| {
+                    let keyed = ctx.engine.value(object).is_ok_and(|v| {
+                        v.follow("data")
+                            .is_some_and(|data| data.ty() == "Mesh" && data.ptr("key") != 0)
+                    });
+                    keyed || ctx.engine.modifiers(object).is_ok_and(|m| !m.is_empty())
+                })
             });
-            if modified {
+            if let Some(name) = evaluated {
                 return Err(unsupported(
-                    "The native glTF writer exports evaluated geometry: it cannot leave modifiers unapplied",
+                    format!(
+                        "The native glTF writer exports evaluated geometry: it cannot leave the modifiers and shape keys of '{name}' unapplied"
+                    ),
                     "Omit apply_modifiers, or export to .fbx, .obj or .stl to keep the base meshes.",
                 ));
             }
         }
-        let (staged, report, written) = stage_glb(ctx.engine, wanted.as_ref(), &path)?;
         objects = written;
         if qa {
             if report["triangles"].as_u64() == Some(0) {
@@ -465,12 +521,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             });
             (glb.len() as u64, glb.len() as u64)
         } else {
-            let bin_path = path.with_extension("bin");
-            let bin_name = bin_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let bin_path = ctx.files.destination(&bin_path)?;
+            let (bin_path, bin_name) = sidecar(ctx, &path, "bin")?;
             let (gltf_text, bin) = gltf::split(&glb, &bin_name).map_err(read_back)?;
             let sizes = (gltf_text.len() as u64, bin.len() as u64);
             outputs.push(Output::bytes(path.clone(), gltf_text));
@@ -527,16 +578,12 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         objects = written;
         match format {
             Format::Obj => {
-                let mtl_path = path.with_extension("mtl");
-                let mtl_name = mtl_path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let (mtl_path, mtl_name) = sidecar(ctx, &path, "mtl")?;
                 let written = obj::write(&model, &mtl_name);
                 bytes = written.obj.len() as u64;
                 outputs.push(Output::bytes(path.clone(), written.obj));
                 if let Some(mtl) = written.mtl {
-                    outputs.push(Output::bytes(ctx.files.destination(&mtl_path)?, mtl));
+                    outputs.push(Output::bytes(mtl_path, mtl));
                 }
                 if !model.textures.is_empty() {
                     warnings.push("textures are not written to OBJ material libraries".into());

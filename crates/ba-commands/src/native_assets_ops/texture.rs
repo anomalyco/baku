@@ -2,7 +2,7 @@
 //! tools of `ba_imaging::texture`, fed bytes through the host's file authority.
 use super::{
     NativeContext,
-    files::{FileHost, Output},
+    files::{FileHost, Output, absolute},
 };
 use ba_imaging::texture::{self, Lighting, Mesh, PeriodHint, Region};
 use ba_protocol::{CommandError, ErrorCode};
@@ -132,7 +132,11 @@ fn run(files: &mut dyn FileHost, p: &Value, op: &str) -> Result<Value, CommandEr
             .map(Path::new)
             .ok_or_else(|| invalid(format!("missing {key}")))
     };
-    let out = files.destination(raw("out")?)?;
+    // The output directory; each map in it is a destination of its own.
+    let out = absolute(raw("out")?)?;
+    if out.exists() && !out.is_dir() {
+        return Err(invalid(format!("'{}' is not a directory", out.display())));
+    }
     let source = |files: &dyn FileHost, key: &str| files.source(raw(key)?);
     let input = source(files, if op == "project" { "mesh" } else { "image" })?;
     let lighting = (op == "delight" || p["delight"] == true).then(|| Lighting {
@@ -152,6 +156,16 @@ fn run(files: &mut dyn FileHost, p: &Value, op: &str) -> Result<Value, CommandEr
             reader.read(&path).map_err(|e| anyhow::anyhow!(e.message))
         };
         if op == "project" {
+            // The mesh loader trusts a glTF's accessors: check them first.
+            let gltf = input
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")
+                });
+            if gltf {
+                super::gltf::precheck(&read(&input).map_err(invalid)?).map_err(invalid)?;
+            }
             let mesh = Mesh::load_with(&input, p["material"].as_str(), &read).map_err(invalid)?;
             let mask = p.get("mask").map(|_| source(reader, "mask")).transpose()?;
             let bake = texture::project_with(

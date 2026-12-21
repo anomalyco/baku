@@ -11,19 +11,30 @@ use std::time::Instant;
 
 const EXTENSIONS: &str = ".glb, .gltf, .obj, .stl or .fbx";
 
-/// A resource a file names beside itself: relative, and not above its directory.
+/// Bytes one import may read: the asset and every resource it names.
+const MAX_BYTES: u64 = 1 << 30;
+
+/// A resource a file names beside itself: a file in the asset's directory or
+/// below it, also after every link on the way is followed.
 fn beside(dir: &Path, relative: &str) -> Result<PathBuf, String> {
-    let relative = Path::new(relative);
-    let inside = relative
-        .components()
+    let outside = || format!("'{relative}' is outside the asset's directory");
+    let parts = Path::new(relative).components();
+    let named = parts
+        .clone()
+        .any(|part| matches!(part, Component::Normal(_)));
+    let inside = parts
+        .clone()
         .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-    if !inside {
-        return Err(format!(
-            "'{}' is outside the asset's directory",
-            relative.display()
-        ));
+    if !named || !inside {
+        return Err(outside());
     }
-    Ok(dir.join(relative))
+    let root = std::fs::canonicalize(dir).map_err(|e| format!("'{}': {e}", dir.display()))?;
+    let file =
+        std::fs::canonicalize(root.join(relative)).map_err(|e| format!("'{relative}': {e}"))?;
+    if !file.starts_with(&root) {
+        return Err(outside());
+    }
+    Ok(file)
 }
 
 pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
@@ -68,16 +79,38 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
     let pointcloud = flag(params, "import_point_as_pointcloud", false)?;
     let pack = flag(params, "import_pack_images", true)?;
     let bytes = ctx.files.read(&path)?;
-    let dir = path.parent().unwrap_or(Path::new(".")).to_owned();
+    // Resources are found beside the file itself, not beside a link to it.
+    let dir = std::fs::canonicalize(&path)
+        .ok()
+        .and_then(|file| file.parent().map(Path::to_owned))
+        .unwrap_or_else(|| path.parent().unwrap_or(Path::new(".")).to_owned());
     let stem = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Mesh".into());
     let files = &*ctx.files;
+    // Every byte handed out is charged, so a resource named a thousand times
+    // costs a thousand reads' worth.
+    let spent = std::cell::Cell::new(bytes.len() as u64);
     let load = |relative: &str| -> Result<Vec<u8>, String> {
         let file = beside(&dir, relative)?;
         let file = files.source(&file).map_err(|e| e.message)?;
-        files.read(&file).map_err(|e| e.message)
+        let size = std::fs::metadata(&file).map_or(0, |m| m.len());
+        if spent.get().saturating_add(size) > MAX_BYTES {
+            return Err(format!(
+                "'{relative}' takes the import past {} MiB of resources",
+                MAX_BYTES >> 20
+            ));
+        }
+        let data = files.read(&file).map_err(|e| e.message)?;
+        spent.set(spent.get().saturating_add(data.len() as u64));
+        if spent.get() > MAX_BYTES {
+            return Err(format!(
+                "'{relative}' takes the import past {} MiB of resources",
+                MAX_BYTES >> 20
+            ));
+        }
+        Ok(data)
     };
     let mut model = match extension.as_str() {
         "glb" | "gltf" => gltf::read(&bytes, &load),

@@ -3,8 +3,15 @@
 //! A raw save writes the image's stored pixels: 8- or 16-bit PNG, half or float
 //! EXR. A colour-managed save applies the Standard view (the sRGB transfer with
 //! the scene's exposure and gamma); another view transform is refused by name.
-use super::{NativeContext, elapsed_ms, failed, files::Output, invalid, required_text};
-use ba_core::dom::{Kind, NativeEngine, media::ImagePixels};
+use super::{
+    NativeContext, elapsed_ms, failed,
+    files::{Output, absolute},
+    invalid, required_text,
+};
+use ba_core::dom::{
+    Kind, NativeEngine,
+    media::{ImagePixels, decode_image_pixels},
+};
 use ba_imaging::stats::{DiffFrame, StatsOptions, stats_bytes};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
@@ -138,16 +145,18 @@ fn colour_managed(
     data: bool,
     format: &str,
 ) -> Result<ImagePixels, CommandError> {
-    let linear_file = format == "OPEN_EXR";
-    if data || linear_source == linear_file {
+    if data {
         return Ok(pixels);
     }
-    if linear_file {
+    // Scene-linear first: that is what an EXR holds and what a view starts from.
+    if !linear_source {
         for pixel in pixels.rgba.as_chunks_mut::<4>().0 {
             for channel in &mut pixel[..3] {
                 *channel = srgb_decode(*channel);
             }
         }
+    }
+    if format == "OPEN_EXR" {
         return Ok(pixels);
     }
     let scene = engine.active_scene()?;
@@ -165,24 +174,63 @@ fn colour_managed(
         )
         .with_hint("Pass raw: true to write the stored pixels, or set the scene's view transform to Standard."));
     }
-    if view == "Standard" {
-        let number = |key: &str, fallback: f64| {
-            engine
-                .get_json(scene, key)
-                .ok()
-                .and_then(|v| v.as_f64())
-                .unwrap_or(fallback) as f32
-        };
-        let gain = 2f32.powf(number("view_settings.exposure", 0.0));
-        let gamma = number("view_settings.gamma", 1.0);
-        let power = if gamma > 0. { 1.0 / gamma } else { 1.0 };
-        for pixel in pixels.rgba.as_chunks_mut::<4>().0 {
-            for channel in &mut pixel[..3] {
-                *channel = srgb_encode((*channel * gain).max(0.)).powf(power);
-            }
+    let number = |key: &str, fallback: f64| {
+        engine
+            .get_json(scene, key)
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(fallback) as f32
+    };
+    let gain = 2f32.powf(number("view_settings.exposure", 0.0));
+    let gamma = number("view_settings.gamma", 1.0);
+    let power = if gamma > 0. { 1.0 / gamma } else { 1.0 };
+    for pixel in pixels.rgba.as_chunks_mut::<4>().0 {
+        for channel in &mut pixel[..3] {
+            // An overflowing highlight is white, not a hole.
+            let exposed = (*channel * gain).clamp(0., 1.);
+            let shown = if view == "Standard" {
+                srgb_encode(exposed)
+            } else {
+                exposed
+            };
+            let out = shown.powf(power);
+            *channel = if out.is_nan() { 0. } else { out.clamp(0., 1.) };
         }
     }
     Ok(pixels)
+}
+
+/// The image's stored pixels and whether they are scene-linear. A file the
+/// image only names is read through the host.
+fn stored_pixels(
+    ctx: &NativeContext<'_>,
+    image: ba_core::dom::Handle,
+) -> Result<(ImagePixels, bool), CommandError> {
+    let linear =
+        |bytes: &[u8]| matches!(image::guess_format(bytes), Ok(image::ImageFormat::OpenExr));
+    if let Some(bytes) = ctx.engine.image_packed_bytes(image)? {
+        return Ok((decode_image_pixels(&bytes)?, linear(&bytes)));
+    }
+    let stored = ctx.engine.image_filepath(image)?;
+    // IMA_SRC_GENERATED: a fill colour, not a file.
+    if stored.is_empty() || ctx.engine.value(image)?.int("source") == 4 {
+        return Ok((ctx.engine.image_pixels(image)?, false));
+    }
+    let document = ctx.engine.file_path();
+    let base = Path::new(&document).parent();
+    let file = match (stored.strip_prefix("//"), base) {
+        (Some(relative), Some(base)) => base.join(relative),
+        (Some(_), None) => {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!("'{stored}' is relative to a document that has no path"),
+            ));
+        }
+        (None, Some(base)) => base.join(&stored),
+        (None, None) => Path::new(&stored).to_owned(),
+    };
+    let bytes = ctx.files.read(&ctx.files.source(&file)?)?;
+    Ok((decode_image_pixels(&bytes)?, linear(&bytes)))
 }
 
 /// image.save: an Image's pixels written to a file.
@@ -191,7 +239,7 @@ pub fn save(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comman
     let hint = "Pass the image's name and the file to write, e.g. {\"image\": \"AtlasBake\", \"path\": \"/tmp/atlas.png\"}.";
     let name = required_text(params, "image", hint)?;
     let raw_path = required_text(params, "path", hint)?;
-    let given = ctx.files.source(Path::new(raw_path))?;
+    let given = absolute(Path::new(raw_path))?;
     if given.is_dir() {
         return Err(invalid(
             format!("Image save path is a directory: '{}'", given.display()),
@@ -222,17 +270,15 @@ pub fn save(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comman
     }
     let space = value.string("colorspace_settings.name");
     let data = matches!(space, "Non-Color" | "Raw");
-    let linear_source = space.starts_with("Linear")
-        || ctx.engine.image_packed_bytes(image)?.is_some_and(|bytes| {
-            matches!(image::guess_format(&bytes), Ok(image::ImageFormat::OpenExr))
-        });
-    let pixels = ctx.engine.image_pixels(image).map_err(|e| {
+    let linear_space = space.starts_with("Linear");
+    let (pixels, linear_file) = stored_pixels(ctx, image).map_err(|e| {
         CommandError::new(
             ErrorCode::InvalidState,
             format!("Image '{name}' has no pixels to save: {}", e.message),
         )
         .with_hint("The image has no pixels yet: bake into it, set Image.pixels, or load a file into it first.")
     })?;
+    let linear_source = linear_space || linear_file;
     let fail = |e: String| failed(format!("Cannot save image '{name}': {e}"));
     let bytes = match depth {
         Some(depth) if format == "PNG" => encode_png(&pixels, depth).map_err(fail)?,
@@ -351,12 +397,12 @@ fn measure(ctx: &mut NativeContext<'_>, p: &Value, diff: bool) -> Result<Value, 
                 .compare(previous.as_ref().unwrap(), crop, threshold)
                 .map_err(fail)?;
             let mut row = json!(result);
-            row["a"] = json!(paths[i - 1]);
-            row["b"] = json!(path);
+            row["a"] = json!(paths[i - 1].to_string_lossy());
+            row["b"] = json!(path.to_string_lossy());
             row
         } else {
             let mut row = json!(stats_bytes(path, &data, &options).map_err(fail)?);
-            row["path"] = json!(path);
+            row["path"] = json!(path.to_string_lossy());
             row
         };
         row["space"] = json!("srgb8");

@@ -5,17 +5,34 @@ use super::model::{Mesh, Model, Texture, y_up_to_z_up, z_up_to_y_up};
 use std::collections::HashMap;
 use std::fmt::Write;
 
-/// A name on one OBJ line: line breaks would start another statement.
+/// A name on one OBJ line: a line break would start another statement, '#' a
+/// comment and a trailing backslash a continuation.
 fn line_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .map(|c| if c.is_control() { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || matches!(c, '#' | '\\') {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let cleaned = cleaned.trim();
     if cleaned.is_empty() {
         "unnamed".into()
     } else {
         cleaned.into()
+    }
+}
+
+/// A material's name in the file. "None" and "(null)" mean no material there.
+fn material_name(name: &str) -> String {
+    let name = line_name(name);
+    if matches!(name.as_str(), "None" | "(null)") {
+        format!("{name}_")
+    } else {
+        name
     }
 }
 
@@ -60,7 +77,7 @@ pub fn write(model: &Model, mtl_name: &str) -> Written {
             if material != current {
                 match material {
                     Some(m) => {
-                        let _ = writeln!(out, "usemtl {}", line_name(&model.materials[m].name));
+                        let _ = writeln!(out, "usemtl {}", material_name(&model.materials[m].name));
                     }
                     None => out.push_str("usemtl None\n"),
                 }
@@ -90,7 +107,7 @@ pub fn write(model: &Model, mtl_name: &str) -> Written {
             let _ = write!(
                 text,
                 "newmtl {}\nKd {r} {g} {b}\nd {a}\nPr {}\nPm {}\nKe {er} {eg} {eb}\nillum 2\n",
-                line_name(&material.name),
+                material_name(&material.name),
                 material.roughness,
                 material.metallic
             );
@@ -225,16 +242,48 @@ fn parse_mtl(text: &str, model: &mut Model, load: &dyn Fn(&str) -> Option<Vec<u8
                 }
             }
             "map_Kd" => {
-                // Options precede the file name; the name is the last field.
-                if let Some(file) = fields.last()
-                    && let Some(bytes) = load(file)
+                // Options and their arguments precede the file name, which may hold spaces.
+                let mut words = rest;
+                while let Some(option) = words
+                    .split_whitespace()
+                    .next()
+                    .filter(|w| w.starts_with('-'))
                 {
+                    let arguments = match option {
+                        "-s" | "-o" | "-t" => 3,
+                        "-mm" => 2,
+                        _ => 1,
+                    };
+                    for _ in 0..=arguments {
+                        words = words.trim_start();
+                        words = words
+                            .split_once(char::is_whitespace)
+                            .map_or("", |(_, tail)| tail);
+                    }
+                }
+                let file = words.trim();
+                let known = model.textures.iter().position(|t| t.name == file);
+                let texture = known.or_else(|| {
+                    let bytes = load(file).filter(|bytes| {
+                        matches!(
+                            image::guess_format(bytes),
+                            Ok(image::ImageFormat::Png
+                                | image::ImageFormat::Jpeg
+                                | image::ImageFormat::WebP)
+                        )
+                    })?;
                     model.textures.push(Texture {
-                        name: (*file).to_owned(),
+                        name: file.to_owned(),
                         bytes,
                     });
-                    model.materials[index].texture = Some(model.textures.len() - 1);
+                    Some(model.textures.len() - 1)
+                });
+                if texture.is_none() {
+                    model.warnings.push(format!(
+                        "texture '{file}' not imported: not a readable PNG, JPEG or WebP"
+                    ));
                 }
+                model.materials[index].texture = texture;
             }
             _ => {}
         }
@@ -252,6 +301,7 @@ pub fn read(
     let (mut positions, mut uvs, mut normals) = (Vec::new(), Vec::new(), Vec::new());
     let mut pending = Pending::new(default_name);
     let mut material = None;
+    let mut named = false;
     let mut skipped = 0usize;
     let mut joined = String::new();
     for (number, raw) in text.lines().enumerate() {
@@ -272,12 +322,19 @@ pub fn read(
             "v" => positions.push(numbers::<3>(&fields, number)?),
             "vt" => uvs.push(numbers::<2>(&fields, number)?),
             "vn" => normals.push(numbers::<3>(&fields, number)?),
-            "o" | "g" => {
+            "o" => {
+                named = true;
                 if pending.mesh.face_count() == 0 {
                     pending.mesh.name = line_name(rest);
                 } else {
                     std::mem::replace(&mut pending, Pending::new(&line_name(rest)))
                         .finish(&mut model);
+                }
+            }
+            // A group is part of its object; it names a file that has no objects.
+            "g" => {
+                if !named && !rest.is_empty() && pending.mesh.face_count() == 0 {
+                    pending.mesh.name = line_name(rest);
                 }
             }
             "usemtl" => {
@@ -331,9 +388,10 @@ pub fn read(
             "{skipped} line and point element(s) were not imported"
         ));
     }
+    model.sanitize()?;
+    model.meshes.retain(|mesh| mesh.face_count() > 0);
     if model.meshes.is_empty() {
         return Err("the OBJ file has no faces".into());
     }
-    model.sanitize()?;
     Ok(model)
 }

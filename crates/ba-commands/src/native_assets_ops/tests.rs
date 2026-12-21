@@ -291,6 +291,49 @@ fn obj_keeps_polygons_normals_uvs_and_material_groups() {
     assert_eq!(read.warnings.len(), 2);
     assert!(obj::read(b"v 0 0 0\nf 1 2 3\n", "x", &|_| None).is_err());
     assert!(obj::read(b"v 0 0 nan\n", "x", &|_| None).is_err());
+    assert!(obj::read(b"v 0 0 0\nv 1 0 0\nf 1 2 1\n", "x", &|_| None).is_err());
+    // Groups belong to their object; names cannot open a comment or a continuation.
+    let grouped = b"o Hero\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\ng Body\nf 1 2 3\ng Head\nf 2 4 3\n";
+    let read = obj::read(grouped, "x", &|_| None).unwrap();
+    assert_eq!(
+        (read.meshes.len(), read.meshes[0].name.as_str()),
+        (1, "Hero")
+    );
+    assert_eq!(read.meshes[0].face_count(), 2);
+    let mut odd = quad();
+    odd.meshes[0].name = "Wall\\".into();
+    odd.materials[0].name = "Paint #2".into();
+    odd.materials[1].name = "None".into();
+    let written = obj::write(&odd, "odd.mtl");
+    let mtl = written.mtl.clone().unwrap();
+    let read = obj::read(&written.obj, "x", &|_| Some(mtl.clone())).unwrap();
+    assert_eq!(read.meshes[0].name, "Wall_");
+    assert_eq!(read.meshes[0].positions.len(), 4);
+    let names: Vec<&str> = read.materials.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Paint _2", "None_"]);
+    assert!(read.meshes[0].slots.iter().all(Option::is_some));
+    // A texture name may hold spaces and follow options.
+    let mtl = b"newmtl A\nmap_Kd -s 1 1 1 -clamp on my tex.png\n";
+    let mut png = Vec::new();
+    ::image::RgbaImage::new(1, 1)
+        .write_to(
+            &mut std::io::Cursor::new(&mut png),
+            ::image::ImageFormat::Png,
+        )
+        .unwrap();
+    let load = |name: &str| match name {
+        "a.mtl" => Some(mtl.to_vec()),
+        "my tex.png" => Some(png.clone()),
+        _ => None,
+    };
+    let read = obj::read(
+        b"mtllib a.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl A\nf 1 2 3\n",
+        "x",
+        &load,
+    )
+    .unwrap();
+    assert_eq!(read.textures[0].name, "my tex.png");
+    assert_eq!(read.materials[0].texture, Some(0));
 }
 
 #[test]
@@ -302,6 +345,7 @@ fn stl_reads_binary_and_ascii_and_keeps_facet_normals() {
     let mesh = &read.meshes[0];
     assert_eq!(mesh.positions.len(), 4, "shared corners are welded");
     assert_eq!(mesh.triangle_count(), 2);
+    assert_eq!(mesh.normals.len(), mesh.corners.len());
     for (face, corners) in mesh.faces().zip(mesh.normals.chunks(3)) {
         let normal = mesh.face_normal(face);
         for corner in corners {
@@ -314,6 +358,14 @@ fn stl_reads_binary_and_ascii_and_keeps_facet_normals() {
     assert_eq!(read.meshes[0].normals, [[0., 0., 1.]; 3]);
     assert!(stl::read(b"solid empty\nendsolid\n", "x").is_err());
     assert!(stl::read(&bytes[..120], "x").is_err());
+    // Keywords in capitals, a long normal, and an unnamed solid after a named one.
+    let shouted = ascii
+        .to_uppercase()
+        .replace("NORMAL 0 0 1", "NORMAL 0 0 1e20")
+        + "solid\nendsolid\n";
+    let read = stl::read(shouted.as_bytes(), "file").unwrap();
+    assert_eq!(read.meshes[0].name, "ONE");
+    assert_eq!(read.meshes[0].normals, [[0., 0., 1.]; 3]);
 }
 
 #[test]
@@ -329,6 +381,7 @@ fn fbx_keeps_polygons_normals_uvs_and_materials() {
     mesh.bake();
     assert_eq!(mesh.name, "Quad");
     assert_eq!(mesh.face_offsets, [0, 3, 6]);
+    assert_eq!((mesh.positions.len(), mesh.normals.len()), (4, 6));
     for (a, b) in mesh.positions.iter().zip(&model.meshes[0].positions) {
         assert!((glam::Vec3::from_array(*a) - glam::Vec3::from_array(*b)).length() < 1e-5);
     }
@@ -347,11 +400,32 @@ fn fbx_keeps_polygons_normals_uvs_and_materials() {
     assert!(fbx::read(b"not an fbx file").is_err());
 }
 
+/// A single-level KTX2 file of RGBA8 texels, zstd-supercompressed on request.
+fn ktx2_file(width: u32, height: u32, rgba: &[u8], zstd: bool) -> Vec<u8> {
+    let level = if zstd {
+        ruzstd::encoding::compress_to_vec(rgba, ruzstd::encoding::CompressionLevel::Fastest)
+    } else {
+        rgba.to_vec()
+    };
+    let mut out = Vec::with_capacity(104 + level.len());
+    out.extend_from_slice(ktx2::IDENTIFIER);
+    for value in [37, 1, width, height, 0, 0, 1, 1, if zstd { 2 } else { 0 }] {
+        out.extend_from_slice(&u32::to_le_bytes(value));
+    }
+    // No data format descriptor, key/value data or supercompression global data.
+    out.extend_from_slice(&[0; 32]);
+    for value in [104, level.len() as u64, rgba.len() as u64] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&level);
+    out
+}
+
 #[test]
 fn ktx2_levels_decode_and_basis_is_named() {
     let rgba: Vec<u8> = (0..4 * 3 * 2).map(|i| (i * 9) as u8).collect();
     for zstd in [false, true] {
-        let file = ktx2::encode_rgba8(3, 2, &rgba, zstd);
+        let file = ktx2_file(3, 2, &rgba, zstd);
         let header = ktx2::header(&file).unwrap();
         assert_eq!((header.width, header.height, header.vk_format), (3, 2, 37));
         let png = ktx2::to_png(&file).unwrap();
@@ -359,7 +433,7 @@ fn ktx2_levels_decode_and_basis_is_named() {
         assert_eq!(decoded.dimensions(), (3, 2));
         assert_eq!(decoded.into_raw(), rgba, "zstd {zstd}");
     }
-    let mut basis = ktx2::encode_rgba8(3, 2, &rgba, false);
+    let mut basis = ktx2_file(3, 2, &rgba, false);
     basis[12..16].copy_from_slice(&0u32.to_le_bytes());
     assert!(
         ktx2::to_png(&basis)
@@ -368,7 +442,7 @@ fn ktx2_levels_decode_and_basis_is_named() {
     );
     basis[44..48].copy_from_slice(&1u32.to_le_bytes());
     assert!(ktx2::to_png(&basis).unwrap_err().contains("BasisLZ"));
-    let mut short = ktx2::encode_rgba8(3, 2, &rgba, false);
+    let mut short = ktx2_file(3, 2, &rgba, false);
     short.truncate(110);
     assert!(ktx2::to_png(&short).is_err());
     assert!(ktx2::to_png(b"png").is_err());
@@ -423,7 +497,7 @@ fn gltf_import_decodes_ktx2_and_falls_back_from_basis() {
     let rgba = [
         255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 1, 2, 3, 255,
     ];
-    let ktx = ktx2::encode_rgba8(2, 2, &rgba, true);
+    let ktx = ktx2_file(2, 2, &rgba, true);
     let read = gltf::read(&textured_gltf(&ktx), &|_| Err("no files".into())).unwrap();
     assert_eq!(read.textures.len(), 2);
     assert_eq!(
@@ -658,6 +732,18 @@ fn library_lists_loads_and_tags_catalogs() {
     let bytes = std::fs::read(&library).unwrap();
     let tagged = library::tag_asset(&bytes, "objects", "Cube", crates).unwrap();
     assert!(library::tag_asset(&bytes, "objects", "Nope", crates).is_err());
+    let mut short = crates.clone();
+    short.id.pop();
+    assert!(library::tag_asset(&bytes, "objects", "Cube", &short).is_err());
+    // A simple name is cut between characters, never inside one.
+    let mut wide = crates.clone();
+    wide.simple_name = "角".repeat(30);
+    let named = library::tag_asset(&bytes, "objects", "Cube", &wide).unwrap();
+    let parsed = ba_blend::Blend::parse(&named).unwrap();
+    assert_eq!(
+        ba_blend::linker::inspect(&parsed, true)[0].catalog,
+        "角".repeat(21)
+    );
     std::fs::write(&library, &tagged).unwrap();
     let assets = json!({"path": text(&library), "assets_only": true});
     let listed = run(&mut engine, "asset.library", assets).unwrap();
@@ -738,6 +824,7 @@ fn image_save_writes_raw_png_and_exr_depths() {
         }
     }
     // Colour-managed: an sRGB image saved to PNG is itself; to EXR it is linear.
+    set_view(&mut engine, "Standard");
     let managed = dir.path().join("m.png");
     run(
         &mut engine,
@@ -916,6 +1003,16 @@ fn texture_commands_write_whole_packs() {
     .unwrap();
     assert_eq!(delit["maps"], json!(["albedo.png"]));
     assert_eq!(delit["size"], json!([96, 64]));
+    // The pack is replaced in place: an existing directory is where it goes.
+    let again = run(
+        &mut engine,
+        "texture.delight",
+        json!({"image": text(&photo), "out": text(&flat), "pbr": true}),
+    )
+    .unwrap();
+    assert_eq!(again["files"].as_array().unwrap().len(), 5);
+    let onto_file = json!({"image": text(&photo), "out": text(&photo)});
+    assert!(run(&mut engine, "texture.delight", onto_file).is_err());
     // A refused request writes no map at all.
     let none = dir.path().join("none");
     for params in [
@@ -1017,4 +1114,279 @@ fn materials_survive_a_scene_round_trip() {
     assert_eq!(mesh.positions, model.meshes[0].positions);
     assert_eq!(mesh.uvs, model.meshes[0].uvs);
     assert_eq!(mesh.face_slots, [0, 1]);
+}
+
+fn set_view(engine: &mut NativeEngine, view: &str) {
+    let scene = engine.active_scene().unwrap();
+    engine
+        .set_json(scene, "view_settings.view_transform", json!(view))
+        .unwrap();
+}
+
+#[test]
+fn colour_managed_saves_apply_standard_and_refuse_other_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let pixels = gradient(5, 3);
+    engine
+        .create_packed_image("Map", "", &image::encode_png(&pixels, 8).unwrap())
+        .unwrap();
+    engine
+        .create_packed_image("Hdr", "", &image::encode_exr(&pixels, 32).unwrap())
+        .unwrap();
+    let save = |engine: &mut NativeEngine, name: &str, file: &str| {
+        let path = dir.path().join(file);
+        let params = json!({"image": name, "path": text(&path)});
+        run(engine, "image.save", params).map(|_| ::image::open(path).unwrap().into_rgba8())
+    };
+    // A view this writer has no transform for is refused, for either kind of image.
+    set_view(&mut engine, "AgX");
+    for name in ["Map", "Hdr"] {
+        let error = save(&mut engine, name, "agx.png").unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState, "{name}");
+        assert!(error.message.contains("AgX"));
+    }
+    assert!(!dir.path().join("agx.png").exists());
+    // Standard: display-referred pixels come back as they are; linear ones are encoded.
+    set_view(&mut engine, "Standard");
+    let stored = engine
+        .image_pixels(engine.find(Kind::Image, "Map").unwrap())
+        .unwrap()
+        .rgba8_top_down();
+    assert_eq!(
+        save(&mut engine, "Map", "same.png").unwrap().into_raw(),
+        stored
+    );
+    let encoded = save(&mut engine, "Hdr", "hdr.png").unwrap();
+    assert_eq!(
+        encoded.get_pixel(0, 0)[2],
+        137,
+        "0.25 linear is 137 in sRGB"
+    );
+    // One stop of exposure doubles linear light; an overflowing highlight is white.
+    let scene = engine.active_scene().unwrap();
+    engine
+        .set_json(scene, "view_settings.exposure", json!(1.0))
+        .unwrap();
+    let brighter = save(&mut engine, "Hdr", "up.png").unwrap();
+    assert_eq!(
+        brighter.get_pixel(0, 0)[2],
+        188,
+        "0.5 linear is 188 in sRGB"
+    );
+    engine
+        .set_json(scene, "view_settings.exposure", json!(32.0))
+        .unwrap();
+    let white = save(&mut engine, "Hdr", "white.png").unwrap();
+    assert_eq!(white.get_pixel(4, 0).0, [255, 255, 255, 255]);
+    // An image that only names its file is read through the host.
+    let external = dir.path().join("external.png");
+    std::fs::write(&external, image::encode_png(&pixels, 8).unwrap()).unwrap();
+    engine
+        .set_json(scene, "view_settings.exposure", json!(0.0))
+        .unwrap();
+    let linked = engine.create(Kind::Image, "Linked").unwrap();
+    engine.set_image_filepath(linked, &text(&external)).unwrap();
+    assert_eq!(
+        save(&mut engine, "Linked", "linked.png")
+            .unwrap()
+            .into_raw(),
+        stored
+    );
+}
+
+#[test]
+fn malformed_gltf_is_refused_before_it_is_read() {
+    let base: Value =
+        serde_json::from_slice(&textured_gltf(&ktx2_file(1, 1, &[0; 4], false))).unwrap();
+    let read = |json: &Value| gltf::read(json.to_string().as_bytes(), &|_| Err(String::new()));
+    let mut stride = base.clone();
+    stride["bufferViews"][0]["byteStride"] = json!(4);
+    assert!(read(&stride).unwrap_err().contains("byteStride"));
+    let mut empty = base.clone();
+    empty["accessors"][0]["count"] = json!(0);
+    assert!(read(&empty).unwrap_err().contains("no elements"));
+    let mut required = base.clone();
+    required["extensionsRequired"] = json!(["KHR_meshopt_compression"]);
+    assert!(
+        read(&required)
+            .unwrap_err()
+            .contains("KHR_meshopt_compression")
+    );
+    let mut huge = base.clone();
+    huge["nodes"][0]["scale"] = json!([1e25, 1e25, 1e25]);
+    huge["nodes"] = json!([{"children": [1], "scale": [1e25, 1e25, 1e25]}, huge["nodes"][0]]);
+    assert!(read(&huge).unwrap_err().contains("non-finite"));
+    // No scene: the root nodes are drawn. A primitive without UVs keeps the others'.
+    let mut plain = base.clone();
+    plain.as_object_mut().unwrap().remove("scenes");
+    plain.as_object_mut().unwrap().remove("scene");
+    let mut buffer = Vec::new();
+    for v in [0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 1.] {
+        buffer.extend_from_slice(&v.to_le_bytes());
+    }
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(&buffer);
+    plain["buffers"] =
+        json!([{"byteLength": 60, "uri": format!("data:application/octet-stream;base64,{data}")}]);
+    plain["bufferViews"] =
+        json!([{"buffer": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 24}]);
+    let uv = json!({"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"});
+    plain["accessors"].as_array_mut().unwrap().push(uv);
+    plain["meshes"][0]["primitives"] = json!([
+        {"attributes": {"POSITION": 0, "TEXCOORD_0": 1}},
+        {"attributes": {"POSITION": 0}}
+    ]);
+    let model = read(&plain).unwrap();
+    let mesh = &model.meshes[0];
+    assert_eq!(mesh.face_count(), 2);
+    assert_eq!(
+        mesh.uvs[..3],
+        [[0., 1.], [1., 1.], [0., 0.]],
+        "v is flipped"
+    );
+    assert_eq!(mesh.uvs[3..], [[0., 0.]; 3]);
+    // The same checks guard texture.project's mesh loader.
+    assert!(
+        gltf::precheck(stride.to_string().as_bytes()).is_ok(),
+        "no binary chunk to range-check"
+    );
+    let mut typed = base.clone();
+    typed["meshes"][0]["primitives"][0]["indices"] = json!(0);
+    assert!(gltf::precheck(typed.to_string().as_bytes()).is_err());
+}
+
+#[test]
+fn transforms_names_and_empty_slots_are_kept_honest() {
+    // A millimetre, uneven scale still turns normals the right way.
+    let mut mesh = Mesh::named("Tiny");
+    mesh.positions = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    mesh.push_face(&[0, 1, 2]);
+    let slanted = glam::Vec3::new(1., 0., 1.).normalize();
+    mesh.normals = vec![slanted.to_array(); 3];
+    mesh.apply(glam::Mat4::from_scale(glam::Vec3::new(0.005, 0.005, 0.001)));
+    let expected = glam::Vec3::new(1., 0., 5.).normalize();
+    assert!((glam::Vec3::from_array(mesh.normals[0]) - expected).length() < 1e-5);
+    // A sheared transform cannot be location, rotation and scale: it is baked.
+    let mut model = quad();
+    model.meshes[0].slots = vec![None, Some(1)];
+    let sheared = glam::Mat4::from_cols_array(&[
+        1., 0., 0., 0., 0.5, 1., 0., 0., 0., 0., 1., 0., 100_000., 0., 0., 1.,
+    ]);
+    model.meshes[0].set_matrix(sheared);
+    let mut engine = NativeEngine::new().unwrap();
+    let options = scene::BuildOptions {
+        merge_vertices: false,
+        merge_material_slots: true,
+    };
+    let built = scene::build(&mut engine, &model, &options).unwrap();
+    let object = engine.find(Kind::Object, "Quad").unwrap();
+    assert_eq!(
+        engine.get_json(object, "location").unwrap(),
+        json!([0.0, 0.0, 0.0])
+    );
+    let geometry = engine.mesh_geometry(object).unwrap();
+    assert_eq!(geometry.positions[2], [100_001.5, 1.0, 0.0]);
+    // The face without a material keeps an empty slot; no material is invented.
+    assert_eq!(built.datablocks["materials"], ["Red", "Blue paint"]);
+    let slots = engine.material_slots(object).unwrap();
+    assert!(slots[0].is_none() && slots[1].is_some());
+    let selection = scene::Selection {
+        objects: vec!["Quad".into()],
+        selected_only: false,
+        apply_modifiers: true,
+    };
+    let (read, _) = scene::collect(&engine, &selection).unwrap();
+    assert_eq!(read.meshes[0].slots, [None, Some(0)]);
+    // An object no scene holds is not an object of the scene.
+    let dir = tempfile::tempdir().unwrap();
+    let library = library_file(dir.path());
+    let load = json!({"path": text(&library), "datablocks": {"objects": ["Cube"]}});
+    run(&mut engine, "asset.load", load).unwrap();
+    let params = json!({"path": text(&dir.path().join("cube.glb")), "objects": ["Cube"]});
+    let error = run(&mut engine, "asset.export", params).unwrap_err();
+    assert_eq!(error.code, ErrorCode::NotFound);
+    // Names are exact, and a one-ended frame range is checked against the scene's.
+    let params = json!({"path": text(&dir.path().join("a.glb")), "frame_start": 500});
+    let error = run(&mut engine, "asset.export", params).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ValidationError, "{}", error.message);
+    let params = json!({"path": text(&dir.path().join("a.usd")), "apply_modifiers": false});
+    let error = run(&mut engine, "asset.export", params).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ValidationError);
+    assert_eq!(
+        names(&json!({"objects": ["Hero "]}), "objects").unwrap(),
+        ["Hero "]
+    );
+    assert!(names(&json!({"objects": ["  "]}), "objects").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn links_cannot_reach_outside_or_alias_outputs() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let (inside, outside) = (dir.path().join("pkg"), dir.path().join("secret"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("s.mtl"), "newmtl Stolen\nKd 1 0 0\n").unwrap();
+    symlink(outside.join("s.mtl"), inside.join("leak.mtl")).unwrap();
+    let obj = inside.join("a.obj");
+    std::fs::write(&obj, "mtllib leak.mtl\nmtllib ../secret/s.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Stolen\nf 1 2 3\n").unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&obj)})).unwrap();
+    assert_eq!(
+        imported["warnings"].as_array().unwrap().len(),
+        2,
+        "{imported}"
+    );
+    let material = engine.find(Kind::Material, "Stolen").unwrap();
+    let tree = engine.node_tree(material).unwrap().unwrap();
+    let node = engine
+        .nodes(tree)
+        .unwrap()
+        .into_iter()
+        .find(|&n| engine.value(n).unwrap().string("idname") == "ShaderNodeBsdfPrincipled");
+    let color = engine.find_socket(node.unwrap(), "Base Color").unwrap();
+    assert_ne!(
+        engine.get_json(color, "default_value").unwrap()[1],
+        json!(0.0),
+        "the library was not read"
+    );
+    // A sidecar that is a link to the export itself, or to nothing, is refused.
+    let mut source = factory();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    symlink(out.join("cube.gltf"), out.join("cube.bin")).unwrap();
+    let error = run(
+        &mut source,
+        "asset.export",
+        json!({"path": text(&out.join("cube.gltf"))}),
+    )
+    .unwrap_err();
+    assert!(
+        error.message.contains("symbolic link") || error.message.contains("own file"),
+        "{}",
+        error.message
+    );
+    std::fs::write(out.join("cube.gltf"), "kept").unwrap();
+    let error = run(
+        &mut source,
+        "asset.export",
+        json!({"path": text(&out.join("cube.gltf"))}),
+    )
+    .unwrap_err();
+    assert!(error.message.contains("own file"), "{}", error.message);
+    assert_eq!(std::fs::read(out.join("cube.gltf")).unwrap(), b"kept");
+    // Two outputs under one name never reach the disk.
+    let mut files = DirectFiles;
+    symlink(out.join("real.txt"), out.join("alias.txt")).unwrap();
+    let alias = files.destination(&out.join("alias.txt")).unwrap();
+    let both = vec![
+        Output::bytes(out.join("real.txt"), b"a".to_vec()),
+        Output::bytes(alias, b"b".to_vec()),
+    ];
+    assert!(files.publish(both).is_err());
+    assert!(!out.join("real.txt").exists());
+    // A device is not a file to read to its end.
+    assert!(files.read(Path::new("/dev/zero")).is_err());
 }

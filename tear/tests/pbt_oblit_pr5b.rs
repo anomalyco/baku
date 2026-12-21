@@ -203,7 +203,7 @@ mod native {
             model.materials[index].roughness = rng.unit();
             model.materials[index].metallic = rng.unit();
         }
-        for k in 0..1 + rng.below(2) {
+        for k in 0..2 {
             model
                 .meshes
                 .push(grid(rng, &format!("Grid{i}_{k}"), materials));
@@ -235,6 +235,8 @@ mod native {
         let (a, b) = (source.1, read.1);
         let tolerance = if exact { 0.0 } else { 2e-5 };
         assert_eq!(a.face_offsets, b.face_offsets, "{}", a.name);
+        assert_eq!(b.uvs.len(), b.corners.len(), "{}", a.name);
+        assert!(!normals || b.normals.len() == b.corners.len(), "{}", a.name);
         for corner in 0..a.corners.len() {
             let (p, q) = (corner_position(a, corner), corner_position(b, corner));
             assert!(close(p, q, tolerance), "{}: {p:?} vs {q:?}", a.name);
@@ -346,6 +348,7 @@ mod native {
                 assert_eq!(a.name, b.name);
                 same_polygons((&source, a), (&read, b), true, true);
             }
+            assert_eq!(source.materials.len(), read.materials.len());
             for (a, b) in source.materials.iter().zip(&read.materials) {
                 assert_eq!(
                     (a.base_color, a.roughness, a.metallic),
@@ -367,6 +370,7 @@ mod native {
                     }
                 }
             }
+            assert_eq!(soup.normals.len(), soup.corners.len());
             for (face, normals) in soup.faces().zip(soup.normals.chunks(3)) {
                 let own = soup.face_normal(face);
                 assert!(normals.iter().all(|n| close(*n, own.to_array(), 1e-5)));
@@ -501,7 +505,7 @@ mod native {
                 }
                 assert!(!second.materials.is_empty());
             }
-            if i.is_multiple_of(8) {
+            {
                 // No native writer: refused by name, and an over-budget glTF keeps the old file.
                 for name in ["scene.usdc", "scene.abc"] {
                     let error = call(
@@ -802,6 +806,10 @@ mod native {
             out
         };
         let mut engine = NativeEngine::new().unwrap();
+        let scene = engine.active_scene().unwrap();
+        engine
+            .set_json(scene, "view_settings.view_transform", json!("Standard"))
+            .unwrap();
         let handle = engine.create_packed_image("Map", "", &packed).unwrap();
         let stored = engine.image_pixels(handle).unwrap();
         assert_eq!(stored, pixels, "the stored pixels are the source's");
@@ -861,23 +869,52 @@ mod native {
         for (a, b) in half.rgba.iter().zip(&stored.rgba) {
             assert_eq!(*a, exr::prelude::f16::from_f32(*b).to_f32());
         }
-        // A colour-managed save of display-referred pixels is the raw one.
-        if !hdr {
-            let managed = dir.join("managed.png");
-            run(
-                &mut engine,
-                "image.save",
-                json!({"image": "Map", "path": text(&managed)}),
-            );
-            assert_eq!(rgba8(&managed), eight);
-            std::fs::remove_file(managed).unwrap();
+        // A colour-managed save through the Standard view: display-referred
+        // pixels are the raw ones, scene-linear ones take the sRGB transfer.
+        let managed = dir.join("managed.png");
+        run(
+            &mut engine,
+            "image.save",
+            json!({"image": "Map", "path": text(&managed)}),
+        );
+        let shown = rgba8(&managed);
+        if hdr {
+            for y in 0..height {
+                for (x, v) in row(y).iter().enumerate() {
+                    let v = v.clamp(0.0, 1.0);
+                    let encoded = if x % 4 == 3 {
+                        v
+                    } else if v <= 0.003_130_8 {
+                        12.92 * v
+                    } else {
+                        1.055 * v.powf(1.0 / 2.4) - 0.055
+                    };
+                    let got = shown.as_raw()[(y * width * 4) as usize + x];
+                    assert!(
+                        (f32::from(got) - encoded * 255.0).abs() <= 1.0,
+                        "{got} vs {encoded}"
+                    );
+                }
+            }
+        } else {
+            assert_eq!(shown, eight);
         }
+        std::fs::remove_file(managed).unwrap();
         let refused = json!({"image": "Map", "path": text(&dir.join("no.png")), "raw": true, "bit_depth": 32});
         assert_eq!(
             call(&mut engine, "image.save", refused).unwrap_err().code,
             ErrorCode::ValidationError
         );
         assert_eq!(engine.exact_save(), before, "a save never edits the image");
+        // A view this writer cannot apply is refused, not skipped.
+        engine
+            .set_json(scene, "view_settings.view_transform", json!("AgX"))
+            .unwrap();
+        let refused = json!({"image": "Map", "path": text(&dir.join("no.png"))});
+        assert_eq!(
+            call(&mut engine, "image.save", refused).unwrap_err().code,
+            ErrorCode::InvalidState
+        );
 
         // Measurements of the 8-bit file against the same bytes.
         let reds: Vec<u8> = eight.pixels().map(|p| p[0]).collect();
@@ -1102,18 +1139,24 @@ mod native {
         for (x, y, p) in result.enumerate_pixels() {
             assert_eq!(p[3], lit.get_pixel(x, y)[3], "alpha is kept");
         }
-        // Around the hole the wall is as flat as anywhere else.
-        let ring: Vec<&image::Rgba<u8>> = (19..29)
+        // The light varies along x only, so every pixel bordering the hole
+        // must match the one far above it in its own column.
+        let border = (19..29)
             .flat_map(|x| [(x, 11), (x, 20)])
-            .map(|(x, y)| result.get_pixel(x, y))
-            .collect();
-        let (low, high) = ring.iter().fold((255u8, 0u8), |(low, high), p| {
-            (low.min(p[1]), high.max(p[1]))
-        });
-        assert!(
-            i32::from(high) - i32::from(low) <= spread(&result).max(6),
-            "{low}..{high}"
+            .chain((12..20).flat_map(|y| [(19, y), (28, y)]));
+        for (x, y) in border {
+            let (edge, far) = (result.get_pixel(x, y), result.get_pixel(x, 2));
+            assert!(near(&edge.0, &far.0, 6), "({x}, {y}): {edge:?} vs {far:?}");
+        }
+        // A pack is replaced where it stands.
+        let again = run(
+            &mut engine,
+            "texture.delight",
+            json!({"image": text(&lit_file), "out": text(&flat)}),
         );
+        assert_eq!(again["files"], delit["files"]);
+        assert_eq!(rgba8(&flat.join("albedo.png")), result);
+        assert_eq!(names_in(&flat), ["albedo.png"]);
 
         // Projection: one camera above a quad, with half the UV square masked on odd trials.
         let view = color(rng);

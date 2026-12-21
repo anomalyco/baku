@@ -37,6 +37,9 @@ pub fn header(bytes: &[u8]) -> Result<Header, String> {
     if !is_ktx2(bytes) {
         return Err("not a KTX2 file".into());
     }
+    if bytes.len() < 80 {
+        return Err("truncated KTX2 header".into());
+    }
     let field = |at| le32(bytes, at).ok_or("truncated KTX2 header");
     let header = Header {
         vk_format: field(12)?,
@@ -52,6 +55,58 @@ pub fn header(bytes: &[u8]) -> Result<Header, String> {
         return Err("KTX2 image has no width".into());
     }
     Ok(header)
+}
+
+/// GPU bytes of `levels` mip levels from `width` x `height` down (0: the full
+/// chain), in blocks of `block` x `block` texels of `bytes` each.
+pub fn level_bytes(
+    width: u32,
+    height: u32,
+    levels: u32,
+    block: u64,
+    copies: u64,
+    bytes: u64,
+) -> u64 {
+    let (mut w, mut h) = (u64::from(width.max(1)), u64::from(height.max(1)));
+    let (mut total, mut level) = (0u64, 0);
+    loop {
+        total = total.saturating_add(w.div_ceil(block) * h.div_ceil(block) * bytes);
+        level += 1;
+        if (w == 1 && h == 1) || (levels > 0 && level >= levels) {
+            return total.saturating_mul(copies);
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+}
+
+impl Header {
+    /// Estimated resident GPU bytes: the format's texel size over the stored
+    /// levels, layers and faces. Basis Universal counts as BC7 or ASTC 4x4,
+    /// and a format not listed as RGBA8.
+    pub fn resident_bytes(&self) -> u64 {
+        let (block, bytes) = match self.vk_format {
+            0 | 135..=138 | 141..=146 | 151 | 152 | 155 | 156 => (4, 16),
+            131..=134 | 139 | 140 | 147..=150 | 153 | 154 => (4, 8),
+            1 | 9..=15 | 127 => (1, 1),
+            2..=8 | 16..=22 | 70..=76 | 124 => (1, 2),
+            23..=36 => (1, 3),
+            84..=90 => (1, 6),
+            91..=97 | 101..=103 | 110..=112 => (1, 8),
+            104..=106 => (1, 12),
+            107..=109 | 113..=115 => (1, 16),
+            _ => (1, 4),
+        };
+        let copies = u64::from(self.layers.max(1)) * u64::from(self.faces.max(1));
+        level_bytes(
+            self.width,
+            self.height.max(1),
+            self.levels,
+            block,
+            copies,
+            bytes,
+        )
+    }
 }
 
 /// Why a valid KTX2 file was not decoded.
@@ -105,7 +160,9 @@ pub fn to_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
             return Err("KTX2 level length does not match its dimensions".into());
         }
         let mut out = Vec::with_capacity(expected);
-        ruzstd::decoding::StreamingDecoder::new(stored)
+        // The window is bounded by what the level may hold, not by a default.
+        let window = (expected as u64).next_power_of_two().max(8 << 20);
+        ruzstd::decoding::StreamingDecoder::new_with_max_window_size(stored, window)
             .map_err(|e| format!("invalid zstd level: {e}"))?
             .take(expected as u64 + 1)
             .read_to_end(&mut out)
@@ -136,25 +193,4 @@ pub fn to_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
     writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
     writer.finish().map_err(|e| e.to_string())?;
     Ok(out)
-}
-
-/// A single-level KTX2 file of RGBA8 texels, zstd-supercompressed on request.
-pub fn encode_rgba8(width: u32, height: u32, rgba: &[u8], zstd: bool) -> Vec<u8> {
-    let level = if zstd {
-        ruzstd::encoding::compress_to_vec(rgba, ruzstd::encoding::CompressionLevel::Fastest)
-    } else {
-        rgba.to_vec()
-    };
-    let mut out = Vec::with_capacity(104 + level.len());
-    out.extend_from_slice(IDENTIFIER);
-    for value in [37, 1, width, height, 0, 0, 1, 1, if zstd { 2 } else { 0 }] {
-        out.extend_from_slice(&u32::to_le_bytes(value));
-    }
-    // No data format descriptor, key/value data or supercompression global data.
-    out.extend_from_slice(&[0; 32]);
-    for value in [104, level.len() as u64, rgba.len() as u64] {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    out.extend_from_slice(&level);
-    out
 }

@@ -57,11 +57,11 @@ impl Soup {
             })
         });
         let [a, b, c] = corners.map(Vec3::from_array);
-        let stored = Vec3::from_array(normal);
-        let normal = if stored.is_finite() && stored.length_squared() > 1e-12 {
-            stored.normalize()
-        } else {
-            (b - a).cross(c - a).normalize_or_zero()
+        // In doubles, so a long stored normal does not overflow its own length.
+        let stored = Vec3::from_array(normal).as_dvec3();
+        let normal = match stored.try_normalize() {
+            Some(unit) if stored.is_finite() && stored.length() > 1e-6 => unit.as_vec3(),
+            _ => (b - a).cross(c - a).normalize_or_zero(),
         };
         self.mesh.push_face(&ring);
         self.mesh.normals.extend([normal.to_array(); 3]);
@@ -111,21 +111,26 @@ fn ascii(text: &str, name: &str) -> Result<Model, String> {
     };
     for (number, line) in text.lines().enumerate() {
         let number = number + 1;
+        // Keywords are written in either case.
+        let lower = line.to_ascii_lowercase();
+        let keys: Vec<&str> = lower.split_whitespace().collect();
         let fields: Vec<&str> = line.split_whitespace().collect();
-        match fields.as_slice() {
-            ["solid", rest @ ..] => {
+        match (keys.as_slice(), fields.as_slice()) {
+            (["solid", ..], [_, rest @ ..]) => {
                 if soup.mesh.face_count() > 0 {
                     model
                         .meshes
                         .push(std::mem::replace(&mut soup, Soup::new(name)).mesh);
                 }
-                if !rest.is_empty() {
-                    soup.mesh.name = rest.join(" ");
-                }
+                soup.mesh.name = if rest.is_empty() {
+                    name.to_owned()
+                } else {
+                    rest.join(" ")
+                };
             }
-            ["facet", "normal", rest @ ..] => normal = triple(rest, number)?,
-            ["vertex", rest @ ..] => ring.push(triple(rest, number)?),
-            ["endloop", ..] => {
+            (["facet", "normal", ..], [_, _, rest @ ..]) => normal = triple(rest, number)?,
+            (["vertex", ..], [_, rest @ ..]) => ring.push(triple(rest, number)?),
+            (["endloop", ..], _) => {
                 // A loop of more than three vertices is fanned, as its facet is planar.
                 for i in 1..ring.len().saturating_sub(1) {
                     soup.triangle(normal, [ring[0], ring[i], ring[i + 1]]);
@@ -145,16 +150,20 @@ fn ascii(text: &str, name: &str) -> Result<Model, String> {
 pub fn read(bytes: &[u8], name: &str) -> Result<Model, String> {
     // A binary file may begin with "solid" too: its length decides.
     let binary_len = (bytes.len() >= 84)
-        .then(|| 84 + u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize * 50);
-    let mut model =
-        if binary_len == Some(bytes.len()) || !bytes.trim_ascii_start().starts_with(b"solid") {
-            if bytes.len() < 84 {
-                return Err("the STL file is shorter than its 84-byte header".into());
-            }
-            binary(bytes, name)?
-        } else {
-            ascii(&String::from_utf8_lossy(bytes), name)?
-        };
+        .then(|| 84 + u64::from(u32::from_le_bytes(bytes[80..84].try_into().unwrap())) * 50);
+    let text = bytes
+        .trim_ascii_start()
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"solid"))
+        && !bytes.contains(&0);
+    let mut model = if binary_len == Some(bytes.len() as u64) || !text {
+        if bytes.len() < 84 {
+            return Err("the STL file is shorter than its 84-byte header".into());
+        }
+        binary(bytes, name)?
+    } else {
+        ascii(&String::from_utf8_lossy(bytes), name)?
+    };
     if model.meshes.iter().all(|mesh| mesh.face_count() == 0) {
         return Err("the STL file has no triangles".into());
     }

@@ -5,9 +5,9 @@
 //! link followed to its target, and a publication that replaces every
 //! destination or none.
 use super::{failed, invalid};
-use ba_protocol::CommandError;
+use ba_protocol::{CommandError, ErrorCode};
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -44,7 +44,8 @@ pub trait FileHost {
 #[derive(Default)]
 pub struct DirectFiles;
 
-fn absolute(path: &Path) -> Result<PathBuf, CommandError> {
+/// The path made absolute, without touching the filesystem.
+pub fn absolute(path: &Path) -> Result<PathBuf, CommandError> {
     if path.as_os_str().is_empty() {
         return Err(invalid("Empty path", "Pass a file path."));
     }
@@ -96,19 +97,50 @@ pub fn stage_beside(destination: &Path) -> Result<tempfile::TempPath, CommandErr
         .map_err(|e| failed(format!("Cannot stage a file in '{}': {e}", dir.display())))
 }
 
+/// The largest file a command reads whole (4 GiB).
+const MAX_READ: u64 = 4 << 30;
+
 impl FileHost for DirectFiles {
     fn source(&self, path: &Path) -> Result<PathBuf, CommandError> {
         absolute(path)
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, CommandError> {
-        std::fs::read(path).map_err(|e| {
-            CommandError::new(
-                ba_protocol::ErrorCode::NotFound,
-                format!("Cannot read '{}': {e}", path.display()),
-            )
-            .with_hint("Check that the file exists and is readable.")
-        })
+        let error = |e: std::io::Error| {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                ErrorCode::NotFound
+            } else {
+                ErrorCode::BlenderError
+            };
+            CommandError::new(code, format!("Cannot read '{}': {e}", path.display()))
+                .with_hint("Check that the file exists and is readable.")
+        };
+        // A device or a pipe has no end to read to.
+        let file = std::fs::File::open(path).map_err(error)?;
+        let metadata = file.metadata().map_err(error)?;
+        if !metadata.is_file() {
+            return Err(invalid(
+                format!("'{}' is not a regular file", path.display()),
+                "Pass the path of a file.",
+            ));
+        }
+        if metadata.len() > MAX_READ {
+            return Err(invalid(
+                format!("'{}' is larger than 4 GiB", path.display()),
+                "Split the asset or reduce its resources.",
+            ));
+        }
+        let mut data = Vec::with_capacity(metadata.len() as usize);
+        file.take(MAX_READ + 1)
+            .read_to_end(&mut data)
+            .map_err(error)?;
+        if data.len() as u64 > MAX_READ {
+            return Err(invalid(
+                format!("'{}' is larger than 4 GiB", path.display()),
+                "Split the asset or reduce its resources.",
+            ));
+        }
+        Ok(data)
     }
 
     fn destination(&self, path: &Path) -> Result<PathBuf, CommandError> {
@@ -146,19 +178,52 @@ fn create_parents(path: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()
         dir = current.parent();
     }
     for dir in missing.into_iter().rev() {
-        std::fs::create_dir(&dir)?;
-        created.push(dir);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => created.push(dir),
+            // Another writer, or a `..` that names a directory just made.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
+}
+
+/// The file a destination names, for telling two outputs of one batch apart.
+fn identity(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default();
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_owned());
+    PathBuf::from(parent.join(name).to_string_lossy().to_lowercase())
+}
+
+/// A second name for `path`'s current file, so it can be put back.
+fn keep_previous(path: &Path) -> std::io::Result<tempfile::TempPath> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let aside = tempfile::Builder::new()
+        .prefix(".ba-previous-")
+        .tempfile_in(dir)?
+        .into_temp_path();
+    std::fs::remove_file(&aside)?;
+    if std::fs::hard_link(path, &aside).is_err() {
+        std::fs::copy(path, &aside)?;
+    }
+    Ok(aside)
 }
 
 fn publish_all(outputs: Vec<Output>, created: &mut Vec<PathBuf>) -> Result<(), CommandError> {
     let io =
         |path: &Path, e: std::io::Error| failed(format!("Cannot write '{}': {e}", path.display()));
+    let mut seen = std::collections::HashSet::new();
     // Stage everything before the first destination changes.
     let mut staged = Vec::with_capacity(outputs.len());
     for output in outputs {
         create_parents(&output.path, created).map_err(|e| io(&output.path, e))?;
+        if !seen.insert(identity(&output.path)) {
+            return Err(invalid(
+                format!("Two outputs name '{}'", output.path.display()),
+                "Remove the link that makes one output file another's name.",
+            ));
+        }
         let file = match output.data {
             Payload::Staged(file) => file,
             Payload::Bytes(data) => {
@@ -174,28 +239,19 @@ fn publish_all(outputs: Vec<Output>, created: &mut Vec<PathBuf>) -> Result<(), C
         };
         staged.push((output.path, file));
     }
-    // Move each previous file aside, then the new one in; undo in reverse on failure.
+    // Each rename replaces its destination in one step, so a reader sees the
+    // old file or the new one. A batch keeps the old files to undo itself.
+    let batch = staged.len() > 1;
     let mut done: Vec<(PathBuf, Option<tempfile::TempPath>)> = Vec::new();
     let mut failure = None;
     for (path, file) in staged {
         let step = (|| -> std::io::Result<Option<tempfile::TempPath>> {
-            let previous = if path.exists() {
-                let dir = path.parent().unwrap_or(Path::new("."));
-                let aside = tempfile::Builder::new()
-                    .prefix(".ba-previous-")
-                    .tempfile_in(dir)?
-                    .into_temp_path();
-                std::fs::rename(&path, &aside)?;
-                Some(aside)
+            let previous = if batch && path.exists() {
+                Some(keep_previous(&path)?)
             } else {
                 None
             };
-            if let Err(e) = std::fs::rename(&file, &path) {
-                if let Some(aside) = &previous {
-                    let _ = std::fs::rename(aside, &path);
-                }
-                return Err(e);
-            }
+            ba_protocol::platform::replace_file(&file, &path)?;
             Ok(previous)
         })();
         match step {
@@ -213,13 +269,27 @@ fn publish_all(outputs: Vec<Output>, created: &mut Vec<PathBuf>) -> Result<(), C
     let Some(error) = failure else {
         return Ok(());
     };
+    let mut lost = Vec::new();
     for (path, previous) in done.into_iter().rev() {
-        let _ = std::fs::remove_file(&path);
-        if let Some(aside) = previous
-            && std::fs::rename(&aside, &path).is_ok()
-        {
-            let _ = aside.keep();
+        match previous {
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Some(aside) => match ba_protocol::platform::replace_file(&aside, &path) {
+                Ok(()) => {
+                    let _ = aside.keep();
+                }
+                // Keep the old file under its other name rather than lose it.
+                Err(_) => lost.push(aside.keep().unwrap_or_else(|e| e.path.to_path_buf())),
+            },
         }
     }
-    Err(error)
+    if lost.is_empty() {
+        return Err(error);
+    }
+    Err(CommandError::new(
+        ErrorCode::InvalidState,
+        format!("{}; previous files could not be put back", error.message),
+    )
+    .with_details(serde_json::json!({"previous": lost})))
 }

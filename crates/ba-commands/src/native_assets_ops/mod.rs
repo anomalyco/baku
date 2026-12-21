@@ -128,9 +128,9 @@ pub(crate) fn names(params: &Value, key: &str) -> Result<Vec<String>, CommandErr
     items
         .iter()
         .map(|item| {
+            // Names are exact: only an entry of nothing but spaces is refused.
             item.as_str()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
+                .filter(|name| !name.trim().is_empty())
                 .map(str::to_owned)
                 .ok_or_else(|| {
                     invalid(

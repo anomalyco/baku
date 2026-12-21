@@ -5,12 +5,16 @@
 //! opening it, and a load copies or links the named data-blocks with their
 //! dependency closure. Catalogs live in blender_assets.cats.txt beside the
 //! library; that file is read and appended to here.
-use super::{NativeContext, elapsed_ms, failed, files::Output, flag, import, invalid, names};
+use super::{
+    NativeContext, elapsed_ms, failed,
+    files::{FileHost, Output},
+    flag, import, invalid, names,
+};
 use ba_blend::{Blend, Block, Endian, linker};
 use ba_core::dom::NativeEngine;
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -78,7 +82,9 @@ pub fn linked_libraries(engine: &NativeEngine) -> Vec<String> {
                 library.string("name")
             };
             match (stored.strip_prefix("//"), &base) {
-                (Some(relative), Some(base)) => base.join(relative).to_string_lossy().into_owned(),
+                (Some(relative), Some(base)) => normalized(&base.join(relative))
+                    .to_string_lossy()
+                    .into_owned(),
                 _ => stored.to_owned(),
             }
         })
@@ -98,14 +104,115 @@ fn catalog_values(catalogs: &[linker::Catalog]) -> Value {
     )
 }
 
-fn read_catalogs(file: &Path) -> Result<Vec<linker::Catalog>, CommandError> {
-    linker::catalogs(file).map_err(|e| failed(format!("Cannot read '{}': {e}", file.display())))
+/// The catalogs of a definition file's text, by the linker's rules: version 1,
+/// one `UUID:path:simple name` per line, anything else skipped.
+fn parse_catalogs(text: &str) -> Result<Vec<linker::Catalog>, String> {
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line == "VERSION 1" {
+            continue;
+        }
+        if line.starts_with("VERSION") {
+            return Err("unsupported catalog version".into());
+        }
+        let mut fields = line.splitn(3, ':');
+        let (Some(id), Some(path)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let uuid = id.len() == 36
+            && id.bytes().enumerate().all(|(i, c)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    c == b'-'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
+            });
+        if path.is_empty() || !uuid {
+            continue;
+        }
+        out.push(linker::Catalog {
+            id: id.to_ascii_lowercase(),
+            path: path.to_owned(),
+            simple_name: fields
+                .next()
+                .map_or_else(|| path.replace('/', "-"), str::to_owned),
+        });
+    }
+    Ok(out)
+}
+
+/// A catalog file's text and catalogs, read through the host; none when absent.
+fn read_catalogs(
+    files: &dyn FileHost,
+    file: &Path,
+) -> Result<(String, Vec<linker::Catalog>), CommandError> {
+    if !file.is_file() {
+        return Ok((String::new(), Vec::new()));
+    }
+    let unreadable = |e: String| failed(format!("Cannot read '{}': {e}", file.display()));
+    let text = String::from_utf8(files.read(file)?).map_err(|e| unreadable(e.to_string()))?;
+    let catalogs = parse_catalogs(&text).map_err(unreadable)?;
+    Ok((text, catalogs))
+}
+
+/// Remove `.` and `..` from a path by its text.
+fn normalized(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Every library file a load opens is the host's to allow: the library and,
+/// through its Library data-blocks, the files it links from in turn.
+fn authorize(
+    files: &dyn FileHost,
+    path: &Path,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<(), CommandError> {
+    if !seen.insert(path.to_owned()) || seen.len() > 256 {
+        return Ok(());
+    }
+    let bytes = files.read(path)?;
+    // What is not a .blend is the linker's to refuse.
+    let Ok(file) = Blend::parse(&bytes) else {
+        return Ok(());
+    };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    for library in file.ids("LI") {
+        let stored = if library.field("filepath").is_some() {
+            library.string("filepath")
+        } else {
+            library.string("name")
+        };
+        if stored.is_empty() {
+            continue;
+        }
+        let linked = match stored.strip_prefix("//") {
+            Some(relative) => dir.join(relative),
+            None => dir.join(stored),
+        };
+        let linked = files.source(&normalized(&linked))?;
+        if linked.is_file() {
+            authorize(files, &linked, seen)?;
+        }
+    }
+    Ok(())
 }
 
 /// asset.library: what another .blend contains, read from its index.
 pub fn library(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
     let (path, file) = library_path(ctx, params)?;
+    // The engine reads the file itself; the host is asked first.
+    ctx.files.read(&file)?;
     let payload = json!({
         "path": path,
         "assets_only": flag(params, "assets_only", false)?,
@@ -114,7 +221,9 @@ pub fn library(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Com
     let mut result = library_json(ctx.engine, "list", &payload)?;
     // A .blend stores a catalog's UUID; its path comes from the catalog file.
     // A catalog file this reader cannot parse leaves the listing without paths.
-    let catalogs = read_catalogs(&catalog_file(&file)).unwrap_or_default();
+    let catalogs = read_catalogs(&*ctx.files, &catalog_file(&file))
+        .map(|(_, catalogs)| catalogs)
+        .unwrap_or_default();
     for asset in result["assets"].as_array_mut().into_iter().flatten() {
         let found = asset["catalog_id"]
             .as_str()
@@ -187,6 +296,7 @@ pub fn load(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comman
         wanted.insert(plural.clone(), listed);
     }
 
+    authorize(&*ctx.files, &file, &mut HashSet::new())?;
     // Every name is checked against the library's index first, so a missing
     // one fails before anything is loaded.
     let types: Vec<&String> = wanted.keys().collect();
@@ -266,7 +376,16 @@ pub fn load(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comman
 
 /// Blender's simple name for a catalog path: '-' for '/', within MAX_NAME.
 fn simple_name_for(path: &str) -> String {
-    path.replace('/', "-").chars().take(63).collect()
+    within(&path.replace('/', "-"), 63).to_owned()
+}
+
+/// The longest prefix of at most `limit` bytes that ends between characters.
+fn within(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// A random version 4 UUID, as asset catalog ids are.
@@ -321,17 +440,7 @@ pub fn catalog(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Com
         ctx.files.destination(&file)?
     };
     let existed = file.is_file();
-    let text = if existed {
-        String::from_utf8(ctx.files.read(&file)?)
-            .map_err(|e| failed(format!("Cannot read '{}': {e}", file.display())))?
-    } else {
-        String::new()
-    };
-    let mut catalogs = if existed {
-        read_catalogs(&file)?
-    } else {
-        Vec::new()
-    };
+    let (text, mut catalogs) = read_catalogs(&*ctx.files, &file)?;
     // A path already in the file keeps its UUID: the same path twice is one catalog.
     let mut appended = if text.is_empty() {
         CATALOG_HEADER.to_owned()
@@ -415,18 +524,15 @@ pub fn tag_asset(
     };
     let (uuid_at, _) = field("catalog_id")?;
     let (name_at, name_size) = field("catalog_simple_name")?;
-    let hex: Vec<u8> = catalog
-        .id
-        .bytes()
-        .filter(|b| *b != b'-')
-        .collect::<Vec<_>>()
-        .chunks(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap_or(""), 16))
-        .collect::<Result<_, _>>()
-        .map_err(|_| "the catalog id is not a UUID".to_string())?;
-    if hex.len() != 16 {
+    let digits: Vec<u8> = catalog.id.bytes().filter(|b| *b != b'-').collect();
+    if digits.len() != 32 || !digits.iter().all(u8::is_ascii_hexdigit) {
         return Err("the catalog id is not a UUID".into());
     }
+    let nibble = |digit: u8| (digit as char).to_digit(16).unwrap_or(0) as u8;
+    let hex: Vec<u8> = digits
+        .chunks(2)
+        .map(|pair| nibble(pair[0]) << 4 | nibble(pair[1]))
+        .collect();
     let fill = |record: &mut [u8]| -> Result<(), String> {
         // bUUID: time_low, time_mid, time_hi_and_version, two clock bytes, node.
         put(
@@ -438,9 +544,8 @@ pub fn tag_asset(
         )?;
         put(record, uuid_at + 8, &hex[8..])?;
         let mut simple = vec![0u8; name_size];
-        let text = catalog.simple_name.as_bytes();
-        let len = text.len().min(name_size.saturating_sub(1));
-        simple[..len].copy_from_slice(&text[..len]);
+        let text = within(&catalog.simple_name, name_size.saturating_sub(1)).as_bytes();
+        simple[..text.len()].copy_from_slice(text);
         put(record, name_at, &simple)
     };
     let id = file
@@ -463,7 +568,9 @@ pub fn tag_asset(
         }
         let mut payload = file.payload(block).to_vec();
         let mut extra = None;
-        if block.code != *b"DATA" && block.old == entry.old {
+        // Blocks outside the ID map may reuse an address: the code decides.
+        let target = block.old == entry.old && block.code[..2] == *entry.code.as_bytes();
+        if target {
             if existing == 0 {
                 put(&mut payload, pointer, &fresh.to_le_bytes())?;
                 let mut record = vec![0u8; meta_size];
