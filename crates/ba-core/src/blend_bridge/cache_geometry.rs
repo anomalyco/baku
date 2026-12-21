@@ -265,7 +265,7 @@ fn embedded_positions(cache: Value<'_>, frame: i32) -> Option<Vec<[f32; 3]>> {
         return None;
     }
     let bytes = entry.field("data")?.at(1)?.data("")?;
-    if bytes.len() != count * 12 {
+    if bytes.len() != count.checked_mul(12)? {
         return None;
     }
     let endian = entry.header().endian;

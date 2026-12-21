@@ -637,8 +637,28 @@ fn flatten_quadratic(
     tolerance: f64,
     out: &mut Vec<[f64; 2]>,
 ) -> Option<()> {
-    let mut pending = vec![(p0, p1, p2)];
-    while let Some((p0, p1, p2)) = pending.pop() {
+    // Subdivision cannot resolve the requested tolerance when adjacent
+    // representable coordinates are already farther apart than that.
+    if !tolerance.is_finite()
+        || tolerance <= 0.
+        || [p0, p1, p2]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.is_finite() || v.abs().next_up() - v.abs() > tolerance)
+    {
+        return None;
+    }
+    // The control point lies within half the second difference of its
+    // chord, and each split quarters that distance. This many splits reach
+    // the tolerance in exact arithmetic; one more absorbs rounding.
+    let mut bound = (p0[0] - 2. * p1[0] + p2[0]).hypot(p0[1] - 2. * p1[1] + p2[1]) * 0.5;
+    let mut levels = 1u32;
+    while bound > tolerance {
+        bound *= 0.25;
+        levels += 1;
+    }
+    let mut pending = vec![(p0, p1, p2, levels)];
+    while let Some((p0, p1, p2, levels)) = pending.pop() {
         let dx = p2[0] - p0[0];
         let dy = p2[1] - p0[1];
         let len2 = dx * dx + dy * dy;
@@ -650,7 +670,7 @@ fn flatten_quadratic(
             let cross = dx * (p1[1] - p0[1]) - dy * (p1[0] - p0[0]);
             cross * cross <= tolerance * tolerance * len2
         };
-        if flat {
+        if flat || levels == 0 {
             out.push(p2);
             continue;
         }
@@ -658,13 +678,8 @@ fn flatten_quadratic(
         let p01 = midpoint(p0, p1);
         let p12 = midpoint(p1, p2);
         let mid = midpoint(p01, p12);
-        // Stop when floating-point subdivision can no longer make progress.
-        if (p01 == p1 && mid == p2) || (p12 == p1 && mid == p0) {
-            out.push(p2);
-            continue;
-        }
-        pending.push((mid, p12, p2));
-        pending.push((p0, p01, mid));
+        pending.push((mid, p12, p2, levels - 1));
+        pending.push((p0, p01, mid, levels - 1));
     }
     Some(())
 }
@@ -700,7 +715,7 @@ fn flatten_contour(points: &[GlyphPoint], tolerance: f64) -> Option<Vec<[f64; 2]
                     cur = end;
                     i += 2;
                 } else {
-                    let mid = [(p.x + next.x) * 0.5, (p.y + next.y) * 0.5];
+                    let mid = [p.x.midpoint(next.x), p.y.midpoint(next.y)];
                     flatten_quadratic(cur, [p.x, p.y], mid, tolerance, &mut out)?;
                     cur = mid;
                     i += 1;
@@ -716,8 +731,8 @@ fn flatten_contour(points: &[GlyphPoint], tolerance: f64) -> Option<Vec<[f64; 2]
         }
     } else {
         let start = [
-            (points[n - 1].x + points[0].x) * 0.5,
-            (points[n - 1].y + points[0].y) * 0.5,
+            points[n - 1].x.midpoint(points[0].x),
+            points[n - 1].y.midpoint(points[0].y),
         ];
         out.push(start);
         let mut cur = start;
@@ -728,7 +743,7 @@ fn flatten_contour(points: &[GlyphPoint], tolerance: f64) -> Option<Vec<[f64; 2]
             } else {
                 [points[0].x, points[0].y]
             };
-            let end = [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5];
+            let end = [p[0].midpoint(q[0]), p[1].midpoint(q[1])];
             flatten_quadratic(cur, p, end, tolerance, &mut out)?;
             cur = end;
         }
@@ -1445,6 +1460,30 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrepresentable_glyph_curves_stop_before_subdivision() {
+        for value in [f64::NAN, f64::INFINITY, 1e20, -1e80] {
+            let mut points = Vec::new();
+            assert!(
+                flatten_quadratic([0., 0.], [value, 1.], [1., 0.], 0.25, &mut points).is_none()
+            );
+            assert!(points.is_empty());
+        }
+    }
+
+    #[test]
+    fn steep_glyph_curves_end_at_the_derived_depth() {
+        // Second difference 2e6 at tolerance 0.25: twelve quarterings.
+        let (p0, p1, p2) = ([0., 0.], [1e6, 1e6], [0., 2e6]);
+        let mut points = Vec::new();
+        flatten_quadratic(p0, p1, p2, 0.25, &mut points).unwrap();
+        assert_eq!(points.last(), Some(&p2));
+        assert!(points.len() > 256 && points.len() <= 1 << 13);
+        for pair in points.windows(2) {
+            assert!(pair[0][1] < pair[1][1]);
+        }
+    }
 
     #[test]
     fn counter_remains_open_after_outline_tessellation() {

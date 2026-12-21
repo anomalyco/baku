@@ -370,6 +370,8 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
     auto arena = load(options.at("--arena"));
     Store store(descriptor, arena);
     settings = populate(*session.scene, store, scratch.path, sync);
+    if (denoise)
+      check_denoise_shape(settings.width, settings.height, false);
     validate_display(settings.display);
     std::cout << "{\"root\":\"" << hex(store.root) << "\",\"revision\":" << store.revision
               << ",\"slabs\":" << store.entries.size() << "}\n";

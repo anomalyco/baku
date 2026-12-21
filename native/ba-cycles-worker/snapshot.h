@@ -590,8 +590,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   auto camera_id = render.id();
   require(camera_id == Id{} || cameras.contains(camera_id), "missing active camera");
   absent(render, 1);
-  require(width && height && uint64_t(width) * height <= INT32_MAX &&
-              spp && spp <= ccl::Integrator::MAX_SAMPLES && seed <= INT32_MAX,
+  check_frame_shape(width, height);
+  require(spp && spp <= ccl::Integrator::MAX_SAMPLES && seed <= INT32_MAX,
           "unsupported render settings");
   render.end();
   Settings settings{int(width), int(height), int(spp), int(seed), false, {}, profile};

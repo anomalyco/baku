@@ -164,6 +164,49 @@ mod worker {
     }
 
     #[test]
+    fn invalid_single_tile_buffer_shapes() {
+        let Some(bin) = std::env::var_os("BA_CYCLES_WORKER") else {
+            return;
+        };
+        let bin = Path::new(&bin).canonicalize().unwrap();
+        for (dimensions, oidn, reason) in [
+            ([1_073_741_825, 1], false, "frame dimensions"),
+            ([30_000, 24_000], true, "denoiser component count overflow"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fixture::extended(
+                dir.path(),
+                Extended {
+                    dimensions,
+                    ..scene()
+                },
+            );
+            let mut cmd = Command::new(&bin);
+            cmd.current_dir(dir.path())
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("DYLD_LIBRARY_PATH")
+                .args([
+                    "--scene",
+                    "scene.bsg",
+                    "--arena",
+                    "scene.bin",
+                    "--device",
+                    "CPU",
+                    "--validate",
+                ]);
+            if oidn {
+                cmd.arg("--oidn");
+            }
+            let output = cmd.output().unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && error.contains(reason),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn production_extents() {
         let Some(bin) = std::env::var_os("BA_CYCLES_WORKER") else {
             return;

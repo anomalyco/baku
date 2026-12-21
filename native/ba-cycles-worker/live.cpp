@@ -93,8 +93,10 @@ struct Stream final : OutputDriver {
     scene.integrator->set_seed(settings.seed);
     // Final-only farm renders never publish denoised pixels. Avoid building
     // an OIDN/OptiX denoising pipeline when no milestone can consume it.
-    scene.integrator->set_use_denoise(request.denoise_start &&
-                                      (oidn || request.milestones.size() > 1));
+    const bool denoise = request.denoise_start && (oidn || request.milestones.size() > 1);
+    if (denoise)
+      check_denoise_shape(settings.width, settings.height, !oidn && params.device.type == DEVICE_OPTIX);
+    scene.integrator->set_use_denoise(denoise);
     scene.integrator->set_denoise_start_sample(request.denoise_start);
     params.samples = settings.samples;
     params.use_sample_subset = true;

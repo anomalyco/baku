@@ -47,7 +47,7 @@ bool receive(Request &job)
   job.revision = number(msg.at("revision"), UINT64_MAX);
   job.width = number(msg.at("width"), INT32_MAX);
   job.height = number(msg.at("height"), INT32_MAX);
-  require(job.width && job.height && int64_t(job.width) * job.height <= INT32_MAX, "bad frame dimensions");
+  check_frame_shape(job.width, job.height);
   job.scene = msg.at("bsg_path").get<std::string>();
   job.arena = msg.at("arena_path").get<std::string>();
   for (auto *path : {&job.scene, &job.arena})

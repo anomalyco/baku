@@ -30,6 +30,24 @@ inline void require(bool ok, const char *why)
     throw std::runtime_error(why);
 }
 
+// Blender 5.3 RNA resolution_x/y have a maximum of 65536. Cycles
+// computes both row strides and single-tile work sizes as signed ints.
+inline void check_frame_shape(uint32_t width, uint32_t height)
+{
+  require(width && height && width <= 65536 && height <= 65536 &&
+              uint64_t(width) * height <= INT32_MAX,
+          "invalid Cycles frame dimensions");
+}
+
+// Single-tile DenoiserGPU packs two float3 guides (albedo and normal)
+// into an int-sized allocation. OIDN indexes its float3 scratch pass by int.
+inline void check_denoise_shape(int width, int height, bool gpu)
+{
+  const int components = gpu ? 3 + 3 : 3;
+  require(int64_t(width) * height <= INT32_MAX / components,
+          "Cycles denoiser component count overflow");
+}
+
 std::string hex(Bytes bytes);
 Hash digest(std::string_view data);
 
