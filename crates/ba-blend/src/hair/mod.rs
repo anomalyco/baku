@@ -179,7 +179,7 @@ fn parse_settings(part: Value<'_>, simplify_child: f32, use_simplify: bool) -> O
     };
     let rad = scale * 0.5;
     let childtype = part.int("childtype");
-    if !matches!(childtype, 0 | 1 | 2) {
+    if !(0..=2).contains(&childtype) {
         return None;
     }
     let raw_child = if part.field("child_render_percent").is_some() {
@@ -568,7 +568,7 @@ fn interpolated_children(
         weights.push(w);
         totw += w;
     }
-    if !(totw > 0.) {
+    if totw.is_nan() || totw <= 0. {
         return None;
     }
     let inv = 1. / totw;
@@ -638,8 +638,7 @@ fn interpolated_children(
             space_p(face_point(pos, f, &pa.fuv))
         })
         .collect();
-    for i in 0..tot {
-        let face_i = elements[i];
+    for &face_i in &elements {
         let f = &faces[face_i];
         let randu = rng.get_float();
         let randv = rng.get_float();
@@ -764,7 +763,7 @@ fn do_clump_level(
     pa_clump: f32,
     clumpcurve: Option<&Curve>,
 ) -> f32 {
-    let clump = if let Some(curve) = clumpcurve {
+    if let Some(curve) = clumpcurve {
         let c = pa_clump * (1. - curve.eval(time).clamp(0., 1.));
         *state = interp(co, par_co, c);
         c
@@ -783,8 +782,7 @@ fn do_clump_level(
         c
     } else {
         0.
-    };
-    clump
+    }
 }
 
 fn do_clump(
@@ -951,7 +949,7 @@ fn apply_child_modifiers(
     s: &Settings,
     psys_seed: i64,
     child_index: usize,
-    keys: &mut Vec<Key>,
+    keys: &mut [Key],
     parent: &[Key],
     mat: &[V3; 3],
     orco: V3,
@@ -1441,8 +1439,8 @@ pub fn hair_info(positions: &[[f32; 3]], offsets: &[u32]) -> (Vec<f32>, Vec<f32>
         }
         length.push(d);
         if d > 0. {
-            for i in (start + 1)..end {
-                intercept[i] /= d;
+            for value in &mut intercept[start + 1..end] {
+                *value /= d;
             }
         }
     }
