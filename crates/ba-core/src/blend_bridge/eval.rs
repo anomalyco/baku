@@ -39,6 +39,8 @@ pub(super) mod nonmesh;
 mod particle_geometry;
 #[path = "selective_bevel.rs"]
 mod selective_bevel;
+#[path = "shell_order.rs"]
+mod shell_order;
 #[path = "shrinkwrap_geometry.rs"]
 mod shrinkwrap_geometry;
 #[path = "skin_geometry.rs"]
@@ -1025,6 +1027,20 @@ fn run_stack<'a>(
             current = Some(generated);
             continue;
         }
+        if m.kind == "SUBSURF"
+            && matches!(
+                stack.as_slice(),
+                [Step::Shell { .. }
+                    | Step::QualityShell(..)
+                    | Step::Geometry(Modifier::Solidify(_), _)]
+            )
+        {
+            let mesh = current.as_ref().unwrap_or(source);
+            let mut shell = evaluate(mesh, &stack, remaining)?;
+            shell_order::restore(mesh, &mut shell);
+            current = Some(shell);
+            stack.clear();
+        }
         if matches!(m.kind.as_str(), "SUBSURF" | "SOLIDIFY")
             && !stack.is_empty()
             && stack.iter().all(|s| matches!(s, Step::Reflection(..)))
@@ -1516,3 +1532,7 @@ mod pbt_parity_track7a;
 #[cfg(all(test, feature = "standalone-mbt"))]
 #[path = "../../../../tear/tests/pbt_parity_track8a.rs"]
 mod pbt_parity_track8a;
+
+#[cfg(all(test, feature = "standalone-mbt"))]
+#[path = "../../../../tear/tests/pbt_parity_track9a.rs"]
+mod pbt_parity_track9a;

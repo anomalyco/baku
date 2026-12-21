@@ -254,7 +254,7 @@ void sync_asset_camera_motion(Scene &scene, const std::vector<float> &times,
 
 void sync_asset_deform(Scene &scene, ccl::Mesh *mesh, const std::vector<float> &times,
                        const std::vector<float> &positions, const std::vector<float> &normals,
-                       uint32_t vertices, Shutter s,
+                       uint32_t vertices, uint32_t corners, Shutter s,
                        uint64_t &budget)
 {
   require(times.size() >= 2 && times.size() <= 9 && vertices > 0 &&
@@ -273,14 +273,22 @@ void sync_asset_deform(Scene &scene, ccl::Mesh *mesh, const std::vector<float> &
   const auto n = uint32_t(steps.size());
   mesh->set_use_motion_blur(n > 1);
   mesh->set_motion_steps(std::max(n, 1u));
-  auto *normal = mesh->attributes.find(ATTR_STD_VERTEX_NORMAL);
-  if (normal)
-    normal->remove_motion();
+  // Blender moves whichever normal domain the mesh shades with. Cycles
+  // drops static corner normals that have no motion steps of their own.
+  for (auto type : {ATTR_STD_VERTEX_NORMAL, ATTR_STD_CORNER_NORMAL})
+    if (auto *attr = mesh->attributes.find(type))
+      attr->remove_motion();
+  auto *normal = mesh->attributes.find(corners ? ATTR_STD_CORNER_NORMAL : ATTR_STD_VERTEX_NORMAL);
+  const uint32_t shaded = corners ? corners : vertices;
+  if (corners && (!normal || size_t(corners) != mesh->num_triangles() * 3))
+    normal = nullptr;
   if (n) {
     position->add_motion(mesh);
     if (normal && !normals.empty()) {
-      require(normals.size() == positions.size() && extra <= budget, "invalid motion normals");
-      budget -= extra;
+      const uint64_t cost = (steps.size() - 1) * uint64_t(shaded);
+      require(normals.size() == times.size() * size_t(shaded) * 3 && cost <= budget,
+              "invalid motion normals");
+      budget -= cost;
       normal->add_motion(mesh);
     } else {
       normal = nullptr;
@@ -290,18 +298,18 @@ void sync_asset_deform(Scene &scene, ccl::Mesh *mesh, const std::vector<float> &
       const auto step = position->time_step_to_attr_step(i, n);
       auto *dst = position->data_for_write<packed_float3>(step);
       auto *dst_n = normal ? normal->data_for_write<packed_normal>(step) : nullptr;
-      for (uint32_t j = 0; j < vertices; ++j) {
-        auto sample = [&](const std::vector<float> &data) {
-          auto value = [&](size_t c) {
-            return std::lerp(data[(size_t(a)*vertices+j)*3+c],
-                             data[(size_t(b)*vertices+j)*3+c], w);
-          };
-          return make_float3(value(0), value(1), value(2));
+      auto sample = [&](const std::vector<float> &data, size_t count, size_t j) {
+        auto value = [&](size_t c) {
+          return std::lerp(data[(size_t(a) * count + j) * 3 + c],
+                           data[(size_t(b) * count + j) * 3 + c], w);
         };
-        dst[j] = sample(positions);
-        if (dst_n)
-          dst_n[j] = packed_normal(sample(normals));
-      }
+        return make_float3(value(0), value(1), value(2));
+      };
+      for (uint32_t j = 0; j < vertices; ++j)
+        dst[j] = sample(positions, vertices, j);
+      if (dst_n)
+        for (uint32_t j = 0; j < shaded; ++j)
+          dst_n[j] = packed_normal(sample(normals, shaded, j));
     }
   }
   mesh->tag_update(&scene, true);

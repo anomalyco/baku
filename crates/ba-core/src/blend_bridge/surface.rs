@@ -9,7 +9,7 @@ mod linked_material;
 #[path = "linked_shading.rs"]
 mod linked_shading;
 #[path = "motion_samples.rs"]
-mod motion_samples;
+pub(super) mod motion_samples;
 #[path = "shader_attributes.rs"]
 mod shader_attributes;
 #[path = "shader_closure.rs"]

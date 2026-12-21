@@ -493,8 +493,16 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   auto *existing = keys ? nullptr : static_cast<ccl::Mesh *>(slot.node);
   if (!keys && slot.hash == hash && slot.generated == m.generated) {
     if (slot.imported_motion != Hash{}) {
-      const uint64_t cost = uint64_t(v) * (sample->times.size() - 1) *
-                            (sample->normals.empty() ? 1 : 2);
+      // Charge what sync_asset_deform kept resident: the expanded motion
+      // steps of the positions and of the normal domain that has motion.
+      const uint32_t steps = shutter.open == shutter.close ? 0 :
+                                                              (uint32_t(sample->times.size()) | 1u);
+      const auto *moving = existing->attributes.find(sample->corners ? ccl::ATTR_STD_CORNER_NORMAL :
+                                                                        ccl::ATTR_STD_VERTEX_NORMAL);
+      const uint64_t shaded = !sample->normals.empty() && moving && moving->has_motion() ?
+                                  (sample->corners ? sample->corners : v) :
+                                  0;
+      const uint64_t cost = steps ? uint64_t(steps - 1) * (uint64_t(v) + shaded) : 0;
       require(cost <= budget, "deformation budget exceeded");
       budget -= cost;
     } else {

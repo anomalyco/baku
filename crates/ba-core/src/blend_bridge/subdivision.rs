@@ -5,8 +5,217 @@
 use anyhow::{Result, ensure};
 use ba_blend::mesh::Mesh;
 use ba_geonodes_gpu::{Engine, Mesh as Cage};
-use glam::Vec3;
+use glam::{Vec3, Vec4};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+
+#[derive(Default)]
+pub(super) struct LimitTangents {
+    offsets: Vec<u32>,
+    ids: Vec<u32>,
+    values: Vec<[f32; 3]>,
+}
+
+impl LimitTangents {
+    pub(super) fn lookup(&self, vertex: u32, neighbor: u32) -> Option<Vec3> {
+        let u = vertex as usize;
+        let start = *self.offsets.get(u)? as usize;
+        let end = *self.offsets.get(u + 1)? as usize;
+        (start..end)
+            .find_map(|k| (self.ids.get(k) == Some(&neighbor)).then(|| Vec3::from(self.values[k])))
+    }
+
+    fn remap(&mut self, map: &[u32]) {
+        let n = map.len();
+        let old_n = self.offsets.len().saturating_sub(1);
+        let mut counts = vec![0u32; n];
+        for old_u in 0..old_n {
+            let new_u = map[old_u] as usize;
+            if new_u >= n {
+                continue;
+            }
+            let start = self.offsets[old_u] as usize;
+            let end = self.offsets[old_u + 1] as usize;
+            for &old_v in &self.ids[start..end] {
+                let old_v = old_v as usize;
+                if old_v < map.len() && (map[old_v] as usize) < n {
+                    counts[new_u] += 1;
+                }
+            }
+        }
+        let mut offsets = vec![0u32; n + 1];
+        for i in 0..n {
+            offsets[i + 1] = offsets[i] + counts[i];
+        }
+        let mut cursor = offsets[..n].to_vec();
+        let mut ids = vec![0u32; offsets[n] as usize];
+        let mut values = vec![[0.0f32; 3]; offsets[n] as usize];
+        for old_u in 0..old_n {
+            let new_u = map[old_u] as usize;
+            if new_u >= n {
+                continue;
+            }
+            let start = self.offsets[old_u] as usize;
+            let end = self.offsets[old_u + 1] as usize;
+            for k in start..end {
+                let old_v = self.ids[k] as usize;
+                if old_v >= map.len() {
+                    continue;
+                }
+                let new_v = map[old_v];
+                if new_v as usize >= n {
+                    continue;
+                }
+                let slot = cursor[new_u] as usize;
+                cursor[new_u] += 1;
+                ids[slot] = new_v;
+                values[slot] = self.values[k];
+            }
+        }
+        *self = Self {
+            offsets,
+            ids,
+            values,
+        };
+    }
+}
+
+thread_local! {
+    static CAPTURE_TANGENTS: Cell<bool> = const { Cell::new(false) };
+    static LIMIT_TANGENTS: RefCell<Option<LimitTangents>> = const { RefCell::new(None) };
+}
+
+pub(super) fn begin_limit_tangents() {
+    CAPTURE_TANGENTS.with(|a| a.set(true));
+    LIMIT_TANGENTS.with(|t| *t.borrow_mut() = None);
+}
+
+pub(super) fn take_limit_tangents() -> Option<LimitTangents> {
+    CAPTURE_TANGENTS.with(|a| a.set(false));
+    LIMIT_TANGENTS.with(|t| t.borrow_mut().take())
+}
+
+fn remap_limit_tangents(map: &[u32]) {
+    LIMIT_TANGENTS.with(|cell| {
+        if let Some(t) = cell.borrow_mut().as_mut() {
+            t.remap(map);
+        }
+    });
+}
+
+fn build_limit_tangents(positions: &[Vec4], mesh: &Cage) -> Option<LimitTangents> {
+    let nv = positions.len();
+    let mut counts = vec![0u32; nv];
+    let mut face_count = 0usize;
+    for face in mesh.topology.faces() {
+        if face.len() != 4 {
+            return None;
+        }
+        for &v in face {
+            let v = v as usize;
+            if v >= nv {
+                return None;
+            }
+            counts[v] += 1;
+        }
+        face_count += 1;
+    }
+    if face_count == 0 {
+        return None;
+    }
+    let mut offsets = vec![0u32; nv + 1];
+    for i in 0..nv {
+        offsets[i + 1] = offsets[i] + counts[i];
+    }
+    let total = offsets[nv] as usize;
+    let mut cursor = offsets[..nv].to_vec();
+    let mut next = vec![0u32; total];
+    let mut prev = vec![0u32; total];
+    let mut diag = vec![0u32; total];
+    for face in mesh.topology.faces() {
+        for k in 0..4 {
+            let v = face[k] as usize;
+            let slot = cursor[v] as usize;
+            cursor[v] += 1;
+            next[slot] = face[(k + 1) % 4];
+            prev[slot] = face[(k + 3) % 4];
+            diag[slot] = face[(k + 2) % 4];
+        }
+    }
+    let mut out_offsets = Vec::with_capacity(nv + 1);
+    let mut out_ids = Vec::new();
+    let mut out_values = Vec::new();
+    for v in 0..nv {
+        out_offsets.push(out_ids.len() as u32);
+        let start = offsets[v] as usize;
+        let end = offsets[v + 1] as usize;
+        let n = end - start;
+        // The stencil below is quadratic in the valence. A larger fan
+        // keeps the finite-difference frame.
+        if !(3..=64).contains(&n) {
+            continue;
+        }
+        let mut local: Vec<(u32, u32, u32)> =
+            (start..end).map(|k| (next[k], prev[k], diag[k])).collect();
+        local.sort_unstable_by_key(|e| e.0);
+        if local.windows(2).any(|w| w[0].0 == w[1].0) {
+            continue;
+        }
+        let mut edges = Vec::with_capacity(n);
+        let mut diags = Vec::with_capacity(n);
+        let first = local[0].0;
+        let mut cur = first;
+        let mut ok = true;
+        for _ in 0..n {
+            let Ok(idx) = local.binary_search_by_key(&cur, |e| e.0) else {
+                ok = false;
+                break;
+            };
+            edges.push(cur);
+            diags.push(local[idx].2);
+            cur = local[idx].1;
+        }
+        if !ok || cur != first {
+            continue;
+        }
+        let mut unique = edges.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.len() != n {
+            continue;
+        }
+        let nf = n as f64;
+        let theta = std::f64::consts::TAU / nf;
+        let ct = theta.cos();
+        let divisor = (ct + 5.0) + ((ct + 9.0) * (ct + 1.0)).sqrt();
+        if divisor <= 0.0 {
+            continue;
+        }
+        let coeff = (16.0 / nf / divisor) * 0.5 / (nf + 5.0);
+        for (j, &neighbor) in edges.iter().enumerate() {
+            let mut t = [0.0f64; 3];
+            for i in 0..n {
+                let a = (i as f64 - j as f64) * theta;
+                // The first Fourier mode of the ring's left eigenvector.
+                let we = coeff * (1.0 + ct + ((1.0 + ct) * (9.0 + ct)).sqrt()) * a.cos();
+                let wd = coeff * (a.cos() + (a + theta).cos());
+                let pe = positions[edges[i] as usize].truncate();
+                let pd = positions[diags[i] as usize].truncate();
+                t[0] += we * pe.x as f64 + wd * pd.x as f64;
+                t[1] += we * pe.y as f64 + wd * pd.y as f64;
+                t[2] += we * pe.z as f64 + wd * pd.z as f64;
+            }
+            out_ids.push(neighbor);
+            out_values.push([t[0] as f32, t[1] as f32, t[2] as f32]);
+        }
+    }
+    out_offsets.push(out_ids.len() as u32);
+    Some(LimitTangents {
+        offsets: out_offsets,
+        ids: out_ids,
+        values: out_values,
+    })
+}
 
 #[derive(Default, Clone, Copy)]
 struct Ring {
@@ -24,6 +233,11 @@ pub(super) fn project(
     corners: Option<(&Cage, u32)>,
 ) -> Result<()> {
     let positions = mesh.positions.cpu()?;
+    if CAPTURE_TANGENTS.with(|a| a.get())
+        && let Some(tangents) = build_limit_tangents(positions, mesh)
+    {
+        LIMIT_TANGENTS.with(|cell| *cell.borrow_mut() = Some(tangents));
+    }
     let mut rings = vec![Ring::default(); positions.len()];
     let mut incidence = HashMap::new();
     for face in mesh.topology.faces() {
@@ -114,6 +328,13 @@ pub(super) fn restore_order(original: &Mesh, output: &mut Mesh) {
     if indices.len() != original.edges.len() {
         return;
     }
+    let mut map: Vec<u32> = (0..output.positions.len() as u32).collect();
+    for (k, &dest) in indices.iter().enumerate() {
+        if first + k < map.len() && dest < map.len() {
+            map[first + k] = dest as u32;
+        }
+    }
+    remap_limit_tangents(&map);
     let old = output.positions[first..first + indices.len()].to_vec();
     for (&dest, p) in indices.iter().zip(old) {
         output.positions[dest] = p;
@@ -485,6 +706,8 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
         }
         seen[t] = true;
     }
+    let map: Vec<u32> = target.iter().map(|&t| t as u32).collect();
+    remap_limit_tangents(&map);
     // Every corner index and permutation slot was validated above.
     for index in &mut output.corner_verts {
         *index = target[*index as usize] as i32;

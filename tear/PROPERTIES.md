@@ -1327,3 +1327,15 @@ the captured differential or any geometry or pixel property.
 | P-OB-1 | dev-83 (56e5abe), GPU off, script enabled: 4,111 structs, 7,124 kind-qualified describes including native operators, and 1,781 warmed searches. Check the complete capture digest, every typed lookup, and a separately recorded transcript of ranked responses (including category, limit, socket previews and headless filter). |
 | P-OB-2 | Each of the 13 operations from the closed spec on 1,024 seeded prisms of varying valence and dimensions. Require finite positions and loop UVs, valid bounds, noncollapsed faces, paired opposite half-edges, positive signed volume, Euler characteristic two and the operation-specific change. Start weld and orientation repair with a split seam and a reversed face respectively. |
 | P-OB-3 | 1,024 seeded camera/mesh pairs, both projections and presets, flat/smooth/clay/matcap and 1x/4x sampling. Require byte-repeatable frames, known nearest depth, nonblank bounded coverage, independent analytic projection and identical visibility with or without ink. |
+
+### Blender native geometry, normals and motion parity (Track 9A)
+
+Run `cargo test --locked --release -p ba-core --lib pbt_parity_track9a`. Each property checks 1,024 generated inputs against an independent model of the Blender 5.3 rule.
+
+| ID | Invariant |
+|---|---|
+| P-PC-46 | Edge Split on random quad grids with random sharp edges. Every corner's vertex matches a plain-list model of Blender's BMesh walk, which itself reproduces 18 Blender 5.3.1 results: fans leave in disk-cycle order and the last one keeps the original vertex. Original edges keep their slots and flags. One trial in eight stacks a second face on a quad, and a fixed case with three faces on one edge matches Blender. |
+| P-PC-47 | Solidify followed by Subsurf. The rebuilt edge domain lists source edges, their offset copies, then one rim edge per boundary vertex. The reversed shell keeps corner zero, rim quads follow source edge order, and materials, flat flags and UVs follow their owning face. |
+| P-PC-48 | Smooth fans stop at flat faces and sharp edges, a lone corner takes its face normal unchanged, and fan normals match an angle-weighted reference, with or without a stored edge domain. Moving loop normals of a deforming flat cube equal each sample's polygon normal, indexed by the center sample's triangles even when a quad flips its diagonal. |
+| P-PC-49 | Catmull-Clark limit tangents on the refined cage. On an affine image of a regular grid they point along the grid axes and opposite neighbors cancel. They ignore translation, scale linearly, are absent on an open boundary, and sum to zero around a valence-three corner. On uneven fans of valence 3, 5 and 8 each tangent and the normal lie within 1e-4 degrees of the ring subdivided to convergence. |
+| P-PC-50 | Sine, Cosine and Absolute field nodes match `f32` math. Smoothstep and Smootherstep Map Range match Blender's clamped polynomials, stay inside the target range, are monotone in the input, and return the lower bound for an empty source range. |
