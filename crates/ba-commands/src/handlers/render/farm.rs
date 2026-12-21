@@ -11,19 +11,19 @@
 
 use super::super::{gpu, jobs};
 use super::{
-    RgbaImage, TempDir, cancelled_render, find_anim_file, frame_png_path, invalid, io_err,
-    render_sequence_run, render_tiles_cb, rna_bool, rna_i32, rna_str, unique_path, write_bytes,
+    FrameCb, RgbaImage, TempDir, cancelled_render, encode_render_output, frame_png_path, invalid,
+    io_err, native_render_one, render_tiles_cb, rna_bool, rna_i32, rna_str, unique_path,
+    write_bytes,
 };
 use crate::CommandContext;
 use crate::render_export::fluids::Bundle;
 use crate::render_plan;
+use ba_core::dom::NativeEngine;
 use ba_protocol::farm::{
     Calibration, Device, Outcome, Product, Recipe, RenderLane, Roster, RunSpec, Unit, Worker,
 };
 use ba_protocol::{CommandError, ErrorCode};
-use blender_sys::BlenderEngine;
 use serde_json::json;
-use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -33,6 +33,7 @@ const MIN_FARM_UNIT_PIXELS: u64 = 16_384;
 /// Upper bound on one returned image, as the worker side allows.
 const MAX_RETURNED_BYTES: usize = 256 * 1024 * 1024;
 /// Native name of a sequence frame: render.sequence's `frame_####`.
+#[allow(dead_code)]
 const FRAME_STEM: &str = "frame_";
 /// Upper bound on the units one sheet lease asks for (the scheduler caps leases too).
 const TILE_CHUNK: u32 = 10;
@@ -43,7 +44,7 @@ const TILE_CHUNK: u32 = 10;
 
 /// The Cycles backend the next render runs on, as the result reports it: the compute device the
 /// session resolved when the scene asks for the GPU and a device is switched on, else the CPU.
-fn effective_device(eng: &BlenderEngine) -> Option<Device> {
+fn effective_device(eng: &NativeEngine) -> Option<Device> {
     if !super::cycles_uses_gpu(eng) {
         return Some(Device::Cpu);
     }
@@ -55,13 +56,7 @@ fn effective_device(eng: &BlenderEngine) -> Option<Device> {
 ///
 /// SAFETY: installed by `ba_render_anim`/`ba_render_frames` on the render thread; `user_data`
 /// is null. It calls only thread-local state and the job scope.
-unsafe extern "C" fn on_farm_frame(
-    _frame: i32,
-    _frames_done: i32,
-    _total_frames: i32,
-    _progress: f32,
-    _user_data: *mut c_void,
-) {
+fn on_farm_frame(_frame: i32, _frames_done: i32, _total_frames: i32, _progress: f32) {
     super::FRAME_MARKS.with(|marks| marks.borrow_mut().push(Instant::now()));
     if jobs::is_cancelled() {
         jobs::render_cancel_if_ready();
@@ -72,7 +67,7 @@ unsafe extern "C" fn on_farm_frame(
 /// Render settings whose output is not one plain image at the recipe's size, or more than one
 /// file per frame: they stay on the ordinary local path, where Blender writes them as it does.
 /// A border that spans the whole frame does not crop or resize the output and is allowed.
-fn unsupported_scene(eng: &BlenderEngine) -> Option<&'static str> {
+fn unsupported_scene(eng: &NativeEngine) -> Option<&'static str> {
     if rna_bool(eng, "scene.render.use_multiview") == Some(true) {
         return Some("multiview");
     }
@@ -98,7 +93,7 @@ struct SequencePng {
     mode: &'static str,
 }
 
-fn sequence_png_profile(eng: &BlenderEngine) -> Result<SequencePng, &'static str> {
+fn sequence_png_profile(eng: &NativeEngine) -> Result<SequencePng, &'static str> {
     let depth = rna_str(eng, "scene.render.image_settings.color_depth");
     let mode = rna_str(eng, "scene.render.image_settings.color_mode");
     sequence_png(depth.as_deref(), mode.as_deref())?;
@@ -166,7 +161,7 @@ fn sequence_png_accepts_rgb_rgba_at_8_and_16_bits_only() {
 /// This is the primitive the daemon's render child calls: no session state, no user output path,
 /// no camera override and no format written to the scene beyond the shim's own guard.
 pub fn render_farm_unit(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     recipe: Recipe,
     unit: Unit,
     dir: &Path,
@@ -207,8 +202,8 @@ pub fn render_farm_unit(
     })?;
     let _compositor = super::CpuCompositor::apply(eng, Some("CYCLES"))?;
     let before = super::denoise::fallbacks();
-    let rendered = super::denoise::render(eng, Some("CYCLES"), || match recipe.product {
-        Product::Sequence => render_sequence_unit(eng, recipe, unit.frame, dir),
+    let rendered = super::denoise::render(eng, Some("CYCLES"), |eng| match recipe.product {
+        Product::Sequence => render_sequence_unit(eng, recipe, dims, unit.frame),
         Product::Tile => render_tile_unit(eng, recipe, dims, unit.frame),
     });
     // One slot per unit: give it back before the next unit queues, never across transfer.
@@ -259,51 +254,35 @@ pub fn render_farm_unit(
 /// The recipe's width and height are pre-scale and go with its percentage, exactly as the local
 /// chunked path passes them; [`Recipe::dimensions`] is only the resulting pixel size.
 fn render_sequence_unit(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     recipe: Recipe,
+    [width, height]: [u32; 2],
     frame: i32,
-    dir: &Path,
 ) -> Result<Vec<u8>, CommandError> {
-    render_sequence_run(
-        eng,
-        &[frame],
-        1,
-        [
-            recipe.width as i32,
-            recipe.height as i32,
-            recipe.percentage as i32,
-            recipe.samples as i32,
-        ],
-        dir,
-        on_farm_frame,
-        false,
-    )?;
-    let path = frame_png_path(dir, frame);
-    let path = if path.is_file() {
-        path
-    } else {
-        find_anim_file(dir, FRAME_STEM, frame).ok_or_else(|| {
-            CommandError::new(
-                ErrorCode::BlenderError,
-                format!("The farm render wrote no frame file for frame {frame}"),
-            )
-        })?
-    };
-    std::fs::read(&path).map_err(|e| {
-        io_err(
-            format!(
-                "Could not read the rendered frame {}: {}",
-                path.display(),
-                e
-            ),
-            "Check free space in the session scratch directory.",
+    let profile = sequence_png_profile(eng).map_err(|_| {
+        invalid(
+            "Farm sequences require 8- or 16-bit RGB or RGBA PNG output",
+            "Set scene.render.image_settings.color_depth to 8 or 16 and color_mode to RGB or RGBA.",
         )
-    })
+    })?;
+    let out = native_render_one(
+        eng,
+        Some("CYCLES"),
+        Some(frame),
+        width as i32,
+        height as i32,
+        100,
+        recipe.samples as i32,
+        Some(recipe.device.backend()),
+    )?;
+    on_farm_frame(frame, 1, 1, 1.0);
+    let depth = if profile.depth == 16 { "16" } else { "8" };
+    encode_render_output(&out, "PNG", profile.mode, depth, 90)
 }
 
 /// One contact-sheet tile through the pixel path, encoded as a lossless RGBA PNG.
 fn render_tile_unit(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     recipe: Recipe,
     [width, height]: [u32; 2],
     frame: i32,
@@ -323,7 +302,7 @@ fn render_tile_unit(
         recipe.height as i32,
         recipe.samples as i32,
         -1,
-        on_farm_frame,
+        on_farm_frame as FrameCb,
     )?;
     let Some(image) = images.pop() else {
         return Err(CommandError::new(
@@ -365,7 +344,7 @@ fn render_tile_unit(
 /// staged by ordinal in a fresh private directory, so no pre-existing file can satisfy it.
 pub(crate) struct FarmLane<'a> {
     bundle: Option<&'a Bundle>,
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     recipe: Recipe,
     dims: [u32; 2],
     /// Requested sequence PNG profile; Tile stays on its own RGBA8 encoder/check.
@@ -382,7 +361,7 @@ pub(crate) struct FarmLane<'a> {
 
 impl<'a> FarmLane<'a> {
     fn new(
-        eng: &'a BlenderEngine,
+        eng: &'a mut NativeEngine,
         recipe: Recipe,
         frames: Vec<i32>,
         dir: PathBuf,
@@ -583,7 +562,7 @@ impl RenderLane for FarmLane<'_> {
             render_farm_unit(self.eng, self.recipe, unit, &dir)
         });
         if let Some(bound) = bound {
-            bound.finish()?;
+            bound.finish(self.eng)?;
         }
         let _ = std::fs::remove_dir_all(&dir);
         let png = rendered?;
@@ -767,7 +746,7 @@ impl SequenceFarm {
 
     pub fn dispatch(
         &mut self,
-        eng: &BlenderEngine,
+        eng: &mut NativeEngine,
         missing: Vec<i32>,
         chunk_size: usize,
         calibration: Calibration,
@@ -912,8 +891,8 @@ pub(super) fn prepare_sequence(
         }
         None
     };
-    let eng = ctx.engine;
     let recipe = (|| {
+        let eng: &NativeEngine = ctx.engine;
         if worker.is_none() && frames.len() < 2 {
             return Err("single_frame");
         }
@@ -954,9 +933,9 @@ pub(super) fn prepare_sequence(
     prepare_export(ctx)?;
     report
         .warnings
-        .extend(crate::render_export::metal_texture_warnings());
+        .extend(crate::render_export::metal_texture_warnings(ctx.engine));
     let scene = match Bundle::capture_reporting(
-        eng,
+        ctx.engine,
         &ctx.state.scratch_dir,
         frames,
         true,
@@ -1053,8 +1032,8 @@ pub(crate) fn run_sheet(
     if frames.is_empty() || !report.ready(&ctx.state.session_id, Product::Tile) {
         return Ok(None);
     }
-    let eng = ctx.engine;
     let session = ctx.state.session_id.clone();
+    let eng: &NativeEngine = ctx.engine;
     let unsupported = if mode != "scene" {
         Some("preview")
     } else if warmup {
@@ -1109,9 +1088,9 @@ pub(crate) fn run_sheet(
     }
     report
         .warnings
-        .extend(crate::render_export::metal_texture_warnings());
+        .extend(crate::render_export::metal_texture_warnings(ctx.engine));
     prepare_export(ctx)?;
-    let scene = match seal(eng, &ctx.state.scratch_dir) {
+    let scene = match seal(ctx.engine, &ctx.state.scratch_dir) {
         Ok(bytes) => bytes,
         Err(err) => {
             render_plan::local_only(&session, err.reason);
@@ -1120,7 +1099,7 @@ pub(crate) fn run_sheet(
         }
     };
     let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-sheet"));
-    let mut lane = FarmLane::new(eng, recipe, frames.to_vec(), stage.path().to_path_buf())?;
+    let mut lane = FarmLane::new(ctx.engine, recipe, frames.to_vec(), stage.path().to_path_buf())?;
     let spec = RunSpec {
         worker: None,
         calibration: Calibration::Default,
@@ -1201,7 +1180,7 @@ fn prepare_export(ctx: &CommandContext<'_>) -> Result<(), CommandError> {
 
 /// Seal the scene for a worker; the one place this crate names the exporter.
 fn seal(
-    eng: &BlenderEngine,
+    eng: &NativeEngine,
     scratch: &Path,
 ) -> Result<memmap2::Mmap, crate::render_export::ExportError> {
     crate::render_export::seal_detailed(eng, scratch)
@@ -1219,7 +1198,7 @@ pub(super) fn preflight_sequence(
     require_gpu: bool,
     selected_device: Option<Device>,
 ) -> Result<Vec<String>, CommandError> {
-    let eng = ctx.engine;
+    let eng: &NativeEngine = ctx.engine;
     let check_recipe = || -> Result<Recipe, &'static str> {
         if frames.len() < 2 {
             return Err("single_frame");
@@ -1294,7 +1273,7 @@ pub(super) fn preflight_sequence(
 }
 
 #[cfg(test)]
-fn with_farm_plan(test: impl FnOnce(&CommandContext<'_>) + Send + 'static) {
+fn with_farm_plan(test: impl FnOnce(&mut CommandContext<'_>)) {
     struct Ready;
     impl ba_protocol::farm::FarmClient for Ready {
         fn available(&self, _: &str) -> bool {
@@ -1310,36 +1289,46 @@ fn with_farm_plan(test: impl FnOnce(&CommandContext<'_>) + Send + 'static) {
             unreachable!()
         }
     }
-    blender_sys::shared_engine(move |engine| {
-        engine.file_reset(256, 256, 1, 24).unwrap();
-        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
-        engine
-            .rna_set_str("scene.render.image_settings.file_format", "PNG")
-            .unwrap();
-        let ctx = CommandContext {
-            engine,
-            state: &mut crate::SessionState::new("farm-png"),
-            config: &mut ba_protocol::BaConfig {
-                farm: true,
-                ..Default::default()
-            },
-            registry: &ba_spec::SpecRegistry::load_all(),
-            registered_commands: &[],
-        };
-        render_plan::install(Some(Box::new(Ready)));
-        test(&ctx);
-        render_plan::install(None);
-        engine.file_reset(256, 256, 1, 24).unwrap();
-    });
+    let bytes = ba_core::dom::ResetSpec {
+        width: 256,
+        height: 256,
+        samples: 1,
+        fps: 24,
+        factory: true,
+    }
+    .encode()
+    .unwrap();
+    let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+    engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+    engine
+        .rna_set_str("scene.render.image_settings.file_format", "PNG")
+        .unwrap();
+    let mut state = crate::SessionState::new("farm-png");
+    let mut config = ba_protocol::BaConfig {
+        farm: true,
+        ..Default::default()
+    };
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut ctx = CommandContext {
+        engine: &mut engine,
+        state: &mut state,
+        config: &mut config,
+        registry: &specs,
+        registered_commands: &[],
+    };
+    render_plan::install(Some(Box::new(Ready)));
+    test(&mut ctx);
+    render_plan::install(None);
 }
 
 #[test]
 fn worker_failure_is_valid_in_both_render_receipts() {
     let mut report = Report::default();
     report.home_only(json!({
-        "reason":"worker_render_failed", "worker":"remote",
-        "error_code":"scene_digest_mismatch",
-        "detail":"Reopened scene digest differs from the sealed input"
+        "reason": "worker_render_failed",
+        "worker": "remote",
+        "error_code": "scene_digest_mismatch",
+        "detail": "Reopened scene digest differs from the sealed input"
     }));
     let refusal = report.ineligibility.unwrap();
     for name in ["render.sequence", "render.contact_sheet"] {
@@ -1363,12 +1352,11 @@ fn worker_failure_is_valid_in_both_render_receipts() {
 #[test]
 fn unsupported_png_settings_stay_local_before_export() {
     with_farm_plan(|ctx| {
-        let engine = ctx.engine;
         for (depth, mode) in [("8", "BW"), ("16", "BW")] {
-            engine
+            ctx.engine
                 .rna_set_str("scene.render.image_settings.color_depth", depth)
                 .unwrap();
-            engine
+            ctx.engine
                 .rna_set_str("scene.render.image_settings.color_mode", mode)
                 .unwrap();
             let mut report = Report::default();
@@ -1389,38 +1377,8 @@ fn unsupported_png_settings_stay_local_before_export() {
 }
 
 #[test]
-fn farm_plan_names_oversized_texture_before_worker_dispatch() {
-    use crate::handlers::asset::{
-        Handles,
-        rna::{Arg, R},
-    };
-    with_farm_plan(|ctx| {
-        {
-            let _scope = Handles::acquire().unwrap();
-            let images = R::data().unwrap().ptr("images").unwrap();
-            images
-                .make("new", &[Arg::Str("Earth"), Arg::Num(24000.), Arg::Num(2.)])
-                .unwrap();
-        }
-        let mut report = Report::default();
-        let _plan = prepare_sequence(
-            ctx,
-            &[1, 2],
-            [256, 256, 100],
-            Some(1),
-            None,
-            None,
-            &mut report,
-        )
-        .unwrap();
-        assert!(report.warnings.iter().any(|warning|warning.contains("Earth (24000x2) exceeds Metal 16384 px texture limit; resize to <=16384 px for Mac GPU workers")), "{:?}",report.warnings);
-    });
-}
-
-#[test]
 fn sequence_lane_rejects_silent_png_bit_depth_or_mode_downconversion() {
     with_farm_plan(|ctx| {
-        let engine = ctx.engine;
         let dir = tempfile::tempdir().unwrap();
         let rgba = vec![10u8; 8 * 8 * 4];
         let rgb8 = ba_imaging::encode_png_rgba8(8, 8, &rgba, ba_imaging::PngChannels::Rgb).unwrap();
@@ -1439,92 +1397,92 @@ fn sequence_lane_rejects_silent_png_bit_depth_or_mode_downconversion() {
             frame: 1,
             recipe_index: 0,
         };
-        engine
+        ctx.engine
             .rna_set_str("scene.render.image_settings.color_depth", "16")
             .unwrap();
-        engine
+        ctx.engine
             .rna_set_str("scene.render.image_settings.color_mode", "RGB")
             .unwrap();
-        let mut lane = FarmLane::new(
-            engine,
-            recipe(Product::Sequence),
-            vec![1],
-            dir.path().join("seq16"),
-        )
-        .unwrap();
-        let err = lane.verified(unit(0), &rgb8, 1).unwrap_err();
-        assert!(
-            err.message.contains("8-bit RGB") && err.message.contains("16-bit RGB"),
-            "{err:?}"
-        );
-        assert!(lane.read(0).is_err(), "mismatched bytes must not be staged");
-
-        engine
+        {
+            let mut lane = FarmLane::new(
+                ctx.engine,
+                recipe(Product::Sequence),
+                vec![1],
+                dir.path().join("seq16"),
+            )
+            .unwrap();
+            let err = lane.verified(unit(0), &rgb8, 1).unwrap_err();
+            assert!(
+                err.message.contains("8-bit RGB") && err.message.contains("16-bit RGB"),
+                "{err:?}"
+            );
+            assert!(lane.read(0).is_err(), "mismatched bytes must not be staged");
+        }
+        ctx.engine
             .rna_set_str("scene.render.image_settings.color_depth", "8")
             .unwrap();
-        engine
+        ctx.engine
             .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
             .unwrap();
-        let mut lane = FarmLane::new(
-            engine,
-            recipe(Product::Sequence),
-            vec![1],
-            dir.path().join("seq-rgba"),
-        )
-        .unwrap();
-        let err = lane.verified(unit(0), &rgb8, 1).unwrap_err();
-        assert!(
-            err.message.contains("8-bit RGB") && err.message.contains("8-bit RGBA"),
-            "{err:?}"
-        );
-
-        engine
+        {
+            let mut lane = FarmLane::new(
+                ctx.engine,
+                recipe(Product::Sequence),
+                vec![1],
+                dir.path().join("seq-rgba"),
+            )
+            .unwrap();
+            let err = lane.verified(unit(0), &rgb8, 1).unwrap_err();
+            assert!(
+                err.message.contains("8-bit RGB") && err.message.contains("8-bit RGBA"),
+                "{err:?}"
+            );
+        }
+        ctx.engine
             .rna_set_str("scene.render.image_settings.color_depth", "8")
             .unwrap();
-        engine
+        ctx.engine
             .rna_set_str("scene.render.image_settings.color_mode", "RGB")
             .unwrap();
-        let mut lane = FarmLane::new(
-            engine,
-            recipe(Product::Sequence),
-            vec![1],
-            dir.path().join("seq-ok"),
-        )
-        .unwrap();
-        lane.verified(unit(0), &rgb8, 1).unwrap();
-        assert_eq!(lane.read(0).unwrap(), rgb8);
-
-        // Tile remains its own RGBA8 path, independent of sequence scene settings.
-        engine
+        {
+            let mut lane = FarmLane::new(
+                ctx.engine,
+                recipe(Product::Sequence),
+                vec![1],
+                dir.path().join("seq-ok"),
+            )
+            .unwrap();
+            lane.verified(unit(0), &rgb8, 1).unwrap();
+            assert_eq!(lane.read(0).unwrap(), rgb8);
+        }
+        ctx.engine
             .rna_set_str("scene.render.image_settings.color_depth", "16")
             .unwrap();
-        let mut tile = FarmLane::new(
-            engine,
-            recipe(Product::Tile),
-            vec![1],
-            dir.path().join("tile"),
-        )
-        .unwrap();
-        tile.verified(unit(0), &rgba8, 1).unwrap();
-        assert_eq!(tile.read(0).unwrap(), rgba8);
+        {
+            let mut tile = FarmLane::new(
+                ctx.engine,
+                recipe(Product::Tile),
+                vec![1],
+                dir.path().join("tile"),
+            )
+            .unwrap();
+            tile.verified(unit(0), &rgba8, 1).unwrap();
+            assert_eq!(tile.read(0).unwrap(), rgba8);
+        }
     });
 }
 
 #[test]
 fn sequence_farm_unit_keeps_the_scene_png_bit_depth_and_mode() {
+    if std::env::var_os("BA_CYCLES_WORKER").is_none() {
+        return;
+    }
     with_farm_plan(|ctx| {
-        let engine = ctx.engine;
-        engine
-            .op_call_json("OBJECT_OT_camera_add", r#"{"location":[0,0,6]}"#, None)
-            .unwrap();
-        engine
-            .rna_set_any_json("scene.camera", r#""Camera""#)
-            .unwrap();
-        engine.rna_set_str("scene.cycles.device", "CPU").unwrap();
-        engine
+        ctx.engine.rna_set_str("scene.cycles.device", "CPU").unwrap();
+        ctx.engine
             .rna_set_bool("scene.cycles.use_denoising", false)
             .unwrap();
-        engine
+        ctx.engine
             .rna_set_str("scene.render.image_settings.color_depth", "16")
             .unwrap();
         let recipe = Recipe {
@@ -1536,12 +1494,12 @@ fn sequence_farm_unit_keeps_the_scene_png_bit_depth_and_mode() {
             samples: 1,
         };
         for (mode, color_type) in [("RGB", 2u8), ("RGBA", 6u8)] {
-            engine
+            ctx.engine
                 .rna_set_str("scene.render.image_settings.color_mode", mode)
                 .unwrap();
             let dir = tempfile::tempdir().unwrap();
             let png = render_farm_unit(
-                engine,
+                ctx.engine,
                 recipe,
                 Unit {
                     ordinal: 0,

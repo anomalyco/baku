@@ -1,17 +1,19 @@
-//! Main-thread bridge to the edit project's source guard. Never inspect RNA for
-//! an unrelated file, a render replica, or a sheet made from existing images.
-use super::{
-    asset::{Handles, rna::R},
-    fluid_gpu::playback,
-};
-use crate::{CommandContext, state::SceneAccess};
-use ba_edit::lineage::{Fluid, Inputs, Save, Scene};
+//! Bridge to the edit project's source guard during rendering.
+use crate::CommandContext;
+use ba_core::dom::NativeEngine;
+use ba_edit::lineage::{Fluid, Inputs, Scene};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const CACHE_PATH_KEYS: [&str; 5] = [
+    "baku_fluid_sequence_dir",
+    "baku_fluid_path",
+    "baku_fluid_bfluid_dir",
+    "baku_fluid_dir",
+    "baku_fluid_sequence_path",
+];
 
 pub(super) fn error(err: impl std::fmt::Display) -> CommandError {
     CommandError::new(ErrorCode::InvalidState, format!("Edit source: {err}")).with_hint(
@@ -21,77 +23,76 @@ pub(super) fn error(err: impl std::fmt::Display) -> CommandError {
 
 #[cfg(feature = "farm")]
 pub(super) fn local(
-    engine: &blender_sys::BlenderEngine,
+    engine: &NativeEngine,
     params: &Value,
 ) -> Result<Option<crate::render_export::fluids::Local>, CommandError> {
-    if (BakePolicy::from(params) == BakePolicy::Blocking
+    if BakePolicy::from(params) == BakePolicy::Blocking
         || Scene::find(Path::new(&engine.file_path()))
             .map_err(error)?
-            .is_none())
-        && !playback::live::active().map_err(error)?
+            .is_none()
     {
         return Ok(None);
     }
     crate::render_export::fluids::Local::discover(engine).map_err(error)
 }
 
-fn inputs(path: &Path, requested: Option<&[i32]>) -> Result<Inputs, String> {
-    let _handles = Handles::acquire()?;
+fn inputs(engine: &NativeEngine, path: &Path, requested: Option<&[i32]>) -> Result<Inputs, String> {
     let mut inputs = Inputs::default();
     let base = path.parent().ok_or("missing scene directory")?;
-    // Save-as-copy remaps Library.filepath only in the file it writes.
-    // Live RNA still uses Main's original directory, including while
-    // validating a save and after publishing a post.save milestone.
-    let data = R::data()?;
-    let live = data.string("filepath")?;
+    let live = engine.file_path();
     let owner = if live.is_empty() {
         path
     } else {
         Path::new(&live)
     };
-    let mut r = crate::eligibility::Rna::default();
-    for lib in data.ptr("libraries")?.items()? {
-        if lib.opt("packed_file")?.is_none() {
-            let file = crate::render_inputs::library_file(&mut r, lib.0, owner)?;
-            if !crate::render_inputs::bundled_brush(&file) {
-                inputs.libraries.push(file);
-            }
+    let owner_base = owner.parent().unwrap_or(base);
+    let file = engine.document();
+    for lib in file.ids("LI") {
+        if lib.ptr("packedfile") != 0 {
+            continue;
         }
+        let raw = {
+            let fp = lib.string("filepath");
+            if fp.is_empty() { lib.string("name") } else { fp }
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let resolved = if let Some(rel) = raw.strip_prefix("//") {
+            crate::normalize_path(&owner_base.join(rel))
+        } else {
+            PathBuf::from(raw)
+        };
+        inputs.libraries.push(resolved);
     }
-    let scene = R::context()?.ptr("scene")?;
-    let mut objects = scene.ptr("objects")?.items()?;
-    let mut seen = BTreeSet::new();
-    while let Some(ob) = objects.pop() {
-        if !seen.insert(ob.string("name_full")?) {
-            continue;
-        }
-        if ob.string("instance_type")? == "COLLECTION"
-            && let Some(group) = ob.opt("instance_collection")?
-        {
-            objects.extend(group.ptr("all_objects")?.items()?);
-        }
-        let kind = ob.string("type")?;
-        if !matches!(kind.as_str(), "MESH" | "POINTCLOUD") {
-            continue;
-        }
-        let Some(raw) = playback::external_path(ob)? else {
+    let scene_range = engine
+        .active_scene()
+        .ok()
+        .and_then(|h| engine.value(h).ok())
+        .map(|s| (s.int("r.sfra") as i32, s.int("r.efra") as i32))
+        .unwrap_or((1, 250));
+    for handle in engine.items(ba_core::dom::Kind::Object) {
+        let Ok(ob) = engine.value(handle) else {
             continue;
         };
-        let prop = |key| {
-            blender_sys::rna::idprop_get(ob.0, key)
+        let ty = ob.int("type");
+        if ty != 1 && ty != 28 {
+            continue;
+        }
+        let prop = |key: &str| {
+            engine
+                .idprop_get(handle, key)
                 .ok()
-                .filter(|v| v.tag == blender_sys::rna::STRING)
-                .map(|v| v.text().into_owned())
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .filter(|s| !s.is_empty())
         };
-        let spray = match prop("baku_fluid_layer").as_deref() {
-            Some("foam" | "spray" | "pointcloud") => true,
-            Some("liquid") => false,
-            None => kind == "POINTCLOUD",
-            _ => continue,
+        let Some(raw) = CACHE_PATH_KEYS.iter().find_map(|k| prop(k)) else {
+            continue;
         };
+        let spray = ty == 28 || matches!(prop("baku_fluid_layer").as_deref(), Some("spray" | "foam" | "pointcloud"));
         let frames = match prop("baku_fluid_frames") {
-            Some(raw) => {
-                let map = serde_json::from_str::<Vec<i32>>(&raw)
+            Some(raw_map) => {
+                let map = serde_json::from_str::<Vec<i32>>(&raw_map)
                     .map_err(|e| format!("baku_fluid_frames: {e}"))?;
                 if let Some(requested) = requested {
                     requested
@@ -109,7 +110,7 @@ fn inputs(path: &Path, requested: Option<&[i32]>) -> Result<Inputs, String> {
                 }
             }
             None if requested.is_some() => requested.unwrap_or_default().to_vec(),
-            None => (scene.int("frame_start")?..=scene.int("frame_end")?).collect(),
+            None => (scene_range.0..=scene_range.1).collect(),
         };
         inputs.caches.push(Fluid {
             path: if let Some(relative) = raw.strip_prefix("//") {
@@ -124,7 +125,7 @@ fn inputs(path: &Path, requested: Option<&[i32]>) -> Result<Inputs, String> {
     Ok(inputs)
 }
 
-pub(super) fn attach(result: &mut Value, report: Value) {
+fn attach(result: &mut Value, report: Value) {
     if let (Some(out), Value::Object(fields)) = (result.as_object_mut(), report) {
         out.extend(fields);
     }
@@ -181,74 +182,6 @@ fn enforce(scene: &Scene, report: &Value, render: Option<BakePolicy>) -> Result<
     Ok(())
 }
 
-fn checkout_error(err: anyhow::Error) -> CommandError {
-    if let Some(owner) = err.downcast_ref::<ba_edit::lineage::CheckedOut>() {
-        return CommandError::new(
-            ErrorCode::InvalidState,
-            format!("SCENE_CHECKED_OUT: {owner}"),
-        )
-        .with_hint(owner.to_string())
-        .with_details(owner.0.clone());
-    }
-    error(err)
-}
-
-pub(super) fn open(
-    ctx: &CommandContext<'_>,
-    path: &str,
-    read_only: bool,
-) -> Result<(String, Value, SceneAccess), CommandError> {
-    let read_only = read_only || ctx.state.render_replica;
-    let Some(scene) =
-        Scene::open(Path::new(path), Path::new(&ctx.engine.file_path())).map_err(error)?
-    else {
-        let report = if read_only {
-            json!({"read_only":true})
-        } else {
-            Value::Null
-        };
-        return Ok((
-            path.into(),
-            report,
-            SceneAccess {
-                read_only,
-                ..Default::default()
-            },
-        ));
-    };
-    let (report, lease) = scene
-        .checkout(
-            &ctx.state.session_id,
-            ctx.state.access.lease.as_ref(),
-            read_only,
-        )
-        .map_err(checkout_error)?;
-    enforce(&scene, &report, None)?;
-    let access = SceneAccess {
-        lease,
-        read_only: report["read_only"] == true,
-        stale: report["stale_scene"]["canonical"]
-            .as_str()
-            .map(PathBuf::from),
-    };
-    Ok((
-        ba_supervisor::paths::display_path(&scene.path()),
-        report,
-        access,
-    ))
-}
-
-pub(super) fn loaded(ctx: &mut CommandContext<'_>, report: &Value) {
-    let file = PathBuf::from(ctx.engine.file_path());
-    ctx.state.loaded_source = report["blake3"]
-        .as_str()
-        .map(|hash| crate::state::LoadedSource {
-            source: file.clone(),
-            file,
-            hash: hash.into(),
-        });
-}
-
 fn active(ctx: &CommandContext<'_>) -> (PathBuf, Option<String>) {
     let file = PathBuf::from(ctx.engine.file_path());
     if let Some(source) = ctx.state.loaded_source.as_ref().filter(|s| s.file == file) {
@@ -258,96 +191,27 @@ fn active(ctx: &CommandContext<'_>) -> (PathBuf, Option<String>) {
     }
 }
 
-pub(super) fn before_save(
-    ctx: &mut CommandContext<'_>,
-    path: &Path,
-) -> Result<Option<(Save, PathBuf)>, CommandError> {
-    if let Some(canonical) = &ctx.state.access.stale {
-        return Err(error(format!(
-            "stale scene: reopen {} before saving",
-            canonical.display()
-        )));
-    }
-    if ctx.state.access.read_only {
-        return Err(error("read_only session: reopen for editing before saving"));
-    }
-    if ctx.state.staging_save {
-        return Ok(None);
-    }
-    let Some(scene) = Scene::find(path).map_err(error)? else {
-        return Ok(None);
-    };
-    ctx.state.inputs.refresh_libraries(ctx.engine)?;
-    ctx.state.inputs.verify_libraries()?;
-    let dest = scene.path();
-    let (origin, hash) = active(ctx);
-    let save = scene
-        .begin_save_for(
-            &origin,
-            hash.as_deref(),
-            &ctx.state.session_id,
-            ctx.state.access.lease.as_ref(),
-        )
-        .map_err(checkout_error)?;
-    save.validate(&inputs(&dest, None).map_err(error)?)
-        .map_err(error)?;
-    Ok(Some((save, dest)))
-}
-
-pub(super) fn saved(
-    ctx: &mut CommandContext<'_>,
-    save: Option<(Save, PathBuf)>,
-    copy: bool,
-    result: &mut Value,
-) {
-    let Some((save, path)) = save else {
-        if !copy && !ctx.state.staging_save {
-            ctx.state.loaded_source = None;
-            ctx.state.access = SceneAccess::default();
-        }
-        return;
-    };
-    // The .blend is already committed. Never report the save itself as
-    // rolled back if publishing the independent sidecar failed.
-    if !copy {
-        ctx.state.access.lease = Some(save.checkout.clone());
-    }
-    match inputs(&path, None)
-        .and_then(|refs| save.publish_as(&refs, copy).map_err(|e| format!("{e:#}")))
-    {
-        Ok(report) => {
-            if !copy {
-                loaded(ctx, &report);
-                if let Some(source) = &mut ctx.state.loaded_source {
-                    source.source = path;
-                }
-            }
-            attach(result, report);
-        }
-        Err(e) => result["source_warnings"] = json!([{"reason":"lineage_not_recorded","detail":e}]),
-    }
-}
-
 pub(super) struct Render {
     read_only: bool,
     policy: BakePolicy,
     scene: Scene,
     inputs: Inputs,
     report: Value,
-    receipts: std::collections::BTreeMap<PathBuf, Option<String>>,
+    receipts: BTreeMap<PathBuf, Option<String>>,
 }
 
 impl Render {
     pub(super) fn before(
         ctx: &mut CommandContext<'_>,
         params: &Value,
-        frames: impl FnOnce(&blender_sys::BlenderEngine) -> Result<Vec<i32>, CommandError>,
+        frames: impl FnOnce(&NativeEngine) -> Result<Vec<i32>, CommandError>,
     ) -> Result<Option<Self>, CommandError> {
         let (path, hash) = active(ctx);
         let Some(scene) = Scene::find(&path).map_err(error)? else {
             return Ok(None);
         };
-        let inputs = inputs(&scene.path(), Some(&frames(ctx.engine)?)).map_err(error)?;
+        let requested = frames(ctx.engine)?;
+        let inputs = inputs(ctx.engine, &scene.path(), Some(&requested)).map_err(error)?;
         let receipts = ctx.state.inputs.library_receipts().clone();
         let mut report = scene
             .check_render(hash.as_deref(), &inputs, &receipts)
@@ -362,65 +226,6 @@ impl Render {
                 warning["fix_hint"] = json!(
                     "Auto-bake is paused for this render. Restore the frames or enable auto_bake."
                 );
-            }
-        }
-        enforce(&scene, &report, None)?;
-        if policy == BakePolicy::Automatic
-            && !ctx.state.access.read_only
-            && report.get("stale_scene").is_none()
-            && let Some(warnings) = report["source_warnings"].as_array()
-            && !warnings
-                .iter()
-                .any(|w| w["reason"] == "missing_library" || w["reason"] == "changed_library")
-        {
-            let mut baked = vec![];
-            let dirs: BTreeSet<_> = warnings
-                .iter()
-                .filter(|w| w["auto_bake"] == true)
-                .filter_map(|w| w["path"].as_str())
-                .collect();
-            for dir in dirs {
-                let Some(repair) = scene.repair(dir, &inputs).map_err(error)? else {
-                    continue;
-                };
-                let start = std::time::Instant::now();
-                let end = repair.end;
-                let mut recipe = repair.config().clone();
-                recipe["playback"] = json!("none");
-                let dirs = super::fluid_gpu::CacheDirs {
-                    bfluid_dir: Some(repair.destination().to_owned()),
-                    repair: Some(repair.target(&scene)),
-                    ..Default::default()
-                };
-                let result = super::fluid_gpu::run_gpu_fluid_bake(
-                    ctx,
-                    &[],
-                    1,
-                    i64::from(end),
-                    &recipe,
-                    true,
-                    &dirs,
-                )
-                .map_err(|e| {
-                    error(format!("auto-bake {dir}: {}", e.message)).with_details(report.clone())
-                })?;
-                let baked_sequence =
-                    ba_fluid_gpu::sequence::Sequence::open(repair.destination()).map_err(error)?;
-                for layer in baked_sequence.layers.keys() {
-                    for frame in (1..=end as u32).step_by(baked_sequence.output.stride as usize) {
-                        baked_sequence
-                            .load(repair.destination(), *layer, frame)
-                            .map_err(error)?;
-                    }
-                }
-                repair.publish(&scene, &inputs).map_err(error)?;
-                baked.push(json!({"cache_dir":dir,"frames":end,"elapsed_ms":start.elapsed().as_millis(),"bytes":result["gpu_fluid"]["bfluid"]["bytes"]}));
-            }
-            if !baked.is_empty() {
-                report = scene
-                    .check_render(hash.as_deref(), &inputs, &receipts)
-                    .map_err(error)?;
-                report["auto_baked"] = json!(baked);
             }
         }
         if policy == BakePolicy::Blocking
@@ -475,24 +280,24 @@ impl Render {
 fn only_blocking_presets_skip_by_default() {
     for preset in ["wireframe", "workbench"] {
         assert_eq!(
-            BakePolicy::from(&json!({"preset":preset})),
+            BakePolicy::from(&json!({"preset": preset})),
             BakePolicy::Blocking
         );
         assert_eq!(
-            BakePolicy::from(&json!({"preset":preset,"auto_bake":true})),
+            BakePolicy::from(&json!({"preset": preset, "auto_bake": true})),
             BakePolicy::Automatic
         );
     }
     for params in [
         json!({}),
-        json!({"engine":"CYCLES"}),
-        json!({"preset":"eevee_fast"}),
-        json!({"preset":"scene"}),
+        json!({"engine": "CYCLES"}),
+        json!({"preset": "eevee_fast"}),
+        json!({"preset": "scene"}),
     ] {
         assert_eq!(BakePolicy::from(&params), BakePolicy::Automatic);
     }
     assert_eq!(
-        BakePolicy::from(&json!({"auto_bake":false})),
+        BakePolicy::from(&json!({"auto_bake": false})),
         BakePolicy::Disabled
     );
 }

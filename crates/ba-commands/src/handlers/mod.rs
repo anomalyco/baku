@@ -9,21 +9,18 @@ pub mod config;
 pub mod gpu;
 pub mod jobs;
 pub mod physics;
-mod render_pending;
+pub mod playback;
+pub mod render;
+pub mod render_console;
 pub mod scene;
 pub mod script;
 #[cfg(feature = "script")]
 pub mod script_modules;
 pub mod session;
+mod source;
 #[cfg(test)]
 mod spec_defaults;
-
-/// What the render handlers export to the rest of the crate.
-pub mod render {
-    pub use super::render_pending::{
-        GPU_OPT_IN_HINT, cycles_device_reason, cycles_kernels_state, last_cycles_device,
-    };
-}
+pub mod watch;
 
 use crate::HandlerRegistry;
 
@@ -35,5 +32,5 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     physics::register(reg);
     script::register(reg);
     jobs::register(reg);
-    render_pending::register(reg);
+    render::register(reg);
 }

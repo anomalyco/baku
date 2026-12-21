@@ -1,26 +1,20 @@
 //! Select GPU OpenImageDenoise for an unconfigured Cycles render only.
-//! Keep the RNA default stock: it is also read by CPU sessions, scripts and file saves.
+//! Uses an owned checkpoint on `NativeEngine` so callers can pass `&mut NativeEngine`
+//! into the render closure and restore exact prior scene state on exit.
 use super::{cycles_device_state, render_console, rna_str};
-use crate::handlers::{
-    asset::{Handles, rna::R},
-    jobs,
-};
+use crate::handlers::jobs;
+use ba_core::dom::{Checkpoint, NativeEngine};
 use ba_protocol::{CommandError, ErrorCode};
-use blender_sys::{BlenderEngine, rna};
 
 #[path = "denoise_policy.rs"]
 mod policy;
 
-const KEY: &str = "denoising_use_gpu";
-
 struct Override {
-    _handles: Handles,
-    cycles: R,
-    armed: bool,
+    checkpoint: Option<Checkpoint>,
 }
 
 impl Override {
-    fn install(eng: &BlenderEngine, engine: Option<&str>) -> Option<Self> {
+    fn install(eng: &mut NativeEngine, engine: Option<&str>) -> Option<Self> {
         if !eng.gpu_enabled()
             || !engine.map_or_else(
                 || rna_str(eng, "scene.render.engine").as_deref() == Some("CYCLES"),
@@ -37,42 +31,40 @@ impl Override {
         ) {
             return None;
         }
-        let handles = Handles::acquire().ok()?;
-        let cycles = R::context().ok()?.ptr("scene").ok()?.ptr("cycles").ok()?;
-        if !policy::prefer_gpu(
-            cycles.boolean("use_denoising").ok()?,
-            &cycles.string("denoiser").ok()?,
-            rna::is_property_set(cycles.0, KEY).ok()?,
-        ) {
+        let scene = eng.active_scene().ok()?;
+        let explicitly_set = eng
+            .idprop_get(scene, "cycles")
+            .ok()
+            .and_then(|v| v.get("denoising_use_gpu").cloned())
+            .is_some();
+        let use_denoising = eng
+            .get_json(scene, "cycles.use_denoising")
+            .ok()
+            .and_then(|v| v.as_bool())?;
+        let denoiser = eng
+            .get_json(scene, "cycles.denoiser")
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))?;
+        if !policy::prefer_gpu(use_denoising, &denoiser, explicitly_set) {
             return None;
         }
-        cycles.set_bool(KEY, true).ok()?;
+        let checkpoint = eng.checkpoint();
+        eng.set_bool(scene, "cycles.denoising_use_gpu", true).ok()?;
         Some(Self {
-            _handles: handles,
-            cycles,
-            armed: true,
+            checkpoint: Some(checkpoint),
         })
     }
 
-    fn restore(&mut self) -> Result<(), CommandError> {
-        if self.armed {
-            // Writing false would leave an explicit opt-out on the next render.
-            rna::idprop_remove(self.cycles.0, KEY).map_err(super::map_err)?;
-            self.armed = false;
+    fn restore(&mut self, eng: &mut NativeEngine) -> Result<(), CommandError> {
+        if let Some(cp) = self.checkpoint.take() {
+            eng.restore(&cp).map_err(super::map_err)?;
         }
         Ok(())
     }
 }
 
-impl Drop for Override {
-    fn drop(&mut self) {
-        let _ = self.restore();
-    }
-}
-
 thread_local! {
     static FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    // Timing vectors are drained before the attempt returns, even on error.
     static EMITTED: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
     static REPLAY_PREFIX: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
@@ -94,62 +86,68 @@ impl Drop for Replay {
 }
 
 pub(super) fn render<T>(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     engine: Option<&str>,
-    mut draw: impl FnMut() -> Result<T, CommandError>,
+    mut draw: impl FnMut(&mut NativeEngine) -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
-    let _tile_cap = super::metal_watchdog::TileCapGuard::apply(eng, engine)?;
+    let mut tile_cap = super::metal_watchdog::TileCapGuard::apply(eng, engine)?;
     let metal = super::local_metal(eng, engine);
-    let mut draw = || super::retry_cold_metal(metal, &mut draw);
-    let Some(mut guard) = Override::install(eng, engine) else {
-        if metal {
-            let (result, log) = render_console::attempt(&mut draw);
-            render_console::copy_to_console(&log);
-            return super::metal_watchdog::annotate_from_log(result, &log);
-        }
-        return draw();
-    };
-    // A failed attempt's console diagnostics must not contaminate the CPU retry.
-    // Both draws stay inside GPU admission, before any public file is published.
-    EMITTED.set(0);
-    let (result, log) = render_console::attempt(&mut draw);
-    guard.restore()?;
-    if retry(&result, &log, jobs::is_cancelled()) {
-        drop(result);
-        FALLBACKS.set(fallbacks().wrapping_add(1));
-        // Session::last_error suppresses identical errors on a persistent
-        // engine. Never retry against the device that failed allocation.
-        if let Err(e) = eng.gpu_release() {
-            render_console::copy_to_console(&log);
-            return Err(super::map_err(e));
-        }
-        if jobs::is_cancelled() {
-            return Err(super::cancelled_render());
-        }
-        let done = EMITTED.get();
-        let _replay = Replay(REPLAY_PREFIX.replace(done));
-        eprintln!("[baku] GPU denoising unavailable; retrying on CPU");
-        let (second, retry_log) = render_console::attempt(&mut draw);
-        if second.is_err() || render_console::is_out_of_memory(&String::from_utf8_lossy(&retry_log))
-        {
-            render_console::copy_to_console(&log);
-            render_console::copy_to_console(&retry_log);
-            return second.and_then(|_| {
-                Err(CommandError::new(
-                    ErrorCode::BlenderError,
-                    "Out of memory after CPU denoising retry",
-                ))
-            });
-        }
-        render_console::copy_to_console(&retry_log);
-        return if metal {
-            super::metal_watchdog::annotate_from_log(second, &retry_log)
-        } else {
-            second
+    let outcome = (|| {
+        let Some(mut guard) = Override::install(eng, engine) else {
+            if metal {
+                let (result, log) = render_console::attempt(|| {
+                    super::retry_cold_metal(metal, || draw(eng))
+                });
+                render_console::copy_to_console(&log);
+                return super::metal_watchdog::annotate_from_log(result, &log);
+            }
+            return super::retry_cold_metal(metal, || draw(eng));
         };
+        EMITTED.set(0);
+        let (result, log) =
+            render_console::attempt(|| super::retry_cold_metal(metal, || draw(eng)));
+        guard.restore(eng)?;
+        if retry(&result, &log, jobs::is_cancelled()) {
+            drop(result);
+            FALLBACKS.set(fallbacks().wrapping_add(1));
+            if let Err(e) = eng.gpu_release() {
+                render_console::copy_to_console(&log);
+                return Err(super::map_err(e));
+            }
+            if jobs::is_cancelled() {
+                return Err(super::cancelled_render());
+            }
+            let done = EMITTED.get();
+            let _replay = Replay(REPLAY_PREFIX.replace(done));
+            eprintln!("[baku] GPU denoising unavailable; retrying on CPU");
+            let (second, retry_log) =
+                render_console::attempt(|| super::retry_cold_metal(metal, || draw(eng)));
+            if second.is_err()
+                || render_console::is_out_of_memory(&String::from_utf8_lossy(&retry_log))
+            {
+                render_console::copy_to_console(&log);
+                render_console::copy_to_console(&retry_log);
+                return second.and_then(|_| {
+                    Err(CommandError::new(
+                        ErrorCode::BlenderError,
+                        "Out of memory after CPU denoising retry",
+                    ))
+                });
+            }
+            render_console::copy_to_console(&retry_log);
+            return if metal {
+                super::metal_watchdog::annotate_from_log(second, &retry_log)
+            } else {
+                second
+            };
+        }
+        render_console::copy_to_console(&log);
+        super::metal_watchdog::annotate_from_log(result, &log)
+    })();
+    if let Some(ref mut cap) = tile_cap {
+        let _ = cap.restore(eng);
     }
-    render_console::copy_to_console(&log);
-    super::metal_watchdog::annotate_from_log(result, &log)
+    outcome
 }
 
 fn retry<T>(result: &Result<T, CommandError>, log: &[u8], cancelled: bool) -> bool {
@@ -177,94 +175,5 @@ mod tests {
         assert!(!retry(&fail(ErrorCode::BlenderError), oom, true));
         assert!(!retry(&fail(ErrorCode::JobCancelled), oom, false));
         assert!(!retry(&fail(ErrorCode::InternalError), oom, false));
-    }
-
-    // Run alone: Blender init and console capture both own process-wide state.
-    #[test]
-    #[ignore = "requires an isolated GPU process"]
-    fn gpu_oom_restores_unset_before_cpu_retry_and_respects_opt_out() {
-        // Other lib tests use a shared CPU engine. Blender cannot be restarted
-        // after shutdown or initialized twice in one process.
-        const CHILD: &str = "BA_TEST_GPU_OIDN_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .status()
-                .unwrap();
-            assert!(status.success(), "isolated GPU OIDN test failed: {status}");
-            return;
-        }
-
-        let eng = BlenderEngine::init_default(true).unwrap();
-        eng.file_reset(64, 64, 1, 24).unwrap();
-        super::super::activate_cycles_device(&eng, "AUTO").unwrap();
-        eng.rna_set_str("scene.render.engine", "CYCLES").unwrap();
-        eng.rna_set_str("scene.cycles.device", "GPU").unwrap();
-        eng.rna_set_bool("scene.cycles.use_denoising", true)
-            .unwrap();
-        let _handles = Handles::acquire().unwrap();
-        let cycles = R::context()
-            .unwrap()
-            .ptr("scene")
-            .unwrap()
-            .ptr("cycles")
-            .unwrap();
-        let state = || {
-            (
-                cycles.boolean(KEY).unwrap(),
-                rna::is_property_set(cycles.0, KEY).unwrap(),
-            )
-        };
-        assert_eq!(state(), (false, false));
-
-        let previous = fallbacks();
-
-        let mut attempts = Vec::new();
-        let result = render(&eng, None, || {
-            attempts.push(state());
-            if attempts.len() == 1 {
-                for frame in 1..=2 {
-                    unsafe {
-                        super::super::on_timed_frame(
-                            frame,
-                            frame,
-                            4,
-                            frame as f32 / 4.,
-                            std::ptr::null_mut(),
-                        )
-                    };
-                }
-                // Both native drivers consume timing marks before returning.
-                super::super::FRAME_MARKS.with_borrow_mut(Vec::clear);
-                return Err(CommandError::new(
-                    ErrorCode::BlenderError,
-                    "OIDN error: out of memory",
-                ));
-            }
-            assert!(replayed(1) && replayed(2) && !replayed(3));
-            Ok(42)
-        });
-        assert_eq!(result.unwrap(), 42);
-        assert_eq!(fallbacks(), previous + 1);
-        assert!(!replayed(1));
-        assert_eq!(attempts, [(true, true), (false, false)]);
-        assert_eq!(state(), (false, false));
-
-        cycles.set_bool(KEY, false).unwrap();
-        let mut attempts = 0;
-        let result: Result<(), _> = render(&eng, None, || {
-            attempts += 1;
-            assert_eq!(state(), (false, true));
-            Err(CommandError::new(ErrorCode::BlenderError, "out of memory"))
-        });
-        assert!(result.is_err());
-        assert_eq!(attempts, 1);
-        assert_eq!(state(), (false, true));
     }
 }

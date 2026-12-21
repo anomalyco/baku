@@ -118,6 +118,58 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "render.pixel_aspect_y") => Number("r.yasp", 1., 200.),
         ("Scene", "render.engine") => Text("r.engine"),
         ("Scene", "render.filepath") => Text("r.pic"),
+        ("Scene", "render.film_transparent") => Bit("r.alphamode", 1),
+        ("Scene", "render.use_border") => Bit("r.mode", 1 << 9),
+        ("Scene", "render.use_crop_to_border") => Bit("r.mode", 1 << 11),
+        ("Scene", "render.use_motion_blur") => Bit("r.mode", 1 << 14),
+        ("Scene", "render.use_simplify") => Bit("r.mode", 1 << 24),
+        ("Scene", "render.use_persistent_data") => Bit("r.mode", 1 << 26),
+        ("Scene", "render.use_sequencer") => Bit("r.scemode", 1 << 0),
+        ("Scene", "render.use_file_extension") => Bit("r.scemode", 1 << 4),
+        ("Scene", "render.use_compositing") => Bit("r.scemode", 1 << 6),
+        ("Scene", "render.use_multiview") => Bit("r.scemode", 1 << 21),
+        ("Scene", "render.use_stamp") => Bit("r.stamp", 1 << 6),
+        ("Scene", "render.border_min_x") => Number("r.border.xmin", 0.0, 1.0),
+        ("Scene", "render.border_max_x") => Number("r.border.xmax", 0.0, 1.0),
+        ("Scene", "render.border_min_y") => Number("r.border.ymin", 0.0, 1.0),
+        ("Scene", "render.border_max_y") => Number("r.border.ymax", 0.0, 1.0),
+        ("Scene", "render.frame_map_old") => Int("r.framapto", 1, 900),
+        ("Scene", "render.frame_map_new") => Int("r.images", 1, 900),
+        ("Scene", "render.image_settings.file_format") => Enum(
+            "r.im_format.imtype",
+            &[
+                ("TARGA", 0),
+                ("IRIS", 1),
+                ("JPEG", 4),
+                ("TARGA_RAW", 14),
+                ("PNG", 17),
+                ("BMP", 20),
+                ("HDR", 21),
+                ("TIFF", 22),
+                ("OPEN_EXR", 23),
+                ("FFMPEG", 24),
+                ("CINEON", 26),
+                ("DPX", 27),
+                ("OPEN_EXR_MULTILAYER", 28),
+                ("JPEG2000", 30),
+                ("WEBP", 35),
+            ],
+        ),
+        ("Scene", "render.image_settings.color_mode") => {
+            Enum("r.im_format.planes", &[("BW", 8), ("RGB", 24), ("RGBA", 32)])
+        }
+        ("Scene", "render.image_settings.color_depth") => Enum(
+            "r.im_format.depth",
+            &[
+                ("8", 1 << 1),
+                ("10", 1 << 2),
+                ("12", 1 << 3),
+                ("16", 1 << 4),
+                ("32", 1 << 6),
+            ],
+        ),
+        ("Scene", "render.image_settings.quality") => Int("r.im_format.quality", 0, 100),
+        ("Scene", "render.image_settings.compression") => Int("r.im_format.compress", 0, 100),
         ("Scene", "eevee.taa_render_samples") => Int("eevee.taa_render_samples", 1, 16777216),
         ("Scene", "view_settings.exposure") => Number("view_settings.exposure", -32., 32.),
         ("Scene", "view_settings.gamma") => Number("view_settings.gamma", 0., 5.),
@@ -628,6 +680,11 @@ impl NativeEngine {
             }
             _ => {}
         }
+        if kind == Kind::Scene
+            && let Some(key) = path.strip_prefix("cycles.")
+        {
+            return self.get_scene_cycles(h, key);
+        }
         if path.starts_with("[\"") && path.ends_with("\"]") {
             return self.idprop_get(h, &serde_json::from_str::<[String; 1]>(path)?[0]);
         }
@@ -686,6 +743,11 @@ impl NativeEngine {
                 .as_bool()
                 .ok_or_else(|| ShimError::value("expected boolean"))
         };
+        if kind == Kind::Scene
+            && let Some(key) = path.strip_prefix("cycles.")
+        {
+            return self.set_scene_cycles(h, key, value);
+        }
         if path.starts_with("[\"") && path.ends_with("\"]") {
             return self.idprop_set(h, &serde_json::from_str::<[String; 1]>(path)?[0], value);
         }
@@ -873,6 +935,128 @@ impl NativeEngine {
         self.note_animated_write(h, path, -1);
         Ok(())
     }
+    fn get_scene_cycles(&self, scene: Handle, key: &str) -> Result<Value> {
+        let group = self
+            .idprop_get(scene, "cycles")
+            .ok()
+            .and_then(|v| v.as_object().cloned());
+        let sys_val = self.value(scene).ok().and_then(|v| {
+            let root = v.follow("id.system_properties")?;
+            let grp = root
+                .list("data.group")
+                .take(256)
+                .find(|p| p.ty() == "IDProperty" && p.int("type") == 6 && p.string("name") == "cycles")?;
+            let item = grp
+                .list("data.group")
+                .take(256)
+                .find(|p| p.ty() == "IDProperty" && p.string("name") == key)?;
+            match item.int("type") {
+                1 | 10 => Some(json!(item.int("data.val"))),
+                2 => {
+                    let f = f64::from(item.float("data.val"));
+                    f.is_finite().then(|| json!(f))
+                }
+                _ => None,
+            }
+        });
+        let raw = group.as_ref().and_then(|m| m.get(key)).or(sys_val.as_ref());
+        let int_or = |v: &Value| {
+            v.as_i64()
+                .or_else(|| v.as_f64().filter(|n| n.is_finite()).map(|n| n as i64))
+        };
+        let bool_or = |v: &Value| {
+            v.as_bool()
+                .or_else(|| int_or(v).map(|n| n != 0))
+        };
+        match key {
+            "device" => Ok(json!(match raw {
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("GPU") => "GPU",
+                Some(Value::String(_)) => "CPU",
+                Some(v) if int_or(v) == Some(1) => "GPU",
+                _ => "CPU",
+            })),
+            "samples" => raw
+                .and_then(int_or)
+                .map(|n| json!(n))
+                .ok_or_else(|| ShimError::missing("Scene.cycles.samples")),
+            "use_denoising" => Ok(json!(raw.and_then(bool_or).unwrap_or(true))),
+            "denoiser" => Ok(json!(match raw {
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("OPTIX") => "OPTIX",
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("OPENIMAGEDENOISE") => {
+                    "OPENIMAGEDENOISE"
+                }
+                Some(v) if int_or(v) == Some(1) => "OPTIX",
+                _ => "OPENIMAGEDENOISE",
+            })),
+            "denoising_use_gpu" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
+            "use_auto_tile" => Ok(json!(raw.and_then(bool_or).unwrap_or(true))),
+            "tile_size" => Ok(json!(raw.and_then(int_or).unwrap_or(2048))),
+            "use_osl" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
+            "shading_system" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
+            other => raw
+                .cloned()
+                .ok_or_else(|| ShimError::missing(format!("Scene.cycles.{other}"))),
+        }
+    }
+
+    fn set_scene_cycles(&mut self, scene: Handle, key: &str, value: Value) -> Result<()> {
+        let mut group = self
+            .idprop_get(scene, "cycles")
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let stored = match key {
+            "device" => {
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| ShimError::value("cycles.device expects string"))?;
+                match s {
+                    "CPU" => json!(0),
+                    "GPU" => json!(1),
+                    _ => return Err(ShimError::value(format!("invalid cycles.device '{s}'"))),
+                }
+            }
+            "samples" => {
+                let n = value
+                    .as_i64()
+                    .ok_or_else(|| ShimError::value("cycles.samples expects integer"))?;
+                if !(1..=16_777_216).contains(&n) {
+                    return Err(ShimError::range("cycles.samples"));
+                }
+                json!(n)
+            }
+            "denoiser" => {
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| ShimError::value("cycles.denoiser expects string"))?;
+                match s {
+                    "OPENIMAGEDENOISE" => json!(2),
+                    "OPTIX" => json!(1),
+                    _ => return Err(ShimError::value(format!("invalid cycles.denoiser '{s}'"))),
+                }
+            }
+            "use_denoising" | "denoising_use_gpu" | "use_auto_tile" | "use_osl"
+            | "shading_system" => {
+                let b = value
+                    .as_bool()
+                    .ok_or_else(|| ShimError::value(format!("cycles.{key} expects boolean")))?;
+                json!(i64::from(b))
+            }
+            "tile_size" => {
+                let n = value
+                    .as_i64()
+                    .ok_or_else(|| ShimError::value("cycles.tile_size expects integer"))?;
+                if !(8..=8192).contains(&n) {
+                    return Err(ShimError::range("cycles.tile_size"));
+                }
+                json!(n)
+            }
+            _ => value,
+        };
+        group.insert(key.to_owned(), stored);
+        self.idprop_set(scene, "cycles", Value::Object(group))
+    }
+
     pub fn set_f64(&mut self, h: Handle, key: &str, value: f64) -> Result<()> {
         if !value.is_finite() {
             return Err(ShimError::value("non-finite number"));

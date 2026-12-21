@@ -109,7 +109,7 @@ struct Config {
     denoise: bool,
 }
 
-fn executable_name() -> &'static str {
+pub fn executable_name() -> &'static str {
     if cfg!(windows) {
         "ba-cycles-worker.exe"
     } else {
@@ -145,6 +145,7 @@ fn discovery_candidates() -> Vec<PathBuf> {
     for root in roots {
         for suffix in [
             Path::new("").join(name),
+            Path::new("lib/cycles").join(name),
             Path::new("build/ba-cycles-worker/package").join(name),
             Path::new("target/release").join(name),
             Path::new("target/debug").join(name),
@@ -158,7 +159,7 @@ fn discovery_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-fn discover_binary(requested: &Path) -> Result<PathBuf> {
+pub fn discover_binary(requested: &Path) -> Result<PathBuf> {
     if requested.as_os_str().is_empty() {
         for key in ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"] {
             if let Some(value) = std::env::var_os(key)
@@ -177,7 +178,10 @@ fn discover_binary(requested: &Path) -> Result<PathBuf> {
         {
             return Ok(found);
         }
-        bail!("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path");
+        bail!(
+            "ba-cycles-worker not found; set BA_CYCLES_WORKER (or BA_CORE_CYCLES_WORKER /              BA_CCL_WORKER) or install it at <prefix>/lib/cycles/{}",
+            executable_name()
+        );
     }
     if requested.components().count() == 1
         && !requested.exists()
@@ -1625,6 +1629,18 @@ def emit(rev, w, h, spp, seq, den):
         "shm_path": path, "meshes": 0, "shaders": 0, "objects": 0, "camera": 0}), flush=True)
     return path
 "#;
+
+    #[test]
+    fn discovery_candidates_includes_lib_cycles() {
+        let suffix = Path::new("lib/cycles").join(executable_name());
+        assert!(
+            discovery_candidates()
+                .iter()
+                .any(|candidate| candidate.ends_with(&suffix)),
+            "expected a candidate ending in {}",
+            suffix.display()
+        );
+    }
 
     #[test]
     fn validates_configuration_before_spawning() {

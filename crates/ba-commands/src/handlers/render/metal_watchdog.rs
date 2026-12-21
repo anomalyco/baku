@@ -9,12 +9,9 @@
 //! reactive tile-size ladder (`512`, then `256`).
 
 use super::{find_anim_file, frame_png_path, local_metal, map_err, render_console};
-use crate::handlers::{
-    asset::{Handles, rna::R},
-    jobs,
-};
+use crate::handlers::jobs;
+use ba_core::dom::{Checkpoint, NativeEngine};
 use ba_protocol::{CommandError, ErrorBody, ErrorCode};
-use blender_sys::{BlenderEngine, rna};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -241,42 +238,35 @@ pub fn annotate_from_log<T>(
 /// returns `Ok(None)` immediately without acquiring RNA handles or touching
 /// scene state.
 pub struct TileCapGuard {
-    _handles: Handles,
-    cycles: R,
-    orig_auto_tile: Option<(bool, bool)>,
-    orig_tile_size: Option<(bool, i32)>,
+    checkpoint: Option<Checkpoint>,
 }
 
 impl TileCapGuard {
     /// Apply the active reactive tile cap if one is set and this render uses
     /// macOS Cycles Metal. Zero-cost no-op on normal renders.
-    pub fn apply(eng: &BlenderEngine, engine: Option<&str>) -> Result<Option<Self>, CommandError> {
+    pub fn apply(eng: &mut NativeEngine, engine: Option<&str>) -> Result<Option<Self>, CommandError> {
         let Some(cap) = active_tile_cap() else {
             return Ok(None);
         };
         if !local_metal(eng, engine) {
             return Ok(None);
         }
-        Self::apply_cap(cap)
+        Self::apply_cap(eng, cap)
     }
 
-    fn apply_cap(cap: i32) -> Result<Option<Self>, CommandError> {
+    fn apply_cap(eng: &mut NativeEngine, cap: i32) -> Result<Option<Self>, CommandError> {
         let cap = cap.clamp(8, 8192);
-        let handles = Handles::acquire()
-            .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
-        let cycles = R::context()
-            .and_then(|ctx| ctx.ptr("scene"))
-            .and_then(|scene| scene.ptr("cycles"))
-            .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
-
-        let auto_was_set = rna::is_property_set(cycles.0, KEY_AUTO_TILE).map_err(map_err)?;
-        let auto_val = cycles
-            .boolean(KEY_AUTO_TILE)
-            .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
-        let tile_was_set = rna::is_property_set(cycles.0, KEY_TILE_SIZE).map_err(map_err)?;
-        let tile_val = cycles
-            .int(KEY_TILE_SIZE)
-            .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
+        let scene = eng.active_scene().map_err(map_err)?;
+        let auto_val = eng
+            .get_json(scene, &format!("cycles.{KEY_AUTO_TILE}"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let tile_val = eng
+            .get_json(scene, &format!("cycles.{KEY_TILE_SIZE}"))
+            .ok()
+            .and_then(|v| v.as_i64())
+            .unwrap_or(2048) as i32;
 
         let need_auto = !auto_val;
         let need_tile = tile_val > cap;
@@ -284,54 +274,30 @@ impl TileCapGuard {
             return Ok(None);
         }
 
-        let mut guard = Self {
-            _handles: handles,
-            cycles,
-            orig_auto_tile: None,
-            orig_tile_size: None,
-        };
-        if need_auto {
-            cycles
-                .set_bool(KEY_AUTO_TILE, true)
-                .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
-            guard.orig_auto_tile = Some((auto_was_set, auto_val));
+        let checkpoint = eng.checkpoint();
+        if need_auto
+            && let Err(err) = eng.set_bool(scene, &format!("cycles.{KEY_AUTO_TILE}"), true)
+        {
+            let _ = eng.restore(&checkpoint);
+            return Err(map_err(err));
         }
-        if need_tile {
-            cycles
-                .set_int(KEY_TILE_SIZE, cap)
-                .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
-            guard.orig_tile_size = Some((tile_was_set, tile_val));
+        if need_tile
+            && let Err(err) = eng.set_i32(scene, &format!("cycles.{KEY_TILE_SIZE}"), cap)
+        {
+            let _ = eng.restore(&checkpoint);
+            return Err(map_err(err));
         }
-        Ok(Some(guard))
+        Ok(Some(Self {
+            checkpoint: Some(checkpoint),
+        }))
     }
 
-    /// Explicitly restore original scene settings; also runs automatically on drop.
-    pub fn restore(&mut self) -> Result<(), CommandError> {
-        if let Some((was_set, value)) = self.orig_tile_size.take() {
-            if was_set {
-                self.cycles
-                    .set_int(KEY_TILE_SIZE, value)
-                    .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
-            } else {
-                rna::idprop_remove(self.cycles.0, KEY_TILE_SIZE).map_err(map_err)?;
-            }
-        }
-        if let Some((was_set, value)) = self.orig_auto_tile.take() {
-            if was_set {
-                self.cycles
-                    .set_bool(KEY_AUTO_TILE, value)
-                    .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
-            } else {
-                rna::idprop_remove(self.cycles.0, KEY_AUTO_TILE).map_err(map_err)?;
-            }
+    /// Restore original scene settings.
+    pub fn restore(&mut self, eng: &mut NativeEngine) -> Result<(), CommandError> {
+        if let Some(cp) = self.checkpoint.take() {
+            eng.restore(&cp).map_err(map_err)?;
         }
         Ok(())
-    }
-}
-
-impl Drop for TileCapGuard {
-    fn drop(&mut self) {
-        let _ = self.restore();
     }
 }
 
@@ -480,75 +446,42 @@ mod tests {
 
     #[test]
     fn tile_cap_guard_restores_exact_rna_state_with_zero_scene_pollution() {
-        blender_sys::shared_engine(|eng| {
-            eng.file_reset(64, 64, 1, 24).unwrap();
-            let state = || -> (bool, bool, bool, i32) {
-                let _h = Handles::acquire().unwrap();
-                let cycles = R::context()
+        let mut eng = NativeEngine::new().unwrap();
+        eng.file_reset(64, 64, 1, 24).unwrap();
+        let state = |eng: &NativeEngine| -> (bool, i32) {
+            let scene = eng.active_scene().unwrap();
+            (
+                eng.get_json(scene, "cycles.use_auto_tile")
                     .unwrap()
-                    .ptr("scene")
+                    .as_bool()
+                    .unwrap(),
+                eng.get_json(scene, "cycles.tile_size")
                     .unwrap()
-                    .ptr("cycles")
-                    .unwrap();
-                (
-                    rna::is_property_set(cycles.0, KEY_AUTO_TILE).unwrap(),
-                    cycles.boolean(KEY_AUTO_TILE).unwrap(),
-                    rna::is_property_set(cycles.0, KEY_TILE_SIZE).unwrap(),
-                    cycles.int(KEY_TILE_SIZE).unwrap(),
-                )
-            };
+                    .as_i64()
+                    .unwrap() as i32,
+            )
+        };
+        let before = state(&eng);
+        assert_eq!(before, (true, 2048));
+        let before_bytes = eng.exact_save().to_vec();
+        let mut guard = TileCapGuard::apply_cap(&mut eng, 512).unwrap().unwrap();
+        assert_eq!(state(&eng), (true, 512));
+        guard.restore(&mut eng).unwrap();
+        assert_eq!(state(&eng), before);
+        assert_eq!(eng.exact_save(), before_bytes.as_slice());
 
-            // Case 1: unset defaults (auto_tile=true, tile_size=2048).
-            let before_mirror = crate::mirror::RenderState::capture(eng);
-            let before = state();
-            assert_eq!(before, (false, true, false, 2048));
-            {
-                let _guard = TileCapGuard::apply_cap(512).unwrap().unwrap();
-                let during = state();
-                assert!(during.1);
-                assert_eq!(during.3, 512);
-            }
-            assert_eq!(state(), before);
-            assert_eq!(crate::mirror::RenderState::capture(eng), before_mirror);
+        let scene = eng.active_scene().unwrap();
+        eng.set_bool(scene, "cycles.use_auto_tile", false).unwrap();
+        eng.set_i32(scene, "cycles.tile_size", 1024).unwrap();
+        let mut guard = TileCapGuard::apply_cap(&mut eng, 512).unwrap().unwrap();
+        assert_eq!(state(&eng), (true, 512));
+        guard.restore(&mut eng).unwrap();
+        assert_eq!(state(&eng), (false, 1024));
 
-            // Case 2: explicit user opt-out (auto_tile=false, tile_size=1024).
-            {
-                let _h = Handles::acquire().unwrap();
-                let cycles = R::context()
-                    .unwrap()
-                    .ptr("scene")
-                    .unwrap()
-                    .ptr("cycles")
-                    .unwrap();
-                cycles.set_bool(KEY_AUTO_TILE, false).unwrap();
-                cycles.set_int(KEY_TILE_SIZE, 1024).unwrap();
-            }
-            let explicit_before = state();
-            assert_eq!(explicit_before, (true, false, true, 1024));
-            {
-                let _guard = TileCapGuard::apply_cap(512).unwrap().unwrap();
-                let during = state();
-                assert!(during.1);
-                assert_eq!(during.3, 512);
-            }
-            assert_eq!(state(), explicit_before);
-
-            // Case 3: user already set smaller tile_size (128) with auto_tile=true -> no-op.
-            {
-                let _h = Handles::acquire().unwrap();
-                let cycles = R::context()
-                    .unwrap()
-                    .ptr("scene")
-                    .unwrap()
-                    .ptr("cycles")
-                    .unwrap();
-                cycles.set_bool(KEY_AUTO_TILE, true).unwrap();
-                cycles.set_int(KEY_TILE_SIZE, 128).unwrap();
-            }
-            assert!(TileCapGuard::apply_cap(512).unwrap().is_none());
-            assert_eq!(state(), (true, true, true, 128));
-            eng.file_reset(64, 64, 1, 24).unwrap();
-        });
+        eng.set_bool(scene, "cycles.use_auto_tile", true).unwrap();
+        eng.set_i32(scene, "cycles.tile_size", 128).unwrap();
+        assert!(TileCapGuard::apply_cap(&mut eng, 512).unwrap().is_none());
+        assert_eq!(state(&eng), (true, 128));
     }
 
     #[test]
