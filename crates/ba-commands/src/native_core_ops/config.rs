@@ -7,7 +7,7 @@
 use super::support::{bool_param, i64_param, invalid_state, validation};
 use super::{NativeCommandContext, NativeRegistry};
 use crate::handlers::config::{
-    KEYS, apply_update, config_path, get_result, parse_updates, persist_keys_to,
+    KEYS, apply_update, config_path, get_result, live_set, parse_updates, persist_keys_to,
 };
 use ba_protocol::{BaConfig, CommandError};
 use serde_json::{Value, json};
@@ -41,16 +41,22 @@ fn admitted_integer(holder: &Value, key: &str) -> Option<Value> {
         .map(Value::from)
 }
 
+/// What a config.set did: the keys it set, whether they reached the file, and its result.
+struct Outcome {
+    updates: std::collections::BTreeMap<String, Value>,
+    persisted: bool,
+    result: Value,
+}
+
 /// config.set against the configuration file at `file`.
 ///
 /// The keys change in this session's configuration, and in the file with persist. The
-/// daemon's record of the keys a session set without persist is not this module's to write, so
-/// nothing here re-reads or rewrites it.
+/// daemon's live configuration follows in [`handle_set`].
 fn set(
     ctx: &mut NativeCommandContext<'_>,
     params: &Value,
     file: &Path,
-) -> Result<Value, CommandError> {
+) -> Result<Outcome, CommandError> {
     let mut updates = parse_updates(params)?;
     // An integral float is an integer to admission, so it is one to the key it sets.
     for (key, value) in &mut updates {
@@ -117,18 +123,27 @@ fn set(
     } else {
         (false, None, None, None)
     };
-    Ok(json!({
+    let result = json!({
         "config": public_config(ctx.config),
         "updated": updates.keys().collect::<Vec<_>>(),
         "persisted": persisted,
         "path": path,
         "bytes": bytes,
         "persist_error": persist_error,
-    }))
+    });
+    Ok(Outcome {
+        updates,
+        persisted,
+        result,
+    })
 }
 
 fn handle_set(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    set(ctx, params, &config_path())
+    let outcome = set(ctx, params, &config_path())?;
+    // The daemon's live configuration: a key set without persist stays this session's over
+    // later changes of the file, a persisted one is the file's from now on.
+    live_set(&outcome.updates, outcome.persisted, ctx.config);
+    Ok(outcome.result)
 }
 
 pub fn register(reg: &mut NativeRegistry) {
@@ -159,7 +174,7 @@ mod tests {
             registry: &h.specs,
             registered_commands: &names,
         };
-        let result = set(&mut ctx, &params, file)?;
+        let result = set(&mut ctx, &params, file)?.result;
         check_result(&h.specs, "config.set", &result).expect("config.set result");
         Ok(result)
     }
@@ -269,7 +284,7 @@ mod tests {
                 registry: &h.specs,
                 registered_commands: &names,
             };
-            set(&mut ctx, &params, &file)
+            set(&mut ctx, &params, &file).map(|outcome| outcome.result)
         };
         let host = ctx_call(json!({"parked_ttl_secs": 5})).expect_err("host policy");
         assert_eq!(host.code, ErrorCode::ValidationError);
@@ -384,7 +399,7 @@ mod tests {
             registry: &h.specs,
             registered_commands: &names,
         };
-        let result = set(&mut ctx, &params, file)?;
+        let result = set(&mut ctx, &params, file)?.result;
         check_result(&h.specs, "config.set", &result).expect("config.set result");
         Ok(result)
     }

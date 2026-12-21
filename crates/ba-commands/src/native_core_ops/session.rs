@@ -15,25 +15,28 @@ use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
-/// Render capability as session.ping and session.info report it. A session without the GPU
-/// reports what the daemon recorded about that: why it has none, and a failed initialisation.
-/// With it, the session initialises no GPU module itself, so the backend stays lazy for as long
-/// as GPU rendering is permitted, and the Cycles device is the configured one until a renderer
-/// of this session resolved it.
+/// Render capability as session.ping and session.info report it: what the daemon recorded
+/// (`crate::handlers::gpu`), which is why the session has the GPU or not, a failed
+/// initialisation, and the measured state of a separate renderer once it reported one. With the
+/// GPU the session initialises no GPU module itself, so the backend stays lazy for as long as
+/// GPU rendering is permitted, and the Cycles device is the configured one until a renderer of
+/// this session resolved it.
 fn gpu_state(engine: &NativeEngine, config: &BaConfig) -> Value {
-    if !engine.gpu_enabled() {
-        return crate::handlers::gpu::state(false, false);
+    let mut state = crate::handlers::gpu::state(engine.gpu_enabled(), false);
+    // A renderer's own report names its worker, and a render that ran names its device.
+    if !engine.gpu_enabled()
+        || state.get("worker_pid").is_some()
+        || crate::handlers::render::last_cycles_device().is_some()
+    {
+        return state;
     }
     let resolved = engine
         .gpu_info_json()
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|info| info["device"].as_str().map(str::to_string));
-    json!({
-        "enabled": true,
-        "backend": "lazy",
-        "cycles_device": resolved.unwrap_or_else(|| config.cycles_device.clone()),
-    })
+    state["cycles_device"] = json!(resolved.unwrap_or_else(|| config.cycles_device.clone()));
+    state
 }
 
 fn uptime_s(ctx: &NativeCommandContext<'_>) -> f64 {
@@ -194,6 +197,9 @@ fn handle_info(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Val
         "snapshots": super::snapshot::snapshot_rows(ctx.state),
         "build": build_info(),
     });
+    if let Some(cache) = crate::handlers::session::cache_fallback() {
+        info["gpu"]["cache_fallback"] = cache.clone();
+    }
     if ctx.state.access.read_only {
         info["read_only"] = json!(true);
     }
@@ -202,6 +208,11 @@ fn handle_info(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Val
     }
     if let Some(file) = saved_file_state(&filepath) {
         info["file"] = file;
+    }
+    // Reported, never blocking: session liveness is a lock file in the runtime folder, which
+    // a network filesystem only emulates.
+    if let Some(fs) = crate::handlers::session::runtime_fs() {
+        info["runtime_fs"] = json!(fs);
     }
     if bool_param(params, "digest", false) {
         info["digest"] = scene_digest(ctx.engine)?;
@@ -417,11 +428,67 @@ mod tests {
         let mut gpu = gpu_harness();
         gpu.config.cycles_device = "METAL".into();
         let pong = gpu.ok("session.ping", json!({"init_gpu": true}));
+        // The reason is the process's, recorded once: another test may have recorded one.
+        let mut state = pong["gpu"].clone();
+        state.as_object_mut().expect("gpu").remove("reason");
         assert_eq!(
-            pong["gpu"],
+            state,
             json!({"enabled": true, "backend": "lazy", "cycles_device": "METAL"})
         );
         assert_eq!(gpu.ok("session.info", json!({}))["gpu"], pong["gpu"]);
+    }
+
+    #[test]
+    fn info_reports_what_the_daemon_recorded_about_itself() {
+        // The records are the process's and set once: made in a process of this test's own,
+        // so no other test reads them.
+        const CHILD: &str = "BAKU_SESSION_FACTS_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "native_core_ops::session::tests::info_reports_what_the_daemon_recorded_about_itself",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut gpu = gpu_harness();
+        let before = gpu.ok("session.info", json!({}));
+        assert!(before["gpu"].get("reason").is_none(), "{before}");
+        assert!(before["gpu"].get("cache_fallback").is_none(), "{before}");
+        assert!(before.get("runtime_fs").is_none(), "{before}");
+
+        crate::handlers::gpu::set_reason("auto: a usable GPU device was found");
+        crate::handlers::session::set_runtime_fs(Some("nfs".into()));
+        crate::handlers::session::set_cache_fallback(
+            std::path::Path::new("/var/tmp/baku-cache"),
+            "the cache folder is read-only".into(),
+        );
+        let info = gpu.ok("session.info", json!({}));
+        assert_eq!(info["gpu"]["enabled"], true);
+        assert_eq!(info["gpu"]["reason"], "auto: a usable GPU device was found");
+        assert_eq!(
+            info["gpu"]["cache_fallback"],
+            json!({"root": "/var/tmp/baku-cache", "reason": "the cache folder is read-only"})
+        );
+        assert_eq!(info["runtime_fs"], "nfs");
+        // A ping says why too; the cache and the runtime folder are session.info's.
+        let pong = gpu.ok("session.ping", json!({}));
+        assert_eq!(pong["gpu"]["reason"], info["gpu"]["reason"]);
+        assert!(pong["gpu"].get("cache_fallback").is_none(), "{pong}");
+
+        // A separate renderer's measured state replaces the session's own view.
+        crate::handlers::gpu::renderer_state(
+            json!({"enabled": true, "backend": "METAL", "cycles_device": "METAL"}),
+            Some(4242),
+        );
+        let info = gpu.ok("session.info", json!({}));
+        assert_eq!(info["gpu"]["backend"], "METAL");
+        assert_eq!(info["gpu"]["worker_pid"], 4242);
+        assert_eq!(info["gpu"]["reason"], "auto: a usable GPU device was found");
     }
 
     #[test]

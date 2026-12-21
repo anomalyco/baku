@@ -580,21 +580,6 @@ fn reset_keys(cfg: &mut BaConfig, keys: Option<&[String]>) -> Result<(), Command
     Ok(())
 }
 
-fn persist_outcome(
-    cfg: &BaConfig,
-    persist: bool,
-    set: &[&str],
-    remove: &[&str],
-) -> (bool, Option<PathBuf>, Option<u64>, Option<String>) {
-    if !persist {
-        return (false, None, None, None);
-    }
-    match persist_config(cfg, set, remove) {
-        Ok((path, bytes)) => (true, Some(path), Some(bytes), None),
-        Err(err) => (false, None, None, Some(err)),
-    }
-}
-
 /// What identifies one version of the config file: missing, or its modification time, size and
 /// inode.
 type Stamp = Option<(std::time::SystemTime, u64, u64)>;
@@ -1314,6 +1299,81 @@ mod tests {
         assert!(
             restore_session_overrides(BTreeMap::from([("bogus".to_string(), json!(1))])).is_err()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn config_set_reaches_the_daemons_live_config() {
+        // LIVE is process-global: a daemon of this test's own.
+        const CHILD: &str = "BAKU_LIVE_SET_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "handlers::config::tests::config_set_reaches_the_daemons_live_config",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = temp_dir("live-set");
+        let file = dir.join("config.json");
+        let _global = ConfigPathOverride::set(Some(file.clone()));
+        let (mut config, _) = live_start(BTreeMap::new());
+
+        let reg = crate::HandlerRegistry::new();
+        let specs = ba_spec::SpecRegistry::load_all();
+        let names = reg.names();
+        let scene = ba_core::dom::ResetSpec::default().encode().unwrap();
+        let mut engine = crate::NativeEngine::from_bytes(&scene).unwrap();
+        let mut state = crate::SessionState::new(format!("live-set-{}", std::process::id()));
+        let mut set = |config: &mut BaConfig, params: Value| {
+            let admitted = reg.admit("config.set", &params, &specs).unwrap();
+            let mut ctx = CommandContext {
+                engine: &mut engine,
+                state: &mut state,
+                config,
+                registry: &specs,
+                registered_commands: &names,
+            };
+            control(&admitted, &mut ctx)
+                .expect("a config command")
+                .unwrap()
+        };
+
+        // Without persist the key is this session's: the file is not written.
+        let result = set(&mut config, json!({"log_level": "debug"}));
+        assert_eq!(result["persisted"], false);
+        assert!(!file.exists());
+        assert_eq!(
+            session_overrides(),
+            BTreeMap::from([("log_level".to_string(), json!("debug"))])
+        );
+        let (generation, live) = live_config().unwrap();
+        assert_eq!(live.log_level, "debug");
+
+        // Another session persists other keys: they arrive, and this session's key stays.
+        fs::write(&file, r#"{"log_level": "warn", "gpu_slots": 7}"#).unwrap();
+        let (reloaded, live) = live_config().unwrap();
+        assert!(reloaded > generation);
+        assert_eq!((live.gpu_slots, live.log_level.as_str()), (7, "debug"));
+        config = live;
+
+        // With persist the keys are the file's: no session override is left, and the write
+        // itself is not re-read as a change.
+        let result = set(
+            &mut config,
+            json!({"log_level": "info", "gpu_slots": 5, "persist": true}),
+        );
+        assert_eq!(result["persisted"], true);
+        assert_eq!(result["path"], json!(file));
+        assert!(session_overrides().is_empty());
+        let written: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written, json!({"log_level": "info", "gpu_slots": 5}));
+        let (after, live) = live_config().unwrap();
+        assert_eq!(after, reloaded);
+        assert_eq!((live.gpu_slots, live.log_level.as_str()), (5, "info"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
