@@ -85,6 +85,14 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Mesh".into());
+    let fps = {
+        let scene = ctx.engine.active_scene()?;
+        let number = |key: &str, fallback: f64| {
+            let stored = ctx.engine.get_json(scene, key).ok();
+            stored.and_then(|v| v.as_f64()).unwrap_or(fallback)
+        };
+        (number("render.fps", 24.) / number("render.fps_base", 1.)) as f32
+    };
     let files = &*ctx.files;
     let load = |relative: &str| -> Result<Vec<u8>, String> {
         let file = beside(&dir, relative)?;
@@ -92,10 +100,10 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         files.read(&file).map_err(|e| e.message)
     };
     let mut model = match extension.as_str() {
-        "glb" | "gltf" => gltf::read(&bytes, &load),
+        "glb" | "gltf" => gltf::read_at(&bytes, &load, fps),
         "obj" => obj::read(&bytes, &stem, &|relative| load(relative).ok()),
         "stl" => stl::read(&bytes, &stem),
-        _ => fbx::read(&bytes),
+        _ => fbx::read_at(&bytes, f64::from(fps)),
     }
     .map_err(|e| {
         failed(format!("Cannot import '{}': {e}", path.display()))

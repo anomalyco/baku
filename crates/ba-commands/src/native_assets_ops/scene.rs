@@ -1,7 +1,10 @@
 //! The document's objects as a [`Model`], and a [`Model`] as new objects.
-use super::model::{Material, Mesh, Model, Texture};
+use super::model::{
+    Camera, Light, LightKind, Material, Mesh, Model, Motion, Projection, Skin, Target, Texture,
+    matrix,
+};
 use ba_core::dom::{
-    Handle, Kind, NativeEngine, Result as DomResult, ShimError, eval::EvaluatedMesh,
+    Handle, Kind, NativeEngine, Result as DomResult, ShimError, StorageField, eval::EvaluatedMesh,
     mesh::MeshGeometry,
 };
 use ba_protocol::{CommandError, ErrorCode};
@@ -11,7 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// `Entity::AUTHORED_HIDDEN`: a real object whose render rays are all off.
 const AUTHORED_HIDDEN: u32 = 1;
-
+/// `NODE_LINK_MUTED`: a link that carries nothing.
+const LINK_MUTED: i64 = 1 << 4;
 pub struct Selection {
     pub objects: Vec<String>,
     pub selected_only: bool,
@@ -93,25 +97,101 @@ fn image_bytes(engine: &NativeEngine, image: Handle) -> Option<Vec<u8>> {
         .and_then(|pixels| pixels.encoded("PNG").ok())
 }
 
-/// The image a Principled input is fed by, when that is an Image Texture node.
-fn linked_image(engine: &NativeEngine, tree: Handle, node: Handle, input: &str) -> Option<Handle> {
+/// The node feeding an input, with the identifier of the output it leaves by.
+fn source_of(
+    engine: &NativeEngine,
+    tree: Handle,
+    node: Handle,
+    input: &str,
+) -> Option<(Handle, String)> {
     let socket = engine.find_socket(node, input).ok()?;
-    let from = engine.links(tree).ok()?.into_iter().find_map(|link| {
+    let (from, output) = engine.links(tree).ok()?.into_iter().find_map(|link| {
         let link = engine.value(link).ok()?;
-        (link.ptr("tosock") == socket.old()).then(|| link.ptr("fromnode"))
+        (link.ptr("tosock") == socket.old() && link.int("flag") & LINK_MUTED == 0)
+            .then(|| (link.ptr("fromnode"), link.ptr("fromsock")))
     })?;
     let source = engine
         .nodes(tree)
         .ok()?
         .into_iter()
         .find(|n| n.old() == from)?;
-    if engine.value(source).ok()?.string("idname") != "ShaderNodeTexImage" {
+    let output = engine
+        .outputs(source)
+        .ok()?
+        .into_iter()
+        .find(|s| s.old() == output)?;
+    let identifier = engine.value(output).ok()?.string("identifier").to_owned();
+    Some((source, identifier))
+}
+
+fn kind_of(engine: &NativeEngine, node: Handle) -> String {
+    engine
+        .value(node)
+        .map(|v| v.string("idname").to_owned())
+        .unwrap_or_default()
+}
+
+/// The image a Principled input is fed by, when that is an Image Texture node.
+fn linked_image(engine: &NativeEngine, tree: Handle, node: Handle, input: &str) -> Option<Handle> {
+    let (source, output) = source_of(engine, tree, node, input)?;
+    if kind_of(engine, source) != "ShaderNodeTexImage" || output != "Color" {
         return None;
     }
     engine.ptr(source, "image").ok()?
 }
 
-fn read_material(engine: &NativeEngine, handle: Handle, model: &mut Model) -> DomResult<Material> {
+/// The image whose `channel` a Principled input reads through a Separate Color node.
+fn separated_image(
+    engine: &NativeEngine,
+    tree: Handle,
+    node: Handle,
+    input: &str,
+    channel: &str,
+) -> Option<Handle> {
+    let (separate, output) = source_of(engine, tree, node, input)?;
+    if kind_of(engine, separate) != "ShaderNodeSeparateColor" || output != channel {
+        return None;
+    }
+    linked_image(engine, tree, separate, "Color")
+}
+
+/// The image and strength of the Normal Map node feeding the Normal input.
+fn normal_image(engine: &NativeEngine, tree: Handle, node: Handle) -> Option<(Handle, f32)> {
+    let (map, _) = source_of(engine, tree, node, "Normal")?;
+    if kind_of(engine, map) != "ShaderNodeNormalMap" {
+        return None;
+    }
+    // NodeShaderNormalMap.space 0 is tangent space, the one glTF and FBX hold.
+    let tangent = engine
+        .value(map)
+        .ok()?
+        .follow("storage")
+        .is_none_or(|storage| storage.int("space") == 0);
+    let strength = socket_value(engine, map, "Strength")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0) as f32;
+    tangent
+        .then(|| linked_image(engine, tree, map, "Color"))
+        .flatten()
+        .map(|image| (image, strength))
+}
+
+/// The model's index of an image, added when it is new.
+fn texture_of(engine: &NativeEngine, image: Handle, model: &mut Model) -> Option<usize> {
+    let name = engine.value(image).ok()?.id_name().to_owned();
+    if let Some(index) = model.textures.iter().position(|t| t.name == name) {
+        return Some(index);
+    }
+    let bytes = image_bytes(engine, image)?;
+    model.textures.push(Texture { name, bytes });
+    Some(model.textures.len() - 1)
+}
+
+pub(super) fn read_material(
+    engine: &NativeEngine,
+    handle: Handle,
+    model: &mut Model,
+) -> DomResult<Material> {
     let value = engine.value(handle)?;
     let mut material = Material::named(value.id_name());
     material.base_color = [
@@ -152,17 +232,22 @@ fn read_material(engine: &NativeEngine, handle: Handle, model: &mut Model) -> Do
     if let Some(color) = floats::<3>(socket_value(engine, node, "Emission Color")) {
         material.emissive = color.map(|c| c * strength);
     }
-    if let Some(image) = linked_image(engine, tree, node, "Base Color")
-        && let Some(bytes) = image_bytes(engine, image)
-    {
-        let name = engine.value(image)?.id_name().to_owned();
-        material.texture = Some(match model.textures.iter().position(|t| t.name == name) {
-            Some(index) => index,
-            None => {
-                model.textures.push(Texture { name, bytes });
-                model.textures.len() - 1
-            }
-        });
+    if let Some(image) = linked_image(engine, tree, node, "Base Color") {
+        material.texture = texture_of(engine, image, model);
+    }
+    // One image holds both: roughness in green, metallic in blue.
+    let roughness = separated_image(engine, tree, node, "Roughness", "Green");
+    if roughness.is_some() && roughness == separated_image(engine, tree, node, "Metallic", "Blue") {
+        material.metallic_roughness_texture =
+            roughness.and_then(|image| texture_of(engine, image, model));
+    }
+    if let Some((image, strength)) = normal_image(engine, tree, node) {
+        material.normal_texture = texture_of(engine, image, model);
+        material.normal_scale = strength;
+    }
+    if let Some(image) = linked_image(engine, tree, node, "Emission Color") {
+        material.emissive_texture = texture_of(engine, image, model);
+        material.emissive = [strength; 3];
     }
     Ok(material)
 }
@@ -418,6 +503,187 @@ pub fn collect(
     Ok((model, names))
 }
 
+/// The selection's cameras and lights, where the evaluated frame puts them.
+pub fn collect_optics(
+    engine: &NativeEngine,
+    selection: &Selection,
+    model: &mut Model,
+    names: &mut Vec<String>,
+) -> Result<(), CommandError> {
+    let wanted = wanted(engine, selection)?;
+    let world = super::animation::transforms(engine)?;
+    let scene = engine.active_scene()?;
+    let number = |handle: Handle, key: &str, fallback: f64| {
+        let stored = engine.get_json(handle, key).ok();
+        stored.and_then(|v| v.as_f64()).unwrap_or(fallback)
+    };
+    let word = |handle: Handle, key: &str| {
+        let stored = engine.get_json(handle, key).ok();
+        stored
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    // The frame's width over its height, in square pixels.
+    let aspect = (number(scene, "render.resolution_x", 1920.)
+        * number(scene, "render.pixel_aspect_x", 1.))
+        / (number(scene, "render.resolution_y", 1080.)
+            * number(scene, "render.pixel_aspect_y", 1.));
+    let aspect = if aspect.is_finite() && aspect > 0. {
+        aspect
+    } else {
+        1.
+    };
+    for object in engine.items(Kind::Object) {
+        let name = engine.value(object)?.id_name().to_owned();
+        if wanted.as_ref().is_some_and(|w| !w.contains(&name)) {
+            continue;
+        }
+        let (Some(&transform), Ok(Some(data))) = (world.get(&name), engine.ptr(object, "data"))
+        else {
+            continue;
+        };
+        match engine.value(data)?.ty() {
+            "Camera" => {
+                let wide = match word(data, "sensor_fit").as_str() {
+                    "VERTICAL" => false,
+                    "HORIZONTAL" => true,
+                    _ => aspect >= 1.,
+                };
+                let projection = if word(data, "type") == "ORTHO" {
+                    let half = number(data, "ortho_scale", 6.) / 2.;
+                    let (xmag, ymag) = if wide {
+                        (half, half / aspect)
+                    } else {
+                        (half * aspect, half)
+                    };
+                    Projection::Orthographic {
+                        xmag: xmag as f32,
+                        ymag: ymag as f32,
+                    }
+                } else {
+                    let lens = number(data, "lens", 50.);
+                    // A fit other than vertical measures the sensor's width
+                    // against the fitted side of the frame.
+                    let tangent = if word(data, "sensor_fit") == "VERTICAL" {
+                        number(data, "sensor_height", 24.) / (2. * lens)
+                    } else {
+                        let across = number(data, "sensor_width", 36.) / (2. * lens);
+                        if wide { across / aspect } else { across }
+                    };
+                    Projection::Perspective {
+                        yfov: (2. * tangent.atan()) as f32,
+                    }
+                };
+                model.cameras.push(Camera {
+                    name: name.clone(),
+                    transform,
+                    projection,
+                    near: number(data, "clip_start", 0.1) as f32,
+                    far: Some(number(data, "clip_end", 100.) as f32),
+                });
+            }
+            "Lamp" | "Light" => {
+                let kind = match word(data, "type").as_str() {
+                    "SUN" => LightKind::Sun,
+                    "SPOT" => {
+                        let outer = number(data, "spot_size", std::f64::consts::FRAC_PI_4) / 2.;
+                        LightKind::Spot {
+                            inner: (outer * (1. - number(data, "spot_blend", 0.15))) as f32,
+                            outer: outer as f32,
+                        }
+                    }
+                    "AREA" => LightKind::Area,
+                    _ => LightKind::Point,
+                };
+                let sphere = if kind == LightKind::Sun {
+                    1.
+                } else {
+                    4. * std::f64::consts::PI
+                };
+                let color: Option<[f32; 3]> = engine
+                    .get_json(data, "color")
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v).ok());
+                model.lights.push(Light {
+                    name: name.clone(),
+                    transform,
+                    kind,
+                    color: color.unwrap_or([1.; 3]),
+                    intensity: (number(data, "energy", 10.) * 683. / sphere) as f32,
+                    range: None,
+                });
+            }
+            _ => continue,
+        }
+        names.push(name);
+    }
+    Ok(())
+}
+
+/// The motion of the model's objects over a frame range, as one animation.
+/// `mesh_names` names the object of each mesh. Returns whether anything moves.
+pub fn collect_motions(
+    engine: &mut NativeEngine,
+    model: &mut Model,
+    mesh_names: &[String],
+    span: (i64, i64),
+) -> Result<bool, CommandError> {
+    let samples = super::animation::sample(engine, span)?;
+    let first_frame = i32::try_from(span.0).map_err(|_| {
+        CommandError::new(
+            ErrorCode::ValidationError,
+            "frame_start is outside the frame range",
+        )
+    })?;
+    let targets = (mesh_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (Target::Mesh(i), name)))
+    .chain(
+        model
+            .cameras
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (Target::Camera(i), &c.name)),
+    )
+    .chain(
+        model
+            .lights
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (Target::Light(i), &l.name)),
+    );
+    let mut motions = Vec::new();
+    for (target, name) in targets {
+        let Some(transforms) = samples
+            .iter()
+            .map(|sample| sample.get(name).copied())
+            .collect::<Option<Vec<[f32; 12]>>>()
+        else {
+            continue;
+        };
+        let still = transforms.windows(2).all(|pair| {
+            pair[0]
+                .iter()
+                .zip(pair[1])
+                .all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(1.))
+        });
+        if !still {
+            motions.push(Motion {
+                animation: 0,
+                target,
+                first_frame,
+                transforms,
+            });
+        }
+    }
+    let moving = !motions.is_empty();
+    if moving {
+        model.animations = vec!["Animation".to_owned()];
+        model.motions = motions;
+    }
+    Ok(moving)
+}
 pub struct BuildOptions {
     pub merge_vertices: bool,
     /// Keep one slot per distinct material.
@@ -476,10 +742,92 @@ fn weld(mesh: &mut Mesh) {
             })
         })
         .collect();
+    // Welded vertices are held as the first of them was.
+    if !mesh.weights.is_empty() {
+        let mut weights = vec![None; positions.len()];
+        for (old, held) in std::mem::take(&mut mesh.weights).into_iter().enumerate() {
+            weights[remap[old] as usize].get_or_insert(held);
+        }
+        mesh.weights = weights.into_iter().map(Option::unwrap_or_default).collect();
+    }
     mesh.positions = positions;
     for corner in &mut mesh.corners {
         *corner = remap[*corner as usize];
     }
+}
+
+/// An armature object with the skin's joints as bones; the bones' names by
+/// joint index.
+fn create_armature(engine: &mut NativeEngine, skin: &Skin) -> DomResult<(Handle, Vec<String>)> {
+    let name = id_name(engine, &skin.name, "Armature");
+    let armature = engine.create(Kind::Armature, &name)?;
+    let object = engine.create_object(&name, Some(armature))?;
+    let mut bones: Vec<Option<Handle>> = vec![None; skin.joints.len()];
+    // A bone needs its parent first; a cycle leaves joints that never come up.
+    let mut pending: Vec<usize> = (0..skin.joints.len()).collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut waiting = Vec::new();
+        for index in pending {
+            let joint = &skin.joints[index];
+            let parent = match joint.parent {
+                Some(parent) => match bones.get(parent).copied().flatten() {
+                    Some(parent) => Some(parent),
+                    None => {
+                        waiting.push(index);
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let label = if joint.name.is_empty() {
+                "Bone"
+            } else {
+                &joint.name
+            };
+            bones[index] =
+                Some(engine.create_bone(armature, label, joint.head, joint.tail, parent)?);
+        }
+        if waiting.len() == before {
+            return Err(ShimError::value(format!(
+                "skin '{}' has joints that parent each other",
+                skin.name
+            )));
+        }
+        pending = waiting;
+    }
+    let mut names = Vec::with_capacity(bones.len());
+    for bone in bones.into_iter().flatten() {
+        names.push(engine.value(bone)?.string("name").to_owned());
+    }
+    Ok((object, names))
+}
+
+/// Give the mesh object a vertex group per joint that holds a vertex, and an
+/// Armature modifier bound to the armature object.
+fn bind_skin(
+    engine: &mut NativeEngine,
+    object: Handle,
+    weights: &[Vec<(u32, f32)>],
+    armature: Handle,
+    bones: &[String],
+) -> DomResult<()> {
+    let mut groups: BTreeMap<u32, (Vec<i32>, Vec<f32>)> = BTreeMap::new();
+    for (vertex, held) in weights.iter().enumerate() {
+        for &(joint, weight) in held {
+            let (indices, values) = groups.entry(joint).or_default();
+            indices.push(vertex as i32);
+            values.push(weight.clamp(0., 1.));
+        }
+    }
+    for (joint, (indices, values)) in groups {
+        let bone = bones
+            .get(joint as usize)
+            .ok_or_else(|| ShimError::value("a vertex names a joint its skin has not got"))?;
+        engine.vertex_group_assign(object, bone, &indices, &values, 0)?;
+    }
+    let modifier = engine.create_modifier(object, "ARMATURE", "Armature")?;
+    engine.set_ptr(modifier, "object", Some(armature))
 }
 
 /// Shading flags from corner normals: a face whose corners all carry its own
@@ -552,7 +900,132 @@ fn id_name(engine: &NativeEngine, name: &str, fallback: &str) -> String {
     out
 }
 
-fn create_material(engine: &mut NativeEngine, material: &Material) -> DomResult<Handle> {
+/// An Image Texture node reading `image`: the node, its Color and its Alpha output.
+fn image_node(
+    engine: &mut NativeEngine,
+    tree: Handle,
+    image: Handle,
+    location: [f32; 2],
+) -> DomResult<[Handle; 3]> {
+    let node = engine.create_node_at(tree, "ShaderNodeTexImage", "Image Texture", location)?;
+    engine.create_input_socket(node, "NodeSocketVector", "Vector", "Vector")?;
+    let color = engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+    let alpha = engine.create_output_socket(node, "NodeSocketFloat", "Alpha", "Alpha")?;
+    let identity = Mat4::IDENTITY.to_cols_array();
+    engine.create_node_storage(
+        node,
+        "NodeTexImage",
+        &[
+            StorageField::Floats("base.tex_mapping.size", &[1.; 3]),
+            StorageField::Floats("base.tex_mapping.max", &[1.; 3]),
+            StorageField::Int("base.tex_mapping.projx", 1),
+            StorageField::Int("base.tex_mapping.projy", 2),
+            StorageField::Int("base.tex_mapping.projz", 3),
+            StorageField::Floats("base.tex_mapping.mat", &identity),
+            StorageField::Int("iuser.frames", 1),
+            StorageField::Int("iuser.sfra", 1),
+        ],
+    )?;
+    engine.set_ptr(node, "image", Some(image))?;
+    Ok([node, color, alpha])
+}
+
+/// Wire the material's images into its Principled BSDF the way Blender's glTF
+/// importer lays them out: base colour, metallic-roughness through Separate
+/// Color, the normal map through Normal Map, and emission.
+fn wire_textures(
+    engine: &mut NativeEngine,
+    tree: Handle,
+    principled: Handle,
+    material: &Material,
+    images: &[Handle],
+    warnings: &mut Vec<String>,
+) -> DomResult<()> {
+    let image = |index: Option<usize>| index.and_then(|index| images.get(index).copied());
+    let data = |engine: &mut NativeEngine, image: Handle| {
+        engine.set_json(image, "colorspace_settings.name", json!("Non-Color"))
+    };
+    let link = |engine: &mut NativeEngine, from: [Handle; 2], to: Handle, input: &str| {
+        let socket = engine.find_socket(to, input)?;
+        engine
+            .create_link(tree, from[0], from[1], to, socket)
+            .map(drop)
+    };
+    let scaled = |what: &str, warnings: &mut Vec<String>| {
+        warnings.push(format!(
+            "material '{}': the {what} factor is not multiplied into its texture",
+            material.name
+        ));
+    };
+    if let Some(base) = image(material.texture) {
+        let [node, color, alpha] = image_node(engine, tree, base, [-300., 300.])?;
+        link(engine, [node, color], principled, "Base Color")?;
+        if material.alpha_texture {
+            link(engine, [node, alpha], principled, "Alpha")?;
+        }
+        if material.base_color != [1.; 4] {
+            scaled("base colour", warnings);
+        }
+    }
+    if let Some(packed) = image(material.metallic_roughness_texture) {
+        data(engine, packed)?;
+        let [node, color, _] = image_node(engine, tree, packed, [-600., 0.])?;
+        let separate = engine.create_node_at(
+            tree,
+            "ShaderNodeSeparateColor",
+            "Separate Color",
+            [-300., 0.],
+        )?;
+        let input = engine.create_input_socket(separate, "NodeSocketColor", "Color", "Color")?;
+        let mut channels = Vec::new();
+        for name in ["Red", "Green", "Blue"] {
+            channels.push(engine.create_output_socket(separate, "NodeSocketFloat", name, name)?);
+        }
+        engine.create_node_storage(separate, "NodeCombSepColor", &[])?;
+        engine.create_link(tree, node, color, separate, input)?;
+        link(engine, [separate, channels[1]], principled, "Roughness")?;
+        link(engine, [separate, channels[2]], principled, "Metallic")?;
+        if material.metallic != 1. || material.roughness != 1. {
+            scaled("metallic or roughness", warnings);
+        }
+    }
+    if let Some(normal) = image(material.normal_texture) {
+        data(engine, normal)?;
+        let [node, color, _] = image_node(engine, tree, normal, [-600., -300.])?;
+        let map =
+            engine.create_node_at(tree, "ShaderNodeNormalMap", "Normal Map", [-300., -300.])?;
+        let strength =
+            engine.create_input_socket(map, "NodeSocketFloat", "Strength", "Strength")?;
+        let input = engine.create_input_socket(map, "NodeSocketColor", "Color", "Color")?;
+        let output = engine.create_output_socket(map, "NodeSocketVector", "Normal", "Normal")?;
+        engine.create_node_storage(map, "NodeShaderNormalMap", &[])?;
+        let scale = if material.normal_scale.is_finite() {
+            material.normal_scale.clamp(0., 10.)
+        } else {
+            1.
+        };
+        engine.set_socket_float(strength, scale)?;
+        engine.set_socket_color(input, [0.5, 0.5, 1., 1.])?;
+        engine.create_link(tree, node, color, map, input)?;
+        link(engine, [map, output], principled, "Normal")?;
+    }
+    if let Some(emissive) = image(material.emissive_texture) {
+        let [node, color, _] = image_node(engine, tree, emissive, [-300., -600.])?;
+        link(engine, [node, color], principled, "Emission Color")?;
+        let [r, g, b] = material.emissive;
+        if r != g || g != b {
+            scaled("emissive", warnings);
+        }
+    }
+    Ok(())
+}
+
+fn create_material(
+    engine: &mut NativeEngine,
+    material: &Material,
+    images: &[Handle],
+    warnings: &mut Vec<String>,
+) -> DomResult<Handle> {
     let handle = engine.create(Kind::Material, &id_name(engine, &material.name, "Material"))?;
     engine.enable_nodes(handle)?;
     let tree = engine
@@ -590,6 +1063,7 @@ fn create_material(engine: &mut NativeEngine, material: &Material) -> DomResult<
             strength.max(1.),
         )?;
     }
+    wire_textures(engine, tree, node, material, images, warnings)?;
     Ok(handle)
 }
 
@@ -606,24 +1080,31 @@ pub fn build(
             Ok(engine.value(handle)?.id_name().to_owned())
         };
         let mut images = Vec::new();
+        let mut image_handles = Vec::new();
         for texture in &model.textures {
             let name = id_name(engine, &texture.name, "Image");
             let handle = engine.create_packed_image(&name, "", &texture.bytes)?;
             images.push(name_of(engine, handle)?);
+            image_handles.push(handle);
         }
         let mut materials = Vec::with_capacity(model.materials.len());
         for material in &model.materials {
-            let handle = create_material(engine, material)?;
-            if let Some(texture) = material.texture.and_then(|index| images.get(index)) {
-                built.warnings.push(format!(
-                    "material '{}': base colour texture imported as image '{texture}'; connect it to Base Color",
-                    material.name
-                ));
-            }
-            materials.push(handle);
+            materials.push(create_material(
+                engine,
+                material,
+                &image_handles,
+                &mut built.warnings,
+            )?);
         }
         let mut objects = Vec::new();
         let mut meshes = Vec::new();
+        let mut armatures = Vec::new();
+        let mut rigs = Vec::with_capacity(model.skins.len());
+        for skin in &model.skins {
+            let (object, bones) = create_armature(engine, skin)?;
+            armatures.push(name_of(engine, object)?);
+            rigs.push((object, bones));
+        }
         for source in &model.meshes {
             let mut mesh = source.clone();
             let (location, rotation, scale) = decompose(mesh.matrix()).unwrap_or_else(|| {
@@ -642,7 +1123,12 @@ pub fn build(
             // at all has no slots.
             let mut slot_map = Vec::with_capacity(mesh.slots.len());
             let mut used: Vec<Option<Handle>> = Vec::new();
-            let filler = mesh.slots.iter().flatten().next().map(|&index| materials[index]);
+            let filler = mesh
+                .slots
+                .iter()
+                .flatten()
+                .next()
+                .map(|&index| materials[index]);
             for slot in &mesh.slots {
                 let (Some(filler), material) = (filler, slot.map(|index| materials[index])) else {
                     break;
@@ -672,6 +1158,7 @@ pub fn build(
                     .map(|&slot| slot_map.get(slot as usize).copied().unwrap_or(0))
                     .collect()
             };
+            let skin_weights = std::mem::take(&mut mesh.weights);
             engine.mesh_replace(
                 data,
                 &MeshGeometry {
@@ -688,8 +1175,194 @@ pub fn build(
             engine.set_vec(object, "location", &location)?;
             engine.set_vec(object, "rotation_euler", &rotation)?;
             engine.set_vec(object, "scale", &scale)?;
+            if let Some((armature, bones)) = source.skin.and_then(|skin| rigs.get(skin)) {
+                bind_skin(engine, object, &skin_weights, *armature, bones)?;
+            }
             objects.push(object);
             meshes.push(name_of(engine, data)?);
+        }
+        let mesh_objects = objects.clone();
+        objects.extend(rigs.iter().map(|(object, _)| *object));
+        let place = |engine: &mut NativeEngine,
+                     object: Handle,
+                     transform: &[f32; 12],
+                     warnings: &mut Vec<String>|
+         -> DomResult<()> {
+            let m = matrix(transform);
+            let (location, rotation, scale) = decompose(m).unwrap_or_else(|| {
+                warnings.push(format!(
+                    "'{}': its sheared transform is imported as a position only",
+                    engine
+                        .value(object)
+                        .map(|v| v.id_name().to_owned())
+                        .unwrap_or_default()
+                ));
+                (m.w_axis.truncate().to_array(), [0.; 3], [1.; 3])
+            });
+            engine.set_vec(object, "location", &location)?;
+            engine.set_vec(object, "rotation_euler", &rotation)?;
+            engine.set_vec(object, "scale", &scale)
+        };
+        let mut cameras = Vec::new();
+        let (mut camera_objects, mut light_objects) = (Vec::new(), Vec::new());
+        for camera in &model.cameras {
+            let name = id_name(engine, &camera.name, "Camera");
+            let data = engine.create(Kind::Camera, &name)?;
+            let finite = |v: f32, fallback: f32| if v.is_finite() && v > 0. { v } else { fallback };
+            engine.set_json(data, "clip_start", json!(finite(camera.near, 0.1)))?;
+            engine.set_json(
+                data,
+                "clip_end",
+                json!(finite(camera.far.unwrap_or(1e12), 1e12)),
+            )?;
+            match camera.projection {
+                Projection::Orthographic { xmag, ymag } => {
+                    engine.set_json(data, "type", json!("ORTHO"))?;
+                    engine.set_json(
+                        data,
+                        "ortho_scale",
+                        json!(2. * finite(xmag, 1.).max(finite(ymag, 1.))),
+                    )?;
+                }
+                Projection::Perspective { yfov } => {
+                    // The field of view is the frame's height: fit the sensor to it.
+                    engine.set_json(data, "sensor_fit", json!("VERTICAL"))?;
+                    let sensor = engine
+                        .get_json(data, "sensor_height")?
+                        .as_f64()
+                        .unwrap_or(24.);
+                    let half = f64::from(finite(yfov, 0.8)).min(3.1) * 0.5;
+                    engine.set_json(data, "lens", json!((sensor * 0.5 / half.tan()).max(1.)))?;
+                }
+            }
+            let object = engine.create_object(&name, Some(data))?;
+            place(engine, object, &camera.transform, &mut built.warnings)?;
+            objects.push(object);
+            camera_objects.push(object);
+            cameras.push(name_of(engine, data)?);
+        }
+        let mut lights = Vec::new();
+        for light in &model.lights {
+            let name = id_name(engine, &light.name, "Light");
+            let data = engine.create(Kind::Light, &name)?;
+            let (kind, sphere) = match light.kind {
+                LightKind::Sun => ("SUN", 1.),
+                LightKind::Point => ("POINT", 4. * std::f64::consts::PI),
+                LightKind::Area => ("AREA", 4. * std::f64::consts::PI),
+                LightKind::Spot { .. } => ("SPOT", 4. * std::f64::consts::PI),
+            };
+            engine.set_json(data, "type", json!(kind))?;
+            // Candela or lux at 683 lm/W, as the exporter writes them.
+            let intensity = if light.intensity.is_finite() {
+                f64::from(light.intensity.max(0.))
+            } else {
+                1.
+            };
+            engine.set_json(data, "energy", json!(intensity * sphere / 683.))?;
+            let color = light
+                .color
+                .map(|c| if c.is_finite() { c.max(0.) } else { 1. });
+            engine.set_json(data, "color", json!(color))?;
+            if let LightKind::Spot { inner, outer } = light.kind {
+                if !(outer > 0. && inner < outer) {
+                    return Err(ShimError::value(format!(
+                        "light '{}' has an invalid spot cone",
+                        light.name
+                    )));
+                }
+                let size = f64::from(outer * 2.).min(std::f64::consts::PI);
+                engine.set_json(data, "spot_size", json!(size))?;
+                engine.set_json(
+                    data,
+                    "spot_blend",
+                    json!((1. - inner.max(0.) / outer).clamp(0., 1.)),
+                )?;
+            }
+            if light.range.is_some() {
+                built.warnings.push(format!(
+                    "light '{}': its range is not imported; the light falls off without a cutoff",
+                    light.name
+                ));
+            }
+            let object = engine.create_object(&name, Some(data))?;
+            place(engine, object, &light.transform, &mut built.warnings)?;
+            objects.push(object);
+            light_objects.push(object);
+            lights.push(name_of(engine, data)?);
+        }
+        let before: HashSet<Handle> = engine.items(Kind::Action).into_iter().collect();
+        // Each animation is an action of its own per object it moves. The
+        // first stays bound; the rest are kept for the user to assign.
+        let mut playing: HashMap<Handle, Option<ba_core::dom::BoundAction>> = HashMap::new();
+        for motion in &model.motions {
+            let object = match motion.target {
+                Target::Mesh(index) => mesh_objects.get(index),
+                Target::Camera(index) => camera_objects.get(index),
+                Target::Light(index) => light_objects.get(index),
+            };
+            let Some(&object) = object else { continue };
+            let name = name_of(engine, object)?;
+            let Some(poses) = motion
+                .transforms
+                .iter()
+                .map(|transform| decompose(matrix(transform)))
+                .collect::<Option<Vec<_>>>()
+            else {
+                built.warnings.push(format!(
+                    "'{name}': its animation shears and is not imported"
+                ));
+                continue;
+            };
+            let frame = |index: usize| f64::from(motion.first_frame) + index as f64;
+            let (mut locations, mut rotations, mut scales) = (Vec::new(), Vec::new(), Vec::new());
+            let mut previous: Option<[f32; 3]> = None;
+            for (index, (location, mut rotation, scale)) in poses.into_iter().enumerate() {
+                // An angle stays within half a turn of the frame before it.
+                if let Some(previous) = previous {
+                    for (angle, before) in rotation.iter_mut().zip(previous) {
+                        let turns = ((*angle - before) / std::f32::consts::TAU).round();
+                        *angle -= turns * std::f32::consts::TAU;
+                    }
+                }
+                previous = Some(rotation);
+                locations.push((frame(index), location.to_vec()));
+                rotations.push((frame(index), rotation.to_vec()));
+                scales.push((frame(index), scale.to_vec()));
+            }
+            let bound = engine.bound_action(object)?;
+            playing.entry(object).or_insert(bound);
+            if bound.is_some() {
+                engine.bind_action(object, None)?;
+            }
+            engine.keyframes_insert(object, "location", &locations)?;
+            engine.keyframes_insert(object, "rotation_euler", &rotations)?;
+            engine.keyframes_insert(object, "scale", &scales)?;
+            let Some((action, slot)) = engine.bound_action(object)? else {
+                continue;
+            };
+            let label = model
+                .animations
+                .get(motion.animation)
+                .map_or("Animation", String::as_str);
+            let title = id_name(engine, &format!("{label}_{name}"), "Action");
+            engine.set_json(action, "name", json!(title))?;
+            if motion.animation == 0 {
+                playing.insert(object, Some((action, slot)));
+            } else {
+                // Nothing plays it: it is kept through a save by its fake user.
+                engine.set_json(action, "use_fake_user", json!(true))?;
+            }
+        }
+        for (object, action) in playing {
+            if engine.bound_action(object)? != action {
+                engine.bind_action(object, action)?;
+            }
+        }
+        let mut actions = Vec::new();
+        for action in engine.items(Kind::Action) {
+            if !before.contains(&action) {
+                actions.push(name_of(engine, action)?);
+            }
         }
         if !objects.is_empty() {
             engine.select(&objects, objects.first().copied())?;
@@ -706,6 +1379,10 @@ pub fn build(
             ("meshes", meshes),
             ("materials", material_names),
             ("images", images),
+            ("cameras", cameras),
+            ("lights", lights),
+            ("armatures", armatures),
+            ("actions", actions),
         ] {
             if !names.is_empty() {
                 built.datablocks.insert(plural.to_owned(), names);

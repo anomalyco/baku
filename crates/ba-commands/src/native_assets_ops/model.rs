@@ -15,6 +15,14 @@ pub struct Material {
     pub emissive: [f32; 3],
     /// Index into [`Model::textures`] of the base colour image.
     pub texture: Option<usize>,
+    /// Whether the base colour image's alpha is the surface's.
+    pub alpha_texture: bool,
+    /// The image holding roughness in green and metallic in blue.
+    pub metallic_roughness_texture: Option<usize>,
+    /// The tangent-space normal map and how strongly it bends the normal.
+    pub normal_texture: Option<usize>,
+    pub normal_scale: f32,
+    pub emissive_texture: Option<usize>,
 }
 
 impl Material {
@@ -26,7 +34,24 @@ impl Material {
             roughness: 0.5,
             emissive: [0.0; 3],
             texture: None,
+            alpha_texture: false,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            emissive_texture: None,
         }
+    }
+
+    /// Every image the material samples.
+    pub fn images(&self) -> impl Iterator<Item = usize> {
+        [
+            self.texture,
+            self.metallic_roughness_texture,
+            self.normal_texture,
+            self.emissive_texture,
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -54,6 +79,11 @@ pub struct Mesh {
     pub face_slots: Vec<u32>,
     /// Index into [`Model::materials`] per slot.
     pub slots: Vec<Option<usize>>,
+    /// Index into [`Model::skins`] of the skin that deforms the mesh.
+    pub skin: Option<usize>,
+    /// Per position, the joints that hold it and by how much; empty for a
+    /// mesh without a skin.
+    pub weights: Weights,
 }
 
 impl Mesh {
@@ -68,6 +98,8 @@ impl Mesh {
             uvs: Vec::new(),
             face_slots: Vec::new(),
             slots: Vec::new(),
+            skin: None,
+            weights: Vec::new(),
         }
     }
 
@@ -277,14 +309,122 @@ impl Mesh {
         kept.transform = self.transform;
         kept.positions = std::mem::take(&mut self.positions);
         kept.slots = std::mem::take(&mut self.slots);
+        kept.skin = self.skin;
+        kept.weights = std::mem::take(&mut self.weights);
         *self = kept;
         Ok(dropped)
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Projection {
+    /// The vertical field of view in radians.
+    Perspective { yfov: f32 },
+    /// Half the view's width and height.
+    Orthographic { xmag: f32, ymag: f32 },
+}
+
+/// A camera looking down its local -Z with +Y up, as glTF and Blender agree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Camera {
+    pub name: String,
+    /// Object to world, three rows of four.
+    pub transform: [f32; 12],
+    pub projection: Projection,
+    pub near: f32,
+    pub far: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightKind {
+    Point,
+    Sun,
+    /// Cone half-angles in radians.
+    Spot {
+        inner: f32,
+        outer: f32,
+    },
+    /// A lit surface; only FBX carries one.
+    Area,
+}
+
+/// A light shining down its local -Z.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Light {
+    pub name: String,
+    /// Object to world, three rows of four.
+    pub transform: [f32; 12],
+    pub kind: LightKind,
+    pub color: [f32; 3],
+    /// Candela for a point or spot light, lux for a sun.
+    pub intensity: f32,
+    pub range: Option<f32>,
+}
+
+/// Per position of a mesh, the joints that hold it and by how much.
+pub type Weights = Vec<Vec<(u32, f32)>>;
+
+/// A bone of a skin at rest, in world space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Joint {
+    pub name: String,
+    pub head: [f32; 3],
+    pub tail: [f32; 3],
+    /// Index of the parent joint in the skin.
+    pub parent: Option<usize>,
+}
+
+/// The joints a skinned mesh's weights name by index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Skin {
+    pub name: String,
+    pub joints: Vec<Joint>,
+}
+
+/// The object a motion moves, by its index in the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    Mesh(usize),
+    Camera(usize),
+    Light(usize),
+}
+
+/// An object's world transform at each whole frame from `first_frame` on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Motion {
+    /// Index into [`Model::animations`].
+    pub animation: usize,
+    pub target: Target,
+    pub first_frame: i32,
+    /// Object to world, three rows of four, one per frame.
+    pub transforms: Vec<[f32; 12]>,
+}
+
+/// Three rows of four from a column-major matrix.
+pub fn rows(m: Mat4) -> [f32; 12] {
+    let c = m.to_cols_array();
+    [
+        c[0], c[4], c[8], c[12], c[1], c[5], c[9], c[13], c[2], c[6], c[10], c[14],
+    ]
+}
+
+/// The column-major matrix of three rows of four.
+pub fn matrix(t: &[f32; 12]) -> Mat4 {
+    Mat4::from_cols_array(&[
+        t[0], t[4], t[8], 0., t[1], t[5], t[9], 0., t[2], t[6], t[10], 0., t[3], t[7], t[11], 1.,
+    ])
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
     pub meshes: Vec<Mesh>,
+    pub cameras: Vec<Camera>,
+    pub lights: Vec<Light>,
+    pub skins: Vec<Skin>,
+    /// The name of each animation the motions belong to; the first is the
+    /// one the objects play.
+    pub animations: Vec<String>,
+    pub motions: Vec<Motion>,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,
     pub warnings: Vec<String>,
@@ -323,7 +463,7 @@ impl Model {
         if let Some(material) = self
             .materials
             .iter()
-            .find(|m| m.texture.is_some_and(|t| t >= self.textures.len()))
+            .find(|m| m.images().any(|t| t >= self.textures.len()))
         {
             return Err(format!(
                 "material '{}' names a texture the file has not got",

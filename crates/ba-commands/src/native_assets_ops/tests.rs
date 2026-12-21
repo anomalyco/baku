@@ -4,7 +4,7 @@ use super::{
     model::{Material, Mesh, Model},
     *,
 };
-use ba_core::dom::{Kind, NativeEngine, ResetSpec, media::ImagePixels};
+use ba_core::dom::{Handle, Kind, NativeEngine, ResetSpec, media::ImagePixels};
 use ba_protocol::CommandError;
 use ba_spec::{SpecRegistry, validate_params};
 use serde_json::{Value, json};
@@ -66,6 +66,8 @@ fn every_handler_has_a_spec_and_the_module_is_engine_free() {
     let forbidden = concat!("blender", "_sys");
     for source in [
         include_str!("mod.rs"),
+        include_str!("animation.rs"),
+        include_str!("draco.rs"),
         include_str!("export.rs"),
         include_str!("fbx.rs"),
         include_str!("files.rs"),
@@ -74,6 +76,7 @@ fn every_handler_has_a_spec_and_the_module_is_engine_free() {
         include_str!("import.rs"),
         include_str!("ktx2.rs"),
         include_str!("library.rs"),
+        include_str!("meshopt.rs"),
         include_str!("model.rs"),
         include_str!("obj.rs"),
         include_str!("scene.rs"),
@@ -130,12 +133,11 @@ fn every_format_round_trips_the_cube() {
         let mut engine = factory();
         let exported = run(&mut engine, "asset.export", json!({"path": text(&path)})).unwrap();
         assert_eq!(exported["format"], extension);
-        // A glTF scene carries its camera and light; the mesh formats do not.
-        let all = json!(["Light", "Cube", "Camera"]);
-        let written = if exported.get("gltf").is_some() {
-            all
-        } else {
-            json!(["Cube"])
+        // glTF and FBX carry the scene's camera and light; OBJ and STL do not.
+        let written = match extension {
+            "glb" | "gltf" => json!(["Light", "Cube", "Camera"]),
+            "fbx" => json!(["Cube", "Camera", "Light"]),
+            _ => json!(["Cube"]),
         };
         assert_eq!(exported["objects"], written, "{extension}");
         assert_eq!(exported["bytes"], std::fs::metadata(&path).unwrap().len());
@@ -155,13 +157,18 @@ fn every_format_round_trips_the_cube() {
         }
         let mut target = NativeEngine::new().unwrap();
         let imported = run(&mut target, "asset.import", json!({"path": text(&path)})).unwrap();
-        assert_eq!(
-            imported["datablocks"]["objects"],
-            json!(["Cube"]),
-            "{extension}"
-        );
+        // glTF and FBX carry the scene's camera and light as well.
+        let optics = matches!(extension, "glb" | "gltf" | "fbx");
+        let expected = if optics {
+            json!(["Cube", "Camera", "Light"])
+        } else {
+            json!(["Cube"])
+        };
+        assert_eq!(imported["datablocks"]["objects"], expected, "{extension}");
         let object = target.find(Kind::Object, "Cube").unwrap();
-        assert_eq!(target.selected_objects().unwrap(), [object]);
+        let selected = target.selected_objects().unwrap();
+        assert_eq!(selected.len(), if optics { 3 } else { 1 }, "{extension}");
+        assert!(selected.contains(&object), "{extension}");
         let geometry = target.mesh_geometry(object).unwrap();
         let triangles: usize = geometry
             .face_offsets
@@ -195,10 +202,7 @@ fn unsupported_requests_fail_closed_and_write_nothing() {
         ("a.usdc", json!({})),
         ("a.usdz", json!({})),
         ("a.abc", json!({})),
-        ("a.glb", json!({"export_animations": true})),
-        ("a.fbx", json!({"frame_start": 1, "frame_end": 4})),
-        ("a.glb", json!({"gltf_compression": "draco"})),
-        ("a.gltf", json!({"gltf_compression": "meshopt"})),
+        ("a.obj", json!({"frame_start": 1, "frame_end": 4})),
     ] {
         let path = dir.path().join(file);
         let mut params = extra;
@@ -860,10 +864,6 @@ fn image_save_writes_raw_png_and_exr_depths() {
             ErrorCode::ValidationError,
         ),
         (
-            json!({"image": "Map", "path": text(&dir.path().join("x.tif"))}),
-            ErrorCode::InvalidState,
-        ),
-        (
             json!({"image": "Nope", "path": text(&dir.path().join("x.png"))}),
             ErrorCode::NotFound,
         ),
@@ -1113,15 +1113,96 @@ fn materials_survive_a_scene_round_trip() {
     assert_eq!(mesh.face_slots, [0, 1]);
 }
 
-fn set_view(engine: &mut NativeEngine, view: &str) {
+fn set_scene(engine: &mut NativeEngine, key: &str, value: Value) {
     let scene = engine.active_scene().unwrap();
-    engine
-        .set_json(scene, "view_settings.view_transform", json!(view))
-        .unwrap();
+    engine.set_json(scene, key, value).unwrap();
+}
+
+fn set_view(engine: &mut NativeEngine, view: &str) {
+    set_scene(engine, "view_settings.view_transform", json!(view));
+}
+
+/// What Blender 5.3's Image.save_render writes for a float image holding
+/// gradient(5, 3) on an sRGB display: RGB rows, top first.
+const AGX_GRADIENT: [[u8; 15]; 3] = [
+    [
+        125, 196, 144, 153, 195, 146, 172, 195, 148, 187, 194, 150, 198, 194, 151,
+    ],
+    [
+        76, 169, 136, 141, 168, 138, 170, 167, 139, 188, 167, 141, 201, 167, 144,
+    ],
+    [
+        0, 42, 131, 133, 38, 137, 178, 49, 135, 200, 67, 133, 214, 83, 133,
+    ],
+];
+/// The same with the Punchy look, exposure 0.5 and gamma 1.2.
+const PUNCHY_GRADIENT: [[u8; 15]; 3] = [
+    [
+        127, 199, 149, 157, 199, 150, 176, 198, 152, 190, 198, 153, 201, 197, 155,
+    ],
+    [
+        69, 173, 141, 145, 172, 142, 174, 172, 143, 191, 172, 145, 203, 172, 148,
+    ],
+    [
+        0, 48, 130, 137, 34, 140, 179, 50, 140, 200, 67, 138, 214, 84, 138,
+    ],
+];
+/// Filmic with the High Contrast look.
+const FILMIC_GRADIENT: [[u8; 15]; 3] = [
+    [
+        0, 220, 149, 149, 220, 149, 190, 220, 149, 209, 220, 149, 220, 220, 149,
+    ],
+    [
+        0, 190, 149, 149, 190, 149, 190, 190, 149, 209, 190, 149, 220, 190, 149,
+    ],
+    [
+        0, 0, 149, 149, 0, 149, 190, 0, 149, 209, 0, 149, 220, 0, 149,
+    ],
+];
+
+fn assert_rgb_rows(got: &::image::RgbaImage, want: &[[u8; 15]; 3], what: &str) {
+    assert_eq!((got.width(), got.height()), (5, 3), "{what}");
+    for (y, row) in want.iter().enumerate() {
+        for (x, rgb) in row.as_chunks::<3>().0.iter().enumerate() {
+            let pixel = got.get_pixel(x as u32, y as u32);
+            for channel in 0..3 {
+                assert!(
+                    pixel[channel].abs_diff(rgb[channel]) <= 1,
+                    "{what}: pixel {x},{y} is {pixel:?}, Blender wrote {rgb:?}"
+                );
+            }
+            assert_eq!(pixel[3], 255, "{what}");
+        }
+    }
+}
+
+/// The RGBA8 samples of a baseline TIFF written by image.save.
+fn tiff_rgba8(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    assert_eq!(&bytes[..8], b"II*\0\x08\0\0\0");
+    let entries = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let mut tags = std::collections::BTreeMap::new();
+    for entry in bytes[10..10 + entries * 12].as_chunks::<12>().0 {
+        let tag = u16::from_le_bytes([entry[0], entry[1]]);
+        let value = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
+        // A SHORT is left-justified in the value field.
+        let short = u16::from_le_bytes([entry[2], entry[3]]) == 3;
+        tags.insert(tag, if short { value & 0xffff } else { value });
+    }
+    let bits = tags[&258] as usize;
+    assert_eq!(&bytes[bits..bits + 8], [8, 0, 8, 0, 8, 0, 8, 0]);
+    assert_eq!(
+        (tags[&259], tags[&262], tags[&277], tags[&284], tags[&338]),
+        (1, 2, 4, 1, 2),
+        "uncompressed chunky RGB with straight alpha"
+    );
+    assert_eq!(tags[&278], tags[&257], "one strip");
+    let (at, len) = (tags[&273] as usize, tags[&279] as usize);
+    assert_eq!(at + len, bytes.len());
+    (tags[&256], tags[&257], bytes[at..].to_vec())
 }
 
 #[test]
-fn colour_managed_saves_apply_standard_and_refuse_other_views() {
+fn colour_managed_saves_apply_the_scene_view() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = NativeEngine::new().unwrap();
     let pixels = gradient(5, 3);
@@ -1136,14 +1217,85 @@ fn colour_managed_saves_apply_standard_and_refuse_other_views() {
         let params = json!({"image": name, "path": text(&path)});
         run(engine, "image.save", params).map(|_| ::image::open(path).unwrap().into_rgba8())
     };
-    // A view this writer has no transform for is refused, for either kind of image.
-    set_view(&mut engine, "AgX");
-    for name in ["Map", "Hdr"] {
-        let error = save(&mut engine, name, "agx.png").unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidState, "{name}");
-        assert!(error.message.contains("AgX"));
+    // The default scene's view is AgX: scene-linear pixels go through it.
+    let scene = engine.active_scene().unwrap();
+    assert_eq!(
+        engine
+            .get_json(scene, "view_settings.view_transform")
+            .unwrap(),
+        "AgX"
+    );
+    let agx = save(&mut engine, "Hdr", "agx.png").unwrap();
+    assert_rgb_rows(&agx, &AGX_GRADIENT, "AgX");
+    for file in ["agx.jpg", "agx.webp"] {
+        let lossy = save(&mut engine, "Hdr", file).unwrap();
+        let (got, want) = (lossy.get_pixel(2, 1), agx.get_pixel(2, 1));
+        for channel in 0..3 {
+            assert!(got[channel].abs_diff(want[channel]) <= 12, "{file}");
+        }
     }
-    assert!(!dir.path().join("agx.png").exists());
+    // A display-referred image is decoded to scene light first.
+    let shown = save(&mut engine, "Map", "agx_map.png").unwrap();
+    let stored = engine
+        .image_pixels(engine.find(Kind::Image, "Map").unwrap())
+        .unwrap()
+        .rgba8_top_down();
+    assert_ne!(shown.as_raw(), &stored);
+    set_scene(&mut engine, "view_settings.look", json!("AgX - Punchy"));
+    set_scene(&mut engine, "view_settings.exposure", json!(0.5));
+    set_scene(&mut engine, "view_settings.gamma", json!(1.2));
+    let punchy = save(&mut engine, "Hdr", "punchy.png").unwrap();
+    assert_rgb_rows(&punchy, &PUNCHY_GRADIENT, "AgX - Punchy");
+    // TIFF holds the same samples as the PNG.
+    let tiff = dir.path().join("punchy.tif");
+    let saved = run(
+        &mut engine,
+        "image.save",
+        json!({"image": "Hdr", "path": text(&tiff)}),
+    )
+    .unwrap();
+    assert_eq!(saved["format"], "TIFF");
+    let (width, height, samples) = tiff_rgba8(&std::fs::read(&tiff).unwrap());
+    assert_eq!((width, height), (5, 3));
+    assert_eq!(&samples, punchy.as_raw());
+    set_scene(&mut engine, "view_settings.exposure", json!(0.0));
+    set_scene(&mut engine, "view_settings.gamma", json!(1.0));
+    set_view(&mut engine, "Filmic");
+    set_scene(&mut engine, "view_settings.look", json!("High Contrast"));
+    let filmic = save(&mut engine, "Hdr", "filmic.png").unwrap();
+    assert_rgb_rows(&filmic, &FILMIC_GRADIENT, "Filmic");
+    set_scene(&mut engine, "view_settings.look", json!("None"));
+    // What the writer has no transform for is refused by name, for either kind of image.
+    for (key, value) in [
+        ("view_settings.view_transform", "Khronos PBR Neutral"),
+        ("view_settings.look", "Sepia"),
+        ("display_settings.display_device", "Display P3"),
+    ] {
+        let before = engine.get_json(scene, key).unwrap();
+        set_scene(&mut engine, key, json!(value));
+        for name in ["Map", "Hdr"] {
+            let error = save(&mut engine, name, "refused.png").unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidState, "{name} {value}");
+            assert!(error.message.contains(value), "{}", error.message);
+            assert!(
+                error
+                    .fix_hint
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("raw")
+            );
+        }
+        // The stored pixels can still be written.
+        let raw = dir.path().join("raw.png");
+        run(
+            &mut engine,
+            "image.save",
+            json!({"image": "Hdr", "path": text(&raw), "raw": true}),
+        )
+        .unwrap();
+        set_scene(&mut engine, key, before);
+    }
+    assert!(!dir.path().join("refused.png").exists());
     // Standard: display-referred pixels come back as they are; linear ones are encoded.
     set_view(&mut engine, "Standard");
     let stored = engine
@@ -1655,4 +1807,1370 @@ fn a_pipe_is_refused_without_opening_it() {
         Output::bytes(dir.path().join("A.txt"), b"b".to_vec()),
     ];
     assert_eq!(files.publish(both).is_ok(), cfg!(not(target_os = "macos")));
+}
+
+/// A triangle whose material samples four images.
+fn pbr_gltf() -> Vec<u8> {
+    use base64::Engine;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut buffer = Vec::new();
+    for v in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
+        for c in v {
+            buffer.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for uv in [[0f32, 0.], [1., 0.], [0., 1.]] {
+        for c in uv {
+            buffer.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let image = |name: &str, rgba: [u8; 4]| {
+        let mut png = Vec::new();
+        ::image::RgbaImage::from_pixel(2, 2, ::image::Rgba(rgba))
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                ::image::ImageFormat::Png,
+            )
+            .unwrap();
+        json!({"name": name, "uri": format!("data:image/png;base64,{}", encode(&png))})
+    };
+    json!({
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_materials_emissive_strength"],
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "Tri"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]}],
+        "materials": [{
+            "name": "Hull",
+            "alphaMode": "BLEND",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": 0},
+                "metallicRoughnessTexture": {"index": 1}
+            },
+            "normalTexture": {"index": 2, "scale": 0.5},
+            "emissiveTexture": {"index": 3},
+            "emissiveFactor": [1.0, 1.0, 1.0],
+            "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 4.0}}
+        }],
+        "textures": [{"source": 0}, {"source": 1}, {"source": 2}, {"source": 3}],
+        "images": [
+            image("albedo", [200, 100, 50, 128]),
+            image("orm", [255, 64, 192, 255]),
+            image("normal", [128, 128, 255, 255]),
+            image("glow", [255, 0, 0, 255])
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 24}
+        ],
+        "buffers": [{"byteLength": 60,
+            "uri": format!("data:application/octet-stream;base64,{}", encode(&buffer))}]
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// The node an input of `node` is linked from, and the output's identifier.
+fn feeds(
+    engine: &NativeEngine,
+    tree: Handle,
+    node: Handle,
+    input: &str,
+) -> Option<(Handle, String)> {
+    let socket = engine.find_socket(node, input).unwrap();
+    let link = engine
+        .links(tree)
+        .unwrap()
+        .into_iter()
+        .map(|link| engine.value(link).unwrap())
+        .find(|link| link.ptr("tosock") == socket.old())?;
+    let from = engine
+        .nodes(tree)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.old() == link.ptr("fromnode"))?;
+    let output = engine
+        .outputs(from)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.old() == link.ptr("fromsock"))?;
+    let identifier = engine
+        .value(output)
+        .unwrap()
+        .string("identifier")
+        .to_owned();
+    Some((from, identifier))
+}
+
+#[test]
+fn gltf_import_wires_pbr_textures_into_the_principled_bsdf() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hull.gltf");
+    std::fs::write(&path, pbr_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert_eq!(
+        imported["datablocks"]["images"],
+        json!(["albedo", "orm", "normal", "glow"])
+    );
+    assert!(
+        imported.get("warnings").is_none(),
+        "every texture has a place: {imported}"
+    );
+    let material = engine.find(Kind::Material, "Hull").unwrap();
+    let tree = engine.node_tree(material).unwrap().unwrap();
+    let principled = engine.find_node(tree, "Principled BSDF").unwrap();
+    let idname = |node: Handle| engine.value(node).unwrap().string("idname").to_owned();
+    let image_of = |node: Handle| {
+        assert_eq!(idname(node), "ShaderNodeTexImage");
+        let storage = engine.value(node).unwrap().follow("storage").unwrap();
+        assert_eq!(storage.ty(), "NodeTexImage");
+        let image = engine.ptr(node, "image").unwrap().unwrap();
+        let image = engine.value(image).unwrap();
+        (
+            image.id_name().to_owned(),
+            image.string("colorspace_settings.name").to_owned(),
+        )
+    };
+    // Base colour and its alpha come straight from the image.
+    let (base, output) = feeds(&engine, tree, principled, "Base Color").unwrap();
+    assert_eq!(output, "Color");
+    assert_eq!(image_of(base), ("albedo".into(), "sRGB".into()));
+    let (alpha, output) = feeds(&engine, tree, principled, "Alpha").unwrap();
+    assert_eq!((alpha, output.as_str()), (base, "Alpha"));
+    // Roughness is the green and metallic the blue channel of one data image.
+    let (separate, output) = feeds(&engine, tree, principled, "Roughness").unwrap();
+    assert_eq!(
+        (idname(separate).as_str(), output.as_str()),
+        ("ShaderNodeSeparateColor", "Green")
+    );
+    let (metallic, output) = feeds(&engine, tree, principled, "Metallic").unwrap();
+    assert_eq!((metallic, output.as_str()), (separate, "Blue"));
+    let (packed, _) = feeds(&engine, tree, separate, "Color").unwrap();
+    assert_eq!(image_of(packed), ("orm".into(), "Non-Color".into()));
+    // The normal map goes through a tangent-space Normal Map node.
+    let (map, output) = feeds(&engine, tree, principled, "Normal").unwrap();
+    assert_eq!(
+        (idname(map).as_str(), output.as_str()),
+        ("ShaderNodeNormalMap", "Normal")
+    );
+    let storage = engine.value(map).unwrap().follow("storage").unwrap();
+    assert_eq!(
+        (storage.ty(), storage.int("space")),
+        ("NodeShaderNormalMap", 0)
+    );
+    let strength = engine.find_socket(map, "Strength").unwrap();
+    assert_eq!(
+        engine.get_json(strength, "default_value").unwrap(),
+        json!(0.5)
+    );
+    let (normal, _) = feeds(&engine, tree, map, "Color").unwrap();
+    assert_eq!(image_of(normal), ("normal".into(), "Non-Color".into()));
+    let (glow, _) = feeds(&engine, tree, principled, "Emission Color").unwrap();
+    assert_eq!(image_of(glow), ("glow".into(), "sRGB".into()));
+    let emission = engine.find_socket(principled, "Emission Strength").unwrap();
+    assert_eq!(
+        engine.get_json(emission, "default_value").unwrap(),
+        json!(4.0)
+    );
+
+    // The document is whole after a save and reload, and reads back as it was imported.
+    let saved = engine.exact_save().to_vec();
+    let reloaded = NativeEngine::from_bytes(&saved).unwrap();
+    let selection = scene::Selection {
+        objects: Vec::new(),
+        selected_only: false,
+        apply_modifiers: true,
+    };
+    let (model, _) = scene::collect(&reloaded, &selection).unwrap();
+    let hull = &model.materials[0];
+    let name = |index: Option<usize>| model.textures[index.unwrap()].name.as_str();
+    assert_eq!(name(hull.texture), "albedo");
+    assert_eq!(name(hull.metallic_roughness_texture), "orm");
+    assert_eq!(name(hull.normal_texture), "normal");
+    assert_eq!(hull.normal_scale, 0.5);
+    assert_eq!(name(hull.emissive_texture), "glow");
+    assert_eq!(hull.emissive, [4.0; 3]);
+}
+
+#[test]
+fn glb_export_names_materials_and_writes_their_pbr_textures() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("hull.gltf");
+    std::fs::write(&source, pbr_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    run(&mut engine, "asset.import", json!({"path": text(&source)})).unwrap();
+    let path = dir.path().join("out.glb");
+    let exported = run(
+        &mut engine,
+        "asset.export",
+        json!({"path": text(&path), "objects": ["Tri"]}),
+    )
+    .unwrap();
+    assert!(exported.get("warnings").is_none(), "{exported}");
+    assert_eq!(exported["gltf"]["textures"], 4);
+    let container = gltf::container(&std::fs::read(&path).unwrap()).unwrap();
+    let material = &container.json["materials"][0];
+    assert_eq!(material["name"], "Hull");
+    let pbr = &material["pbrMetallicRoughness"];
+    assert!(pbr["baseColorTexture"]["index"].is_u64());
+    assert!(pbr["metallicRoughnessTexture"]["index"].is_u64());
+    assert_eq!(
+        (&pbr["metallicFactor"], &pbr["roughnessFactor"]),
+        (&json!(1.0), &json!(1.0))
+    );
+    assert_eq!(material["normalTexture"]["scale"], 0.5);
+    assert!(material["emissiveTexture"]["index"].is_u64());
+    assert_eq!(material["emissiveFactor"], json!([1.0, 1.0, 1.0]));
+    assert_eq!(
+        material["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"],
+        4.0
+    );
+    assert_eq!(container.json["images"].as_array().unwrap().len(), 4);
+    // The written file reads back as the material that was exported.
+    let read = gltf::read(&std::fs::read(&path).unwrap(), &|_| Err("no files".into())).unwrap();
+    let hull = &read.materials[0];
+    assert_eq!(hull.name, "Hull");
+    for index in [
+        hull.texture,
+        hull.metallic_roughness_texture,
+        hull.normal_texture,
+        hull.emissive_texture,
+    ] {
+        assert!(index.is_some());
+    }
+    assert_eq!(hull.normal_scale, 0.5);
+    assert_eq!(hull.emissive, [4.0; 3]);
+    // The export.glb report names the same file.
+    let qa = dir.path().join("qa.glb");
+    run(&mut engine, "export.glb", json!({"path": text(&qa)})).unwrap();
+    let container = gltf::container(&std::fs::read(&qa).unwrap()).unwrap();
+    assert_eq!(container.json["materials"][0]["name"], "Hull");
+}
+
+/// A flat grid of quads, UV-mapped to a base colour image of the given size.
+fn textured_grid(engine: &mut NativeEngine, cells: u32, size: (u32, u32)) {
+    let mut model = Model::default();
+    let material = model.material("Checker");
+    let mut png = Vec::new();
+    ::image::RgbaImage::from_fn(size.0, size.1, |x, y| {
+        ::image::Rgba([(x * 255 / size.0) as u8, (y * 255 / size.1) as u8, 90, 255])
+    })
+    .write_to(
+        &mut std::io::Cursor::new(&mut png),
+        ::image::ImageFormat::Png,
+    )
+    .unwrap();
+    model.textures.push(model::Texture {
+        name: "checker".into(),
+        bytes: png,
+    });
+    model.materials[material].texture = Some(0);
+    let mut mesh = Mesh::named("Grid");
+    let side = cells + 1;
+    for y in 0..side {
+        for x in 0..side {
+            mesh.positions
+                .push([x as f32, y as f32, ((x * 7 + y * 3) % 5) as f32 * 0.1]);
+        }
+    }
+    for y in 0..cells {
+        for x in 0..cells {
+            let corners = [
+                y * side + x,
+                y * side + x + 1,
+                (y + 1) * side + x + 1,
+                (y + 1) * side + x,
+            ];
+            mesh.push_face(&corners);
+            for corner in corners {
+                let (u, v) = (corner % side, corner / side);
+                mesh.uvs
+                    .push([u as f32 / cells as f32, v as f32 / cells as f32]);
+                mesh.normals.push([0., 0., 1.]);
+            }
+        }
+    }
+    mesh.slots = vec![Some(material)];
+    model.meshes.push(mesh);
+    let options = scene::BuildOptions {
+        merge_vertices: false,
+        merge_material_slots: true,
+    };
+    scene::build(engine, &model, &options).unwrap();
+}
+
+#[test]
+fn gltf_export_resizes_textures_and_compresses_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    textured_grid(&mut engine, 24, (64, 32));
+    let export = |engine: &mut NativeEngine, file: &str, extra: Value| {
+        let path = dir.path().join(file);
+        let mut params = extra;
+        params["path"] = json!(text(&path));
+        params["objects"] = json!(["Grid"]);
+        let result = run(engine, "asset.export", params).unwrap();
+        (path, result)
+    };
+    let (plain_path, plain) = export(&mut engine, "plain.glb", json!({}));
+    assert_eq!(plain["gltf"]["max_texture_edge"], 64);
+    let triangles = plain["gltf"]["triangles"].clone();
+    assert_eq!(triangles, 24 * 24 * 2);
+
+    // The longest side comes down to the cap, the aspect kept.
+    let (capped_path, capped) = export(&mut engine, "capped.glb", json!({"max_texture_edge": 16}));
+    assert_eq!(capped["gltf"]["max_texture_edge"], 16);
+    assert_eq!(
+        capped["bytes"],
+        std::fs::metadata(&capped_path).unwrap().len()
+    );
+    let read = gltf::read(&std::fs::read(&capped_path).unwrap(), &|_| {
+        Err("no files".into())
+    })
+    .unwrap();
+    let image = ::image::load_from_memory(&read.textures[0].bytes).unwrap();
+    assert_eq!((image.width(), image.height()), (16, 8));
+    assert_eq!(read.triangle_count(), 24 * 24 * 2);
+    // A cap the textures already meet leaves the file as it was.
+    let (same_path, _) = export(&mut engine, "same.glb", json!({"max_texture_edge": 64}));
+    assert_eq!(
+        std::fs::read(&same_path).unwrap(),
+        std::fs::read(&plain_path).unwrap()
+    );
+
+    let uses = |json: &Value, key: &str, name: &str| {
+        json[key]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|entry| entry == name))
+    };
+    // meshopt: the same accessors, their views compressed, with a fallback buffer.
+    let (meshopt_path, meshopt) =
+        export(&mut engine, "m.glb", json!({"gltf_compression": "meshopt"}));
+    let container = gltf::container(&std::fs::read(&meshopt_path).unwrap()).unwrap();
+    for key in ["extensionsUsed", "extensionsRequired"] {
+        assert!(
+            uses(&container.json, key, "EXT_meshopt_compression"),
+            "{key}"
+        );
+    }
+    assert_eq!(meshopt["gltf"]["triangles"], triangles);
+    assert!(
+        meshopt["bytes"].as_u64() < plain["bytes"].as_u64(),
+        "{meshopt} vs {plain}"
+    );
+    assert_eq!(
+        container.json["buffers"][0]["byteLength"].as_u64().unwrap() as usize,
+        container.bin.as_ref().unwrap().len()
+    );
+    // Draco, as separate files, and with the textures capped as well.
+    let (draco_path, draco) = export(
+        &mut engine,
+        "d.gltf",
+        json!({"gltf_compression": "draco", "max_texture_edge": 16}),
+    );
+    let document: Value = serde_json::from_slice(&std::fs::read(&draco_path).unwrap()).unwrap();
+    for key in ["extensionsUsed", "extensionsRequired"] {
+        assert!(uses(&document, key, "KHR_draco_mesh_compression"), "{key}");
+    }
+    assert!(
+        document["meshes"][0]["primitives"][0]["extensions"]["KHR_draco_mesh_compression"]
+            .is_object()
+    );
+    assert_eq!(draco["gltf"]["triangles"], triangles);
+    assert_eq!(draco["gltf"]["max_texture_edge"], 16);
+    let sidecar = std::fs::metadata(dir.path().join("d.bin")).unwrap().len();
+    assert_eq!(
+        document["buffers"][0]["byteLength"].as_u64().unwrap(),
+        sidecar
+    );
+    assert!(sidecar < plain["bytes"].as_u64().unwrap());
+}
+
+/// A triangle with two cameras and three punctual lights around it.
+fn staged_gltf() -> Vec<u8> {
+    let mut document: Value = serde_json::from_slice(&pbr_gltf()).unwrap();
+    document["extensionsUsed"] = json!(["KHR_lights_punctual"]);
+    document["materials"] = json!([{"name": "Plain"}]);
+    for key in ["textures", "images"] {
+        document.as_object_mut().unwrap().remove(key);
+    }
+    document["cameras"] = json!([
+        {"name": "Hero", "type": "perspective",
+            "perspective": {"yfov": 0.6, "znear": 0.2, "zfar": 50.0, "aspectRatio": 1.5}},
+        {"type": "orthographic",
+            "orthographic": {"xmag": 3.0, "ymag": 2.0, "znear": 0.5, "zfar": 20.0}}
+    ]);
+    document["extensions"] = json!({"KHR_lights_punctual": {"lights": [
+        {"name": "Bulb", "type": "point", "intensity": 54.35, "color": [1.0, 0.5, 0.25], "range": 9.0},
+        {"type": "spot", "intensity": 100.0,
+            "spot": {"innerConeAngle": 0.2, "outerConeAngle": 0.5}},
+        {"type": "directional", "intensity": 2.0}
+    ]}});
+    let light = |index: u32| json!({"KHR_lights_punctual": {"light": index}});
+    document["nodes"] = json!([
+        {"mesh": 0, "name": "Tri"},
+        {"camera": 0, "translation": [1.0, 2.0, 3.0]},
+        {"camera": 1, "name": "Plan", "translation": [0.0, 10.0, 0.0],
+            "rotation": [-0.707_106_77, 0.0, 0.0, 0.707_106_77]},
+        {"name": "Rig", "translation": [0.0, 4.0, 0.0], "children": [4, 5]},
+        {"extensions": light(0), "translation": [2.0, 0.0, 0.0]},
+        {"extensions": light(1), "name": "Key"},
+        {"extensions": light(2), "name": "Sun"}
+    ]);
+    document["scenes"] = json!([{"nodes": [0, 1, 2, 3, 6]}]);
+    document.to_string().into_bytes()
+}
+
+#[test]
+fn gltf_cameras_and_lights_are_imported_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stage.gltf");
+    std::fs::write(&path, staged_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    let sorted = |key: &str| {
+        let mut names: Vec<String> =
+            serde_json::from_value(imported["datablocks"][key].clone()).unwrap();
+        names.sort();
+        names
+    };
+    assert_eq!(sorted("cameras"), ["Hero", "Plan"]);
+    assert_eq!(sorted("lights"), ["Bulb", "Key", "Sun"]);
+    let warnings = imported["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].as_str().unwrap().contains("range"));
+    let number = |engine: &NativeEngine, kind: Kind, name: &str, key: &str| {
+        let data = engine.find(kind, name).unwrap();
+        engine.get_json(data, key).unwrap().as_f64().unwrap()
+    };
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-4 * b.abs().max(1.);
+    // The field of view is the sensor's height over the lens.
+    let hero = engine.find(Kind::Camera, "Hero").unwrap();
+    assert_eq!(engine.get_json(hero, "sensor_fit").unwrap(), "VERTICAL");
+    let lens = number(&engine, Kind::Camera, "Hero", "lens");
+    let sensor = number(&engine, Kind::Camera, "Hero", "sensor_height");
+    assert!(close(2. * (sensor / (2. * lens)).atan(), 0.6));
+    assert!(close(
+        number(&engine, Kind::Camera, "Hero", "clip_start"),
+        0.2
+    ));
+    assert!(close(
+        number(&engine, Kind::Camera, "Hero", "clip_end"),
+        50.
+    ));
+    let plan = engine.find(Kind::Camera, "Plan").unwrap();
+    assert_eq!(engine.get_json(plan, "type").unwrap(), "ORTHO");
+    assert!(close(
+        number(&engine, Kind::Camera, "Plan", "ortho_scale"),
+        6.
+    ));
+    // glTF is Y up: (1, 2, 3) is (1, -3, 2) here, and a camera looking down
+    // glTF's -Y looks down -Z.
+    let object = engine.find(Kind::Object, "Hero").unwrap();
+    assert_eq!(
+        engine.get_json(object, "location").unwrap(),
+        json!([1.0, -3.0, 2.0])
+    );
+    let object = engine.find(Kind::Object, "Plan").unwrap();
+    let rotation = engine.get_json(object, "rotation_euler").unwrap();
+    for axis in 0..3 {
+        assert!(rotation[axis].as_f64().unwrap().abs() < 1e-5, "{rotation}");
+    }
+    // Candela and lux become watts at 683 lm/W.
+    let pi = std::f64::consts::PI;
+    let bulb = engine.find(Kind::Light, "Bulb").unwrap();
+    assert_eq!(engine.get_json(bulb, "type").unwrap(), "POINT");
+    assert!(close(
+        number(&engine, Kind::Light, "Bulb", "energy"),
+        54.35 * 4. * pi / 683.
+    ));
+    assert_eq!(
+        engine.get_json(bulb, "color").unwrap(),
+        json!([1.0, 0.5, 0.25])
+    );
+    assert!(close(
+        number(&engine, Kind::Light, "Key", "energy"),
+        100. * 4. * pi / 683.
+    ));
+    assert!(close(number(&engine, Kind::Light, "Key", "spot_size"), 1.0));
+    assert!(close(
+        number(&engine, Kind::Light, "Key", "spot_blend"),
+        0.6
+    ));
+    assert!(close(
+        number(&engine, Kind::Light, "Sun", "energy"),
+        2. / 683.
+    ));
+    // A child of the rig stands where its parent's transform puts it.
+    let object = engine.find(Kind::Object, "Bulb").unwrap();
+    assert_eq!(
+        engine.get_json(object, "location").unwrap(),
+        json!([2.0, 0.0, 4.0])
+    );
+
+    // The writer gives back what was read.
+    let out = dir.path().join("out.glb");
+    let exported = run(&mut engine, "asset.export", json!({"path": text(&out)})).unwrap();
+    let names: Vec<&str> = exported["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for name in ["Tri", "Hero", "Plan", "Bulb", "Key", "Sun"] {
+        assert!(names.contains(&name), "{name}: {names:?}");
+    }
+    let json = gltf::container(&std::fs::read(&out).unwrap()).unwrap().json;
+    let cameras = json["cameras"].as_array().unwrap();
+    let hero = cameras.iter().find(|c| c["type"] == "perspective").unwrap();
+    assert!(close(hero["perspective"]["yfov"].as_f64().unwrap(), 0.6));
+    assert!(close(hero["perspective"]["znear"].as_f64().unwrap(), 0.2));
+    let lights = json["extensions"]["KHR_lights_punctual"]["lights"]
+        .as_array()
+        .unwrap();
+    let of = |kind: &str| lights.iter().find(|l| l["type"] == kind).unwrap();
+    let peak = |light: &Value| {
+        let color = light["color"].as_array().map_or(1., |c| {
+            c.iter().filter_map(Value::as_f64).fold(0., f64::max)
+        });
+        light["intensity"].as_f64().unwrap() * color
+    };
+    assert!(close(peak(of("point")), 54.35));
+    assert!(close(peak(of("directional")), 2.0));
+    assert!(close(
+        of("spot")["spot"]["outerConeAngle"].as_f64().unwrap(),
+        0.5
+    ));
+    assert!(close(
+        of("spot")["spot"]["innerConeAngle"].as_f64().unwrap(),
+        0.2
+    ));
+    let node = json["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "Hero")
+        .unwrap();
+    let translation: Vec<f64> = node["translation"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    assert!(close(translation[0], 1.) && close(translation[1], 2.) && close(translation[2], 3.));
+}
+
+#[test]
+fn gltf_export_samples_object_motion_over_the_frame_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = factory();
+    let cube = engine.find(Kind::Object, "Cube").unwrap();
+    let camera = engine.find(Kind::Object, "Camera").unwrap();
+    for (frame, x) in [(1.0, 0.0), (5.0, 4.0)] {
+        engine.set_vec(cube, "location", &[x, 0., 0.]).unwrap();
+        engine
+            .keyframe_insert(cube, "location", -1, Some(frame))
+            .unwrap();
+    }
+    let start = engine.get_json(camera, "location").unwrap();
+    let start: Vec<f32> = serde_json::from_value(start).unwrap();
+    for (frame, lift) in [(1.0, 0.0), (5.0, 2.0)] {
+        let moved = [start[0], start[1], start[2] + lift];
+        engine.set_vec(camera, "location", &moved).unwrap();
+        engine
+            .keyframe_insert(camera, "location", -1, Some(frame))
+            .unwrap();
+    }
+    engine.frame_set(3).unwrap();
+    let before = engine.exact_save().to_vec();
+    let path = dir.path().join("moving.glb");
+    let exported = run(
+        &mut engine,
+        "asset.export",
+        json!({"path": text(&path), "frame_start": 1, "frame_end": 5}),
+    )
+    .unwrap();
+    assert!(exported.get("warnings").is_none(), "{exported}");
+    assert_eq!(
+        engine.exact_save(),
+        before,
+        "sampling leaves the scene as it was"
+    );
+    assert_eq!(engine.frame(), 3);
+    let bytes = std::fs::read(&path).unwrap();
+    let document = ::gltf::Gltf::from_slice(&bytes).unwrap();
+    let blob = document.blob.clone().unwrap();
+    let animation = document.animations().next().unwrap();
+    let fps = 24.0_f32;
+    let mut animated = Vec::new();
+    for channel in animation.channels() {
+        let name = channel.target().node().name().unwrap().to_owned();
+        assert_eq!(
+            channel.target().property(),
+            ::gltf::animation::Property::Translation,
+            "{name} only translates"
+        );
+        let reader = channel.reader(|_| Some(blob.as_slice()));
+        let times: Vec<f32> = reader.read_inputs().unwrap().collect();
+        assert_eq!(times.len(), 5);
+        assert!((times[0] - 1. / fps).abs() < 1e-6 && (times[4] - 5. / fps).abs() < 1e-6);
+        let Some(::gltf::animation::util::ReadOutputs::Translations(values)) =
+            reader.read_outputs()
+        else {
+            panic!("translations");
+        };
+        let values: Vec<[f32; 3]> = values.collect();
+        let travel = [
+            values[4][0] - values[0][0],
+            values[4][1] - values[0][1],
+            values[4][2] - values[0][2],
+        ];
+        // Blender's +X is glTF's +X and its +Z is glTF's +Y.
+        let expected = if name == "Cube" {
+            [4., 0., 0.]
+        } else {
+            [0., 2., 0.]
+        };
+        for axis in 0..3 {
+            assert!(
+                (travel[axis] - expected[axis]).abs() < 1e-4,
+                "{name}: {travel:?}"
+            );
+        }
+        if name == "Cube" {
+            // The mesh is written where frame 3 puts it: its node rests there.
+            let at_rest = values[2];
+            assert!(at_rest.iter().all(|v| v.abs() < 1e-4), "{at_rest:?}");
+        }
+        animated.push(name);
+    }
+    animated.sort();
+    assert_eq!(animated, ["Camera", "Cube"]);
+    // Without motion in the range nothing is written, and the result says so.
+    let still = dir.path().join("still.glb");
+    let params = json!({"path": text(&still), "objects": ["Light"], "export_animations": true});
+    let exported = run(&mut engine, "asset.export", params).unwrap();
+    assert!(
+        exported["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("no object moves")
+    );
+    let document = ::gltf::Gltf::from_slice(&std::fs::read(&still).unwrap()).unwrap();
+    assert_eq!(document.animations().count(), 0);
+}
+
+/// The staged scene with its rig turning a quarter about glTF's Y over one
+/// second and its first camera rising two units, keyed at 0 and 1 s.
+fn animated_gltf() -> Vec<u8> {
+    use base64::Engine;
+    let mut document: Value = serde_json::from_slice(&staged_gltf()).unwrap();
+    let mut data = Vec::new();
+    let mut push = |values: &[f32]| {
+        let offset = data.len();
+        for value in values {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        (offset, values.len() * 4)
+    };
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let views = [
+        push(&[0., 1.]),
+        push(&[0., 0., 0., 1., 0., half, 0., half]),
+        push(&[1., 2., 3., 1., 4., 3.]),
+    ];
+    let buffers = document["buffers"].as_array_mut().unwrap();
+    buffers.push(json!({
+        "byteLength": data.len(),
+        "uri": format!(
+            "data:application/octet-stream;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&data)
+        ),
+    }));
+    let first_view = document["bufferViews"].as_array().unwrap().len();
+    let first_accessor = document["accessors"].as_array().unwrap().len();
+    for (offset, length) in views {
+        document["bufferViews"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"buffer": 1, "byteOffset": offset, "byteLength": length}));
+    }
+    let accessors = document["accessors"].as_array_mut().unwrap();
+    accessors.push(
+        json!({"bufferView": first_view, "componentType": 5126, "count": 2,
+        "type": "SCALAR", "min": [0.0], "max": [1.0]}),
+    );
+    accessors.push(
+        json!({"bufferView": first_view + 1, "componentType": 5126, "count": 2,
+        "type": "VEC4"}),
+    );
+    accessors.push(
+        json!({"bufferView": first_view + 2, "componentType": 5126, "count": 2,
+        "type": "VEC3"}),
+    );
+    document["animations"] = json!([{
+        "name": "Turn",
+        "samplers": [
+            {"input": first_accessor, "output": first_accessor + 1, "interpolation": "LINEAR"},
+            {"input": first_accessor, "output": first_accessor + 2, "interpolation": "LINEAR"}
+        ],
+        "channels": [
+            {"sampler": 0, "target": {"node": 3, "path": "rotation"}},
+            {"sampler": 1, "target": {"node": 1, "path": "translation"}}
+        ]
+    }]);
+    document.to_string().into_bytes()
+}
+
+#[test]
+fn gltf_animation_is_baked_onto_the_objects_it_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turn.gltf");
+    std::fs::write(&path, animated_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    // The rig's two lights and the camera move; nothing else is keyed.
+    assert_eq!(
+        imported["datablocks"]["actions"].as_array().unwrap().len(),
+        3
+    );
+    // The keys are evaluated by exporting the motion over its range: one
+    // second is 24 frames.
+    let out = dir.path().join("out.glb");
+    let params = json!({"path": text(&out), "frame_start": 0, "frame_end": 24});
+    run(&mut engine, "asset.export", params).unwrap();
+    let again = gltf::read(&std::fs::read(&out).unwrap(), &|_| Err("no files".into())).unwrap();
+    let positions = |target: model::Target| -> Vec<[f32; 3]> {
+        let motion = again
+            .motions
+            .iter()
+            .find(|motion| motion.target == target)
+            .unwrap();
+        assert_eq!((motion.first_frame, motion.transforms.len()), (0, 25));
+        motion
+            .transforms
+            .iter()
+            .map(|t| [t[3], t[7], t[11]])
+            .collect()
+    };
+    let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+    let index = |names: Vec<&str>, name: &str| names.iter().position(|n| *n == name).unwrap();
+    let hero = index(
+        again.cameras.iter().map(|c| c.name.as_str()).collect(),
+        "Hero",
+    );
+    let hero = positions(model::Target::Camera(hero));
+    assert!(near(hero[0], [1., -3., 2.]), "{:?}", hero[0]);
+    assert!(near(hero[12], [1., -3., 3.]), "{:?}", hero[12]);
+    assert!(near(hero[24], [1., -3., 4.]), "{:?}", hero[24]);
+    // The bulb sits two along the rig's X, four up: a quarter turn about the
+    // vertical swings it from +X round to +Y.
+    let bulb = index(
+        again.lights.iter().map(|l| l.name.as_str()).collect(),
+        "Bulb",
+    );
+    let bulb = positions(model::Target::Light(bulb));
+    let reach = 2. * std::f32::consts::FRAC_1_SQRT_2;
+    assert!(near(bulb[0], [2., 0., 4.]), "{:?}", bulb[0]);
+    assert!(near(bulb[12], [reach, reach, 4.]), "{:?}", bulb[12]);
+    assert!(near(bulb[24], [0., 2., 4.]), "{:?}", bulb[24]);
+}
+
+#[test]
+fn fbx_embeds_textures_and_reads_them_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("hull.gltf");
+    std::fs::write(&source, pbr_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    run(&mut engine, "asset.import", json!({"path": text(&source)})).unwrap();
+    let path = dir.path().join("hull.fbx");
+    let exported = run(
+        &mut engine,
+        "asset.export",
+        json!({"path": text(&path), "objects": ["Tri"]}),
+    )
+    .unwrap();
+    let warnings = exported["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].as_str().unwrap().contains("metallic-roughness"));
+    let read = fbx::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    let hull = &read.materials[0];
+    let image = |index: Option<usize>| {
+        let texture = &read.textures[index.unwrap()];
+        let pixel = ::image::load_from_memory(&texture.bytes)
+            .unwrap()
+            .into_rgba8();
+        (texture.name.as_str(), pixel.get_pixel(0, 0).0)
+    };
+    assert_eq!(image(hull.texture), ("albedo.png", [200, 100, 50, 128]));
+    assert_eq!(
+        image(hull.normal_texture),
+        ("normal.png", [128, 128, 255, 255])
+    );
+    assert_eq!(image(hull.emissive_texture), ("glow.png", [255, 0, 0, 255]));
+    // The images come back wired on import.
+    let mut target = NativeEngine::new().unwrap();
+    let imported = run(&mut target, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert_eq!(
+        imported["datablocks"]["images"].as_array().unwrap().len(),
+        3
+    );
+    let material = target.find(Kind::Material, "Hull").unwrap();
+    let tree = target.node_tree(material).unwrap().unwrap();
+    let principled = target.find_node(tree, "Principled BSDF").unwrap();
+    for input in ["Base Color", "Normal", "Emission Color"] {
+        assert!(feeds(&target, tree, principled, input).is_some(), "{input}");
+    }
+}
+
+#[test]
+fn gltf_imports_every_animation_as_its_own_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut document: Value = serde_json::from_slice(&animated_gltf()).unwrap();
+    // A second animation slides both cameras with the first one's keys.
+    let animations = document["animations"].as_array_mut().unwrap();
+    let sampler = animations[0]["samplers"][1].clone();
+    animations.push(json!({
+        "name": "Slide",
+        "samplers": [sampler],
+        "channels": [
+            {"sampler": 0, "target": {"node": 1, "path": "translation"}},
+            {"sampler": 0, "target": {"node": 2, "path": "translation"}}
+        ]
+    }));
+    animations.push(json!({"samplers": [], "channels": []}));
+    let path = dir.path().join("two.gltf");
+    std::fs::write(&path, document.to_string()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    let mut actions: Vec<String> =
+        serde_json::from_value(imported["datablocks"]["actions"].clone()).unwrap();
+    actions.sort();
+    assert_eq!(
+        actions,
+        [
+            "Slide_Hero",
+            "Slide_Plan",
+            "Turn_Bulb",
+            "Turn_Hero",
+            "Turn_Key"
+        ]
+    );
+    let playing = |engine: &NativeEngine, name: &str| {
+        let object = engine.find(Kind::Object, name).unwrap();
+        engine
+            .bound_action(object)
+            .unwrap()
+            .map(|(action, _)| engine.value(action).unwrap().id_name().to_owned())
+    };
+    // The first animation plays; an object only a later one moves plays none.
+    assert_eq!(playing(&engine, "Hero").as_deref(), Some("Turn_Hero"));
+    assert_eq!(playing(&engine, "Bulb").as_deref(), Some("Turn_Bulb"));
+    assert_eq!(playing(&engine, "Plan"), None);
+    for (name, kept) in [
+        ("Slide_Hero", true),
+        ("Slide_Plan", true),
+        ("Turn_Hero", false),
+    ] {
+        let action = engine.find(Kind::Action, name).unwrap();
+        assert_eq!(
+            engine.get_json(action, "use_fake_user").unwrap(),
+            kept,
+            "{name}"
+        );
+    }
+    // What plays is the first animation's motion: the camera rises, it does not slide.
+    let out = dir.path().join("out.glb");
+    let params = json!({"path": text(&out), "frame_start": 0, "frame_end": 24});
+    run(&mut engine, "asset.export", params).unwrap();
+    let again = gltf::read(&std::fs::read(&out).unwrap(), &|_| Err("no files".into())).unwrap();
+    let hero = again.cameras.iter().position(|c| c.name == "Hero").unwrap();
+    let motion = again
+        .motions
+        .iter()
+        .find(|motion| motion.target == model::Target::Camera(hero))
+        .unwrap();
+    let (first, last) = (motion.transforms[0], motion.transforms[24]);
+    assert!((last[11] - first[11] - 2.).abs() < 1e-3 && (last[3] - first[3]).abs() < 1e-3);
+    assert_eq!(again.animations, ["Animation"]);
+    // Binding the second action makes it the motion.
+    let object = engine.find(Kind::Object, "Plan").unwrap();
+    let slide = engine.find(Kind::Action, "Slide_Plan").unwrap();
+    let hero_object = engine.find(Kind::Object, "Hero").unwrap();
+    let slot = engine.bound_action(hero_object).unwrap().unwrap().1;
+    engine.bind_action(object, Some((slide, slot))).unwrap();
+    assert_eq!(playing(&engine, "Plan").as_deref(), Some("Slide_Plan"));
+}
+
+#[test]
+fn fbx_round_trips_cameras_lights_and_object_motion() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = factory();
+    let cube = engine.find(Kind::Object, "Cube").unwrap();
+    let camera = engine.find(Kind::Object, "Camera").unwrap();
+    let light = engine.find(Kind::Light, "Light").unwrap();
+    engine.set_json(light, "type", json!("SPOT")).unwrap();
+    engine.set_json(light, "spot_size", json!(1.0)).unwrap();
+    engine.set_json(light, "spot_blend", json!(0.25)).unwrap();
+    engine
+        .set_json(light, "color", json!([1.0, 0.5, 0.25]))
+        .unwrap();
+    engine
+        .set_vec(camera, "rotation_euler", &[1.1, 0.2, 0.7])
+        .unwrap();
+    for (frame, x) in [(1.0, 0.0), (5.0, 4.0)] {
+        engine.set_vec(cube, "location", &[x, 0., 0.]).unwrap();
+        engine
+            .keyframe_insert(cube, "location", -1, Some(frame))
+            .unwrap();
+        engine.set_vec(camera, "location", &[x, -6., 3.]).unwrap();
+        engine
+            .keyframe_insert(camera, "location", -1, Some(frame))
+            .unwrap();
+    }
+    engine.frame_set(1).unwrap();
+    let selection = scene::Selection {
+        objects: Vec::new(),
+        selected_only: false,
+        apply_modifiers: true,
+    };
+    let mut expected = Model::default();
+    scene::collect_optics(&engine, &selection, &mut expected, &mut Vec::new()).unwrap();
+    let path = dir.path().join("stage.fbx");
+    let exported = run(
+        &mut engine,
+        "asset.export",
+        json!({"path": text(&path), "frame_start": 1, "frame_end": 5}),
+    )
+    .unwrap();
+    assert_eq!(exported["objects"], json!(["Cube", "Camera", "Light"]));
+    assert!(exported.get("warnings").is_none(), "{exported}");
+
+    let read = fbx::read(&std::fs::read(&path).unwrap()).unwrap();
+    let near = |a: &[f32], b: &[f32], slack: f32| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= slack)
+    };
+    let (camera_in, camera_out) = (&expected.cameras[0], &read.cameras[0]);
+    assert_eq!(camera_out.name, "Camera");
+    assert!(
+        near(&camera_out.transform, &camera_in.transform, 1e-3),
+        "{:?} vs {:?}",
+        camera_out.transform,
+        camera_in.transform
+    );
+    let fov = |camera: &model::Camera| match camera.projection {
+        model::Projection::Perspective { yfov } => yfov,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        (fov(camera_out) - fov(camera_in)).abs() < 1e-4,
+        "{camera_out:?}"
+    );
+    assert!(
+        near(&[camera_out.near], &[camera_in.near], 1e-4),
+        "{camera_out:?}"
+    );
+    assert!(near(
+        &[camera_out.far.unwrap()],
+        &[camera_in.far.unwrap()],
+        1e-2
+    ));
+    let (light_in, light_out) = (&expected.lights[0], &read.lights[0]);
+    assert!(
+        near(&light_out.transform, &light_in.transform, 1e-3),
+        "{:?} vs {:?}",
+        light_out.transform,
+        light_in.transform
+    );
+    assert!(near(&light_out.color, &light_in.color, 1e-5));
+    assert!(
+        (light_out.intensity / light_in.intensity - 1.).abs() < 1e-4,
+        "{light_out:?}"
+    );
+    let (model::LightKind::Spot { inner, outer }, model::LightKind::Spot { inner: a, outer: b }) =
+        (light_out.kind, light_in.kind)
+    else {
+        panic!("{light_out:?}");
+    };
+    assert!(near(&[inner, outer], &[a, b], 1e-4) && (outer - 0.5).abs() < 1e-4);
+
+    // The cube and the camera move four along X over frames 1 to 5; the light is still.
+    assert_eq!(read.animations, ["Animation"]);
+    assert_eq!(read.motions.len(), 2);
+    for motion in &read.motions {
+        assert_eq!(
+            (motion.first_frame, motion.transforms.len()),
+            (1, 5),
+            "{:?}",
+            motion.target
+        );
+        let travel: Vec<f32> = [3, 7, 11]
+            .map(|i| motion.transforms[4][i] - motion.transforms[0][i])
+            .to_vec();
+        assert!(
+            near(&travel, &[4., 0., 0.], 1e-3),
+            "{:?}: {travel:?}",
+            motion.target
+        );
+        assert!(matches!(
+            motion.target,
+            model::Target::Mesh(0) | model::Target::Camera(0)
+        ));
+    }
+    // Imported, the motion is an action on each object that moves.
+    let mut target = NativeEngine::new().unwrap();
+    let imported = run(&mut target, "asset.import", json!({"path": text(&path)})).unwrap();
+    let mut actions: Vec<String> =
+        serde_json::from_value(imported["datablocks"]["actions"].clone()).unwrap();
+    actions.sort();
+    assert_eq!(actions, ["Animation_Camera", "Animation_Cube"]);
+    assert_eq!(imported["datablocks"]["cameras"], json!(["Camera"]));
+    assert_eq!(imported["datablocks"]["lights"], json!(["Light"]));
+    let spot = target.find(Kind::Light, "Light").unwrap();
+    assert_eq!(target.get_json(spot, "type").unwrap(), "SPOT");
+    let energy =
+        |engine: &NativeEngine, light| engine.get_json(light, "energy").unwrap().as_f64().unwrap();
+    assert!((energy(&target, spot) / energy(&engine, light) - 1.).abs() < 1e-4);
+}
+
+#[test]
+fn image_save_honours_depth_mode_and_quality_and_tiff_decodes() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    set_view(&mut engine, "Standard");
+    let pixels = gradient(48, 32);
+    engine
+        .create_packed_image("Hdr", "", &image::encode_exr(&pixels, 32).unwrap())
+        .unwrap();
+    let save = |engine: &mut NativeEngine, name: &str, file: &str| {
+        let path = dir.path().join(file);
+        run(
+            engine,
+            "image.save",
+            json!({"image": name, "path": text(&path)}),
+        )
+        .map(|_| path)
+    };
+    let open = |path: &Path| ::image::open(path).unwrap();
+    let plain = save(&mut engine, "Hdr", "plain.png").unwrap();
+    assert!(matches!(open(&plain), ::image::DynamicImage::ImageRgba8(_)));
+    set_scene(
+        &mut engine,
+        "render.image_settings.color_depth",
+        json!("16"),
+    );
+    let deep = save(&mut engine, "Hdr", "deep.png").unwrap();
+    assert!(matches!(open(&deep), ::image::DynamicImage::ImageRgba16(_)));
+    let tiff = save(&mut engine, "Hdr", "deep.tif").unwrap();
+    assert!(matches!(open(&tiff), ::image::DynamicImage::ImageRgba16(_)));
+    assert_eq!(open(&tiff).to_rgba16(), open(&deep).to_rgba16());
+    set_scene(
+        &mut engine,
+        "render.image_settings.color_mode",
+        json!("RGB"),
+    );
+    let opaque = save(&mut engine, "Hdr", "opaque.png").unwrap();
+    assert!(matches!(
+        open(&opaque),
+        ::image::DynamicImage::ImageRgb16(_)
+    ));
+    assert_eq!(open(&opaque).to_rgb16(), open(&deep).to_rgb16());
+    set_scene(&mut engine, "render.image_settings.color_mode", json!("BW"));
+    let refused = save(&mut engine, "Hdr", "grey.png").unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidState);
+    assert!(refused.message.contains("black and white"));
+    set_scene(
+        &mut engine,
+        "render.image_settings.color_mode",
+        json!("RGBA"),
+    );
+    // A JPEG follows the scene's quality.
+    let size = |engine: &mut NativeEngine, quality: u32| {
+        set_scene(engine, "render.image_settings.quality", json!(quality));
+        let path = save(engine, "Hdr", &format!("q{quality}.jpg")).unwrap();
+        std::fs::metadata(path).unwrap().len()
+    };
+    let (rough, fine) = (size(&mut engine, 10), size(&mut engine, 95));
+    assert!(rough < fine, "{rough} vs {fine}");
+
+    // A TIFF image is read: as a document's image, in a glTF and from an FBX.
+    let eight = ImagePixels::new(2, 2, [0.2, 0.4, 0.6, 1.0].repeat(4)).unwrap();
+    let tiff = image::encode_tiff(&eight, 8).unwrap();
+    assert!(image::is_tiff(&tiff));
+    engine.create_packed_image("Scan", "", &tiff).unwrap();
+    let raw = dir.path().join("scan.png");
+    let params = json!({"image": "Scan", "path": text(&raw), "raw": true});
+    run(&mut engine, "image.save", params).unwrap();
+    assert_eq!(open(&raw).to_rgba8().get_pixel(0, 0).0, [51, 102, 153, 255]);
+    let mut document: Value = serde_json::from_slice(&pbr_gltf()).unwrap();
+    document["images"][0] = json!({
+        "name": "albedo",
+        "uri": format!(
+            "data:image/tiff;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&tiff)
+        ),
+    });
+    let read = gltf::read(document.to_string().as_bytes(), &|_| Err("no files".into())).unwrap();
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    let albedo = &read.textures[read.materials[0].texture.unwrap()];
+    assert!(albedo.bytes.starts_with(b"\x89PNG"));
+    let mut model = read.clone();
+    model.textures[read.materials[0].texture.unwrap()].bytes = tiff.clone();
+    let fbx_path = dir.path().join("scan.fbx");
+    fbx::write(&model, &fbx_path).unwrap();
+    let back = fbx::read(&std::fs::read(&fbx_path).unwrap()).unwrap();
+    let scanned = &back.textures[back.materials[0].texture.unwrap()];
+    assert!(scanned.bytes.starts_with(b"\x89PNG") && scanned.name.ends_with(".png"));
+    // A glTF file embeds PNG or JPEG only: a document's TIFF goes out as PNG.
+    let source = dir.path().join("hull.gltf");
+    std::fs::write(&source, pbr_gltf()).unwrap();
+    let mut scene = NativeEngine::new().unwrap();
+    run(&mut scene, "asset.import", json!({"path": text(&source)})).unwrap();
+    let normal = scene.find(Kind::Image, "normal").unwrap();
+    scene.set_image_packed_bytes(normal, &tiff).unwrap();
+    let out = dir.path().join("out.glb");
+    run(&mut scene, "asset.export", json!({"path": text(&out)})).unwrap();
+    let json = gltf::container(&std::fs::read(&out).unwrap()).unwrap().json;
+    let images = json["images"].as_array().unwrap();
+    assert_eq!(images.len(), 4);
+    assert!(images.iter().all(|image| image["mimeType"] == "image/png"));
+    assert!(json["materials"][0]["normalTexture"]["index"].is_u64());
+}
+
+/// A two-triangle strip held by a root joint and a tip joint that the rest
+/// pose lifts one unit above where the strip was bound.
+fn skinned_gltf() -> Vec<u8> {
+    use base64::Engine;
+    let mut data: Vec<u8> = Vec::new();
+    for v in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.]] {
+        data.extend(v.iter().flat_map(|c| c.to_le_bytes()));
+    }
+    data.extend([0u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    for _ in 0..4 {
+        data.extend([1f32, 0., 0., 0.].iter().flat_map(|c| c.to_le_bytes()));
+    }
+    data.extend([0u16, 1, 2, 1, 3, 2].iter().flat_map(|i| i.to_le_bytes()));
+    let identity = glam::Mat4::IDENTITY.to_cols_array();
+    let lowered = glam::Mat4::from_translation(glam::Vec3::new(0., -1., 0.)).to_cols_array();
+    data.extend(
+        identity
+            .iter()
+            .chain(&lowered)
+            .flat_map(|c| c.to_le_bytes()),
+    );
+    json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [
+            {"mesh": 0, "skin": 0, "name": "Strip"},
+            {"name": "Root", "children": [2]},
+            {"name": "Tip", "translation": [0.0, 2.0, 0.0]}
+        ],
+        "skins": [{"name": "Rig", "joints": [1, 2], "inverseBindMatrices": 4}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}, "indices": 3}]}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+            {"bufferView": 1, "componentType": 5121, "count": 4, "type": "VEC4"},
+            {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC4"},
+            {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+            {"bufferView": 4, "componentType": 5126, "count": 2, "type": "MAT4"}
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 48},
+            {"buffer": 0, "byteOffset": 48, "byteLength": 16},
+            {"buffer": 0, "byteOffset": 64, "byteLength": 64},
+            {"buffer": 0, "byteOffset": 128, "byteLength": 12},
+            {"buffer": 0, "byteOffset": 140, "byteLength": 128}
+        ],
+        "buffers": [{"byteLength": data.len(), "uri": format!(
+            "data:application/octet-stream;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&data)
+        )}]
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn gltf_skin_is_imported_as_an_armature_with_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("strip.gltf");
+    std::fs::write(&path, skinned_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert!(imported.get("warnings").is_none(), "{imported}");
+    assert_eq!(imported["datablocks"]["objects"], json!(["Strip", "Rig"]));
+    assert_eq!(imported["datablocks"]["armatures"], json!(["Rig"]));
+    let rig = engine.find(Kind::Object, "Rig").unwrap();
+    let armature = engine.ptr(rig, "data").unwrap().unwrap();
+    let bone = |name: &str| {
+        let bone = engine
+            .value(engine.find_bone(armature, name).unwrap())
+            .unwrap();
+        (bone.floats::<3>("arm_head"), bone.floats::<3>("arm_tail"))
+    };
+    // glTF's Y is up: the tip joint rests two above the root, which reaches it.
+    assert_eq!(bone("Root"), ([0., 0., 0.], [0., 0., 2.]));
+    let (head, tail) = bone("Tip");
+    assert_eq!(head, [0., 0., 2.]);
+    assert!(
+        (tail[2] - 4.).abs() < 1e-5 && tail[0].abs() < 1e-5,
+        "{tail:?}"
+    );
+    let tip = engine.find_bone(armature, "Tip").unwrap();
+    let root = engine.find_bone(armature, "Root").unwrap();
+    assert_eq!(engine.bone_children(root).unwrap(), [tip]);
+    // Each joint is a vertex group; the modifier binds the mesh to the rig.
+    let strip = engine.find(Kind::Object, "Strip").unwrap();
+    assert_eq!(
+        engine.mesh_vertex_group_names(strip).unwrap(),
+        ["Root", "Tip"]
+    );
+    assert_eq!(
+        engine.mesh_vertex_group_weights(strip, "Tip").unwrap(),
+        [0., 0., 1., 1.]
+    );
+    assert_eq!(
+        engine.mesh_vertex_group_weights(strip, "Root").unwrap(),
+        [1., 1., 0., 0.]
+    );
+    let modifiers = engine.modifiers(strip).unwrap();
+    assert_eq!(modifiers.len(), 1);
+    assert_eq!(engine.modifier_kind(modifiers[0]).unwrap(), "ARMATURE");
+    assert_eq!(engine.ptr(modifiers[0], "object").unwrap(), Some(rig));
+    // The vertices stand where the rest pose holds them: the tip's are lifted.
+    let geometry = engine.mesh_geometry(strip).unwrap();
+    let heights: Vec<f32> = geometry.positions.iter().map(|p| p[2]).collect();
+    assert_eq!(heights, [0., 0., 2., 2.]);
+    // Exported, the mesh is written in its pose and the result says the skin is not.
+    let out = dir.path().join("out.glb");
+    let exported = run(&mut engine, "asset.export", json!({"path": text(&out)})).unwrap();
+    let warnings = exported["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("skin")),
+        "{warnings:?}"
+    );
+    let read = gltf::read(&std::fs::read(&out).unwrap(), &|_| Err("no files".into())).unwrap();
+    assert_eq!(read.triangle_count(), 2);
+    assert!(read.skins.is_empty());
+    let top = read.meshes[0]
+        .positions
+        .iter()
+        .map(|p| p[2])
+        .fold(0f32, f32::max);
+    assert!((top - 2.).abs() < 1e-5, "{top}");
+}
+
+#[test]
+fn fbx_skin_is_imported_as_an_armature_with_weights() {
+    use ufbx_write::{BoneType, Matrix, Scene, Vec3};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("strip.fbx");
+    let vec3 = |x: f64, y: f64, z: f64| Vec3 { x, y, z };
+    // A strip one metre wide and high, in centimetres with Y up, held by a
+    // root bone at its foot and a tip bone at its top.
+    let mut fbx = Scene::new(true).unwrap();
+    fbx.set_coordinate_axes(ufbx_write::CoordinateAxes {
+        right: ufbx_write::CoordinateAxis::PositiveX,
+        up: ufbx_write::CoordinateAxis::PositiveY,
+        front: ufbx_write::CoordinateAxis::PositiveZ,
+    });
+    fbx.set_unit_scale_factor(1.0);
+    let node = fbx.create_node("Strip");
+    let mesh = fbx.create_mesh("Strip");
+    fbx.mesh_set_vertices(
+        mesh,
+        &[
+            vec3(0., 0., 0.),
+            vec3(100., 0., 0.),
+            vec3(0., 100., 0.),
+            vec3(100., 100., 0.),
+        ],
+    );
+    fbx.mesh_set_polygons(mesh, &[0, 1, 3, 2], &[0, 4]).unwrap();
+    fbx.mesh_add_instance(mesh, node);
+    let root = fbx.create_node("Root");
+    let tip = fbx.create_node("Tip");
+    fbx.node_set_parent(tip, root);
+    fbx.node_set_translation(tip, vec3(0., 100., 0.));
+    fbx.create_bone(BoneType::Root, root, "Root");
+    fbx.create_bone(BoneType::LimbNode, tip, "Tip");
+    let skin = fbx.create_skin_deformer(mesh, "Skin");
+    let lifted = {
+        let mut matrix = Matrix::IDENTITY;
+        matrix.m[13] = 100.;
+        matrix
+    };
+    for (bone, name, link, vertices) in [
+        (root, "Root", Matrix::IDENTITY, [0, 1]),
+        (tip, "Tip", lifted, [2, 3]),
+    ] {
+        let cluster = fbx.create_skin_cluster(skin, bone, name);
+        fbx.skin_cluster_set_weights(cluster, &vertices, &[1., 1.])
+            .unwrap();
+        fbx.skin_cluster_set_link_transform(cluster, link);
+    }
+    fbx.prepare(true);
+    assert!(fbx.fatal_error().is_none());
+    fbx.save_file(
+        &path,
+        ufbx_write::FBX_VERSION_7400,
+        false,
+        Some(ufbx_write::BLENDER_COMPAT_CREATOR),
+    )
+    .unwrap();
+
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert!(imported.get("warnings").is_none(), "{imported}");
+    assert_eq!(
+        imported["datablocks"]["armatures"],
+        json!(["Strip_Armature"])
+    );
+    let rig = engine.find(Kind::Object, "Strip_Armature").unwrap();
+    let armature = engine.ptr(rig, "data").unwrap().unwrap();
+    let bone = |name: &str| {
+        let bone = engine
+            .value(engine.find_bone(armature, name).unwrap())
+            .unwrap();
+        (bone.floats::<3>("arm_head"), bone.floats::<3>("arm_tail"))
+    };
+    let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+    // FBX's Y is up: the tip bone is bound a metre above the root, which reaches it.
+    let (head, tail) = bone("Root");
+    assert!(
+        near(head, [0., 0., 0.]) && near(tail, [0., 0., 1.]),
+        "{head:?} {tail:?}"
+    );
+    let (head, tail) = bone("Tip");
+    assert!(
+        near(head, [0., 0., 1.]) && near(tail, [0., 0., 2.]),
+        "{head:?} {tail:?}"
+    );
+    let strip = engine.find(Kind::Object, "Strip").unwrap();
+    assert_eq!(
+        engine.mesh_vertex_group_names(strip).unwrap(),
+        ["Root", "Tip"]
+    );
+    assert_eq!(
+        engine.mesh_vertex_group_weights(strip, "Tip").unwrap(),
+        [0., 0., 1., 1.]
+    );
+    let modifiers = engine.modifiers(strip).unwrap();
+    assert_eq!(engine.modifier_kind(modifiers[0]).unwrap(), "ARMATURE");
+    assert_eq!(engine.ptr(modifiers[0], "object").unwrap(), Some(rig));
 }

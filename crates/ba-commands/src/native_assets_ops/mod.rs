@@ -4,6 +4,8 @@
 //! file authority. Nothing here loads the Blender library; a format that has no
 //! native writer is refused by name instead of being handed to an operator.
 //! Results follow the `ba-spec` result schemas of the commands in [`HANDLERS`].
+pub mod animation;
+pub mod draco;
 pub mod export;
 pub mod fbx;
 pub mod files;
@@ -12,6 +14,7 @@ pub mod image;
 pub mod import;
 pub mod ktx2;
 pub mod library;
+pub mod meshopt;
 pub mod model;
 pub mod obj;
 pub mod scene;

@@ -889,7 +889,16 @@ mod native {
         let shown = rgba8(&managed);
         if hdr {
             for y in 0..height {
-                for (x, v) in row(y).iter().enumerate() {
+                let values = row(y);
+                for (x, v) in values.iter().enumerate() {
+                    // A float buffer's colour is associated: the view sees it
+                    // divided by a partial alpha.
+                    let alpha = values[x / 4 * 4 + 3];
+                    let v = if x % 4 != 3 && alpha != 0.0 && alpha != 1.0 {
+                        v / alpha
+                    } else {
+                        *v
+                    };
                     let v = v.clamp(0.0, 1.0);
                     let encoded = if x % 4 == 3 {
                         v
@@ -917,7 +926,11 @@ mod native {
         assert_eq!(engine.exact_save(), before, "a save never edits the image");
         // A view this writer cannot apply is refused, not skipped.
         engine
-            .set_json(scene, "view_settings.view_transform", json!("AgX"))
+            .set_json(
+                scene,
+                "view_settings.view_transform",
+                json!("Khronos PBR Neutral"),
+            )
             .unwrap();
         let refused = json!({"image": "Map", "path": text(&dir.join("no.png"))});
         assert_eq!(

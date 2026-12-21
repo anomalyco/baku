@@ -4,6 +4,8 @@
 //! either half. Handles name a block *and* its lifetime, never a byte offset.
 //! A checkpoint pins the original bytes and the evaluated graph together.
 #![forbid(unsafe_code)]
+mod actions;
+pub use actions::BoundAction;
 mod animation;
 mod bulk;
 pub use bulk::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
@@ -13,6 +15,8 @@ mod edit;
 mod epochs;
 mod fields;
 pub use fields::FieldEdits;
+mod shader_nodes;
+pub use shader_nodes::StorageField;
 mod shader_slots;
 mod stack;
 pub use stack::StackDecline;
