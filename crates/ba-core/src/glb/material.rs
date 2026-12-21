@@ -7,7 +7,29 @@ use ba_scene_graph::{
     shader::{Node, Value},
 };
 use serde_json::json;
-use std::io::Write;
+use std::{collections::BTreeMap, io::Write, sync::Arc};
+
+/// What the authored document knows of a material that the frame does not
+/// carry: its name, and the images of the inputs a glTF material samples.
+/// Images are encoded PNG or JPEG files.
+#[derive(Clone, Debug, Default)]
+pub struct MaterialNote {
+    pub name: String,
+    /// Roughness in green, metallic in blue.
+    pub metallic_roughness: Option<Arc<[u8]>>,
+    /// The tangent-space normal map and its scale.
+    pub normal: Option<(Arc<[u8]>, f32)>,
+    pub emissive: Option<Arc<[u8]>>,
+}
+
+impl MaterialNote {
+    fn textured(&self) -> bool {
+        self.metallic_roughness.is_some() || self.normal.is_some() || self.emissive.is_some()
+    }
+}
+
+/// Notes by the material's id in the frame.
+pub type MaterialNotes = BTreeMap<Id, MaterialNote>;
 
 fn input<'a>(
     graph: &'a MaterialGraph,
@@ -79,12 +101,34 @@ impl Document {
         } else {
             return Ok(None);
         };
+        let index = self.embed(bytes, mime)?;
+        self.image_ids.insert(hash, index);
+        Ok(Some(index))
+    }
+
+    fn embed(&mut self, bytes: &[u8], mime: &str) -> Result<usize> {
         let view = self.view(bytes.len(), None)?;
         self.bin.write_all(bytes)?;
         self.bin
             .write_all(&[0; 3][..bytes.len().next_multiple_of(4) - bytes.len()])?;
-        let index = self.images.len();
         self.images.push(json!({"bufferView":view,"mimeType":mime}));
+        Ok(self.images.len() - 1)
+    }
+
+    /// A noted image, written once however many materials sample it.
+    fn noted_image(&mut self, bytes: &[u8]) -> Result<Option<usize>> {
+        let hash = *blake3::hash(bytes).as_bytes();
+        if let Some(&i) = self.image_ids.get(&hash) {
+            return Ok(Some(i));
+        }
+        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if bytes.starts_with(b"\xff\xd8\xff") {
+            "image/jpeg"
+        } else {
+            return Ok(None);
+        };
+        let index = self.embed(bytes, mime)?;
         self.image_ids.insert(hash, index);
         Ok(Some(index))
     }
@@ -93,7 +137,8 @@ impl Document {
         let graph = scene.materials.get(&id).context("missing GLB material")?;
         let surface = input(graph, 0, "surface");
         let image = surface.and_then(|(src, _, _)| base_image(graph, src));
-        let binding = (id, uv && image.is_some());
+        let note = self.notes.get(&id).cloned().unwrap_or_default();
+        let binding = (id, uv && (image.is_some() || note.textured()));
         if let Some(&i) = self.bindings.get(&binding) {
             return Ok(i);
         }
@@ -154,6 +199,39 @@ impl Document {
                 if peak > 1. {
                     material["extensions"] =
                         json!({"KHR_materials_emissive_strength":{"emissiveStrength":peak}});
+                }
+            }
+        }
+        if !note.name.is_empty() {
+            material["name"] = json!(note.name);
+        }
+        if uv {
+            if let Some(bytes) = &note.metallic_roughness
+                && let Some(index) = self.noted_image(bytes)?
+            {
+                // The image holds the values: the factors only scale it.
+                let pbr = &mut material["pbrMetallicRoughness"];
+                pbr["metallicRoughnessTexture"] = json!({"index":index});
+                pbr["metallicFactor"] = json!(1.0);
+                pbr["roughnessFactor"] = json!(1.0);
+            }
+            if let Some((bytes, scale)) = &note.normal
+                && let Some(index) = self.noted_image(bytes)?
+            {
+                ensure!(scale.is_finite(), "non-finite normal scale");
+                material["normalTexture"] = json!({"index":index,"scale":scale});
+            }
+            if let Some(bytes) = &note.emissive
+                && strength > 0.
+                && let Some(index) = self.noted_image(bytes)?
+            {
+                material["emissiveTexture"] = json!({"index":index});
+                material["emissiveFactor"] = json!(vec![strength.min(1.); 3]);
+                if strength > 1. {
+                    material["extensions"] =
+                        json!({"KHR_materials_emissive_strength":{"emissiveStrength":strength}});
+                } else if let Some(object) = material.as_object_mut() {
+                    object.remove("extensions");
                 }
             }
         }

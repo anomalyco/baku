@@ -1,13 +1,14 @@
-//! glTF 2.0: read a .glb or .gltf into a [`Model`], measure a written file, and
-//! split a GLB into .gltf + .bin.
+//! glTF 2.0: read a .glb or .gltf into a [`Model`], measure a written file,
+//! resize its textures, and split a GLB into .gltf + .bin.
 use super::{
     ktx2,
     model::{Material, Mesh, Model, Texture, y_up_to_z_up},
 };
+use ba_imaging::texture_cap::{TextureUse, cap_texture};
 use base64::Engine;
 use glam::Mat4;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Required extensions a file stays readable without: its core data is whole.
 const OPTIONAL: &[&str] = &[
@@ -781,4 +782,162 @@ pub fn split(glb: &[u8], bin_name: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
     }
     let text = serde_json::to_vec(&json).map_err(|e| e.to_string())?;
     Ok((text, bin))
+}
+
+/// A GLB file of the document and its binary chunk.
+pub fn pack(json: &Value, bin: &[u8]) -> Result<Vec<u8>, String> {
+    let mut text = serde_json::to_vec(json).map_err(|e| e.to_string())?;
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let bin_len = bin.len().next_multiple_of(4);
+    let chunk = if bin.is_empty() { 0 } else { 8 + bin_len };
+    let total = u32::try_from(12 + 8 + text.len() + chunk)
+        .map_err(|_| "the GLB would exceed 4 GiB".to_string())?;
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend(b"glTF");
+    out.extend(2u32.to_le_bytes());
+    out.extend(total.to_le_bytes());
+    out.extend((text.len() as u32).to_le_bytes());
+    out.extend(b"JSON");
+    out.extend(&text);
+    if !bin.is_empty() {
+        out.extend((bin_len as u32).to_le_bytes());
+        out.extend(b"BIN\0");
+        out.extend(bin);
+        out.resize(total as usize, 0);
+    }
+    Ok(out)
+}
+
+/// How a material slot (`baseColorTexture`, `normalTexture`, ...) reads its image.
+fn slot_use(key: &str) -> TextureUse {
+    let key = key.to_ascii_lowercase();
+    if key.contains("normal") {
+        TextureUse::Normal
+    } else if ["color", "emissive", "diffuse", "specularglossiness"]
+        .iter()
+        .any(|k| key.contains(k))
+    {
+        TextureUse::Colour
+    } else {
+        TextureUse::Data
+    }
+}
+
+/// Every texture the materials sample, with how: any `...Texture` object
+/// holding an index, core and extension slots alike.
+fn texture_slots(value: &Value, key: Option<&str>, out: &mut Vec<(usize, TextureUse)>) {
+    match value {
+        Value::Object(map) => {
+            if let (Some(key), Some(index)) = (key, map.get("index").and_then(Value::as_u64))
+                && key.ends_with("Texture")
+            {
+                out.push((index as usize, slot_use(key)));
+            }
+            for (k, v) in map {
+                texture_slots(v, Some(k), out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| texture_slots(v, None, out)),
+        _ => {}
+    }
+}
+
+/// JPEG quality of a resized texture.
+const IMAGE_QUALITY: u8 = 75;
+
+/// Bring every embedded image's longest side down to `max_edge` and pack the
+/// binary chunk again, every view 4-byte aligned in its original order.
+/// Returns the number of images resized.
+pub fn cap_textures(json: &mut Value, bin: &mut Vec<u8>, max_edge: u32) -> Result<usize, String> {
+    let mut slots = Vec::new();
+    texture_slots(&json["materials"], None, &mut slots);
+    // An image read two ways is resized as data: no transfer, no renormalising.
+    let mut uses: BTreeMap<usize, TextureUse> = BTreeMap::new();
+    for (texture, usage) in slots {
+        let texture = &json["textures"][texture];
+        let sources = ["KHR_texture_basisu", "EXT_texture_webp", "EXT_texture_avif"]
+            .iter()
+            .filter_map(|name| texture["extensions"][name]["source"].as_u64())
+            .chain(texture["source"].as_u64());
+        for image in sources {
+            uses.entry(image as usize)
+                .and_modify(|previous| {
+                    if *previous != usage {
+                        *previous = TextureUse::Data;
+                    }
+                })
+                .or_insert(usage);
+        }
+    }
+    let view_bytes = |json: &Value, bin: &[u8], view: usize| -> Result<Vec<u8>, String> {
+        let view = &json["bufferViews"][view];
+        let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let len = view["byteLength"].as_u64().unwrap_or(0) as usize;
+        if view["buffer"].as_u64().unwrap_or(0) != 0 {
+            return Err("a view lies outside the binary chunk".into());
+        }
+        start
+            .checked_add(len)
+            .and_then(|end| bin.get(start..end))
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "a view lies outside the binary chunk".to_string())
+    };
+    let mut replaced: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    for (index, image) in json["images"].as_array().into_iter().flatten().enumerate() {
+        let name = image_name(image, index);
+        let Some(view) = image["bufferView"].as_u64() else {
+            return Err(format!("image '{name}' is not embedded in the file"));
+        };
+        let bytes = view_bytes(json, bin, view as usize)?;
+        if ktx2::is_ktx2(&bytes) {
+            return Err(format!(
+                "image '{name}' is KTX2, which max_texture_edge cannot resize after encoding"
+            ));
+        }
+        let usage = uses.get(&index).copied().unwrap_or(TextureUse::Data);
+        if let Some(smaller) = cap_texture(&bytes, max_edge, usage, IMAGE_QUALITY)
+            .map_err(|e| format!("image '{name}': {e}"))?
+        {
+            replaced.insert(view as usize, smaller);
+        }
+    }
+    if replaced.is_empty() {
+        return Ok(0);
+    }
+    // Its extension addresses buffer ranges of its own, which moving views would break.
+    let used = |name: &str| {
+        json["extensionsUsed"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|entry| entry == name))
+    };
+    if used("EXT_meshopt_compression") {
+        return Err(
+            "max_texture_edge cannot repack a file that uses EXT_meshopt_compression".into(),
+        );
+    }
+    let resized = replaced.len();
+    let count = json["bufferViews"].as_array().map_or(0, Vec::len);
+    let mut order: Vec<usize> = (0..count)
+        .filter(|&view| json["bufferViews"][view]["buffer"].as_u64().unwrap_or(0) == 0)
+        .collect();
+    order.sort_by_key(|&view| {
+        json["bufferViews"][view]["byteOffset"]
+            .as_u64()
+            .unwrap_or(0)
+    });
+    let mut packed = Vec::new();
+    for view in order {
+        let bytes = match replaced.remove(&view) {
+            Some(bytes) => bytes,
+            None => view_bytes(json, bin, view)?,
+        };
+        packed.resize(packed.len().next_multiple_of(4), 0);
+        json["bufferViews"][view]["byteOffset"] = json!(packed.len());
+        json["bufferViews"][view]["byteLength"] = json!(bytes.len());
+        packed.extend_from_slice(&bytes);
+    }
+    packed.resize(packed.len().next_multiple_of(4), 0);
+    json["buffers"][0]["byteLength"] = json!(packed.len());
+    *bin = packed;
+    Ok(resized)
 }

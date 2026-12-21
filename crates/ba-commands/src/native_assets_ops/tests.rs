@@ -66,6 +66,7 @@ fn every_handler_has_a_spec_and_the_module_is_engine_free() {
     let forbidden = concat!("blender", "_sys");
     for source in [
         include_str!("mod.rs"),
+        include_str!("draco.rs"),
         include_str!("export.rs"),
         include_str!("fbx.rs"),
         include_str!("files.rs"),
@@ -74,6 +75,7 @@ fn every_handler_has_a_spec_and_the_module_is_engine_free() {
         include_str!("import.rs"),
         include_str!("ktx2.rs"),
         include_str!("library.rs"),
+        include_str!("meshopt.rs"),
         include_str!("model.rs"),
         include_str!("obj.rs"),
         include_str!("scene.rs"),
@@ -197,8 +199,6 @@ fn unsupported_requests_fail_closed_and_write_nothing() {
         ("a.abc", json!({})),
         ("a.glb", json!({"export_animations": true})),
         ("a.fbx", json!({"frame_start": 1, "frame_end": 4})),
-        ("a.glb", json!({"gltf_compression": "draco"})),
-        ("a.gltf", json!({"gltf_compression": "meshopt"})),
     ] {
         let path = dir.path().join(file);
         let mut params = extra;
@@ -1993,4 +1993,198 @@ fn gltf_import_wires_pbr_textures_into_the_principled_bsdf() {
     assert_eq!(hull.normal_scale, 0.5);
     assert_eq!(name(hull.emissive_texture), "glow");
     assert_eq!(hull.emissive, [4.0; 3]);
+}
+
+#[test]
+fn glb_export_names_materials_and_writes_their_pbr_textures() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("hull.gltf");
+    std::fs::write(&source, pbr_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    run(&mut engine, "asset.import", json!({"path": text(&source)})).unwrap();
+    let path = dir.path().join("out.glb");
+    let exported = run(
+        &mut engine,
+        "asset.export",
+        json!({"path": text(&path), "objects": ["Tri"]}),
+    )
+    .unwrap();
+    assert!(exported.get("warnings").is_none(), "{exported}");
+    assert_eq!(exported["gltf"]["textures"], 4);
+    let container = gltf::container(&std::fs::read(&path).unwrap()).unwrap();
+    let material = &container.json["materials"][0];
+    assert_eq!(material["name"], "Hull");
+    let pbr = &material["pbrMetallicRoughness"];
+    assert!(pbr["baseColorTexture"]["index"].is_u64());
+    assert!(pbr["metallicRoughnessTexture"]["index"].is_u64());
+    assert_eq!(
+        (&pbr["metallicFactor"], &pbr["roughnessFactor"]),
+        (&json!(1.0), &json!(1.0))
+    );
+    assert_eq!(material["normalTexture"]["scale"], 0.5);
+    assert!(material["emissiveTexture"]["index"].is_u64());
+    assert_eq!(material["emissiveFactor"], json!([1.0, 1.0, 1.0]));
+    assert_eq!(
+        material["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"],
+        4.0
+    );
+    assert_eq!(container.json["images"].as_array().unwrap().len(), 4);
+    // The written file reads back as the material that was exported.
+    let read = gltf::read(&std::fs::read(&path).unwrap(), &|_| Err("no files".into())).unwrap();
+    let hull = &read.materials[0];
+    assert_eq!(hull.name, "Hull");
+    for index in [
+        hull.texture,
+        hull.metallic_roughness_texture,
+        hull.normal_texture,
+        hull.emissive_texture,
+    ] {
+        assert!(index.is_some());
+    }
+    assert_eq!(hull.normal_scale, 0.5);
+    assert_eq!(hull.emissive, [4.0; 3]);
+    // The export.glb report names the same file.
+    let qa = dir.path().join("qa.glb");
+    run(&mut engine, "export.glb", json!({"path": text(&qa)})).unwrap();
+    let container = gltf::container(&std::fs::read(&qa).unwrap()).unwrap();
+    assert_eq!(container.json["materials"][0]["name"], "Hull");
+}
+
+/// A flat grid of quads, UV-mapped to a base colour image of the given size.
+fn textured_grid(engine: &mut NativeEngine, cells: u32, size: (u32, u32)) {
+    let mut model = Model::default();
+    let material = model.material("Checker");
+    let mut png = Vec::new();
+    ::image::RgbaImage::from_fn(size.0, size.1, |x, y| {
+        ::image::Rgba([(x * 255 / size.0) as u8, (y * 255 / size.1) as u8, 90, 255])
+    })
+    .write_to(
+        &mut std::io::Cursor::new(&mut png),
+        ::image::ImageFormat::Png,
+    )
+    .unwrap();
+    model.textures.push(model::Texture {
+        name: "checker".into(),
+        bytes: png,
+    });
+    model.materials[material].texture = Some(0);
+    let mut mesh = Mesh::named("Grid");
+    let side = cells + 1;
+    for y in 0..side {
+        for x in 0..side {
+            mesh.positions
+                .push([x as f32, y as f32, ((x * 7 + y * 3) % 5) as f32 * 0.1]);
+        }
+    }
+    for y in 0..cells {
+        for x in 0..cells {
+            let corners = [
+                y * side + x,
+                y * side + x + 1,
+                (y + 1) * side + x + 1,
+                (y + 1) * side + x,
+            ];
+            mesh.push_face(&corners);
+            for corner in corners {
+                let (u, v) = (corner % side, corner / side);
+                mesh.uvs
+                    .push([u as f32 / cells as f32, v as f32 / cells as f32]);
+                mesh.normals.push([0., 0., 1.]);
+            }
+        }
+    }
+    mesh.slots = vec![Some(material)];
+    model.meshes.push(mesh);
+    let options = scene::BuildOptions {
+        merge_vertices: false,
+        merge_material_slots: true,
+    };
+    scene::build(engine, &model, &options).unwrap();
+}
+
+#[test]
+fn gltf_export_resizes_textures_and_compresses_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    textured_grid(&mut engine, 24, (64, 32));
+    let export = |engine: &mut NativeEngine, file: &str, extra: Value| {
+        let path = dir.path().join(file);
+        let mut params = extra;
+        params["path"] = json!(text(&path));
+        params["objects"] = json!(["Grid"]);
+        let result = run(engine, "asset.export", params).unwrap();
+        (path, result)
+    };
+    let (plain_path, plain) = export(&mut engine, "plain.glb", json!({}));
+    assert_eq!(plain["gltf"]["max_texture_edge"], 64);
+    let triangles = plain["gltf"]["triangles"].clone();
+    assert_eq!(triangles, 24 * 24 * 2);
+
+    // The longest side comes down to the cap, the aspect kept.
+    let (capped_path, capped) = export(&mut engine, "capped.glb", json!({"max_texture_edge": 16}));
+    assert_eq!(capped["gltf"]["max_texture_edge"], 16);
+    assert_eq!(
+        capped["bytes"],
+        std::fs::metadata(&capped_path).unwrap().len()
+    );
+    let read = gltf::read(&std::fs::read(&capped_path).unwrap(), &|_| {
+        Err("no files".into())
+    })
+    .unwrap();
+    let image = ::image::load_from_memory(&read.textures[0].bytes).unwrap();
+    assert_eq!((image.width(), image.height()), (16, 8));
+    assert_eq!(read.triangle_count(), 24 * 24 * 2);
+    // A cap the textures already meet leaves the file as it was.
+    let (same_path, _) = export(&mut engine, "same.glb", json!({"max_texture_edge": 64}));
+    assert_eq!(
+        std::fs::read(&same_path).unwrap(),
+        std::fs::read(&plain_path).unwrap()
+    );
+
+    let uses = |json: &Value, key: &str, name: &str| {
+        json[key]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|entry| entry == name))
+    };
+    // meshopt: the same accessors, their views compressed, with a fallback buffer.
+    let (meshopt_path, meshopt) =
+        export(&mut engine, "m.glb", json!({"gltf_compression": "meshopt"}));
+    let container = gltf::container(&std::fs::read(&meshopt_path).unwrap()).unwrap();
+    for key in ["extensionsUsed", "extensionsRequired"] {
+        assert!(
+            uses(&container.json, key, "EXT_meshopt_compression"),
+            "{key}"
+        );
+    }
+    assert_eq!(meshopt["gltf"]["triangles"], triangles);
+    assert!(
+        meshopt["bytes"].as_u64() < plain["bytes"].as_u64(),
+        "{meshopt} vs {plain}"
+    );
+    assert_eq!(
+        container.json["buffers"][0]["byteLength"].as_u64().unwrap() as usize,
+        container.bin.as_ref().unwrap().len()
+    );
+    // Draco, as separate files, and with the textures capped as well.
+    let (draco_path, draco) = export(
+        &mut engine,
+        "d.gltf",
+        json!({"gltf_compression": "draco", "max_texture_edge": 16}),
+    );
+    let document: Value = serde_json::from_slice(&std::fs::read(&draco_path).unwrap()).unwrap();
+    for key in ["extensionsUsed", "extensionsRequired"] {
+        assert!(uses(&document, key, "KHR_draco_mesh_compression"), "{key}");
+    }
+    assert!(
+        document["meshes"][0]["primitives"][0]["extensions"]["KHR_draco_mesh_compression"]
+            .is_object()
+    );
+    assert_eq!(draco["gltf"]["triangles"], triangles);
+    assert_eq!(draco["gltf"]["max_texture_edge"], 16);
+    let sidecar = std::fs::metadata(dir.path().join("d.bin")).unwrap().len();
+    assert_eq!(
+        document["buffers"][0]["byteLength"].as_u64().unwrap(),
+        sidecar
+    );
+    assert!(sidecar < plain["bytes"].as_u64().unwrap());
 }

@@ -5,6 +5,8 @@ mod material;
 mod optics;
 mod stats;
 
+pub use material::{MaterialNote, MaterialNotes};
+
 use anyhow::{Context, Result, ensure};
 use ba_scene_graph::{Entity, Id, Mesh, NULL, Scene};
 use glam::{DMat3, DVec3, Vec3};
@@ -27,6 +29,7 @@ struct Document {
     images: Vec<Value>,
     image_ids: BTreeMap<ba_scene_graph::H, usize>,
     assets: Option<BTreeMap<ba_scene_graph::H, Id>>,
+    notes: MaterialNotes,
 }
 
 fn exportable(entity: &Entity) -> bool {
@@ -279,12 +282,22 @@ impl Document {
 /// Atomically publish the current evaluated frame. A failed export never
 /// truncates an existing destination. No authoring document is required.
 pub fn write(scene: &Scene, path: &Path) -> Result<()> {
-    publish(scene, path, true, None).map(drop)
+    publish(scene, path, true, None, MaterialNotes::new()).map(drop)
 }
 
 /// Export with geometric QA for the native export.glb command.
 pub fn export(scene: &Scene, path: &Path, overwrite: bool) -> Result<Value> {
-    publish(scene, path, overwrite, Some(stats::Stats::default()))
+    export_noted(scene, path, overwrite, MaterialNotes::new())
+}
+
+/// [`export`], with what the authored document adds to the frame's materials.
+pub fn export_noted(
+    scene: &Scene,
+    path: &Path,
+    overwrite: bool,
+    notes: MaterialNotes,
+) -> Result<Value> {
+    publish(scene, path, overwrite, Some(stats::Stats::default()), notes)
 }
 
 fn publish(
@@ -292,6 +305,7 @@ fn publish(
     path: &Path,
     overwrite: bool,
     stats: Option<stats::Stats>,
+    notes: MaterialNotes,
 ) -> Result<Value> {
     let dir = path
         .parent()
@@ -309,6 +323,7 @@ fn publish(
         images: vec![],
         image_ids: BTreeMap::new(),
         assets: None,
+        notes,
     };
     let mut root = json!({"asset":{"version":"2.0","generator":"ba-core"},"scene":0,"scenes":[{}]});
     let mut meshes = Vec::new();

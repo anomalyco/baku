@@ -1,20 +1,28 @@
 //! "asset.export" and "export.glb": the scene written for another tool.
 //!
-//! GLB and .gltf come from the evaluated frame through `ba_core::glb`; OBJ, STL
-//! and FBX from the polygon model. USD and Alembic have no native writer and
-//! are refused by name, as is anything else this writer would silently drop.
+//! GLB and .gltf come from the evaluated frame through `ba_core::glb`, with
+//! the document's material names and PBR images, then have their textures
+//! resized and their geometry compressed as asked; OBJ, STL and FBX come from
+//! the polygon model. USD and Alembic have no native writer and are refused
+//! by name, as is anything else this writer would silently drop.
 use super::{
-    NativeContext, elapsed_ms, failed, fbx,
+    NativeContext, draco, elapsed_ms, failed, fbx,
     files::{Output, Payload, same_file, stage_beside},
-    flag, gltf, invalid, names, obj, required_text,
+    flag, gltf, invalid, meshopt,
+    model::Model,
+    names, obj, required_text,
     scene::{self, Selection},
     stl, text,
 };
-use ba_core::dom::{Kind, NativeEngine};
+use ba_core::{
+    dom::{Kind, NativeEngine, media::decode_image_pixels},
+    glb::{MaterialNote, MaterialNotes},
+};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 const EXTENSIONS: &str = ".glb, .gltf, .usd, .usda, .usdc, .usdz, .abc, .obj, .stl, .fbx";
@@ -243,12 +251,65 @@ fn frame(params: &Value, key: &str) -> Result<Option<i64>, CommandError> {
     }
 }
 
+/// An image as a glTF file may embed it: PNG and JPEG as they are, anything
+/// else decoded and written as PNG.
+fn embeddable(bytes: &[u8]) -> Option<Arc<[u8]>> {
+    match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg) => Some(bytes.into()),
+        _ => decode_image_pixels(bytes)
+            .and_then(|pixels| pixels.encoded("PNG"))
+            .ok()
+            .map(Into::into),
+    }
+}
+
+/// Each material's name and the images of its metallic-roughness, normal and
+/// emission inputs, by its id in the evaluated frame.
+fn material_notes(engine: &NativeEngine, warnings: &mut Vec<String>) -> MaterialNotes {
+    let mut notes = MaterialNotes::new();
+    for handle in engine.items(Kind::Material) {
+        let Ok(Some(id)) = engine.material_frame_id(handle) else {
+            continue;
+        };
+        let mut model = Model::default();
+        let Ok(material) = scene::read_material(engine, handle, &mut model) else {
+            continue;
+        };
+        let mut image = |index: Option<usize>, what: &str| {
+            let texture = &model.textures[index?];
+            let bytes = embeddable(&texture.bytes);
+            if bytes.is_none() {
+                warnings.push(format!(
+                    "material '{}': the {what} image '{}' cannot be read and is not exported",
+                    material.name, texture.name
+                ));
+            }
+            bytes
+        };
+        notes.insert(
+            id,
+            MaterialNote {
+                metallic_roughness: image(
+                    material.metallic_roughness_texture,
+                    "metallic-roughness",
+                ),
+                normal: image(material.normal_texture, "normal")
+                    .map(|bytes| (bytes, material.normal_scale)),
+                emissive: image(material.emissive_texture, "emission"),
+                name: material.name.clone(),
+            },
+        );
+    }
+    notes
+}
+
 /// Write the evaluated frame as a GLB beside `destination`; returns the staged
 /// file, `ba_core::glb`'s measurements and the names of the entities written.
 fn stage_glb(
     engine: &NativeEngine,
     wanted: Option<&HashSet<String>>,
     destination: &Path,
+    warnings: &mut Vec<String>,
 ) -> Result<(tempfile::TempPath, Value, Vec<String>), CommandError> {
     let error = |e: anyhow::Error| failed(format!("glTF export failed: {e:#}"));
     let snapshot = engine.snapshot();
@@ -288,7 +349,8 @@ fn stage_glb(
         }
     }
     let staged = stage_beside(destination)?;
-    let report = ba_core::glb::export(&scene, &staged, true).map_err(error)?;
+    let notes = material_notes(engine, warnings);
+    let report = ba_core::glb::export_noted(&scene, &staged, true, notes).map_err(error)?;
     Ok((staged, report, written))
 }
 
@@ -454,12 +516,6 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             "Omit export_animations and frame_start/frame_end to export the current frame.",
         ));
     }
-    if compression != "none" {
-        return Err(unsupported(
-            format!("The native glTF writer has no {compression} encoder"),
-            "Omit gltf_compression, or pass none.",
-        ));
-    }
     let mut warnings = Vec::new();
     if !qa && animations.is_none() && !ctx.engine.items(Kind::Action).is_empty() {
         warnings.push(
@@ -496,7 +552,8 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                 ));
             }
         }
-        let (staged, report, written) = stage_glb(ctx.engine, wanted.as_ref(), &path)?;
+        let (staged, report, written) =
+            stage_glb(ctx.engine, wanted.as_ref(), &path, &mut warnings)?;
         objects = written;
         if qa {
             if report["triangles"].as_u64() == Some(0) {
@@ -513,17 +570,47 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             }])?;
             return Ok(report);
         }
-        let glb = std::fs::read(&staged)
+        let mut glb = std::fs::read(&staged)
             .map_err(|e| failed(format!("Could not read back the exported glTF: {e}")))?;
         let read_back = |e: String| failed(format!("Could not read back the exported glTF: {e}"));
-        let container = gltf::container(&glb).map_err(read_back)?;
-        let bin = container.bin.as_deref().unwrap_or_default();
+        let mut container = gltf::container(&glb).map_err(read_back)?;
+        let mut bin = container.bin.take().unwrap_or_default();
+        // Textures are resized before the geometry is compressed: a
+        // compressed file's views cannot be moved.
+        let mut rewritten = false;
+        if let Some(edge) = policy.max_texture_edge {
+            let resized =
+                gltf::cap_textures(&mut container.json, &mut bin, edge as u32).map_err(|e| {
+                    failed(format!("max_texture_edge: {e}"))
+                        .with_hint("Nothing was written. Omit max_texture_edge for this file.")
+                })?;
+            rewritten |= resized > 0;
+        }
+        if compression != "none" && !bin.is_empty() {
+            match compression {
+                "draco" => draco::compress(&mut container.json, &mut bin, &json!({})),
+                _ => meshopt::compress(&mut container.json, &mut bin),
+            }
+            .map_err(|e| failed(format!("glTF {compression} compression failed: {e}")))?;
+            bin.resize(bin.len().next_multiple_of(4), 0);
+            container.json["buffers"][0]["byteLength"] = json!(bin.len());
+            rewritten = true;
+        }
+        if rewritten {
+            glb = gltf::pack(&container.json, &bin).map_err(read_back)?;
+        }
+        let bin = bin.as_slice();
         let (file_bytes, total) = if format == Format::Glb {
-            outputs.push(Output {
-                path: path.clone(),
-                data: Payload::Staged(staged),
+            let len = glb.len() as u64;
+            outputs.push(if rewritten {
+                Output::bytes(path.clone(), glb)
+            } else {
+                Output {
+                    path: path.clone(),
+                    data: Payload::Staged(staged),
+                }
             });
-            (glb.len() as u64, glb.len() as u64)
+            (len, len)
         } else {
             let (bin_path, bin_name) = sidecar(ctx, &path, "bin")?;
             let (gltf_text, bin) = gltf::split(&glb, &bin_name).map_err(read_back)?;
@@ -535,19 +622,6 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             (sizes.0, sizes.0 + sizes.1)
         };
         let receipt = gltf::measure(&container.json, bin, total).map_err(read_back)?;
-        if let Some(edge) = policy.max_texture_edge
-            && receipt["max_texture_edge"]
-                .as_u64()
-                .is_some_and(|actual| actual > edge)
-        {
-            return Err(unsupported(
-                format!(
-                    "max_texture_edge {edge}: the scene has a {} px texture and the native glTF writer does not resize textures",
-                    receipt["max_texture_edge"]
-                ),
-                "Nothing was written. Resize the image, or omit max_texture_edge.",
-            ));
-        }
         if let Some(budget) = &policy.budget {
             let over = violations(&receipt, budget);
             if !over.is_empty() {

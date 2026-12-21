@@ -184,7 +184,11 @@ fn texture_of(engine: &NativeEngine, image: Handle, model: &mut Model) -> Option
     Some(model.textures.len() - 1)
 }
 
-fn read_material(engine: &NativeEngine, handle: Handle, model: &mut Model) -> DomResult<Material> {
+pub(super) fn read_material(
+    engine: &NativeEngine,
+    handle: Handle,
+    model: &mut Model,
+) -> DomResult<Material> {
     let value = engine.value(handle)?;
     let mut material = Material::named(value.id_name());
     material.base_color = [
