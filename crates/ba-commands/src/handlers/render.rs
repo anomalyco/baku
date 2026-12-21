@@ -972,9 +972,10 @@ impl CpuCompositor {
 }
 
 struct DeviceOverride {
-    previous: String,
+    previous: Option<String>,
     previous_reason: Option<String>,
     scene_checkpoint: Option<Checkpoint>,
+    active: bool,
 }
 impl DeviceOverride {
     fn apply(
@@ -1003,7 +1004,7 @@ impl DeviceOverride {
         if effective != "CYCLES" && effective != "BLENDER_EEVEE" {
             return Err(invalid(
                 format!(
-                    "device {requested} applies to Cycles renders, but this call renders with {}                      ({engine_source})",
+                    "device {requested} applies to Cycles renders, but this call renders with {} ({engine_source})",
                     if effective.is_empty() {
                         "another engine"
                     } else {
@@ -1013,12 +1014,16 @@ impl DeviceOverride {
                 "Drop device (or pass AUTO), or render with Cycles.",
             ));
         }
-        let previous = Self::current_device(ctx);
-        let previous_reason = cycles_device_reason();
-        let mut scene_checkpoint = None;
+        let mut guard = Self {
+            previous: last_cycles_device(),
+            previous_reason: cycles_device_reason(),
+            scene_checkpoint: None,
+            active: false,
+        };
         if requested == "CPU" {
             activate_cycles_device(ctx.engine, "CPU")
                 .map_err(|e| err_hint(e, "Could not pin Cycles to the CPU for this render."))?;
+            guard.active = true;
             super::gpu::skip_slot();
         } else {
             if !ctx.engine.gpu_enabled() {
@@ -1029,35 +1034,39 @@ impl DeviceOverride {
                 .with_hint(GPU_OPT_IN_HINT));
             }
             activate_cycles_gpu_device(ctx.engine)?;
+            guard.active = true;
             if rna_str(ctx.engine, "scene.cycles.device").as_deref() != Some("GPU") {
-                scene_checkpoint = Some(ctx.engine.checkpoint());
+                guard.scene_checkpoint = Some(ctx.engine.checkpoint());
                 ctx.engine
                     .rna_set_str("scene.cycles.device", "GPU")
                     .map_err(|e| err_hint(e, "Could not have this render use the GPU."))?;
             }
         }
-        Ok(Some(Self {
-            previous,
-            previous_reason,
-            scene_checkpoint,
-        }))
+        Ok(Some(guard))
     }
 
-    fn current_device(ctx: &CommandContext<'_>) -> String {
-        if let Some(device) = last_cycles_device() {
-            return device;
+    fn restore_global(&mut self) {
+        if !self.active {
+            return;
         }
-        match cycles_device_state(ctx.engine).compute_type {
-            compute_type if compute_type != "NONE" => compute_type,
-            _ => ctx.config.cycles_device.to_uppercase(),
+        self.active = false;
+        match self.previous.take() {
+            Some(device) => record_cycles_device(&device, self.previous_reason.take()),
+            None => clear_last_cycles_device(),
         }
     }
 
     fn restore(mut self, eng: &mut NativeEngine) {
-        record_cycles_device(&self.previous, self.previous_reason.take());
+        self.restore_global();
         if let Some(cp) = self.scene_checkpoint.take() {
             let _ = eng.restore(&cp);
         }
+    }
+}
+
+impl Drop for DeviceOverride {
+    fn drop(&mut self) {
+        self.restore_global();
     }
 }
 
@@ -6955,6 +6964,48 @@ mod tests {
             json!({"enabled": true}),
         ] {
             assert_eq!(active_renderer_gpu(&state), None, "{state}");
+        }
+    }
+
+    #[test]
+    fn device_override_drop_restores_last_cycles_device_without_restore_call() {
+        let mut eng = NativeEngine::init_default(true).unwrap();
+        let mut state = crate::SessionState::new("dev-override-drop");
+        let mut cfg = ba_protocol::BaConfig::default();
+        let specs = ba_spec::SpecRegistry::load_all();
+        let mut ctx = CommandContext {
+            engine: &mut eng,
+            state: &mut state,
+            config: &mut cfg,
+            registry: &specs,
+            registered_commands: &[],
+        };
+        let saved = (last_cycles_device(), cycles_device_reason());
+        // Case 1: previously set GPU device is restored on drop.
+        let gpu_name = if cfg!(target_os = "macos") { "METAL" } else { "OPTIX" };
+        record_cycles_device(gpu_name, Some("prior".into()));
+        {
+            let _guard = DeviceOverride::apply(&mut ctx, &json!({"device": "CPU"}), Some("CYCLES"), "test")
+                .unwrap()
+                .unwrap();
+            assert_eq!(last_cycles_device().as_deref(), Some("CPU"));
+        }
+        assert_eq!(last_cycles_device().as_deref(), Some(gpu_name));
+        assert_eq!(cycles_device_reason().as_deref(), Some("prior"));
+
+        // Case 2: previously unset state clears back to None on drop.
+        clear_last_cycles_device();
+        {
+            let _guard = DeviceOverride::apply(&mut ctx, &json!({"device": "CPU"}), Some("CYCLES"), "test")
+                .unwrap()
+                .unwrap();
+            assert_eq!(last_cycles_device().as_deref(), Some("CPU"));
+        }
+        assert_eq!(last_cycles_device(), None);
+
+        match saved.0 {
+            Some(d) => record_cycles_device(&d, saved.1),
+            None => clear_last_cycles_device(),
         }
     }
 
