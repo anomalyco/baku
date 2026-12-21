@@ -187,7 +187,7 @@ fn seekable(input: &[u8], limit: usize) -> Option<Result<Vec<u8>>> {
     {
         return None;
     }
-    let workers = std::thread::available_parallelism().ok()?.get().min(8);
+    let workers = std::thread::available_parallelism().ok()?.get();
     if workers < 2 {
         return None;
     }

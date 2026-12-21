@@ -473,13 +473,6 @@ impl Blend<'_> {
                 complete = false;
             }
         }
-        // A single-value attribute can describe a very large array; bound
-        // the expanded bytes as mesh extraction does.
-        let mut budget = self
-            .as_bytes()
-            .len()
-            .saturating_mul(8)
-            .clamp(16 << 20, 512 << 20);
         let mut out = Vec::new();
         for attr in attrs {
             if matches!(
@@ -499,15 +492,6 @@ impl Blend<'_> {
                     continue;
                 }
             };
-            let size = match attr.data_type {
-                0 => 1,
-                3 | 5 => 4,
-                7 => 12,
-                _ => 0,
-            };
-            budget = budget
-                .checked_sub(count.saturating_mul(size))
-                .ok_or(Error::Invalid("mesh expansion limit"))?;
             let values = match attr.data_type {
                 0 => AttributeValues::Bool(decode_attr(&attr, Some(count), |b| Ok(b[0] != 0))?),
                 3 => {
@@ -662,12 +646,7 @@ impl Blend<'_> {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
-        let faces_n = field_count(
-            id,
-            "faces_num",
-            "totpoly",
-            self.as_bytes().len().min(64 << 20),
-        )?;
+        let faces_n = field_count(id, "faces_num", "totpoly")?;
         let (_, order) = extract_face_offsets(
             self,
             id,
@@ -924,13 +903,12 @@ struct RawLayer<'a> {
 fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     let header = blend.header();
     let endian = header.endian;
-    let max_elements = blend.as_bytes().len().min(64 << 20);
     let old = id.old();
     let name = id.id_name().to_string();
-    let verts_n = field_count(id, "verts_num", "totvert", max_elements)?;
-    let edges_n = field_count(id, "edges_num", "totedge", max_elements)?;
-    let faces_n = field_count(id, "faces_num", "totpoly", max_elements)?;
-    let corners_n = field_count(id, "corners_num", "totloop", max_elements)?;
+    let verts_n = field_count(id, "verts_num", "totvert")?;
+    let edges_n = field_count(id, "edges_num", "totedge")?;
+    let faces_n = field_count(id, "faces_num", "totpoly")?;
+    let corners_n = field_count(id, "corners_num", "totloop")?;
 
     let attrs = read_storage_attrs(blend, id)?;
     let vlayers = read_layers(blend, id, &["vert_data", "vdata"])?;
@@ -938,45 +916,6 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     let flayers = read_layers(blend, id, &["face_data", "pdata"])?;
     let clayers = read_layers(blend, id, &["corner_data", "ldata"])?;
 
-    // A single-value layer can represent a very large logical array.
-    // Bound aggregate expanded storage before decoding any such layers.
-    let counts = [verts_n, edges_n, faces_n, corners_n].map(|n| n.unwrap_or(0));
-    let mut budget = blend
-        .as_bytes()
-        .len()
-        .saturating_mul(8)
-        .clamp(16 << 20, 512 << 20);
-    let mut charge = |count: usize, stride: usize| -> Result<()> {
-        budget = budget
-            .checked_sub(count.saturating_mul(stride))
-            .ok_or(Error::Invalid("mesh expansion limit"))?;
-        Ok(())
-    };
-    for ((layers, n), stride) in [&vlayers, &elayers, &flayers, &clayers]
-        .into_iter()
-        .zip(counts)
-        .zip([48, 10, 10, 8])
-    {
-        charge(n, stride)?;
-        for l in layers {
-            match l.layer_type {
-                CD_PROP_COLOR | CD_PROP_BYTE_COLOR => charge(n, 16)?,
-                CD_PROP_FLOAT2 | CD_MLOOPUV => charge(n, 8)?,
-                _ => {}
-            }
-        }
-    }
-    for attr in &attrs {
-        let n = counts
-            .get(attr.domain as usize)
-            .copied()
-            .unwrap_or(attr.count);
-        match attr.data_type {
-            DT_COLOR_BYTE | DT_COLOR_FLOAT => charge(n, 16)?,
-            DT_FLOAT2 => charge(n, 8)?,
-            _ => {}
-        }
-    }
     let positions = extract_positions(blend, id, &attrs, &vlayers, verts_n, endian)?;
     let edges = extract_edges(blend, id, &attrs, &elayers, edges_n, endian)?;
     let corners_expected = corners_n;
@@ -1940,7 +1879,6 @@ fn extract_weights(
     if bytes.len() < need {
         return Err(Error::Invalid("truncated vertex weights"));
     }
-    let mut remaining = blend.as_bytes().len() / 8;
     let mut weights = vec_capacity(vertex_count)?;
     for vertex in 0..vertex_count {
         let base = vertex
@@ -1953,9 +1891,6 @@ fn extract_weights(
         }
         let totweight = usize::try_from(totweight_i)
             .map_err(|_| Error::Invalid("vertex weight count too large"))?;
-        remaining = remaining
-            .checked_sub(totweight)
-            .ok_or(Error::Invalid("vertex weight count too large"))?;
         if totweight == 0 {
             weights.push(Vec::new());
             continue;
@@ -2205,17 +2140,8 @@ fn push_color(list: &mut Vec<ColorAttribute>, value: ColorAttribute) {
     list.push(value);
 }
 
-fn field_count(
-    mesh: Value<'_>,
-    new_name: &str,
-    old_name: &str,
-    max_elements: usize,
-) -> Result<Option<usize>> {
-    let count = optional_count(mesh, new_name, old_name)?;
-    if count.is_some_and(|n| n > max_elements) {
-        return Err(Error::Invalid("mesh too large"));
-    }
-    Ok(count)
+fn field_count(mesh: Value<'_>, new_name: &str, old_name: &str) -> Result<Option<usize>> {
+    optional_count(mesh, new_name, old_name)
 }
 
 fn optional_count(mesh: Value<'_>, new_name: &str, old_name: &str) -> Result<Option<usize>> {
@@ -2269,9 +2195,6 @@ fn read_storage_attrs<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Vec<R
         .ok_or(Error::Invalid("missing mesh attributes"))?;
     if count > block.count {
         return Err(Error::Invalid("bad attribute count"));
-    }
-    if count > 65536 {
-        return Err(Error::Invalid("too many mesh attributes"));
     }
     let mut attrs = vec_capacity(count)?;
     let header = blend.header();
@@ -2375,9 +2298,6 @@ fn read_layers<'a>(
     }
     let count = usize::try_from(count_i)
         .map_err(|_| Error::Invalid("custom data layer count too large"))?;
-    if count > 65536 {
-        return Err(Error::Invalid("too many mesh layers"));
-    }
     let ptr = custom.ptr("layers");
     if ptr == 0 {
         return Err(Error::Invalid("missing custom data layers"));

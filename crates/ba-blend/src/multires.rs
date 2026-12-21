@@ -167,11 +167,7 @@ impl Blend<'_> {
                 return Ok(None);
             };
         let corners = mesh.corner_verts.len();
-        if corners > 2_000_000 {
-            return Err(Error::Invalid("multires corner limit"));
-        }
         let entries = if per_face { mesh.face_count() } else { corners };
-        let mut remaining = 8_000_000usize;
         let mut grids = Vec::with_capacity(corners);
         let mut grid_size = 0;
         let endian = self.header().endian;
@@ -197,9 +193,6 @@ impl Blend<'_> {
                 grids.extend(std::iter::repeat_n(None, copies));
                 continue;
             }
-            remaining = remaining
-                .checked_sub(count)
-                .ok_or(Error::Invalid("multires sample limit"))?;
             if !count.is_multiple_of(copies) {
                 return Err(Error::Invalid("multires grid count mismatch"));
             }
@@ -208,9 +201,12 @@ impl Blend<'_> {
                 return Err(Error::Invalid("inconsistent multires grid sizes"));
             }
             grid_size = side;
+            let bytes = count
+                .checked_mul(12)
+                .ok_or(Error::Invalid("mesh too large"))?;
             let data = record
                 .data("disps")
-                .and_then(|v| v.get(..count * 12))
+                .and_then(|v| v.get(..bytes))
                 .ok_or(Error::Invalid("truncated multires displacement grid"))?;
             for chunk in data.chunks_exact(12 * side * side) {
                 let mut grid = Vec::with_capacity(side * side);

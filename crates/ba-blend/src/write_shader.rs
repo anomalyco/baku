@@ -245,7 +245,7 @@ const NODES: [NodeSpec<'static>; 5] = [
 ];
 
 fn validate(shader: &Shader) -> Result<()> {
-    if shader.name.is_empty() || shader.name.len() > 255 || shader.name.as_bytes().contains(&0) {
+    if shader.name.is_empty() || shader.name.as_bytes().contains(&0) {
         return Err(Error::Invalid("invalid shader name"));
     }
     let values = [

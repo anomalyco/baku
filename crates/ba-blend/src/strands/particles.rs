@@ -20,7 +20,7 @@ fn points(pa: Value<'_>, mesh: &Mesh) -> Option<Vec<[f32; 3]>> {
         origin = add(origin, mul(co(i)?, w));
     }
     let count = usize::try_from(pa.int("totkey")).ok()?;
-    if !(2..=4096).contains(&count) {
+    if count < 2 {
         return None;
     }
     let mut path = Vec::with_capacity(count);
@@ -76,7 +76,7 @@ pub fn particle_paths(modifier: Value<'_>, mesh: &Mesh, budget: &mut usize) -> O
         1. / (1. - shape)
     };
     let count = usize::try_from(system.int("totpart")).ok()?;
-    if count == 0 || count > 100_000 || count > *budget {
+    if count == 0 || count > *budget {
         return None;
     }
     let mut builder = Builder::new();
@@ -90,7 +90,10 @@ pub fn particle_paths(modifier: Value<'_>, mesh: &Mesh, budget: &mut usize) -> O
             continue;
         }
         let path = points(pa, mesh)?;
-        *budget = budget.checked_sub((path.len() - 1) * super::TUBE_SIDES * 6)?;
+        let cost = (path.len() - 1)
+            .checked_mul(super::TUBE_SIDES)?
+            .checked_mul(6)?;
+        *budget = budget.checked_sub(cost)?;
         let mut radii = vec![0.; path.len()];
         for (i, pair) in path.windows(2).enumerate() {
             let delta = sub(pair[1], pair[0]);

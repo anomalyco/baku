@@ -136,7 +136,7 @@ pub fn inspect(file: &Blend<'_>, assets_only: bool) -> Vec<Entry> {
             entry.catalog_simple_name = simple;
             let mut ptr = meta.ptr("tags.first");
             let mut seen = HashSet::new();
-            while ptr != 0 && seen.insert(ptr) && entry.tags.len() < 4096 {
+            while ptr != 0 && seen.insert(ptr) {
                 let Some(tag) = meta.get(ptr).filter(|value| value.ty() == "AssetTag") else {
                     break;
                 };
@@ -314,7 +314,6 @@ pub fn merge_with(
         read: &mut read,
         visiting: HashSet::new(),
         imported: HashMap::new(),
-        remaining: 512 << 20,
     };
     let roots = context.import(&mut out, source, source_path, stored_path, roots, mode)?;
     Ok(Merge {
@@ -327,7 +326,6 @@ struct Context<'a> {
     read: &'a mut dyn FnMut(&str) -> Result<Vec<u8>>,
     visiting: HashSet<String>,
     imported: HashMap<(String, String), u64>,
-    remaining: usize,
 }
 impl Context<'_> {
     fn import(
@@ -343,10 +341,8 @@ impl Context<'_> {
         if roots.is_empty() {
             return Ok(Vec::new());
         }
-        if self.visiting.len() >= 16 || !self.visiting.insert(source_path.to_owned()) {
-            return Err(Error::Invalid(
-                "cyclic or excessively deep library references",
-            ));
+        if !self.visiting.insert(source_path.to_owned()) {
+            return Err(Error::Invalid("cyclic library references"));
         }
         if source.header().pointer_size != target.header().pointer_size
             || source.header().endian != target.header().endian
@@ -390,11 +386,7 @@ impl Context<'_> {
                 continue;
             }
             let bytes = (self.read)(&resolved)?;
-            let nested = Blend::parse_with_limit(&bytes, self.remaining)?;
-            self.remaining = self
-                .remaining
-                .checked_sub(nested.as_bytes().len())
-                .ok_or(Error::Invalid("library dependency budget exhausted"))?;
+            let nested = Blend::parse(&bytes)?;
             let targets = missing
                 .iter()
                 .map(|(_, name)| {
@@ -618,49 +610,59 @@ struct Pointer {
     clear: bool,
 }
 
-fn pointers(
-    dna: &Dna,
-    sdna: usize,
-    base: usize,
-    depth: usize,
-    output: &mut Vec<Pointer>,
-) -> Result<()> {
-    if depth > 64 {
-        return Err(Error::Invalid("SDNA nesting too deep"));
+fn pointers(dna: &Dna, sdna: usize, base: usize, output: &mut Vec<Pointer>) -> Result<()> {
+    enum Step {
+        Enter(usize, usize),
+        Exit(usize),
+        Emit(Pointer),
     }
-    let st = dna
-        .structure(sdna)
-        .ok_or(Error::Invalid("bad SDNA index"))?;
-    for field in &st.fields {
-        let ty = dna.type_name(field.ty);
-        let member = dna.field_name(field);
-        if field.pointer {
-            let clear = st.name == "ID"
-                && matches!(
-                    bare_ident(member),
-                    "lib" | "next" | "prev" | "newid" | "orig_id" | "override_library"
-                );
-            let array = member.starts_with("**");
-            let global = ty == "ID"
-                || dna
-                    .find(ty)
-                    .and_then(|i| dna.field(i, "id"))
-                    .is_some_and(|f| !f.pointer && dna.type_name(f.ty) == "ID");
-            for i in 0..field.count {
-                output.push(Pointer {
-                    offset: base + field.offset + i * dna.pointer_size(),
-                    array,
-                    global,
-                    clear,
-                });
+    let mut stack = vec![Step::Enter(sdna, base)];
+    let mut active = HashSet::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Exit(id) => {
+                active.remove(&id);
             }
-        } else if let Some(sub) = dna.find(ty) {
-            let width = dna.type_size(field.ty);
-            if width == 0 {
-                continue;
-            }
-            for i in 0..field.count {
-                pointers(dna, sub, base + field.offset + i * width, depth + 1, output)?;
+            Step::Emit(pointer) => output.push(pointer),
+            Step::Enter(id, base) => {
+                if !active.insert(id) {
+                    return Err(Error::Invalid("SDNA nesting cycle"));
+                }
+                stack.push(Step::Exit(id));
+                let st = dna.structure(id).ok_or(Error::Invalid("bad SDNA index"))?;
+                for field in st.fields.iter().rev() {
+                    let ty = dna.type_name(field.ty);
+                    let member = dna.field_name(field);
+                    if field.pointer {
+                        let clear = st.name == "ID"
+                            && matches!(
+                                bare_ident(member),
+                                "lib" | "next" | "prev" | "newid" | "orig_id" | "override_library"
+                            );
+                        let array = member.starts_with("**");
+                        let global = ty == "ID"
+                            || dna
+                                .find(ty)
+                                .and_then(|i| dna.field(i, "id"))
+                                .is_some_and(|f| !f.pointer && dna.type_name(f.ty) == "ID");
+                        for i in (0..field.count).rev() {
+                            stack.push(Step::Emit(Pointer {
+                                offset: base + field.offset + i * dna.pointer_size(),
+                                array,
+                                global,
+                                clear,
+                            }));
+                        }
+                    } else if let Some(sub) = dna.find(ty) {
+                        let width = dna.type_size(field.ty);
+                        if width == 0 {
+                            continue;
+                        }
+                        for i in (0..field.count).rev() {
+                            stack.push(Step::Enter(sub, base + field.offset + i * width));
+                        }
+                    }
+                }
             }
         }
     }
@@ -765,7 +767,7 @@ impl<'a> Plan<'a> {
                     self.layouts.entry(block.sdna)
                 {
                     let mut layout = Vec::new();
-                    pointers(file.dna(), block.sdna, 0, 0, &mut layout)?;
+                    pointers(file.dna(), block.sdna, 0, &mut layout)?;
                     entry.insert(layout);
                 }
                 let width = block.len / block.count;

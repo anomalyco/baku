@@ -70,11 +70,7 @@ pub fn triangles(
     if area == [0.; 3] && (1..count - 1).all(|i| cross(origin, p(i), p(i + 1)) == [0.; 3]) {
         return Ok(());
     }
-    if count > 8192 {
-        return Err(Error::Invalid("non-convex polygon exceeds clipping budget"));
-    }
     let mut ring: Vec<_> = (0..count).filter(|&i| p(i) != p((i + 1) % count)).collect();
-    let mut budget = 32_000_000usize;
     let mut cursor = 0;
     while ring.len() > 3 {
         let n = ring.len();
@@ -90,9 +86,6 @@ pub fn triangles(
                 }
                 continue;
             }
-            budget = budget
-                .checked_sub(n)
-                .ok_or(Error::Invalid("polygon clipping budget exhausted"))?;
             let occupied = ring.iter().any(|&q| {
                 q != a
                     && q != b

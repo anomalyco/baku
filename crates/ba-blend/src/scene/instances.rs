@@ -48,8 +48,8 @@ impl Default for InstanceLimits {
     fn default() -> Self {
         Self {
             max_depth: 8,
-            max_instances: 1_000_000,
-            max_work: 4_000_000,
+            max_instances: usize::MAX,
+            max_work: usize::MAX,
         }
     }
 }
@@ -214,76 +214,94 @@ impl<'a, 'r> CollectionReader<'a, 'r> {
         hidden_viewport: bool,
         hidden_select: bool,
     ) -> Result<()> {
-        let key = (file, old);
-        if self.path.len() >= 64 {
-            return Err(Error::Invalid("collection nesting limit"));
+        enum Task {
+            Enter(usize, u64, bool, bool, bool),
+            Exit((usize, u64)),
         }
-        if old == 0 || !self.path.insert(key) {
-            return Ok(());
-        }
-        let files = self.files;
-        let Some(collection) = files
-            .blend(file)
-            .and_then(|blend| blend.get(old))
-            .filter(|v| matches!(v.ty(), "Collection" | "Group"))
-        else {
-            self.path.remove(&key);
-            return Ok(());
-        };
-        let flag = collection.int("flag");
-        let hidden_render = hidden_render || (flag & COLLECTION_HIDE_RENDER != 0);
-        let hidden_viewport = hidden_viewport || (flag & COLLECTION_HIDE_VIEWPORT != 0);
-        let hidden_select = hidden_select || (flag & COLLECTION_HIDE_SELECT != 0);
+        let mut tasks = vec![Task::Enter(
+            file,
+            old,
+            hidden_render,
+            hidden_viewport,
+            hidden_select,
+        )];
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Exit(key) => {
+                    self.path.remove(&key);
+                }
+                Task::Enter(file, old, hidden_render, hidden_viewport, hidden_select) => {
+                    let key = (file, old);
+                    if old == 0 || self.path.contains(&key) {
+                        continue;
+                    }
+                    self.path.insert(key);
+                    let files = self.files;
+                    let Some(collection) = files
+                        .blend(file)
+                        .and_then(|blend| blend.get(old))
+                        .filter(|v| matches!(v.ty(), "Collection" | "Group"))
+                    else {
+                        self.path.remove(&key);
+                        continue;
+                    };
+                    let flag = collection.int("flag");
+                    let hidden_render = hidden_render || (flag & COLLECTION_HIDE_RENDER != 0);
+                    let hidden_viewport = hidden_viewport || (flag & COLLECTION_HIDE_VIEWPORT != 0);
+                    let hidden_select = hidden_select || (flag & COLLECTION_HIDE_SELECT != 0);
 
-        for link in collection.list("gobject") {
-            self.tick()?;
-            if !matches!(link.ty(), "CollectionObject" | "GroupObject") {
-                continue;
-            }
-            let object = link.ptr("ob");
-            if object == 0 {
-                continue;
-            }
-            let Some(resolved) = files.resolve(file, object) else {
-                continue;
-            };
-            if let Some(&index) = self.index.get(&resolved) {
-                self.order[index].merge(hidden_render, hidden_viewport, hidden_select);
-            } else {
-                self.index.insert(resolved, self.order.len());
-                self.order.push(Member {
-                    file: resolved.0,
-                    old: resolved.1,
-                    hidden_render,
-                    hidden_viewport,
-                    hidden_select,
-                });
-            }
-        }
+                    for link in collection.list("gobject") {
+                        self.tick()?;
+                        if !matches!(link.ty(), "CollectionObject" | "GroupObject") {
+                            continue;
+                        }
+                        let object = link.ptr("ob");
+                        if object == 0 {
+                            continue;
+                        }
+                        let Some(resolved) = files.resolve(file, object) else {
+                            continue;
+                        };
+                        if let Some(&index) = self.index.get(&resolved) {
+                            self.order[index].merge(hidden_render, hidden_viewport, hidden_select);
+                        } else {
+                            self.index.insert(resolved, self.order.len());
+                            self.order.push(Member {
+                                file: resolved.0,
+                                old: resolved.1,
+                                hidden_render,
+                                hidden_viewport,
+                                hidden_select,
+                            });
+                        }
+                    }
 
-        let mut children = Vec::new();
-        for link in collection.list("children") {
-            self.tick()?;
-            if link.ty() != "CollectionChild" {
-                continue;
-            }
-            let child = link.ptr("collection");
-            if child != 0
-                && let Some(resolved) = files.resolve(file, child)
-            {
-                children.push(resolved);
+                    let mut children = Vec::new();
+                    for link in collection.list("children") {
+                        self.tick()?;
+                        if link.ty() != "CollectionChild" {
+                            continue;
+                        }
+                        let child = link.ptr("collection");
+                        if child != 0
+                            && let Some(resolved) = files.resolve(file, child)
+                        {
+                            children.push(resolved);
+                        }
+                    }
+                    tasks.push(Task::Exit(key));
+                    for (child_file, child) in children.into_iter().rev() {
+                        tasks.push(Task::Enter(
+                            child_file,
+                            child,
+                            hidden_render,
+                            hidden_viewport,
+                            hidden_select,
+                        ));
+                    }
+                }
             }
         }
-        for (child_file, child) in children {
-            self.visit(
-                child_file,
-                child,
-                hidden_render,
-                hidden_viewport,
-                hidden_select,
-            )?;
-        }
-        self.path.remove(&key);
         Ok(())
     }
 
@@ -408,7 +426,7 @@ impl<'a, 'r> Resolver<'a, 'r> {
         if !empty.is_collection_instance() || stack.contains(&(file, empty.old)) {
             return Ok(());
         }
-        if stack.len() >= self.limits.max_depth.min(64) {
+        if stack.len() >= self.limits.max_depth {
             return Ok(());
         }
         let collection_raw = empty.instance_collection;
