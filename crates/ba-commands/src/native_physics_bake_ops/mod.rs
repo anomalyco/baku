@@ -6,6 +6,10 @@
 //!
 //! A command that fails leaves the document as it found it: [`dispatch`] runs the handler in a
 //! transaction and publishes only a successful result.
+//!
+//! The pre-cutover host is the script-enabled daemon. In the script-free host, importing
+//! the DOM adds a second error conversion to the old file publication closure.
+#![cfg(feature = "script")]
 #![forbid(unsafe_code)]
 
 pub mod bake;

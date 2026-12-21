@@ -449,7 +449,7 @@ fn shape_for_body(
 /// Finish the keyed bodies: make their keys linear, take each out of the rigid-body world's
 /// collection and clear its rigid-body pointer, so nothing simulates over the keys. A body
 /// whose only link into the scene was that collection stays in the scene.
-fn release_bodies(ctx: &mut NativeContext<'_>, objects: &[String]) -> Result<()> {
+fn release_bodies(ctx: &mut NativeContext<'_>, objects: &[String], frames: &[i64]) -> Result<()> {
     let hint =
         "Rigid bodies could not be removed, so the keys would be overridden by a later simulation.";
     let collection = world(ctx.engine)?.and_then(|world| world.collection);
@@ -483,13 +483,30 @@ fn release_bodies(ctx: &mut NativeContext<'_>, objects: &[String]) -> Result<()>
         }
     }
     let mut patches = sdna::Patches::new(ctx.engine);
+    let scene = ctx.engine.value(ctx.engine.active_scene()?)?;
+    if let Some(world) = scene.follow("rigidbody_world")
+        && let Some(cache) = world
+            .follow("shared")
+            .and_then(|shared| shared.follow("pointcache"))
+            .or_else(|| world.follow("pointcache"))
+        && let Some(flag) = cache.field("flag")
+    {
+        // Removing even one member invalidates the world's shared simulation.
+        patches.int(flag, (cache.int("flag") & !(CACHE_BAKED | 4)) | 2)?;
+    }
     for name in objects {
+        let handle = scene::object(ctx.engine, name)?;
+        let rotation = if scene::rotation_mode(ctx.engine, handle) == "QUATERNION" {
+            "rotation_quaternion"
+        } else {
+            "rotation_euler"
+        };
         scene::shape_keys(
             ctx.engine,
             &mut patches,
             name,
-            &["location", "rotation_euler", "rotation_quaternion"],
-            scene::KeyShape::Linear,
+            &["location", rotation],
+            scene::KeyShape::Linear(frames),
         )?;
         let value = ctx
             .engine
@@ -734,7 +751,7 @@ pub(crate) fn run(
         |error: CommandError| error.with_details(json!({"mutated": true, "gpu_rigid": true}));
     let keys = scene::write_transform_keys(ctx.engine, keyed_objects, &frames, &solved)
         .map_err(mutated)?;
-    release_bodies(ctx, keyed_objects).map_err(mutated)?;
+    release_bodies(ctx, keyed_objects, &frames).map_err(mutated)?;
 
     Ok(json!({
         "count": 1,

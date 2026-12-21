@@ -583,8 +583,17 @@ pub(crate) fn write_transform_keys(
             .partition_point(|&frame| frame <= current)
             .saturating_sub(1);
         if at + 1 != frames.len() {
-            poses.truncate(at + 1);
-            if let Some((location, rotation)) = poses.pop() {
+            if let Some((mut location, mut rotation)) = poses.get(at).cloned() {
+                if current > frames[at] {
+                    let t = (current - frames[at]) as f32 / (frames[at + 1] - frames[at]) as f32;
+                    for (value, next) in location
+                        .iter_mut()
+                        .chain(&mut rotation)
+                        .zip(poses[at + 1].0.iter().chain(&poses[at + 1].1))
+                    {
+                        *value += t * (next - *value);
+                    }
+                }
                 let write = |engine: &mut NativeEngine| -> std::result::Result<(), ShimError> {
                     for (path, values) in
                         [("location", &location[..]), (rotation_path, &rotation[..])]
@@ -620,13 +629,13 @@ pub(crate) fn write_transform_keys(
 
 /// How the keys of a curve interpolate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KeyShape {
+pub(crate) enum KeyShape<'a> {
     /// Hold each key's value until the next key, as the curve of a boolean property does.
     Constant,
-    Linear,
+    Linear(&'a [i64]),
 }
 
-/// Queue edits that make every key of `object`'s curves for the properties in `paths`
+/// Queue edits that make the selected keys of `object`'s curves for the properties in `paths`
 /// interpolate as `shape`. A constant curve is also marked as holding discrete integer values.
 /// Returns the number of curves found.
 pub(crate) fn shape_keys(
@@ -634,7 +643,7 @@ pub(crate) fn shape_keys(
     patches: &mut super::sdna::Patches,
     object_name: &str,
     paths: &[&str],
-    shape: KeyShape,
+    shape: KeyShape<'_>,
 ) -> Result<usize> {
     const INT_VALUES: i64 = 1 << 11;
     const DISCRETE_VALUES: i64 = 1 << 12;
@@ -646,25 +655,28 @@ pub(crate) fn shape_keys(
     let Some(action) = value.follow("adt").and_then(|data| data.follow("action")) else {
         return Ok(0);
     };
-    let action = engine
-        .find(Kind::Action, action.id_name())
-        .map_err(|error| read("the action", error))?;
+    let decoded = ba_blend::rig::action(action).ok_or_else(|| internal("Invalid action"))?;
+    let slot = ba_blend::rig::anim_data(value)
+        .ok_or_else(|| internal("Missing action slot"))?
+        .slot_handle;
+    let channels = decoded.fcurves.iter().chain(decoded.slot_fcurves(slot));
     let mut found = 0;
-    for curve in engine
-        .collection_items(action, "fcurves")
-        .map_err(|error| read("the curves", error))?
-    {
-        let curve = engine
-            .value(curve)
-            .map_err(|error| read("a curve", error))?;
-        let path = curve.data("rna_path").unwrap_or_default();
-        let path = path.split(|&byte| byte == 0).next().unwrap_or_default();
-        if !paths.iter().any(|wanted| wanted.as_bytes() == path) {
+    for channel in channels {
+        if !paths.contains(&channel.path()) {
             continue;
         }
+        let curve = action
+            .get(channel.old)
+            .ok_or_else(|| internal("Missing curve"))?;
         found += 1;
         let missing = |name: &str| internal(format!("A curve has no '{name}' field"));
         for key in curve.array("bezt") {
+            if let KeyShape::Linear(frames) = shape {
+                let time = key.floats::<9>("vec")[3];
+                if time.fract() != 0. || frames.binary_search(&(time as i64)).is_err() {
+                    continue;
+                }
+            }
             let slot = key.field("ipo").ok_or_else(|| missing("ipo"))?;
             patches.int(slot, if shape == KeyShape::Constant { 0 } else { 1 })?;
         }
@@ -808,7 +820,7 @@ mod tests {
             &mut patches,
             "Cube",
             &["location", "rotation_euler"],
-            KeyShape::Linear,
+            KeyShape::Linear(&[1, 5]),
         )
         .unwrap();
         assert_eq!(curves, 6);

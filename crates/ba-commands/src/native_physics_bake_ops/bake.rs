@@ -816,9 +816,8 @@ fn cache_frame(stem: &str, index: i64, file: &str) -> Option<i64> {
         Some(suffix) if index < 0 => suffix == "00",
         Some(suffix) => suffix == format!("{index:02}"),
     };
-    (matches && frame.len() >= 6 && frame.bytes().all(|byte| byte.is_ascii_digit()))
-        .then(|| frame.parse().ok())
-        .flatten()
+    let number = frame.parse::<i64>().ok()?;
+    (matches && format!("{number:06}") == frame).then_some(number)
 }
 
 /// The stem of a cache's frame files: its name, or its first owner's name in hexadecimal.
@@ -1768,6 +1767,7 @@ mod tests {
 
     #[test]
     fn frame_file_names_are_matched_exactly() {
+        assert_eq!(cache_frame("sheet", 0, "sheet_-00001_00.bphys"), Some(-1));
         assert_eq!(cache_frame("sheet", 0, "sheet_000012_00.bphys"), Some(12));
         assert_eq!(cache_frame("sheet", 3, "sheet_000012_03.bphys"), Some(12));
         assert_eq!(cache_frame("sheet", -1, "sheet_000012.bphys"), Some(12));
