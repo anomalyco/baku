@@ -168,6 +168,15 @@ registry! {
     layer_weight {
         blend: F32,
     } -> { facing: F32, fresnel: F32 };
+    ies_light {
+        ies: Asset,
+        strength: F32,
+        vector: Vector,
+    } -> { fac: F32 };
+    light_falloff {
+        strength: F32,
+        smooth: F32,
+    } -> { constant: F32, linear: F32, quadratic: F32 };
     light_path {
     } -> { diffuse_depth: F32, glossy_depth: F32, is_camera_ray: F32, is_diffuse_ray: F32, is_glossy_ray: F32, is_reflection_ray: F32, is_shadow_ray: F32, is_singular_ray: F32, is_transmission_ray: F32, is_volume_scatter_ray: F32, portal_depth: F32, ray_depth: F32, ray_length: F32, transmission_depth: F32, transparent_depth: F32 };
     map_range {

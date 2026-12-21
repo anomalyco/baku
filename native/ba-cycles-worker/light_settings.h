@@ -33,8 +33,11 @@ inline void read_light_settings(Reader r, CyclesProfile &p, std::map<std::string
     a.lights = r.u64();
     a.blocker = r.u8();
     a.shadows = r.u64();
+    a.light_flags = r.u32();
+    a.max_bounces = r.u32();
     require(!name.empty() && a.flags < 1024 && a.pass <= 32767 &&
                 a.spread >= 0 && a.spread <= 3.141593f && a.receiver < 64 && a.blocker < 64 &&
+                a.light_flags < 4 && a.max_bounces <= 1024 &&
                 rays.emplace(std::move(name), a).second,
             "invalid object ray settings");
   }
@@ -55,8 +58,12 @@ inline void apply_rays(ccl::Scene &scene, ccl::Object *obj, const RaySettings &a
     auto *light = static_cast<ccl::Light *>(obj->get_geometry());
     light->set_cast_shadow(!(a.flags & 4));
     light->set_use_mis(!(a.flags & 8));
-    if (auto *area = dynamic_cast<ccl::AreaLight *>(light))
+    light->set_use_caustics(a.light_flags & 2);
+    light->set_max_bounces(int(a.max_bounces));
+    if (auto *area = dynamic_cast<ccl::AreaLight *>(light)) {
       area->set_spread(a.spread);
+      area->set_is_portal(a.light_flags & 1);
+    }
     light->tag_update(&scene);
   }
 }

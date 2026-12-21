@@ -315,6 +315,14 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                 .output_at(1, "y")
                 .output_at(2, "z"),
         ),
+        "ShaderNodeLightFalloff" => Some(
+            Definition::new("light_falloff")
+                .at(0, "strength")
+                .at(1, "smooth")
+                .output_at(0, "quadratic")
+                .output_at(1, "linear")
+                .output_at(2, "constant"),
+        ),
         "ShaderNodeBrightContrast" => Some(
             Definition::new("brightness_contrast")
                 .at(0, "color")

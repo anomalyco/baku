@@ -152,6 +152,10 @@ static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Has
     result.sky.assign(data.begin(), data.end());
     return result;
   }
+  if (starts(data, "BAIES001")) {
+    result.ies.assign(data.begin() + 8, data.end());
+    return result;
+  }
   if (starts(data, "BAALPH01")) {
     Reader r{data.subspan(8)};
     result.alpha = r.u32();
@@ -307,6 +311,7 @@ struct Sync {
   std::map<Id, Graph> graphs;
   std::map<Id, Shape> shapes;
   std::map<Id, Actor> objects, lights;
+  std::map<Id, Graph> light_graphs;
   // Cycles doesn't support shader deletion. Reuse vacated slots.
   std::vector<ccl::Shader *> spare;
   Assets images;
@@ -984,6 +989,13 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   std::erase_if(sync.lights, [&](const auto &item) {
     if (lights.contains(item.first))
       return false;
+    if (auto graph = sync.light_graphs.find(item.first); graph != sync.light_graphs.end()) {
+      if (graph->second.material.shader) {
+        clear_shader(scene, graph->second.material.shader);
+        sync.spare.push_back(graph->second.material.shader);
+      }
+      sync.light_graphs.erase(graph);
+    }
     remove_light(scene, item.second.node);
     changes.structural = true;
     return true;
@@ -1001,13 +1013,29 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
                 (light.kind != 3 || (light.spot_angle > 0 && light.spot_angle <= 3.141593f)) &&
                 (light.kind != 4 || (light.size_x > 0 && light.size_y > 0)),
             "invalid light");
-    absent(l, 2);
+    const auto shader_hash = l.hash();
+    require(l.hash() == Hash{}, "unsupported light options");
     l.end();
+    auto &shader_slot = sync.light_graphs[id];
+    ccl::Shader *custom = nullptr;
+    if (shader_hash != Hash{})
+      custom = sync.graph(scene, store, shader_hash, shader_slot, assets, false, same_assets).shader;
+    else if (shader_slot.material.shader) {
+      clear_shader(scene, shader_slot.material.shader);
+      sync.spare.push_back(shader_slot.material.shader);
+      shader_slot = {};
+      changes.structural = true;
+    }
     auto &slot = sync.lights[id];
     if (slot.light != h || slot.pose != instance) {
       if (slot.node)
         remove_light(scene, slot.node);
-      slot = {instance, add_light(scene, light, instance, sync.emission), {}, h};
+      if (custom) {
+        ccl::Shader *installed = custom;
+        slot = {instance, add_light(scene, light, instance, installed), {}, h};
+      } else {
+        slot = {instance, add_light(scene, light, instance, sync.emission), {}, h};
+      }
       apply_rays(scene, slot.node, instance.rays, true);
       changes.structural = true;
     }

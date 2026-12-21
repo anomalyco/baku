@@ -167,6 +167,11 @@ void apply_profile(Scene &scene, const CyclesProfile &profile)
   integrator->set_sample_clamp_direct(profile.direct);
   integrator->set_sample_clamp_indirect(profile.indirect);
   integrator->set_filter_glossy(profile.filter);
+  integrator->set_ao_bounces(profile.fast_gi ? profile.ao_bounces : 0);
+  integrator->set_ao_factor(profile.fast_gi && profile.fast_gi_method == 0 ? profile.ao_energy : 0.0f);
+  integrator->set_ao_additive_factor(profile.fast_gi && profile.fast_gi_method == 1 ? profile.ao_energy :
+                                                                                      0.0f);
+  integrator->set_ao_distance(profile.ao_distance);
   integrator->set_use_light_tree(profile.light_tree);
   if (integrator->use_light_tree_is_modified())
     scene.light_manager->tag_update(&scene, LightManager::UPDATE_ALL);

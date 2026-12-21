@@ -3,7 +3,7 @@
 #[path = "hair_shape.rs"]
 mod hair_shape;
 #[path = "light_settings.rs"]
-mod light_settings;
+pub(super) mod light_settings;
 #[path = "linked_material.rs"]
 mod linked_material;
 #[path = "linked_shading.rs"]
@@ -25,7 +25,7 @@ mod spectral;
 #[path = "volume_grid.rs"]
 mod volume_grid;
 #[path = "world_settings.rs"]
-mod world_settings;
+pub(super) mod world_settings;
 #[path = "world_view.rs"]
 mod world_view;
 
@@ -380,6 +380,7 @@ fn describe_with_sources(
                 }),
             ))
         }
+        "ShaderNodeTexIES" => textures::tex_ies(file, n, scene, dir),
         "ShaderNodeRGB" => n.outputs.first().map(|s| {
             Definition::new("color")
                 .param("value", rgb(s.color()))
@@ -931,6 +932,32 @@ pub(super) fn graph(
         }
     }
     Ok(Some(result))
+}
+
+pub(super) fn light_graph(
+    file: &Blend<'_>,
+    tree: &NodeTree,
+    scene: &mut Scene,
+    dir: &Path,
+) -> Result<Option<MaterialGraph>> {
+    if !scene.provenance.contains("\ncycles-v1 ") {
+        settings(file, scene, dir)?;
+    }
+    // versioning_280.cc renames the pre-2.80 lamp output to the light output.
+    if tree
+        .nodes
+        .iter()
+        .any(|n| n.idname == "ShaderNodeOutputLamp")
+    {
+        let mut upgraded = tree.clone();
+        for node in &mut upgraded.nodes {
+            if node.idname == "ShaderNodeOutputLamp" {
+                node.idname = "ShaderNodeOutputLight".into();
+            }
+        }
+        return graph(file, &upgraded, scene, dir, "ShaderNodeOutputLight");
+    }
+    graph(file, tree, scene, dir, "ShaderNodeOutputLight")
 }
 
 fn unlit() -> MaterialGraph {

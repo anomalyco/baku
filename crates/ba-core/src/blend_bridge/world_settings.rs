@@ -90,7 +90,139 @@ pub(super) fn interval(enabled: bool, width: f32, position: i64) -> [f32; 2] {
     }
 }
 
-pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Result<()> {
+pub(in crate::blend_bridge) struct IntegratorProfile {
+    pub total: u32,
+    pub diffuse: u32,
+    pub glossy: u32,
+    pub transmission: u32,
+    pub transparent: u32,
+    pub volume: u32,
+    pub direct: f32,
+    pub indirect: f32,
+    pub blur: f32,
+    pub exposure: f32,
+    pub light_tree: u32,
+    pub alphamode: u32,
+    pub world_mis: u32,
+    pub map_resolution: u32,
+    pub fast_gi: u32,
+    pub ao_bounces: u32,
+    pub fast_gi_method: u32,
+    pub ao_energy: f32,
+    pub ao_distance: f32,
+}
+
+pub(in crate::blend_bridge) fn integrator_profile(
+    version: (u16, i64),
+    simplify: bool,
+    cycles: &dyn Fn(&str) -> Option<f32>,
+    world_cycles: &dyn Fn(&str) -> Option<f32>,
+    world_ao: Option<(Option<f32>, Option<f32>)>,
+    alphamode: i64,
+) -> IntegratorProfile {
+    let get = |name: &str, default: f32, max: f32| {
+        cycles(name)
+            .filter(|v| (0.0..=max).contains(v))
+            .unwrap_or(default)
+    };
+    let bounces = |name: &str, default: f32| get(name, default, 1024.) as u32;
+    let sampling = match world_cycles("sampling_method") {
+        Some(v) if (0.0..=2.0).contains(&v) => v,
+        _ if version <= (279, 4) || ((280, 0)..=(280, 18)).contains(&version) => {
+            if world_cycles("sample_as_light") != Some(0.) {
+                2.
+            } else {
+                0.
+            }
+        }
+        _ => 1.,
+    };
+    let map_default = if version <= (276, 9) { 256. } else { 1024. };
+    let map_resolution = if sampling == 2. {
+        world_cycles("sample_map_resolution")
+            .filter(|v| (4.0..=8192.).contains(v))
+            .unwrap_or(map_default) as u32
+    } else {
+        0
+    };
+    let tree_default = if version <= (305, 3) { 0. } else { 1. };
+    let mut clamp_direct = cycles("sample_clamp_direct");
+    let mut clamp_indirect = cycles("sample_clamp_indirect");
+    if version <= (270, 0)
+        && clamp_direct.is_none()
+        && clamp_indirect.is_none()
+        && let Some(v) = cycles("sample_clamp").filter(|v| *v != 0.)
+    {
+        clamp_direct = Some(v);
+        clamp_indirect = Some(v);
+    }
+    let clamp =
+        |v: Option<f32>, default: f32| v.filter(|v| (0.0..=1e8).contains(v)).unwrap_or(default);
+    let direct = clamp(clamp_direct, 0.);
+    let indirect = clamp(clamp_indirect, if version <= (279, 0) { 0. } else { 10. });
+    let blur = get(
+        "blur_glossy",
+        if version <= (279, 0) { 0. } else { 1. },
+        100.,
+    );
+    let volume = bounces("volume_bounces", if version <= (271, 0) { 1. } else { 0. });
+    let mut fast_gi = cycles("use_fast_gi").is_some_and(|v| v != 0.);
+    let legacy_ao_bounces = cycles("ao_bounces")
+        .filter(|v| (0.0..=1024.).contains(v))
+        .map_or(0, |v| v as u32);
+    let legacy_ao_render = cycles("ao_bounces_render")
+        .filter(|v| (0.0..=1024.).contains(v))
+        .map_or(0, |v| v as u32);
+    let ao_bounces = if version <= (293, 16) {
+        if simplify && (legacy_ao_bounces != 0 || legacy_ao_render != 0) {
+            fast_gi = true;
+            legacy_ao_render
+        } else {
+            1
+        }
+    } else {
+        cycles("ao_bounces_render")
+            .filter(|v| (0.0..=1024.).contains(v))
+            .map_or(1, |v| v as u32)
+    };
+    let fast_gi_method = cycles("fast_gi_method")
+        .filter(|v| matches!(v, 0. | 1.))
+        .unwrap_or(0.) as u32;
+    let (ao_energy, ao_distance) = match world_ao {
+        Some((energy, distance)) => (
+            energy
+                .filter(|v| v.is_finite() && (0.0..=2_147_483_647.).contains(v))
+                .unwrap_or(1.),
+            distance
+                .filter(|v| v.is_finite() && *v >= 0.)
+                .unwrap_or(10.),
+        ),
+        None => (0., 10.),
+    };
+    IntegratorProfile {
+        total: bounces("max_bounces", 12.),
+        diffuse: bounces("diffuse_bounces", 4.),
+        glossy: bounces("glossy_bounces", 4.),
+        transmission: bounces("transmission_bounces", 12.),
+        transparent: bounces("transparent_max_bounces", 8.),
+        volume,
+        direct,
+        indirect,
+        blur,
+        exposure: get("film_exposure", 1., 1e6),
+        light_tree: get("use_light_tree", tree_default, 1.) as u32,
+        alphamode: (alphamode & 1) as u32,
+        world_mis: u32::from(sampling != 0.),
+        map_resolution,
+        fast_gi: u32::from(fast_gi),
+        ao_bounces,
+        fast_gi_method,
+        ao_energy,
+        ao_distance,
+    }
+}
+
+pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Result<()> {
     if scene.provenance.contains("\ncycles-v1 ") {
         return Ok(());
     }
@@ -126,40 +258,48 @@ pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Result<()> {
     // Record the numeric Cycles source profile with the Blender version.
     // BSG1 has no integrator fields. The worker accepts only this bounded,
     // versioned profile; sampling budgets, seed and display remain job-owned.
+    let version = (
+        file.header().version,
+        file.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
+    );
     let cycles = group(source, "cycles");
-    let get = |name, default, max| {
-        property(cycles, name)
-            .filter(|v| (0.0..=max).contains(v))
-            .unwrap_or(default)
-    };
-    let bounces = |name, default| get(name, default, 1024.) as u32;
-    let w = world.and_then(|w| group(w, "cycles"));
-    let sampling = property(w, "sampling_method").unwrap_or(1.);
-    let resolution = if sampling == 2. {
-        property(w, "sample_map_resolution")
-            .filter(|v| (4.0..=8192.).contains(v))
-            .unwrap_or(1024.) as u32
-    } else {
-        0
-    };
-    let tree_default = if file.header().version < 306 { 0. } else { 1. };
+    let world_cycles = world.and_then(|w| group(w, "cycles"));
+    let world_ao = world.map(|w| {
+        (
+            w.field("aoenergy").map(|_| w.float("aoenergy")),
+            w.field("aodist").map(|_| w.float("aodist")),
+        )
+    });
+    let profile = integrator_profile(
+        version,
+        source.int("r.mode") & (1 << 24) != 0,
+        &|name| property(cycles, name),
+        &|name| property(world_cycles, name),
+        world_ao,
+        source.int("r.alphamode"),
+    );
     write!(
         scene.provenance,
-        "\ncycles-v1 {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
-        bounces("max_bounces", 12.),
-        bounces("diffuse_bounces", 4.),
-        bounces("glossy_bounces", 4.),
-        bounces("transmission_bounces", 12.),
-        bounces("transparent_max_bounces", 8.),
-        bounces("volume_bounces", 0.),
-        get("sample_clamp_direct", 0., 1e8),
-        get("sample_clamp_indirect", 10., 1e8),
-        get("blur_glossy", 1., 100.),
-        get("film_exposure", 1., 1e6),
-        get("use_light_tree", tree_default, 1.) as u32,
-        source.int("r.alphamode") & 1,
-        u32::from(sampling != 0.),
-        resolution
+        "\ncycles-v1 {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        profile.total,
+        profile.diffuse,
+        profile.glossy,
+        profile.transmission,
+        profile.transparent,
+        profile.volume,
+        profile.direct,
+        profile.indirect,
+        profile.blur,
+        profile.exposure,
+        profile.light_tree,
+        profile.alphamode,
+        profile.world_mis,
+        profile.map_resolution,
+        profile.fast_gi,
+        profile.ao_bounces,
+        profile.fast_gi_method,
+        profile.ao_energy,
+        profile.ao_distance
     )?;
     Ok(())
 }
