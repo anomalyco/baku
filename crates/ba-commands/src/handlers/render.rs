@@ -1250,6 +1250,22 @@ fn native_render_one(
         .or_else(|| rna_str(eng, "scene.render.engine"))
         .unwrap_or_else(|| "CYCLES".into());
     let (w, h) = scale_dims(eng, width, height, percentage);
+    let crop_rect = if rna_bool(eng, "scene.render.use_crop_to_border") == Some(true)
+        && let Some(bounds) = window::border(eng)
+    {
+        let rect = window::render_window([w, h], bounds).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InvalidState,
+                format!("Invalid cropped render border: {e}"),
+            )
+            .with_hint(
+                "Set scene.render.border_min_x/min_y/max_x/max_y to a non-empty sub-rectangle                  within [0, 1], or disable use_crop_to_border.",
+            )
+        })?;
+        (rect != [0, 0, w, h]).then_some(rect)
+    } else {
+        None
+    };
     let outcome = if effective == "BLENDER_WORKBENCH" {
         let preset = if WIREFRAME_MODE.get() {
             preview_raster::Preset::Wireframe
@@ -1304,7 +1320,41 @@ fn native_render_one(
     if let Some(cp) = frame_cp {
         let _ = eng.restore(&cp);
     }
-    outcome
+    match (outcome, crop_rect) {
+        (Ok(out), Some(rect)) => Ok(crop_render_output(out, rect)),
+        (other, _) => other,
+    }
+}
+
+fn crop_render_output(mut out: RenderOutput, [x, y, cw, ch]: [u32; 4]) -> RenderOutput {
+    let full_w = out.width as usize;
+    let full_h = out.height as usize;
+    let (x, y, cw_u, ch_u) = (x as usize, y as usize, cw as usize, ch as usize);
+    let mut rgba = Vec::with_capacity(cw_u * ch_u * 4);
+    for row in y..y + ch_u {
+        let start = (row * full_w + x) * 4;
+        rgba.extend_from_slice(&out.rgba[start..start + cw_u * 4]);
+    }
+    out.rgba = rgba;
+    if out.depth.len() == full_w * full_h {
+        let mut depth = Vec::with_capacity(cw_u * ch_u);
+        for row in y..y + ch_u {
+            let start = row * full_w + x;
+            depth.extend_from_slice(&out.depth[start..start + cw_u]);
+        }
+        out.depth = depth;
+    }
+    if out.linear.len() == full_w * full_h {
+        let mut linear = Vec::with_capacity(cw_u * ch_u);
+        for row in y..y + ch_u {
+            let start = row * full_w + x;
+            linear.extend_from_slice(&out.linear[start..start + cw_u]);
+        }
+        out.linear = linear;
+    }
+    out.width = cw;
+    out.height = ch;
+    out
 }
 
 fn srgb_to_linear(u: u8) -> f32 {
@@ -7007,6 +7057,82 @@ mod tests {
             Some(d) => record_cycles_device(&d, saved.1),
             None => clear_last_cycles_device(),
         }
+    }
+
+    #[test]
+    fn cropped_render_border_crops_exr_and_png_and_rejects_empty_border() {
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        eng.rna_set_bool("scene.render.use_border", true).unwrap();
+        eng.rna_set_bool("scene.render.use_crop_to_border", true)
+            .unwrap();
+        eng.rna_set_f64("scene.render.border_min_x", 0.25).unwrap();
+        eng.rna_set_f64("scene.render.border_max_x", 0.75).unwrap();
+        eng.rna_set_f64("scene.render.border_min_y", 0.25).unwrap();
+        eng.rna_set_f64("scene.render.border_max_y", 0.75).unwrap();
+
+        let exr_path = dir.path().join("crop.exr");
+        let exr = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": exr_path,
+                    "file_format": "OPEN_EXR",
+                    "width": 64,
+                    "height": 48,
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(exr["width"], 32);
+        assert_eq!(exr["height"], 24);
+        assert_eq!(exr["render_window"], json!([16, 12, 32, 24]));
+        assert!(exr["sha256"].is_string());
+
+        let png_path = dir.path().join("crop.png");
+        let png = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": png_path,
+                    "file_format": "PNG",
+                    "width": 64,
+                    "height": 48,
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(png["width"], 32);
+        assert_eq!(png["height"], 24);
+
+        // Inverted/empty border is refused up front with InvalidState and a hint.
+        eng.rna_set_f64("scene.render.border_min_x", 0.8).unwrap();
+        eng.rna_set_f64("scene.render.border_max_x", 0.2).unwrap();
+        let err = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": dir.path().join("bad.exr"),
+                    "file_format": "OPEN_EXR",
+                    "width": 64,
+                    "height": 48,
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidState);
+        assert!(err.fix_hint.is_some());
     }
 
     #[test]
