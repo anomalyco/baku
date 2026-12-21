@@ -60,3 +60,50 @@ impl Session {
         super::dispatch(&mut ctx, name, &params)
     }
 }
+
+/// A document authored in Blender: `rigid` (a floor, three active bodies and an animated
+/// kinematic pusher), `cloth` (a pinned sheet over a collision sphere) or `soft` (a soft blob
+/// over a collision floor).
+pub(crate) fn fixture(name: &str) -> NativeEngine {
+    let bytes: &[u8] = match name {
+        "rigid" => include_bytes!("fixtures/rigid.blend"),
+        "cloth" => include_bytes!("fixtures/cloth.blend"),
+        "soft" => include_bytes!("fixtures/soft.blend"),
+        other => panic!("unknown fixture {other}"),
+    };
+    NativeEngine::from_bytes(bytes).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::scene;
+    use super::*;
+
+    #[test]
+    fn fixtures_open_with_their_simulations() {
+        let rigid = fixture("rigid");
+        let names: Vec<String> = scene::scene_objects(&rigid)
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["Floor", "BoxA", "BoxB", "Ball", "Pusher"]);
+        let scene_value = rigid.value(rigid.active_scene().unwrap()).unwrap();
+        let world = scene_value.follow("rigidbody_world").unwrap();
+        assert_eq!(world.follow("group").unwrap().id_name(), "RigidBodyWorld");
+        let ball = rigid.value(scene::object(&rigid, "Ball").unwrap()).unwrap();
+        let body = ball.follow("rigidbody_object").unwrap();
+        assert_eq!((body.int("type"), body.int("shape")), (0, 1));
+        assert_eq!(body.float("restitution"), 0.5);
+        assert_eq!(scene::frame_range(&rigid), (1, 24));
+        for (name, object, kind) in [("cloth", "Sheet", "CLOTH"), ("soft", "Blob", "SOFT_BODY")] {
+            let engine = fixture(name);
+            let handle = scene::object(&engine, object).unwrap();
+            let stack = scene::modifiers(&engine, handle).unwrap();
+            assert_eq!(stack.len(), 1);
+            assert_eq!(stack[0].kind, kind);
+            assert!(stack[0].show_viewport && stack[0].show_render);
+            assert!(!scene::evaluated_mesh(&engine, object).unwrap().positions.is_empty());
+        }
+    }
+}
