@@ -755,7 +755,10 @@ impl Replica {
                 verify_routing(&expected, &routing(&self.engine))?;
                 crate::actor::trim_heap();
                 self.state.shot_tiles = Default::default();
-                ba_commands::render_bake::restore_worker(&dir.join(".render-pixels"))?;
+                ba_commands::render_bake::restore_worker(
+                    &mut self.engine,
+                    &dir.join(".render-pixels"),
+                )?;
                 (revision, None)
             }
         };
@@ -846,7 +849,12 @@ impl Replica {
                     .as_u64()
                     .and_then(|n| u8::try_from(n).ok())
                     .unwrap_or_default();
-                render::watch_preview_options(&self.engine, &self.config, samples, &task.params)
+                render::watch_preview_options(
+                    &mut self.engine,
+                    &self.config,
+                    samples,
+                    &task.params,
+                )
                     .map(|png| {
                         json!({
                             "png":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,png)

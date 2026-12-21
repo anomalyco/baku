@@ -194,7 +194,8 @@ impl Actor {
                 .filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from),
         );
-        let result = if handlers::config::is_control(admitted.cmd()) {
+        let mut result = if handlers::config::is_control(admitted.cmd()) {
+            let prev_config = self.config.clone();
             let names = self.handlers.names();
             let gpu = handlers::gpu::settings(&self.config, self.engine.gpu_enabled());
             let mut ctx = CommandContext {
@@ -204,14 +205,48 @@ impl Actor {
                 registry: &self.specs,
                 registered_commands: &names,
             };
-            handlers::gpu::run_command(gpu, || {
+            let outcome = handlers::gpu::run_command(gpu, || {
                 handlers::config::control(admitted, &mut ctx).unwrap_or_else(|| {
                     Err(CommandError::new(
                         ErrorCode::InternalError,
                         format!("No control handler for '{}'", req.cmd),
                     ))
                 })
-            })
+            });
+            if admitted.cmd() == "config.set"
+                && let Ok(ref value) = outcome
+            {
+                let persisted = value["persisted"].as_bool() == Some(true);
+                let apply_engine = admitted
+                    .params()
+                    .get("apply_engine")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if apply_engine
+                    && self.config.cycles_device != prev_config.cycles_device
+                    && ba_commands::render_executor::enabled()
+                    && let Err(error) = ba_commands::render_executor::configure(&self.config)
+                {
+                    self.config = prev_config;
+                    self.state.extensions_project = prev_ext;
+                    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                    return Response::err(req.id.clone(), error.to_body(), elapsed);
+                }
+                if let Ok(Value::Object(live_map)) = serde_json::to_value(&self.config)
+                    && let Some(updated) = value["updated"].as_array()
+                {
+                    let mut updates = std::collections::BTreeMap::new();
+                    for key in updated.iter().filter_map(Value::as_str) {
+                        if let Some(val) = live_map.get(key) {
+                            updates.insert(key.to_string(), val.clone());
+                        }
+                    }
+                    if !updates.is_empty() {
+                        handlers::config::live_set(&updates, persisted, &self.config);
+                    }
+                }
+            }
+            outcome
         } else {
             self.handlers.run(
                 admitted,
@@ -227,6 +262,21 @@ impl Actor {
             "session.reset" | "session.open" | "snapshot.restore"
         ) {
             trim_heap();
+        }
+        if admitted.cmd() == "session.info"
+            && let Ok(Value::Object(ref mut info)) = result
+        {
+            if let Some(cache) = handlers::session::cache_fallback()
+                && let Some(Value::Object(gpu)) = info.get_mut("gpu")
+                && !gpu.contains_key("cache_fallback")
+            {
+                gpu.insert("cache_fallback".to_string(), cache.clone());
+            }
+            if let Some(fs) = handlers::session::runtime_fs()
+                && !info.contains_key("runtime_fs")
+            {
+                info.insert("runtime_fs".to_string(), json!(fs));
+            }
         }
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         match result {
@@ -801,7 +851,7 @@ impl Actor {
                     .and_then(|n| u8::try_from(n).ok())
                     .unwrap_or_default();
                 return handlers::render::watch_preview_options(
-                    &self.engine,
+                    &mut self.engine,
                     &self.config,
                     samples,
                     &params,
@@ -826,7 +876,7 @@ impl Actor {
             .map_err(|e| e.to_string())?;
             return Ok(Sample::Png(png));
         }
-        Ok(Sample::Scene(self.playback.sample()?, revision))
+        Ok(Sample::Scene(self.playback.sample(&self.engine)?, revision))
     }
 }
 

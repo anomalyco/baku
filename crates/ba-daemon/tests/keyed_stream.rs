@@ -211,7 +211,7 @@ return ba.fluid.solve({
     assert_eq!(ba_commands::render_export::fluids::streamed_frames(), 5);
     engine.scene_set_frame(2).unwrap();
     let preview = render::watch_preview_options(
-        &engine,
+        &mut engine,
         &preview_config,
         2,
         &json!({"width":96,"height":64}),
@@ -223,6 +223,11 @@ return ba.fluid.solve({
         "preview lost the live fluid"
     );
     assert_eq!(ba_commands::render_export::fluids::streamed_frames(), 6);
+    let mut call = |cmd: &str, params: Value| {
+        handlers
+            .dispatch(cmd, &params, &mut engine, &mut state, &mut config, &specs)
+            .unwrap()
+    };
     let blend = dir.path().join("portable.blend");
     call("session.save", json!({"path":blend,"copy":true}));
     assert_eq!(call("script.run", inspect)["result"], json!([1, 0]));

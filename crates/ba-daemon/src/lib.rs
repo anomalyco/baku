@@ -567,17 +567,8 @@ fn serve_in_runtime(
     boot::enter(Stage::Devices);
     let started = actor::start(&mut engine, &opts);
     if restore.is_none() {
-        let local_gpu_cycles = engine.gpu_enabled()
-            && ba_commands::handlers::render::last_cycles_device().is_some_and(|s| s != "CPU");
-        if local_gpu_cycles
-            || (cfg!(target_os = "macos")
-                && ba_commands::render_executor::enabled()
-                && matches!(started.0.cycles_device.as_str(), "AUTO" | "METAL"))
-        {
-            engine
-                .rna_set_str("scene.cycles.device", "GPU")
-                .map_err(|e| e.to_string())?;
-        }
+        ba_commands::handlers::session::init_scene_device(&mut engine, &started.0)
+            .map_err(|e| e.message)?;
     }
 
     let queue = Arc::new(JobQueue::new(opts.max_jobs_retained));

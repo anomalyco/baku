@@ -84,7 +84,8 @@ return true;
         let path = scratch.path().join(".render.blend");
         engine.file_save_exact(&path).unwrap();
         let digest = ba_commands::render_executor::staged_digest(&path).unwrap();
-        ba_commands::render_bake::capture_scoped(&scratch.path().join(".render-pixels")).unwrap();
+        ba_commands::render_bake::capture_scoped(engine, &scratch.path().join(".render-pixels"))
+            .unwrap();
         Task {
             farm_job: None,
             op: Operation::Frame,
