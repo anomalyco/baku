@@ -181,6 +181,17 @@ pub(super) fn vertical(g: &Geometry, width: f32, segs: usize) -> Result<Geometry
     let mut boundary = std::collections::BTreeMap::new();
     let hint = "round vertical edges on a straight prism before rotating, stacking or cutting";
     ensure!(hi.z > lo.z, hint);
+    // Reconstructing a prism necessarily adds two caps. Only do that
+    // when the input was already a closed, consistently wound surface.
+    let input = crate::Object {
+        geometry: g.clone(),
+        ..Default::default()
+    };
+    ensure!(
+        crate::topology::inspect(&input)?["watertight"] == true,
+        "round closed prisms; cap the path or use solidify before beveling"
+    );
+    drop(input);
     for face in &g.indices {
         let p = face.map(|v| g.positions[v as usize]);
         if p.iter().all(|v| v[2] == p[0][2]) {
@@ -263,7 +274,23 @@ pub(super) fn vertical(g: &Geometry, width: f32, segs: usize) -> Result<Geometry
         rings.push(ring);
     }
     ensure!(changed, "choose vertical edges with a real corner");
-    let outer = rings.iter().position(|p| area(p) > 0.).context(hint)?;
-    rings.swap(0, outer);
-    prism(rings, lo.z, hi.z)
+    // A top boundary walks counter-clockwise around each island and
+    // clockwise around holes. A post inside a hole is another island.
+    let (outer, holes): (Vec<_>, Vec<_>) = rings.into_iter().partition(|r| area(r) > 0.);
+    ensure!(!outer.is_empty(), hint);
+    let mut islands: Vec<_> = outer.into_iter().map(|ring| vec![ring]).collect();
+    for hole in holes {
+        let sample = *hole.first().context(hint)?;
+        let owner = islands
+            .iter_mut()
+            .filter(|rings| contains(&rings[0], sample))
+            .min_by(|a, b| area(&a[0]).total_cmp(&area(&b[0])))
+            .context(hint)?;
+        owner.push(hole);
+    }
+    let mut solids = Vec::with_capacity(islands.len());
+    for island in islands {
+        solids.push(prism(island, lo.z, hi.z)?);
+    }
+    super::placement::join(&solids.iter().collect::<Vec<_>>())
 }

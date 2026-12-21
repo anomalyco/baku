@@ -286,3 +286,31 @@ fn rounds_both_caps_preserves_smooth_samples_and_rejects_folds() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn vertical_rounds_preserve_islands_holes_and_open_boundaries() -> Result<()> {
+    let result = vm::run(
+        &mut Draft::default(),
+        &json!({"code":r#"
+        const s=ba.shape;
+        const islands=s.box(4,4,1,{at:[4,0,0]}).add(s.box(1)).bevel("vertical",.1);
+        const frame=s.extrude2d([[-2,-2],[2,-2],[2,2],[-2,2]],-.5,.5,
+            {holes:[[[-1,-1],[1,-1],[1,1],[-1,1]]]});
+        const post=frame.add(s.box(1)).bevel("vertical",.1);
+        let error="";
+        try {s.tube([[0,0,0],[0,0,1]],.5,{segs:4,caps:false}).bevel("vertical",.05);}
+        catch(e){error=e.message;}
+        return [islands.stats(),post.stats(),error];
+    "#}),
+    )?;
+    let r = &result["result"];
+    for (i, expected) in [16.96, 12.98].into_iter().enumerate() {
+        assert_eq!(r[i]["watertight"], true);
+        assert!(
+            (r[i]["volume"].as_f64().unwrap() - expected).abs() < 1e-5,
+            "{r}"
+        );
+    }
+    assert!(r[2].as_str().unwrap().contains("closed"), "{r}");
+    Ok(())
+}
