@@ -39,7 +39,11 @@ pub fn container(bytes: &[u8]) -> Result<Container, String> {
     if le32(bytes, 4) != Some(2) {
         return Err("unsupported GLB version".into());
     }
-    let total = le32(bytes, 8).ok_or_else(truncated)?.min(bytes.len());
+    // The length a reader trusts is the header's: it must be the file's.
+    let total = le32(bytes, 8).ok_or_else(truncated)?;
+    if total != bytes.len() {
+        return Err("the GLB header's length is not the file's".into());
+    }
     let (mut at, mut json, mut bin) = (12, None, None);
     while at + 8 <= total {
         let len = le32(bytes, at).ok_or_else(truncated)?;
@@ -251,15 +255,47 @@ fn check_ranges(json: &Value, buffers: &[&[u8]]) -> Result<(), String> {
 }
 
 /// The checks a reader needs before it iterates accessors: byte ranges
-/// against the binary chunk, and attribute types.
-pub fn precheck(bytes: &[u8]) -> Result<(), String> {
+/// against the binary chunk, attribute types, and at most `limit` vertices
+/// and indices over every primitive of every node.
+pub fn precheck(bytes: &[u8], limit: u64) -> Result<(), String> {
     let Container { json, bin } = container(bytes)?;
     // A loader hands the binary chunk to whatever the file calls a buffer.
     if let Some(bin) = &bin {
         let buffers = json["buffers"].as_array().map_or(0, Vec::len);
         check_ranges(&json, &vec![bin.as_slice(); buffers])?;
     }
-    check_primitives(&json)
+    check_primitives(&json)?;
+    let count = |accessor: &Value| {
+        accessor
+            .as_u64()
+            .and_then(|index| json["accessors"][index as usize]["count"].as_u64())
+            .unwrap_or(0)
+    };
+    let per_mesh: Vec<u64> =
+        json["meshes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|mesh| {
+                let primitives = mesh["primitives"].as_array().into_iter().flatten();
+                total(&mut primitives.map(|p| {
+                    count(&p["attributes"]["POSITION"]).saturating_add(count(&p["indices"]))
+                }))
+            })
+            .collect();
+    let nodes = json["nodes"].as_array().into_iter().flatten();
+    let drawn =
+        total(&mut nodes.filter_map(|node| per_mesh.get(node["mesh"].as_u64()? as usize).copied()));
+    if drawn > limit {
+        return Err(format!(
+            "the mesh has {drawn} vertices and indices, more than {limit}"
+        ));
+    }
+    Ok(())
+}
+
+fn total(counts: &mut dyn Iterator<Item = u64>) -> u64 {
+    counts.fold(0, u64::saturating_add)
 }
 
 fn image_name(image: &Value, index: usize) -> String {
@@ -298,9 +334,14 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
     if let Some(root) = json.as_object_mut() {
         root.remove("extensionsRequired");
     }
+    // The validator indexes what a primitive names before it has checked it.
+    check_primitives(&json)?;
     let root: gltf::json::Root =
         serde_json::from_value(json.clone()).map_err(|e| format!("invalid glTF: {e}"))?;
-    let document = gltf::Document::from_json(root).map_err(|e| format!("invalid glTF: {e}"))?;
+    let validated = std::panic::catch_unwind(|| gltf::Document::from_json(root));
+    let document = validated
+        .map_err(|_| "invalid glTF: the document does not validate".to_string())?
+        .map_err(|e| format!("invalid glTF: {e}"))?;
 
     let mut bin = bin;
     let mut held = 0usize;
@@ -339,7 +380,6 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
         &json,
         &buffers.iter().map(Vec::as_slice).collect::<Vec<_>>(),
     )?;
-    check_primitives(&json)?;
 
     // Images, by file index; None when the image could not be decoded.
     let mut images: Vec<Option<usize>> = Vec::new();
@@ -715,9 +755,9 @@ pub fn measure(json: &Value, bin: &[u8], total_bytes: u64) -> Result<Value, Stri
         max_edge = max_edge.max(width.max(height));
     }
     Ok(json!({
-        "triangles": per_mesh.iter().zip(&instances).map(|((t, _), n)| t * n).sum::<u64>(),
-        "unique_triangles": per_mesh.iter().map(|m| m.0).sum::<u64>(),
-        "primitives": per_mesh.iter().zip(&instances).map(|((_, p), n)| p * n).sum::<u64>(),
+        "triangles": total(&mut per_mesh.iter().zip(&instances).map(|((t, _), n)| t.saturating_mul(*n))),
+        "unique_triangles": total(&mut per_mesh.iter().map(|m| m.0)),
+        "primitives": total(&mut per_mesh.iter().zip(&instances).map(|((_, p), n)| p.saturating_mul(*n))),
         "materials": json["materials"].as_array().map_or(0, Vec::len),
         "textures": sampled.len(),
         "max_texture_edge": max_edge,

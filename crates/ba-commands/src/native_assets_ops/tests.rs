@@ -1248,12 +1248,25 @@ fn malformed_gltf_is_refused_before_it_is_read() {
     assert_eq!(mesh.uvs[3..], [[0., 0.]; 3]);
     // The same checks guard texture.project's mesh loader.
     assert!(
-        gltf::precheck(stride.to_string().as_bytes()).is_ok(),
+        gltf::precheck(stride.to_string().as_bytes(), 1 << 24).is_ok(),
         "no binary chunk to range-check"
     );
     let mut typed = base.clone();
     typed["meshes"][0]["primitives"][0]["indices"] = json!(0);
-    assert!(gltf::precheck(typed.to_string().as_bytes()).is_err());
+    assert!(gltf::precheck(typed.to_string().as_bytes(), 1 << 24).is_err());
+    assert!(
+        gltf::precheck(base.to_string().as_bytes(), 2)
+            .unwrap_err()
+            .contains("more than 2")
+    );
+    // The validator is never reached with an accessor the file has not got.
+    let dangling =
+        br#"{"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
+    assert!(
+        gltf::read(dangling, &|_| Err(String::new()))
+            .unwrap_err()
+            .contains("missing accessor")
+    );
 }
 
 #[test]
@@ -1471,7 +1484,11 @@ fn second_review_regressions() {
     glb.extend_from_slice(&16u32.to_le_bytes());
     glb.extend_from_slice(b"BIN\0");
     glb.extend_from_slice(&[0; 16]);
-    assert!(gltf::precheck(&glb).unwrap_err().contains("byteStride"));
+    assert!(
+        gltf::precheck(&glb, 1 << 24)
+            .unwrap_err()
+            .contains("byteStride")
+    );
     // `//` is the open document's directory; names are exact; a long ring is checked.
     let dir = tempfile::tempdir().unwrap();
     library_file(dir.path());
@@ -1516,6 +1533,67 @@ fn second_review_regressions() {
         files.locate(&dir.path().join("a/./b/")).unwrap(),
         dir.path().join("a/b")
     );
+}
+
+#[test]
+fn third_review_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    // A modifier that moves no vertex still makes the applied export triangles;
+    // unapplied, the base polygons are written.
+    let mut engine = factory();
+    let cube = engine.find(Kind::Object, "Cube").unwrap();
+    engine.create_modifier(cube, "TRIANGULATE", "Tri").unwrap();
+    let faces = |engine: &mut NativeEngine, apply: bool| {
+        let path = dir.path().join(format!("cube-{apply}.obj"));
+        let params = json!({"path": text(&path), "apply_modifiers": apply});
+        run(engine, "asset.export", params).unwrap();
+        let read = obj::read(&std::fs::read(&path).unwrap(), "x", &|_| None).unwrap();
+        (read.meshes[0].face_count(), read.meshes[0].triangle_count())
+    };
+    assert_eq!(faces(&mut engine, true), (12, 12));
+    assert_eq!(faces(&mut engine, false), (6, 12));
+    let refused = json!({"path": text(&dir.path().join("cube.glb")), "apply_modifiers": false});
+    let error = run(&mut engine, "asset.export", refused).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    // `//` is the open document's directory for every path a command takes.
+    engine
+        .file_set_filepath(Some(&text(&dir.path().join("scene.blend"))))
+        .unwrap();
+    let exported = run(
+        &mut engine,
+        "asset.export",
+        json!({"path": "//out/rel.stl"}),
+    )
+    .unwrap();
+    assert_eq!(exported["path"], text(&dir.path().join("out/rel.stl")));
+    let imported = run(&mut engine, "asset.load", json!({"path": "//out/rel.stl"}));
+    assert!(imported.is_err(), "only glTF is loaded by asset.load");
+    let glb = run(&mut engine, "export.glb", json!({"path": "//out/rel.glb"})).unwrap();
+    assert_eq!(glb["path"], text(&dir.path().join("out/rel.glb")));
+    let loaded = run(&mut engine, "asset.load", json!({"path": "//out/rel.glb"})).unwrap();
+    assert_eq!(loaded["path"], text(&dir.path().join("out/rel.glb")));
+    let mut unsaved = factory();
+    let error = run(&mut unsaved, "asset.import", json!({"path": "//x.glb"})).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    // A material library's name stays on its line.
+    let written = obj::write(&quad(), "a\nf 9 9 9.mtl");
+    let text = String::from_utf8(written.obj).unwrap();
+    assert!(text.contains("mtllib a_f 9 9 9.mtl\n"), "{text}");
+    // Many materials are found by name, not by scanning; too many are refused.
+    let mut many = String::from("v 0 0 0\nv 1 0 0\nv 0 1 0\n");
+    for i in 0..=model::MAX_DATABLOCKS {
+        many.push_str(&format!("usemtl m{i}\n"));
+    }
+    many.push_str("f 1 2 3\n");
+    assert!(
+        obj::read(many.as_bytes(), "x", &|_| None)
+            .unwrap_err()
+            .contains("materials")
+    );
+    // A GLB whose header disagrees with its length is not a GLB to trust.
+    let mut glb = std::fs::read(dir.path().join("out/rel.glb")).unwrap();
+    glb.extend_from_slice(&[0; 4]);
+    assert!(gltf::container(&glb).is_err());
 }
 
 #[cfg(unix)]

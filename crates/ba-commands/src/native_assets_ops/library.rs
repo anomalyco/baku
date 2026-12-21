@@ -36,15 +36,7 @@ fn library_path(
     ctx: &NativeContext<'_>,
     params: &Value,
 ) -> Result<(String, PathBuf), CommandError> {
-    let (raw, path) = path_param(params)?;
-    // `//` is relative to the open document, as in a Library's own path.
-    let path = match raw.strip_prefix("//") {
-        Some(_) => PathBuf::from(ba_blend::linked::resolve_library_path(
-            Some(&document_path(ctx.engine)),
-            &raw,
-        )),
-        None => path,
-    };
+    let (_, path) = path_param(params)?;
     let path = ctx.files.source(&path)?;
     let metadata = std::fs::metadata(&path).map_err(|e| {
         CommandError::new(
@@ -189,8 +181,14 @@ fn authorize(
             "Flatten the library's links.",
         ));
     }
-    let bytes = files.read(&files.source(Path::new(path))?)?;
-    // What is not a .blend is the linker's to refuse.
+    let source = files.source(Path::new(path))?;
+    // What cannot be read, or is not a .blend, is the linker's to refuse.
+    let nested = seen.len() > 1;
+    let bytes = match files.read(&source) {
+        Ok(bytes) => bytes,
+        Err(_) if nested => return Ok(()),
+        Err(error) => return Err(error),
+    };
     let Ok(file) = Blend::parse(&bytes) else {
         return Ok(());
     };
@@ -208,10 +206,18 @@ fn authorize(
         if linked.is_empty() {
             continue;
         }
-        files.source(Path::new(&linked))?;
-        // Whatever is there is read through the host, a pipe included.
-        if std::fs::symlink_metadata(&linked).is_ok() {
-            authorize(files, &linked, seen)?;
+        let allowed = files.source(Path::new(&linked))?;
+        // Which of these the load opens is the linker's to find out; one that
+        // is not a file at all it must never be handed.
+        match std::fs::metadata(&allowed) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(invalid(
+                    format!("The library links from '{linked}', which is not a regular file"),
+                    "Repair the library's links.",
+                ));
+            }
+            Ok(_) => authorize(files, &linked, seen)?,
+            Err(_) => {}
         }
     }
     Ok(())

@@ -294,18 +294,27 @@ pub struct Model {
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,
     pub warnings: Vec<String>,
+    /// Material index by name, for [`Model::material`].
+    pub(super) by_name: std::collections::HashMap<String, usize>,
 }
 
 impl Model {
     /// The material's index, added when the name is new.
     pub fn material(&mut self, name: &str) -> usize {
-        match self.materials.iter().position(|m| m.name == name) {
-            Some(index) => index,
-            None => {
-                self.materials.push(Material::named(name));
-                self.materials.len() - 1
+        // Materials are also pushed directly: the index follows them.
+        if self.by_name.len() != self.materials.len() {
+            self.by_name.clear();
+            for (index, material) in self.materials.iter().enumerate() {
+                self.by_name.entry(material.name.clone()).or_insert(index);
             }
         }
+        if let Some(&index) = self.by_name.get(name) {
+            return index;
+        }
+        self.materials.push(Material::named(name));
+        self.by_name
+            .insert(name.to_owned(), self.materials.len() - 1);
+        self.materials.len() - 1
     }
 
     pub fn triangle_count(&self) -> usize {

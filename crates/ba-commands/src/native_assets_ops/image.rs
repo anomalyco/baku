@@ -236,14 +236,18 @@ fn stored_pixels(
         }
         None => document,
     };
-    let relative = stored.starts_with("//") || !Path::new(&stored).is_absolute();
-    if relative && (owner.is_empty() || owner.starts_with("//")) {
-        return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            format!("'{stored}' is relative to a document that has no path"),
-        ));
-    }
-    let file = ba_blend::linked::resolve_library_path(Some(&owner), &stored);
+    // Any other path is the host's to place.
+    let file = if stored.starts_with("//") {
+        if owner.is_empty() || owner.starts_with("//") {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!("'{stored}' is relative to a document that has no path"),
+            ));
+        }
+        ba_blend::linked::resolve_library_path(Some(&owner), &stored)
+    } else {
+        stored
+    };
     let bytes = ctx.files.read(&ctx.files.source(Path::new(&file))?)?;
     Ok((decode_image_pixels(&bytes)?, linear(&bytes)))
 }

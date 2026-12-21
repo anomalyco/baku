@@ -57,7 +57,9 @@ pub fn handler(name: &str) -> Option<NativeHandler> {
         .map(|(_, run)| *run)
 }
 
-/// Run one command. Parameters are expected to have passed spec admission.
+/// Run one command. Parameters are expected to have passed spec admission;
+/// their paths are expanded here as the registry expands them (`~`, and `//`
+/// against the open document), so a handler sees none of either.
 pub fn dispatch(
     ctx: &mut NativeContext<'_>,
     name: &str,
@@ -69,7 +71,9 @@ pub fn dispatch(
             format!("'{name}' is not a native asset command"),
         )
     })?;
-    run(ctx, params)
+    let mut params = params.clone();
+    crate::expand_path_params(name, &mut params, &ctx.engine.file_path())?;
+    run(ctx, &params)
 }
 
 pub(crate) fn invalid(message: impl Into<String>, hint: impl Into<String>) -> CommandError {

@@ -277,8 +277,11 @@ fn polygons(
     if geometry.face_offsets.len() < 2 {
         return None;
     }
+    // A modifier may change faces without moving a vertex: with any on the
+    // object, applied geometry is the evaluated triangles.
+    let modified = engine.modifiers(object).is_ok_and(|m| !m.is_empty());
     let same_points = geometry.positions == em.positions;
-    if apply_modifiers && !same_points {
+    if apply_modifiers && (modified || !same_points) {
         return None;
     }
     let mut mesh = Mesh::named(em.name.as_str());
@@ -331,6 +334,14 @@ fn polygons(
         .then(|| evaluated_normals(&mesh, em))
         .flatten()
         .unwrap_or_else(|| shaded_normals(&mesh, &geometry.sharp_face));
+    // A flat polygon has one normal, whichever way it was split to be drawn.
+    let faces: Vec<_> = mesh.faces().collect();
+    for (index, face) in faces.into_iter().enumerate() {
+        if geometry.sharp_face.get(index).copied().unwrap_or(false) {
+            let normal = mesh.face_normal(face.clone()).to_array();
+            mesh.normals[face].fill(normal);
+        }
+    }
     Some(mesh)
 }
 
@@ -379,10 +390,13 @@ pub fn collect(
         let object = engine.find(Kind::Object, &em.name).ok();
         let authored =
             object.and_then(|object| polygons(engine, object, &em, selection.apply_modifiers));
-        // A base mesh is exported even when its modifiers leave nothing.
+        // Unapplied, a mesh object is its base mesh: exported even when its
+        // modifiers leave nothing, and absent when the base has no faces.
+        let base = !selection.apply_modifiers
+            && object.is_some_and(|object| engine.mesh_geometry(object).is_ok());
         let mut mesh = match authored {
             Some(mesh) => mesh,
-            None if em.triangles.is_empty() => continue,
+            None if base || em.triangles.is_empty() => continue,
             None => triangles(&em),
         };
         mesh.transform = em.transform;
