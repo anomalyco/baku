@@ -83,7 +83,7 @@ pub struct Mesh {
     pub skin: Option<usize>,
     /// Per position, the joints that hold it and by how much; empty for a
     /// mesh without a skin.
-    pub weights: Vec<Vec<(u32, f32)>>,
+    pub weights: Weights,
 }
 
 impl Mesh {
@@ -360,6 +360,9 @@ pub struct Light {
     pub intensity: f32,
     pub range: Option<f32>,
 }
+
+/// Per position of a mesh, the joints that hold it and by how much.
+pub type Weights = Vec<Vec<(u32, f32)>>;
 
 /// A bone of a skin at rest, in world space.
 #[derive(Clone, Debug, PartialEq)]

@@ -3074,3 +3074,103 @@ fn gltf_skin_is_imported_as_an_armature_with_weights() {
         .fold(0f32, f32::max);
     assert!((top - 2.).abs() < 1e-5, "{top}");
 }
+
+#[test]
+fn fbx_skin_is_imported_as_an_armature_with_weights() {
+    use ufbx_write::{BoneType, Matrix, Scene, Vec3};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("strip.fbx");
+    let vec3 = |x: f64, y: f64, z: f64| Vec3 { x, y, z };
+    // A strip one metre wide and high, in centimetres with Y up, held by a
+    // root bone at its foot and a tip bone at its top.
+    let mut fbx = Scene::new(true).unwrap();
+    fbx.set_coordinate_axes(ufbx_write::CoordinateAxes {
+        right: ufbx_write::CoordinateAxis::PositiveX,
+        up: ufbx_write::CoordinateAxis::PositiveY,
+        front: ufbx_write::CoordinateAxis::PositiveZ,
+    });
+    fbx.set_unit_scale_factor(1.0);
+    let node = fbx.create_node("Strip");
+    let mesh = fbx.create_mesh("Strip");
+    fbx.mesh_set_vertices(
+        mesh,
+        &[
+            vec3(0., 0., 0.),
+            vec3(100., 0., 0.),
+            vec3(0., 100., 0.),
+            vec3(100., 100., 0.),
+        ],
+    );
+    fbx.mesh_set_polygons(mesh, &[0, 1, 3, 2], &[0, 4]).unwrap();
+    fbx.mesh_add_instance(mesh, node);
+    let root = fbx.create_node("Root");
+    let tip = fbx.create_node("Tip");
+    fbx.node_set_parent(tip, root);
+    fbx.node_set_translation(tip, vec3(0., 100., 0.));
+    fbx.create_bone(BoneType::Root, root, "Root");
+    fbx.create_bone(BoneType::LimbNode, tip, "Tip");
+    let skin = fbx.create_skin_deformer(mesh, "Skin");
+    let lifted = {
+        let mut matrix = Matrix::IDENTITY;
+        matrix.m[13] = 100.;
+        matrix
+    };
+    for (bone, name, link, vertices) in [
+        (root, "Root", Matrix::IDENTITY, [0, 1]),
+        (tip, "Tip", lifted, [2, 3]),
+    ] {
+        let cluster = fbx.create_skin_cluster(skin, bone, name);
+        fbx.skin_cluster_set_weights(cluster, &vertices, &[1., 1.])
+            .unwrap();
+        fbx.skin_cluster_set_link_transform(cluster, link);
+    }
+    fbx.prepare(true);
+    assert!(fbx.fatal_error().is_none());
+    fbx.save_file(
+        &path,
+        ufbx_write::FBX_VERSION_7400,
+        false,
+        Some(ufbx_write::BLENDER_COMPAT_CREATOR),
+    )
+    .unwrap();
+
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert!(imported.get("warnings").is_none(), "{imported}");
+    assert_eq!(
+        imported["datablocks"]["armatures"],
+        json!(["Strip_Armature"])
+    );
+    let rig = engine.find(Kind::Object, "Strip_Armature").unwrap();
+    let armature = engine.ptr(rig, "data").unwrap().unwrap();
+    let bone = |name: &str| {
+        let bone = engine
+            .value(engine.find_bone(armature, name).unwrap())
+            .unwrap();
+        (bone.floats::<3>("arm_head"), bone.floats::<3>("arm_tail"))
+    };
+    let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+    // FBX's Y is up: the tip bone is bound a metre above the root, which reaches it.
+    let (head, tail) = bone("Root");
+    assert!(
+        near(head, [0., 0., 0.]) && near(tail, [0., 0., 1.]),
+        "{head:?} {tail:?}"
+    );
+    let (head, tail) = bone("Tip");
+    assert!(
+        near(head, [0., 0., 1.]) && near(tail, [0., 0., 2.]),
+        "{head:?} {tail:?}"
+    );
+    let strip = engine.find(Kind::Object, "Strip").unwrap();
+    assert_eq!(
+        engine.mesh_vertex_group_names(strip).unwrap(),
+        ["Root", "Tip"]
+    );
+    assert_eq!(
+        engine.mesh_vertex_group_weights(strip, "Tip").unwrap(),
+        [0., 0., 1., 1.]
+    );
+    let modifiers = engine.modifiers(strip).unwrap();
+    assert_eq!(engine.modifier_kind(modifiers[0]).unwrap(), "ARMATURE");
+    assert_eq!(engine.ptr(modifiers[0], "object").unwrap(), Some(rig));
+}

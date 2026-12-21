@@ -4,8 +4,8 @@
 //! lights are nodes of their own; motion is one animation stack per
 //! animation, keyed or baked once a frame.
 use super::model::{
-    Camera, Light, LightKind, Material, Mesh, Model, Motion, Projection, Target, Texture, matrix,
-    z_up_to_y_up,
+    Camera, Joint, Light, LightKind, Material, Mesh, Model, Motion, Projection, Skin, Target,
+    Texture, Weights, matrix, z_up_to_y_up,
 };
 use glam::{DMat4, Mat4};
 use std::collections::HashMap;
@@ -458,6 +458,98 @@ fn read_optics(node: &ufbx::Node, index: usize, model: &mut Model) -> Option<Tar
     Some(Target::Light(model.lights.len() - 1))
 }
 
+/// The deformer's bones at their bind pose as a [`Skin`], and each vertex's
+/// joints and weights.
+fn read_skin(
+    name: &str,
+    deformer: &ufbx::SkinDeformer,
+    vertices: usize,
+) -> Result<(Skin, Weights), String> {
+    let clusters: Vec<_> = deformer
+        .clusters
+        .iter()
+        .filter_map(|cluster| cluster.bone_node.as_ref().map(|bone| (cluster, bone)))
+        .collect();
+    let slot_of = |id: u32| {
+        clusters
+            .iter()
+            .position(|(_, bone)| bone.element.element_id == id)
+    };
+    let head = |slot: usize| {
+        let m = &clusters[slot].0.bind_to_world;
+        glam::DVec3::new(m.m03, m.m13, m.m23)
+    };
+    let mut parents = Vec::with_capacity(clusters.len());
+    for (_, bone) in &clusters {
+        // The nearest ancestor that is a bone of this skin.
+        let mut ancestor = bone.parent.as_ref();
+        let mut parent = None;
+        while let Some(node) = ancestor {
+            if let Some(slot) = slot_of(node.element.element_id) {
+                parent = Some(slot);
+                break;
+            }
+            ancestor = node.parent.as_ref();
+        }
+        parents.push(parent);
+    }
+    let mut joints = Vec::with_capacity(clusters.len());
+    for (slot, (cluster, bone)) in clusters.iter().enumerate() {
+        let start = head(slot);
+        let children: Vec<usize> = (0..clusters.len())
+            .filter(|&other| parents[other] == Some(slot))
+            .collect();
+        // A bone reaches its only child; otherwise it runs along its own Y
+        // for as far as its parent is away.
+        let tail = match children[..] {
+            [child] if head(child).distance(start) > 1e-4 => head(child),
+            _ => {
+                let reach = parents[slot]
+                    .map(|parent| head(parent).distance(start))
+                    .filter(|reach| *reach > 1e-4)
+                    .unwrap_or(0.1);
+                let m = &cluster.bind_to_world;
+                let along = glam::DVec3::new(m.m01, m.m11, m.m21).normalize_or_zero();
+                let along = if along == glam::DVec3::ZERO {
+                    glam::DVec3::Z
+                } else {
+                    along
+                };
+                start + along * reach
+            }
+        };
+        if !(start.is_finite() && tail.is_finite()) {
+            return Err(format!("the skin of '{name}' has a non-finite bone"));
+        }
+        let label: &str = bone.element.name.as_ref();
+        joints.push(Joint {
+            name: if label.is_empty() {
+                format!("Bone_{slot}")
+            } else {
+                label.to_owned()
+            },
+            head: start.as_vec3().to_array(),
+            tail: tail.as_vec3().to_array(),
+            parent: parents[slot],
+        });
+    }
+    let mut weights = vec![Vec::new(); vertices];
+    for (slot, (cluster, _)) in clusters.iter().enumerate() {
+        for (&vertex, &weight) in cluster.vertices.iter().zip(cluster.weights.iter()) {
+            let held = weights
+                .get_mut(vertex as usize)
+                .ok_or_else(|| format!("the skin of '{name}' weights a vertex it has not got"))?;
+            if weight.is_finite() && weight > 0. {
+                held.push((slot as u32, weight.min(1.) as f32));
+            }
+        }
+    }
+    let skin = Skin {
+        name: format!("{name}_Armature"),
+        joints,
+    };
+    Ok((skin, weights))
+}
 /// Bake each animation stack to the world transform of every object it moves,
 /// once a frame.
 fn read_motions(
@@ -713,6 +805,14 @@ pub fn read_at(bytes: &[u8], fps: f64) -> Result<Model, String> {
             }
         }
         if mesh.face_count() > 0 {
+            if let Some(deformer) = source.skin_deformers.iter().next()
+                && deformer.clusters.iter().any(|c| c.bone_node.is_some())
+            {
+                let (skin, weights) = read_skin(&mesh.name, deformer, mesh.positions.len())?;
+                mesh.skin = Some(model.skins.len());
+                mesh.weights = weights;
+                model.skins.push(skin);
+            }
             placed.push((node_index, Target::Mesh(model.meshes.len())));
             model.meshes.push(mesh);
         }
@@ -743,5 +843,10 @@ pub fn read_at(bytes: &[u8], fps: f64) -> Result<Model, String> {
         return Err("the frame rate to bake the animation at is not positive".into());
     }
     read_motions(&scene, &placed, fps, &mut model)?;
+    if !model.skins.is_empty() && scene.anim_stacks.iter().next().is_some() {
+        model
+            .warnings
+            .push("bone animation is not imported: skinned meshes keep their bind pose".into());
+    }
     Ok(model)
 }
