@@ -10,6 +10,7 @@ use ba_scene_graph::Snapshot;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
+    ffi::OsString,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -47,7 +48,7 @@ const MAX_OUTPUT_EVENTS_PER_TICK: usize = 256;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveConfig {
     /// Worker executable. Empty selects discovery through `BA_CYCLES_WORKER`,
-    /// `PATH` and build-package locations.
+    /// `PATH`, the release's `lib/cycles` and build-package locations.
     pub binary: PathBuf,
     pub width: u32,
     pub height: u32,
@@ -117,9 +118,10 @@ pub fn executable_name() -> &'static str {
     }
 }
 
-fn find_in_path(name: &Path) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+const WORKER_VARIABLES: [&str; 3] = ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"];
+
+fn find_in_path(path: Option<OsString>, name: &Path) -> Option<PathBuf> {
+    std::env::split_paths(&path?)
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
 }
@@ -146,6 +148,7 @@ fn discovery_candidates() -> Vec<PathBuf> {
         for suffix in [
             Path::new("").join(name),
             Path::new("lib/cycles").join(name),
+            Path::new("cycles").join(name),
             Path::new("build/ba-cycles-worker/package").join(name),
             Path::new("target/release").join(name),
             Path::new("target/debug").join(name),
@@ -159,33 +162,58 @@ fn discovery_candidates() -> Vec<PathBuf> {
     candidates
 }
 
+fn discover(
+    bundled: &[PathBuf],
+    var: impl Fn(&str) -> Option<OsString>,
+    candidates: impl FnOnce() -> Vec<PathBuf>,
+) -> Result<PathBuf> {
+    for key in WORKER_VARIABLES {
+        if let Some(value) = var(key)
+            && !value.is_empty()
+        {
+            return Ok(PathBuf::from(value));
+        }
+    }
+    let name = executable_name();
+    // The worker a caller ships matches it; one on PATH may be older.
+    if let Some(found) = bundled
+        .iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+    {
+        return Ok(found);
+    }
+    if let Some(found) = find_in_path(var("PATH"), Path::new(name)) {
+        return Ok(found);
+    }
+    if let Some(found) = candidates()
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+    {
+        return Ok(found);
+    }
+    bail!("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path");
+}
+
+/// Locate the worker as an empty [`LiveConfig::binary`] does:
+/// `BA_CORE_CYCLES_WORKER` or `BA_CYCLES_WORKER`, then `PATH`, then
+/// `lib/cycles`, `cycles` and build-package locations around the running
+/// executable and the working directory.
+///
+/// A caller that ships its own worker passes the absolute directories that
+/// may hold it in `bundled`. They are searched after the environment
+/// overrides and before `PATH`, where an older worker may be installed.
+pub fn discover_worker(bundled: &[PathBuf]) -> Result<PathBuf> {
+    discover(bundled, |key| std::env::var_os(key), discovery_candidates)
+}
+
 pub fn discover_binary(requested: &Path) -> Result<PathBuf> {
     if requested.as_os_str().is_empty() {
-        for key in ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"] {
-            if let Some(value) = std::env::var_os(key)
-                && !value.is_empty()
-            {
-                return Ok(PathBuf::from(value));
-            }
-        }
-        let name = Path::new(executable_name());
-        if let Some(found) = find_in_path(name) {
-            return Ok(found);
-        }
-        if let Some(found) = discovery_candidates()
-            .into_iter()
-            .find(|candidate| candidate.is_file())
-        {
-            return Ok(found);
-        }
-        bail!(
-            "ba-cycles-worker not found; set BA_CYCLES_WORKER (or BA_CORE_CYCLES_WORKER /              BA_CCL_WORKER) or install it at <prefix>/lib/cycles/{}",
-            executable_name()
-        );
+        return discover_worker(&[]);
     }
     if requested.components().count() == 1
         && !requested.exists()
-        && let Some(found) = find_in_path(requested)
+        && let Some(found) = find_in_path(std::env::var_os("PATH"), requested)
     {
         return Ok(found);
     }
@@ -1941,6 +1969,92 @@ else:
         })?;
         let frame = renderer.recv_timeout(Duration::from_secs(5))?;
         assert_eq!((frame.revision, frame.samples_done), (1, 4));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    fn touch(path: &Path) -> Result<()> {
+        fs::create_dir_all(path.parent().context("worker path has no parent")?)?;
+        fs::write(path, b"")?;
+        Ok(())
+    }
+
+    fn path_only(path: &Path) -> impl Fn(&str) -> Option<OsString> {
+        let path = path.as_os_str().to_owned();
+        move |key| (key == "PATH").then(|| path.clone())
+    }
+
+    #[test]
+    fn environment_overrides_precede_a_bundled_worker() -> Result<()> {
+        let sdk = tempfile::tempdir()?;
+        touch(&sdk.path().join(executable_name()))?;
+        let bundled = [sdk.path().to_path_buf()];
+        let var = |key: &str| match key {
+            "BA_CORE_CYCLES_WORKER" => Some(OsString::from("core-worker")),
+            "BA_CYCLES_WORKER" => Some(OsString::from("worker")),
+            _ => None,
+        };
+        assert_eq!(discover(&bundled, var, Vec::new)?, Path::new("core-worker"));
+        let var = |key: &str| match key {
+            "BA_CORE_CYCLES_WORKER" => Some(OsString::new()),
+            "BA_CYCLES_WORKER" => Some(OsString::from("worker")),
+            _ => None,
+        };
+        assert_eq!(discover(&bundled, var, Vec::new)?, Path::new("worker"));
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_worker_precedes_path_and_build_locations() -> Result<()> {
+        let name = executable_name();
+        let (first, second, path, build) = (
+            tempfile::tempdir()?,
+            tempfile::tempdir()?,
+            tempfile::tempdir()?,
+            tempfile::tempdir()?,
+        );
+        let on_path = path.path().join(name);
+        let built = build.path().join(name);
+        touch(&on_path)?;
+        touch(&built)?;
+        let candidates = || vec![built.clone()];
+        let var = path_only(path.path());
+
+        // Neither directory holds a worker yet; a directory with its name is
+        // not one, and nothing below or beside a bundled directory is searched.
+        fs::create_dir_all(first.path().join(name))?;
+        touch(&second.path().join("cycles").join(name))?;
+        let bundled = [first.path().to_path_buf(), second.path().to_path_buf()];
+        assert_eq!(discover(&bundled, &var, candidates)?, on_path);
+        assert_eq!(discover(&bundled, |_| None, candidates)?, built);
+        assert!(discover(&bundled, |_| None, Vec::new).is_err());
+
+        let in_second = second.path().join(name);
+        touch(&in_second)?;
+        assert_eq!(discover(&bundled, &var, candidates)?, in_second);
+        fs::remove_dir(first.path().join(name))?;
+        let in_first = first.path().join(name);
+        touch(&in_first)?;
+        assert_eq!(discover(&bundled, &var, candidates)?, in_first);
+        Ok(())
+    }
+
+    #[test]
+    fn executable_prefix_is_searched_for_the_bundled_worker() -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let bin = exe.parent().context("test executable has no directory")?;
+        let prefix = bin.parent().context("test executable has no prefix")?;
+        let candidates = discovery_candidates();
+        for expected in [
+            prefix.join("lib/cycles").join(executable_name()),
+            bin.join("cycles").join(executable_name()),
+        ] {
+            assert!(candidates.contains(&expected), "{}", expected.display());
+        }
         Ok(())
     }
 }

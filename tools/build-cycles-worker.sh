@@ -41,11 +41,18 @@ else
 fi
 export BLENDER_LIBDIR="${BLENDER_LIBDIR:-$BLENDER_DIR/lib/$platform}"
 jobs="${JOBS:-4}"
+link=()
+if [[ $platform == linux_x64 ]]; then
+  # The worker names libatomic without using it. GCC as RHEL builds it records every named
+  # library as needed (Debian's and Ubuntu's drop the unused ones), and not every Linux
+  # installs libatomic: import only what the worker uses, whichever GCC links it.
+  link=("-DCMAKE_EXE_LINKER_FLAGS=${LDFLAGS:+$LDFLAGS }-Wl,--as-needed")
+fi
 
 cmake -S "$repo/native/ba-cycles-worker" -B "$out" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DBLENDER_DIR="$BLENDER_DIR" -DBLENDER_BUILD_DIR="$BLENDER_BUILD_DIR" \
   -DBLENDER_LIBDIR="$BLENDER_LIBDIR" -DPORTABLE_BLENDER_DIR="$PORTABLE_BLENDER_DIR" \
-  -DBA_CYCLES_SLIM="$slim"
+  -DBA_CYCLES_SLIM="$slim" ${link[@]+"${link[@]}"}
 cmake --build "$out" --parallel "$jobs"
 
 bin="$out/package/ba-cycles-worker"

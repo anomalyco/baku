@@ -88,7 +88,6 @@ getrandom = { workspace = true }
 libc = { workspace = true }
 image = { workspace = true, features = ["webp", "tiff"] }
 bytemuck = "1"
-libloading = "0.8"
 tempfile = "3"
 glam = "0.30"
 gltf = { version = "1.4", default-features = false, features = ["utils", "KHR_lights_punctual", "KHR_texture_transform", "allow_empty_texture", "extras"] }
@@ -96,7 +95,6 @@ ufbx-write = { path = "../ufbx-write" }
 ufbx = "0.11.7"
 ruzstd = "0.9.1"
 meshopt-pure = "1.3.0"
-quick-xml = "0.42"
 draco-gltf = { version = "=0.11.1", default-features = false, features = ["draco-encode"] }
 # Without default features: their serde_json preserve_order would change every crate's JSON maps,
 # and the ICU locale data stays out.

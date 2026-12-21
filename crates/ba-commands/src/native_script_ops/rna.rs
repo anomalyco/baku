@@ -467,6 +467,44 @@ fn described(engine: &ba_core::dom::NativeEngine, handle: Handle, key: &str) -> 
     })
 }
 
+/// Cycles render settings a scene holds only once they are set: a write to one is a property
+/// write, also on a scene that never stored it.
+const CYCLES_SETTINGS: &[&str] = &[
+    "adaptive_min_samples",
+    "adaptive_threshold",
+    "ao_bounces",
+    "ao_bounces_render",
+    "blur_glossy",
+    "caustics_reflective",
+    "caustics_refractive",
+    "diffuse_bounces",
+    "film_exposure",
+    "film_transparent_glass",
+    "film_transparent_roughness",
+    "filter_width",
+    "glossy_bounces",
+    "light_sampling_threshold",
+    "max_bounces",
+    "min_light_bounces",
+    "min_transparent_bounces",
+    "pixel_filter_type",
+    "preview_samples",
+    "sample_clamp_direct",
+    "sample_clamp_indirect",
+    "samples",
+    "seed",
+    "time_limit",
+    "transmission_bounces",
+    "transparent_max_bounces",
+    "use_adaptive_sampling",
+    "use_animated_seed",
+    "use_fast_gi",
+    "use_light_tree",
+    "volume_bounces",
+    "volume_max_steps",
+    "volume_step_rate",
+];
+
 /// Whether the type has the property, so a write to it is a property write.
 fn has(args: Vec<HostValue>) -> Host {
     step("D", |run| {
@@ -474,15 +512,9 @@ fn has(args: Vec<HostValue>) -> Host {
         let key = text(&args, 1)?;
         if let RnaRef::Record(handle) = &reference
             && run.engine.kind(*handle).ok() == Some(Kind::Scene)
-            && matches!(
-                key.as_str(),
-                "cycles.samples"
-                    | "cycles.seed"
-                    | "cycles.use_animated_seed"
-                    | "cycles.use_adaptive_sampling"
-                    | "cycles.adaptive_threshold"
-                    | "cycles.adaptive_min_samples"
-            )
+            && key
+                .strip_prefix("cycles.")
+                .is_some_and(|name| CYCLES_SETTINGS.contains(&name))
         {
             return Ok(HostValue::Bool(true));
         }

@@ -210,7 +210,8 @@ pub fn fluid_free(sim: u64) needs { Baku } fails { BaError } {
     expect_ok(Baku.ba_fluid_free(sim))?
 }
 
-/// Run a standalone Cycles worker synchronously.
+/// Run a standalone Cycles worker synchronously. Pass `c""` as `worker` for
+/// the one shipped with the library (or `BA_CYCLES_WORKER`, then `PATH`).
 pub fn render_bsg1(worker: std.ffi.CStr, descriptor: std.ffi.CStr,
                    arena: std.ffi.CStr, out_exr: std.ffi.CStr,
                    device: std.ffi.CStr,

@@ -67,7 +67,11 @@ BaStatus ba_fluid_read_mask(BaFluid sim, uint32_t pass_kind, float *out_buf,
 BaStatus ba_fluid_free(BaFluid sim);
 
 /* Run a standalone worker synchronously. Device: CPU, OPTIX or METAL.
- * For beauty-only rendering pass NULL or "" for aovs. */
+ * For beauty-only rendering pass NULL or "" for aovs.
+ * worker is the path of ba-cycles-worker. NULL or "" selects, in order:
+ * BA_CORE_CYCLES_WORKER or BA_CYCLES_WORKER, the worker shipped with this
+ * library (cycles/ beside it, or lib/cycles/ beside the bin/ that holds it),
+ * PATH. BA_IO reports that none was found. */
 BaStatus ba_render_bsg1(const char *worker, const char *descriptor, const char *arena,
                         const char *out_exr, const char *device, const char *aovs);
 /* For ba_scene_export_bsg1 scenes. Zero initialization selects opaque film.

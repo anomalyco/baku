@@ -813,6 +813,9 @@ fn tessellate_strands(
             add_tube(&mut builder, slice, rslice, cyclic[curve])?;
             continue;
         }
+        if rslice.iter().all(|&r| r == 0.0) {
+            continue;
+        }
         let (eval_p, eval_r) = evaluate_curve(
             slice,
             rslice,
@@ -872,7 +875,114 @@ fn tessellate_points(positions: &[[f32; 3]], radii: &[f32]) -> Option<Mesh> {
     builder.finish()
 }
 
-fn read_curves(id: Value<'_>) -> Option<Mesh> {
+fn validate_attr(attr: &NamedAttr<'_>, expected: usize, stride: usize) -> Option<()> {
+    if attr.single {
+        (attr.bytes.len() >= stride).then_some(())
+    } else {
+        (attr.count >= expected && attr.bytes.len() >= expected.checked_mul(stride)?).then_some(())
+    }
+}
+
+fn read_f32(bytes: &[u8], at: usize, endian: Endian) -> Option<f32> {
+    Some(endian.f32(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+fn curve_has_radius(
+    rad_attr: Option<&NamedAttr<'_>>,
+    start: usize,
+    end: usize,
+    catmull_rom: bool,
+    endian: Endian,
+) -> Option<bool> {
+    let Some(attr) = rad_attr else {
+        return Some(DEFAULT_RADIUS > 0.0);
+    };
+    if attr.single {
+        let value = read_f32(attr.bytes, 0, endian)?;
+        return value.is_finite().then_some(value > 0.0);
+    }
+    for index in start..end {
+        let value = read_f32(attr.bytes, index * 4, endian)?;
+        if !value.is_finite() {
+            return None;
+        }
+        // `add_tube` skips curves whose evaluated radii are all `<= 0`.
+        // Catmull-Rom weights sum to 1 (so a single constant radius cannot
+        // change sign), while non-constant negative control radii can
+        // overshoot above zero on interior samples.
+        if value > 0.0 || (catmull_rom && value < 0.0) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_curves_limit(
+    offset_bytes: &[u8],
+    points: usize,
+    curves: usize,
+    rad_attr: Option<&NamedAttr<'_>>,
+    type_attr: Option<&NamedAttr<'_>>,
+    cyc_attr: Option<&NamedAttr<'_>>,
+    res_attr: Option<&NamedAttr<'_>>,
+    endian: Endian,
+    max_work: usize,
+) -> Option<()> {
+    if read_i32(offset_bytes, 0, endian)? != 0
+        || usize::try_from(read_i32(offset_bytes, curves * 4, endian)?).ok()? != points
+    {
+        return None;
+    }
+    let mut prev = 0usize;
+    let mut total_verts = 0usize;
+    let mut total_corners = 0usize;
+    for curve in 0..curves {
+        let next = usize::try_from(read_i32(offset_bytes, (curve + 1) * 4, endian)?).ok()?;
+        if next <= prev || next > points {
+            return None;
+        }
+        let n = next - prev;
+        if n >= 2 {
+            let raw_type = type_attr.map_or(0, |a| a.bytes[if a.single { 0 } else { curve }] as i8);
+            let ty = if (0..=3).contains(&raw_type) {
+                raw_type
+            } else {
+                0
+            };
+            let is_cyclic =
+                cyc_attr.is_some_and(|a| a.bytes[if a.single { 0 } else { curve }] != 0);
+            let steps = if ty == 0 {
+                let raw_res = res_attr.map_or(Some(12), |a| {
+                    let idx = if a.single { 0 } else { curve };
+                    read_i32(a.bytes, idx * 4, endian)
+                })?;
+                raw_res.max(1) as usize
+            } else {
+                1
+            };
+            let segments = n - usize::from(!is_cyclic);
+            let eval_spans = segments.checked_mul(steps)?;
+            let corners = eval_spans.checked_mul(2 * TUBE_SIDES)?.checked_mul(3)?;
+            let verts = eval_spans
+                .checked_add(usize::from(!is_cyclic))?
+                .checked_mul(TUBE_SIDES)?;
+            i32::try_from(total_corners.checked_add(corners)?).ok()?;
+            i32::try_from(total_verts.checked_add(verts)?).ok()?;
+            if curve_has_radius(rad_attr, prev, next, ty == 0, endian)? {
+                total_verts += verts;
+                total_corners += corners;
+                if total_corners.max(total_verts) > max_work {
+                    return None;
+                }
+            }
+        }
+        prev = next;
+    }
+    (prev == points && total_corners > 0).then_some(())
+}
+
+fn read_curves(id: Value<'_>, max_work: usize) -> Option<Mesh> {
     let blend = id.file();
     let point_i = int_field(&id, &["geometry.point_num", "geometry.point_size"])?;
     let curve_i = int_field(&id, &["geometry.curve_num", "geometry.curve_size"])?;
@@ -889,19 +999,6 @@ fn read_curves(id: Value<'_>) -> Option<Mesh> {
     let endian = blend.header().endian;
     let need = curves.checked_add(1)?.checked_mul(4)?;
     if offset_bytes.len() < need {
-        return None;
-    }
-    let mut offsets = Vec::with_capacity(curves + 1);
-    for index in 0..=curves {
-        offsets.push(read_i32(offset_bytes, index * 4, endian)?);
-    }
-    if offsets[0] != 0 || usize::try_from(*offsets.last()?).ok()? != points {
-        return None;
-    }
-    if offsets
-        .windows(2)
-        .any(|pair| pair[1] <= pair[0] || pair[1] < 0)
-    {
         return None;
     }
     let storage = match id.field("geometry.attribute_storage") {
@@ -928,27 +1025,73 @@ fn read_curves(id: Value<'_>) -> Option<Mesh> {
         DOMAIN_CURVE,
     )?);
 
-    let positions = decode_f32x3(
-        find_attr(&storage, &legacy, "position", DOMAIN_POINT)?,
+    let pos_attr = find_attr(&storage, &legacy, "position", DOMAIN_POINT)?;
+    if pos_attr.dtype != DT_FLOAT3 {
+        return None;
+    }
+    validate_attr(pos_attr, points, 12)?;
+    let rad_attr = find_attr(&storage, &legacy, "radius", DOMAIN_POINT);
+    if let Some(attr) = rad_attr {
+        if attr.dtype != DT_FLOAT {
+            return None;
+        }
+        validate_attr(attr, points, 4)?;
+    }
+    let type_attr = find_attr(&storage, &legacy, "curve_type", DOMAIN_CURVE);
+    if let Some(attr) = type_attr {
+        if attr.dtype != DT_INT8 {
+            return None;
+        }
+        validate_attr(attr, curves, 1)?;
+    }
+    let cyc_attr = find_attr(&storage, &legacy, "cyclic", DOMAIN_CURVE);
+    if let Some(attr) = cyc_attr {
+        if attr.dtype != DT_BOOL && attr.dtype != DT_INT8 {
+            return None;
+        }
+        validate_attr(attr, curves, 1)?;
+    }
+    let res_attr = find_attr(&storage, &legacy, "resolution", DOMAIN_CURVE);
+    if let Some(attr) = res_attr {
+        if attr.dtype != DT_INT32 {
+            return None;
+        }
+        validate_attr(attr, curves, 4)?;
+    }
+
+    check_curves_limit(
+        offset_bytes,
         points,
+        curves,
+        rad_attr,
+        type_attr,
+        cyc_attr,
+        res_attr,
         endian,
+        max_work,
     )?;
-    let radii = match find_attr(&storage, &legacy, "radius", DOMAIN_POINT) {
+
+    let mut offsets = Vec::with_capacity(curves + 1);
+    for index in 0..=curves {
+        offsets.push(read_i32(offset_bytes, index * 4, endian)?);
+    }
+    let positions = decode_f32x3(pos_attr, points, endian)?;
+    let radii = match rad_attr {
         Some(attr) => decode_f32(attr, points, endian)?,
         None => vec![DEFAULT_RADIUS; points],
     };
     if radii.iter().any(|r| !r.is_finite()) {
         return None;
     }
-    let curve_types = match find_attr(&storage, &legacy, "curve_type", DOMAIN_CURVE) {
+    let curve_types = match type_attr {
         Some(attr) => decode_i8(attr, curves)?,
         None => vec![0; curves],
     };
-    let cyclic = match find_attr(&storage, &legacy, "cyclic", DOMAIN_CURVE) {
+    let cyclic = match cyc_attr {
         Some(attr) => decode_bool(attr, curves)?,
         None => vec![false; curves],
     };
-    let resolutions = match find_attr(&storage, &legacy, "resolution", DOMAIN_CURVE) {
+    let resolutions = match res_attr {
         Some(attr) => decode_i32(attr, curves, endian)?,
         None => vec![12; curves],
     };
@@ -967,7 +1110,7 @@ fn read_curves(id: Value<'_>) -> Option<Mesh> {
     )
 }
 
-fn read_pointcloud(id: Value<'_>) -> Option<Mesh> {
+fn read_pointcloud(id: Value<'_>, max_work: usize) -> Option<Mesh> {
     let blend = id.file();
     if id.field("type").is_some() && id.int("type") != 0 {
         return None;
@@ -985,12 +1128,58 @@ fn read_pointcloud(id: Value<'_>) -> Option<Mesh> {
     legacy.extend(read_legacy_layers(blend, id, "pdata_legacy", DOMAIN_POINT)?);
     legacy.extend(read_legacy_layers(blend, id, "pdata", DOMAIN_POINT)?);
     let endian = blend.header().endian;
-    let positions = decode_f32x3(
-        find_attr(&storage, &legacy, "position", DOMAIN_POINT)?,
-        count,
-        endian,
-    )?;
-    let radii = match find_attr(&storage, &legacy, "radius", DOMAIN_POINT) {
+    let pos_attr = find_attr(&storage, &legacy, "position", DOMAIN_POINT)?;
+    if pos_attr.dtype != DT_FLOAT3 {
+        return None;
+    }
+    validate_attr(pos_attr, count, 12)?;
+    let rad_attr = find_attr(&storage, &legacy, "radius", DOMAIN_POINT);
+    if let Some(attr) = rad_attr {
+        if attr.dtype != DT_FLOAT {
+            return None;
+        }
+        validate_attr(attr, count, 4)?;
+    }
+    // Each positive-radius point emits 6 vertices and 8 triangles (24 corners).
+    const CORNERS_PER_POINT: usize = 24;
+    let active = match rad_attr {
+        None => usize::from(DEFAULT_RADIUS > 0.0) * count,
+        Some(attr) if attr.single => {
+            let value = read_f32(attr.bytes, 0, endian)?;
+            if !value.is_finite() {
+                return None;
+            }
+            usize::from(value > 0.0) * count
+        }
+        Some(attr) => {
+            let mut active = 0usize;
+            for index in 0..count {
+                let value = read_f32(attr.bytes, index * 4, endian)?;
+                if !value.is_finite() {
+                    return None;
+                }
+                if value > 0.0 {
+                    active += 1;
+                    let corners = active.checked_mul(CORNERS_PER_POINT)?;
+                    i32::try_from(corners).ok()?;
+                    if corners > max_work {
+                        return None;
+                    }
+                }
+            }
+            active
+        }
+    };
+    if active == 0 {
+        return None;
+    }
+    let corners = active.checked_mul(CORNERS_PER_POINT)?;
+    i32::try_from(corners).ok()?;
+    if corners > max_work {
+        return None;
+    }
+    let positions = decode_f32x3(pos_attr, count, endian)?;
+    let radii = match rad_attr {
         Some(attr) => decode_f32(attr, count, endian)?,
         None => vec![DEFAULT_RADIUS; count],
     };
@@ -1000,18 +1189,32 @@ fn read_pointcloud(id: Value<'_>) -> Option<Mesh> {
     tessellate_points(&positions, &radii)
 }
 
-/// Tessellate the native Curves (`CV`) or PointCloud (`PT`) ID at `old`.
+/// Tessellate the native Curves (`CV`) or PointCloud (`PT`) ID at `old`
+/// without a caller-imposed work limit.
 ///
 /// Returns `None` for other ID types, empty or unsupported (GSplat) data,
-/// malformed counts/attributes, missing positions, or tessellation beyond
-/// the fixed safety bounds. The returned mesh has `old == 0` and an empty
-/// name; the caller sets identity.
+/// malformed counts/attributes, missing positions, or index counts that
+/// exceed Blender's signed 32-bit mesh indices. The returned mesh has
+/// `old == 0` and an empty name; the caller sets identity.
 #[must_use]
 pub fn tessellate(file: &crate::Blend<'_>, old: u64) -> Option<crate::mesh::Mesh> {
+    tessellate_with_limit(file, old, usize::MAX)
+}
+
+/// Tessellate the native Curves (`CV`) or PointCloud (`PT`) ID at `old`,
+/// returning `None` before decoding position arrays or allocating mesh
+/// buffers when the emitted `corner_verts.len().max(positions.len())` would
+/// exceed `max_work`.
+#[must_use]
+pub fn tessellate_with_limit(
+    file: &crate::Blend<'_>,
+    old: u64,
+    max_work: usize,
+) -> Option<crate::mesh::Mesh> {
     let id = file.get(old)?;
     match id.ty() {
-        "Curves" => read_curves(id),
-        "PointCloud" => read_pointcloud(id),
+        "Curves" => read_curves(id, max_work),
+        "PointCloud" => read_pointcloud(id, max_work),
         _ => None,
     }
 }
@@ -1133,5 +1336,417 @@ mod tests {
             .map(|p| (p[1] * p[1] + p[2] * p[2]).sqrt())
             .fold(0.0f32, f32::max);
         assert!((max_radius - DEFAULT_RADIUS).abs() < 1e-6);
+    }
+
+    type RawBlock = ([u8; 4], u64, usize, usize, Vec<u8>);
+
+    struct MiniBlend {
+        header: crate::Header,
+        dna: crate::Dna,
+        dna_bytes: Vec<u8>,
+        blocks: Vec<RawBlock>,
+    }
+
+    impl MiniBlend {
+        fn new() -> Self {
+            let header = crate::Header::parse(b"BLENDER17-01v0503").unwrap();
+            let dna_bytes = crate::compression::decode(include_bytes!("dna.bin.gz"), 1 << 20)
+                .unwrap()
+                .into_owned();
+            let dna = crate::Dna::parse(&dna_bytes, header).unwrap();
+            Self {
+                header,
+                dna,
+                dna_bytes,
+                blocks: Vec::new(),
+            }
+        }
+
+        fn add_struct(&mut self, code: [u8; 4], old: u64, ty: &str, count: usize) -> usize {
+            let sdna = self.dna.find(ty).unwrap();
+            let size = self.dna.structure(sdna).unwrap().size;
+            let idx = self.blocks.len();
+            self.blocks
+                .push((code, old, sdna, count, vec![0; size * count]));
+            idx
+        }
+
+        fn add_raw(&mut self, old: u64, bytes: Vec<u8>) {
+            self.blocks.push((*b"DATA", old, 0, 1, bytes));
+        }
+
+        fn set_u64(&mut self, block: usize, elem: usize, ty: &str, path: &str, value: u64) {
+            let mut sdna = self.dna.find(ty).unwrap();
+            let stride = self.dna.structure(sdna).unwrap().size;
+            let mut offset = elem * stride;
+            let mut size = 0;
+            let parts: Vec<_> = path.split('.').collect();
+            for (index, part) in parts.iter().enumerate() {
+                let field = self
+                    .dna
+                    .field(sdna, part)
+                    .unwrap_or_else(|| panic!("{ty}.{path}"));
+                offset += field.offset;
+                if index + 1 == parts.len() {
+                    size = field.size;
+                    break;
+                }
+                sdna = self.dna.find(self.dna.type_name(field.ty)).unwrap();
+            }
+            self.blocks[block].4[offset..offset + size]
+                .copy_from_slice(&value.to_le_bytes()[..size]);
+        }
+
+        fn finish(&self) -> crate::Blend<'static> {
+            let mut out = self.header.encode().unwrap();
+            for (code, old, sdna, count, payload) in &self.blocks {
+                let block = crate::Block {
+                    code: *code,
+                    old: *old,
+                    sdna: *sdna,
+                    count: *count,
+                    len: payload.len(),
+                    start: 0,
+                };
+                out.extend(block.encode(self.header).unwrap());
+                out.extend_from_slice(payload);
+            }
+            let dna = crate::Block {
+                code: *b"DNA1",
+                old: 0xFFFF_0000,
+                sdna: 0,
+                count: 1,
+                len: self.dna_bytes.len(),
+                start: 0,
+            };
+            out.extend(dna.encode(self.header).unwrap());
+            out.extend_from_slice(&self.dna_bytes);
+            let end = crate::Block {
+                code: *b"ENDB",
+                old: 0,
+                sdna: 0,
+                count: 0,
+                len: 0,
+                start: 0,
+            };
+            out.extend(end.encode(self.header).unwrap());
+            crate::Blend::from_reader(out.as_slice(), usize::MAX).unwrap()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_attr(
+        b: &mut MiniBlend,
+        attrs_block: usize,
+        slot: usize,
+        base_old: u64,
+        name: &str,
+        dtype: i16,
+        domain: i8,
+        size: i64,
+        single: bool,
+        bytes: Vec<u8>,
+    ) {
+        let mut name_buf = name.as_bytes().to_vec();
+        name_buf.push(0);
+        b.add_raw(base_old, name_buf);
+        let arr = b.add_struct(*b"DATA", base_old + 1, "AttributeArray", 1);
+        b.add_raw(base_old + 2, bytes);
+        b.set_u64(arr, 0, "AttributeArray", "data", base_old + 2);
+        b.set_u64(arr, 0, "AttributeArray", "size", size as u64);
+        b.set_u64(arr, 0, "AttributeArray", "is_single", u64::from(single));
+        b.set_u64(attrs_block, slot, "Attribute", "name", base_old);
+        b.set_u64(attrs_block, slot, "Attribute", "data_type", dtype as u64);
+        b.set_u64(attrs_block, slot, "Attribute", "domain", domain as u64);
+        b.set_u64(attrs_block, slot, "Attribute", "data", base_old + 1);
+    }
+
+    #[test]
+    fn curves_limit_rejects_oversized_before_allocating() {
+        // 1 default Catmull-Rom curve (2 control points, default resolution 12):
+        // 12 evaluated spans -> 144 triangles -> 432 corners, 78 vertices.
+        let mut b = MiniBlend::new();
+        let cv = b.add_struct(*b"CV\0\0", 1, "Curves", 1);
+        let attrs = b.add_struct(*b"DATA", 2, "Attribute", 1);
+        b.add_raw(
+            3,
+            [0i32, 2].into_iter().flat_map(i32::to_le_bytes).collect(),
+        );
+        b.set_u64(cv, 0, "Curves", "geometry.point_size", 2);
+        b.set_u64(cv, 0, "Curves", "geometry.curve_size", 1);
+        b.set_u64(cv, 0, "Curves", "geometry.curve_offsets", 3);
+        b.set_u64(
+            cv,
+            0,
+            "Curves",
+            "geometry.attribute_storage.dna_attributes",
+            2,
+        );
+        b.set_u64(
+            cv,
+            0,
+            "Curves",
+            "geometry.attribute_storage.dna_attributes_num",
+            1,
+        );
+        let pos: Vec<u8> = [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        push_attr(
+            &mut b,
+            attrs,
+            0,
+            10,
+            "position",
+            DT_FLOAT3,
+            DOMAIN_POINT,
+            2,
+            false,
+            pos,
+        );
+        let file = b.finish();
+        assert!(tessellate_with_limit(&file, 1, 431).is_none());
+        let mesh = tessellate_with_limit(&file, 1, 432).expect("exact limit fits");
+        assert_eq!(mesh.corner_verts.len(), 432);
+        assert_eq!(mesh.positions.len(), 78);
+
+        // High-resolution Catmull-Rom curve: 10_000_000 spans -> 360_000_000 corners.
+        // Would require multi-GB allocations if materialized before checking `max_work`.
+        let mut big = MiniBlend::new();
+        let cv = big.add_struct(*b"CV\0\0", 1, "Curves", 1);
+        let attrs = big.add_struct(*b"DATA", 2, "Attribute", 2);
+        big.add_raw(
+            3,
+            [0i32, 2].into_iter().flat_map(i32::to_le_bytes).collect(),
+        );
+        big.set_u64(cv, 0, "Curves", "geometry.point_size", 2);
+        big.set_u64(cv, 0, "Curves", "geometry.curve_size", 1);
+        big.set_u64(cv, 0, "Curves", "geometry.curve_offsets", 3);
+        big.set_u64(
+            cv,
+            0,
+            "Curves",
+            "geometry.attribute_storage.dna_attributes",
+            2,
+        );
+        big.set_u64(
+            cv,
+            0,
+            "Curves",
+            "geometry.attribute_storage.dna_attributes_num",
+            2,
+        );
+        let pos: Vec<u8> = [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        push_attr(
+            &mut big,
+            attrs,
+            0,
+            10,
+            "position",
+            DT_FLOAT3,
+            DOMAIN_POINT,
+            2,
+            false,
+            pos,
+        );
+        push_attr(
+            &mut big,
+            attrs,
+            1,
+            20,
+            "resolution",
+            DT_INT32,
+            DOMAIN_CURVE,
+            1,
+            false,
+            10_000_000i32.to_le_bytes().to_vec(),
+        );
+        let big_file = big.finish();
+        assert!(tessellate_with_limit(&big_file, 1, 2_000_000).is_none());
+
+        // A zero-radius curve does not consume the work budget or trigger
+        // Catmull-Rom evaluation when followed by an active curve.
+        let mut zero = MiniBlend::new();
+        let cv = zero.add_struct(*b"CV\0\0", 1, "Curves", 1);
+        let attrs = zero.add_struct(*b"DATA", 2, "Attribute", 4);
+        zero.add_raw(
+            3,
+            [0i32, 2, 4]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect(),
+        );
+        zero.set_u64(cv, 0, "Curves", "geometry.point_size", 4);
+        zero.set_u64(cv, 0, "Curves", "geometry.curve_size", 2);
+        zero.set_u64(cv, 0, "Curves", "geometry.curve_offsets", 3);
+        zero.set_u64(
+            cv,
+            0,
+            "Curves",
+            "geometry.attribute_storage.dna_attributes",
+            2,
+        );
+        zero.set_u64(
+            cv,
+            0,
+            "Curves",
+            "geometry.attribute_storage.dna_attributes_num",
+            4,
+        );
+        let pos: Vec<u8> = [
+            0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0,
+        ]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+        let rad: Vec<u8> = [0.0f32, 0.0, 0.1, 0.1]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let res: Vec<u8> = [10_000_000i32, 1]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        push_attr(
+            &mut zero,
+            attrs,
+            0,
+            10,
+            "position",
+            DT_FLOAT3,
+            DOMAIN_POINT,
+            4,
+            false,
+            pos,
+        );
+        push_attr(
+            &mut zero,
+            attrs,
+            1,
+            20,
+            "radius",
+            DT_FLOAT,
+            DOMAIN_POINT,
+            4,
+            false,
+            rad,
+        );
+        push_attr(
+            &mut zero,
+            attrs,
+            2,
+            30,
+            "curve_type",
+            DT_INT8,
+            DOMAIN_CURVE,
+            2,
+            false,
+            vec![0, 1],
+        );
+        push_attr(
+            &mut zero,
+            attrs,
+            3,
+            40,
+            "resolution",
+            DT_INT32,
+            DOMAIN_CURVE,
+            2,
+            false,
+            res,
+        );
+        let zero_file = zero.finish();
+        assert!(tessellate_with_limit(&zero_file, 1, 35).is_none());
+        let mesh = tessellate_with_limit(&zero_file, 1, 36).expect("only active curve counts");
+        assert_eq!(mesh.corner_verts.len(), 36);
+    }
+
+    #[test]
+    fn pointcloud_limit_rejects_oversized_before_allocating() {
+        let mut b = MiniBlend::new();
+        let pt = b.add_struct(*b"PT\0\0", 1, "PointCloud", 1);
+        let attrs = b.add_struct(*b"DATA", 2, "Attribute", 1);
+        b.set_u64(pt, 0, "PointCloud", "totpoint", 10_000_000);
+        b.set_u64(pt, 0, "PointCloud", "attribute_storage.dna_attributes", 2);
+        b.set_u64(
+            pt,
+            0,
+            "PointCloud",
+            "attribute_storage.dna_attributes_num",
+            1,
+        );
+        let pos: Vec<u8> = [1.0f32, 2.0, 3.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        push_attr(
+            &mut b,
+            attrs,
+            0,
+            10,
+            "position",
+            DT_FLOAT3,
+            DOMAIN_POINT,
+            1,
+            true,
+            pos,
+        );
+        let file = b.finish();
+        assert!(tessellate_with_limit(&file, 1, 2_000_000).is_none());
+
+        // Exact boundary with one zero-radius point skipped and one active point (24 corners).
+        let mut small = MiniBlend::new();
+        let pt = small.add_struct(*b"PT\0\0", 1, "PointCloud", 1);
+        let attrs = small.add_struct(*b"DATA", 2, "Attribute", 2);
+        small.set_u64(pt, 0, "PointCloud", "totpoint", 2);
+        small.set_u64(pt, 0, "PointCloud", "attribute_storage.dna_attributes", 2);
+        small.set_u64(
+            pt,
+            0,
+            "PointCloud",
+            "attribute_storage.dna_attributes_num",
+            2,
+        );
+        let pos: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 2.0, 3.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let rad: Vec<u8> = [0.0f32, 0.5]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        push_attr(
+            &mut small,
+            attrs,
+            0,
+            10,
+            "position",
+            DT_FLOAT3,
+            DOMAIN_POINT,
+            2,
+            false,
+            pos,
+        );
+        push_attr(
+            &mut small,
+            attrs,
+            1,
+            20,
+            "radius",
+            DT_FLOAT,
+            DOMAIN_POINT,
+            2,
+            false,
+            rad,
+        );
+        let small_file = small.finish();
+        assert!(tessellate_with_limit(&small_file, 1, 23).is_none());
+        let mesh = tessellate_with_limit(&small_file, 1, 24).expect("exact limit fits");
+        assert_eq!(mesh.corner_verts.len(), 24);
+        assert_eq!(mesh.positions.len(), 6);
     }
 }

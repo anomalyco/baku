@@ -1,5 +1,12 @@
 #Requires -Version 5.1
 # Stage before Azure signing; verify and pack on a fresh, unprivileged runner.
+#
+# When BAKU_LIB_DIR holds cycles\ (tools/build-blender.ps1 with BAKU_BUNDLE_CYCLES=1, or
+# <prefix>\lib from tools/ci-build-native.ps1), the SDK ships it as lib\cycles\: the standalone
+# ba-cycles-worker.exe with its DLLs, kernels and colour management, which bin\ba_ffi.dll finds
+# beside its own directory. BAKU_BUNDLE_CYCLES=1 makes an SDK without it an error. Every PE file
+# in it must be x64, free of Python and import only what sits beside it or in Windows, and the
+# smoke program renders with the bundled worker.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position=0)] [string] $Out,
@@ -23,14 +30,76 @@ $stage = if ($StageOnly -or $Pack) { Join-Path $Out "stage\$name" } else { Join-
 $bindings = 'baku.blood', 'package.blood', 'smoke.blood'
 $files = @('bin\ba_ffi.dll', 'lib\ba_ffi.dll.lib', 'lib\pkgconfig\baku.pc', 'include\baku.h', 'LICENSE')
 $files += $bindings | ForEach-Object { "bindings\blood\$_" }
+# As tools/release-build.ps1: the CPython C API is exported undecorated, boost::python mangled.
+$PyExportPattern = '(?i)^(Py_|_Py[A-Z_]|PyObject|PyInit_|PyType_|PyLong_|PyErr_|PyGIL|BPY_)|@python@|boost.*python'
+
+# The files of lib\cycles, relative to the SDK: the one part of it that is not a fixed list.
+function Get-CyclesFiles([string] $Sdk) {
+    $dir = Join-Path $Sdk 'lib\cycles'
+    if (!(Test-Path -LiteralPath $dir -PathType Container)) { return @() }
+    $found = Get-ChildItem -LiteralPath $dir -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($Sdk.Length + 1) }
+    return @($found | Sort-Object)
+}
+
+# The standalone Cycles worker: the executable and what it loads at runtime, nothing of Blender,
+# libbaku or Python, and imports that resolve beside each file or in Windows.
+function Test-Cycles([string] $Dir) {
+    $bad = New-Object System.Collections.Generic.List[string]
+    foreach ($relative in 'ba-cycles-worker.exe', 'colormanagement\config.ocio', 'lib\kernel_optix.ptx.zst',
+        'OpenImageDenoise_device_cpu.dll') {
+        $item = Get-Item -LiteralPath (Join-Path $Dir $relative) -ErrorAction SilentlyContinue
+        if (!$item -or $item.PSIsContainer -or !$item.Length) { $bad.Add("no lib\cycles\$relative") }
+    }
+    $checked = 0
+    foreach ($item in Get-ChildItem -LiteralPath $Dir -Recurse -Force) {
+        $relative = 'lib\cycles\' + $item.FullName.Substring($Dir.Length + 1)
+        if ($item.Name -match '^(lib)?(baku|bf_|blender|usd_)') { $bad.Add("$relative is Blender or libbaku") }
+        if ($item.PSIsContainer -or $item.Extension -notin '.exe', '.dll') { continue }
+        $dump = & dumpbin.exe /nologo /headers /dependents /exports $item.FullName
+        if ($LASTEXITCODE -or !($dump -match '^\s*8664 machine ')) {
+            $bad.Add("$relative is not a readable x64 PE file")
+            continue
+        }
+        $checked++
+        foreach ($line in $dump) {
+            if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)' -and $Matches[1] -match $PyExportPattern) {
+                $bad.Add("$relative exports $($Matches[1])")
+            }
+            if ($line -notmatch '^\s+(\S+\.dll)\s*$') { continue }
+            $import = $Matches[1]
+            if ($import -match '^(lib)?(baku|bf_|blender|python|usd_)|[\\/:]') {
+                $bad.Add("$relative imports $import")
+            } elseif ($import -notmatch '^(api|ext)-ms-' -and
+                !(Test-Path -LiteralPath (Join-Path $item.DirectoryName $import) -PathType Leaf) -and
+                ($import -match '^(msvcp|vcruntime|concrt|vccorlib|vcomp)' -or
+                    !(Test-Path -LiteralPath "$env:SystemRoot\System32\$import" -PathType Leaf))) {
+                $bad.Add("$relative needs $import beside it")
+            }
+        }
+    }
+    if ($checked -lt 2) { $bad.Add("only $checked PE file(s) inspected in lib\cycles") }
+    if ($bad.Count) {
+        throw ("lib\cycles is not complete, portable or Python-free:`n  " + (($bad | Select-Object -First 40) -join "`n  "))
+    }
+    Write-Output "lib\cycles: $checked PE files x64, Python-free, imports beside them or in Windows."
+}
 
 function Test-Sdk([string] $Sdk) {
     $entries = Get-ChildItem -LiteralPath $Sdk -Recurse -Force
     if ($entries | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
         throw 'Links are not allowed in the SDK'
     }
+    if ($entries | Where-Object { $_.Name -match '\.py|python' }) { throw 'Python payload' }
     $actual = $entries | Where-Object { !$_.PSIsContainer } | ForEach-Object { $_.FullName.Substring($Sdk.Length + 1) }
-    if (Compare-Object $files $actual -CaseSensitive) { throw 'Unexpected or missing SDK files' }
+    # Everything outside lib\cycles is the fixed allowlist; lib\cycles has its own gate.
+    $worker = @(Get-CyclesFiles $Sdk)
+    $fixed = @($actual | Where-Object { $_ -notin $worker })
+    if (Compare-Object $files $fixed -CaseSensitive) { throw 'Unexpected or missing SDK files' }
+    if ($worker.Count) {
+        Test-Cycles (Join-Path $Sdk 'lib\cycles')
+    } elseif ($env:BAKU_BUNDLE_CYCLES -eq '1') {
+        throw 'BAKU_BUNDLE_CYCLES=1 needs lib\cycles in the SDK'
+    }
     $dll = Join-Path $Sdk 'bin\ba_ffi.dll'
     $headers = & dumpbin.exe /nologo /headers /imports /exports $dll
     if ($LASTEXITCODE -or !($headers -match '8664 machine \(x64\)')) { throw 'Expected an x64 DLL' }
@@ -52,27 +121,29 @@ function Test-Sdk([string] $Sdk) {
         if ($LASTEXITCODE -or $importLib.Trim() -ne 'ba_ffi.dll.lib') { throw "Wrong import library: $importLib" }
         $importLib = $importLib.Trim()
     }
-    # Run away from the build tree, with only the packaged DLL and the OS on PATH.
-    Push-Location $temp
-    $savedPath = $env:Path
+    # Run away from the build tree, with only the packaged DLL and the OS on PATH, and nothing in
+    # the environment that names a worker.
+    $smoke = Join-Path $temp "smoke-$([guid]::NewGuid())"
+    New-Item -ItemType Directory -Path $smoke | Out-Null
+    Push-Location $smoke
+    $saved = @{}
+    foreach ($variable in 'Path', 'BA_CORE_CYCLES_WORKER', 'BA_CYCLES_WORKER', 'BA_CCL_WORKER') {
+        $saved[$variable] = [Environment]::GetEnvironmentVariable($variable)
+    }
     try {
-        # A scene round trip, as on Unix: build runners need no GPU.
-        @'
-#include <baku.h>
-int main(void) {
-  BaScene scene;
-  return ba_scene_new(&scene) || ba_scene_save_blend(scene, "sdk.blend") ||
-         ba_scene_free(scene) || ba_scene_open_blend("sdk.blend", &scene) ||
-         ba_scene_free(scene);
-}
-'@ | Set-Content -Encoding Ascii smoke.c
-        & cl.exe /nologo /std:c11 "/I$Sdk\include" smoke.c /Fe:smoke.exe /link "/LIBPATH:$Sdk\lib" $importLib
+        # A scene round trip, as on Unix: build runners need no GPU. With the worker in the SDK,
+        # also a CPU render: nothing names the worker, so the DLL has to find the one beside its
+        # directory, and the program checks every pixel it gets back.
+        & cl.exe /nologo /std:c11 "/I$Sdk\include" "$root\crates\ba-ffi\tests\sdk_smoke.c" /Fe:smoke.exe /link "/LIBPATH:$Sdk\lib" $importLib
         if ($LASTEXITCODE) { throw 'C11 SDK smoke compile failed' }
+        foreach ($variable in 'BA_CORE_CYCLES_WORKER', 'BA_CYCLES_WORKER', 'BA_CCL_WORKER') {
+            [Environment]::SetEnvironmentVariable($variable, $null)
+        }
         $env:Path = "$Sdk\bin;$env:SystemRoot\System32;$env:SystemRoot"
-        & .\smoke.exe
+        if ($worker.Count) { & .\smoke.exe render } else { & .\smoke.exe }
         if ($LASTEXITCODE) { throw "SDK smoke failed ($LASTEXITCODE)" }
     } finally {
-        $env:Path = $savedPath
+        foreach ($variable in $saved.Keys) { [Environment]::SetEnvironmentVariable($variable, $saved[$variable]) }
         Pop-Location
     }
 }
@@ -81,6 +152,9 @@ New-Item -ItemType Directory -Force -Path $Out, $temp | Out-Null
 Push-Location $root
 try {
     if (!$Pack) {
+        $cycles = if ($env:BAKU_LIB_DIR) { Join-Path $env:BAKU_LIB_DIR 'cycles' }
+        if ($cycles -and !(Test-Path -LiteralPath $cycles -PathType Container)) { $cycles = $null }
+        if (!$cycles -and $env:BAKU_BUNDLE_CYCLES -eq '1') { throw 'BAKU_BUNDLE_CYCLES=1 needs cycles\ in BAKU_LIB_DIR' }
         $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = 's'
         $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
         $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
@@ -97,6 +171,7 @@ try {
         Copy-Item 'crates\ba-ffi\include\baku.h' "$stage\include\"
         foreach ($file in $bindings) { Copy-Item "crates\ba-ffi\bindings\blood\$file" "$stage\bindings\blood\" }
         Copy-Item LICENSE "$stage\"
+        if ($cycles) { Copy-Item -LiteralPath $cycles -Destination "$stage\lib\cycles" -Recurse }
         @"
 prefix=`${pcfiledir}/../..
 libdir=`${prefix}/lib
@@ -113,13 +188,17 @@ Cflags: -I`${includedir}
         Test-Sdk $stage
         return
     }
-    # Flat zip, like release-build.ps1. Only ship the SDK allowlist.
+    # Flat zip, like release-build.ps1. Only ship the SDK allowlist and lib\cycles. A link in the
+    # stage would be zipped as the file it points at and pass the check of the extracted copy.
+    if (Get-ChildItem -LiteralPath $stage -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
+        throw 'Links are not allowed in the SDK'
+    }
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = Join-Path $temp "$name.zip"
     $zip = [IO.Compression.ZipFile]::Open($archive, [IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($file in $files) {
+        foreach ($file in $files + @(Get-CyclesFiles $stage)) {
             [void] [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$stage\$file", $file.Replace('\', '/'))
         }
     } finally {

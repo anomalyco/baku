@@ -1054,10 +1054,12 @@ pub fn serve() -> Result<(), String> {
             }
             continue;
         }
-        let Some(mut request) = read_frame::<_, Request>(&mut input).map_err(|e| e.to_string())?
+        let Some(request) = read_frame::<_, Request>(&mut input).map_err(|e| e.to_string())?
         else {
             break;
         };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut request = request;
         if matches!(request, Request::Idle) {
             last = Instant::now();
             working = false;

@@ -11,6 +11,10 @@ RELEASE_VERSION (BAKU_VERSION), and packs them with the lib as one prefix:
   bin/bf_intern_ktx_bridge.dll    the native KTX bridge the glTF path loads at runtime
   bin/usd/, bin/materialx/        the USD and MaterialX resource trees those DLLs load
   lib/5.3/                        Blender's data dir (datafiles, Cycles kernels; no Python)
+  lib/cycles/                     the standalone ba-cycles-worker.exe with its own DLLs, kernels
+                                  and colour management, when the lib holds cycles\
+                                  (tools/build-blender.ps1 with BAKU_BUNDLE_CYCLES=1; that
+                                  variable makes a package without it an error here)
   lib/license/                    third-party attribution, including the vendored ufbx license
   skills/baku/                    the agent skill (.opencode/skills/baku), which the README's
                                   setup has agents copy
@@ -26,9 +30,12 @@ layout) exporting ba_init/ba_abi_manifest, UsdStage and decodeFromFile/encodeToF
 .exe anywhere in the package may import python3*.dll or export a CPython/boost::python symbol; and
 no .py, .pyc, .pyo, 5.3\python or __pycache__ may exist (only the SPDX Python-2.0.txt license text
 is exempt). lib/edit/ba_media.dll must forward the entire edit API to the bundled FFmpeg DLLs.
+lib/cycles must hold the worker, its colour management, denoiser plugin and kernels, nothing of
+Blender or libbaku, no link, and only x64 PE files whose imports sit beside them or in Windows.
 Nothing inspected never passes: fewer than the six required PE files is a failure.
-It runs the staged ba and ba-daemon (whose imports load baku.dll) with PATH reduced to the system
-directories, so only the package's own copies resolve, and checks the version they report.
+It runs the staged ba and ba-daemon (whose imports load baku.dll) and ba-cycles-worker with PATH
+reduced to the system directories, so only the package's own copies resolve, and checks the
+version ba and ba-daemon report.
 
 Every dumpbin call captures its output first and checks the producer's exit status on its own: a
 failed dump is a failed gate, never "no symbols". -VerifyGates [known-python-dll] runs the gate's
@@ -260,6 +267,42 @@ function Get-PayloadFindings([string] $Package, [System.Collections.Generic.List
     }
 }
 
+# The standalone Cycles worker in lib\cycles: the executable and what it loads at runtime, nothing
+# of Blender or libbaku, no link, and a closure of its own. Each PE file is x64 and imports only
+# what sits beside it or in Windows, never one of baku.dll's libraries in bin\. The package scan
+# covers Python for these files like any other.
+function Get-CyclesFindings([string] $Dir, [System.Collections.Generic.List[string]] $Findings) {
+    foreach ($relative in @('ba-cycles-worker.exe', 'colormanagement\config.ocio',
+            'lib\kernel_optix.ptx.zst', 'OpenImageDenoise_device_cpu.dll')) {
+        $item = Get-Item -LiteralPath ([IO.Path]::Combine($Dir, $relative)) -ErrorAction SilentlyContinue
+        if (-not $item -or $item.PSIsContainer -or $item.Length -eq 0) { $Findings.Add("no lib\cycles\$relative") }
+    }
+    foreach ($item in @(Get-ChildItem -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue)) {
+        $relative = 'lib\cycles\' + $item.FullName.Substring($Dir.Length + 1)
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            $Findings.Add("$relative is a link")
+            continue
+        }
+        if ($item.Name -match '^(lib)?(baku|bf_|blender|usd_)') { $Findings.Add("$relative is Blender or libbaku") }
+        if ($item.PSIsContainer -or $item.Extension -notin '.exe', '.dll') { continue }
+        $headers = & dumpbin.exe /nologo /headers /dependents $item.FullName
+        if ($LASTEXITCODE -or !($headers -match '^\s*8664 machine ')) {
+            $Findings.Add("$relative is not a readable x64 PE file")
+            continue
+        }
+        foreach ($line in $headers) {
+            if ($line -notmatch '^\s+(\S+\.dll)\s*$') { continue }
+            $import = $Matches[1]
+            if ($import -match '^(lib)?(baku|bf_|blender|python|usd_)|[\\/:]') {
+                $Findings.Add("$relative imports $import")
+            } elseif (-not (Test-Path -LiteralPath ([IO.Path]::Combine($item.DirectoryName, $import)) -PathType Leaf) -and
+                    ($import -match '^(vcruntime|msvcp|concrt|vccorlib|vcomp)\d' -or -not (Test-SystemDll $import))) {
+                $Findings.Add("$relative needs $import beside it")
+            }
+        }
+    }
+}
+
 # ---- Verification -----------------------------------------------------------------------------
 
 # The gates: required files and the skill, the vendored ufbx license, Cycles kernels, the transitive
@@ -329,6 +372,14 @@ function Test-Package([string] $Package, [string] $Version) {
         }
     }
 
+    $cycles = [IO.Path]::Combine($Package, 'lib', 'cycles')
+    $worker = [IO.Path]::Combine($cycles, 'ba-cycles-worker.exe')
+    if (Test-Path -LiteralPath $cycles -PathType Container) {
+        Get-CyclesFindings $cycles $bad
+    } elseif ($env:BAKU_BUNDLE_CYCLES -eq '1') {
+        $bad.Add('BAKU_BUNDLE_CYCLES=1, but the package has no lib/cycles')
+    }
+
     # The Python-free gate: required binaries, every PE file in the package, the whole tree.
     Get-RequiredFindings $bin $bad
     $peChecked = Get-BinaryFindings $Package $bad
@@ -357,6 +408,12 @@ function Test-Package([string] $Package, [string] $Version) {
         if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba --version exited $LASTEXITCODE" }
         $daemon = (& ([IO.Path]::Combine($bin, 'ba-daemon.exe')) --help | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba-daemon --help exited $LASTEXITCODE" }
+        # The bundled worker loads its DLLs from lib\cycles alone.
+        if (Test-Path -LiteralPath $worker -PathType Leaf) {
+            $workerReport = (& $worker --version --features | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba-cycles-worker --version exited $LASTEXITCODE" }
+            Write-Output $workerReport
+        }
     } finally {
         $env:PATH = $savedPath
     }
@@ -403,6 +460,23 @@ function Invoke-VerifyGates([string] $Control) {
             $failures++
         } else {
             Write-Output ("  ok: 0-byte fake baku.dll, usd_ms.dll and bf_intern_ktx_bridge.dll rejected ({0} required-binary finding(s))" -f $findings.Count)
+        }
+    } finally {
+        Remove-Item -LiteralPath $fake -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # Negative control: a lib\cycles whose worker is a 0-byte file and that holds nothing else.
+    $fake = [IO.Path]::Combine([IO.Path]::GetTempPath(), "baku-cycles-$([guid]::NewGuid().ToString('N'))")
+    New-Item -ItemType Directory -Force -Path $fake | Out-Null
+    try {
+        [IO.File]::WriteAllBytes([IO.Path]::Combine($fake, 'ba-cycles-worker.exe'), [byte[]] @())
+        $findings = New-Object System.Collections.Generic.List[string]
+        Get-CyclesFindings $fake $findings
+        if ($findings.Count -lt 5) {
+            Write-Output ("  FAILED: an empty lib\cycles produced only {0}/5 finding(s)" -f $findings.Count)
+            $failures++
+        } else {
+            Write-Output ("  ok: lib\cycles with a 0-byte worker and no resources rejected ({0} finding(s))" -f $findings.Count)
         }
     } finally {
         Remove-Item -LiteralPath $fake -Recurse -Force -ErrorAction SilentlyContinue
@@ -656,6 +730,11 @@ try {
         }
         $data = [IO.Path]::Combine($LibDir, '5.3')
         Copy-Item -LiteralPath $data -Destination ([IO.Path]::Combine($package, 'lib')) -Recurse -Force
+        # The standalone Cycles worker, when the lib was built with it.
+        $cycles = [IO.Path]::Combine($LibDir, 'cycles')
+        if (Test-Path -LiteralPath $cycles -PathType Container) {
+            Copy-Item -LiteralPath $cycles -Destination ([IO.Path]::Combine($package, 'lib')) -Recurse -Force
+        }
         # Use the staged FFmpeg DLLs, including when the lib came from the signed cache.
         New-EditCodecs $package
         Copy-Item -LiteralPath ([IO.Path]::Combine($root, 'LICENSE')) -Destination $package -Force
