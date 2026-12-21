@@ -15,6 +15,8 @@ use ba_blend::{Dna, Header, Value};
 use serde_json::{Value as JsonValue, json};
 use std::collections::HashSet;
 
+mod sampled;
+
 type VariableParent = (u64, Key, Vec<String>, String);
 const MAX_EXPRESSION_BYTES: usize = 255;
 const MAX_PARSE_DEPTH: usize = 128;
