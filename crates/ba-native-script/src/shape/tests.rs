@@ -144,3 +144,28 @@ fn edge_masks_select_distinct_creases() -> Result<()> {
     assert!(stats[2]["volume"].as_f64() > stats[7]["volume"].as_f64());
     Ok(())
 }
+
+#[test]
+fn studio_glb_exports_subject_with_uvs_and_normals_atomically() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let run = |code: &str| crate::execute(dir, "script.run", &json!({"code":code,"root":dir}));
+    run(r#"ba.session.reset({width:640,height:640});
+        ba.shape.box(1).fillet("all",.04).mat("walnut").commit("Box");
+        ba.studio("product");ba.camera.frame("all");"#)?;
+    let path = dir.join("model.glb");
+    assert!(run("ba.export.glb({path:'model.glb'}); ba.shape.sphere(-1);").is_err());
+    assert!(!path.exists());
+    let result = crate::execute(dir, "export.glb", &json!({"path":path}))?;
+    assert_eq!(result["objects"], 1);
+    assert_eq!(result["non_manifold_edges"], 0);
+    let bytes = std::fs::read(&path)?;
+    let len = u32::from_le_bytes(bytes[12..16].try_into()?) as usize;
+    let glb: serde_json::Value = serde_json::from_slice(&bytes[20..20 + len])?;
+    let attrs = &glb["meshes"][0]["primitives"][0]["attributes"];
+    assert!(attrs["NORMAL"].is_number() && attrs["TEXCOORD_0"].is_number());
+    assert_eq!(glb["cameras"][0]["perspective"]["aspectRatio"], 1.);
+    let base = &glb["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"];
+    assert!(base[0].as_f64() > base[1].as_f64());
+    Ok(())
+}

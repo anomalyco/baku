@@ -175,7 +175,7 @@ fn split_normals(g: &crate::Geometry, angle: f32) -> anyhow::Result<Vec<[f32; 3]
         })
         .collect())
 }
-pub(crate) fn session(doc: &Document) -> anyhow::Result<ba_core::Session> {
+fn scene(doc: &Document) -> anyhow::Result<bsg::Scene> {
     let mut scene = bsg::Scene::default();
     let mut materials = HashMap::new();
     for (index, material) in doc.materials.iter().enumerate() {
@@ -319,6 +319,36 @@ pub(crate) fn session(doc: &Document) -> anyhow::Result<ba_core::Session> {
     if !doc.studio.is_null() {
         crate::settings::project(&doc.studio, &mut scene)?;
     }
+    Ok(scene)
+}
+
+/// Model export retains corner normals, UV seams and camera optics. The
+/// studio ground is a render aid, not part of the authored model. Use the
+/// base PBR value for procedural color inputs glTF cannot represent.
+pub(crate) fn model(doc: &Document) -> anyhow::Result<bsg::Scene> {
+    let mut model = scene(doc)?;
+    for (index, object) in doc.meshes.iter().enumerate() {
+        if crate::studio::named(&doc.studio["objects"], &object.name)
+            .is_some_and(|r| r["studioRig"] == true)
+        {
+            model.entities.remove(&stable_id(OBJECT_ID, index as u32));
+        }
+    }
+    for (index, material) in doc.materials.iter().enumerate() {
+        let raw = crate::studio::named(&doc.studio["materials"], &material.name);
+        if raw.is_some_and(|m| m["shape_sig"].is_string()) {
+            let shader = crate::export::shader(material, raw)?;
+            model.materials.insert(
+                stable_id(MATERIAL_ID, index as u32),
+                material_graph(&shader),
+            );
+        }
+    }
+    Ok(model)
+}
+
+pub(crate) fn session(doc: &Document) -> anyhow::Result<ba_core::Session> {
+    let scene = scene(doc)?;
     let snapshot = scene
         .build()
         .map_err(|error| anyhow::anyhow!("invalid projected scene: {error}"))?;
