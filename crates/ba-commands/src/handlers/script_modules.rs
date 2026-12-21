@@ -203,12 +203,6 @@ fn builtins() -> &'static [(&'static str, String)] {
 /// KiB of `bl_ops` instead of re-parsing it before their first statement.
 type CompiledBuiltins = HashMap<&'static str, (CompiledModule, bool)>;
 
-/// Compile the builtin modules now if no run has yet: the process's one-time work, not a run's.
-/// A failure is reported by the first run that imports them.
-pub(crate) fn compile_builtins() {
-    let _ = compiled_builtins();
-}
-
 fn compiled_builtins() -> &'static Result<CompiledBuiltins, String> {
     static COMPILED: OnceLock<Result<CompiledBuiltins, String>> = OnceLock::new();
     COMPILED.get_or_init(|| {

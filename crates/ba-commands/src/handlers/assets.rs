@@ -5,7 +5,7 @@
 
 use crate::native_assets_ops::files::{DirectFiles, FileHost, Output};
 use crate::native_assets_ops::{self, NativeContext};
-use crate::native_script_ops::fs::{FileTracking, Jail};
+use crate::native_script_ops::fs::Jail;
 use crate::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::Value;
@@ -62,13 +62,15 @@ pub(super) enum Journal<'a> {
     /// (config.file_rollback_max_bytes).
     Session(&'a mut SessionState, u64),
     /// The journal of the run a program's operator is part of.
-    Run(&'a mut dyn FileTracking),
+    #[cfg(feature = "script")]
+    Run(&'a mut dyn crate::native_script_ops::fs::FileTracking),
 }
 
 impl Journal<'_> {
     fn before_write(&mut self, path: &Path) -> Result<Option<PathBuf>, CommandError> {
         match self {
             Journal::Session(state, cap) => state.before_file_write(path, *cap),
+            #[cfg(feature = "script")]
             Journal::Run(files) => files.before_write(path),
         }
     }
@@ -76,6 +78,7 @@ impl Journal<'_> {
     fn after_write(&mut self, key: &Path) {
         match self {
             Journal::Session(state, _) => state.after_file_write(key),
+            #[cfg(feature = "script")]
             Journal::Run(files) => files.after_write(key),
         }
     }
