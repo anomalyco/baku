@@ -131,6 +131,14 @@ fn admit(session: &Session<'_>, params: &Value, post: &Value) -> Result<Admitted
             }
             Some(output)
         } else {
+            // A preview that is not staged is rendered straight to the path it names.
+            if key == "preview"
+                && let Some(path) = args["path"].as_str()
+            {
+                let path = std::path::absolute(path)
+                    .map_err(|error| at_step(invalid(format!("{path}: {error}"))))?;
+                super::post_files::unprotected(&path, root.as_deref(), true).map_err(at_step)?;
+            }
             None
         };
         commands.admit(command, &args).map_err(at_step)?;

@@ -201,6 +201,30 @@ pub(super) fn keep_review(slot: &mut Option<PathBuf>, scratch: &Path, value: &Va
     }
 }
 
+/// A post step publishes no file a program's own write may not stand in for: the extension
+/// lockfile and store, under any name, and with `managed` an edit project's sources and
+/// state. `post.save` writes a scene through the session's save, which owns that check.
+pub(super) fn unprotected(
+    path: &Path,
+    root: Option<&str>,
+    managed: bool,
+) -> Result<(), CommandError> {
+    use super::fs::Protected;
+    let root = root.map(Path::new).unwrap_or(Path::new(""));
+    match super::fs::protected(path, root).map_err(|e| io_error(path, e))? {
+        Some(Protected::ExtensionStore) => Err(io_error(
+            path,
+            "Baku's extension lockfile and store are read-only to scripts",
+        )
+        .with_hint("Manage extensions only via `ba extension install|remove|verify`.")),
+        Some(Protected::Managed) if managed => Err(io_error(
+            path,
+            "edit sources and project state are managed; use session.save or ba edit",
+        )),
+        _ => Ok(()),
+    }
+}
+
 impl Output {
     /// Check the destination of `key` ("save" or "preview") and put the private name in the
     /// command's `args`. The paths in `args` are already expanded.
@@ -297,6 +321,7 @@ impl Output {
             return Err(invalid("a logged preview needs a .png path"));
         }
         check_scratch(&path, scratch)?;
+        unprotected(&path, root, preview)?;
         fresh(&path)?;
         let stage = unique(&path, &ext)?;
         args["path"] = json!(stage);
@@ -396,6 +421,7 @@ impl Log {
         let resolved = jail.resolve("log", raw, true).map_err(invalid)?;
         let path = destination(&resolved, Some(root))?;
         check_scratch(&path, scratch)?;
+        unprotected(&path, Some(root), true)?;
         if literal != resolved && path_key(&destination(&literal, Some(root))?) != path_key(&path) {
             return Err(io_error(&literal, "log must not be a symlink"));
         }

@@ -445,4 +445,66 @@ mod script {
         // What was put back is what the session read: a render does not refuse it as changed.
         s.state.inputs.verify().unwrap();
     }
+    #[test]
+    fn no_post_step_writes_the_extension_lockfile_or_store() {
+        let mut s = Session::factory();
+        let root = s.root();
+        let lock = root.join(ba_ext::LOCKFILE_NAME);
+        std::fs::write(&lock, "{\"pinned\": true}\n").unwrap();
+        std::fs::hard_link(&lock, root.join("notes.jsonl")).unwrap();
+        let store = root.join(".baku/extensions");
+        std::fs::create_dir_all(&store).unwrap();
+        let edit = "D.objects.get('Cube').location = [8, 0, 0];";
+        let entry = json!({"round": 1});
+        for (step, post) in [
+            (
+                "log",
+                json!({"log": {"path": ba_ext::LOCKFILE_NAME, "entry": entry}}),
+            ),
+            // The lockfile under another name: a hard link to it.
+            (
+                "log",
+                json!({"log": {"path": "notes.jsonl", "entry": entry}}),
+            ),
+            (
+                "log",
+                json!({"log": {"path": ".baku/extensions/log.jsonl", "entry": entry}}),
+            ),
+            ("save", json!({"save": store.join("take.blend")})),
+            (
+                "preview",
+                json!({"preview": {"path": store.join("take.png")}}),
+            ),
+            // Staged beside a saved copy, and on its own.
+            (
+                "preview",
+                json!({"save": root.join("take.blend"), "preview": {"path": store.join("take.png")}}),
+            ),
+        ] {
+            let error = run(&mut s, json!({"root": root, "code": edit, "post": post})).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError, "{step}: {error:?}");
+            assert!(
+                error.message.starts_with(&format!("post.{step}"))
+                    && error.message.contains("read-only to scripts"),
+                "{step}: {}",
+                error.message
+            );
+            // Refused before the program ran: the edit was not made.
+            assert_eq!(s.cube_x(), 0.0, "{step}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&lock).unwrap(),
+            "{\"pinned\": true}\n"
+        );
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+
+        // A row beside them is appended as before.
+        let out = run(
+            &mut s,
+            json!({"root": root, "code": edit, "post": {"log": {"path": "takes.jsonl", "entry": entry}}}),
+        )
+        .unwrap();
+        assert!(out["post"].get("error").is_none(), "{out}");
+        assert!(root.join("takes.jsonl").is_file());
+    }
 }

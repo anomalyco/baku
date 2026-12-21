@@ -145,30 +145,24 @@ fn dir_holds(dir: &Path, device: u64, inode: u64) -> bool {
     })
 }
 
-/// A program's write may not stand in for a save, a project commit or an extension install:
-/// managed scene files, the extension lockfile and the extension store are read-only to it,
-/// under any name (a hard link to one of them included).
-pub(super) fn refuse_protected_write(
-    op: &str,
-    path: &str,
-    full: &Path,
-    root: &Path,
-) -> Result<(), CommandError> {
-    let managed =
-        ba_edit::lineage::managed(full).map_err(|e| invalid(format!("fs.{op} '{path}': {e}")))?;
-    if managed {
-        return Err(invalid(format!(
-            "fs.{op} '{path}': edit sources and project state are managed; use session.save or ba edit."
-        )));
+/// What a file is when a program's write may not stand in for the session's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Protected {
+    /// An edit source or project state: written by a save or a project commit.
+    Managed,
+    /// The extension lockfile or a file of the extension store, under any name (a hard link
+    /// to one of them included): written by an extension install.
+    ExtensionStore,
+}
+
+/// Whether `full` is a file a program may not write. A hard link is followed to the stores of
+/// the directories from the file up to `root`.
+pub(super) fn protected(full: &Path, root: &Path) -> Result<Option<Protected>, String> {
+    if ba_edit::lineage::managed(full).map_err(|e| e.to_string())? {
+        return Ok(Some(Protected::Managed));
     }
-    let store = || {
-        invalid(format!(
-            "fs.{op} '{path}': refused write to Baku's extension lockfile or store (.baku/extensions is read-only to scripts)"
-        ))
-        .with_hint("Manage extensions only via `ba extension install|remove|verify`.")
-    };
     if is_extension_store_path(full) {
-        return Err(store());
+        return Ok(Some(Protected::ExtensionStore));
     }
     if let Some((device, inode, names)) = file_rollback::file_identity(full)
         && names > 1
@@ -180,7 +174,7 @@ pub(super) fn refuse_protected_write(
                 .is_some_and(|(d, i, _)| d == device && i == inode);
             let extensions = base.join(".baku").join("extensions");
             if aliases_lock || (extensions.is_dir() && dir_holds(&extensions, device, inode)) {
-                return Err(store());
+                return Ok(Some(Protected::ExtensionStore));
             }
             if base == root {
                 break;
@@ -188,7 +182,28 @@ pub(super) fn refuse_protected_write(
             dir = base.parent();
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// A program's write may not stand in for a save, a project commit or an extension install:
+/// managed scene files, the extension lockfile and the extension store are read-only to it,
+/// under any name (a hard link to one of them included).
+pub(super) fn refuse_protected_write(
+    op: &str,
+    path: &str,
+    full: &Path,
+    root: &Path,
+) -> Result<(), CommandError> {
+    match protected(full, root).map_err(|e| invalid(format!("fs.{op} '{path}': {e}")))? {
+        None => Ok(()),
+        Some(Protected::Managed) => Err(invalid(format!(
+            "fs.{op} '{path}': edit sources and project state are managed; use session.save or ba edit."
+        ))),
+        Some(Protected::ExtensionStore) => Err(invalid(format!(
+            "fs.{op} '{path}': refused write to Baku's extension lockfile or store (.baku/extensions is read-only to scripts)"
+        ))
+        .with_hint("Manage extensions only via `ba extension install|remove|verify`.")),
+    }
 }
 
 /// Windows opens a device (`CON`, `NUL`, `COM1`) wherever its name appears in a path, and a colon
