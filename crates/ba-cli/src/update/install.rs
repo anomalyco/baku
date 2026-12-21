@@ -268,8 +268,10 @@ pub(super) fn skills_link(prefix: &Path) -> Result<()> {
     let path = prefix.join("skills");
     #[cfg(unix)]
     let target = Path::new("current/skills");
+    // Resolve aliases of the prefix, but never resolve current to a specific version.
     #[cfg(windows)]
-    let target = PathBuf::from(ba_supervisor::paths::display_path(prefix)).join("current/skills");
+    let target = PathBuf::from(ba_supervisor::paths::display_path(&prefix.canonicalize()?))
+        .join("current/skills");
     if present(&path)? {
         #[cfg(unix)]
         let existing = fs::read_link(&path);

@@ -261,6 +261,18 @@ fn farm_receipt_requires_ready_replacement_or_reports_drain() {
     assert_eq!(result["farm_deferred"], "draining active render");
 }
 
+#[cfg(windows)]
+#[test]
+fn skills_junction_accepts_the_installed_prefix_after_an_aliased_install() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("install");
+    fs::create_dir(&root)?;
+    let alias = dir.path().join("alias");
+    junction::create(&root, &alias)?;
+    skills_link(&alias)?;
+    skills_link(&root.canonicalize()?)
+}
+
 #[test]
 fn bundled_skill_follows_current_on_install_and_update() -> Result<()> {
     let dir = tempfile::tempdir()?;
