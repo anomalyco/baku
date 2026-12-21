@@ -184,7 +184,56 @@ function __elements(mesh, name) {
   __method(o, "toString", function () { return "<Mesh " + name + ">"; });
   return o;
 }
-function __pydata(message) { return __err(TypeError, "from_pydata(): " + message, "RNA_VALUE"); }
+/* A mesh's attributes: all of them (attributes) and the colours among them (color_attributes,
+   vertex_colors) are views of one list, each an array of the attributes with bpy's lookups. */
+function __attribute(mesh, row) {
+  const [name, domain, data_type] = row;
+  const elements = { POINT: "vertices", EDGE: "edges", FACE: "polygons", CORNER: "loops" }[domain];
+  const data = {};
+  __member(data, "length", function () { return __host.mlen(mesh.__h, elements); });
+  __method(data, "foreach_get", function (attr, arr) { __host.foreach(mesh.__h, "attributes." + name, attr, arr, false, __column("foreach_get", arr)); });
+  __method(data, "foreach_set", function (attr, arr) { __host.foreach(mesh.__h, "attributes." + name, attr, arr, true, __column("foreach_set", arr)); });
+  return { name, domain, data_type, data };
+}
+function __attr_args(what, args, names) {
+  /* Positional values, or one object of named ones. */
+  const first = args[0];
+  if (args.length === 1 && first !== null && typeof first === "object" && !Array.isArray(first)) {
+    for (const k of Object.keys(first)) { if (!names.includes(k)) { throw __err(TypeError, "Mesh." + what + ".new(): unknown argument '" + k + "'; arguments are " + names.join(", "), "RNA_TYPE"); } }
+    return names.map((k) => first[k]);
+  }
+  return names.map((_, i) => args[i]);
+}
+function __attr_name(what, v, fallback) { if (v === undefined || v === null) { return fallback; } if (typeof v !== "string" || v === "") { throw __err(TypeError, "Mesh." + what + ".new(): name is a non-empty string", "RNA_TYPE"); } return v; }
+function __attr_choice(what, key, v, items) { if (!items.includes(v)) { throw __err(TypeError, "Mesh." + what + ".new(): " + key + " " + (v === undefined || v === null ? "is required" : "'" + v + "' not found") + "; it is one of " + items.join(", "), "RNA_VALUE"); } return v; }
+function __attribute_list(mesh, what, pick, make) {
+  const rows = __host.attrs(mesh.__h).filter(pick);
+  const names = rows.map((row) => row[0]);
+  const list = rows.map((row) => __attribute(mesh, row));
+  __method(list, "keys", function () { return names.slice(); });
+  __method(list, "values", function () { return list.slice(); });
+  __method(list, "items", function () { return list.map((a) => [a.name, a]); });
+  __method(list, "get", function (k, d) { const found = typeof k === "number" ? list[k < 0 ? names.length + k : k] : list[names.indexOf(String(k))]; return found === undefined ? (d === undefined ? null : d) : found; });
+  for (const a of list) { if (!(a.name in list)) { __hidden(list, a.name, a); } }
+  __method(list, "new", function (...args) { const made = make(...args); return __attribute(mesh, __host.attrs(mesh.__h).find((row) => row[0] === made)); });
+  __method(list, "remove", function () { throw __err(Error, "Mesh." + what + ".remove: this engine removes no attribute yet", "RNA_ERROR"); });
+  return list;
+}
+const __COLOR_TYPES = ["FLOAT_COLOR", "BYTE_COLOR"];
+const __COLOR_DOMAINS = ["POINT", "CORNER"];
+function __is_color(row) { return __COLOR_TYPES.includes(row[2]) && __COLOR_DOMAINS.includes(row[1]); }
+function __color_list(mesh, what, pick, make) {
+  const list = __attribute_list(mesh, what, pick, make);
+  /* The mesh names its active and render colour; without a name it is the first. */
+  const named = function (key) { const name = __host.get(mesh.__h, key); const found = typeof name === "string" && name !== "" ? list.get(name) : null; return found === null ? (list.length === 0 ? null : list[0]) : found; };
+  __member(list, "active_color", function () { return named("active_color_attribute"); }, function (a) { __host.set(mesh.__h, "active_color_attribute", a === null ? "" : a.name); });
+  __member(list, "active", function () { return named("active_color_attribute"); });
+  __member(list, "active_color_name", function () { const a = named("active_color_attribute"); return a === null ? "" : a.name; }, function (name) { __host.set(mesh.__h, "active_color_attribute", String(name)); });
+  __member(list, "default_color_name", function () { const a = named("default_color_attribute"); return a === null ? "" : a.name; }, function (name) { __host.set(mesh.__h, "default_color_attribute", String(name)); });
+  __member(list, "active_color_index", function () { const a = named("active_color_attribute"); return a === null ? -1 : list.indexOf(list.get(a.name)); });
+  __member(list, "render_color_index", function () { const a = named("default_color_attribute"); return a === null ? -1 : list.indexOf(list.get(a.name)); });
+  return list;
+}function __pydata(message) { return __err(TypeError, "from_pydata(): " + message, "RNA_VALUE"); }
 function __mesh_members(p) {
   for (const name of ["vertices", "edges", "polygons", "loops"]) { __member(p, name, function () { return __elements(this, name); }); }
   __member(p, "uv_layers", function () {
@@ -204,8 +253,34 @@ function __mesh_members(p) {
     __method(layers, "get", function (k, d) { const found = typeof k === "number" ? layers[k < 0 ? names.length + k : k] : layers[names.indexOf(String(k))]; return found === undefined ? (d === undefined ? null : d) : found; });
     __member(layers, "active", function () { return layers.length === 0 ? null : layers[0]; });
     for (const l of layers) { if (!(l.name in layers)) { __hidden(layers, l.name, l); } }
-    __method(layers, "new", function () { throw __err(Error, "Mesh.uv_layers.new: this engine adds no UV map yet; upload uvs with bulk.mesh_upload", "RNA_ERROR"); });
+    __method(layers, "new", function (...args) {
+      const [name, do_init] = __attr_args("uv_layers", args, ["name", "do_init"]);
+      const made = __host.attrnew(mesh.__h, __attr_name("uv_layers", name, "UVMap"), "FLOAT2", "CORNER", do_init === undefined || do_init === null ? true : !!do_init);
+      return mesh.uv_layers.get(made);
+    });
     return layers;
+  });
+  __member(p, "attributes", function () {
+    const mesh = this;
+    return __attribute_list(mesh, "attributes", () => true, function (...args) {
+      const [name, type, domain] = __attr_args("attributes", args, ["name", "type", "domain"]);
+      return __host.attrnew(mesh.__h, __attr_name("attributes", name, undefined), __attr_choice("attributes", "type", type, ["FLOAT", "INT", "FLOAT_VECTOR", "FLOAT_COLOR", "BYTE_COLOR", "BOOLEAN", "FLOAT2", "QUATERNION"]), __attr_choice("attributes", "domain", domain, ["POINT", "EDGE", "FACE", "CORNER"]), false);
+    });
+  });
+  __member(p, "color_attributes", function () {
+    const mesh = this;
+    return __color_list(mesh, "color_attributes", __is_color, function (...args) {
+      const [name, type, domain] = __attr_args("color_attributes", args, ["name", "type", "domain"]);
+      return __host.attrnew(mesh.__h, __attr_name("color_attributes", name, undefined), __attr_choice("color_attributes", "type", type, __COLOR_TYPES), __attr_choice("color_attributes", "domain", domain, __COLOR_DOMAINS), false);
+    });
+  });
+  /* The byte colours on face corners, by their old name. */
+  __member(p, "vertex_colors", function () {
+    const mesh = this;
+    return __color_list(mesh, "vertex_colors", (row) => row[2] === "BYTE_COLOR" && row[1] === "CORNER", function (...args) {
+      const [name] = __attr_args("vertex_colors", args, ["name", "do_init"]);
+      return __host.attrnew(mesh.__h, __attr_name("vertex_colors", name, "Col"), "BYTE_COLOR", "CORNER", false);
+    });
   });
   __method(p, "from_pydata", function (vertices, edges, faces) {
     const verts = vertices === undefined || vertices === null ? [] : vertices;

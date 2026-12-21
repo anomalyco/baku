@@ -44,7 +44,8 @@ struct Recorder {
     scratch: PathBuf,
     review: Option<PathBuf>,
     extensions: Option<PathBuf>,
-    columns: bool,
+    /// `mesh.from_buffers` runs the session's own handler.
+    native: bool,
 }
 
 impl CommandHost for Recorder {
@@ -140,42 +141,19 @@ impl CommandHost for Recorder {
                 }
                 Ok(json!({"path": path}))
             }
-            // The columns as a command reads them: each one's kind, length and last element.
-            "mesh.from_buffers" if self.columns => {
-                let read = |path: &[&str]| {
-                    with_column(path, |kind, bytes| {
-                        let last =
-                            match kind {
-                                ColumnKind::F32 => bytes.rchunks_exact(4).next().map(|b| {
-                                    f64::from(f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-                                }),
-                                ColumnKind::I32 => bytes.rchunks_exact(4).next().map(|b| {
-                                    f64::from(i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-                                }),
-                                ColumnKind::U32 => bytes.rchunks_exact(4).next().map(|b| {
-                                    f64::from(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-                                }),
-                                ColumnKind::U16 => bytes
-                                    .rchunks_exact(2)
-                                    .next()
-                                    .map(|b| f64::from(u16::from_ne_bytes([b[0], b[1]]))),
-                                ColumnKind::U8 => bytes.last().map(|b| f64::from(*b)),
-                            };
-                        json!([format!("{kind:?}"), bytes.len() / kind.size(), last])
-                    })
-                };
-                let columns: Vec<Option<Value>> = [
-                    &["positions"][..],
-                    &["indices"],
-                    &["colors"],
-                    &["attributes", "id", "data"],
-                    &["attributes", "mask"],
-                    &["normals"],
-                ]
-                .into_iter()
-                .map(read)
-                .collect();
-                Ok(json!({"params": params, "columns": columns}))
+            // The session's own handler, as its dispatch reaches it.
+            "mesh.from_buffers" if self.native => {
+                let mut state =
+                    crate::SessionState::new(format!("script-host-test-{}", std::process::id()));
+                let mut config = BaConfig::default();
+                crate::native_core_ops::NativeRegistry::new().dispatch(
+                    cmd,
+                    &params,
+                    engine,
+                    &mut state,
+                    &mut config,
+                    &ba_spec::SpecRegistry::load_all(),
+                )
             }
             "test.panic" => panic!("a handler panicked"),
             "test.cancel" => {
@@ -244,10 +222,6 @@ impl CommandHost for Recorder {
     fn extensions_project(&self) -> Option<PathBuf> {
         self.extensions.clone()
     }
-
-    fn reads_columns(&self, cmd: &str) -> bool {
-        self.columns && cmd == "mesh.from_buffers"
-    }
 }
 
 struct Bench {
@@ -273,7 +247,7 @@ impl Bench {
                 scratch: scratch.path().to_path_buf(),
                 review: None,
                 extensions: None,
-                columns: false,
+                native: false,
             },
             config,
             scratch,
@@ -675,14 +649,14 @@ fn bulk_moves_columns_as_typed_arrays() {
         ("await bulk.mesh_upload({object: 'X', positions: [0,0,0,1,0,0,0,1,0], face_vertices: new Int32Array([0,1,2]), face_sizes: new Int32Array([3])});".to_owned(), "expected a Float32Array"),
         (format!("await bulk.mesh_upload({{object: 'X', {tri}, uvs: new Float32Array(4)}});"), "two floats per face corner"),
         (format!("await bulk.mesh_upload({{object: 'X', {tri}, material_indices: new Int32Array([-1])}});"), "non-negative"),
-        (format!("await bulk.mesh_upload({{object: 'X', {tri}, colors: new Float32Array(12).fill(1)}});"), "no color attribute"),
+        (format!("await bulk.mesh_upload({{object: 'X', {tri}, colors: new Float32Array(8).fill(1)}});"), "four floats per vertex"),
         (format!("await bulk.mesh_upload({{object: 'X', {tri}, extra: 1}});"), "unexpected argument 'extra'"),
         ("await bulk.mesh_read({object: 'Nope'});".to_owned(), "No object named 'Nope'"),
         ("await bulk.mesh_read({object: 'Camera'});".to_owned(), "is not a mesh object"),
         ("await bulk.mesh_distance({object: 'Cube', positions: new Float32Array([1, 2])});".to_owned(), "finite XYZ triples"),
         ("await bulk.vertex_groups({object: 'Cube', groups: [{name: 'g', weights: 1}]});".to_owned(), "one number needs indices"),
         ("await bulk.vertex_groups({object: 'Cube', groups: [{name: 'g', weights: new Float32Array(8).fill(2)}]});".to_owned(), "in [0, 1]"),
-        ("await bulk.vertex_groups({object: 'Cube', clear: true});".to_owned(), "cannot remove or clear"),
+        ("await bulk.vertex_groups({object: 'Cube', remove: ['nope']});".to_owned(), "no vertex group named 'nope'"),
         ("await bulk.vertex_group_weights({object: 'Cube', groups: ['nope']});".to_owned(), "no vertex group named 'nope'"),
     ] {
         let before = bench.engine.exact_save().to_vec();
@@ -699,6 +673,72 @@ fn bulk_moves_columns_as_typed_arrays() {
     assert_eq!(details["line"], 2);
 }
 
+#[test]
+fn vertex_groups_are_removed_and_attributes_made() {
+    let mut bench = Bench::new();
+    // Three groups; removing the middle one renumbers the last, in the weights too.
+    assert_eq!(
+        bench.result("await bulk.vertex_groups({object: 'Cube', groups: [{name: 'a', indices: new Int32Array([0, 1]), weights: 1}, {name: 'b', indices: new Int32Array([1, 2]), weights: 0.5}, {name: 'c', indices: new Int32Array([2, 3]), weights: 0.25}]}); const r = await bulk.vertex_groups({object: 'Cube', remove: ['b'], groups: [{name: 'd', indices: new Int32Array([7]), weights: 1}]}); const w = await bulk.vertex_group_weights({object: 'Cube'}); return [r, w.groups.map((g) => [g.name, Array.from(g.weights).slice(0, 4)])];"),
+        json!([
+            {"object": "Cube", "vertices": 8, "removed": ["b"], "groups": [{"name": "a", "index": 0, "assigned": 2}, {"name": "c", "index": 1, "assigned": 2}, {"name": "d", "index": 2, "assigned": 1}]},
+            [["a", [1, 1, 0, 0]], ["c", [0, 0, 0.25, 0.25]], ["d", [0, 0, 0, 0]]]
+        ])
+    );
+    // A missing group stops the call whole: the group named before it stays.
+    let before = bench.engine.exact_save().to_vec();
+    let error = bench.fails("await bulk.vertex_groups({object: 'Cube', remove: ['a', 'nope']});");
+    assert_eq!(error.code, ErrorCode::NotFound);
+    assert!(
+        error.message.contains("no vertex group named 'nope'"),
+        "{}",
+        error.message
+    );
+    assert_eq!(bench.engine.exact_save(), before);
+    // clear takes every group first; the call's own groups are then the only ones.
+    assert_eq!(
+        bench.result("const r = await bulk.vertex_groups({object: 'Cube', clear: true, groups: [{name: 'only', weights: new Float32Array(8).fill(1)}]}); const none = await bulk.vertex_groups({object: 'Cube', clear: true}); return [r.groups, none.groups, (await bulk.vertex_group_weights({object: 'Cube'})).groups.length, (await bulk.vertex_groups({object: 'Cube', clear: true})).groups];"),
+        json!([[{"name": "only", "index": 0, "assigned": 8}], [], 0, []])
+    );
+    // The document a save reopens holds what was left.
+    let reopened = NativeEngine::from_bytes(bench.engine.exact_save()).unwrap();
+    let cube = reopened.find(Kind::Object, "Cube").unwrap();
+    assert!(reopened.mesh_vertex_group_names(cube).unwrap().is_empty());
+
+    // colors into an attribute the mesh does not have makes it, on the domain asked for.
+    let tri = "positions: new Float32Array([0,0,0, 1,0,0, 0,1,0]), face_vertices: new Int32Array([0,1,2]), face_sizes: new Int32Array([3])";
+    assert_eq!(
+        bench.result(&format!("D.objects.new('X', D.meshes.new('X')); await bulk.mesh_upload({{object: 'X', {tri}, uvs: new Float32Array([0,0, 1,0, 0,1]), uv_name: 'Atlas', colors: new Float32Array([1,0,0,1, 0,1,0,1, 0,0,1,1]), color_name: 'Tint', color_domain: 'POINT'}}); const read = await bulk.mesh_read({{object: 'X'}}); const me = D.objects.get('X').data; return [read.color_name, read.color_domain, Array.from(read.colors), read.uv_name, me.color_attributes.keys(), me.color_attributes.active_color.name, me.color_attributes.get('Tint').data_type];")),
+        json!(["Tint", "POINT", [1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1], "Atlas", ["Tint"], "Tint", "FLOAT_COLOR"])
+    );
+    let error = bench.fails(&format!("await bulk.mesh_upload({{object: 'X', {tri}, colors: new Float32Array(12).fill(1), color_name: 'position'}});"));
+    assert!(
+        error.message.contains("is not a color attribute"),
+        "{}",
+        error.message
+    );
+    // bpy's own ways to make a layer: a UV map starts as the active one, a colour white, any
+    // other attribute zero, each under a name no other attribute has.
+    let out = bench.result("const me = D.objects.get('Cube').data; const n = me.loops.length; const first = me.uv_layers.active.name; const a = me.uv_layers.new(); const b = me.uv_layers.new({name: 'Second', do_init: false}); const uv = new Float32Array(2 * n), src = new Float32Array(2 * n), zero = new Float32Array(2 * n); me.uv_layers.get(first).uv.foreach_get('vector', src); a.uv.foreach_get('vector', uv); b.data.foreach_get('uv', zero); const col = me.color_attributes.new('Col', 'FLOAT_COLOR', 'POINT'); const again = me.color_attributes.new({name: 'Col', type: 'BYTE_COLOR', domain: 'CORNER'}); const white = new Float32Array(4 * me.vertices.length); col.data.foreach_get('color', white); const bytes = new Float32Array(4 * n); again.data.foreach_get('color', bytes); col.data.foreach_set('color', new Float32Array(4 * me.vertices.length).fill(0.5)); const half = new Float32Array(4 * me.vertices.length); me.attributes.get('Col').data.foreach_get('color', half); const id = me.attributes.new('id', 'INT', 'FACE'); const ids = new Int32Array(me.polygons.length).fill(7); id.data.foreach_get('value', ids); const old = me.vertex_colors.new(); let errors = []; for (const f of [() => me.attributes.new('q', 'STRING', 'POINT'), () => me.color_attributes.new('c', 'FLOAT_COLOR', 'FACE'), () => me.attributes.new('q'), () => me.uv_layers.new({nam: 'x'}), () => me.attributes.remove(id)]) { try { f(); errors.push('ran'); } catch (e) { errors.push(e.code); } } return {uv: [a.name, b.name, Array.from(uv).join() === Array.from(src).join(), Array.from(zero).every((v) => v === 0), me.uv_layers.keys().length, me.uv_layers.active.name === first], col: [col.name, col.domain, col.data.length, again.name, again.data_type, again.data.length, Array.from(white).every((v) => v === 1), Array.from(bytes).every((v) => v === 1), Array.from(half).every((v) => v === 0.5)], id: [id.name, id.domain, id.data_type, Array.from(ids)], old: [old.name, me.vertex_colors.keys()], colors: [me.color_attributes.keys(), me.color_attributes.active_color.name, me.color_attributes.render_color_index], errors};");
+    assert_eq!(
+        out,
+        json!({
+            "uv": ["UVMap.001", "Second", true, true, 3, true],
+            "col": ["Col", "POINT", 8, "Col.001", "BYTE_COLOR", 24, true, true, true],
+            "id": ["id", "FACE", "INT", [0, 0, 0, 0, 0, 0]],
+            "old": ["Col.002", ["Col.001", "Col.002"]],
+            "colors": [["Col", "Col.001", "Col.002"], "Col", 0],
+            "errors": ["RNA_VALUE", "RNA_VALUE", "RNA_VALUE", "RNA_TYPE", "RNA_ERROR"],
+        })
+    );
+    // A failed run takes its layers back with it.
+    bench
+        .run("D.objects.get('Cube').data.attributes.new('gone', 'FLOAT', 'POINT'); throw new Error('late');")
+        .unwrap_err();
+    assert_eq!(
+        bench.result("return D.objects.get('Cube').data.attributes.get('gone');"),
+        Value::Null
+    );
+}
 #[test]
 fn mesh_columns_read_and_write_in_place() {
     let mut bench = Bench::new();
@@ -2121,31 +2161,30 @@ fn a_rollback_says_what_it_did_not_undo() {
         bench.result("return (await ba.scene.inspect({limit: undefined, depth: 2})).params;"),
         json!({"depth": 2})
     );
-    // mesh.from_buffers' columns: lists of numbers for a command that reads its JSON, a byte
-    // colour as the float it stands for.
-    let upload = "const packed = new Float32Array([9, 0, 0, 0, 1, 0, 0, 0, 1, 7]); return await ba.mesh.from_buffers({name: 'Tri', skip: undefined, positions: packed.subarray(1, 10), indices: new Uint16Array([0, 1, 2]), colors: new Uint8Array([255, 0, 51, 255]), attributes: {id: {data: new Int32Array([4, 5, 6]), domain: 'POINT'}, mask: new Uint8Array([1, 0, 1])}});";
+    // mesh.from_buffers' columns go to the command typed, beside its JSON: each parameter
+    // that was a typed array holds an empty list.
+    let upload = "const packed = new Float32Array([9, 0, 0, 0, 1, 0, 0, 0, 1, 7]); return await ba.mesh.from_buffers({name: 'Tri', skip: undefined, positions: packed.subarray(1, 10), indices: new Uint16Array([0, 1, 2]), colors: new Uint8Array([255, 0, 51, 255, 0, 255, 0, 255, 0, 0, 255, 255]), attributes: {id: {data: new Int32Array([4, 5, 6]), domain: 'POINT', type: 'INT'}}});";
     assert_eq!(
         bench.result(upload)["params"],
-        json!({"name": "Tri", "positions": [0, 0, 0, 1, 0, 0, 0, 1, 7], "indices": [0, 1, 2], "colors": [1, 0, 0.2, 1], "attributes": {"id": {"data": [4, 5, 6], "domain": "POINT"}, "mask": [1, 0, 1]}})
+        json!({"name": "Tri", "positions": [], "indices": [], "colors": [], "attributes": {"id": {"data": [], "domain": "POINT", "type": "INT"}}})
     );
-    // A command that reads the columns gets the program's own bytes, and only for that call.
-    bench.host.columns = true;
+    // The session's handler builds the mesh from them.
+    bench.host.native = true;
+    let made = bench.result(upload);
+    assert_eq!(made["object"], "Tri", "{made}");
     assert_eq!(
-        bench.result(upload),
-        json!({
-            "params": {"name": "Tri", "positions": [], "indices": [], "colors": [], "attributes": {"id": {"data": [], "domain": "POINT"}, "mask": []}},
-            "columns": [["F32", 9, 7], ["U16", 3, 2], ["U8", 4, 255], ["I32", 3, 6], ["U8", 3, 1], null],
-        })
+        bench.result("const read = bulk.mesh_read({object: 'Tri'}); const ids = new Int32Array(3); D.objects.get('Tri').data.attributes.get('id').data.foreach_get('value', ids); return [Array.from(read.positions), Array.from(read.face_vertices), read.color_name, Array.from(read.colors).map((c) => Math.round(c * 255)), Array.from(ids)];"),
+        json!([[0, 0, 0, 1, 0, 0, 0, 1, 7], [0, 1, 2], "Color", [255, 0, 51, 255, 0, 255, 0, 255, 0, 0, 255, 255], [4, 5, 6]])
     );
-    assert!(with_column(&["positions"], |_, _| ()).is_none());
-    bench.host.columns = false;
-    let error =
-        bench.fails("await ba.mesh.from_buffers({positions: new Float32Array([NaN, 0, 0])});");
+    let error = bench
+        .fails("await ba.mesh.from_buffers({name: 'Bad', positions: new Float32Array([NaN, 0, 0, 1, 0, 0, 0, 1, 0]), indices: new Uint16Array([0, 1, 2])});");
     assert!(
-        error.message.contains("non-finite number"),
+        error.message.contains("invalid positions buffer"),
         "{}",
         error.message
     );
+    assert!(bench.engine.find(Kind::Object, "Bad").is_err());
+    bench.host.native = false;
     // `//` is the open file's folder, and there is none; a file's program is not read from a path.
     let error = bench
         .request(json!({"root": "//", "code": "return 1;"}))
@@ -2182,8 +2221,8 @@ fn records_describe_themselves() {
         json!(["SUBSURF", "location", 6, true, "RNA_VALUE", ["Light"], "RNA_ERROR", "RNA_VALUE", 0])
     );
     assert_eq!(
-        bench.result("const me = D.meshes.get('Cube'); const maps = me.uv_layers; const seen = []; for (const map of maps) { seen.push(map.name); } let made; try { maps.new({name: 'B'}); } catch (e) { made = e.code; } return [seen, Array.from(maps).map((m) => m.name), [...maps].length, maps[0].name, maps['UVMap'].name, maps.active.name, maps.get('UVMap') === maps[0], maps.items()[0][0], D.meshes.new('Bare').uv_layers.active, made];"),
-        json!([["UVMap"], ["UVMap"], 1, "UVMap", "UVMap", "UVMap", true, "UVMap", null, "RNA_ERROR"])
+        bench.result("const me = D.meshes.get('Cube'); const maps = me.uv_layers; const seen = []; for (const map of maps) { seen.push(map.name); } const made = maps.new({name: 'B'}); return [seen, Array.from(maps).map((m) => m.name), [...maps].length, maps[0].name, maps['UVMap'].name, maps.active.name, maps.get('UVMap') === maps[0], maps.items()[0][0], D.meshes.new('Bare').uv_layers.active, made.name, me.uv_layers.keys()];"),
+        json!([["UVMap"], ["UVMap"], 1, "UVMap", "UVMap", "UVMap", true, "UVMap", null, "B", ["UVMap", "B"]])
     );
     // The camera's frame, and a point on its axis lands in the middle of it.
     let out = bench.result("import { world_to_camera_view } from 'bpy_extras.object_utils'; const cam = D.objects.get('Camera'); const frame = cam.data.view_frame({scene: C.scene}).map((v) => v.toArray()); const mid = world_to_camera_view(C.scene, cam, cam.matrix_world.matmul(Vector([0, 0, -5]))).toArray(); return [frame, mid];");
@@ -2352,7 +2391,7 @@ fn owned_records_are_found_and_written() {
     // What a mesh was given is what it gives back, slots or no slots; colors go into a color
     // attribute and nothing else.
     assert_eq!(
-        bench.result("await bulk.mesh_upload({object: 'Two', positions: new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), face_vertices: new Int32Array([0, 1, 2, 0, 2, 3]), face_sizes: new Int32Array([3, 3]), material_indices: new Int32Array([1, 2])}); const read = await bulk.mesh_read({object: 'Two', evaluated: false}); let code; try { await bulk.mesh_upload({object: 'One', positions: new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), face_vertices: new Int32Array([0, 1, 2]), face_sizes: new Int32Array([3]), colors: new Float32Array(12), color_name: 'position'}); } catch (e) { code = [e.code, String(e.message).includes('no color attribute')]; } return [Array.from(read.material_indices), code, D.objects.get('One')];"),
+        bench.result("await bulk.mesh_upload({object: 'Two', positions: new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), face_vertices: new Int32Array([0, 1, 2, 0, 2, 3]), face_sizes: new Int32Array([3, 3]), material_indices: new Int32Array([1, 2])}); const read = await bulk.mesh_read({object: 'Two', evaluated: false}); let code; try { await bulk.mesh_upload({object: 'One', positions: new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), face_vertices: new Int32Array([0, 1, 2]), face_sizes: new Int32Array([3]), colors: new Float32Array(12), color_name: 'position'}); } catch (e) { code = [e.code, String(e.message).includes('is not a color attribute')]; } return [Array.from(read.material_indices), code, D.objects.get('One')];"),
         json!([[1, 2], ["VALIDATION_ERROR", true], null])
     );
     // A module path is a folder, expanded like the root.

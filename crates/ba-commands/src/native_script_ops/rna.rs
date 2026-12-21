@@ -1052,6 +1052,139 @@ fn uv_names(args: Vec<HostValue>) -> Host {
     })
 }
 
+/// A mesh's attributes as `[name, domain, type, elements]`, in stored order.
+fn mesh_attributes(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        Ok(HostValue::array(
+            run.engine
+                .mesh_attributes(handle)?
+                .into_iter()
+                .map(|attribute| {
+                    HostValue::array([
+                        HostValue::from(attribute.name),
+                        HostValue::from(attribute.domain),
+                        HostValue::from(attribute.data_type),
+                        HostValue::Number(attribute.len as f64),
+                    ])
+                }),
+        ))
+    })
+}
+
+/// `name`, or the first `name.NNN` no attribute of the mesh has, as Blender names a new one.
+fn unique_attribute_name(taken: &[String], name: &str) -> String {
+    if !taken.iter().any(|other| other == name) {
+        return name.to_string();
+    }
+    let (base, start) = match name.rsplit_once('.') {
+        Some((base, digits))
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (base, digits.parse::<u64>().unwrap_or(0))
+        }
+        _ => (name, 0),
+    };
+    let mut number = start;
+    loop {
+        number += 1;
+        let candidate = format!("{base}.{number:03}");
+        if !taken.iter().any(|other| *other == candidate) {
+            return candidate;
+        }
+    }
+}
+
+/// `Mesh.attributes.new(name, type, domain)`, and the UV map and colour attribute forms of it:
+/// a new attribute under a name no other has, holding Blender's default for its type (a
+/// colour white, a rotation none, anything else zero) or, for a UV map made with `do_init`,
+/// the active UV map's coordinates. Returns the name it got.
+fn mesh_attribute_new(args: Vec<HostValue>) -> Host {
+    use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let name = text(&args, 1)?;
+        let type_name = text(&args, 2)?;
+        let domain_name = text(&args, 3)?;
+        let copy_active_uv = matches!(args.get(4), Some(HostValue::Bool(true)));
+        if name.is_empty() {
+            return Err(ShimError::value("an attribute needs a name"));
+        }
+        let ty = MeshAttributeType::from_name(&type_name).ok_or_else(|| {
+            ShimError::value(format!(
+                "attribute type '{type_name}' is not one this engine creates: BOOLEAN, INT, FLOAT, FLOAT2, FLOAT_VECTOR, FLOAT_COLOR, BYTE_COLOR or QUATERNION"
+            ))
+        })?;
+        let domain = MeshAttributeDomain::from_name(&domain_name).ok_or_else(|| {
+            ShimError::value(format!(
+                "attribute domain '{domain_name}' is not POINT, EDGE, FACE or CORNER"
+            ))
+        })?;
+        let existing = run.engine.mesh_attributes(handle)?;
+        if type_name == "FLOAT2"
+            && domain_name == "CORNER"
+            && existing
+                .iter()
+                .filter(|a| a.data_type == "FLOAT2" && a.domain == "CORNER")
+                .count()
+                >= 8
+        {
+            return Err(ShimError::value("a mesh holds at most 8 UV maps"));
+        }
+        let taken: Vec<String> = existing.into_iter().map(|a| a.name).collect();
+        let name = unique_attribute_name(&taken, &name);
+        let mesh = run.engine.mesh_read(handle)?;
+        let elements = match domain {
+            MeshAttributeDomain::Point => mesh.positions.len(),
+            MeshAttributeDomain::Edge => mesh.edges.len(),
+            MeshAttributeDomain::Face => mesh.face_count(),
+            MeshAttributeDomain::Corner => mesh.corner_verts.len(),
+        };
+        let count = elements
+            .checked_mul(ty.width())
+            .ok_or_else(|| ShimError::range("attribute too large"))?;
+        run.touched = true;
+        match ty {
+            MeshAttributeType::Bool | MeshAttributeType::Int => run.engine.mesh_attribute_set(
+                handle,
+                &name,
+                domain,
+                ty,
+                MeshAttributeValues::Ints(&vec![0; count]),
+            )?,
+            MeshAttributeType::ByteColor => run.engine.mesh_attribute_set(
+                handle,
+                &name,
+                domain,
+                ty,
+                MeshAttributeValues::Bytes(&vec![255; count]),
+            )?,
+            _ => {
+                let values: Vec<f32> = match ty {
+                    MeshAttributeType::FloatColor => vec![1.; count],
+                    MeshAttributeType::Quaternion => [1., 0., 0., 0.]
+                        .iter()
+                        .copied()
+                        .cycle()
+                        .take(count)
+                        .collect(),
+                    MeshAttributeType::Float2 if copy_active_uv && mesh.uvs.len() == elements => {
+                        mesh.uvs.iter().flatten().copied().collect()
+                    }
+                    _ => vec![0.; count],
+                };
+                run.engine.mesh_attribute_set(
+                    handle,
+                    &name,
+                    domain,
+                    ty,
+                    MeshAttributeValues::Floats(&values),
+                )?
+            }
+        }
+        Ok(HostValue::from(name))
+    })
+}
 /// A driver's expression by its F-curve: read, or written when a second argument is given.
 /// Null for a curve that is not a driver's.
 fn driver_expression(args: Vec<HostValue>) -> Host {
@@ -1334,6 +1467,15 @@ fn column(
     let count = match base {
         "uv_layers" | "uv_layer" => mesh_count(run, handle, "loops")?,
         "vertices" | "edges" | "polygons" | "loops" => mesh_count(run, handle, base)?,
+        // An attribute holds one value for each element of its own domain.
+        "attributes" | "color_attributes" => {
+            let name = collection.split_once('.').map_or("", |(_, name)| name);
+            run.engine
+                .mesh_attributes(handle)?
+                .into_iter()
+                .find(|attribute| attribute.name == name)
+                .map_or(0, |attribute| attribute.len)
+        }
         _ => 0,
     };
     if count == 0 && items == 0 && matches!(base, "vertices" | "edges" | "polygons" | "loops") {
@@ -1612,6 +1754,8 @@ pub(super) fn functions() -> HostValue {
     }));
     for (name, f) in [
         ("mlen", mesh_len as Plain),
+        ("attrs", mesh_attributes),
+        ("attrnew", mesh_attribute_new),
         ("pydata", mesh_from_pydata),
         ("warn", warn),
     ] {

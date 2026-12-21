@@ -4,7 +4,9 @@
 
 use super::rna::{command_thrown, not_serving, shim_command_error};
 use super::scope::{Run, with_run};
-use ba_core::dom::{BA_ERR_NOT_FOUND, Handle, Kind};
+use ba_core::dom::{
+    BA_ERR_NOT_FOUND, Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues,
+};
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{HostFunction, HostValue, TypedArray, TypedKind};
 use rayon::prelude::*;
@@ -246,37 +248,48 @@ fn mesh_upload(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
             if let Some(colors) = &colors {
                 use ba_blend::mesh::MeshDomain;
                 let existing = engine.mesh_read(handle)?;
-                // Only a color attribute is written: the engine would take any float column
-                // of this size by the name.
-                let Some(attribute) = existing.colors.iter().find(|c| c.name == color_name)
-                else {
-                    return Err(ba_core::dom::ShimError::unsupported(format!(
-                        "colors: the mesh has no color attribute '{color_name}'; this engine writes colors into an existing color attribute and cannot add one yet"
-                    )));
-                };
-                if !matches!(
-                    (&attribute.domain, color_domain.as_str()),
-                    (MeshDomain::Point, "POINT") | (MeshDomain::Corner, "CORNER")
-                ) {
-                    return Err(ba_core::dom::ShimError::value(format!(
-                        "colors: the color attribute '{color_name}' is not on the {color_domain} domain"
-                    )));
-                }
-                engine
-                    .foreach_set_floats(
-                        handle,
-                        &format!("color_attributes.{color_name}"),
-                        "color",
-                        colors,
-                    )
-                    .map_err(|mut error| {
-                        if error.code == BA_ERR_NOT_FOUND {
-                            error.message = format!(
-                                "colors: the mesh has no color attribute '{color_name}' of this size; this engine writes colors into an existing FLOAT_COLOR attribute and cannot add one yet"
-                            );
+                // A colour attribute of the name takes the column; without one it is made.
+                // Any other attribute of the name is not a place for colours.
+                match existing.colors.iter().find(|c| c.name == color_name) {
+                    Some(attribute) => {
+                        if !matches!(
+                            (&attribute.domain, color_domain.as_str()),
+                            (MeshDomain::Point, "POINT") | (MeshDomain::Corner, "CORNER")
+                        ) {
+                            return Err(ba_core::dom::ShimError::value(format!(
+                                "colors: the color attribute '{color_name}' is not on the {color_domain} domain"
+                            )));
                         }
-                        error
-                    })?;
+                        engine.foreach_set_floats(
+                            handle,
+                            &format!("color_attributes.{color_name}"),
+                            "color",
+                            colors,
+                        )?;
+                    }
+                    None => {
+                        if engine
+                            .mesh_attributes(handle)?
+                            .iter()
+                            .any(|attribute| attribute.name == color_name)
+                        {
+                            return Err(ba_core::dom::ShimError::value(format!(
+                                "colors: the mesh's attribute '{color_name}' is not a color attribute; pass another color_name"
+                            )));
+                        }
+                        let domain = match color_domain.as_str() {
+                            "POINT" => MeshAttributeDomain::Point,
+                            _ => MeshAttributeDomain::Corner,
+                        };
+                        engine.mesh_attribute_set(
+                            handle,
+                            &color_name,
+                            domain,
+                            MeshAttributeType::FloatColor,
+                            MeshAttributeValues::Floats(colors),
+                        )?;
+                    }
+                }
             }
             Ok(())
         })
@@ -690,14 +703,6 @@ fn vertex_groups(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
         }
     }
     let handle = mesh_object(run, &object)?;
-    if clear || !remove.is_empty() {
-        return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            "bulk.vertex_groups: this engine cannot remove or clear vertex groups yet; nothing was changed",
-        )
-        .with_hint("Write a group's weights as zeros to unassign its vertices, or drop remove and clear.")
-        .with_details(json!({"object": object, "remove": remove, "clear": clear})));
-    }
     let mut writes = Vec::new();
     if let Some(HostValue::Array(items)) = arg.get("groups") {
         for (i, item) in items.iter().flatten().enumerate() {
@@ -744,17 +749,39 @@ fn vertex_groups(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
             ));
         }
     }
-    if !writes.is_empty() {
+    if clear || !remove.is_empty() || !writes.is_empty() {
         run.touched = true;
         let engine = &mut *run.engine;
+        // Every group goes first, then the named ones, then the writes: whole or not at all.
+        let mut group = None;
         engine
             .transaction(|engine| {
+                if clear {
+                    engine.vertex_groups_remove(handle, &[], true)?;
+                }
+                for name in &remove {
+                    group = Some(name);
+                    engine.vertex_groups_remove(handle, std::slice::from_ref(name), false)?;
+                }
                 for (name, indices, weights, mode) in &writes {
+                    group = Some(name);
                     engine.vertex_group_assign(handle, name, indices, weights, *mode)?;
                 }
                 Ok(())
             })
-            .map_err(|error| shim_command_error(error).with_details(json!({"object": object})))?;
+            .map_err(|error| {
+                let missing = error.code == BA_ERR_NOT_FOUND;
+                let error = shim_command_error(error)
+                    .with_details(json!({"object": object, "group": group}));
+                match (missing, group) {
+                    (true, Some(name)) => CommandError {
+                        code: ErrorCode::NotFound,
+                        message: format!("'{object}' has no vertex group named '{name}'"),
+                        ..error
+                    },
+                    _ => error,
+                }
+            })?;
     }
     let (vertices, groups) = group_listing(run, handle)?;
     let listed: Vec<Value> = groups

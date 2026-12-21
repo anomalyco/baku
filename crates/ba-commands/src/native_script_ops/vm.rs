@@ -2,7 +2,6 @@
 //! thread against the document engine, then commit what it did or put everything back.
 
 use super::budget::{Budget, round3, with_budget};
-use super::columns::Columns;
 use super::fs::Jail;
 use super::modules::{self, STUB, STUB_LINES};
 use super::origin::{PERMISSION_DENIED, Policy, ScriptOrigin, denied};
@@ -10,6 +9,7 @@ use super::rna::{command_thrown, not_serving};
 use super::scope::{Refs, Run, Stats, enter, with_run};
 use super::{CancelCheck, MAX_RESULT_BYTES, Session};
 use crate::handlers::script_modules::{Roots, SourceLimits, Stats as ImportStats};
+use crate::native_core_ops::mesh::buffers::with_columns;
 use ba_blend::Blend;
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{
@@ -539,21 +539,19 @@ fn command_fn(cmd: String) -> HostFunction {
             }
             let started = Instant::now();
             let params = match args.first() {
-                None | Some(HostValue::Undefined | HostValue::Null) => {
-                    Ok((json!({}), Columns::default()))
-                }
-                // The vertex columns stay typed arrays for a command that reads them as such.
+                None | Some(HostValue::Undefined | HostValue::Null) => Ok((json!({}), None)),
+                // The vertex columns go to the command typed, beside its JSON.
                 Some(value) if cmd == "mesh.from_buffers" => {
-                    super::columns::split(value, run.commands.reads_columns(&cmd))
+                    super::columns::split(value).map(|(params, columns)| (params, Some(columns)))
                 }
                 // A typed array reaches any other command as an array of its numbers.
-                Some(value) => {
-                    super::rna::to_json(value).map(|params| (params, Columns::default()))
-                }
+                Some(value) => super::rna::to_json(value).map(|params| (params, None)),
             }
             .map_err(|error| invalid(format!("Invalid parameters for '{cmd}': {}", error.message)));
-            let result =
-                params.and_then(|(params, columns)| columns.lend(|| dispatch(run, &cmd, params)));
+            let result = params.and_then(|(params, columns)| match columns {
+                Some(columns) => with_columns(columns, || dispatch(run, &cmd, params)),
+                None => dispatch(run, &cmd, params),
+            });
             run.stats.record(&cmd, &result, location, started);
             if let Ok(value) = &result {
                 collect(run, &cmd, value);
