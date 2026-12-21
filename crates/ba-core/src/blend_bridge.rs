@@ -737,6 +737,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
     eval::nonmesh::render_instances(blend, dir, &mut scene, namespace, |old| {
         !unposed.contains(&old)
     })?;
+    eval::particle_hair::stage(blend, &mut scene, &objects, namespace)?;
     Ok(scene)
 }
 

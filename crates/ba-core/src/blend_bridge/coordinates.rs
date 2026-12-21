@@ -169,6 +169,15 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                 .out("View Z Depth", "view_z_depth")
                 .out("View Distance", "view_distance"),
         ),
+        "ShaderNodeHairInfo" => Some(
+            Definition::new("hair_info")
+                .out("Is Strand", "is_strand")
+                .out("Intercept", "intercept")
+                .out("Length", "length")
+                .out("Thickness", "thickness")
+                .out("Tangent Normal", "tangent_normal")
+                .out("Random", "random"),
+        ),
         "ShaderNodeObjectInfo" => Some(
             Definition::new("object_info")
                 .out("Location", "location")

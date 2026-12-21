@@ -11,6 +11,7 @@ pub mod curves;
 pub mod dna;
 pub mod font;
 pub mod glb;
+pub mod hair;
 pub mod header;
 pub mod library;
 pub mod linked;

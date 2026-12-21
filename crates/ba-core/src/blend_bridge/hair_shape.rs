@@ -20,17 +20,24 @@ fn poly(cv: Value<'_>) -> bool {
         == Some(&1)
 }
 
-pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) {
-    if file.ids("CV").next().is_none() {
-        return;
-    }
+pub(crate) fn shape(file: &Blend<'_>) -> u8 {
     let settings = file
         .ids("GLOB")
         .next()
         .and_then(|v| v.follow("curscene"))
         .or_else(|| file.ids("SC").next())
         .and_then(|sc| properties(sc, "cycles_curves"));
-    let shape = number(settings, "shape").unwrap_or(0.).clamp(0., 2.) as u8;
+    number(settings, "shape").unwrap_or(0.).clamp(0., 2.) as u8
+}
+
+pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) {
+    let settings = file
+        .ids("GLOB")
+        .next()
+        .and_then(|v| v.follow("curscene"))
+        .or_else(|| file.ids("SC").next())
+        .and_then(|sc| properties(sc, "cycles_curves"));
+    let shape = shape(file);
     let subdivisions = number(settings, "subdivisions")
         .unwrap_or(2.)
         .clamp(0., 24.) as u8;
@@ -47,7 +54,10 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) {
             record.extend(name.as_bytes());
         }
     }
-    if record.len() > 10 || shape != 0 || subdivisions != 2 {
+    let has_hair = file
+        .objects()
+        .any(|o| o.modifiers.iter().any(|m| m.kind == "PARTICLE_SYSTEM"));
+    if has_hair || file.ids("CV").next().is_some() || shape != 0 || subdivisions != 2 {
         let hash = wire::slab_hash(13, 1, 1, record.len() as u64, &record);
         scene
             .assets

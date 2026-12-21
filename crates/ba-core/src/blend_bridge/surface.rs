@@ -1,7 +1,7 @@
 //! Lower only the active surface DAG. Bind by the actual socket address,
 //! not the (often repeated) UI label. Preserve authoring nodes in SDNA.
 #[path = "hair_shape.rs"]
-mod hair_shape;
+pub(super) mod hair_shape;
 #[path = "light_settings.rs"]
 pub(super) mod light_settings;
 #[path = "linked_material.rs"]
