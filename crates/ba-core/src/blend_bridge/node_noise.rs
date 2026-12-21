@@ -163,7 +163,7 @@ fn floor_fraction(x: f32) -> (f32, i32) {
 fn perlin_noise1(position: f32) -> f32 {
     let (fx, x) = floor_fraction(position);
     let u = fade(fx);
-    (1.0 - u) * grad1(hash1(x as u32), fx) + u * grad1(hash1((x + 1) as u32), fx - 1.0)
+    (1.0 - u) * grad1(hash1(x as u32), fx) + u * grad1(hash1(x.wrapping_add(1) as u32), fx - 1.0)
 }
 
 fn perlin_noise2(position: [f32; 2]) -> f32 {
@@ -173,9 +173,13 @@ fn perlin_noise2(position: [f32; 2]) -> f32 {
     let x = x as u32;
     let y = y as u32;
     let v0 = grad2(hash2(x, y), fx, fy);
-    let v1 = grad2(hash2(x + 1, y), fx - 1.0, fy);
-    let v2 = grad2(hash2(x, y + 1), fx, fy - 1.0);
-    let v3 = grad2(hash2(x + 1, y + 1), fx - 1.0, fy - 1.0);
+    let v1 = grad2(hash2(x.wrapping_add(1), y), fx - 1.0, fy);
+    let v2 = grad2(hash2(x, y.wrapping_add(1)), fx, fy - 1.0);
+    let v3 = grad2(
+        hash2(x.wrapping_add(1), y.wrapping_add(1)),
+        fx - 1.0,
+        fy - 1.0,
+    );
     let x1 = 1.0 - u;
     (1.0 - v) * (v0 * x1 + v1 * u) + v * (v2 * x1 + v3 * u)
 }
@@ -187,13 +191,33 @@ fn perlin_noise3(position: [f32; 3]) -> f32 {
     let (u, v, w) = (fade(fx), fade(fy), fade(fz));
     let (x, y, z) = (x as u32, y as u32, z as u32);
     let v0 = grad3(hash3(x, y, z), fx, fy, fz);
-    let v1 = grad3(hash3(x + 1, y, z), fx - 1.0, fy, fz);
-    let v2 = grad3(hash3(x, y + 1, z), fx, fy - 1.0, fz);
-    let v3 = grad3(hash3(x + 1, y + 1, z), fx - 1.0, fy - 1.0, fz);
-    let v4 = grad3(hash3(x, y, z + 1), fx, fy, fz - 1.0);
-    let v5 = grad3(hash3(x + 1, y, z + 1), fx - 1.0, fy, fz - 1.0);
-    let v6 = grad3(hash3(x, y + 1, z + 1), fx, fy - 1.0, fz - 1.0);
-    let v7 = grad3(hash3(x + 1, y + 1, z + 1), fx - 1.0, fy - 1.0, fz - 1.0);
+    let v1 = grad3(hash3(x.wrapping_add(1), y, z), fx - 1.0, fy, fz);
+    let v2 = grad3(hash3(x, y.wrapping_add(1), z), fx, fy - 1.0, fz);
+    let v3 = grad3(
+        hash3(x.wrapping_add(1), y.wrapping_add(1), z),
+        fx - 1.0,
+        fy - 1.0,
+        fz,
+    );
+    let v4 = grad3(hash3(x, y, z.wrapping_add(1)), fx, fy, fz - 1.0);
+    let v5 = grad3(
+        hash3(x.wrapping_add(1), y, z.wrapping_add(1)),
+        fx - 1.0,
+        fy,
+        fz - 1.0,
+    );
+    let v6 = grad3(
+        hash3(x, y.wrapping_add(1), z.wrapping_add(1)),
+        fx,
+        fy - 1.0,
+        fz - 1.0,
+    );
+    let v7 = grad3(
+        hash3(x.wrapping_add(1), y.wrapping_add(1), z.wrapping_add(1)),
+        fx - 1.0,
+        fy - 1.0,
+        fz - 1.0,
+    );
     let x1 = 1.0 - u;
     let y1 = 1.0 - v;
     let z1 = 1.0 - w;
@@ -214,7 +238,12 @@ fn perlin_noise4(position: [f32; 4]) -> f32 {
             for yi in 0..2u32 {
                 for xi in 0..2u32 {
                     let idx = ((wi as usize * 2 + zi as usize) * 2 + yi as usize) * 2 + xi as usize;
-                    let h = hash4(x + xi, y + yi, z + zi, w + wi);
+                    let h = hash4(
+                        x.wrapping_add(xi),
+                        y.wrapping_add(yi),
+                        z.wrapping_add(zi),
+                        w.wrapping_add(wi),
+                    );
                     vals[idx] = grad4(
                         h,
                         fx - xi as f32,

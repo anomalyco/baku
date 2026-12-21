@@ -2939,9 +2939,13 @@ mod cases {
                 let (fy, iy) = (pos[1] - pos[1].floor(), pos[1].floor() as i32 as u32);
                 let (u, v) = (t_fade(fx), t_fade(fy));
                 let v0 = t_grad2(t_hash(&[ix, iy]), fx, fy);
-                let v1 = t_grad2(t_hash(&[ix + 1, iy]), fx - 1.0, fy);
-                let v2 = t_grad2(t_hash(&[ix, iy + 1]), fx, fy - 1.0);
-                let v3 = t_grad2(t_hash(&[ix + 1, iy + 1]), fx - 1.0, fy - 1.0);
+                let v1 = t_grad2(t_hash(&[ix.wrapping_add(1), iy]), fx - 1.0, fy);
+                let v2 = t_grad2(t_hash(&[ix, iy.wrapping_add(1)]), fx, fy - 1.0);
+                let v3 = t_grad2(
+                    t_hash(&[ix.wrapping_add(1), iy.wrapping_add(1)]),
+                    fx - 1.0,
+                    fy - 1.0,
+                );
                 let (x1, y1) = (1.0 - u, 1.0 - v);
                 (y1 * (v0 * x1 + v1 * u) + v * (v2 * x1 + v3 * u)) * 0.6616
             } else {
@@ -2950,14 +2954,29 @@ mod cases {
                 let (fz, iz) = (pos[2] - pos[2].floor(), pos[2].floor() as i32 as u32);
                 let (u, v, w) = (t_fade(fx), t_fade(fy), t_fade(fz));
                 let v0 = t_grad3(t_hash(&[ix, iy, iz]), fx, fy, fz);
-                let v1 = t_grad3(t_hash(&[ix + 1, iy, iz]), fx - 1.0, fy, fz);
-                let v2 = t_grad3(t_hash(&[ix, iy + 1, iz]), fx, fy - 1.0, fz);
-                let v3 = t_grad3(t_hash(&[ix + 1, iy + 1, iz]), fx - 1.0, fy - 1.0, fz);
-                let v4 = t_grad3(t_hash(&[ix, iy, iz + 1]), fx, fy, fz - 1.0);
-                let v5 = t_grad3(t_hash(&[ix + 1, iy, iz + 1]), fx - 1.0, fy, fz - 1.0);
-                let v6 = t_grad3(t_hash(&[ix, iy + 1, iz + 1]), fx, fy - 1.0, fz - 1.0);
+                let v1 = t_grad3(t_hash(&[ix.wrapping_add(1), iy, iz]), fx - 1.0, fy, fz);
+                let v2 = t_grad3(t_hash(&[ix, iy.wrapping_add(1), iz]), fx, fy - 1.0, fz);
+                let v3 = t_grad3(
+                    t_hash(&[ix.wrapping_add(1), iy.wrapping_add(1), iz]),
+                    fx - 1.0,
+                    fy - 1.0,
+                    fz,
+                );
+                let v4 = t_grad3(t_hash(&[ix, iy, iz.wrapping_add(1)]), fx, fy, fz - 1.0);
+                let v5 = t_grad3(
+                    t_hash(&[ix.wrapping_add(1), iy, iz.wrapping_add(1)]),
+                    fx - 1.0,
+                    fy,
+                    fz - 1.0,
+                );
+                let v6 = t_grad3(
+                    t_hash(&[ix, iy.wrapping_add(1), iz.wrapping_add(1)]),
+                    fx,
+                    fy - 1.0,
+                    fz - 1.0,
+                );
                 let v7 = t_grad3(
-                    t_hash(&[ix + 1, iy + 1, iz + 1]),
+                    t_hash(&[ix.wrapping_add(1), iy.wrapping_add(1), iz.wrapping_add(1)]),
                     fx - 1.0,
                     fy - 1.0,
                     fz - 1.0,
