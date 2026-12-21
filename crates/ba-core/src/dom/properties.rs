@@ -88,6 +88,7 @@ enum Field {
     Number(&'static str, f64, f64),
     Int(&'static str, i64, i64),
     Vector(&'static str, usize),
+    NodeLocation,
     Color(&'static [&'static str]),
     Bit(&'static str, i64),
     Text(&'static str),
@@ -205,7 +206,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Text", "use_module") => Bit("flags", 16),
         ("Image", "colorspace_settings.name") => Text("colorspace_settings.name"),
         ("bNode", "label") => Text("label"),
-        ("bNode", "location") => Vector("location", 2),
+        ("bNode", "location") => NodeLocation,
         ("bNode", "width") => Number("width", 0., MAX),
         ("bNode", "mute") => Bit("flag", 1 << 9),
         ("bConstraint", "influence") => Number("enforce", 0., 1.),
@@ -272,6 +273,15 @@ fn socket_default(v: Record<'_>) -> Result<Value> {
         "bNodeSocketValueString" => json!(data.string("value")),
         _ => return Err(ShimError::unsupported("unsupported socket value")),
     })
+}
+fn node_location(v: Record<'_>) -> Result<Vec<f32>> {
+    if v.field("location").is_some() {
+        return Ok(v.floats::<2>("location").to_vec());
+    }
+    if v.field("locx").is_some() && v.field("locy").is_some() {
+        return Ok(vec![v.float("locx"), v.float("locy")]);
+    }
+    Err(ShimError::missing("bNode.location"))
 }
 fn name_path(v: Record<'_>) -> &'static str {
     if v.field("id.name").is_some() {
@@ -355,6 +365,34 @@ impl NativeEngine {
                 return Ok(None);
             };
             return Ok(Some((adt, path.to_owned())));
+        }
+        if ty == "bPoseChannel" {
+            let owner_old = if self
+                .document()
+                .get(h.key.owner)
+                .is_some_and(|owner| owner.ty() == "Object")
+            {
+                h.key.owner
+            } else {
+                self.document()
+                    .ids("OB")
+                    .find(|object| {
+                        object
+                            .follow("pose")
+                            .is_some_and(|pose| pose.list("chanbase").any(|p| p.old() == h.old()))
+                    })
+                    .ok_or_else(|| ShimError::removed("missing owning ID"))?
+                    .old()
+            };
+            let owner = self
+                .document()
+                .get(owner_old)
+                .ok_or_else(|| ShimError::removed("missing owning ID"))?;
+            let Some(adt) = owner.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
+                return Ok(None);
+            };
+            let prefix = format!("pose.bones[\"{}\"]", escape_rna_name(value.string("name")));
+            return Ok(Some((adt, join_rna_path(&prefix, path))));
         }
         let owner_handle = self.handle(Key::id(h.key.owner))?;
         let owner = self.value(owner_handle)?;
@@ -596,6 +634,7 @@ impl NativeEngine {
                         .ok_or_else(|| ShimError::missing(k)))
                     .collect::<Result<Vec<_>>>()?
             ),
+            NodeLocation => json!(node_location(v)?),
             Color(keys) => json!(keys.iter().map(|k| v.float(k)).collect::<Vec<_>>()),
             Enum(k, items) => json!(
                 items
@@ -644,22 +683,29 @@ impl NativeEngine {
                     .follow("default_value")
                     .ok_or_else(|| ShimError::missing("socket default value"))?;
                 return match data.ty() {
-                    "bNodeSocketValueFloat" => self.set_socket_float(h, number(&value)? as f32),
-                    "bNodeSocketValueInt" => self.set_socket_int(
+                    "bNodeSocketValueFloat" => {
+                        self.set_socket_float_indexed(h, number(&value)? as f32, index)
+                    }
+                    "bNodeSocketValueInt" => self.set_socket_int_indexed(
                         h,
                         value
                             .as_i64()
                             .and_then(|i| i32::try_from(i).ok())
                             .ok_or_else(|| ShimError::range("invalid integer"))?,
+                        index,
                     ),
-                    "bNodeSocketValueBoolean" => self.set_socket_bool(h, boolean()?),
-                    "bNodeSocketValueVector" => {
-                        self.set_socket_vector(h, vector(&value, 3)?.try_into().unwrap())
-                    }
-                    "bNodeSocketValueRGBA" => {
-                        self.set_socket_color(h, vector(&value, 4)?.try_into().unwrap())
-                    }
-                    "bNodeSocketValueString" => self.set_socket_string(h, string()?),
+                    "bNodeSocketValueBoolean" => self.set_socket_bool_indexed(h, boolean()?, index),
+                    "bNodeSocketValueVector" => self.set_socket_vector_indexed(
+                        h,
+                        vector(&value, 3)?.try_into().unwrap(),
+                        index,
+                    ),
+                    "bNodeSocketValueRGBA" => self.set_socket_color_indexed(
+                        h,
+                        vector(&value, 4)?.try_into().unwrap(),
+                        index,
+                    ),
+                    "bNodeSocketValueString" => self.set_socket_string_indexed(h, string()?, index),
                     _ => Err(ShimError::unsupported("unsupported socket value")),
                 };
             }
@@ -754,6 +800,28 @@ impl NativeEngine {
                 e.int(key, k, n)
             }
             Vector(k, n) => e.floats(key, k, &vector(&value, n)?),
+            NodeLocation => {
+                let values = vector(&value, 2)?;
+                let (has_location, has_locx, has_locy) = {
+                    let record = e.value(key)?;
+                    (
+                        record.field("location").is_some(),
+                        record.field("locx").is_some(),
+                        record.field("locy").is_some(),
+                    )
+                };
+                if !has_location && !(has_locx && has_locy) {
+                    return Err(ShimError::missing("bNode.location"));
+                }
+                if has_location {
+                    e.floats(key, "location", &values)?;
+                }
+                if has_locx && has_locy {
+                    e.floats(key, "locx", &values[..1])?;
+                    e.floats(key, "locy", &values[1..2])?;
+                }
+                Ok(())
+            }
             Color(keys) => {
                 for (&k, n) in keys.iter().zip(vector(&value, keys.len())?) {
                     if n < 0. || (k == "a" && n > 1.) {
@@ -1087,6 +1155,135 @@ mod tests {
         fixture.set_str(curve, "name", "RenamedCurve")?;
         assert_eq!(fixture.value(curve)?.id_name(), "RenamedCurve");
         assert!(fixture.value(curve)?.string("id.name").starts_with("CU"));
+        Ok(())
+    }
+
+    #[test]
+    fn socket_default_write_notes_animated_write() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let mat = engine.create(Kind::Material, "Mat")?;
+        let tree = engine.create_node_tree(mat, "MatTree")?;
+        let node = engine.create_node(tree, "ShaderNodeValue", "Value")?;
+        let socket = engine.create_output_socket(node, "NodeSocketFloat", "Value", "Value")?;
+        engine.set_socket_float(socket, 0.5)?;
+        engine.keyframe_insert(socket, "default_value", 0, Some(1.0))?;
+        assert!(engine.animated_writes().is_empty());
+        engine.set_f64(socket, "default_value", 0.2)?;
+        let report = engine.animated_writes();
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert_eq!(
+            report[0]["data_path"],
+            json!("nodes[\"Value\"].outputs[\"Value\"].default_value")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_driven_resolves_pose_channel_prefix() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let armature = engine.create(Kind::Armature, "Arm")?;
+        let _bone = engine.create_bone(armature, "B", [0., 0., 0.], [0., 0., 1.], None)?;
+        let rig = engine.create_object("Rig", Some(armature))?;
+        let rig_old = rig.old();
+        let channel_old = engine.edit(move |e| {
+            let pose = e.add(rig_old, "bPose", 1)?;
+            let channel = e.add(rig_old, "bPoseChannel", 1)?;
+            e.string(channel, "name", "B")?;
+            e.ptr(Key::id(rig_old), "pose", pose.old)?;
+            e.push(Key::data(rig_old, pose.old), "chanbase", channel)?;
+            Ok(channel.old)
+        })?;
+        let channel = engine.handle(Key::data(rig_old, channel_old))?;
+        let curve = engine.driver_add(rig, "location", 0)?[0];
+        set_curve_path(&mut engine, rig_old, curve, "pose.bones[\"B\"].location", 0)?;
+        assert_eq!(
+            engine.check_driven(channel, "location").unwrap_err().kind,
+            RNA_DRIVEN
+        );
+        assert_eq!(
+            engine
+                .set_json(channel, "location", json!([1.0, 0.0, 0.0]))
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn socket_component_write_only_checks_target_component() -> Result<()> {
+        let mut engine = factory()?;
+        let mat = engine.create(Kind::Material, "Mat")?;
+        engine.enable_nodes(mat)?;
+        let tree = engine.node_tree(mat)?.unwrap();
+        let bsdf = engine.find_node(tree, "Principled BSDF")?;
+        let base = engine.find_socket(bsdf, "Base Color")?;
+        let _curve = engine.driver_add(base, "default_value", 1)?;
+        let path = "D.materials[\"Mat\"].node_tree.nodes[\"Principled BSDF\"].inputs[\"Base Color\"].default_value";
+        engine.rna_set_f64(&format!("{path}[0]"), 0.25)?;
+        assert_eq!(
+            engine
+                .rna_set_f64(&format!("{path}[1]"), 0.5)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        assert_eq!(
+            engine
+                .set_vec(base, "default_value", &[0.1, 0.2, 0.3, 0.4])
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn node_location_uses_available_schema_fields() -> Result<()> {
+        let mut engine = factory()?;
+        let (has_location, has_locx, has_locy) = {
+            let dna = engine.document().dna();
+            let sdna = dna
+                .find("bNode")
+                .ok_or_else(|| ShimError::missing("bNode"))?;
+            (
+                dna.field(sdna, "location").is_some(),
+                dna.field(sdna, "locx").is_some(),
+                dna.field(sdna, "locy").is_some(),
+            )
+        };
+        assert!(has_location || (has_locx && has_locy));
+        let mat = engine.create(Kind::Material, "Mat")?;
+        let tree = engine.create_node_tree(mat, "Tree")?;
+        let node = engine.create_node_at(tree, "ShaderNodeMath", "Math", [1.0, 2.0])?;
+        assert_eq!(engine.get_json(node, "location")?, json!([1.0, 2.0]));
+        engine.set_json(node, "location", json!([5.0, 6.0]))?;
+        assert_eq!(engine.get_json(node, "location")?, json!([5.0, 6.0]));
+        if has_location {
+            assert_eq!(engine.value(node)?.floats::<2>("location"), [5.0, 6.0]);
+        }
+        if has_locx {
+            assert!((engine.value(node)?.float("locx") - 5.0).abs() < 1e-6);
+        }
+        if has_locy {
+            assert!((engine.value(node)?.float("locy") - 6.0).abs() < 1e-6);
+        }
+
+        let mut old =
+            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/cube293.blend"))?;
+        let dna = old.document().dna();
+        let sdna = dna.find("bNode").unwrap();
+        assert!(dna.field(sdna, "location").is_none());
+        assert!(dna.field(sdna, "locx").is_some());
+        assert!(dna.field(sdna, "locy").is_some());
+        let mat = old.create(Kind::Material, "Mat")?;
+        let tree = old.create_node_tree(mat, "Tree")?;
+        let node = old.create_node_at(tree, "ShaderNodeMath", "Math", [1.0, 2.0])?;
+        assert_eq!(old.get_json(node, "location")?, json!([1.0, 2.0]));
+        old.set_json(node, "location", json!([5.0, 6.0]))?;
+        assert_eq!(old.get_json(node, "location")?, json!([5.0, 6.0]));
+        assert!((old.value(node)?.float("locx") - 5.0).abs() < 1e-6);
+        assert!((old.value(node)?.float("locy") - 6.0).abs() < 1e-6);
         Ok(())
     }
 }

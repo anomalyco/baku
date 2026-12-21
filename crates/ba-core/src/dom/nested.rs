@@ -1652,7 +1652,12 @@ impl NativeEngine {
         self.create_socket(node, false, idname, identifier, name)
     }
 
-    fn socket_value_key(&self, socket: Handle, expected: &str) -> Result<Key> {
+    fn socket_value_key_indexed(
+        &self,
+        socket: Handle,
+        expected: &str,
+        index: Option<i32>,
+    ) -> Result<Key> {
         let value = self.value(socket)?;
         if value.ty() != "bNodeSocket" {
             return Err(ShimError::invalid("expected a socket"));
@@ -1662,7 +1667,7 @@ impl NativeEngine {
         {
             return Err(ShimError::linked("linked socket has no writable default"));
         }
-        self.check_driven(socket, "default_value")?;
+        self.check_driven_indexed(socket, "default_value", index)?;
         let old = value.ptr("default_value");
         if old == 0 {
             return Err(ShimError::missing("socket has no default value"));
@@ -1680,31 +1685,73 @@ impl NativeEngine {
     }
 
     pub fn set_socket_float(&mut self, socket: Handle, value: f32) -> Result<()> {
+        self.set_socket_float_indexed(socket, value, None)
+    }
+
+    pub(super) fn set_socket_float_indexed(
+        &mut self,
+        socket: Handle,
+        value: f32,
+        index: Option<i32>,
+    ) -> Result<()> {
         if !value.is_finite() {
             return Err(ShimError::value("non-finite float socket value"));
         }
-        let key = self.socket_value_key(socket, "bNodeSocketValueFloat")?;
+        let key = self.socket_value_key_indexed(socket, "bNodeSocketValueFloat", index)?;
         self.writable(socket)?;
-        self.edit(move |e| e.floats(key, "value", &[value]))
+        self.edit(move |e| e.floats(key, "value", &[value]))?;
+        self.note_animated_write(socket, "default_value", index.unwrap_or(-1));
+        Ok(())
     }
 
     pub fn set_socket_int(&mut self, socket: Handle, value: i32) -> Result<()> {
-        let key = self.socket_value_key(socket, "bNodeSocketValueInt")?;
+        self.set_socket_int_indexed(socket, value, None)
+    }
+
+    pub(super) fn set_socket_int_indexed(
+        &mut self,
+        socket: Handle,
+        value: i32,
+        index: Option<i32>,
+    ) -> Result<()> {
+        let key = self.socket_value_key_indexed(socket, "bNodeSocketValueInt", index)?;
         self.writable(socket)?;
-        self.edit(move |e| e.int(key, "value", i64::from(value)))
+        self.edit(move |e| e.int(key, "value", i64::from(value)))?;
+        self.note_animated_write(socket, "default_value", index.unwrap_or(-1));
+        Ok(())
     }
 
     pub fn set_socket_bool(&mut self, socket: Handle, value: bool) -> Result<()> {
-        let key = self.socket_value_key(socket, "bNodeSocketValueBoolean")?;
+        self.set_socket_bool_indexed(socket, value, None)
+    }
+
+    pub(super) fn set_socket_bool_indexed(
+        &mut self,
+        socket: Handle,
+        value: bool,
+        index: Option<i32>,
+    ) -> Result<()> {
+        let key = self.socket_value_key_indexed(socket, "bNodeSocketValueBoolean", index)?;
         self.writable(socket)?;
-        self.edit(move |e| e.int(key, "value", i64::from(value)))
+        self.edit(move |e| e.int(key, "value", i64::from(value)))?;
+        self.note_animated_write(socket, "default_value", index.unwrap_or(-1));
+        Ok(())
     }
 
     pub fn set_socket_vector(&mut self, socket: Handle, value: [f32; 3]) -> Result<()> {
+        self.set_socket_vector_indexed(socket, value, None)
+    }
+
+    pub(super) fn set_socket_vector_indexed(
+        &mut self,
+        socket: Handle,
+        value: [f32; 3],
+        index: Option<i32>,
+    ) -> Result<()> {
         if !value.iter().all(|component| component.is_finite()) {
             return Err(ShimError::value("non-finite vector socket value"));
         }
-        let key = self.socket_value_key(socket, "bNodeSocketValueVector")?;
+        let key = self.socket_value_key_indexed(socket, "bNodeSocketValueVector", index)?;
         self.writable(socket)?;
         self.edit(move |e| {
             let width = e
@@ -1720,26 +1767,50 @@ impl NativeEngine {
                 12 => e.floats(key, "value", &value),
                 _ => Err(ShimError::value("invalid vector socket value width")),
             }
-        })
+        })?;
+        self.note_animated_write(socket, "default_value", index.unwrap_or(-1));
+        Ok(())
     }
 
     pub fn set_socket_color(&mut self, socket: Handle, value: [f32; 4]) -> Result<()> {
+        self.set_socket_color_indexed(socket, value, None)
+    }
+
+    pub(super) fn set_socket_color_indexed(
+        &mut self,
+        socket: Handle,
+        value: [f32; 4],
+        index: Option<i32>,
+    ) -> Result<()> {
         if !value.iter().all(|component| component.is_finite()) {
             return Err(ShimError::value("non-finite color socket value"));
         }
-        let key = self.socket_value_key(socket, "bNodeSocketValueRGBA")?;
+        let key = self.socket_value_key_indexed(socket, "bNodeSocketValueRGBA", index)?;
         self.writable(socket)?;
-        self.edit(move |e| e.floats(key, "value", &value))
+        self.edit(move |e| e.floats(key, "value", &value))?;
+        self.note_animated_write(socket, "default_value", index.unwrap_or(-1));
+        Ok(())
     }
 
     pub fn set_socket_string(&mut self, socket: Handle, value: &str) -> Result<()> {
+        self.set_socket_string_indexed(socket, value, None)
+    }
+
+    pub(super) fn set_socket_string_indexed(
+        &mut self,
+        socket: Handle,
+        value: &str,
+        index: Option<i32>,
+    ) -> Result<()> {
         if value.contains('\0') || value.len() >= 1024 {
             return Err(ShimError::value("invalid string socket value"));
         }
-        let key = self.socket_value_key(socket, "bNodeSocketValueString")?;
+        let key = self.socket_value_key_indexed(socket, "bNodeSocketValueString", index)?;
         self.writable(socket)?;
         let value = value.to_owned();
-        self.edit(move |e| e.string(key, "value", &value))
+        self.edit(move |e| e.string(key, "value", &value))?;
+        self.note_animated_write(socket, "default_value", index.unwrap_or(-1));
+        Ok(())
     }
 
     /// Create a bNodeLink between an output and input socket and push it onto

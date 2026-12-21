@@ -995,6 +995,12 @@ impl NativeEngine {
     pub fn driver_add(&mut self, h: Handle, path: &str, index: i32) -> Result<Vec<Handle>> {
         validate_data_path(path)?;
         self.writable(h)?;
+        let h = if path.starts_with("nodes[") && matches!(self.value(h)?.ty(), "Material" | "World")
+        {
+            self.node_tree(h)?.unwrap_or(h)
+        } else {
+            h
+        };
         let target = self.driver_full_path(h, path)?;
         let namespace_owner = target.namespace_owner;
         let target_key = target.target_key;
@@ -1007,7 +1013,14 @@ impl NativeEngine {
                 {
                     self.idprop_get(h, &key)?
                 } else {
-                    return Err(error);
+                    match self.property_values(h, path) {
+                        Ok(values) => match values.len() {
+                            0 => json!([]),
+                            1 => json!(values[0]),
+                            _ => json!(values),
+                        },
+                        Err(_) => return Err(error),
+                    }
                 }
             }
         };
@@ -2070,5 +2083,98 @@ mod tests {
             report[0]["data_path"],
             json!("nodes[\"Principled BSDF\"].inputs[\"Roughness\"].default_value")
         );
+    }
+
+    #[test]
+    fn multi_step_paths_resolve_in_driver_add() {
+        let mut engine = factory_engine();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let arm = engine.create(Kind::Armature, "Arm").unwrap();
+        engine
+            .create_bone(arm, "B", [0., 0., 0.], [0., 0., 1.], None)
+            .unwrap();
+        let rig = engine.create_object("Rig", Some(arm)).unwrap();
+        let curves = engine
+            .driver_add(rig, "pose.bones[\"B\"].location", -1)
+            .unwrap();
+        assert_eq!(curves.len(), 3);
+        for (index, curve) in curves.iter().enumerate() {
+            assert_eq!(
+                engine.value(*curve).unwrap().int("array_index"),
+                index as i64
+            );
+            engine.driver_set_expression(*curve, "1").unwrap();
+        }
+        {
+            let rig_value = engine.document().get(rig.old()).unwrap();
+            let adt = rig_value.follow("adt").unwrap();
+            let stored: Vec<String> = adt.list("drivers").map(driver_curve_path).collect();
+            assert_eq!(stored, vec!["pose.bones[\"B\"].location"; 3]);
+            ba_anim::driver::Drivers::read(rig_value).unwrap();
+        }
+
+        engine.create_modifier(cube, "SUBSURF", "Sub").unwrap();
+        let curves = engine
+            .driver_add(cube, "modifiers[\"Sub\"].levels", 0)
+            .unwrap();
+        assert_eq!(curves.len(), 1);
+        engine.driver_set_expression(curves[0], "2").unwrap();
+        {
+            let cube_value = engine.document().get(cube.old()).unwrap();
+            let adt = cube_value.follow("adt").unwrap();
+            assert!(
+                adt.list("drivers")
+                    .any(|curve| driver_curve_path(curve) == "modifiers[\"Sub\"].levels")
+            );
+            ba_anim::driver::Drivers::read(cube_value).unwrap();
+        }
+
+        let material = engine.create(Kind::Material, "Mat").unwrap();
+        let tree = engine.create_node_tree(material, "Tree").unwrap();
+        let node = engine
+            .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
+            .unwrap();
+        engine
+            .create_input_socket(node, "NodeSocketFloat", "Base Color", "Base Color")
+            .unwrap();
+        let curves = engine
+            .driver_add(
+                tree,
+                "nodes[\"Principled BSDF\"].inputs[0].default_value",
+                0,
+            )
+            .unwrap();
+        assert_eq!(curves.len(), 1);
+        engine.driver_set_expression(curves[0], "0.5").unwrap();
+        {
+            let material_value = engine.document().get(material.old()).unwrap();
+            let tree_value = material_value.follow("nodetree").unwrap();
+            let adt = tree_value.follow("adt").unwrap();
+            let stored = adt.list("drivers").next().unwrap();
+            assert_eq!(
+                driver_curve_path(stored),
+                "nodes[\"Principled BSDF\"].inputs[0].default_value"
+            );
+            ba_anim::driver::Drivers::read(tree_value).unwrap();
+        }
+
+        engine
+            .create_output_socket(node, "NodeSocketFloat", "Roughness", "Roughness")
+            .unwrap();
+        let curves = engine
+            .driver_add(
+                material,
+                "nodes[\"Principled BSDF\"].outputs[\"Roughness\"].default_value",
+                0,
+            )
+            .unwrap();
+        assert_eq!(curves.len(), 1);
+        {
+            let material_value = engine.document().get(material.old()).unwrap();
+            let tree_value = material_value.follow("nodetree").unwrap();
+            let adt = tree_value.follow("adt").unwrap();
+            assert!(adt.list("drivers").any(|curve| driver_curve_path(curve)
+                == "nodes[\"Principled BSDF\"].outputs[\"Roughness\"].default_value"));
+        }
     }
 }

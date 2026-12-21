@@ -406,6 +406,12 @@ fn sync_mesh_users(
     Ok(())
 }
 
+pub(super) fn sync_object_to_mesh(edit: &mut Edit, object_id: u64, mesh_id: u64) -> Result<()> {
+    let count = mesh_slots_edit(edit, mesh_id)?.len();
+    let actcol = clamp_actcol(edit, object_id, count)?;
+    write_object_table(edit, object_id, &vec![0; count], &vec![0; count], actcol)
+}
+
 fn append_mesh_slot_edit(edit: &mut Edit, mesh_id: u64, material: u64) -> Result<()> {
     let mut materials = mesh_slots_edit(edit, mesh_id)?;
     if materials.len() >= MAX_MATERIAL_SLOTS {

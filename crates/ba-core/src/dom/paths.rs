@@ -923,6 +923,14 @@ impl NativeEngine {
         } else {
             None
         };
+        let new_mesh = if value_ty == "Object" && key == "data" {
+            match target {
+                Some(target) if self.value(target)?.ty() == "Mesh" => Some(target.old()),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let key_owner = h.key;
         let address = target.map_or(0, Handle::old);
         if let Some(data_key) = constraint_data {
@@ -949,6 +957,9 @@ impl NativeEngine {
         let field = spec.field;
         self.edit(move |e| {
             e.ptr(key_owner, &field, address)?;
+            if let Some(mesh_id) = new_mesh {
+                super::shader_slots::sync_object_to_mesh(e, key_owner.old(), mesh_id)?;
+            }
             Ok(())
         })
     }
@@ -2364,6 +2375,51 @@ mod tests {
         assert!(names.iter().any(|name| name == "Cube"));
         let cube = engine.resolve("scene.objects[\"Cube\"]")?;
         assert_eq!(engine.value(cube)?.id_name(), "Cube");
+        Ok(())
+    }
+
+    #[test]
+    fn set_object_data_mesh_resyncs_material_slots() -> Result<()> {
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let paint = engine.create(Kind::Material, "Paint")?;
+        let ink = engine.create(Kind::Material, "Ink")?;
+        engine.append_material(cube, paint)?;
+        engine.append_material(cube, ink)?;
+        assert_eq!(engine.value(cube)?.int("totcol"), 2);
+        engine.edit(|e| {
+            e.int(Key::id(cube.old()), "actcol", 2)?;
+            Ok(())
+        })?;
+        let new_mesh = engine.create(Kind::Mesh, "Other")?;
+        engine.append_material(new_mesh, ink)?;
+
+        engine.set_ptr(cube, "data", Some(new_mesh))?;
+        let pointer_size = engine.document().header().pointer_size;
+        {
+            let value = engine.value(cube)?;
+            assert_eq!(value.ptr("data"), new_mesh.old());
+            assert_eq!(value.int("totcol"), 1);
+            assert_eq!(value.int("actcol"), 1);
+            assert_eq!(value.data("mat").unwrap_or_default().len(), pointer_size);
+            assert!(
+                value
+                    .data("mat")
+                    .unwrap_or_default()
+                    .iter()
+                    .all(|&byte| byte == 0)
+            );
+            let bits = value.data("matbits").unwrap_or_default();
+            assert!(!bits.is_empty());
+            assert!(bits.iter().all(|&byte| byte == 0));
+        }
+        assert_eq!(engine.material_slots(cube)?, vec![Some(ink)]);
         Ok(())
     }
 }

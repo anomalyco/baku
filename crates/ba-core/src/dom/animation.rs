@@ -1055,6 +1055,14 @@ fn escape_rna_name(name: &str) -> String {
     out
 }
 
+fn join_rna_path(prefix: &str, path: &str) -> String {
+    if path.starts_with('[') {
+        format!("{prefix}{path}")
+    } else {
+        format!("{prefix}.{path}")
+    }
+}
+
 impl NativeEngine {
     fn animation_owner(&self, h: Handle, path: &str) -> Result<AnimOwner> {
         let value = self.value(h)?;
@@ -1073,7 +1081,10 @@ impl NativeEngine {
             namespace_owner = object.old();
             if !action_path.starts_with("pose.bones") {
                 let bone = value.string("name");
-                action_path = format!("pose.bones[\"{}\"].{}", escape_rna_name(bone), action_path);
+                action_path = join_rna_path(
+                    &format!("pose.bones[\"{}\"]", escape_rna_name(bone)),
+                    &action_path,
+                );
             }
         } else if ty == "bPoseChannel" {
             let object = file
@@ -1092,7 +1103,10 @@ impl NativeEngine {
             namespace_owner = object.old();
             if !action_path.starts_with("pose.bones") {
                 let name = value.string("name");
-                action_path = format!("pose.bones[\"{}\"].{}", escape_rna_name(name), action_path);
+                action_path = join_rna_path(
+                    &format!("pose.bones[\"{}\"]", escape_rna_name(name)),
+                    &action_path,
+                );
             }
         } else if !matches!(ty, "bNodeTree") && target.field("adt").is_none() {
             // Animating a shader node or socket targets the containing node
@@ -1153,12 +1167,14 @@ impl NativeEngine {
                         } else {
                             &socket.identifier
                         };
-                        action_path = format!(
-                            "nodes[\"{}\"].{}[\"{}\"].{}",
-                            escape_rna_name(node_name),
-                            section,
-                            escape_rna_name(socket_name),
-                            path
+                        action_path = join_rna_path(
+                            &format!(
+                                "nodes[\"{}\"].{}[\"{}\"]",
+                                escape_rna_name(node_name),
+                                section,
+                                escape_rna_name(socket_name)
+                            ),
+                            path,
                         );
                     }
                 } else if ty == "bNode"
@@ -1169,7 +1185,8 @@ impl NativeEngine {
                     } else {
                         &node.name
                     };
-                    action_path = format!("nodes[\"{}\"].{}", escape_rna_name(node_name), path);
+                    action_path =
+                        join_rna_path(&format!("nodes[\"{}\"]", escape_rna_name(node_name)), path);
                 }
             }
         }
@@ -1272,17 +1289,18 @@ impl NativeEngine {
             }
             "Bone" if pose_property_name(path) => {
                 let armature = h.key.owner;
-                if let Some(object) = self
+                let name = value.string("name");
+                self.document()
+                    .get(armature)
+                    .filter(|data| data.ty() == "bArmature" && armature_has_bone(*data, name))?;
+                let object = self
                     .document()
                     .ids("OB")
-                    .find(|object| object.ptr("data") == armature)
+                    .find(|object| object.ptr("data") == armature)?;
+                if let Some(channel) = find_pose_channel(object, name)
+                    && let Some(values) = simple_property_values(self.document(), channel, path)
                 {
-                    let name = value.string("name");
-                    if let Some(channel) = find_pose_channel(object, name)
-                        && let Some(values) = simple_property_values(self.document(), channel, path)
-                    {
-                        return Some(values);
-                    }
+                    return Some(values);
                 }
                 pose_rest_values(path)
             }
@@ -1298,6 +1316,11 @@ impl NativeEngine {
                     && bones == "bones"
                     && pose_property_name(prop)
                 {
+                    if !value.follow("data").is_some_and(|data| {
+                        data.ty() == "bArmature" && armature_has_bone(data, name)
+                    }) {
+                        return None;
+                    }
                     if let Some(channel) = find_pose_channel(value, name)
                         && let Some(values) = simple_property_values(self.document(), channel, prop)
                     {
@@ -1463,7 +1486,7 @@ impl NativeEngine {
         }
     }
 
-    fn property_values(&self, h: Handle, path: &str) -> Result<Vec<f32>> {
+    pub(super) fn property_values(&self, h: Handle, path: &str) -> Result<Vec<f32>> {
         let value = self.value(h)?;
         if let Some(values) = self.pose_property_values(h, value, path) {
             return Ok(values);
@@ -2221,7 +2244,7 @@ fn pose_rest_values(path: &str) -> Option<Vec<f32>> {
     Some(match path {
         "location" | "rotation_euler" => vec![0.0; 3],
         "rotation_quaternion" => vec![1.0, 0.0, 0.0, 0.0],
-        "rotation_axis_angle" => vec![0.0, 0.0, 0.0, 1.0],
+        "rotation_axis_angle" => vec![0.0, 0.0, 1.0, 0.0],
         "scale" => vec![1.0; 3],
         "rotation_mode" => vec![0.0],
         _ => return None,
@@ -2232,6 +2255,15 @@ fn find_pose_channel<'a>(object: Value<'a>, name: &str) -> Option<Value<'a>> {
     let pose = object.follow("pose")?;
     pose.list("chanbase")
         .find(|channel| channel.ty() == "bPoseChannel" && channel.string("name") == name)
+}
+
+fn armature_has_bone(armature: Value<'_>, name: &str) -> bool {
+    fn visit(bone: Value<'_>, name: &str) -> bool {
+        bone.ty() == "Bone"
+            && (bone.string("name") == name
+                || bone.list("childbase").any(|child| visit(child, name)))
+    }
+    armature.list("bonebase").any(|bone| visit(bone, name))
 }
 
 #[cfg(test)]
@@ -2730,6 +2762,77 @@ mod tests {
             curve.rna_path,
             "nodes[\"Value\"].outputs[\"Value\"].default_value"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pose_bone_keyframe_requires_real_bone_and_axis_angle_rest() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let armature = engine.create(Kind::Armature, "Arm")?;
+        engine.create_bone(armature, "B", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)?;
+        let rig = engine.create_object("Rig", Some(armature))?;
+        let before = engine.exact_save().to_vec();
+        let error = engine
+            .keyframe_insert(rig, "pose.bones[\"Typo\"].location", -1, Some(1.0))
+            .unwrap_err();
+        assert_eq!(error.code, super::super::BA_ERR_NOT_FOUND);
+        assert_eq!(engine.exact_save(), before.as_slice());
+
+        let plain = engine.create_object("Plain", None)?;
+        let before = engine.exact_save().to_vec();
+        assert!(
+            engine
+                .keyframe_insert(plain, "pose.bones[\"B\"].location", -1, Some(1.0))
+                .is_err()
+        );
+        assert_eq!(engine.exact_save(), before.as_slice());
+
+        engine.keyframe_insert(rig, "pose.bones[\"B\"].rotation_axis_angle", -1, Some(1.0))?;
+        let action = engine.document().actions().next().expect("action");
+        let mut values: Vec<(i32, f32)> = action
+            .slot_fcurves(1)
+            .filter(|curve| curve.rna_path == "pose.bones[\"B\"].rotation_axis_angle")
+            .map(|curve| (curve.array_index, curve.keyframes[0].value))
+            .collect();
+        values.sort_by_key(|(index, _)| *index);
+        assert_eq!(values, vec![(0, 0.0), (1, 0.0), (2, 1.0), (3, 0.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn subrecord_custom_property_keyframe_path_has_no_extra_dot() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let armature = engine.create(Kind::Armature, "Arm")?;
+        let bone = engine.create_bone(armature, "B", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)?;
+        let _rig = engine.create_object("Rig", Some(armature))?;
+        engine.idprop_set(bone, "ctrl", json!(1.0))?;
+        engine.keyframe_insert(bone, "[\"ctrl\"]", -1, Some(1.0))?;
+
+        let material = engine.create(Kind::Material, "Mat")?;
+        let tree = engine.create_node_tree(material, "Tree")?;
+        let node = engine.create_node(tree, "ShaderNodeValue", "Value")?;
+        engine.idprop_set(node, "ctrl", json!(2.0))?;
+        engine.keyframe_insert(node, "[\"ctrl\"]", -1, Some(2.0))?;
+
+        let actions: Vec<_> = engine.document().actions().collect();
+        let paths: Vec<String> = actions
+            .iter()
+            .flat_map(|action| action.all_fcurves())
+            .map(|curve| curve.rna_path.clone())
+            .collect();
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == "pose.bones[\"B\"][\"ctrl\"]"),
+            "{paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == "nodes[\"Value\"][\"ctrl\"]"),
+            "{paths:?}"
+        );
+        assert!(!paths.iter().any(|path| path.contains(".[")), "{paths:?}");
         Ok(())
     }
 }
