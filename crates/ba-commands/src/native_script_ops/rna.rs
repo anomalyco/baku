@@ -343,6 +343,10 @@ fn described(engine: &ba_core::dom::NativeEngine, handle: Handle, key: &str) -> 
         (Kind::Modifier, "type") => Some(json!(engine.modifier_kind(handle)?)),
         (Kind::Constraint, "type") => Some(json!(engine.constraint_kind(handle)?)),
         (Kind::Node, "bl_idname") => Some(json!(engine.value(handle)?.string("idname"))),
+        // The object's active slot, which it counts from one.
+        (Kind::Object, "active_material_index") => {
+            Some(json!((engine.value(handle)?.int("actcol") - 1).max(0)))
+        }
         (Kind::Socket, "identifier") => Some(json!(engine.value(handle)?.string("identifier"))),
         (Kind::Library, "filepath") => {
             let library = engine.value(handle)?;
@@ -542,6 +546,48 @@ fn create(args: Vec<HostValue>) -> Host {
                     }
                 }
                 run.engine.create(Kind::ShaderNodeTree, &text(&args, 1)?)?
+            }
+            RnaRef::Ids(Kind::Image) => {
+                // An image of the size asked for, black and opaque, or none at all.
+                let name = text(&args, 1)?;
+                if args
+                    .iter()
+                    .skip(4)
+                    .any(|arg| !matches!(arg, HostValue::Undefined))
+                {
+                    return Err(ShimError::unsupported(
+                        "D.images.new(name, width, height): this engine takes no further options",
+                    ));
+                }
+                let side = |index: usize, what: &str| -> Rna<u32> {
+                    match args.get(index) {
+                        Some(HostValue::Number(n)) if n.is_finite() && n.fract() == 0. => {
+                            if (1. ..=65536.).contains(n) {
+                                Ok(*n as u32)
+                            } else {
+                                Err(ShimError::range(format!("{what} is outside 1..65536")))
+                            }
+                        }
+                        _ => Err(ShimError::value(format!("{what} expects a whole number"))),
+                    }
+                };
+                let (width, height) = (side(2, "width")?, side(3, "height")?);
+                let texels = u64::from(width) * u64::from(height);
+                if texels.saturating_mul(16) > run.max_heap_bytes {
+                    return Err(ShimError::range(format!(
+                        "a {width} x {height} image is over the run's max_heap_mb"
+                    )));
+                }
+                let mut rgba = vec![0f32; texels as usize * 4];
+                for texel in rgba.as_chunks_mut::<4>().0 {
+                    texel[3] = 1.;
+                }
+                let pixels = ba_core::dom::media::ImagePixels::new(width, height, rgba)?;
+                run.engine.transaction(|engine| {
+                    let image = engine.create(Kind::Image, &name)?;
+                    engine.set_image_pixels(image, &pixels)?;
+                    Ok(image)
+                })?
             }
             RnaRef::Ids(kind) => run.engine.create(*kind, &text(&args, 1)?)?,
             RnaRef::Children(owner, key) => match key.as_str() {
@@ -1023,23 +1069,62 @@ fn material_slots(args: Vec<HostValue>) -> Host {
 fn material_slot_set(args: Vec<HostValue>) -> Host {
     step("material_slots", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
+        // A material or null: anything else is refused rather than read as none.
+        let not_material = || ShimError::value("a material slot takes a material or null");
         let material = match args.get(2) {
-            Some(HostValue::Number(id)) => Some(run.refs.record(*id)?),
-            _ => None,
+            Some(HostValue::Null) => None,
+            Some(HostValue::Number(id)) => {
+                let material = run.refs.record(*id)?;
+                run.engine.value(material)?;
+                if run.engine.kind(material)? != Kind::Material {
+                    return Err(not_material());
+                }
+                Some(material)
+            }
+            _ => return Err(not_material()),
         };
         match args.get(1) {
             Some(HostValue::Number(index)) if *index >= 0. && index.fract() == 0. => {
                 run.engine
                     .set_material_slot(handle, *index as usize, material)?;
             }
-            _ => {
-                let material = material.ok_or_else(|| ShimError::value("expected a material"))?;
-                run.engine.append_material(handle, material)?;
+            Some(HostValue::Null) => {
+                run.engine
+                    .append_material(handle, material.ok_or_else(not_material)?)?;
             }
+            _ => return Err(ShimError::value("a material slot is a whole number")),
         }
         run.touched = true;
         Ok(HostValue::Undefined)
     })
+}
+
+/// Before an operator whose body is JavaScript: keep the document, so one that fails leaves
+/// nothing of itself.
+fn operator_begin(_args: Vec<HostValue>) -> Host {
+    step("bpy.ops", |run| {
+        if run.operators.len() >= 16 {
+            return Err(ShimError::unsupported(
+                "bpy.ops: operators call each other more than 16 deep",
+            ));
+        }
+        run.operators.push(run.engine.checkpoint());
+        Ok(HostValue::Undefined)
+    })
+}
+
+/// After it: done (true) keeps what it did, anything else puts the document back.
+fn operator_end(args: Vec<HostValue>) -> Host {
+    let outcome = with_run(|run| {
+        let Some(before) = run.operators.pop() else {
+            return Ok(HostValue::Undefined);
+        };
+        if !matches!(args.first(), Some(HostValue::Bool(true))) {
+            run.engine.restore(&before).map_err(|e| thrown(&e))?;
+        }
+        Ok(HostValue::Undefined)
+    });
+    outcome.unwrap_or_else(|| Err(not_serving("bpy.ops")))
 }
 
 /// A data function this engine does not run: the policy's refusal when the run may not call
@@ -1427,7 +1512,9 @@ pub(super) fn functions() -> HostValue {
         ("gset", global_set),
         ("Vector", vector),
     ];
-    let plain: [(&str, Plain); 38] = [
+    let plain: [(&str, Plain); 40] = [
+        ("opbegin", operator_begin),
+        ("opend", operator_end),
         ("drvexpr", driver_expression),
         ("mslots", material_slots),
         ("msset", material_slot_set),

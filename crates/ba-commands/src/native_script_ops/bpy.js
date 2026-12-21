@@ -234,8 +234,8 @@ function __object_members(p) {
   __member(p, "users_collection", function () { const out = []; for (const c of __D.collections) { if (c.objects.values().includes(this)) { out.push(c); } } for (const s of __D.scenes) { const c = s.collection; if (c !== null && c.objects.values().includes(this)) { out.push(c); } } return out; });
   __member(p, "children_recursive", function () { const out = []; const walk = (parent) => { for (const child of parent.children) { out.push(child); walk(child); } }; walk(this); return out; });
   /* A slot holds a material or none; the object's slots are its data's. */
-  __member(p, "material_slots", function () { const ob = this; return __host.mslots(ob.__h).map((e, i) => { const slot = {}; __member(slot, "material", function () { const now = __host.mslots(ob.__h)[i]; return now === null || now === undefined ? null : __wrap(now); }, function (m) { __host.msset(ob.__h, i, m === null || m === undefined ? null : m.__h); }); __member(slot, "name", function () { const m = this.material; return m === null ? "" : m.name; }); __member(slot, "link", function () { return "DATA"; }); return slot; }); });
-  __member(p, "active_material", function () { const slots = __host.mslots(this.__h); if (slots.length === 0) return null; const e = slots[Math.min(Math.max(this.active_material_index || 0, 0), slots.length - 1)]; return e === null || e === undefined ? null : __wrap(e); }, function (m) { const slots = __host.mslots(this.__h); const h = m === null || m === undefined ? null : m.__h; if (slots.length === 0) { if (h !== null) { __host.msset(this.__h, null, h); } return; } __host.msset(this.__h, Math.min(Math.max(this.active_material_index || 0, 0), slots.length - 1), h); });
+  __member(p, "material_slots", function () { const ob = this; return __host.mslots(ob.__h).map((e, i) => { const slot = {}; __member(slot, "material", function () { const now = __host.mslots(ob.__h)[i]; return now === null || now === undefined ? null : __wrap(now); }, function (m) { __host.msset(ob.__h, i, m === null ? null : m === undefined ? undefined : m.__h); }); __member(slot, "name", function () { const m = this.material; return m === null ? "" : m.name; }); __member(slot, "link", function () { return "DATA"; }); return slot; }); });
+  __member(p, "active_material", function () { const slots = __host.mslots(this.__h); if (slots.length === 0) return null; const e = slots[Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1)]; return e === null || e === undefined ? null : __wrap(e); }, function (m) { const slots = __host.mslots(this.__h); const h = m === null ? null : m === undefined ? undefined : m.__h; if (slots.length === 0) { if (h !== null) { __host.msset(this.__h, null, h); } return; } __host.msset(this.__h, Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1), h); });
 }
 function __scene_members(p) {
   __method(p, "frame_set", function (frame, opts) { const sub = opts !== null && typeof opts === "object" ? opts.subframe : opts; __host.frame(frame, sub === undefined ? 0 : sub); });
@@ -448,7 +448,10 @@ function __opfn(id) {
          body itself reaches the document only through D and C, whose host functions hold the
          boundary whatever a program does to this check. */
       __host.opcheck(id, __names(kw));
-      try { return __blops_call(id, __C, __D, kw === undefined ? {} : kw, override); } finally { __opwarn(id); }
+      /* An operator that fails leaves nothing of itself, as a host operator does. */
+      __host.opbegin();
+      let done = false;
+      try { const out = __blops_call(id, __C, __D, kw === undefined ? {} : kw, override); done = true; return out; } finally { __host.opend(done); __opwarn(id); }
     }
     return __host.op(id, __names(kw), override === undefined || override === null ? null : __over(override));
   };

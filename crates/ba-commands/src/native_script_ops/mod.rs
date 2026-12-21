@@ -22,7 +22,8 @@
 //!   `bpy.ops`).
 //! - `fs.write` through a hard link; `bulk.vertex_groups` `remove` and `clear`;
 //!   `bulk.mesh_upload` `colors` into an attribute the mesh does not have;
-//!   `Mesh.uv_layers.new`; node groups other than shader trees; a driver's variables; data
+//!   `Mesh.uv_layers.new`; node groups other than shader trees; a driver's variables; options
+//!   of `D.images.new` past its size; data
 //!   functions that read or write a file (`D.images.load`, `Image.save`, ...).
 //! - `bpy.ops.object.delete` of an object something else still points at (a constraint's
 //!   target, a modifier's object): the scene's camera and children's parents let go, the rest

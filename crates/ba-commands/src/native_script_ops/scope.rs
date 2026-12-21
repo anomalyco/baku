@@ -127,6 +127,9 @@ pub(super) struct Run<'a> {
     pub(super) wrote: bool,
     /// The .blend files session.save wrote during the run: a rollback does not unsave them.
     pub(super) saved: Vec<String>,
+    /// The document as it was before each operator with a script body now running, innermost
+    /// last: one that fails is put back to it.
+    pub(super) operators: Vec<ba_core::dom::Checkpoint>,
     /// The command that last replaced the open document during the run, if one did.
     pub(super) replaced: Option<serde_json::Value>,
     pub(super) max_array_length: u64,

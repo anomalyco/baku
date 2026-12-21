@@ -1804,3 +1804,39 @@ fn owned_records_are_found_and_written() {
             .contains("an unsaved scene (0 objects, no camera)")
     );
 }
+
+#[test]
+fn half_done_work_is_not_left_behind() {
+    let mut bench = Bench::new();
+    // An operator with a script body that fails part way leaves nothing of itself.
+    assert_eq!(
+        bench.result("C.view_layer.objects.active = D.objects.get('Cube'); const failed = []; for (const f of [() => bpy.ops.node.new_geometry_nodes_modifier(), () => bpy.ops.mesh.primitive_torus_add()]) { try { f(); failed.push('ran'); } catch (e) { failed.push('threw'); } } return [failed, D.objects.get('Cube').modifiers.length, D.meshes.keys(), D.node_groups.length];"),
+        json!([["threw", "threw"], 0, ["Cube"], 0])
+    );
+    // A slot takes a material or null, nothing else; the active slot is the object's own.
+    assert_eq!(
+        bench.result("const ob = D.objects.get('Cube'); const m = D.materials.new('M'); ob.active_material = m; const bad = []; for (const value of ['M', {}, 0, undefined, ob]) { try { ob.active_material = value; bad.push('set'); } catch (e) { bad.push(e.code); } try { ob.material_slots[0].material = value; bad.push('set'); } catch (e) { bad.push(e.code); } } const kept = ob.active_material === m; ob.active_material = null; return [bad.every((code) => code === 'RNA_VALUE'), bad.length, kept, ob.active_material, ob.material_slots.length];"),
+        json!([true, 10, true, null, 1])
+    );
+    // An image is the size it was asked for, or is not made.
+    assert_eq!(
+        bench.result("const made = D.images.new('Tex', 8, 4); const bad = []; for (const args of [['A', -5, 4], ['B', 8, NaN], ['C', 8], ['D', 8, 4, true], ['E', 1e9, 1e9]]) { try { D.images.new(...args); bad.push('made'); } catch (e) { bad.push(e.code); } } return [made.name, D.images.keys(), bad];"),
+        json!(["Tex", ["Tex"], ["RNA_RANGE", "RNA_VALUE", "RNA_VALUE", "RNA_ERROR", "RNA_RANGE"]])
+    );
+    let image = bench.engine.find(Kind::Image, "Tex").unwrap();
+    let pixels = bench.engine.image_pixels(image).unwrap();
+    assert_eq!((pixels.width, pixels.height), (8, 4));
+    // What a bulk call returns is bounded like an array the program makes.
+    let error = bench
+        .request(json!({"max_heap_mb": 16, "code": "await bulk.mesh_upload({object: 'M', positions: new Float32Array(300000), face_vertices: new Int32Array(0), face_sizes: new Int32Array(0)}); await bulk.vertex_groups({object: 'M', groups: [{name: 'g', indices: new Int32Array([0]), weights: 1}]}); let twice; try { await bulk.vertex_group_weights({object: 'M', groups: ['g', 'g']}); } catch (e) { twice = e.code; } if (twice !== 'VALIDATION_ERROR') throw new Error('twice: ' + twice); const many = []; for (let i = 0; i < 60; i++) { many.push({name: 'g' + i, indices: new Int32Array([0]), weights: 1}); } const listed = await bulk.vertex_groups({object: 'M', groups: many}); if (listed.groups.length !== 61) throw new Error('listed ' + listed.groups.length); await bulk.vertex_group_weights({object: 'M'});"}))
+        .unwrap_err();
+    assert!(error.message.contains("max_heap_mb"), "{}", error.message);
+    // A save alone is undone as far as the session goes, and named.
+    let error =
+        bench.fails("await ba.session.save({path: '/takes/b.blend'}); throw new Error('late');");
+    let details = error.details.unwrap();
+    assert_eq!(
+        (&details["rolled_back"], &details["saved"]),
+        (&json!(true), &json!(["/takes/b.blend"]))
+    );
+}

@@ -456,6 +456,14 @@ fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, Comman
     }
     let result = run.commands.dispatch(run.engine, cmd, params);
     if let Ok(value) = &result {
+        // A command that saves or replaces the open file changes what the session holds, the
+        // file's path and generation included: a failed run puts that back and says so.
+        if matches!(
+            cmd,
+            "session.save" | "session.open" | "snapshot.restore" | "session.reset"
+        ) {
+            run.touched = true;
+        }
         match cmd {
             "session.save" => {
                 if let Some(path) = value["path"].as_str()
@@ -1370,6 +1378,7 @@ pub(super) fn run(
         touched: false,
         wrote: false,
         saved: Vec::new(),
+        operators: Vec::new(),
         replaced: None,
         max_array_length: limits.max_array_length.unwrap_or(usize::MAX) as u64,
         max_heap_bytes: limits.max_heap_bytes.unwrap_or(u64::MAX),

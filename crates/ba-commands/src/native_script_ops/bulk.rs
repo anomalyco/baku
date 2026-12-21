@@ -322,6 +322,16 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
     if modified {
         run.engine.depsgraph_update().map_err(failed)?;
         let mesh = run.engine.evaluated_mesh_named(&object).map_err(failed)?;
+        let corners = mesh.triangles.len().saturating_mul(3);
+        fits(
+            run,
+            "bulk.mesh_read",
+            mesh.positions.len().max(corners).saturating_mul(3),
+            mesh.positions
+                .len()
+                .saturating_mul(6)
+                .saturating_add(corners.saturating_mul(4)),
+        )?;
         let flat: Vec<f32> = mesh.positions.iter().flatten().copied().collect();
         let corners: Vec<i32> = mesh.triangles.iter().flatten().map(|v| *v as i32).collect();
         fields.push(("positions".into(), f32_array(&flat)));
@@ -373,6 +383,18 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
         return Ok(HostValue::Object(fields));
     }
     let mesh = run.engine.mesh_read(handle).map_err(failed)?;
+    fits(
+        run,
+        "bulk.mesh_read",
+        mesh.positions
+            .len()
+            .max(mesh.corner_verts.len())
+            .saturating_mul(4),
+        mesh.positions
+            .len()
+            .saturating_mul(6)
+            .saturating_add(mesh.corner_verts.len().saturating_mul(8)),
+    )?;
     let flat: Vec<f32> = mesh.positions.iter().flatten().copied().collect();
     fields.push(("positions".into(), f32_array(&flat)));
     fields.push(("face_vertices".into(), i32_array(&mesh.corner_verts)));
@@ -632,11 +654,25 @@ fn string_list(name: &str, key: &str, value: Option<&HostValue>) -> Call<Vec<Str
     }
 }
 
-/// A vertex group's name and its weight at every vertex.
-type Group = (String, Vec<f32>);
+/// What a call returns is bounded like an array the program makes: `largest` elements in one
+/// array, `total` four-byte elements in all.
+fn fits(run: &Run<'_>, name: &str, largest: usize, total: usize) -> Call<()> {
+    if largest as u64 > run.max_array_length
+        || (total as u64).saturating_mul(4) > run.max_heap_bytes
+    {
+        return Err(invalid(
+            name,
+            format!(
+                "the result ({total} numbers) is over the run's max_array_length or max_heap_mb; ask for less or raise them"
+            ),
+        ));
+    }
+    Ok(())
+}
 
-/// The object's vertex groups as the listing both vertex-group calls report.
-fn group_listing(run: &Run<'_>, handle: Handle) -> Call<(usize, Vec<Group>)> {
+/// The object's vertex count, and each of its vertex groups with the number of vertices it is
+/// assigned to. One group's weights are held at a time.
+fn group_listing(run: &Run<'_>, handle: Handle) -> Call<(usize, Vec<(String, usize)>)> {
     let vertices = run
         .engine
         .mesh_read(handle)
@@ -649,11 +685,14 @@ fn group_listing(run: &Run<'_>, handle: Handle) -> Call<(usize, Vec<Group>)> {
         .mesh_vertex_group_names(handle)
         .map_err(shim_command_error)?
     {
-        let weights = run
+        let assigned = run
             .engine
             .mesh_vertex_group_weights(handle, &name)
-            .map_err(shim_command_error)?;
-        groups.push((name, weights));
+            .map_err(shim_command_error)?
+            .iter()
+            .filter(|weight| **weight != 0.)
+            .count();
+        groups.push((name, assigned));
     }
     Ok((vertices, groups))
 }
@@ -759,11 +798,11 @@ fn vertex_groups(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
     let listed: Vec<Value> = groups
         .iter()
         .enumerate()
-        .map(|(index, (name, weights))| {
+        .map(|(index, (name, assigned))| {
             json!({
                 "name": name,
                 "index": index,
-                "assigned": weights.iter().filter(|w| **w != 0.).count(),
+                "assigned": assigned,
             })
         })
         .collect();
@@ -784,21 +823,48 @@ fn vertex_group_weights(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue
         _ => None,
     };
     let handle = mesh_object(run, &object)?;
-    let (vertices, groups) = group_listing(run, handle)?;
-    let mut out = Vec::new();
-    match only {
-        None => out = groups,
+    let vertices = run
+        .engine
+        .mesh_read(handle)
+        .map_err(shim_command_error)?
+        .positions
+        .len();
+    let present = run
+        .engine
+        .mesh_vertex_group_names(handle)
+        .map_err(shim_command_error)?;
+    let names = match only {
+        None => present,
         Some(names) => {
-            for name in names {
-                let Some(group) = groups.iter().find(|(group, _)| *group == name) else {
+            for (i, name) in names.iter().enumerate() {
+                if names[..i].contains(name) {
+                    return Err(invalid(NAME, format!("groups: '{name}' is named twice")));
+                }
+                if !present.contains(name) {
                     return Err(CommandError::new(
                         ErrorCode::NotFound,
                         format!("'{object}' has no vertex group named '{name}'"),
                     ));
-                };
-                out.push(group.clone());
+                }
             }
+            names
         }
+    };
+    // Only the groups asked for are read, and only if what they hold fits the run.
+    fits(run, NAME, vertices, names.len().saturating_mul(vertices))?;
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        if run.cancelled() {
+            return Err(CommandError::new(
+                ErrorCode::JobCancelled,
+                "script.run cancelled",
+            ));
+        }
+        let weights = run
+            .engine
+            .mesh_vertex_group_weights(handle, &name)
+            .map_err(shim_command_error)?;
+        out.push((name, weights));
     }
     Ok(HostValue::object([
         ("vertices", HostValue::Number(vertices as f64)),
