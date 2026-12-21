@@ -88,6 +88,12 @@ pub(crate) fn parse_preset(params: &Value) -> Result<RigidPreset> {
 
 /// `rigid.presets`: the quality presets. Pure data, no GPU.
 pub fn handle_presets(_ctx: &mut NativeContext<'_>, _params: &Value) -> Result<Value> {
+    if !_params.is_null() && !_params.as_object().is_some_and(|map| map.is_empty()) {
+        return Err(super::invalid(
+            "rigid.presets takes no parameters",
+            "Pass {}.",
+        ));
+    }
     Ok(json!({"presets": ["preview", "balanced", "quality"]}))
 }
 
@@ -105,9 +111,14 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
             .with_hint("Pass {\"frame_start\": 1, \"frame_end\": 48} or {}."));
         }
     };
-    map.remove("all");
-    map.remove("types");
-    map.remove("type");
+    if let Some(kind) = map.get("kind")
+        && !matches!(kind.as_str(), Some("RIGIDBODY" | "RIGID_BODY"))
+    {
+        return Err(super::invalid(
+            "rigid.solve only accepts rigid-body simulations",
+            "Omit kind.",
+        ));
+    }
     map.insert("kind".into(), json!("RIGIDBODY"));
     if map.get("to_keyframes").is_none_or(Value::is_null) {
         map.insert("to_keyframes".into(), json!(true));
@@ -496,11 +507,7 @@ fn release_bodies(ctx: &mut NativeContext<'_>, objects: &[String], frames: &[i64
     }
     for name in objects {
         let handle = scene::object(ctx.engine, name)?;
-        let rotation = if scene::rotation_mode(ctx.engine, handle) == "QUATERNION" {
-            "rotation_quaternion"
-        } else {
-            "rotation_euler"
-        };
+        let rotation = scene::rotation_path(&scene::rotation_mode(ctx.engine, handle));
         scene::shape_keys(
             ctx.engine,
             &mut patches,
@@ -749,7 +756,7 @@ pub(crate) fn run(
     }
     let mutated =
         |error: CommandError| error.with_details(json!({"mutated": true, "gpu_rigid": true}));
-    let keys = scene::write_transform_keys(ctx.engine, keyed_objects, &frames, &solved)
+    let keys = scene::write_transform_keys(ctx.engine, ctx.hooks, keyed_objects, &frames, &solved)
         .map_err(mutated)?;
     release_bodies(ctx, keyed_objects, &frames).map_err(mutated)?;
 
@@ -1086,5 +1093,59 @@ mod tests {
             "{authored}"
         );
         assert!((height(&mut session.engine, "BoxA", 1) - rest).abs() < 1e-4);
+    }
+    #[test]
+    fn axis_angle_and_existing_keys_are_scoped_to_the_baked_range() {
+        if !testing::gpu() {
+            return;
+        }
+        let mut session = Session::new(testing::fixture("rigid"));
+        let handle = scene::object(&session.engine, "BoxA").unwrap();
+        session
+            .engine
+            .set_str(handle, "rotation_mode", "AXIS_ANGLE")
+            .unwrap();
+        for (frame, z) in [(1., 3.), (4., 4.)] {
+            session
+                .engine
+                .set_vec(handle, "location", &[0., 0., z])
+                .unwrap();
+            session
+                .engine
+                .keyframe_insert(handle, "location", -1, Some(frame))
+                .unwrap();
+        }
+        let result = session
+            .run(
+                "rigid.solve",
+                json!({"frame_start":2,"frame_end":10,"frame_step":4,"objects":["BoxA"]}),
+            )
+            .unwrap();
+        assert_eq!(result["keyed"][0]["channels"], 7);
+        assert_eq!(result["keyed"][0]["rotation_mode"], "AXIS_ANGLE");
+        let handle = scene::object(&session.engine, "BoxA").unwrap();
+        let action = session
+            .engine
+            .value(handle)
+            .unwrap()
+            .follow("adt")
+            .unwrap()
+            .follow("action")
+            .unwrap();
+        let decoded = ba_blend::rig::action(action).unwrap();
+        let axis: Vec<_> = decoded
+            .all_fcurves()
+            .filter(|c| c.path() == "rotation_axis_angle")
+            .collect();
+        assert_eq!(axis.len(), 4);
+        assert!(
+            axis.iter()
+                .all(|c| c.keys().iter().all(|k| k.interpolation == 1))
+        );
+        assert_eq!(session.engine.get_json(handle, "location").unwrap()[2], 3.);
+        assert!((height(&mut session.engine, "BoxA", 1) - 3.).abs() < 1e-5);
+        let first = height(&mut session.engine, "BoxA", 2);
+        let last = height(&mut session.engine, "BoxA", 6);
+        assert!((height(&mut session.engine, "BoxA", 4) - (first + last) * 0.5).abs() < 1e-5);
     }
 }

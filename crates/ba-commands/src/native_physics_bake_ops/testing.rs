@@ -83,7 +83,10 @@ pub fn assert_contract(command: &str, params: &Value, result: &Value) {
         .unwrap_or_else(|| panic!("{command} has no spec"));
     let problems = ba_spec::validate_params(params, &spec.params_schema);
     assert!(problems.is_empty(), "{command} params: {problems:?}");
-    let problems = ba_spec::validate_params(result, &spec.result_schema);
+    let problems = ba_spec::validate_params(
+        &serde_json::json!({"result":result}),
+        &serde_json::json!({"type":"object","properties":{"result":spec.result_schema},"required":["result"]}),
+    );
     assert!(
         problems.is_empty(),
         "{command} result: {problems:?}\n{result:#}"

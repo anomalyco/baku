@@ -14,6 +14,8 @@ fn native_bake_and_physics_properties() {
                 "--release",
                 "-p",
                 "ba-commands",
+                "--features",
+                "script",
                 "--test",
                 "pbt_oblit_pr5c"
             ])

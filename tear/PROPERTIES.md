@@ -1340,7 +1340,7 @@ Run `cargo test --locked -p ba-core --test pbt_oblit_pr4`. Each property runs 1,
 
 ### Native bake and GPU physics commands (`pbt_oblit_pr5c.rs`)
 
-Run `cargo test --locked --release -p ba-commands --test pbt_oblit_pr5c`. Each property runs 1,024 deterministic cases on two lanes against the native scene engine, through the dispatch the command registry will use. Failures identify the case and seed. Cases that solve or bake on a GPU return early on a machine without a wgpu adapter; cache clearing and the fluid cache round trip run everywhere.
+Run `cargo test --locked --release -p ba-commands --features script --test pbt_oblit_pr5c`. Each property runs 1,024 deterministic cases on two lanes against the native scene engine, through the dispatch the command registry will use. Failures identify the case and seed. Cases that solve or bake on a GPU return early on a machine without a wgpu adapter; cache clearing and the fluid cache round trip run everywhere.
 
 | Property | Invariant |
 |---|---|

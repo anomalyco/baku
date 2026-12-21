@@ -40,24 +40,6 @@ const USE_GOAL: i64 = 1 << 1;
 const BLENDER_ONLY: [(&str, i64); 2] =
     [("use_self_collision", 1 << 9), ("use_stiff_quads", 1 << 3)];
 
-/// Modifiers that move vertices without changing their number, so a soft body may follow them.
-const DEFORMERS: [&str; 14] = [
-    "ARMATURE",
-    "LATTICE",
-    "MESH_DEFORM",
-    "SURFACE_DEFORM",
-    "SIMPLE_DEFORM",
-    "CORRECTIVE_SMOOTH",
-    "SMOOTH",
-    "HOOK",
-    "SHRINKWRAP",
-    "DISPLACE",
-    "CAST",
-    "WARP",
-    "WAVE",
-    "WEIGHTED_NORMAL",
-];
-
 pub fn handle_presets(
     _ctx: &mut NativeContext<'_>,
     _params: &Value,
@@ -105,6 +87,7 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         ],
     )?;
     sim::check_range(SOFT_BODY, &request)?;
+    parse_options(&options)?;
     if solver == "BLENDER" {
         return Err(state(
             "Blender's soft body solver is not available on the native scene engine",
@@ -147,8 +130,12 @@ pub(crate) fn unsupported(
             }
             // The cache addresses the mesh's own vertices, so only deformations may run
             // before the simulation. A modifier runs when it renders.
-            for upstream in &modifiers[..index] {
-                if upstream.show_render && !DEFORMERS.contains(&upstream.kind) {
+            for (position, upstream) in modifiers[..index]
+                .iter()
+                .filter(|m| m.show_render)
+                .enumerate()
+            {
+                if !sim::input_supported(engine, upstream, position)? {
                     return Ok(Some(format!(
                         "{name}: {} before SOFT_BODY requires Blender",
                         upstream.kind
@@ -207,14 +194,33 @@ pub(crate) fn bake(
     request: &PhysicsRequest,
     options: &Value,
 ) -> Result<Value, CommandError> {
+    let mut batch = Vec::new();
+    let result = bake_staged(ctx, request, options, &mut batch);
+    for swap in batch.into_iter().rev() {
+        swap.settle(ctx.host, result.is_ok());
+    }
+    result
+}
+
+fn parse_options(options: &Value) -> Result<Options, CommandError> {
     let options: Options = serde_json::from_value(if options.is_null() {
         json!({})
     } else {
         options.clone()
     })
     .map_err(|error| CommandError::new(ErrorCode::ValidationError, error.to_string()))?;
-    sim::check_range(SOFT_BODY, request)?;
     validate(&options)?;
+    Ok(options)
+}
+
+pub(crate) fn bake_staged(
+    ctx: &mut NativeContext<'_>,
+    request: &PhysicsRequest,
+    options: &Value,
+    batch: &mut Vec<super::cloth::point_cache::Swap>,
+) -> Result<Value, CommandError> {
+    let options = parse_options(options)?;
+    sim::check_range(SOFT_BODY, request)?;
     if !ctx.host.gpu_enabled() {
         return Err(state(
             "GPU disabled for this daemon",
@@ -226,6 +232,7 @@ pub(crate) fn bake(
         ctx,
         SOFT_BODY,
         request,
+        batch,
         |ctx, selection| solve(ctx, selection, &options, start, end),
         |layer| {
             let mut row = layer.metrics();
@@ -824,7 +831,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidState);
         assert_eq!(
             error.message,
-            format!("{BLOB}: modifiers before SOFT_BODY change vertex count")
+            format!("{BLOB}: SUBSURF before SOFT_BODY requires Blender")
         );
         assert!(check::cache_files(dir.path()).is_empty());
     }

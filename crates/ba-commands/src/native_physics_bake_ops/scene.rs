@@ -402,6 +402,83 @@ pub(crate) fn move_to_collection(
     })
 }
 
+pub(crate) fn rotation_path(mode: &str) -> &'static str {
+    match mode {
+        "AXIS_ANGLE" => "rotation_axis_angle",
+        "QUATERNION" => "rotation_quaternion",
+        _ => "rotation_euler",
+    }
+}
+
+fn set_pose(
+    engine: &mut NativeEngine,
+    hooks: &super::GpuHooks,
+    name: &str,
+    path: &str,
+    values: &[f32],
+) -> Result<()> {
+    let handle = object(engine, name)?;
+    if path != "rotation_axis_angle" {
+        return engine.set_vec(handle, path, values).map_err(Into::into);
+    }
+    engine.check_driven(handle, path)?;
+    let raw = engine.value(handle)?;
+    let mut patches = super::sdna::Patches::new(engine);
+    let missing = || internal("Missing axis-angle transform");
+    patches.float(raw.field("rotAngle").ok_or_else(missing)?, values[0])?;
+    let axis = raw.field("rotAxis").ok_or_else(missing)?;
+    for (i, &v) in values[1..].iter().enumerate() {
+        patches.float(axis.at(i).ok_or_else(missing)?, v)?;
+    }
+    patches.apply(engine, hooks)
+}
+
+/// Remove stale keys between the samples, without touching keys outside this bake or
+/// curves belonging to another slot of the same Action.
+fn remove_intermediate_keys(
+    engine: &mut NativeEngine,
+    name: &str,
+    rotation: &str,
+    frames: &[i64],
+) -> Result<()> {
+    let handle = object(engine, name)?;
+    let raw = engine.value(handle)?;
+    let Some(anim) = ba_blend::rig::anim_data(raw) else {
+        return Ok(());
+    };
+    let Some(action) = raw
+        .follow("adt")
+        .and_then(|adt| adt.follow("action"))
+        .and_then(ba_blend::rig::action)
+    else {
+        return Ok(());
+    };
+    let start = frames[0] as f32;
+    let end = frames[frames.len() - 1] as f32;
+    for curve in action
+        .fcurves
+        .iter()
+        .chain(action.slot_fcurves(anim.slot_handle))
+    {
+        if curve.path() != "location" && curve.path() != rotation {
+            continue;
+        }
+        for key in curve.keys() {
+            if (start..=end).contains(&key.frame)
+                && (key.frame.fract() != 0. || frames.binary_search(&(key.frame as i64)).is_err())
+            {
+                engine.keyframe_delete(
+                    handle,
+                    curve.path(),
+                    curve.array_index,
+                    Some(f64::from(key.frame)),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Write location and rotation keys for `objects` from world matrices sampled at `frames`.
 ///
 /// Keys are in parent space and in each object's rotation mode; Euler angles stay continuous
@@ -410,10 +487,14 @@ pub(crate) fn move_to_collection(
 /// (those are evaluated here). Returns `keys_inserted`, `keyed` and `keyed_frames`.
 pub(crate) fn write_transform_keys(
     engine: &mut NativeEngine,
+    hooks: &super::GpuHooks,
     objects: &[String],
     frames: &[i64],
     world: &BTreeMap<String, Vec<M4>>,
 ) -> Result<Value> {
+    if frames.is_empty() || frames.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(internal("Expected increasing transform samples"));
+    }
     struct Track {
         name: String,
         mode: String,
@@ -430,14 +511,6 @@ pub(crate) fn write_transform_keys(
     for object_name in objects {
         let handle = object(engine, object_name)?;
         let mode = rotation_mode(engine, handle);
-        if mode == "AXIS_ANGLE" {
-            return Err(super::state(
-                format!(
-                    "'{object_name}' uses AXIS_ANGLE rotation, which the native key writer cannot key"
-                ),
-                "Set the object's rotation_mode to QUATERNION or an Euler order, then bake again.",
-            ));
-        }
         let parent_handle = parent(engine, handle)?;
         let parent_name = parent_handle
             .map(|parent| name(engine, parent))
@@ -458,7 +531,8 @@ pub(crate) fn write_transform_keys(
         } else {
             "size"
         };
-        let (scale, delta_scale) = (value.floats::<3>(scale), value.floats::<3>("dscale"));
+        let scale = value.floats::<3>(scale);
+        let delta_scale = value.field("dscale").map_or([1.; 3], |v| v.floats::<3>(""));
         let mirror = [0, 1, 2].map(|axis| {
             if f64::from(scale[axis]) * f64::from(delta_scale[axis]) < 0.0 {
                 -1.0
@@ -466,7 +540,11 @@ pub(crate) fn write_transform_keys(
                 1.0
             }
         });
-        let delta_rotation = if mode == "QUATERNION" {
+        let delta_rotation = if mode == "AXIS_ANGLE" {
+            let axis = glam::Vec3::from(value.floats::<3>("drotAxis")).normalize_or(glam::Vec3::Z);
+            let q = glam::Quat::from_axis_angle(axis, value.float("drotAngle"));
+            [q.w, q.x, q.y, q.z].map(f64::from)
+        } else if mode == "QUATERNION" {
             let mut quat = value.floats::<4>("dquat").map(f64::from);
             xform::quat_normalize(&mut quat);
             quat
@@ -502,10 +580,50 @@ pub(crate) fn write_transform_keys(
     let mut keyed = Vec::with_capacity(tracks.len());
     let mut keys_inserted = 0usize;
     for track in &tracks {
-        let rotation_path = if track.mode == "QUATERNION" {
-            "rotation_quaternion"
+        let rotation_path = rotation_path(&track.mode);
+        remove_intermediate_keys(engine, &track.name, rotation_path, frames)?;
+        let current = i64::from(engine.frame());
+        let outside = current < frames[0] || current > frames[frames.len() - 1];
+        let prior = if outside {
+            let raw = engine.value(object(engine, &track.name)?)?;
+            let axis = raw.floats::<3>("rotAxis");
+            let rotation = match track.mode.as_str() {
+                "AXIS_ANGLE" => vec![raw.float("rotAngle"), axis[0], axis[1], axis[2]],
+                "QUATERNION" => raw.floats::<4>("quat").to_vec(),
+                _ => raw.floats::<3>("rot").to_vec(),
+            };
+            let mut location = raw.floats::<3>("loc");
+            let mut rotation = rotation;
+            let mut existing = false;
+            if let Some(anim) = ba_blend::rig::anim_data(raw)
+                && let Some(action) = raw
+                    .follow("adt")
+                    .and_then(|adt| adt.follow("action"))
+                    .and_then(ba_blend::rig::action)
+            {
+                for curve in action
+                    .fcurves
+                    .iter()
+                    .chain(action.slot_fcurves(anim.slot_handle))
+                {
+                    let property = if curve.path() == "location" {
+                        &mut location[..]
+                    } else if curve.path() == rotation_path {
+                        &mut rotation[..]
+                    } else {
+                        continue;
+                    };
+                    if let Some(key) = curve.keys().iter().find(|key| key.frame == current as f32)
+                        && let Some(component) = property.get_mut(curve.array_index as usize)
+                    {
+                        *component = key.value;
+                        existing = true;
+                    }
+                }
+            }
+            existing.then_some((location, rotation))
         } else {
-            "rotation_euler"
+            None
         };
         let mut previous_euler: Option<[f64; 3]> = None;
         let mut previous_quat: Option<[f64; 4]> = None;
@@ -550,7 +668,11 @@ pub(crate) fn write_transform_keys(
             let (location, quat, _) = xform::decompose(basis);
             let location = [0, 1, 2].map(|axis| location[axis] - track.delta_location[axis]);
             let quat = xform::quat_mul(track.undo_delta_rotation, quat);
-            let rotation: Vec<f32> = if track.mode == "QUATERNION" {
+            let rotation: Vec<f32> = if track.mode == "AXIS_ANGLE" {
+                let q = glam::DQuat::from_xyzw(quat[1], quat[2], quat[3], quat[0]).normalize();
+                let (axis, angle) = q.to_axis_angle();
+                vec![angle as f32, axis.x as f32, axis.y as f32, axis.z as f32]
+            } else if track.mode == "QUATERNION" {
                 let flip = previous_quat
                     .is_some_and(|p| (0..4).map(|i| p[i] * quat[i]).sum::<f64>() < 0.0);
                 let quat = if flip { quat.map(|value| -value) } else { quat };
@@ -562,19 +684,15 @@ pub(crate) fn write_transform_keys(
                 euler.iter().map(|&value| value as f32).collect()
             };
             let location = location.map(|value| value as f32);
-            let write = |engine: &mut NativeEngine| -> std::result::Result<(), ShimError> {
-                for (path, values) in [("location", &location[..]), (rotation_path, &rotation[..])]
-                {
-                    let handle = engine.find(Kind::Object, &track.name)?;
-                    engine.set_vec(handle, path, values)?;
-                    let handle = engine.find(Kind::Object, &track.name)?;
-                    engine.keyframe_insert(handle, path, -1, Some(frame as f64))?;
-                }
-                Ok(())
-            };
-            write(engine).map_err(|error| {
-                shim(&format!("keying '{}' at frame {frame}", track.name), error)
-            })?;
+            for (path, values) in [("location", &location[..]), (rotation_path, &rotation[..])] {
+                set_pose(engine, hooks, &track.name, path, values)?;
+                engine.keyframe_insert(
+                    object(engine, &track.name)?,
+                    path,
+                    -1,
+                    Some(frame as f64),
+                )?;
+            }
             poses.push((location, rotation));
         }
         // Leave the authored transform on the sample the scene's frame plays, as a seek does.
@@ -582,7 +700,10 @@ pub(crate) fn write_transform_keys(
         let at = frames
             .partition_point(|&frame| frame <= current)
             .saturating_sub(1);
-        if at + 1 != frames.len()
+        if let Some((location, rotation)) = prior {
+            set_pose(engine, hooks, &track.name, "location", &location)?;
+            set_pose(engine, hooks, &track.name, rotation_path, &rotation)?;
+        } else if at + 1 != frames.len()
             && let Some((mut location, mut rotation)) = poses.get(at).cloned()
         {
             if current > frames[at] {
@@ -595,20 +716,8 @@ pub(crate) fn write_transform_keys(
                     *value += t * (next - *value);
                 }
             }
-            let write = |engine: &mut NativeEngine| -> std::result::Result<(), ShimError> {
-                for (path, values) in [("location", &location[..]), (rotation_path, &rotation[..])]
-                {
-                    let handle = engine.find(Kind::Object, &track.name)?;
-                    engine.set_vec(handle, path, values)?;
-                }
-                Ok(())
-            };
-            write(engine).map_err(|error| {
-                shim(
-                    &format!("placing '{}' on the current frame", track.name),
-                    error,
-                )
-            })?;
+            set_pose(engine, hooks, &track.name, "location", &location)?;
+            set_pose(engine, hooks, &track.name, rotation_path, &rotation)?;
         }
         let channels = 3 + rotation_channels(&track.mode);
         keys_inserted += channels * frames.len();
@@ -688,7 +797,11 @@ pub(crate) fn shape_keys(
 }
 
 fn rotation_channels(mode: &str) -> usize {
-    if mode == "QUATERNION" { 4 } else { 3 }
+    if matches!(mode, "QUATERNION" | "AXIS_ANGLE") {
+        4
+    } else {
+        3
+    }
 }
 
 #[cfg(test)]
@@ -747,7 +860,14 @@ mod tests {
             })
             .collect();
         let world = BTreeMap::from([("Cube".to_string(), rows.clone())]);
-        let report = write_transform_keys(&mut engine, &["Cube".into()], &frames, &world).unwrap();
+        let report = write_transform_keys(
+            &mut engine,
+            &super::super::GpuHooks::default(),
+            &["Cube".into()],
+            &frames,
+            &world,
+        )
+        .unwrap();
         assert_eq!(report["keys_inserted"], 24);
         assert_eq!(report["keyed_frames"], 4);
         assert_eq!(report["keyed"][0]["channels"], 6);
@@ -809,7 +929,14 @@ mod tests {
             "Cube".to_string(),
             vec![place(1., 0., 0.), place(5., 0., 8.)],
         )]);
-        write_transform_keys(&mut engine, &["Cube".into()], &[1, 5], &world).unwrap();
+        write_transform_keys(
+            &mut engine,
+            &super::super::GpuHooks::default(),
+            &["Cube".into()],
+            &[1, 5],
+            &world,
+        )
+        .unwrap();
         // Between two keys an eased curve lags behind the straight line.
         let eased = world_matrices(&mut engine, &["Cube".into()], &[2]).unwrap()[0]["Cube"];
         assert!(eased[0][3] < 1.9, "{}", eased[0][3]);
@@ -936,7 +1063,14 @@ mod tests {
                 })
                 .collect();
             let world = BTreeMap::from([("Cube".to_string(), rows.clone())]);
-            write_transform_keys(&mut engine, &["Cube".into()], &[4, 5, 6], &world).unwrap();
+            write_transform_keys(
+                &mut engine,
+                &super::super::GpuHooks::default(),
+                &["Cube".into()],
+                &[4, 5, 6],
+                &world,
+            )
+            .unwrap();
             let played = world_matrices(&mut engine, &["Cube".into()], &[4, 5, 6]).unwrap();
             for (row, played) in rows.iter().zip(&played) {
                 assert!(

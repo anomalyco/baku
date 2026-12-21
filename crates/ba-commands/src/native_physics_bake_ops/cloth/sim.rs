@@ -333,6 +333,41 @@ pub(crate) fn set_visibility(
     Ok(())
 }
 
+/// Admit only input stacks that the native bridge evaluates without falling back to
+/// the authored cage. Unsupported options must not be baked into a silent no-op.
+pub(crate) fn input_supported(
+    engine: &NativeEngine,
+    m: &scene::ModifierRef,
+    index: usize,
+) -> Result<bool> {
+    let value = engine.value(m.handle)?;
+    Ok(match m.kind {
+        "COLLISION" => true,
+        "DISPLACE" => {
+            value.int("texmapping") == 0
+                && value.int("space") == 0
+                && value.string("defgrp_name").is_empty()
+                && value.ptr("texture") == 0
+                && (0..=3).contains(&value.int("direction"))
+        }
+        "ARMATURE" => index == 0 && value.int("deformflag") & 3 == 1 && value.ptr("object") != 0,
+        "SIMPLE_DEFORM" => {
+            value.ptr("origin") == 0
+                && value.string("vgroup_name").is_empty()
+                && value.int("flag") == 0
+                && (1..=4).contains(&value.int("mode"))
+                && (0..=7).contains(&value.int("axis"))
+        }
+        "CORRECTIVE_SMOOTH" => {
+            value.int("flag") == 2
+                && value.string("defgrp_name").is_empty()
+                && matches!(value.int("smooth_type"), 0 | 1)
+                && (0..=1000).contains(&value.int("repeat"))
+        }
+        _ => false,
+    })
+}
+
 /// Make each subject evaluate to the simulation's input: its simulation modifier and all later
 /// ones are switched off, and the earlier ones a previous bake switched off get the visibility
 /// they had before it. The engine evaluates a modifier when it renders, so that is the stack
@@ -344,6 +379,10 @@ pub(crate) fn expose_inputs(
 ) -> Result<()> {
     let records = registry::records(engine);
     for subject in subjects {
+        // A resident stack follows the simulation. Sample only the input; the outer
+        // checkpoint restores the hook before publication.
+        let object = scene::object(engine, &subject.name)?;
+        engine.set_gpu_stack(object, None)?;
         for slot in &subject.stack[subject.index..] {
             set_visibility(engine, &subject.name, &slot.name, false, false)?;
         }
@@ -364,6 +403,23 @@ pub(crate) fn expose_inputs(
                     disabled.show_viewport,
                     disabled.show_render,
                 )?;
+            }
+        }
+    }
+    for subject in subjects {
+        let object = scene::object(engine, &subject.name)?;
+        let stack = scene::modifiers(engine, object)?;
+        for (i, m) in stack
+            .iter()
+            .take(subject.index)
+            .filter(|m| m.show_render)
+            .enumerate()
+        {
+            if !input_supported(engine, m, i)? {
+                return Err(failed(format!(
+                    "{}: {} before {} requires Blender",
+                    subject.name, m.kind, family.kind
+                )));
             }
         }
     }
@@ -430,7 +486,10 @@ impl Mesh {
         let mesh = scene::evaluated_mesh(engine, &self.name)?;
         let object = scene::object(engine, &self.name)?;
         let world = xform::to_glam(scene::world_matrix(engine, object)?).as_mat4();
-        if mesh.positions.len() != self.n || !world.inverse().is_finite() {
+        if mesh.positions.len() != self.n
+            || !world.inverse().is_finite()
+            || (mesh.visibility == 0 && mesh.flags & ba_scene_graph::Entity::AUTHORED_HIDDEN == 0)
+        {
             return Err(failed("Changing topology or singular transform"));
         }
         Ok((mesh.positions, world))
@@ -645,6 +704,7 @@ pub(crate) fn bake<S>(
     ctx: &mut NativeContext<'_>,
     family: Family,
     request: &PhysicsRequest,
+    batch: &mut Vec<point_cache::Swap>,
     solve: impl FnOnce(&mut NativeContext<'_>, &Selection) -> Result<Outcome<S>>,
     metrics: impl Fn(&Layer<S>) -> Value,
 ) -> Result<Value> {
@@ -696,7 +756,7 @@ pub(crate) fn bake<S>(
                 goals: &layer.goals,
             })
             .collect();
-        point_cache::publish(ctx, family, &folder, &takes, start)?;
+        point_cache::publish(ctx, family, &folder, &takes, start, batch)?;
         let baked: Vec<Value> = outcome
             .layers
             .iter()
@@ -844,10 +904,7 @@ pub(crate) fn solve_request(
         frame_start,
         frame_end,
         frame_step: 1,
-        overwrite: params
-            .get("overwrite")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
+        overwrite: super::super::bake::boolean(params, "overwrite", true)?,
     };
     Ok((request, Value::Object(options)))
 }

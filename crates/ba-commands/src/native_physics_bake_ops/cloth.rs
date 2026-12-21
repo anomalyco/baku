@@ -58,6 +58,7 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         &["objects", "frames", "frame_start", "frame_end", "overwrite"],
     )?;
     sim::check_range(CLOTH, &request)?;
+    parse_options(&options)?;
     if let Some(reason) = unsupported(ctx, &request.objects)? {
         return Err(failed(reason).with_hint("Use solver: BLENDER for native cloth."));
     }
@@ -77,12 +78,25 @@ pub(crate) fn unsupported(
             continue;
         }
         let mut found = false;
-        for modifier in scene::modifiers(ctx.engine, handle)? {
+        let modifiers = scene::modifiers(ctx.engine, handle)?;
+        for (index, modifier) in modifiers.iter().enumerate() {
             if modifier.kind != "CLOTH" {
                 continue;
             }
             if found || scene::object_type(ctx.engine, handle)? != "MESH" {
                 return Ok(Some(format!("{name}: expected one mesh CLOTH modifier")));
+            }
+            for (position, m) in modifiers[..index]
+                .iter()
+                .filter(|m| m.show_render)
+                .enumerate()
+            {
+                if !sim::input_supported(ctx.engine, m, position)? {
+                    return Ok(Some(format!(
+                        "{name}: {} before CLOTH requires Blender",
+                        m.kind
+                    )));
+                }
             }
             found = true;
             let record = sim::value(ctx.engine, modifier.handle, "reading a cloth modifier")?;
@@ -109,12 +123,31 @@ pub(crate) fn bake(
     request: &PhysicsRequest,
     options: &Value,
 ) -> Result<Value, CommandError> {
+    let mut batch = Vec::new();
+    let result = bake_staged(ctx, request, options, &mut batch);
+    for swap in batch.into_iter().rev() {
+        swap.settle(ctx.host, result.is_ok());
+    }
+    result
+}
+
+fn parse_options(options: &Value) -> Result<Options, CommandError> {
     let options: Options = serde_json::from_value(if options.is_null() {
         json!({})
     } else {
         options.clone()
     })
     .map_err(|error| CommandError::new(ErrorCode::ValidationError, error.to_string()))?;
+    Ok(options)
+}
+
+pub(crate) fn bake_staged(
+    ctx: &mut NativeContext<'_>,
+    request: &PhysicsRequest,
+    options: &Value,
+    batch: &mut Vec<super::cloth::point_cache::Swap>,
+) -> Result<Value, CommandError> {
+    let options = parse_options(options)?;
     sim::check_range(CLOTH, request)?;
     if !ctx.host.gpu_enabled() {
         return Err(state(
@@ -127,6 +160,7 @@ pub(crate) fn bake(
         ctx,
         CLOTH,
         request,
+        batch,
         |ctx, selection| solve(ctx, selection, &options, start, end),
         |layer| {
             let mut row = layer.metrics();

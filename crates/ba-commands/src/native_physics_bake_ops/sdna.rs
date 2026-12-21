@@ -5,7 +5,7 @@
 //! document only in the patched bytes, and the engine reloads it as a copy that keeps the
 //! document's path. The engine has no in-place entry point for such an edit, so the reload
 //! counts as a new file generation: it issues new handles (callers look objects up by name
-//! again) and drops the engine's pending animated-write notes. A command applies its edits
+//! again) and replays pending animated-write notes against the new handles. A command applies its edits
 //! in one reload, after its last engine edit.
 
 use super::{GpuHooks, scene};
@@ -118,6 +118,7 @@ impl Patches {
             bytes[*at..*at + edit.len()].copy_from_slice(edit);
         }
         let unsaved = engine.file_path().is_empty();
+        let writes = engine.animated_writes();
         let io = |error: std::io::Error| scene::internal(format!("Staging an SDNA edit: {error}"));
         let dir = tempfile::tempdir().map_err(io)?;
         let staged = dir.path().join("edit.blend");
@@ -128,7 +129,10 @@ impl Patches {
             // folder instead, and drop the path again below.
             let home = dir.path().join("unsaved.blend");
             engine
-                .file_set_filepath(home.to_str())
+                .file_set_filepath(Some(
+                    home.to_str()
+                        .ok_or_else(|| scene::internal("Non-UTF-8 staging path"))?,
+                ))
                 .map_err(|error| scene::shim("staging the unsaved document", error))?;
         }
         engine
@@ -138,6 +142,29 @@ impl Patches {
             engine
                 .file_set_filepath(None)
                 .map_err(|error| scene::shim("keeping the document unsaved", error))?;
+        }
+        // Restore pending writes against their corresponding IDs in the edited stream.
+        for row in writes {
+            let Some(label) = row["id"].as_str() else {
+                continue;
+            };
+            let Some((kind, name)) = label.split_once(" '") else {
+                continue;
+            };
+            let Some(name) = name.strip_suffix('\'') else {
+                continue;
+            };
+            let kind = match kind {
+                "Light" => ba_core::dom::Kind::Light,
+                "Node Tree" => ba_core::dom::Kind::ShaderNodeTree,
+                other => ba_core::dom::Kind::from_type(other),
+            };
+            if let Ok(id) = engine.find(kind, name)
+                && let Some(path) = row["data_path"].as_str()
+                && let Some(index) = row["index"].as_i64()
+            {
+                engine.note_animated_write(id, path, index as i32);
+            }
         }
         hooks.reinstall(engine)
     }

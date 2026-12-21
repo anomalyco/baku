@@ -24,6 +24,7 @@ pub const DEFAULT_BUDGET: u64 = ba_eval_gpu::DEFAULT_BUDGET;
 
 #[derive(Clone)]
 struct Installed {
+    object: ba_core::dom::Handle,
     stack: StackFn,
     budget: u64,
 }
@@ -61,6 +62,31 @@ fn failed(object: &str, error: ba_core::dom::ShimError) -> CommandError {
 }
 
 impl GpuHooks {
+    /// Follow renames by live handle, never by the old name which another object may take.
+    pub(crate) fn refresh(&mut self, engine: &NativeEngine) {
+        self.installed = std::mem::take(&mut self.installed)
+            .into_values()
+            .filter_map(|installed| {
+                let name = scene::name(engine, installed.object).ok()?;
+                (scene::object_type(engine, installed.object).ok()?.as_str() == "MESH")
+                    .then_some((name, installed))
+            })
+            .collect();
+    }
+
+    // A fixed-size SDNA edit preserves block addresses but reissues handles.
+    pub(crate) fn rebind(&mut self, engine: &NativeEngine) {
+        let objects = engine.items(Kind::Object);
+        self.installed.retain(|_, installed| {
+            let Some(&handle) = objects.iter().find(|h| h.old() == installed.object.old()) else {
+                return false;
+            };
+            installed.object = handle;
+            true
+        });
+        self.refresh(engine);
+    }
+
     /// Attach `stack` to the mesh object `object`, replacing a stack it already has. The stack
     /// is evaluated once here; when that fails nothing changes.
     pub fn install(
@@ -75,8 +101,14 @@ impl GpuHooks {
         engine
             .set_gpu_stack(handle, Some(hook(stack.clone(), budget)))
             .map_err(|error| failed(object, error))?;
-        self.installed
-            .insert(object.to_owned(), Installed { stack, budget });
+        self.installed.insert(
+            object.to_owned(),
+            Installed {
+                object: handle,
+                stack,
+                budget,
+            },
+        );
         Ok(())
     }
 
@@ -104,6 +136,11 @@ impl GpuHooks {
             let Ok(handle) = engine.find(Kind::Object, object) else {
                 continue;
             };
+            if handle.old() != installed.object.old()
+                || scene::object_type(engine, handle).as_deref().ok() != Some("MESH")
+            {
+                continue;
+            }
             let attached = engine.set_gpu_stack(
                 handle,
                 Some(hook(installed.stack.clone(), installed.budget)),

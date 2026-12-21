@@ -65,6 +65,37 @@ fn pt_types(types: &[&str]) -> Vec<i64> {
     ids
 }
 
+pub(crate) fn boolean(params: &Value, key: &str, default: bool) -> Result<bool> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        _ => Err(invalid(
+            format!("'{key}' must be a boolean"),
+            "Use true or false.",
+        )),
+    }
+}
+
+/// Prevent misspelled filters or non-object requests from becoming a scene-wide bake or clear.
+fn fields(params: &Value, allowed: &[&str]) -> Result<()> {
+    if params.is_null() {
+        return Ok(());
+    }
+    let map = params.as_object().ok_or_else(|| {
+        invalid(
+            "Expected an object of bake parameters",
+            "Pass named parameters.",
+        )
+    })?;
+    if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(invalid(
+            format!("Unknown bake parameter '{key}'"),
+            "Check the command's named parameters.",
+        ));
+    }
+    Ok(())
+}
+
 fn string_list(params: &Value, key: &str) -> Result<Vec<String>> {
     let Some(value) = params.get(key) else {
         return Ok(Vec::new());
@@ -279,6 +310,12 @@ fn frame_range(engine: &NativeEngine, params: &Value) -> Result<(i64, i64, i64)>
             "For a single-frame bake pass frame_start: 12, frame_end: 12.",
         ));
     }
+    if frame_step > 1000 {
+        return Err(invalid(
+            "frame_step exceeds 1000",
+            "Use frame_step: 1..1000.",
+        ));
+    }
     if frame_step < 1 {
         return Err(invalid(
             format!("frame_step must be >= 1, got {frame_step}"),
@@ -341,6 +378,16 @@ fn point_caches(engine: &NativeEngine) -> Result<Vec<Cache<'_>>> {
             }
         }
         for system in value.list("particlesystem") {
+            if let Some(cache) = system.follow("clmd").and_then(|m| {
+                m.follow("point_cache")
+                    .or_else(|| m.list("ptcaches").next())
+            }) {
+                caches.push(Cache {
+                    pt_type: 7,
+                    objects: vec![name.clone()],
+                    value: cache,
+                });
+            }
             if let Some(cache) = system.follow("pointcache") {
                 caches.push(Cache {
                     pt_type: 1,
@@ -423,6 +470,9 @@ fn objects_with_modifier(
             found.push(name);
         }
     }
+    if !filter.is_empty() {
+        found.sort_by_key(|name| filter.iter().position(|wanted| wanted == name));
+    }
     Ok(found)
 }
 
@@ -440,6 +490,24 @@ fn particle_objects(engine: &NativeEngine, filter: &[String]) -> Result<Vec<Stri
         .collect())
 }
 
+fn has_simulation(root: Sdna<'_>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![root];
+    while let Some(tree) = pending.pop() {
+        if tree.ty() != "bNodeTree" || !seen.insert(tree.old()) {
+            continue;
+        }
+        for node in tree.list("nodes") {
+            match node.string("idname") {
+                "GeometryNodeSimulationOutput" | "GeometryNodeBake" => return true,
+                "GeometryNodeGroup" => pending.extend(node.follow("id")),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// Objects the filter selects whose geometry-nodes modifier has a simulation zone.
 fn simulation_zone_objects(engine: &NativeEngine, filter: &[String]) -> Result<Vec<String>> {
     Ok(scene::scene_objects(engine)?
@@ -450,10 +518,9 @@ fn simulation_zone_objects(engine: &NativeEngine, filter: &[String]) -> Result<V
                 value
                     .list("modifiers")
                     .filter(|modifier| modifier.ty() == "NodesModifierData")
-                    .filter_map(|modifier| modifier.follow("node_group"))
-                    .any(|tree| {
-                        tree.list("nodes")
-                            .any(|node| node.string("idname") == "GeometryNodeSimulationOutput")
+                    .any(|modifier| {
+                        modifier.int("bakes_num") > 0
+                            || modifier.follow("node_group").is_some_and(has_simulation)
                     })
             })
         })
@@ -575,6 +642,29 @@ fn bake_families(
     request: &PhysicsRequest,
     types: &[&str],
 ) -> Result<Value> {
+    let mut batch = Vec::new();
+    let result = bake_selected(ctx, request, types, &mut batch).and_then(|value| {
+        if ctx.host.cancelled() {
+            return Err(CommandError::new(
+                ErrorCode::JobCancelled,
+                "The bake was cancelled",
+            ));
+        }
+        Ok(value)
+    });
+    for swap in batch.into_iter().rev() {
+        swap.settle(ctx.host, result.is_ok());
+    }
+    result
+}
+
+// A successful family retains its previous frame files until the whole request commits.
+fn bake_selected(
+    ctx: &mut NativeContext<'_>,
+    request: &PhysicsRequest,
+    types: &[&str],
+    batch: &mut Vec<cloth::point_cache::Swap>,
+) -> Result<Value> {
     let wants = |family: &str| types.contains(&family) || types.contains(&"point_cache");
     let mut baked = Vec::new();
     let mut skipped = Vec::new();
@@ -616,9 +706,9 @@ fn bake_families(
                 Some(reason) => Err(reason),
                 None => {
                     let solved = if family == "cloth" {
-                        cloth::bake(ctx, &scoped, &Value::Null)
+                        cloth::bake_staged(ctx, &scoped, &Value::Null, batch)
                     } else {
-                        softbody::bake(ctx, &scoped, &Value::Null)
+                        softbody::bake_staged(ctx, &scoped, &Value::Null, batch)
                     };
                     match solved {
                         Ok(result) => Ok(result),
@@ -708,23 +798,34 @@ fn bake_families(
 
 /// `bake.physics`: bake simulations over a frame range.
 pub fn handle_physics(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value> {
+    fields(
+        params,
+        &[
+            "kind",
+            "objects",
+            "frame_start",
+            "frame_end",
+            "frame_step",
+            "overwrite",
+            "to_keyframes",
+            "solver",
+            "gpu_cloth",
+            "gpu_softbody",
+            "gpu_fluid",
+            "rigid_preset",
+        ],
+    )?;
     let started = Instant::now();
     let types = resolve_types(params)?;
     let objects = string_list(params, "objects")?;
     let (frame_start, frame_end, frame_step) = frame_range(ctx.engine, params)?;
-    let to_keyframes = params
-        .get("to_keyframes")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let to_keyframes = boolean(params, "to_keyframes", false)?;
     let request = PhysicsRequest {
         objects: objects.clone(),
         frame_start,
         frame_end,
         frame_step,
-        overwrite: params
-            .get("overwrite")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
+        overwrite: boolean(params, "overwrite", true)?,
     };
     if to_keyframes && types != ["rigidbody"] {
         return Err(invalid(
@@ -772,14 +873,7 @@ pub fn handle_physics(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Val
                 .get("gpu_fluid")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let mut result = fluid::bake(ctx, &request, &gpu_fluid)?;
-            // The fluid solver also reports its maps at the top level for `fluid.solve`; this
-            // command's result carries them under `gpu_fluid` only.
-            if let Some(map) = result.as_object_mut() {
-                map.remove("textures");
-                map.remove("bake_uv");
-            }
-            result
+            fluid::bake(ctx, &request, &gpu_fluid)?
         } else if solver == "GPU" {
             return Err(invalid(
                 format!(
@@ -1010,6 +1104,8 @@ impl Drop for Removal {
 
 /// `bake.clear`: free baked simulation caches.
 pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value> {
+    fields(params, &["kind", "objects", "all"])?;
+    boolean(params, "all", false)?;
     let started = Instant::now();
     let types = resolve_types(params)?;
     if types.contains(&"fluid") {
@@ -1034,19 +1130,11 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         "CLOTH" => Some(2),
         _ => None,
     };
-    let (undone, kept): (Vec<_>, Vec<_>) =
-        registry::records(ctx.engine)
-            .into_iter()
-            .partition(|record| {
-                family(record).is_some_and(|pt_type| wanted.contains(&pt_type))
-                    && (objects.is_empty() || objects.contains(&record.object))
-            });
-
     // What to free, decided on the document as it is now. A cache is identified by its
     // owner and its address: one object can own several caches of one family.
     let mut rows = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut freed: Vec<(String, u64)> = Vec::new();
+    let mut freed: Vec<(String, i64, u64)> = Vec::new();
     for cache in point_caches(ctx.engine)? {
         if !wanted.contains(&cache.pt_type) || !cache.selected(&objects) {
             continue;
@@ -1063,7 +1151,7 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         }));
         if cleared {
             files.extend(on_disk);
-            freed.push((owner, cache.value.old()));
+            freed.push((owner, cache.pt_type, cache.value.old()));
         }
     }
     files.sort();
@@ -1075,10 +1163,15 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         .collect::<Result<Vec<_>>>()?;
 
     let mut errors: Vec<String> = Vec::new();
+    let (undone, kept): (Vec<_>, Vec<_>) =
+        registry::records(ctx.engine)
+            .into_iter()
+            .partition(|record| {
+                freed.iter().any(|(owner, pt_type, _)| {
+                    owner == &record.object && family(record) == Some(*pt_type)
+                })
+            });
     for record in &undone {
-        if !freed.iter().any(|(owner, _)| owner == &record.object) {
-            continue;
-        }
         for disabled in record
             .disabled
             .iter()
@@ -1118,7 +1211,7 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         let mut patches = sdna::Patches::new(ctx.engine);
         for cache in point_caches(ctx.engine)? {
             let owner = cache.objects.first().cloned().unwrap_or_default();
-            if !freed.contains(&(owner, cache.value.old())) {
+            if !freed.contains(&(owner, cache.pt_type, cache.value.old())) {
                 continue;
             }
             let value = cache.value;
@@ -1839,5 +1932,94 @@ mod tests {
         testing::assert_contract("bake.physics", &params, &result);
         assert!(result.get("textures").is_none() && result.get("bake_uv").is_none());
         assert!(result["gpu_fluid"]["textures"].is_object(), "{result}");
+    }
+    #[test]
+    fn malformed_filters_are_never_a_clear_or_an_overwrite() {
+        let mut session = Session::new(testing::fixture("cloth"));
+        mark_baked(&mut session, "Sheet");
+        let before = session.engine.exact_save().to_vec();
+        for (command, params) in [
+            ("bake.clear", json!(["Sheet"])),
+            ("bake.clear", json!({"all":"false"})),
+            ("bake.clear", json!({"object":"Sheet"})),
+            ("bake.physics", json!({"overwrite":"false"})),
+            ("rigid.solve", json!({"kind":"CLOTH"})),
+            ("rigid.solve", json!({"frame_step":1001})),
+            ("cloth.solve", json!({"overwrite":0})),
+            ("softbody.solve", json!({"overwrite":"false"})),
+        ] {
+            let err = session.run(command, params).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationError, "{command}: {err:?}");
+            assert!(session.engine.exact_save() == before);
+        }
+        let order = vec!["Outer".to_owned(), "Inner".to_owned()];
+        assert_eq!(
+            objects_with_modifier(&cloth::sim::check::layers(), &order, "CLOTH").unwrap(),
+            order
+        );
+    }
+
+    #[test]
+    fn cancellation_after_install_restores_the_previous_family_on_disk() {
+        if !testing::gpu() {
+            return;
+        }
+        struct CancelOnWrite(super::super::DirectHost, bool);
+        impl super::super::Host for CancelOnWrite {
+            fn resolve(&self, path: &std::path::Path, write: bool) -> Result<PathBuf> {
+                self.0.resolve(path, write)
+            }
+            fn before_write(&mut self, _: &std::path::Path) -> Result<()> {
+                self.1 = true;
+                Ok(())
+            }
+            fn cancelled(&self) -> bool {
+                self.1
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::rooted(testing::saved_fixture("cloth", dir.path()), dir.path());
+        session.run("cloth.solve", json!({"frames":6})).unwrap();
+        let files = cloth::sim::check::cache_files(dir.path());
+        let bytes = session.engine.exact_save().to_vec();
+        let mut host = CancelOnWrite(session.host.clone(), false);
+        let err = cloth::sim::check::run_with_host(
+            &mut session,
+            &mut host,
+            "bake.physics",
+            json!({"frame_end":3}),
+        )
+        .unwrap_err();
+        assert!(host.1);
+        assert_eq!(err.code, ErrorCode::JobCancelled);
+        assert!(session.engine.exact_save() == bytes);
+        assert!(files == cloth::sim::check::cache_files(dir.path()));
+        assert_eq!(cloth::sim::check::folder_entries(dir.path()).len(), 6);
+    }
+
+    #[test]
+    fn resident_displacement_only_runs_after_simulation() {
+        if !testing::gpu() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::rooted(testing::saved_fixture("cloth", dir.path()), dir.path());
+        let stack = super::super::gpu_hook::fixed(vec![ba_eval_gpu::Modifier::Displace {
+            axis: Some([0., 0., 1.]),
+            distance: 0.125,
+        }]);
+        session
+            .hooks
+            .install(
+                &mut session.engine,
+                "Sheet",
+                stack,
+                ba_eval_gpu::DEFAULT_BUDGET,
+            )
+            .unwrap();
+        let before = session.engine.evaluated_mesh_named("Sheet").unwrap();
+        session.run("cloth.solve", json!({"frames":2})).unwrap();
+        let after = session.engine.evaluated_mesh_named("Sheet").unwrap();
+        assert!(cloth::sim::check::distance(&before.positions, &after.positions) < 1e-5);
     }
 }

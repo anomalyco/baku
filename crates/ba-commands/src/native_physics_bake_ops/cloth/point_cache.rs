@@ -273,7 +273,7 @@ fn io(action: &str, path: &Path, error: std::io::Error) -> ba_protocol::CommandE
 /// The file changes of one publication. Until it is settled as published, every change can
 /// be taken back.
 #[derive(Default)]
-struct Swap {
+pub(crate) struct Swap {
     /// The cache folder, when this publication created it.
     folder: Option<PathBuf>,
     /// Paths the host was told about and has to hear the end of.
@@ -341,7 +341,7 @@ impl Swap {
 
     /// End the publication: drop the parked files when it succeeded, otherwise remove the
     /// new frames and put the parked files back. The host hears the end of every path.
-    fn settle(self, host: &mut dyn Host, published: bool) {
+    pub(crate) fn settle(self, host: &mut dyn Host, published: bool) {
         if published {
             for (_, waiting) in &self.parked {
                 let _ = std::fs::remove_file(waiting);
@@ -375,10 +375,15 @@ pub(crate) fn publish(
     folder: &Folder,
     takes: &[Take<'_>],
     frame_start: i32,
+    batch: &mut Vec<Swap>,
 ) -> Result<()> {
     let mut swap = Swap::default();
     let outcome = replace(ctx, family, folder, takes, frame_start, &mut swap);
-    swap.settle(ctx.host, outcome.is_ok());
+    if outcome.is_ok() {
+        batch.push(swap);
+    } else {
+        swap.settle(ctx.host, false);
+    }
     outcome
 }
 
@@ -392,7 +397,7 @@ fn replace(
 ) -> Result<()> {
     let directory = ctx.host.resolve(&folder.path(), true)?;
     if directory.file_name() != Some(folder.name.as_ref())
-        || std::fs::symlink_metadata(folder.path()).is_ok_and(|m| !m.is_dir())
+        || std::fs::symlink_metadata(&directory).is_ok_and(|m| !m.is_dir())
     {
         return Err(failed("The cache folder must be beside the document"));
     }
@@ -411,9 +416,10 @@ fn replace(
             frames
                 .iter()
                 .map(|name| {
-                    let file = directory.join(name);
+                    let file = folder.path().join(name);
                     let path = ctx.host.resolve(&file, true)?;
-                    if path != file || std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file())
+                    if path != directory.join(name)
+                        || std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file())
                     {
                         return Err(failed("A cache frame must be a regular file"));
                     }
@@ -447,7 +453,7 @@ fn replace(
     let stale = mark(ctx, family, folder, takes, frame_start, names, &directory)?;
     for name in stale {
         // A name the host refuses is not this bake's to delete.
-        let Ok(path) = ctx.host.resolve(&directory.join(&name), true) else {
+        let Ok(path) = ctx.host.resolve(&folder.path().join(&name), true) else {
             continue;
         };
         if path == directory.join(&name)

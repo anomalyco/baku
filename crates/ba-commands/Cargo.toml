@@ -78,7 +78,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 wgpu = "30"
 ba-frames = { path = "../ba-frames", features = ["test-hooks"] }
 tempfile.workspace = true
-ba-commands = { path = ".", features = ["test-hooks", "script"] }
+ba-commands = { path = ".", features = ["test-hooks"] }
 flate2 = "1"
 ba-mcp = { path = "../ba-mcp" }
 image = { workspace = true }
