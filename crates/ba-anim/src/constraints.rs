@@ -152,6 +152,43 @@ pub fn pose(object: ba_blend::Value<'_>) -> anyhow::Result<Option<Pose>> {
 /// present, is already in its target space. Disabled constraints and zero
 /// influence return `owner` unchanged; constraints that require a target
 /// also leave `owner` unchanged when no target is supplied.
+/// Evaluate a single constraint, including Transformation (kind 19) with owner rotation order.
+pub fn apply_with_transform(
+    c: &Constraint,
+    owner: glam::Mat4,
+    target: Option<glam::Mat4>,
+    transform: Option<&TransformConstraint>,
+    owner_rotation_order: i32,
+) -> anyhow::Result<glam::Mat4> {
+    ensure!(owner.is_finite(), "non-finite owner transform");
+    ensure!(
+        c.influence.is_finite() && (0.0..=1.0).contains(&c.influence),
+        "constraint influence {} is outside 0..=1",
+        c.influence
+    );
+    if c.flags & (CONSTRAINT_DISABLE | CONSTRAINT_OFF) != 0 || c.influence == 0.0 {
+        return Ok(owner);
+    }
+    let solution = evaluate_bone(c, owner, target, transform, None, owner_rotation_order)?;
+    ensure!(
+        solution.is_finite(),
+        "constraint produced a non-finite transform"
+    );
+    if solution == owner {
+        return Ok(owner);
+    }
+    let result = if c.influence < 1.0 {
+        interp_m4_m4m4(owner, solution, c.influence)
+    } else {
+        solution
+    };
+    ensure!(
+        result.is_finite(),
+        "constraint produced a non-finite transform"
+    );
+    Ok(result)
+}
+
 pub fn apply(
     c: &Constraint,
     owner: glam::Mat4,

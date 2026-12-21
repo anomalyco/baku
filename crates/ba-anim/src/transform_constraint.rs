@@ -162,6 +162,11 @@ pub fn decode_pose(owner: Value<'_>, pose: &Pose) -> Result<Vec<Vec<Option<Decod
     Ok(out)
 }
 
+/// Decode a single raw Transformation constraint block.
+pub fn decode_constraint(raw: Value<'_>, c: &ba_blend::pose::Constraint) -> Result<Decoded> {
+    decode_one(raw, c)
+}
+
 fn decode_one(raw: Value<'_>, c: &ba_blend::pose::Constraint) -> Result<Decoded> {
     ensure!(c.kind == KIND, "not a Transformation constraint");
     if raw.field("data").is_none() {

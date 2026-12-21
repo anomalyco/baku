@@ -10,6 +10,11 @@ use glam::{Mat4, Vec3};
 use std::collections::{HashMap, HashSet};
 
 const KIND_DIST_LIMIT: i32 = 14;
+const KIND_FLOOR: i32 = 16;
+const KIND_TRANSFORM: i32 = 19;
+const SPACE_WORLD: i32 = 0;
+const SPACE_LOCAL: i32 = 1;
+const SPACE_POSE: i32 = 2;
 const CONSTRAINT_DISABLE: i32 = 1 << 2;
 const CONSTRAINT_OFF: i32 = 1 << 9;
 const LIMITDIST_USESOFT: i32 = 1 << 0;
@@ -221,23 +226,46 @@ pub(super) fn solve(
                         ok = false;
                     } else {
                         let influences = sampled.get(&old).unwrap_or(&empty);
+                        let owner_basis = object_local_basis(
+                            blend,
+                            scene,
+                            id,
+                            &parent_of,
+                            &initial,
+                            old,
+                            bone_parented,
+                        );
+                        let rot_order = i32::try_from(object.int("rotmode")).unwrap_or(1);
                         let resolve = |c: &Constraint, raw: Value<'_>| {
-                            let (target, subtarget, head_tail) = if c.kind == KIND_DIST_LIMIT {
+                            let (target, subtarget, head_tail) = if matches!(
+                                c.kind,
+                                KIND_DIST_LIMIT | KIND_FLOOR | KIND_TRANSFORM
+                            ) {
                                 let data = raw.follow("data")?;
                                 (data.ptr("tar"), data.string("subtarget"), c.head_tail)
                             } else {
                                 (c.target, c.subtarget.as_str(), c.head_tail)
                             };
-                            resolve_target(
+                            resolve_target_in_space(
+                                blend,
                                 scene,
                                 rigs,
                                 id,
+                                &parent_of,
                                 &initial,
                                 &valid,
-                                (target, subtarget, head_tail),
+                                (target, subtarget, head_tail, c.target_space),
                             )
                         };
-                        match evaluate(&constraints, &raw, influences, pose, resolve) {
+                        match evaluate(
+                            &constraints,
+                            &raw,
+                            influences,
+                            pose,
+                            owner_basis,
+                            rot_order,
+                            resolve,
+                        ) {
                             Some(solved) if solved.is_finite() && solved.determinant() != 0. => {
                                 pose = solved;
                             }
@@ -270,7 +298,7 @@ fn constraint_targets(object: Value<'_>) -> Option<Vec<u64>> {
             .iter()
             .zip(raw)
             .map(|(c, raw)| {
-                if c.kind == KIND_DIST_LIMIT {
+                if matches!(c.kind, KIND_DIST_LIMIT | KIND_FLOOR | KIND_TRANSFORM) {
                     raw.follow("data").map_or(0, |data| data.ptr("tar"))
                 } else {
                     c.target
@@ -332,11 +360,144 @@ fn resolve_target(
     Some(Some(matrix(entity.transform)))
 }
 
+/// Object world-to-local basis matrix `diff_mat` from `BKE_constraint_mat_convertspace`
+/// (`keep_scale = false`), such that `local = diff_mat.inverse() * world` and
+/// `world = diff_mat * local`.
+fn object_local_basis(
+    blend: &Blend<'_>,
+    scene: &Scene,
+    id: &impl Fn(u64) -> Id,
+    parent_of: &HashMap<u64, u64>,
+    initial: &HashMap<u64, Mat4>,
+    old: u64,
+    bone_parented: bool,
+) -> Option<Mat4> {
+    if bone_parented {
+        return None;
+    }
+    let object = blend.get(old)?;
+    let parent = parent_of.get(&old).copied().unwrap_or(0);
+    if parent != 0 {
+        if object.int("partype") & 15 != 0 {
+            return None;
+        }
+        let parent_now = matrix(scene.entities.get(&id(parent))?.transform);
+        let pinv = read_parentinv(object)?;
+        let diff = parent_now * pinv;
+        (diff.is_finite() && diff.determinant().abs() > 1e-20).then_some(diff)
+    } else {
+        let orig = *initial.get(&old)?;
+        let x = orig.x_axis.truncate().try_normalize().unwrap_or(Vec3::X);
+        let y = orig.y_axis.truncate().try_normalize().unwrap_or(Vec3::Y);
+        let z = orig.z_axis.truncate().try_normalize().unwrap_or(Vec3::Z);
+        let diff = Mat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), glam::Vec4::W);
+        (diff.is_finite() && diff.determinant().abs() > 1e-20).then_some(diff)
+    }
+}
+
+fn read_parentinv(object: Value<'_>) -> Option<Mat4> {
+    let field = object.field("parentinv")?;
+    if field.bytes().len() != 64 {
+        return None;
+    }
+    let vals = field.floats::<16>("");
+    if !vals.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(Mat4::from_cols_array(&vals))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_target_in_space(
+    blend: &Blend<'_>,
+    scene: &Scene,
+    rigs: &HashMap<u64, Pose>,
+    id: &impl Fn(u64) -> Id,
+    parent_of: &HashMap<u64, u64>,
+    initial: &HashMap<u64, Mat4>,
+    valid: &HashMap<u64, bool>,
+    (target, subtarget, head_tail, target_space): (u64, &str, f32, i32),
+) -> Option<Option<Mat4>> {
+    if target == 0 {
+        return Some(None);
+    }
+    if !subtarget.is_empty() && target_space == SPACE_POSE {
+        if valid.get(&target) != Some(&true) {
+            return None;
+        }
+        let rig = rigs.get(&target)?;
+        let (bone, length) = rig.bones.get(subtarget)?;
+        let mut local = *bone;
+        if head_tail != 0. {
+            local *= Mat4::from_translation(Vec3::new(0., *length * head_tail, 0.));
+        }
+        return local.is_finite().then_some(Some(local));
+    }
+    let world = resolve_target(
+        scene,
+        rigs,
+        id,
+        initial,
+        valid,
+        (target, subtarget, head_tail),
+    )??;
+    match target_space {
+        SPACE_WORLD => Some(Some(world)),
+        SPACE_LOCAL if subtarget.is_empty() => {
+            let target_ob = blend.get(target)?;
+            let bone_par = parent_of.get(&target).copied().unwrap_or(0) != 0
+                && target_ob.int("partype") & 15 == 7
+                && !target_ob.string("parsubstr").is_empty();
+            let basis = object_local_basis(blend, scene, id, parent_of, initial, target, bone_par)?;
+            let local = basis.inverse() * world;
+            local.is_finite().then_some(Some(local))
+        }
+        _ => None,
+    }
+}
+
+fn floor_constraint(
+    c: &Constraint,
+    raw: &Value<'_>,
+    owner: Mat4,
+    target: Option<Mat4>,
+) -> Option<Mat4> {
+    let Some(target) = target else {
+        return Some(owner);
+    };
+    let data = raw.follow("data")?;
+    let axis = i32::try_from(data.int("minmaxflag")).ok()?;
+    let offset = data.float("offset");
+    let flag = i32::try_from(data.int("flag")).ok()?;
+    if !offset.is_finite() {
+        return None;
+    }
+    let floor = ba_anim::constraints::rig_constraints::Data::Floor { axis, offset, flag };
+    let dummy_owner = ba_anim::constraints::rig_constraints::Owner {
+        name: "",
+        rotation_mode: 1,
+        connected: false,
+    };
+    let solved = floor
+        .evaluate(&[], &dummy_owner, owner, Some(target))
+        .ok()?;
+    if c.influence < 1.0 {
+        let mut c_blend = c.clone();
+        c_blend.kind = ba_blend::pose::COPY_TRANSFORMS;
+        c_blend.data_flags = 0;
+        ba_anim::constraints::apply(&c_blend, owner, Some(solved)).ok()
+    } else {
+        Some(solved)
+    }
+}
+
 fn evaluate(
     constraints: &[Constraint],
     raw: &[Value<'_>],
     influences: &HashMap<String, f32>,
     mut pose: Mat4,
+    owner_basis: Option<Mat4>,
+    owner_rotation_order: i32,
     resolve: impl Fn(&Constraint, Value<'_>) -> Option<Option<Mat4>>,
 ) -> Option<Mat4> {
     for (mut c, raw) in constraints.iter().cloned().zip(raw.iter().copied()) {
@@ -352,18 +513,38 @@ fn evaluate(
         if !c.influence.is_finite() || c.influence > 1.0 {
             return None;
         }
-        // The saved-frame bridge works in world space; a partial space stack
-        // would need the parent and pose spaces around every constraint.
-        if c.owner_space != 0 || c.target_space != 0 {
-            return None;
-        }
-        if c.kind == KIND_DIST_LIMIT {
-            let target = resolve(&c, raw)?;
-            pose = distance_limit(&c, &raw, pose, target)?;
+        let owner_in_space = match c.owner_space {
+            SPACE_WORLD => pose,
+            SPACE_LOCAL => {
+                let basis = owner_basis?;
+                basis.inverse() * pose
+            }
+            _ => return None,
+        };
+        let target = resolve(&c, raw)?;
+        let solved_in_space = if c.kind == KIND_DIST_LIMIT {
+            distance_limit(&c, &raw, owner_in_space, target)?
+        } else if c.kind == KIND_FLOOR {
+            floor_constraint(&c, &raw, owner_in_space, target)?
+        } else if c.kind == KIND_TRANSFORM {
+            let decoded =
+                ba_anim::constraints::transform_constraint::decode_constraint(raw, &c).ok()?;
+            ba_anim::constraints::apply_with_transform(
+                &c,
+                owner_in_space,
+                target,
+                Some(&decoded.transform),
+                owner_rotation_order,
+            )
+            .ok()?
         } else {
-            let target = resolve(&c, raw)?;
-            pose = ba_anim::constraints::apply(&c, pose, target).ok()?;
-        }
+            ba_anim::constraints::apply(&c, owner_in_space, target).ok()?
+        };
+        pose = match c.owner_space {
+            SPACE_WORLD => solved_in_space,
+            SPACE_LOCAL => owner_basis? * solved_in_space,
+            _ => return None,
+        };
         if !pose.is_finite() {
             return None;
         }

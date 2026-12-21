@@ -620,6 +620,214 @@ fn bump_filter_width(tree: &mut NodeTree, ids: &mut Ids) -> Option<bool> {
     Some(changed)
 }
 
+// `version_principled_bsdf_subsurface`: before 4.0.24 Principled BSDF mixed
+// Base Color and Subsurface Color by Subsurface, moved Subsurface to
+// Subsurface Scale and set Subsurface Weight to 1.0 whenever any of the three
+// sockets had a dynamic link and Subsurface was active.
+fn principled_subsurface(tree: &mut NodeTree, ids: &mut Ids) -> Option<bool> {
+    let mut changed = false;
+    let indices: Vec<usize> = (0..tree.nodes.len())
+        .filter(|&i| tree.nodes[i].idname == "ShaderNodeBsdfPrincipled")
+        .collect();
+    for index in indices {
+        let has_scale = tree.nodes[index]
+            .inputs
+            .iter()
+            .any(|s| s.identifier == "Subsurface Scale" || s.name == "Subsurface Scale");
+        if has_scale {
+            continue;
+        }
+        let Some(sub_pos) = tree.nodes[index]
+            .inputs
+            .iter()
+            .position(|s| s.identifier == "Subsurface" || s.name == "Subsurface")
+        else {
+            continue;
+        };
+        let sub_sock_old = tree.nodes[index].inputs[sub_pos].old;
+        let sub_val = tree.nodes[index].inputs[sub_pos].float();
+        let sub_link = tree
+            .links
+            .iter()
+            .position(|l| !l.muted && l.to_socket == sub_sock_old);
+        if sub_link.is_none() && sub_val == 0.0 {
+            continue;
+        }
+        let Some(base_pos) = tree.nodes[index]
+            .inputs
+            .iter()
+            .position(|s| s.identifier == "Base Color" || s.name == "Base Color")
+        else {
+            continue;
+        };
+        let Some(scol_pos) = tree.nodes[index]
+            .inputs
+            .iter()
+            .position(|s| s.identifier == "Subsurface Color" || s.name == "Subsurface Color")
+        else {
+            continue;
+        };
+        let base_old = tree.nodes[index].inputs[base_pos].old;
+        let scol_old = tree.nodes[index].inputs[scol_pos].old;
+        let base_val = tree.nodes[index].inputs[base_pos].color();
+        let scol_val = tree.nodes[index].inputs[scol_pos].color();
+        let base_link = tree
+            .links
+            .iter()
+            .position(|l| !l.muted && l.to_socket == base_old);
+        let scol_link = tree
+            .links
+            .iter()
+            .position(|l| !l.muted && l.to_socket == scol_old);
+        if sub_link.is_none() && base_link.is_none() && scol_link.is_none() {
+            // Static constants are already folded in surface.rs.
+            continue;
+        }
+        // Add Subsurface Scale socket to the Principled node.
+        let mut scale_sock = ids.socket("Subsurface Scale", true, SocketValue::Float(sub_val))?;
+        scale_sock.linked = sub_link.is_some();
+        let scale_old = scale_sock.old;
+        tree.nodes[index].inputs.push(scale_sock);
+
+        // Create ShaderNodeMix (SOCK_RGBA, MIX, clamp_factor=false, clamp_result=false).
+        let template = tree.nodes[index].clone();
+        let mut mix = ids.node(&template, "ShaderNodeMix", 0)?;
+        let rgba_sock = |ids: &mut Ids, name: &str, inp: bool, c: [f32; 4]| -> Option<Socket> {
+            Some(Socket {
+                old: ids.next()?,
+                identifier: name.into(),
+                name: name.into(),
+                idname: "NodeSocketColor".into(),
+                type_code: SOCK_RGBA,
+                flag: 0,
+                in_out: if inp { 1 } else { 2 },
+                is_input: inp,
+                is_output: !inp,
+                linked: false,
+                default: SocketValue::Color(c),
+            })
+        };
+        mix.inputs = vec![
+            ids.socket("Factor_Float", true, SocketValue::Float(sub_val))?,
+            ids.socket(
+                "Factor_Vector",
+                true,
+                SocketValue::Vector([0.5, 0.5, 0.5, 0.0]),
+            )?,
+            ids.socket("A_Float", true, SocketValue::Float(0.0))?,
+            ids.socket("B_Float", true, SocketValue::Float(0.0))?,
+            ids.socket("A_Vector", true, SocketValue::Vector([0.0; 4]))?,
+            ids.socket("B_Vector", true, SocketValue::Vector([0.0; 4]))?,
+            rgba_sock(ids, "A_Color", true, base_val)?,
+            rgba_sock(ids, "B_Color", true, scol_val)?,
+        ];
+        mix.outputs = vec![
+            ids.socket("Result_Float", false, SocketValue::Float(0.0))?,
+            ids.socket("Result_Vector", false, SocketValue::Vector([0.0; 4]))?,
+            rgba_sock(ids, "Result_Color", false, [0.0; 4])?,
+        ];
+        mix.mix = Some(Box::new(ba_blend::material::Mix {
+            old: mix.old,
+            name: mix.name.clone(),
+            data_type: SOCK_RGBA,
+            factor_mode: 0,
+            clamp_factor: false,
+            clamp_result: false,
+            blend_type: 0,
+            factor: sub_val,
+            factor_vector: [0.5; 3],
+            a_float: 0.0,
+            b_float: 0.0,
+            a_vector: [0.0; 3],
+            b_vector: [0.0; 3],
+            a_color: base_val,
+            b_color: scol_val,
+        }));
+
+        if let Some(li) = base_link {
+            mix.inputs[6].linked = true;
+            let l = &mut tree.links[li];
+            l.to_node = mix.old;
+            l.to_socket = mix.inputs[6].old;
+            l.to_node_name = mix.name.clone();
+            l.to_socket_name = "A_Color".into();
+            l.to_socket_identifier = "A_Color".into();
+        }
+        if let Some(li) = scol_link {
+            mix.inputs[7].linked = true;
+            let l = &mut tree.links[li];
+            l.to_node = mix.old;
+            l.to_socket = mix.inputs[7].old;
+            l.to_node_name = mix.name.clone();
+            l.to_socket_name = "B_Color".into();
+            l.to_socket_identifier = "B_Color".into();
+        }
+        if let Some(li) = sub_link {
+            mix.inputs[0].linked = true;
+            let src_link = tree.links[li].clone();
+            let l = &mut tree.links[li];
+            l.to_node = mix.old;
+            l.to_socket = mix.inputs[0].old;
+            l.to_node_name = mix.name.clone();
+            l.to_socket_name = "Factor_Float".into();
+            l.to_socket_identifier = "Factor_Float".into();
+            tree.links.push(Link {
+                old: ids.next()?,
+                from_node: src_link.from_node,
+                to_node: tree.nodes[index].old,
+                from_socket: src_link.from_socket,
+                to_socket: scale_old,
+                from_node_name: src_link.from_node_name,
+                to_node_name: tree.nodes[index].name.clone(),
+                from_socket_name: src_link.from_socket_name,
+                to_socket_name: "Subsurface Scale".into(),
+                from_socket_identifier: src_link.from_socket_identifier,
+                to_socket_identifier: "Subsurface Scale".into(),
+                flag: 0,
+                multi_input_index: 0,
+                muted: false,
+            });
+        }
+
+        mix.outputs[2].linked = true;
+        let out_link = Link {
+            old: ids.next()?,
+            from_node: mix.old,
+            to_node: tree.nodes[index].old,
+            from_socket: mix.outputs[2].old,
+            to_socket: base_old,
+            from_node_name: mix.name.clone(),
+            to_node_name: tree.nodes[index].name.clone(),
+            from_socket_name: "Result_Color".into(),
+            to_socket_name: "Base Color".into(),
+            from_socket_identifier: "Result_Color".into(),
+            to_socket_identifier: "Base Color".into(),
+            flag: 0,
+            multi_input_index: 0,
+            muted: false,
+        };
+        tree.links.push(out_link);
+
+        let mixed_base =
+            std::array::from_fn(|k| base_val[k] + sub_val * (scol_val[k] - base_val[k]));
+        tree.nodes[index].inputs[base_pos].default = SocketValue::Color(mixed_base);
+        tree.nodes[index].inputs[base_pos].linked = true;
+        tree.nodes[index].inputs[sub_pos].default = SocketValue::Float(1.0);
+        tree.nodes[index].inputs[sub_pos].linked = false;
+        tree.nodes[index].inputs[sub_pos].identifier = "Subsurface Weight".into();
+        tree.nodes[index].inputs[sub_pos].name = "Subsurface Weight".into();
+        if let Some(p) = tree.nodes[index].principled.as_deref_mut() {
+            p.base_color = mixed_base;
+            p.subsurface_weight = 1.0;
+            p.subsurface_scale = sub_val;
+        }
+        tree.nodes[index].inputs.remove(scol_pos);
+        tree.nodes.push(mix);
+        changed = true;
+    }
+    Some(changed)
+}
+
 /// Apply the node conversions Blender runs for a file of `version`.
 /// `storage` yields the `TexMapping` a Mapping node still carries.
 pub(crate) fn upgrade_tree(
@@ -641,6 +849,10 @@ pub(crate) fn upgrade_tree(
     }
     if version < (400, 12) {
         changed |= velvet_to_sheen(tree);
+    }
+    if version < (400, 24) {
+        changed |= principled_subsurface(tree, &mut ids)?;
+        ids = Ids::new(tree);
     }
     if version < (279, 4) || ((280, 0)..(280, 5)).contains(&version) {
         changed |= square_roughness(tree, &mut ids)?;
