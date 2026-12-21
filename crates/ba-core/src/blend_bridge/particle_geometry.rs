@@ -8,9 +8,9 @@
 use super::{Mesh, RenderMesh, geometry};
 use anyhow::{Context, Result, ensure};
 use ba_blend::{Blend, Value, scene::Object};
-use ba_scene_graph::Id;
+use ba_scene_graph::{Entity, Id, MaterialGraph, Scene};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const PART_EMITTER: i64 = 0;
 const PART_HAIR: i64 = 2;
@@ -122,6 +122,13 @@ pub(in crate::blend_bridge) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
             }
         }
     }
+}
+
+pub(super) fn is_path_hair(file: &Blend<'_>, modifier_old: u64) -> bool {
+    file.get(modifier_old)
+        .and_then(|m| m.follow("psys"))
+        .and_then(|s| s.follow("part"))
+        .is_some_and(|p| p.int("type") == PART_HAIR && p.int("ren_as") == PART_DRAW_PATH)
 }
 
 pub(super) fn lower(
@@ -244,10 +251,13 @@ fn polygon_normal(positions: &[[f32; 3]], verts: &[i32]) -> Option<Vec3> {
     normal.try_normalize()
 }
 
-fn particle_face(pa: Value<'_>, mesh: &Mesh) -> Option<usize> {
-    let face = match pa.int("num_dmcache") {
-        -1 | -2 => pa.int("num"),
-        i => i,
+fn particle_face(pa: Value<'_>, mesh: &Mesh, face: Option<usize>) -> Option<usize> {
+    let face = match face {
+        Some(face) => face as i64,
+        None => match pa.int("num_dmcache") {
+            -1 | -2 => pa.int("num"),
+            i => i,
+        },
     };
     usize::try_from(face)
         .ok()
@@ -256,8 +266,8 @@ fn particle_face(pa: Value<'_>, mesh: &Mesh) -> Option<usize> {
 
 /// Convert a stored HairKey path from face-local coordinates to a path in
 /// the emitter's object space.
-fn hair_points(pa: Value<'_>, mesh: &Mesh) -> Option<Vec<[f32; 3]>> {
-    let face = particle_face(pa, mesh)?;
+fn hair_points(pa: Value<'_>, mesh: &Mesh, face: Option<usize>) -> Option<Vec<[f32; 3]>> {
+    let face = particle_face(pa, mesh, face)?;
     let verts = mesh.face_verts(face)?;
     if !matches!(verts.len(), 3 | 4) {
         return None;
@@ -423,7 +433,7 @@ impl Prototype {
 }
 
 /// Blender's `vec_to_quat` used to align an instanced object to a particle.
-fn vec_to_quat(vec: Vec3, track: i16, upflag: i16) -> Quat {
+pub(super) fn vec_to_quat(vec: Vec3, track: i16, upflag: i16) -> Quat {
     let eps = 1e-4f32;
     let mut q = Quat::IDENTITY;
     let len = vec.length();
@@ -498,16 +508,16 @@ fn vec_to_quat(vec: Vec3, track: i16, upflag: i16) -> Quat {
     q
 }
 
-fn instance_basis(proto: &Prototype, draw: i64) -> Mat4 {
+fn instance_basis_matrix(world: Mat4, track: i16, up: i16, draw: i64) -> Mat4 {
     let scale = Vec3::new(
-        proto.world.x_axis.truncate().length(),
-        proto.world.y_axis.truncate().length(),
-        proto.world.z_axis.truncate().length(),
+        world.x_axis.truncate().length(),
+        world.y_axis.truncate().length(),
+        world.z_axis.truncate().length(),
     );
-    let mut obmat = proto.world;
+    let mut obmat = world;
     obmat.w_axis = Vec4::new(0., 0., 0., 1.);
     if draw & PART_DRAW_ROTATE_OB == 0 {
-        let mut basis = Mat4::from_quat(vec_to_quat(Vec3::new(-1., 0., 0.), proto.track, proto.up));
+        let mut basis = Mat4::from_quat(vec_to_quat(Vec3::new(-1., 0., 0.), track, up));
         if draw & PART_DRAW_NO_SCALE_OB == 0 {
             basis *= Mat4::from_scale(scale);
         }
@@ -531,10 +541,35 @@ fn place_instance(
     path_scale: f32,
     collection_offset: Option<[f32; 3]>,
 ) -> Mat4 {
+    place_instance_matrix(
+        pamat,
+        proto.world,
+        proto.translation,
+        proto.track,
+        proto.up,
+        draw,
+        size,
+        path_scale,
+        collection_offset,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn place_instance_matrix(
+    pamat: Mat4,
+    world: Mat4,
+    translation: Vec3,
+    track: i16,
+    up: i16,
+    draw: i64,
+    size: f32,
+    path_scale: f32,
+    collection_offset: Option<[f32; 3]>,
+) -> Mat4 {
     let factor = size * path_scale;
     let mut matrix = if draw & PART_DRAW_WHOLE_GR != 0 && collection_offset.is_some() {
         let offset = collection_offset.unwrap_or([0.; 3]);
-        let mut member = proto.world;
+        let mut member = world;
         member.w_axis.x -= offset[0];
         member.w_axis.y -= offset[1];
         member.w_axis.z -= offset[2];
@@ -546,16 +581,15 @@ fn place_instance(
         member.w_axis.z *= factor;
         pamat * member
     } else {
-        let mut tmat = pamat * instance_basis(proto, draw);
+        let mut tmat = pamat * instance_basis_matrix(world, track, up, draw);
         tmat.x_axis *= factor;
         tmat.y_axis *= factor;
         tmat.z_axis *= factor;
         tmat.w_axis.w = 1.;
         if draw & PART_DRAW_GLOBAL_OB != 0 {
-            let t = proto.translation;
-            tmat.w_axis.x += t.x;
-            tmat.w_axis.y += t.y;
-            tmat.w_axis.z += t.z;
+            tmat.w_axis.x += translation.x;
+            tmat.w_axis.y += translation.y;
+            tmat.w_axis.z += translation.z;
         }
         tmat
     };
@@ -571,13 +605,148 @@ fn normalize_state_quat(rot: [f32; 4]) -> Option<Quat> {
     Some(q.normalize())
 }
 
+fn frand_tables() -> &'static ([f32; 1024], [u32; 1024], [u32; 1024]) {
+    static TABLES: std::sync::OnceLock<([f32; 1024], [u32; 1024], [u32; 1024])> =
+        std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut rng = Rng::new_srandom(5831);
+        let mut base = [0f32; 1024];
+        let mut offset = [0u32; 1024];
+        let mut multiplier = [0u32; 1024];
+        for i in 0..1024 {
+            base[i] = rng.float();
+            offset[i] = rng.int() as u32;
+            multiplier[i] = rng.int() as u32;
+        }
+        (base, offset, multiplier)
+    })
+}
+
+fn psys_frand(system_seed: i64, seed: u32) -> f32 {
+    let (base, offset, multiplier) = frand_tables();
+    let index = system_seed.rem_euclid(1024) as usize;
+    let at = offset[index].wrapping_add(seed.wrapping_mul(multiplier[index])) % 1024;
+    base[at as usize]
+}
+
+fn face_normal(mesh: &Mesh, face: usize, fuv: &[f32]) -> Option<Vec3> {
+    let verts = mesh.face_verts(face)?;
+    if !mesh.sharp_face.get(face).copied().unwrap_or(false)
+        && matches!(verts.len(), 3 | 4)
+        && mesh.normals.len() == mesh.positions.len()
+    {
+        let mut normal = Vec3::ZERO;
+        for (i, &vertex) in verts.iter().enumerate() {
+            normal += Vec3::from(mesh.normals[vertex as usize]) * fuv.get(i).copied().unwrap_or(0.);
+        }
+        if let Some(normal) = normal.try_normalize() {
+            return Some(normal);
+        }
+    }
+    polygon_normal(&mesh.positions, verts)
+}
+
+fn interp_quat(a: Quat, b: Quat, t: f32) -> Quat {
+    let mut cosom = a.dot(b);
+    let a = if cosom < 0. {
+        cosom = -cosom;
+        -a
+    } else {
+        a
+    };
+    let (w0, w1) = if cosom.abs() < 1.0 - 1e-4 {
+        let omega = cosom.clamp(-1., 1.).acos();
+        let sinom = omega.sin();
+        (((1. - t) * omega).sin() / sinom, (t * omega).sin() / sinom)
+    } else {
+        (1. - t, t)
+    };
+    Quat::from_xyzw(
+        w0 * a.x + w1 * b.x,
+        w0 * a.y + w1 * b.y,
+        w0 * a.z + w1 * b.z,
+        w0 * a.w + w1 * b.w,
+    )
+}
+
+fn hair_birth_rotation(
+    mesh: &Mesh,
+    face: usize,
+    fuv: &[f32],
+    part: Value<'_>,
+    emitter: &Mat4,
+    particle_index: usize,
+    system_seed: i64,
+) -> Option<Quat> {
+    let local_normal = face_normal(mesh, face, fuv)?;
+    let normal = emitter.transform_vector3(local_normal).try_normalize()?;
+    let (_, object_rot, _) = emitter.to_scale_rotation_translation();
+    let rotmode = part.int("rotmode");
+    let randrotfac = part.float("randrotfac");
+    let random_rotation = if randrotfac != 0. {
+        let mut r = [0f32; 4];
+        for (i, slot) in r.iter_mut().enumerate() {
+            *slot = 2.
+                * (psys_frand(system_seed, particle_index as u32 + 16 + i as u32) - 0.5);
+        }
+        let q = Quat::from_xyzw(r[1], r[2], r[3], r[0]).normalize();
+        Some(q * object_rot)
+    } else {
+        None
+    };
+    let mut rot = match rotmode {
+        1 | 9 | 6 | 7 | 8 => {
+            let local_normal = if rotmode == 1 || rotmode == 9 {
+                -normal
+            } else {
+                match rotmode {
+                    6 => emitter.x_axis.truncate(),
+                    7 => emitter.y_axis.truncate(),
+                    _ => emitter.z_axis.truncate(),
+                }
+            };
+            let local = object_rot.inverse() * local_normal;
+            let q2 = vec_to_quat(local.try_normalize()?, 0, 2);
+            let mut rot = q2;
+            if let Some(random) = random_rotation {
+                let random = random * object_rot.inverse();
+                rot = interp_quat(q2, random, randrotfac).normalize();
+            }
+            object_rot * rot
+        }
+        3..=5 => {
+            let axis = match rotmode {
+                3 => Vec3::X,
+                4 => Vec3::Y,
+                _ => Vec3::Z,
+            };
+            let q2 = vec_to_quat(-axis, 0, 2);
+            if let Some(random) = random_rotation {
+                interp_quat(q2, random, randrotfac).normalize()
+            } else {
+                q2
+            }
+        }
+        2 => return None,
+        _ => Quat::IDENTITY,
+    };
+    let phase = part.float("phasefac")
+        + part.float("randphasefac") * psys_frand(system_seed, particle_index as u32 + 20);
+    let q_phase = Quat::from_axis_angle(Vec3::X, phase * std::f32::consts::PI);
+    rot *= q_phase;
+    Some(rot.normalize())
+}
+
 fn hair_particle_world(
     pa: Value<'_>,
     source: &Mesh,
     part: Value<'_>,
     emitter: &Mat4,
+    face: Option<usize>,
+    particle_index: usize,
+    system_seed: i64,
 ) -> Option<(Mat4, f32)> {
-    let path = hair_points(pa, source)?;
+    let path = hair_points(pa, source, face)?;
     let mut world_path = Vec::with_capacity(path.len());
     for &p in &path {
         world_path.push(emitter.transform_point3(Vec3::from(p)));
@@ -592,12 +761,12 @@ fn hair_particle_world(
     let vec = delta / length;
     let rotmode = part.int("rotmode");
     let mut pamat = if rotmode == PART_ROT_VEL {
-        let face = particle_face(pa, source)?;
+        let face = particle_face(pa, source, face)?;
         let verts = source.face_verts(face)?;
-        let local_normal = polygon_normal(&source.positions, verts)?;
-        let normal_matrix = emitter.inverse().transpose();
-        let mut nor = (normal_matrix * local_normal.extend(0.)).truncate();
-        nor = nor.try_normalize()?;
+        let fuv = pa.floats::<4>("fuv");
+        let local_normal = face_normal(source, face, &fuv)
+            .or_else(|| polygon_normal(&source.positions, verts))?;
+        let mut nor = emitter.transform_vector3(local_normal).try_normalize()?;
         if nor.dot(vec).abs() > 0.999_999 {
             nor = if Vec3::X.dot(vec).abs() > 0.999_999 {
                 Vec3::new(0., 1., 0.)
@@ -606,8 +775,13 @@ fn hair_particle_world(
             };
         }
         let mut side = nor.cross(vec).try_normalize()?;
-        if part.float("phasefac") != 0. {
-            let phase = part.float("phasefac") * std::f32::consts::PI;
+        let mut phasefac = part.float("phasefac");
+        if part.float("randphasefac") != 0. {
+            phasefac += part.float("randphasefac")
+                * psys_frand(system_seed, particle_index as u32 + 20);
+        }
+        if phasefac != 0. {
+            let phase = phasefac * std::f32::consts::PI;
             side = Quat::from_axis_angle(vec, phase) * side;
         }
         let nor = vec.cross(side).try_normalize()?;
@@ -620,8 +794,17 @@ fn hair_particle_world(
         m.w_axis.w = 1.;
         m
     } else {
-        let rot = pa.floats::<4>("state.rot");
-        let q = normalize_state_quat(rot)?;
+        let face = particle_face(pa, source, face)?;
+        let fuv = pa.floats::<4>("fuv");
+        let q = hair_birth_rotation(
+            source,
+            face,
+            &fuv,
+            part,
+            emitter,
+            particle_index,
+            system_seed,
+        )?;
         let mut m = Mat4::from_quat(q);
         m.w_axis = Vec4::new(root.x, root.y, root.z, 1.);
         m
@@ -725,7 +908,7 @@ fn particle_instances(
         }
         let (pamat, path_scale) = if kind == PART_HAIR {
             super::charge(remaining, usize::try_from(pa.int("totkey"))?)?;
-            hair_particle_world(pa, source, part, &emitter)
+            hair_particle_world(pa, source, part, &emitter, None, particle_index, system.int("seed"))
                 .context("missing particle hair transform")?
         } else {
             let co = pa.floats::<3>("state.co");
@@ -776,6 +959,667 @@ fn particle_instances(
                     .max(1),
             )?;
             append(mesh, &proto.mesh, local)?;
+        }
+    }
+    Ok(())
+}
+
+
+pub(super) struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    pub(super) fn new_srandom(v: u32) -> Self {
+        // RandomNumberGenerator::seed_random: three hash-seeded restarts.
+        fn seed(v: u32) -> u64 {
+            ((u64::from(
+                v.wrapping_add(u32::from(super::noise_geometry::HASH[(v & 255) as usize])),
+            )) << 16)
+                | 0x330e
+        }
+        let mut rng = Self { state: seed(v) };
+        rng.state = seed(rng.step());
+        rng.state = seed(rng.step());
+        rng
+    }
+    fn step(&mut self) -> u32 {
+        self.state = self
+            .state
+            .wrapping_mul(0x5deece66d)
+            .wrapping_add(11)
+            & 0xffff_ffff_ffff;
+        (self.state >> 17) as u32
+    }
+    fn int(&mut self) -> i32 {
+        self.step() as i32
+    }
+    pub(super) fn float(&mut self) -> f32 {
+        self.int() as f32 / 2147483648.0
+    }
+}
+
+const PSYS_DELETE: i64 = 1 << 8;
+
+/// Child count percentage in render mode. Old files store the values as
+/// child_nbr / ren_child_nbr (dna_rename_defs.h).
+fn render_child_percent(part: Value<'_>) -> i64 {
+    if part.field("ren_child_nbr").is_some() {
+        part.int("ren_child_nbr")
+    } else {
+        part.int("child_render_percent")
+    }
+}
+
+fn collection_order(file: &Blend<'_>, collection: u64) -> Vec<(u64, bool)> {
+    fn visit(
+        file: &Blend<'_>,
+        collection: u64,
+        hidden: bool,
+        order: &mut Vec<(u64, bool)>,
+        index: &mut HashMap<u64, usize>,
+        path: &mut HashSet<u64>,
+    ) {
+        let Some(coll) = file
+            .get(collection)
+            .filter(|v| matches!(v.ty(), "Collection" | "Group"))
+        else {
+            return;
+        };
+        if !path.insert(collection) {
+            return;
+        }
+        let hidden = hidden || coll.int("flag") & COLLECTION_HIDE_RENDER != 0;
+        for link in coll.list("gobject") {
+            if !matches!(link.ty(), "CollectionObject" | "GroupObject") {
+                continue;
+            }
+            let old = link.ptr("ob");
+            if old == 0 {
+                continue;
+            }
+            if let Some(&slot) = index.get(&old) {
+                order[slot].1 |= !hidden;
+            } else {
+                index.insert(old, order.len());
+                order.push((old, !hidden));
+            }
+        }
+        let children: Vec<u64> = coll
+            .list("children")
+            .filter(|link| link.ty() == "CollectionChild")
+            .map(|link| link.ptr("collection"))
+            .filter(|&old| old != 0)
+            .collect();
+        for child in children {
+            visit(file, child, hidden, order, index, path);
+        }
+        path.remove(&collection);
+    }
+    let mut order = Vec::new();
+    let mut index = HashMap::new();
+    let mut path = HashSet::new();
+    visit(file, collection, false, &mut order, &mut index, &mut path);
+    order
+}
+
+fn newell_area(positions: &[[f32; 3]], verts: &[i32]) -> f32 {
+    let mut n = [0f32; 3];
+    if verts.len() < 3 {
+        return 0.;
+    }
+    let mut prev = positions[verts[verts.len() - 1] as usize];
+    for &vertex in verts {
+        let curr = positions[vertex as usize];
+        n[0] += (prev[1] - curr[1]) * (prev[2] + curr[2]);
+        n[1] += (prev[2] - curr[2]) * (prev[0] + curr[0]);
+        n[2] += (prev[0] - curr[0]) * (prev[1] + curr[1]);
+        prev = curr;
+    }
+    0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+}
+
+pub(super) fn binary_search_sum(sum: &[f32], value: f32) -> usize {
+    let mut low = 0usize;
+    let mut high = sum.len() - 1;
+    if high == low || sum[low] >= value {
+        return low;
+    }
+    if sum[high - 1] < value {
+        return high;
+    }
+    while low < high {
+        let mid = (low + high) / 2;
+        if sum[mid] >= value && sum[mid - 1] < value {
+            return mid;
+        }
+        if sum[mid] > value {
+            high = mid - 1;
+        } else {
+            low = mid + 1;
+        }
+    }
+    low
+}
+
+/// Parent face assignment produced by particle_distribute for a hair system.
+fn distribution_faces(
+    part: Value<'_>,
+    mesh: &Mesh,
+    totpart: usize,
+    seed: i64,
+) -> Option<Vec<usize>> {
+    distribution_faces_core(
+        mesh,
+        totpart,
+        part.int("from"),
+        part.int("flag"),
+        seed,
+        part.int("childtype") == 2 && part.float("parents") != 0.,
+    )
+}
+
+pub(super) fn distribution_faces_core(
+    mesh: &Mesh,
+    totpart: usize,
+    from: i64,
+    flag: i64,
+    seed: i64,
+    virtual_parents: bool,
+) -> Option<Vec<usize>> {
+    if !matches!(from, 1 | 2) || totpart == 0 {
+        return None;
+    }
+    let totelem = mesh.face_count();
+    if totelem == 0 {
+        return None;
+    }
+    let area_weighted = flag & (1 << 8) != 0;
+    let mut weight = vec![0f32; totelem];
+    if area_weighted {
+        let mut total = 0f32;
+        for (face, w) in weight.iter_mut().enumerate() {
+            let area = mesh
+                .face_verts(face)
+                .map_or(0., |verts| newell_area(&mesh.positions, verts));
+            *w = area;
+            total += area;
+        }
+        if total == 0. || !total.is_finite() {
+            return None;
+        }
+        for w in &mut weight {
+            *w /= total;
+        }
+    } else {
+        let min = 1. / (totelem.min(totpart) as f32);
+        weight.fill(min);
+    }
+    let mut total_weight = 0f32;
+    for &w in &weight {
+        if w > 0. {
+            total_weight += w;
+        }
+    }
+    if total_weight == 0. {
+        return None;
+    }
+    let inv = 1. / total_weight;
+    let mut sum = Vec::new();
+    let mut map = Vec::new();
+    for (index, &w) in weight.iter().enumerate() {
+        if w > 0. {
+            let next = sum.last().copied().unwrap_or(0.) + w * inv;
+            if sum.last().is_none_or(|&prev| next > prev) {
+                sum.push(next);
+                map.push(index);
+            }
+        }
+    }
+    if sum.is_empty() {
+        return None;
+    }
+    let mut element = vec![0usize; totpart];
+    let mut rng = Rng::new_srandom(31415926u32.wrapping_add(seed as u32));
+    if flag & (1 << 7) != 0 {
+        for item in &mut element {
+            let pos = rng.float() * *sum.last()?;
+            let idx = binary_search_sum(&sum, pos);
+            *item = map[idx];
+        }
+    } else {
+        let step = if totpart < 2 {
+            0.5f64
+        } else {
+            1f64 / totpart as f64
+        };
+        let mut pos = if totpart < map.len() {
+            0.5 / map.len() as f64
+        } else {
+            step * 0.5
+        };
+        let mut i = 0usize;
+        for item in &mut element {
+            while i < map.len() - 1 && pos > f64::from(sum[i]) {
+                i += 1;
+            }
+            *item = map[i];
+            pos += step;
+        }
+    }
+    if !virtual_parents {
+        element.sort_unstable();
+    }
+    Some(element)
+}
+
+pub(super) fn member_pick(
+    draw: i64,
+    particle_index: usize,
+    len: usize,
+    rng: &mut Rng,
+) -> usize {
+    if draw & PART_DRAW_RAND_GR != 0 {
+        let value = rng.int();
+        (value as u32) as usize % len
+    } else {
+        particle_index % len
+    }
+}
+
+
+
+struct InstanceProto {
+    geometry: Id,
+    name: ba_scene_graph::H,
+    world: Mat4,
+    translation: Vec3,
+    track: i16,
+    up: i16,
+    visibility: u32,
+}
+
+fn affine(m: Mat4) -> [f32; 12] {
+    let c = m.to_cols_array();
+    std::array::from_fn(|i| c[(i % 4) * 4 + i / 4])
+}
+
+fn load_proto(
+    file: &Blend<'_>,
+    scene: &mut Scene,
+    key: &impl Fn(&[u8], u64) -> Id,
+    objects: &HashMap<u64, &Object>,
+    old: u64,
+    remaining: &mut usize,
+) -> Option<InstanceProto> {
+    let object = *objects.get(&old)?;
+    if object.hide_render || object.ty != ba_blend::scene::ObjectType::Mesh {
+        return None;
+    }
+    let data = file.get(object.data)?;
+    if data.ty() != "Mesh" {
+        return None;
+    }
+    let base = file.mesh(object.data).ok()?;
+    if !base.colors.is_empty() {
+        return None;
+    }
+    let mut slots: Vec<Id> = object
+        .material_slots
+        .iter()
+        .map(|s| key(b"MA", s.material))
+        .collect();
+    if slots.is_empty() {
+        slots.push(key(b"MA", 0));
+    }
+    for &slot in &slots {
+        scene
+            .materials
+            .entry(slot)
+            .or_insert_with(|| MaterialGraph::principled([0.8; 3]));
+    }
+    let mut source = base.clone();
+    let mesh = match super::lower(file, &mut source, object, &slots, None, remaining) {
+        Ok(mesh) => mesh,
+        Err(_) => {
+            let source = file.mesh(object.data).ok()?;
+            geometry::lower(&source, slots.clone()).ok()?
+        }
+    };
+    let geometry = key(b"PT", old);
+    scene.meshes.entry(geometry).or_insert(mesh);
+    let world = Mat4::from_cols_array_2d(&object.matrix_world);
+    if !world.is_finite() || world.determinant() == 0. {
+        return None;
+    }
+    let raw = file.get(old)?;
+    let track = if raw.field("trackflag").is_some() {
+        raw.int("trackflag") as i16
+    } else {
+        1
+    };
+    let up = if raw.field("upflag").is_some() {
+        raw.int("upflag") as i16
+    } else {
+        2
+    };
+    let name = scene.resources.string(&object.name).ok()?;
+    Some(InstanceProto {
+        geometry,
+        name,
+        world,
+        translation: world.w_axis.truncate(),
+        track,
+        up,
+        visibility: super::super::visibility(object),
+    })
+}
+
+fn emit_instance(
+    scene: &mut Scene,
+    scope: Id,
+    serial: u64,
+    proto: &InstanceProto,
+    world: Mat4,
+) -> Result<()> {
+    if !world.is_finite() {
+        return Ok(());
+    }
+    let mut entity = Entity::new(super::super::key(scope, b"I", serial));
+    entity.name = proto.name;
+    entity.geometry = proto.geometry;
+    entity.visibility = proto.visibility;
+    entity.transform = affine(world);
+    scene.entities.entry(entity.id).or_insert(entity);
+    Ok(())
+}
+
+pub(super) fn instances(
+    file: &Blend<'_>,
+    scene: &mut Scene,
+    key: &impl Fn(&[u8], u64) -> Id,
+    objects: &[Object],
+    remaining: &mut usize,
+) -> Result<()> {
+    if file.evaluation() != ba_blend::scene::InstanceMode::Render {
+        return Ok(());
+    }
+    let by_old: HashMap<u64, &Object> = objects.iter().map(|o| (o.old, o)).collect();
+    for owner in objects {
+        if owner.hide_render || owner.modifiers.is_empty() {
+            continue;
+        }
+        let owner_key = key(b"OB", owner.old);
+        if !scene.entities.contains_key(&owner_key) {
+            continue;
+        }
+        for modifier in &owner.modifiers {
+            if modifier.kind != "PARTICLE_SYSTEM" || !modifier.show_render {
+                continue;
+            }
+            let Some(mv) = file.get(modifier.old) else {
+                continue;
+            };
+            let Some(system) = mv.follow("psys") else {
+                continue;
+            };
+            let Some(part) = system.follow("part") else {
+                continue;
+            };
+            if mv.ty() != "ParticleSystemModifierData"
+                || system.ty() != "ParticleSystem"
+                || part.ty() != "ParticleSettings"
+            {
+                continue;
+            }
+            if system.int("flag") & (PSYS_DISABLED | PSYS_DELETE | PSYS_HAIR_DYNAMICS) != 0 {
+                continue;
+            }
+            let draw = part.int("draw");
+            let ren_as = part.int("ren_as");
+            let kind = part.int("type");
+            if !matches!(ren_as, PART_DRAW_OB | PART_DRAW_GR)
+                || !matches!(kind, PART_HAIR | PART_EMITTER)
+            {
+                continue;
+            }
+            let Ok(totpart) = usize::try_from(system.int("totpart")) else {
+                continue;
+            };
+            if totpart == 0 {
+                continue;
+            }
+            let child_percent = if part.int("childtype") == 0 {
+                0
+            } else {
+                render_child_percent(part)
+            };
+            let totchild = totpart.saturating_mul(usize::try_from(child_percent).unwrap_or(0));
+            if totchild > 0 {
+                continue;
+            }
+            // Hair paths from the saved ParticleData only describe the
+            // emitter mesh before any earlier deform or subdivision stage.
+            if kind == PART_HAIR
+                && owner
+                    .modifiers
+                    .iter()
+                    .take_while(|m| m.old != modifier.old)
+                    .any(|m| m.show_render && !matches!(m.kind.as_str(), "COLLISION" | "PARTICLE_SYSTEM"))
+            {
+                continue;
+            }
+            let whole = draw & PART_DRAW_WHOLE_GR != 0;
+            let use_count = draw & PART_DRAW_COUNT_GR != 0 && !whole;
+            let collection_offset = instance_collection(part).map(|v| {
+                v.floats::<3>(if v.field("instance_offset").is_some() {
+                    "instance_offset"
+                } else {
+                    "dupli_ofs"
+                })
+            });
+            let mut oblist: Vec<u64> = Vec::new();
+            if ren_as == PART_DRAW_GR {
+                let Some(collection) = instance_collection(part) else {
+                    continue;
+                };
+                let order = collection_order(file, collection.old());
+                if order.iter().any(|&(old, _)| old == owner.old) {
+                    continue;
+                }
+                let visible: Vec<u64> = order
+                    .iter()
+                    .filter(|&&(old, shown)| {
+                        shown && by_old.get(&old).is_some_and(|o| !o.hide_render)
+                    })
+                    .map(|&(old, _)| old)
+                    .collect();
+                if visible.is_empty() {
+                    continue;
+                }
+                if use_count {
+                    let mut weights = part.list("instance_weights").peekable();
+                    if weights.peek().is_none() {
+                        oblist.extend_from_slice(&visible);
+                    } else {
+                        let visible_set: HashSet<u64> = visible.iter().copied().collect();
+                        let cache: Vec<u64> = order.iter().map(|&(old, _)| old).collect();
+                        for weight in weights {
+                            let pointer = weight.ptr("ob");
+                            let old = if pointer != 0 {
+                                pointer
+                            } else {
+                                usize::try_from(weight.int("index"))
+                                    .ok()
+                                    .and_then(|i| cache.get(i).copied())
+                                    .unwrap_or(0)
+                            };
+                            let count = weight.int("count");
+                            if old == 0 || count <= 0 || !visible_set.contains(&old) {
+                                continue;
+                            }
+                            let count = usize::try_from(count)?;
+                            for _ in 0..count {
+                                oblist.push(old);
+                            }
+                        }
+                    }
+                } else {
+                    oblist = visible;
+                }
+            } else {
+                let old = instance_object(part);
+                if old == 0 || old == owner.old {
+                    continue;
+                }
+                oblist.push(old);
+            }
+            if oblist.is_empty() {
+                continue;
+            }
+            let mut protos: HashMap<u64, Option<InstanceProto>> = HashMap::new();
+            for &old in &oblist {
+                protos
+                    .entry(old)
+                    .or_insert_with(|| load_proto(file, scene, key, &by_old, old, remaining));
+            }
+            if protos.values().all(Option::is_none) {
+                continue;
+            }
+            let Some(source) = file.mesh(owner.data).ok() else {
+                continue;
+            };
+            let emitter_mesh = match super::emitter_mesh(
+                file,
+                &source,
+                owner,
+                modifier.old,
+                remaining,
+            ) {
+                Ok(mesh) => mesh,
+                Err(_) => continue,
+            };
+            let emitter = scene
+                .entities
+                .get(&owner_key)
+                .map(|e| {
+                    let t = e.transform;
+                    Mat4::from_cols_array(&[
+                        t[0], t[4], t[8], 0., t[1], t[5], t[9], 0., t[2], t[6], t[10], 0., t[3],
+                        t[7], t[11], 1.,
+                    ])
+                })
+                .unwrap_or_else(|| Mat4::from_cols_array_2d(&owner.matrix_world));
+            let inverse = emitter.inverse();
+            if !inverse.is_finite() || emitter.determinant() == 0. {
+                continue;
+            }
+            let mut rng = Rng::new_srandom(
+                31415926u32.wrapping_add(system.int("seed") as u32),
+            );
+            let faces = if kind == PART_HAIR {
+                let distribution = if part.int("use_modifier_stack") != 0 {
+                    &emitter_mesh
+                } else {
+                    &source
+                };
+                distribution_faces(part, distribution, totpart, system.int("seed"))
+            } else {
+                None
+            };
+            let mut records = system.array("particles");
+            let scope = super::super::key(owner_key, b"psys", modifier.old);
+            for index in 0..totpart {
+                let pa = records
+                    .next()
+                    .filter(|v| v.ty() == "ParticleData")
+                    .context("invalid particle records")?;
+                if pa.int("flag") & 1 != 0
+                    || (kind == PART_EMITTER
+                        && !visible_state(pa.int("alive"), part.int("flag")))
+                {
+                    continue;
+                }
+                let size = pa.float("size");
+                if !size.is_finite() {
+                    continue;
+                }
+                let (pamat, path_scale) = if kind == PART_HAIR {
+                    match hair_particle_world(
+                        pa,
+                        &emitter_mesh,
+                        part,
+                        &emitter,
+                        faces.as_ref().and_then(|f| f.get(index).copied()),
+                        index,
+                        system.int("seed"),
+                    ) {
+                        Some(value) => value,
+                        None => continue,
+                    }
+                } else {
+                    let co = pa.floats::<3>("state.co");
+                    let rot = pa.floats::<4>("state.rot");
+                    if !co.iter().all(|v| v.is_finite()) {
+                        continue;
+                    }
+                    let Some(q) = normalize_state_quat(rot) else {
+                        continue;
+                    };
+                    let mut m = Mat4::from_quat(q);
+                    m.w_axis = Vec4::new(co[0], co[1], co[2], 1.);
+                    (m, 1.0)
+                };
+                if whole && collection_offset.is_some() {
+                    for &old in &oblist {
+                        let Some(proto) = protos.get(&old).and_then(Option::as_ref) else {
+                            continue;
+                        };
+                        let world = place_instance_matrix(
+                            pamat,
+                            proto.world,
+                            proto.translation,
+                            proto.track,
+                            proto.up,
+                            draw,
+                            size,
+                            path_scale,
+                            collection_offset,
+                        );
+                        emit_instance(
+                            scene,
+                            super::super::key(scope, b"PR", old),
+                            index as u64,
+                            proto,
+                            world,
+                        )?;
+                    }
+                } else {
+                    let pick = member_pick(draw, index, oblist.len(), &mut rng);
+                    let old = oblist[pick];
+                    let Some(proto) = protos.get(&old).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    let world = place_instance_matrix(
+                        pamat,
+                        proto.world,
+                        proto.translation,
+                        proto.track,
+                        proto.up,
+                        draw,
+                        size,
+                        path_scale,
+                        collection_offset,
+                    );
+                    emit_instance(
+                        scene,
+                        super::super::key(scope, b"PR", old),
+                        index as u64,
+                        proto,
+                        world,
+                    )?;
+                }
+            }
         }
     }
     Ok(())

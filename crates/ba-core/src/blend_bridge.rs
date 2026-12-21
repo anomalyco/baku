@@ -506,6 +506,18 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         } else if entity.visibility == 0 {
             entity.flags |= Entity::AUTHORED_HIDDEN;
         }
+        // BKE_object_visibility: Show Instancer off hides the emitter self,
+        // not the evaluated mesh it contributes to object queries.
+        let instancer_flag = if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
+            1 << 1
+        } else {
+            1
+        };
+        if o.modifiers.iter().any(|m| m.kind == "PARTICLE_SYSTEM")
+            && o.duplicator_visibility_flag & instancer_flag == 0
+        {
+            entity.visibility = 0;
+        }
         match o.ty {
             ObjectType::Mesh
                 if linked.contains_key(&o.data)
@@ -725,6 +737,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         }
     }
     ensure!(bindings.is_empty(), "unresolved mesh bindings");
+    eval::particle_instances(blend, &mut scene, &key, &objects, &mut remaining)?;
     Ok(scene)
 }
 
