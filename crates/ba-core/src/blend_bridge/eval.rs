@@ -821,6 +821,9 @@ fn run_stack<'a>(
     let last_bevel = active.iter().rposition(|m| m.kind == "BEVEL");
     let mut active = active.into_iter().enumerate().peekable();
     while let Some((index, m)) = active.next() {
+        if m.kind == "PARTICLE_SYSTEM" {
+            continue;
+        }
         let carried = carry.take();
         let after_bevel = std::mem::take(&mut beveled);
         // The general bevel depends on Blender's own edge order: it takes
