@@ -1,0 +1,613 @@
+//! The document's objects as a [`Model`], and a [`Model`] as new objects.
+use super::model::{Material, Mesh, Model, Texture};
+use ba_core::dom::{
+    Handle, Kind, NativeEngine, Result as DomResult, ShimError, eval::EvaluatedMesh,
+    mesh::MeshGeometry,
+};
+use ba_protocol::{CommandError, ErrorCode};
+use glam::{EulerRot, Mat4, Quat, Vec3};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// `Entity::AUTHORED_HIDDEN`: a real object whose render rays are all off.
+const AUTHORED_HIDDEN: u32 = 1;
+
+pub struct Selection {
+    pub objects: Vec<String>,
+    pub selected_only: bool,
+    pub apply_modifiers: bool,
+}
+
+fn object_names(engine: &NativeEngine) -> Vec<String> {
+    engine
+        .items(Kind::Object)
+        .into_iter()
+        .filter_map(|h| engine.value(h).ok().map(|v| v.id_name().to_owned()))
+        .collect()
+}
+
+/// The object names a selection keeps; `None` keeps the whole scene. A name the
+/// scene has not got is refused before anything is written.
+pub fn wanted(
+    engine: &NativeEngine,
+    selection: &Selection,
+) -> Result<Option<HashSet<String>>, CommandError> {
+    if !selection.objects.is_empty() {
+        let available = object_names(engine);
+        let missing: Vec<&String> = selection
+            .objects
+            .iter()
+            .filter(|name| !available.contains(name))
+            .collect();
+        if !missing.is_empty() {
+            let list = missing.iter().map(|s| s.as_str()).collect::<Vec<_>>();
+            return Err(CommandError::new(
+                ErrorCode::NotFound,
+                format!("Objects not found: {}", list.join(", ")),
+            )
+            .with_hint("Use scene.inspect to list exact object names, or omit 'objects' to export the whole scene.")
+            .with_details(json!({"missing": missing, "available_count": available.len()})));
+        }
+        return Ok(Some(selection.objects.iter().cloned().collect()));
+    }
+    if selection.selected_only {
+        let mut names = HashSet::new();
+        for handle in engine.selected_objects()? {
+            names.insert(engine.value(handle)?.id_name().to_owned());
+        }
+        return Ok(Some(names));
+    }
+    Ok(None)
+}
+
+fn socket_value(engine: &NativeEngine, node: Handle, name: &str) -> Option<Value> {
+    let socket = engine.find_socket(node, name).ok()?;
+    engine.get_json(socket, "default_value").ok()
+}
+
+fn floats<const N: usize>(value: Option<Value>) -> Option<[f32; N]> {
+    let list = value?;
+    let list = list.as_array()?;
+    let mut out = [0.0; N];
+    for (slot, item) in out.iter_mut().zip(list) {
+        *slot = item.as_f64()? as f32;
+    }
+    (list.len() >= N).then_some(out)
+}
+
+fn image_bytes(engine: &NativeEngine, image: Handle) -> Option<Vec<u8>> {
+    if let Ok(Some(bytes)) = engine.image_packed_bytes(image) {
+        return Some(bytes);
+    }
+    engine
+        .image_pixels(image)
+        .ok()
+        .and_then(|pixels| pixels.encoded("PNG").ok())
+}
+
+/// The image a Principled input is fed by, when that is an Image Texture node.
+fn linked_image(engine: &NativeEngine, tree: Handle, node: Handle, input: &str) -> Option<Handle> {
+    let socket = engine.find_socket(node, input).ok()?;
+    let from = engine.links(tree).ok()?.into_iter().find_map(|link| {
+        let link = engine.value(link).ok()?;
+        (link.ptr("tosock") == socket.old()).then(|| link.ptr("fromnode"))
+    })?;
+    let source = engine
+        .nodes(tree)
+        .ok()?
+        .into_iter()
+        .find(|n| n.old() == from)?;
+    if engine.value(source).ok()?.string("idname") != "ShaderNodeTexImage" {
+        return None;
+    }
+    engine.ptr(source, "image").ok()?
+}
+
+fn read_material(engine: &NativeEngine, handle: Handle, model: &mut Model) -> DomResult<Material> {
+    let value = engine.value(handle)?;
+    let mut material = Material::named(value.id_name());
+    material.base_color = [
+        value.float("r"),
+        value.float("g"),
+        value.float("b"),
+        value.float("a"),
+    ];
+    material.metallic = value.float("metallic");
+    material.roughness = value.float("roughness");
+    let Some(tree) = engine.node_tree(handle)? else {
+        return Ok(material);
+    };
+    let Some(node) = engine.nodes(tree)?.into_iter().find(|&node| {
+        engine
+            .value(node)
+            .is_ok_and(|v| v.string("idname") == "ShaderNodeBsdfPrincipled")
+    }) else {
+        return Ok(material);
+    };
+    if let Some(color) = floats::<4>(socket_value(engine, node, "Base Color")) {
+        material.base_color = color;
+    }
+    if let Some(alpha) = socket_value(engine, node, "Alpha").and_then(|v| v.as_f64()) {
+        material.base_color[3] = alpha as f32;
+    }
+    for (name, slot) in [
+        ("Metallic", &mut material.metallic),
+        ("Roughness", &mut material.roughness),
+    ] {
+        if let Some(v) = socket_value(engine, node, name).and_then(|v| v.as_f64()) {
+            *slot = v as f32;
+        }
+    }
+    let strength = socket_value(engine, node, "Emission Strength")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    if let Some(color) = floats::<3>(socket_value(engine, node, "Emission Color")) {
+        material.emissive = color.map(|c| c * strength);
+    }
+    if let Some(image) = linked_image(engine, tree, node, "Base Color")
+        && let Some(bytes) = image_bytes(engine, image)
+    {
+        let name = engine.value(image)?.id_name().to_owned();
+        material.texture = Some(match model.textures.iter().position(|t| t.name == name) {
+            Some(index) => index,
+            None => {
+                model.textures.push(Texture { name, bytes });
+                model.textures.len() - 1
+            }
+        });
+    }
+    Ok(material)
+}
+
+fn normal_of(n: &[f32; 3]) -> Vec3 {
+    Vec3::from_array(*n)
+}
+
+/// Corner normals for polygons from the evaluated triangles, which follow the
+/// faces in order with a fan each.
+fn evaluated_normals(mesh: &Mesh, em: &EvaluatedMesh) -> Option<Vec<[f32; 3]>> {
+    if em.normals.is_empty() {
+        return None;
+    }
+    if !em.corner_normals {
+        return (em.normals.len() == mesh.positions.len()).then(|| {
+            mesh.corners
+                .iter()
+                .map(|&v| em.normals[v as usize])
+                .collect()
+        });
+    }
+    if em.normals.len() != em.triangles.len() * 3 || em.triangles.len() != mesh.triangle_count() {
+        return None;
+    }
+    let mut out = vec![[f32::NAN; 3]; mesh.corners.len()];
+    let mut triangle = 0;
+    for face in mesh.faces() {
+        for _ in 0..face.len() - 2 {
+            for (k, vertex) in em.triangles[triangle].iter().enumerate() {
+                let corner = face
+                    .clone()
+                    .find(|&corner| mesh.corners[corner] == *vertex)?;
+                out[corner] = em.normals[triangle * 3 + k];
+            }
+            triangle += 1;
+        }
+    }
+    out.iter().all(|n| n[0].is_finite()).then_some(out)
+}
+
+/// Face normals for sharp faces, the average of the faces around a vertex otherwise.
+fn shaded_normals(mesh: &Mesh, sharp_face: &[bool]) -> Vec<[f32; 3]> {
+    let faces: Vec<Vec3> = mesh.faces().map(|face| mesh.face_normal(face)).collect();
+    let mut vertex = vec![Vec3::ZERO; mesh.positions.len()];
+    for (index, face) in mesh.faces().enumerate() {
+        for corner in face {
+            vertex[mesh.corners[corner] as usize] += faces[index];
+        }
+    }
+    let mut out = Vec::with_capacity(mesh.corners.len());
+    for (index, face) in mesh.faces().enumerate() {
+        let flat = sharp_face.get(index).copied().unwrap_or(false);
+        for corner in face {
+            let n = if flat {
+                faces[index]
+            } else {
+                vertex[mesh.corners[corner] as usize].normalize_or_zero()
+            };
+            out.push(n.to_array());
+        }
+    }
+    out
+}
+
+/// The authored polygons, when they are what the object evaluates to.
+fn polygons(
+    engine: &NativeEngine,
+    object: Handle,
+    em: &EvaluatedMesh,
+    apply_modifiers: bool,
+) -> Option<Mesh> {
+    let geometry = engine.mesh_geometry(object).ok()?;
+    if geometry.face_offsets.len() < 2 {
+        return None;
+    }
+    let evaluated = geometry.positions == em.positions;
+    if apply_modifiers && !evaluated {
+        return None;
+    }
+    let mut mesh = Mesh::named(em.name.as_str());
+    mesh.positions = geometry.positions;
+    mesh.face_offsets = geometry.face_offsets.iter().map(|&o| o as u32).collect();
+    mesh.corners = geometry.corner_verts.iter().map(|&v| v as u32).collect();
+    if geometry.uvs.len() == mesh.corners.len() {
+        mesh.uvs = geometry.uvs;
+    }
+    if geometry.material_indices.iter().any(|&slot| slot != 0) {
+        mesh.face_slots = geometry
+            .material_indices
+            .iter()
+            .map(|&slot| slot.max(0) as u32)
+            .collect();
+    }
+    mesh.normals = evaluated
+        .then(|| evaluated_normals(&mesh, em))
+        .flatten()
+        .unwrap_or_else(|| shaded_normals(&mesh, &geometry.sharp_face));
+    Some(mesh)
+}
+
+fn triangles(em: &EvaluatedMesh) -> Mesh {
+    let mut mesh = Mesh::named(em.name.as_str());
+    mesh.positions = em.positions.clone();
+    for triangle in &em.triangles {
+        mesh.push_face(triangle);
+    }
+    let corners = mesh.corners.len();
+    if em.normals.len() == corners && em.corner_normals {
+        mesh.normals = em.normals.clone();
+    } else if em.normals.len() == mesh.positions.len() {
+        mesh.normals = mesh
+            .corners
+            .iter()
+            .map(|&v| em.normals[v as usize])
+            .collect();
+    }
+    if em.uvs.len() == corners {
+        mesh.uvs = em.uvs.clone();
+    } else if !em.uvs.is_empty() && em.uvs.len() == mesh.positions.len() {
+        mesh.uvs = mesh.corners.iter().map(|&v| em.uvs[v as usize]).collect();
+    }
+    if em.tri_material.iter().any(|&slot| slot != 0) {
+        mesh.face_slots = em.tri_material.clone();
+    }
+    mesh
+}
+
+/// Every mesh the selection draws at the current frame, in object space with
+/// its world transform, and the names of the objects it came from.
+pub fn collect(
+    engine: &NativeEngine,
+    selection: &Selection,
+) -> Result<(Model, Vec<String>), CommandError> {
+    let wanted = wanted(engine, selection)?;
+    let mut model = Model::default();
+    let mut names = Vec::new();
+    let mut materials: HashMap<u64, usize> = HashMap::new();
+    for em in engine.evaluated_meshes()? {
+        let exportable = em.visibility != 0 || em.flags & AUTHORED_HIDDEN != 0;
+        if !exportable
+            || em.triangles.is_empty()
+            || wanted.as_ref().is_some_and(|w| !w.contains(&em.name))
+        {
+            continue;
+        }
+        let object = engine.find(Kind::Object, &em.name).ok();
+        let mut mesh = object
+            .and_then(|object| polygons(engine, object, &em, selection.apply_modifiers))
+            .unwrap_or_else(|| triangles(&em));
+        mesh.transform = em.transform;
+        let slots = match object {
+            Some(object) => engine.material_slots(object)?,
+            None => Vec::new(),
+        };
+        for slot in slots {
+            let index = match slot {
+                None => None,
+                Some(handle) => Some(match materials.get(&handle.old()) {
+                    Some(&index) => index,
+                    None => {
+                        let material = read_material(engine, handle, &mut model)?;
+                        model.materials.push(material);
+                        materials.insert(handle.old(), model.materials.len() - 1);
+                        model.materials.len() - 1
+                    }
+                }),
+            };
+            mesh.slots.push(index);
+        }
+        names.push(em.name.clone());
+        model.meshes.push(mesh);
+    }
+    Ok((model, names))
+}
+
+pub struct BuildOptions {
+    pub merge_vertices: bool,
+    /// Keep one slot per distinct material.
+    pub merge_material_slots: bool,
+}
+
+#[derive(Default)]
+pub struct Built {
+    pub objects: Vec<String>,
+    pub datablocks: BTreeMap<String, Vec<String>>,
+    pub warnings: Vec<String>,
+}
+
+/// Location, XYZ Euler rotation and scale, when they reproduce the matrix.
+fn decompose(m: Mat4) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    if !m.is_finite() || m.determinant() <= 0. {
+        return None;
+    }
+    let (scale, rotation, translation) = m.to_scale_rotation_translation();
+    let again = Mat4::from_scale_rotation_translation(scale, rotation, translation);
+    let size = m
+        .to_cols_array()
+        .iter()
+        .fold(1.0_f32, |max, v| max.max(v.abs()));
+    if !again.abs_diff_eq(m, 1e-5 * size) {
+        return None;
+    }
+    let (z, y, x) = Quat::to_euler(rotation, EulerRot::ZYX);
+    Some((translation.to_array(), [x, y, z], scale.to_array()))
+}
+
+/// One vertex per distinct position; corners keep their own normals and UVs.
+fn weld(mesh: &mut Mesh) {
+    let mut seen: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut positions = Vec::new();
+    let remap: Vec<u32> = mesh
+        .positions
+        .iter()
+        .map(|p| {
+            let key = p.map(|v| if v == 0. { 0 } else { v.to_bits() });
+            *seen.entry(key).or_insert_with(|| {
+                positions.push(*p);
+                positions.len() as u32 - 1
+            })
+        })
+        .collect();
+    mesh.positions = positions;
+    for corner in &mut mesh.corners {
+        *corner = remap[*corner as usize];
+    }
+}
+
+/// Shading flags from corner normals: a face whose corners all carry its own
+/// normal is flat, and an edge whose two faces disagree at a vertex is sharp.
+fn shading(mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
+    if mesh.normals.is_empty() {
+        return (vec![true; mesh.face_count()], Vec::new());
+    }
+    let near = |a: Vec3, b: Vec3| a.dot(b) > 1.0 - 1e-4;
+    let mut sharp_face = Vec::with_capacity(mesh.face_count());
+    let mut edges: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut ends: Vec<[Option<(Vec3, Vec3)>; 2]> = Vec::new();
+    let mut sharp_edge = Vec::new();
+    for face in mesh.faces() {
+        let own = mesh.face_normal(face.clone());
+        sharp_face.push(
+            face.clone()
+                .all(|corner| near(normal_of(&mesh.normals[corner]), own)),
+        );
+        for corner in face.clone() {
+            let next = if corner + 1 == face.end {
+                face.start
+            } else {
+                corner + 1
+            };
+            let (a, b) = (mesh.corners[corner], mesh.corners[next]);
+            let (na, nb) = (
+                normal_of(&mesh.normals[corner]),
+                normal_of(&mesh.normals[next]),
+            );
+            // Normals at the edge's ends, ordered by vertex.
+            let pair = if a < b { (na, nb) } else { (nb, na) };
+            let index = *edges.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                ends.push([None, None]);
+                sharp_edge.push(false);
+                ends.len() - 1
+            });
+            match &mut ends[index] {
+                [first @ None, _] => *first = Some(pair),
+                [Some(first), second] => {
+                    if !near(first.0, pair.0) || !near(first.1, pair.1) {
+                        sharp_edge[index] = true;
+                    }
+                    *second = Some(pair);
+                }
+            }
+        }
+    }
+    if !sharp_edge.contains(&true) {
+        sharp_edge.clear();
+    }
+    (sharp_face, sharp_edge)
+}
+
+/// A name an ID can carry: no NUL, at most 60 bytes, never empty.
+fn id_name(name: &str, fallback: &str) -> String {
+    let mut out: String = name.chars().filter(|c| *c != '\0').collect();
+    while out.len() > 60 {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push_str(fallback);
+    }
+    out
+}
+
+fn create_material(engine: &mut NativeEngine, material: &Material) -> DomResult<Handle> {
+    let handle = engine.create(Kind::Material, &id_name(&material.name, "Material"))?;
+    engine.enable_nodes(handle)?;
+    let tree = engine
+        .node_tree(handle)?
+        .ok_or_else(|| ShimError::missing("material node tree"))?;
+    let node = engine
+        .nodes(tree)?
+        .into_iter()
+        .find(|&node| {
+            engine
+                .value(node)
+                .is_ok_and(|v| v.string("idname") == "ShaderNodeBsdfPrincipled")
+        })
+        .ok_or_else(|| ShimError::missing("Principled BSDF"))?;
+    let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    let color = material.base_color.map(|c| finite(c, 0.8).clamp(0., 1.));
+    engine.set_socket_color(engine.find_socket(node, "Base Color")?, color)?;
+    for (name, value) in [
+        ("Metallic", material.metallic),
+        ("Roughness", material.roughness),
+        ("Alpha", color[3]),
+    ] {
+        engine.set_socket_float(
+            engine.find_socket(node, name)?,
+            finite(value, 0.5).clamp(0., 1.),
+        )?;
+    }
+    let strength = material.emissive.iter().fold(0.0_f32, |max, &c| max.max(c));
+    if strength.is_finite() && strength > 0. {
+        let [r, g, b] = material.emissive.map(|c| c / strength.max(1.));
+        engine.set_socket_color(engine.find_socket(node, "Emission Color")?, [r, g, b, 1.])?;
+        engine.set_socket_float(
+            engine.find_socket(node, "Emission Strength")?,
+            strength.max(1.),
+        )?;
+    }
+    Ok(handle)
+}
+
+/// Add the model's meshes, materials and images to the scene and select the
+/// new objects. A failure leaves the document as it was.
+pub fn build(
+    engine: &mut NativeEngine,
+    model: &Model,
+    options: &BuildOptions,
+) -> Result<Built, CommandError> {
+    Ok(engine.transaction(|engine| {
+        let mut built = Built::default();
+        let name_of = |engine: &NativeEngine, handle: Handle| -> DomResult<String> {
+            Ok(engine.value(handle)?.id_name().to_owned())
+        };
+        let mut images = Vec::new();
+        for texture in &model.textures {
+            let name = id_name(&texture.name, "Image");
+            let handle = engine.create_packed_image(&name, "", &texture.bytes)?;
+            images.push(name_of(engine, handle)?);
+        }
+        let mut materials = Vec::with_capacity(model.materials.len());
+        for material in &model.materials {
+            let handle = create_material(engine, material)?;
+            if let Some(texture) = material.texture.and_then(|index| images.get(index)) {
+                built.warnings.push(format!(
+                    "material '{}': base colour texture imported as image '{texture}'; connect it to Base Color",
+                    material.name
+                ));
+            }
+            materials.push(handle);
+        }
+        let mut fallback = None;
+        let mut objects = Vec::new();
+        let mut meshes = Vec::new();
+        for source in &model.meshes {
+            let mut mesh = source.clone();
+            let (location, rotation, scale) = decompose(mesh.matrix()).unwrap_or_else(|| {
+                mesh.bake();
+                ([0.; 3], [0.; 3], [1.; 3])
+            });
+            if options.merge_vertices {
+                weld(&mut mesh);
+                // Welding can fold a face onto one vertex.
+                mesh.sanitize().map_err(ShimError::value)?;
+            }
+            let name = id_name(&mesh.name, "Mesh");
+            let data = engine.create(Kind::Mesh, &name)?;
+            let object = engine.create_object(&name, Some(data))?;
+            let mut slot_map = Vec::with_capacity(mesh.slots.len());
+            let mut used: Vec<Handle> = Vec::new();
+            for slot in &mesh.slots {
+                let material = match slot {
+                    Some(index) => materials[*index],
+                    None => match fallback {
+                        Some(handle) => handle,
+                        None => {
+                            let handle = create_material(engine, &Material::named("Material"))?;
+                            materials.push(handle);
+                            *fallback.insert(handle)
+                        }
+                    },
+                };
+                let position = used
+                    .iter()
+                    .position(|&other| other == material)
+                    .filter(|_| options.merge_material_slots);
+                slot_map.push(match position {
+                    Some(position) => position as i32,
+                    None => {
+                        engine.append_material(data, material)?;
+                        used.push(material);
+                        used.len() as i32 - 1
+                    }
+                });
+            }
+            let (sharp_face, sharp_edge) = shading(&mesh);
+            let material_indices = if mesh.face_slots.is_empty() || used.is_empty() {
+                Vec::new()
+            } else {
+                mesh.face_slots
+                    .iter()
+                    .map(|&slot| slot_map.get(slot as usize).copied().unwrap_or(0))
+                    .collect()
+            };
+            engine.mesh_replace(
+                data,
+                &MeshGeometry {
+                    positions: mesh.positions,
+                    edges: Vec::new(),
+                    face_offsets: mesh.face_offsets.iter().map(|&o| o as i32).collect(),
+                    corner_verts: mesh.corners.iter().map(|&v| v as i32).collect(),
+                    uvs: mesh.uvs,
+                    material_indices,
+                    sharp_face,
+                    sharp_edge,
+                },
+            )?;
+            engine.set_vec(object, "location", &location)?;
+            engine.set_vec(object, "rotation_euler", &rotation)?;
+            engine.set_vec(object, "scale", &scale)?;
+            objects.push(object);
+            meshes.push(name_of(engine, data)?);
+        }
+        if !objects.is_empty() {
+            engine.select(&objects, objects.first().copied())?;
+        }
+        for object in &objects {
+            built.objects.push(name_of(engine, *object)?);
+        }
+        let mut material_names = Vec::new();
+        for material in &materials {
+            material_names.push(name_of(engine, *material)?);
+        }
+        for (plural, names) in [
+            ("objects", built.objects.clone()),
+            ("meshes", meshes),
+            ("materials", material_names),
+            ("images", images),
+        ] {
+            if !names.is_empty() {
+                built.datablocks.insert(plural.to_owned(), names);
+            }
+        }
+        Ok(built)
+    })?)
+}

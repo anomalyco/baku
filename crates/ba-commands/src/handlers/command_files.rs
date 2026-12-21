@@ -101,7 +101,7 @@ impl Files {
         data: &[u8],
     ) -> Result<PathBuf, CommandError> {
         let mut tracked = None;
-        let mut before = |dest: &Path| {
+        let mut before = |dest: &Path| -> Result<(), CommandError> {
             tracked = ctx
                 .state
                 .before_file_write(dest, ctx.config.file_rollback_max_bytes)?;

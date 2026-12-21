@@ -1,0 +1,1020 @@
+//! Unit tests of the native asset, image and texture commands.
+use super::{
+    files::{DirectFiles, FileHost, Output},
+    model::{Material, Mesh, Model},
+    *,
+};
+use ba_core::dom::{Kind, NativeEngine, ResetSpec, media::ImagePixels};
+use ba_protocol::CommandError;
+use ba_spec::{SpecRegistry, validate_params};
+use serde_json::{Value, json};
+use std::path::Path;
+
+fn factory() -> NativeEngine {
+    let bytes = ResetSpec {
+        factory: true,
+        ..Default::default()
+    }
+    .encode()
+    .unwrap();
+    NativeEngine::from_bytes(&bytes).unwrap()
+}
+
+/// Run a command and hold its result to the spec's result schema.
+fn run(engine: &mut NativeEngine, name: &str, params: Value) -> Result<Value, CommandError> {
+    let spec = SpecRegistry::find_command(name).unwrap_or_else(|| panic!("no spec for {name}"));
+    let mut files = DirectFiles;
+    let mut ctx = NativeContext {
+        engine,
+        files: &mut files,
+    };
+    let result = dispatch(&mut ctx, name, &params)?;
+    let problems = validate_params(&result, &spec.result_schema);
+    assert!(problems.is_empty(), "{name}: {problems:?}\n{result}");
+    Ok(result)
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// A unit quad of two materials with corner normals and UVs.
+fn quad() -> Model {
+    let mut model = Model::default();
+    let (red, blue) = (model.material("Red"), model.material("Blue paint"));
+    model.materials[red].base_color = [1.0, 0.0, 0.0, 1.0];
+    model.materials[blue].roughness = 0.25;
+    let mut mesh = Mesh::named("Quad");
+    mesh.positions = vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.5]];
+    mesh.push_face(&[0, 1, 2]);
+    mesh.push_face(&[0, 2, 3]);
+    mesh.normals = vec![[0., 0., 1.]; 6];
+    mesh.uvs = vec![[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]];
+    mesh.face_slots = vec![0, 1];
+    mesh.slots = vec![Some(red), Some(blue)];
+    model.meshes.push(mesh);
+    model
+}
+
+#[test]
+fn every_handler_has_a_spec_and_the_module_is_engine_free() {
+    for (name, _) in HANDLERS {
+        assert!(SpecRegistry::find_command(name).is_some(), "{name}");
+        assert!(handler(name).is_some());
+    }
+    assert!(handler("render.frame").is_none());
+    let forbidden = concat!("blender", "_sys");
+    for source in [
+        include_str!("mod.rs"),
+        include_str!("export.rs"),
+        include_str!("fbx.rs"),
+        include_str!("files.rs"),
+        include_str!("gltf.rs"),
+        include_str!("image.rs"),
+        include_str!("import.rs"),
+        include_str!("ktx2.rs"),
+        include_str!("library.rs"),
+        include_str!("model.rs"),
+        include_str!("obj.rs"),
+        include_str!("scene.rs"),
+        include_str!("stl.rs"),
+        include_str!("texture.rs"),
+        include_str!("tests.rs"),
+    ] {
+        assert!(!source.contains(forbidden));
+    }
+}
+
+#[test]
+fn export_glb_measures_the_factory_cube() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out/cube.glb");
+    let mut engine = factory();
+    let before = engine.exact_save().to_vec();
+    let report = run(&mut engine, "export.glb", json!({"path": text(&path)})).unwrap();
+    assert_eq!(report["triangles"], 12);
+    assert_eq!(report["objects"], 1);
+    assert_eq!(report["degenerate_tris"], 0);
+    assert_eq!(report["non_manifold_edges"], 0);
+    assert_eq!(report["bounds_yup"]["size"], json!([2.0, 2.0, 2.0]));
+    assert_eq!(report["bytes"], std::fs::metadata(&path).unwrap().len());
+    assert_eq!(
+        engine.exact_save(),
+        before,
+        "an export does not edit the scene"
+    );
+    // A destination that is not .glb, and a selection without triangles, write nothing.
+    let other = dir.path().join("cube.gltf");
+    let refused = run(&mut engine, "export.glb", json!({"path": text(&other)})).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ValidationError);
+    let empty = dir.path().join("camera.glb");
+    let params = json!({"path": text(&empty), "objects": ["Camera"]});
+    assert!(run(&mut engine, "export.glb", params).is_err());
+    assert!(!other.exists() && !empty.exists());
+    let missing = json!({"path": text(&empty), "objects": ["Nope"]});
+    let error = run(&mut engine, "export.glb", missing).unwrap_err();
+    assert_eq!(error.code, ErrorCode::NotFound);
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(leftovers, ["out"], "no staging file survives");
+}
+
+#[test]
+fn every_format_round_trips_the_cube() {
+    let dir = tempfile::tempdir().unwrap();
+    for extension in ["glb", "gltf", "obj", "stl", "fbx"] {
+        // An STL has no object names: its mesh is named after the file.
+        let path = dir.path().join(format!("Cube.{extension}"));
+        let mut engine = factory();
+        let exported = run(&mut engine, "asset.export", json!({"path": text(&path)})).unwrap();
+        assert_eq!(exported["format"], extension);
+        // A glTF scene carries its camera and light; the mesh formats do not.
+        let all = json!(["Light", "Cube", "Camera"]);
+        let written = if exported.get("gltf").is_some() {
+            all
+        } else {
+            json!(["Cube"])
+        };
+        assert_eq!(exported["objects"], written, "{extension}");
+        assert_eq!(exported["bytes"], std::fs::metadata(&path).unwrap().len());
+        if let Some(receipt) = exported.get("gltf") {
+            assert_eq!(receipt["triangles"], 12);
+            assert_eq!(receipt["unique_triangles"], 12);
+            let sidecar = dir.path().join("Cube.bin");
+            let extra = if extension == "gltf" {
+                std::fs::metadata(sidecar).unwrap().len()
+            } else {
+                0
+            };
+            assert_eq!(
+                receipt["total_bytes"].as_u64().unwrap(),
+                exported["bytes"].as_u64().unwrap() + extra
+            );
+        }
+        let mut target = NativeEngine::new().unwrap();
+        let imported = run(&mut target, "asset.import", json!({"path": text(&path)})).unwrap();
+        assert_eq!(
+            imported["datablocks"]["objects"],
+            json!(["Cube"]),
+            "{extension}"
+        );
+        let object = target.find(Kind::Object, "Cube").unwrap();
+        assert_eq!(target.selected_objects().unwrap(), [object]);
+        let geometry = target.mesh_geometry(object).unwrap();
+        let triangles: usize = geometry
+            .face_offsets
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]) as usize - 2)
+            .sum();
+        assert_eq!(triangles, 12, "{extension}");
+        let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in &geometry.positions {
+            for axis in 0..3 {
+                low[axis] = low[axis].min(p[axis]);
+                high[axis] = high[axis].max(p[axis]);
+            }
+        }
+        assert_eq!((low, high), ([-1.0; 3], [1.0; 3]), "{extension}");
+        // The copy exports to the same measurements.
+        let again = dir.path().join(format!("again-{extension}.glb"));
+        let report = run(&mut target, "export.glb", json!({"path": text(&again)})).unwrap();
+        assert_eq!(report["triangles"], 12, "{extension}");
+        assert_eq!(report["non_manifold_edges"], 0, "{extension}");
+    }
+}
+
+#[test]
+fn unsupported_requests_fail_closed_and_write_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = factory();
+    for (file, extra) in [
+        ("a.usd", json!({})),
+        ("a.usda", json!({})),
+        ("a.usdc", json!({})),
+        ("a.usdz", json!({})),
+        ("a.abc", json!({})),
+        ("a.glb", json!({"export_animations": true})),
+        ("a.fbx", json!({"frame_start": 1, "frame_end": 4})),
+        ("a.glb", json!({"gltf_compression": "draco"})),
+        ("a.gltf", json!({"gltf_compression": "meshopt"})),
+    ] {
+        let path = dir.path().join(file);
+        let mut params = extra;
+        params["path"] = json!(text(&path));
+        let error = run(&mut engine, "asset.export", params).unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::InvalidState,
+            "{file}: {}",
+            error.message
+        );
+        assert!(error.fix_hint.is_some(), "{file}");
+        assert!(!path.exists(), "{file}");
+    }
+    for (file, extra, needle) in [
+        ("a.txt", json!({}), "Cannot tell the export format"),
+        ("a.glb", json!({"format": "FBX"}), "path ends in .glb"),
+        ("a.stl", json!({"export_animations": true}), "no animation"),
+        (
+            "a.obj",
+            json!({"gltf_compression": "draco"}),
+            "needs a glTF file",
+        ),
+        (
+            "a.obj",
+            json!({"budget": {"triangles": 1}}),
+            "need a glTF export",
+        ),
+        (
+            "a.glb",
+            json!({"objects": ["Cube"], "selected_only": true}),
+            "not both",
+        ),
+        ("a.glb", json!({"budget": {"triangles": 11}}), "over budget"),
+    ] {
+        let path = dir.path().join(file);
+        let mut params = extra;
+        params["path"] = json!(text(&path));
+        let error = run(&mut engine, "asset.export", params).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError, "{file}");
+        assert!(error.message.contains(needle), "{}", error.message);
+        assert!(!path.exists(), "{file}");
+    }
+    for file in ["a.usd", "a.usdz", "a.abc"] {
+        let path = dir.path().join(file);
+        std::fs::write(&path, b"x").unwrap();
+        let before = engine.exact_save().to_vec();
+        let error = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState, "{file}");
+        assert_eq!(engine.exact_save(), before);
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn obj_keeps_polygons_normals_uvs_and_material_groups() {
+    let mut model = quad();
+    model.meshes[0].corners = vec![0, 1, 2, 3];
+    model.meshes[0].face_offsets = vec![0, 4];
+    model.meshes[0].normals.truncate(4);
+    model.meshes[0].uvs.truncate(4);
+    model.meshes[0].face_slots = vec![1];
+    let written = obj::write(&model, "quad.mtl");
+    let mtl = written.mtl.clone().unwrap();
+    let text = String::from_utf8(written.obj.clone()).unwrap();
+    assert!(
+        text.contains("usemtl Blue paint\nf 1/1/1 2/2/2 3/3/3 4/4/4\n"),
+        "{text}"
+    );
+    let read = obj::read(&written.obj, "x", &|name| {
+        (name == "quad.mtl").then(|| mtl.clone())
+    })
+    .unwrap();
+    let mesh = &read.meshes[0];
+    assert_eq!(mesh.name, "Quad");
+    assert_eq!(mesh.positions, model.meshes[0].positions);
+    assert_eq!(mesh.face_offsets, [0, 4]);
+    assert_eq!(mesh.uvs, model.meshes[0].uvs);
+    assert_eq!(mesh.normals, model.meshes[0].normals);
+    let slot = mesh.slots[mesh.slot_of(0) as usize].unwrap();
+    assert_eq!(read.materials[slot].name, "Blue paint");
+    assert_eq!(read.materials[slot].roughness, 0.25);
+    let red = read.materials.iter().find(|m| m.name == "Red").unwrap();
+    assert_eq!(red.base_color, [1., 0., 0., 1.]);
+    // Relative indices, a missing library, and faces without attributes.
+    let loose = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nmtllib gone.mtl\nf -3 -2 -1\nl 1 2\n";
+    let read = obj::read(loose, "Tri", &|_| None).unwrap();
+    assert_eq!(read.meshes[0].name, "Tri");
+    assert!(read.meshes[0].normals.is_empty() && read.meshes[0].uvs.is_empty());
+    assert_eq!(read.warnings.len(), 2);
+    assert!(obj::read(b"v 0 0 0\nf 1 2 3\n", "x", &|_| None).is_err());
+    assert!(obj::read(b"v 0 0 nan\n", "x", &|_| None).is_err());
+}
+
+#[test]
+fn stl_reads_binary_and_ascii_and_keeps_facet_normals() {
+    let model = quad();
+    let bytes = stl::write(&model).unwrap();
+    assert_eq!(bytes.len(), 84 + 2 * 50);
+    let read = stl::read(&bytes, "Quad").unwrap();
+    let mesh = &read.meshes[0];
+    assert_eq!(mesh.positions.len(), 4, "shared corners are welded");
+    assert_eq!(mesh.triangle_count(), 2);
+    for (face, corners) in mesh.faces().zip(mesh.normals.chunks(3)) {
+        let normal = mesh.face_normal(face);
+        for corner in corners {
+            assert!((glam::Vec3::from_array(*corner) - normal).length() < 1e-6);
+        }
+    }
+    let ascii = "solid one\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid one\n";
+    let read = stl::read(ascii.as_bytes(), "x").unwrap();
+    assert_eq!(read.meshes[0].name, "one");
+    assert_eq!(read.meshes[0].normals, [[0., 0., 1.]; 3]);
+    assert!(stl::read(b"solid empty\nendsolid\n", "x").is_err());
+    assert!(stl::read(&bytes[..120], "x").is_err());
+}
+
+#[test]
+fn fbx_keeps_polygons_normals_uvs_and_materials() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quad.fbx");
+    let model = quad();
+    let bytes = fbx::write(&model, &path).unwrap();
+    assert_eq!(bytes, std::fs::metadata(&path).unwrap().len());
+    let mut read = fbx::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(read.meshes.len(), 1);
+    let mesh = &mut read.meshes[0];
+    mesh.bake();
+    assert_eq!(mesh.name, "Quad");
+    assert_eq!(mesh.face_offsets, [0, 3, 6]);
+    for (a, b) in mesh.positions.iter().zip(&model.meshes[0].positions) {
+        assert!((glam::Vec3::from_array(*a) - glam::Vec3::from_array(*b)).length() < 1e-5);
+    }
+    for (a, b) in mesh.normals.iter().zip(&model.meshes[0].normals) {
+        assert!((glam::Vec3::from_array(*a) - glam::Vec3::from_array(*b)).length() < 1e-5);
+    }
+    assert_eq!(mesh.uvs, model.meshes[0].uvs);
+    let names: Vec<&str> = (0..2)
+        .map(|face| {
+            read.materials[mesh.slots[mesh.slot_of(face) as usize].unwrap()]
+                .name
+                .as_str()
+        })
+        .collect();
+    assert_eq!(names, ["Red", "Blue paint"]);
+    assert!(fbx::read(b"not an fbx file").is_err());
+}
+
+#[test]
+fn ktx2_levels_decode_and_basis_is_named() {
+    let rgba: Vec<u8> = (0..4 * 3 * 2).map(|i| (i * 9) as u8).collect();
+    for zstd in [false, true] {
+        let file = ktx2::encode_rgba8(3, 2, &rgba, zstd);
+        let header = ktx2::header(&file).unwrap();
+        assert_eq!((header.width, header.height, header.vk_format), (3, 2, 37));
+        let png = ktx2::to_png(&file).unwrap();
+        let decoded = ::image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (3, 2));
+        assert_eq!(decoded.into_raw(), rgba, "zstd {zstd}");
+    }
+    let mut basis = ktx2::encode_rgba8(3, 2, &rgba, false);
+    basis[12..16].copy_from_slice(&0u32.to_le_bytes());
+    assert!(
+        ktx2::to_png(&basis)
+            .unwrap_err()
+            .contains("Basis Universal")
+    );
+    basis[44..48].copy_from_slice(&1u32.to_le_bytes());
+    assert!(ktx2::to_png(&basis).unwrap_err().contains("BasisLZ"));
+    let mut short = ktx2::encode_rgba8(3, 2, &rgba, false);
+    short.truncate(110);
+    assert!(ktx2::to_png(&short).is_err());
+    assert!(ktx2::to_png(b"png").is_err());
+}
+
+/// A one-triangle .gltf whose material samples a KTX2 image with a PNG fallback.
+fn textured_gltf(ktx: &[u8]) -> Vec<u8> {
+    use base64::Engine;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut buffer = Vec::new();
+    for v in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
+        for c in v {
+            buffer.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let mut png = Vec::new();
+    ::image::RgbaImage::from_pixel(2, 2, ::image::Rgba([9, 8, 7, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut png),
+            ::image::ImageFormat::Png,
+        )
+        .unwrap();
+    json!({
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_texture_basisu"],
+        "extensionsRequired": ["KHR_texture_basisu"],
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "Tri", "translation": [0.0, 2.0, 0.0]}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+        "materials": [{"name": "Painted", "pbrMetallicRoughness": {
+            "baseColorFactor": [0.5, 0.25, 1.0, 1.0], "metallicFactor": 0.75,
+            "baseColorTexture": {"index": 0}}}],
+        "textures": [{"source": 1, "extensions": {"KHR_texture_basisu": {"source": 0}}}],
+        "images": [
+            {"name": "paint.ktx2", "uri": format!("data:image/ktx2;base64,{}", encode(ktx))},
+            {"name": "paint.png", "uri": format!("data:image/png;base64,{}", encode(&png))}
+        ],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+            "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]}],
+        "bufferViews": [{"buffer": 0, "byteLength": 36}],
+        "buffers": [{"byteLength": 36,
+            "uri": format!("data:application/octet-stream;base64,{}", encode(&buffer))}]
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn gltf_import_decodes_ktx2_and_falls_back_from_basis() {
+    let dir = tempfile::tempdir().unwrap();
+    let rgba = [
+        255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 1, 2, 3, 255,
+    ];
+    let ktx = ktx2::encode_rgba8(2, 2, &rgba, true);
+    let read = gltf::read(&textured_gltf(&ktx), &|_| Err("no files".into())).unwrap();
+    assert_eq!(read.textures.len(), 2);
+    assert_eq!(
+        read.materials[0].texture,
+        Some(0),
+        "the KTX2 source is preferred"
+    );
+    let decoded = ::image::load_from_memory(&read.textures[0].bytes).unwrap();
+    assert_eq!(decoded.into_rgba8().into_raw(), rgba);
+    // glTF +Y two units up becomes Blender +Z.
+    let mut mesh = read.meshes[0].clone();
+    mesh.bake();
+    assert_eq!(mesh.positions[0], [0., 0., 2.]);
+    assert_eq!(mesh.positions[2], [0., 0., 3.]);
+
+    let mut basis = ktx;
+    basis[12..16].copy_from_slice(&0u32.to_le_bytes());
+    let path = dir.path().join("basis.gltf");
+    std::fs::write(&path, textured_gltf(&basis)).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let result = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    let warnings = result["warnings"].to_string();
+    assert!(warnings.contains("Basis Universal"), "{warnings}");
+    assert_eq!(result["datablocks"]["images"], json!(["paint.png"]));
+    assert_eq!(result["datablocks"]["materials"], json!(["Painted"]));
+    let object = engine.find(Kind::Object, "Tri").unwrap();
+    assert_eq!(
+        engine.get_json(object, "location").unwrap(),
+        json!([0.0, 0.0, 2.0])
+    );
+    let image = engine.find(Kind::Image, "paint.png").unwrap();
+    assert!(engine.image_packed_bytes(image).unwrap().is_some());
+
+    // Compressed geometry and out-of-range data are refused before anything is built.
+    let mut draco: Value = serde_json::from_slice(&textured_gltf(&basis)).unwrap();
+    draco["extensionsRequired"] = json!(["KHR_draco_mesh_compression"]);
+    let error = gltf::read(draco.to_string().as_bytes(), &|_| Err(String::new())).unwrap_err();
+    assert!(error.contains("KHR_draco_mesh_compression"), "{error}");
+    let mut short: Value = serde_json::from_slice(&textured_gltf(&basis)).unwrap();
+    short["accessors"][0]["count"] = json!(4);
+    assert!(gltf::read(short.to_string().as_bytes(), &|_| Err(String::new())).is_err());
+    // An accessor of the wrong type or of an absurd size is an error, not a panic.
+    let mut typed: Value = serde_json::from_slice(&textured_gltf(&basis)).unwrap();
+    typed["meshes"][0]["primitives"][0]["indices"] = json!(0);
+    let error = gltf::read(typed.to_string().as_bytes(), &|_| Err(String::new())).unwrap_err();
+    assert!(error.contains("indices"), "{error}");
+    let mut huge: Value = serde_json::from_slice(&textured_gltf(&basis)).unwrap();
+    huge["accessors"][0] = json!({"componentType": 5126, "count": 1u64 << 30, "type": "VEC3"});
+    assert!(gltf::read(huge.to_string().as_bytes(), &|_| Err(String::new())).is_err());
+    let before = engine.exact_save().to_vec();
+    std::fs::write(&path, short.to_string()).unwrap();
+    assert!(run(&mut engine, "asset.import", json!({"path": text(&path)})).is_err());
+    assert_eq!(engine.exact_save(), before);
+}
+
+#[test]
+fn import_builds_materials_slots_and_shading() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quad.obj");
+    let written = obj::write(&quad(), "quad.mtl");
+    std::fs::write(&path, written.obj).unwrap();
+    std::fs::write(dir.path().join("quad.mtl"), written.mtl.unwrap()).unwrap();
+    let mut engine = factory();
+    let result = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert_eq!(result["loaded_count"], 4);
+    assert_eq!(
+        result["datablocks"]["materials"],
+        json!(["Red", "Blue paint"])
+    );
+    let object = engine.find(Kind::Object, "Quad").unwrap();
+    let slots = engine.material_slots(object).unwrap();
+    let names: Vec<String> = slots
+        .iter()
+        .map(|slot| engine.value(slot.unwrap()).unwrap().id_name().to_owned())
+        .collect();
+    assert_eq!(names, ["Red", "Blue paint"]);
+    let geometry = engine.mesh_geometry(object).unwrap();
+    assert_eq!(geometry.material_indices, [0, 1]);
+    assert_eq!(geometry.uvs.len(), 6);
+    // The second triangle is tilted but carries +Z normals: smooth, not flat.
+    assert_eq!(geometry.sharp_face, [true, false]);
+    // A second import does not reuse names, and the export keeps both groups.
+    let again = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert_eq!(again["datablocks"]["objects"], json!(["Quad.001"]));
+    let out = dir.path().join("out.obj");
+    let params = json!({"path": text(&out), "objects": ["Quad"]});
+    let exported = run(&mut engine, "asset.export", params).unwrap();
+    assert_eq!(exported["objects"], json!(["Quad"]));
+    let read = obj::read(&std::fs::read(&out).unwrap(), "x", &|name| {
+        std::fs::read(dir.path().join(name)).ok()
+    })
+    .unwrap();
+    assert_eq!(read.meshes.len(), 1);
+    assert_eq!(read.meshes[0].triangle_count(), 2);
+    assert_eq!(read.meshes[0].uvs.len(), 6);
+    let red = read.materials.iter().find(|m| m.name == "Red").unwrap();
+    assert_eq!(red.base_color, [1., 0., 0., 1.]);
+    let used: Vec<&str> = (0..2)
+        .map(|face| {
+            let mesh = &read.meshes[0];
+            read.materials[mesh.slots[mesh.slot_of(face) as usize].unwrap()]
+                .name
+                .as_str()
+        })
+        .collect();
+    assert_eq!(used, ["Red", "Blue paint"]);
+}
+
+fn library_file(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("library.blend");
+    let mut engine = factory();
+    let material = engine.create(Kind::Material, "Paint").unwrap();
+    let cube = engine.find(Kind::Object, "Cube").unwrap();
+    engine.append_material(cube, material).unwrap();
+    engine.file_save_exact(&path).unwrap();
+    path
+}
+
+#[test]
+fn library_lists_loads_and_tags_catalogs() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = library_file(dir.path());
+    let mut engine = NativeEngine::new().unwrap();
+    let listed = run(
+        &mut engine,
+        "asset.library",
+        json!({"path": text(&library)}),
+    )
+    .unwrap();
+    assert_eq!(
+        listed["datablocks"]["objects"],
+        json!(["Camera", "Light", "Cube"])
+    );
+    assert_eq!(listed["asset_count"], 0);
+    assert_eq!(listed["catalogs"], json!([]));
+
+    let params = json!({"path": text(&library), "datablocks": {"objects": ["Cube"]}});
+    let appended = run(&mut engine, "asset.load", params.clone()).unwrap();
+    assert_eq!(appended["loaded_count"], 1);
+    assert_eq!(appended["link"], false);
+    assert_eq!(
+        appended["not_in_scene"],
+        json!([{"type": "objects", "name": "Cube"}])
+    );
+    let cube = engine.find(Kind::Object, "Cube").unwrap();
+    let slots = engine.material_slots(cube).unwrap();
+    let paint = engine.value(slots[0].unwrap()).unwrap();
+    assert_eq!(paint.id_name(), "Paint", "the dependency came along");
+    assert_eq!(engine.mesh_geometry(cube).unwrap().positions.len(), 8);
+
+    let mut linked = NativeEngine::new().unwrap();
+    let mut with = params.clone();
+    with["link"] = json!(true);
+    let result = run(&mut linked, "asset.load", with.clone()).unwrap();
+    assert_eq!(result["libraries"], json!([text(&library)]));
+    let cube = linked.find(Kind::Object, "Cube").unwrap();
+    assert!(
+        linked.set_vec(cube, "location", &[1., 2., 3.]).is_err(),
+        "linked data is read-only"
+    );
+    with["override"] = json!(true);
+    let mut overridden = NativeEngine::new().unwrap();
+    let result = run(&mut overridden, "asset.load", with).unwrap();
+    assert_eq!(result["override"], true);
+    assert!(
+        result.get("not_in_scene").is_none(),
+        "an override is put in the scene"
+    );
+    let local = overridden.find(Kind::Object, "Cube").unwrap();
+    overridden
+        .set_vec(local, "location", &[1., 2., 3.])
+        .unwrap();
+
+    // Refusals leave the document alone.
+    let before = engine.exact_save().to_vec();
+    for (params, code) in [
+        (
+            json!({"path": text(&library), "datablocks": {"objects": ["Nope"]}}),
+            ErrorCode::NotFound,
+        ),
+        (
+            json!({"path": text(&library), "datablocks": {"objects": ["Cube"]}, "override": true}),
+            ErrorCode::ValidationError,
+        ),
+        (json!({"path": text(&library)}), ErrorCode::ValidationError),
+        (
+            json!({"path": text(&dir.path().join("gone.blend")), "datablocks": {"objects": ["Cube"]}}),
+            ErrorCode::NotFound,
+        ),
+        (
+            json!({"path": text(&library), "datablocks": {"objects": ["Cube"]}, "assets_only": true}),
+            ErrorCode::NotFound,
+        ),
+    ] {
+        assert_eq!(
+            run(&mut engine, "asset.load", params).unwrap_err().code,
+            code
+        );
+    }
+    assert_eq!(engine.exact_save(), before);
+
+    // Catalogs: one UUID per path, earlier lines kept byte for byte.
+    let none = run(
+        &mut engine,
+        "asset.catalog",
+        json!({"path": text(&library)}),
+    )
+    .unwrap();
+    assert_eq!(
+        (none["exists"].clone(), none["catalogs"].clone()),
+        (json!(false), json!([]))
+    );
+    let create = json!({"path": text(&library), "create": ["props/crates", "/props/crates/"]});
+    let made = run(&mut engine, "asset.catalog", create.clone()).unwrap();
+    assert_eq!(made["created"], json!(["props/crates"]));
+    let file = dir.path().join(library::CATALOG_FILE);
+    let first = std::fs::read_to_string(&file).unwrap();
+    assert!(first.contains("VERSION 1"));
+    let again = run(&mut engine, "asset.catalog", create).unwrap();
+    assert_eq!(again["created"], json!([]));
+    assert_eq!(again["catalogs"], made["catalogs"]);
+    let more = json!({"path": text(dir.path()), "create": ["sets"]});
+    run(&mut engine, "asset.catalog", more).unwrap();
+    let second = std::fs::read_to_string(&file).unwrap();
+    assert!(second.starts_with(&first) && second.len() > first.len());
+    let bad = json!({"path": text(&library), "create": ["a:b"]});
+    assert!(run(&mut engine, "asset.catalog", bad).is_err());
+
+    // Tagging marks the data-block as an asset of that catalog.
+    let catalogs = ba_blend::linker::catalogs(&library).unwrap();
+    let crates = catalogs.iter().find(|c| c.path == "props/crates").unwrap();
+    let bytes = std::fs::read(&library).unwrap();
+    let tagged = library::tag_asset(&bytes, "objects", "Cube", crates).unwrap();
+    assert!(library::tag_asset(&bytes, "objects", "Nope", crates).is_err());
+    std::fs::write(&library, &tagged).unwrap();
+    let assets = json!({"path": text(&library), "assets_only": true});
+    let listed = run(&mut engine, "asset.library", assets).unwrap();
+    assert_eq!(listed["datablocks"], json!({"objects": ["Cube"]}));
+    assert_eq!(listed["assets"][0]["catalog_id"], json!(crates.id));
+    assert_eq!(listed["assets"][0]["catalog"], "props/crates");
+    assert_eq!(listed["catalogs"].as_array().unwrap().len(), 2);
+    // Retagging moves the asset; the record is reused.
+    let sets = catalogs.iter().find(|c| c.path == "sets").unwrap();
+    let moved = library::tag_asset(&tagged, "objects", "Cube", sets).unwrap();
+    assert_eq!(moved.len(), tagged.len());
+    std::fs::write(&library, &moved).unwrap();
+    let mut fresh = NativeEngine::new().unwrap();
+    let only =
+        json!({"path": text(&library), "datablocks": {"objects": ["Cube"]}, "assets_only": true});
+    let loaded = run(&mut fresh, "asset.load", only).unwrap();
+    assert_eq!(loaded["datablocks"]["objects"], json!(["Cube"]));
+    let listing = ba_blend::Blend::parse(fresh.exact_save()).unwrap();
+    let entry = ba_blend::linker::inspect(&listing, true);
+    assert_eq!(entry.len(), 1);
+    assert_eq!(
+        (entry[0].catalog_id.as_str(), entry[0].catalog.as_str()),
+        (sets.id.as_str(), "sets")
+    );
+}
+
+fn gradient(width: u32, height: u32) -> ImagePixels {
+    let mut rgba = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let u = x as f32 / (width - 1) as f32;
+            rgba.extend([u, y as f32 / (height - 1) as f32, 0.25, 1.0]);
+        }
+    }
+    ImagePixels::new(width, height, rgba).unwrap()
+}
+
+#[test]
+fn image_save_writes_raw_png_and_exr_depths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let pixels = gradient(5, 3);
+    let source = image::encode_png(&pixels, 16).unwrap();
+    engine.create_packed_image("Map", "", &source).unwrap();
+    for (file, depth, format) in [
+        ("a8.png", Some(8), "PNG"),
+        ("a16.png", Some(16), "PNG"),
+        ("h.exr", Some(16), "OPEN_EXR"),
+        ("f.exr", Some(32), "OPEN_EXR"),
+        ("d.png", None, "PNG"),
+        ("d.exr", None, "OPEN_EXR"),
+    ] {
+        let path = dir.path().join(file);
+        let mut params = json!({"image": "Map", "path": text(&path), "raw": true});
+        if let Some(depth) = depth {
+            params["bit_depth"] = json!(depth);
+        }
+        let saved = run(&mut engine, "image.save", params).unwrap();
+        assert_eq!(saved["format"], format);
+        assert_eq!(saved["bytes"], std::fs::metadata(&path).unwrap().len());
+        let decoded = ::image::load_from_memory(&std::fs::read(&path).unwrap()).unwrap();
+        let sixteen = matches!(decoded, ::image::DynamicImage::ImageRgba16(_));
+        assert_eq!(sixteen, depth == Some(16) && format == "PNG", "{file}");
+        let read =
+            ba_core::dom::media::decode_image_pixels(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((read.width, read.height), (5, 3));
+        let tolerance = match (format, depth) {
+            ("PNG", Some(16)) => 1e-6,
+            ("PNG", _) => 0.5 / 255.0 + 1e-6,
+            (_, Some(16)) => 1e-3,
+            _ => 1e-6,
+        };
+        let stored = engine
+            .image_pixels(engine.find(Kind::Image, "Map").unwrap())
+            .unwrap();
+        for (a, b) in read.rgba.iter().zip(&stored.rgba) {
+            assert!((a - b).abs() <= tolerance, "{file}: {a} vs {b}");
+        }
+    }
+    // Colour-managed: an sRGB image saved to PNG is itself; to EXR it is linear.
+    let managed = dir.path().join("m.png");
+    run(
+        &mut engine,
+        "image.save",
+        json!({"image": "Map", "path": text(&managed)}),
+    )
+    .unwrap();
+    let linear = dir.path().join("m.exr");
+    run(
+        &mut engine,
+        "image.save",
+        json!({"image": "Map", "path": text(&linear)}),
+    )
+    .unwrap();
+    let read = ba_core::dom::media::decode_image_pixels(&std::fs::read(&linear).unwrap()).unwrap();
+    assert!(
+        read.rgba[2] < 0.06,
+        "0.25 sRGB is about 0.05 linear: {}",
+        read.rgba[2]
+    );
+    for (params, code) in [
+        (
+            json!({"image": "Map", "path": text(&dir.path().join("x.png")), "bit_depth": 16}),
+            ErrorCode::ValidationError,
+        ),
+        (
+            json!({"image": "Map", "path": text(&dir.path().join("x.png")), "raw": true, "bit_depth": 32}),
+            ErrorCode::ValidationError,
+        ),
+        (
+            json!({"image": "Map", "path": text(&dir.path().join("x.exr")), "raw": true, "bit_depth": 8}),
+            ErrorCode::ValidationError,
+        ),
+        (
+            json!({"image": "Map", "path": text(&dir.path().join("x.tga"))}),
+            ErrorCode::ValidationError,
+        ),
+        (
+            json!({"image": "Map", "path": text(&dir.path().join("x.tif"))}),
+            ErrorCode::InvalidState,
+        ),
+        (
+            json!({"image": "Nope", "path": text(&dir.path().join("x.png"))}),
+            ErrorCode::NotFound,
+        ),
+        (
+            json!({"image": "Map", "path": text(dir.path())}),
+            ErrorCode::ValidationError,
+        ),
+    ] {
+        assert_eq!(
+            run(&mut engine, "image.save", params).unwrap_err().code,
+            code
+        );
+    }
+    assert!(!dir.path().join("x.png").exists());
+}
+
+#[test]
+fn image_stats_and_diff_measure_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let write = |name: &str, value: u8| {
+        let path = dir.path().join(name);
+        let mut image = ::image::RgbImage::from_pixel(8, 4, ::image::Rgb([value, value, value]));
+        image.put_pixel(7, 3, ::image::Rgb([255, 255, 255]));
+        image.save(&path).unwrap();
+        path
+    };
+    let (a, b, c) = (
+        write("f_0001.png", 10),
+        write("f_0002.png", 10),
+        write("f_0003.png", 40),
+    );
+    let stats = run(
+        &mut engine,
+        "image.stats",
+        json!({"path": text(&a), "luma_above": 200, "mask": "r>200"}),
+    )
+    .unwrap();
+    assert_eq!(
+        (stats["width"].clone(), stats["height"].clone()),
+        (json!(8), json!(4))
+    );
+    assert_eq!(stats["space"], "srgb8");
+    assert_eq!(stats["luma_above"]["pixels"], 1, "{stats}");
+    let crop = run(
+        &mut engine,
+        "image.stats",
+        json!({"path": text(&a), "box": [0, 0, 3, 3], "luma_above": 200}),
+    )
+    .unwrap();
+    assert_eq!(crop["luma_above"]["pixels"], 0);
+    let batch = run(
+        &mut engine,
+        "image.stats",
+        json!({"paths": [text(&dir.path().join("f_*.png"))]}),
+    )
+    .unwrap();
+    assert_eq!(batch["results"].as_array().unwrap().len(), 3);
+    let same = run(
+        &mut engine,
+        "image.diff",
+        json!({"a": text(&a), "b": text(&b)}),
+    )
+    .unwrap();
+    assert_eq!(same["identical"], true);
+    let changed = run(
+        &mut engine,
+        "image.diff",
+        json!({"a": text(&a), "b": text(&c), "threshold": 1}),
+    )
+    .unwrap();
+    assert_eq!(changed["changed_pixels"], 31.0);
+    let series = run(
+        &mut engine,
+        "image.diff",
+        json!({"sequence": text(&dir.path().join("f_*.png"))}),
+    )
+    .unwrap();
+    let rows = series["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0]["identical"].clone(), rows[1]["identical"].clone()),
+        (json!(true), json!(false))
+    );
+    assert!(run(&mut engine, "image.diff", json!({"sequence": text(&a)})).is_err());
+    assert!(
+        run(
+            &mut engine,
+            "image.stats",
+            json!({"path": text(&dir.path().join("gone.png"))})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn texture_commands_write_whole_packs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let photo = dir.path().join("photo.png");
+    ::image::RgbaImage::from_fn(96, 64, |x, y| {
+        ::image::Rgba([(x * 2) as u8, (y * 3) as u8, ((x ^ y) * 4) as u8, 255])
+    })
+    .save(&photo)
+    .unwrap();
+    let out = dir.path().join("tile");
+    let params = json!({"image": text(&photo), "box": [8, 8, 71, 55], "size": [48, 32],
+        "tileable": true, "pbr": true, "out": text(&out), "meters_per_px": 0.01});
+    let extracted = run(&mut engine, "texture.extract", params).unwrap();
+    assert_eq!(extracted["size"], json!([48, 32]));
+    assert_eq!(extracted["source_size"], json!([96, 64]));
+    assert_eq!(extracted["exif_orientation"], 1);
+    assert_eq!(
+        extracted["maps"],
+        json!([
+            "albedo.png",
+            "normal.png",
+            "height.png",
+            "roughness.png",
+            "cavity.png"
+        ])
+    );
+    for file in extracted["files"].as_array().unwrap() {
+        let size = ::image::image_dimensions(file.as_str().unwrap()).unwrap();
+        assert_eq!(size, (48, 32));
+    }
+    assert!(extracted["tile_size_m"][0].as_f64().unwrap() > 0.0);
+    let flat = dir.path().join("flat");
+    let delit = run(
+        &mut engine,
+        "texture.delight",
+        json!({"image": text(&photo), "out": text(&flat)}),
+    )
+    .unwrap();
+    assert_eq!(delit["maps"], json!(["albedo.png"]));
+    assert_eq!(delit["size"], json!([96, 64]));
+    // A refused request writes no map at all.
+    let none = dir.path().join("none");
+    for params in [
+        json!({"image": text(&photo), "out": text(&none)}),
+        json!({"image": text(&photo), "out": text(&none), "box": [0, 0, 9, 9], "quad": [0, 0, 9, 0, 9, 9, 0, 9]}),
+        json!({"image": text(&photo), "out": text(&none), "box": [0, 0, 9, 9], "period": 4}),
+        json!({"image": text(&dir.path().join("gone.png")), "out": text(&none), "box": [0, 0, 9, 9]}),
+    ] {
+        let error = run(&mut engine, "texture.extract", params).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+    }
+    assert!(!none.exists());
+
+    // Project one orthographic view onto a unit quad.
+    let mesh = dir.path().join("quad.obj");
+    std::fs::write(&mesh, "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n").unwrap();
+    let views = dir.path().join("views.json");
+    std::fs::write(
+        &views,
+        json!([{"image": "photo.png", "eye": [0, 0, 4], "target": [0, 0, 0], "up": [0, 1, 0], "ortho_width": 3}]).to_string(),
+    )
+    .unwrap();
+    let baked = dir.path().join("bake");
+    let params =
+        json!({"mesh": text(&mesh), "views": text(&views), "out": text(&baked), "size": 512});
+    let projected = run(&mut engine, "texture.project", params).unwrap();
+    assert_eq!(projected["maps"], json!(["albedo.png", "coverage.png"]));
+    assert!(
+        projected["coverage_pct"].as_f64().unwrap() > 90.0,
+        "{projected}"
+    );
+}
+
+#[test]
+fn publication_replaces_every_file_or_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = DirectFiles;
+    let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+    std::fs::write(&a, "old a").unwrap();
+    files
+        .publish(vec![
+            Output::bytes(&a, b"new a".to_vec()),
+            Output::bytes(&b, b"new b".to_vec()),
+        ])
+        .unwrap();
+    assert_eq!(std::fs::read(&a).unwrap(), b"new a");
+    // The second destination is a directory: the first is put back.
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("keep"), "x").unwrap();
+    let nested = dir.path().join("made/deep/c.txt");
+    let error = files.publish(vec![
+        Output::bytes(&a, b"newer a".to_vec()),
+        Output::bytes(&nested, b"c".to_vec()),
+        Output::bytes(&blocked, b"never".to_vec()),
+    ]);
+    assert!(error.is_err());
+    assert_eq!(std::fs::read(&a).unwrap(), b"new a");
+    assert!(
+        !dir.path().join("made").exists(),
+        "created directories are removed"
+    );
+    let mut names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a.txt", "b.txt", "blocked"]);
+    assert!(files.destination(&blocked).is_err());
+    assert!(files.source(Path::new("")).is_err());
+}
+
+#[test]
+fn materials_survive_a_scene_round_trip() {
+    let mut model = quad();
+    model.materials[0].emissive = [2.0, 1.0, 0.0];
+    model.materials.push(Material::named("Unused"));
+    // A name no ID can carry is shortened, not refused.
+    model.materials.push(Material::named("long ".repeat(40)));
+    model.materials.push(Material::named(""));
+    let mut engine = NativeEngine::new().unwrap();
+    let options = scene::BuildOptions {
+        merge_vertices: false,
+        merge_material_slots: true,
+    };
+    scene::build(&mut engine, &model, &options).unwrap();
+    let selection = scene::Selection {
+        objects: vec!["Quad".into()],
+        selected_only: false,
+        apply_modifiers: true,
+    };
+    let (read, names) = scene::collect(&engine, &selection).unwrap();
+    assert_eq!(names, ["Quad"]);
+    assert_eq!(read.materials.len(), 2, "only the materials the mesh uses");
+    assert_eq!(read.materials[0].base_color, [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(read.materials[0].emissive, [2.0, 1.0, 0.0]);
+    assert_eq!(read.materials[1].roughness, 0.25);
+    let mesh = &read.meshes[0];
+    assert_eq!(mesh.positions, model.meshes[0].positions);
+    assert_eq!(mesh.uvs, model.meshes[0].uvs);
+    assert_eq!(mesh.face_slots, [0, 1]);
+}
