@@ -16,12 +16,24 @@ fn every_command_the_guide_names_exists() {
     let text = guide();
     let mut missing = Vec::new();
     let words = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'));
+    // File extensions that share a stem with a command group (e.g. `scene.blend`)
+    // and JS-only helpers on `ba.*` that are not CLI/RPC commands.
+    const FILE_EXTS: &[&str] = &[
+        "blend", "glb", "gltf", "png", "exr", "mp4", "wav", "js", "json", "jsonl",
+    ];
+    const JS_HELPERS: &[&str] = &["ba.camera.frame"];
     for word in words {
         let word = word.trim_matches('.');
+        if JS_HELPERS.contains(&word) {
+            continue;
+        }
         let name = word.strip_prefix("ba.").unwrap_or(word);
-        let Some((group, _)) = name.split_once('.') else {
+        let Some((group, suffix)) = name.split_once('.') else {
             continue;
         };
+        if FILE_EXTS.contains(&suffix) {
+            continue;
+        }
         if groups.contains(&group) && registry.get(name).is_none() {
             missing.push(name.to_string());
         }
