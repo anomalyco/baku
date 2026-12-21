@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# sign-macos.sh <build dir> <out dir>: signs the macOS archive tools/release-build.sh built (its
+# sign-macos.sh <build dir> <out dir>: signs the macOS CLI and SDK archives (their
 # code signed ad hoc by the linker) with the Developer ID, hardened runtime and a secure
-# timestamp, notarizes it, and writes the same archive, signed, into <out dir> (Darkline's and
+# timestamp, notarizes both together and writes the signed archives into <out dir> (Darkline's and
 # Hex's sign-macos.sh, for a prefix of executables and libraries instead of an app):
 #
 #   baku-<version>-darwin-arm64.tar.xz   bin/ba (anomaly.baku.cli), bin/ba-daemon
@@ -10,6 +10,8 @@
 #                                        every Mach-O library under lib/; notarized, not stapled (bare
 #                                        Mach-O files cannot hold a ticket; Gatekeeper finds the
 #                                        ticket online, and curl downloads carry no quarantine)
+#
+#   baku-lib-<version>-darwin-arm64.tar.xz   lib/libba_ffi.dylib (anomaly.baku.ffi)
 #
 # Everything here is data: nothing from the build is ever run.
 #
@@ -63,7 +65,37 @@ while IFS= read -r file; do
   codesign --verify --strict "$root/$file" || die "$file does not verify."
 done < "$work/macho"
 
-/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$root" "$work/notarize.zip"
+# Unpack separately. Only the thin SDK dylib can be signed; all other files must be text.
+sdk_archive=$(lib_archive darwin-arm64)
+sdk_prefix=${sdk_archive%.tar.xz}
+sdk="$work/sdk/$sdk_prefix"
+mkdir "$work/sdk" "$work/notarize"
+tar -xJf "$build/$sdk_archive" -C "$work/sdk"
+[ "$(ls -A "$work/sdk")" = "$sdk_prefix" ] && [ -d "$sdk" ] && [ ! -L "$sdk" ] || die "Invalid SDK prefix."
+# Exactly seven regular files, with no links, devices or extra payload.
+(cd "$sdk" && find . ! -type d -print0) > "$work/sdk-files"
+count=0
+while IFS= read -r -d '' file; do
+  path="$sdk/$file"
+  [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -f %l "$path")" = 1 ] || die "Invalid SDK file: $file"
+  case "$file" in
+    ./lib/libba_ffi.dylib) ;;
+    ./LICENSE | ./include/baku.h | ./lib/pkgconfig/baku.pc | \
+    ./bindings/blood/baku.blood | ./bindings/blood/package.blood | ./bindings/blood/smoke.blood)
+      [[ "$(file -b "$path")" == *text* ]] || die "Unexpected code in $sdk_archive: $file" ;;
+    *) die "Unexpected file in $sdk_archive: $file" ;;
+  esac
+  count=$((count + 1))
+done < "$work/sdk-files"
+[ "$count" = 7 ] || die "Incomplete SDK."
+dylib="$sdk/lib/libba_ffi.dylib"
+[[ "$(file -b "$dylib")" = "Mach-O 64-bit dynamically linked shared library arm64"* ]] &&
+  [ "$(lipo -archs "$dylib")" = arm64 ] || die "Expected a thin arm64 SDK dylib."
+sign --identifier "$ID.ffi" "$dylib"
+codesign --verify --strict "$dylib"
+
+mv "$root" "$sdk" "$work/notarize/"
+/usr/bin/ditto -c -k --sequesterRsrc "$work/notarize" "$work/notarize.zip"
 result="$work/notary.json"
 xcrun notarytool submit "$work/notarize.zip" --key "$RELEASE_NOTARY_KEY" --key-id "$RELEASE_NOTARY_KEY_ID" \
   --issuer "$RELEASE_NOTARY_ISSUER" --wait --timeout 45m --output-format json > "$result" || true
@@ -72,9 +104,11 @@ if [ "$(jq -r '.status // empty' "$result")" != Accepted ]; then
   id=$(jq -r '.id // empty' "$result")
   [ -z "$id" ] || xcrun notarytool log "$id" --key "$RELEASE_NOTARY_KEY" --key-id "$RELEASE_NOTARY_KEY_ID" \
     --issuer "$RELEASE_NOTARY_ISSUER" >&2 || true
-  die "Notarization of $archive was not accepted."
+  die "Notarization of $archive and $sdk_archive was not accepted."
 fi
-echo "Notarized $archive ($(jq -r .id "$result"))."
+echo "Notarized $archive and $sdk_archive ($(jq -r .id "$result"))."
 
-COPYFILE_DISABLE=1 tar -C "$work" --uid 0 --gid 0 --options xz:compression-level=9,xz:threads=0 -cJf "$out/$archive" "$prefix"
+for name in "$prefix" "$sdk_prefix"; do
+  COPYFILE_DISABLE=1 tar -C "$work/notarize" --uid 0 --gid 0 --options xz:compression-level=9,xz:threads=0 -cJf "$out/$name.tar.xz" "$name"
+done
 ls -l "$out"

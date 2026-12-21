@@ -11,7 +11,9 @@
 in=$(posix "$1")
 dist=$(posix "$2")
 files=()
-for platform in $PLATFORMS; do files+=("$(archive "$platform")"); done
+for platform in $PLATFORMS; do
+  files+=("$(archive "$platform")" "$(lib_archive "$platform")")
+done
 mkdir -p "$dist"
 for file in "$in"/*/*; do
   name=$(basename "$file")

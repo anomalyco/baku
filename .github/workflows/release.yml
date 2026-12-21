@@ -190,6 +190,7 @@ jobs:
         run: |
           source /opt/rh/gcc-toolset-14/enable
           tools/release-build.sh /opt/dist
+          tools/release-build-lib.sh /opt/dist
       - id: upload
         uses: ./.github/release/upload
         with:
@@ -231,7 +232,9 @@ jobs:
       - *upload-lib
       - *rust
       - name: Build and pack
-        run: tools/release-build.sh "$RUNNER_TEMP/dist"
+        run: |
+          tools/release-build.sh "$RUNNER_TEMP/dist"
+          tools/release-build-lib.sh "$RUNNER_TEMP/dist"
       - id: upload
         uses: ./.github/release/upload
         with:
@@ -240,7 +243,7 @@ jobs:
 
   # x64 MSVC (VS 2022) with Ninja, as tools/build-blender.ps1 and tools/release-build.ps1 build it
   # (tools/windows.md). The stage goes to sign-windows unsigned,
-  # and pack-windows zips it once ba.exe, ba-daemon.exe, baku.dll and ba_media.dll are signed.
+  # and pack-windows zips it once ba.exe, ba-daemon.exe, baku.dll, ba_media.dll and ba_ffi.dll are signed.
   build-windows-x64:
     name: Build Windows x64
     needs: plan
@@ -290,6 +293,8 @@ jobs:
         run: |
           .\tools\release-build.ps1 C:\out -StageOnly
           if ($LASTEXITCODE) { throw "release-build.ps1 failed ($LASTEXITCODE)" }
+          .\tools\release-build-lib.ps1 C:\out -StageOnly
+          if ($LASTEXITCODE) { throw "release-build-lib.ps1 failed ($LASTEXITCODE)" }
       - id: upload
         uses: ./.github/release/upload
         with:
@@ -297,7 +302,7 @@ jobs:
           path: C:\out\stage
   # ---- Sign: release environment; only .github/release/ is checked out --------
 
-  # Signs every Mach-O file with the Developer ID (hardened runtime) and notarizes the archive.
+  # Signs every Mach-O file with the Developer ID (hardened runtime) and notarizes both archives.
   # Without the Apple values, dev and check go on without macOS; stable fails.
   sign-macos:
     name: Sign macOS
@@ -440,7 +445,7 @@ jobs:
         with:
           pattern: build-windows-x64-stage
           digests: build-windows-x64-stage=${{ needs.build-windows-x64.outputs.digest }}
-      # Only the four files Baku builds; Blender's and the vendors' DLLs keep their own signatures.
+      # Only the five files Baku builds; Blender's and the vendors' DLLs keep their own signatures.
       - name: Gather the files to sign
         if: steps.credentials.outputs.available == 'true'
         run: |
@@ -449,6 +454,7 @@ jobs:
           mkdir -p "$temp/work"
           cp "$bin/ba.exe" "$bin/ba-daemon.exe" "$bin/baku.dll" "$temp/work/"
           cp "$bin/../lib/edit/ba_media.dll" "$temp/work/"
+          cp "$temp/in/build-windows-x64-stage/baku-lib-$RELEASE_VERSION-windows-x64/bin/ba_ffi.dll" "$temp/work/"
       - name: Sign in to Azure
         if: steps.credentials.outputs.available == 'true'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
@@ -519,10 +525,12 @@ jobs:
           prefix="baku-$RELEASE_VERSION-darwin-arm64"
           check=$(mktemp -d)
           tar -xJf "$RUNNER_TEMP/in/sign-darwin-arm64/$prefix.tar.xz" -C "$check"
-          for exe in ba ba-daemon; do
-            codesign --verify --strict --verbose=2 "$check/$prefix/bin/$exe"
-            spctl --assess --type open --context context:primary-signature --verbose=2 "$check/$prefix/bin/$exe"
-            codesign -dv --verbose=2 "$check/$prefix/bin/$exe" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer|Runtime)' | tee -a "$GITHUB_STEP_SUMMARY"
+          sdk="baku-lib-$RELEASE_VERSION-darwin-arm64"
+          tar -xJf "$RUNNER_TEMP/in/sign-darwin-arm64/$sdk.tar.xz" -C "$check"
+          for file in "$prefix/bin/ba" "$prefix/bin/ba-daemon" "$sdk/lib/libba_ffi.dylib"; do
+            codesign --verify --strict --verbose=2 "$check/$file"
+            spctl --assess --type open --context context:primary-signature --verbose=2 "$check/$file"
+            codesign -dv --verbose=2 "$check/$file" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer|Runtime)' | tee -a "$GITHUB_STEP_SUMMARY"
           done
           "$check/$prefix/bin/ba" --version | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -558,28 +566,37 @@ jobs:
         run: |
           $name = "baku-$env:RELEASE_VERSION-windows-x64"
           New-Item -ItemType Directory -Force C:\out\stage | Out-Null
-          Move-Item "$env:RUNNER_TEMP\in\build-windows-x64-stage\$name" "C:\out\stage\$name"
+          $sdk = "baku-lib-$env:RELEASE_VERSION-windows-x64"
+          foreach ($prefix in $name, $sdk) {
+            Move-Item "$env:RUNNER_TEMP\in\build-windows-x64-stage\$prefix" "C:\out\stage\$prefix"
+          }
           if ($env:SIGNED -eq 'true') {
             foreach ($file in 'ba.exe', 'ba-daemon.exe', 'baku.dll') {
               Copy-Item -Force "$env:RUNNER_TEMP\in\sign-windows-x64\$file" "C:\out\stage\$name\bin\$file"
             }
             Copy-Item -Force -ErrorAction Stop "$env:RUNNER_TEMP\in\sign-windows-x64\ba_media.dll" "C:\out\stage\$name\lib\edit\ba_media.dll"
+            Copy-Item -Force -ErrorAction Stop "$env:RUNNER_TEMP\in\sign-windows-x64\ba_ffi.dll" "C:\out\stage\$sdk\bin\ba_ffi.dll"
           }
           .\tools\release-build.ps1 C:\out -Pack
           if ($LASTEXITCODE) { throw "release-build.ps1 failed ($LASTEXITCODE)" }
+          .\tools\release-build-lib.ps1 C:\out -Pack
+          if ($LASTEXITCODE) { throw "release-build-lib.ps1 failed ($LASTEXITCODE)" }
           New-Item -ItemType Directory -Force C:\dist | Out-Null
-          Move-Item "C:\out\$name.zip" C:\dist\
-      - name: Check the zip as installed
+          Move-Item "C:\out\$name.zip", "C:\out\$sdk.zip" C:\dist\
+      - name: Check the zips as installed
         shell: pwsh
         run: |
           $name = "baku-$env:RELEASE_VERSION-windows-x64"
           $check = Join-Path $env:RUNNER_TEMP check
           Expand-Archive -LiteralPath "C:\dist\$name.zip" -DestinationPath $check
+          $sdk = Join-Path $env:RUNNER_TEMP check-sdk
+          Expand-Archive -LiteralPath "C:\dist\baku-lib-$env:RELEASE_VERSION-windows-x64.zip" -DestinationPath $sdk
           # The zip holds the install's tree at its root, as install.ps1 unpacks it.
           $bin = Join-Path $check bin
           if ($env:SIGNED -eq 'true') {
             $files = foreach ($file in 'ba.exe', 'ba-daemon.exe', 'baku.dll') { Get-Item (Join-Path $bin $file) }
             $files += Get-Item -LiteralPath (Join-Path $check 'lib\edit\ba_media.dll') -ErrorAction Stop
+            $files += Get-Item -LiteralPath (Join-Path $sdk 'bin\ba_ffi.dll') -ErrorAction Stop
             foreach ($file in $files) {
               $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
               if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {

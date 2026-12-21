@@ -27,7 +27,6 @@ pub struct BaProp {
 }
 
 /// Wake simulation configuration. `prop_count` is 1 or 2.
-@derive(Copy)
 @repr(C)
 pub struct BaWakeConfig {
     pub width: u32
@@ -173,7 +172,7 @@ pub fn anim_eval_frame(scene: u64, armature: std.ffi.CStr, frame: f32) needs { B
 
 /// Create a wake fluid simulation.
 pub fn fluid_create(config: BaWakeConfig) -> u64 needs { Baku } fails { BaError } {
-    let configs: [BaWakeConfig; 1] = [config]
+    let configs: [BaWakeConfig; 1] = [config.clone()]
     let out: u64 = 0u64
     expect_ok(Baku.ba_fluid_create(configs, mut out))?
     out

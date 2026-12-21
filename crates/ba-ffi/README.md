@@ -1,10 +1,30 @@
 # Baku standalone ABI
 
-Build with Rust's unwinding runtime (the default). `include/baku.h` is the
-public contract. This library uses the Rust scene, blend, geometry, animation
+`include/baku.h` is the public contract. This library uses the Rust scene, blend, geometry, animation
 and fluid engines directly. Rendering invokes a separately installed
 `ba-cycles-worker`; pass the executable path explicitly. A renderer is not
 required for scene, deformation or mask calls.
+
+## Prebuilt SDK
+
+Download `baku-lib-<version>-<platform>` from [GitHub Releases](https://github.com/anomalyco/baku/releases)
+or `https://anoma.ly/release/baku/cli/stable/lib-<platform>` (`dev` for previews).
+Extract the Linux `linux-x64.tar.zst` or macOS `darwin-arm64.tar.xz` archive
+and point `sdk` at the extracted directory:
+
+```sh
+sdk="/absolute/path/to/baku-lib-<version>-<platform>"
+export PKG_CONFIG_PATH="$sdk/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cc -std=c11 main.c $(pkg-config --cflags --libs baku) -Wl,-rpath,"$sdk/lib" -o app
+```
+
+On Windows extract `windows-x64.zip` into its own directory. Use `include`
+for headers, link `lib\ba_ffi.dll.lib` with MSVC and put `bin\ba_ffi.dll`
+beside your executable.
+
+## From source
+
+Build with Rust's unwinding runtime (the default).
 
 ```sh
 cargo tree --locked -p ba-ffi -p ba-fluid-gpu --target all
@@ -56,13 +76,15 @@ writes in the current directory. Windows builds produce `ba_ffi.dll`.
 
 Copy `bindings/blood/baku.blood` into your host and include the C symbols
 from the example manifest in its FFI policy. The checked wrappers use `Baku`
-as an explicit service. The smoke program runs in a scratch directory:
+as an explicit service. With Blood 0.0.14, run in a scratch directory
+from the repo root (or set `sdk` as above to use the prebuilt SDK):
 
 ```sh
 libdir="$PWD/target/release"
+if [ -n "${sdk:-}" ]; then libdir="$sdk/lib"; fi
 out="$(mktemp -d)"
-cp crates/ba-ffi/bindings/blood/*.blood "$out/"
-(cd "$out" && blood load . && blood check &&
+cp "${sdk:-crates/ba-ffi}"/bindings/blood/*.blood "$out/"
+(cd "$out" && blood load . && blood check && blood lint &&
  LIBRARY_PATH="$libdir" blood build baku.main -o smoke &&
  LD_LIBRARY_PATH="$libdir" DYLD_LIBRARY_PATH="$libdir" ./smoke)
 ```

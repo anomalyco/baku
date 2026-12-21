@@ -5,7 +5,7 @@
 #
 #   release-service.sh publish <dist> <notes-url>
 #
-# Targets: one per platform's archive, install (install.sh, so
+# Targets: CLI and SDK per platform, install (install.sh, so
 # `curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh` works), install-ps1
 # (install.ps1: `irm https://anoma.ly/release/baku/cli/stable/install-ps1 | iex`), and SHA256SUMS
 # with its signatures, which both read.
@@ -28,7 +28,10 @@ client() { RELEASE=$RELEASE bash "$(dirname "$0")/release-client.sh" "$@"; }
 
 targets() {
   local platform
-  for platform in $PLATFORMS; do echo "$platform=$(archive "$platform")"; done
+  for platform in $PLATFORMS; do
+    echo "$platform=$(archive "$platform")"
+    echo "lib-$platform=$(lib_archive "$platform")"
+  done
   echo "install=install.sh"
   echo "install-ps1=install.ps1"
   echo "sha256sums=SHA256SUMS"
