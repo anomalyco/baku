@@ -7,6 +7,37 @@ use std::f32::consts::FRAC_1_SQRT_2 as H;
 
 const MOD_CURVE_INVERT_VGROUP: i64 = 1 << 0;
 
+pub(super) fn track_quat(axis: usize) -> Option<Quat> {
+    Some(match axis {
+        0 => Quat::from_xyzw(0., -H, 0., H),
+        1 => Quat::from_xyzw(0.5, 0.5, 0.5, 0.5),
+        2 => Quat::IDENTITY,
+        3 => Quat::from_xyzw(-0.5, 0.5, 0.5, 0.5),
+        4 => Quat::from_xyzw(-0.5, -0.5, 0.5, 0.5),
+        5 => Quat::from_xyzw(H, H, 0., 0.),
+        _ => return None,
+    })
+}
+
+pub(super) fn deform_local(
+    axis: usize,
+    local: [f32; 3],
+    point: [f32; 3],
+    [w, x, y, z]: [f32; 4],
+    radius: f32,
+) -> Option<Vec3> {
+    let delta = match axis {
+        0 | 3 => Vec3::new(0., local[2], -local[1]),
+        1 => Vec3::new(local[0], 0., local[2]),
+        2 => Vec3::new(local[0], local[1], 0.),
+        4 => Vec3::new(-local[2], 0., local[0]),
+        5 => Vec3::new(-local[0], -local[1], 0.),
+        _ => return None,
+    };
+    let q = (Quat::from_xyzw(x, y, z, w) * track_quat(axis)?).normalize();
+    Some(Vec3::from(point) + q * (radius * delta))
+}
+
 pub(super) fn apply(file: &Blend<'_>, owner: &Object, old: u64, mesh: &Mesh) -> Option<Mesh> {
     let m = file.get(old)?;
     if m.ty() != "CurveModifierData" || m.int("flag") & !MOD_CURVE_INVERT_VGROUP != 0 {
@@ -82,15 +113,6 @@ pub(super) fn apply(file: &Blend<'_>, owner: &Object, old: u64, mesh: &Mesh) -> 
     } else {
         high - low
     };
-    let track = match axis {
-        0 => Quat::from_xyzw(0., -H, 0., H),
-        1 => Quat::from_xyzw(0.5, 0.5, 0.5, 0.5),
-        2 => Quat::IDENTITY,
-        3 => Quat::from_xyzw(0., H, 0., H),
-        4 => Quat::from_xyzw(-0.5, -0.5, 0.5, 0.5),
-        5 => Quat::from_xyzw(H, H, 0., 0.),
-        _ => return None,
-    };
     for (i, p) in output.positions.iter_mut().enumerate() {
         let weight = weight(i);
         if weight <= 0. {
@@ -111,16 +133,8 @@ pub(super) fn apply(file: &Blend<'_>, owner: &Object, old: u64, mesh: &Mesh) -> 
         } else {
             0.
         };
-        let (point, [w, x, y, z], radius) = path.sample(t)?;
-        let delta = match axis {
-            0 | 3 => Vec3::new(0., local[2], -local[1]),
-            1 => Vec3::new(local[0], 0., local[2]),
-            2 => Vec3::new(local[0], local[1], 0.),
-            4 => Vec3::new(-local[2], 0., local[0]),
-            _ => Vec3::new(-local[0], -local[1], 0.),
-        };
-        let q = (Quat::from_xyzw(x, y, z, w) * track).normalize();
-        let deformed = Vec3::from(point) + q * (radius * delta);
+        let (point, quat, radius) = path.sample(t)?;
+        let deformed = deform_local(axis, local, point, quat, radius)?;
         let blended = Vec3::from(local).lerp(deformed, weight);
         let out = inverse.transform_point3(blended);
         if !out.is_finite() {

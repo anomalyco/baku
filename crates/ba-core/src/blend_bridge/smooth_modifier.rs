@@ -7,7 +7,12 @@ const X: i64 = 1 << 1;
 const Y: i64 = 1 << 2;
 const Z: i64 = 1 << 3;
 
-pub(super) fn apply(raw: Value<'_>, _owner: &Object, file: &Blend<'_>, mesh: &Mesh) -> Option<Mesh> {
+pub(super) fn apply(
+    raw: Value<'_>,
+    _owner: &Object,
+    file: &Blend<'_>,
+    mesh: &Mesh,
+) -> Option<Mesh> {
     if raw.ty() != "SmoothModifierData" {
         return None;
     }
