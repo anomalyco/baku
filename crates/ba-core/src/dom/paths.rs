@@ -1,0 +1,2040 @@
+//! RNA paths, pointer navigation and data-block collections over the native DOM.
+//!
+//! Paths follow Blender's RNA syntax (dotted properties, subscripts, quoted
+//! keys) and the short \`D\`/\`C\` and \`bpy.data\`/\`bpy.context\` roots used by
+//! script adapters. Handle traversal resolves IDs, owned records, pointer
+//! properties and ListBase/pointer-array collections; scalar and inline
+//! properties are read and written through \`NativeEngine::get_json\` and
+//! \`set_json\`.
+
+use super::{Handle, Key, Kind, NativeEngine, Result, ShimError};
+use ba_blend::{Blend, Value};
+use serde_json::{Value as Json, json};
+use std::collections::HashSet;
+
+const MAX_ITEMS: usize = 100_000;
+/* FileGlobal.fileflags bit G_FILE_AUTOPACK from Blender's BKE_blender.h. */
+const G_FILE_AUTOPACK: i64 = 1 << 1;
+
+/// Data-block collections exposed by \`bpy.data\`, in Blender's order.
+const DATA_COLLECTIONS: &[(&str, &str, Option<Kind>)] = &[
+    ("scenes", "SC", Some(Kind::Scene)),
+    ("objects", "OB", Some(Kind::Object)),
+    ("meshes", "ME", Some(Kind::Mesh)),
+    ("curves", "CU", None),
+    ("hair_curves", "CV", None),
+    ("metaballs", "MB", None),
+    ("lights", "LA", Some(Kind::Light)),
+    ("cameras", "CA", Some(Kind::Camera)),
+    ("textures", "TE", None),
+    ("images", "IM", Some(Kind::Image)),
+    ("brushes", "BR", None),
+    ("lattices", "LT", None),
+    ("armatures", "AR", Some(Kind::Armature)),
+    ("actions", "AC", Some(Kind::Action)),
+    ("node_groups", "NT", Some(Kind::ShaderNodeTree)),
+    ("materials", "MA", Some(Kind::Material)),
+    ("worlds", "WO", Some(Kind::World)),
+    ("collections", "GR", Some(Kind::Collection)),
+    ("screens", "SR", None),
+    ("workspaces", "WS", None),
+    ("palettes", "PL", None),
+    ("paint_curves", "PC", None),
+    ("cache_files", "CF", None),
+    ("texts", "TX", Some(Kind::Text)),
+    ("sounds", "SO", None),
+    ("speakers", "SP", None),
+    ("movieclips", "MC", None),
+    ("masks", "MS", None),
+    ("freestyle_lines", "LS", None),
+    ("particles", "PS", None),
+    ("lightprobes", "LP", None),
+    ("grease_pencils", "GP", None),
+    ("volumes", "VS", None),
+    ("fonts", "VF", None),
+    ("libraries", "LI", Some(Kind::Library)),
+];
+
+const OBJECT_KINDS: &[Kind] = &[Kind::Object];
+const WORLD_KINDS: &[Kind] = &[Kind::World];
+const COLLECTION_KINDS: &[Kind] = &[Kind::Collection];
+const SCENE_KINDS: &[Kind] = &[Kind::Scene];
+const ACTION_KINDS: &[Kind] = &[Kind::Action];
+const NODE_TREE_KINDS: &[Kind] = &[Kind::ShaderNodeTree];
+const IMAGE_KINDS: &[Kind] = &[Kind::Image];
+const NODE_KINDS: &[Kind] = &[Kind::Node];
+const BONE_KINDS: &[Kind] = &[Kind::Bone];
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Step {
+    Field(String),
+    Index(i64),
+    Key(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Root {
+    Data,
+    Context,
+    Scene,
+}
+
+#[derive(Clone, Debug)]
+enum Leaf {
+    Handle(Handle),
+    Pointer { handle: Handle, key: String },
+    Property { handle: Handle, steps: Vec<Step> },
+    DataProperty { name: String, rest: Vec<Step> },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TargetCheck {
+    Kinds(&'static [Kind]),
+    ObjectData,
+    AnyId,
+}
+
+struct PointerWrite {
+    field: String,
+    check: TargetCheck,
+    parent_cycle: bool,
+}
+
+fn parse_path(path: &str) -> Result<Vec<Step>> {
+    let bytes = path.as_bytes();
+    let mut steps = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let (step, next) = parse_subscript(path, i)?;
+            steps.push(step);
+            i = next;
+        } else if bytes[i] == b'.' {
+            return Err(ShimError::invalid(format!(
+                "unexpected '.' in RNA path '{path}'"
+            )));
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
+                i += 1;
+            }
+            if start == i {
+                return Err(ShimError::invalid(format!(
+                    "empty property name in RNA path '{path}'"
+                )));
+            }
+            let name = path
+                .get(start..i)
+                .ok_or_else(|| ShimError::invalid(format!("invalid RNA path '{path}'")))?;
+            if name.trim() != name || name.is_empty() {
+                return Err(ShimError::invalid(format!(
+                    "invalid property name in RNA path '{path}'"
+                )));
+            }
+            steps.push(Step::Field(name.to_owned()));
+            if i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
+                return Err(ShimError::invalid(format!(
+                    "unexpected character in RNA path '{path}'"
+                )));
+            }
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            if i == bytes.len() {
+                return Err(ShimError::invalid(format!(
+                    "trailing '.' in RNA path '{path}'"
+                )));
+            }
+        }
+    }
+    if steps.is_empty() {
+        return Err(ShimError::invalid("empty RNA path"));
+    }
+    Ok(steps)
+}
+
+fn parse_subscript(path: &str, open: usize) -> Result<(Step, usize)> {
+    let bytes = path.as_bytes();
+    let mut i = open + 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return Err(ShimError::invalid(format!(
+            "unterminated subscript in RNA path '{path}'"
+        )));
+    }
+    let step = if bytes[i] == b'"' || bytes[i] == b'\'' {
+        let quote = bytes[i];
+        i += 1;
+        let mut out = String::new();
+        let mut closed = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == quote {
+                i += 1;
+                closed = true;
+                break;
+            }
+            if b == b'\\' {
+                i += 1;
+                if i >= bytes.len() {
+                    return Err(ShimError::invalid(format!(
+                        "unterminated escape in RNA path '{path}'"
+                    )));
+                }
+                match bytes[i] {
+                    b'"' => out.push('"'),
+                    b'\'' => out.push('\''),
+                    b'\\' => out.push('\\'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => {
+                        let ch = path[i..].chars().next().ok_or_else(|| {
+                            ShimError::invalid(format!("invalid escape in RNA path '{path}'"))
+                        })?;
+                        out.push(ch);
+                        i += ch.len_utf8();
+                        continue;
+                    }
+                }
+                i += 1;
+            } else {
+                let ch = path[i..].chars().next().ok_or_else(|| {
+                    ShimError::invalid(format!("invalid UTF-8 in RNA path '{path}'"))
+                })?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        if !closed {
+            return Err(ShimError::invalid(format!(
+                "unterminated quoted key in RNA path '{path}'"
+            )));
+        }
+        Step::Key(out)
+    } else {
+        let start = i;
+        if bytes[i] == b'+' || bytes[i] == b'-' {
+            i += 1;
+        }
+        let digits = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if digits == i {
+            return Err(ShimError::invalid(format!(
+                "invalid subscript in RNA path '{path}'"
+            )));
+        }
+        let number = path[start..i].parse::<i64>().map_err(|_| {
+            ShimError::invalid(format!("subscript out of range in RNA path '{path}'"))
+        })?;
+        Step::Index(number)
+    };
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b']' {
+        return Err(ShimError::invalid(format!(
+            "expected ']' in RNA path '{path}'"
+        )));
+    }
+    Ok((step, i + 1))
+}
+
+fn main_collection(name: &str) -> Option<(&'static str, Option<Kind>)> {
+    DATA_COLLECTIONS
+        .iter()
+        .find_map(|&(plural, code, kind)| (plural == name).then_some((code, kind)))
+}
+
+fn split_root(steps: &[Step]) -> (Root, usize) {
+    let Some(Step::Field(first)) = steps.first() else {
+        return (Root::Data, 0);
+    };
+    match first.as_str() {
+        "D" => (Root::Data, 1),
+        "C" => (Root::Context, 1),
+        "data" => (Root::Data, 1),
+        "scene" => (Root::Scene, 1),
+        "bpy" => match steps.get(1) {
+            Some(Step::Field(second)) if second == "data" => (Root::Data, 2),
+            Some(Step::Field(second)) if second == "context" => (Root::Context, 2),
+            _ => (Root::Data, 0),
+        },
+        _ => (Root::Data, 0),
+    }
+}
+
+fn is_scalar_ty(ty: &str) -> bool {
+    matches!(
+        ty,
+        "char"
+            | "uchar"
+            | "short"
+            | "ushort"
+            | "int"
+            | "uint"
+            | "float"
+            | "double"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+            | "bool"
+            | "long"
+            | "ulong"
+    )
+}
+
+fn push_candidate(out: &mut Vec<String>, name: &str) {
+    if !name.is_empty() && !out.iter().any(|candidate| candidate == name) {
+        out.push(name.to_owned());
+    }
+}
+
+fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
+    let ty = v.ty();
+    let mut out = Vec::new();
+    match (ty, key) {
+        ("Scene", "collection") => push_candidate(&mut out, "master_collection"),
+        ("Scene", "node_tree") => push_candidate(&mut out, "nodetree"),
+        ("Material", "node_tree") => push_candidate(&mut out, "nodetree"),
+        ("Lamp", "node_tree") => push_candidate(&mut out, "nodetree"),
+        ("World", "node_tree") => push_candidate(&mut out, "nodetree"),
+        ("Camera", "focus_object") => push_candidate(&mut out, "dof.focus_object"),
+        ("bNode", "image") => push_candidate(&mut out, "id"),
+        ("bNode", "object") => push_candidate(&mut out, "id"),
+        _ => {}
+    }
+    match key {
+        "animation_data" => push_candidate(&mut out, "adt"),
+        "node_tree" => {
+            push_candidate(&mut out, "nodetree");
+            push_candidate(&mut out, "node_tree");
+        }
+        "collection" => push_candidate(&mut out, "master_collection"),
+        "instance_collection" => {
+            push_candidate(&mut out, "instance_collection");
+            push_candidate(&mut out, "dup_group");
+            push_candidate(&mut out, "dupli_group");
+        }
+        "shape_keys" => push_candidate(&mut out, "key"),
+        "focus_object" => {
+            push_candidate(&mut out, "dof.focus_object");
+            push_candidate(&mut out, "dof_ob");
+        }
+        "mirror_object" => push_candidate(&mut out, "mirror_ob"),
+        "offset_object" => push_candidate(&mut out, "offset_ob"),
+        "curve_object" => push_candidate(&mut out, "curve_ob"),
+        "receiver_collection" => {
+            push_candidate(&mut out, "receiver_collection");
+            push_candidate(&mut out, "light_linking.receiver_collection");
+        }
+        "blocker_collection" => {
+            push_candidate(&mut out, "blocker_collection");
+            push_candidate(&mut out, "light_linking.blocker_collection");
+        }
+        "object" if v.ty() == "bNode" => push_candidate(&mut out, "id"),
+        _ => {}
+    }
+    push_candidate(&mut out, key);
+    out
+}
+
+fn pointer_field_name(v: Value<'_>, key: &str) -> Option<String> {
+    if v.ty() == "bNodeSocket" && key == "default_value" {
+        return None;
+    }
+    let pointer_size = v.header().pointer_size;
+    for candidate in pointer_candidates(v, key) {
+        let Some(field) = v.field(&candidate) else {
+            continue;
+        };
+        let (prefix, leaf) = candidate
+            .rsplit_once('.')
+            .unwrap_or(("", candidate.as_str()));
+        let dna = v.file().dna();
+        let pointer = v
+            .field(prefix)
+            .and_then(|parent| dna.find(parent.ty()))
+            .and_then(|ty| dna.field(ty, leaf))
+            .is_some_and(|f| f.pointer && f.count == 1);
+        if pointer && field.bytes().len() == pointer_size && !is_scalar_ty(field.ty()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
+    let kinds = |kinds: &'static [Kind]| Some((TargetCheck::Kinds(kinds), false));
+    match ty {
+        "Scene" => match key {
+            "camera" => kinds(OBJECT_KINDS),
+            "world" => kinds(WORLD_KINDS),
+            "collection" | "master_collection" => None,
+            "set" => kinds(SCENE_KINDS),
+            "compositing_node_group" | "node_tree" | "nodetree" => kinds(NODE_TREE_KINDS),
+            _ => None,
+        },
+        "Object" => match key {
+            "data" => Some((TargetCheck::ObjectData, false)),
+            "parent" => Some((TargetCheck::Kinds(OBJECT_KINDS), true)),
+            "instance_collection" => kinds(COLLECTION_KINDS),
+            "proxy" | "proxy_group" | "track" => kinds(OBJECT_KINDS),
+            "poselib" => kinds(ACTION_KINDS),
+            "receiver_collection"
+            | "blocker_collection"
+            | "light_linking.receiver_collection"
+            | "light_linking.blocker_collection" => kinds(COLLECTION_KINDS),
+            _ => None,
+        },
+        "Camera" => match key {
+            "focus_object" | "dof.focus_object" | "dof_ob" => kinds(OBJECT_KINDS),
+            _ => None,
+        },
+        "Material" => match key {
+            "node_tree" | "nodetree" => kinds(NODE_TREE_KINDS),
+            _ => None,
+        },
+        "Lamp" | "World" => match key {
+            "node_tree" | "nodetree" => kinds(NODE_TREE_KINDS),
+            _ => None,
+        },
+        "bNode" => match key {
+            "id" => Some((TargetCheck::AnyId, false)),
+            "image" => kinds(IMAGE_KINDS),
+            "object" => kinds(OBJECT_KINDS),
+            "parent" => Some((TargetCheck::Kinds(NODE_KINDS), true)),
+            _ => None,
+        },
+        "AnimData" => match key {
+            "action" | "tmpact" => kinds(ACTION_KINDS),
+            _ => None,
+        },
+        "NlaStrip" => match key {
+            "act" | "action" => kinds(ACTION_KINDS),
+            _ => None,
+        },
+        "Bone" => match key {
+            "parent" => Some((TargetCheck::Kinds(BONE_KINDS), true)),
+            _ => None,
+        },
+        _ if ty.ends_with("ModifierData") => match key {
+            "object" | "target" => kinds(OBJECT_KINDS),
+            "mirror_object" | "mirror_ob" => kinds(OBJECT_KINDS),
+            "offset_object" | "offset_ob" => kinds(OBJECT_KINDS),
+            "start_cap" | "end_cap" | "curve_object" | "curve_ob" | "cage_object" => {
+                kinds(OBJECT_KINDS)
+            }
+            "node_group" => kinds(NODE_TREE_KINDS),
+            _ => None,
+        },
+        _ if ty == "bConstraint" => match key {
+            "space_object" => kinds(OBJECT_KINDS),
+            "target" => kinds(OBJECT_KINDS),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn pointer_write_spec(v: Value<'_>, key: &str) -> Option<PointerWrite> {
+    let ty = v.ty();
+    let (check, parent_cycle) = pointer_write_check(ty, key)?;
+    let field = pointer_field_name(v, key)?;
+    Some(PointerWrite {
+        field,
+        check,
+        parent_cycle,
+    })
+}
+
+fn resolve_index(index: i64, len: usize) -> Result<usize> {
+    let len_i =
+        i64::try_from(len).map_err(|_| ShimError::range("collection is too large to index"))?;
+    let adjusted = if index < 0 { len_i + index } else { index };
+    if adjusted < 0 || adjusted >= len_i {
+        return Err(ShimError::range(format!(
+            "index {index} is out of range for {len} items"
+        )));
+    }
+    usize::try_from(adjusted).map_err(|_| ShimError::range("invalid collection index"))
+}
+
+fn format_steps(steps: &[Step]) -> String {
+    let mut out = String::new();
+    for (i, step) in steps.iter().enumerate() {
+        match step {
+            Step::Field(name) => {
+                if i > 0 {
+                    out.push('.');
+                }
+                out.push_str(name);
+            }
+            Step::Index(index) => {
+                out.push('[');
+                out.push_str(&index.to_string());
+                out.push(']');
+            }
+            Step::Key(name) => {
+                out.push_str("[\"");
+                for ch in name.chars() {
+                    if ch == '\\' || ch == '"' {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out.push_str("\"]");
+            }
+        }
+    }
+    out
+}
+
+fn steps_are_fields(steps: &[Step]) -> Option<String> {
+    let mut out = String::new();
+    for (i, step) in steps.iter().enumerate() {
+        let Step::Field(name) = step else {
+            return None;
+        };
+        if i > 0 {
+            out.push('.');
+        }
+        out.push_str(name);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn pointer_values(v: Value<'_>, field: &str, count_field: &str) -> Vec<u64> {
+    let count = usize::try_from(v.int(count_field).max(0))
+        .unwrap_or(0)
+        .min(MAX_ITEMS);
+    if count == 0 {
+        return Vec::new();
+    }
+    v.pointers(field)
+        .take(count)
+        .filter(|&old| old != 0)
+        .collect()
+}
+
+fn owner_of_data(file: &Blend<'_>, old: u64) -> Option<u64> {
+    let mut owner = 0u64;
+    for block in file.blocks() {
+        if block.code != *b"DATA" {
+            owner = block.old;
+        } else if block.old == old {
+            return Some(owner);
+        }
+    }
+    None
+}
+
+fn kind_from_code(code: &str) -> Option<Kind> {
+    let kinds = [
+        Kind::Scene,
+        Kind::Object,
+        Kind::Mesh,
+        Kind::Material,
+        Kind::ShaderNodeTree,
+        Kind::Camera,
+        Kind::Light,
+        Kind::Collection,
+        Kind::Armature,
+        Kind::Action,
+        Kind::Image,
+        Kind::World,
+        Kind::Text,
+        Kind::Library,
+    ];
+    kinds.into_iter().find(|kind| kind.code() == code)
+}
+
+fn fold_get(mut value: Json, steps: &[Step]) -> Result<Json> {
+    for step in steps {
+        value = match step {
+            Step::Field(key) | Step::Key(key) => {
+                let object = value.as_object().ok_or_else(|| {
+                    ShimError::invalid(format!("expected an object for property '{key}'"))
+                })?;
+                object
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| ShimError::missing(format!("missing property '{key}'")))?
+            }
+            Step::Index(index) => {
+                let array = value.as_array().ok_or_else(|| {
+                    ShimError::invalid(format!("expected an array for index {index}"))
+                })?;
+                let resolved = resolve_index(*index, array.len())?;
+                array[resolved].clone()
+            }
+        };
+    }
+    Ok(value)
+}
+
+fn fold_set(value: &mut Json, steps: &[Step], new_value: Json) -> Result<()> {
+    match steps.first() {
+        None => {
+            *value = new_value;
+            Ok(())
+        }
+        Some(Step::Field(key) | Step::Key(key)) => {
+            let object = value.as_object_mut().ok_or_else(|| {
+                ShimError::invalid(format!("expected an object for property '{key}'"))
+            })?;
+            if steps.len() == 1 {
+                object.insert(key.clone(), new_value);
+                return Ok(());
+            }
+            let child = object
+                .get_mut(key)
+                .ok_or_else(|| ShimError::missing(format!("missing property '{key}'")))?;
+            fold_set(child, &steps[1..], new_value)
+        }
+        Some(Step::Index(index)) => {
+            let array = value.as_array_mut().ok_or_else(|| {
+                ShimError::invalid(format!("expected an array for index {index}"))
+            })?;
+            let resolved = resolve_index(*index, array.len())?;
+            if steps.len() == 1 {
+                array[resolved] = new_value;
+                return Ok(());
+            }
+            fold_set(&mut array[resolved], &steps[1..], new_value)
+        }
+    }
+}
+
+fn object_data_code(object_type: i64) -> Result<&'static str> {
+    match object_type {
+        0 => Err(ShimError::value("Empty objects have no data-block")),
+        1 => Ok("ME"),
+        2..=4 => Ok("CU"),
+        5 => Ok("MB"),
+        10 => Ok("LA"),
+        11 => Ok("CA"),
+        12 => Ok("SP"),
+        13 => Ok("LP"),
+        22 => Ok("LT"),
+        25 => Ok("AR"),
+        26 | 30 => Ok("GP"),
+        27 => Ok("CV"),
+        29 => Ok("VS"),
+        other => Err(ShimError::unsupported(format!(
+            "object type {other} has no supported data-block kind"
+        ))),
+    }
+}
+
+impl NativeEngine {
+    /// Read an RNA path as JSON, matching the legacy ba_rna_get_json.
+    pub fn rna_get_json(&self, path: &str) -> Result<String> {
+        let steps = parse_path(path)?;
+        match self.paths_resolve_leaf(&steps)? {
+            Leaf::Handle(handle) => {
+                let value = self.paths_handle_name_json(handle)?;
+                Ok(serde_json::to_string(&value)?)
+            }
+            Leaf::Pointer { handle, key } => {
+                let value = self.paths_pointer_name_json(handle, &key)?;
+                Ok(serde_json::to_string(&value)?)
+            }
+            Leaf::Property { handle, steps } => {
+                let value = self.paths_get_property_json(handle, &steps)?;
+                Ok(serde_json::to_string(&value)?)
+            }
+            Leaf::DataProperty { name, rest } => {
+                let value = fold_get(self.paths_data_property_json(&name)?, &rest)?;
+                Ok(serde_json::to_string(&value)?)
+            }
+        }
+    }
+
+    /// Set an RNA path from JSON, matching the legacy ba_rna_set_any_json.
+    pub fn rna_set_any_json(&mut self, path: &str, value_json: &str) -> Result<String> {
+        let steps = parse_path(path)?;
+        let value: Json = serde_json::from_str(value_json)
+            .map_err(|error| ShimError::value(format!("Invalid value_json: {error}")))?;
+        let leaf = self.paths_resolve_leaf(&steps)?;
+        let previous = self
+            .rna_get_json(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Json>(&raw).ok())
+            .unwrap_or(Json::Null);
+        let written = match leaf {
+            Leaf::Handle(_) => {
+                return Err(ShimError::read_only(
+                    "cannot assign to a datablock handle directly",
+                ));
+            }
+            Leaf::Pointer { handle, key } => {
+                let spec = {
+                    let v = self.value(handle)?;
+                    pointer_write_spec(v, &key)
+                };
+                if let Some(spec) = spec {
+                    match &value {
+                        Json::Null => self.set_ptr(handle, &key, None)?,
+                        Json::String(name) => {
+                            let target = self.paths_pointer_target_by_name(handle, &spec, name)?;
+                            self.set_ptr(handle, &key, Some(target))?;
+                        }
+                        _ => {
+                            return Err(ShimError::value(format!(
+                                "pointer property '{key}' expects a datablock name or null"
+                            )));
+                        }
+                    }
+                    value.clone()
+                } else {
+                    self.writable(handle)?;
+                    self.check_driven(handle, &key)?;
+                    self.set_json(handle, &key, value.clone())?;
+                    value.clone()
+                }
+            }
+            Leaf::Property { handle, steps } => {
+                self.writable(handle)?;
+                let relative = format_steps(&steps);
+                self.check_driven(handle, &relative)?;
+                if let Some(key) = steps_are_fields(&steps)
+                    && let Some(spec) = {
+                        let v = self.value(handle)?;
+                        pointer_write_spec(v, &key)
+                    }
+                {
+                    match &value {
+                        Json::Null => self.set_ptr(handle, &key, None)?,
+                        Json::String(name) => {
+                            let target = self.paths_pointer_target_by_name(handle, &spec, name)?;
+                            self.set_ptr(handle, &key, Some(target))?;
+                        }
+                        _ => {
+                            return Err(ShimError::value(format!(
+                                "pointer property '{key}' expects a datablock name or null"
+                            )));
+                        }
+                    }
+                    value.clone()
+                } else {
+                    self.paths_set_property_json(handle, &steps, value.clone())?;
+                    value.clone()
+                }
+            }
+            Leaf::DataProperty { name, rest } => {
+                if !rest.is_empty() {
+                    return Err(ShimError::unsupported(format!(
+                        "cannot write nested data property '{name}'"
+                    )));
+                }
+                self.paths_set_data_property(&name, value.clone())?;
+                value.clone()
+            }
+        };
+        let after = self
+            .rna_get_json(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Json>(&raw).ok())
+            .unwrap_or(written);
+        let changed = previous != after;
+        Ok(serde_json::to_string(&json!({
+            "ok": true,
+            "previous": previous,
+            "value": after,
+            "changed": changed,
+        }))?)
+    }
+
+    pub fn rna_set_f64(&mut self, path: &str, value: f64) -> Result<()> {
+        if !value.is_finite() {
+            return Err(ShimError::value("non-finite float value"));
+        }
+        let encoded = serde_json::to_string(&value)?;
+        self.rna_set_any_json(path, &encoded)?;
+        Ok(())
+    }
+
+    pub fn rna_set_i32(&mut self, path: &str, value: i32) -> Result<()> {
+        self.rna_set_any_json(path, &value.to_string())?;
+        Ok(())
+    }
+
+    pub fn rna_set_bool(&mut self, path: &str, value: bool) -> Result<()> {
+        self.rna_set_any_json(path, if value { "true" } else { "false" })?;
+        Ok(())
+    }
+
+    pub fn rna_set_str(&mut self, path: &str, value: &str) -> Result<()> {
+        let encoded = serde_json::to_string(value)?;
+        self.rna_set_any_json(path, &encoded)?;
+        Ok(())
+    }
+
+    pub fn rna_set_f32_array(&mut self, path: &str, values: &[f32]) -> Result<()> {
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(ShimError::value("non-finite float array value"));
+        }
+        let encoded = serde_json::to_string(values)?;
+        self.rna_set_any_json(path, &encoded)?;
+        Ok(())
+    }
+
+    /// Resolve a path to the datablock or owned record it names.
+    pub fn resolve(&self, path: &str) -> Result<Handle> {
+        let steps = parse_path(path)?;
+        match self.paths_resolve_leaf(&steps)? {
+            Leaf::Handle(handle) => Ok(handle),
+            Leaf::Pointer { handle, key } => self.ptr(handle, &key)?.ok_or_else(|| {
+                ShimError::missing(format!("pointer '{key}' in path '{path}' is null"))
+            }),
+            Leaf::Property { .. } => Err(ShimError::missing(format!(
+                "RNA path '{path}' does not name a handle"
+            ))),
+            Leaf::DataProperty { .. } => Err(ShimError::missing(format!(
+                "RNA path '{path}' does not name a handle"
+            ))),
+        }
+    }
+
+    /// Follow a pointer property from a handle; a null pointer is None.
+    pub fn ptr(&self, h: Handle, key: &str) -> Result<Option<Handle>> {
+        let value = self.value(h)?;
+        let Some(field) = pointer_field_name(value, key) else {
+            return Err(ShimError::missing(format!(
+                "{} has no pointer property '{key}'",
+                value.ty()
+            )));
+        };
+        let address = value.ptr(&field);
+        if address == 0 {
+            return Ok(None);
+        }
+        self.paths_pointer_target_handle(h.owner(), address)
+            .map(Some)
+    }
+
+    /// Set or clear a pointer property with type, cycle, linked and driver checks.
+    pub fn set_ptr(&mut self, h: Handle, key: &str, target: Option<Handle>) -> Result<()> {
+        let spec = {
+            let value = self.value(h)?;
+            pointer_write_spec(value, key).ok_or_else(|| {
+                ShimError::read_only(format!(
+                    "{}.{key} is not a writable pointer property",
+                    value.ty()
+                ))
+            })?
+        };
+        self.writable(h)?;
+        self.check_driven(h, key)?;
+        if let Some(target) = target {
+            self.value(target)?;
+            self.paths_validate_pointer_target(h, target, spec.check)?;
+            if target.key == h.key {
+                return Err(ShimError::value("a pointer cannot point at itself"));
+            }
+            if spec.parent_cycle && self.paths_parent_would_cycle(h, target)? {
+                return Err(ShimError::value("pointer would create a parent cycle"));
+            }
+        }
+        let key_owner = h.key;
+        let field = spec.field;
+        let address = target.map_or(0, Handle::old);
+        self.edit(move |e| {
+            e.ptr(key_owner, &field, address)?;
+            Ok(())
+        })
+    }
+
+    /// List the handles in a collection property, including nested lists and
+    /// pointer arrays (objects, collections, nodes, sockets, modifiers, F-Curves).
+    pub fn collection_items(&self, h: Handle, key: &str) -> Result<Vec<Handle>> {
+        let value = self.value(h)?;
+        self.paths_collection_items_opt(h, key)?.ok_or_else(|| {
+            ShimError::missing(format!("{} has no collection property '{key}'", value.ty()))
+        })
+    }
+
+    fn paths_resolve_leaf(&self, steps: &[Step]) -> Result<Leaf> {
+        let (root, mut pos) = split_root(steps);
+        #[derive(Clone, Copy)]
+        enum Location {
+            Handle(Handle),
+            Data,
+            Context,
+        }
+        let mut location = match root {
+            Root::Scene => {
+                let handle = self.active_scene()?;
+                if pos >= steps.len() {
+                    return Ok(Leaf::Handle(handle));
+                }
+                Location::Handle(handle)
+            }
+            Root::Data => Location::Data,
+            Root::Context => Location::Context,
+        };
+        if pos >= steps.len() {
+            return match location {
+                Location::Handle(handle) => Ok(Leaf::Handle(handle)),
+                _ => Err(ShimError::invalid("RNA path names a root, not a handle")),
+            };
+        }
+        loop {
+            match location {
+                Location::Data => {
+                    let Step::Field(name) = steps
+                        .get(pos)
+                        .ok_or_else(|| ShimError::invalid("incomplete RNA path"))?
+                    else {
+                        return Err(ShimError::invalid("expected a data collection name"));
+                    };
+                    if main_collection(name).is_some() {
+                        let selected = steps.get(pos + 1).ok_or_else(|| {
+                            ShimError::invalid(format!(
+                                "data collection '{name}' needs an index or key"
+                            ))
+                        })?;
+                        let handle = self.paths_select_main_collection(name, selected)?;
+                        pos += 2;
+                        if pos >= steps.len() {
+                            return Ok(Leaf::Handle(handle));
+                        }
+                        location = Location::Handle(handle);
+                    } else {
+                        return Ok(Leaf::DataProperty {
+                            name: name.clone(),
+                            rest: steps[pos + 1..].to_vec(),
+                        });
+                    }
+                }
+                Location::Context => {
+                    let Step::Field(key) = steps
+                        .get(pos)
+                        .ok_or_else(|| ShimError::invalid("incomplete context path"))?
+                    else {
+                        return Err(ShimError::invalid("expected a context property"));
+                    };
+                    let next = match key.as_str() {
+                        "blend_data" | "data" => {
+                            pos += 1;
+                            location = Location::Data;
+                            if pos >= steps.len() {
+                                return Err(ShimError::invalid(
+                                    "context data root is not a handle",
+                                ));
+                            }
+                            continue;
+                        }
+                        "scene" => self.active_scene()?,
+                        "active_object" | "object" => self
+                            .active_object()
+                            .ok_or_else(|| ShimError::missing("context has no active object"))?,
+                        "camera" => {
+                            let scene = self.active_scene()?;
+                            self.ptr(scene, "camera")?
+                                .ok_or_else(|| ShimError::missing("active scene has no camera"))?
+                        }
+                        "world" => {
+                            let scene = self.active_scene()?;
+                            self.ptr(scene, "world")?
+                                .ok_or_else(|| ShimError::missing("active scene has no world"))?
+                        }
+                        "collection" => {
+                            let scene = self.active_scene()?;
+                            self.ptr(scene, "collection")?.ok_or_else(|| {
+                                ShimError::missing("active scene has no collection")
+                            })?
+                        }
+                        "view_layer" => self.view_layer()?,
+                        "selected_objects" => {
+                            let selected = steps.get(pos + 1).ok_or_else(|| {
+                                ShimError::invalid("selected_objects needs an index or key")
+                            })?;
+                            let items = self.selected_objects()?;
+                            let handle =
+                                self.paths_select_item(&items, selected, "selected_objects")?;
+                            pos += 2;
+                            if pos >= steps.len() {
+                                return Ok(Leaf::Handle(handle));
+                            }
+                            location = Location::Handle(handle);
+                            continue;
+                        }
+                        _ => {
+                            return Err(ShimError::missing(format!(
+                                "context has no property '{key}'"
+                            )));
+                        }
+                    };
+                    pos += 1;
+                    if pos >= steps.len() {
+                        return Ok(Leaf::Handle(next));
+                    }
+                    location = Location::Handle(next);
+                }
+                Location::Handle(mut handle) => {
+                    while pos < steps.len() {
+                        match &steps[pos] {
+                            Step::Field(key) => {
+                                let value_ty = self.value(handle)?.ty();
+                                let is_slot_list = (key == "material_slots"
+                                    && value_ty == "Object")
+                                    || (key == "materials" && value_ty == "Mesh");
+                                if is_slot_list
+                                    && matches!(
+                                        steps.get(pos + 1),
+                                        Some(Step::Index(_) | Step::Key(_))
+                                    )
+                                {
+                                    let slot =
+                                        self.paths_select_material_slot(handle, &steps[pos + 1])?;
+                                    let slot = slot.ok_or_else(|| {
+                                        ShimError::missing(format!(
+                                            "material slot in '{key}' is empty"
+                                        ))
+                                    })?;
+                                    handle = slot;
+                                    pos += 2;
+                                    if matches!(
+                                        steps.get(pos),
+                                        Some(Step::Field(field)) if field == "material"
+                                    ) {
+                                        pos += 1;
+                                    }
+                                    continue;
+                                }
+                                if matches!(steps.get(pos + 1), Some(Step::Index(_) | Step::Key(_)))
+                                    && let Some(items) =
+                                        self.paths_collection_items_opt(handle, key)?
+                                {
+                                    let selected =
+                                        self.paths_select_item(&items, &steps[pos + 1], key)?;
+                                    handle = selected;
+                                    pos += 2;
+                                    continue;
+                                }
+                                let mut matched = false;
+                                let mut prefix = String::new();
+                                let mut j = pos;
+                                while j < steps.len() && j - pos < 6 {
+                                    let Step::Field(part) = &steps[j] else {
+                                        break;
+                                    };
+                                    if !prefix.is_empty() {
+                                        prefix.push('.');
+                                    }
+                                    prefix.push_str(part);
+                                    if pointer_field_name(self.value(handle)?, &prefix).is_some() {
+                                        if j + 1 == steps.len() {
+                                            return Ok(Leaf::Pointer {
+                                                handle,
+                                                key: prefix,
+                                            });
+                                        }
+                                        let target =
+                                            self.ptr(handle, &prefix)?.ok_or_else(|| {
+                                                ShimError::missing(format!(
+                                                    "null pointer '{prefix}' in RNA path"
+                                                ))
+                                            })?;
+                                        handle = target;
+                                        pos = j + 1;
+                                        matched = true;
+                                        break;
+                                    }
+                                    j += 1;
+                                }
+                                if matched {
+                                    continue;
+                                }
+                                return Ok(Leaf::Property {
+                                    handle,
+                                    steps: steps[pos..].to_vec(),
+                                });
+                            }
+                            Step::Key(_) => {
+                                // obj["custom"] reaches ID properties through
+                                // paths_get_property_json/paths_set_property_json.
+                                return Ok(Leaf::Property {
+                                    handle,
+                                    steps: steps[pos..].to_vec(),
+                                });
+                            }
+                            Step::Index(_) => {
+                                return Err(ShimError::invalid(
+                                    "cannot index a struct handle directly",
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(Leaf::Handle(handle));
+                }
+            }
+        }
+    }
+
+    fn paths_select_main_collection(&self, name: &str, selected: &Step) -> Result<Handle> {
+        let (code, kind) =
+            main_collection(name).ok_or_else(|| ShimError::missing("unknown data collection"))?;
+        match selected {
+            Step::Index(index) => {
+                let handles: Vec<Handle> = if let Some(kind) = kind {
+                    self.items(kind)
+                } else {
+                    self.document()
+                        .ids(code)
+                        .filter_map(|v| self.handle(Key::id(v.old())).ok())
+                        .collect()
+                };
+                let resolved = resolve_index(*index, handles.len())?;
+                Ok(handles[resolved])
+            }
+            Step::Key(wanted) => {
+                let value = self
+                    .document()
+                    .ids(code)
+                    .find(|v| v.id_name() == wanted)
+                    .ok_or_else(|| {
+                        ShimError::missing(format!("{name} has no item named {wanted:?}"))
+                    })?;
+                self.handle(Key::id(value.old()))
+            }
+            Step::Field(_) => Err(ShimError::invalid(format!("{name} needs an index or key"))),
+        }
+    }
+
+    fn paths_select_item(&self, items: &[Handle], step: &Step, what: &str) -> Result<Handle> {
+        match step {
+            Step::Index(index) => {
+                let resolved = resolve_index(*index, items.len())?;
+                Ok(items[resolved])
+            }
+            Step::Key(wanted) => {
+                for &handle in items {
+                    if self.paths_item_matches_name(handle, wanted)? {
+                        return Ok(handle);
+                    }
+                }
+                Err(ShimError::missing(format!(
+                    "{what} has no item named {wanted:?}"
+                )))
+            }
+            Step::Field(_) => Err(ShimError::invalid(format!("{what} needs an index or key"))),
+        }
+    }
+
+    fn paths_item_matches_name(&self, h: Handle, wanted: &str) -> Result<bool> {
+        let value = self.value(h)?;
+        let document = self.document();
+        let is_id = document
+            .block(h.old())
+            .is_some_and(|block| block.code != *b"DATA");
+        if is_id && value.id_name() == wanted {
+            return Ok(true);
+        }
+        for field in ["name", "identifier", "idname", "modifier.name", "id.name"] {
+            if value.field(field).is_some() && value.string(field) == wanted {
+                return Ok(true);
+            }
+        }
+        Ok(value.ty() == "bNode" && value.string("label") == wanted)
+    }
+
+    fn paths_handle_name_json(&self, h: Handle) -> Result<Json> {
+        let value = self.value(h)?;
+        let is_id = self
+            .document()
+            .block(h.old())
+            .is_some_and(|block| block.code != *b"DATA");
+        if is_id {
+            let name = value.id_name();
+            return Ok(if name.is_empty() {
+                Json::Null
+            } else {
+                Json::String(name.to_owned())
+            });
+        }
+        for field in ["name", "identifier", "modifier.name", "idname"] {
+            if value.field(field).is_some() {
+                let name = value.string(field);
+                if !name.is_empty() {
+                    return Ok(Json::String(name.to_owned()));
+                }
+            }
+        }
+        Ok(Json::Null)
+    }
+
+    fn paths_pointer_name_json(&self, h: Handle, key: &str) -> Result<Json> {
+        let Some(target) = self.ptr(h, key)? else {
+            return Ok(Json::Null);
+        };
+        let target_value = self.value(target)?;
+        let is_id = self
+            .document()
+            .block(target.old())
+            .is_some_and(|block| block.code != *b"DATA");
+        if is_id {
+            let name = target_value.id_name();
+            return Ok(if name.is_empty() {
+                Json::Null
+            } else {
+                Json::String(name.to_owned())
+            });
+        }
+        if let Ok(owner_handle) = self.handle(Key::id(target.owner())) {
+            let owner_value = self.value(owner_handle)?;
+            let name = owner_value.id_name();
+            if !name.is_empty() {
+                return Ok(Json::String(name.to_owned()));
+            }
+        }
+        let ty = target_value.ty();
+        Ok(if ty.is_empty() {
+            Json::Null
+        } else {
+            Json::String(ty.to_owned())
+        })
+    }
+
+    fn paths_get_dna_json(&self, handle: Handle, path: &str) -> Result<Option<Json>> {
+        let value = self.value(handle)?;
+        let Some(field) = value.field(path) else {
+            return Ok(None);
+        };
+        let ty = field.ty();
+        if ty == "char" {
+            if field.bytes().len() <= 1 {
+                return Ok(None);
+            }
+            return Ok(Some(Json::String(value.string(path).to_owned())));
+        }
+        let pointer = field.bytes().len() == value.header().pointer_size && !is_scalar_ty(ty);
+        if pointer {
+            return Ok(None);
+        }
+        let floats = matches!(ty, "float" | "double");
+        let integers = matches!(
+            ty,
+            "uchar"
+                | "short"
+                | "ushort"
+                | "int"
+                | "uint"
+                | "int8_t"
+                | "int16_t"
+                | "int32_t"
+                | "int64_t"
+                | "uint8_t"
+                | "uint16_t"
+                | "uint32_t"
+                | "uint64_t"
+                | "bool"
+        );
+        if !floats && !integers {
+            return Ok(None);
+        }
+        let mut items = Vec::new();
+        for index in 0..4096 {
+            let Some(element) = field.at(index) else {
+                break;
+            };
+            if floats {
+                let f = element.float("");
+                items.push(if f.is_finite() { json!(f) } else { json!(0.0) });
+            } else {
+                items.push(json!(element.int("")));
+            }
+        }
+        if items.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(if items.len() == 1 {
+            items.remove(0)
+        } else {
+            Json::Array(items)
+        }))
+    }
+
+    fn paths_get_property_json(&self, handle: Handle, steps: &[Step]) -> Result<Json> {
+        let Some(Step::Field(_)) = steps.first() else {
+            if let Some(Step::Key(key)) = steps.first() {
+                let value = self.idprop_get(handle, key)?;
+                return fold_get(value, &steps[1..]);
+            }
+            return Err(ShimError::invalid("empty property path"));
+        };
+        let mut field_count = 0usize;
+        while matches!(steps.get(field_count), Some(Step::Field(_))) {
+            field_count += 1;
+        }
+        let base = steps[..field_count]
+            .iter()
+            .filter_map(|step| match step {
+                Step::Field(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        let value = match self.get_json(handle, &base) {
+            Ok(value) => value,
+            Err(error) => {
+                if let Some(items) = self.paths_collection_items_opt(handle, &base)? {
+                    let mut names = Vec::with_capacity(items.len().min(1000));
+                    for (index, &item) in items.iter().take(1000).enumerate() {
+                        match self.paths_handle_name_json(item)? {
+                            Json::String(name) => names.push(Json::String(name)),
+                            _ => names.push(json!(index)),
+                        }
+                    }
+                    Json::Array(names)
+                } else if let Some(value) = self.paths_get_dna_json(handle, &base)? {
+                    value
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        fold_get(value, &steps[field_count..])
+    }
+
+    fn paths_set_property_json(
+        &mut self,
+        handle: Handle,
+        steps: &[Step],
+        value: Json,
+    ) -> Result<()> {
+        let Some(Step::Field(_)) = steps.first() else {
+            if let Some(Step::Key(key)) = steps.first() {
+                if steps.len() == 1 {
+                    return self.idprop_set(handle, key, value);
+                }
+                let mut current = self.idprop_get(handle, key)?;
+                fold_set(&mut current, &steps[1..], value)?;
+                return self.idprop_set(handle, key, current);
+            }
+            return Err(ShimError::invalid("empty property path"));
+        };
+        let mut field_count = 0usize;
+        while matches!(steps.get(field_count), Some(Step::Field(_))) {
+            field_count += 1;
+        }
+        let base = steps[..field_count]
+            .iter()
+            .filter_map(|step| match step {
+                Step::Field(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        if field_count == steps.len() {
+            self.set_json(handle, &base, value)
+        } else {
+            let mut current = self.get_json(handle, &base)?;
+            fold_set(&mut current, &steps[field_count..], value)?;
+            self.set_json(handle, &base, current)
+        }
+    }
+
+    fn paths_data_property_json(&self, name: &str) -> Result<Json> {
+        match name {
+            "filepath" => Ok(Json::String(self.file_path())),
+            "use_autopack" => Ok(Json::Bool(self.paths_use_autopack())),
+            "is_saved" => Ok(Json::Bool(!self.file_path().is_empty())),
+            "version" => {
+                let version = self.version();
+                let mut parts = version.split('.');
+                let major = parts.next().and_then(|p| p.parse::<u64>().ok());
+                let minor = parts.next().and_then(|p| p.parse::<u64>().ok());
+                let patch = parts.next().and_then(|p| p.parse::<u64>().ok());
+                match (major, minor, patch) {
+                    (Some(a), Some(b), Some(c)) => Ok(json!([a, b, c])),
+                    _ => Err(ShimError::unsupported("invalid engine version string")),
+                }
+            }
+            _ => Err(ShimError::missing(format!(
+                "bpy.data has no property '{name}'"
+            ))),
+        }
+    }
+
+    fn paths_set_data_property(&mut self, name: &str, value: Json) -> Result<()> {
+        match name {
+            "filepath" => match value {
+                Json::String(path) => self.file_set_filepath(Some(&path)),
+                Json::Null => self.file_set_filepath(None),
+                _ => Err(ShimError::value("data.filepath expects a string or null")),
+            },
+            "use_autopack" => {
+                let flag = value
+                    .as_bool()
+                    .ok_or_else(|| ShimError::value("data.use_autopack expects a boolean"))?;
+                self.paths_set_use_autopack(flag)
+            }
+            "is_saved" | "version" => Err(ShimError::read_only(format!(
+                "bpy.data.{name} is read-only"
+            ))),
+            _ => Err(ShimError::missing(format!(
+                "bpy.data has no property '{name}'"
+            ))),
+        }
+    }
+
+    fn paths_use_autopack(&self) -> bool {
+        self.document()
+            .ids("GLOB")
+            .next()
+            .is_some_and(|glob| glob.int("fileflags") & G_FILE_AUTOPACK != 0)
+    }
+
+    fn paths_set_use_autopack(&mut self, enabled: bool) -> Result<()> {
+        let (old, current) = {
+            let glob = self
+                .document()
+                .ids("GLOB")
+                .next()
+                .ok_or_else(|| ShimError::missing("no FileGlobal"))?;
+            (glob.old(), glob.int("fileflags"))
+        };
+        let next = if enabled {
+            current | G_FILE_AUTOPACK
+        } else {
+            current & !G_FILE_AUTOPACK
+        };
+        self.edit(move |e| {
+            e.int(Key::id(old), "fileflags", next)?;
+            Ok(())
+        })
+    }
+    fn paths_pointer_target_handle(&self, owner: u64, address: u64) -> Result<Handle> {
+        if let Ok(handle) = self.handle(Key::data(owner, address)) {
+            return Ok(handle);
+        }
+        if let Ok(handle) = self.handle(Key::id(address)) {
+            return Ok(handle);
+        }
+        if let Some(found) = owner_of_data(self.document(), address)
+            && let Ok(handle) = self.handle(Key::data(found, address))
+        {
+            return Ok(handle);
+        }
+        Err(ShimError::missing(format!(
+            "pointer target {address:#x} does not exist"
+        )))
+    }
+
+    fn paths_is_id_handle(&self, h: Handle) -> Result<bool> {
+        if h.owner() != h.old() {
+            return Ok(false);
+        }
+        let document = self.document();
+        Ok(document
+            .block(h.old())
+            .is_some_and(|block| block.code != *b"DATA"))
+    }
+
+    fn paths_effective_kind(&self, h: Handle) -> Result<Kind> {
+        let value = self.value(h)?;
+        let kind = Kind::from_type(value.ty());
+        if kind != Kind::Other {
+            return Ok(kind);
+        }
+        if let Some(block) = self.document().block(h.old())
+            && block.code != *b"DATA"
+            && let Ok(code) = std::str::from_utf8(&block.code[..2])
+            && let Some(kind) = kind_from_code(code)
+        {
+            return Ok(kind);
+        }
+        if value.ty() == "ID" || value.field("id.name").is_some() {
+            let raw = value.string("id.name");
+            if let Some(code) = raw.get(..2)
+                && let Some(kind) = kind_from_code(code)
+            {
+                return Ok(kind);
+            }
+        }
+        Ok(Kind::Other)
+    }
+
+    fn paths_validate_pointer_target(
+        &self,
+        source: Handle,
+        target: Handle,
+        check: TargetCheck,
+    ) -> Result<()> {
+        match check {
+            TargetCheck::Kinds(kinds) => {
+                let kind = self.paths_effective_kind(target)?;
+                if !kinds.contains(&kind) {
+                    return Err(ShimError::value(format!(
+                        "pointer expects {}, got {kind:?}",
+                        kinds
+                            .iter()
+                            .map(|kind| format!("{kind:?}"))
+                            .collect::<Vec<_>>()
+                            .join(" or ")
+                    )));
+                }
+            }
+            TargetCheck::AnyId => {
+                if !self.paths_is_id_handle(target)? {
+                    return Err(ShimError::value("pointer property expects a datablock ID"));
+                }
+            }
+            TargetCheck::ObjectData => {
+                if !self.paths_is_id_handle(target)? {
+                    return Err(ShimError::value("Object.data expects a datablock ID"));
+                }
+                let object_type = self.value(source)?.int("type");
+                let code = object_data_code(object_type)?;
+                let block = self
+                    .document()
+                    .block(target.old())
+                    .ok_or_else(|| ShimError::missing("missing target block"))?;
+                if block.code[0] != code.as_bytes()[0] || block.code[1] != code.as_bytes()[1] {
+                    return Err(ShimError::value(format!(
+                        "Object.data expects a {code} datablock"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn paths_parent_would_cycle(&self, h: Handle, target: Handle) -> Result<bool> {
+        let mut current = Some(target);
+        let mut seen = HashSet::new();
+        let mut depth = 0usize;
+        while let Some(node) = current {
+            if node.key == h.key {
+                return Ok(true);
+            }
+            if !seen.insert(node.key) || depth >= 4096 {
+                return Err(ShimError::value("existing parent chain has a cycle"));
+            }
+            depth += 1;
+            current = match self.ptr(node, "parent") {
+                Ok(Some(parent)) => Some(parent),
+                Ok(None) => None,
+                Err(_) => None,
+            };
+        }
+        Ok(false)
+    }
+
+    fn paths_pointer_target_by_name(
+        &self,
+        source: Handle,
+        spec: &PointerWrite,
+        name: &str,
+    ) -> Result<Handle> {
+        match spec.check {
+            TargetCheck::Kinds(kinds) => {
+                for &kind in kinds {
+                    if let Ok(handle) = self.find(kind, name) {
+                        return Ok(handle);
+                    }
+                }
+                Err(ShimError::missing(format!(
+                    "no datablock named {name:?} for this pointer"
+                )))
+            }
+            TargetCheck::AnyId => self.paths_find_any_id(name),
+            TargetCheck::ObjectData => {
+                let object_type = self.value(source)?.int("type");
+                let code = object_data_code(object_type)?;
+                self.paths_find_code_by_name(code, name)
+            }
+        }
+    }
+
+    fn paths_find_code_by_name(&self, code: &str, name: &str) -> Result<Handle> {
+        let document = self.document();
+        let mut linked = None;
+        for value in document.ids(code) {
+            if value.id_name() != name {
+                continue;
+            }
+            if value.ptr("id.lib") == 0 {
+                return self.handle(Key::id(value.old()));
+            }
+            if linked.is_none() {
+                linked = Some(value.old());
+            }
+        }
+        if let Some(old) = linked {
+            return self.handle(Key::id(old));
+        }
+        Err(ShimError::missing(format!(
+            "no {code} datablock named {name:?}"
+        )))
+    }
+
+    fn paths_find_any_id(&self, name: &str) -> Result<Handle> {
+        let document = self.document();
+        let mut linked = None;
+        for &(_, code, _) in DATA_COLLECTIONS {
+            for value in document.ids(code) {
+                if value.id_name() != name {
+                    continue;
+                }
+                if value.ptr("id.lib") == 0 {
+                    return self.handle(Key::id(value.old()));
+                }
+                if linked.is_none() {
+                    linked = Some(value.old());
+                }
+            }
+        }
+        if let Some(old) = linked {
+            return self.handle(Key::id(old));
+        }
+        Err(ShimError::missing(format!("no datablock named {name:?}")))
+    }
+
+    fn paths_collection_items_opt(&self, h: Handle, key: &str) -> Result<Option<Vec<Handle>>> {
+        let ty = self.value(h)?.ty();
+        let items = match (ty, key) {
+            ("Scene", "objects") => Some(self.paths_scene_objects(h)?),
+            ("Scene", "view_layers") => Some(self.paths_list_handles(h, "view_layers")?),
+            ("Scene", "markers" | "timeline_markers") => {
+                Some(self.paths_list_handles(h, "markers")?)
+            }
+            ("Collection" | "Group", "objects") => Some(self.paths_collection_objects(h)?),
+            ("Collection" | "Group", "children") => Some(self.paths_collection_children(h)?),
+            ("Object", "modifiers") => Some(self.paths_list_handles(h, "modifiers")?),
+            ("Object" | "bPoseChannel", "constraints") => {
+                Some(self.paths_list_handles(h, "constraints")?)
+            }
+            ("Object", "vertex_groups") => Some(self.paths_list_handles(h, "defbase")?),
+            ("Object", "particles_systems" | "particlesystem") => {
+                Some(self.paths_list_handles(h, "particlesystem")?)
+            }
+            ("Object", "hooks") => Some(self.paths_list_handles(h, "hooks")?),
+            ("Object", "children") => Some(self.paths_object_children(h)?),
+            ("Object", "material_slots") | ("Mesh", "materials") => {
+                Some(self.paths_material_slot_handles(h)?)
+            }
+            ("Mesh", "vertex_group_names") => {
+                Some(self.paths_list_handles(h, "vertex_group_names")?)
+            }
+            ("bNodeTree", "nodes") => Some(self.paths_list_handles(h, "nodes")?),
+            ("bNodeTree", "links") => Some(self.paths_list_handles(h, "links")?),
+            ("bNodeTree", "inputs") => Some(self.paths_list_handles(h, "inputs")?),
+            ("bNodeTree", "outputs") => Some(self.paths_list_handles(h, "outputs")?),
+            ("bNode", "inputs") => Some(self.paths_list_handles(h, "inputs")?),
+            ("bNode", "outputs") => Some(self.paths_list_handles(h, "outputs")?),
+            ("bAction", "fcurves") => Some(self.paths_action_fcurves(h)?),
+            ("bAction", "slots") => {
+                Some(self.paths_pointer_array_handles(h, "slot_array", "slot_array_num")?)
+            }
+            ("bAction", "layers") => {
+                Some(self.paths_pointer_array_handles(h, "layer_array", "layer_array_num")?)
+            }
+            ("bAction", "strips") => Some(self.paths_action_strips(h)?),
+            ("bAction", "channelbags") => Some(self.paths_action_channelbags(h)?),
+            ("ActionLayer", "strips") => {
+                Some(self.paths_pointer_array_handles(h, "strip_array", "strip_array_num")?)
+            }
+            ("ActionStrip", "channelbags") => Some(self.paths_action_strip_channelbags(h)?),
+            ("ActionChannelBag", "fcurves") => {
+                Some(self.paths_pointer_array_handles(h, "fcurve_array", "fcurve_array_num")?)
+            }
+            ("ActionChannelBag", "groups") => {
+                Some(self.paths_pointer_array_handles(h, "group_array", "group_array_num")?)
+            }
+            ("FCurve", "modifiers") => Some(self.paths_list_handles(h, "modifiers")?),
+            ("AnimData", "drivers") => Some(self.paths_list_handles(h, "drivers")?),
+            ("AnimData", "nla_tracks") => Some(self.paths_list_handles(h, "nla_tracks")?),
+            ("NlaTrack", "strips") => Some(self.paths_list_handles(h, "strips")?),
+            ("NlaStrip", "fcurves") => Some(self.paths_list_handles(h, "fcurves")?),
+            ("NlaStrip", "modifiers") => Some(self.paths_list_handles(h, "modifiers")?),
+            ("NlaStrip", "strips") => Some(self.paths_list_handles(h, "strips")?),
+            ("bArmature", "bonebase") => Some(self.paths_list_handles(h, "bonebase")?),
+            ("bArmature", "bones") => Some(self.paths_all_bones(h)?),
+            ("Bone", "childbase" | "children") => Some(self.paths_list_handles(h, "childbase")?),
+            ("Key", "key_blocks" | "block") => Some(self.paths_list_handles(h, "block")?),
+            _ => None,
+        };
+        Ok(items)
+    }
+
+    fn paths_list_handles(&self, h: Handle, field: &str) -> Result<Vec<Handle>> {
+        let value = self.value(h)?;
+        let owner = h.owner();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for item in value.list(field).take(MAX_ITEMS) {
+            let old = item.old();
+            if old == 0 || !seen.insert(old) {
+                continue;
+            }
+            out.push(self.paths_owned_data_handle(owner, old)?);
+        }
+        Ok(out)
+    }
+
+    fn paths_owned_data_handle(&self, owner: u64, old: u64) -> Result<Handle> {
+        if let Ok(handle) = self.handle(Key::data(owner, old)) {
+            return Ok(handle);
+        }
+        if let Some(found) = owner_of_data(self.document(), old)
+            && let Ok(handle) = self.handle(Key::data(found, old))
+        {
+            return Ok(handle);
+        }
+        let is_id = self
+            .document()
+            .block(old)
+            .is_some_and(|block| block.code != *b"DATA");
+        if is_id {
+            return self.handle(Key::id(old));
+        }
+        Err(ShimError::missing(format!(
+            "collection item {old:#x} does not exist"
+        )))
+    }
+
+    fn paths_pointer_array_handles(
+        &self,
+        h: Handle,
+        field: &str,
+        count_field: &str,
+    ) -> Result<Vec<Handle>> {
+        let value = self.value(h)?;
+        let owner = h.owner();
+        let mut out = Vec::new();
+        for old in pointer_values(value, field, count_field) {
+            out.push(self.paths_pointer_target_handle(owner, old)?);
+        }
+        Ok(out)
+    }
+
+    fn paths_scene_objects(&self, h: Handle) -> Result<Vec<Handle>> {
+        let value = self.value(h)?;
+        let master = value.ptr("master_collection");
+        if master == 0 {
+            return Ok(self.items(Kind::Object));
+        }
+        let document = self.document();
+        let mut seen_collections = HashSet::new();
+        let mut seen_objects = HashSet::new();
+        let mut out = Vec::new();
+        let mut stack = vec![master];
+        while let Some(collection_old) = stack.pop() {
+            if !seen_collections.insert(collection_old) || seen_collections.len() > MAX_ITEMS {
+                continue;
+            }
+            let Some(collection) = document.get(collection_old) else {
+                continue;
+            };
+            for link in collection.list("gobject").take(MAX_ITEMS) {
+                let object = link.ptr("ob");
+                if object != 0 && seen_objects.insert(object) {
+                    out.push(self.handle(Key::id(object))?);
+                }
+            }
+            let mut children = Vec::new();
+            for link in collection.list("children").take(MAX_ITEMS) {
+                let child = link.ptr("collection");
+                if child != 0 {
+                    children.push(child);
+                }
+            }
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        Ok(out)
+    }
+
+    fn paths_collection_objects(&self, h: Handle) -> Result<Vec<Handle>> {
+        let value = self.value(h)?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for link in value.list("gobject").take(MAX_ITEMS) {
+            let object = link.ptr("ob");
+            if object != 0 && seen.insert(object) {
+                out.push(self.handle(Key::id(object))?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn paths_collection_children(&self, h: Handle) -> Result<Vec<Handle>> {
+        let value = self.value(h)?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for link in value.list("children").take(MAX_ITEMS) {
+            let child = link.ptr("collection");
+            if child != 0 && seen.insert(child) {
+                out.push(self.handle(Key::id(child))?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn paths_object_children(&self, h: Handle) -> Result<Vec<Handle>> {
+        let old = h.old();
+        let mut out = Vec::new();
+        for value in self.document().ids("OB").take(MAX_ITEMS) {
+            if value.ptr("parent") == old {
+                out.push(self.handle(Key::id(value.old()))?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn paths_material_slot_handles(&self, h: Handle) -> Result<Vec<Handle>> {
+        Ok(self.material_slots(h)?.into_iter().flatten().collect())
+    }
+
+    fn paths_select_material_slot(&self, h: Handle, step: &Step) -> Result<Option<Handle>> {
+        let slots = self.material_slots(h)?;
+        match step {
+            Step::Index(index) => {
+                let resolved = resolve_index(*index, slots.len())?;
+                Ok(slots[resolved])
+            }
+            Step::Key(wanted) => {
+                for slot in slots.into_iter().flatten() {
+                    if self.paths_item_matches_name(slot, wanted)? {
+                        return Ok(Some(slot));
+                    }
+                }
+                Ok(None)
+            }
+            Step::Field(_) => Err(ShimError::invalid("material_slots needs an index or key")),
+        }
+    }
+
+    fn paths_action_fcurves(&self, h: Handle) -> Result<Vec<Handle>> {
+        let owner = h.owner();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for handle in self.paths_list_handles(h, "curves")? {
+            if seen.insert(handle.key) {
+                out.push(handle);
+            }
+        }
+        let mut olds = Vec::new();
+        if let Some(action) = self.document().get(h.old()) {
+            let layers = pointer_values(action, "layer_array", "layer_array_num");
+            let strip_data = pointer_values(
+                action,
+                "strip_keyframe_data_array",
+                "strip_keyframe_data_array_num",
+            );
+            for layer_old in layers {
+                let Some(layer) = action.get(layer_old) else {
+                    continue;
+                };
+                for strip_old in pointer_values(layer, "strip_array", "strip_array_num") {
+                    let Some(strip) = action.get(strip_old) else {
+                        continue;
+                    };
+                    let data_index = strip.int("data_index");
+                    if data_index < 0 {
+                        continue;
+                    }
+                    let Ok(index) = usize::try_from(data_index) else {
+                        continue;
+                    };
+                    let Some(&strip_data_old) = strip_data.get(index) else {
+                        continue;
+                    };
+                    let Some(strip_data_value) = action.get(strip_data_old) else {
+                        continue;
+                    };
+                    for bag_old in
+                        pointer_values(strip_data_value, "channelbag_array", "channelbag_array_num")
+                    {
+                        let Some(bag) = action.get(bag_old) else {
+                            continue;
+                        };
+                        olds.extend(pointer_values(bag, "fcurve_array", "fcurve_array_num"));
+                    }
+                }
+            }
+        }
+        for old in olds {
+            let handle = self.paths_owned_data_handle(owner, old)?;
+            if seen.insert(handle.key) {
+                out.push(handle);
+            }
+        }
+        Ok(out)
+    }
+
+    fn paths_action_strips(&self, h: Handle) -> Result<Vec<Handle>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for layer in self.collection_items(h, "layers")? {
+            for strip in self.collection_items(layer, "strips")? {
+                if seen.insert(strip.key) {
+                    out.push(strip);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn paths_action_channelbags(&self, h: Handle) -> Result<Vec<Handle>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for strip in self.paths_action_strips(h)? {
+            for bag in self.collection_items(strip, "channelbags")? {
+                if seen.insert(bag.key) {
+                    out.push(bag);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn paths_action_strip_channelbags(&self, h: Handle) -> Result<Vec<Handle>> {
+        let action_old = h.owner();
+        let Some(action) = self.document().get(action_old) else {
+            return Ok(Vec::new());
+        };
+        let strip = self.value(h)?;
+        let data_index = strip.int("data_index");
+        if data_index < 0 {
+            return Ok(Vec::new());
+        }
+        let Ok(index) = usize::try_from(data_index) else {
+            return Ok(Vec::new());
+        };
+        let strip_data = pointer_values(
+            action,
+            "strip_keyframe_data_array",
+            "strip_keyframe_data_array_num",
+        );
+        let Some(&strip_data_old) = strip_data.get(index) else {
+            return Ok(Vec::new());
+        };
+        let Some(strip_data_value) = action.get(strip_data_old) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for old in pointer_values(strip_data_value, "channelbag_array", "channelbag_array_num") {
+            out.push(self.paths_owned_data_handle(action_old, old)?);
+        }
+        Ok(out)
+    }
+
+    fn paths_all_bones(&self, h: Handle) -> Result<Vec<Handle>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack: Vec<Handle> = self
+            .collection_items(h, "bonebase")?
+            .into_iter()
+            .rev()
+            .collect();
+        while let Some(bone) = stack.pop() {
+            if !seen.insert(bone.key) {
+                continue;
+            }
+            out.push(bone);
+            let children = self.collection_items(bone, "childbase")?;
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_roots_subscripts_and_quoted_escapes() -> Result<()> {
+        let steps = parse_path(r#"D.objects["a\"b\\c"].location[2]"#)?;
+        assert_eq!(
+            steps,
+            vec![
+                Step::Field("D".into()),
+                Step::Field("objects".into()),
+                Step::Key("a\"b\\c".into()),
+                Step::Field("location".into()),
+                Step::Index(2),
+            ]
+        );
+        let steps = parse_path("bpy.context.scene.objects['it\\'s']")?;
+        assert_eq!(steps[4], Step::Key("it's".into()));
+        assert!(parse_path("").is_err());
+        assert!(parse_path("objects[\"unterminated]").is_err());
+        assert!(parse_path("scene..name").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_roots_and_empty_scene_collections() -> Result<()> {
+        let engine = NativeEngine::new()?;
+        let scene = engine.active_scene()?;
+        assert_eq!(engine.resolve("scene")?, scene);
+        assert_eq!(engine.resolve("C.scene")?, scene);
+        assert_eq!(engine.resolve("bpy.context.scene")?, scene);
+        assert_eq!(engine.resolve("D.scenes[\"Scene\"]")?, scene);
+        assert_eq!(engine.resolve("bpy.data.scenes[0]")?, scene);
+        assert_eq!(
+            engine.resolve("objects[\"missing\"]").unwrap_err().kind,
+            super::super::RNA_TYPE
+        );
+        assert!(engine.resolve("scene.objects[\"Cube\"]").is_err());
+        assert!(engine.collection_items(scene, "objects")?.is_empty());
+        let collection = engine
+            .ptr(scene, "collection")?
+            .ok_or_else(|| ShimError::missing("scene collection"))?;
+        assert_eq!(engine.kind(collection)?, Kind::Collection);
+        assert_eq!(engine.resolve("scene.collection")?, collection);
+        assert!(engine.collection_items(collection, "objects")?.is_empty());
+        assert_eq!(engine.collection_items(scene, "view_layers")?.len(), 1);
+        assert_eq!(engine.resolve("C.view_layer")?, engine.view_layer()?);
+        Ok(())
+    }
+
+    #[test]
+    fn rna_pointer_and_data_properties_round_trip() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        assert_eq!(engine.rna_get_json("scene.camera")?, "null");
+        let result: Json = serde_json::from_str(&engine.rna_set_any_json("scene.camera", "null")?)?;
+        assert_eq!(result["ok"], json!(true));
+        assert_eq!(engine.rna_get_json("data.filepath")?, "\"\"");
+        assert_eq!(engine.rna_get_json("data.use_autopack")?, "false");
+        engine.rna_set_bool("data.use_autopack", true)?;
+        assert_eq!(engine.rna_get_json("data.use_autopack")?, "true");
+        engine.rna_set_bool("D.use_autopack", false)?;
+        assert_eq!(engine.rna_get_json("bpy.data.use_autopack")?, "false");
+        Ok(())
+    }
+
+    #[test]
+    fn set_ptr_rejects_wrong_type_and_confirms_clearing() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let scene = engine.active_scene()?;
+        let world = engine
+            .ptr(scene, "world")?
+            .ok_or_else(|| ShimError::missing("scene world"))?;
+        assert_eq!(engine.kind(world)?, Kind::World);
+        assert!(engine.set_ptr(scene, "camera", Some(world)).is_err());
+        assert!(engine.ptr(scene, "camera")?.is_none());
+        engine.set_ptr(scene, "camera", None)?;
+        assert!(engine.set_ptr(scene, "not_a_pointer", None).is_err());
+        Ok(())
+    }
+}

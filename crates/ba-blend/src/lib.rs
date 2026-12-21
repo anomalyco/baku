@@ -14,6 +14,7 @@ pub mod glb;
 pub mod header;
 pub mod library;
 pub mod linked;
+pub mod linker;
 pub mod material;
 pub mod mesh;
 pub mod metaballs;

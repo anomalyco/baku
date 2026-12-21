@@ -1,0 +1,734 @@
+//! Use the production blend bridge for evaluated transforms, rigs, constraints,
+//! shape keys, polygon modifiers, geometry nodes and material graphs. The
+//! sidecar owns the parsed document; the store receives the same evaluation.
+use super::{NativeEngine, Result, ShimError};
+use crate::blend_bridge::{self, BlendSidecar};
+use anyhow::{anyhow, bail, ensure};
+use ba_geonodes_gpu::{Engine, Modifier, NodeGraph};
+use ba_scene_graph::{Id, Mesh as BsgMesh, NULL, Scene, Snapshot};
+use std::{collections::BTreeSet, io::Write, path::Path, sync::Arc};
+
+/// The bridge accepts paths. Keep its temporary stream next to the document
+/// so that `//` texture, library and cache references resolve as authored.
+/// The bridge owns its decoded bytes before the temporary stream is dropped.
+pub(super) fn lower(bytes: &[u8], path: &Path) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".ba-eval-").suffix(".blend");
+    let mut stream = if path.as_os_str().is_empty() {
+        builder.tempfile()?
+    } else {
+        builder.tempfile_in(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?
+    };
+    stream.write_all(bytes)?;
+    stream.flush()?;
+    lower_path(stream.path())
+}
+pub(super) fn lower_path(path: &Path) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
+    let mut store =
+        ba_scene_graph::SceneStore::new(Scene::default().build().map_err(ShimError::value)?);
+    let loaded = blend_bridge::load_blend_to_store(path, &mut store)?;
+    Ok((Arc::new(loaded.sidecar), store.head()))
+}
+
+fn snapshot_name(snapshot: &Snapshot, name: ba_scene_graph::H) -> String {
+    snapshot
+        .bytes(name)
+        .and_then(|bytes| crate::scene::decode_string(bytes, "entity name").ok())
+        .unwrap_or_default()
+}
+
+/// One evaluated object geometry read from an immutable BSG1 snapshot.
+#[derive(Clone, Debug)]
+pub struct EvaluatedMesh {
+    pub entity: Id,
+    pub name: String,
+    pub geometry: Id,
+    pub visibility: u32,
+    pub flags: u32,
+    pub transform: ba_scene_graph::Affine,
+    pub positions: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub corner_normals: bool,
+    pub uvs: Vec<[f32; 2]>,
+    pub tri_material: Vec<u32>,
+    pub tri_flags: Vec<u8>,
+    pub slots: Vec<Id>,
+}
+
+fn evaluated_mesh_inner(snapshot: &Snapshot, entity: Id) -> anyhow::Result<EvaluatedMesh> {
+    let record = snapshot
+        .entity(entity)
+        .ok_or_else(|| anyhow!("missing evaluated entity"))?;
+    ensure!(
+        record.geometry != [0; 16],
+        "entity has no evaluated mesh geometry"
+    );
+    let view = snapshot
+        .mesh_view(record.geometry)
+        .ok_or_else(|| anyhow!("missing evaluated mesh"))?;
+    let vectors = |rows: &[[u8; 12]]| {
+        rows.iter()
+            .map(|row| {
+                row.as_chunks::<4>()
+                    .0
+                    .first_chunk::<3>()
+                    .unwrap()
+                    .map(f32::from_le_bytes)
+            })
+            .collect()
+    };
+    Ok(EvaluatedMesh {
+        entity: record.id,
+        name: snapshot_name(snapshot, record.name),
+        geometry: record.geometry,
+        visibility: record.visibility,
+        flags: record.flags,
+        transform: record.transform,
+        positions: vectors(view.positions),
+        triangles: view
+            .indices
+            .iter()
+            .map(|row| {
+                row.as_chunks::<4>()
+                    .0
+                    .first_chunk::<3>()
+                    .unwrap()
+                    .map(u32::from_le_bytes)
+            })
+            .collect(),
+        normals: vectors(view.normals.unwrap_or_default()),
+        corner_normals: view.record.flags & 1 != 0,
+        uvs: view
+            .uv
+            .unwrap_or_default()
+            .iter()
+            .map(|row| {
+                row.as_chunks::<4>()
+                    .0
+                    .first_chunk::<2>()
+                    .unwrap()
+                    .map(f32::from_le_bytes)
+            })
+            .collect(),
+        tri_material: view
+            .tri_material
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect(),
+        tri_flags: view.tri_flags.to_vec(),
+        slots: view.slots.to_vec(),
+    })
+}
+/// Read the evaluated mesh attached to one entity.
+pub fn evaluated_mesh(snapshot: &Snapshot, entity: Id) -> Result<EvaluatedMesh> {
+    evaluated_mesh_inner(snapshot, entity).map_err(ShimError::from)
+}
+
+/// Read every evaluated mesh entity in stable snapshot order.
+pub fn evaluated_meshes(snapshot: &Snapshot) -> Result<Vec<EvaluatedMesh>> {
+    (|| -> anyhow::Result<Vec<EvaluatedMesh>> {
+        let mut out = Vec::new();
+        for entity in crate::scene::entities(snapshot) {
+            if entity.geometry != [0; 16] && snapshot.mesh(entity.geometry).is_some() {
+                out.push(evaluated_mesh_inner(snapshot, entity.id)?);
+            }
+        }
+        Ok(out)
+    })()
+    .map_err(ShimError::from)
+}
+
+/// Read one evaluated mesh by object name.
+pub fn evaluated_mesh_named(snapshot: &Snapshot, name: &str) -> Result<EvaluatedMesh> {
+    let entity = crate::scene::entities(snapshot)
+        .find(|entity| snapshot_name(snapshot, entity.name) == name)
+        .ok_or_else(|| ShimError::missing(format!("mesh object {name:?}")))?
+        .id;
+    evaluated_mesh(snapshot, entity)
+}
+
+/// Geometry-node modifier stack input for one pinned BSG1 entity. This is
+/// the typed bridge to [`crate::geonodes_bridge::evaluate_stack`].
+pub fn evaluate_mesh_stack(
+    snapshot: &Snapshot,
+    entity: Id,
+    engine: &Engine,
+    stack: &[Modifier],
+) -> Result<Snapshot> {
+    (|| -> anyhow::Result<Snapshot> {
+        let base = snapshot.revision();
+        let store = crate::SceneStore::new(snapshot.clone());
+        let receipt = crate::geonodes_bridge::evaluate_stack(&store, base, entity, engine, stack)?;
+        Ok((*store
+            .pin(receipt.revision)
+            .ok_or_else(|| anyhow!("missing graph revision"))?)
+        .clone())
+    })()
+    .map_err(ShimError::from)
+}
+
+/// Geometry-node graph evaluation on one pinned entity.
+pub fn evaluate_mesh_graph<F>(
+    snapshot: &Snapshot,
+    entity: Id,
+    engine: &Engine,
+    build: F,
+) -> Result<Snapshot>
+where
+    F: FnOnce(ba_geonodes_gpu::Mesh) -> NodeGraph,
+{
+    (|| -> anyhow::Result<Snapshot> {
+        let base = snapshot.revision();
+        let store = crate::SceneStore::new(snapshot.clone());
+        let receipt = crate::geonodes_bridge::evaluate_graph(&store, base, entity, engine, build)?;
+        Ok((*store
+            .pin(receipt.revision)
+            .ok_or_else(|| anyhow!("missing graph revision"))?)
+        .clone())
+    })()
+    .map_err(ShimError::from)
+}
+
+/// Fallible graph construction for resident batch inputs.
+pub fn try_evaluate_mesh_graph<F>(
+    snapshot: &Snapshot,
+    entity: Id,
+    engine: &Engine,
+    build: F,
+) -> Result<Snapshot>
+where
+    F: FnOnce(ba_geonodes_gpu::Mesh) -> anyhow::Result<NodeGraph>,
+{
+    (|| -> anyhow::Result<Snapshot> {
+        let base = snapshot.revision();
+        let store = crate::SceneStore::new(snapshot.clone());
+        let receipt =
+            crate::geonodes_bridge::try_evaluate_graph(&store, base, entity, engine, build)?;
+        Ok((*store
+            .pin(receipt.revision)
+            .ok_or_else(|| anyhow!("missing graph revision"))?)
+        .clone())
+    })()
+    .map_err(ShimError::from)
+}
+
+/// Triangle mesh passed to an external GPU stack evaluator.
+///
+/// This mirrors the input of `ba-eval-gpu::evaluate` without adding that
+/// crate as a `ba-core` dependency. Hosts can adapt their
+/// `ba_eval_gpu::Mesh` to this type and the result back through
+/// [`GpuMeshOutput::to_bsg`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub faces: Vec<Vec<u32>>,
+    pub edges: Vec<[u32; 2]>,
+}
+
+impl GpuMesh {
+    /// Extract the triangle domain. Seam splits are kept as vertices, so
+    /// corner UVs and normals survive when the stack preserves topology.
+    pub fn from_bsg(mesh: &BsgMesh) -> Result<Self> {
+        (|| -> anyhow::Result<Self> {
+            ensure!(
+                !mesh.positions.is_empty(),
+                "evaluated mesh has no vertices for GPU stack"
+            );
+            ensure!(
+                mesh.positions
+                    .iter()
+                    .flatten()
+                    .all(|value| value.is_finite()),
+                "non-finite mesh position"
+            );
+            let count = mesh.positions.len();
+            let mut edges = BTreeSet::new();
+            let mut faces = Vec::with_capacity(mesh.indices.len());
+            for triangle in &mesh.indices {
+                for &index in triangle {
+                    ensure!(
+                        (index as usize) < count,
+                        "mesh index out of range for GPU stack"
+                    );
+                }
+                let [a, b, c] = *triangle;
+                ensure!(
+                    a != b && b != c && c != a,
+                    "degenerate triangle for GPU stack"
+                );
+                edges.insert((a.min(b), a.max(b)));
+                edges.insert((b.min(c), b.max(c)));
+                edges.insert((c.min(a), c.max(a)));
+                faces.push(vec![a, b, c]);
+            }
+            Ok(Self {
+                positions: mesh.positions.clone(),
+                faces,
+                edges: edges.into_iter().map(|(a, b)| [a, b]).collect(),
+            })
+        })()
+        .map_err(ShimError::from)
+    }
+}
+
+/// Output of an external GPU stack evaluator (for example `ba-eval-gpu`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuMeshOutput {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub faces: Vec<Vec<u32>>,
+    pub adapter: String,
+}
+
+impl GpuMeshOutput {
+    /// Convert the result back into a BSG1 mesh. Corner attributes and
+    /// material assignment are preserved only when topology is unchanged;
+    /// a changed topology receives fresh triangle flags/material zero.
+    pub fn to_bsg(&self, source: &BsgMesh) -> Result<BsgMesh> {
+        (|| -> anyhow::Result<BsgMesh> {
+            let count = self.positions.len();
+            ensure!(count > 0, "evaluated mesh has no vertices");
+            ensure!(
+                self.positions
+                    .iter()
+                    .flatten()
+                    .all(|value| value.is_finite()),
+                "non-finite evaluated mesh position"
+            );
+            let mut indices = Vec::new();
+            for face in &self.faces {
+                ensure!(
+                    face.len() >= 3,
+                    "evaluated face has fewer than three vertices"
+                );
+                for &index in face {
+                    ensure!(
+                        (index as usize) < count,
+                        "evaluated mesh index out of range"
+                    );
+                }
+                for pair in face[1..].windows(2) {
+                    indices.push([face[0], pair[0], pair[1]]);
+                }
+            }
+            let (normals, corner_normals) = if self.normals.is_empty() {
+                (Vec::new(), false)
+            } else if self.normals.len() == count {
+                ensure!(
+                    self.normals.iter().flatten().all(|value| value.is_finite()),
+                    "non-finite evaluated mesh normal"
+                );
+                (self.normals.clone(), false)
+            } else if self.normals.len() == indices.len() * 3 {
+                ensure!(
+                    self.normals.iter().flatten().all(|value| value.is_finite()),
+                    "non-finite evaluated mesh normal"
+                );
+                (self.normals.clone(), true)
+            } else {
+                bail!(
+                    "evaluated normal count {} matches neither vertices {count} nor corners {}",
+                    self.normals.len(),
+                    indices.len() * 3
+                );
+            };
+            let same_topology = indices == source.indices && count == source.positions.len();
+            let (uv, tri_material, tri_flags, attrs, author_topology, deform) = if same_topology {
+                (
+                    source.uv.clone(),
+                    source.tri_material.clone(),
+                    source.tri_flags.clone(),
+                    source.attrs.clone(),
+                    source.author_topology,
+                    source.deform,
+                )
+            } else {
+                let triangles = indices.len();
+                (
+                    Vec::new(),
+                    vec![0; triangles],
+                    vec![0; triangles],
+                    Vec::new(),
+                    NULL,
+                    NULL,
+                )
+            };
+            Ok(BsgMesh {
+                positions: self.positions.clone(),
+                indices,
+                normals,
+                corner_normals,
+                uv,
+                tri_material,
+                tri_flags,
+                attrs,
+                slots: source.slots.clone(),
+                author_topology,
+                deform,
+            })
+        })()
+        .map_err(ShimError::from)
+    }
+}
+
+/// Adapter for hosts using `ba-eval-gpu`. The
+/// closure blanket below also lets tests and callers pass a local evaluator
+/// without defining a named type.
+pub trait GpuStackEvaluator {
+    fn evaluate(&self, mesh: &GpuMesh, frame: i32) -> Result<GpuMeshOutput>;
+}
+
+impl<F> GpuStackEvaluator for F
+where
+    F: Fn(&GpuMesh, i32) -> Result<GpuMeshOutput>,
+{
+    fn evaluate(&self, mesh: &GpuMesh, frame: i32) -> Result<GpuMeshOutput> {
+        self(mesh, frame)
+    }
+}
+
+/// Evaluate one entity through an external GPU stack hook (for example the
+/// `ba_eval_gpu` modifier stack used by spatial/bake commands) and publish a
+/// derived snapshot. The input snapshot is not modified.
+pub fn evaluate_mesh_with_hook(
+    snapshot: &Snapshot,
+    entity: Id,
+    hook: &dyn GpuStackEvaluator,
+    frame: i32,
+) -> Result<Snapshot> {
+    (|| -> anyhow::Result<Snapshot> {
+        let base = snapshot.revision();
+        let store = crate::SceneStore::new(snapshot.clone());
+        let mut scene = crate::scene::rebuild(snapshot)?;
+        let (geometry_id, original) = {
+            let record = scene
+                .entities
+                .get(&entity)
+                .ok_or_else(|| anyhow!("missing entity for GPU stack"))?;
+            ensure!(record.geometry != [0; 16], "entity has no mesh geometry");
+            let mesh = scene
+                .meshes
+                .get(&record.geometry)
+                .cloned()
+                .ok_or_else(|| anyhow!("missing mesh geometry"))?;
+            (record.geometry, mesh)
+        };
+        let input = GpuMesh::from_bsg(&original)?;
+        let output = hook.evaluate(&input, frame).map_err(anyhow::Error::from)?;
+        let evaluated = output.to_bsg(&original)?;
+        let shared = scene
+            .entities
+            .values()
+            .any(|candidate| candidate.id != entity && candidate.geometry == geometry_id);
+        if shared {
+            let new_id = derived_id(&scene, base, entity, geometry_id, b"gpu-stack")?;
+            scene.meshes.insert(new_id, evaluated);
+            if let Some(record) = scene.entities.get_mut(&entity) {
+                record.geometry = new_id;
+            }
+        } else {
+            scene.meshes.insert(geometry_id, evaluated);
+        }
+        let next = scene.build()?;
+        let receipt = store.publish(base, "dom.gpu.eval", next)?;
+        Ok((*store
+            .pin(receipt.revision)
+            .ok_or_else(|| anyhow!("missing graph revision"))?)
+        .clone())
+    })()
+    .map_err(ShimError::from)
+}
+
+fn scene_uses_id(scene: &Scene, id: Id) -> bool {
+    scene.entities.contains_key(&id)
+        || scene.meshes.contains_key(&id)
+        || scene.materials.contains_key(&id)
+        || scene.cameras.contains_key(&id)
+        || scene.lights.contains_key(&id)
+        || scene.cameras.values().any(|camera| camera.entity == id)
+        || scene.lights.values().any(|light| light.entity == id)
+        || scene.assets.0.contains_key(&id)
+}
+
+fn derived_id(
+    scene: &Scene,
+    base: u64,
+    entity: Id,
+    geometry: Id,
+    tag: &[u8],
+) -> anyhow::Result<Id> {
+    for attempt in 0u64..1024 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"ba-core/dom/eval/v1\0");
+        hasher.update(tag);
+        hasher.update(&base.to_le_bytes());
+        hasher.update(&entity);
+        hasher.update(&geometry);
+        hasher.update(&attempt.to_le_bytes());
+        let digest = hasher.finalize();
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&digest.as_bytes()[..16]);
+        if id != [0; 16] && !scene_uses_id(scene, id) {
+            return Ok(id);
+        }
+    }
+    bail!("unable to allocate a unique derived mesh identifier")
+}
+
+impl NativeEngine {
+    /// Evaluate the current document at the current frame without publishing
+    /// it into the engine's store.
+    pub fn evaluate_current(&self) -> Result<Snapshot> {
+        let mut doc = self.doc.clone();
+        doc.graph = lower(self.document().as_bytes(), &doc.path)?.1;
+        doc.apply_stacks()?;
+        Ok((*doc.graph).clone())
+    }
+
+    /// Evaluated mesh for one BSG1 entity in the current snapshot.
+    pub fn evaluated_mesh(&self, entity: Id) -> Result<EvaluatedMesh> {
+        evaluated_mesh(&self.snapshot(), entity)
+    }
+
+    /// All evaluated mesh entities in the current snapshot.
+    pub fn evaluated_meshes(&self) -> Result<Vec<EvaluatedMesh>> {
+        evaluated_meshes(&self.snapshot())
+    }
+
+    /// Evaluated mesh by Blender object name.
+    pub fn evaluated_mesh_named(&self, name: &str) -> Result<EvaluatedMesh> {
+        evaluated_mesh_named(&self.snapshot(), name)
+    }
+
+    /// Evaluate a `ba-geonodes-gpu` modifier stack on an entity of the
+    /// current snapshot and return the derived snapshot.
+    pub fn evaluate_mesh_stack(
+        &self,
+        entity: Id,
+        engine: &Engine,
+        stack: &[Modifier],
+    ) -> Result<Snapshot> {
+        evaluate_mesh_stack(&self.snapshot(), entity, engine, stack)
+    }
+
+    /// Evaluate a geometry-node graph on an entity of the current snapshot.
+    pub fn evaluate_mesh_graph<F>(&self, entity: Id, engine: &Engine, build: F) -> Result<Snapshot>
+    where
+        F: FnOnce(ba_geonodes_gpu::Mesh) -> NodeGraph,
+    {
+        evaluate_mesh_graph(&self.snapshot(), entity, engine, build)
+    }
+
+    /// Evaluate an entity through an external `ba-eval-gpu` stack hook at the
+    /// current frame.
+    pub fn evaluate_mesh_with_gpu(
+        &self,
+        entity: Id,
+        hook: &dyn GpuStackEvaluator,
+    ) -> Result<Snapshot> {
+        evaluate_mesh_with_hook(&self.snapshot(), entity, hook, self.frame())
+    }
+}
+
+/// Construct a stack adapter in a host which already depends on `ba-eval-gpu`.
+/// `stack(frame)` supplies pose-dependent modifiers for the requested frame.
+/// The host owns device selection and the memory budget; the DOM publishes
+/// the evaluated result atomically with the rest of the frame.
+#[macro_export]
+macro_rules! native_eval_gpu {
+    ($stack:expr, $budget:expr) => {{
+        let stack = $stack;
+        let budget = $budget;
+        move |input: &$crate::dom::eval::GpuMesh,
+              frame: i32|
+              -> $crate::dom::Result<$crate::dom::eval::GpuMeshOutput> {
+            let mesh = ::ba_eval_gpu::Mesh {
+                positions: input.positions.clone(),
+                faces: input.faces.clone(),
+                edges: input.edges.clone(),
+            };
+            let modifiers = stack(frame);
+            let result = ::ba_eval_gpu::evaluate(&mesh, &modifiers, 1, budget)?;
+            Ok($crate::dom::eval::GpuMeshOutput {
+                positions: result.positions,
+                faces: result.faces,
+                normals: result.normals,
+                adapter: result.adapter,
+            })
+        }
+    }};
+}
+
+/// Hooks are host-side evaluators, never executable data from the blend.
+pub type StackHook = Arc<dyn GpuStackEvaluator + Send + Sync>;
+
+impl super::Document {
+    /// Driver values are evaluated on a transient copy. In particular, a
+    /// frame seek must never bake a sampled value into the author's base pose.
+    /// Feed the copy to the regular bridge *before* parenting and constraints.
+    fn sample_drivers(&mut self) -> Result<()> {
+        let file = self.file.blend();
+        let frame = self.frame() as f32 + super::scene(file).map_or(0., |s| s.float("r.subframe"));
+        let mut patches = Vec::new();
+        for object in file.ids("OB") {
+            if !object
+                .follow("adt")
+                .is_some_and(|a| a.ptr("drivers.first") != 0)
+            {
+                continue;
+            }
+            // An existing file can contain non-simple drivers. They remain
+            // serialized and inert; there is no interpreter fallback.
+            let Ok(drivers) = ba_anim::driver::Drivers::read(object) else {
+                continue;
+            };
+            let mut values = ba_anim::action::Values::new();
+            drivers.evaluate(frame, &mut values)?;
+            for ((path, index), value) in values {
+                let field = match path.as_str() {
+                    "location" => "loc",
+                    "rotation_euler" => "rot",
+                    "rotation_quaternion" => "quat",
+                    "scale" => "size",
+                    "delta_location" => "dloc",
+                    "delta_rotation_euler" => "drot",
+                    "delta_scale" => "dscale",
+                    _ => continue,
+                };
+                let Some(slot) = object.field(field).and_then(|v| v.at(index as usize)) else {
+                    continue;
+                };
+                if slot.bytes().len() == 4 && value.is_finite() {
+                    patches.push((object.old(), slot.offset(), value));
+                }
+            }
+        }
+        self.evaluated = None;
+        if !patches.is_empty() {
+            let mut edit = super::Edit::new(file);
+            for (old, offset, value) in patches {
+                let bytes = match file.header().endian {
+                    ba_blend::Endian::Little => value.to_le_bytes(),
+                    ba_blend::Endian::Big => value.to_be_bytes(),
+                };
+                edit.bytes_mut(super::Key::id(old))?[offset..offset + 4].copy_from_slice(&bytes);
+            }
+            let (sampled, graph) = lower(&edit.finish()?, &self.path)?;
+            self.graph = graph;
+            self.evaluated = Some(sampled);
+        }
+        Ok(())
+    }
+
+    pub(super) fn evaluated(&self) -> &BlendSidecar {
+        self.evaluated.as_deref().unwrap_or(&self.file)
+    }
+
+    pub(super) fn apply_stacks(&mut self) -> Result<()> {
+        self.sample_drivers()?;
+        self.stacks
+            .retain(|key, _| self.lifetimes.contains_key(key));
+        for (&key, hook) in &self.stacks {
+            let name = key.value(self.file.blend())?.id_name();
+            let id = self
+                .evaluated()
+                .object_id(name)
+                .ok_or_else(|| ShimError::missing(format!("missing evaluated object {name}")))?;
+            self.graph = Arc::new(evaluate_mesh_with_hook(
+                &self.graph,
+                id,
+                hook.as_ref(),
+                self.frame(),
+            )?);
+        }
+        Ok(())
+    }
+}
+
+impl NativeEngine {
+    /// Attach or detach a resident mesh evaluator. A failing candidate leaves
+    /// both the old evaluator and the published snapshot in place.
+    pub fn set_gpu_stack(&mut self, object: super::Handle, hook: Option<StackHook>) -> Result<()> {
+        if self.kind(object)? != super::Kind::Object {
+            return Err(ShimError::value("expected a mesh object"));
+        }
+        let mut doc = self.doc.clone();
+        match hook {
+            Some(hook) => {
+                doc.stacks.insert(object.key, hook);
+            }
+            None => {
+                doc.stacks.remove(&object.key);
+            }
+        }
+        doc.graph = lower(self.document().as_bytes(), &doc.path)?.1;
+        doc.apply_stacks()?;
+        let graph = (*doc.graph).clone();
+        self.publish(doc, graph)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::ResetSpec;
+    #[test]
+    fn sampled_driver_updates_graph_without_baking_channels() -> Result<()> {
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let cube = engine.find(crate::dom::Kind::Object, "Cube")?;
+        let curve = engine.driver_add(cube, "location", 0)?[0];
+        engine.driver_set_expression(curve, "frame * 2")?;
+        engine.frame_set(7)?;
+        assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 14.);
+        assert_eq!(engine.value(cube)?.float("loc"), 0.);
+        let reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        assert_eq!(reopened.snapshot().root(), engine.snapshot().root());
+        Ok(())
+    }
+    #[test]
+    fn evaluated_mesh_and_stack_keep_the_pinned_input() -> Result<()> {
+        let bytes = ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()?;
+        let engine = NativeEngine::from_bytes(&bytes)?;
+        let original = engine.evaluated_mesh_named("Cube")?;
+        let gpu = |input: &GpuMesh, frame: i32| -> Result<GpuMeshOutput> {
+            assert_eq!(frame, engine.frame());
+            Ok(GpuMeshOutput {
+                positions: input
+                    .positions
+                    .iter()
+                    .map(|p| [p[0] + 2., p[1], p[2]])
+                    .collect(),
+                normals: vec![[0., 0., 1.]; input.positions.len()],
+                faces: input.faces.clone(),
+                adapter: "test".into(),
+            })
+        };
+        let derived = engine.evaluate_mesh_with_gpu(original.entity, &gpu)?;
+        let moved = evaluated_mesh(&derived, original.entity)?;
+        assert_eq!(moved.positions[0][0], original.positions[0][0] + 2.);
+        assert_eq!(moved.triangles, original.triangles);
+        assert_eq!(
+            engine.evaluated_mesh(original.entity)?.positions,
+            original.positions
+        );
+        let geo = engine.evaluate_mesh_stack(original.entity, &Engine::cpu(), &[])?;
+        assert_eq!(evaluated_mesh(&geo, original.entity)?.triangles.len(), 12);
+        Ok(())
+    }
+}

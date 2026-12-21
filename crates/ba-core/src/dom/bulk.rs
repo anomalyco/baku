@@ -1,0 +1,2694 @@
+//! Bulk RNA mesh collection buffers over SDNA, without a Blender runtime.
+//!
+//! The legacy shim exposed `foreach_get`/`foreach_set` over mesh vertex, loop,
+//! polygon, UV and attribute collections, plus per-vertex group weights.  The
+//! native engine reads the same storage directly from SDNA: Blender 5.3's
+//! `AttributeStorage` for geometry/uv/material layers, legacy `CustomData`/
+//! `MVert`/`MLoop`/`MPoly` fields as a fallback, and `MDeformVert` chains for
+//! vertex groups.  Writes edit the existing DATA payloads (or add the missing
+//! attribute record atomically) through `Edit`; no bmesh or mesh creation is
+//! involved.
+
+use super::edit::{Edit, Key};
+use super::{Handle, NativeEngine, Result, ShimError};
+use ba_blend::{Blend, Endian, Value};
+use std::collections::HashSet;
+
+const CD_MVERT: i64 = 0;
+const CD_MDEFORMVERT: i64 = 2;
+const CD_MPOLY: i64 = 25;
+const CD_MLOOP: i64 = 26;
+
+const DOMAIN_POINT: i64 = 0;
+const DOMAIN_FACE: i64 = 2;
+const DOMAIN_CORNER: i64 = 3;
+
+const DT_BOOL: i64 = 0;
+const DT_INT8: i64 = 1;
+const DT_INT16_2D: i64 = 2;
+const DT_INT32: i64 = 3;
+const DT_INT32_2D: i64 = 4;
+const DT_FLOAT: i64 = 5;
+const DT_FLOAT2: i64 = 6;
+const DT_FLOAT3: i64 = 7;
+const DT_BYTE_COLOR: i64 = 9;
+const DT_FLOAT_COLOR: i64 = 10;
+const DT_QUATERNION: i64 = 11;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scalar {
+    Float,
+    Int,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AttrLayout {
+    scalar: Scalar,
+    width: usize,
+    stride: usize,
+}
+
+fn attr_layout(data_type: i64) -> Option<AttrLayout> {
+    let layout = match data_type {
+        DT_BOOL => (Scalar::Int, 1, 1),
+        DT_INT8 => (Scalar::Int, 1, 1),
+        DT_INT16_2D => (Scalar::Int, 2, 4),
+        DT_INT32 => (Scalar::Int, 1, 4),
+        DT_INT32_2D => (Scalar::Int, 2, 8),
+        DT_FLOAT => (Scalar::Float, 1, 4),
+        DT_FLOAT2 => (Scalar::Float, 2, 8),
+        DT_FLOAT3 => (Scalar::Float, 3, 12),
+        DT_BYTE_COLOR => (Scalar::Float, 4, 4),
+        DT_FLOAT_COLOR | DT_QUATERNION => (Scalar::Float, 4, 16),
+        12 | 13 => (Scalar::Float, 4, 16),
+        _ => return None,
+    };
+    Some(AttrLayout {
+        scalar: layout.0,
+        width: layout.1,
+        stride: layout.2,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MeshCounts {
+    verts: usize,
+    faces: usize,
+    corners: usize,
+}
+
+fn mesh_counts(mesh: Value<'_>) -> Result<MeshCounts> {
+    let size = |new_name: &str, old_name: &str| -> Result<usize> {
+        let value = mesh.field(new_name).or_else(|| mesh.field(old_name));
+        let count = value.map_or(0, |field| field.int(""));
+        usize::try_from(count).map_err(|_| ShimError::invalid("negative mesh count"))
+    };
+    Ok(MeshCounts {
+        verts: size("verts_num", "totvert")?,
+        faces: size("faces_num", "totpoly")?,
+        corners: size("corners_num", "totloop")?,
+    })
+}
+
+fn local_payload<'a>(mesh: Value<'a>, old: u64) -> Result<&'a [u8]> {
+    let file: &'a Blend<'a> = mesh.file();
+    let block = mesh
+        .block(old)
+        .ok_or_else(|| ShimError::removed("missing mesh data block"))?;
+    Ok(file.payload(block))
+}
+
+fn draw_i16(endian: Endian, bytes: &[u8], offset: usize) -> i16 {
+    let b = &bytes[offset..offset + 2];
+    match endian {
+        Endian::Little => i16::from_le_bytes([b[0], b[1]]),
+        Endian::Big => i16::from_be_bytes([b[0], b[1]]),
+    }
+}
+
+fn draw_u32(endian: Endian, bytes: &[u8], offset: usize) -> u32 {
+    let b = &bytes[offset..offset + 4];
+    match endian {
+        Endian::Little => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        Endian::Big => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+    }
+}
+
+fn draw_i32(endian: Endian, bytes: &[u8], offset: usize) -> i32 {
+    let b = &bytes[offset..offset + 4];
+    match endian {
+        Endian::Little => i32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        Endian::Big => i32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+    }
+}
+
+fn draw_u64(endian: Endian, bytes: &[u8], offset: usize) -> u64 {
+    let b = &bytes[offset..offset + 8];
+    match endian {
+        Endian::Little => u64::from_le_bytes(b.try_into().unwrap()),
+        Endian::Big => u64::from_be_bytes(b.try_into().unwrap()),
+    }
+}
+
+fn draw_i64(endian: Endian, bytes: &[u8], offset: usize) -> i64 {
+    let b = &bytes[offset..offset + 8];
+    match endian {
+        Endian::Little => i64::from_le_bytes(b.try_into().unwrap()),
+        Endian::Big => i64::from_be_bytes(b.try_into().unwrap()),
+    }
+}
+
+fn draw_f32(endian: Endian, bytes: &[u8], offset: usize) -> f32 {
+    f32::from_bits(draw_u32(endian, bytes, offset))
+}
+
+fn draw_ptr(endian: Endian, pointer_size: usize, bytes: &[u8], offset: usize) -> Result<u64> {
+    match pointer_size {
+        4 => Ok(u64::from(draw_u32(endian, bytes, offset))),
+        8 => Ok(draw_u64(endian, bytes, offset)),
+        _ => Err(ShimError::invalid("invalid pointer size")),
+    }
+}
+
+fn put_i16(endian: Endian, dst: &mut [u8], value: i16) {
+    let bytes = match endian {
+        Endian::Little => value.to_le_bytes(),
+        Endian::Big => value.to_be_bytes(),
+    };
+    dst[..2].copy_from_slice(&bytes);
+}
+
+fn put_i32(endian: Endian, dst: &mut [u8], value: i32) {
+    let bytes = match endian {
+        Endian::Little => value.to_le_bytes(),
+        Endian::Big => value.to_be_bytes(),
+    };
+    dst[..4].copy_from_slice(&bytes);
+}
+
+fn put_i64(endian: Endian, dst: &mut [u8], value: i64) {
+    let bytes = match endian {
+        Endian::Little => value.to_le_bytes(),
+        Endian::Big => value.to_be_bytes(),
+    };
+    dst[..8].copy_from_slice(&bytes);
+}
+
+fn put_f32(endian: Endian, dst: &mut [u8], value: f32) {
+    put_i32(endian, dst, value.to_bits() as i32);
+}
+
+fn put_ptr(endian: Endian, pointer_size: usize, dst: &mut [u8], value: u64) -> Result<()> {
+    match pointer_size {
+        4 => {
+            let v = u32::try_from(value).map_err(|_| ShimError::range("pointer out of range"))?;
+            let bytes = match endian {
+                Endian::Little => v.to_le_bytes(),
+                Endian::Big => v.to_be_bytes(),
+            };
+            dst[..4].copy_from_slice(&bytes);
+        }
+        8 => {
+            let bytes = match endian {
+                Endian::Little => value.to_le_bytes(),
+                Endian::Big => value.to_be_bytes(),
+            };
+            dst[..8].copy_from_slice(&bytes);
+        }
+        _ => return Err(ShimError::invalid("invalid pointer size")),
+    }
+    Ok(())
+}
+
+fn field_offset(dna: &ba_blend::Dna, ty: &str, field: &str) -> Result<usize> {
+    let index = dna
+        .find(ty)
+        .ok_or_else(|| ShimError::unsupported(format!("missing SDNA type {ty}")))?;
+    let field = dna
+        .field(index, field)
+        .ok_or_else(|| ShimError::unsupported(format!("missing SDNA field {ty}.{field}")))?;
+    Ok(field.offset)
+}
+
+#[derive(Clone)]
+struct AttrInfo {
+    name: String,
+    data_type: i64,
+    domain: i64,
+    values_old: u64,
+    size: usize,
+    single: bool,
+}
+
+fn collect_attrs(mesh: Value<'_>) -> Result<Vec<AttrInfo>> {
+    let raw_count = mesh.int("attribute_storage.dna_attributes_num");
+    if raw_count <= 0 {
+        return Ok(Vec::new());
+    }
+    let count =
+        usize::try_from(raw_count).map_err(|_| ShimError::invalid("negative attribute count"))?;
+    let mut out = Vec::with_capacity(count.min(65536));
+    for attr in mesh.array("attribute_storage.dna_attributes").take(count) {
+        let name = attr.string("name").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let data_type = attr.int("data_type");
+        let domain = attr.int("domain");
+        let storage_type = attr.int("storage_type");
+        let data_ptr = attr.ptr("data");
+        if data_ptr == 0 {
+            continue;
+        }
+        let (values_old, size, single) = match storage_type {
+            0 => {
+                let array = attr.follow("data").filter(|v| v.ty() == "AttributeArray");
+                if let Some(array) = array {
+                    let values = array.ptr("data");
+                    let size = array.int("size");
+                    let single = array.int("is_single") != 0;
+                    (values, size, single)
+                } else {
+                    let bytes = local_payload(mesh, data_ptr)?;
+                    let header = mesh.header();
+                    let dna = mesh.file().dna();
+                    let data_off = field_offset(dna, "AttributeArray", "data")?;
+                    let size_off = field_offset(dna, "AttributeArray", "size")?;
+                    let single_off = field_offset(dna, "AttributeArray", "is_single")?;
+                    let values = draw_ptr(header.endian, header.pointer_size, bytes, data_off)?;
+                    let size = draw_i64(header.endian, bytes, size_off);
+                    let single = bytes.get(single_off).copied().unwrap_or(0) != 0;
+                    (values, size, single)
+                }
+            }
+            1 => {
+                let single = attr.follow("data").filter(|v| v.ty() == "AttributeSingle");
+                if let Some(single) = single {
+                    (single.ptr("data"), 1, true)
+                } else {
+                    let bytes = local_payload(mesh, data_ptr)?;
+                    let header = mesh.header();
+                    let data_off = field_offset(mesh.file().dna(), "AttributeSingle", "data")?;
+                    let values = draw_ptr(header.endian, header.pointer_size, bytes, data_off)?;
+                    (values, 1, true)
+                }
+            }
+            _ => continue,
+        };
+        let size =
+            usize::try_from(size).map_err(|_| ShimError::invalid("negative attribute size"))?;
+        if values_old == 0 && size != 0 {
+            continue;
+        }
+        out.push(AttrInfo {
+            name,
+            data_type,
+            domain,
+            values_old,
+            size,
+            single,
+        });
+    }
+    Ok(out)
+}
+
+fn find_attr(
+    attrs: &[AttrInfo],
+    name: &str,
+    domain: Option<i64>,
+    data_type: Option<i64>,
+) -> Option<AttrInfo> {
+    attrs
+        .iter()
+        .find(|a| {
+            a.name == name
+                && domain.is_none_or(|d| a.domain == d)
+                && data_type.is_none_or(|t| a.data_type == t)
+        })
+        .cloned()
+}
+
+fn attr_name_exists(attrs: &[AttrInfo], name: &str) -> bool {
+    attrs.iter().any(|a| a.name == name)
+}
+
+fn read_attr_floats(
+    mesh: Value<'_>,
+    attr: &AttrInfo,
+    expected: Option<usize>,
+    width: usize,
+) -> Result<Vec<f32>> {
+    let layout = attr_layout(attr.data_type).ok_or_else(|| {
+        ShimError::value(format!("unsupported attribute type {}", attr.data_type))
+    })?;
+    if layout.scalar != Scalar::Float {
+        return Err(ShimError::value(format!(
+            "expected a float collection, got integer attribute '{}'",
+            attr.name
+        )));
+    }
+    if layout.width != width {
+        return Err(ShimError::value(format!(
+            "{}: expected width {}, got {width}",
+            attr.name, layout.width
+        )));
+    }
+    if let Some(expected) = expected
+        && attr.size != expected
+    {
+        return Err(ShimError::value(format!(
+            "{}: attribute has {} items, expected {expected}",
+            attr.name, attr.size
+        )));
+    }
+    let count = attr.size;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let bytes = local_payload(mesh, attr.values_old)?;
+    let items = if attr.single { 1 } else { attr.size };
+    let need = items
+        .checked_mul(layout.stride)
+        .ok_or_else(|| ShimError::range("attribute too large"))?;
+    if bytes.len() < need {
+        return Err(ShimError::value(format!(
+            "truncated attribute '{}'",
+            attr.name
+        )));
+    }
+    let endian = mesh.header().endian;
+    let mut out = Vec::with_capacity(count.saturating_mul(width));
+    for i in 0..count {
+        let item = if attr.single { 0 } else { i };
+        let base = item * layout.stride;
+        match attr.data_type {
+            DT_FLOAT | DT_FLOAT2 | DT_FLOAT3 | DT_FLOAT_COLOR | DT_QUATERNION | 12 | 13 => {
+                for c in 0..width {
+                    out.push(draw_f32(endian, bytes, base + c * 4));
+                }
+            }
+            DT_BYTE_COLOR => {
+                for c in 0..4 {
+                    let byte = bytes[base + c];
+                    if c < 3 {
+                        out.push(srgb_to_linear(byte));
+                    } else {
+                        out.push(f32::from(byte) / 255.0);
+                    }
+                }
+            }
+            _ => return Err(ShimError::value("unsupported float attribute type")),
+        }
+    }
+    Ok(out)
+}
+
+fn srgb_to_linear(byte: u8) -> f32 {
+    let value = f32::from(byte) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn read_attr_ints(
+    mesh: Value<'_>,
+    attr: &AttrInfo,
+    expected: Option<usize>,
+    width: usize,
+) -> Result<Vec<i32>> {
+    let layout = attr_layout(attr.data_type).ok_or_else(|| {
+        ShimError::value(format!("unsupported attribute type {}", attr.data_type))
+    })?;
+    if layout.scalar != Scalar::Int {
+        return Err(ShimError::value(format!(
+            "expected an integer collection, got float attribute '{}'",
+            attr.name
+        )));
+    }
+    if layout.width != width {
+        return Err(ShimError::value(format!(
+            "{}: expected width {}, got {width}",
+            attr.name, layout.width
+        )));
+    }
+    if let Some(expected) = expected
+        && attr.size != expected
+    {
+        return Err(ShimError::value(format!(
+            "{}: attribute has {} items, expected {expected}",
+            attr.name, attr.size
+        )));
+    }
+    let count = attr.size;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let bytes = local_payload(mesh, attr.values_old)?;
+    let items = if attr.single { 1 } else { attr.size };
+    let need = items
+        .checked_mul(layout.stride)
+        .ok_or_else(|| ShimError::range("attribute too large"))?;
+    if bytes.len() < need {
+        return Err(ShimError::value(format!(
+            "truncated attribute '{}'",
+            attr.name
+        )));
+    }
+    let endian = mesh.header().endian;
+    let mut out = Vec::with_capacity(count.saturating_mul(width));
+    for i in 0..count {
+        let item = if attr.single { 0 } else { i };
+        let base = item * layout.stride;
+        match attr.data_type {
+            DT_BOOL => out.push(i32::from(bytes[base] != 0)),
+            DT_INT8 => out.push(i32::from(bytes[base] as i8)),
+            DT_INT16_2D => {
+                for c in 0..2 {
+                    out.push(i32::from(draw_i16(endian, bytes, base + c * 2)));
+                }
+            }
+            DT_INT32 => out.push(draw_i32(endian, bytes, base)),
+            DT_INT32_2D => {
+                for c in 0..2 {
+                    out.push(draw_i32(endian, bytes, base + c * 4));
+                }
+            }
+            _ => return Err(ShimError::value("unsupported integer attribute type")),
+        }
+    }
+    Ok(out)
+}
+
+fn extracted_mesh(mesh: Value<'_>) -> Result<ba_blend::mesh::Mesh> {
+    mesh.file().mesh(mesh.old()).map_err(ShimError::from)
+}
+
+fn read_positions(mesh: Value<'_>, attrs: &[AttrInfo], verts: usize) -> Result<Vec<f32>> {
+    if let Some(attr) = find_attr(attrs, "position", Some(DOMAIN_POINT), Some(DT_FLOAT3)) {
+        return read_attr_floats(mesh, &attr, Some(verts), 3);
+    }
+    let extracted = extracted_mesh(mesh)?;
+    if extracted.positions.len() != verts {
+        return Err(ShimError::value("mesh position count mismatch"));
+    }
+    Ok(extracted
+        .positions
+        .iter()
+        .flat_map(|p| p.iter().copied())
+        .collect())
+}
+
+fn read_normals(mesh: Value<'_>, attrs: &[AttrInfo], verts: usize) -> Result<Vec<f32>> {
+    if let Some(attr) = find_attr(attrs, "custom_normal", Some(DOMAIN_POINT), Some(DT_FLOAT3)) {
+        return read_attr_floats(mesh, &attr, Some(verts), 3);
+    }
+    let extracted = extracted_mesh(mesh)?;
+    if extracted.normals.len() != verts {
+        return Err(ShimError::value("mesh normal count mismatch"));
+    }
+    Ok(extracted
+        .normals
+        .iter()
+        .flat_map(|n| n.iter().copied())
+        .collect())
+}
+
+fn read_corner_verts(mesh: Value<'_>, attrs: &[AttrInfo], corners: usize) -> Result<Vec<i32>> {
+    if let Some(attr) = find_attr(attrs, ".corner_vert", Some(DOMAIN_CORNER), None)
+        && let Some(layout) = attr_layout(attr.data_type)
+        && layout.scalar == Scalar::Int
+        && layout.width == 1
+    {
+        return read_attr_ints(mesh, &attr, Some(corners), 1);
+    }
+    let extracted = extracted_mesh(mesh)?;
+    if extracted.corner_verts.len() != corners {
+        return Err(ShimError::value("mesh corner vertex count mismatch"));
+    }
+    Ok(extracted.corner_verts)
+}
+
+fn read_corner_edges(mesh: Value<'_>, attrs: &[AttrInfo], corners: usize) -> Result<Vec<i32>> {
+    if let Some(attr) = find_attr(attrs, ".corner_edge", Some(DOMAIN_CORNER), None)
+        && let Some(layout) = attr_layout(attr.data_type)
+        && layout.scalar == Scalar::Int
+        && layout.width == 1
+    {
+        return read_attr_ints(mesh, &attr, Some(corners), 1);
+    }
+    let extracted = extracted_mesh(mesh)?;
+    if extracted.corner_edges.len() != corners {
+        return Err(ShimError::value("mesh corner edge count mismatch"));
+    }
+    Ok(extracted.corner_edges)
+}
+
+fn read_face_offsets(mesh: Value<'_>, faces: usize) -> Result<Vec<i32>> {
+    for name in ["poly_offset_indices", "face_offset_indices"] {
+        let old = mesh.ptr(name);
+        if old == 0 {
+            continue;
+        }
+        let bytes = local_payload(mesh, old)?;
+        let need = (faces + 1)
+            .checked_mul(4)
+            .ok_or_else(|| ShimError::range("mesh too large"))?;
+        if bytes.len() < need {
+            continue;
+        }
+        let endian = mesh.header().endian;
+        let mut out = Vec::with_capacity(faces + 1);
+        for i in 0..=faces {
+            out.push(draw_i32(endian, bytes, i * 4));
+        }
+        return Ok(out);
+    }
+    let extracted = extracted_mesh(mesh)?;
+    if faces == 0 {
+        return Ok(Vec::new());
+    }
+    if extracted.face_offsets.len() != faces + 1 {
+        return Err(ShimError::value("missing mesh face offsets"));
+    }
+    Ok(extracted.face_offsets)
+}
+
+fn read_material_indices(mesh: Value<'_>, attrs: &[AttrInfo], faces: usize) -> Result<Vec<i32>> {
+    if let Some(attr) = find_attr(attrs, "material_index", Some(DOMAIN_FACE), Some(DT_INT32)) {
+        return read_attr_ints(mesh, &attr, Some(faces), 1);
+    }
+    let extracted = extracted_mesh(mesh)?;
+    if extracted.material_indices.len() != faces {
+        return Err(ShimError::value("mesh material index count mismatch"));
+    }
+    Ok(extracted.material_indices)
+}
+
+fn read_sharp_faces(mesh: Value<'_>, attrs: &[AttrInfo], faces: usize) -> Result<Vec<i32>> {
+    if let Some(attr) = find_attr(attrs, "sharp_face", Some(DOMAIN_FACE), Some(DT_BOOL)) {
+        return read_attr_ints(mesh, &attr, Some(faces), 1);
+    }
+    let extracted = extracted_mesh(mesh)?;
+    if extracted.sharp_face.len() != faces {
+        return Err(ShimError::value("mesh sharp face count mismatch"));
+    }
+    Ok(extracted.sharp_face.iter().map(|&b| i32::from(b)).collect())
+}
+
+fn is_uv_component(name: &str) -> bool {
+    matches!(name, "vector" | "uv" | "UV" | "uvs")
+}
+
+struct UvRequest {
+    layer: Option<String>,
+}
+
+fn uv_request(collection: &str, attribute: &str) -> Result<Option<UvRequest>> {
+    let rest = if let Some(r) = collection.strip_prefix("uv_layers") {
+        r
+    } else if let Some(r) = collection.strip_prefix("uv_layer") {
+        r
+    } else {
+        return Ok(None);
+    };
+    if !rest.is_empty()
+        && !rest
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '.' | ':' | '/' | '['))
+    {
+        return Ok(None);
+    }
+    let trimmed = rest
+        .trim_start_matches(['.', ':', '/', '['])
+        .trim_end_matches(']');
+    let trimmed = trimmed
+        .strip_suffix(".uv")
+        .or_else(|| trimmed.strip_suffix(".data"))
+        .unwrap_or(trimmed);
+    let mut layer = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    };
+    let mut component = attribute;
+    let mut valid = true;
+    if let Some((base, last)) = attribute.rsplit_once('.')
+        && is_uv_component(last)
+    {
+        if layer.is_some() && layer.as_deref() != Some(base) {
+            return Err(ShimError::value("conflicting UV layer names"));
+        }
+        if layer.is_none() {
+            layer = Some(base.to_string());
+        }
+        component = last;
+    }
+    if !is_uv_component(component) {
+        if layer.is_none() && !attribute.is_empty() {
+            layer = Some(attribute.to_string());
+        } else {
+            valid = attribute.is_empty() && layer.is_some();
+        }
+    }
+    if !valid {
+        return Err(ShimError::value(format!(
+            "unsupported UV property '{attribute}' (expected 'vector' or 'uv')"
+        )));
+    }
+    Ok(Some(UvRequest { layer }))
+}
+
+fn active_uv_name(mesh: Value<'_>, attrs: &[AttrInfo]) -> Option<String> {
+    let active = mesh.string("active_uv_map_attribute");
+    if !active.is_empty() {
+        return Some(active.to_string());
+    }
+    let default = mesh.string("default_uv_map_attribute");
+    if !default.is_empty() {
+        return Some(default.to_string());
+    }
+    if attrs
+        .iter()
+        .any(|a| a.name == "UVMap" && a.domain == DOMAIN_CORNER && a.data_type == DT_FLOAT2)
+    {
+        return Some("UVMap".into());
+    }
+    attrs
+        .iter()
+        .find(|a| a.domain == DOMAIN_CORNER && a.data_type == DT_FLOAT2)
+        .map(|a| a.name.clone())
+}
+
+fn read_uvs(
+    mesh: Value<'_>,
+    attrs: &[AttrInfo],
+    corners: usize,
+    requested: Option<&str>,
+) -> Result<Vec<f32>> {
+    if let Some(name) = requested {
+        if let Some(attr) = find_attr(attrs, name, Some(DOMAIN_CORNER), Some(DT_FLOAT2)) {
+            return read_attr_floats(mesh, &attr, Some(corners), 2);
+        }
+        let extracted = extracted_mesh(mesh)?;
+        if let Some(layer) = extracted.uv_maps.iter().find(|l| l.name == name) {
+            if layer.values.len() != corners {
+                return Err(ShimError::value("UV layer corner count mismatch"));
+            }
+            return Ok(layer
+                .values
+                .iter()
+                .flat_map(|uv| uv.iter().copied())
+                .collect());
+        }
+        return Err(ShimError::missing(format!("UV layer {name:?}")));
+    }
+    if let Some(name) = active_uv_name(mesh, attrs) {
+        if let Some(attr) = find_attr(attrs, &name, Some(DOMAIN_CORNER), Some(DT_FLOAT2)) {
+            return read_attr_floats(mesh, &attr, Some(corners), 2);
+        }
+        let extracted = extracted_mesh(mesh)?;
+        if let Some(layer) = extracted.uv_maps.iter().find(|l| l.name == name) {
+            if layer.values.len() != corners {
+                return Err(ShimError::value("UV layer corner count mismatch"));
+            }
+            return Ok(layer
+                .values
+                .iter()
+                .flat_map(|uv| uv.iter().copied())
+                .collect());
+        }
+    }
+    let extracted = extracted_mesh(mesh)?;
+    if let Some(layer) = extracted.uv_maps.first() {
+        if layer.values.len() != corners {
+            return Err(ShimError::value("UV layer corner count mismatch"));
+        }
+        return Ok(layer
+            .values
+            .iter()
+            .flat_map(|uv| uv.iter().copied())
+            .collect());
+    }
+    Err(ShimError::missing("no UV layer"))
+}
+
+fn push_candidate(candidates: &mut Vec<String>, name: &str) {
+    if !name.is_empty() && !candidates.iter().any(|candidate| candidate == name) {
+        candidates.push(name.to_string());
+    }
+}
+
+fn attribute_candidates(collection: &str, attribute: &str) -> Result<Option<Vec<String>>> {
+    let mut candidates = Vec::new();
+    let component_split = |name: &str, candidates: &mut Vec<String>| {
+        if let Some((base, last)) = name.rsplit_once('.')
+            && matches!(last, "vector" | "color" | "value" | "uv" | "co" | "data")
+        {
+            push_candidate(candidates, base);
+        }
+    };
+    if matches!(
+        collection,
+        "attributes" | "attribute" | "color_attributes" | "color_attribute"
+    ) {
+        push_candidate(&mut candidates, attribute);
+        component_split(attribute, &mut candidates);
+        return Ok(Some(candidates));
+    }
+    for prefix in [
+        "attributes.",
+        "attribute.",
+        "color_attributes.",
+        "color_attribute.",
+    ] {
+        if let Some(rest) = collection.strip_prefix(prefix) {
+            if attribute.is_empty()
+                || matches!(
+                    attribute,
+                    "vector" | "color" | "value" | "uv" | "co" | "data"
+                )
+            {
+                push_candidate(&mut candidates, rest);
+            } else {
+                push_candidate(&mut candidates, &format!("{rest}.{attribute}"));
+            }
+            component_split(rest, &mut candidates);
+            return Ok(Some(candidates));
+        }
+    }
+    for prefix in [
+        "attributes:",
+        "attribute:",
+        "color_attributes:",
+        "color_attribute:",
+    ] {
+        if let Some(rest) = collection.strip_prefix(prefix) {
+            push_candidate(&mut candidates, &format!("{rest}.{attribute}"));
+            push_candidate(&mut candidates, rest);
+            return Ok(Some(candidates));
+        }
+    }
+    Ok(None)
+}
+
+fn group_request(collection: &str, attribute: &str) -> Result<Option<String>> {
+    let rest = if let Some(r) = collection.strip_prefix("vertex_groups") {
+        r
+    } else if let Some(r) = collection.strip_prefix("vertex_group") {
+        r
+    } else {
+        return Ok(None);
+    };
+    if !rest.is_empty()
+        && !rest
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '.' | ':' | '/' | '['))
+    {
+        return Ok(None);
+    }
+    let trimmed = rest
+        .trim_start_matches(['.', ':', '/', '['])
+        .trim_end_matches(']');
+    let trimmed = trimmed
+        .strip_suffix(".weights")
+        .or_else(|| trimmed.strip_suffix(".weight"))
+        .unwrap_or(trimmed);
+    let mut group = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    };
+    let is_weights = |s: &str| matches!(s, "weights" | "weight" | "w" | "value");
+    if let Some((base, last)) = attribute.rsplit_once('.') {
+        if is_weights(last) {
+            if group.is_some() && group.as_deref() != Some(base) {
+                return Err(ShimError::value("conflicting vertex group names"));
+            }
+            if group.is_none() {
+                group = Some(base.to_string());
+            }
+        } else if group.is_none() || !is_weights(attribute) {
+            return Err(ShimError::value(format!(
+                "unsupported vertex group property '{attribute}'"
+            )));
+        }
+    } else if !is_weights(attribute) {
+        return Err(ShimError::value(format!(
+            "unsupported vertex group property '{attribute}'"
+        )));
+    }
+    let Some(group) = group else {
+        return Err(ShimError::value("missing vertex group name"));
+    };
+    if group.is_empty() || group.contains('\0') {
+        return Err(ShimError::value("invalid vertex group name"));
+    }
+    Ok(Some(group))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Placement {
+    MeshNames,
+    MeshDefbase,
+    ObjectDefbase,
+}
+
+fn group_names(
+    mesh: Value<'_>,
+    object: Option<Value<'_>>,
+) -> (Vec<String>, Placement, Option<u64>) {
+    let names: Vec<String> = mesh
+        .list("vertex_group_names")
+        .map(|group| group.string("name").to_string())
+        .collect();
+    if !names.is_empty() {
+        return (names, Placement::MeshNames, None);
+    }
+    if let Some(object) = object {
+        let names: Vec<String> = object
+            .list("defbase")
+            .map(|group| group.string("name").to_string())
+            .collect();
+        if !names.is_empty() {
+            return (names, Placement::ObjectDefbase, Some(object.old()));
+        }
+    }
+    let names: Vec<String> = mesh
+        .list("defbase")
+        .map(|group| group.string("name").to_string())
+        .collect();
+    if !names.is_empty() {
+        return (names, Placement::MeshDefbase, None);
+    }
+    let placement = if mesh.field("vertex_group_names").is_some() {
+        Placement::MeshNames
+    } else if object.is_some_and(|o| o.field("defbase").is_some()) {
+        Placement::ObjectDefbase
+    } else if mesh.field("defbase").is_some() {
+        Placement::MeshDefbase
+    } else {
+        Placement::MeshNames
+    };
+    (
+        Vec::new(),
+        placement,
+        if matches!(placement, Placement::ObjectDefbase) {
+            object.map(Value::old)
+        } else {
+            None
+        },
+    )
+}
+
+fn read_group_weights(
+    mesh: Value<'_>,
+    object: Option<Value<'_>>,
+    group: &str,
+    vertices: usize,
+    verts: usize,
+) -> Result<Vec<f32>> {
+    if vertices > verts {
+        return Err(ShimError::range(format!(
+            "vertex count {vertices} exceeds mesh vertex count {verts}"
+        )));
+    }
+    let (names, _, _) = group_names(mesh, object);
+    let index = names
+        .iter()
+        .position(|name| name == group)
+        .ok_or_else(|| ShimError::missing(format!("vertex group {group:?}")))?;
+    let mut out = vec![0.0_f32; vertices];
+    if vertices == 0 {
+        return Ok(out);
+    }
+    let extracted = extracted_mesh(mesh)?;
+    if extracted.weights.is_empty() {
+        return Ok(out);
+    }
+    if extracted.weights.len() != verts {
+        return Err(ShimError::value("vertex weight count mismatch"));
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        if let Some(entries) = extracted.weights.get(i)
+            && let Some(&(_, weight)) = entries.iter().find(|(nr, _)| *nr as usize == index)
+        {
+            *slot = weight;
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LayerInfo {
+    data_old: u64,
+    layers_old: u64,
+    index: usize,
+}
+
+fn find_layer(
+    mesh: Value<'_>,
+    domain_field: &str,
+    layer_type: i64,
+    name: Option<&str>,
+) -> Result<Option<LayerInfo>> {
+    let Some(custom) = mesh.field(domain_field) else {
+        return Ok(None);
+    };
+    let raw_count = custom.int("totlayer");
+    if raw_count <= 0 {
+        return Ok(None);
+    }
+    let count =
+        usize::try_from(raw_count).map_err(|_| ShimError::invalid("negative layer count"))?;
+    let layers_old = custom.ptr("layers");
+    if layers_old == 0 {
+        return Ok(None);
+    }
+    let block = mesh
+        .block(layers_old)
+        .ok_or_else(|| ShimError::removed("missing custom data layers"))?;
+    if block.sdna != 0 {
+        for (index, layer) in custom.array("layers").take(count).enumerate() {
+            if layer.int("type") != layer_type {
+                continue;
+            }
+            if let Some(name) = name
+                && layer.string("name") != name
+            {
+                continue;
+            }
+            let data_old = layer.ptr("data");
+            if data_old != 0 {
+                return Ok(Some(LayerInfo {
+                    data_old,
+                    layers_old,
+                    index,
+                }));
+            }
+        }
+        return Ok(None);
+    }
+    let header = mesh.header();
+    let dna = mesh.file().dna();
+    let layer_sdna = dna
+        .find("CustomDataLayer")
+        .ok_or_else(|| ShimError::unsupported("missing SDNA type CustomDataLayer"))?;
+    let layer_size = dna.structure(layer_sdna).map_or(0, |s| s.size);
+    let type_off = field_offset(dna, "CustomDataLayer", "type")?;
+    let name_off = field_offset(dna, "CustomDataLayer", "name")?;
+    let name_size = dna.field(layer_sdna, "name").map_or(0, |field| field.size);
+    let data_off = field_offset(dna, "CustomDataLayer", "data")?;
+    let bytes = local_payload(mesh, layers_old)?;
+    for index in 0..count {
+        let base = index
+            .checked_mul(layer_size)
+            .ok_or_else(|| ShimError::range("layer offset overflow"))?;
+        let layer = bytes
+            .get(base..base + layer_size)
+            .ok_or_else(|| ShimError::value("truncated custom data layers"))?;
+        let ty = i64::from(draw_i32(header.endian, layer, type_off));
+        if ty != layer_type {
+            continue;
+        }
+        if let Some(name) = name {
+            let raw = layer
+                .get(name_off..name_off + name_size)
+                .ok_or_else(|| ShimError::value("truncated custom data layer"))?;
+            let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let actual = std::str::from_utf8(&raw[..len]).unwrap_or_default();
+            if actual != name {
+                continue;
+            }
+        }
+        let data_old = draw_ptr(header.endian, header.pointer_size, layer, data_off)?;
+        if data_old != 0 {
+            return Ok(Some(LayerInfo {
+                data_old,
+                layers_old,
+                index,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn read_floats(
+    mesh: Value<'_>,
+    object: Option<Value<'_>>,
+    collection: &str,
+    attribute: &str,
+    width: usize,
+) -> Result<Vec<f32>> {
+    let counts = mesh_counts(mesh)?;
+    let attrs = collect_attrs(mesh)?;
+    if let Some(uv) = uv_request(collection, attribute)? {
+        if width != 2 {
+            return Err(ShimError::value("UV buffers have width 2"));
+        }
+        return read_uvs(mesh, &attrs, counts.corners, uv.layer.as_deref());
+    }
+    if let Some(group) = group_request(collection, attribute)? {
+        if width != 1 {
+            return Err(ShimError::value("vertex group weights have width 1"));
+        }
+        return read_group_weights(mesh, object, &group, counts.verts, counts.verts);
+    }
+    let collection = match collection {
+        "verts" => "vertices",
+        "corners" => "loops",
+        "faces" => "polygons",
+        "face_vertices" => "loops",
+        "face_sizes" => "polygons",
+        other => other,
+    };
+    let attribute = match (collection, attribute) {
+        ("loops", "face_vertices") => "vertex_index",
+        ("polygons", "face_sizes") | ("polygons", "face_size") => "loop_total",
+        (_, other) => other,
+    };
+    match collection {
+        "vertices" | "vertex" | "vertex_normals" | "normals" => match attribute {
+            "co" | "position" | "undeformed_co" => {
+                if collection != "vertices" && collection != "vertex" {
+                    return Err(ShimError::value("expected vertex property"));
+                }
+                if width != 3 {
+                    return Err(ShimError::value("vertex coordinates have width 3"));
+                }
+                read_positions(mesh, &attrs, counts.verts)
+            }
+            "normal" | "vector" => {
+                if width != 3 {
+                    return Err(ShimError::value("normals have width 3"));
+                }
+                read_normals(mesh, &attrs, counts.verts)
+            }
+            other => Err(ShimError::value(format!(
+                "unsupported vertex property '{other}'"
+            ))),
+        },
+        "loops" | "loop" | "polygons" | "polygon" => {
+            Err(ShimError::value("integer collection; use foreach_get_ints"))
+        }
+        _ => {
+            if let Some(candidates) = attribute_candidates(collection, attribute)? {
+                for candidate in candidates {
+                    if let Some(attr) = attrs.iter().find(|a| a.name == candidate) {
+                        let layout = attr_layout(attr.data_type).ok_or_else(|| {
+                            ShimError::value(format!(
+                                "unsupported attribute type {}",
+                                attr.data_type
+                            ))
+                        })?;
+                        if layout.width != width {
+                            return Err(ShimError::value(format!(
+                                "{}: expected width {}, got {width}",
+                                attr.name, layout.width
+                            )));
+                        }
+                        return read_attr_floats(mesh, attr, None, width);
+                    }
+                }
+                return Err(ShimError::missing(format!("attribute {attribute:?}")));
+            }
+            Err(ShimError::unsupported(format!(
+                "unsupported mesh collection '{collection}'"
+            )))
+        }
+    }
+}
+
+fn read_ints(
+    mesh: Value<'_>,
+    object: Option<Value<'_>>,
+    collection: &str,
+    attribute: &str,
+    width: usize,
+) -> Result<Vec<i32>> {
+    let counts = mesh_counts(mesh)?;
+    let attrs = collect_attrs(mesh)?;
+    if uv_request(collection, attribute)?.is_some() {
+        return Err(ShimError::value("UV buffers are float arrays"));
+    }
+    if let Some(group) = group_request(collection, attribute)? {
+        if width != 1 {
+            return Err(ShimError::value("vertex group weights have width 1"));
+        }
+        let weights = read_group_weights(mesh, object, &group, counts.verts, counts.verts)?;
+        return Ok(weights
+            .into_iter()
+            .map(|w| if w != 0.0 { 1 } else { 0 })
+            .collect());
+    }
+    let collection = match collection {
+        "verts" => "vertices",
+        "corners" => "loops",
+        "faces" => "polygons",
+        "face_vertices" => "loops",
+        "face_sizes" => "polygons",
+        other => other,
+    };
+    let attribute = match (collection, attribute) {
+        ("loops", "face_vertices") => "vertex_index",
+        ("polygons", "face_sizes") | ("polygons", "face_size") => "loop_total",
+        (_, other) => other,
+    };
+    match collection {
+        "loops" | "loop" => match attribute {
+            "vertex_index" | "vertex_vert" => {
+                if width != 1 {
+                    return Err(ShimError::value("corner vertex indices have width 1"));
+                }
+                read_corner_verts(mesh, &attrs, counts.corners)
+            }
+            "edge_index" => {
+                if width != 1 {
+                    return Err(ShimError::value("corner edge indices have width 1"));
+                }
+                read_corner_edges(mesh, &attrs, counts.corners)
+            }
+            other => Err(ShimError::value(format!(
+                "unsupported loop property '{other}'"
+            ))),
+        },
+        "polygons" | "polygon" => match attribute {
+            "loop_total" => {
+                if width != 1 {
+                    return Err(ShimError::value("face sizes have width 1"));
+                }
+                let offsets = read_face_offsets(mesh, counts.faces)?;
+                if counts.faces == 0 {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::with_capacity(counts.faces);
+                for pair in offsets.windows(2) {
+                    out.push(pair[1] - pair[0]);
+                }
+                Ok(out)
+            }
+            "loop_start" => {
+                if width != 1 {
+                    return Err(ShimError::value("face offsets have width 1"));
+                }
+                let offsets = read_face_offsets(mesh, counts.faces)?;
+                if counts.faces == 0 {
+                    return Ok(Vec::new());
+                }
+                Ok(offsets.into_iter().take(counts.faces).collect())
+            }
+            "material_index" => {
+                if width != 1 {
+                    return Err(ShimError::value("material indices have width 1"));
+                }
+                read_material_indices(mesh, &attrs, counts.faces)
+            }
+            "sharp_face" => {
+                if width != 1 {
+                    return Err(ShimError::value("sharp face flags have width 1"));
+                }
+                read_sharp_faces(mesh, &attrs, counts.faces)
+            }
+            "use_smooth" => {
+                if width != 1 {
+                    return Err(ShimError::value("smooth face flags have width 1"));
+                }
+                let mut sharp = read_sharp_faces(mesh, &attrs, counts.faces)?;
+                for flag in &mut sharp {
+                    *flag = i32::from(*flag == 0);
+                }
+                Ok(sharp)
+            }
+            other => Err(ShimError::value(format!(
+                "unsupported polygon property '{other}'"
+            ))),
+        },
+        _ => {
+            if let Some(candidates) = attribute_candidates(collection, attribute)? {
+                for candidate in candidates {
+                    if let Some(attr) = attrs.iter().find(|a| a.name == candidate) {
+                        let layout = attr_layout(attr.data_type).ok_or_else(|| {
+                            ShimError::value(format!(
+                                "unsupported attribute type {}",
+                                attr.data_type
+                            ))
+                        })?;
+                        if layout.width != width {
+                            return Err(ShimError::value(format!(
+                                "{}: expected width {}, got {width}",
+                                attr.name, layout.width
+                            )));
+                        }
+                        return read_attr_ints(mesh, attr, None, width);
+                    }
+                }
+                return Err(ShimError::missing(format!("attribute {attribute:?}")));
+            }
+            Err(ShimError::unsupported(format!(
+                "unsupported mesh collection '{collection}'"
+            )))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding {
+    F32,
+    I32,
+    I16,
+    U8Bool,
+}
+
+fn encoding_size(encoding: Encoding) -> usize {
+    match encoding {
+        Encoding::F32 | Encoding::I32 => 4,
+        Encoding::I16 => 2,
+        Encoding::U8Bool => 1,
+    }
+}
+
+#[derive(Clone)]
+enum Location {
+    Existing {
+        old: u64,
+        offset: usize,
+        stride: usize,
+    },
+    Create {
+        name: String,
+        domain: i64,
+        data_type: i64,
+        uv_active: bool,
+    },
+}
+
+#[derive(Clone)]
+struct TargetPlan {
+    count: usize,
+    width: usize,
+    scalar: Scalar,
+    encoding: Encoding,
+    endian: Endian,
+    single: bool,
+    invert_bool: bool,
+    location: Location,
+}
+
+struct Payload {
+    bytes: Vec<u8>,
+    item_bytes: usize,
+}
+
+fn struct_layout(mesh: Value<'_>, ty: &str, field: &str) -> Result<(usize, usize)> {
+    let dna = mesh.file().dna();
+    let index = dna
+        .find(ty)
+        .ok_or_else(|| ShimError::unsupported(format!("missing SDNA type {ty}")))?;
+    let stride = dna.structure(index).map_or(0, |s| s.size);
+    if stride == 0 {
+        return Err(ShimError::unsupported(format!("invalid SDNA type {ty}")));
+    }
+    let offset = field_offset(dna, ty, field)?;
+    Ok((stride, offset))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn legacy_struct_plan(
+    mesh: Value<'_>,
+    old: u64,
+    struct_name: &str,
+    field_name: &str,
+    count: usize,
+    width: usize,
+    scalar: Scalar,
+    encoding: Encoding,
+    invert_bool: bool,
+) -> Result<TargetPlan> {
+    let (stride, offset) = struct_layout(mesh, struct_name, field_name)?;
+    Ok(TargetPlan {
+        count,
+        width,
+        scalar,
+        encoding,
+        endian: mesh.header().endian,
+        single: false,
+        invert_bool,
+        location: Location::Existing {
+            old,
+            offset,
+            stride,
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn legacy_plan(
+    mesh: Value<'_>,
+    domain_field: &str,
+    layer_type: i64,
+    pointer_field: &str,
+    struct_name: &str,
+    field_name: &str,
+    count: usize,
+    width: usize,
+    scalar: Scalar,
+    encoding: Encoding,
+    invert_bool: bool,
+) -> Result<Option<TargetPlan>> {
+    if let Some(layer) = find_layer(mesh, domain_field, layer_type, None)? {
+        return Ok(Some(legacy_struct_plan(
+            mesh,
+            layer.data_old,
+            struct_name,
+            field_name,
+            count,
+            width,
+            scalar,
+            encoding,
+            invert_bool,
+        )?));
+    }
+    let old = mesh.ptr(pointer_field);
+    if old != 0 {
+        return Ok(Some(legacy_struct_plan(
+            mesh,
+            old,
+            struct_name,
+            field_name,
+            count,
+            width,
+            scalar,
+            encoding,
+            invert_bool,
+        )?));
+    }
+    Ok(None)
+}
+
+fn existing_attr_plan(
+    attr: &AttrInfo,
+    expected_count: Option<usize>,
+    endian: Endian,
+    invert_bool: bool,
+) -> Result<TargetPlan> {
+    let layout = attr_layout(attr.data_type).ok_or_else(|| {
+        ShimError::value(format!("unsupported attribute type {}", attr.data_type))
+    })?;
+    if let Some(expected) = expected_count
+        && attr.size != expected
+    {
+        return Err(ShimError::value(format!(
+            "{}: attribute has {} items, expected {expected}",
+            attr.name, attr.size
+        )));
+    }
+    if attr.size > 0 && attr.values_old == 0 {
+        return Err(ShimError::removed(format!(
+            "attribute '{}' has no data",
+            attr.name
+        )));
+    }
+    let encoding = match attr.data_type {
+        DT_FLOAT | DT_FLOAT2 | DT_FLOAT3 | DT_FLOAT_COLOR | DT_QUATERNION | 12 | 13 => {
+            Encoding::F32
+        }
+        DT_INT32 | DT_INT32_2D => Encoding::I32,
+        DT_BOOL => Encoding::U8Bool,
+        DT_BYTE_COLOR => {
+            return Err(ShimError::unsupported(
+                "byte color attributes are not writable through float buffers",
+            ));
+        }
+        _ => {
+            return Err(ShimError::unsupported(format!(
+                "attribute '{}' of type {} is not writable",
+                attr.name, attr.data_type
+            )));
+        }
+    };
+    Ok(TargetPlan {
+        count: attr.size,
+        width: layout.width,
+        scalar: layout.scalar,
+        encoding,
+        endian,
+        single: attr.single,
+        invert_bool,
+        location: Location::Existing {
+            old: attr.values_old,
+            offset: 0,
+            stride: layout.stride,
+        },
+    })
+}
+
+fn generic_attribute_plan(
+    attrs: &[AttrInfo],
+    collection: &str,
+    attribute: &str,
+    endian: Endian,
+) -> Result<TargetPlan> {
+    let candidates = attribute_candidates(collection, attribute)?
+        .ok_or_else(|| ShimError::unsupported(format!("unsupported collection '{collection}'")))?;
+    for candidate in candidates {
+        if let Some(attr) = attrs.iter().find(|a| a.name == candidate) {
+            return existing_attr_plan(attr, None, endian, false);
+        }
+    }
+    Err(ShimError::missing(format!("attribute {attribute:?}")))
+}
+
+fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> Result<TargetPlan> {
+    let counts = mesh_counts(mesh)?;
+    let attrs = collect_attrs(mesh)?;
+    let endian = mesh.header().endian;
+    if let Some(uv) = uv_request(collection, attribute)? {
+        let name = uv
+            .layer
+            .or_else(|| active_uv_name(mesh, &attrs))
+            .unwrap_or_else(|| "UVMap".into());
+        if let Some(attr) = find_attr(&attrs, &name, Some(DOMAIN_CORNER), Some(DT_FLOAT2)) {
+            return existing_attr_plan(&attr, Some(counts.corners), endian, false);
+        }
+        if attr_name_exists(&attrs, &name) {
+            return Err(ShimError::value(format!("attribute name conflict: {name}")));
+        }
+        return Ok(TargetPlan {
+            count: counts.corners,
+            width: 2,
+            scalar: Scalar::Float,
+            encoding: Encoding::F32,
+            endian,
+            single: false,
+            invert_bool: false,
+            location: Location::Create {
+                name,
+                domain: DOMAIN_CORNER,
+                data_type: DT_FLOAT2,
+                uv_active: true,
+            },
+        });
+    }
+    if group_request(collection, attribute)?.is_some() {
+        return Err(ShimError::value(
+            "vertex group weights must be assigned via vertex_group_assign",
+        ));
+    }
+    let collection = match collection {
+        "verts" => "vertices",
+        "corners" => "loops",
+        "faces" => "polygons",
+        "face_vertices" => "loops",
+        "face_sizes" => "polygons",
+        other => other,
+    };
+    let attribute = match (collection, attribute) {
+        ("loops", "face_vertices") => "vertex_index",
+        ("polygons", "face_sizes") | ("polygons", "face_size") => "loop_total",
+        (_, other) => other,
+    };
+    if let Some(candidates) = attribute_candidates(collection, attribute)? {
+        return generic_attribute_plan(&attrs, collection, attribute, endian).map_err(|err| {
+            if candidates.is_empty() {
+                ShimError::missing("missing attribute name")
+            } else {
+                err
+            }
+        });
+    }
+    match collection {
+        "vertices" | "vertex" | "vertex_normals" | "normals" => match attribute {
+            "co" | "position" => {
+                if let Some(attr) =
+                    find_attr(&attrs, "position", Some(DOMAIN_POINT), Some(DT_FLOAT3))
+                {
+                    return existing_attr_plan(&attr, Some(counts.verts), endian, false);
+                }
+                if attr_name_exists(&attrs, "position") {
+                    return Err(ShimError::value("attribute name conflict: position"));
+                }
+                if let Some(plan) = legacy_plan(
+                    mesh,
+                    "vdata",
+                    CD_MVERT,
+                    "mvert",
+                    "MVert",
+                    "co",
+                    counts.verts,
+                    3,
+                    Scalar::Float,
+                    Encoding::F32,
+                    false,
+                )? {
+                    return Ok(plan);
+                }
+                Ok(TargetPlan {
+                    count: counts.verts,
+                    width: 3,
+                    scalar: Scalar::Float,
+                    encoding: Encoding::F32,
+                    endian,
+                    single: false,
+                    invert_bool: false,
+                    location: Location::Create {
+                        name: "position".into(),
+                        domain: DOMAIN_POINT,
+                        data_type: DT_FLOAT3,
+                        uv_active: false,
+                    },
+                })
+            }
+            "normal" | "vector" => {
+                if let Some(attr) =
+                    find_attr(&attrs, "custom_normal", Some(DOMAIN_POINT), Some(DT_FLOAT3))
+                {
+                    return existing_attr_plan(&attr, Some(counts.verts), endian, false);
+                }
+                if attr_name_exists(&attrs, "custom_normal") {
+                    return Err(ShimError::value("attribute name conflict: custom_normal"));
+                }
+                Ok(TargetPlan {
+                    count: counts.verts,
+                    width: 3,
+                    scalar: Scalar::Float,
+                    encoding: Encoding::F32,
+                    endian,
+                    single: false,
+                    invert_bool: false,
+                    location: Location::Create {
+                        name: "custom_normal".into(),
+                        domain: DOMAIN_POINT,
+                        data_type: DT_FLOAT3,
+                        uv_active: false,
+                    },
+                })
+            }
+            other => Err(ShimError::value(format!(
+                "unsupported vertex property '{other}'"
+            ))),
+        },
+        "loops" | "loop" => match attribute {
+            "vertex_index" | "vertex_vert" => {
+                if let Some(attr) =
+                    find_attr(&attrs, ".corner_vert", Some(DOMAIN_CORNER), Some(DT_INT32))
+                {
+                    return existing_attr_plan(&attr, Some(counts.corners), endian, false);
+                }
+                if attr_name_exists(&attrs, ".corner_vert") {
+                    return Err(ShimError::value("attribute name conflict: .corner_vert"));
+                }
+                if let Some(plan) = legacy_plan(
+                    mesh,
+                    "ldata",
+                    CD_MLOOP,
+                    "mloop",
+                    "MLoop",
+                    "v",
+                    counts.corners,
+                    1,
+                    Scalar::Int,
+                    Encoding::I32,
+                    false,
+                )? {
+                    return Ok(plan);
+                }
+                Ok(TargetPlan {
+                    count: counts.corners,
+                    width: 1,
+                    scalar: Scalar::Int,
+                    encoding: Encoding::I32,
+                    endian,
+                    single: false,
+                    invert_bool: false,
+                    location: Location::Create {
+                        name: ".corner_vert".into(),
+                        domain: DOMAIN_CORNER,
+                        data_type: DT_INT32,
+                        uv_active: false,
+                    },
+                })
+            }
+            "edge_index" => {
+                if let Some(attr) =
+                    find_attr(&attrs, ".corner_edge", Some(DOMAIN_CORNER), Some(DT_INT32))
+                {
+                    return existing_attr_plan(&attr, Some(counts.corners), endian, false);
+                }
+                if attr_name_exists(&attrs, ".corner_edge") {
+                    return Err(ShimError::value("attribute name conflict: .corner_edge"));
+                }
+                if let Some(plan) = legacy_plan(
+                    mesh,
+                    "ldata",
+                    CD_MLOOP,
+                    "mloop",
+                    "MLoop",
+                    "e",
+                    counts.corners,
+                    1,
+                    Scalar::Int,
+                    Encoding::I32,
+                    false,
+                )? {
+                    return Ok(plan);
+                }
+                Ok(TargetPlan {
+                    count: counts.corners,
+                    width: 1,
+                    scalar: Scalar::Int,
+                    encoding: Encoding::I32,
+                    endian,
+                    single: false,
+                    invert_bool: false,
+                    location: Location::Create {
+                        name: ".corner_edge".into(),
+                        domain: DOMAIN_CORNER,
+                        data_type: DT_INT32,
+                        uv_active: false,
+                    },
+                })
+            }
+            other => Err(ShimError::value(format!(
+                "unsupported loop property '{other}'"
+            ))),
+        },
+        "polygons" | "polygon" => match attribute {
+            "material_index" => {
+                if let Some(attr) =
+                    find_attr(&attrs, "material_index", Some(DOMAIN_FACE), Some(DT_INT32))
+                {
+                    return existing_attr_plan(&attr, Some(counts.faces), endian, false);
+                }
+                if attr_name_exists(&attrs, "material_index") {
+                    return Err(ShimError::value("attribute name conflict: material_index"));
+                }
+                if let Some(plan) = legacy_plan(
+                    mesh,
+                    "pdata",
+                    CD_MPOLY,
+                    "mpoly",
+                    "MPoly",
+                    "mat_nr",
+                    counts.faces,
+                    1,
+                    Scalar::Int,
+                    Encoding::I16,
+                    false,
+                )? {
+                    return Ok(plan);
+                }
+                Ok(TargetPlan {
+                    count: counts.faces,
+                    width: 1,
+                    scalar: Scalar::Int,
+                    encoding: Encoding::I32,
+                    endian,
+                    single: false,
+                    invert_bool: false,
+                    location: Location::Create {
+                        name: "material_index".into(),
+                        domain: DOMAIN_FACE,
+                        data_type: DT_INT32,
+                        uv_active: false,
+                    },
+                })
+            }
+            "sharp_face" | "use_smooth" => {
+                let invert = attribute == "use_smooth";
+                if let Some(attr) =
+                    find_attr(&attrs, "sharp_face", Some(DOMAIN_FACE), Some(DT_BOOL))
+                {
+                    return existing_attr_plan(&attr, Some(counts.faces), endian, invert);
+                }
+                if attr_name_exists(&attrs, "sharp_face") {
+                    return Err(ShimError::value("attribute name conflict: sharp_face"));
+                }
+                Ok(TargetPlan {
+                    count: counts.faces,
+                    width: 1,
+                    scalar: Scalar::Int,
+                    encoding: Encoding::U8Bool,
+                    endian,
+                    single: false,
+                    invert_bool: invert,
+                    location: Location::Create {
+                        name: "sharp_face".into(),
+                        domain: DOMAIN_FACE,
+                        data_type: DT_BOOL,
+                        uv_active: false,
+                    },
+                })
+            }
+            "loop_total" | "loop_start" => Err(ShimError::read_only(format!(
+                "polygon '{attribute}' is derived from face offsets and is read-only"
+            ))),
+            other => Err(ShimError::value(format!(
+                "unsupported polygon property '{other}'"
+            ))),
+        },
+        _ => Err(ShimError::unsupported(format!(
+            "unsupported mesh collection '{collection}'"
+        ))),
+    }
+}
+
+fn encode_floats(plan: &TargetPlan, values: &[f32]) -> Result<Payload> {
+    if plan.scalar != Scalar::Float || plan.encoding != Encoding::F32 {
+        return Err(ShimError::value("expected a Float32Array target"));
+    }
+    let expected = plan
+        .count
+        .checked_mul(plan.width)
+        .ok_or_else(|| ShimError::range("buffer too large"))?;
+    if values.len() != expected {
+        return Err(ShimError::value(format!(
+            "expected {expected} floats, got {}",
+            values.len()
+        )));
+    }
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(ShimError::value("non-finite float in buffer"));
+    }
+    let item_bytes = plan.width * 4;
+    if plan.count == 0 {
+        return Ok(Payload {
+            bytes: Vec::new(),
+            item_bytes,
+        });
+    }
+    let encode_item = |chunk: &[f32]| -> Vec<u8> {
+        let mut item = vec![0u8; item_bytes];
+        for (c, &value) in chunk.iter().enumerate() {
+            put_f32(plan.endian, &mut item[c * 4..], value);
+        }
+        item
+    };
+    if plan.single {
+        let first = encode_item(&values[..plan.width]);
+        for i in 1..plan.count {
+            if values[i * plan.width..(i + 1) * plan.width] != values[..plan.width] {
+                return Err(ShimError::value(
+                    "cannot write differing values to a single-value attribute",
+                ));
+            }
+        }
+        return Ok(Payload {
+            bytes: first,
+            item_bytes,
+        });
+    }
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for chunk in values.chunks_exact(plan.width) {
+        bytes.extend_from_slice(&encode_item(chunk));
+    }
+    Ok(Payload { bytes, item_bytes })
+}
+
+fn encode_ints(plan: &TargetPlan, values: &[i32]) -> Result<Payload> {
+    if plan.scalar != Scalar::Int {
+        return Err(ShimError::value("expected an integer target"));
+    }
+    let expected = plan
+        .count
+        .checked_mul(plan.width)
+        .ok_or_else(|| ShimError::range("buffer too large"))?;
+    if values.len() != expected {
+        return Err(ShimError::value(format!(
+            "expected {expected} integers, got {}",
+            values.len()
+        )));
+    }
+    let scalar_size = encoding_size(plan.encoding);
+    let item_bytes = plan.width * scalar_size;
+    if plan.count == 0 {
+        return Ok(Payload {
+            bytes: Vec::new(),
+            item_bytes,
+        });
+    }
+    let encode_item = |chunk: &[i32]| -> Result<Vec<u8>> {
+        let mut item = vec![0u8; item_bytes];
+        for (c, &value) in chunk.iter().enumerate() {
+            let dst = &mut item[c * scalar_size..(c + 1) * scalar_size];
+            match plan.encoding {
+                Encoding::I32 => put_i32(plan.endian, dst, value),
+                Encoding::I16 => {
+                    let value = i16::try_from(value)
+                        .map_err(|_| ShimError::range("value does not fit 16-bit field"))?;
+                    put_i16(plan.endian, dst, value);
+                }
+                Encoding::U8Bool => {
+                    let flag = (value != 0) ^ plan.invert_bool;
+                    dst[0] = u8::from(flag);
+                }
+                Encoding::F32 => return Err(ShimError::value("expected a Float32Array target")),
+            }
+        }
+        Ok(item)
+    };
+    if plan.single {
+        let first = encode_item(&values[..plan.width])?;
+        for i in 1..plan.count {
+            let item = encode_item(&values[i * plan.width..(i + 1) * plan.width])?;
+            if item != first {
+                return Err(ShimError::value(
+                    "cannot write differing values to a single-value attribute",
+                ));
+            }
+        }
+        return Ok(Payload {
+            bytes: first,
+            item_bytes,
+        });
+    }
+    let mut bytes = Vec::with_capacity(values.len() * scalar_size);
+    for chunk in values.chunks_exact(plan.width) {
+        bytes.extend_from_slice(&encode_item(chunk)?);
+    }
+    Ok(Payload { bytes, item_bytes })
+}
+
+fn create_attribute(
+    e: &mut Edit,
+    mesh_old: u64,
+    plan: &TargetPlan,
+    payload: &Payload,
+) -> Result<()> {
+    let Location::Create {
+        name,
+        domain,
+        data_type,
+        uv_active,
+    } = &plan.location
+    else {
+        return Err(ShimError::invalid(
+            "create_attribute requires a create plan",
+        ));
+    };
+    let mesh_key = Key::id(mesh_old);
+    let (attrs_old, attrs_num) = {
+        let mesh = e.value(mesh_key)?;
+        let attrs_old = mesh.ptr("attribute_storage.dna_attributes");
+        let count = mesh.int("attribute_storage.dna_attributes_num");
+        if count < 0 {
+            return Err(ShimError::invalid("negative attribute count"));
+        }
+        (attrs_old, count as usize)
+    };
+    let file = e.file;
+    let header = file.header();
+    let dna = file.dna();
+    let attr_index = dna
+        .find("Attribute")
+        .ok_or_else(|| ShimError::unsupported("missing SDNA type Attribute"))?;
+    let attr_size = dna.structure(attr_index).map_or(0, |s| s.size);
+    if attr_size == 0 {
+        return Err(ShimError::unsupported("invalid SDNA type Attribute"));
+    }
+    let name_off = field_offset(dna, "Attribute", "name")?;
+    let data_type_off = field_offset(dna, "Attribute", "data_type")?;
+    let domain_off = field_offset(dna, "Attribute", "domain")?;
+    let storage_off = field_offset(dna, "Attribute", "storage_type")?;
+    let data_off = field_offset(dna, "Attribute", "data")?;
+    let arr_index = dna
+        .find("AttributeArray")
+        .ok_or_else(|| ShimError::unsupported("missing SDNA type AttributeArray"))?;
+    let arr_size = dna.structure(arr_index).map_or(0, |s| s.size);
+    if arr_size == 0 {
+        return Err(ShimError::unsupported("invalid SDNA type AttributeArray"));
+    }
+    let arr_data_off = field_offset(dna, "AttributeArray", "data")?;
+    let arr_size_off = field_offset(dna, "AttributeArray", "size")?;
+    let arr_single_off = field_offset(dna, "AttributeArray", "is_single")?;
+    let old_bytes = if attrs_old != 0 && attrs_num > 0 {
+        let key = Key::data(mesh_old, attrs_old);
+        let bytes = e.bytes(key)?.to_vec();
+        let need = attrs_num
+            .checked_mul(attr_size)
+            .ok_or_else(|| ShimError::range("attribute table too large"))?;
+        if bytes.len() < need {
+            return Err(ShimError::value("truncated attribute table"));
+        }
+        bytes
+    } else {
+        Vec::new()
+    };
+    let data_key = e.raw(mesh_old, &payload.bytes)?;
+    let arr_key = e.add(mesh_old, "AttributeArray", 1)?;
+    {
+        let bytes = e.bytes_mut(arr_key)?;
+        if bytes.len() < arr_size {
+            return Err(ShimError::value("truncated AttributeArray"));
+        }
+        put_ptr(
+            header.endian,
+            header.pointer_size,
+            &mut bytes[arr_data_off..],
+            data_key.old,
+        )?;
+        put_i64(
+            header.endian,
+            &mut bytes[arr_size_off..],
+            i64::try_from(plan.count).map_err(|_| ShimError::range("attribute too large"))?,
+        );
+        bytes[arr_single_off] = 0;
+    }
+    let mut name_bytes = Vec::with_capacity(name.len() + 1);
+    name_bytes.extend_from_slice(name.as_bytes());
+    name_bytes.push(0);
+    let name_key = e.raw(mesh_old, &name_bytes)?;
+    let new_key = e.add(mesh_old, "Attribute", attrs_num + 1)?;
+    {
+        let bytes = e.bytes_mut(new_key)?;
+        let base = attrs_num
+            .checked_mul(attr_size)
+            .ok_or_else(|| ShimError::range("attribute table too large"))?;
+        if bytes.len() < base + attr_size {
+            return Err(ShimError::value("truncated Attribute table"));
+        }
+        if attrs_num > 0 {
+            bytes[..base].copy_from_slice(&old_bytes[..base]);
+        }
+        bytes[base..base + attr_size].fill(0);
+        put_ptr(
+            header.endian,
+            header.pointer_size,
+            &mut bytes[base + name_off..],
+            name_key.old,
+        )?;
+        put_i16(
+            header.endian,
+            &mut bytes[base + data_type_off..],
+            i16::try_from(*data_type)
+                .map_err(|_| ShimError::range("attribute data type out of range"))?,
+        );
+        bytes[base + domain_off] = *domain as i8 as u8;
+        bytes[base + storage_off] = 0;
+        put_ptr(
+            header.endian,
+            header.pointer_size,
+            &mut bytes[base + data_off..],
+            arr_key.old,
+        )?;
+    }
+    e.ptr(mesh_key, "attribute_storage.dna_attributes", new_key.old)?;
+    e.int(
+        mesh_key,
+        "attribute_storage.dna_attributes_num",
+        i64::try_from(attrs_num + 1).map_err(|_| ShimError::range("too many attributes"))?,
+    )?;
+    if attrs_old != 0 {
+        let old_key = Key::data(mesh_old, attrs_old);
+        if e.bytes(old_key).is_ok() {
+            let _ = e.delete(old_key);
+        }
+    }
+    if *uv_active {
+        let (active, default) = {
+            let mesh = e.value(mesh_key)?;
+            (
+                mesh.ptr("active_uv_map_attribute"),
+                mesh.ptr("default_uv_map_attribute"),
+            )
+        };
+        if active == 0 {
+            let _ = e.ptr(mesh_key, "active_uv_map_attribute", name_key.old);
+        }
+        if default == 0 {
+            let _ = e.ptr(mesh_key, "default_uv_map_attribute", name_key.old);
+        }
+    }
+    Ok(())
+}
+
+fn apply_plan(
+    engine: &mut NativeEngine,
+    mesh_old: u64,
+    plan: TargetPlan,
+    payload: Payload,
+) -> Result<()> {
+    if plan.count == 0 {
+        return Ok(());
+    }
+    engine.edit(|e| match &plan.location {
+        Location::Existing {
+            old,
+            offset,
+            stride,
+        } => {
+            let old = *old;
+            let offset = *offset;
+            let stride = *stride;
+            let key = Key::data(mesh_old, old);
+            let bytes = e.bytes_mut(key)?;
+            let items = if plan.single { 1 } else { plan.count };
+            let last = items
+                .checked_sub(1)
+                .and_then(|n| n.checked_mul(stride))
+                .and_then(|n| n.checked_add(payload.item_bytes))
+                .ok_or_else(|| ShimError::range("buffer offset overflow"))?;
+            let end = offset
+                .checked_add(last)
+                .ok_or_else(|| ShimError::range("buffer offset overflow"))?;
+            if bytes.len() < end {
+                return Err(ShimError::value("mesh buffer extends past data block"));
+            }
+            for i in 0..items {
+                let start = offset + i * stride;
+                let src = i * payload.item_bytes;
+                bytes[start..start + payload.item_bytes]
+                    .copy_from_slice(&payload.bytes[src..src + payload.item_bytes]);
+            }
+            Ok(())
+        }
+        Location::Create { .. } => create_attribute(e, mesh_old, &plan, &payload),
+    })
+}
+
+fn dvert_cleanup_and_layer(mesh: Value<'_>, verts: usize) -> Result<(Vec<u64>, Option<LayerInfo>)> {
+    let layer = find_layer(mesh, "vdata", CD_MDEFORMVERT, None)?;
+    let mut sources = Vec::new();
+    if let Some(layer) = layer {
+        sources.push(layer.data_old);
+    }
+    let legacy = mesh.ptr("dvert");
+    if legacy != 0 {
+        sources.push(legacy);
+    }
+    sources.sort_unstable();
+    sources.dedup();
+    let header = mesh.header();
+    let dna = mesh.file().dna();
+    let dv_index = dna.find("MDeformVert");
+    let (dv_size, dw_off, tw_off) = match dv_index {
+        Some(index) => (
+            dna.structure(index).map_or(0, |s| s.size),
+            field_offset(dna, "MDeformVert", "dw")?,
+            field_offset(dna, "MDeformVert", "totweight")?,
+        ),
+        None => (0, 0, 0),
+    };
+    let mut cleanup = Vec::new();
+    for &source in &sources {
+        cleanup.push(source);
+        if dv_size == 0 || verts == 0 {
+            continue;
+        }
+        let Ok(bytes) = local_payload(mesh, source) else {
+            continue;
+        };
+        let need = verts
+            .checked_mul(dv_size)
+            .ok_or_else(|| ShimError::range("vertex weight array too large"))?;
+        if bytes.len() < need {
+            continue;
+        }
+        for vertex in 0..verts {
+            let base = vertex * dv_size;
+            let dw = draw_ptr(header.endian, header.pointer_size, bytes, base + dw_off)?;
+            let tot = draw_i32(header.endian, bytes, base + tw_off);
+            if dw != 0 && tot > 0 {
+                cleanup.push(dw);
+            }
+        }
+    }
+    cleanup.sort_unstable();
+    cleanup.dedup();
+    Ok((cleanup, layer))
+}
+
+fn add_group(e: &mut Edit, owner: u64, list: &str, name: &str) -> Result<()> {
+    let parent = Key::id(owner);
+    let group = e.add(owner, "bDeformGroup", 1)?;
+    e.string(group, "name", name)?;
+    e.push(parent, list, group)
+}
+
+fn rebuild_weights(
+    e: &mut Edit,
+    mesh_old: u64,
+    weights: &[Vec<(u32, f32)>],
+    cleanup: &[u64],
+    layer: Option<LayerInfo>,
+) -> Result<()> {
+    let mesh_key = Key::id(mesh_old);
+    let file = e.file;
+    let header = file.header();
+    let dna = file.dna();
+    let dv_index = dna
+        .find("MDeformVert")
+        .ok_or_else(|| ShimError::unsupported("missing SDNA type MDeformVert"))?;
+    let dv_size = dna.structure(dv_index).map_or(0, |s| s.size);
+    let dw_index = dna
+        .find("MDeformWeight")
+        .ok_or_else(|| ShimError::unsupported("missing SDNA type MDeformWeight"))?;
+    let dw_size = dna.structure(dw_index).map_or(0, |s| s.size);
+    if dv_size == 0 || dw_size == 0 {
+        return Err(ShimError::unsupported("invalid deform vertex SDNA"));
+    }
+    let dw_off = field_offset(dna, "MDeformVert", "dw")?;
+    let tw_off = field_offset(dna, "MDeformVert", "totweight")?;
+    let flag_off = dna.field(dv_index, "flag").map(|field| field.offset);
+    let nr_off = field_offset(dna, "MDeformWeight", "def_nr")?;
+    let weight_off = field_offset(dna, "MDeformWeight", "weight")?;
+    let nverts = weights.len();
+    let mut weight_keys: Vec<Option<Key>> = Vec::with_capacity(nverts);
+    for entries in weights {
+        if entries.is_empty() {
+            weight_keys.push(None);
+            continue;
+        }
+        let key = e.add(mesh_old, "MDeformWeight", entries.len())?;
+        {
+            let bytes = e.bytes_mut(key)?;
+            let need = entries
+                .len()
+                .checked_mul(dw_size)
+                .ok_or_else(|| ShimError::range("vertex weight array too large"))?;
+            if bytes.len() < need {
+                return Err(ShimError::value("truncated MDeformWeight"));
+            }
+            for (i, &(group, weight)) in entries.iter().enumerate() {
+                let base = i * dw_size;
+                let group = i32::try_from(group)
+                    .map_err(|_| ShimError::range("vertex group index out of range"))?;
+                put_i32(header.endian, &mut bytes[base + nr_off..], group);
+                put_f32(header.endian, &mut bytes[base + weight_off..], weight);
+            }
+        }
+        weight_keys.push(Some(key));
+    }
+    let dv_key = if nverts == 0 {
+        None
+    } else {
+        let key = e.add(mesh_old, "MDeformVert", nverts)?;
+        {
+            let bytes = e.bytes_mut(key)?;
+            let need = nverts
+                .checked_mul(dv_size)
+                .ok_or_else(|| ShimError::range("vertex weight array too large"))?;
+            if bytes.len() < need {
+                return Err(ShimError::value("truncated MDeformVert"));
+            }
+            for (i, entry) in weight_keys.iter().enumerate() {
+                let base = i * dv_size;
+                if let Some(wkey) = entry {
+                    put_ptr(
+                        header.endian,
+                        header.pointer_size,
+                        &mut bytes[base + dw_off..],
+                        wkey.old,
+                    )?;
+                    put_i32(
+                        header.endian,
+                        &mut bytes[base + tw_off..],
+                        i32::try_from(weights[i].len())
+                            .map_err(|_| ShimError::range("too many weights"))?,
+                    );
+                }
+                if let Some(flag_off) = flag_off {
+                    put_i32(header.endian, &mut bytes[base + flag_off..], 0);
+                }
+            }
+        }
+        Some(key)
+    };
+    let dvert_old = dv_key.map_or(0, |key| key.old);
+    if let Some(mesh_sdna) = dna.find("Mesh")
+        && dna.field(mesh_sdna, "dvert").is_some()
+    {
+        e.ptr(mesh_key, "dvert", dvert_old)?;
+    }
+    if let Some(layer) = layer {
+        let layer_index = dna
+            .find("CustomDataLayer")
+            .ok_or_else(|| ShimError::unsupported("missing SDNA type CustomDataLayer"))?;
+        let layer_size = dna.structure(layer_index).map_or(0, |s| s.size);
+        let data_off = field_offset(dna, "CustomDataLayer", "data")?;
+        let key = Key::data(mesh_old, layer.layers_old);
+        let bytes = e.bytes_mut(key)?;
+        let offset = layer
+            .index
+            .checked_mul(layer_size)
+            .and_then(|n| n.checked_add(data_off))
+            .ok_or_else(|| ShimError::range("layer offset overflow"))?;
+        if bytes.len() < offset + header.pointer_size {
+            return Err(ShimError::value("truncated CustomDataLayer array"));
+        }
+        put_ptr(
+            header.endian,
+            header.pointer_size,
+            &mut bytes[offset..],
+            dvert_old,
+        )?;
+    }
+    for &old in cleanup {
+        if old == 0 || old == dvert_old {
+            continue;
+        }
+        let key = Key::data(mesh_old, old);
+        if e.bytes(key).is_ok() {
+            let _ = e.delete(key);
+        }
+    }
+    Ok(())
+}
+
+impl NativeEngine {
+    /// `collection.foreach_get(attr, buffer)` for float mesh collections.
+    ///
+    /// `collection` names `vertices`, `loops`/`corners`, `polygons`/`faces`,
+    /// `uv_layers[.<name>]`, `attributes[.<name>]`, `vertex_groups[.<name>]`
+    /// and their common aliases. `width` is the number of floats per item.
+    pub fn foreach_get_floats(
+        &self,
+        h: Handle,
+        collection: &str,
+        attribute: &str,
+        width: usize,
+    ) -> Result<Vec<f32>> {
+        if width == 0 {
+            return Err(ShimError::value("buffer width must be positive"));
+        }
+        let (mesh, object) = self.mesh_and_object(h)?;
+        read_floats(mesh, object, collection, attribute, width)
+    }
+
+    /// `collection.foreach_get(attr, buffer)` for integer mesh collections.
+    pub fn foreach_get_ints(
+        &self,
+        h: Handle,
+        collection: &str,
+        attribute: &str,
+        width: usize,
+    ) -> Result<Vec<i32>> {
+        if width == 0 {
+            return Err(ShimError::value("buffer width must be positive"));
+        }
+        let (mesh, object) = self.mesh_and_object(h)?;
+        read_ints(mesh, object, collection, attribute, width)
+    }
+
+    /// `collection.foreach_set(attr, buffer)` for float mesh collections.
+    pub fn foreach_set_floats(
+        &mut self,
+        h: Handle,
+        collection: &str,
+        attribute: &str,
+        values: &[f32],
+    ) -> Result<()> {
+        if let Some(group) = group_request(collection, attribute)? {
+            self.vertex_group_assign(h, &group, &[], values, 0)?;
+            return Ok(());
+        }
+        let mesh_old;
+        let plan;
+        {
+            let (mesh, _) = self.mesh_and_object(h)?;
+            mesh_old = mesh.old();
+            plan = resolve_write_target(mesh, collection, attribute)?;
+        }
+        let payload = encode_floats(&plan, values)?;
+        let writable_h = self.handle(Key::id(mesh_old))?;
+        self.writable(h)?;
+        self.writable(writable_h)?;
+        self.check_driven(h, &format!("{collection}.{attribute}"))?;
+        apply_plan(self, mesh_old, plan, payload)
+    }
+
+    /// `collection.foreach_set(attr, buffer)` for integer mesh collections.
+    pub fn foreach_set_ints(
+        &mut self,
+        h: Handle,
+        collection: &str,
+        attribute: &str,
+        values: &[i32],
+    ) -> Result<()> {
+        if group_request(collection, attribute)?.is_some() {
+            return Err(ShimError::value("vertex group weights are float buffers"));
+        }
+        let mesh_old;
+        let plan;
+        {
+            let (mesh, _) = self.mesh_and_object(h)?;
+            mesh_old = mesh.old();
+            plan = resolve_write_target(mesh, collection, attribute)?;
+        }
+        let payload = encode_ints(&plan, values)?;
+        let writable_h = self.handle(Key::id(mesh_old))?;
+        self.writable(h)?;
+        self.writable(writable_h)?;
+        self.check_driven(h, &format!("{collection}.{attribute}"))?;
+        apply_plan(self, mesh_old, plan, payload)
+    }
+
+    /// Vertex group names on a mesh/object, in group-index order.
+    pub fn mesh_vertex_group_names(&self, h: Handle) -> Result<Vec<String>> {
+        let (mesh, object) = self.mesh_and_object(h)?;
+        Ok(group_names(mesh, object).0)
+    }
+
+    /// One weight per vertex for `group`, 0 where unassigned.
+    pub fn vertex_group_weights(
+        &self,
+        h: Handle,
+        group: &str,
+        vertices: usize,
+    ) -> Result<Vec<f32>> {
+        let (mesh, object) = self.mesh_and_object(h)?;
+        let counts = mesh_counts(mesh)?;
+        read_group_weights(mesh, object, group, vertices, counts.verts)
+    }
+
+    /// All vertices' weights for one group.
+    pub fn mesh_vertex_group_weights(&self, h: Handle, group: &str) -> Result<Vec<f32>> {
+        let (mesh, object) = self.mesh_and_object(h)?;
+        let counts = mesh_counts(mesh)?;
+        read_group_weights(mesh, object, group, counts.verts, counts.verts)
+    }
+
+    /// Assign/replace weights, creating the group when missing. Returns how
+    /// many of the given vertices hold the group afterwards.
+    pub fn vertex_group_assign(
+        &mut self,
+        h: Handle,
+        group: &str,
+        indices: &[i32],
+        weights: &[f32],
+        mode: i32,
+    ) -> Result<i32> {
+        if group.is_empty() || group.len() > 63 || group.contains('\0') {
+            return Err(ShimError::value(
+                "expected a vertex group name of 1..63 bytes without NUL",
+            ));
+        }
+        if !matches!(mode, 0..=2) {
+            return Err(ShimError::value(
+                "mode must be 0 (replace), 1 (add) or 2 (subtract)",
+            ));
+        }
+        if weights
+            .iter()
+            .any(|w| !w.is_finite() || *w < 0.0 || *w > 1.0)
+        {
+            return Err(ShimError::range(
+                "vertex weights must be finite and in [0, 1]",
+            ));
+        }
+        let mesh_old;
+        let nverts;
+        let needs_create;
+        let placement;
+        let object_old;
+        let mut all_weights;
+        let cleanup;
+        let layer;
+        let assigned;
+        {
+            let (mesh, object) = self.mesh_and_object(h)?;
+            mesh_old = mesh.old();
+            let counts = mesh_counts(mesh)?;
+            nverts = counts.verts;
+            let updates: Vec<(usize, f32)> = if indices.is_empty() {
+                if weights.len() != nverts {
+                    return Err(ShimError::value(format!(
+                        "expected {nverts} weights (one per vertex), got {}",
+                        weights.len()
+                    )));
+                }
+                weights.iter().enumerate().map(|(i, &w)| (i, w)).collect()
+            } else {
+                if weights.is_empty() || (weights.len() != 1 && weights.len() != indices.len()) {
+                    return Err(ShimError::value(
+                        "weights must match indices, or be one scalar weight",
+                    ));
+                }
+                let mut updates = Vec::with_capacity(indices.len());
+                for (j, &index) in indices.iter().enumerate() {
+                    if index < 0 || index as usize >= nverts {
+                        return Err(ShimError::range(format!(
+                            "vertex index {index} out of range 0..{nverts}"
+                        )));
+                    }
+                    let weight = if weights.len() == 1 {
+                        weights[0]
+                    } else {
+                        weights[j]
+                    };
+                    updates.push((index as usize, weight));
+                }
+                updates
+            };
+            let (names, placement_local, object_old_local) = group_names(mesh, object);
+            if matches!(placement_local, Placement::ObjectDefbase) && object_old_local.is_none() {
+                return Err(ShimError::invalid(
+                    "object vertex group list requires an object handle",
+                ));
+            }
+            placement = placement_local;
+            object_old = object_old_local;
+            let group_index = match names.iter().position(|name| name == group) {
+                Some(index) => index,
+                None => names.len(),
+            };
+            needs_create = group_index == names.len();
+            let gidx = u32::try_from(group_index)
+                .map_err(|_| ShimError::range("too many vertex groups"))?;
+            let extracted = extracted_mesh(mesh)?;
+            all_weights = extracted.weights;
+            if all_weights.len() < nverts {
+                all_weights.resize_with(nverts, Vec::new);
+            } else if all_weights.len() > nverts {
+                all_weights.truncate(nverts);
+            }
+            let mut touched: HashSet<usize> = HashSet::new();
+            for (vertex, weight) in updates {
+                let entries = &mut all_weights[vertex];
+                let current = entries
+                    .iter()
+                    .find(|(nr, _)| *nr == gidx)
+                    .map_or(0.0, |(_, weight)| *weight);
+                let next = match mode {
+                    0 => weight,
+                    1 => current + weight,
+                    _ => current - weight,
+                }
+                .clamp(0.0, 1.0);
+                set_weight(entries, gidx, next);
+                touched.insert(vertex);
+            }
+            assigned = touched
+                .iter()
+                .filter(|&&vertex| {
+                    all_weights[vertex]
+                        .iter()
+                        .any(|(nr, weight)| *nr == gidx && *weight > 0.0)
+                })
+                .count() as i32;
+            let (cleanup_local, layer_local) = dvert_cleanup_and_layer(mesh, nverts)?;
+            cleanup = cleanup_local;
+            layer = layer_local;
+        }
+        self.writable(h)?;
+        let mesh_handle = self.handle(Key::id(mesh_old))?;
+        self.writable(mesh_handle)?;
+        self.check_driven(h, &format!("vertex_groups.{group}.weights"))?;
+        self.edit(|e| {
+            if needs_create {
+                match placement {
+                    Placement::MeshNames => {
+                        add_group(e, mesh_old, "vertex_group_names", group)?;
+                    }
+                    Placement::MeshDefbase => {
+                        add_group(e, mesh_old, "defbase", group)?;
+                    }
+                    Placement::ObjectDefbase => {
+                        let owner = object_old.ok_or_else(|| {
+                            ShimError::invalid("missing object for defbase group")
+                        })?;
+                        add_group(e, owner, "defbase", group)?;
+                    }
+                }
+            }
+            rebuild_weights(e, mesh_old, &all_weights, &cleanup, layer)?;
+            Ok(())
+        })?;
+        Ok(assigned)
+    }
+}
+fn set_weight(entries: &mut Vec<(u32, f32)>, group: u32, value: f32) {
+    if let Some(position) = entries.iter().position(|(nr, _)| *nr == group) {
+        if value > 0.0 {
+            entries[position].1 = value;
+        } else {
+            entries.remove(position);
+        }
+    } else if value > 0.0 {
+        entries.push((group, value));
+    }
+}
+
+impl NativeEngine {
+    fn mesh_and_object(&self, h: Handle) -> Result<(Value<'_>, Option<Value<'_>>)> {
+        let value = self.value(h)?;
+        match value.ty() {
+            "Mesh" => Ok((value, None)),
+            "Object" => {
+                let mesh = value
+                    .follow("data")
+                    .filter(|mesh| mesh.ty() == "Mesh")
+                    .ok_or_else(|| ShimError::invalid("object has no mesh data"))?;
+                Ok((mesh, Some(value)))
+            }
+            ty => Err(ShimError::invalid(format!(
+                "expected a Mesh or Object handle, got {ty}"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::{Kind, ResetSpec};
+
+    fn cube() -> Result<NativeEngine> {
+        let bytes = ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()?;
+        NativeEngine::from_bytes(&bytes)
+    }
+
+    #[test]
+    fn cube_geometry_collections_round_trip() -> Result<()> {
+        let mut engine = cube()?;
+        let mesh = engine.find(Kind::Mesh, "Cube")?;
+        assert_eq!(
+            engine.foreach_get_floats(mesh, "vertices", "co", 3)?.len(),
+            24
+        );
+        let co = engine.foreach_get_floats(mesh, "vertices", "co", 3)?;
+        assert_eq!(&co[..3], &[-1.0_f32, -1.0, -1.0][..]);
+        let normals = engine.foreach_get_floats(mesh, "vertices", "normal", 3)?;
+        assert_eq!(normals.len(), 24);
+        for n in normals.as_chunks::<3>().0 {
+            let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((length - 1.0).abs() < 1e-5);
+        }
+        let corners = engine.foreach_get_ints(mesh, "loops", "vertex_index", 1)?;
+        assert_eq!(&corners[..4], &[0, 2, 3, 1]);
+        let sizes = engine.foreach_get_ints(mesh, "polygons", "loop_total", 1)?;
+        assert_eq!(sizes, vec![4, 4, 4, 4, 4, 4]);
+        let starts = engine.foreach_get_ints(mesh, "polygons", "loop_start", 1)?;
+        assert_eq!(starts, vec![0, 4, 8, 12, 16, 20]);
+        let uv = engine.foreach_get_floats(mesh, "uv_layers", "vector", 2)?;
+        assert_eq!(uv.len(), 48);
+        assert_eq!(&uv[..2], &[0.0_f32, 0.0][..]);
+
+        let shifted: Vec<f32> = co.iter().map(|v| *v + 1.0).collect();
+        engine.foreach_set_floats(mesh, "vertices", "co", &shifted)?;
+        assert_eq!(
+            engine.foreach_get_floats(mesh, "vertices", "co", 3)?,
+            shifted
+        );
+        let shifted_uv: Vec<f32> = uv.iter().map(|v| *v + 0.25).collect();
+        engine.foreach_set_floats(mesh, "uv_layers", "vector", &shifted_uv)?;
+        assert_eq!(
+            engine.foreach_get_floats(mesh, "uv_layers", "vector", 2)?,
+            shifted_uv
+        );
+        engine.foreach_set_ints(mesh, "loops", "vertex_index", &corners)?;
+        assert_eq!(
+            engine.foreach_get_ints(mesh, "loops", "vertex_index", 1)?,
+            corners
+        );
+        let material = vec![0, 1, 0, 1, 0, 1];
+        engine.foreach_set_ints(mesh, "polygons", "material_index", &material)?;
+        assert_eq!(
+            engine.foreach_get_ints(mesh, "polygons", "material_index", 1)?,
+            material
+        );
+        let normals = [0.0, 0.0, 1.0].repeat(8);
+        engine.foreach_set_floats(mesh, "vertices", "normal", &normals)?;
+        assert_eq!(
+            engine.foreach_get_floats(mesh, "vertices", "normal", 3)?,
+            normals
+        );
+        let saved = engine.exact_save().to_vec();
+        let reopened = NativeEngine::from_bytes(&saved)?;
+        let reopened_mesh = reopened.find(Kind::Mesh, "Cube")?;
+        assert_eq!(
+            reopened.foreach_get_floats(reopened_mesh, "vertices", "co", 3)?,
+            shifted
+        );
+        assert_eq!(
+            reopened.foreach_get_floats(reopened_mesh, "uv_layers", "vector", 2)?,
+            shifted_uv
+        );
+        assert_eq!(
+            reopened.foreach_get_floats(reopened_mesh, "vertices", "normal", 3)?,
+            normals
+        );
+        assert!(
+            engine
+                .foreach_set_ints(mesh, "polygons", "loop_total", &sizes)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vertices_group_weights_assign_and_round_trip() -> Result<()> {
+        let mut engine = cube()?;
+        let object = engine.find(Kind::Object, "Cube")?;
+        let dense: Vec<f32> = (1..=8).map(|i| i as f32 / 8.0).collect();
+        assert_eq!(
+            engine.vertex_group_assign(object, "dense", &[], &dense, 0)?,
+            8
+        );
+        let got = engine.vertex_group_weights(object, "dense", 8)?;
+        for (a, b) in got.iter().zip(&dense) {
+            assert!((a - b).abs() < 1e-7);
+        }
+        assert_eq!(
+            engine.vertex_group_assign(object, "sparse", &[1, 3], &[0.75], 0)?,
+            2
+        );
+        assert_eq!(
+            engine.vertex_group_weights(object, "sparse", 8)?,
+            vec![0.0, 0.75, 0.0, 0.75, 0.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            engine.vertex_group_assign(object, "dense", &[], &[0.25; 8], 1)?,
+            8
+        );
+        let added = engine.vertex_group_weights(object, "dense", 8)?;
+        for (i, value) in added.iter().enumerate() {
+            let expected = (dense[i] + 0.25).min(1.0);
+            assert!(
+                (value - expected).abs() < 1e-7,
+                "{i}: {value} != {expected}"
+            );
+        }
+        assert_eq!(
+            engine.vertex_group_assign(object, "dense", &[0], &[0.0], 0)?,
+            0
+        );
+        let after = engine.vertex_group_weights(object, "dense", 8)?;
+        assert_eq!(after[0], 0.0);
+        assert_eq!(after[1], added[1]);
+        let mesh = engine.find(Kind::Mesh, "Cube")?;
+        assert_eq!(
+            engine.mesh_vertex_group_names(mesh)?,
+            vec!["dense".to_string(), "sparse".to_string()]
+        );
+        let dense_again = engine.foreach_get_floats(object, "vertex_groups.dense", "weights", 1)?;
+        assert_eq!(dense_again, after);
+        let sparse_again = engine.foreach_get_floats(mesh, "vertex_groups.sparse", "weights", 1)?;
+        assert_eq!(sparse_again, vec![0.0, 0.75, 0.0, 0.75, 0.0, 0.0, 0.0, 0.0]);
+        engine.foreach_set_floats(object, "vertex_groups.dense", "weights", &dense)?;
+        assert_eq!(engine.vertex_group_weights(mesh, "dense", 8)?, dense);
+        let saved = engine.exact_save().to_vec();
+        let reopened = NativeEngine::from_bytes(&saved)?;
+        let reopened_obj = reopened.find(Kind::Object, "Cube")?;
+        assert_eq!(
+            reopened.mesh_vertex_group_names(reopened_obj)?,
+            vec!["dense".to_string(), "sparse".to_string()]
+        );
+        assert_eq!(
+            reopened.vertex_group_weights(reopened_obj, "dense", 8)?,
+            dense
+        );
+        assert!(
+            reopened
+                .vertex_group_weights(reopened_obj, "missing", 8)
+                .is_err()
+        );
+        Ok(())
+    }
+}

@@ -71,3 +71,8 @@ required-features = ["standalone-mbt"]
 name = "pbt_oblit_pr3"
 path = "../../tear/tests/pbt_oblit_pr3.rs"
 required-features = ["standalone-mbt"]
+
+[[test]]
+name = "pbt_oblit_pr4"
+path = "../../tear/tests/pbt_oblit_pr4.rs"
+required-features = ["standalone-mbt"]

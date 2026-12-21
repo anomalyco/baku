@@ -6,6 +6,7 @@ pub mod bmesh;
 pub mod broker;
 pub mod compiler;
 pub mod cycles_live;
+pub mod dom;
 pub mod geonodes_bridge;
 pub mod glb;
 pub mod ipc;

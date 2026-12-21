@@ -1314,3 +1314,13 @@ the captured differential or any geometry or pixel property.
 | P-OB-1 | dev-83 (56e5abe), GPU off, script enabled: 4,111 structs, 7,124 kind-qualified describes including native operators, and 1,781 warmed searches. Check the complete capture digest, every typed lookup, and a separately recorded transcript of ranked responses (including category, limit, socket previews and headless filter). |
 | P-OB-2 | Each of the 13 operations from the closed spec on 1,024 seeded prisms of varying valence and dimensions. Require finite positions and loop UVs, valid bounds, noncollapsed faces, paired opposite half-edges, positive signed volume, Euler characteristic two and the operation-specific change. Start weld and orientation repair with a split seam and a reversed face respectively. |
 | P-OB-3 | 1,024 seeded camera/mesh pairs, both projections and presets, flat/smooth/clay/matcap and 1x/4x sampling. Require byte-repeatable frames, known nearest depth, nonblank bounded coverage, independent analytic projection and identical visibility with or without ink. |
+
+### Native authoring and library import (`pbt_oblit_pr4.rs`)
+
+Run `cargo test --locked -p ba-core --test pbt_oblit_pr4`. Each property runs 1,024 deterministic cases. Failures identify the case and seed.
+
+| Property | Invariant |
+|---|---|
+| P-OB-4 | Open a factory document byte-exactly, change the cube transform, save and reopen. Compare authored coordinates, evaluated world translation, BSG1 descriptor/payload round-trip and rebuilt graph roots. A rejected transaction preserves the edit; restoring the initial checkpoint recovers the original bytes and graph. |
+| P-OB-5 | Create and resolve named objects, reject non-finite, out-of-range and read-only writes without changing bytes, seek and update the graph, then remove the object. Check frame, evaluated coordinates, membership and stale-handle rejection. |
+| P-OB-6 | Import the same root twice in one request, varying transforms, path and append/link/override mode. Check name collisions, deduplicated closure counts, zero dangling pointers and each object → mesh → material → node tree → link endpoint, library identity and override reference. Unrelated lights are excluded. |

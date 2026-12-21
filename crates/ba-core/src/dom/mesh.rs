@@ -1,0 +1,1787 @@
+//! Native mesh geometry reads, rewrites and BMesh operations.
+//!
+//! Geometry replacement rebuilds the 5.3 AttributeStorage graph with fresh
+//! DATA blocks while preserving the Mesh ID, its material slots, UV name
+//! pointers and every unrelated attribute whose domain still matches. Features
+//! that cannot be rewritten losslessly (shape keys, legacy CustomData layers,
+//! or attributes whose element count would change) are refused before editing.
+
+use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
+use ba_blend::{Blend, Endian, Header, Value};
+use glam::{Vec2, Vec3};
+use serde_json::{Value as Json, json};
+use std::collections::{HashMap, HashSet};
+
+const DT_BOOL: i16 = 0;
+const DT_INT32: i16 = 3;
+const DT_INT32_2D: i16 = 4;
+const DT_FLOAT2: i16 = 6;
+const DT_FLOAT3: i16 = 7;
+
+const DOMAIN_POINT: i8 = 0;
+const DOMAIN_EDGE: i8 = 1;
+const DOMAIN_FACE: i8 = 2;
+const DOMAIN_CORNER: i8 = 3;
+
+/// Validated polygon geometry used to replace a mesh's topology and layers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MeshGeometry {
+    pub positions: Vec<[f32; 3]>,
+    pub edges: Vec<[i32; 2]>,
+    pub face_offsets: Vec<i32>,
+    pub corner_verts: Vec<i32>,
+    pub uvs: Vec<[f32; 2]>,
+    pub material_indices: Vec<i32>,
+    pub sharp_face: Vec<bool>,
+    pub sharp_edge: Vec<bool>,
+}
+
+impl MeshGeometry {
+    fn from_blend(mesh: &ba_blend::mesh::Mesh) -> Self {
+        Self {
+            positions: mesh.positions.clone(),
+            edges: mesh.edges.clone(),
+            face_offsets: mesh.face_offsets.clone(),
+            corner_verts: mesh.corner_verts.clone(),
+            uvs: mesh.uvs.as_ref().to_vec(),
+            material_indices: mesh.material_indices.clone(),
+            sharp_face: mesh.sharp_face.clone(),
+            sharp_edge: mesh.sharp_edge.clone(),
+        }
+    }
+}
+
+struct BuiltGeometry {
+    positions: Vec<[f32; 3]>,
+    edges: Vec<[i32; 2]>,
+    corner_verts: Vec<i32>,
+    corner_edges: Vec<i32>,
+    face_offsets: Vec<i32>,
+    face_count: usize,
+    uvs: Vec<[f32; 2]>,
+    material_indices: Vec<i32>,
+    sharp_face: Vec<bool>,
+    sharp_edge: Vec<bool>,
+}
+
+impl BuiltGeometry {
+    fn counts(&self) -> [usize; 4] {
+        [
+            self.positions.len(),
+            self.edges.len(),
+            self.face_count,
+            self.corner_verts.len(),
+        ]
+    }
+
+    fn domain_count(&self, domain: i8) -> Option<usize> {
+        match domain {
+            DOMAIN_POINT => Some(self.positions.len()),
+            DOMAIN_EDGE => Some(self.edges.len()),
+            DOMAIN_FACE => Some(self.face_count),
+            DOMAIN_CORNER => Some(self.corner_verts.len()),
+            _ => None,
+        }
+    }
+}
+
+struct AttrSchema {
+    header: Header,
+    attr_size: usize,
+    attr_name: usize,
+    attr_type: usize,
+    attr_domain: usize,
+    attr_storage: usize,
+    attr_data: usize,
+    array_size: usize,
+    array_data: usize,
+    array_len: usize,
+    array_single: usize,
+    single_size: usize,
+    single_data: usize,
+}
+
+fn schema_field(dna: &ba_blend::Dna, sdna: usize, name: &str) -> Result<usize> {
+    dna.field(sdna, name)
+        .map(|field| field.offset)
+        .ok_or_else(|| ShimError::unsupported(format!("blend schema has no field {name}")))
+}
+
+fn attr_schema(doc: &Blend<'_>) -> Result<AttrSchema> {
+    let dna = doc.dna();
+    let header = doc.header();
+    let attr = dna
+        .find("Attribute")
+        .ok_or_else(|| ShimError::unsupported("blend schema has no Attribute type"))?;
+    let array = dna
+        .find("AttributeArray")
+        .ok_or_else(|| ShimError::unsupported("blend schema has no AttributeArray type"))?;
+    let single = dna
+        .find("AttributeSingle")
+        .ok_or_else(|| ShimError::unsupported("blend schema has no AttributeSingle type"))?;
+    let struct_size = |sdna: usize| {
+        dna.structure(sdna)
+            .map(|structure| structure.size)
+            .ok_or_else(|| ShimError::unsupported("blend schema has an invalid structure"))
+    };
+    Ok(AttrSchema {
+        header,
+        attr_size: struct_size(attr)?,
+        attr_name: schema_field(dna, attr, "name")?,
+        attr_type: schema_field(dna, attr, "data_type")?,
+        attr_domain: schema_field(dna, attr, "domain")?,
+        attr_storage: schema_field(dna, attr, "storage_type")?,
+        attr_data: schema_field(dna, attr, "data")?,
+        array_size: struct_size(array)?,
+        array_data: schema_field(dna, array, "data")?,
+        array_len: schema_field(dna, array, "size")?,
+        array_single: schema_field(dna, array, "is_single")?,
+        single_size: struct_size(single)?,
+        single_data: schema_field(dna, single, "data")?,
+    })
+}
+
+fn read_ptr(bytes: &[u8], offset: usize, header: Header) -> Result<u64> {
+    let width = header.pointer_size;
+    let raw = bytes
+        .get(offset..offset + width)
+        .ok_or_else(|| ShimError::invalid("attribute pointer outside record"))?;
+    Ok(match (width, header.endian) {
+        (4, Endian::Little) => u32::from_le_bytes(raw.try_into().unwrap()) as u64,
+        (4, Endian::Big) => u32::from_be_bytes(raw.try_into().unwrap()) as u64,
+        (_, Endian::Little) => u64::from_le_bytes(raw.try_into().unwrap()),
+        (_, Endian::Big) => u64::from_be_bytes(raw.try_into().unwrap()),
+    })
+}
+
+fn read_i64(bytes: &[u8], offset: usize, header: Header) -> Result<i64> {
+    let raw: [u8; 8] = bytes
+        .get(offset..offset + 8)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| ShimError::invalid("attribute size outside record"))?;
+    Ok(match header.endian {
+        Endian::Little => i64::from_le_bytes(raw),
+        Endian::Big => i64::from_be_bytes(raw),
+    })
+}
+
+fn read_i16(bytes: &[u8], offset: usize, header: Header) -> Result<i16> {
+    let raw: [u8; 2] = bytes
+        .get(offset..offset + 2)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| ShimError::invalid("attribute type outside record"))?;
+    Ok(match header.endian {
+        Endian::Little => i16::from_le_bytes(raw),
+        Endian::Big => i16::from_be_bytes(raw),
+    })
+}
+
+fn put_ptr(bytes: &mut [u8], offset: usize, value: u64, header: Header) -> Result<()> {
+    let width = header.pointer_size;
+    let dst = bytes
+        .get_mut(offset..offset + width)
+        .ok_or_else(|| ShimError::invalid("attribute pointer outside record"))?;
+    match (width, header.endian) {
+        (4, Endian::Little) => dst.copy_from_slice(&(value as u32).to_le_bytes()),
+        (4, Endian::Big) => dst.copy_from_slice(&(value as u32).to_be_bytes()),
+        (_, Endian::Little) => dst.copy_from_slice(&value.to_le_bytes()),
+        (_, Endian::Big) => dst.copy_from_slice(&value.to_be_bytes()),
+    }
+    Ok(())
+}
+
+fn put_i16(bytes: &mut [u8], offset: usize, value: i16, header: Header) -> Result<()> {
+    let dst = bytes
+        .get_mut(offset..offset + 2)
+        .ok_or_else(|| ShimError::invalid("attribute type outside record"))?;
+    match header.endian {
+        Endian::Little => dst.copy_from_slice(&value.to_le_bytes()),
+        Endian::Big => dst.copy_from_slice(&value.to_be_bytes()),
+    }
+    Ok(())
+}
+
+fn put_i64(bytes: &mut [u8], offset: usize, value: i64, header: Header) -> Result<()> {
+    let dst = bytes
+        .get_mut(offset..offset + 8)
+        .ok_or_else(|| ShimError::invalid("attribute size outside record"))?;
+    match header.endian {
+        Endian::Little => dst.copy_from_slice(&value.to_le_bytes()),
+        Endian::Big => dst.copy_from_slice(&value.to_be_bytes()),
+    }
+    Ok(())
+}
+
+fn encode_i32(values: &[i32], endian: Endian) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        match endian {
+            Endian::Little => out.extend_from_slice(&value.to_le_bytes()),
+            Endian::Big => out.extend_from_slice(&value.to_be_bytes()),
+        }
+    }
+    out
+}
+
+fn encode_i32_pairs(values: &[[i32; 2]], endian: Endian) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 8);
+    for pair in values {
+        for value in pair {
+            match endian {
+                Endian::Little => out.extend_from_slice(&value.to_le_bytes()),
+                Endian::Big => out.extend_from_slice(&value.to_be_bytes()),
+            }
+        }
+    }
+    out
+}
+
+fn encode_positions(values: &[[f32; 3]], endian: Endian) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 12);
+    for position in values {
+        for value in position {
+            match endian {
+                Endian::Little => out.extend_from_slice(&value.to_le_bytes()),
+                Endian::Big => out.extend_from_slice(&value.to_be_bytes()),
+            }
+        }
+    }
+    out
+}
+
+fn encode_uvs(values: &[[f32; 2]], endian: Endian) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 8);
+    for uv in values {
+        for value in uv {
+            match endian {
+                Endian::Little => out.extend_from_slice(&value.to_le_bytes()),
+                Endian::Big => out.extend_from_slice(&value.to_be_bytes()),
+            }
+        }
+    }
+    out
+}
+
+fn encode_bools(values: &[bool]) -> Vec<u8> {
+    values.iter().map(|&value| u8::from(value)).collect()
+}
+
+fn edge_key(a: i32, b: i32) -> (i32, i32) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeometry> {
+    let n = input.positions.len();
+    if n > i32::MAX as usize
+        || input.corner_verts.len() > i32::MAX as usize
+        || input.edges.len() > i32::MAX as usize
+    {
+        return Err(ShimError::range("mesh exceeds index limits"));
+    }
+    if input
+        .positions
+        .iter()
+        .any(|position| position.iter().any(|value| !value.is_finite()))
+    {
+        return Err(ShimError::value("non-finite vertex position"));
+    }
+    if !input.uvs.is_empty() && input.uvs.iter().any(|uv| uv.iter().any(|v| !v.is_finite())) {
+        return Err(ShimError::value("non-finite uv"));
+    }
+
+    let mut edges: Vec<[i32; 2]> = Vec::with_capacity(input.edges.len());
+    let mut edge_lookup: HashMap<(i32, i32), i32> = HashMap::new();
+    for &[a, b] in &input.edges {
+        if a < 0 || b < 0 || a as usize >= n || b as usize >= n {
+            return Err(ShimError::value("edge vertex index out of range"));
+        }
+        if a == b {
+            return Err(ShimError::value("self-loop edge"));
+        }
+        let key = edge_key(a, b);
+        if edge_lookup.contains_key(&key) {
+            return Err(ShimError::value("duplicate edge"));
+        }
+        let index = i32::try_from(edges.len()).map_err(|_| ShimError::range("too many edges"))?;
+        edge_lookup.insert(key, index);
+        edges.push([a, b]);
+    }
+
+    let corner_count = input.corner_verts.len();
+    let face_count = if input.face_offsets.is_empty() {
+        if corner_count != 0 {
+            return Err(ShimError::value("missing face offsets"));
+        }
+        0
+    } else {
+        if input.face_offsets.iter().any(|&offset| offset < 0) {
+            return Err(ShimError::value("negative face offset"));
+        }
+        if input.face_offsets[0] != 0
+            || usize::try_from(*input.face_offsets.last().unwrap()).unwrap_or(usize::MAX)
+                != corner_count
+        {
+            return Err(ShimError::value("invalid face offsets"));
+        }
+        for pair in input.face_offsets.windows(2) {
+            if pair[1] < pair[0] || pair[1] - pair[0] < 3 {
+                return Err(ShimError::value("invalid face offset span"));
+            }
+        }
+        input.face_offsets.len() - 1
+    };
+    if face_count > i32::MAX as usize {
+        return Err(ShimError::range("too many faces"));
+    }
+    if !input.material_indices.is_empty() && input.material_indices.len() != face_count {
+        return Err(ShimError::value(
+            "material index count does not match faces",
+        ));
+    }
+    if !input.sharp_face.is_empty() && input.sharp_face.len() != face_count {
+        return Err(ShimError::value("sharp face count does not match faces"));
+    }
+    if !input.uvs.is_empty() && input.uvs.len() != corner_count {
+        return Err(ShimError::value("uv count does not match corner count"));
+    }
+    for &vertex in &input.corner_verts {
+        if vertex < 0 || vertex as usize >= n {
+            return Err(ShimError::value("corner vertex index out of range"));
+        }
+    }
+    let slots = material_slots.max(0);
+    for &index in &input.material_indices {
+        if index < 0 || (slots == 0 && index != 0) || (slots > 0 && i64::from(index) >= slots) {
+            return Err(ShimError::range("material slot index out of range"));
+        }
+    }
+
+    let mut seen = vec![0u32; n];
+    for face in 0..face_count {
+        let start = usize::try_from(input.face_offsets[face]).unwrap();
+        let end = usize::try_from(input.face_offsets[face + 1]).unwrap();
+        let stamp = u32::try_from(face + 1).map_err(|_| ShimError::range("too many faces"))?;
+        for &vertex in &input.corner_verts[start..end] {
+            let slot = &mut seen[vertex as usize];
+            if *slot == stamp {
+                return Err(ShimError::value("duplicate vertex in face"));
+            }
+            *slot = stamp;
+        }
+    }
+
+    let mut corner_edges = Vec::with_capacity(corner_count);
+    for face in 0..face_count {
+        let start = usize::try_from(input.face_offsets[face]).unwrap();
+        let end = usize::try_from(input.face_offsets[face + 1]).unwrap();
+        for corner in start..end {
+            let a = input.corner_verts[corner];
+            let b = input.corner_verts[if corner + 1 == end { start } else { corner + 1 }];
+            let key = edge_key(a, b);
+            let index = if let Some(&index) = edge_lookup.get(&key) {
+                index
+            } else {
+                if edges.len() >= i32::MAX as usize {
+                    return Err(ShimError::range("too many edges"));
+                }
+                let index = i32::try_from(edges.len()).unwrap();
+                edge_lookup.insert(key, index);
+                edges.push([a, b]);
+                index
+            };
+            corner_edges.push(index);
+        }
+    }
+    if !input.sharp_edge.is_empty() && input.sharp_edge.len() != edges.len() {
+        return Err(ShimError::value("sharp edge count does not match edges"));
+    }
+
+    let face_offsets = if face_count == 0 {
+        Vec::new()
+    } else {
+        input.face_offsets.clone()
+    };
+    Ok(BuiltGeometry {
+        positions: input.positions.clone(),
+        edges,
+        corner_verts: input.corner_verts.clone(),
+        corner_edges,
+        face_offsets,
+        face_count,
+        uvs: input.uvs.clone(),
+        material_indices: input.material_indices.clone(),
+        sharp_face: input.sharp_face.clone(),
+        sharp_edge: input.sharp_edge.clone(),
+    })
+}
+
+struct OldAttr {
+    name: String,
+    data_type: i16,
+    domain: i8,
+    storage_type: i8,
+    record: Vec<u8>,
+    name_ptr: u64,
+    data_ptr: u64,
+    values_ptr: u64,
+    array_size: i64,
+    is_single: bool,
+    known: bool,
+}
+
+impl OldAttr {
+    fn refs(&self) -> impl Iterator<Item = u64> + '_ {
+        [self.name_ptr, self.data_ptr, self.values_ptr]
+            .into_iter()
+            .filter(|&address| address != 0)
+    }
+
+    fn is_core(&self) -> bool {
+        matches!(
+            (self.name.as_str(), self.domain, self.data_type),
+            ("position", DOMAIN_POINT, DT_FLOAT3)
+                | (".edge_verts", DOMAIN_EDGE, DT_INT32_2D)
+                | (".corner_vert", DOMAIN_CORNER, DT_INT32)
+                | (".corner_edge", DOMAIN_CORNER, DT_INT32)
+        )
+    }
+}
+
+struct UvPointers {
+    active: u64,
+    default: u64,
+    stencil: u64,
+    clone: u64,
+    active_name: String,
+    default_name: String,
+}
+
+struct Inspect {
+    attrs: Vec<OldAttr>,
+    array_old: u64,
+    uv: UvPointers,
+}
+
+fn inspect_attrs(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<Inspect> {
+    let uv = UvPointers {
+        active: me.ptr("active_uv_map_attribute"),
+        default: me.ptr("default_uv_map_attribute"),
+        stencil: me.ptr("stencil_uv_map_attribute"),
+        clone: me.ptr("clone_uv_map_attribute"),
+        active_name: me.string("active_uv_map_attribute").to_owned(),
+        default_name: me.string("default_uv_map_attribute").to_owned(),
+    };
+    let count = me.int("attribute_storage.dna_attributes_num");
+    if count < 0 {
+        return Err(ShimError::invalid("negative mesh attribute count"));
+    }
+    let count = usize::try_from(count).map_err(|_| ShimError::range("mesh attribute count"))?;
+    let array_old = me.ptr("attribute_storage.dna_attributes");
+    if count == 0 {
+        return Ok(Inspect {
+            attrs: Vec::new(),
+            array_old,
+            uv,
+        });
+    }
+    if count > 65_536 {
+        return Err(ShimError::range("too many mesh attributes"));
+    }
+    let block = me
+        .block(array_old)
+        .ok_or_else(|| ShimError::invalid("missing mesh attribute array"))?;
+    let payload = doc.payload(block);
+    let needed = count
+        .checked_mul(schema.attr_size)
+        .ok_or_else(|| ShimError::range("mesh attribute array size"))?;
+    let payload = payload
+        .get(..needed)
+        .ok_or_else(|| ShimError::invalid("truncated mesh attribute array"))?;
+    let mut attrs = Vec::with_capacity(count);
+    for index in 0..count {
+        let start = index * schema.attr_size;
+        let record = payload[start..start + schema.attr_size].to_vec();
+        let name_ptr = read_ptr(&record, schema.attr_name, schema.header)?;
+        let name = if name_ptr == 0 {
+            String::new()
+        } else {
+            let block = me
+                .block(name_ptr)
+                .ok_or_else(|| ShimError::invalid("missing mesh attribute name"))?;
+            let bytes = doc.payload(block);
+            let end = bytes
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(bytes.len());
+            std::str::from_utf8(&bytes[..end])
+                .map_err(|_| ShimError::invalid("invalid mesh attribute name"))?
+                .to_owned()
+        };
+        let data_type = read_i16(&record, schema.attr_type, schema.header)?;
+        let domain = record[schema.attr_domain] as i8;
+        let storage_type = record[schema.attr_storage] as i8;
+        let data_ptr = read_ptr(&record, schema.attr_data, schema.header)?;
+        let (values_ptr, array_size, is_single, known) = match storage_type {
+            0 => {
+                if data_ptr == 0 {
+                    return Err(ShimError::invalid("missing mesh attribute storage"));
+                }
+                let block = me
+                    .block(data_ptr)
+                    .ok_or_else(|| ShimError::invalid("missing mesh attribute array"))?;
+                let bytes = doc.payload(block);
+                if bytes.len() < schema.array_size {
+                    return Err(ShimError::invalid("truncated attribute array record"));
+                }
+                let values = read_ptr(bytes, schema.array_data, schema.header)?;
+                let size = read_i64(bytes, schema.array_len, schema.header)?;
+                let single = bytes[schema.array_single] != 0;
+                (values, size, single, true)
+            }
+            1 => {
+                if data_ptr == 0 {
+                    return Err(ShimError::invalid("missing mesh attribute storage"));
+                }
+                let block = me
+                    .block(data_ptr)
+                    .ok_or_else(|| ShimError::invalid("missing mesh attribute single"))?;
+                let bytes = doc.payload(block);
+                if bytes.len() < schema.single_size {
+                    return Err(ShimError::invalid("truncated attribute single record"));
+                }
+                let values = read_ptr(bytes, schema.single_data, schema.header)?;
+                (values, 1, true, true)
+            }
+            _ => (0, -1, false, false),
+        };
+        attrs.push(OldAttr {
+            name,
+            data_type,
+            domain,
+            storage_type,
+            record,
+            name_ptr,
+            data_ptr,
+            values_ptr,
+            array_size,
+            is_single,
+            known,
+        });
+    }
+    Ok(Inspect {
+        attrs,
+        array_old,
+        uv,
+    })
+}
+
+fn require_modern_mesh(doc: &Blend<'_>, me: Value<'_>) -> Result<AttrSchema> {
+    if me.ty() != "Mesh" {
+        return Err(ShimError::invalid("expected a Mesh datablock"));
+    }
+    if me.field("attribute_storage").is_none() {
+        return Err(ShimError::unsupported(
+            "mesh rewrite requires Blender 5.3 AttributeStorage",
+        ));
+    }
+    attr_schema(doc)
+}
+
+fn require_rewritable_mesh(me: Value<'_>, new_counts: [usize; 4]) -> Result<()> {
+    if me.ptr("key") != 0 {
+        return Err(ShimError::unsupported(
+            "mesh rewrite does not support shape keys",
+        ));
+    }
+    if ["mpoly", "mloop", "mvert", "medge", "dvert"]
+        .iter()
+        .any(|field| me.ptr(field) != 0)
+        || ["vdata", "edata", "pdata", "ldata"].iter().any(|field| {
+            me.field(field)
+                .is_some_and(|custom| custom.int("totlayer") > 0 || custom.ptr("layers") != 0)
+        })
+    {
+        return Err(ShimError::unsupported(
+            "mesh rewrite does not support legacy CustomData layers",
+        ));
+    }
+    let old_verts = me.int("totvert").max(0) as usize;
+    if me.list("vertex_group_names").next().is_some() && new_counts[0] != old_verts {
+        return Err(ShimError::unsupported(
+            "mesh rewrite would not preserve vertex groups",
+        ));
+    }
+    Ok(())
+}
+
+struct OutAttr {
+    name: String,
+    data_type: i16,
+    domain: i8,
+    count: usize,
+    bytes: Vec<u8>,
+    existing: Option<Vec<u8>>,
+}
+
+enum UvPlan {
+    Unchanged,
+    Clear,
+    Keep { active: u64, default: u64 },
+    Allocate { name: String },
+}
+
+struct RewritePlan {
+    owner: u64,
+    schema: AttrSchema,
+    attrs: Vec<OutAttr>,
+    delete_addrs: Vec<u64>,
+    counts: Vec<(&'static str, i64)>,
+    poly_data: Option<Vec<u8>>,
+    geometry_update: bool,
+    uv: UvPlan,
+    uv_fields: [bool; 4],
+}
+
+fn mesh_key(owner: u64) -> Key {
+    Key::id(owner)
+}
+
+fn set_optional_ptr(
+    e: &mut Edit<'_>,
+    key: Key,
+    field: &str,
+    present: bool,
+    addr: u64,
+) -> Result<()> {
+    if present {
+        e.ptr(key, field, addr)?;
+    }
+    Ok(())
+}
+
+impl NativeEngine {
+    fn mesh_target_read(&self, h: Handle) -> Result<Handle> {
+        let value = self.value(h)?;
+        if value.ty() == "Mesh" {
+            return Ok(h);
+        }
+        if value.ty() == "Object" {
+            if value.int("type") != 1 {
+                return Err(ShimError::new(
+                    super::BA_ERR_INVALID_STATE,
+                    super::RNA_INVALID,
+                    format!("Object '{}' is not a MESH", value.id_name()),
+                ));
+            }
+            let data_old = value.ptr("data");
+            if data_old == 0 {
+                return Err(ShimError::new(
+                    super::BA_ERR_INVALID_STATE,
+                    super::RNA_INVALID,
+                    format!("Object '{}' has no mesh data", value.id_name()),
+                ));
+            }
+            let data = self.handle(Key::id(data_old))?;
+            if self.value(data)?.ty() != "Mesh" {
+                return Err(ShimError::new(
+                    super::BA_ERR_INVALID_STATE,
+                    super::RNA_INVALID,
+                    format!("Object '{}' data is not a MESH", value.id_name()),
+                ));
+            }
+            return Ok(data);
+        }
+        Err(ShimError::value(format!(
+            "expected a mesh object or mesh, got {}",
+            value.ty()
+        )))
+    }
+
+    fn mesh_target_write(&self, h: Handle) -> Result<Handle> {
+        let mesh = self.mesh_target_read(h)?;
+        if mesh != h {
+            self.writable(h)?;
+        }
+        self.writable(mesh)?;
+        Ok(mesh)
+    }
+
+    fn object_handle(&self, name: &str) -> Result<Handle> {
+        self.find(Kind::Object, name)
+    }
+
+    /// Read the authored mesh attached to an object or mesh handle.
+    pub fn mesh_read(&self, h: Handle) -> Result<ba_blend::mesh::Mesh> {
+        let mesh = self.mesh_target_read(h)?;
+        Ok(self.document().mesh(mesh.old())?)
+    }
+
+    /// Read validated geometry in the writer/edit representation.
+    pub fn mesh_geometry(&self, h: Handle) -> Result<MeshGeometry> {
+        Ok(MeshGeometry::from_blend(&self.mesh_read(h)?))
+    }
+
+    pub fn mesh_read_geometry(&self, h: Handle) -> Result<MeshGeometry> {
+        self.mesh_geometry(h)
+    }
+
+    fn replace_geometry_on(&mut self, mesh: Handle, geometry: &MeshGeometry) -> Result<()> {
+        let plan = self.build_replace_plan(mesh, geometry)?;
+        self.apply_plan(plan)
+    }
+
+    /// Replace a mesh's geometry, preserving material slots and compatible
+    /// unrelated attributes.
+    pub fn mesh_replace(&mut self, h: Handle, geometry: &MeshGeometry) -> Result<()> {
+        let mesh = self.mesh_target_write(h)?;
+        self.replace_geometry_on(mesh, geometry)
+    }
+
+    /// Replace an object's geometry from flat typed arrays, creating the mesh
+    /// object when the name is unused.
+    pub fn mesh_upload(
+        &mut self,
+        obj_name: &str,
+        verts_xyz: &[f32],
+        face_verts: &[i32],
+        face_sizes: &[i32],
+        smooth: bool,
+    ) -> Result<()> {
+        if !verts_xyz.len().is_multiple_of(3) {
+            return Err(ShimError::value("verts_xyz length must be a multiple of 3"));
+        }
+        let vertex_count = verts_xyz.len() / 3;
+        let mut corners: i64 = 0;
+        for &size in face_sizes {
+            if size < 3 {
+                return Err(ShimError::value("face_sizes must be at least 3 each"));
+            }
+            corners = corners
+                .checked_add(i64::from(size))
+                .ok_or_else(|| ShimError::range("mesh corner count overflow"))?;
+        }
+        if corners != face_verts.len() as i64 {
+            return Err(ShimError::value(
+                "face_sizes must sum to face_vertices' length",
+            ));
+        }
+        if face_verts
+            .iter()
+            .any(|&index| index < 0 || index as usize >= vertex_count)
+        {
+            return Err(ShimError::value(
+                "face_vertices holds an index outside positions",
+            ));
+        }
+        if verts_xyz.iter().any(|value| !value.is_finite()) {
+            return Err(ShimError::value("non-finite vertex position"));
+        }
+        let positions = verts_xyz
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|triple| [triple[0], triple[1], triple[2]])
+            .collect::<Vec<[f32; 3]>>();
+        let mut face_offsets = Vec::with_capacity(face_sizes.len() + 1);
+        if !face_sizes.is_empty() {
+            face_offsets.push(0);
+            let mut offset = 0i32;
+            for &size in face_sizes {
+                offset = offset
+                    .checked_add(size)
+                    .ok_or_else(|| ShimError::range("face offset overflow"))?;
+                face_offsets.push(offset);
+            }
+        }
+        let face_count = face_sizes.len();
+        let geometry = MeshGeometry {
+            positions,
+            edges: Vec::new(),
+            face_offsets,
+            corner_verts: face_verts.to_vec(),
+            uvs: Vec::new(),
+            material_indices: Vec::new(),
+            sharp_face: if face_count == 0 {
+                Vec::new()
+            } else {
+                vec![!smooth; face_count]
+            },
+            sharp_edge: Vec::new(),
+        };
+
+        match self.find(Kind::Object, obj_name) {
+            Ok(obj) => {
+                let mesh = self.mesh_target_write(obj)?;
+                self.replace_geometry_on(mesh, &geometry)
+            }
+            Err(error) if error.code == super::BA_ERR_NOT_FOUND => {
+                let doc = self.document();
+                let object_name = super::unique_name(doc, Kind::Object, obj_name)?;
+                let mesh_name = super::unique_name(doc, Kind::Mesh, obj_name)?;
+                self.transaction(move |engine| {
+                    let key = engine.edit(|e| e.add_id(Kind::Mesh, &mesh_name))?;
+                    let mesh = engine.handle(key)?;
+                    engine.create_object(&object_name, Some(mesh))?;
+                    engine.replace_geometry_on(mesh, &geometry)
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn build_smooth_plan(&self, mesh: Handle, smooth: bool) -> Result<RewritePlan> {
+        let doc = self.document();
+        let me = self.value(mesh)?;
+        if me.ty() != "Mesh" {
+            return Err(ShimError::invalid("expected a Mesh datablock"));
+        }
+        let schema = require_modern_mesh(doc, me)?;
+        let faces = usize::try_from(me.int("totpoly").max(0))
+            .map_err(|_| ShimError::range("mesh face count"))?;
+        let inspect = inspect_attrs(doc, me, &schema)?;
+        let mut attrs = Vec::with_capacity(inspect.attrs.len() + 1);
+        let mut keep = HashSet::new();
+        let mut superseded = Vec::new();
+        for attr in &inspect.attrs {
+            if attr.name == "sharp_face" && attr.domain == DOMAIN_FACE && attr.data_type == DT_BOOL
+            {
+                if !attr.known && attr.storage_type != 0 && attr.storage_type != 1 {
+                    return Err(ShimError::unsupported(
+                        "unsupported sharp_face attribute storage",
+                    ));
+                }
+                superseded.extend(attr.refs());
+                continue;
+            }
+            keep.extend(attr.refs());
+            attrs.push(OutAttr {
+                name: attr.name.clone(),
+                data_type: attr.data_type,
+                domain: attr.domain,
+                count: 0,
+                bytes: Vec::new(),
+                existing: Some(attr.record.clone()),
+            });
+        }
+        attrs.push(OutAttr {
+            name: "sharp_face".into(),
+            data_type: DT_BOOL,
+            domain: DOMAIN_FACE,
+            count: faces,
+            bytes: if smooth {
+                vec![0; faces]
+            } else {
+                vec![1; faces]
+            },
+            existing: None,
+        });
+
+        keep.extend([
+            me.ptr("mat"),
+            me.ptr("active_color_attribute"),
+            me.ptr("default_color_attribute"),
+            inspect.uv.active,
+            inspect.uv.default,
+            inspect.uv.stencil,
+            inspect.uv.clone,
+        ]);
+        if inspect.array_old != 0 {
+            superseded.push(inspect.array_old);
+        }
+        let mut seen = HashSet::new();
+        let delete_addrs = superseded
+            .into_iter()
+            .filter(|&address| {
+                address != 0
+                    && !keep.contains(&address)
+                    && me.block(address).is_some()
+                    && seen.insert(address)
+            })
+            .collect();
+        let mesh_sdna = doc
+            .dna()
+            .find("Mesh")
+            .ok_or_else(|| ShimError::unsupported("blend schema has no Mesh type"))?;
+        let uv_fields = [
+            doc.dna()
+                .field(mesh_sdna, "active_uv_map_attribute")
+                .is_some(),
+            doc.dna()
+                .field(mesh_sdna, "default_uv_map_attribute")
+                .is_some(),
+            doc.dna()
+                .field(mesh_sdna, "stencil_uv_map_attribute")
+                .is_some(),
+            doc.dna()
+                .field(mesh_sdna, "clone_uv_map_attribute")
+                .is_some(),
+        ];
+        Ok(RewritePlan {
+            owner: mesh.old(),
+            schema,
+            attrs,
+            delete_addrs,
+            counts: Vec::new(),
+            poly_data: None,
+            geometry_update: false,
+            uv: UvPlan::Unchanged,
+            uv_fields,
+        })
+    }
+
+    /// Set smooth or flat shading on every polygon.
+    pub fn mesh_set_smooth(&mut self, obj: &str, smooth: bool) -> Result<()> {
+        let object = self.object_handle(obj)?;
+        let mesh = self.mesh_target_write(object)?;
+        let faces = self.value(mesh)?.int("totpoly").max(0) as usize;
+        if faces == 0 {
+            return Ok(());
+        }
+        let plan = self.build_smooth_plan(mesh, smooth)?;
+        self.apply_plan(plan)
+    }
+
+    fn build_replace_plan(&self, mesh: Handle, geometry: &MeshGeometry) -> Result<RewritePlan> {
+        let doc = self.document();
+        let me = self.value(mesh)?;
+        let schema = require_modern_mesh(doc, me)?;
+        let material_slots = me.int("totcol").max(0);
+        let built = build_geometry(geometry, material_slots)?;
+        require_rewritable_mesh(me, built.counts())?;
+        let inspect = inspect_attrs(doc, me, &schema)?;
+
+        let active_ok = inspect.uv.active != 0
+            && me.block(inspect.uv.active).is_some()
+            && !inspect.uv.active_name.is_empty()
+            && inspect.uv.active_name.len() < 256
+            && !inspect.uv.active_name.contains('\0');
+        let default_name_ok = inspect.uv.default != 0
+            && me.block(inspect.uv.default).is_some()
+            && inspect.uv.default_name == inspect.uv.active_name;
+
+        let uv_name = if !built.uvs.is_empty() {
+            if active_ok {
+                inspect.uv.active_name.clone()
+            } else {
+                inspect
+                    .attrs
+                    .iter()
+                    .find(|attr| {
+                        attr.domain == DOMAIN_CORNER
+                            && attr.data_type == DT_FLOAT2
+                            && attr.name == "UVMap"
+                    })
+                    .map(|attr| attr.name.clone())
+                    .unwrap_or_else(|| "UVMap".into())
+            }
+        } else {
+            String::new()
+        };
+
+        let endian = schema.header.endian;
+        let mut attrs = vec![
+            OutAttr {
+                name: "position".into(),
+                data_type: DT_FLOAT3,
+                domain: DOMAIN_POINT,
+                count: built.positions.len(),
+                bytes: encode_positions(&built.positions, endian),
+                existing: None,
+            },
+            OutAttr {
+                name: ".edge_verts".into(),
+                data_type: DT_INT32_2D,
+                domain: DOMAIN_EDGE,
+                count: built.edges.len(),
+                bytes: encode_i32_pairs(&built.edges, endian),
+                existing: None,
+            },
+            OutAttr {
+                name: ".corner_vert".into(),
+                data_type: DT_INT32,
+                domain: DOMAIN_CORNER,
+                count: built.corner_verts.len(),
+                bytes: encode_i32(&built.corner_verts, endian),
+                existing: None,
+            },
+            OutAttr {
+                name: ".corner_edge".into(),
+                data_type: DT_INT32,
+                domain: DOMAIN_CORNER,
+                count: built.corner_edges.len(),
+                bytes: encode_i32(&built.corner_edges, endian),
+                existing: None,
+            },
+        ];
+        if !built.uvs.is_empty() {
+            attrs.push(OutAttr {
+                name: uv_name.clone(),
+                data_type: DT_FLOAT2,
+                domain: DOMAIN_CORNER,
+                count: built.uvs.len(),
+                bytes: encode_uvs(&built.uvs, endian),
+                existing: None,
+            });
+        }
+        if !built.material_indices.is_empty() {
+            attrs.push(OutAttr {
+                name: "material_index".into(),
+                data_type: DT_INT32,
+                domain: DOMAIN_FACE,
+                count: built.material_indices.len(),
+                bytes: encode_i32(&built.material_indices, endian),
+                existing: None,
+            });
+        }
+        if !built.sharp_face.is_empty() {
+            attrs.push(OutAttr {
+                name: "sharp_face".into(),
+                data_type: DT_BOOL,
+                domain: DOMAIN_FACE,
+                count: built.sharp_face.len(),
+                bytes: encode_bools(&built.sharp_face),
+                existing: None,
+            });
+        }
+        if !built.sharp_edge.is_empty() {
+            attrs.push(OutAttr {
+                name: "sharp_edge".into(),
+                data_type: DT_BOOL,
+                domain: DOMAIN_EDGE,
+                count: built.sharp_edge.len(),
+                bytes: encode_bools(&built.sharp_edge),
+                existing: None,
+            });
+        }
+
+        let mut keep = HashSet::new();
+        let mut superseded = Vec::new();
+        for attr in &inspect.attrs {
+            let is_material = attr.name == "material_index"
+                && attr.domain == DOMAIN_FACE
+                && attr.data_type == DT_INT32;
+            let is_sharp_face = attr.name == "sharp_face"
+                && attr.domain == DOMAIN_FACE
+                && attr.data_type == DT_BOOL;
+            let is_sharp_edge = attr.name == "sharp_edge"
+                && attr.domain == DOMAIN_EDGE
+                && attr.data_type == DT_BOOL;
+            let is_uv = attr.domain == DOMAIN_CORNER && attr.data_type == DT_FLOAT2;
+            let replaced = attr.is_core()
+                || is_material
+                || is_sharp_face
+                || (is_sharp_edge && !built.sharp_edge.is_empty())
+                || (is_uv && (built.uvs.is_empty() || attr.name == uv_name));
+            if replaced {
+                if !attr.known {
+                    return Err(ShimError::unsupported(format!(
+                        "unsupported storage for mesh attribute '{}'",
+                        attr.name
+                    )));
+                }
+                superseded.extend(attr.refs());
+                continue;
+            }
+            if !attr.known {
+                return Err(ShimError::unsupported(format!(
+                    "unsupported storage for mesh attribute '{}'",
+                    attr.name
+                )));
+            }
+            let compatible = if attr.is_single {
+                true
+            } else {
+                match attr.domain {
+                    DOMAIN_POINT..=DOMAIN_CORNER => built
+                        .domain_count(attr.domain)
+                        .is_some_and(|count| attr.array_size == count as i64),
+                    _ => false,
+                }
+            };
+            if !compatible {
+                return Err(ShimError::unsupported(format!(
+                    "mesh rewrite would drop attribute '{}' whose domain count changes",
+                    attr.name
+                )));
+            }
+            keep.extend(attr.refs());
+            attrs.push(OutAttr {
+                name: attr.name.clone(),
+                data_type: attr.data_type,
+                domain: attr.domain,
+                count: 0,
+                bytes: Vec::new(),
+                existing: Some(attr.record.clone()),
+            });
+        }
+
+        keep.extend([
+            me.ptr("mat"),
+            me.ptr("active_color_attribute"),
+            me.ptr("default_color_attribute"),
+        ]);
+        let old_poly = me.ptr("poly_offset_indices");
+        if inspect.array_old != 0 {
+            superseded.push(inspect.array_old);
+        }
+        if old_poly != 0 {
+            superseded.push(old_poly);
+        }
+        let uv = if built.uvs.is_empty() {
+            for address in [
+                inspect.uv.active,
+                inspect.uv.default,
+                inspect.uv.stencil,
+                inspect.uv.clone,
+            ] {
+                if address != 0 && me.block(address).is_some() {
+                    superseded.push(address);
+                }
+            }
+            UvPlan::Clear
+        } else if active_ok {
+            let active = inspect.uv.active;
+            let default = if default_name_ok {
+                inspect.uv.default
+            } else {
+                active
+            };
+            keep.extend([active, default]);
+            for address in [inspect.uv.stencil, inspect.uv.clone, inspect.uv.default] {
+                if address != 0
+                    && address != active
+                    && address != default
+                    && me.block(address).is_some()
+                {
+                    superseded.push(address);
+                }
+            }
+            UvPlan::Keep { active, default }
+        } else {
+            for address in [
+                inspect.uv.active,
+                inspect.uv.default,
+                inspect.uv.stencil,
+                inspect.uv.clone,
+            ] {
+                if address != 0 && me.block(address).is_some() {
+                    superseded.push(address);
+                }
+            }
+            UvPlan::Allocate {
+                name: if uv_name.is_empty() {
+                    "UVMap".into()
+                } else {
+                    uv_name
+                },
+            }
+        };
+
+        let mut seen = HashSet::new();
+        let delete_addrs = superseded
+            .into_iter()
+            .filter(|&address| {
+                address != 0
+                    && !keep.contains(&address)
+                    && me.block(address).is_some()
+                    && seen.insert(address)
+            })
+            .collect();
+
+        let mesh_sdna = doc
+            .dna()
+            .find("Mesh")
+            .ok_or_else(|| ShimError::unsupported("blend schema has no Mesh type"))?;
+        let mut counts = Vec::new();
+        for (field, value) in [
+            ("totvert", built.positions.len()),
+            ("totedge", built.edges.len()),
+            ("totpoly", built.face_count),
+            ("totloop", built.corner_verts.len()),
+            ("verts_num", built.positions.len()),
+            ("edges_num", built.edges.len()),
+            ("faces_num", built.face_count),
+            ("corners_num", built.corner_verts.len()),
+        ] {
+            if doc.dna().field(mesh_sdna, field).is_some() {
+                counts.push((field, i64::try_from(value).unwrap()));
+            }
+        }
+        let has_poly_field = doc.dna().field(mesh_sdna, "poly_offset_indices").is_some();
+        if !has_poly_field {
+            return Err(ShimError::unsupported(
+                "blend schema has no Mesh.poly_offset_indices",
+            ));
+        }
+        let uv_fields = [
+            doc.dna()
+                .field(mesh_sdna, "active_uv_map_attribute")
+                .is_some(),
+            doc.dna()
+                .field(mesh_sdna, "default_uv_map_attribute")
+                .is_some(),
+            doc.dna()
+                .field(mesh_sdna, "stencil_uv_map_attribute")
+                .is_some(),
+            doc.dna()
+                .field(mesh_sdna, "clone_uv_map_attribute")
+                .is_some(),
+        ];
+        Ok(RewritePlan {
+            owner: mesh.old(),
+            schema,
+            attrs,
+            delete_addrs,
+            counts,
+            poly_data: if built.face_offsets.is_empty() {
+                None
+            } else {
+                Some(encode_i32(&built.face_offsets, endian))
+            },
+            geometry_update: true,
+            uv,
+            uv_fields,
+        })
+    }
+
+    fn apply_plan(&mut self, plan: RewritePlan) -> Result<()> {
+        let owner = plan.owner;
+        let key = mesh_key(owner);
+        self.edit(move |e| {
+            let schema = &plan.schema;
+            let header = schema.header;
+            let mut records = Vec::with_capacity(plan.attrs.len());
+            for attr in &plan.attrs {
+                if let Some(record) = &attr.existing {
+                    records.push(record.clone());
+                    continue;
+                }
+                let mut name = attr.name.as_bytes().to_vec();
+                name.push(0);
+                let name_key = e.raw(owner, &name)?;
+                let data_addr = if attr.bytes.is_empty() {
+                    0
+                } else {
+                    e.raw(owner, &attr.bytes)?.old
+                };
+                let array_key = e.add(owner, "AttributeArray", 1)?;
+                let mut array = vec![0u8; schema.array_size];
+                put_ptr(&mut array, schema.array_data, data_addr, header)?;
+                put_i64(&mut array, schema.array_len, attr.count as i64, header)?;
+                array[schema.array_single] = 0;
+                e.bytes_mut(array_key)?.copy_from_slice(&array);
+                let mut record = vec![0u8; schema.attr_size];
+                put_ptr(&mut record, schema.attr_name, name_key.old, header)?;
+                put_i16(&mut record, schema.attr_type, attr.data_type, header)?;
+                record[schema.attr_domain] = attr.domain as u8;
+                record[schema.attr_storage] = 0;
+                put_ptr(&mut record, schema.attr_data, array_key.old, header)?;
+                records.push(record);
+            }
+            let attr_array = e.add(owner, "Attribute", records.len())?;
+            {
+                let dst = e.bytes_mut(attr_array)?;
+                if dst.len() != records.len() * schema.attr_size {
+                    return Err(ShimError::invalid("invalid attribute record layout"));
+                }
+                for (chunk, record) in dst.chunks_exact_mut(schema.attr_size).zip(&records) {
+                    chunk.copy_from_slice(record);
+                }
+            }
+            let poly_addr = match &plan.poly_data {
+                Some(bytes) => e.raw(owner, bytes)?.old,
+                None => 0,
+            };
+            if plan.geometry_update {
+                for &(field, value) in &plan.counts {
+                    e.int(key, field, value)?;
+                }
+                e.ptr(key, "poly_offset_indices", poly_addr)?;
+            }
+            e.ptr(key, "attribute_storage.dna_attributes", attr_array.old)?;
+            e.int(
+                key,
+                "attribute_storage.dna_attributes_num",
+                records.len() as i64,
+            )?;
+            match &plan.uv {
+                UvPlan::Unchanged => {}
+                UvPlan::Clear => {
+                    set_optional_ptr(e, key, "active_uv_map_attribute", plan.uv_fields[0], 0)?;
+                    set_optional_ptr(e, key, "default_uv_map_attribute", plan.uv_fields[1], 0)?;
+                    set_optional_ptr(e, key, "stencil_uv_map_attribute", plan.uv_fields[2], 0)?;
+                    set_optional_ptr(e, key, "clone_uv_map_attribute", plan.uv_fields[3], 0)?;
+                }
+                UvPlan::Keep { active, default } => {
+                    set_optional_ptr(
+                        e,
+                        key,
+                        "active_uv_map_attribute",
+                        plan.uv_fields[0],
+                        *active,
+                    )?;
+                    set_optional_ptr(
+                        e,
+                        key,
+                        "default_uv_map_attribute",
+                        plan.uv_fields[1],
+                        *default,
+                    )?;
+                    set_optional_ptr(e, key, "stencil_uv_map_attribute", plan.uv_fields[2], 0)?;
+                    set_optional_ptr(e, key, "clone_uv_map_attribute", plan.uv_fields[3], 0)?;
+                }
+                UvPlan::Allocate { name } => {
+                    let mut bytes = name.as_bytes().to_vec();
+                    bytes.push(0);
+                    let name_key = e.raw(owner, &bytes)?;
+                    set_optional_ptr(
+                        e,
+                        key,
+                        "active_uv_map_attribute",
+                        plan.uv_fields[0],
+                        name_key.old,
+                    )?;
+                    set_optional_ptr(
+                        e,
+                        key,
+                        "default_uv_map_attribute",
+                        plan.uv_fields[1],
+                        name_key.old,
+                    )?;
+                    set_optional_ptr(e, key, "stencil_uv_map_attribute", plan.uv_fields[2], 0)?;
+                    set_optional_ptr(e, key, "clone_uv_map_attribute", plan.uv_fields[3], 0)?;
+                }
+            }
+            for &address in &plan.delete_addrs {
+                e.delete(Key::data(owner, address))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+struct MeshSummary {
+    has_uv: bool,
+    has_material_index: bool,
+    has_sharp_face: bool,
+}
+
+fn mesh_summary(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<MeshSummary> {
+    let inspect = inspect_attrs(doc, me, schema)?;
+    Ok(MeshSummary {
+        has_uv: inspect
+            .attrs
+            .iter()
+            .any(|attr| attr.domain == DOMAIN_CORNER && attr.data_type == DT_FLOAT2),
+        has_material_index: inspect.attrs.iter().any(|attr| {
+            attr.name == "material_index"
+                && attr.domain == DOMAIN_FACE
+                && attr.data_type == DT_INT32
+        }),
+        has_sharp_face: inspect.attrs.iter().any(|attr| {
+            attr.name == "sharp_face" && attr.domain == DOMAIN_FACE && attr.data_type == DT_BOOL
+        }),
+    })
+}
+
+fn blend_mesh_to_bmesh(mesh: &ba_blend::mesh::Mesh) -> Result<crate::bmesh::Mesh> {
+    let positions = mesh
+        .positions
+        .iter()
+        .map(|position| Vec3::from_array(*position))
+        .collect();
+    let mut edges = Vec::with_capacity(mesh.edges.len());
+    for &[a, b] in &mesh.edges {
+        if a < 0 || b < 0 {
+            return Err(ShimError::invalid("negative mesh edge index"));
+        }
+        edges.push([a as usize, b as usize]);
+    }
+    let faces_count = mesh.face_count();
+    let mut faces = Vec::with_capacity(faces_count);
+    let uvs = mesh.uvs.as_ref();
+    for face in 0..faces_count {
+        let start = usize::try_from(mesh.face_offsets[face])
+            .map_err(|_| ShimError::invalid("invalid face offset"))?;
+        let end = usize::try_from(mesh.face_offsets[face + 1])
+            .map_err(|_| ShimError::invalid("invalid face offset"))?;
+        let mut corners = Vec::with_capacity(end.saturating_sub(start));
+        for index in start..end {
+            let vertex = usize::try_from(mesh.corner_verts[index])
+                .map_err(|_| ShimError::invalid("invalid corner vertex"))?;
+            let uv = if uvs.len() == mesh.corner_verts.len() {
+                Vec2::from_array(uvs[index])
+            } else {
+                Vec2::ZERO
+            };
+            corners.push(crate::bmesh::Corner { vertex, uv });
+        }
+        let material = u32::try_from(mesh.material_indices.get(face).copied().unwrap_or(0))
+            .map_err(|_| ShimError::invalid("negative material index"))?;
+        let smooth = !mesh.sharp_face.get(face).copied().unwrap_or(false);
+        faces.push(crate::bmesh::Face {
+            corners,
+            material,
+            smooth,
+        });
+    }
+    let out = crate::bmesh::Mesh {
+        positions,
+        edges,
+        faces,
+    };
+    out.validate()
+        .map_err(|error| ShimError::invalid(error.to_string()))?;
+    Ok(out)
+}
+
+fn bmesh_to_geometry(mesh: &crate::bmesh::Mesh, summary: &MeshSummary) -> Result<MeshGeometry> {
+    mesh.validate()
+        .map_err(|error| ShimError::invalid(error.to_string()))?;
+    let mut edges = Vec::with_capacity(mesh.edges.len());
+    for &[a, b] in &mesh.edges {
+        let a = i32::try_from(a).map_err(|_| ShimError::range("mesh vertex index overflow"))?;
+        let b = i32::try_from(b).map_err(|_| ShimError::range("mesh vertex index overflow"))?;
+        edges.push([a, b]);
+    }
+    let mut face_offsets = Vec::new();
+    let mut corner_verts = Vec::new();
+    let mut uvs = Vec::new();
+    let mut material_indices = Vec::new();
+    let mut sharp_face = Vec::new();
+    let any_material = mesh.faces.iter().any(|face| face.material != 0);
+    let any_flat = mesh.faces.iter().any(|face| !face.smooth);
+    let emit_uv = summary.has_uv;
+    let emit_material = summary.has_material_index || any_material;
+    let emit_sharp = summary.has_sharp_face || any_flat;
+    if !mesh.faces.is_empty() {
+        face_offsets.push(0);
+    }
+    for face in &mesh.faces {
+        for corner in &face.corners {
+            corner_verts.push(
+                i32::try_from(corner.vertex)
+                    .map_err(|_| ShimError::range("mesh vertex index overflow"))?,
+            );
+            if emit_uv {
+                uvs.push(corner.uv.to_array());
+            }
+        }
+        face_offsets.push(
+            i32::try_from(corner_verts.len())
+                .map_err(|_| ShimError::range("mesh corner count overflow"))?,
+        );
+        if emit_material {
+            material_indices.push(
+                i32::try_from(face.material)
+                    .map_err(|_| ShimError::range("mesh material index overflow"))?,
+            );
+        }
+        if emit_sharp {
+            sharp_face.push(!face.smooth);
+        }
+    }
+    Ok(MeshGeometry {
+        positions: mesh
+            .positions
+            .iter()
+            .map(|position| position.to_array())
+            .collect(),
+        edges,
+        face_offsets,
+        corner_verts,
+        uvs,
+        material_indices,
+        sharp_face,
+        sharp_edge: Vec::new(),
+    })
+}
+
+impl NativeEngine {
+    fn mesh_summary_for(&self, mesh: Handle) -> Result<MeshSummary> {
+        let doc = self.document();
+        let me = self.value(mesh)?;
+        let schema = require_modern_mesh(doc, me)?;
+        mesh_summary(doc, me, &schema)
+    }
+
+    /// Read a mesh as a native BMesh.
+    pub fn bmesh_read(&self, h: Handle) -> Result<crate::bmesh::Mesh> {
+        let mesh = self.mesh_target_read(h)?;
+        let authored = self.document().mesh(mesh.old())?;
+        blend_mesh_to_bmesh(&authored)
+    }
+
+    /// Replace a mesh from a native BMesh.
+    pub fn bmesh_write(&mut self, h: Handle, mesh: &crate::bmesh::Mesh) -> Result<()> {
+        let target = self.mesh_target_write(h)?;
+        let summary = self.mesh_summary_for(target)?;
+        let geometry = bmesh_to_geometry(mesh, &summary)?;
+        self.replace_geometry_on(target, &geometry)
+    }
+
+    fn bmesh_apply_mesh(&mut self, mesh: Handle, ops: &[Json]) -> Result<crate::bmesh::Mesh> {
+        self.writable(mesh)?;
+        let input = self.bmesh_read(mesh)?;
+        let output = input
+            .apply(ops)
+            .map_err(|error| ShimError::value(error.to_string()))?;
+        let summary = self.mesh_summary_for(mesh)?;
+        let geometry = bmesh_to_geometry(&output, &summary)?;
+        self.replace_geometry_on(mesh, &geometry)?;
+        Ok(output)
+    }
+
+    /// Apply a validated native BMesh operation pipeline to a mesh and write
+    /// the result back atomically.
+    pub fn bmesh_apply(&mut self, h: Handle, ops: &[Json]) -> Result<crate::bmesh::Mesh> {
+        let mesh = self.mesh_target_write(h)?;
+        self.bmesh_apply_mesh(mesh, ops)
+    }
+
+    /// Apply BMesh operations to an object by name and return the resulting
+    /// JSON counts and bounding box.
+    pub fn bmesh_ops_json(&mut self, obj: &str, ops_json: &str) -> Result<String> {
+        let object = self.object_handle(obj)?;
+        let mesh = self.mesh_target_write(object)?;
+        let parsed: Json = serde_json::from_str(ops_json)?;
+        let ops = parsed
+            .as_array()
+            .ok_or_else(|| ShimError::value("ops_json must be a JSON array"))?
+            .clone();
+        let output = self.bmesh_apply_mesh(mesh, &ops)?;
+        let positions: Vec<[f32; 3]> = output
+            .positions
+            .iter()
+            .map(|position| position.to_array())
+            .collect();
+        let (min, max, dimensions) = if positions.is_empty() {
+            ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3])
+        } else {
+            let mut min = positions[0];
+            let mut max = positions[0];
+            for position in &positions[1..] {
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(position[axis]);
+                    max[axis] = max[axis].max(position[axis]);
+                }
+            }
+            let dimensions = std::array::from_fn(|axis| max[axis] - min[axis]);
+            (min, max, dimensions)
+        };
+        let out = json!({
+            "object": obj,
+            "ops_applied": ops.len(),
+            "verts": output.positions.len(),
+            "edges": output.edges.len(),
+            "faces": output.faces.len(),
+            "bbox": {
+                "min": min,
+                "max": max,
+                "dimensions": dimensions,
+            },
+        });
+        Ok(serde_json::to_string(&out)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ba_blend::{
+        Compression,
+        writer::{Geometry, MeshObject, Scene, Shader},
+    };
+    use serde_json::json;
+
+    fn triangle_upload(engine: &mut NativeEngine) -> Result<Handle> {
+        engine.mesh_upload(
+            "Tri",
+            &[0., 0., 0., 1., 0., 0., 0., 1., 0.],
+            &[0, 1, 2],
+            &[3],
+            false,
+        )?;
+        engine.find(Kind::Object, "Tri")
+    }
+
+    #[test]
+    fn mesh_upload_creates_real_geometry_and_updates_smoothness() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = triangle_upload(&mut engine)?;
+        let mesh = engine.mesh_read(object)?;
+        assert_eq!(
+            mesh.positions,
+            vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]
+        );
+        assert_eq!(mesh.face_offsets, vec![0, 3]);
+        assert_eq!(mesh.corner_verts, vec![0, 1, 2]);
+        assert_eq!(mesh.edges, vec![[0, 1], [1, 2], [2, 0]]);
+        assert_eq!(mesh.material_indices, vec![0]);
+        assert_eq!(mesh.sharp_face, vec![true]);
+        assert!(mesh.uvs.is_empty());
+
+        engine.mesh_set_smooth("Tri", true)?;
+        assert_eq!(engine.mesh_read(object)?.sharp_face, vec![false]);
+        engine.mesh_set_smooth("Tri", false)?;
+        assert_eq!(engine.mesh_read(object)?.sharp_face, vec![true]);
+        let mut native = engine.bmesh_read(object)?;
+        native.positions[0] = glam::Vec3::new(0.5, 0., 0.);
+        engine.bmesh_write(object, &native)?;
+        assert_eq!(engine.mesh_read(object)?.positions[0], [0.5, 0., 0.]);
+        assert_eq!(engine.items(Kind::Object).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_rewrites_leave_the_document_unchanged() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = triangle_upload(&mut engine)?;
+        let checkpoint = engine.checkpoint();
+        assert!(
+            engine
+                .mesh_upload(
+                    "Tri",
+                    &[0., 0., 0., 1., 0., 0., 0., 1., 0.],
+                    &[0, 1, 9],
+                    &[3],
+                    true
+                )
+                .is_err()
+        );
+        assert!(!engine.diff(&checkpoint).authored_changed);
+        let mut geometry = engine.mesh_geometry(object)?;
+        geometry.material_indices = vec![2];
+        assert!(engine.mesh_replace(object, &geometry).is_err());
+        assert!(!engine.diff(&checkpoint).authored_changed);
+        assert!(
+            engine
+                .bmesh_apply(
+                    object,
+                    &[json!({"op": "smooth", "selection": {"verts": [99]}})]
+                )
+                .is_err()
+        );
+        assert!(!engine.diff(&checkpoint).authored_changed);
+        Ok(())
+    }
+
+    #[test]
+    fn bmesh_ops_preserve_material_slots_uvs_and_sharpness() -> Result<()> {
+        let bytes = Scene {
+            materials: vec![
+                Shader {
+                    name: "M0".into(),
+                    ..Default::default()
+                },
+                Shader {
+                    name: "M1".into(),
+                    ..Default::default()
+                },
+            ],
+            meshes: vec![MeshObject {
+                name: "Quad".into(),
+                geometry: Geometry {
+                    positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
+                    face_offsets: vec![0, 4],
+                    corner_verts: vec![0, 1, 2, 3],
+                    uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+                    material_indices: vec![1],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode(Compression::Raw)?;
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let object = engine.find(Kind::Object, "Quad")?;
+        let mesh = engine.find(Kind::Mesh, "Quad")?;
+        let (mat_ptr, totcol) = {
+            let value = engine.value(mesh)?;
+            (value.ptr("mat"), value.int("totcol"))
+        };
+        assert_ne!(mat_ptr, 0);
+        assert_eq!(totcol, 2);
+
+        let out = engine.bmesh_ops_json("Quad", r#"[{"op":"triangulate"}]"#)?;
+        let parsed: Json = serde_json::from_str(&out)?;
+        assert_eq!(parsed["object"], json!("Quad"));
+        assert_eq!(parsed["ops_applied"], json!(1));
+        assert_eq!(parsed["verts"], json!(4));
+        assert_eq!(parsed["faces"], json!(2));
+        let after = engine.mesh_read(object)?;
+        assert_eq!(after.face_count(), 2);
+        assert_eq!(after.material_indices, vec![1, 1]);
+        assert_eq!(after.uvs.len(), 6);
+        assert_eq!(after.sharp_face, vec![false, false]);
+        {
+            let value = engine.value(mesh)?;
+            assert_eq!(value.ptr("mat"), mat_ptr);
+            assert_eq!(value.int("totcol"), totcol);
+        }
+
+        let output = engine.bmesh_apply(
+            object,
+            &[json!({"op": "transform", "translate": [1.0, 0.0, 0.0]})],
+        )?;
+        assert_eq!(output.positions.len(), 4);
+        let moved = engine.mesh_read(object)?;
+        assert_eq!(moved.positions[0], [1., 0., 0.]);
+        assert_eq!(moved.uvs.as_ref(), after.uvs.as_ref());
+        assert_eq!(moved.material_indices, vec![1, 1]);
+        assert_eq!(moved.sharp_face, vec![false, false]);
+
+        engine.mesh_upload(
+            "Quad",
+            &[0., 0., 0., 2., 0., 0., 0., 2., 0.],
+            &[0, 1, 2],
+            &[3],
+            true,
+        )?;
+        let uploaded = engine.mesh_read(object)?;
+        assert_eq!(uploaded.positions.len(), 3);
+        assert!(uploaded.uvs.is_empty());
+        assert_eq!(uploaded.sharp_face, vec![false]);
+        let value = engine.value(mesh)?;
+        assert_eq!(value.ptr("mat"), mat_ptr);
+        assert_eq!(value.int("totcol"), totcol);
+        Ok(())
+    }
+
+    #[test]
+    fn set_smooth_preserves_other_attributes() -> Result<()> {
+        let bytes = Scene {
+            materials: vec![Shader {
+                name: "M".into(),
+                ..Default::default()
+            }],
+            meshes: vec![MeshObject {
+                name: "Quad".into(),
+                geometry: Geometry {
+                    positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
+                    face_offsets: vec![0, 4],
+                    corner_verts: vec![0, 1, 2, 3],
+                    uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+                    material_indices: vec![0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode(Compression::Raw)?;
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let object = engine.find(Kind::Object, "Quad")?;
+        engine.mesh_set_smooth("Quad", false)?;
+        let flat = engine.mesh_read(object)?;
+        assert_eq!(flat.sharp_face, vec![true]);
+        assert_eq!(flat.uvs.len(), 4);
+        assert_eq!(flat.material_indices, vec![0]);
+        engine.mesh_set_smooth("Quad", true)?;
+        let smooth = engine.mesh_read(object)?;
+        assert_eq!(smooth.sharp_face, vec![false]);
+        assert_eq!(smooth.uvs.len(), 4);
+        Ok(())
+    }
+}

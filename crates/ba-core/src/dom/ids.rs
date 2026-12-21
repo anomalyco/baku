@@ -1,0 +1,1512 @@
+use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
+use std::collections::HashSet;
+
+const BASE_FLAG: i64 = 727;
+const BASE_FLAG_FROM_COLLECTION: i64 = 214;
+
+fn fail(message: impl Into<String>) -> ShimError {
+    ShimError::invalid(message.into())
+}
+
+fn collection_target(engine: &NativeEngine, handle: Handle) -> Result<Handle> {
+    let ty = {
+        let value = engine.value(handle)?;
+        value.ty()
+    };
+    match ty {
+        "Collection" => Ok(handle),
+        "Scene" => engine
+            .ptr(handle, "master_collection")?
+            .ok_or_else(|| ShimError::missing("scene has no master collection")),
+        other => Err(fail(format!("expected Collection or Scene, got {other}"))),
+    }
+}
+
+fn object_target(engine: &NativeEngine, handle: Handle) -> Result<u64> {
+    let value = engine.value(handle)?;
+    if value.ty() != "Object" {
+        return Err(fail(format!("expected Object, got {}", value.ty())));
+    }
+    Ok(handle.old())
+}
+
+#[derive(Clone)]
+struct SceneInfo {
+    scene: Key,
+    master: Option<Key>,
+    view_layers: Vec<Key>,
+}
+
+fn scene_infos(e: &Edit<'_>) -> Result<Vec<SceneInfo>> {
+    let mut out = Vec::new();
+    for value in e.file.ids("SC") {
+        let scene = Key::id(value.old());
+        let master_old = value.ptr("master_collection");
+        let master = (master_old != 0).then(|| Key::data(scene.owner, master_old));
+        let mut view_layers = Vec::new();
+        for layer in value.list("view_layers") {
+            view_layers.push(Key::data(scene.owner, layer.old()));
+        }
+        out.push(SceneInfo {
+            scene,
+            master,
+            view_layers,
+        });
+    }
+    Ok(out)
+}
+
+fn scene_view_layers(e: &Edit<'_>, scene: Key) -> Result<Vec<Key>> {
+    let value = e.value(scene)?;
+    let mut out = Vec::new();
+    for layer in value.list("view_layers") {
+        out.push(Key::data(scene.owner, layer.old()));
+    }
+    Ok(out)
+}
+
+fn all_collection_keys(e: &Edit<'_>) -> Result<Vec<Key>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for value in e.file.ids("GR") {
+        let key = Key::id(value.old());
+        if seen.insert(key) {
+            out.push(key);
+        }
+    }
+    for value in e.file.ids("SC") {
+        let master = value.ptr("master_collection");
+        if master != 0 {
+            let key = Key::data(value.old(), master);
+            if seen.insert(key) {
+                out.push(key);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn collection_child_links(e: &Edit<'_>, parent: Key, child: u64) -> Result<Vec<Key>> {
+    let value = e.value(parent)?;
+    let mut out = Vec::new();
+    for link in value.list("children") {
+        if link.ptr("collection") == child {
+            out.push(Key::data(parent.owner, link.old()));
+        }
+    }
+    Ok(out)
+}
+
+fn collection_object_links(e: &Edit<'_>, collection: Key, object: u64) -> Result<Vec<Key>> {
+    let value = e.value(collection)?;
+    let mut out = Vec::new();
+    for link in value.list("gobject") {
+        if link.ptr("ob") == object {
+            out.push(Key::data(collection.owner, link.old()));
+        }
+    }
+    Ok(out)
+}
+
+fn view_layer_bases(e: &Edit<'_>, view_layer: Key) -> Result<Vec<(Key, u64)>> {
+    let value = e.value(view_layer)?;
+    let mut out = Vec::new();
+    for base in value.list("object_bases") {
+        out.push((Key::data(view_layer.owner, base.old()), base.ptr("object")));
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+struct LcInfo {
+    key: Key,
+    collection: u64,
+    children: Vec<LcInfo>,
+}
+
+fn lc_tree_from_list(
+    e: &Edit<'_>,
+    owner: Key,
+    list: &str,
+    seen: &mut HashSet<Key>,
+) -> Result<Vec<LcInfo>> {
+    let value = e.value(owner)?;
+    let mut out = Vec::new();
+    for item in value.list(list) {
+        let key = Key::data(owner.owner, item.old());
+        let collection = item.ptr("collection");
+        let mut children = Vec::new();
+        if seen.insert(key) {
+            children = lc_tree_from_list(e, key, "layer_collections", seen)?;
+        }
+        out.push(LcInfo {
+            key,
+            collection,
+            children,
+        });
+    }
+    Ok(out)
+}
+
+fn find_lc_keys(nodes: &[LcInfo], collection: u64, out: &mut Vec<Key>) {
+    for node in nodes {
+        if node.collection == collection {
+            out.push(node.key);
+        }
+        find_lc_keys(&node.children, collection, out);
+    }
+}
+
+fn collect_lc_removals(nodes: &[LcInfo], target: u64, parent: Key, out: &mut Vec<(Key, LcInfo)>) {
+    for node in nodes {
+        if node.collection == target {
+            out.push((parent, node.clone()));
+        } else {
+            collect_lc_removals(&node.children, target, node.key, out);
+        }
+    }
+}
+
+fn collect_child_lc_removals(
+    nodes: &[LcInfo],
+    parent_collection: u64,
+    child_collection: u64,
+    out: &mut Vec<(Key, LcInfo)>,
+) {
+    for node in nodes {
+        if node.collection == parent_collection {
+            for child in &node.children {
+                if child.collection == child_collection {
+                    out.push((node.key, child.clone()));
+                }
+            }
+        }
+        collect_child_lc_removals(&node.children, parent_collection, child_collection, out);
+    }
+}
+
+fn collect_lc_keys(node: &LcInfo, out: &mut HashSet<Key>) {
+    out.insert(node.key);
+    for child in &node.children {
+        collect_lc_keys(child, out);
+    }
+}
+
+fn delete_lc_node(e: &mut Edit<'_>, node: &LcInfo) -> Result<()> {
+    for child in &node.children {
+        e.unlink(node.key, "layer_collections", child.key)?;
+        delete_lc_node(e, child)?;
+    }
+    e.delete(node.key)?;
+    Ok(())
+}
+
+fn remove_lc_removals(
+    e: &mut Edit<'_>,
+    removals: &[(Key, LcInfo)],
+    removed_keys: &mut HashSet<Key>,
+) -> Result<()> {
+    for (parent, node) in removals {
+        e.unlink(*parent, "layer_collections", node.key)?;
+        collect_lc_keys(node, removed_keys);
+        delete_lc_node(e, node)?;
+    }
+    Ok(())
+}
+
+fn clear_removed_active_collections(
+    e: &mut Edit<'_>,
+    scenes: &[SceneInfo],
+    removed_keys: &HashSet<Key>,
+) -> Result<()> {
+    for scene in scenes {
+        for view_layer in &scene.view_layers {
+            let active = e.value(*view_layer)?.ptr("active_collection");
+            if active != 0 && removed_keys.contains(&Key::data(view_layer.owner, active)) {
+                e.ptr(*view_layer, "active_collection", 0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scene_reachable(
+    e: &Edit<'_>,
+    master: Key,
+    skip_links: &HashSet<Key>,
+    removed_collections: &HashSet<u64>,
+) -> Result<(HashSet<u64>, HashSet<u64>)> {
+    let mut collections = HashSet::new();
+    let mut objects = HashSet::new();
+    let mut stack = vec![master];
+    let mut seen = HashSet::new();
+    while let Some(key) = stack.pop() {
+        if !seen.insert(key) || removed_collections.contains(&key.old) {
+            continue;
+        }
+        let Ok(value) = e.value(key) else {
+            continue;
+        };
+        if value.ty() != "Collection" {
+            continue;
+        }
+        collections.insert(key.old);
+        for link in value.list("gobject") {
+            let link_key = Key::data(key.owner, link.old());
+            if skip_links.contains(&link_key) {
+                continue;
+            }
+            let object = link.ptr("ob");
+            if object != 0 {
+                objects.insert(object);
+            }
+        }
+        for link in value.list("children") {
+            let link_key = Key::data(key.owner, link.old());
+            if skip_links.contains(&link_key) {
+                continue;
+            }
+            let child = link.ptr("collection");
+            if child != 0 && !removed_collections.contains(&child) {
+                stack.push(Key::id(child));
+            }
+        }
+    }
+    Ok((collections, objects))
+}
+
+fn collection_reaches(e: &Edit<'_>, start: Key, target: u64) -> Result<bool> {
+    let mut stack = vec![start];
+    let mut seen = HashSet::new();
+    while let Some(key) = stack.pop() {
+        if !seen.insert(key) {
+            continue;
+        }
+        if key.old == target {
+            return Ok(true);
+        }
+        let Ok(value) = e.value(key) else {
+            continue;
+        };
+        for link in value.list("children") {
+            let child = link.ptr("collection");
+            if child != 0 {
+                stack.push(Key::id(child));
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Clone)]
+struct CollInfo {
+    old: u64,
+    objects: Vec<u64>,
+    children: Vec<CollInfo>,
+}
+
+fn collect_coll_info(e: &Edit<'_>, key: Key, path: &mut Vec<Key>) -> Result<CollInfo> {
+    if path.len() >= 64 {
+        return Err(fail("collection nesting limit exceeded"));
+    }
+    let value = e.value(key)?;
+    let mut objects = Vec::new();
+    for link in value.list("gobject") {
+        let object = link.ptr("ob");
+        if object != 0 {
+            objects.push(object);
+        }
+    }
+    path.push(key);
+    let mut children = Vec::new();
+    for link in value.list("children") {
+        let child = link.ptr("collection");
+        if child == 0 {
+            continue;
+        }
+        let child_key = Key::id(child);
+        if path.contains(&child_key) {
+            continue;
+        }
+        children.push(collect_coll_info(e, child_key, path)?);
+    }
+    path.pop();
+    Ok(CollInfo {
+        old: key.old,
+        objects,
+        children,
+    })
+}
+
+fn coll_info_objects(info: &CollInfo, out: &mut HashSet<u64>) {
+    for &object in &info.objects {
+        out.insert(object);
+    }
+    for child in &info.children {
+        coll_info_objects(child, out);
+    }
+}
+
+fn create_lc_tree(e: &mut Edit<'_>, scene_owner: u64, parent: Key, info: &CollInfo) -> Result<()> {
+    let lc = e.add(scene_owner, "LayerCollection", 1)?;
+    e.ptr(lc, "collection", info.old)?;
+    e.int(lc, "local_collections_bits", -1)?;
+    e.push(parent, "layer_collections", lc)?;
+    for child in &info.children {
+        create_lc_tree(e, scene_owner, lc, child)?;
+    }
+    Ok(())
+}
+
+fn add_bases_to_views(
+    e: &mut Edit<'_>,
+    scene_owner: u64,
+    view_layers: &[Key],
+    objects: &HashSet<u64>,
+) -> Result<()> {
+    for &view_layer in view_layers {
+        let existing: HashSet<u64> = view_layer_bases(e, view_layer)?
+            .into_iter()
+            .map(|(_, object)| object)
+            .collect();
+        let mut ordered: Vec<u64> = objects.iter().copied().collect();
+        ordered.sort_unstable();
+        for object in ordered {
+            if existing.contains(&object) {
+                continue;
+            }
+            let base = e.add(scene_owner, "Base", 1)?;
+            e.ptr(base, "object", object)?;
+            e.int(base, "flag", BASE_FLAG)?;
+            e.int(base, "flag_from_collection", BASE_FLAG_FROM_COLLECTION)?;
+            e.push(view_layer, "object_bases", base)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_bases_from_scene(
+    e: &mut Edit<'_>,
+    scene: &SceneInfo,
+    objects: &HashSet<u64>,
+) -> Result<Vec<Key>> {
+    let mut removed = Vec::new();
+    let mut removed_olds = HashSet::new();
+    for &view_layer in &scene.view_layers {
+        let bases = view_layer_bases(e, view_layer)?;
+        let active = e.value(view_layer)?.ptr("basact");
+        let mut clear_active = false;
+        for (base_key, object) in bases {
+            if !objects.contains(&object) {
+                continue;
+            }
+            if active == base_key.old {
+                clear_active = true;
+            }
+            e.unlink(view_layer, "object_bases", base_key)?;
+            e.delete(base_key)?;
+            removed.push(base_key);
+            removed_olds.insert(base_key.old);
+        }
+        if clear_active {
+            e.ptr(view_layer, "basact", 0)?;
+        }
+    }
+    let scene_basact = e.value(scene.scene)?.ptr("basact");
+    if !removed_olds.is_empty() && removed_olds.contains(&scene_basact) {
+        e.ptr(scene.scene, "basact", 0)?;
+    }
+    Ok(removed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_pointer_struct(
+    dna: &ba_blend::Dna,
+    endian: ba_blend::Endian,
+    pointer_size: usize,
+    bytes: &[u8],
+    sdna: usize,
+    struct_name: &str,
+    target: u64,
+    depth: usize,
+) -> Option<String> {
+    if depth > 24 {
+        return None;
+    }
+    let structure = dna.structure(sdna)?;
+    for field in &structure.fields {
+        let full_name = dna.member_name(field.name);
+        if field.pointer {
+            for index in 0..field.count {
+                let at = field.offset.checked_add(index.checked_mul(pointer_size)?)?;
+                let raw = bytes.get(at..at + pointer_size)?;
+                let pointer = match pointer_size {
+                    4 => endian.u32(raw.try_into().ok()?) as u64,
+                    _ => endian.u64(raw.try_into().ok()?),
+                };
+                if pointer == target {
+                    return Some(format!("{struct_name}.{full_name}"));
+                }
+            }
+        } else {
+            let type_name = dna.type_name(field.ty);
+            if let Some(child) = dna.find(type_name) {
+                let child_size = dna.structure(child)?.size;
+                if child_size == 0 {
+                    continue;
+                }
+                for index in 0..field.count {
+                    let at = field.offset.checked_add(index.checked_mul(child_size)?)?;
+                    let Some(slice) = bytes.get(at..at + child_size) else {
+                        continue;
+                    };
+                    if let Some(found) = scan_pointer_struct(
+                        dna,
+                        endian,
+                        pointer_size,
+                        slice,
+                        child,
+                        type_name,
+                        target,
+                        depth + 1,
+                    ) {
+                        return Some(format!("{struct_name}.{full_name}->{found}"));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_pointer_reference(
+    file: &ba_blend::Blend<'_>,
+    target: u64,
+    skip_owner: u64,
+    skip_entries: &HashSet<(u64, u64)>,
+) -> Result<Option<String>> {
+    let dna = file.dna();
+    let header = file.header();
+    let mut owner = 0u64;
+    for block in file.blocks() {
+        if block.code == *b"DATA" {
+            if owner == skip_owner || skip_entries.contains(&(owner, block.old)) {
+                continue;
+            }
+        } else {
+            owner = block.old;
+            if owner == skip_owner || skip_entries.contains(&(block.old, block.old)) {
+                continue;
+            }
+        }
+        if block.sdna == 0 {
+            continue;
+        }
+        let Some(structure) = dna.structure(block.sdna) else {
+            continue;
+        };
+        if structure.size == 0 || block.count == 0 {
+            continue;
+        }
+        let payload = file.payload(block);
+        for index in 0..block.count {
+            let Some(start) = index.checked_mul(structure.size) else {
+                break;
+            };
+            let Some(element) = payload.get(start..start + structure.size) else {
+                break;
+            };
+            if let Some(path) = scan_pointer_struct(
+                dna,
+                header.endian,
+                header.pointer_size,
+                element,
+                block.sdna,
+                &structure.name,
+                target,
+                0,
+            ) {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn material_slot_reference(file: &ba_blend::Blend<'_>, target: u64) -> Option<String> {
+    let header = file.header();
+    let pointer_size = header.pointer_size;
+    for code in ["OB", "ME"] {
+        for value in file.ids(code) {
+            let count = value.int("totcol");
+            if count <= 0 {
+                continue;
+            }
+            let Some(bytes) = value.data("mat") else {
+                continue;
+            };
+            let slots = (count as usize).min(bytes.len() / pointer_size);
+            for index in 0..slots {
+                let at = index * pointer_size;
+                let pointer = if pointer_size == 4 {
+                    let raw: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+                    header.endian.u32(raw) as u64
+                } else {
+                    let raw: [u8; 8] = bytes.get(at..at + 8)?.try_into().ok()?;
+                    header.endian.u64(raw)
+                };
+                if pointer == target {
+                    return Some(format!(
+                        "{} '{}' material slot",
+                        value.ty(),
+                        value.id_name()
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
+    const IDENT4: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    e.floats(key, "size", &[1.0, 1.0, 1.0])?;
+    e.floats(key, "dsize", &[1.0, 1.0, 1.0])?;
+    e.floats(key, "dscale", &[1.0, 1.0, 1.0])?;
+    e.floats(key, "quat", &[1.0, 0.0, 0.0, 0.0])?;
+    e.floats(key, "dquat", &[1.0, 0.0, 0.0, 0.0])?;
+    e.floats(key, "rotAxis", &[0.0, 1.0, 0.0])?;
+    e.floats(key, "drotAxis", &[0.0, 1.0, 0.0])?;
+    e.floats(key, "parentinv", &IDENT4)?;
+    e.floats(key, "constinv", &IDENT4)?;
+    e.int(key, "rotmode", 1)?;
+    e.floats(key, "col", &[1.0, 1.0, 1.0, 1.0])?;
+    e.floats(key, "empty_drawsize", &[1.0])?;
+    e.int(key, "empty_drawtype", 1)?;
+    e.int(key, "trackflag", 1)?;
+    e.int(key, "upflag", 2)?;
+    e.int(key, "lay", 1)?;
+    Ok(())
+}
+
+fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
+    let owner = scene.owner;
+    let master = e.add(owner, "Collection", 1)?;
+    e.string(master, "id.name", "GRScene Collection")?;
+    e.int(master, "id.us", 1)?;
+    e.ptr(master, "owner_id", scene.old())?;
+    e.int(master, "flag", 32)?;
+    e.int(master, "color_tag", -1)?;
+    e.ptr(scene, "master_collection", master.old())?;
+
+    let view_layer = e.add(owner, "ViewLayer", 1)?;
+    e.string(view_layer, "name", "ViewLayer")?;
+    e.int(view_layer, "flag", 5)?;
+    e.int(view_layer, "layflag", 32767)?;
+    e.int(view_layer, "passflag", 1)?;
+    e.floats(view_layer, "pass_alpha_threshold", &[0.5])?;
+    e.int(view_layer, "cryptomatte_flag", 8)?;
+    e.int(view_layer, "cryptomatte_levels", 6)?;
+
+    let layer_collection = e.add(owner, "LayerCollection", 1)?;
+    e.ptr(layer_collection, "collection", master.old())?;
+    e.int(layer_collection, "local_collections_bits", -1)?;
+    e.push(view_layer, "layer_collections", layer_collection)?;
+    e.ptr(view_layer, "active_collection", layer_collection.old())?;
+    e.push(scene, "view_layers", view_layer)?;
+
+    let tools = e.add(owner, "ToolSettings", 1)?;
+    e.ptr(scene, "toolsettings", tools.old())?;
+    Ok(())
+}
+
+fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()> {
+    match kind {
+        Kind::Object => set_object_defaults(e, key)?,
+        Kind::Mesh => {
+            e.int(key, "act_face", -1)?;
+            e.floats(key, "size", &[1.0, 1.0, 1.0])?;
+            e.floats(key, "smoothresh", &[std::f32::consts::FRAC_PI_6])?;
+            e.floats(key, "remesh_voxel_size", &[0.1])?;
+            e.int(key, "face_sets_color_default", 1)?;
+            e.int(key, "subdiv", 1)?;
+            e.int(key, "subdivr", 1)?;
+        }
+        Kind::Material => {
+            e.floats(key, "r", &[0.8])?;
+            e.floats(key, "g", &[0.8])?;
+            e.floats(key, "b", &[0.8])?;
+            e.floats(key, "a", &[1.0])?;
+            e.floats(key, "alpha", &[1.0])?;
+            e.floats(key, "specr", &[1.0])?;
+            e.floats(key, "specg", &[1.0])?;
+            e.floats(key, "specb", &[1.0])?;
+            e.floats(key, "spec", &[0.5])?;
+            e.floats(key, "gloss_mir", &[1.0])?;
+            e.floats(key, "roughness", &[0.5])?;
+            e.floats(key, "metallic", &[0.0])?;
+            e.floats(key, "line_col", &[0.0, 0.0, 0.0, 1.0])?;
+            e.int(key, "pr_type", 1)?;
+            e.int(key, "blend_method", 4)?;
+            e.int(key, "blend_shadow", 1)?;
+            e.int(key, "flag", 1)?;
+        }
+        Kind::ShaderNodeTree => {
+            e.string(key, "idname", "ShaderNodeTree")?;
+            e.int(key, "next_node_identifier_seed", 1)?;
+            e.int(key, "default_group_node_width", 140)?;
+        }
+        Kind::Camera => {
+            e.int(key, "flag", 4)?;
+            e.floats(key, "passepartalpha", &[0.5])?;
+            e.floats(key, "clipsta", &[0.1])?;
+            e.floats(key, "clipend", &[100.0])?;
+            e.floats(key, "lens", &[50.0])?;
+            e.floats(key, "ortho_scale", &[6.0])?;
+            e.floats(key, "drawsize", &[1.0])?;
+            e.floats(key, "sensor_x", &[36.0])?;
+            e.floats(key, "sensor_y", &[24.0])?;
+            if e.file
+                .dna()
+                .field(e.file.dna().find("Camera").unwrap(), "panorama_type")
+                .is_some()
+            {
+                e.int(key, "panorama_type", 2)?;
+                e.floats(key, "fisheye_fov", &[std::f32::consts::PI])?;
+                e.floats(key, "fisheye_lens", &[10.5])?;
+            }
+            if e.file
+                .dna()
+                .field(
+                    e.file.dna().find("Camera").unwrap(),
+                    "composition_guide_color",
+                )
+                .is_some()
+            {
+                e.floats(key, "composition_guide_color", &[0.5, 0.5, 0.5, 1.])?;
+            }
+        }
+        Kind::Light => {
+            e.int(key, "type", 0)?;
+            e.floats(key, "r", &[1.0])?;
+            e.floats(key, "g", &[1.0])?;
+            e.floats(key, "b", &[1.0])?;
+            e.floats(key, "temperature", &[6500.0])?;
+            e.floats(key, "energy_new", &[1000.0])?;
+            e.floats(key, "energy", &[1000.0])?;
+            e.int(key, "mode", 2_097_153)?;
+            e.floats(key, "radius", &[0.1])?;
+            e.floats(key, "spotsize", &[1.308_996_9])?;
+            e.floats(key, "spotblend", &[0.15])?;
+            e.int(key, "area_shape", 1)?;
+            e.floats(key, "area_size", &[1.0])?;
+            e.floats(key, "area_sizey", &[1.0])?;
+            e.floats(key, "area_sizez", &[1.0])?;
+            e.floats(key, "area_spread", &[std::f32::consts::PI])?;
+            e.floats(key, "sun_angle", &[0.009_180_433])?;
+            e.floats(key, "clipsta", &[0.05])?;
+            e.floats(key, "clipend", &[30.002])?;
+            e.floats(key, "att_dist", &[40.0])?;
+            e.floats(key, "shadow_filter_radius", &[1.0])?;
+            e.floats(key, "shadow_maximum_resolution", &[0.001])?;
+        }
+        Kind::Collection => {
+            e.int(key, "flag", 32)?;
+            e.int(key, "color_tag", -1)?;
+        }
+        Kind::Armature => {
+            e.floats(key, "axes_position", &[1.0])?;
+        }
+        Kind::Action => {}
+        Kind::Image => {
+            e.int(key, "source", 3)?;
+            e.int(key, "gen_x", 1024)?;
+            e.int(key, "gen_y", 1024)?;
+            e.int(key, "gen_depth", 32)?;
+            e.floats(key, "gen_color", &[0.0, 0.0, 0.0, 1.0])?;
+            e.floats(key, "aspx", &[1.0])?;
+            e.floats(key, "aspy", &[1.0])?;
+            e.string(key, "colorspace_settings.name", "sRGB")?;
+        }
+        Kind::World => {
+            e.floats(key, "horr", &[0.050_876_09])?;
+            e.floats(key, "horg", &[0.050_876_09])?;
+            e.floats(key, "horb", &[0.050_876_09])?;
+            e.floats(key, "exposure", &[1.0])?;
+            e.floats(key, "range", &[1.0])?;
+            e.int(key, "mode", 32)?;
+            e.int(key, "flag", 16)?;
+            e.floats(key, "miststa", &[5.0])?;
+            e.floats(key, "mistdist", &[25.0])?;
+            e.floats(key, "aodist", &[10.0])?;
+            e.floats(key, "aoenergy", &[1.0])?;
+            e.int(key, "probe_resolution", 10)?;
+            e.floats(key, "sun_threshold", &[10.0])?;
+            e.floats(key, "sun_angle", &[0.009_180_433])?;
+            e.floats(key, "sun_shadow_maximum_resolution", &[0.001])?;
+            e.floats(key, "sun_shadow_filter_radius", &[1.0])?;
+        }
+        Kind::Text => {}
+        Kind::Library => {
+            e.string(key, "name", name)?;
+        }
+        Kind::Scene => {
+            e.int(key, "r.cfra", 1)?;
+            e.int(key, "r.sfra", 1)?;
+            e.int(key, "r.efra", 250)?;
+            e.int(key, "r.psfra", 1)?;
+            e.int(key, "r.pefra", 250)?;
+            e.int(key, "r.xsch", 1920)?;
+            e.int(key, "r.ysch", 1080)?;
+            e.int(key, "r.size", 100)?;
+            e.int(key, "r.frs_sec", 24)?;
+            e.floats(key, "r.frs_sec_base", &[1.0])?;
+            e.floats(key, "r.xasp", &[1.0])?;
+            e.floats(key, "r.yasp", &[1.0])?;
+            e.int(key, "simulation_frame_start", 1)?;
+            e.int(key, "simulation_frame_end", 250)?;
+            e.int(key, "lay", 1)?;
+            e.floats(key, "unit.scale_length", &[1.0])?;
+            init_scene(e, key)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn creatable(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Scene
+            | Kind::Object
+            | Kind::Mesh
+            | Kind::Material
+            | Kind::ShaderNodeTree
+            | Kind::Camera
+            | Kind::Light
+            | Kind::Collection
+            | Kind::Armature
+            | Kind::Action
+            | Kind::Image
+            | Kind::World
+            | Kind::Text
+            | Kind::Library
+    )
+}
+
+fn object_type_for_ty(ty: &str) -> Option<i64> {
+    match ty {
+        "Mesh" => Some(1),
+        "Curve" => Some(2),
+        "Surface" => Some(3),
+        "Font" => Some(4),
+        "Metaball" => Some(5),
+        "Lamp" => Some(10),
+        "Camera" => Some(11),
+        "Speaker" => Some(12),
+        "LightProbe" => Some(13),
+        "Lattice" => Some(22),
+        "bArmature" => Some(25),
+        _ => None,
+    }
+}
+
+impl NativeEngine {
+    pub fn create(&mut self, kind: Kind, name: &str) -> Result<Handle> {
+        if !creatable(kind) {
+            return Err(ShimError::unsupported(format!(
+                "cannot create {}",
+                kind.sdna()
+            )));
+        }
+        let key = self.edit(move |e: &mut Edit<'_>| -> Result<Key> {
+            let unique = super::unique_name(e.file, kind, name)?;
+            let key = e.add_id(kind, &unique)?;
+            set_defaults(e, kind, key, &unique)?;
+            Ok(key)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn create_object(&mut self, name: &str, data: Option<Handle>) -> Result<Handle> {
+        let scene = self.active_scene()?;
+        let master = self
+            .ptr(scene, "master_collection")?
+            .ok_or_else(|| ShimError::missing("active scene has no master collection"))?;
+        self.writable(scene)?;
+        self.writable(master)?;
+        let (object_type, data_old) = if let Some(data) = data {
+            self.writable(data)?;
+            let value = self.value(data)?;
+            let ty = value.ty();
+            let object_type = object_type_for_ty(ty)
+                .ok_or_else(|| fail(format!("cannot use {ty} as object data")))?;
+            (object_type, data.old())
+        } else {
+            (0, 0)
+        };
+        let master_key = master.key;
+        let scene_key = scene.key;
+        let key = self.edit(move |e: &mut Edit<'_>| -> Result<Key> {
+            let view_layers = scene_view_layers(e, scene_key)?;
+            let unique = super::unique_name(e.file, Kind::Object, name)?;
+            let object = e.add_id(Kind::Object, &unique)?;
+            set_object_defaults(e, object)?;
+            e.int(object, "type", object_type)?;
+            if data_old != 0 {
+                e.ptr(object, "data", data_old)?;
+            }
+            let link = e.add(master_key.owner, "CollectionObject", 1)?;
+            e.ptr(link, "ob", object.old())?;
+            e.int(link, "sort_index", -1)?;
+            e.int(link, "parented_sort_index", -1)?;
+            e.push(master_key, "gobject", link)?;
+            add_bases_to_views(
+                e,
+                scene_key.owner,
+                &view_layers,
+                &HashSet::from([object.old()]),
+            )?;
+            Ok(object)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn link_object(&mut self, collection: Handle, object: Handle) -> Result<()> {
+        let collection = collection_target(self, collection)?;
+        self.writable(collection)?;
+        self.writable(object)?;
+        let object_old = object_target(self, object)?;
+        let collection_key = collection.key;
+        self.edit(move |e: &mut Edit<'_>| -> Result<()> {
+            if !collection_object_links(e, collection_key, object_old)?.is_empty() {
+                return Err(fail("object is already linked to the collection"));
+            }
+            let link = e.add(collection_key.owner, "CollectionObject", 1)?;
+            e.ptr(link, "ob", object_old)?;
+            e.int(link, "sort_index", -1)?;
+            e.int(link, "parented_sort_index", -1)?;
+            e.push(collection_key, "gobject", link)?;
+
+            let empty_links: HashSet<Key> = HashSet::new();
+            let empty_removed: HashSet<u64> = HashSet::new();
+            let objects = HashSet::from([object_old]);
+            for scene in scene_infos(e)? {
+                let Some(master) = scene.master else {
+                    continue;
+                };
+                let (collections, _) = scene_reachable(e, master, &empty_links, &empty_removed)?;
+                if collections.contains(&collection_key.old) {
+                    add_bases_to_views(e, scene.scene.owner, &scene.view_layers, &objects)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn unlink_object(&mut self, collection: Handle, object: Handle) -> Result<()> {
+        let collection = collection_target(self, collection)?;
+        self.writable(collection)?;
+        self.writable(object)?;
+        let object_old = object_target(self, object)?;
+        let collection_key = collection.key;
+        self.edit(move |e: &mut Edit<'_>| -> Result<()> {
+            let links = collection_object_links(e, collection_key, object_old)?;
+            if links.is_empty() {
+                return Err(fail("object is not linked to the collection"));
+            }
+            let skip_links: HashSet<Key> = links.iter().copied().collect();
+            for link in links {
+                e.unlink(collection_key, "gobject", link)?;
+                e.delete(link)?;
+            }
+            let empty_removed: HashSet<u64> = HashSet::new();
+            let objects = HashSet::from([object_old]);
+            for scene in scene_infos(e)? {
+                let Some(master) = scene.master else {
+                    continue;
+                };
+                let (_, reachable) = scene_reachable(e, master, &skip_links, &empty_removed)?;
+                if !reachable.contains(&object_old) {
+                    let _ = remove_bases_from_scene(e, &scene, &objects)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn link_child(&mut self, parent: Handle, child: Handle) -> Result<()> {
+        let parent = collection_target(self, parent)?;
+        let child = collection_target(self, child)?;
+        self.writable(parent)?;
+        self.writable(child)?;
+        if child.key.owner != child.key.old {
+            return Err(ShimError::unsupported(
+                "cannot link an embedded collection as a child",
+            ));
+        }
+        if parent.old() == child.old() {
+            return Err(fail("a collection cannot be its own child"));
+        }
+        let parent_key = parent.key;
+        let child_key = child.key;
+        self.edit(move |e: &mut Edit<'_>| -> Result<()> {
+            if !collection_child_links(e, parent_key, child.old())?.is_empty() {
+                return Err(fail("collection is already a child of parent"));
+            }
+            if collection_reaches(e, child_key, parent.old())? {
+                return Err(fail("collection link would create a cycle"));
+            }
+            let link = e.add(parent_key.owner, "CollectionChild", 1)?;
+            e.ptr(link, "collection", child.old())?;
+            e.push(parent_key, "children", link)?;
+
+            let child_info = collect_coll_info(e, child_key, &mut Vec::new())?;
+            let mut child_objects = HashSet::new();
+            coll_info_objects(&child_info, &mut child_objects);
+
+            let empty_links: HashSet<Key> = HashSet::new();
+            let empty_removed: HashSet<u64> = HashSet::new();
+            for scene in scene_infos(e)? {
+                let Some(master) = scene.master else {
+                    continue;
+                };
+                let (collections, _) = scene_reachable(e, master, &empty_links, &empty_removed)?;
+                if !collections.contains(&parent_key.old) {
+                    continue;
+                }
+                for &view_layer in &scene.view_layers {
+                    let mut seen = HashSet::new();
+                    let roots = lc_tree_from_list(e, view_layer, "layer_collections", &mut seen)?;
+                    let mut parents = Vec::new();
+                    find_lc_keys(&roots, parent_key.old, &mut parents);
+                    for parent_lc in parents {
+                        create_lc_tree(e, scene.scene.owner, parent_lc, &child_info)?;
+                    }
+                }
+                add_bases_to_views(e, scene.scene.owner, &scene.view_layers, &child_objects)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn unlink_child(&mut self, parent: Handle, child: Handle) -> Result<()> {
+        let parent = collection_target(self, parent)?;
+        let child = collection_target(self, child)?;
+        self.writable(parent)?;
+        self.writable(child)?;
+        if child.key.owner != child.key.old {
+            return Err(ShimError::unsupported(
+                "cannot unlink an embedded collection as a child",
+            ));
+        }
+        let parent_key = parent.key;
+        let child_key = child.key;
+        self.edit(move |e: &mut Edit<'_>| -> Result<()> {
+            let links = collection_child_links(e, parent_key, child.old())?;
+            if links.is_empty() {
+                return Err(fail("collection is not a child of parent"));
+            }
+            let skip_links: HashSet<Key> = links.iter().copied().collect();
+            let child_info = collect_coll_info(e, child_key, &mut Vec::new())?;
+            let mut child_objects = HashSet::new();
+            coll_info_objects(&child_info, &mut child_objects);
+
+            let scenes = scene_infos(e)?;
+            let mut lc_removals = Vec::new();
+            for scene in &scenes {
+                for &view_layer in &scene.view_layers {
+                    let mut seen = HashSet::new();
+                    let roots = lc_tree_from_list(e, view_layer, "layer_collections", &mut seen)?;
+                    collect_child_lc_removals(
+                        &roots,
+                        parent_key.old,
+                        child.old(),
+                        &mut lc_removals,
+                    );
+                }
+            }
+
+            let empty_removed: HashSet<u64> = HashSet::new();
+            for scene in &scenes {
+                let Some(master) = scene.master else {
+                    continue;
+                };
+                let (_, reachable) = scene_reachable(e, master, &skip_links, &empty_removed)?;
+                let drop: HashSet<u64> = child_objects
+                    .iter()
+                    .copied()
+                    .filter(|object| !reachable.contains(object))
+                    .collect();
+                if !drop.is_empty() {
+                    let _ = remove_bases_from_scene(e, scene, &drop)?;
+                }
+            }
+
+            let mut removed_lcs = HashSet::new();
+            remove_lc_removals(e, &lc_removals, &mut removed_lcs)?;
+            clear_removed_active_collections(e, &scenes, &removed_lcs)?;
+            for link in links {
+                e.unlink(parent_key, "children", link)?;
+                e.delete(link)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn remove(&mut self, handle: Handle) -> Result<()> {
+        self.writable(handle)?;
+        let kind = {
+            let value = self.value(handle)?;
+            Kind::from_type(value.ty())
+        };
+        if handle.key.owner != handle.key.old {
+            return Err(ShimError::unsupported(format!(
+                "cannot remove embedded {} data",
+                kind.sdna()
+            )));
+        }
+        let supported = matches!(
+            kind,
+            Kind::Scene
+                | Kind::Object
+                | Kind::Mesh
+                | Kind::Material
+                | Kind::ShaderNodeTree
+                | Kind::Camera
+                | Kind::Light
+                | Kind::Collection
+                | Kind::Armature
+                | Kind::Action
+                | Kind::Image
+                | Kind::World
+                | Kind::Text
+                | Kind::Library
+        );
+        if !supported {
+            return Err(ShimError::unsupported(format!(
+                "cannot remove {}",
+                kind.sdna()
+            )));
+        }
+        let old = handle.old();
+        let key = handle.key;
+        if matches!(kind, Kind::Scene)
+            && let Ok(active) = self.active_scene()
+            && active.old() == old
+        {
+            return Err(fail("cannot remove the active scene"));
+        }
+        if matches!(kind, Kind::Collection) {
+            let is_master = self
+                .document()
+                .ids("SC")
+                .any(|scene| scene.ptr("master_collection") == old);
+            if is_master {
+                return Err(ShimError::unsupported(
+                    "cannot remove a scene master collection",
+                ));
+            }
+        }
+        self.edit(move |e: &mut Edit<'_>| -> Result<()> {
+            let mut skip_entries: HashSet<(u64, u64)> = HashSet::new();
+            match kind {
+                Kind::Object => {
+                    let collections = all_collection_keys(e)?;
+                    let mut links = Vec::new();
+                    for collection in collections {
+                        for link in collection_object_links(e, collection, old)? {
+                            links.push((collection, link));
+                        }
+                    }
+                    for (collection, link) in links {
+                        e.unlink(collection, "gobject", link)?;
+                        e.delete(link)?;
+                        skip_entries.insert((link.owner, link.old));
+                    }
+                    let objects = HashSet::from([old]);
+                    for scene in scene_infos(e)? {
+                        for base in remove_bases_from_scene(e, &scene, &objects)? {
+                            skip_entries.insert((base.owner, base.old));
+                        }
+                    }
+                }
+                Kind::Collection => {
+                    let collections = all_collection_keys(e)?;
+                    let mut parent_links = Vec::new();
+                    for parent in collections {
+                        if parent == key {
+                            continue;
+                        }
+                        for link in collection_child_links(e, parent, old)? {
+                            parent_links.push((parent, link));
+                        }
+                    }
+
+                    let scenes = scene_infos(e)?;
+                    let mut lc_removals = Vec::new();
+                    for scene in &scenes {
+                        if let Some(master) = scene.master {
+                            let empty_links: HashSet<Key> = HashSet::new();
+                            let empty_removed: HashSet<u64> = HashSet::new();
+                            let (reachable, _) =
+                                scene_reachable(e, master, &empty_links, &empty_removed)?;
+                            if reachable.contains(&old) {
+                                let info = collect_coll_info(e, key, &mut Vec::new())?;
+                                let mut objects = HashSet::new();
+                                coll_info_objects(&info, &mut objects);
+                                let removed = HashSet::from([old]);
+                                let (_, remaining) =
+                                    scene_reachable(e, master, &empty_links, &removed)?;
+                                let drop: HashSet<u64> = objects
+                                    .into_iter()
+                                    .filter(|object| !remaining.contains(object))
+                                    .collect();
+                                if !drop.is_empty() {
+                                    let _ = remove_bases_from_scene(e, scene, &drop)?;
+                                }
+                            }
+                        }
+                        for &view_layer in &scene.view_layers {
+                            let mut seen = HashSet::new();
+                            let roots =
+                                lc_tree_from_list(e, view_layer, "layer_collections", &mut seen)?;
+                            collect_lc_removals(&roots, old, view_layer, &mut lc_removals);
+                        }
+                    }
+
+                    for (parent, link) in parent_links {
+                        e.unlink(parent, "children", link)?;
+                        e.delete(link)?;
+                        skip_entries.insert((link.owner, link.old));
+                    }
+                    let mut removed_lcs = HashSet::new();
+                    remove_lc_removals(e, &lc_removals, &mut removed_lcs)?;
+                    clear_removed_active_collections(e, &scenes, &removed_lcs)?;
+                    for lc in &removed_lcs {
+                        skip_entries.insert((lc.owner, lc.old));
+                    }
+                }
+                _ => {}
+            }
+
+            if matches!(kind, Kind::Material)
+                && let Some(slot) = material_slot_reference(e.file, old)
+            {
+                return Err(fail(format!(
+                    "cannot remove material: still used by {slot}"
+                )));
+            }
+            if let Some(reference) = find_pointer_reference(e.file, old, key.owner, &skip_entries)?
+            {
+                return Err(fail(format!(
+                    "cannot remove {}: still referenced by {reference}",
+                    kind.sdna()
+                )));
+            }
+            e.delete(key)?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_count(engine: &NativeEngine, master: Handle) -> usize {
+        engine.value(master).unwrap().list("gobject").count()
+    }
+
+    fn master_handle(engine: &NativeEngine) -> Handle {
+        let scene = engine.active_scene().unwrap();
+        engine.ptr(scene, "master_collection").unwrap().unwrap()
+    }
+
+    #[test]
+    fn creates_ids_with_type_defaults_and_unique_names() {
+        let mut engine = NativeEngine::new().unwrap();
+
+        let mesh = engine.create(Kind::Mesh, "Cube").unwrap();
+        let mesh_value = engine.value(mesh).unwrap();
+        assert_eq!(mesh_value.ty(), "Mesh");
+        assert_eq!(mesh_value.id_name(), "Cube");
+        assert_eq!(mesh_value.floats::<3>("size"), [1.0, 1.0, 1.0]);
+        assert_eq!(mesh_value.int("act_face"), -1);
+
+        let second = engine.create(Kind::Mesh, "Cube").unwrap();
+        assert_ne!(
+            engine.value(mesh).unwrap().id_name(),
+            engine.value(second).unwrap().id_name()
+        );
+        assert!(engine.value(second).unwrap().id_name().starts_with("Cube"));
+
+        let material = engine.create(Kind::Material, "Paint").unwrap();
+        let value = engine.value(material).unwrap();
+        assert_eq!(value.ty(), "Material");
+        assert!((value.float("roughness") - 0.5).abs() < 1e-6);
+        assert!((value.float("r") - 0.8).abs() < 1e-6);
+        assert!((value.float("g") - 0.8).abs() < 1e-6);
+        assert!((value.float("b") - 0.8).abs() < 1e-6);
+
+        let camera = engine.create(Kind::Camera, "Lens").unwrap();
+        let value = engine.value(camera).unwrap();
+        assert_eq!(value.ty(), "Camera");
+        assert!((value.float("lens") - 50.0).abs() < 1e-6);
+        assert!((value.float("sensor_x") - 36.0).abs() < 1e-6);
+
+        let light = engine.create(Kind::Light, "Key").unwrap();
+        let value = engine.value(light).unwrap();
+        assert_eq!(value.ty(), "Lamp");
+        assert!((value.float("energy_new") - 1000.0).abs() < 1e-6);
+        assert!((value.float("r") - 1.0).abs() < 1e-6);
+
+        let world = engine.create(Kind::World, "Backdrop").unwrap();
+        assert_eq!(engine.value(world).unwrap().ty(), "World");
+
+        let tree = engine.create(Kind::ShaderNodeTree, "Nodes").unwrap();
+        assert_eq!(engine.value(tree).unwrap().ty(), "bNodeTree");
+
+        let collection = engine.create(Kind::Collection, "Props").unwrap();
+        assert_eq!(engine.value(collection).unwrap().ty(), "Collection");
+
+        let image = engine.create(Kind::Image, "Texture").unwrap();
+        let value = engine.value(image).unwrap();
+        assert_eq!(value.ty(), "Image");
+        assert_eq!(value.int("gen_x"), 1024);
+
+        let text = engine.create(Kind::Text, "Notes").unwrap();
+        assert_eq!(engine.value(text).unwrap().ty(), "Text");
+
+        assert!(engine.create(Kind::Node, "Nope").is_err());
+        assert!(engine.create(Kind::FCurve, "Curve").is_err());
+    }
+
+    #[test]
+    fn create_object_assigns_data_type_and_links_to_scene() {
+        let mut engine = NativeEngine::new().unwrap();
+        let master = master_handle(&engine);
+        let before = base_count(&engine, master);
+        let mesh = engine.create(Kind::Mesh, "Body").unwrap();
+        let object = engine.create_object("Body Object", Some(mesh)).unwrap();
+
+        let value = engine.value(object).unwrap();
+        assert_eq!(value.ty(), "Object");
+        assert_eq!(value.id_name(), "Body Object");
+        assert_eq!(value.int("type"), 1);
+        assert_eq!(value.ptr("data"), mesh.old());
+        assert_eq!(value.floats::<3>("size"), [1.0, 1.0, 1.0]);
+
+        let collection = engine.value(master).unwrap();
+        let links: Vec<_> = collection
+            .list("gobject")
+            .filter(|link| link.ptr("ob") == object.old())
+            .collect();
+        assert_eq!(links.len(), 1);
+        assert_eq!(base_count(&engine, master), before + 1);
+
+        let scene = engine.value(engine.active_scene().unwrap()).unwrap();
+        let layer = scene.list("view_layers").next().unwrap();
+        assert!(
+            layer
+                .list("object_bases")
+                .any(|base| base.ptr("object") == object.old())
+        );
+
+        assert!(engine.remove(mesh).is_err());
+        engine.unlink_object(master, object).unwrap();
+        assert!(
+            !engine
+                .value(master)
+                .unwrap()
+                .list("gobject")
+                .any(|link| link.ptr("ob") == object.old())
+        );
+        assert!(engine.remove(object).is_ok());
+        assert!(engine.remove(mesh).is_ok());
+        assert!(engine.find(Kind::Mesh, "Body").is_err());
+    }
+
+    #[test]
+    fn create_object_without_data_is_empty_and_remove_unlinks_membership() {
+        let mut engine = NativeEngine::new().unwrap();
+        let master = master_handle(&engine);
+        let object = engine.create_object("Empty", None).unwrap();
+        let value = engine.value(object).unwrap();
+        assert_eq!(value.int("type"), 0);
+        assert_eq!(value.ptr("data"), 0);
+
+        let scene = engine.active_scene().unwrap();
+        let layer = engine
+            .value(scene)
+            .unwrap()
+            .list("view_layers")
+            .next()
+            .unwrap();
+        assert!(
+            layer
+                .list("object_bases")
+                .any(|base| base.ptr("object") == object.old())
+        );
+
+        engine.remove(object).unwrap();
+        let layer = engine
+            .value(scene)
+            .unwrap()
+            .list("view_layers")
+            .next()
+            .unwrap();
+        assert!(
+            !layer
+                .list("object_bases")
+                .any(|base| base.ptr("object") == object.old())
+        );
+        assert!(
+            !engine
+                .value(master)
+                .unwrap()
+                .list("gobject")
+                .any(|link| link.ptr("ob") == object.old())
+        );
+    }
+
+    #[test]
+    fn collection_tree_links_children_and_rejects_cycles() {
+        let mut engine = NativeEngine::new().unwrap();
+        let master = master_handle(&engine);
+        let parent = engine.create(Kind::Collection, "Parent").unwrap();
+        let child = engine.create(Kind::Collection, "Child").unwrap();
+        let leaf = engine.create(Kind::Collection, "Leaf").unwrap();
+
+        engine.link_child(master, parent).unwrap();
+        engine.link_child(parent, child).unwrap();
+        engine.link_child(child, leaf).unwrap();
+
+        assert!(
+            engine
+                .value(master)
+                .unwrap()
+                .list("children")
+                .any(|link| link.ptr("collection") == parent.old())
+        );
+        assert!(
+            engine
+                .value(parent)
+                .unwrap()
+                .list("children")
+                .any(|link| link.ptr("collection") == child.old())
+        );
+        let scene = engine.value(engine.active_scene().unwrap()).unwrap();
+        let view_layer = scene.list("view_layers").next().unwrap();
+        let root = view_layer.list("layer_collections").next().unwrap();
+        let parent_lc = root
+            .list("layer_collections")
+            .find(|lc| lc.ptr("collection") == parent.old())
+            .unwrap();
+        let child_lc = parent_lc
+            .list("layer_collections")
+            .find(|lc| lc.ptr("collection") == child.old())
+            .unwrap();
+        assert!(
+            child_lc
+                .list("layer_collections")
+                .any(|lc| lc.ptr("collection") == leaf.old())
+        );
+
+        assert!(engine.link_child(master, parent).is_err());
+        assert!(engine.link_child(child, parent).is_err());
+        assert!(engine.link_child(leaf, master).is_err());
+        assert!(engine.link_child(parent, parent).is_err());
+
+        engine.unlink_child(parent, child).unwrap();
+        assert!(
+            !engine
+                .value(parent)
+                .unwrap()
+                .list("children")
+                .any(|link| link.ptr("collection") == child.old())
+        );
+        assert!(engine.unlink_child(parent, child).is_err());
+
+        engine.link_child(parent, child).unwrap();
+        engine.remove(parent).unwrap();
+        assert!(
+            !engine
+                .value(master)
+                .unwrap()
+                .list("children")
+                .any(|link| link.ptr("collection") == parent.old())
+        );
+        assert!(engine.value(child).is_ok());
+    }
+
+    #[test]
+    fn linked_objects_gain_bases_and_lose_them_when_collection_unlinks() {
+        let mut engine = NativeEngine::new().unwrap();
+        let master = master_handle(&engine);
+        let collection = engine.create(Kind::Collection, "Props").unwrap();
+        engine.link_child(master, collection).unwrap();
+        let object = engine.create(Kind::Object, "Prop").unwrap();
+
+        engine.link_object(collection, object).unwrap();
+        let scene = engine.active_scene().unwrap();
+        let layer = engine
+            .value(scene)
+            .unwrap()
+            .list("view_layers")
+            .next()
+            .unwrap();
+        assert!(
+            layer
+                .list("object_bases")
+                .any(|base| base.ptr("object") == object.old())
+        );
+
+        engine.unlink_child(master, collection).unwrap();
+        let layer = engine
+            .value(scene)
+            .unwrap()
+            .list("view_layers")
+            .next()
+            .unwrap();
+        assert!(
+            !layer
+                .list("object_bases")
+                .any(|base| base.ptr("object") == object.old())
+        );
+        assert!(
+            engine
+                .value(collection)
+                .unwrap()
+                .list("gobject")
+                .any(|link| link.ptr("ob") == object.old())
+        );
+
+        engine.remove(collection).unwrap();
+        engine.remove(object).unwrap();
+    }
+
+    #[test]
+    fn scene_creation_has_runtime_defaults_and_master_collection() {
+        let mut engine = NativeEngine::new().unwrap();
+        let scene = engine.create(Kind::Scene, "Second").unwrap();
+        let value = engine.value(scene).unwrap();
+        assert_eq!(value.ty(), "Scene");
+        assert_eq!(value.field("r.sfra").unwrap().int(""), 1);
+        assert_eq!(value.field("r.efra").unwrap().int(""), 250);
+        assert_eq!(value.field("r.cfra").unwrap().int(""), 1);
+        assert_eq!(value.int("simulation_frame_start"), 1);
+        assert_eq!(value.int("simulation_frame_end"), 250);
+
+        let master = engine.ptr(scene, "master_collection").unwrap().unwrap();
+        assert_eq!(engine.value(master).unwrap().ty(), "Collection");
+        assert_eq!(engine.value(scene).unwrap().list("view_layers").count(), 1);
+
+        let active = engine.active_scene().unwrap();
+        assert!(engine.remove(active).is_err());
+        assert!(engine.remove(scene).is_ok());
+        assert!(engine.find(Kind::Scene, "Second").is_err());
+    }
+}
