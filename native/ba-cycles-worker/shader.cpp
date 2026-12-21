@@ -91,9 +91,10 @@ void parameter(Store &store, const Strings &strings, const Assets &assets, Shade
   } else if (tag == 8 && type == S::STRING && name == "attribute" && store.extended_registry) {
     const auto &label = strings.at(value.u32());
     node.set(s, ustring(("ba:" + label).c_str()));
-  } else if (tag == 10 && type == S::STRING && name == "filename") {
+  } else if (tag == 10 && type == S::STRING && (name == "filename" || name == "ies")) {
     asset = &assets.at(value.hash());
-    node.set(s, ustring(asset->path.c_str()));
+    const auto &text = name == "ies" ? asset->ies : asset->path;
+    node.set(s, ustring(text.c_str()));
   } else if (tag == 11 && type == S::COLOR_ARRAY && name == "ramp") {
     auto data = store.stream(value.hash(), store.compact_registry ? 8 : 7, 257);
     ccl::array<packed_float3> lut(257);
@@ -183,7 +184,8 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   auto r = store.get(graph, 6);
   const auto fingerprint = r.hash();
   if (store.extended_registry)
-    require(hex(fingerprint) == "48b687296218cec2c29d3feadd7148124a2d439c710e73d31186fdc1f872add9",
+    require(hex(fingerprint) == "46cb646664b6648f62ade12fc014c87f5480cbf7a2e72f762778cc843af2981e" ||
+                hex(fingerprint) == "48b687296218cec2c29d3feadd7148124a2d439c710e73d31186fdc1f872add9",
             "extended compact shader registry mismatch");
   else if (store.compact_registry)
     require(hex(fingerprint) == "d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8",

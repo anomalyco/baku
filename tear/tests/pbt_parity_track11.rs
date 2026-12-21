@@ -790,6 +790,191 @@ mod cases {
                 m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
                 m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
                 m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    // P-PC-57: Cycles light and integrator settings follow Blender's sync
+    // rules, including legacy file versioning and light node tree lowering.
+    mod p_pc_57_lights_integrator {
+        use super::super::super::*;
+        use crate::blend_bridge::surface::{self, light_settings, world_settings};
+        use ba_blend::material::{
+            Link as NodeLink, Node as ShaderNode, NodeTree, Socket, SocketValue,
+        };
+        use ba_blend::{Compression, writer};
+        use ba_scene_graph::shader::Value as GraphValue;
+        use ba_scene_graph::{MaterialGraph, Scene};
+        use std::collections::HashMap;
+        use std::path::Path;
+
+        const TRIALS: usize = 1024;
+
+        struct Rng(u64);
+        impl Rng {
+            fn new(seed: usize) -> Self {
+                Self((seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+            }
+            fn next(&mut self) -> u32 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 32) as u32
+            }
+            fn unit(&mut self) -> f32 {
+                (self.next() >> 8) as f32 / 16_777_216.
+            }
+        }
+
+        fn header_version(bytes: &[u8]) -> Result<u16> {
+            Ok(Blend::parse(bytes)?.header().version)
+        }
+
+        fn abs_field(file: &Blend<'_>, old: u64, key: &str) -> Result<(usize, usize)> {
+            let field = file.get(old).context("id")?.field(key).context("field")?;
+            let start = field.bytes().as_ptr() as usize - file.as_bytes().as_ptr() as usize;
+            Ok((start, field.bytes().len()))
+        }
+
+        fn random_value(rng: &mut Rng, kind: usize) -> f32 {
+            match kind % 10 {
+                0 => 0.,
+                1 => 1.,
+                2 => -1.,
+                3 => 2.,
+                4 => rng.unit() * 4.,
+                5 => rng.unit() * 2048.,
+                6 => 1024.,
+                7 => rng.unit() * 1e7,
+                8 => 10. + rng.unit() * 100.,
+                _ => rng.unit(),
+            }
+        }
+
+        fn random_version(rng: &mut Rng) -> (u16, i64) {
+            let versions = [
+                200u16, 270, 271, 276, 278, 279, 280, 293, 300, 305, 306, 402, 403, 500, 503,
+            ];
+            let v = versions[(rng.next() as usize) % versions.len()];
+            let sub = match rng.next() % 6 {
+                0 => 0,
+                1 => 2,
+                2 => 8,
+                3 => 16,
+                4 => 39,
+                _ => (rng.next() % 60) as i64,
+            };
+            (v, sub)
+        }
+
+        fn model_integrator(
+            version: (u16, i64),
+            simplify: bool,
+            scene: &HashMap<&'static str, f32>,
+            world: &HashMap<&'static str, f32>,
+            world_ao: Option<(Option<f32>, Option<f32>)>,
+            alphamode: i64,
+        ) -> Vec<f32> {
+            let get = |map: &HashMap<&'static str, f32>, key: &str| {
+                map.get(key).copied().filter(|v| v.is_finite())
+            };
+            let bounded = |map: &HashMap<&'static str, f32>, key: &str, max: f32| {
+                get(map, key).filter(|v| (0.0..=max).contains(v))
+            };
+            let bounce =
+                |key: &str, default: f32| bounded(scene, key, 1024.).unwrap_or(default) as u32;
+            let mut clamp_direct = get(scene, "sample_clamp_direct");
+            let mut clamp_indirect = get(scene, "sample_clamp_indirect");
+            if version <= (270, 0)
+                && clamp_direct.is_none()
+                && clamp_indirect.is_none()
+                && let Some(v) = get(scene, "sample_clamp").filter(|v| *v != 0.)
+            {
+                clamp_direct = Some(v);
+                clamp_indirect = Some(v);
+            }
+            let clamp = |v: Option<f32>, default: f32| {
+                v.filter(|v| (0.0..=1e8).contains(v)).unwrap_or(default)
+            };
+            let direct = clamp(clamp_direct, 0.);
+            let indirect = clamp(clamp_indirect, if version <= (279, 0) { 0. } else { 10. });
+            let blur = bounded(scene, "blur_glossy", 100.).unwrap_or(if version <= (279, 0) {
+                0.
+            } else {
+                1.
+            });
+            let volume = bounce("volume_bounces", if version <= (271, 0) { 1. } else { 0. });
+            let sampling = match get(world, "sampling_method") {
+                Some(v) if (0.0..=2.0).contains(&v) => v,
+                _ if version <= (279, 4) || ((280, 0)..=(280, 18)).contains(&version) => {
+                    if get(world, "sample_as_light") != Some(0.) {
+                        2.
+                    } else {
+                        0.
+                    }
+                }
+                _ => 1.,
+            };
+            let map_resolution = if sampling == 2. {
+                bounded(world, "sample_map_resolution", 8192.)
+                    .filter(|v| *v >= 4.)
+                    .unwrap_or(if version <= (276, 9) { 256. } else { 1024. })
+                    as u32
+            } else {
+                0
+            };
+            let light_tree = bounded(scene, "use_light_tree", 1.)
+                .unwrap_or(if version <= (305, 3) { 0. } else { 1. })
+                as u32;
+            let mut fast_gi = get(scene, "use_fast_gi").is_some_and(|v| v != 0.);
+            let ao_bounces_raw = bounded(scene, "ao_bounces", 1024.).map_or(0, |v| v as u32);
+            let ao_render_raw = bounded(scene, "ao_bounces_render", 1024.).map_or(0, |v| v as u32);
+            let ao_bounces = if version <= (293, 16) {
+                if simplify && (ao_bounces_raw != 0 || ao_render_raw != 0) {
+                    fast_gi = true;
+                    ao_render_raw
+                } else {
+                    1
+                }
+            } else {
+                bounded(scene, "ao_bounces_render", 1024.).map_or(1, |v| v as u32)
+            };
+            let fast_gi_method = bounded(scene, "fast_gi_method", 1.).unwrap_or(0.) as u32;
+            let (mut ao_energy, mut ao_distance) = match world_ao {
+                Some((energy, distance)) => (
+                    energy
+                        .filter(|v| v.is_finite() && (0.0..=2_147_483_647.).contains(v))
+                        .unwrap_or(1.),
+                    distance
+                        .filter(|v| v.is_finite() && *v >= 0.)
+                        .unwrap_or(10.),
+                ),
+                None => (0., 10.),
+            };
+            if world_ao.is_some() && version.0 <= 232 {
+                if ao_distance == 0. {
+                    ao_distance = 10.;
+                }
+                if ao_energy == 0. {
+                    ao_energy = 1.;
+                }
+            }
+            vec![
+                bounce("max_bounces", 12.) as f32,
+                bounce("diffuse_bounces", 4.) as f32,
+                bounce("glossy_bounces", 4.) as f32,
+                bounce("transmission_bounces", 12.) as f32,
+                bounce("transparent_max_bounces", 8.) as f32,
+                volume as f32,
+                direct,
+                indirect,
+                blur,
+                bounded(scene, "film_exposure", 1e6).unwrap_or(1.),
+                light_tree as f32,
+                (alphamode & 1) as f32,
+                f32::from(sampling != 0.),
+                map_resolution as f32,
+                f32::from(fast_gi),
+                ao_bounces as f32,
+                fast_gi_method as f32,
+                ao_energy,
+                ao_distance,
             ]
         }
 
@@ -830,6 +1015,107 @@ mod cases {
                     got[0],
                     expected
                 );
+        fn p_pc_57_integrator_profile_versioning() -> Result<()> {
+            let scene_keys = [
+                "max_bounces",
+                "diffuse_bounces",
+                "glossy_bounces",
+                "transmission_bounces",
+                "transparent_max_bounces",
+                "volume_bounces",
+                "sample_clamp_direct",
+                "sample_clamp_indirect",
+                "sample_clamp",
+                "blur_glossy",
+                "film_exposure",
+                "use_light_tree",
+                "use_fast_gi",
+                "ao_bounces",
+                "ao_bounces_render",
+                "fast_gi_method",
+            ];
+            let world_keys = [
+                "sampling_method",
+                "sample_as_light",
+                "sample_map_resolution",
+            ];
+            let mut rng = Rng::new(0x57_1001);
+            for trial in 0..TRIALS {
+                let version = random_version(&mut rng);
+                let simplify = rng.next().is_multiple_of(2);
+                let mut scene = HashMap::new();
+                for key in scene_keys {
+                    if rng.next() % 10 < 7 {
+                        let kind = if matches!(key, "fast_gi_method" | "use_light_tree") {
+                            rng.next() as usize % 3
+                        } else {
+                            rng.next() as usize
+                        };
+                        scene.insert(key, random_value(&mut rng, kind));
+                    }
+                }
+                let mut world = HashMap::new();
+                for key in world_keys {
+                    if rng.next() % 10 < 6 {
+                        let kind = if key == "sampling_method" {
+                            rng.next() as usize % 4
+                        } else {
+                            rng.next() as usize
+                        };
+                        world.insert(key, random_value(&mut rng, kind));
+                    }
+                }
+                let world_ao = if rng.next().is_multiple_of(10) {
+                    None
+                } else {
+                    Some((
+                        if rng.next().is_multiple_of(2) {
+                            let kind = rng.next() as usize;
+                            Some(random_value(&mut rng, kind))
+                        } else {
+                            None
+                        },
+                        if rng.next().is_multiple_of(2) {
+                            let kind = rng.next() as usize;
+                            Some(random_value(&mut rng, kind))
+                        } else {
+                            None
+                        },
+                    ))
+                };
+                let alphamode = (rng.next() % 4) as i64 - 1;
+                let profile = world_settings::integrator_profile(
+                    version,
+                    simplify,
+                    &|name| scene.get(name).copied(),
+                    &|name| world.get(name).copied(),
+                    world_ao,
+                    alphamode,
+                );
+                let got = vec![
+                    profile.total as f32,
+                    profile.diffuse as f32,
+                    profile.glossy as f32,
+                    profile.transmission as f32,
+                    profile.transparent as f32,
+                    profile.volume as f32,
+                    profile.direct,
+                    profile.indirect,
+                    profile.blur,
+                    profile.exposure,
+                    profile.light_tree as f32,
+                    profile.alphamode as f32,
+                    profile.world_mis as f32,
+                    profile.map_resolution as f32,
+                    profile.fast_gi as f32,
+                    profile.ao_bounces as f32,
+                    profile.fast_gi_method as f32,
+                    profile.ao_energy,
+                    profile.ao_distance,
+                ];
+                let expected =
+                    model_integrator(version, simplify, &scene, &world, world_ao, alphamode);
+                assert_eq!(got, expected, "integrator seed {trial} version {version:?}");
             }
             Ok(())
         }
@@ -841,6 +1127,352 @@ mod cases {
                 name: id.into(),
                 idname: String::new(),
                 type_code: code,
+        #[test]
+        fn p_pc_57_integrator_entry_profile() -> Result<()> {
+            const SOURCE: &[u8] =
+                include_bytes!("../../crates/ba-core/tests/fixtures/eval/eval.blend");
+            let source = Blend::parse(SOURCE)?;
+            let template = source.as_bytes().to_vec();
+            assert!(template.starts_with(b"BLENDER17-01v"));
+            let base = Blend::parse(&template)?;
+            let glob_old = base.ids("GLOB").next().context("glob")?.old();
+            let (sub_at, sub_len) =
+                abs_field(&base, glob_old, "subversion").context("glob subversion")?;
+            assert!(sub_len == 2 || sub_len == 4);
+            let sc = base.ids("SC").next().context("scene")?;
+            let root = sc.follow("id.system_properties").context("props")?;
+            let cycles = root
+                .list("data.group")
+                .find(|g| g.string("name") == "cycles")
+                .context("cycles group")?;
+            let prop = cycles.list("data.group").next().context("prop")?;
+            let prop_old = prop.old();
+            let (name_at, name_len) = abs_field(&base, prop_old, "name").context("prop name")?;
+            let (type_at, type_len) = abs_field(&base, prop_old, "type").context("prop type")?;
+            let (val_at, val_len) = abs_field(&base, prop_old, "data.val").context("prop val")?;
+            assert!(matches!(type_len, 1 | 2 | 4) && matches!(val_len, 4 | 8));
+            let scene_keys = [
+                "max_bounces",
+                "diffuse_bounces",
+                "glossy_bounces",
+                "transmission_bounces",
+                "transparent_max_bounces",
+                "volume_bounces",
+                "sample_clamp_direct",
+                "sample_clamp_indirect",
+                "sample_clamp",
+                "blur_glossy",
+                "film_exposure",
+                "use_light_tree",
+                "use_fast_gi",
+                "ao_bounces",
+                "ao_bounces_render",
+                "fast_gi_method",
+                "sampling_pattern",
+            ];
+            let empty_world = HashMap::new();
+            let mut rng = Rng::new(0x57_1002);
+            for trial in 0..TRIALS {
+                let version = if rng.next().is_multiple_of(4) {
+                    random_version(&mut rng)
+                } else {
+                    (503, 31)
+                };
+                let sub = rng.next() % 60;
+                let mut patched = template.clone();
+                patched[13..17].copy_from_slice(format!("{:04}", version.0).as_bytes());
+                let sub_bytes = sub.to_le_bytes();
+                patched[sub_at..sub_at + sub_len].copy_from_slice(&sub_bytes[..sub_len]);
+                let key = scene_keys[(rng.next() as usize) % scene_keys.len()];
+                let present = rng.next() % 10 < 7;
+                let mut scene_props = HashMap::new();
+                if present {
+                    let name = key.as_bytes();
+                    patched[name_at..name_at + name_len].fill(0);
+                    patched[name_at..name_at + name.len()].copy_from_slice(name);
+                    let as_int = rng.next().is_multiple_of(2);
+                    let kind = rng.next() as usize;
+                    let value = random_value(&mut rng, kind);
+                    let ty = if as_int { 1u32 } else { 2u32 };
+                    patched[type_at..type_at + type_len]
+                        .copy_from_slice(&ty.to_le_bytes()[..type_len]);
+                    if as_int {
+                        let iv = value as i32;
+                        patched[val_at..val_at + 4].copy_from_slice(&iv.to_le_bytes());
+                        scene_props.insert(key, iv as f32);
+                    } else {
+                        patched[val_at..val_at + 4].copy_from_slice(&value.to_le_bytes());
+                        scene_props.insert(key, value);
+                    }
+                } else {
+                    patched[name_at..name_at + name_len].fill(0);
+                }
+                let file = Blend::parse(&patched)?;
+                assert_eq!(header_version(&patched)?, version.0);
+                let mut scene = Scene::default();
+                world_settings::apply(&file, &mut scene)?;
+                let before = scene.provenance.clone();
+                world_settings::apply(&file, &mut scene)?;
+                assert_eq!(before, scene.provenance, "not idempotent {trial}");
+                let line = scene
+                    .provenance
+                    .lines()
+                    .find(|line| line.starts_with("cycles-v1 "))
+                    .context("cycles profile")?;
+                let got: Vec<f32> = line
+                    .split_whitespace()
+                    .skip(1)
+                    .map(|token| token.parse::<f32>().context("profile number"))
+                    .collect::<Result<_>>()?;
+                let expected = model_integrator(
+                    (version.0, i64::from(sub)),
+                    false,
+                    &scene_props,
+                    &empty_world,
+                    None,
+                    0,
+                );
+                assert_eq!(got, expected, "entry seed {trial} version {version:?}");
+            }
+            Ok(())
+        }
+
+        fn model_light_cycles(
+            version: (u16, i64),
+            legacy_shadow: bool,
+            mode: i64,
+            cycles: &HashMap<&'static str, f32>,
+        ) -> (bool, bool, bool, bool, u32) {
+            let get = |key: &str| cycles.get(key).copied().filter(|v| v.is_finite());
+            let cast_shadow = if legacy_shadow {
+                get("cast_shadow") != Some(0.)
+            } else {
+                mode & 1 != 0
+            };
+            let mis = match get("use_multiple_importance_sampling") {
+                Some(v) => v != 0.,
+                None => version > (276, 5),
+            };
+            let portal = get("is_portal") == Some(1.);
+            let caustics = get("is_caustics_light") == Some(1.);
+            let max_bounces = get("max_bounces")
+                .filter(|v| (0.0..=1024.).contains(v))
+                .unwrap_or(1024.) as u32;
+            (cast_shadow, mis, portal, caustics, max_bounces)
+        }
+
+        #[test]
+        fn p_pc_57_light_cycles_sync() -> Result<()> {
+            let light_keys = [
+                "cast_shadow",
+                "use_multiple_importance_sampling",
+                "is_portal",
+                "is_caustics_light",
+                "max_bounces",
+            ];
+            let caustic_keys = [
+                "caustics_reflective",
+                "caustics_refractive",
+                "no_caustics",
+                "volume_biased",
+            ];
+            let mut rng = Rng::new(0x57_2001);
+            for trial in 0..TRIALS {
+                let version = random_version(&mut rng);
+                let legacy_shadow = version < (402, 39);
+                let mode = (rng.next() as i64) & 0x7ff;
+                let mut props = HashMap::new();
+                for key in light_keys {
+                    if rng.next() % 10 < 7 {
+                        let kind = if key == "max_bounces" {
+                            rng.next() as usize
+                        } else {
+                            rng.next() as usize % 3
+                        };
+                        props.insert(key, random_value(&mut rng, kind));
+                    }
+                }
+                let got = light_settings::light_cycles(version, legacy_shadow, mode, &|name| {
+                    props.get(name).copied()
+                });
+                let expected = model_light_cycles(version, legacy_shadow, mode, &props);
+                assert_eq!(
+                    (
+                        got.cast_shadow,
+                        got.mis,
+                        got.portal,
+                        got.caustics,
+                        got.max_bounces
+                    ),
+                    expected,
+                    "light sync seed {trial} version {version:?}"
+                );
+                let mut cprops = HashMap::new();
+                for key in caustic_keys {
+                    if rng.next() % 10 < 7 {
+                        let kind = rng.next() as usize % 3;
+                        cprops.insert(key, random_value(&mut rng, kind));
+                    }
+                }
+                let (r, f, b) =
+                    light_settings::caustic_settings(version, &|name| cprops.get(name).copied());
+                let mut refl = cprops
+                    .get("caustics_reflective")
+                    .copied()
+                    .filter(|v| v.is_finite());
+                let mut refr = cprops
+                    .get("caustics_refractive")
+                    .copied()
+                    .filter(|v| v.is_finite());
+                if version <= (272, 0)
+                    && refl.is_none()
+                    && refr.is_none()
+                    && cprops.get("no_caustics").copied().is_some_and(|v| v != 0.)
+                {
+                    refl = Some(0.);
+                    refr = Some(0.);
+                }
+                let expected_caustic = (
+                    refl != Some(0.),
+                    refr != Some(0.),
+                    cprops.get("volume_biased").copied() == Some(1.),
+                );
+                assert_eq!((r, f, b), expected_caustic, "caustic seed {trial}");
+            }
+            Ok(())
+        }
+
+        fn parse_balit(data: &[u8], name: &str) -> Option<(u32, u32, f32, u32, u32)> {
+            if data.len() < 36 || !data.starts_with(b"BALIT001") {
+                return None;
+            }
+            let mut at = 36usize;
+            while at < data.len() {
+                let len = u32::from_le_bytes(data[at..at + 4].try_into().ok()?) as usize;
+                at += 4;
+                let this_name = std::str::from_utf8(data.get(at..at + len)?).ok()?;
+                at += len;
+                let flags = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
+                at += 4;
+                let pass = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
+                at += 4;
+                let spread = f32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
+                at += 4;
+                let receiver = *data.get(at)?;
+                at += 1;
+                let _lights = u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?);
+                at += 8;
+                let blocker = *data.get(at)?;
+                at += 1;
+                let _shadows = u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?);
+                at += 8;
+                let light_flags = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
+                at += 4;
+                let max_bounces = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
+                at += 4;
+                if this_name == name {
+                    return Some((
+                        flags,
+                        light_flags,
+                        spread,
+                        max_bounces,
+                        (u32::from(receiver) << 8) | u32::from(blocker) | pass,
+                    ));
+                }
+            }
+            None
+        }
+
+        #[test]
+        fn p_pc_57_light_entry_balit() -> Result<()> {
+            let template = writer::Scene::default().encode(Compression::Raw)?;
+            assert!(template.starts_with(b"BLENDER17-01v"));
+            let base = Blend::parse(&template)?;
+            let glob_old = base.ids("GLOB").next().context("glob")?.old();
+            let (sub_at, sub_len) =
+                abs_field(&base, glob_old, "subversion").context("glob subversion")?;
+            assert!(sub_len == 2 || sub_len == 4);
+            let obj = base
+                .objects()
+                .find(|o| o.object_type == 10)
+                .context("light object")?;
+            let obj_old = base
+                .ids("OB")
+                .find(|v| v.old() == obj.old)
+                .context("object block")?
+                .old();
+            let (vis_at, vis_len) = abs_field(&base, obj_old, "visibility_flag")
+                .or_else(|_| abs_field(&base, obj_old, "restrictflag"))
+                .context("visibility flag")?;
+            let light_old = base.lights().next().context("light")?.old;
+            let (mode_at, mode_len) = abs_field(&base, light_old, "mode").context("light mode")?;
+            assert!(vis_len == 2 || vis_len == 4);
+            assert!(mode_len > 0);
+            let mut rng = Rng::new(0x57_2002);
+            for trial in 0..TRIALS {
+                let version = random_version(&mut rng);
+                let sub = rng.next() % 60;
+                let visibility = rng.next() & 0x3ff;
+                let mode = rng.next() & 0xff;
+                let mut patched = template.clone();
+                patched[13..17].copy_from_slice(format!("{:04}", version.0).as_bytes());
+                let sub_bytes = sub.to_le_bytes();
+                patched[sub_at..sub_at + sub_len].copy_from_slice(&sub_bytes[..sub_len]);
+                patched[vis_at..vis_at + vis_len]
+                    .copy_from_slice(&visibility.to_le_bytes()[..vis_len]);
+                patched[mode_at..mode_at + mode_len]
+                    .copy_from_slice(&mode.to_le_bytes()[..mode_len]);
+                let file = Blend::parse(&patched)?;
+                let mut scene = Scene::default();
+                light_settings::apply(&file, &mut scene);
+                let got = scene
+                    .assets
+                    .0
+                    .values()
+                    .find(|b| b.starts_with(b"BALIT001"))
+                    .and_then(|data| parse_balit(data, "Light"));
+                let version = (version.0, i64::from(sub));
+                let legacy_shadow = version < (402, 39);
+                let (cast_shadow, mis, portal, caustics, max_bounces) =
+                    model_light_cycles(version, legacy_shadow, i64::from(mode), &HashMap::new());
+                let legacy_visibility = version < (300, 17);
+                let mut flags = if legacy_visibility {
+                    let mut f = 0u32;
+                    // The lamp is invisible to camera rays in old files.
+                    f |= 1 << 4 | 2;
+                    f
+                } else {
+                    (visibility >> 9) & 3
+                };
+                if !cast_shadow {
+                    flags |= 4;
+                }
+                if !mis {
+                    flags |= 8;
+                }
+                let light_flags = u32::from(portal) | (u32::from(caustics) << 1);
+                let include = !(flags == 0 && light_flags == 0 && max_bounces == 1024);
+                if include {
+                    let (f, lf, spread, mb, tail) = got.context("light record")?;
+                    assert_eq!(f, flags, "flags seed {trial} version {version:?}");
+                    assert_eq!(lf, light_flags, "light flags seed {trial}");
+                    assert_eq!(spread, std::f32::consts::PI, "spread seed {trial}");
+                    assert_eq!(mb, max_bounces, "max bounces seed {trial}");
+                    assert_eq!(tail, 0, "pass/receiver seed {trial}");
+                } else {
+                    assert!(got.is_none(), "unexpected light record seed {trial}");
+                }
+            }
+            Ok(())
+        }
+
+        fn sock(old: u64, name: &str, default: SocketValue, input: bool) -> Socket {
+            Socket {
+                old,
+                identifier: name.into(),
+                name: name.into(),
+                idname: "NodeSocketFloat".into(),
+                type_code: 0,
                 flag: 0,
                 in_out: if input { 1 } else { 2 },
                 is_input: input,
@@ -943,6 +1575,334 @@ mod cases {
                     nodes: self.nodes,
                     links: self.links,
                 }
+        #[allow(clippy::too_many_arguments)]
+        fn add_node(
+            tree: &mut NodeTree,
+            next: &mut (u64, u64),
+            idname: &str,
+            ins: &[(&str, SocketValue)],
+            outs: &[&str],
+            custom1: i16,
+            custom2: i16,
+            flag: i32,
+        ) -> usize {
+            let id = next.0;
+            next.0 += 1;
+            let inputs = ins
+                .iter()
+                .map(|(name, value)| {
+                    let old = next.1;
+                    next.1 += 1;
+                    sock(old, name, value.clone(), true)
+                })
+                .collect();
+            let outputs = outs
+                .iter()
+                .map(|name| {
+                    let old = next.1;
+                    next.1 += 1;
+                    sock(old, name, SocketValue::None, false)
+                })
+                .collect();
+            let index = tree.nodes.len();
+            tree.nodes.push(ShaderNode {
+                old: id,
+                name: format!("{idname}.{index}"),
+                idname: idname.into(),
+                label: String::new(),
+                node_type: 0,
+                identifier: index as i32,
+                flag,
+                location: [0.; 2],
+                width: 0.,
+                height: 0.,
+                custom1,
+                custom2,
+                custom3: 0.,
+                custom4: 0.,
+                id: 0,
+                inputs,
+                outputs,
+                principled: None,
+                noise: None,
+                wave: None,
+                image: None,
+                color_ramp: None,
+                bump: None,
+                mix: None,
+                mapping: None,
+                tex_coord: None,
+            });
+            index
+        }
+
+        fn add_link(
+            tree: &mut NodeTree,
+            next: &mut (u64, u64),
+            from: usize,
+            out_idx: usize,
+            to: usize,
+            in_idx: usize,
+        ) {
+            let old = next.0;
+            next.0 += 1;
+            let from_node = &tree.nodes[from];
+            let to_node = &tree.nodes[to];
+            let from_socket = &from_node.outputs[out_idx];
+            let to_socket = &to_node.inputs[in_idx];
+            let link = NodeLink {
+                old,
+                from_node: from_node.old,
+                to_node: to_node.old,
+                from_socket: from_socket.old,
+                to_socket: to_socket.old,
+                from_node_name: from_node.name.clone(),
+                to_node_name: to_node.name.clone(),
+                from_socket_name: from_socket.name.clone(),
+                to_socket_name: to_socket.name.clone(),
+                from_socket_identifier: from_socket.identifier.clone(),
+                to_socket_identifier: to_socket.identifier.clone(),
+                flag: 0,
+                multi_input_index: 0,
+                muted: false,
+            };
+            tree.links.push(link);
+        }
+
+        fn mod_node(idname: &str, custom1: i16, custom2: i16) -> Option<String> {
+            Some(match idname {
+                "ShaderNodeEmission" => "emission".into(),
+                "ShaderNodeBlackbody" => "color".into(),
+                "ShaderNodeLightPath" => "light_path".into(),
+                "ShaderNodeMath" => {
+                    let ops = [
+                        "add",
+                        "subtract",
+                        "multiply",
+                        "divide",
+                        "sine",
+                        "cosine",
+                        "tangent",
+                        "arcsine",
+                        "arccosine",
+                        "arctangent",
+                        "power",
+                        "logarithm",
+                        "minimum",
+                        "maximum",
+                        "round",
+                        "less_than",
+                        "greater_than",
+                        "modulo",
+                        "absolute",
+                        "arctan2",
+                        "floor",
+                        "ceil",
+                        "fraction",
+                        "sqrt",
+                        "inversesqrt",
+                        "sign",
+                        "exponent",
+                        "radians",
+                        "degrees",
+                        "sinh",
+                        "cosh",
+                        "tanh",
+                        "trunc",
+                        "snap",
+                        "wrap",
+                        "compare",
+                        "multiply_add",
+                        "pingpong",
+                        "smoothmin",
+                        "smoothmax",
+                        "floored_modulo",
+                    ];
+                    format!("math:{}:{}", ops.get(custom1 as usize)?, custom2 != 0)
+                }
+                "ShaderNodeMapRange" => "map_range:linear:true".into(),
+                "ShaderNodeMixShader" => "mix_closure".into(),
+                "ShaderNodeLightFalloff" => "light_falloff".into(),
+                _ => return None,
+            })
+        }
+
+        fn mod_type(idname: &str) -> &'static str {
+            match idname {
+                "ShaderNodeBlackbody" => "color",
+                "ShaderNodeEmission" => "emission",
+                "ShaderNodeLightPath" => "light_path",
+                "ShaderNodeMath" => "math",
+                "ShaderNodeMapRange" => "map_range",
+                "ShaderNodeMixShader" => "mix_closure",
+                "ShaderNodeLightFalloff" => "light_falloff",
+                _ => "unknown",
+            }
+        }
+
+        fn mod_out(idname: &str, idx: usize) -> Option<&'static str> {
+            Some(match (idname, idx) {
+                ("ShaderNodeEmission", 0) => "emission",
+                ("ShaderNodeBlackbody", 0) => "color",
+                ("ShaderNodeLightPath", 0) => "ray_length",
+                ("ShaderNodeMath", 0) => "value",
+                ("ShaderNodeMapRange", 0) => "result",
+                ("ShaderNodeMixShader", 0) => "closure",
+                ("ShaderNodeLightFalloff", 0) => "quadratic",
+                ("ShaderNodeLightFalloff", 1) => "linear",
+                ("ShaderNodeLightFalloff", 2) => "constant",
+                _ => return None,
+            })
+        }
+
+        fn mod_in(idname: &str, idx: usize) -> Option<&'static str> {
+            Some(match (idname, idx) {
+                ("ShaderNodeOutputLight", 0) => "surface",
+                ("ShaderNodeEmission", 0) => "color",
+                ("ShaderNodeEmission", 1) => "strength",
+                ("ShaderNodeMath", 0) => "value1",
+                ("ShaderNodeMath", 1) => "value2",
+                ("ShaderNodeMath", 2) => "value3",
+                ("ShaderNodeMapRange", 0) => "value",
+                ("ShaderNodeMapRange", 1) => "from_min",
+                ("ShaderNodeMapRange", 2) => "from_max",
+                ("ShaderNodeMapRange", 3) => "to_min",
+                ("ShaderNodeMapRange", 4) => "to_max",
+                ("ShaderNodeMapRange", 5) => "steps",
+                ("ShaderNodeMixShader", 0) => "fac",
+                ("ShaderNodeMixShader", 1) => "closure1",
+                ("ShaderNodeMixShader", 2) => "closure2",
+                ("ShaderNodeLightFalloff", 0) => "strength",
+                ("ShaderNodeLightFalloff", 1) => "smooth",
+                _ => return None,
+            })
+        }
+
+        fn graph_sig(graph: &MaterialGraph) -> (Vec<String>, Vec<String>) {
+            let mut nodes = Vec::new();
+            for node in graph.nodes.values() {
+                let label = match node.ty {
+                    "math" => {
+                        let op = match node.params.get("math_type") {
+                            Some(GraphValue::Enum(v)) => v.as_str(),
+                            _ => "?",
+                        };
+                        let clamp =
+                            matches!(node.params.get("use_clamp"), Some(GraphValue::Bool(true)));
+                        format!("math:{op}:{clamp}")
+                    }
+                    "map_range" => {
+                        let range = match node.params.get("range_type") {
+                            Some(GraphValue::Enum(v)) => v.as_str(),
+                            _ => "?",
+                        };
+                        let clamp =
+                            matches!(node.params.get("clamp"), Some(GraphValue::Bool(true)));
+                        format!("map_range:{range}:{clamp}")
+                    }
+                    other => other.to_string(),
+                };
+                nodes.push(label);
+            }
+            nodes.sort();
+            let mut links = Vec::new();
+            let name = |id: u32| -> String {
+                if id == 0 {
+                    "output".into()
+                } else {
+                    graph.nodes[&id].ty.to_string()
+                }
+            };
+            for link in &graph.links {
+                links.push(format!(
+                    "{}:{}->{}:{}",
+                    name(link.src),
+                    link.out,
+                    name(link.dst),
+                    link.inlet
+                ));
+            }
+            links.sort();
+            (nodes, links)
+        }
+
+        struct Build {
+            tree: NodeTree,
+            next: (u64, u64),
+            nodes: Vec<String>,
+            links: Vec<String>,
+            unsupported: bool,
+        }
+        impl Build {
+            fn new() -> Self {
+                Self {
+                    tree: NodeTree {
+                        old: 0,
+                        name: "LightTree".into(),
+                        idname: "ShaderNodeTree".into(),
+                        description: String::new(),
+                        tree_type: 0,
+                        owner_id: 0,
+                        nodes: Vec::new(),
+                        links: Vec::new(),
+                    },
+                    next: (0x1000, 0x10000),
+                    nodes: Vec::new(),
+                    links: Vec::new(),
+                    unsupported: false,
+                }
+            }
+            fn node(
+                &mut self,
+                idname: &str,
+                ins: &[(&str, SocketValue)],
+                outs: &[&str],
+                custom1: i16,
+                custom2: i16,
+                flag: i32,
+            ) -> usize {
+                if idname != "ShaderNodeOutputLight" {
+                    match mod_node(idname, custom1, custom2) {
+                        Some(s) => self.nodes.push(s),
+                        None => self.unsupported = true,
+                    }
+                }
+                add_node(
+                    &mut self.tree,
+                    &mut self.next,
+                    idname,
+                    ins,
+                    outs,
+                    custom1,
+                    custom2,
+                    flag,
+                )
+            }
+            fn link(&mut self, from: usize, out_idx: usize, to: usize, in_idx: usize) {
+                let f = &self.tree.nodes[from];
+                let t = &self.tree.nodes[to];
+                if let (Some(out), Some(inlet)) =
+                    (mod_out(&f.idname, out_idx), mod_in(&t.idname, in_idx))
+                {
+                    let src = mod_type(&f.idname);
+                    let dst = if t.idname == "ShaderNodeOutputLight" {
+                        "output"
+                    } else {
+                        mod_type(&t.idname)
+                    };
+                    self.links.push(format!("{src}:{out}->{dst}:{inlet}"));
+                }
+                add_link(&mut self.tree, &mut self.next, from, out_idx, to, in_idx);
+            }
+            fn expected(&self) -> Option<(Vec<String>, Vec<String>)> {
+                if self.unsupported {
+                    return None;
+                }
+                let mut nodes = self.nodes.clone();
+                let mut links = self.links.clone();
+                nodes.sort();
+                links.sort();
+                Some((nodes, links))
             }
         }
 
@@ -1192,6 +2152,214 @@ mod cases {
                     expected_mix
                 );
                 let _ = Scalar::Float(0.0);
+        fn p_pc_57_light_node_graphs() -> Result<()> {
+            let template = writer::Scene::default().encode(Compression::Raw)?;
+            let file = Blend::parse(&template)?;
+            let mut rng = Rng::new(0x57_3001);
+            for trial in 0..TRIALS {
+                let mut b = Build::new();
+                let out = b.node(
+                    "ShaderNodeOutputLight",
+                    &[("Surface", SocketValue::None)],
+                    &[],
+                    0,
+                    0,
+                    64,
+                );
+                let pattern = rng.next() % 100;
+                if pattern < 8 {
+                    let unknown = b.node("ShaderNodeUnknown", &[], &["Surface"], 0, 0, 0);
+                    b.link(unknown, 0, out, 0);
+                } else if pattern < 38 {
+                    let emission = b.node(
+                        "ShaderNodeEmission",
+                        &[
+                            ("Color", SocketValue::Color([1.; 4])),
+                            ("Strength", SocketValue::Float(1.0)),
+                        ],
+                        &["Emission"],
+                        0,
+                        0,
+                        0,
+                    );
+                    if rng.next().is_multiple_of(2) {
+                        let temp = 800. + rng.unit() * 11_000.;
+                        let bb = b.node(
+                            "ShaderNodeBlackbody",
+                            &[("Temperature", SocketValue::Float(temp))],
+                            &["Color"],
+                            0,
+                            0,
+                            0,
+                        );
+                        b.link(bb, 0, emission, 0);
+                    }
+                    match rng.next() % 4 {
+                        0 => {}
+                        1 => {
+                            let math = b.node(
+                                "ShaderNodeMath",
+                                &[
+                                    ("Value", SocketValue::Float(1.)),
+                                    ("Value", SocketValue::Float(2.)),
+                                    ("Value", SocketValue::Float(0.)),
+                                ],
+                                &["Value"],
+                                [0, 2, 3, 10][(rng.next() % 4) as usize],
+                                (rng.next() % 2) as i16,
+                                0,
+                            );
+                            let lp = b.node("ShaderNodeLightPath", &[], &["Ray Length"], 0, 0, 0);
+                            b.link(lp, 0, math, 0);
+                            b.link(math, 0, emission, 1);
+                        }
+                        2 => {
+                            let mp = b.node(
+                                "ShaderNodeMapRange",
+                                &[
+                                    ("Value", SocketValue::Float(0.5)),
+                                    ("From Min", SocketValue::Float(0.)),
+                                    ("From Max", SocketValue::Float(1.)),
+                                    ("To Min", SocketValue::Float(0.)),
+                                    ("To Max", SocketValue::Float(1.)),
+                                    ("Steps", SocketValue::Float(4.)),
+                                ],
+                                &["Result"],
+                                0,
+                                0,
+                                0,
+                            );
+                            b.link(mp, 0, emission, 1);
+                        }
+                        _ => {
+                            let lf = b.node(
+                                "ShaderNodeLightFalloff",
+                                &[
+                                    ("Strength", SocketValue::Float(100.)),
+                                    ("Smooth", SocketValue::Float(0.5)),
+                                ],
+                                &["Quadratic", "Linear", "Constant"],
+                                0,
+                                0,
+                                0,
+                            );
+                            let idx = (rng.next() as usize) % 3;
+                            b.link(lf, idx, emission, 1);
+                        }
+                    }
+                    b.link(emission, 0, out, 0);
+                } else if pattern < 68 {
+                    let mix = b.node(
+                        "ShaderNodeMixShader",
+                        &[
+                            ("Fac", SocketValue::Float(0.5)),
+                            ("Shader", SocketValue::None),
+                            ("Shader", SocketValue::None),
+                        ],
+                        &["Shader"],
+                        0,
+                        0,
+                        0,
+                    );
+                    let emission = b.node(
+                        "ShaderNodeEmission",
+                        &[
+                            ("Color", SocketValue::Color([1.; 4])),
+                            ("Strength", SocketValue::Float(10.)),
+                        ],
+                        &["Emission"],
+                        0,
+                        0,
+                        0,
+                    );
+                    let bb = b.node(
+                        "ShaderNodeBlackbody",
+                        &[("Temperature", SocketValue::Float(4500.))],
+                        &["Color"],
+                        0,
+                        0,
+                        0,
+                    );
+                    b.link(bb, 0, emission, 0);
+                    let mp = b.node(
+                        "ShaderNodeMapRange",
+                        &[
+                            ("Value", SocketValue::Float(0.)),
+                            ("From Min", SocketValue::Float(0.)),
+                            ("From Max", SocketValue::Float(1.)),
+                            ("To Min", SocketValue::Float(0.)),
+                            ("To Max", SocketValue::Float(1.)),
+                            ("Steps", SocketValue::Float(4.)),
+                        ],
+                        &["Result"],
+                        0,
+                        0,
+                        0,
+                    );
+                    let math = b.node(
+                        "ShaderNodeMath",
+                        &[
+                            ("Value", SocketValue::Float(1.)),
+                            ("Value", SocketValue::Float(2.)),
+                            ("Value", SocketValue::Float(0.)),
+                        ],
+                        &["Value"],
+                        3,
+                        0,
+                        0,
+                    );
+                    let lp = b.node("ShaderNodeLightPath", &[], &["Ray Length"], 0, 0, 0);
+                    b.link(lp, 0, math, 0);
+                    b.link(math, 0, mp, 0);
+                    b.link(emission, 0, mix, 1);
+                    b.link(mp, 0, mix, 0);
+                    b.link(mix, 0, out, 0);
+                } else {
+                    let emission = b.node(
+                        "ShaderNodeEmission",
+                        &[
+                            ("Color", SocketValue::Color([1.; 4])),
+                            ("Strength", SocketValue::Float(1.5)),
+                        ],
+                        &["Emission"],
+                        0,
+                        0,
+                        0,
+                    );
+                    let lf = b.node(
+                        "ShaderNodeLightFalloff",
+                        &[
+                            ("Strength", SocketValue::Float(2.0)),
+                            ("Smooth", SocketValue::Float(0.)),
+                        ],
+                        &["Quadratic", "Linear", "Constant"],
+                        0,
+                        0,
+                        0,
+                    );
+                    let idx = (rng.next() as usize) % 3;
+                    b.link(lf, idx, emission, 1);
+                    b.link(emission, 0, out, 0);
+                }
+                let expected = b.expected();
+                let mut scene = Scene {
+                    provenance: "test\ncycles-v1 x".into(),
+                    ..Default::default()
+                };
+                let got = surface::light_graph(&file, &b.tree, &mut scene, Path::new("."))?;
+                match (expected, got) {
+                    (None, None) => {}
+                    (Some((nodes, links)), Some(graph)) => {
+                        let sig = graph_sig(&graph);
+                        assert_eq!(sig.0, nodes, "nodes seed {trial}");
+                        assert_eq!(sig.1, links, "links seed {trial}");
+                    }
+                    (expected, got) => panic!(
+                        "seed {trial}: expected {} got {}",
+                        expected.is_some(),
+                        got.is_some()
+                    ),
+                }
             }
             Ok(())
         }

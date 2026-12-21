@@ -230,6 +230,27 @@ fn light(entity: Id, l: &Light, pose: Mat4) -> graph::Light {
         options: NULL,
     }
 }
+fn lower_light(
+    blend: &Blend<'_>,
+    entity: Id,
+    l: &Light,
+    pose: Mat4,
+    scene: &mut Scene,
+    dir: &Path,
+) -> Result<graph::Light> {
+    let mut out = light(entity, l, pose);
+    if let Some(tree) = blend
+        .get(l.old)
+        .and_then(|v| v.follow("nodetree"))
+        .filter(|v| v.ty() == "bNodeTree")
+        .map(ba_blend::material::NodeTree::from_value)
+        && let Some(graph) = surface::light_graph(blend, &tree, scene, dir)?
+    {
+        out.shader = scene.resources.material(&graph)?;
+    }
+    Ok(out)
+}
+
 fn world_transform(o: &Object) -> graph::Affine {
     std::array::from_fn(|i| o.matrix_world[i % 4][i / 4])
 }
@@ -555,9 +576,9 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                 }
             }
             ObjectType::Light if lights.contains_key(&o.data) => {
-                scene
-                    .lights
-                    .insert(id, light(id, &lights[&o.data], matrix(entity.transform)));
+                let pose = matrix(entity.transform);
+                let l = lower_light(blend, id, &lights[&o.data], pose, &mut scene, dir)?;
+                scene.lights.insert(id, l);
             }
             _ => {}
         }

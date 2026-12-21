@@ -117,7 +117,61 @@ fn linking(objects: &[Value<'_>], field: &str) -> Option<Sets> {
     Some(sets)
 }
 
-pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) {
+pub(in crate::blend_bridge) struct LightCycles {
+    pub cast_shadow: bool,
+    pub mis: bool,
+    pub portal: bool,
+    pub caustics: bool,
+    pub max_bounces: u32,
+}
+
+pub(in crate::blend_bridge) fn light_cycles(
+    version: (u16, i64),
+    legacy_shadow: bool,
+    mode: i64,
+    cycles: &dyn Fn(&str) -> Option<f32>,
+) -> LightCycles {
+    let cast_shadow = if legacy_shadow {
+        cycles("cast_shadow") != Some(0.)
+    } else {
+        mode & 1 != 0
+    };
+    LightCycles {
+        cast_shadow,
+        mis: match cycles("use_multiple_importance_sampling") {
+            Some(v) => v != 0.,
+            None => version > (276, 5),
+        },
+        portal: cycles("is_portal") == Some(1.),
+        caustics: cycles("is_caustics_light") == Some(1.),
+        max_bounces: cycles("max_bounces")
+            .filter(|v| (0.0..=1024.).contains(v))
+            .unwrap_or(1024.) as u32,
+    }
+}
+
+pub(in crate::blend_bridge) fn caustic_settings(
+    version: (u16, i64),
+    cycles: &dyn Fn(&str) -> Option<f32>,
+) -> (bool, bool, bool) {
+    let mut reflective = cycles("caustics_reflective");
+    let mut refractive = cycles("caustics_refractive");
+    if version <= (272, 0)
+        && reflective.is_none()
+        && refractive.is_none()
+        && cycles("no_caustics").is_some_and(|v| v != 0.)
+    {
+        reflective = Some(0.);
+        refractive = Some(0.);
+    }
+    (
+        reflective != Some(0.),
+        refractive != Some(0.),
+        cycles("volume_biased") == Some(1.),
+    )
+}
+
+pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
     let Some(source) = file
         .ids("GLOB")
         .next()
@@ -128,10 +182,13 @@ pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) {
         return;
     };
     let group = properties(source, "cycles");
+    let version = (
+        file.header().version,
+        file.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
+    );
+    let (reflective, refractive, biased) = caustic_settings(version, &|name| number(group, name));
     let mut data = b"BALIT001".to_vec();
-    let settings = u32::from(number(group, "caustics_reflective") != Some(0.))
-        | (u32::from(number(group, "caustics_refractive") != Some(0.)) << 1)
-        | (u32::from(number(group, "volume_biased") == Some(1.)) << 2);
+    let settings = u32::from(reflective) | (u32::from(refractive) << 1) | (u32::from(biased) << 2);
     let steps = number(group, "volume_max_steps")
         .unwrap_or(1024.)
         .clamp(2., 65536.) as u32;
@@ -143,10 +200,6 @@ pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) {
     data.extend(rate.to_le_bytes());
     // Match Cycles version_update.py. Older projects explicitly kept
     // Tabulated Sobol when the background default changed to blue noise.
-    let version = (
-        file.header().version,
-        file.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
-    );
     let sobol = version <= (402, 52) || number(group, "sampling_pattern") == Some(1.);
     let filter = number(group, "pixel_filter_type")
         .or_else(|| {
@@ -216,6 +269,8 @@ pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) {
         }
         let pass = o.int("index").clamp(0, 32767) as u32;
         let mut spread = std::f32::consts::PI;
+        let mut light_flags = 0u32;
+        let mut max_bounces = 1024u32;
         if o.int("type") == 10
             && let Some(light) = o.follow("data")
             && matches!(light.ty(), "Light" | "Lamp")
@@ -228,21 +283,18 @@ pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) {
                     spread = angle;
                 }
             }
-            let cast_shadow = if legacy_shadow {
-                number(properties(light, "cycles"), "cast_shadow") != Some(0.)
-            } else {
-                light.int("mode") & 1 != 0
-            };
-            if !cast_shadow {
+            let cycles = properties(light, "cycles");
+            let fields = light_cycles(version, legacy_shadow, light.int("mode"), &|name| {
+                number(cycles, name)
+            });
+            if !fields.cast_shadow {
                 flags |= 4;
             }
-            if number(
-                properties(light, "cycles"),
-                "use_multiple_importance_sampling",
-            ) == Some(0.)
-            {
+            if !fields.mis {
                 flags |= 8;
             }
+            light_flags = u32::from(fields.portal) | (u32::from(fields.caustics) << 1);
+            max_bounces = fields.max_bounces;
         }
         let link = |sets: &Sets| {
             (
@@ -252,7 +304,13 @@ pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) {
         };
         let l = link(&lights);
         let s = link(&shadows);
-        if flags == 0 && pass == 0 && spread == std::f32::consts::PI && l == (0, u64::MAX) && s == l
+        if flags == 0
+            && pass == 0
+            && spread == std::f32::consts::PI
+            && light_flags == 0
+            && max_bounces == 1024
+            && l == (0, u64::MAX)
+            && s == l
         {
             continue;
         }
@@ -265,6 +323,8 @@ pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) {
             data.push(set);
             data.extend(mask.to_le_bytes());
         }
+        data.extend(light_flags.to_le_bytes());
+        data.extend(max_bounces.to_le_bytes());
     }
     if data.len() == 36
         && settings == 3

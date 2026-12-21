@@ -238,3 +238,57 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
         _ => None,
     }
 }
+
+pub(super) fn tex_ies(
+    file: &Blend<'_>,
+    n: &Node,
+    scene: &mut ba_scene_graph::Scene,
+    base: &std::path::Path,
+) -> Option<Definition> {
+    let storage = file.get(n.old)?.follow("storage")?;
+    let content = match storage.int("mode") {
+        0 => {
+            let mut bytes = Vec::new();
+            if let Some(text) = file.get(n.id).filter(|t| t.ty() == "Text") {
+                for line in text.list("lines") {
+                    let len = usize::try_from(line.int("len")).ok()?;
+                    if len > 0 {
+                        bytes.extend_from_slice(line.data("line")?.get(..len)?);
+                    }
+                    bytes.push(b'\n');
+                }
+            }
+            bytes
+        }
+        1 => {
+            let raw = storage.string("filepath");
+            let resolved = match raw.strip_prefix("//") {
+                Some(rel) => base.join(rel),
+                None => std::path::PathBuf::from(raw),
+            };
+            // Cycles treats an unreadable IES file as empty content. Keep
+            // lease bytes beside the document; anything else is unreadable.
+            let root = base.canonicalize().ok()?;
+            resolved
+                .canonicalize()
+                .ok()
+                .filter(|p| p.starts_with(&root) && p.is_file())
+                .and_then(|p| std::fs::read(p).ok())
+                .unwrap_or_default()
+        }
+        _ => return None,
+    };
+    let mut data = b"BAIES001".to_vec();
+    data.extend_from_slice(&content);
+    let hash = scene
+        .assets
+        .intern_encoded(vec![std::borrow::Cow::Owned(data)])
+        .ok()?;
+    Some(
+        Definition::new("ies_light")
+            .param("ies", Value::Asset(hash))
+            .input("Vector", "vector")
+            .input("Strength", "strength")
+            .out("Factor", "fac"),
+    )
+}
