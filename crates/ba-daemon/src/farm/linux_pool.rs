@@ -174,6 +174,7 @@ impl Lane {
         let pid = match resolve_pid(&mut child, warm.info_read).await {
             Ok(pid) => pid,
             Err(err) => {
+                super::launcher::signal_process_group(&child, libc::SIGKILL);
                 let _ = child.kill().await;
                 if let Ok(status) = child.wait().await
                     && !status.success()
@@ -219,8 +220,7 @@ impl Lane {
     }
 
     async fn stop(&mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        super::launcher::kill_process_tree(&mut self.child).await;
         self.stderr.take();
     }
 
@@ -314,6 +314,12 @@ impl Lane {
         let png = sandbox::read_output(&out)?;
         self.frames = self.frames.saturating_add(1);
         Ok(Some((png, done)))
+    }
+}
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        super::launcher::signal_process_group(&self.child, libc::SIGKILL);
     }
 }
 

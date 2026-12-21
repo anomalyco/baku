@@ -23,6 +23,82 @@ use std::{
 #[cfg(unix)]
 use tokio::io::AsyncWriteExt;
 
+#[cfg(unix)]
+pub(super) fn signal_process_group(child: &tokio::process::Child, sig: libc::c_int) {
+    let Some(pid) = child.id() else {
+        return;
+    };
+    if let Ok(pgid) = libc::pid_t::try_from(pid)
+        && pgid > 1
+    {
+        // SAFETY: `child` is still unreaped, so `pid` cannot have been reused.
+        // Signalling `-pgid` reaches only the child's own process group (or
+        // returns ESRCH if it is not a group leader).
+        unsafe {
+            libc::kill(-pgid, sig);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) async fn kill_process_tree(child: &mut tokio::process::Child) {
+    let pgid = child
+        .id()
+        .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|&pid| pid > 1);
+    signal_process_group(child, libc::SIGKILL);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    if let Some(pgid) = pgid {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            // SAFETY: signal 0 only checks whether any process remains in `pgid`.
+            let rc = unsafe { libc::kill(-pgid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// Kills the spawned child's process group if the owning future is dropped
+/// before the child is explicitly stopped or reaped. Must be declared after
+/// `tokio::process::Child` so it drops while the child is still unreaped.
+#[cfg(unix)]
+struct GroupGuard(Option<libc::pid_t>);
+
+#[cfg(unix)]
+impl GroupGuard {
+    fn new(child: &tokio::process::Child) -> Self {
+        Self(
+            child
+                .id()
+                .and_then(|pid| libc::pid_t::try_from(pid).ok())
+                .filter(|&pid| pid > 1),
+        )
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            // SAFETY: dropped before `Child`, so `pgid` is still unreaped.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 fn fingerprint(h: &mut Sha256, path: &Path) -> Result<()> {
     let mut file = fs::File::open(path)?;
     let metadata = file.metadata()?;
@@ -552,26 +628,29 @@ async fn render(
         let (mut process, _parent) = super::linux_pool::spawn(cmd).await?;
         #[cfg(not(target_os = "linux"))]
         let mut process = cmd.spawn()?;
+        let mut group = GroupGuard::new(&process);
         let mut stderr = process.stderr.take().map(child::StderrCapture::spawn);
         let pid = match render_pid(&mut process, wrapped).await {
             Ok(pid) => pid,
             Err(error) => {
-                let _ = process.kill().await;
-                let _ = process.wait().await;
+                kill_process_tree(&mut process).await;
+                group.disarm();
                 drop(stderr.take());
                 return Err(error);
             }
         };
         let slot = gpu_slot::farm_try_acquire(cfg, gpu, pid);
         let Ok(Some(slot)) = slot else {
-            process.kill().await?;
+            kill_process_tree(&mut process).await;
+            group.disarm();
             return Ok(None);
         };
         running.store(true, Ordering::Release);
         let frame = ba_protocol::encode_frame(&task)?;
         let mut pipe = process.stdin.take().context("sandbox pipe")?;
         if let Err(error) = pipe.write_all(&frame).await {
-            let _ = process.kill().await;
+            kill_process_tree(&mut process).await;
+            group.disarm();
             return Err(error.into());
         }
         // Darwin uses EOF to fence an orphaned renderer. The other launchers
@@ -591,10 +670,11 @@ async fn render(
         };
         let success = tokio::select! {
             biased;
-            _ = stop.cancelled() => { process.kill().await?; false }
-            _ = pressure, if gpu => { process.kill().await?; return Ok(None); }
-            _ = tokio::time::sleep(Duration::from_secs(600)) => { process.kill().await?; return Err(anyhow::anyhow!(child::Failure(Reason::RenderTimeout))); }
+            _ = stop.cancelled() => { kill_process_tree(&mut process).await; group.disarm(); false }
+            _ = pressure, if gpu => { kill_process_tree(&mut process).await; group.disarm(); return Ok(None); }
+            _ = tokio::time::sleep(Duration::from_secs(600)) => { kill_process_tree(&mut process).await; group.disarm(); return Err(anyhow::anyhow!(child::Failure(Reason::RenderTimeout))); }
             result = process.wait() => {
+                group.disarm();
                 let status = result?;
                 if !status.success() {
                     return Err(diagnostic.exited(status,stderr.take(),wrapped,task.probe).await);
@@ -765,4 +845,34 @@ async fn cached_warmup_withholds_credit_until_residency_returns() {
     }
     drop(held);
     assert_eq!(lane.warmup().await, Ok(()));
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn kill_process_tree_terminates_grandchild_in_process_group() -> Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    let mut std_cmd = Command::new("/bin/sh");
+    std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
+    std_cmd
+        .args(["-c", "sleep 30 & echo $!; wait"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = tokio::process::Command::from(std_cmd).spawn()?;
+    let stdout = child.stdout.take().context("stdout")?;
+    let mut line = String::new();
+    tokio::io::BufReader::new(stdout)
+        .read_line(&mut line)
+        .await?;
+    let grandchild: libc::pid_t = line.trim().parse().context("grandchild pid")?;
+    // SAFETY: signal 0 only checks liveness of the grandchild we just spawned.
+    assert_eq!(unsafe { libc::kill(grandchild, 0) }, 0);
+    kill_process_tree(&mut child).await;
+    // SAFETY: signal 0 only checks liveness.
+    let alive = unsafe { libc::kill(grandchild, 0) };
+    assert!(
+        alive != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+        "grandchild {grandchild} survived kill_process_tree"
+    );
+    Ok(())
 }

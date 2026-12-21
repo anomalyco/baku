@@ -387,54 +387,103 @@ fn is_cycles_runtime_dir(dir: &Path) -> bool {
     }
 }
 
-/// Locate the `lib/cycles` directory holding `ba-cycles-worker[.exe]` and
-/// `colormanagement/config.ocio`.
-pub fn cycles_runtime_dir() -> Result<PathBuf, String> {
-    for key in ["BA_CYCLES_WORKER", "BA_CORE_CYCLES_WORKER", "BA_CCL_WORKER"] {
-        if let Some(value) = std::env::var_os(key)
+const CYCLES_WORKER_ENV_VARS: [&str; 3] =
+    ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"];
+
+fn bundled_cycles_dirs(exe: &Path) -> Vec<PathBuf> {
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let mut dirs = Vec::new();
+    if let Some(exe_dir) = exe.parent() {
+        if let Some(prefix) = exe_dir.parent() {
+            dirs.push(prefix.join("lib").join("cycles"));
+        }
+        dirs.push(exe_dir.to_path_buf());
+    }
+    dirs
+}
+
+fn validate_worker_path(worker: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(worker).ok()?;
+    let meta = std::fs::metadata(&resolved).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    let parent = resolved.parent()?;
+    is_cycles_runtime_dir(parent).then(|| parent.to_path_buf())
+}
+
+fn home_cycles_dir(var: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let home = var("HOME").or_else(|| var("USERPROFILE"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("baku")
+            .join("current")
+            .join("lib")
+            .join("cycles"),
+    )
+}
+
+fn cycles_runtime_dir_with(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    discover: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    for key in CYCLES_WORKER_ENV_VARS {
+        if let Some(value) = var(key)
             && !value.is_empty()
         {
             let path = PathBuf::from(value);
-            let resolved = std::fs::canonicalize(&path).unwrap_or(path);
-            if let Some(parent) = resolved.parent()
-                && is_cycles_runtime_dir(parent)
-            {
-                return Ok(parent.to_path_buf());
-            }
+            return validate_worker_path(&path).ok_or_else(|| {
+                format!(
+                    "{key} points to '{}', which is not a valid Cycles runtime (expected executable {CYCLES_WORKER_EXE} and colormanagement/config.ocio)",
+                    path.display()
+                )
+            });
         }
     }
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-        if let Some(exe_dir) = exe.parent() {
-            if let Some(prefix) = exe_dir.parent() {
-                candidates.push(prefix.join("lib").join("cycles"));
-            }
-            candidates.push(exe_dir.to_path_buf());
-        }
+    if let Ok(worker) = discover() {
+        return validate_worker_path(&worker).ok_or_else(|| {
+            format!(
+                "discovered Cycles worker at '{}', but its directory is missing executable {CYCLES_WORKER_EXE} or colormanagement/config.ocio",
+                worker.display()
+            )
+        });
     }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        candidates.push(
-            PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("baku")
-                .join("current")
-                .join("lib")
-                .join("cycles"),
-        );
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path));
-    }
-    for dir in candidates {
-        if is_cycles_runtime_dir(&dir) {
-            return Ok(std::fs::canonicalize(&dir).unwrap_or(dir));
-        }
+    if let Some(home_dir) = home_cycles_dir(&var)
+        && is_cycles_runtime_dir(&home_dir)
+    {
+        return Ok(std::fs::canonicalize(&home_dir).unwrap_or(home_dir));
     }
     Err(format!(
         "Cycles runtime directory not found (expected {CYCLES_WORKER_EXE} and colormanagement/config.ocio); set BA_CYCLES_WORKER"
     ))
+}
+
+/// Locate the `lib/cycles` directory holding `ba-cycles-worker[.exe]` and
+/// `colormanagement/config.ocio`.
+///
+/// Matches `ba_core::cycles_live` environment precedence (`BA_CORE_CYCLES_WORKER`,
+/// `BA_CYCLES_WORKER`, `BA_CCL_WORKER`), fails closed when an explicit override is
+/// invalid, delegates standard discovery (bundled install dirs, `PATH`, and ancestor
+/// `lib/cycles`, `cycles`, and `build/ba-cycles-worker/package`) to
+/// `ba_core::cycles_live::discover_worker`, and falls back to
+/// `~/.local/share/baku/current/lib/cycles` only when nothing earlier matched.
+pub fn cycles_runtime_dir() -> Result<PathBuf, String> {
+    let bundled = std::env::current_exe()
+        .map(|exe| bundled_cycles_dirs(&exe))
+        .unwrap_or_default();
+    cycles_runtime_dir_with(
+        |key| std::env::var_os(key),
+        || ba_core::cycles_live::discover_worker(&bundled).map_err(|e| e.to_string()),
+    )
 }
 
 /// The author and its render worker run in separate processes;
@@ -832,5 +881,106 @@ mod tests {
         }
         assert!(is_cycles_runtime_dir(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_runtime(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("colormanagement")).unwrap();
+        let worker = dir.join(CYCLES_WORKER_EXE);
+        std::fs::write(&worker, b"worker").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.join("colormanagement").join("config.ocio"), b"ocio").unwrap();
+        std::fs::canonicalize(&dir).unwrap()
+    }
+
+    #[test]
+    fn cycles_runtime_dir_env_precedence_and_fail_closed() {
+        let root =
+            std::env::temp_dir().join(format!("ba-cycles-runtime-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let core_dir = make_runtime(&root, "core");
+        let cycles_dir = make_runtime(&root, "cycles");
+        let ccl_dir = make_runtime(&root, "ccl");
+        let pkg_dir = make_runtime(&root, "pkg");
+        let home = root.join("home");
+        let home_dir = make_runtime(&home, ".local/share/baku/current/lib/cycles");
+
+        let env = |pairs: &[(&str, PathBuf)]| {
+            let map: std::collections::HashMap<String, std::ffi::OsString> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.as_os_str().to_os_string()))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        // BA_CORE_CYCLES_WORKER beats BA_CYCLES_WORKER beats BA_CCL_WORKER.
+        let found = cycles_runtime_dir_with(
+            env(&[
+                ("BA_CORE_CYCLES_WORKER", core_dir.join(CYCLES_WORKER_EXE)),
+                ("BA_CYCLES_WORKER", cycles_dir.join(CYCLES_WORKER_EXE)),
+                ("BA_CCL_WORKER", ccl_dir.join(CYCLES_WORKER_EXE)),
+                ("HOME", home.clone()),
+            ]),
+            || Ok(pkg_dir.join(CYCLES_WORKER_EXE)),
+        )
+        .unwrap();
+        assert_eq!(found, core_dir);
+
+        // Empty BA_CORE_CYCLES_WORKER falls through to BA_CYCLES_WORKER.
+        let found = cycles_runtime_dir_with(
+            env(&[
+                ("BA_CORE_CYCLES_WORKER", PathBuf::new()),
+                ("BA_CYCLES_WORKER", cycles_dir.join(CYCLES_WORKER_EXE)),
+                ("BA_CCL_WORKER", ccl_dir.join(CYCLES_WORKER_EXE)),
+            ]),
+            || Ok(pkg_dir.join(CYCLES_WORKER_EXE)),
+        )
+        .unwrap();
+        assert_eq!(found, cycles_dir);
+
+        // Invalid explicit override fails closed; never falls back to lower env or home install.
+        let err = cycles_runtime_dir_with(
+            env(&[
+                ("BA_CORE_CYCLES_WORKER", root.join("missing")),
+                ("BA_CYCLES_WORKER", cycles_dir.join(CYCLES_WORKER_EXE)),
+                ("HOME", home.clone()),
+            ]),
+            || Ok(pkg_dir.join(CYCLES_WORKER_EXE)),
+        )
+        .unwrap_err();
+        assert!(err.contains("BA_CORE_CYCLES_WORKER"), "{err}");
+
+        // Discovered package dir beats home install.
+        let found = cycles_runtime_dir_with(env(&[("HOME", home.clone())]), || {
+            Ok(pkg_dir.join(CYCLES_WORKER_EXE))
+        })
+        .unwrap();
+        assert_eq!(found, pkg_dir);
+
+        // Home install is used when discovery finds nothing.
+        let found =
+            cycles_runtime_dir_with(env(&[("HOME", home.clone())]), || Err("not found".into()))
+                .unwrap();
+        assert_eq!(found, home_dir);
+
+        // Bundled dirs check <exe_dir>/../lib/cycles before <exe_dir>.
+        let exe = root.join("prefix").join("bin").join("ba-daemon");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"daemon").unwrap();
+        let bundled = bundled_cycles_dirs(&exe);
+        let canon_prefix = std::fs::canonicalize(root.join("prefix")).unwrap();
+        assert_eq!(
+            bundled,
+            vec![
+                canon_prefix.join("lib").join("cycles"),
+                canon_prefix.join("bin")
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

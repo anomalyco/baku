@@ -869,3 +869,121 @@ fn metal_watchdog_failure_retires_wedged_renderer_immediately() {
         }
     }
 }
+
+#[test]
+fn gpu_info_json_and_probe_info_match_session_schema() {
+    let cpu = NativeEngine::init_default(false).unwrap();
+    let cpu_info: Value = serde_json::from_str(&cpu.gpu_info_json().unwrap()).unwrap();
+    assert_eq!(cpu_info["enabled"], false);
+    assert_eq!(cpu_info["backend"], "NONE");
+
+    let gpu_eng = NativeEngine::init_default(true).unwrap();
+    let gpu_info: Value = serde_json::from_str(&gpu_eng.gpu_info_json().unwrap()).unwrap();
+    assert_eq!(gpu_info["enabled"], true);
+    assert_eq!(gpu_info["backend"], "lazy");
+
+    let probe = WorkerProbe {
+        device: "METAL".into(),
+        version: "ba-cycles-worker BSG1 Cycles 5.3.0".into(),
+        renderer: Some("Apple M5 Max (GPU - 40 cores)".into()),
+        vendor: Some("Apple".into()),
+    };
+    let merged = build_gpu_info(&gpu_eng, &probe).unwrap();
+    assert_eq!(merged["enabled"], true);
+    assert_eq!(merged["backend"], "METAL");
+    assert_eq!(merged["renderer"], "Apple M5 Max (GPU - 40 cores)");
+    assert_eq!(merged["vendor"], "Apple");
+    assert_eq!(merged["version"], "ba-cycles-worker BSG1 Cycles 5.3.0");
+
+    // Verify all required gpu fields in session.info / session.ping specs are covered.
+    let specs = SpecRegistry::load_all();
+    let mut state = merged.clone();
+    state["cycles_device"] = json!("METAL");
+    for cmd in ["session.ping", "session.info"] {
+        let schema = &specs.get(cmd).unwrap().result_schema["properties"]["gpu"];
+        for req in schema["required"].as_array().unwrap() {
+            let key = req.as_str().unwrap();
+            assert!(
+                !state[key].is_null(),
+                "{cmd} gpu required field '{key}' missing from {state}"
+            );
+        }
+        assert!(state["backend"].is_string());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_worker_rejects_missing_or_unusable_gpu_and_parses_device() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("ba-probe-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Missing executable -> InvalidState.
+    let err = probe_worker_for_device(&dir.join("missing"), "AUTO").unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+
+    let write_script = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh
+{body}
+"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+
+    // Missing 'serve' feature -> InvalidState.
+    let no_serve = write_script(
+        "no-serve",
+        "echo 'ba-cycles-worker 5.3.0'
+echo 'features=aovs,bake'",
+    );
+    let err = probe_worker_for_device(&no_serve, "AUTO").unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+
+    // No usable GPU device on AUTO -> InvalidState (never silently succeeds on CPU).
+    let no_gpu = write_script(
+        "no-gpu",
+        r#"if [ "$1" = "--version" ]; then
+  echo 'ba-cycles-worker 5.3.0'
+  echo 'features=serve'
+  exit 0
+fi
+if [ "$4" = "CPU" ]; then
+  echo 'device=Fake CPU id=CPU' >&2
+  exit 0
+fi
+echo "ba-cycles-worker: requested device unavailable: $4" >&2
+exit 1"#,
+    );
+    let err = probe_worker_for_device(&no_gpu, "AUTO").unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+    let cpu = probe_worker_for_device(&no_gpu, "CPU").unwrap();
+    assert_eq!(cpu.device, "CPU");
+    assert_eq!(cpu.renderer.as_deref(), Some("Fake CPU"));
+
+    // Usable GPU device -> parsed renderer, vendor, version.
+    let gpu = write_script(
+        "ok-gpu",
+        r#"if [ "$1" = "--version" ]; then
+  echo 'ba-cycles-worker BSG1 Cycles 5.3.0'
+  echo 'features=aovs,serve'
+  exit 0
+fi
+echo "device=NVIDIA RTX 5090 id=4_0" >&2"#,
+    );
+    let found = probe_worker_for_device(&gpu, "OPTIX").unwrap();
+    assert_eq!(found.device, "OPTIX");
+    assert_eq!(found.vendor.as_deref(), Some("NVIDIA"));
+    assert_eq!(found.renderer.as_deref(), Some("NVIDIA RTX 5090"));
+    assert_eq!(found.version, "ba-cycles-worker BSG1 Cycles 5.3.0");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

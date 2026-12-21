@@ -213,7 +213,13 @@ impl NativeEngine {
         self.gpu
     }
     pub fn gpu_info_json(&self) -> Result<String> {
-        Ok(json!({"enabled":self.gpu,"device":self.renderer.as_ref().map(|r|r.config().device.as_str())}).to_string())
+        let device = self.renderer.as_ref().map(|r| r.config().device.as_str());
+        let backend = if !self.gpu {
+            "NONE"
+        } else {
+            device.unwrap_or("lazy")
+        };
+        Ok(json!({"enabled": self.gpu, "backend": backend, "device": device}).to_string())
     }
     pub fn gpu_release(&mut self) -> Result<()> {
         self.renderer.take();
