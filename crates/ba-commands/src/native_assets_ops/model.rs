@@ -307,9 +307,69 @@ impl Mesh {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Projection {
+    /// The vertical field of view in radians.
+    Perspective { yfov: f32 },
+    /// Half the view's width and height.
+    Orthographic { xmag: f32, ymag: f32 },
+}
+
+/// A camera looking down its local -Z with +Y up, as glTF and Blender agree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Camera {
+    pub name: String,
+    /// Object to world, three rows of four.
+    pub transform: [f32; 12],
+    pub projection: Projection,
+    pub near: f32,
+    pub far: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightKind {
+    Point,
+    Sun,
+    /// Cone half-angles in radians.
+    Spot {
+        inner: f32,
+        outer: f32,
+    },
+}
+
+/// A punctual light shining down its local -Z.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Light {
+    pub name: String,
+    /// Object to world, three rows of four.
+    pub transform: [f32; 12],
+    pub kind: LightKind,
+    pub color: [f32; 3],
+    /// Candela for a point or spot light, lux for a sun.
+    pub intensity: f32,
+    pub range: Option<f32>,
+}
+
+/// Three rows of four from a column-major matrix.
+pub fn rows(m: Mat4) -> [f32; 12] {
+    let c = m.to_cols_array();
+    [
+        c[0], c[4], c[8], c[12], c[1], c[5], c[9], c[13], c[2], c[6], c[10], c[14],
+    ]
+}
+
+/// The column-major matrix of three rows of four.
+pub fn matrix(t: &[f32; 12]) -> Mat4 {
+    Mat4::from_cols_array(&[
+        t[0], t[4], t[8], 0., t[1], t[5], t[9], 0., t[2], t[6], t[10], 0., t[3], t[7], t[11], 1.,
+    ])
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
     pub meshes: Vec<Mesh>,
+    pub cameras: Vec<Camera>,
+    pub lights: Vec<Light>,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,
     pub warnings: Vec<String>,

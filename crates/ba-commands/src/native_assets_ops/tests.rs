@@ -157,13 +157,18 @@ fn every_format_round_trips_the_cube() {
         }
         let mut target = NativeEngine::new().unwrap();
         let imported = run(&mut target, "asset.import", json!({"path": text(&path)})).unwrap();
-        assert_eq!(
-            imported["datablocks"]["objects"],
-            json!(["Cube"]),
-            "{extension}"
-        );
+        // glTF carries the scene's camera and light as well.
+        let optics = matches!(extension, "glb" | "gltf");
+        let expected = if optics {
+            json!(["Cube", "Camera", "Light"])
+        } else {
+            json!(["Cube"])
+        };
+        assert_eq!(imported["datablocks"]["objects"], expected, "{extension}");
         let object = target.find(Kind::Object, "Cube").unwrap();
-        assert_eq!(target.selected_objects().unwrap(), [object]);
+        let selected = target.selected_objects().unwrap();
+        assert_eq!(selected.len(), if optics { 3 } else { 1 }, "{extension}");
+        assert!(selected.contains(&object), "{extension}");
         let geometry = target.mesh_geometry(object).unwrap();
         let triangles: usize = geometry
             .face_offsets
@@ -2187,4 +2192,178 @@ fn gltf_export_resizes_textures_and_compresses_geometry() {
         sidecar
     );
     assert!(sidecar < plain["bytes"].as_u64().unwrap());
+}
+
+/// A triangle with two cameras and three punctual lights around it.
+fn staged_gltf() -> Vec<u8> {
+    let mut document: Value = serde_json::from_slice(&pbr_gltf()).unwrap();
+    document["extensionsUsed"] = json!(["KHR_lights_punctual"]);
+    document["materials"] = json!([{"name": "Plain"}]);
+    for key in ["textures", "images"] {
+        document.as_object_mut().unwrap().remove(key);
+    }
+    document["cameras"] = json!([
+        {"name": "Hero", "type": "perspective",
+            "perspective": {"yfov": 0.6, "znear": 0.2, "zfar": 50.0, "aspectRatio": 1.5}},
+        {"type": "orthographic",
+            "orthographic": {"xmag": 3.0, "ymag": 2.0, "znear": 0.5, "zfar": 20.0}}
+    ]);
+    document["extensions"] = json!({"KHR_lights_punctual": {"lights": [
+        {"name": "Bulb", "type": "point", "intensity": 54.35, "color": [1.0, 0.5, 0.25], "range": 9.0},
+        {"type": "spot", "intensity": 100.0,
+            "spot": {"innerConeAngle": 0.2, "outerConeAngle": 0.5}},
+        {"type": "directional", "intensity": 2.0}
+    ]}});
+    let light = |index: u32| json!({"KHR_lights_punctual": {"light": index}});
+    document["nodes"] = json!([
+        {"mesh": 0, "name": "Tri"},
+        {"camera": 0, "translation": [1.0, 2.0, 3.0]},
+        {"camera": 1, "name": "Plan", "translation": [0.0, 10.0, 0.0],
+            "rotation": [-0.707_106_77, 0.0, 0.0, 0.707_106_77]},
+        {"name": "Rig", "translation": [0.0, 4.0, 0.0], "children": [4, 5]},
+        {"extensions": light(0), "translation": [2.0, 0.0, 0.0]},
+        {"extensions": light(1), "name": "Key"},
+        {"extensions": light(2), "name": "Sun"}
+    ]);
+    document["scenes"] = json!([{"nodes": [0, 1, 2, 3, 6]}]);
+    document.to_string().into_bytes()
+}
+
+#[test]
+fn gltf_cameras_and_lights_are_imported_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stage.gltf");
+    std::fs::write(&path, staged_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    let sorted = |key: &str| {
+        let mut names: Vec<String> =
+            serde_json::from_value(imported["datablocks"][key].clone()).unwrap();
+        names.sort();
+        names
+    };
+    assert_eq!(sorted("cameras"), ["Hero", "Plan"]);
+    assert_eq!(sorted("lights"), ["Bulb", "Key", "Sun"]);
+    let warnings = imported["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].as_str().unwrap().contains("range"));
+    let number = |engine: &NativeEngine, kind: Kind, name: &str, key: &str| {
+        let data = engine.find(kind, name).unwrap();
+        engine.get_json(data, key).unwrap().as_f64().unwrap()
+    };
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-4 * b.abs().max(1.);
+    // The field of view is the sensor's height over the lens.
+    let hero = engine.find(Kind::Camera, "Hero").unwrap();
+    assert_eq!(engine.get_json(hero, "sensor_fit").unwrap(), "VERTICAL");
+    let lens = number(&engine, Kind::Camera, "Hero", "lens");
+    let sensor = number(&engine, Kind::Camera, "Hero", "sensor_height");
+    assert!(close(2. * (sensor / (2. * lens)).atan(), 0.6));
+    assert!(close(
+        number(&engine, Kind::Camera, "Hero", "clip_start"),
+        0.2
+    ));
+    assert!(close(
+        number(&engine, Kind::Camera, "Hero", "clip_end"),
+        50.
+    ));
+    let plan = engine.find(Kind::Camera, "Plan").unwrap();
+    assert_eq!(engine.get_json(plan, "type").unwrap(), "ORTHO");
+    assert!(close(
+        number(&engine, Kind::Camera, "Plan", "ortho_scale"),
+        6.
+    ));
+    // glTF is Y up: (1, 2, 3) is (1, -3, 2) here, and a camera looking down
+    // glTF's -Y looks down -Z.
+    let object = engine.find(Kind::Object, "Hero").unwrap();
+    assert_eq!(
+        engine.get_json(object, "location").unwrap(),
+        json!([1.0, -3.0, 2.0])
+    );
+    let object = engine.find(Kind::Object, "Plan").unwrap();
+    let rotation = engine.get_json(object, "rotation_euler").unwrap();
+    for axis in 0..3 {
+        assert!(rotation[axis].as_f64().unwrap().abs() < 1e-5, "{rotation}");
+    }
+    // Candela and lux become watts at 683 lm/W.
+    let pi = std::f64::consts::PI;
+    let bulb = engine.find(Kind::Light, "Bulb").unwrap();
+    assert_eq!(engine.get_json(bulb, "type").unwrap(), "POINT");
+    assert!(close(
+        number(&engine, Kind::Light, "Bulb", "energy"),
+        54.35 * 4. * pi / 683.
+    ));
+    assert_eq!(
+        engine.get_json(bulb, "color").unwrap(),
+        json!([1.0, 0.5, 0.25])
+    );
+    assert!(close(
+        number(&engine, Kind::Light, "Key", "energy"),
+        100. * 4. * pi / 683.
+    ));
+    assert!(close(number(&engine, Kind::Light, "Key", "spot_size"), 1.0));
+    assert!(close(
+        number(&engine, Kind::Light, "Key", "spot_blend"),
+        0.6
+    ));
+    assert!(close(
+        number(&engine, Kind::Light, "Sun", "energy"),
+        2. / 683.
+    ));
+    // A child of the rig stands where its parent's transform puts it.
+    let object = engine.find(Kind::Object, "Bulb").unwrap();
+    assert_eq!(
+        engine.get_json(object, "location").unwrap(),
+        json!([2.0, 0.0, 4.0])
+    );
+
+    // The writer gives back what was read.
+    let out = dir.path().join("out.glb");
+    let exported = run(&mut engine, "asset.export", json!({"path": text(&out)})).unwrap();
+    let names: Vec<&str> = exported["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for name in ["Tri", "Hero", "Plan", "Bulb", "Key", "Sun"] {
+        assert!(names.contains(&name), "{name}: {names:?}");
+    }
+    let json = gltf::container(&std::fs::read(&out).unwrap()).unwrap().json;
+    let cameras = json["cameras"].as_array().unwrap();
+    let hero = cameras.iter().find(|c| c["type"] == "perspective").unwrap();
+    assert!(close(hero["perspective"]["yfov"].as_f64().unwrap(), 0.6));
+    assert!(close(hero["perspective"]["znear"].as_f64().unwrap(), 0.2));
+    let lights = json["extensions"]["KHR_lights_punctual"]["lights"]
+        .as_array()
+        .unwrap();
+    let of = |kind: &str| lights.iter().find(|l| l["type"] == kind).unwrap();
+    let peak = |light: &Value| {
+        let color = light["color"].as_array().map_or(1., |c| {
+            c.iter().filter_map(Value::as_f64).fold(0., f64::max)
+        });
+        light["intensity"].as_f64().unwrap() * color
+    };
+    assert!(close(peak(of("point")), 54.35));
+    assert!(close(peak(of("directional")), 2.0));
+    assert!(close(
+        of("spot")["spot"]["outerConeAngle"].as_f64().unwrap(),
+        0.5
+    ));
+    assert!(close(
+        of("spot")["spot"]["innerConeAngle"].as_f64().unwrap(),
+        0.2
+    ));
+    let node = json["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "Hero")
+        .unwrap();
+    let translation: Vec<f64> = node["translation"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    assert!(close(translation[0], 1.) && close(translation[1], 2.) && close(translation[2], 3.));
 }

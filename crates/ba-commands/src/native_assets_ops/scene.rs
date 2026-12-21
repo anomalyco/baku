@@ -1,5 +1,5 @@
 //! The document's objects as a [`Model`], and a [`Model`] as new objects.
-use super::model::{Material, Mesh, Model, Texture};
+use super::model::{LightKind, Material, Mesh, Model, Projection, Texture, matrix};
 use ba_core::dom::{
     Handle, Kind, NativeEngine, Result as DomResult, ShimError, StorageField, eval::EvaluatedMesh,
     mesh::MeshGeometry,
@@ -904,6 +904,109 @@ pub fn build(
             objects.push(object);
             meshes.push(name_of(engine, data)?);
         }
+        let place = |engine: &mut NativeEngine,
+                     object: Handle,
+                     transform: &[f32; 12],
+                     warnings: &mut Vec<String>|
+         -> DomResult<()> {
+            let m = matrix(transform);
+            let (location, rotation, scale) = decompose(m).unwrap_or_else(|| {
+                warnings.push(format!(
+                    "'{}': its sheared transform is imported as a position only",
+                    engine
+                        .value(object)
+                        .map(|v| v.id_name().to_owned())
+                        .unwrap_or_default()
+                ));
+                (m.w_axis.truncate().to_array(), [0.; 3], [1.; 3])
+            });
+            engine.set_vec(object, "location", &location)?;
+            engine.set_vec(object, "rotation_euler", &rotation)?;
+            engine.set_vec(object, "scale", &scale)
+        };
+        let mut cameras = Vec::new();
+        for camera in &model.cameras {
+            let name = id_name(engine, &camera.name, "Camera");
+            let data = engine.create(Kind::Camera, &name)?;
+            let finite = |v: f32, fallback: f32| if v.is_finite() && v > 0. { v } else { fallback };
+            engine.set_json(data, "clip_start", json!(finite(camera.near, 0.1)))?;
+            engine.set_json(
+                data,
+                "clip_end",
+                json!(finite(camera.far.unwrap_or(1e12), 1e12)),
+            )?;
+            match camera.projection {
+                Projection::Orthographic { xmag, ymag } => {
+                    engine.set_json(data, "type", json!("ORTHO"))?;
+                    engine.set_json(
+                        data,
+                        "ortho_scale",
+                        json!(2. * finite(xmag, 1.).max(finite(ymag, 1.))),
+                    )?;
+                }
+                Projection::Perspective { yfov } => {
+                    // The field of view is the frame's height: fit the sensor to it.
+                    engine.set_json(data, "sensor_fit", json!("VERTICAL"))?;
+                    let sensor = engine
+                        .get_json(data, "sensor_height")?
+                        .as_f64()
+                        .unwrap_or(24.);
+                    let half = f64::from(finite(yfov, 0.8)).min(3.1) * 0.5;
+                    engine.set_json(data, "lens", json!((sensor * 0.5 / half.tan()).max(1.)))?;
+                }
+            }
+            let object = engine.create_object(&name, Some(data))?;
+            place(engine, object, &camera.transform, &mut built.warnings)?;
+            objects.push(object);
+            cameras.push(name_of(engine, data)?);
+        }
+        let mut lights = Vec::new();
+        for light in &model.lights {
+            let name = id_name(engine, &light.name, "Light");
+            let data = engine.create(Kind::Light, &name)?;
+            let (kind, sphere) = match light.kind {
+                LightKind::Sun => ("SUN", 1.),
+                LightKind::Point => ("POINT", 4. * std::f64::consts::PI),
+                LightKind::Spot { .. } => ("SPOT", 4. * std::f64::consts::PI),
+            };
+            engine.set_json(data, "type", json!(kind))?;
+            // Candela or lux at 683 lm/W, as the exporter writes them.
+            let intensity = if light.intensity.is_finite() {
+                f64::from(light.intensity.max(0.))
+            } else {
+                1.
+            };
+            engine.set_json(data, "energy", json!(intensity * sphere / 683.))?;
+            let color = light
+                .color
+                .map(|c| if c.is_finite() { c.max(0.) } else { 1. });
+            engine.set_json(data, "color", json!(color))?;
+            if let LightKind::Spot { inner, outer } = light.kind {
+                if !(outer > 0. && inner < outer) {
+                    return Err(ShimError::value(format!(
+                        "light '{}' has an invalid spot cone",
+                        light.name
+                    )));
+                }
+                let size = f64::from(outer * 2.).min(std::f64::consts::PI);
+                engine.set_json(data, "spot_size", json!(size))?;
+                engine.set_json(
+                    data,
+                    "spot_blend",
+                    json!((1. - inner.max(0.) / outer).clamp(0., 1.)),
+                )?;
+            }
+            if light.range.is_some() {
+                built.warnings.push(format!(
+                    "light '{}': its range is not imported; the light falls off without a cutoff",
+                    light.name
+                ));
+            }
+            let object = engine.create_object(&name, Some(data))?;
+            place(engine, object, &light.transform, &mut built.warnings)?;
+            objects.push(object);
+            lights.push(name_of(engine, data)?);
+        }
         if !objects.is_empty() {
             engine.select(&objects, objects.first().copied())?;
         }
@@ -919,6 +1022,8 @@ pub fn build(
             ("meshes", meshes),
             ("materials", material_names),
             ("images", images),
+            ("cameras", cameras),
+            ("lights", lights),
         ] {
             if !names.is_empty() {
                 built.datablocks.insert(plural.to_owned(), names);

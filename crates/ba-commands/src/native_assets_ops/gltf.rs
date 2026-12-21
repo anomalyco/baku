@@ -2,7 +2,9 @@
 //! resize its textures, and split a GLB into .gltf + .bin.
 use super::{
     ktx2,
-    model::{Material, Mesh, Model, Texture, y_up_to_z_up},
+    model::{
+        Camera, Light, LightKind, Material, Mesh, Model, Projection, Texture, rows, y_up_to_z_up,
+    },
 };
 use ba_imaging::texture_cap::{TextureUse, cap_texture};
 use base64::Engine;
@@ -487,7 +489,7 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
     };
     let up = y_up_to_z_up();
     let mut visited = BTreeSet::new();
-    let (mut skins, mut loose, mut cameras, mut lights) = (0usize, 0usize, 0usize, 0usize);
+    let (mut skins, mut loose) = (0usize, 0usize);
     while let Some((node, parent)) = stack.pop() {
         if !visited.insert(node.index()) {
             return Err("a node is reachable more than once".into());
@@ -497,8 +499,59 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
             return Err(format!("node {} has a non-finite transform", node.index()));
         }
         stack.extend(node.children().map(|child| (child, world)));
-        cameras += usize::from(node.camera().is_some());
-        lights += usize::from(node.light().is_some());
+        // A camera or light keeps its own axes: only the world turns Z up.
+        let named = |own: Option<&str>, fallback: &str| {
+            node.name()
+                .or(own)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{fallback}_{}", node.index()))
+        };
+        if let Some(camera) = node.camera() {
+            use gltf::camera::Projection as Source;
+            let (projection, near, far) = match camera.projection() {
+                Source::Perspective(p) => (
+                    Projection::Perspective { yfov: p.yfov() },
+                    p.znear(),
+                    p.zfar(),
+                ),
+                Source::Orthographic(o) => (
+                    Projection::Orthographic {
+                        xmag: o.xmag(),
+                        ymag: o.ymag(),
+                    },
+                    o.znear(),
+                    Some(o.zfar()),
+                ),
+            };
+            model.cameras.push(Camera {
+                name: named(camera.name(), "Camera"),
+                transform: rows(up * world),
+                projection,
+                near,
+                far,
+            });
+        }
+        if let Some(light) = node.light() {
+            use gltf::khr_lights_punctual::Kind;
+            model.lights.push(Light {
+                name: named(light.name(), "Light"),
+                transform: rows(up * world),
+                kind: match light.kind() {
+                    Kind::Directional => LightKind::Sun,
+                    Kind::Point => LightKind::Point,
+                    Kind::Spot {
+                        inner_cone_angle,
+                        outer_cone_angle,
+                    } => LightKind::Spot {
+                        inner: inner_cone_angle,
+                        outer: outer_cone_angle,
+                    },
+                },
+                color: light.color(),
+                intensity: light.intensity(),
+                range: light.range(),
+            });
+        }
         let Some(source) = node.mesh() else { continue };
         skins += usize::from(node.skin().is_some());
         let mut mesh = Mesh::named(
@@ -606,16 +659,14 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
             loose,
             "point or line primitive(s) imported as loose vertices",
         ),
-        (cameras, "camera(s) not imported"),
-        (lights, "light(s) not imported"),
         (document.animations().count(), "animation(s) not imported"),
     ] {
         if count > 0 {
             model.warnings.push(format!("{count} {what}"));
         }
     }
-    if model.meshes.is_empty() {
-        return Err("the glTF scene has no mesh geometry".into());
+    if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty() {
+        return Err("the glTF scene has no mesh, camera or light".into());
     }
     model.sanitize()?;
     Ok(model)
