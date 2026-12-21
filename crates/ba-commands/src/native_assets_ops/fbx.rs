@@ -1,13 +1,19 @@
 //! FBX through the vendored writer and the `ufbx` reader. Geometry is written
 //! in world space, Y up, in centimetres as FBX tools expect, and read back
-//! into Z-up metres whatever the file's own axes and units are.
-use super::model::{Material, Mesh, Model, Texture, z_up_to_y_up};
-use glam::Mat4;
+//! into Z-up metres whatever the file's own axes and units are. Cameras and
+//! lights are nodes of their own; motion is one animation stack per
+//! animation, keyed or baked once a frame.
+use super::model::{
+    Camera, Light, LightKind, Material, Mesh, Model, Motion, Projection, Target, Texture, matrix,
+    z_up_to_y_up,
+};
+use glam::{DMat4, Mat4};
 use std::collections::HashMap;
 use std::path::Path;
 use ufbx_write::{
     AttributeMapping, BLENDER_COMPAT_CREATOR, CoordinateAxes, CoordinateAxis, FBX_VERSION_7400,
-    MaterialType, PropType, Scene, Vec2, Vec3,
+    KEYFRAME_LINEAR, KTIME_SECOND, LightDecay, LightType, MaterialType, Node, PropType, Scene,
+    Vec2, Vec3,
 };
 
 fn phong(fbx: &mut Scene, material: &Material) -> Result<ufbx_write::Material, String> {
@@ -45,8 +51,202 @@ fn phong(fbx: &mut Scene, material: &Material) -> Result<ufbx_write::Material, S
     Ok(handle)
 }
 
-/// Write every mesh as one node each to `path`; returns the file's bytes.
+/// Blender's Z-up metres as FBX's Y-up: (x, y, z) becomes (x, z, -y).
+fn y_up(m: Mat4) -> DMat4 {
+    z_up_to_y_up().as_dmat4() * m.as_dmat4()
+}
+
+/// Translation in centimetres, XYZ Euler rotation in degrees and scale.
+fn pose(m: DMat4) -> Option<[Vec3; 3]> {
+    let (scale, rotation, translation) = m.to_scale_rotation_translation();
+    if !(scale.is_finite() && rotation.is_finite() && translation.is_finite()) {
+        return None;
+    }
+    let (z, y, x) = rotation.normalize().to_euler(glam::EulerRot::ZYX);
+    let vec3 = |v: glam::DVec3| Vec3 {
+        x: v.x,
+        y: v.y,
+        z: v.z,
+    };
+    Some([
+        vec3(translation * 100.),
+        vec3(glam::DVec3::new(x, y, z).map(f64::to_degrees)),
+        vec3(scale),
+    ])
+}
+
+fn place(fbx: &mut Scene, node: Node, m: DMat4) -> Result<(), String> {
+    let [translation, rotation, scale] = pose(m).ok_or("an object has a non-finite transform")?;
+    fbx.node_set_translation(node, translation);
+    fbx.node_set_rotation(node, rotation);
+    fbx.node_set_scaling(node, scale);
+    Ok(())
+}
+
+/// An FBX camera looks down its +X and a light down its -Y, where Blender's
+/// look down -Z.
+fn camera_axes() -> DMat4 {
+    DMat4::from_rotation_y(std::f64::consts::FRAC_PI_2)
+}
+
+fn light_axes() -> DMat4 {
+    DMat4::from_rotation_x(std::f64::consts::FRAC_PI_2)
+}
+
+const MM_TO_INCH: f64 = 1.0 / 25.4;
+/// The film a camera is written with, in millimetres.
+const FILM: (f64, f64) = (36., 24.);
+
+fn write_camera(fbx: &mut Scene, camera: &Camera) -> Result<Node, String> {
+    let node = fbx.create_node(&camera.name);
+    place(fbx, node, y_up(matrix(&camera.transform)) * camera_axes())?;
+    let id = fbx.create_camera(node, &camera.name).0;
+    fbx.set_real(id, "FilmWidth", FILM.0 * MM_TO_INCH)?;
+    fbx.set_real(id, "FilmHeight", FILM.1 * MM_TO_INCH)?;
+    fbx.set_real(id, "FilmAspectRatio", FILM.0 / FILM.1)?;
+    fbx.set_int(id, "AspectRatioMode", 2)?;
+    fbx.set_real(id, "AspectWidth", FILM.0)?;
+    fbx.set_real(id, "AspectHeight", FILM.1)?;
+    match camera.projection {
+        Projection::Perspective { yfov } => {
+            // The lens that sees `yfov` over the film's height.
+            let tangent = (f64::from(yfov) * 0.5).tan();
+            let across = 2. * (tangent * FILM.0 / FILM.1).atan();
+            fbx.set_int(id, "CameraProjectionType", 0)?;
+            fbx.set_int(id, "ApertureMode", 3)?;
+            fbx.set_real(id, "FocalLength", FILM.1 * 0.5 / tangent)?;
+            fbx.set_real(id, "FieldOfView", across.to_degrees())?;
+            fbx.set_real(id, "FieldOfViewX", across.to_degrees())?;
+            fbx.set_real(id, "FieldOfViewY", f64::from(yfov).to_degrees())?;
+        }
+        Projection::Orthographic { xmag, ymag } => {
+            fbx.set_int(id, "CameraProjectionType", 1)?;
+            fbx.set_real(id, "OrthoZoom", 2. * f64::from(xmag.max(ymag)))?;
+        }
+    }
+    fbx.set_real(id, "NearPlane", f64::from(camera.near) * 100.)?;
+    if let Some(far) = camera.far {
+        fbx.set_real(id, "FarPlane", f64::from(far) * 100.)?;
+    }
+    Ok(node)
+}
+
+/// Watts over 4π steradians, or over a square metre for a sun, at 683 lm/W.
+fn watts(light: &Light) -> f64 {
+    let sphere = if light.kind == LightKind::Sun {
+        1.
+    } else {
+        4. * std::f64::consts::PI
+    };
+    f64::from(light.intensity) * sphere / 683.
+}
+
+fn write_light(fbx: &mut Scene, light: &Light) -> Result<Node, String> {
+    let node = fbx.create_node(&light.name);
+    place(fbx, node, y_up(matrix(&light.transform)) * light_axes())?;
+    let handle = fbx.create_light(node, &light.name);
+    fbx.light_set_type(
+        handle,
+        match light.kind {
+            LightKind::Point => LightType::Point,
+            LightKind::Sun => LightType::Directional,
+            LightKind::Spot { .. } => LightType::Spot,
+            LightKind::Area => LightType::Area,
+        },
+    );
+    let [r, g, b] = light.color.map(f64::from);
+    fbx.light_set_color(handle, Vec3 { x: r, y: g, z: b });
+    // Blender's convention: a watt is 100 units of FBX intensity.
+    fbx.light_set_intensity(handle, watts(light) * 100.);
+    fbx.light_set_decay(handle, LightDecay::Quadratic);
+    if let LightKind::Spot { inner, outer } = light.kind {
+        fbx.light_set_outer_angle(handle, f64::from(outer * 2.).to_degrees());
+        fbx.light_set_inner_angle(handle, f64::from(inner * 2.).to_degrees());
+    }
+    Ok(node)
+}
+
+/// Key each moved node once a frame, one animation stack per animation.
+fn write_motions(
+    fbx: &mut Scene,
+    model: &Model,
+    nodes: &HashMap<Target, Node>,
+    fps: f64,
+) -> Result<(), String> {
+    let ticks = |frame: f64| (frame / fps * KTIME_SECOND as f64).round() as i64;
+    for (index, name) in model.animations.iter().enumerate() {
+        let motions: Vec<&Motion> = model
+            .motions
+            .iter()
+            .filter(|motion| motion.animation == index && nodes.contains_key(&motion.target))
+            .collect();
+        if motions.is_empty() {
+            continue;
+        }
+        let stack = fbx.create_anim_stack(name);
+        let layer = fbx.create_anim_layer(stack, "Layer");
+        let (mut begin, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
+        for motion in motions {
+            let node = nodes[&motion.target];
+            let first = f64::from(motion.first_frame);
+            begin = begin.min(first);
+            end = end.max(first + motion.transforms.len().saturating_sub(1) as f64);
+            // A mesh's vertices are already where its rest transform puts
+            // them: its node carries only the motion away from there.
+            let frame_matrix = |transform: &[f32; 12]| match motion.target {
+                Target::Mesh(mesh) => {
+                    let rest = y_up(model.meshes[mesh].matrix());
+                    y_up(matrix(transform)) * rest.inverse()
+                }
+                Target::Camera(_) => y_up(matrix(transform)) * camera_axes(),
+                Target::Light(_) => y_up(matrix(transform)) * light_axes(),
+            };
+            let mut poses = Vec::with_capacity(motion.transforms.len());
+            let mut previous: Option<Vec3> = None;
+            for transform in &motion.transforms {
+                let [translation, mut rotation, scale] = pose(frame_matrix(transform))
+                    .ok_or("an animated object has a non-finite transform")?;
+                // An angle stays within half a turn of the frame before it.
+                if let Some(before) = previous {
+                    let near =
+                        |angle: f64, before: f64| angle - ((angle - before) / 360.).round() * 360.;
+                    rotation = Vec3 {
+                        x: near(rotation.x, before.x),
+                        y: near(rotation.y, before.y),
+                        z: near(rotation.z, before.z),
+                    };
+                }
+                previous = Some(rotation);
+                poses.push([translation, rotation, scale]);
+            }
+            let props = [
+                fbx.node_animate_translation(node, layer)?,
+                fbx.node_animate_rotation(node, layer)?,
+                fbx.node_animate_scaling(node, layer)?,
+            ];
+            for (channel, prop) in props.into_iter().enumerate() {
+                for (offset, pose) in poses.iter().enumerate() {
+                    let time = ticks(first + offset as f64);
+                    fbx.anim_add_keyframe_vec3(prop, time, pose[channel], KEYFRAME_LINEAR);
+                }
+                fbx.anim_finish_keyframes(prop);
+            }
+        }
+        fbx.anim_stack_set_time_range(stack, ticks(begin), ticks(end));
+        if index == 0 {
+            fbx.set_active_anim_stack(stack);
+        }
+    }
+    Ok(())
+}
+/// Write every mesh, camera and light as one node each to `path`, with the
+/// model's motions; returns the file's bytes.
 pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
+    write_at(model, path, 24.)
+}
+
+/// [`write`], with the frame rate the model's motions are keyed at.
+pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
     let mut fbx = Scene::new(true)?;
     fbx.set_coordinate_axes(CoordinateAxes {
         right: CoordinateAxis::PositiveX,
@@ -99,7 +299,8 @@ pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
     // Faces without a material share one neutral material where others have one.
     let mut neutral = None;
     let to_centimetres = Mat4::from_scale(glam::Vec3::splat(100.0)) * z_up_to_y_up();
-    for source in &model.meshes {
+    let mut nodes: HashMap<Target, Node> = HashMap::new();
+    for (index, source) in model.meshes.iter().enumerate() {
         let mut mesh = source.clone();
         mesh.bake();
         mesh.apply(to_centimetres);
@@ -168,7 +369,18 @@ pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
             fbx.mesh_set_face_material(data, &per_face);
         }
         fbx.mesh_add_instance(data, node);
+        nodes.insert(Target::Mesh(index), node);
     }
+    for (index, camera) in model.cameras.iter().enumerate() {
+        nodes.insert(Target::Camera(index), write_camera(&mut fbx, camera)?);
+    }
+    for (index, light) in model.lights.iter().enumerate() {
+        nodes.insert(Target::Light(index), write_light(&mut fbx, light)?);
+    }
+    if !(fps.is_finite() && fps > 0.) {
+        return Err("the frame rate is not positive".into());
+    }
+    write_motions(&mut fbx, model, &nodes, fps)?;
     fbx.prepare(false);
     let errors = fbx.take_errors();
     if let Some(error) = fbx.fatal_error().or_else(|| errors.into_iter().next()) {
@@ -177,8 +389,165 @@ pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
     fbx.save_file(path, FBX_VERSION_7400, false, Some(BLENDER_COMPAT_CREATOR))
 }
 
+fn affine(m: &ufbx::Matrix) -> [f32; 12] {
+    [
+        m.m00, m.m01, m.m02, m.m03, m.m10, m.m11, m.m12, m.m13, m.m20, m.m21, m.m22, m.m23,
+    ]
+    .map(|v| v as f32)
+}
+
+/// The node's camera or light, with the transform Blender's axes give it.
+fn read_optics(node: &ufbx::Node, index: usize, model: &mut Model) -> Option<Target> {
+    let name: &str = node.element.name.as_ref();
+    let transform = affine(&node.node_to_world);
+    if let Some(camera) = node.camera.as_ref() {
+        let projection = if camera.projection_mode == ufbx::ProjectionMode::Orthographic {
+            Projection::Orthographic {
+                xmag: (camera.orthographic_size.x * 0.5) as f32,
+                ymag: (camera.orthographic_size.y * 0.5) as f32,
+            }
+        } else {
+            Projection::Perspective {
+                yfov: camera.field_of_view_deg.y.to_radians() as f32,
+            }
+        };
+        model.cameras.push(Camera {
+            name: if name.is_empty() {
+                format!("Camera_{index}")
+            } else {
+                name.to_owned()
+            },
+            transform,
+            projection,
+            near: camera.near_plane as f32,
+            far: Some(camera.far_plane as f32),
+        });
+        return Some(Target::Camera(model.cameras.len() - 1));
+    }
+    let light = node.light.as_ref()?;
+    let kind = match light.type_ {
+        ufbx::LightType::Directional => LightKind::Sun,
+        ufbx::LightType::Spot => {
+            let outer = (light.outer_angle * 0.5).to_radians() as f32;
+            LightKind::Spot {
+                inner: ((light.inner_angle * 0.5).to_radians() as f32).min(outer),
+                outer,
+            }
+        }
+        ufbx::LightType::Area => LightKind::Area,
+        _ => LightKind::Point,
+    };
+    let sphere = if kind == LightKind::Sun {
+        1.
+    } else {
+        4. * std::f64::consts::PI
+    };
+    model.lights.push(Light {
+        name: if name.is_empty() {
+            format!("Light_{index}")
+        } else {
+            name.to_owned()
+        },
+        transform,
+        kind,
+        color: [light.color.x, light.color.y, light.color.z].map(|v| v as f32),
+        // One unit of intensity is Blender's watt.
+        intensity: (light.intensity * 683. / sphere) as f32,
+        range: None,
+    });
+    Some(Target::Light(model.lights.len() - 1))
+}
+
+/// Bake each animation stack to the world transform of every object it moves,
+/// once a frame.
+fn read_motions(
+    scene: &ufbx::Scene,
+    placed: &[(usize, Target)],
+    fps: f64,
+    model: &mut Model,
+) -> Result<(), String> {
+    for stack in scene.anim_stacks.iter() {
+        let name: &str = stack.element.name.as_ref();
+        let (begin, end) = (stack.time_begin, stack.time_end);
+        if !(begin.is_finite() && end.is_finite() && end >= begin) {
+            continue;
+        }
+        let first = (begin * fps + 1e-3).floor() as i64;
+        let last = ((end * fps - 1e-3).ceil() as i64).max(first);
+        let first_frame = i32::try_from(first)
+            .map_err(|_| format!("animation '{name}' starts outside the frame range"))?;
+        i32::try_from(last)
+            .map_err(|_| format!("animation '{name}' ends outside the frame range"))?;
+        let mut series: Vec<Vec<[f32; 12]>> = vec![Vec::new(); placed.len()];
+        for frame in first..=last {
+            let pose = ufbx::evaluate_scene(
+                scene,
+                &stack.anim,
+                frame as f64 / fps,
+                ufbx::EvaluateOpts::default(),
+            )
+            .map_err(|e| {
+                format!(
+                    "cannot evaluate animation '{name}': {}",
+                    e.description.as_ref() as &str
+                )
+            })?;
+            for ((node, target), transforms) in placed.iter().zip(&mut series) {
+                let node = pose
+                    .nodes
+                    .get(*node)
+                    .ok_or("an animated FBX scene lost a node")?;
+                transforms.push(affine(match target {
+                    Target::Mesh(_) => &node.geometry_to_world,
+                    Target::Camera(_) | Target::Light(_) => &node.node_to_world,
+                }));
+            }
+        }
+        let index = model.animations.len();
+        let mut moved = false;
+        for ((_, target), transforms) in placed.iter().zip(series) {
+            if transforms.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(format!("animation '{name}' has a non-finite transform"));
+            }
+            let still = transforms.windows(2).all(|pair| {
+                pair[0]
+                    .iter()
+                    .zip(pair[1])
+                    .all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(1.))
+            });
+            if !still {
+                moved = true;
+                model.motions.push(Motion {
+                    animation: index,
+                    target: *target,
+                    first_frame,
+                    transforms,
+                });
+            }
+        }
+        if moved {
+            model.animations.push(if name.is_empty() {
+                format!("Animation_{index}")
+            } else {
+                name.to_owned()
+            });
+        }
+    }
+    Ok(())
+}
 /// Read every mesh instance of a binary or ASCII FBX file.
 pub fn read(bytes: &[u8]) -> Result<Model, String> {
+    read_at(bytes, 24.)
+}
+
+/// [`read`], with the frame rate the file's animation is baked at.
+pub fn read_at(bytes: &[u8], fps: f64) -> Result<Model, String> {
+    // Blender's camera and light look down -Z with +Y up.
+    let optic_axes = ufbx::CoordinateAxes {
+        right: ufbx::CoordinateAxis::PositiveX,
+        up: ufbx::CoordinateAxis::PositiveY,
+        front: ufbx::CoordinateAxis::PositiveZ,
+    };
     let options = ufbx::LoadOpts {
         target_axes: ufbx::CoordinateAxes::right_handed_z_up(),
         target_unit_meters: 1.0,
@@ -186,7 +555,8 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
         space_conversion: ufbx::SpaceConversion::ModifyGeometry,
         index_error_handling: ufbx::IndexErrorHandling::AbortLoading,
         use_blender_pbr_material: true,
-        ignore_animation: true,
+        target_camera_axes: optic_axes,
+        target_light_axes: optic_axes,
         ..Default::default()
     };
     let scene = ufbx::load_memory(bytes, options)
@@ -277,7 +647,11 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
             .iter()
             .position(|other| other.element.element_id == material.element.element_id)
     };
-    for node in scene.nodes.iter() {
+    let mut placed: Vec<(usize, Target)> = Vec::new();
+    for (node_index, node) in scene.nodes.iter().enumerate() {
+        if let Some(target) = read_optics(node, node_index, &mut model) {
+            placed.push((node_index, target));
+        }
         let Some(source) = node.mesh.as_ref() else {
             continue;
         };
@@ -330,13 +704,35 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
             }
         }
         if mesh.face_count() > 0 {
+            placed.push((node_index, Target::Mesh(model.meshes.len())));
             model.meshes.push(mesh);
         }
     }
     model.sanitize()?;
-    model.meshes.retain(|mesh| mesh.face_count() > 0);
-    if model.meshes.is_empty() {
-        return Err("the FBX file has no polygon meshes".into());
+    // A mesh left without faces is dropped; what named it follows.
+    let mut kept = Vec::with_capacity(model.meshes.len());
+    let mut next = 0;
+    for mesh in &model.meshes {
+        kept.push((mesh.face_count() > 0).then_some(next));
+        next += usize::from(mesh.face_count() > 0);
     }
+    model.meshes.retain(|mesh| mesh.face_count() > 0);
+    placed.retain_mut(|(_, target)| match target {
+        Target::Mesh(index) => match kept[*index] {
+            Some(now) => {
+                *index = now;
+                true
+            }
+            None => false,
+        },
+        _ => true,
+    });
+    if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty() {
+        return Err("the FBX file has no polygon mesh, camera or light".into());
+    }
+    if !(fps.is_finite() && fps > 0.) {
+        return Err("the frame rate to bake the animation at is not positive".into());
+    }
+    read_motions(&scene, &placed, fps, &mut model)?;
     Ok(model)
 }

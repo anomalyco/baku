@@ -1,5 +1,7 @@
 //! The document's objects as a [`Model`], and a [`Model`] as new objects.
-use super::model::{LightKind, Material, Mesh, Model, Projection, Target, Texture, matrix};
+use super::model::{
+    Camera, Light, LightKind, Material, Mesh, Model, Motion, Projection, Target, Texture, matrix,
+};
 use ba_core::dom::{
     Handle, Kind, NativeEngine, Result as DomResult, ShimError, StorageField, eval::EvaluatedMesh,
     mesh::MeshGeometry,
@@ -500,6 +502,187 @@ pub fn collect(
     Ok((model, names))
 }
 
+/// The selection's cameras and lights, where the evaluated frame puts them.
+pub fn collect_optics(
+    engine: &NativeEngine,
+    selection: &Selection,
+    model: &mut Model,
+    names: &mut Vec<String>,
+) -> Result<(), CommandError> {
+    let wanted = wanted(engine, selection)?;
+    let world = super::animation::transforms(engine)?;
+    let scene = engine.active_scene()?;
+    let number = |handle: Handle, key: &str, fallback: f64| {
+        let stored = engine.get_json(handle, key).ok();
+        stored.and_then(|v| v.as_f64()).unwrap_or(fallback)
+    };
+    let word = |handle: Handle, key: &str| {
+        let stored = engine.get_json(handle, key).ok();
+        stored
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    // The frame's width over its height, in square pixels.
+    let aspect = (number(scene, "render.resolution_x", 1920.)
+        * number(scene, "render.pixel_aspect_x", 1.))
+        / (number(scene, "render.resolution_y", 1080.)
+            * number(scene, "render.pixel_aspect_y", 1.));
+    let aspect = if aspect.is_finite() && aspect > 0. {
+        aspect
+    } else {
+        1.
+    };
+    for object in engine.items(Kind::Object) {
+        let name = engine.value(object)?.id_name().to_owned();
+        if wanted.as_ref().is_some_and(|w| !w.contains(&name)) {
+            continue;
+        }
+        let (Some(&transform), Ok(Some(data))) = (world.get(&name), engine.ptr(object, "data"))
+        else {
+            continue;
+        };
+        match engine.value(data)?.ty() {
+            "Camera" => {
+                let wide = match word(data, "sensor_fit").as_str() {
+                    "VERTICAL" => false,
+                    "HORIZONTAL" => true,
+                    _ => aspect >= 1.,
+                };
+                let projection = if word(data, "type") == "ORTHO" {
+                    let half = number(data, "ortho_scale", 6.) / 2.;
+                    let (xmag, ymag) = if wide {
+                        (half, half / aspect)
+                    } else {
+                        (half * aspect, half)
+                    };
+                    Projection::Orthographic {
+                        xmag: xmag as f32,
+                        ymag: ymag as f32,
+                    }
+                } else {
+                    let lens = number(data, "lens", 50.);
+                    // A fit other than vertical measures the sensor's width
+                    // against the fitted side of the frame.
+                    let tangent = if word(data, "sensor_fit") == "VERTICAL" {
+                        number(data, "sensor_height", 24.) / (2. * lens)
+                    } else {
+                        let across = number(data, "sensor_width", 36.) / (2. * lens);
+                        if wide { across / aspect } else { across }
+                    };
+                    Projection::Perspective {
+                        yfov: (2. * tangent.atan()) as f32,
+                    }
+                };
+                model.cameras.push(Camera {
+                    name: name.clone(),
+                    transform,
+                    projection,
+                    near: number(data, "clip_start", 0.1) as f32,
+                    far: Some(number(data, "clip_end", 100.) as f32),
+                });
+            }
+            "Lamp" | "Light" => {
+                let kind = match word(data, "type").as_str() {
+                    "SUN" => LightKind::Sun,
+                    "SPOT" => {
+                        let outer = number(data, "spot_size", std::f64::consts::FRAC_PI_4) / 2.;
+                        LightKind::Spot {
+                            inner: (outer * (1. - number(data, "spot_blend", 0.15))) as f32,
+                            outer: outer as f32,
+                        }
+                    }
+                    "AREA" => LightKind::Area,
+                    _ => LightKind::Point,
+                };
+                let sphere = if kind == LightKind::Sun {
+                    1.
+                } else {
+                    4. * std::f64::consts::PI
+                };
+                let color: Option<[f32; 3]> = engine
+                    .get_json(data, "color")
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v).ok());
+                model.lights.push(Light {
+                    name: name.clone(),
+                    transform,
+                    kind,
+                    color: color.unwrap_or([1.; 3]),
+                    intensity: (number(data, "energy", 10.) * 683. / sphere) as f32,
+                    range: None,
+                });
+            }
+            _ => continue,
+        }
+        names.push(name);
+    }
+    Ok(())
+}
+
+/// The motion of the model's objects over a frame range, as one animation.
+/// `mesh_names` names the object of each mesh. Returns whether anything moves.
+pub fn collect_motions(
+    engine: &mut NativeEngine,
+    model: &mut Model,
+    mesh_names: &[String],
+    span: (i64, i64),
+) -> Result<bool, CommandError> {
+    let samples = super::animation::sample(engine, span)?;
+    let first_frame = i32::try_from(span.0).map_err(|_| {
+        CommandError::new(
+            ErrorCode::ValidationError,
+            "frame_start is outside the frame range",
+        )
+    })?;
+    let targets = (mesh_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (Target::Mesh(i), name)))
+    .chain(
+        model
+            .cameras
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (Target::Camera(i), &c.name)),
+    )
+    .chain(
+        model
+            .lights
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (Target::Light(i), &l.name)),
+    );
+    let mut motions = Vec::new();
+    for (target, name) in targets {
+        let Some(transforms) = samples
+            .iter()
+            .map(|sample| sample.get(name).copied())
+            .collect::<Option<Vec<[f32; 12]>>>()
+        else {
+            continue;
+        };
+        let still = transforms.windows(2).all(|pair| {
+            pair[0]
+                .iter()
+                .zip(pair[1])
+                .all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(1.))
+        });
+        if !still {
+            motions.push(Motion {
+                animation: 0,
+                target,
+                first_frame,
+                transforms,
+            });
+        }
+    }
+    let moving = !motions.is_empty();
+    if moving {
+        model.animations = vec!["Animation".to_owned()];
+        model.motions = motions;
+    }
+    Ok(moving)
+}
 pub struct BuildOptions {
     pub merge_vertices: bool,
     /// Keep one slot per distinct material.
@@ -970,6 +1153,7 @@ pub fn build(
             let (kind, sphere) = match light.kind {
                 LightKind::Sun => ("SUN", 1.),
                 LightKind::Point => ("POINT", 4. * std::f64::consts::PI),
+                LightKind::Area => ("AREA", 4. * std::f64::consts::PI),
                 LightKind::Spot { .. } => ("SPOT", 4. * std::f64::consts::PI),
             };
             engine.set_json(data, "type", json!(kind))?;

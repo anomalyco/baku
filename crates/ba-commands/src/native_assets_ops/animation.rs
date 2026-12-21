@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 type Affine = [f32; 12];
 
 /// Each named entity's world transform in the evaluated frame.
-fn transforms(engine: &NativeEngine) -> Result<HashMap<String, Affine>, CommandError> {
+pub(super) fn transforms(engine: &NativeEngine) -> Result<HashMap<String, Affine>, CommandError> {
     let snapshot = engine.snapshot();
     let scene = ba_core::scene::rebuild(&snapshot)
         .map_err(|e| failed(format!("glTF export failed: {e:#}")))?;
@@ -112,6 +112,28 @@ impl Writer<'_> {
     }
 }
 
+/// Every named entity's world transform at each frame of `first..=last`. The
+/// engine is left at the frame it was on.
+pub(super) fn sample(
+    engine: &mut NativeEngine,
+    (first, last): (i64, i64),
+) -> Result<Vec<HashMap<String, Affine>>, CommandError> {
+    let dom = |e: ba_core::dom::ShimError| failed(format!("export failed: {}", e.message));
+    let frame = |f: i64| {
+        i32::try_from(f).map_err(|_| failed(format!("frame {f} is outside the frame range")))
+    };
+    let checkpoint = engine.checkpoint();
+    let mut samples = Vec::new();
+    let sampled: Result<(), CommandError> = (first..=last).try_for_each(|f| {
+        engine.frame_set(frame(f)?).map_err(dom)?;
+        samples.push(transforms(engine)?);
+        Ok(())
+    });
+    engine.restore(&checkpoint).map_err(dom)?;
+    sampled?;
+    Ok(samples)
+}
+
 /// Sample frames `first..=last` and add the motion found to the document as
 /// one animation. Returns what could not be animated; `Ok(None)` when nothing
 /// moves. The engine is left at the frame it was on.
@@ -122,9 +144,6 @@ pub fn write(
     (first, last): (i64, i64),
 ) -> Result<Option<Vec<String>>, CommandError> {
     let dom = |e: ba_core::dom::ShimError| failed(format!("glTF export failed: {}", e.message));
-    let frame = |f: i64| {
-        i32::try_from(f).map_err(|_| failed(format!("frame {f} is outside the frame range")))
-    };
     let scene = engine.active_scene().map_err(dom)?;
     let number = |key: &str, fallback: f64| {
         let stored = engine.get_json(scene, key).ok();
@@ -132,15 +151,7 @@ pub fn write(
     };
     let fps = number("render.fps", 24.) / number("render.fps_base", 1.);
     let rest = transforms(engine)?;
-    let checkpoint = engine.checkpoint();
-    let mut samples: Vec<HashMap<String, Affine>> = Vec::new();
-    let sampled: Result<(), CommandError> = (first..=last).try_for_each(|f| {
-        engine.frame_set(frame(f)?).map_err(dom)?;
-        samples.push(transforms(engine)?);
-        Ok(())
-    });
-    engine.restore(&checkpoint).map_err(dom)?;
-    sampled?;
+    let samples = sample(engine, (first, last))?;
 
     let mut warnings = Vec::new();
     let mut seen = BTreeMap::new();

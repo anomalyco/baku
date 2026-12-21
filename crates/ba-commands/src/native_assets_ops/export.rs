@@ -509,13 +509,13 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             "Export to .glb, .gltf, .fbx, .obj or .stl instead.",
         ));
     }
-    if animate && !is_gltf {
+    if animate && !is_gltf && format != Format::Fbx {
         return Err(unsupported(
             format!(
                 "The native {} writer exports the current frame only",
                 format.name()
             ),
-            "Omit export_animations and frame_start/frame_end to export the current frame, or export to .glb or .gltf.",
+            "Omit export_animations and frame_start/frame_end to export the current frame, or export to .glb, .gltf or .fbx.",
         ));
     }
     if animate && span.0 > span.1 {
@@ -666,8 +666,12 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         bytes = file_bytes;
         result.insert("gltf".into(), receipt);
     } else {
-        let (model, written) = scene::collect(ctx.engine, &selection)?;
-        if model.meshes.is_empty() {
+        let (mut model, mut written) = scene::collect(ctx.engine, &selection)?;
+        let mesh_names = written.clone();
+        if format == Format::Fbx {
+            scene::collect_optics(ctx.engine, &selection, &mut model, &mut written)?;
+        }
+        if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty() {
             return Err(invalid(
                 "Nothing to export: the selection has no mesh geometry",
                 "Name mesh objects in 'objects', or omit it to export the whole scene.",
@@ -698,8 +702,22 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                 outputs.push(Output::bytes(path.clone(), data));
             }
             _ => {
+                if animate && !scene::collect_motions(ctx.engine, &mut model, &mesh_names, span)? {
+                    warnings.push(format!(
+                        "no object moves between frames {} and {}: no animation was written",
+                        span.0, span.1
+                    ));
+                }
+                let fps = {
+                    let scene = ctx.engine.active_scene()?;
+                    let number = |key: &str, fallback: f64| {
+                        let stored = ctx.engine.get_json(scene, key).ok();
+                        stored.and_then(|v| v.as_f64()).unwrap_or(fallback)
+                    };
+                    number("render.fps", 24.) / number("render.fps_base", 1.)
+                };
                 let staged = stage_beside(&path)?;
-                bytes = fbx::write(&model, &staged)
+                bytes = fbx::write_at(&model, &staged, fps)
                     .map_err(|e| failed(format!("FBX export failed: {e}")))?;
                 outputs.push(Output {
                     path: path.clone(),

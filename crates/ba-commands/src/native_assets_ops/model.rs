@@ -335,9 +335,11 @@ pub enum LightKind {
         inner: f32,
         outer: f32,
     },
+    /// A lit surface; only FBX carries one.
+    Area,
 }
 
-/// A punctual light shining down its local -Z.
+/// A light shining down its local -Z.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Light {
     pub name: String,
@@ -351,7 +353,7 @@ pub struct Light {
 }
 
 /// The object a motion moves, by its index in the model.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Mesh(usize),
     Camera(usize),

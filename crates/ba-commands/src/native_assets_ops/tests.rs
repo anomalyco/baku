@@ -133,12 +133,11 @@ fn every_format_round_trips_the_cube() {
         let mut engine = factory();
         let exported = run(&mut engine, "asset.export", json!({"path": text(&path)})).unwrap();
         assert_eq!(exported["format"], extension);
-        // A glTF scene carries its camera and light; the mesh formats do not.
-        let all = json!(["Light", "Cube", "Camera"]);
-        let written = if exported.get("gltf").is_some() {
-            all
-        } else {
-            json!(["Cube"])
+        // glTF and FBX carry the scene's camera and light; OBJ and STL do not.
+        let written = match extension {
+            "glb" | "gltf" => json!(["Light", "Cube", "Camera"]),
+            "fbx" => json!(["Cube", "Camera", "Light"]),
+            _ => json!(["Cube"]),
         };
         assert_eq!(exported["objects"], written, "{extension}");
         assert_eq!(exported["bytes"], std::fs::metadata(&path).unwrap().len());
@@ -158,8 +157,8 @@ fn every_format_round_trips_the_cube() {
         }
         let mut target = NativeEngine::new().unwrap();
         let imported = run(&mut target, "asset.import", json!({"path": text(&path)})).unwrap();
-        // glTF carries the scene's camera and light as well.
-        let optics = matches!(extension, "glb" | "gltf");
+        // glTF and FBX carry the scene's camera and light as well.
+        let optics = matches!(extension, "glb" | "gltf" | "fbx");
         let expected = if optics {
             json!(["Cube", "Camera", "Light"])
         } else {
@@ -203,7 +202,7 @@ fn unsupported_requests_fail_closed_and_write_nothing() {
         ("a.usdc", json!({})),
         ("a.usdz", json!({})),
         ("a.abc", json!({})),
-        ("a.fbx", json!({"frame_start": 1, "frame_end": 4})),
+        ("a.obj", json!({"frame_start": 1, "frame_end": 4})),
     ] {
         let path = dir.path().join(file);
         let mut params = extra;
@@ -2709,4 +2708,135 @@ fn gltf_imports_every_animation_as_its_own_action() {
     let slot = engine.bound_action(hero_object).unwrap().unwrap().1;
     engine.bind_action(object, Some((slide, slot))).unwrap();
     assert_eq!(playing(&engine, "Plan").as_deref(), Some("Slide_Plan"));
+}
+
+#[test]
+fn fbx_round_trips_cameras_lights_and_object_motion() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = factory();
+    let cube = engine.find(Kind::Object, "Cube").unwrap();
+    let camera = engine.find(Kind::Object, "Camera").unwrap();
+    let light = engine.find(Kind::Light, "Light").unwrap();
+    engine.set_json(light, "type", json!("SPOT")).unwrap();
+    engine.set_json(light, "spot_size", json!(1.0)).unwrap();
+    engine.set_json(light, "spot_blend", json!(0.25)).unwrap();
+    engine
+        .set_json(light, "color", json!([1.0, 0.5, 0.25]))
+        .unwrap();
+    engine
+        .set_vec(camera, "rotation_euler", &[1.1, 0.2, 0.7])
+        .unwrap();
+    for (frame, x) in [(1.0, 0.0), (5.0, 4.0)] {
+        engine.set_vec(cube, "location", &[x, 0., 0.]).unwrap();
+        engine
+            .keyframe_insert(cube, "location", -1, Some(frame))
+            .unwrap();
+        engine.set_vec(camera, "location", &[x, -6., 3.]).unwrap();
+        engine
+            .keyframe_insert(camera, "location", -1, Some(frame))
+            .unwrap();
+    }
+    engine.frame_set(1).unwrap();
+    let selection = scene::Selection {
+        objects: Vec::new(),
+        selected_only: false,
+        apply_modifiers: true,
+    };
+    let mut expected = Model::default();
+    scene::collect_optics(&engine, &selection, &mut expected, &mut Vec::new()).unwrap();
+    let path = dir.path().join("stage.fbx");
+    let exported = run(
+        &mut engine,
+        "asset.export",
+        json!({"path": text(&path), "frame_start": 1, "frame_end": 5}),
+    )
+    .unwrap();
+    assert_eq!(exported["objects"], json!(["Cube", "Camera", "Light"]));
+    assert!(exported.get("warnings").is_none(), "{exported}");
+
+    let read = fbx::read(&std::fs::read(&path).unwrap()).unwrap();
+    let near = |a: &[f32], b: &[f32], slack: f32| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= slack)
+    };
+    let (camera_in, camera_out) = (&expected.cameras[0], &read.cameras[0]);
+    assert_eq!(camera_out.name, "Camera");
+    assert!(
+        near(&camera_out.transform, &camera_in.transform, 1e-3),
+        "{:?} vs {:?}",
+        camera_out.transform,
+        camera_in.transform
+    );
+    let fov = |camera: &model::Camera| match camera.projection {
+        model::Projection::Perspective { yfov } => yfov,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        (fov(camera_out) - fov(camera_in)).abs() < 1e-4,
+        "{camera_out:?}"
+    );
+    assert!(
+        near(&[camera_out.near], &[camera_in.near], 1e-4),
+        "{camera_out:?}"
+    );
+    assert!(near(
+        &[camera_out.far.unwrap()],
+        &[camera_in.far.unwrap()],
+        1e-2
+    ));
+    let (light_in, light_out) = (&expected.lights[0], &read.lights[0]);
+    assert!(
+        near(&light_out.transform, &light_in.transform, 1e-3),
+        "{:?} vs {:?}",
+        light_out.transform,
+        light_in.transform
+    );
+    assert!(near(&light_out.color, &light_in.color, 1e-5));
+    assert!(
+        (light_out.intensity / light_in.intensity - 1.).abs() < 1e-4,
+        "{light_out:?}"
+    );
+    let (model::LightKind::Spot { inner, outer }, model::LightKind::Spot { inner: a, outer: b }) =
+        (light_out.kind, light_in.kind)
+    else {
+        panic!("{light_out:?}");
+    };
+    assert!(near(&[inner, outer], &[a, b], 1e-4) && (outer - 0.5).abs() < 1e-4);
+
+    // The cube and the camera move four along X over frames 1 to 5; the light is still.
+    assert_eq!(read.animations, ["Animation"]);
+    assert_eq!(read.motions.len(), 2);
+    for motion in &read.motions {
+        assert_eq!(
+            (motion.first_frame, motion.transforms.len()),
+            (1, 5),
+            "{:?}",
+            motion.target
+        );
+        let travel: Vec<f32> = [3, 7, 11]
+            .map(|i| motion.transforms[4][i] - motion.transforms[0][i])
+            .to_vec();
+        assert!(
+            near(&travel, &[4., 0., 0.], 1e-3),
+            "{:?}: {travel:?}",
+            motion.target
+        );
+        assert!(matches!(
+            motion.target,
+            model::Target::Mesh(0) | model::Target::Camera(0)
+        ));
+    }
+    // Imported, the motion is an action on each object that moves.
+    let mut target = NativeEngine::new().unwrap();
+    let imported = run(&mut target, "asset.import", json!({"path": text(&path)})).unwrap();
+    let mut actions: Vec<String> =
+        serde_json::from_value(imported["datablocks"]["actions"].clone()).unwrap();
+    actions.sort();
+    assert_eq!(actions, ["Animation_Camera", "Animation_Cube"]);
+    assert_eq!(imported["datablocks"]["cameras"], json!(["Camera"]));
+    assert_eq!(imported["datablocks"]["lights"], json!(["Light"]));
+    let spot = target.find(Kind::Light, "Light").unwrap();
+    assert_eq!(target.get_json(spot, "type").unwrap(), "SPOT");
+    let energy =
+        |engine: &NativeEngine, light| engine.get_json(light, "energy").unwrap().as_f64().unwrap();
+    assert!((energy(&target, spot) / energy(&engine, light) - 1.).abs() < 1e-4);
 }

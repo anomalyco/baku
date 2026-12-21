@@ -103,7 +103,7 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         "glb" | "gltf" => gltf::read_at(&bytes, &load, fps),
         "obj" => obj::read(&bytes, &stem, &|relative| load(relative).ok()),
         "stl" => stl::read(&bytes, &stem),
-        _ => fbx::read(&bytes),
+        _ => fbx::read_at(&bytes, f64::from(fps)),
     }
     .map_err(|e| {
         failed(format!("Cannot import '{}': {e}", path.display()))
