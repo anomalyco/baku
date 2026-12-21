@@ -55,6 +55,9 @@ pub struct LiveConfig {
     pub samples: Vec<u32>,
     /// Cycles device passed as `--device`; defaults to `CPU`.
     pub device: String,
+    /// Enable final-frame OpenImageDenoise (`--oidn`). Defaults to `false`
+    /// to preserve raw parity for one-shot validation renders.
+    pub denoise: bool,
 }
 
 impl LiveConfig {
@@ -66,6 +69,7 @@ impl LiveConfig {
             height,
             samples,
             device: "CPU".to_owned(),
+            denoise: false,
         }
     }
 
@@ -73,6 +77,13 @@ impl LiveConfig {
     #[must_use]
     pub fn with_device(mut self, device: impl Into<String>) -> Self {
         self.device = device.into();
+        self
+    }
+
+    /// Enable or disable final-frame OpenImageDenoise (`--oidn`).
+    #[must_use]
+    pub fn with_denoise(mut self, denoise: bool) -> Self {
+        self.denoise = denoise;
         self
     }
 }
@@ -95,6 +106,7 @@ struct Config {
     height: u32,
     samples: Vec<u32>,
     device: String,
+    denoise: bool,
 }
 
 fn executable_name() -> &'static str {
@@ -214,6 +226,7 @@ fn prepare_config(mut config: LiveConfig) -> Result<Config> {
         height: config.height,
         samples: config.samples,
         device: config.device,
+        denoise: config.denoise,
     })
 }
 
@@ -395,7 +408,11 @@ impl WorkerProc {
             .arg("--serve")
             .arg("stdio")
             .arg("--device")
-            .arg(&config.device)
+            .arg(&config.device);
+        if config.denoise {
+            command.arg("--oidn");
+        }
+        command
             .env("TMPDIR", scratch.path())
             .env("TEMP", scratch.path())
             .env("TMP", scratch.path())

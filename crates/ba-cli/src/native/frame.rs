@@ -87,6 +87,7 @@ impl Renderer {
                 "preset" => !sequence && v == "scene",
                 "background" | "bloom" | "strict_warnings" => v == false,
                 "film_transparent" => !sequence && v == false,
+                "denoise" => v.is_boolean(),
                 _ => false,
             };
             if !supported {
@@ -118,7 +119,10 @@ impl Renderer {
             Some("GPU") => "OPTIX",
             _ => "CPU",
         };
-        let config = LiveConfig::new(binary.to_owned(), w, h, vec![samples]).with_device(device);
+        let denoise = p["denoise"].as_bool().unwrap_or(false);
+        let config = LiveConfig::new(binary.to_owned(), w, h, vec![samples])
+            .with_device(device)
+            .with_denoise(denoise);
         let first = i32::try_from(number(if sequence { "frame_start" } else { "frame" }, 1))?;
         let last = i32::try_from(number(
             "frame_end",

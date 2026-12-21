@@ -38,8 +38,8 @@ fn ground(g: &mut Geometry, z: f32) {
 
 fn append(out: &mut Geometry, g: &Geometry, matrix: Mat4) -> Result<()> {
     check_size(
-        out.positions.len() + g.positions.len(),
-        out.indices.len() + g.indices.len(),
+        out.positions.len().checked_add(g.positions.len()).context("vertex count overflow")?,
+        out.indices.len().checked_add(g.indices.len()).context("triangle count overflow")?,
     )?;
     let base = out.positions.len() as u32;
     out.positions.extend(
@@ -69,8 +69,8 @@ fn is_closed(g: &Geometry) -> Result<bool> {
 }
 
 fn copies(g: &Geometry, n: usize, f: impl Fn(usize) -> Result<Mat4>) -> Result<Geometry> {
-    let verts = g.positions.len().saturating_mul(n);
-    let tris = g.indices.len().saturating_mul(n);
+    let verts = g.positions.len().checked_mul(n).context("vertex count overflow")?;
+    let tris = g.indices.len().checked_mul(n).context("triangle count overflow")?;
     check_size(verts, tris)?;
     let mut out = Geometry {
         positions: Vec::with_capacity(verts),
@@ -90,11 +90,15 @@ fn copies(g: &Geometry, n: usize, f: impl Fn(usize) -> Result<Mat4>) -> Result<G
         if let &[i] = group {
             append(&mut out, g, transforms[i])?;
         } else {
-            let solid = super::require_solid(
-                boolean::union_copies(g, &transforms, group)?,
-                "avoid coincident edges or tiny overlaps between copies",
-            )?;
-            append(&mut out, &solid, Mat4::IDENTITY)?;
+            let merged = boolean::union_copies(g, &transforms, group)
+                .and_then(|s| super::require_solid(s, "coplanar overlap"));
+            if let Ok(solid) = merged {
+                append(&mut out, &solid, Mat4::IDENTITY)?;
+            } else {
+                for &idx in group {
+                    append(&mut out, g, transforms[idx])?;
+                }
+            }
         }
     }
     Ok(out)
@@ -130,7 +134,7 @@ pub(super) fn apply(
     o: &Value,
 ) -> Result<Geometry> {
     if matches!(kind, "array" | "radial") {
-        let n = count(&a[0], 0, 1, 1_000_000, "copies")?;
+        let n = count(&a[0], 0, 1, usize::MAX, "copies")?;
         ensure!(n > 0, "use a positive copy count");
         if kind == "array" {
             let step = point(&a[1], "step")?;

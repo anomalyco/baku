@@ -17,6 +17,8 @@ mod fluid_cmd;
 mod gpu_cmd;
 mod image;
 mod native;
+mod run_cmd;
+mod shape_guide;
 mod observe;
 mod output;
 mod registry_cmds;
@@ -155,6 +157,7 @@ fn dispatch(argv: &[String]) -> i32 {
             cloud::sequence(&globals, &args)
         }
         Invocation::Mcp(args) => run_mcp(&globals, args),
+        Invocation::RunScript(args) => run_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "gpu" => gpu_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "image" => image::run(&globals, &args),

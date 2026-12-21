@@ -1376,3 +1376,13 @@ Run `cargo test --locked --release -p ba-core --lib pbt_parity_track9a`. Each pr
 | P-PC-48 | Smooth fans stop at flat faces and sharp edges, a lone corner takes its face normal unchanged, and fan normals match an angle-weighted reference, with or without a stored edge domain. Moving loop normals of a deforming flat cube equal each sample's polygon normal, indexed by the center sample's triangles even when a quad flips its diagonal. |
 | P-PC-49 | Catmull-Clark limit tangents on the refined cage. On an affine image of a regular grid they point along the grid axes and opposite neighbors cancel. They ignore translation, scale linearly, are absent on an open boundary, and sum to zero around a valence-three corner. On uneven fans of valence 3, 5 and 8 each tangent and the normal lie within 1e-4 degrees of the ring subdivided to convergence. |
 | P-PC-50 | Sine, Cosine and Absolute field nodes match `f32` math. Smoothstep and Smootherstep Map Range match Blender's clamped polynomials, stay inside the target range, are monotone in the input, and return the lower bound for an empty source range. |
+### Unified `ba.shape` extended interface
+
+Run `cargo test --locked --release -p ba-native-script --test pbt_shape_interface`. Each property checks randomized geometry and placement chains on the pure-Rust kernel without a Blender runtime.
+
+| ID | Property |
+|---|---|
+| P-SH-6 | 1,024 seeded trials across `box`, `rbox` (scalar and independent `{ xy, top, bottom }`), `cyl`, `cone`, `capsule`, `dome`, `wedge`, `torus`, and `cushion`. Require watertight manifolds with strictly positive signed volume. |
+| P-SH-7 | 1,024 seeded relational `.z0()` and `.on(base, { gap })` placements. Require resulting `bbox.min[2]` to match `base.bbox.max[2] + gap` within 1 mm tolerance. |
+| P-SH-8 | 256 seeded `.cleave()`, `.recess()`, and `.mirror()` operations. Require watertight outputs, strictly reduced volume after recess cuts, and doubled volume for disjoint mirrored pairs. |
+| P-SH-9 | 256 seeded pairs of identical CW and CCW closed `revolve()` ring profiles. Require both outputs to be watertight, positively oriented, and match in signed volume. |

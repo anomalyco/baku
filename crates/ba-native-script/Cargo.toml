@@ -37,3 +37,8 @@ required-features = ["native-bpy-mbt"]
 name = "pbt_shape_dsl"
 path = "../../tear/tests/pbt_shape_dsl.rs"
 required-features = ["native-bpy-mbt"]
+
+[[test]]
+name = "pbt_shape_interface"
+path = "../../tear/tests/pbt_shape_interface.rs"
+required-features = ["native-bpy-mbt"]

@@ -7,12 +7,7 @@ use serde_json::{Value, json};
 
 const DEFAULT_RADIUS: f32 = 0.08;
 const DEFAULT_SEGS: usize = 24;
-const MAX_PATH: usize = 16_384;
-const MAX_RINGS: usize = 2_048;
-const MAX_RING_POINTS: usize = 4_096;
-const MAX_SPLINE_POINTS: usize = 4_096;
-const MAX_SPLINE_OUTPUT: usize = 262_144;
-const MAX_DEGREES: f32 = 1.0e6;
+
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -154,10 +149,7 @@ fn to_vec3(v: DVec3) -> Vec3 {
 fn build_frames(path: &[Vec3], closed: bool, twist_deg: f32, label: &str) -> Result<Vec<Frame>> {
     let n = path.len();
     ensure!(n >= 2, "{label}: use at least two distinct points");
-    ensure!(
-        twist_deg.is_finite() && twist_deg.abs() <= MAX_DEGREES,
-        "twistDeg: use an angle within ±1e6 degrees"
-    );
+    ensure!(twist_deg.is_finite(), "twistDeg: use a finite angle");
     let mut tangents = Vec::with_capacity(n);
     for i in 0..n {
         let p = path[i].as_dvec3();
@@ -343,10 +335,10 @@ fn build_tube(
 }
 
 fn tube(a: &[Value], o: &Value) -> Result<Geometry> {
-    let raw = parse_points3(arg(a, 0, "path")?, "path", 2, MAX_PATH)?;
+    let raw = parse_points3(arg(a, 0, "path")?, "path", 2, usize::MAX)?;
     let closed = opt_flag(o, "closed", false)?;
     let caps = opt_flag(o, "caps", true)?;
-    let segs = opt_count(o, "segs", DEFAULT_SEGS, 3, 4096)?;
+    let segs = opt_count(o, "segs", DEFAULT_SEGS, 3, usize::MAX)?;
     let raw_len = raw.len();
     let radii = match a.get(1) {
         None => vec![DEFAULT_RADIUS; raw_len],
@@ -382,10 +374,7 @@ fn arc_tube(a: &[Value], o: &Value) -> Result<Geometry> {
         Some(v) if v.is_null() => DEFAULT_RADIUS,
         Some(v) => positive(v, "r")?,
     };
-    ensure!(
-        start.abs() <= MAX_DEGREES && end.abs() <= MAX_DEGREES,
-        "startDeg/endDeg: use angles within ±1e6 degrees"
-    );
+    ensure!(start.is_finite() && end.is_finite(), "startDeg/endDeg: use finite angles");
     let sweep = end - start;
     ensure!(
         sweep.abs() > 1e-5,
@@ -397,11 +386,11 @@ fn arc_tube(a: &[Value], o: &Value) -> Result<Geometry> {
     );
     let full = (sweep.abs() - 360.).abs() <= 1e-4;
     let sweep = if full { 360_f32.copysign(sweep) } else { sweep };
-    let segs = opt_count(o, "segs", 72, 3, 4096)?;
+    let segs = opt_count(o, "segs", 72, 3, usize::MAX)?;
     let steps = if full {
         segs
     } else {
-        ((sweep.abs() / 360.) * segs as f32).ceil().clamp(2., 4096.) as usize
+        ((f64::from(sweep.abs()) / 360.) * segs as f64).ceil().max(2.) as usize
     };
     let rings = if full { steps } else { steps + 1 };
     let mut points = Vec::with_capacity(rings);
@@ -417,7 +406,7 @@ fn arc_tube(a: &[Value], o: &Value) -> Result<Geometry> {
     build_tube(
         &points,
         &radii,
-        opt_count(o, "rings", DEFAULT_SEGS, 3, 1024)?,
+        opt_count(o, "rings", DEFAULT_SEGS, 3, usize::MAX)?,
         full,
         true,
         "arcTube",
@@ -453,15 +442,12 @@ fn sweep(a: &[Value], o: &Value) -> Result<Geometry> {
         profile.reverse();
     }
     let tris = super::extrude::triangulate(&profile)?;
-    let raw_path = parse_points3(arg(a, 1, "path")?, "path", 2, MAX_PATH)?;
+    let raw_path = parse_points3(arg(a, 1, "path")?, "path", 2, usize::MAX)?;
     let closed = opt_flag(o, "closed", false)?;
     let scales = sweep_scales(o.get("scale"), raw_path.len())?;
     let (path, scales) = clean_path(raw_path, scales, closed)?;
     let twist_deg = opt_num(o, "twistDeg", 0.)?;
-    ensure!(
-        twist_deg.abs() <= MAX_DEGREES,
-        "twistDeg: use an angle within ±1e6 degrees"
-    );
+    ensure!(twist_deg.is_finite(), "twistDeg: use a finite angle");
     if closed {
         let turns = twist_deg / 360.;
         ensure!(
@@ -505,10 +491,7 @@ fn parse_rings(v: &Value) -> Result<Vec<Vec<Vec3>>> {
     let items = v
         .as_array()
         .ok_or_else(|| anyhow!("rings: use an array of [x,y,z] rings"))?;
-    ensure!(
-        (2..=MAX_RINGS).contains(&items.len()),
-        "rings: provide 2..={MAX_RINGS} [x,y,z] rings"
-    );
+    ensure!(items.len() >= 2, "rings: provide at least 2 [x,y,z] rings");
     let mut rings: Vec<Vec<Vec3>> = Vec::with_capacity(items.len());
     let mut ring_points = 0;
     let mut total = 0usize;
@@ -517,10 +500,7 @@ fn parse_rings(v: &Value) -> Result<Vec<Vec<Vec3>>> {
         let raw_items = item
             .as_array()
             .ok_or_else(|| anyhow!("{label}: use an array of [x,y,z] points"))?;
-        ensure!(
-            (3..=MAX_RING_POINTS).contains(&raw_items.len()),
-            "{label}: provide 3..={MAX_RING_POINTS} [x,y,z] points"
-        );
+        ensure!(raw_items.len() >= 3, "{label}: provide at least 3 [x,y,z] points");
         if !rings.is_empty() {
             ensure!(
                 raw_items.len() == ring_points || raw_items.len() == ring_points + 1,
@@ -529,12 +509,9 @@ fn parse_rings(v: &Value) -> Result<Vec<Vec<Vec3>>> {
         }
         total = total
             .checked_add(raw_items.len())
-            .ok_or_else(|| anyhow!("rings: reduce total ring points to at most 1000000"))?;
-        ensure!(
-            total <= 1_000_000,
-            "rings: reduce total ring points to at most 1000000"
-        );
-        let raw = parse_points3(item, &label, 3, MAX_RING_POINTS)?;
+            .and_then(|t| u32::try_from(t).ok())
+            .ok_or_else(|| anyhow!("rings: vertex count overflow"))? as usize;
+        let raw = parse_points3(item, &label, 3, usize::MAX)?;
         let mut ring = Vec::with_capacity(raw.len());
         for p in raw {
             if ring.last() != Some(&p) {
@@ -673,10 +650,7 @@ pub(super) fn spline(a: &[Value]) -> Result<Value> {
     let items = arg(a, 0, "points")?
         .as_array()
         .ok_or_else(|| anyhow!("points: use an array of [x,y] or [x,y,z] points"))?;
-    ensure!(
-        (2..=MAX_SPLINE_POINTS).contains(&items.len()),
-        "points: provide 2..={MAX_SPLINE_POINTS} points"
-    );
+    ensure!(items.len() >= 2, "points: provide at least 2 points");
     let dim = items[0]
         .as_array()
         .map(|p| p.len())
@@ -704,8 +678,8 @@ pub(super) fn spline(a: &[Value]) -> Result<Value> {
         .and_then(|v| v.checked_add(1))
         .ok_or_else(|| anyhow!("spline: too many output points; reduce points or samples"))?;
     ensure!(
-        total <= MAX_SPLINE_OUTPUT,
-        "spline: reduce points or samples to stay under {MAX_SPLINE_OUTPUT} output points"
+        u32::try_from(total).is_ok(),
+        "spline: output point count overflow"
     );
     let mut out = Vec::with_capacity(total);
     for span in 0..pts.len() - 1 {

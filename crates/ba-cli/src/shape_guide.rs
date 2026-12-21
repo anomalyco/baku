@@ -1,0 +1,228 @@
+//! Tiered, self-contained CLI documentation for the unified native `ba.shape` API.
+//! Kept out of the MCP tool catalog so tools/list pays zero extra bytes.
+
+const MANIFEST: &str = r##"Baku `ba.shape` guide topics (run: ba guide <topic>)
+  shape      Core geometry, anchors, placement & quick start (~4.6 KB)
+  materials  36 sRGB PBR presets, modifiers, decals, studio & framing (~2.8 KB)
+  scene      Groups, pivots, instancing, keyframes, turntable, physics & doc edits (~1.9 KB)
+  qa         Inline spatial QA, clearance, contact sheets & BA1xx-BA5xx error codes (~1.3 KB)
+  run        Single-command `ba run` workflow flags & examples (~1.0 KB)
+  all        Concatenation of all `ba.shape` topics
+"##;
+
+const CORE: &str = r##"shape — Baku unified native modeling & scene API (Z-up, meters, degrees, sRGB colors)
+Pure immutable values: Shape, Mat, Anchor. Scene handle: Part (from .put()/.set()).
+Thrown errors roll back the entire script atomically. Default `ba run` is strictly native.
+Global: `ba.shape` (alias `shape`; also `ba.mat`, `ba.studio`, `ba.camera.frame`). Destructure:
+  const { box, rbox, cyl, cone, sphere, capsule, dome, wedge, torus, pipe,
+    cushion, gear, text3d, strut, revolve, extrude, loft, sweep, tube, arcTube,
+    sheet, sdf, sketch, spline, bezier, path, stack, V, seq, lerp, clamp,
+    cm, mm, mat, studio, frame, doc } = ba.shape;
+
+QUICK START (run: ba run scene.js --render hero.png --spp 32 --out model.glb)
+  const { rbox, cyl, studio, frame, doc, cm, mm } = ba.shape;
+  doc.clear();
+  const base = rbox(cm(32), cm(24), cm(3), { xy: cm(2), top: mm(5) }).z0(0).mat("walnut").put("Base");
+  cyl(cm(7), cm(14), { segs: 64 }).fillet("top_rim", mm(6), 6).on(base).mat("brushed_brass").put("Drum");
+  studio("product");
+  frame("all", { azimuth: 32, elevation: 20, fill: 0.82 });
+
+SOLIDS (bbox-centered at origin; trailing opts: { at, rot, z0, mat, segs, rings })
+  Option order: construct -> rot(XYZ deg) -> z0(world min Z) -> at([x,y,z] or [[...]]).
+  box(w, d, h) | rbox(w, d, h, r | { xy, top, bottom } | { xz } | { yz }) [omitted top/bottom default 0; xz/yz for upright panels]
+  cyl(r, h, { axis: "z" }) | cone(r0, r1, h, { axis: "z" }) [r0 at -h/2, r1 at +h/2]
+  sphere(r) | icosphere(r, subdiv) | capsule(r, h, { axis: "z" }) | dome(r, h)
+  torus(R, r, { axis: "z" }) | pipe(ro, ri, h, { axis: "z" })
+  wedge(w, d, h) [low at front -Y, full height at back +Y] | polygon(n, r, h) | plane(w, d)
+  cushion(w, d, h, { puff: 0.25, bottomFlat: true }) | gear(teeth, { module: 0.01, h: 0.02, bore: 0 })
+  text3d(str, { size: 0.1, depth: 0.02, align: "center" }) | strut(pA, pB, r) [points or Anchors]
+
+FREEFORM (verbatim local coordinates; call .z0(0) to ground)
+  extrude(pts2d, h, { z0: 0, holes: [] }) | revolve(ptsRZ, { segs: 48, flutes: 0, fluteDepth: 0 }) [auto-oriented CW/CCW]
+  loft(rings, { loop: false, capStart: true, capEnd: true }) // [[x,y,z],...], { z, pts }, or { z, rx, ry, n }
+  tube(ptsOrAnchors, r, { segs: 24, closed: false })         // r: number | number[] | (t) => number
+  arcTube({ center, rx, rz, a0, a1, plane: "xz", ease: 0 }, r, { segs: 40, radial: 24 })
+  sweep(pts2d, path3d, { scale: 1, twist: 0, closed: false }) | sheet(grid3d, { thickness: 0.01, wrapU: false })
+  sdf(ops, { res: 56 }) // ops: { op: "union"|"sub"|"int", k: 0.01, type, at: [x,y,z] } +
+                        //   sphere: { r } | ellipsoid: { r: [rx,ry,rz] } | capsule: { a, b, r } | box: { size: [w,d,h] } | torus: { R, r }
+  2D: sketch.rect(w,h), sketch.rrect(w,h,r,segs), sketch.circle(r,segs), sketch.ellipse(rx,ry,segs),
+      sketch.stadium(w,h), sketch.slot(len,w), sketch.poly(n,r), sketch.star(n,ro,ri), sketch.arc(cx,cy,r,a0,a1,segs)
+  Curves: spline(pts, segs, { closed: false }) | bezier(pts, segs) | path(pts, { mode: "catmull", segs: 32 })
+
+OPS (every op returns ONE new Shape; auto-smooth 35 deg preserved)
+  .move(dx, dy, dz) [or [dx,dy,dz]] | .at([x,y,z]) [centers shape at p] | .rot(rx, ry, rz, origin) [pivots on [0,0,0]] | .scale(s) | .z0(z) | .smooth(deg) | .flat()
+  .mirror(axis, { about: 0 }) [orig + copy] | .flip(axis, { about: 0 }) [copy only]
+  .array(n, [dx, dy, dz]) | .radial(n, { r: 0, axis: "z" }) | .grid(nx, ny, dx, dy)
+  .add(b, opts) [CSG union] | .cut(b, opts) [CSG sub] | .intersect(b, opts) | .join(b) [fast merge]
+  .bevel(mask, w, segs) | .fillet(mask, r, segs) // all, vertical, horizontal, top_rim, bottom_rim, rim, outer_rim, convex (not on already-rounded rbox)
+  .shell(t, { open: "top" }) | .solidify(t) | .subsurf(levels) | .cleave(axis, at, { keep: "+" })
+  .deform("bend"|"twist"|"taper", { axis: "x", towards: "+z", angle: 0, factor: 1 })
+  .recess(face, { shape: "rect"|"circle"|"slot", w, h, r, depth, offset: [0, 0], through: false })
+  .hole(face, { r, depth: "through", offset: [0, 0] }) | .louver(face, { count, w, h, depth, gap, offset: [0, 0] })
+  .mat(presetOrHexOrMat, opts) | .decal("img.png", { face: "front", at: [0.5, 0.5], size, rot: 0, alpha: 1 })
+
+ANCHORS & ZERO-TRIG PLACEMENT (u = right, v = up when viewing a face)
+  Built-in: top, bottom, front (-Y), back (+Y), left (-X), right (+X), center, +++..--- corners.
+  .anchor(name) | .withAnchor(name, pos, { dir, up }) | .face(side, { u: 0.5, v: 0.5 })
+  .on(target, { to: "top", from: "bottom", offset: [0, 0], gap: 0, embed: 0, spin: 0, orient: "keep" })
+  .against(target, side, opts) [places opposite face against target's `side`]
+  .attach(anchor, { from: "bottom", offset: [0, 0], gap: 0, embed: 0, spin: 0, orient: "oppose" })
+  .align(axis, "min"|"center"|"max", ref) | .aim(target, { roll: 0 }) | stack(shapes, { axis: "z", gap: 0 })
+  .put(name, { replace: false, unique: false, parent }) -> Part [use unique: true in loops] | .set(name) -> Part | .commit(name) -> Shape
+
+More: ba guide materials | scene | qa | run | all  (or: ba guide --list)
+"##;
+
+const MATERIALS: &str = r##"ba.shape materials, decals & studio (all colors sRGB by default; linear() escape hatch)
+Colors: "#rrggbb", "#rgb", sRGB [r, g, b] in 0..1, rgb(r, g, b) in 0..255, or linear(r, g, b).
+Shorthand: shape.mat("walnut") | shape.mat("#c81d25") | shape.mat("enamel", { color: "#14453d", coat: 0.85 })
+Presetless mat({ ... }) and "#hex" default to matte_plastic (roughness 0.48, metallic 0).
+
+36 PRESETS (mat.presets lists all 36):
+  Metals (10):  steel, brushed_steel, chrome, aluminum, brushed_aluminum,
+                gold, brass, brushed_brass, copper, cast_iron
+  Glass (4):    glass, frosted_glass, tinted_glass, water
+  Soft (7):     matte_plastic, gloss_plastic, rubber, leather, fabric, velvet, carbon
+  Coatings (4): car_paint, enamel, ceramic, matte_ceramic
+  Natural (9):  wood, walnut, oak, plywood, marble, concrete, terracotta, stone, wax
+  Emissive (2): neon (strength 8), emissive (strength 4)
+
+OPTIONS (all optional; angles in degrees, lengths in meters):
+  color, color2          sRGB tint and secondary vein/grain/pattern color
+  metallic, roughness    0..1
+  roughVar               0..1 procedural roughness breakup
+  coat, coatRough        0..1 clearcoat weight and roughness (default 0.03)
+  coatTint               sRGB clearcoat tint
+  transmission, ior      transmission 0..1, IOR 1..3
+  alpha                  0..1 opacity
+  sss, sssScale          subsurface weight 0..1, scale in meters (default 0.008)
+  sheen, sheenTint       fabric/velvet grazing sheen 0..1 and tint
+  aniso, anisoRot        anisotropy 0..1, rotation in degrees
+  thinFilm, thinFilmIor  iridescence thickness in nm (0..2000), IOR 1..3
+  emission               number (strength), "#hex", or { color, strength }
+  bump, round            bump micro-relief 0..1 (distance 2 mm); round shader bevel radius (m)
+  pattern                none, noise, wood, marble, brushed, pebble, stripes, wave, checker, voronoi, carbon
+  scale                  features/repeats per meter (applies to pattern and map)
+  dirt, dirtColor, dirtDist  local AO crevice darkening (0..1, color, ray distance in m)
+  wear                   0..1 subtle roughness/edge breakup
+  map                    PNG albedo path (sRGB, confined to --root)
+
+DECALS (planar UV0 patch offset along face normal; path confined to --root):
+  s.decal("logo.png", { face: "front", at: [0.5, 0.5], size: 0.05, rot: 0, alpha: 1, offset: 0.0005, roughness: 0.25, coat: 0.3 })
+  Scalar `size` sets width in meters and auto-preserves the PNG aspect ratio. Pass [w, h] for explicit size.
+  Decal meshes are tagged automatically so QA and framing skip them.
+
+STUDIO, WORLD, LIGHTS & FRAMING (zero-trig; call after or before committing parts):
+  studio(preset, opts)   presets: product, daylight, dramatic, warm, dark, clay
+                         opts: { floor: true | false | "#hex" | Mat, world: true | false, exposure: 0, fillRatio: 0.42 }
+                         Idempotent. Adds high-contrast camera-hidden 3-point softboxes, soft gradient world, floor, AgX.
+  world(opts)            { color, strength } or { top, horizon, bottom, strength } (overrides studio world)
+  light(kind, opts)      kind: "area" | "point" | "sun"
+                         opts: { name, at, look: [x,y,z]|Anchor|Part|Shape, color, power, size, angle }
+                         (sun `power` is irradiance e.g. 3; area/point `power` is watts)
+  frame(target, opts)    target: "all" | Part | Shape | array (excludes studio rig and decals)
+                         opts: { view: "hero"|"front"|"back"|"left"|"right"|"top"|"iso", azimuth, elevation, fov, fill, offset: [dx,dy,dz] }
+                         Explicit azimuth/elevation override the view preset.
+  camera({ at, look, fov: 36, lens })
+"##;
+
+const SCENE: &str = r##"ba.shape scene hierarchy, animation, physics & surgical live edits
+Destructure from `ba.shape`: group, inst, key, turntable, timeline, physics, doc.
+
+GROUPS & INSTANCING:
+  group(name, children, { pivot: "center" | "bottom" | [x,y,z] | Anchor, at: [0,0,0], rot: [0,0,0], replace: false })
+    Captures children at their current world poses with group rest frame rot=[0,0,0].
+    Any `rot`/`at` passed is an active delta from rest around `pivot` (no double rotation).
+  inst(shapeOrName, transforms, { prefix: "Inst", mat }) -> Part[]
+    transforms: [{ at, rot, scale, mat }, ...] or [[x,y,z], ...]. Writes prefix_0, prefix_1, ...
+
+ANIMATION (Euler XYZ extrinsic in degrees; `ease` governs outgoing segment):
+  timeline({ fps: 24, start: 1, end: 24, frame: 1 })
+  key(target, frame, { at, rot, scale }, { ease: "inOut" | "linear" | "step" })
+    Strictly absolute in target's rest/local space (use `doc.update` for relative deltas).
+    target: Part | Group | "camera" | name.
+  turntable(frames, { fps: 24, target: "all", azimuth: 32, elevation: 18, fov: 36, fill: 0.82, turns: 1, loop: true })
+    Orbits the camera (never geometry). With loop: true, steps by 360*turns/frames (no duplicate seam frame).
+    Also sets timeline start=1, end=frames, fps.
+
+PHYSICS (validated native solver recipe for ba rigid / cloth / fluid / bake.physics):
+  physics(target, { kind: "rigid", role: "active" | "passive" | "kinematic", mass: 1, friction: 0.5, bounce: 0.1 })
+  physics(target, { kind: "cloth", preset: "cotton" | "silk" | "leather" | "wool", pin: "top" | "bottom" })
+  physics(target, { kind: "fluid", role: "domain" | "inflow" | "effector", preset: "water" | "honey" | "oil" })
+
+SURGICAL LIVE EDITS (on a persistent --session; never rebuilds unrelated parts!):
+  doc.list(prefix)               -> [{ name, kind, mat, visible, bbox }]
+  doc.has(name) | doc.get(name)  -> boolean | Part
+  doc.update(name, { at, move, rot, rotBy, scale, pivot, mat, visible })
+  doc.replace(name, newShape)    swaps geometry while preserving name and existing material (unless newShape sets .mat)
+  doc.toShape(name)              reads a live part back into an immutable Shape for CSG
+  doc.cut(name, cutterShape) | doc.add(name, addShape)   in-place boolean without rebuilding
+  doc.remove(name) | doc.rename(oldName, newName) | doc.ungroup(name) | doc.clearKeys(target)
+  doc.clear() | doc.bounds(names) -> { min, max, size, center } | doc.info()
+"##;
+
+const QA: &str = r##"ba.shape inline QA, contact sheets & self-teaching error codes
+INLINE QA (auto-appended to `ba run` and `ba script` JSON when `ba.shape` is used):
+  qa({ groundZ, allowFloating: [], pairs: [["A", "B"]] })
+    Returns: { ok, geometryOk, parts, watertight, open: [{ name, boundaryEdges }],
+      nonManifold, nonWatertight, triangles, defaultMat, lights, bbox, floating, clearances, warnings }
+    - Studio floor, lights, cameras, and decal patches are excluded from counts and checks.
+    - `floating` uses a 3D AABB contact-graph rooted at grounded parts (cantilevered/pinned parts pass).
+    - `clearances` evaluates explicit `pairs`; negative `gap_m` = penetration depth.
+      Thresholds: < -0.0005 intersecting | <= 0.0005 contact | <= 0.005 near | else clear.
+  clearance(a, b) -> { a, b, gap_m, status }
+
+MULTI-ANGLE CONTACT SHEETS (pure Rust compositing, zero Python/PIL):
+  ba run scene.js --views four_angles --render sheet.png --spp 16
+  Presets: four_angles (hero, front, right, top-iso 2x2), orbit (8 angles 4x2), ortho3 (front, right, top 3x1).
+
+ERROR CODES (single-line diagnostics with got, fuzzy-matched help, and copy-pasteable fix):
+  BA1xx  Lookdev/Material/Decal (BA101 color, BA102 preset, BA103 mat key, BA104 range, BA105 image path)
+  BA2xx  Scene/Identity/Camera  (BA201 duplicate name, BA202 missing part, BA203 anchor, BA204 empty scene, BA205 frame/camera)
+  BA3xx  Geometry/Ops           (BA301 op/key, BA302 dim/count/axis, BA303 empty boolean, BA304 fillet radius,
+                                 BA305 degenerate/solid, BA306 edge mask, BA307 face selector, BA308 disjoint cut warn)
+  BA4xx  CLI/Discovery/Worker   (BA401 guide topic, BA402 strict native violation, BA403 missing worker, BA404 view preset)
+  BA5xx  QA Warnings            (BA501 floating, BA502 intersecting, BA504 open/non-watertight mesh, BA505 scale, BA506 zero lights)
+"##;
+
+const CLI: &str = r##"ba run — single-command native workflow
+Usage: ba run <script.js | -> [options]
+  Runs script in native ba-core (no legacy daemon), appends inline QA, and optionally renders/exports.
+  Flags:
+    --session NAME           Use a persistent session (default: ephemeral temp dir for this run)
+    --root DIR               Directory confining decal/image paths (default: script parent dir or .)
+    --set key=value          Inject params[key] (JSON-parsed or string); repeatable
+    --preview                Fast 400x400 @ 8 spp render (requires --render)
+    --render FILE.png        Render still (or contact sheet when combined with --views)
+    --views PRESET           four_angles | orbit | ortho3 (renders and tiles into --render)
+    --size WxH               Render resolution (default 960x960)
+    --spp N                  Samples per pixel (default 32)
+    --device GPU|CPU         Cycles device (default CPU; pass GPU for OptiX/Metal)
+    --denoise / --no-denoise Enable/disable OpenImageDenoise (default: ON for `ba run`)
+    --out FILE.glb           Export binary glTF
+    --save FILE.blend        Save .blend snapshot
+    --frames N --out-dir DIR Render frames 1..N sequence into DIR (optional: --frame-size WxH --frame-spp N)
+    --no-qa                  Omit inline QA from JSON output
+
+Examples:
+  ba run lamp.js --preview --render check.png --device GPU
+  ba run lamp.js --views four_angles --render sheet.png --spp 16 --device GPU
+  ba run lamp.js --render final.png --spp 32 --size 960x960 --out lamp.glb --device GPU
+  ba run --session desk edit.js --render edited.png --frames 4 --out-dir frames --frame-size 512x512 --frame-spp 16 --device GPU
+"##;
+
+pub fn manifest() -> &'static str {
+    MANIFEST
+}
+
+pub fn lookup(name: &str) -> Option<String> {
+    match name.to_ascii_lowercase().as_str() {
+        "shape" => Some(CORE.to_owned()),
+        "materials" | "mat" | "lookdev" | "studio" => Some(MATERIALS.to_owned()),
+        "scene" | "anim" | "doc" | "edit" | "groups" => Some(SCENE.to_owned()),
+        "qa" | "errors" | "diagnostics" => Some(QA.to_owned()),
+        "run" => Some(CLI.to_owned()),
+        "all" => Some(format!("{CORE}\n{MATERIALS}\n{SCENE}\n{QA}\n{CLI}")),
+        _ => None,
+    }
+}

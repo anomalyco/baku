@@ -84,12 +84,10 @@ fn nesting(rings: &[Vec<[f32; 2]>]) -> Result<Vec<Option<usize>>> {
 fn caps(rings: &[&[[f32; 2]]]) -> Result<Vec<[u32; 3]>> {
     let mut contours = Vec::new();
     let mut segments = Vec::new();
-    let mut base = 0;
+    let mut base: usize = 0;
     for (i, &p) in rings.iter().enumerate() {
-        ensure!(
-            p.len() >= 3 && base + p.len() <= 4096,
-            "use 3 or more points per contour, 4096 total at most"
-        );
+        ensure!(p.len() >= 3, "use 3 or more points per contour");
+        let _ = base.checked_add(p.len()).and_then(|t| u32::try_from(t).ok()).context("contour point count overflow")?;
         let signed = area(p);
         ensure!(
             signed.is_finite() && signed != 0.,
@@ -148,10 +146,7 @@ pub(super) fn triangulate(points: &[[f32; 2]]) -> Result<Vec<[u32; 3]>> {
 }
 pub(super) fn ring(v: &Value) -> Result<Vec<[f32; 2]>> {
     let pts = v.as_array().context("use an array of [x,y] points")?;
-    ensure!(
-        (3..=4097).contains(&pts.len()),
-        "use 3..4096 points per ring"
-    );
+    ensure!(pts.len() >= 3, "use at least 3 points per ring");
     let mut out = Vec::new();
     for p in pts {
         ensure!(
@@ -173,8 +168,7 @@ pub(super) fn build(a: &[Value], o: &Value) -> Result<Geometry> {
     if let Some(holes) = o.get("holes") {
         for hole in holes.as_array().context("use holes:[ringXY,...]")? {
             let pts = ring(hole)?;
-            n += pts.len();
-            ensure!(n <= 4096, "limit total profile points to 4096");
+            n = n.checked_add(pts.len()).and_then(|t| u32::try_from(t).ok()).context("profile point count overflow")? as usize;
             rings.push(pts);
         }
     }
@@ -250,10 +244,8 @@ pub(super) fn vertical(g: &Geometry, width: f32, segs: usize) -> Result<Geometry
             }
         }
     }
-    ensure!(
-        !boundary.is_empty() && boundary.len() * (segs + 1) <= 4096,
-        "use a simple prism and reduce segments to at most 4096 contour points"
-    );
+    ensure!(!boundary.is_empty(), "use a simple prism");
+    let _ = segs.checked_add(1).and_then(|s| boundary.len().checked_mul(s)).and_then(|t| u32::try_from(t).ok()).context("contour point count overflow")?;
     let mut rings = Vec::new();
     let mut original = Vec::new();
     let mut changed = false;

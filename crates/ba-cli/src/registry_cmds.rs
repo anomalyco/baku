@@ -38,11 +38,10 @@ pub fn help() -> i32 {
 and media engine. Use native CLI/GPU tools or a Blender-like JavaScript API.
 Compatible with .blend files. Use --native-strict to prevent daemon fallback.
 
-Quick start: native studio (no Blender installation needed)
-  echo 'ba.mesh.cube({{name:"Box", size:2}});' | ba script -
-  ba lint
-  ba export.glb --path box.glb
-  Model with ba.shape: ba guide shape
+Quick start: native `ba.shape` studio (no Blender installation needed)
+  ba run scene.js --render hero.png --spp 32 --out model.glb --device GPU
+  ba guide shape        # unified modeling, anchor & placement reference
+  ba guide --list       # list all tiered shape topics (materials, scene, qa, run)
   Native rendering and baking require ba-cycles-worker.
 
 Capabilities
@@ -114,6 +113,16 @@ pub fn guide(globals: &Globals, args: &[String]) -> i32 {
     if args.is_empty() {
         output::print_text(STUDIO);
         output::print_text(&ba_spec::guide::guide());
+        return 0;
+    }
+    if args.iter().any(|a| a == "--list" || a == "-l") {
+        output::print_text(crate::shape_guide::manifest());
+        return 0;
+    }
+    if args.len() == 1
+        && let Some(text) = crate::shape_guide::lookup(&args[0])
+    {
+        output::print_text(&text);
         return 0;
     }
     lookup(globals, args, true)
@@ -305,6 +314,10 @@ fn lookup(globals: &Globals, args: &[String], allow_topics: bool) -> i32 {
             help()
         };
     };
+    if allow_topics && !as_json && let Some(text) = crate::shape_guide::lookup(&name) {
+        output::print_text(&text);
+        return 0;
+    }
     // The CLI's own subcommands are not in the registry; session.list, the README's way to
     // find ids, included. Describe answers them with their usage.
     if let Some(text) = crate::args::subcommand_help(&name, None) {

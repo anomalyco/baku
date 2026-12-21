@@ -90,6 +90,33 @@ fn worker_status() -> Value {
 
 // This is a CLI-only lightmap job. bake.maps is a different (high-to-low
 // projection) operation; never reinterpret one as the other on fallback.
+pub fn run_script(dir: &Path, p: &Value) -> Result<Value> {
+    let _guard = lock(dir)?;
+    script::run(dir, p)
+}
+
+pub fn run_render(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
+    let _guard = lock(dir)?;
+    let binary = worker()?.context(
+        "error[BA403]: ba-cycles-worker not found | help: install ba-cycles-worker or set BA_CYCLES_WORKER=/path/to/ba-cycles-worker",
+    )?;
+    let (blend, params, camera) = document::render_job(dir, cmd, p)?;
+    warm::run(dir, &binary, &blend, cmd, params, camera)
+}
+
+pub fn run_export(dir: &Path, cmd: &str, path: &Path) -> Result<Value> {
+    let _guard = lock(dir)?;
+    if cmd == "session.save" {
+        document::save(dir, &json!({ "path": path }))
+    } else {
+        ba_native_script::execute(dir, "export.glb", &json!({ "path": path }))
+    }
+}
+
+pub fn run_stop(dir: &Path) {
+    warm::stop(dir);
+}
+
 pub fn bake_spec() -> ba_spec::CommandSpec {
     let mut spec = ba_spec::SpecRegistry::find_command("bake.maps").unwrap();
     spec.name = "bake".into();

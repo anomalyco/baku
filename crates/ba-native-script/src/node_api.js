@@ -38,7 +38,10 @@ const catalog={
     LayerWeight:["Layer Weight",["Blend","Normal"],["Fresnel","Facing"]],
     HueSaturation:["Hue/Saturation/Value",["Hue","Saturation","Value","Fac","Color"],["Color"]],
     BrightContrast:["Brightness/Contrast",["Color","Bright","Contrast"],["Color"]],
-    AmbientOcclusion:["Ambient Occlusion",["Color","Distance","Normal"],["Color","AO"],{samples:16,inside:false,only_local:false}]
+    AmbientOcclusion:["Ambient Occlusion",[["Color",white],["Distance",1],"Normal"],["Color","AO"],{samples:16,inside:false,only_local:false}],
+    Bevel:["Bevel",[["Radius",0.05],"Normal"],["Normal"],{samples:4}],
+    TexChecker:["Checker Texture",["Vector",["Color1",white],["Color2",[0.2,0.2,0.2,1]],["Scale",5]],["Color","Fac"],{}],
+    TexGradient:["Gradient Texture",["Vector"],["Color","Fac"],{gradient_type:"LINEAR"}]
 };
 function nodeTree(owner,raw,world=false){
     const path="bpy.types.ShaderNodeTree";

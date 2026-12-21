@@ -506,10 +506,74 @@ pub(crate) fn copy_groups(g: &Geometry, transforms: &[Mat4]) -> Result<Groups> {
     groups(transforms.iter().map(|&m| mesh_bounds(g, m)))
 }
 
+fn clean_solid(solid: Manifold) -> Manifold {
+    let (lo, hi) = solid_bounds(&solid);
+    let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]);
+    if span <= 0.0 || !span.is_finite() {
+        return solid;
+    }
+    // Collapse sub-micron CSG slivers so downstream f32 translations do not round
+    // distinct vertices onto the same ULP and create degenerate zero-area triangles.
+    let tol = (span * 1e-5).max(1e-7);
+    let cleaned = solid.simplify(tol);
+    if cleaned.status() == Error::NoError && !cleaned.is_empty() {
+        cleaned
+    } else {
+        solid
+    }
+}
+
 pub(crate) fn union_copies(g: &Geometry, transforms: &[Mat4], group: &[usize]) -> Result<Geometry> {
     let parts = group.iter().map(|&i| mesh_solid(g, transforms[i], false));
-    let solid = reduce(parts, OpType::Add)?;
+    let solid = clean_solid(reduce(parts, OpType::Add)?);
     geometry_from_mesh(solid.get_mesh_gl(-1))
+}
+
+/// Remove sub-ULP degenerate triangles introduced by f32 rounding during transforms,
+/// preserving exact manifold topology without altering visible geometry.
+pub(crate) fn repair_degenerates(g: &Geometry) -> Option<Geometry> {
+    let max_coord = g
+        .positions
+        .iter()
+        .flatten()
+        .map(|v| f64::from(v.abs()))
+        .fold(1.0f64, f64::max);
+    let mut positions = g.positions.clone();
+    let mut indices = g.indices.clone();
+    // Collapse edges whose endpoints rounded onto the same f32 point.
+    let mut pos_map = std::collections::HashMap::<[u32; 3], u32>::with_capacity(positions.len());
+    let mut remap = Vec::with_capacity(positions.len());
+    let mut new_pos = Vec::with_capacity(positions.len());
+    for &p in &positions {
+        let key = p.map(|v| if v == 0.0 { 0u32 } else { v.to_bits() });
+        let id = *pos_map.entry(key).or_insert_with(|| {
+            let i = new_pos.len() as u32;
+            new_pos.push(p);
+            i
+        });
+        remap.push(id);
+    }
+    let mut welded = Vec::with_capacity(indices.len());
+    for [a, b, c] in indices {
+        let (a, b, c) = (remap[a as usize], remap[b as usize], remap[c as usize]);
+        if a != b && b != c && c != a {
+            welded.push([a, b, c]);
+        }
+    }
+    positions = new_pos;
+    indices = welded;
+    let cand = Geometry { positions, indices };
+    if let Ok(solid) = mesh_solid(&cand, Mat4::IDENTITY, false) {
+        let tol = (max_coord * f64::from(f32::EPSILON) * 64.0).max(1e-6);
+        let simplified = solid.simplify(tol);
+        if simplified.status() == Error::NoError
+            && !simplified.is_empty()
+            && let Ok(out) = geometry_from_mesh(simplified.get_mesh_gl(-1))
+        {
+            return Some(out);
+        }
+    }
+    Some(cand)
 }
 
 // Build one overlap group at a time and retain only compact manifold solids,
@@ -678,6 +742,21 @@ pub(crate) fn boolean(doc: &Document, p: &Value) -> Result<Option<Geometry>> {
     Ok(Some(geometry_from_mesh(result.get_mesh_gl(-1))?))
 }
 
+/// Trim a world-space solid against a plane dot(normal, p) >= offset (or <= when keep_plus is false).
+pub(crate) fn trim_plane(g: &Geometry, normal: Vec3, offset: f32, keep_plus: bool) -> Result<Geometry> {
+    let n = if keep_plus { normal } else { -normal }.normalize();
+    let d = if keep_plus { offset } else { -offset };
+    let solid = mesh_solid(g, Mat4::IDENTITY, false)?;
+    let result = checked(solid.trim_by_plane(
+        ManifoldVec3::new(f64::from(n.x), f64::from(n.y), f64::from(n.z)),
+        f64::from(d),
+    ))?;
+    if result.is_empty() {
+        bail!("error[BA303]: empty result in cleave() | help: move cut plane inside the shape bounds or flip keep:'+' / '-'");
+    }
+    geometry_from_mesh(clean_solid(result).get_mesh_gl(-1))
+}
+
 /// Shape handles are already in world space, with outward winding.
 pub(crate) fn combine(a: &Geometry, b: &Geometry, kind: &str) -> Result<Geometry> {
     let op = match kind {
@@ -692,7 +771,7 @@ pub(crate) fn combine(a: &Geometry, b: &Geometry, kind: &str) -> Result<Geometry
     if result.is_empty() {
         bail!("empty result; check overlap or cutter size");
     }
-    geometry_from_mesh(result.get_mesh_gl(-1))
+    geometry_from_mesh(clean_solid(result).get_mesh_gl(-1))
 }
 
 #[cfg(test)]

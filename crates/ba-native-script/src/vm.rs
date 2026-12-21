@@ -31,15 +31,13 @@ static PRELUDE: LazyLock<String> = LazyLock::new(|| {
         "  const extra=Object.hasOwn(fields,'mesh') && __facets.get(fields.mesh);",
         "  return __hostItems(extra?Object.freeze({...extra,...fields}):fields,...hooks);",
         "}",
-        "const {ba,bpy,D,C,__flush} = (() => {",
+        "const {ba,bpy,D,C,shape,__flush} = (() => {",
         include_str!("node_api.js"),
         include_str!("timeline.js"),
         include_str!("modifier_api.js"),
-        include_str!("shape/material.js"),
-        include_str!("shape/rig.js"),
         include_str!("shape/api.js"),
         include_str!("api.js"),
-        "})(); const __builtin = {bpy,mathutils};",
+        "})(); const __builtin = {bpy,mathutils,shape};",
     ].join("\n")
 });
 const START: &str = "\nconst __value = await (async () => {\n";
@@ -206,7 +204,11 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
         "script timeout"
     );
     *draft = std::mem::take(&mut state.0);
-    Ok(
-        json!({"result":result,"logs":outcome.log_lines(),"truncated":outcome.truncated,"summary":{"elapsed_ms":start.elapsed().as_secs_f64()*1000.}}),
-    )
+    let mut out = json!({"result":result,"logs":outcome.log_lines(),"truncated":outcome.truncated,"summary":{"elapsed_ms":start.elapsed().as_secs_f64()*1000.}});
+    if state.2.used
+        && let Ok(qa) = state.2.qa(draft, &json!({}))
+    {
+        out["qa"] = qa;
+    }
+    Ok(out)
 }

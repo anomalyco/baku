@@ -386,7 +386,8 @@ pub(crate) fn visibility(file: &mut ba_blend::Blend<'_>, studio: &Value) -> Resu
             continue;
         };
         let flags = u32::from(hidden(studio, record, "hide_viewport"))
-            | (u32::from(hidden(studio, record, "hide_render")) << 2);
+            | (u32::from(hidden(studio, record, "hide_render")) << 2)
+            | (u32::from(record["hide_camera"] == true) << 3);
         if flags != 0 {
             let f = ob
                 .field("visibility_flag")
@@ -408,20 +409,22 @@ pub(crate) fn visibility(file: &mut ba_blend::Blend<'_>, studio: &Value) -> Resu
 /// Default planar UVs are corner attributes, not per-vertex data. Preserve
 /// the winding of both triangles even after an object transform is baked.
 pub(crate) fn uv(studio: &Value, o: &crate::Object) -> Vec<[f32; 2]> {
-    if named(&studio["objects"], &o.name).is_some_and(|r| r["shape"] == true) {
+    let rec = named(&studio["objects"], &o.name);
+    if rec.is_some_and(|r| r["shape"] == true) {
         return crate::shape::uv(&o.geometry);
     }
-    if !named(&studio["objects"], &o.name).is_some_and(|r| r["primitive"] == "plane")
-        || o.geometry.positions.len() != 4
-        || o.geometry.indices.len() != 2
+    if rec.is_some_and(|r| r["isDecal"] == true || r["primitive"] == "plane")
+        && o.geometry.positions.len() == 4
+        && o.geometry.indices.len() == 2
     {
-        return Vec::new();
+        let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+        return o
+            .geometry
+            .indices
+            .iter()
+            .flatten()
+            .map(|&i| corners[i as usize])
+            .collect();
     }
-    let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
-    o.geometry
-        .indices
-        .iter()
-        .flatten()
-        .map(|&i| corners[i as usize])
-        .collect()
+    Vec::new()
 }

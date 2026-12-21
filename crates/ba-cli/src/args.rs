@@ -95,6 +95,7 @@ pub enum Invocation {
     #[cfg(feature = "farm")]
     Worker(Vec<String>),
     Mcp(McpArgs),
+    RunScript(Vec<String>),
     Run {
         cmd: String,
         args: Vec<String>,
@@ -543,6 +544,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         },
         #[cfg(feature = "farm")]
         "worker" => Invocation::Worker(rest),
+        "run" => Invocation::RunScript(rest),
         "script" => script_invocation(rest)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,

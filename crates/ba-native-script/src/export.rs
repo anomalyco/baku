@@ -533,7 +533,15 @@ pub(crate) fn glb(doc: &Document) -> Result<Vec<u8>> {
     }
 
     let mut punctual = None;
-    if let Some(light) = &doc.light {
+    let skip_studio_area = doc.light.as_ref().is_some_and(|l| {
+        l.kind.trim().eq_ignore_ascii_case("AREA")
+            && doc.studio["objects"]
+                .as_array()
+                .is_some_and(|objs| objs.iter().any(|o| o["type"] == "LIGHT" && o["studioRig"] == true))
+    });
+    if let Some(light) = &doc.light
+        && !skip_studio_area
+    {
         let kind = light.kind.trim().to_ascii_uppercase();
         let kind_name = light.kind.as_str();
         let light_type = match kind.as_str() {

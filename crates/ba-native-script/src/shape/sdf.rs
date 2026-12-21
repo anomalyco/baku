@@ -9,13 +9,9 @@ use serde_json::Value;
 
 use crate::Geometry;
 
-const MAX_OPS: usize = 256;
 const DEFAULT_RES: usize = 48;
-const MIN_RES: usize = 8;
-// Stay inside a 128-cell power-of-two grid including the halo.
-const MAX_RES: usize = 124;
-const MIN_LEN: f64 = 1e-5;
-const MAX_LEN: f64 = 1e6;
+const MIN_RES: usize = 4;
+const MIN_LEN: f64 = 1e-6;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -121,10 +117,7 @@ fn field(items: &[Item], p: DVec3) -> f64 {
 }
 
 fn within_limit(p: DVec3) -> bool {
-    p.x.is_finite()
-        && p.y.is_finite()
-        && p.z.is_finite()
-        && p.x.abs().max(p.y.abs()).max(p.z.abs()) <= MAX_LEN
+    p.is_finite()
 }
 
 fn point(v: &Value, label: &str) -> Result<DVec3> {
@@ -132,7 +125,7 @@ fn point(v: &Value, label: &str) -> Result<DVec3> {
     let p = DVec3::new(p.x as f64, p.y as f64, p.z as f64);
     ensure!(
         within_limit(p),
-        "sdf {label} must be finite and within ±{MAX_LEN:e}"
+        "sdf {label} must be finite"
     );
     Ok(p)
 }
@@ -144,8 +137,8 @@ fn field_num(op: &Value, key: &str, i: usize) -> Result<f64> {
         .ok_or_else(|| anyhow!("sdf {label} is required"))?;
     let x = super::num(v, &label)? as f64;
     ensure!(
-        x.is_finite() && x.abs() <= MAX_LEN,
-        "sdf {label} must be finite and within ±{MAX_LEN:e}"
+        x.is_finite(),
+        "sdf {label} must be finite"
     );
     Ok(x)
 }
@@ -261,13 +254,13 @@ fn parse_item(v: &Value, i: usize) -> Result<Item> {
     Ok(Item { prim, kind, k })
 }
 
-pub(super) fn build(a: &[Value], o: &Value, evaluations: &mut usize) -> Result<Geometry> {
+pub(super) fn build(a: &[Value], o: &Value) -> Result<Geometry> {
     ensure!(
         o.is_object() || o.is_null(),
         "sdf options must be an object"
     );
     let res = match o.get("res") {
-        Some(v) => super::count(v, DEFAULT_RES, MIN_RES, MAX_RES, "res")?,
+        Some(v) => super::count(v, DEFAULT_RES, MIN_RES, usize::MAX, "res")?,
         None => DEFAULT_RES,
     };
     let explicit = match o.get("bounds") {
@@ -294,14 +287,7 @@ pub(super) fn build(a: &[Value], o: &Value, evaluations: &mut usize) -> Result<G
         .as_array()
         .ok_or_else(|| anyhow!("sdf ops must be an array of primitives"))?;
     ensure!(!arr.is_empty(), "sdf ops needs at least one primitive");
-    ensure!(
-        arr.len() <= MAX_OPS,
-        "sdf ops supports at most {MAX_OPS} primitives"
-    );
-    ensure!(
-        arr.len() * res.pow(3) <= 100_000_000,
-        "reduce res or split the SDF into fewer operations"
-    );
+    let _ = res.checked_mul(res).and_then(|r2| r2.checked_mul(res)).and_then(|v| v.checked_mul(arr.len())).ok_or_else(|| anyhow!("sdf grid size overflow"))?;
     let mut items = Vec::with_capacity(arr.len());
     for (i, v) in arr.iter().enumerate() {
         items.push(parse_item(v, i)?);
@@ -321,7 +307,7 @@ pub(super) fn build(a: &[Value], o: &Value, evaluations: &mut usize) -> Result<G
         .filter(|item| item.kind == Kind::Union)
         .map(|item| item.k)
         .sum::<f64>()
-        * 0.25;
+        * 0.45;
     ensure!(blend.is_finite(), "sdf blend k sum is too large");
     lo -= DVec3::splat(blend);
     hi += DVec3::splat(blend);
@@ -331,12 +317,12 @@ pub(super) fn build(a: &[Value], o: &Value, evaluations: &mut usize) -> Result<G
     } else {
         ensure!(
             within_limit(lo) && within_limit(hi),
-            "reduce coordinates or blend k, or supply explicit SDF bounds within ±1e6"
+            "sdf bounds must be finite"
         );
     }
     let span = hi - lo;
     let max_span = span.x.max(span.y).max(span.z);
-    let pad = max_span * (0.02 + 2.0 / (res as f64 - 4.0));
+    let pad = max_span * (0.02 + 2.0 / (res.max(5) as f64 - 4.0));
     if explicit.is_none() {
         lo -= DVec3::splat(pad);
         hi += DVec3::splat(pad);
@@ -349,11 +335,7 @@ pub(super) fn build(a: &[Value], o: &Value, evaluations: &mut usize) -> Result<G
     );
 
     let bbox = MBox::from_points(MVec3::new(lo.x, lo.y, lo.z), MVec3::new(hi.x, hi.y, hi.z));
-    *evaluations = evaluations.saturating_add(arr.len() * res.pow(3));
-    ensure!(
-        *evaluations <= 128_000_000,
-        "SDF script budget exceeded; reduce res or the number of operations"
-    );
+
     let mesh = Manifold::level_set(
         |p: MVec3| -field(&items, DVec3::new(p.x, p.y, p.z)),
         bbox,
