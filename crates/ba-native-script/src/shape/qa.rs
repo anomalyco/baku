@@ -77,8 +77,11 @@ pub(crate) fn inspect_scene(draft: &Draft, opts: &Value) -> Result<Value> {
                 watertight += 1;
             } else {
                 let is_cloth = rec.is_some_and(|r| r["isCloth"] == true);
-                if be > 0 && !is_cloth {
-                    open.push(json!({"name": obj.name, "boundaryEdges": be}));
+                // Cloth is an open sheet by design: its boundary is not a defect.
+                if be > 0 {
+                    if !is_cloth {
+                        open.push(json!({"name": obj.name, "boundaryEdges": be}));
+                    }
                 } else if nm == 0 {
                     non_watertight.push(json!({"name": obj.name, "reason": "degenerate, pinched, or inconsistent winding"}));
                 }
