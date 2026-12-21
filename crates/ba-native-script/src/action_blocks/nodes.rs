@@ -282,12 +282,17 @@ impl Blocks<'_> {
 }
 
 fn socket(ty: &str, name: &str, value: &Value, mix_dt: &str) -> (&'static str, u64) {
-    if ty == "ShaderNodeMix" && matches!(name, "A" | "B" | "Result") {
-        return match mix_dt {
-            "RGBA" => ("Color", 2),
-            "VECTOR" => ("Vector", 1),
-            _ => ("Float", 0),
-        };
+    if ty == "ShaderNodeMix" {
+        if matches!(name, "Factor" | "Fac") && value.is_array() {
+            return ("Vector", 1);
+        }
+        if matches!(name, "A" | "B" | "Result") {
+            return match mix_dt {
+                "RGBA" => ("Color", 2),
+                "VECTOR" => ("Vector", 1),
+                _ => ("Float", 0),
+            };
+        }
     }
     if name == "Scale" {
         return if ty == "ShaderNodeMapping" || value.is_array() {
@@ -313,6 +318,7 @@ fn socket(ty: &str, name: &str, value: &Value, mix_dt: &str) -> (&'static str, u
 fn canonical_idname(s: &str) -> &str {
     match s {
         "ShaderNodeGeometry" => "ShaderNodeNewGeometry",
+        "ShaderNodeBsdfAnisotropic" => "ShaderNodeBsdfGlossy",
         other => other,
     }
 }
@@ -353,7 +359,7 @@ fn node_type(s: &str) -> Result<u64> {
         "ShaderNodeTexNoise" => 150,
         "ShaderNodeTexCoord" => 155,
         "ShaderNodeAddShader" => 156,
-        "ShaderNodeTexEnvironment" => 157,
+
         "ShaderNodeHoldout" => 159,
         "ShaderNodeLayerWeight" => 160,
         "ShaderNodeVolumeAbsorption" => 161,
@@ -508,27 +514,26 @@ fn tree(
                 }
                 let key = e[if output { "out" } else { "input" }].as_str().context("socket name")?;
                 let want_idx = e.get(idx_key).and_then(Value::as_u64).map(|x| x as usize);
-                let pos = match want_idx {
+                let oi = match want_idx {
                     Some(wi) => {
-                        if let Some(p) = values.iter().position(|(_, _, oi)| *oi == wi) {
-                            p
-                        } else {
+                        if !values.iter().any(|(_, _, o)| *o == wi) {
                             values.push((key, &Value::Null, wi));
-                            values.len() - 1
                         }
+                        wi
                     }
                     None => {
-                        if let Some(p) = values.iter().position(|(name, _, _)| *name == key) {
-                            p
+                        if let Some(&(_, _, o)) = values.iter().find(|(name, _, _)| *name == key) {
+                            o
                         } else {
-                            let oi = values.len();
-                            values.push((key, &Value::Null, oi));
-                            values.len() - 1
+                            let next_oi = values.iter().map(|(_, _, o)| o + 1).max().unwrap_or(0);
+                            values.push((key, &Value::Null, next_oi));
+                            next_oi
                         }
                     }
                 };
-                linked_by_pos.insert(pos, edges[j]);
+                linked_by_pos.insert(oi, edges[j]);
             }
+            values.sort_by_key(|&(_, _, oi)| oi);
             let socket_ids = b.ids(values.len())?;
             r.list(list_key, &socket_ids)?;
             let mix_dt = n["props"]["data_type"].as_str().unwrap_or("FLOAT");
@@ -567,8 +572,8 @@ fn tree(
                 s.set("type", code)?;
                 s.set("in_out", if output { 2 } else { 1 })?;
                 s.set("limit", if output { 4095 } else { 1 })?;
-                s.set("flag", if linked_by_pos.contains_key(&k) { 68 } else { 64 })?;
-                if !output && let Some(link) = linked_by_pos.get(&k) {
+                s.set("flag", if linked_by_pos.contains_key(&orig_idx) { 68 } else { 64 })?;
+                if !output && let Some(link) = linked_by_pos.get(&orig_idx) {
                     s.set("link", *link)?;
                 }
                 if code != 3 {

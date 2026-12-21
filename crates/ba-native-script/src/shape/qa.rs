@@ -355,9 +355,18 @@ fn seg_tri_cross_strict(p0: Vec3, p1: Vec3, t: &Tri, tol: f32) -> bool {
     let v = f * d.dot(q);
     if v < -1e-5 || u + v > 1.0 + 1e-5 { return false; }
     let r = f * e2.dot(q);
-    // Require strict interior crossing past flush-contact epsilon so resting faces are "contact", not "intersecting"
-    let r_eps = (1e-4f32).max(tol / d2.sqrt());
-    r > r_eps && r < 1.0 - r_eps
+    // Dimensionless interior-crossing check (never divide world-space tol by edge length |d|)
+    const R_EPS: f32 = 1e-4;
+    if !(r > R_EPS && r < 1.0 - R_EPS) {
+        return false;
+    }
+    if tol > 0.0 {
+        let n_unit = n / n2.sqrt();
+        let d0 = (p0 - t.0[0]).dot(n_unit).abs();
+        let d1 = (p1 - t.0[0]).dot(n_unit).abs();
+        return d0 > tol && d1 > tol;
+    }
+    true
 }
 
 fn tri_tri_intersect(a: &Tri, b: &Tri, tol: f32) -> bool {
@@ -501,7 +510,7 @@ fn bvh_intersects(a: &MeshBvh, b: &MeshBvh, tol: f32) -> bool {
     while let Some((ia, ib)) = stack.pop() {
         let na = &a.nodes[ia as usize];
         let nb = &b.nodes[ib as usize];
-        if !aabb_overlap_eps(na.lo, na.hi, nb.lo, nb.hi, tol) { continue; }
+        if !aabb_overlap_eps(na.lo, na.hi, nb.lo, nb.hi, 0.0) { continue; }
         if na.count > 0 && nb.count > 0 {
             for &ta in &a.order[na.start as usize..(na.start + na.count) as usize] {
                 let tri_a = &a.tris[ta as usize];
@@ -509,7 +518,7 @@ fn bvh_intersects(a: &MeshBvh, b: &MeshBvh, tol: f32) -> bool {
                 for &tb in &b.order[nb.start as usize..(nb.start + nb.count) as usize] {
                     let tri_b = &b.tris[tb as usize];
                     let (tb0, tb1) = tri_aabb(tri_b);
-                    if !aabb_overlap_eps(ta0, ta1, tb0, tb1, tol) { continue; }
+                    if !aabb_overlap_eps(ta0, ta1, tb0, tb1, 0.0) { continue; }
                     if tri_tri_intersect(tri_a, tri_b, tol) { return true; }
                 }
             }

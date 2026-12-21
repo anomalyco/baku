@@ -627,10 +627,23 @@ fn handle_guide(args: &Value, exec: &CliExec) -> Value {
     }
     if let Some(q) = args.get("search").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         let cli = vec!["search".into(), q.to_owned()];
-        return match exec(&cli, None, None) {
-            Ok(o) => ok_text(if o.stdout.trim().is_empty() { o.stderr } else { o.stdout }),
-            Err(e) => err_text("EXEC_ERROR", &e),
+        let mut out_text = match exec(&cli, None, None) {
+            Ok(o) => if o.stdout.trim().is_empty() { o.stderr } else { o.stdout },
+            Err(e) => return err_text("EXEC_ERROR", &e),
         };
+        // Also scan native ba.shape guide topics so script APIs (mat.graph, rig, dof, cloth, sky) are searchable!
+        if let Ok(g) = exec(&["guide".into(), "all".into()], None, None) && g.exit == 0 {
+            let ql = q.to_ascii_lowercase();
+            let hits: Vec<&str> = g.stdout.lines().filter(|l| l.to_ascii_lowercase().contains(&ql)).take(32).collect();
+            if !hits.is_empty() {
+                out_text.push_str("
+--- ba.shape guide matches (call ba_guide with topic: shape|materials|shaders|rig|scene|qa|run) ---
+");
+                out_text.push_str(&hits.join("
+"));
+            }
+        }
+        return ok_text(out_text);
     }
     let topic = args.get("topic").and_then(Value::as_str).unwrap_or("list");
     let cli = match topic {

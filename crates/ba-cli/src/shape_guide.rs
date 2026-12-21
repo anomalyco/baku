@@ -75,7 +75,8 @@ ANCHORS & ZERO-TRIG PLACEMENT (u = right, v = up when viewing a face)
 More: ba guide materials | scene | qa | run | all  (or: ba guide --list)
 "##;
 
-const MATERIALS: &str = r##"ba.shape materials, decals & studio (all colors sRGB by default; linear() escape hatch)
+const MATERIALS: &str = r##"(For custom Cycles node graphs run `ba guide shaders`; for skeletal rigging run `ba guide rig`.)
+ba.shape materials, decals & studio (all colors sRGB by default; linear() escape hatch)
 Colors: "#rrggbb", "#rgb", sRGB [r, g, b] in 0..1, rgb(r, g, b) in 0..255, or linear(r, g, b).
 Shorthand: shape.mat("walnut") | shape.mat("#c81d25") | shape.mat("enamel", { color: "#14453d", coat: 0.85 })
 Presetless mat({ ... }) and "#hex" default to matte_plastic (roughness 0.48, metallic 0).
@@ -301,5 +302,6 @@ EXAMPLE:
   r.pose({ spine: { rot: [10, 0, 5] } });                  // Euler XYZ degrees
   key(r, 1, { arm_L: { rot: [0, 0, 0] } });
   key(r, 4, { arm_L: { rot: [35, 0, -25] }, fore_L: { rot: [45, 0, 0] } });
+  // NOTE: A static IK target overrides FK key(r, f, ...) on that chain; animate the target EMPTY `key("Hero_IK_fore_L", f, { at })` or omit IK on FK-keyed bones.
   // Render with: ba run scene.js --frames 4 --out-dir frames --render final.png --device GPU
 "##;
