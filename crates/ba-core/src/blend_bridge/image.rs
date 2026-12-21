@@ -43,16 +43,20 @@ fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
     Ok(bytes)
 }
 
-fn relative(base: &Path, name: &str) -> Result<Vec<u8>> {
-    let relative = Path::new(name.strip_prefix("//").unwrap_or(name));
+fn relative(base: &Path, name: &str, bound: Option<&Path>) -> Result<Vec<u8>> {
+    // Blender normalizes both separators on every platform.
+    let path = name.replace('\\', "/");
+    let relative = Path::new(path.strip_prefix("//").unwrap_or(&path));
     ensure!(
-        relative
-            .components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+        relative.components().all(|c| matches!(
+            c,
+            Component::Normal(_) | Component::CurDir | Component::ParentDir
+        )),
         "expected a document-relative image path"
     );
-    let root = base.canonicalize()?;
-    let path = root.join(relative).canonicalize()?;
+    let base = base.canonicalize()?;
+    let root = bound.unwrap_or(&base);
+    let path = base.join(relative).canonicalize()?;
     ensure!(
         path.starts_with(root) && path.is_file(),
         "image outside document"
@@ -88,7 +92,7 @@ fn tiled<'a>(
                 .path
                 .replace("<UDIM>", &tile.to_string())
                 .replace("<UVTILE>", &uv);
-            Cow::Owned(relative(base, &name)?)
+            Cow::Owned(relative(base, &name, blend.root_bound())?)
         };
         Ok(bytes)
     })
@@ -189,7 +193,11 @@ pub fn texture(blend: &Blend<'_>, base: &Path, old: u64, assets: &mut AssetIndex
     } else if let Some(packed) = image.packed_bytes(blend) {
         vec![normalized(Cow::Borrowed(packed))?]
     } else {
-        vec![normalized(Cow::Owned(relative(base, &image.path)?))?]
+        vec![normalized(Cow::Owned(relative(
+            base,
+            &image.path,
+            blend.root_bound(),
+        )?))?]
     };
     let alpha = blend.get(old).map_or(0, |v| v.int("alpha_mode"));
     tag_alpha(&mut parts, alpha)?;

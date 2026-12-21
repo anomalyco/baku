@@ -113,6 +113,9 @@ pub struct Instance {
     pub visibility: Visibility,
     /// Index of the linked blend file that defines the source object (0 = root).
     pub file: usize,
+    /// Collection-cache positions from the root Empty to the member, one per level.
+    /// Blender hashes them innermost first into `DupliObject.random_id`.
+    pub indices: Vec<u32>,
 }
 
 impl Instance {
@@ -164,6 +167,20 @@ impl<'a> LinkedFiles<'a> {
             .original
             .as_ref()?;
         Some((loc.file, loc.old))
+    }
+
+    /// Lexically resolved path of a graph file, relative to the root document directory.
+    pub fn path(&self, index: usize) -> Option<&str> {
+        self.libraries
+            .as_ref()?
+            .0
+            .file(index)
+            .map(|file| file.path.as_str())
+    }
+
+    /// Number of documents in this view (root plus loaded libraries).
+    pub fn document_count(&self) -> usize {
+        self.libraries.as_ref().map_or(1, |(_, files)| files.len())
     }
 
     /// Resolve nested collection instances over this root and its linked files.
@@ -314,6 +331,17 @@ impl<'a, 'r> CollectionReader<'a, 'r> {
     }
 }
 
+struct Walk {
+    path: Vec<u64>,
+    indices: Vec<u32>,
+}
+
+struct InstancePath {
+    path: Vec<u64>,
+    files: Vec<usize>,
+    indices: Vec<u32>,
+}
+
 struct Resolver<'a, 'r> {
     files: &'r LinkedFiles<'a>,
     objects: HashMap<(usize, u64), Object>,
@@ -349,8 +377,7 @@ impl<'a, 'r> Resolver<'a, 'r> {
         object: &Object,
         file: usize,
         matrix: Mat4,
-        path: Vec<u64>,
-        path_files: Vec<usize>,
+        path: InstancePath,
         visibility: Visibility,
     ) -> Result<()> {
         if self.instances.len() >= self.limits.max_instances {
@@ -373,10 +400,11 @@ impl<'a, 'r> Resolver<'a, 'r> {
         self.instances.push(Instance {
             object,
             matrix,
-            path,
-            path_files,
+            path: path.path,
+            path_files: path.files,
             visibility,
             file,
+            indices: path.indices,
         });
         Ok(())
     }
@@ -419,7 +447,7 @@ impl<'a, 'r> Resolver<'a, 'r> {
         empty: &Object,
         file: usize,
         prefix: &Mat4,
-        path: &mut Vec<u64>,
+        walk: &mut Walk,
         stack: &mut Vec<(usize, u64)>,
         inherited: Visibility,
     ) -> Result<()> {
@@ -458,9 +486,9 @@ impl<'a, 'r> Resolver<'a, 'r> {
         self.work = reader.budget;
 
         stack.push((file, empty.old));
-        path.push(empty.old);
-        path.push(collection_raw);
-        for member in reader.order {
+        walk.path.push(empty.old);
+        walk.path.push(collection_raw);
+        for (member_index, member) in reader.order.into_iter().enumerate() {
             self.tick_work()?;
             let Some(source) = self.object_at(member.file, member.old) else {
                 continue;
@@ -474,26 +502,32 @@ impl<'a, 'r> Resolver<'a, 'r> {
             }
             let visibility = self.effective_visibility(&source, member, &inherited);
             let matrix = mat4_mul(&source.matrix_world, &space);
-            let mut instance_path = path.clone();
+            let mut instance_path = walk.path.clone();
             instance_path.push(source.old);
             let path_files = stack
                 .iter()
                 .flat_map(|&(f, _)| [f, f])
                 .chain(std::iter::once(member.file))
                 .collect();
+            let index = u32::try_from(member_index).unwrap_or(u32::MAX);
+            walk.indices.push(index);
             self.push(
                 &source,
                 member.file,
                 matrix,
-                instance_path,
-                path_files,
+                InstancePath {
+                    path: instance_path,
+                    files: path_files,
+                    indices: walk.indices.clone(),
+                },
                 visibility,
             )?;
             if source.is_collection_instance() {
-                self.expand_empty(&source, member.file, &space, path, stack, visibility)?;
+                self.expand_empty(&source, member.file, &space, walk, stack, visibility)?;
             }
+            walk.indices.pop();
         }
-        path.truncate(path.len().saturating_sub(2));
+        walk.path.truncate(walk.path.len().saturating_sub(2));
         stack.pop();
         Ok(())
     }
@@ -517,7 +551,10 @@ fn resolve_all(
         work: limits.max_work,
         instances: Vec::new(),
     };
-    let mut path = Vec::new();
+    let mut walk = Walk {
+        path: Vec::new(),
+        indices: Vec::new(),
+    };
     let mut stack = Vec::new();
     let root_objects: Vec<(u64, Visibility, bool)> = objects
         .iter()
@@ -541,7 +578,7 @@ fn resolve_all(
             &object,
             0,
             &mat4_identity(),
-            &mut path,
+            &mut walk,
             &mut stack,
             visibility,
         )?;

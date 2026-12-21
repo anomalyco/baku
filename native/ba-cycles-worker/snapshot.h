@@ -253,16 +253,40 @@ static Entities entities(Store &store, Hash h)
       require(visibility < 64 && r.u32() <= 1, "unsupported entity flags");
       Instance instance{r.matrix(), visibility, r.hash()};
       if (auto attrs = r.hash(); attrs != Hash{}) {
-        auto attr = store.get(attrs, 5, 1, 80);
-        auto label = store.get(attr.hash(), 14);
-        require(store.extended_registry && label.u32() == 1 && label.text() == "color" &&
-                    attr.u16() == 9 && attr.u16() == 8 && !attr.u16() && !attr.u16() &&
-                    attr.u64() == 1, "unsupported instance attribute");
-        label.end();
-        auto color = store.stream(attr.hash(), 8, 1);
-        for (auto &channel : instance.color)
-          channel = color.f32();
-        attr.end();
+        require(store.extended_registry, "unsupported instance attribute");
+        auto records = store.get(attrs, 5, 1, 80);
+        while (!records.bytes.empty()) {
+          auto label = store.get(records.hash(), 14);
+          require(label.u32() == 1, "invalid instance attribute name");
+          const auto name = label.text();
+          label.end();
+          const auto domain = records.u16(), format = records.u16();
+          const auto semantic = records.u16(), flags = records.u16();
+          const auto count = records.u64();
+          const auto data = records.hash();
+          require(domain == 9 && format == 8 && !semantic && !flags && count == 1,
+                  "unsupported instance attribute layout");
+          auto stream = store.stream(data, 8, 1);
+          if (name == "color") {
+            for (auto &channel : instance.color)
+              channel = stream.f32();
+          }
+          else if (name == "dupli") {
+            const auto low = stream.f32(), high = stream.f32();
+            require(low >= 0 && low <= 65535 && high >= 0 && high <= 65535,
+                    "invalid instance dupli id");
+            instance.random_id = uint32_t(low) | (uint32_t(high) << 16);
+            instance.has_random_id = true;
+            instance.dupli_generated = {-0.5f, -0.5f, -0.5f};
+            stream.f32();
+            stream.f32();
+          }
+          else {
+            require(false, "unsupported instance attribute");
+          }
+          stream.end();
+        }
+        records.end();
       }
       if (auto name = r.hash(); name != Hash{}) {
         auto table = store.get(name, 14);

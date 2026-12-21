@@ -604,14 +604,20 @@ pub fn resolve_file_libraries<'a>(
         return None;
     }
     drop(provider);
+    let root_bound = dir.canonicalize().ok();
     let mut files = Vec::with_capacity(graph.files.len());
     files.push(
         Blend::parse(file.as_bytes())
             .ok()?
-            .with_evaluation(file.evaluation()),
+            .with_evaluation(file.evaluation())
+            .with_root_bound(root_bound.clone()),
     );
     for child in views.children {
-        files.push(child?.with_evaluation(file.evaluation()));
+        files.push(
+            child?
+                .with_evaluation(file.evaluation())
+                .with_root_bound(root_bound.clone()),
+        );
     }
     Some((graph, files))
 }

@@ -1,7 +1,7 @@
 //! A byte-preserving block index. Payloads stay in file order; SDNA is
 //! consulted only for typed access, never to reserialize unknown data.
 use crate::{Block, Compression, Dna, Endian, Error, Header, Result, Value, compression};
-use std::{borrow::Cow, collections::HashMap, io::Write};
+use std::{borrow::Cow, collections::HashMap, io::Write, path::PathBuf};
 
 pub struct Blend<'a> {
     header: Header,
@@ -14,6 +14,7 @@ pub struct Blend<'a> {
     owners: Vec<usize>,
     dna: Dna,
     evaluation: crate::scene::InstanceMode,
+    root_bound: Option<PathBuf>,
 }
 
 impl<'a> Blend<'a> {
@@ -105,6 +106,7 @@ impl<'a> Blend<'a> {
             owners,
             dna,
             evaluation: crate::scene::InstanceMode::Render,
+            root_bound: None,
         })
     }
 
@@ -117,6 +119,17 @@ impl<'a> Blend<'a> {
 
     pub fn evaluation(&self) -> crate::scene::InstanceMode {
         self.evaluation
+    }
+
+    /// Canonical directory confining relative paths that traverse `..`.
+    /// Linked documents inherit the root document's directory.
+    pub fn root_bound(&self) -> Option<&std::path::Path> {
+        self.root_bound.as_deref()
+    }
+
+    pub fn with_root_bound(mut self, root: Option<PathBuf>) -> Self {
+        self.root_bound = root;
+        self
     }
 
     pub fn header(&self) -> Header {

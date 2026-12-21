@@ -31,7 +31,9 @@ impl Library {
             // A packed library remains usable even when its original directory
             // is absent. In that case only embedded image data is available.
             (
-                Blend::from_reader(bytes, usize::MAX).ok()?,
+                Blend::from_reader(bytes, usize::MAX)
+                    .ok()?
+                    .with_root_bound(Some(root.clone())),
                 dir.unwrap_or_default(),
             )
         } else {
@@ -41,7 +43,9 @@ impl Library {
             }
             let input = std::fs::File::open(&path).ok()?;
             (
-                Blend::from_reader(input, usize::MAX).ok()?,
+                Blend::from_reader(input, usize::MAX)
+                    .ok()?
+                    .with_root_bound(Some(root.clone())),
                 path.parent()?.to_owned(),
             )
         };
