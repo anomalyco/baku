@@ -1419,3 +1419,4 @@ Run `cargo test --locked --release -p ba-core --lib pbt_parity_track11`. Each te
 | ID | Invariant |
 |---|---|
 | P-PC-61 | Invented size, count and depth ceilings are removed: modifier preflight accepts subdivision levels 0..=11, faces beyond 256 corners and array weld work beyond the old budget; deep and wide geometry-node fields and color ramps beyond 16 stops evaluate to their independent piecewise values; and max-sized mesh header counts return errors instead of allocating. |
+| P-PC-57 | Generated Cycles light and integrator property sets, present, absent and legacy file versions, follow Blender's sync and versioning rules for bounces, clamps, blur, sampler, Fast GI, world sampling and lamp fields; the encoded profile and light settings match the independent model; and generated light node trees lower to the expected graph. |
