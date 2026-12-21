@@ -5,6 +5,8 @@
 mod adjacent_geometry;
 #[path = "arc_geometry.rs"]
 mod arc_geometry;
+#[path = "bm_bevel.rs"]
+mod bm_bevel;
 #[path = "boolean.rs"]
 mod boolean;
 #[path = "cache_geometry.rs"]
@@ -22,15 +24,21 @@ mod even_shell;
 #[path = "grid_bevel.rs"]
 mod grid_bevel;
 #[path = "lattice_geometry.rs"]
-mod lattice_geometry;
+pub(super) mod lattice_geometry;
 #[path = "mask_geometry.rs"]
 mod mask_geometry;
+#[path = "mesh_nodes.rs"]
+mod mesh_nodes;
+#[path = "mesh_subdiv.rs"]
+mod mesh_subdiv;
 #[path = "multires_geometry.rs"]
 mod multires_geometry;
 #[path = "node_curve.rs"]
 mod node_curve;
 #[path = "nodes_geometry.rs"]
 pub(super) mod nodes_geometry;
+#[path = "nodes_mesh.rs"]
+pub(super) mod nodes_mesh;
 #[path = "noise_geometry.rs"]
 mod noise_geometry;
 #[path = "nonmesh.rs"]
@@ -49,6 +57,8 @@ mod skin_geometry;
 mod smooth_geometry;
 #[path = "stack_geometry.rs"]
 mod stack_geometry;
+#[path = "subdiv_order.rs"]
+mod subdiv_order;
 #[path = "subdivision.rs"]
 mod subdivision;
 #[path = "surface_geometry.rs"]
@@ -101,6 +111,7 @@ impl super::LoadedBlend {
         if export {
             viewport_export::append(&file, path, namespace, &mut scene)?;
         }
+        viewport_export::round_normals(&mut scene);
         Ok(scene)
     }
 }
@@ -463,8 +474,13 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
     // Mirror duplicates edges in authored order, omitting welded seam
     // duplicates. Face traversal order cannot reconstruct that ordering.
     let mut ordered = Vec::new();
-    if stack.iter().all(|s| matches!(s, Step::Reflection(..)))
-        && mesh.edges.len() <= mesh.corner_verts.len()
+    // Array repeats them once per copy.
+    let repeated = stack.iter().any(|s| matches!(s, Step::Geometry(..)));
+    if stack.iter().all(|s| match s {
+        Step::Reflection(..) => true,
+        Step::Geometry(Modifier::Array(a), _) => a.merge.is_none(),
+        _ => false,
+    }) && mesh.edges.len() <= mesh.corner_verts.len()
     {
         for &edge in &mesh.edges {
             ensure!(
@@ -640,6 +656,15 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                         }
                     }
                 }
+                if let Modifier::Array(a) = op {
+                    let count = ordered.len();
+                    for copy in 1..a.count {
+                        let base = copy * cage.vertex_count() as u32;
+                        for i in 0..count {
+                            ordered.push(ordered[i].map(|v| base + v));
+                        }
+                    }
+                }
                 let mut next = op.apply(&engine, &cage)?;
                 if let Modifier::Subsurf(s) = op
                     && s.levels > 0
@@ -703,14 +728,18 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
             lookup.insert((a.min(b), a.max(b)), result.edges.len() as i32);
             result.edges.push([a, b]);
         }
-        for w in result.face_offsets.windows(2) {
+        'faces: for w in result.face_offsets.windows(2) {
             let face = &result.corner_verts[w[0] as usize..w[1] as usize];
             for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
-                result.corner_edges.push(
-                    *lookup
-                        .get(&(a.min(b), a.max(b)))
-                        .context("unknown mirror edge")?,
-                );
+                match lookup.get(&(a.min(b), a.max(b))) {
+                    Some(&edge) => result.corner_edges.push(edge),
+                    None if repeated => {
+                        result.edges.clear();
+                        result.corner_edges.clear();
+                        break 'faces;
+                    }
+                    None => anyhow::bail!("unknown mirror edge"),
+                }
             }
         }
     }
@@ -773,6 +802,12 @@ pub(super) fn lower(
     if armature || cached {
         active.next();
     }
+    if armature {
+        // The skin already went through the lattices that follow the rig.
+        for _ in lattice_geometry::following(file, object) {
+            active.next();
+        }
+    }
     // A skin changes positions, not polygon connectivity. Temporarily
     // replace the position domain instead of cloning the entire cage for
     // each skinned user. Always restore the authored streams on failure.
@@ -807,10 +842,122 @@ fn run_stack<'a>(
     remaining: &mut usize,
 ) -> Result<RenderMesh> {
     let mut current: Option<Mesh> = None;
+    // Attributes of `current` while it is the result of a node graph.
+    let mut carry: Option<mesh_nodes::Geo> = None;
+    // MOD_bevel clamps its material to the object's own slots, the first
+    // of the resolved table; `bind` may have appended more.
+    let own_slots = file
+        .get(object.old)
+        .and_then(|value| usize::try_from(value.int("totcol")).ok())
+        .filter(|&count| count <= object.material_slots.len());
+    // True while `current` is what the general bevel just returned for the
+    // authored mesh itself.
+    let mut beveled = false;
     let mut stack = Vec::new();
-    let mut active = active.enumerate().peekable();
+    // The node interpreter keeps materials and selection in `carry`, which
+    // no bevel kernel reads. A node modifier with a bevel anywhere below it
+    // therefore takes the constant-chain decoder, as at base, or the stack
+    // declines there.
+    let active: Vec<_> = active.collect();
+    let last_bevel = active.iter().rposition(|m| m.kind == "BEVEL");
+    let mut active = active.into_iter().enumerate().peekable();
     while let Some((index, m)) = active.next() {
         ensure!(index < 32 && stack.len() < 32, "modifier stack limit");
+        let carried = carry.take();
+        let after_bevel = std::mem::take(&mut beveled);
+        // The general bevel depends on Blender's own edge order: it takes
+        // the authored mesh, or pending steps replayed from it in order,
+        // never a mesh another kernel has left in `current`. MOD_bevel
+        // clamps the material to the object's own slots.
+        if m.kind == "BEVEL"
+            && current.is_none()
+            && let Some(raw) = file.get(m.old)
+            && let Some(own) = own_slots
+            && let Some(params) = bm_bevel::Params::decode(raw, own)
+            && (params.limit != bm_bevel::Limit::Weight || stack.is_empty())
+        {
+            // The general port's work stays charged when it declines the
+            // input; the kernels below then see the stack as it was.
+            //
+            // Face selection breaks ties between a strip's two faces
+            // (choose_rep_face). Modifiers hand it on face by face, so a
+            // uniform selection needs no map; a mixed one starts from the
+            // authored mesh.
+            let mut selected = match file.selected_faces(source) {
+                Ok(Some(flags)) if flags.contains(&false) => Some(Some(flags)),
+                Ok(_) => Some(None),
+                Err(_) => None,
+            };
+            // The replay carries the active UV map alone: further corner
+            // layers, colours and custom normals would be lost on the way.
+            let mut generated = None;
+            if !stack.is_empty()
+                && source.uv_maps.len() <= 1
+                && source.float2_attributes.len() == source.uv_maps.len()
+                && source.colors.is_empty()
+                && source.custom_normals.is_none()
+                && let Some(selected) = selected.as_mut()
+            {
+                generated = evaluate_ordered(source, &stack, remaining, selected.as_mut()).ok();
+            }
+            let input = if stack.is_empty() {
+                Some(source)
+            } else {
+                generated.as_ref()
+            };
+            let weights = if params.limit == bm_bevel::Limit::Weight {
+                file.bevel_weights(source, raw.string("edge_weight_name"))
+                    .ok()
+            } else {
+                Some(None)
+            };
+            // The bevel does not carry custom corner normals. It may run
+            // on them only ahead of a modifier that discards every one:
+            // Subsurf above level 0, or Weighted Normal without Keep Sharp
+            // (which falls back on them).
+            let replaced = active.peek().is_some_and(|(_, next)| {
+                (next.kind == "SUBSURF" && next.render_levels.is_some_and(|l| l > 0))
+                    || (next.kind == "WEIGHTED_NORMAL"
+                        && file.get(next.old).is_some_and(|v| v.int("flag") & 1 == 0))
+            });
+            if let Some(weights) = weights
+                && let Some(selected) = selected
+                && let Some(input) = input
+                && (replaced
+                    || input.custom_normals.as_ref().is_none_or(|custom| {
+                        matches!(custom, ba_blend::mesh::CustomNormals::Encoded(_, v) if v.iter().all(|n| *n == [0, 0]))
+                    }))
+                // Float corner normals are Blender's corner normals only as
+                // the reader resolved them, not as a modifier left them.
+                && (stack.is_empty()
+                    || !matches!(
+                        input.custom_normals,
+                        Some(ba_blend::mesh::CustomNormals::Float(..))
+                    ))
+                && input.corner_edges.len() == input.corner_verts.len()
+                && let cost = input
+                    .corner_verts
+                    .len()
+                    .max(input.positions.len())
+                    .saturating_mul(4 * (1 + params.seg))
+                && charge(remaining, cost).is_ok()
+                && let Some(output) =
+                    bm_bevel::apply(
+                        input,
+                        &params,
+                        weights.as_deref(),
+                        selected.as_deref(),
+                        cost,
+                        remaining,
+                    )
+            {
+                current = Some(output);
+                // A replay keeps the UV values but not the layer's name.
+                beveled = stack.is_empty();
+                stack.clear();
+                continue;
+            }
+        }
         // A topology planner has no provenance for custom split fans.
         // Edge Split remaps them; Weighted Normal replaces them.
         // Subsurf drops them by design unless UseCustomNormals is set
@@ -976,6 +1123,28 @@ fn run_stack<'a>(
             stack.clear();
             continue;
         }
+        if m.kind == "ARMATURE" {
+            // Only an armature below other modifiers reaches this point: it
+            // deforms what they generated, with the weights they propagated.
+            let mut mesh = if stack.is_empty() {
+                current.take().unwrap_or_else(|| source.clone())
+            } else {
+                let evaluated = evaluate(current.as_ref().unwrap_or(source), &stack, remaining)?;
+                stack.clear();
+                evaluated
+            };
+            charge(remaining, mesh.corner_verts.len().max(mesh.positions.len()))?;
+            ensure!(
+                mesh.weights.len() == mesh.positions.len(),
+                "missing generated armature weights"
+            );
+            charge(remaining, super::rigs::generated_skin_cost(file, object)?)?;
+            mesh.positions = super::rigs::skin_generated(file, object, m, &mesh)
+                .context("unsupported armature stack")?;
+            mesh.normals.clear();
+            current = Some(mesh);
+            continue;
+        }
         if m.kind == "NODES"
             && let Some(angle) = smooth_geometry::decode(file, m.old)
         {
@@ -992,6 +1161,11 @@ fn run_stack<'a>(
             continue;
         }
         if m.kind == "NODES" {
+            // The interpreter reads Blender's element order off a mesh: the
+            // authored one, or the general bevel's result with every layer
+            // the authored mesh had.
+            let ordered = stack.is_empty()
+                && (current.is_none() || (after_bevel && source.custom_normals.is_none()));
             if !stack.is_empty() {
                 current = Some(evaluate(
                     current.as_ref().unwrap_or(source),
@@ -1005,6 +1179,29 @@ fn run_stack<'a>(
                 surface_geometry::evaluate(file, object, m.old, mesh, remaining)
             {
                 current = Some(generated);
+                continue;
+            }
+            // An earlier step that dropped the vertex weights leaves a mesh
+            // the interpreter cannot hand on: it would give every vertex
+            // an empty list where Blender still has the weights.
+            let unweighted = carried.is_none()
+                && source.weights.iter().any(|list| !list.is_empty())
+                && mesh.weights.len() != mesh.positions.len();
+            let trusted =
+                (carried.is_some() || ordered) && last_bevel.is_none_or(|bevel| bevel < index);
+            let input = match carried {
+                Some(geo) => nodes_mesh::Input::Geo(Box::new(geo)),
+                None => nodes_mesh::Input::Mesh(mesh, current.as_ref().map(|_| source)),
+            };
+            // The attribute-carrying interpreter follows Blender's element
+            // order; graphs outside it fall to the constant-chain decoder.
+            if !unweighted
+                && trusted
+                && let Some(Ok(geo)) = nodes_mesh::evaluate(file, m.old, input, remaining)
+                && let Ok(generated) = nodes_mesh::lower(file, &geo, object, mesh)
+            {
+                current = Some(generated);
+                carry = Some(geo);
                 continue;
             }
             if let Some(generated) = nodes_geometry::evaluate(file, object, m.old, mesh, remaining)
@@ -1027,7 +1224,7 @@ fn run_stack<'a>(
             current = Some(generated);
             continue;
         }
-        if m.kind == "SUBSURF"
+        if matches!(m.kind.as_str(), "SUBSURF" | "MIRROR")
             && matches!(
                 stack.as_slice(),
                 [Step::Shell { .. }
@@ -1037,7 +1234,9 @@ fn run_stack<'a>(
         {
             let mesh = current.as_ref().unwrap_or(source);
             let mut shell = evaluate(mesh, &stack, remaining)?;
-            shell_order::restore(mesh, &mut shell);
+            if shell_order::restore(mesh, &mut shell).is_some() && m.kind == "MIRROR" {
+                shell_sharp_edges(mesh, &mut shell);
+            }
             current = Some(shell);
             stack.clear();
         }
@@ -1083,9 +1282,7 @@ fn run_stack<'a>(
         }
         let op = modifiers::decode(file, object, mesh, m).context("unsupported modifier")?;
         let raw = file.get(m.old).context("missing modifier")?;
-        if let Modifier::Mirror(ref mirror) = op
-            && (mirror.merge.is_some() || raw.ptr("mirror_ob") != 0)
-        {
+        if let Modifier::Mirror(ref mirror) = op {
             // Blender merges corresponding pairs per axis, testing the
             // distance to the reflected point, never to unrelated vertices.
             let (owner, reference) = if raw.ptr("mirror_ob") == 0 {
@@ -1240,6 +1437,127 @@ fn run_stack<'a>(
         return lower_cage(&mesh, slots);
     }
     finish(current.as_ref().unwrap_or(source), &stack, slots, remaining)
+}
+
+// Solidify copies the edge attributes to both shells (`edge_interp.copy` in
+// MOD_solidify_extrude.cc); the rim edges are new. `shell` has the edges of
+// `shell_order::restore`: outer, inner, rim.
+fn shell_sharp_edges(source: &Mesh, shell: &mut Mesh) {
+    let count = source.edges.len();
+    if source.sharp_edge.contains(&true) {
+        shell.sharp_edge = (0..shell.edges.len())
+            .map(|e| e < 2 * count && source.sharp_edge.get(e % count) == Some(&true))
+            .collect();
+    }
+}
+
+// Solidify copies the face attributes to both shells and gives each rim face
+// those of the one face on its boundary edge; rim faces follow in edge order.
+fn shell_selection(source: &Mesh, shell: &Mesh, flags: &[bool]) -> Option<Vec<bool>> {
+    let count = source.face_count();
+    if flags.len() != count {
+        return None;
+    }
+    let mut users = vec![(0u32, 0usize); source.edges.len()];
+    for (face, w) in source.face_offsets.windows(2).enumerate() {
+        for &edge in source.corner_edges.get(w[0] as usize..w[1] as usize)? {
+            let user = users.get_mut(usize::try_from(edge).ok()?)?;
+            *user = (user.0.saturating_add(1), face);
+        }
+    }
+    let mut out = [flags, flags].concat();
+    if shell.face_count() != 2 * count {
+        out.extend(
+            users
+                .iter()
+                .filter(|user| user.0 == 1)
+                .map(|user| flags[user.1]),
+        );
+    }
+    (out.len() == shell.face_count()).then_some(out)
+}
+
+// True when every corner's edge joins it to the next corner of its face and
+// no edge is loose: the cage evaluator can then replay the edge list.
+fn edges_follow_faces(mesh: &Mesh) -> bool {
+    mesh.edges.len() <= mesh.corner_verts.len()
+        && mesh.corner_edges.len() == mesh.corner_verts.len()
+        && mesh.face_offsets.windows(2).all(|w| {
+            let (start, end) = (w[0] as usize, w[1] as usize);
+            mesh.corner_verts.get(start..end).is_some_and(|face| {
+                face.iter()
+                    .zip(face.iter().cycle().skip(1))
+                    .zip(&mesh.corner_edges[start..end])
+                    .all(|((&a, &b), &edge)| {
+                        usize::try_from(edge)
+                            .ok()
+                            .and_then(|edge| mesh.edges.get(edge))
+                            .is_some_and(|&[x, y]| (x, y) == (a, b) || (x, y) == (b, a))
+                    })
+            })
+        })
+}
+
+// Evaluate pending steps one at a time, restoring after each the edge and
+// corner order that the cage evaluator does not carry, for a consumer that
+// depends on Blender's element order.
+fn evaluate_ordered(
+    base: &Mesh,
+    stack: &[Step],
+    remaining: &mut usize,
+    mut selected: Option<&mut Vec<bool>>,
+) -> Result<Mesh> {
+    let mut mesh: Option<Mesh> = None;
+    for step in stack {
+        let input = mesh.as_ref().unwrap_or(base);
+        let mut output = evaluate(input, std::slice::from_ref(step), remaining)?;
+        match step {
+            Step::Shell { .. }
+            | Step::QualityShell(..)
+            | Step::Geometry(Modifier::Solidify(_), _) => {
+                shell_order::restore(input, &mut output).context("unordered solidify")?;
+                shell_sharp_edges(input, &mut output);
+                if let Some(flags) = selected.as_deref_mut() {
+                    *flags = shell_selection(input, &output, flags)
+                        .context("unordered face selection")?;
+                }
+            }
+            Step::Geometry(Modifier::Subsurf(s), _)
+            | Step::Subdivision(Modifier::Subsurf(s), _) => {
+                ensure!(selected.is_none(), "unordered face selection");
+                subdiv_order::restore(input, s.levels, &mut output).context("unordered subsurf")?;
+            }
+            // The cage evaluator replays the edge list through a mirror or
+            // an array. Where it cannot, it numbers the edges of a mesh
+            // with sharp edges by face traversal: not Blender's order.
+            Step::Reflection(..) | Step::Geometry(Modifier::Array(_), _) => {
+                ensure!(selected.is_none(), "unordered face selection");
+                ensure!(
+                    !input.sharp_edge.contains(&true) || edges_follow_faces(input),
+                    "unordered sharp edges"
+                );
+            }
+            // Any other step keeps the order only by keeping the topology,
+            // and then the edge attributes with it.
+            _ => {
+                ensure!(
+                    output.corner_verts == input.corner_verts
+                        && output.face_offsets == input.face_offsets,
+                    "unordered modifier step"
+                );
+                output.edges.clone_from(&input.edges);
+                output.corner_edges.clone_from(&input.corner_edges);
+                output.sharp_edge.clone_from(&input.sharp_edge);
+            }
+        }
+        // A step that leaves no edge list has no Blender edge order here.
+        ensure!(
+            !output.edges.is_empty() && output.corner_edges.len() == output.corner_verts.len(),
+            "unordered modifier step"
+        );
+        mesh = Some(output);
+    }
+    mesh.context("empty modifier stack")
 }
 
 fn lower_cage(mesh: &Mesh, slots: &[Id]) -> Result<RenderMesh> {
@@ -1536,3 +1854,7 @@ mod pbt_parity_track8a;
 #[cfg(all(test, feature = "standalone-mbt"))]
 #[path = "../../../../tear/tests/pbt_parity_track9a.rs"]
 mod pbt_parity_track9a;
+
+#[cfg(all(test, feature = "standalone-mbt"))]
+#[path = "../../../../tear/tests/pbt_parity_track10a.rs"]
+mod pbt_parity_track10a;

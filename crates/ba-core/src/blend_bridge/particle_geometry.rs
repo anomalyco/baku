@@ -28,12 +28,28 @@ const PART_ROT_VEL: i64 = 2;
 const PSYS_HAIR_DYNAMICS: i64 = 1 << 2;
 const PSYS_DISABLED: i64 = 1 << 13;
 const COLLECTION_HIDE_RENDER: i64 = 1 << 3;
+const OB_DUPLI_FLAG_RENDER: u8 = 1 << 1;
 const MAX_INSTANCES: usize = 1_000_000;
+
+// Renamed from `dup_ob` and `dup_group` in 2.80.
+fn instance_object(part: Value<'_>) -> u64 {
+    match part.field("instance_object") {
+        Some(_) => part.ptr("instance_object"),
+        None => part.ptr("dup_ob"),
+    }
+}
+
+fn instance_collection(part: Value<'_>) -> Option<Value<'_>> {
+    match part.field("instance_collection") {
+        Some(_) => part.follow("instance_collection"),
+        None => part.follow("dup_group"),
+    }
+}
 
 fn prototype_ids(file: &Blend<'_>, part: Value<'_>) -> Result<Vec<u64>> {
     let mut ids = Vec::new();
     match part.int("ren_as") {
-        PART_DRAW_OB => ids.push(part.ptr("instance_object")),
+        PART_DRAW_OB => ids.push(instance_object(part)),
         PART_DRAW_GR => {
             ensure!(
                 part.int("draw") & PART_DRAW_COUNT_GR == 0,
@@ -41,7 +57,7 @@ fn prototype_ids(file: &Blend<'_>, part: Value<'_>) -> Result<Vec<u64>> {
             );
             collection_members(
                 file,
-                part.ptr("instance_collection"),
+                instance_collection(part).map_or(0, |v| v.old()),
                 &mut ids,
                 &mut HashSet::new(),
                 0,
@@ -140,6 +156,16 @@ pub(super) fn lower(
         "invalid particle system"
     );
     let mut mesh = geometry::lower(source, slots.to_vec())?;
+    // `BKE_object_visibility`: the emitter itself can be hidden in renders.
+    if owner.duplicator_visibility_flag & OB_DUPLI_FLAG_RENDER == 0 {
+        mesh.positions.clear();
+        mesh.indices.clear();
+        mesh.normals.clear();
+        mesh.corner_normals = false;
+        mesh.uv.clear();
+        mesh.tri_material.clear();
+        mesh.tri_flags.clear();
+    }
     if part.int("type") == PART_HAIR && part.int("ren_as") == PART_DRAW_PATH {
         let hair = ba_blend::strands::particle_paths(modifier, source, remaining)
             .context("unsupported hair paths")?;
@@ -667,7 +693,7 @@ fn particle_instances(
         inverse.is_finite() && file.object_world(owner.old).is_some(),
         "unsupported animated particle emitter"
     );
-    let collection_offset = part.follow("instance_collection").map(|v| {
+    let collection_offset = instance_collection(part).map(|v| {
         v.floats::<3>(if v.field("instance_offset").is_some() {
             "instance_offset"
         } else {

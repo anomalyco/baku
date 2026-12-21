@@ -12,6 +12,7 @@
 //! (with proportional properties defaulting to 1.0 instead of 0.0).
 
 use crate::fcurve;
+use crate::fmodifier::Stacks;
 use anyhow::{Context, Result, ensure};
 use ba_blend::rig::{Action, ActionLayer, AnimData, FCurve, NlaStrip, NlaTrack};
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,6 +76,17 @@ pub fn anim_data(owner: ba_blend::Value<'_>) -> Option<AnimData> {
 /// Evaluate all animation on an ID: its NLA stack and active action, or the
 /// active action alone when no NLA tracks exist (or NLA evaluation is off).
 pub fn evaluate(data: &AnimData, actions: &[Action], frame: f32, base: &Values) -> Result<Values> {
+    evaluate_with(data, actions, frame, base, &Stacks::new())
+}
+
+/// [`evaluate`] with the value F-Modifier stacks of the evaluated curves.
+pub fn evaluate_with(
+    data: &AnimData,
+    actions: &[Action],
+    frame: f32,
+    base: &Values,
+    stacks: &Stacks,
+) -> Result<Values> {
     ensure!(frame.is_finite(), "non-finite animation frame");
 
     ensure!(
@@ -100,20 +112,30 @@ pub fn evaluate(data: &AnimData, actions: &[Action], frame: f32, base: &Values) 
             return Ok(base.clone());
         }
         let action = find_action(actions, data.action)?;
-        return evaluate_action(action, data.slot_handle, frame, base);
+        return action_values(action, data.slot_handle, frame, base, stacks);
     }
 
-    evaluate_nla(data, actions, frame, base)
+    evaluate_nla(data, actions, frame, base, stacks)
 }
 
 /// Evaluate one layered action slot at frame, overlaid on base.
 pub fn evaluate_action(action: &Action, slot: i32, frame: f32, base: &Values) -> Result<Values> {
+    action_values(action, slot, frame, base, &Stacks::new())
+}
+
+fn action_values(
+    action: &Action,
+    slot: i32,
+    frame: f32,
+    base: &Values,
+    stacks: &Stacks,
+) -> Result<Values> {
     ensure!(frame.is_finite(), "non-finite animation frame");
     ensure!(
         action.layers.iter().all(|l| l.influence.is_finite()),
         "nonfinite layer influence"
     );
-    let evaluated = evaluate_layers(action, slot, frame)?;
+    let evaluated = evaluate_layers(action, slot, frame, stacks)?;
     let mut values = base.clone();
     values.extend(evaluated);
     ensure!(
@@ -142,13 +164,21 @@ fn evaluatable(curve: &FCurve) -> bool {
     !curve.rna_path.is_empty() && !has_flag(curve.flag, FCURVE_MUTED) && !curve.keyframes.is_empty()
 }
 
-fn evaluate_fcurves(curves: &[FCurve], frame: f32) -> Result<Values> {
+fn curve_value(curve: &FCurve, frame: f32, stacks: &Stacks) -> Result<f32> {
+    fcurve::evaluate_with(
+        curve,
+        frame,
+        stacks.get(&curve.old).map_or(&[], Vec::as_slice),
+    )
+}
+
+fn evaluate_fcurves(curves: &[FCurve], frame: f32, stacks: &Stacks) -> Result<Values> {
     let mut values = Values::new();
     for curve in curves {
         if !evaluatable(curve) {
             continue;
         }
-        let value = fcurve::evaluate(curve, frame)?;
+        let value = curve_value(curve, frame, stacks)?;
         values.insert((curve.rna_path.clone(), curve.array_index), value);
     }
     ensure!(
@@ -162,7 +192,7 @@ fn evaluate_fcurves(curves: &[FCurve], frame: f32) -> Result<Values> {
 /* Layered Actions                                                           */
 /* ------------------------------------------------------------------------- */
 
-fn evaluate_layers(action: &Action, slot: i32, frame: f32) -> Result<Values> {
+fn evaluate_layers(action: &Action, slot: i32, frame: f32, stacks: &Stacks) -> Result<Values> {
     /* Blender 5.3 converts legacy animato actions to the layered model on
      * load. Raw files still carrying only legacy curves evaluate as the
      * single legacy slot for compatibility with unversioned snapshots. */
@@ -170,7 +200,7 @@ fn evaluate_layers(action: &Action, slot: i32, frame: f32) -> Result<Values> {
         if action.fcurves.is_empty() {
             return Ok(Values::new());
         }
-        return evaluate_fcurves(&action.fcurves, frame);
+        return evaluate_fcurves(&action.fcurves, frame, stacks);
     }
 
     let mut result = Values::new();
@@ -178,7 +208,7 @@ fn evaluate_layers(action: &Action, slot: i32, frame: f32) -> Result<Values> {
         if layer.influence <= 0.0 {
             continue;
         }
-        let layer_result = evaluate_layer(layer, slot, frame)?;
+        let layer_result = evaluate_layer(layer, slot, frame, stacks)?;
         if layer_result.is_empty() {
             continue;
         }
@@ -192,7 +222,7 @@ fn evaluate_layers(action: &Action, slot: i32, frame: f32) -> Result<Values> {
     Ok(result)
 }
 
-fn evaluate_layer(layer: &ActionLayer, slot: i32, frame: f32) -> Result<Values> {
+fn evaluate_layer(layer: &ActionLayer, slot: i32, frame: f32, stacks: &Stacks) -> Result<Values> {
     let mut weak_result = Values::new();
     for strip in &layer.strips {
         if strip.strip_type != 0 {
@@ -204,7 +234,7 @@ fn evaluate_layer(layer: &ActionLayer, slot: i32, frame: f32) -> Result<Values> 
         let Some(bag) = strip.channelbags.iter().find(|bag| bag.slot_handle == slot) else {
             continue;
         };
-        let strip_result = evaluate_fcurves(&bag.fcurves, frame - strip.frame_offset)?;
+        let strip_result = evaluate_fcurves(&bag.fcurves, frame - strip.frame_offset, stacks)?;
         if strip_result.is_empty() {
             continue;
         }
@@ -259,7 +289,13 @@ struct SelectedStrip {
     strip_time: f32,
 }
 
-fn evaluate_nla(data: &AnimData, actions: &[Action], frame: f32, base: &Values) -> Result<Values> {
+fn evaluate_nla(
+    data: &AnimData,
+    actions: &[Action],
+    frame: f32,
+    base: &Values,
+    stacks: &Stacks,
+) -> Result<Values> {
     let tweaking = has_flag(data.flags, ADT_NLA_EDIT_ON);
     let tweaked_track = if tweaking {
         data.tracks
@@ -293,7 +329,7 @@ fn evaluate_nla(data: &AnimData, actions: &[Action], frame: f32, base: &Values) 
 
     if is_action_track_evaluated_without_nla(data, has_strips) {
         let action = find_action(actions, data.action)?;
-        return evaluate_action(action, data.slot_handle, frame, base);
+        return action_values(action, data.slot_handle, frame, base, stacks);
     }
 
     /* The active Action is appended as the top-most NLA strip, unless soloing
@@ -333,7 +369,7 @@ fn evaluate_nla(data: &AnimData, actions: &[Action], frame: f32, base: &Values) 
             if !evaluatable(curve) {
                 continue;
             }
-            let value = fcurve::evaluate(curve, strip.strip_time)?;
+            let value = curve_value(curve, strip.strip_time, stacks)?;
             upper.insert((curve.rna_path.clone(), curve.array_index), value);
         }
         if strip.blend_mode == NLASTRIP_MODE_COMBINE {

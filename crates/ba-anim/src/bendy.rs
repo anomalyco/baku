@@ -2,6 +2,7 @@
 //! Expand a group weight into adjacent spline rings at bind time. The GPU
 //! consumes ordinary palette indices, without another vertex pass.
 mod handles;
+use crate::rig::matrix::{invert_m4_m4, mul_m4_m4m4};
 use anyhow::{Context, Result, ensure};
 use ba_blend::rig::Armature;
 use glam::{Mat4, Quat, Vec3};
@@ -198,7 +199,18 @@ impl Segments {
                 ranges.push((i, 0))
             }
         }
-        let inverse = rest.iter().map(|m| m.inverse()).collect();
+        // A bone's deform matrix is Blender's pose_mat * inverse(arm_mat).
+        let bones = arm.bones.len();
+        let inverse = rest
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (i < bones)
+                    .then(|| invert_m4_m4(*m))
+                    .flatten()
+                    .unwrap_or_else(|| m.inverse())
+            })
+            .collect();
         Ok(Self {
             ranges,
             handles,
@@ -254,7 +266,7 @@ impl Segments {
             bones
                 .iter()
                 .zip(&self.inverse)
-                .map(|(&bone, &inv)| bone * inv),
+                .map(|(&bone, &inv)| mul_m4_m4m4(bone, inv)),
         );
         if self.enabled() {
             for (i, &(start, n)) in self.ranges.iter().enumerate() {

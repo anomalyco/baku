@@ -24,7 +24,9 @@ pub(super) fn positions(blend: &Blend<'_>, mesh: &Mesh, frame: f32) -> Result<Ve
     let mut time = keys.time;
     if let Some(data) = action::anim_data(key) {
         let actions: Vec<_> = blend.actions().collect();
-        let values = action::evaluate(&data, &actions, frame, &action::Values::new())?;
+        let stacks = ba_anim::fmodifier::stacks(blend, &actions);
+        let values =
+            action::evaluate_with(&data, &actions, frame, &action::Values::new(), &stacks)?;
         binding::apply_shapes(&values, &keys, &mut weights, &mut time)?;
     }
     let coefficients = shape::coefficients(&keys, &weights, time)?;

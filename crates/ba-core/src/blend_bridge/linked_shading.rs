@@ -58,7 +58,7 @@ pub(super) fn stage(file: &Blend<'_>, dir: &Path, scene: &mut Scene) -> Option<(
             }
             sample.entities.insert(entity.id, entity);
         }
-        constraints::apply(file, &mut sample, &rig.poses, &influences, id);
+        constraints::solve(file, &mut sample, &rig.poses, &influences, &id);
         total += rig.skins.values().map(Vec::len).sum::<usize>();
         if total > 1_000_000 {
             return None;

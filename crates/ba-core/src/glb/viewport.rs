@@ -220,3 +220,19 @@ pub(super) fn append(
     }
     Ok(())
 }
+
+/// Blender's glTF exporter rounds corner normals to four decimals and
+/// renormalizes them before it merges equal corners into one vertex.
+pub(super) fn round_normals(scene: &mut Scene) {
+    for mesh in scene.meshes.values_mut() {
+        for normal in &mut mesh.normals {
+            let rounded = normal.map(|x| (x * 1e4).round_ties_even() / 1e4);
+            let length = rounded.iter().map(|x| x * x).sum::<f32>().sqrt();
+            *normal = if length == 0. {
+                [0., 0., 1.]
+            } else {
+                rounded.map(|x| x / length)
+            };
+        }
+    }
+}

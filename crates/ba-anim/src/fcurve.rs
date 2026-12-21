@@ -6,6 +6,7 @@
 //! order as the reference implementation so that borderline roots and easing
 //! values stay bit-compatible.
 
+use crate::fmodifier::{Noise, evaluate_value};
 use anyhow::{Result, ensure};
 use ba_blend::rig::{FCurve, Keyframe};
 
@@ -45,6 +46,12 @@ const FRAC_PI_2: f32 = std::f32::consts::FRAC_PI_2;
 /// enabled), evaluated against the Bezier/sampled curve, and finally adjusted
 /// by the modifier's value offset and the integer-value flag.
 pub fn evaluate(curve: &FCurve, frame: f32) -> Result<f32> {
+    evaluate_with(curve, frame, &[])
+}
+
+/// [`evaluate`] followed by the curve's Noise value modifiers, which run
+/// before integer rounding (`evaluate_fcurve_ex()`).
+pub fn evaluate_with(curve: &FCurve, frame: f32, noise: &[Noise]) -> Result<f32> {
     validate(curve, frame)?;
     let keys = &curve.keyframes;
     if keys.is_empty() {
@@ -66,6 +73,9 @@ pub fn evaluate(curve: &FCurve, frame: f32) -> Result<f32> {
 
     if cycles_active {
         value += y_offset;
+    }
+    if curve.flag & FCURVE_MOD_OFF == 0 {
+        value = evaluate_value(noise, value, eval_time);
     }
     if curve.flag & FCURVE_INT_VALUES != 0 {
         value = (value + 0.5).floor();

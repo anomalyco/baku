@@ -7,6 +7,9 @@ use ba_blend::{
 };
 use std::collections::{HashMap, HashSet};
 
+#[path = "legacy_nodes.rs"]
+pub(super) mod legacy_nodes;
+
 pub(super) struct Flat {
     pub tree: NodeTree,
     pub original: HashMap<u64, u64>,
@@ -67,6 +70,7 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
     let tree = &mut flat.tree;
     let group = tree.nodes.remove(index);
     let inner = NodeTree::from_value(file.get(group.id).filter(|v| v.ty() == "bNodeTree")?);
+    let inner = legacy_nodes::upgrade(file, &inner).unwrap_or(inner);
     if tree.nodes.len() + inner.nodes.len() > MAX_NODES
         || tree.links.len() + inner.links.len() > MAX_LINKS
     {

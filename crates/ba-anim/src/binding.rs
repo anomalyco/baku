@@ -214,8 +214,9 @@ pub fn apply_pose(
         if !is_transform_property(property) {
             continue;
         }
+        // A path that does not resolve leaves its curve without effect.
         let Some(&bone) = names.get(&name) else {
-            bail!("missing pose bone {name:?} in RNA path {path:?}");
+            continue;
         };
         let transform = local
             .get_mut(bone)

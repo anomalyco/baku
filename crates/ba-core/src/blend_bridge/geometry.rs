@@ -13,6 +13,27 @@ use ba_blend::{
 use ba_scene_graph::{Id, Mesh as SceneMesh, MeshView};
 use std::collections::{HashMap, hash_map::Entry};
 
+#[path = "corner_tris.rs"]
+pub(super) mod corner_tris;
+
+// A face whose ear clipping runs out of work keeps the bounded fallback and
+// clears `exact`. So does the rest of the mesh after it: a mesh pays for
+// that search once.
+fn triangulate(
+    count: usize,
+    point: impl Fn(usize) -> [f32; 3],
+    output: &mut Vec<[usize; 3]>,
+    exact: &mut bool,
+) -> Result<()> {
+    if *exact {
+        if corner_tris::corner_tris(count, &point, output) {
+            return Ok(());
+        }
+        *exact = false;
+    }
+    crate::triangulate::triangles(count, point, output)
+}
+
 /// Blender 5.3 stores flat faces in the optional `sharp_face` boolean layer.
 /// When the layer is absent (or shorter) every face is smooth, matching RNA
 /// `use_smooth` and Cycles' smooth flag.
@@ -165,7 +186,7 @@ fn decode_corner_normal(
 /// Walk sharp-edge fans in Blender order, optionally decoding custom normals. Each signed short pair stores
 /// angles relative to the ordered smooth fan at the corner, not an octahedral
 /// direction; zero pairs are no-ops left to the normal shading path.
-fn fan_normals(
+pub(super) fn fan_normals(
     m: &BlendMesh,
     face_normals: &[[f32; 3]],
     pairs: Option<&[[i16; 2]]>,
@@ -528,6 +549,7 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         corner_normal_values.try_reserve_exact(triangle_capacity * 3)?;
     }
 
+    let mut exact = true;
     for face in 0..face_count {
         let start = m.face_offsets[face] as usize;
         let end = m.face_offsets[face + 1] as usize;
@@ -537,10 +559,11 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         let material = (m.material_indices.get(face).copied().unwrap_or(0).max(0) as usize)
             .min(last_slot) as u32;
         let flat_normal = face_normals[face];
-        crate::triangulate::triangles(
+        triangulate(
             end - start,
             |i| m.positions[m.corner_verts[start + i] as usize],
             &mut triangles,
+            &mut exact,
         )?;
         for triangle in &triangles {
             let corners = triangle.map(|i| start + i);
@@ -653,12 +676,14 @@ pub(super) fn colors(
                 if loops.is_none() {
                     let mut indices = Vec::with_capacity(lowered.indices.len() * 3);
                     let mut triangles = Vec::new();
+                    let mut exact = true;
                     for pair in mesh.face_offsets.windows(2) {
                         let start = pair[0] as usize;
-                        crate::triangulate::triangles(
+                        triangulate(
                             (pair[1] - pair[0]) as usize,
                             |i| lowered.positions[mesh.corner_verts[start + i] as usize],
                             &mut triangles,
+                            &mut exact,
                         )?;
                         indices.extend(triangles.iter().flatten().map(|&i| start + i));
                     }
@@ -1198,5 +1223,38 @@ mod tests {
             &[],
         );
         assert!(fresh(&view, &[0]).is_err());
+    }
+
+    #[test]
+    fn triangulate_keeps_the_bounded_fallback_once_a_face_runs_out_of_work() {
+        let pentagon = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [3., 2., 0.],
+            [1., 3., 0.],
+            [-1., 2., 0.],
+        ];
+        let mut triangles = Vec::new();
+        let mut exact = true;
+        triangulate(5, |i| pentagon[i], &mut triangles, &mut exact).unwrap();
+        assert_eq!(triangles, [[4, 0, 1], [1, 2, 3], [1, 3, 4]]);
+        // Collinear corners under stacked ears in front of wound circles:
+        // every ear test walks the whole kd-tree and none succeeds.
+        let mut stalled: Vec<[f32; 3]> = Vec::new();
+        for i in 0..400 {
+            let (high, middle) = (0.255 - i as f32 / 32768., 0.19 - i as f32 / 65536.);
+            stalled.extend([[high, high, 0.], [0.125, 0.125, 0.], [middle, middle, 0.]]);
+        }
+        for _ in 0..1000 {
+            stalled.extend([[0., 0., 0.], [0.5, 0.51, 0.], [15., 15., 0.]]);
+        }
+        for i in 0..3900 {
+            let (sin, cos) = (std::f32::consts::TAU * i as f32 / 390.).sin_cos();
+            stalled.push([2. + 0.5 * cos, 3.5 + 0.5 * sin, 0.]);
+        }
+        assert!(triangulate(stalled.len(), |i| stalled[i], &mut triangles, &mut exact).is_err());
+        assert!(!exact);
+        triangulate(5, |i| pentagon[i], &mut triangles, &mut exact).unwrap();
+        assert_eq!(triangles, [[0, 1, 2], [0, 2, 3], [0, 3, 4]]);
     }
 }

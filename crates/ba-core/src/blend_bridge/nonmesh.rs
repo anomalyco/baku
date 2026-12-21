@@ -3,6 +3,7 @@
 //! data pointers and editable polygon cages.
 #[path = "collection_geometry.rs"]
 mod collection_geometry;
+pub(in crate::blend_bridge) use collection_geometry::instances;
 #[path = "polygon_caps.rs"]
 pub(super) mod polygon_caps;
 

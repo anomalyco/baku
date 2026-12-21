@@ -24,6 +24,8 @@ use anyhow::{Context, bail, ensure};
 use ba_blend::pose::{Constraint, Pose};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
+#[path = "rig_constraints.rs"]
+pub mod rig_constraints;
 #[path = "stretch_to.rs"]
 pub(crate) mod stretch_to;
 #[path = "transform_constraint.rs"]

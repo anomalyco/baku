@@ -117,6 +117,7 @@ impl Multires {
                 tangents.as_ref(),
             )?;
         }
+        subdivision::restore_loop_order(source, level, &mut output);
         if level == 1 {
             rebuild_level_one_edges(source, &mut output);
         }

@@ -21,9 +21,29 @@ pub(super) fn apply(
     sampled: &animation::Influences,
     id: impl Fn(u64) -> Id,
 ) {
+    let unposed = solve(blend, scene, rigs, sampled, &id);
+    // Collection copies take the poses their Empty and prototype have after
+    // this stage. An unresolved stack leaves no evaluated pose to copy.
+    super::eval::nonmesh::instances(blend, scene, &id, |old| !unposed.contains(&old));
+}
+
+/// Evaluate the stacks in place and return the objects left authored.
+pub(super) fn solve(
+    blend: &Blend<'_>,
+    scene: &mut Scene,
+    rigs: &HashMap<u64, Pose>,
+    sampled: &animation::Influences,
+    id: &impl Fn(u64) -> Id,
+) -> HashSet<u64> {
     let mut parent_of = HashMap::new();
     let mut targets = HashMap::new();
     let mut active = HashSet::new();
+    // An Empty that instances a collection positions renderable copies.
+    let instancers: HashSet<_> = blend
+        .objects()
+        .filter(|o| o.is_collection_instance())
+        .map(|o| o.old)
+        .collect();
     for object in blend.ids("OB") {
         let old = object.old();
         let parent = object.ptr("parent");
@@ -38,7 +58,7 @@ pub(super) fn apply(
         if scene
             .entities
             .get(&id(old))
-            .is_some_and(|e| e.geometry != [0; 16])
+            .is_some_and(|e| e.geometry != [0; 16] || instancers.contains(&old))
         {
             active.insert(old);
         }
@@ -211,7 +231,7 @@ pub(super) fn apply(
                             resolve_target(
                                 scene,
                                 rigs,
-                                &id,
+                                id,
                                 &initial,
                                 &valid,
                                 (target, subtarget, head_tail),
@@ -235,6 +255,8 @@ pub(super) fn apply(
         }
         valid.insert(old, solved);
     }
+    active.retain(|old| valid.get(old) != Some(&true));
+    active
 }
 
 fn constraint_targets(object: Value<'_>) -> Option<Vec<u64>> {
