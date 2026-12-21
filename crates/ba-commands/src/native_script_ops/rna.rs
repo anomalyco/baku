@@ -668,7 +668,12 @@ fn remove(args: Vec<HostValue>) -> Host {
                         "expected a data-block of this collection ({kind:?})"
                     )));
                 }
-                run.engine.remove(item)?
+                // An object goes with its users unlinked, as `do_unlink` has it by default.
+                if *kind == Kind::Object {
+                    run.engine.remove_object_unlinking(item)?;
+                } else {
+                    run.engine.remove(item)?
+                }
             }
             RnaRef::Children(owner, key) => match key.as_str() {
                 "modifiers" => run.engine.remove_modifier(*owner, item)?,

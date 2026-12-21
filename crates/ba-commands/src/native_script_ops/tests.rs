@@ -1826,11 +1826,24 @@ fn an_operator_override_names_its_objects() {
         bench.result("for (const name of ['KeepA', 'KeepB', 'DeleteMe']) { const ob = D.objects.new(name, null); C.scene.collection.objects.link(ob); } bpy.ops.object.select_all({action: 'DESELECT'}); D.objects.get('KeepA').select_set(true); D.objects.get('KeepB').select_set(true); const status = bpy.ops.object.delete({}, {selected_objects: [D.objects.get('DeleteMe')], active_object: D.objects.get('DeleteMe')}); let refused; try { bpy.ops.object.delete({}, {area: 'VIEW_3D'}); } catch (e) { refused = e.message; } return [status, D.objects.keys(), C.selected_objects.map((o) => o.name), refused];"),
         json!([["FINISHED"], ["Camera", "Light", "Cube", "KeepA", "KeepB"], ["KeepA", "KeepB"], "bpy.ops.object.delete: context override 'area': this operator takes selected_objects, active_object and object"])
     );
-    // A deleted parent lets its children go; an object a view still looks through stays, and
-    // the failed delete removes nothing.
+    // A deleted parent lets its children go, and so does everything else that pointed at a
+    // deleted object: the scene's camera, a constraint's target, a modifier's object.
     assert_eq!(
-        bench.result("D.objects.get('KeepB').parent = D.objects.get('KeepA'); bpy.ops.object.select_all({action: 'DESELECT'}); D.objects.get('KeepA').select_set(true); D.objects.get('Light').select_set(true); const status = bpy.ops.object.delete(); bpy.ops.object.select_all({action: 'SELECT'}); let refused; try { bpy.ops.object.delete(); } catch (e) { refused = e.message; } return [status, D.objects.keys(), D.objects.get('KeepB').parent, refused];"),
-        json!([["FINISHED"], ["Camera", "Cube", "KeepB"], null, "bpy.ops.object.delete: cannot remove Object: still referenced by View3D.*camera"])
+        bench.result("const [a, b, cube, cam, light] = ['KeepA', 'KeepB', 'Cube', 'Camera', 'Light'].map((name) => D.objects.get(name)); b.parent = a; const track = cube.constraints.new('TRACK_TO'); track.target = light; const cut = cube.modifiers.new('Cut', 'BOOLEAN'); cut.object = a; const follow = b.constraints.new('COPY_LOCATION'); follow.target = cam; bpy.ops.object.select_all({action: 'DESELECT'}); a.select_set(true); light.select_set(true); const status = bpy.ops.object.delete(); const after = [D.objects.keys(), b.parent, track.target, cut.object, cube.constraints.length, cube.modifiers.length, follow.target.name, C.scene.camera.name]; D.objects.remove(cam); let gone; try { a.name; } catch (e) { gone = e.code; } return [status, after, follow.target, C.scene.camera, D.objects.keys(), gone];"),
+        json!([["FINISHED"], [["Camera", "Cube", "KeepB"], null, null, null, 1, 1, "Camera", "Camera"], null, null, ["Cube", "KeepB"], "RNA_REMOVED"])
+    );
+    // The document a save reopens holds no pointer to what was deleted.
+    let reopened = NativeEngine::from_bytes(bench.engine.exact_save()).unwrap();
+    let scene = reopened.active_scene().unwrap();
+    assert_eq!(reopened.ptr(scene, "camera").unwrap(), None);
+    assert_eq!(reopened.items(Kind::Object).len(), 2);
+    // A failed run brings the objects back with what pointed at them.
+    bench
+        .run("bpy.ops.object.select_all({action: 'SELECT'}); bpy.ops.object.delete(); throw new Error('late');")
+        .unwrap_err();
+    assert_eq!(
+        bench.result("return D.objects.keys();"),
+        json!(["Cube", "KeepB"])
     );
     // An operator that fails leaves nothing of itself, and a poll answers.
     let mut bench = Bench::new();

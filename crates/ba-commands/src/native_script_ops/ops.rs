@@ -480,29 +480,11 @@ fn scene_objects(engine: &NativeEngine) -> Rna<Vec<Handle>> {
     engine.collection_items(scene, "objects")
 }
 
-/// Remove objects as Blender's delete does: what pointed at one (the scene's camera, a child's
-/// parent) lets go first.
+/// Remove objects as Blender's delete does: what pointed at one (a scene's camera, a child's
+/// parent, a constraint's target, a modifier's object, a driver's variable) lets go of it.
 fn delete(engine: &mut NativeEngine, doomed: &[Handle]) -> Rna<()> {
-    let scenes = engine.items(Kind::Scene);
-    for scene in scenes {
-        if engine
-            .ptr(scene, "camera")?
-            .is_some_and(|camera| doomed.contains(&camera))
-        {
-            engine.set_ptr(scene, "camera", None)?;
-        }
-    }
-    for object in engine.items(Kind::Object) {
-        // A doomed child lets go too, so its doomed parent can go before it.
-        if engine
-            .ptr(object, "parent")?
-            .is_some_and(|parent| doomed.contains(&parent))
-        {
-            engine.set_ptr(object, "parent", None)?;
-        }
-    }
     for object in doomed {
-        engine.remove(*object)?;
+        engine.remove_object_unlinking(*object)?;
     }
     Ok(())
 }
