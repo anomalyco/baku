@@ -744,11 +744,17 @@ fn acquire_with(pending: Option<Settings>) -> Result<(), CommandError> {
         meter.set(Some((WaitKind::Slot, started)));
     }
     let mut waited = false;
-    let result = gpu_slot::acquire(&request, &mut probe, cmd_jobs::is_cancelled, |waiting| {
-        set_waiting(started, Some(note_wait(waiting, &settings)));
-        cmd_jobs::stage("gpu_wait");
-        waited = true;
-    });
+    let acquire = || {
+        gpu_slot::acquire(&request, &mut probe, cmd_jobs::is_cancelled, |waiting| {
+            set_waiting(started, Some(note_wait(waiting, &settings)));
+            cmd_jobs::stage("gpu_wait");
+            waited = true;
+        })
+    };
+    #[cfg(feature = "script")]
+    let result = crate::native_script_ops::outside_budget(acquire);
+    #[cfg(not(feature = "script"))]
+    let result = acquire();
     if let Some(meter) = &meter {
         meter.set(None);
     }

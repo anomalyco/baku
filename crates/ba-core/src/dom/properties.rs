@@ -170,6 +170,9 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ),
         ("Scene", "render.image_settings.quality") => Int("r.im_format.quality", 0, 100),
         ("Scene", "render.image_settings.compression") => Int("r.im_format.compress", 0, 100),
+        ("Scene", "render.dither_intensity") if record.field("r.dither_intensity").is_some() => {
+            Number("r.dither_intensity", 0.0, 2.0)
+        }
         ("Scene", "eevee.taa_render_samples") => Int("eevee.taa_render_samples", 1, 16777216),
         ("Scene", "view_settings.exposure") => Number("view_settings.exposure", -32., 32.),
         ("Scene", "view_settings.gamma") => Number("view_settings.gamma", 0., 5.),
@@ -982,6 +985,9 @@ impl NativeEngine {
             "denoising_use_gpu" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
             "use_auto_tile" => Ok(json!(raw.and_then(bool_or).unwrap_or(true))),
             "tile_size" => Ok(json!(raw.and_then(int_or).unwrap_or(2048))),
+            "seed" => Ok(json!(raw.and_then(int_or).unwrap_or(0))),
+            "use_animated_seed" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
+            "use_adaptive_sampling" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
             "use_osl" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
             "shading_system" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
             other => raw

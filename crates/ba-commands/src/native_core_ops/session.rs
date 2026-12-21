@@ -71,15 +71,18 @@ fn uptime_s(ctx: &NativeCommandContext<'_>) -> f64 {
 
 fn handle_ping(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     if bool_param(params, "init_gpu", false) {
-        if !ctx.engine.gpu_enabled() {
+        if ctx.engine.gpu_enabled() {
+            // The renderer starts with the session's first GPU render; what there is to report
+            // before that is whether the engine can say what it would use.
+            ctx.engine.gpu_info_json().map_err(shim)?;
+        } else if crate::render_executor::enabled() {
+            crate::render_executor::probe(ctx.config)?;
+        } else {
             return Err(invalid_state(
                 "init_gpu needs the GPU, but this daemon was started without GPU init (gpu = false)",
             )
             .with_hint(crate::handlers::render::GPU_OPT_IN_HINT));
         }
-        // The renderer starts with the session's first GPU render; what there is to report
-        // before that is whether the engine can say what it would use.
-        ctx.engine.gpu_info_json().map_err(shim)?;
     }
     Ok(json!({
         "pong": true,

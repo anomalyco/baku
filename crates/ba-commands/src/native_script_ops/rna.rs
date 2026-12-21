@@ -472,6 +472,20 @@ fn has(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let reference = run.refs.get(number(&args, 0)?)?;
         let key = text(&args, 1)?;
+        if let RnaRef::Record(handle) = &reference
+            && run.engine.kind(*handle).ok() == Some(Kind::Scene)
+            && matches!(
+                key.as_str(),
+                "cycles.samples"
+                    | "cycles.seed"
+                    | "cycles.use_animated_seed"
+                    | "cycles.use_adaptive_sampling"
+                    | "cycles.adaptive_threshold"
+                    | "cycles.adaptive_min_samples"
+            )
+        {
+            return Ok(HostValue::Bool(true));
+        }
         match reference.get(run.engine, &key) {
             Ok(_) => Ok(HostValue::Bool(true)),
             Err(error) if error.code == BA_ERR_NOT_FOUND => Ok(HostValue::Bool(false)),
