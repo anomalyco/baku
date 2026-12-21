@@ -690,18 +690,43 @@ fn visibility_patch(
     value: f32,
     endian: ba_blend::Endian,
 ) -> Option<(u64, usize, u8, bool)> {
-    let flags = id
-        .field("visibility_flag")
-        .or_else(|| id.field("restrictflag"))?;
+    let dna = id.file().dna();
+    let record = dna.find(id.ty())?;
+    let (flags, pointer) = ["visibility_flag", "restrictflag"]
+        .into_iter()
+        .find_map(|name| Some((id.field(name)?, dna.field(record, name)?.pointer)))?;
+    let low = low_byte(
+        flags.offset(),
+        flags.bytes().len(),
+        pointer,
+        id.bytes().len(),
+        endian,
+    )?;
     let hidden = value.is_finite() && value as i32 != 0;
     if (flags.int("") & i64::from(bit) != 0) == hidden {
         return None;
     }
-    let low = match endian {
-        ba_blend::Endian::Little => flags.offset(),
-        ba_blend::Endian::Big => flags.offset() + flags.bytes().len().checked_sub(1)?,
-    };
     Some((id.old(), low, bit, hidden))
+}
+
+/// The byte that holds the lowest bits of an integer field of `len` bytes at `offset` in a
+/// record of `record` bytes. None for a pointer, for a field of no bytes, as a file's schema
+/// can declare one, and for a field that does not lie within the record.
+fn low_byte(
+    offset: usize,
+    len: usize,
+    pointer: bool,
+    record: usize,
+    endian: ba_blend::Endian,
+) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    if pointer || offset.checked_add(last)? >= record {
+        return None;
+    }
+    Some(match endian {
+        ba_blend::Endian::Little => offset,
+        ba_blend::Endian::Big => offset + last,
+    })
 }
 
 /// Hooks are host-side evaluators, never executable data from the blend.
@@ -777,7 +802,10 @@ impl super::Document {
         if !patches.is_empty() || !flags.is_empty() {
             let mut edit = super::Edit::new(file);
             for (old, offset, bit, hidden) in flags {
-                let byte = &mut edit.bytes_mut(super::Key::id(old))?[offset];
+                let byte = edit
+                    .bytes_mut(super::Key::id(old))?
+                    .get_mut(offset)
+                    .ok_or_else(|| ShimError::range("visibility flags outside the object"))?;
                 *byte = if hidden { *byte | bit } else { *byte & !bit };
             }
             for (old, offset, value) in patches {
@@ -926,6 +954,45 @@ mod tests {
             let mesh = engine.evaluated_mesh_named("Cube")?;
             assert_eq!(mesh.visibility != 0, shown, "frame {frame}");
         }
+        Ok(())
+    }
+    #[test]
+    fn a_visibility_flag_is_patched_only_inside_its_record() -> Result<()> {
+        use ba_blend::Endian::{Big, Little};
+        // The low byte of a two-byte field, first or last by byte order.
+        assert_eq!(low_byte(10, 2, false, 64, Little), Some(10));
+        assert_eq!(low_byte(10, 2, false, 64, Big), Some(11));
+        assert_eq!(low_byte(63, 1, false, 64, Big), Some(63));
+        for endian in [Little, Big] {
+            // A field a schema declares with no bytes, also as the record's last member.
+            assert_eq!(low_byte(10, 0, false, 64, endian), None);
+            assert_eq!(low_byte(64, 0, false, 64, endian), None);
+            // A pointer, a field that leaves the record, an offset that overflows.
+            assert_eq!(low_byte(10, 8, true, 64, endian), None);
+            assert_eq!(low_byte(63, 2, false, 64, endian), None);
+            assert_eq!(low_byte(64, 1, false, 64, endian), None);
+            assert_eq!(low_byte(usize::MAX, 2, false, 64, endian), None);
+        }
+        // The flags of a real object are an integer inside it, and are patched.
+        let engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let cube = engine.find(crate::dom::Kind::Object, "Cube")?;
+        let id = engine.value(cube)?;
+        let endian = engine.document().header().endian;
+        let flags = id
+            .field("visibility_flag")
+            .or_else(|| id.field("restrictflag"))
+            .unwrap();
+        assert_eq!(
+            visibility_patch(id, 1 << 2, 1., endian),
+            Some((cube.old(), flags.offset(), 1 << 2, true))
+        );
+        assert_eq!(visibility_patch(id, 1 << 2, 0., endian), None);
         Ok(())
     }
     #[test]
