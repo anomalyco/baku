@@ -68,7 +68,6 @@ impl Patches {
     }
 
     /// Store one float.
-    #[cfg(test)]
     pub(crate) fn float(&mut self, field: Value<'_>, value: f32) -> Result<()> {
         let at = self.slot(field, 4)?;
         let bytes = match field.header().endian {

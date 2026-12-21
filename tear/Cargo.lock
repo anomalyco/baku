@@ -250,6 +250,7 @@ dependencies = [
  "ba-ext",
  "ba-fluid-gpu",
  "ba-frames",
+ "ba-hair-gpu",
  "ba-imaging",
  "ba-protocol",
  "ba-remesh-gpu",

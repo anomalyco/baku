@@ -19,6 +19,7 @@ pub mod cloth;
 pub mod cycles_bake;
 pub mod fluid;
 pub mod gpu_hook;
+pub mod hair;
 pub(crate) mod registry;
 pub mod rigid;
 pub(crate) mod scene;
@@ -210,6 +211,7 @@ pub const COMMANDS: &[(&str, NativeHandler)] = &[
     ),
     ("fluid.presets", fluid::handle_presets),
     ("fluid.solve", fluid::handle_solve),
+    ("hair.solve", hair::handle_solve),
     ("rigid.presets", rigid::handle_presets),
     ("rigid.solve", rigid::handle_solve),
     ("softbody.presets", softbody::handle_presets),
