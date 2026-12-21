@@ -1354,31 +1354,69 @@ fn native_render_one(
         let _ = eng.restore(&cp);
     }
     match (outcome, crop_rect) {
-        (Ok(out), Some(rect)) => Ok(crop_render_output(out, rect)),
+        (Ok(out), Some(rect)) => crop_render_output(out, rect),
         (other, _) => other,
     }
 }
 
-fn crop_render_output(mut out: RenderOutput, [x, y, cw, ch]: [u32; 4]) -> RenderOutput {
-    let full_w = out.width as usize;
-    let full_h = out.height as usize;
-    let (x, y, cw_u, ch_u) = (x as usize, y as usize, cw as usize, ch as usize);
-    let mut rgba = Vec::with_capacity(cw_u * ch_u * 4);
+fn crop_render_output(
+    mut out: RenderOutput,
+    [x, y, cw, ch]: [u32; 4],
+) -> Result<RenderOutput, CommandError> {
+    let out_of_bounds = || {
+        CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Crop window [{x}, {y}, {cw}, {ch}] exceeds rendered image {}x{}",
+                out.width, out.height
+            ),
+        )
+    };
+    let x_end = x.checked_add(cw).ok_or_else(out_of_bounds)?;
+    let y_end = y.checked_add(ch).ok_or_else(out_of_bounds)?;
+    if cw == 0 || ch == 0 || x_end > out.width || y_end > out.height {
+        return Err(out_of_bounds());
+    }
+    let full_w = usize::try_from(out.width).map_err(|_| out_of_bounds())?;
+    let full_h = usize::try_from(out.height).map_err(|_| out_of_bounds())?;
+    let full_pixels = full_w.checked_mul(full_h).ok_or_else(out_of_bounds)?;
+    let full_rgba_len = full_pixels.checked_mul(4).ok_or_else(out_of_bounds)?;
+    if out.rgba.len() != full_rgba_len {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Rendered RGBA buffer length {} does not match {}x{} ({full_rgba_len} bytes)",
+                out.rgba.len(),
+                out.width,
+                out.height
+            ),
+        ));
+    }
+    let (x, y, cw_u, ch_u) = (
+        usize::try_from(x).map_err(|_| out_of_bounds())?,
+        usize::try_from(y).map_err(|_| out_of_bounds())?,
+        usize::try_from(cw).map_err(|_| out_of_bounds())?,
+        usize::try_from(ch).map_err(|_| out_of_bounds())?,
+    );
+    let crop_pixels = cw_u.checked_mul(ch_u).ok_or_else(out_of_bounds)?;
+    let crop_rgba_len = crop_pixels.checked_mul(4).ok_or_else(out_of_bounds)?;
+    let row_bytes = cw_u.checked_mul(4).ok_or_else(out_of_bounds)?;
+    let mut rgba = Vec::with_capacity(crop_rgba_len);
     for row in y..y + ch_u {
         let start = (row * full_w + x) * 4;
-        rgba.extend_from_slice(&out.rgba[start..start + cw_u * 4]);
+        rgba.extend_from_slice(&out.rgba[start..start + row_bytes]);
     }
     out.rgba = rgba;
-    if out.depth.len() == full_w * full_h {
-        let mut depth = Vec::with_capacity(cw_u * ch_u);
+    if out.depth.len() == full_pixels {
+        let mut depth = Vec::with_capacity(crop_pixels);
         for row in y..y + ch_u {
             let start = row * full_w + x;
             depth.extend_from_slice(&out.depth[start..start + cw_u]);
         }
         out.depth = depth;
     }
-    if out.linear.len() == full_w * full_h {
-        let mut linear = Vec::with_capacity(cw_u * ch_u);
+    if out.linear.len() == full_pixels {
+        let mut linear = Vec::with_capacity(crop_pixels);
         for row in y..y + ch_u {
             let start = row * full_w + x;
             linear.extend_from_slice(&out.linear[start..start + cw_u]);
@@ -1387,7 +1425,7 @@ fn crop_render_output(mut out: RenderOutput, [x, y, cw, ch]: [u32; 4]) -> Render
     }
     out.width = cw;
     out.height = ch;
-    out
+    Ok(out)
 }
 
 fn srgb_to_linear(u: u8) -> f32 {
