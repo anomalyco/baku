@@ -263,6 +263,37 @@ pub fn point(prefix: &Path, version: &str, stage: &Path) -> Result<()> {
     Ok(())
 }
 
+// Keep one stable alias so switching current publishes the binaries and skill together.
+pub(super) fn skills_link(prefix: &Path) -> Result<()> {
+    let path = prefix.join("skills");
+    #[cfg(unix)]
+    let target = Path::new("current/skills");
+    #[cfg(windows)]
+    let target = PathBuf::from(ba_supervisor::paths::display_path(prefix)).join("current/skills");
+    if present(&path)? {
+        #[cfg(unix)]
+        let existing = fs::read_link(&path);
+        #[cfg(windows)]
+        let existing = junction::get_target(&path);
+        ensure!(
+            existing.is_ok_and(|link| link == target),
+            "Refusing to replace unrelated {}",
+            path.display()
+        );
+        return Ok(());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, path)?;
+    #[cfg(windows)]
+    {
+        let stage = tempfile::tempdir_in(prefix)?;
+        let link = stage.path().join("skills");
+        junction::create(target, &link)?;
+        fs::rename(link, path)?;
+    }
+    Ok(())
+}
+
 /// Published trees are immutable: a broker may still spawn its verifier
 /// and children from the old generation until its last receipt is durable.
 /// '~' is outside the release version alphabet. The private staging nonce
@@ -289,6 +320,7 @@ fn activate(prefix: &Path, version: &str, managed: bool, new: &Path, stage: &Pat
         !present(&destination)?,
         "installation generation already exists"
     );
+    skills_link(prefix)?;
     fs::rename(new, destination)?;
     point(prefix, &generation, stage)
 }

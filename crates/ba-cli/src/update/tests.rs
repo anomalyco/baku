@@ -262,6 +262,26 @@ fn farm_receipt_requires_ready_replacement_or_reports_drain() {
 }
 
 #[test]
+fn bundled_skill_follows_current_on_install_and_update() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let versions = root.join("versions");
+    fs::create_dir(&versions)?;
+    for version in ["0.7.1", "0.7.2"] {
+        let stage = tempfile::tempdir_in(&versions)?;
+        let new = stage.path().join("new");
+        fs::create_dir_all(new.join("skills/baku"))?;
+        fs::write(new.join("skills/baku/SKILL.md"), version)?;
+        activate(&root, version, version != "0.7.1", &new, stage.path())?;
+        drop(stage);
+        for path in ["skills/baku/SKILL.md", "current/skills/baku/SKILL.md"] {
+            assert_eq!(fs::read_to_string(root.join(path))?, version);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn same_version_repair_keeps_live_generation_and_switches_current() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;

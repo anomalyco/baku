@@ -38,28 +38,26 @@ pub fn help(globals: &Globals) -> i32 {
         "Baku CLI (ba {}) - native scene editing and rendering, with Blender 5.3 compatibility.\n\n",
         env!("BA_BUILD_VERSION")
     ));
-    text.push_str("Use --native-strict to prevent fallback to ba-daemon.\n\n");
-    text.push_str(STUDIO);
-    text.push_str("For Blender-specific commands and extensions see ba guide.\n\n");
     text.push_str(
-        "Beyond one scene (each has --help; guide topics edit, farm, extensions below):\n",
+        r#"Capabilities & discovery
+  Find       ba commands | ba search <words> | ba describe <cmd> | ba guide
+  Schema     ba schema.search | ba schema.describe --id <type>
+  Scene      ba script | ba session.open | ba scene.inspect | ba camera.fit
+  Mesh       ba mesh.boolean | ba mesh.remesh | ba mesh.decimate
+  Sculpt     ba mesh.sculpt_strokes | ba snapshot.save | ba snapshot.restore
+  Textures   ba texture extract | ba texture delight | ba texture project
+  Baking     ba bake | ba bake.maps | ba bake.physics
+  Physics    ba cloth | ba softbody | ba fluid | ba rigid
+  Checks     ba spatial.clearance | ba spatial.section | ba lint | ba image
+  Render     ba render.frame | ba render.contact_sheet | ba render.sequence
+  Assets     ba asset.import | ba asset.export | ba export.glb
+  Runtime    ba status | ba config.get | ba daemon | ba gpu | ba mcp
+  Projects   ba edit | ba tasks | ba ext | ba job.wait"#,
     );
-    text.push_str(
-        "  ba tasks      independent shots/fixes: add-batch --as lead < tasks.json, then ready;\n                dispatch in parallel with separate --session names\n  ba lint       check evaluated clipping, containment and UV stretch; ba lint --help\n",
-    );
-    text.push_str(
-        "  ba edit       conform PNG shots, holds and 48 kHz WAV trim/fade/pad in one command;\n",
-    );
-    text.push_str("                verified MP4 export, instead of ffmpeg: init, apply, build, verify, sheet\n");
     #[cfg(feature = "farm")]
-    text.push_str("  ba worker     cross-machine GPU render pool: join (render machine), host <worker-id>\n                (home), revoke <id>; ba status shows the lanes\n");
-    text.push_str(
-        "  ba extension  searchable domain packs: list --query <q> [--limit 1..3], install <dir>\n",
-    );
-    text.push_str(
-        "  ba rigid      rigid-body solve and presets: ba rigid presets | ba rigid solve\n",
-    );
-    text.push_str("  previews      render.frame --preset workbench|wireframe, or render.contact_sheet, before\n                an expensive Cycles render\n\n");
+    text.push_str(" | ba farm | ba worker");
+    text.push_str("\n\nUse --native-strict to prevent fallback to ba-daemon.\n\n");
+    text.push_str(STUDIO);
     text.push_str(&ba_spec::guide::guide());
     text.push_str("\nUsage:\n");
     text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");

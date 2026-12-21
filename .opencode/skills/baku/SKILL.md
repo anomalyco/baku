@@ -5,6 +5,20 @@ description: Drive headless Blender 5.3 with Baku (the `ba` CLI). Open a .blend 
 
 # Baku
 
+## Capabilities & discovery
+
+`ba commands` lists commands. `ba search <words>` finds them. `ba describe <cmd>` shows parameters. `ba schema.describe --id <type>` lists live Blender properties and sockets. `ba guide` prints the reference.
+
+| Area | Commands after `ba` |
+| --- | --- |
+| Scene | `script`, `session.open`, `scene.inspect`, `snapshot.save`, `asset.import`, `export.glb` |
+| Mesh | `mesh.boolean`, `mesh.remesh`, `mesh.decimate`, `mesh.sculpt_strokes` |
+| Textures & baking | `texture extract`, `texture delight`, `texture project`, `bake`, `bake.maps` |
+| Physics | `cloth`, `softbody`, `fluid`, `rigid`, `bake.physics` |
+| Checks | `spatial.clearance`, `spatial.section`, `lint`, `image stats`, `image diff` |
+| Rendering & editing | `camera.fit`, `render.frame`, `render.contact_sheet`, `render.sequence`, `edit` |
+| Coordination & extensions | `tasks`, `job.wait`, `farm`, `worker`, `ext` |
+
 Run `ba edit init` at the project root (`project.json`), with `shots/<id>/` and `assets/` below it. Open by ID (`ba session.open --path s09b`); use `read_only: true` for parallel inspection or old-take A/B renders.
 
 **Two or more independent shots or fixes? Start them together.** Seed the board once, then dispatch the ready work immediately. Tasks coordinate workers; they don't launch them.
@@ -27,7 +41,7 @@ ba --session NAME session.shutdown
 Run `ba update` to install, `--channel stable|dev` to switch or `--force` to reinstall.
 After updating, run `ba changelog --since <prev>` for release notes, or use `ba update --notes`.
 For custom locations use `--prefix DIR --install-dir DIR` (`BAKU_PREFIX`, `BAKU_INSTALL`).
-Refresh this skill from `current/skills/baku` after updating.
+Refresh this skill from `<prefix>/skills/baku` (also `<prefix>/current/skills/baku`) after updating.
 
 Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bpy-style JavaScript: `D` is `bpy.data`, `C` is `bpy.context`, no Python). Call commands in the same program with `await ba.<group>.<command>({...})`. Commands act on the live scene; the saved `.blend` is only what `session.open` reads and `session.save` writes.
 

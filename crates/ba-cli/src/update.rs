@@ -132,8 +132,10 @@ impl Options {
         };
         let bin = std::path::absolute(bin)?;
         ensure!(
-            !bin.starts_with(prefix.join("versions")) && !bin.starts_with(prefix.join("current")),
-            "The command directory must be outside current and versions"
+            !["versions", "current", "skills"]
+                .iter()
+                .any(|dir| bin.starts_with(prefix.join(dir))),
+            "The command directory must be outside current, versions and skills"
         );
         let channel = channel
             .or_else(|| variable("BAKU_CHANNEL"))
@@ -183,6 +185,12 @@ impl Options {
             add_notes(&mut result, entries, self.notes);
         } else if !self.check {
             install::cleanup(&self.prefix)?;
+            // Older installers only published current.
+            if receipt(&self.prefix)?.is_some()
+                && self.prefix.join("current/skills/baku/SKILL.md").is_file()
+            {
+                install::skills_link(&self.prefix)?;
+            }
         }
         Ok(result)
     }
