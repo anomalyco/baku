@@ -50,6 +50,8 @@ mod budget;
 #[cfg(feature = "script")]
 mod bulk;
 #[cfg(feature = "script")]
+mod extensions;
+#[cfg(feature = "script")]
 mod modules;
 #[cfg(feature = "script")]
 mod ops;
@@ -140,6 +142,13 @@ pub trait CommandHost {
         let _ = published;
         let value = self.dispatch(engine, "session.save", params)?;
         publish(value)
+    }
+
+    /// The project directory the session bound extensions to (`--extensions`,
+    /// `BAKU_EXTENSIONS` or the user's configuration), whose lockfile pins what an `ext:`
+    /// import loads. A program's root never binds one.
+    fn extensions_project(&self) -> Option<PathBuf> {
+        None
     }
 
     /// Where the session keeps the path of the one review image a posted take left in its

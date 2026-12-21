@@ -838,9 +838,14 @@ fn execute(
     data: Value,
     limits: Limits,
     commands: &[String],
+    extensions: Option<(ba_ext::Registry, Option<PathBuf>)>,
     cancel: Option<CancelCheck>,
     budget: Arc<Budget>,
 ) -> Result<Option<Outcome>, CommandError> {
+    let ext = match extensions {
+        Some((registry, unbound)) => super::extensions::object(registry, unbound),
+        None => HostValue::Undefined,
+    };
     let bulk = super::bulk::object();
     let mut ba = namespace("", commands);
     // Also ba.bulk: programs look for everything under ba.
@@ -858,6 +863,7 @@ fn execute(
                 ("params", HostValue::from_json(&data)),
                 ("__rna", rna.clone()),
                 ("fs", fs.clone()),
+                ("__ext", ext.clone()),
             ]
         })
         .extension(modules.clone())
@@ -1264,6 +1270,13 @@ pub(super) fn run(
     {
         roots.0.push(dir.to_path_buf());
     }
+    // Extensions are the session's: a lockfile under the program's root (a cloned repository,
+    // a downloaded folder) binds nothing.
+    let ext_project = session.commands.extensions_project();
+    let unbound_lockfile =
+        super::extensions::unbound_lockfile(ext_project.as_deref(), root.as_deref());
+    let extensions = ba_ext::Registry::new(ext_project.clone(), params)
+        .map_err(|error| super::extensions::command_error(&error))?;
     let source = format!("{STUB}\n{code}");
     let stub_bytes = source.len() - code.len();
     let (module_system, imports) = modules::system(
@@ -1273,6 +1286,9 @@ pub(super) fn run(
             entry: max_source + stub_bytes,
             module: max_source,
         },
+        &extensions,
+        unbound_lockfile.as_deref(),
+        origin,
     );
     // Every command the session serves, except those that would recurse or need the socket, and
     // except what this origin may not run.
@@ -1352,7 +1368,9 @@ pub(super) fn run(
             .and_then(Value::as_bool)
             .unwrap_or(true);
     let rollback = params["rollback"] == true;
-    let jail = Arc::new(Jail::new(root.clone(), fs_modules, max_source as u64));
+    let jail = Arc::new(
+        Jail::new(root.clone(), fs_modules, max_source as u64).with_extensions(ext_project),
+    );
     // What an earlier command left pending is not this run's to report or to bring back.
     session.engine.clear_animated_writes();
     // An atomic run is a restore point: the document as it is now, and the journal's position
@@ -1382,21 +1400,26 @@ pub(super) fn run(
         replaced: None,
         max_array_length: limits.max_array_length.unwrap_or(usize::MAX) as u64,
         max_heap_bytes: limits.max_heap_bytes.unwrap_or(u64::MAX),
+        asset_pins: Default::default(),
     };
     let cancel = run.cancel.clone();
     let active_jail = Arc::clone(&run.jail);
     let outcome = enter(&mut run, || {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             super::scope::with_jail(active_jail, || {
-                execute(
-                    &compiled,
-                    &module_system,
-                    data,
-                    limits,
-                    &commands,
-                    cancel,
-                    Arc::clone(&budget),
-                )
+                ba_ext::assets::with_offline(params["offline_assets"] == true, || {
+                    execute(
+                        &compiled,
+                        &module_system,
+                        data,
+                        limits,
+                        &commands,
+                        // A program the .blend carries has no ba.extensions.
+                        (!origin.is_file_carried()).then_some((extensions, unbound_lockfile)),
+                        cancel,
+                        Arc::clone(&budget),
+                    )
+                })
             })
         }))
     });

@@ -134,6 +134,9 @@ pub(super) struct Run<'a> {
     pub(super) replaced: Option<serde_json::Value>,
     pub(super) max_array_length: u64,
     pub(super) max_heap_bytes: u64,
+    /// The assets of each extension operation the run resolved, by its selector: an asset is
+    /// read as it was pinned then.
+    pub(super) asset_pins: HashMap<String, BTreeMap<String, ba_ext::AssetSpec>>,
 }
 
 impl Run<'_> {

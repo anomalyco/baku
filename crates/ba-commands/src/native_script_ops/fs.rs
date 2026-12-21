@@ -231,7 +231,13 @@ pub struct Jail {
     pub modules: Vec<PathBuf>,
     /// The most bytes one read or write transfers.
     pub max_bytes: u64,
+    /// The session's extension project, and the verified asset files of it this run was
+    /// handed: each readable as that one file, not as a directory.
+    ext_project: Option<PathBuf>,
+    asset_views: std::sync::Arc<std::sync::Mutex<AssetViews>>,
 }
+
+type AssetViews = std::collections::HashMap<PathBuf, ba_ext::AssetSpec>;
 
 impl Jail {
     pub fn new(root: Option<PathBuf>, modules: Vec<PathBuf>, max_bytes: u64) -> Self {
@@ -240,7 +246,23 @@ impl Jail {
             root: root.map(plain),
             modules: modules.into_iter().map(plain).collect(),
             max_bytes,
+            ext_project: None,
+            asset_views: Default::default(),
         }
+    }
+
+    /// The jail of a run in a session bound to an extension project.
+    pub fn with_extensions(mut self, project: Option<PathBuf>) -> Self {
+        self.ext_project = project;
+        self
+    }
+
+    /// Let the run read `path`, an asset the extension store verified against `spec`.
+    pub(super) fn grant_asset(&self, path: PathBuf, spec: ba_ext::AssetSpec) {
+        self.asset_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path, spec);
     }
 
     /// The root from script.run's root param: an existing directory, canonicalised.
@@ -294,6 +316,24 @@ impl Jail {
     pub fn resolve(&self, op: &str, path: &str, write: bool) -> Result<PathBuf, String> {
         if path.contains('\0') {
             return Err(format!("fs.{op}: a path holds no NUL byte"));
+        }
+        // A verified asset is read by the exact path the store gave, checked again now.
+        if !write
+            && matches!(op, "read" | "read_bytes" | "stat" | "exists")
+            && let Some(dir) = &self.ext_project
+            && let Some(spec) = self
+                .asset_views
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(Path::new(path))
+                .cloned()
+        {
+            let view =
+                ba_ext::assets::verify_asset_blob(dir, "view", &spec).map_err(|e| e.to_string())?;
+            if view == Path::new(path) {
+                return Ok(view);
+            }
+            return Err(format!("fs.{op}: stale asset view"));
         }
         let bases = self.bases(write);
         if bases.is_empty() {

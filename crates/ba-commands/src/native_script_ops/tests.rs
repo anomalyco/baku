@@ -43,6 +43,7 @@ struct Recorder {
     cancel: std::sync::Arc<AtomicBool>,
     scratch: PathBuf,
     review: Option<PathBuf>,
+    extensions: Option<PathBuf>,
 }
 
 impl CommandHost for Recorder {
@@ -201,6 +202,10 @@ impl CommandHost for Recorder {
     fn review_slot(&mut self) -> Option<&mut Option<PathBuf>> {
         Some(&mut self.review)
     }
+
+    fn extensions_project(&self) -> Option<PathBuf> {
+        self.extensions.clone()
+    }
 }
 
 struct Bench {
@@ -225,6 +230,7 @@ impl Bench {
                 cancel: flag,
                 scratch: scratch.path().to_path_buf(),
                 review: None,
+                extensions: None,
             },
             config,
             scratch,
@@ -1786,7 +1792,7 @@ fn the_policy_covers_operators_with_a_script_body() {
 }
 
 #[test]
-fn an_extension_is_not_imported() {
+fn an_extension_that_is_not_installed_is_not_imported() {
     let mut bench = Bench::new();
     for code in [
         "import 'ext:0123456789abcdef0123456789abcdef';",
@@ -1794,11 +1800,260 @@ fn an_extension_is_not_imported() {
     ] {
         let error = bench.fails(code);
         assert!(
-            error.message.contains("extensions are not available"),
+            error.message.contains("EXT_NOT_INSTALLED"),
             "{}",
             error.message
         );
     }
+}
+/// An extension that places a marker and counts objects, installed in `project`: its files
+/// by path, and the digest of its one asset.
+fn install_scene_kit(project: &Path) -> (std::collections::BTreeMap<String, Vec<u8>>, String) {
+    let (asset_bytes, asset_b3) = ba_ext::write_blob(project, b"verified-asset-payload").unwrap();
+    let mut files = std::collections::BTreeMap::new();
+    files.insert(
+        "esm/math_helper.js".to_string(),
+        b"import { Vector } from 'mathutils';\nexport function offsetPos(pos, dz) {\n  const v = Vector(pos).add(Vector([0, 0, dz]));\n  return [v[0], v[1], v[2]];\n}\n".to_vec(),
+    );
+    files.insert(
+        "esm/place.js".to_string(),
+        b"import bpy from 'bpy';\nimport { offsetPos } from './math_helper.js';\nexport async function place(ctx) {\n  if (ctx.phase === 'plan') {\n    return { kind: 'place', name: ctx.input.name, effects: ['scene'] };\n  }\n  const mesh = bpy.data.meshes.new(ctx.input.name + '_Mesh');\n  const ob = bpy.data.objects.new(ctx.input.name, mesh);\n  bpy.context.scene.collection.objects.link(ob);\n  ob.location = offsetPos(ctx.input.pos, ctx.input.dz || 0);\n  bpy.context.view_layer.update();\n  return { object: ob.name, location: [ob.location[0], ob.location[1], ob.location[2]], asset: ctx.input.use_asset ? ctx.asset('ref.blob') : null };\n}\n".to_vec(),
+    );
+    files.insert(
+        "esm/inspect_only.js".to_string(),
+        b"import bpy from 'bpy';\nexport async function count(ctx) {\n  if (ctx.phase === 'plan') return { kind: 'count' };\n  return { objects: Array.from(bpy.data.objects).length };\n}\n".to_vec(),
+    );
+    files.insert(
+        "schemas/place.json".to_string(),
+        serde_json::to_vec(&json!({
+            "type": "object",
+            "required": ["name", "pos"],
+            "properties": {
+                "name": {"type": "string", "minLength": 1},
+                "pos": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                "dz": {"type": "number"},
+                "use_asset": {"type": "boolean"}
+            },
+            "additionalProperties": false
+        }))
+        .unwrap(),
+    );
+    files.insert(
+        "schemas/count.json".to_string(),
+        serde_json::to_vec(
+            &json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        )
+        .unwrap(),
+    );
+    let integrity = ba_ext::build_integrity_table(&files).unwrap();
+    files.insert(
+        "integrity.json".to_string(),
+        serde_json::to_vec(&integrity).unwrap(),
+    );
+    let manifest = json!({
+        "schema": "baku.extension/1",
+        "id": "acme.scene_kit",
+        "version": "1.0.0",
+        "summary": "Place and count verified scene objects.",
+        "keywords": ["place", "marker", "locator", "count"],
+        "tags": ["scene", "layout"],
+        "capabilities": ["scene.place", "scene.count"],
+        "cards": {
+            "marker.place": {"cap": "scene.place", "usage": "Create and place a named scene marker.", "example": {"name": "PinA", "pos": [1, 2, 0]}},
+            "scene.count": {"cap": "scene.count", "usage": "Count objects currently in the scene.", "example": {}}
+        },
+        "runtime": {"abi": "baku.ps-esm/1", "blender": "5.3"},
+        "quickstart": {
+            "marker.place": {"intents": ["place marker", "create locator"]},
+            "scene.count": {"intents": ["count objects"]}
+        },
+        "operations": {
+            "marker.place": {"entry": "esm/place.js#place", "schema": "schemas/place.json", "needs": ["math"], "effects": ["scene"]},
+            "scene.count": {"entry": "esm/inspect_only.js#count", "schema": "schemas/count.json", "effects": ["read"]}
+        },
+        "modules": {"math": "esm/math_helper.js"},
+        "assets": {"ref.blob": {"type": "bin", "bytes": asset_bytes, "blake3": asset_b3}}
+    });
+    files.insert(
+        "extension.json".to_string(),
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    ba_ext::install_from_map(project, &files, None).unwrap();
+    (files, asset_b3)
+}
+
+#[test]
+fn an_extension_the_session_bound_is_imported_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = real(dir.path()).join("film");
+    std::fs::create_dir_all(&project).unwrap();
+    let (files, asset_b3) = install_scene_kit(&project);
+    let mut bench = Bench::new();
+    let use_it = "return await ba.extensions.use(params);";
+
+    // No project bound: an ext: import finds nothing, and a lockfile under the program's
+    // root binds nothing.
+    let found = ba_ext::search_project(&project, "place marker tag:layout", 3).unwrap();
+    let module = found.items[0].module.clone();
+    let place = |name: &str| json!({"module": module, "input": {"name": name, "pos": [1.0, 2.0, 3.0], "dz": 0.5}});
+    let error = bench
+        .request(json!({"code": use_it, "params": place("Unbound"), "root": project}))
+        .unwrap_err();
+    assert!(
+        error.message.contains("EXT_NOT_INSTALLED"),
+        "{}",
+        error.message
+    );
+    let error = bench
+        .request(
+            json!({"code": "return ba.extensions.list({query: 'place marker'});", "root": project}),
+        )
+        .unwrap_err();
+    assert!(
+        error.message.contains("never auto-bind"),
+        "{}",
+        error.message
+    );
+
+    // Bound by the session: the module is the operation, its input checked against its schema.
+    bench.host.extensions = Some(project.clone());
+    let out = bench
+        .request(json!({
+            "code": "const {submit} = await import(params.module); const out = await submit(params.input); return [out, fs.read_bytes(out.output.asset).length];",
+            "params": {"module": module, "input": {"name": "Beacon1", "pos": [1.0, 2.0, 3.0], "dz": 0.5, "use_asset": true}},
+        }))
+        .unwrap();
+    let submitted = &out["result"][0];
+    assert_eq!(submitted["selected"]["id"], "acme.scene_kit");
+    assert_eq!(submitted["selected"]["operation"], "marker.place");
+    assert_eq!(submitted["output"]["object"], "Beacon1");
+    assert_eq!(submitted["output"]["location"][2], 3.5);
+    // The asset is a file of the store, readable by the run as that one verified file.
+    assert!(
+        submitted["output"]["asset"]
+            .as_str()
+            .unwrap()
+            .contains(&asset_b3)
+    );
+    assert_eq!(out["result"][1], 22);
+    let beacon = bench.engine.find(Kind::Object, "Beacon1").unwrap();
+    assert_eq!(
+        bench.engine.get_json(beacon, "location").unwrap(),
+        json!([1.0, 2.0, 3.5])
+    );
+    let again = bench
+        .request(json!({"code": use_it, "params": place("Beacon2"), "detail": true}))
+        .unwrap();
+    assert_eq!(again["result"]["output"]["object"], "Beacon2");
+    assert!(
+        again["detail"]["modules"]["cache_hits"].as_u64().unwrap() >= 1,
+        "{again}"
+    );
+    let listed = bench.result("const found = ba.extensions.list({query: 'count objects', k: 3}); const d = ba.extensions.describe(found.items[0].module, {full: true}); const out = await ba.extensions.use({id: d.id, op: d.op}); return [d.id, d.op, out.output.objects, (await ba.extensions.load(found.items[0].module)).submit !== undefined];");
+    assert_eq!(listed[0], "acme.scene_kit");
+    assert_eq!(listed[1], "scene.count");
+    assert!(
+        listed[2].as_u64().unwrap() >= 5 && listed[3] == true,
+        "{listed}"
+    );
+
+    // Input the schema refuses, a module of the package named directly, and a tampered file.
+    let error = bench
+        .request(json!({"code": use_it, "params": {"module": module, "input": {"name": "Bad", "pos": [1, 2]}}}))
+        .unwrap_err();
+    assert!(
+        error.message.contains("VALIDATION_ERROR") || error.message.contains("minItems"),
+        "{}",
+        error.message
+    );
+    assert!(bench.engine.find(Kind::Object, "Bad").is_err());
+    let modules = real(dir.path()).join("mods");
+    std::fs::create_dir_all(&modules).unwrap();
+    let error = bench
+        .request(json!({
+            "code": format!("return await import('ext-file:{}/esm/place.js');", module.strip_prefix("ext:").unwrap()),
+            "module_paths": [modules],
+        }))
+        .unwrap_err();
+    assert!(
+        error.message.contains("UNDECLARED_IMPORT"),
+        "{}",
+        error.message
+    );
+    let helper_b3 = ba_ext::blake3_hex(&files["esm/math_helper.js"]);
+    let helper = project
+        .join(".baku/extensions/blobs")
+        .join(&helper_b3[..2])
+        .join(&helper_b3);
+    let original = std::fs::read(&helper).unwrap();
+    let mut tampered = original.clone();
+    tampered[0] ^= 0xFF;
+    std::fs::write(&helper, &tampered).unwrap();
+    let error = bench
+        .request(json!({"code": use_it, "params": place("Nope")}))
+        .unwrap_err();
+    assert!(error.message.contains("HASH_MISMATCH"), "{}", error.message);
+    assert!(bench.engine.find(Kind::Object, "Nope").is_err());
+    std::fs::write(&helper, &original).unwrap();
+
+    // The program's fs does not write the store, and a failed run puts back what the
+    // extension did.
+    let error = bench
+        .request(json!({"code": "fs.write('.baku/extensions/blobs/x', 'no');", "root": project}))
+        .unwrap_err();
+    assert!(error.message.contains("extension"), "{}", error.message);
+    bench
+        .request(json!({"code": format!("{} throw new Error('late');", use_it.replace("return ", "")), "params": place("Undone")}))
+        .unwrap_err();
+    assert!(bench.engine.find(Kind::Object, "Undone").is_err());
+
+    // A grant taken away stops the operation, with the compiled module still cached.
+    ba_ext::set_grants(&project, "acme.scene_kit", &["read".to_string()]).unwrap();
+    let error = bench
+        .request(json!({"code": use_it, "params": place("Stale")}))
+        .unwrap_err();
+    assert!(error.message.contains("INDEX_CHANGED"), "{}", error.message);
+    let fresh = ba_ext::search_project(&project, "place marker tag:layout", 3).unwrap();
+    let error = bench
+        .request(json!({"code": use_it, "params": {"module": fresh.items[0].module, "input": {"name": "Revoked", "pos": [0, 0, 0]}}}))
+        .unwrap_err();
+    assert!(
+        error.message.contains("CAPABILITY_MISSING"),
+        "{}",
+        error.message
+    );
+    assert!(bench.engine.find(Kind::Object, "Revoked").is_err());
+
+    // A program the .blend carries has no extensions at all.
+    ba_ext::set_grants(
+        &project,
+        "acme.scene_kit",
+        &["read".to_string(), "scene".to_string()],
+    )
+    .unwrap();
+    let fresh = ba_ext::search_project(&project, "place marker tag:layout", 3).unwrap();
+    for (code, needle) in [
+        (
+            format!("await import('{}');", fresh.items[0].module),
+            "blend_autorun script may not import an extension",
+        ),
+        (
+            "return ba.extensions.list();".to_string(),
+            "Cannot read properties of undefined",
+        ),
+    ] {
+        let error = run(
+            &mut bench.session(),
+            &json!({"code": code}),
+            ScriptOrigin::BlendAutoRun,
+        )
+        .unwrap_err();
+        assert!(error.message.contains(needle), "{}", error.message);
+    }
+    let out = bench
+        .request(json!({"code": use_it, "params": {"module": fresh.items[0].module, "input": {"name": "Granted", "pos": [0, 0, 0]}}}))
+        .unwrap();
+    assert_eq!(out["result"]["output"]["object"], "Granted");
 }
 
 #[test]

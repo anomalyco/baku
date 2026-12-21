@@ -2,7 +2,8 @@
 //! are this host's own sources, compiled once per process; every other specifier goes to the
 //! session's module loader (files under the module paths, confined and bounded).
 
-use crate::handlers::script_modules::{Loader, Roots, SourceLimits, Stats};
+use super::origin::{ScriptOrigin, denied};
+use crate::handlers::script_modules::{self, Loader, Roots, SourceLimits, Stats};
 use psychoscript::{CompiledModule, Limits};
 use psychoscript_std::modules::{LoadedModule, ModuleLoader, Modules};
 use std::collections::HashMap;
@@ -21,7 +22,7 @@ const BPY_EXTRAS_OBJECT_UTILS: &str = include_str!("../handlers/bpy_extras_objec
 /// The program's first line: it imports the builtins, so their one instance in the run is the
 /// program's, and makes the program's conveniences globals (D, C, bpy, mathutils and its types,
 /// globalThis), which the program may shadow.
-pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
+pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } if (__ext !== undefined) ba.extensions = Object.freeze({ asset: (s, name) => __ext.asset(s, name), list: (o) => __ext.list(o), describe: (s, o) => __ext.describe(s, o), load: async (s) => { if (typeof s !== "string" || !s.startsWith("ext:")) throw new TypeError("ba.extensions.load: expected ext:<32hex>"); return await import(s); }, use: async (p, input) => { if (typeof p === "string") { const api = await import(p.startsWith("ext:") ? p : __ext.selector(p)); return (await api.submit(input === undefined ? {} : input)).output; } if (p && typeof p.id === "string" && typeof p.op === "string" && p.module === undefined) { const api = await import(__ext.selector(p.id + '#' + p.op)); return await api.submit(p.input === undefined ? {} : p.input); } if (!p || typeof p !== "object" || typeof p.module !== "string" || !p.module.startsWith("ext:")) throw new TypeError("ba.extensions.use: expected id#operation, {id,op,input} or {module,input}"); const m = await import(p.module); return await m.submit(p.input); } }); __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
 
 /// The lines of the stub, which errors subtract from a program's own line numbers.
 pub(super) const STUB_LINES: u32 = 1;
@@ -116,6 +117,8 @@ pub(super) fn compile_builtins() {
 /// The builtins first, then the session's loader for everything else.
 struct NativeLoader {
     files: Arc<Loader>,
+    /// The origin of a program the .blend carries: it imports no extension.
+    confined: Option<ScriptOrigin>,
 }
 
 impl ModuleLoader for NativeLoader {
@@ -141,17 +144,21 @@ impl ModuleLoader for NativeLoader {
                 has_tla: *has_tla,
             }));
         }
-        // An extension's code runs with the session's extension host, which this one does not
-        // have yet: refused here, whatever the session's extension settings say.
+        // An `ext:` specifier, and every import an extension's own module makes, is served from
+        // the verified pins by the session's loader, never from the module paths.
         let extension =
             |id: &str| id.starts_with("ext:") || id.starts_with(ba_ext::EXT_FILE_PREFIX);
-        if extension(specifier)
-            || referrer.is_some_and(extension)
-            || ba_ext::Registry::is_default(specifier)
+        if let Some(origin) = self.confined
+            && (extension(specifier)
+                || referrer.is_some_and(extension)
+                || ba_ext::Registry::is_default(specifier))
         {
-            return Err(format!(
-                "import '{specifier}': extensions are not available to a program on this host"
-            ));
+            return Err(denied(
+                "import an extension",
+                origin,
+                "an extension runs with the session's authority, which a program carried in a .blend does not have",
+            )
+            .message);
         }
         self.files.load(referrer, specifier)
     }
@@ -172,16 +179,22 @@ impl Imports {
     }
 }
 
-/// The module system of one run: the builtins and the files under `roots`.
+/// The module system of one run: the builtins, the extensions `registry` pins and the files
+/// under `roots`. The loader behind it is kept per combination of these, so a module compiled
+/// for one run is not compiled again for the next.
 pub(super) fn system(
     roots: &Roots,
     entry: Option<&Path>,
     limits: SourceLimits,
+    registry: &ba_ext::Registry,
+    unbound_lockfile: Option<&Path>,
+    origin: ScriptOrigin,
 ) -> (Modules, Imports) {
-    let files = Arc::new(Loader::new(roots, entry, limits));
+    let (_, files) = script_modules::modules(roots, entry, limits, registry, unbound_lockfile);
     files.begin();
     let modules = Modules::new(NativeLoader {
         files: Arc::clone(&files),
+        confined: origin.is_file_carried().then_some(origin),
     })
     .with_limits(Limits {
         // The entry is the program plus the stub; a module file is bounded by the loader.
