@@ -1,4 +1,4 @@
-//! Ultra-fast native Rust CLI "ba" (links only libc: no libbaku.so DT_NEEDED).
+//! Ultra-fast native Rust CLI "ba" (links only libc: no engine library).
 //!
 //! Responsibilities:
 //!   * typed flag coercion from the ba-spec registry
@@ -289,7 +289,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         if command == "bake" {
             let script = ba_spec::SpecRegistry::find_command("script.run").unwrap();
             let request =
-                serde_json::json!({"code":include_str!("native/legacy_bake.js"),"params":params});
+                serde_json::json!({"code":include_str!("native/daemon_bake.js"),"params":params});
             return daemon_command(globals, "script.run", request, &script, false);
         }
         daemon_command(globals, command, params.clone(), &spec, status)
@@ -308,10 +308,11 @@ fn daemon_command(
             let owner = session::resolve_for_call(globals, session::Start::Disabled)?;
             native::daemon_status(globals, value, &owner)
                 .map_err(|e| CliError::connection(e.to_string()))?;
+        } else if command == "session.info" {
+            native::daemon_info(value);
         }
         Ok(())
     };
-    let image_paths = image::CallerPaths::resolve(command, &mut params);
     ba_ext::Policy::forward(command, &mut params);
     // One keyed creation, or a command on a session still pending its reset, goes through the
     // shared logical path; every other call keeps the CLI's direct daemon flow.
@@ -320,9 +321,6 @@ fn daemon_command(
             if let Err(e) = annotate(&mut value) {
                 out::print_error(&e, globals.pretty);
                 return e.exit;
-            }
-            if let Some(paths) = &image_paths {
-                paths.restore(&mut value);
             }
             out::print_json(&value, globals.pretty);
             return if value.get("ok") == Some(&Value::Bool(false)) {
@@ -424,9 +422,6 @@ fn daemon_command(
                 if restarted && let Some(obj) = value.as_object_mut() {
                     obj.insert("_restarted_stale_daemon".into(), Value::Bool(true));
                 }
-                if let Some(paths) = &image_paths {
-                    paths.restore(&mut value);
-                }
                 out::print_json(&value, globals.pretty);
                 if value["ok"] == false {
                     ba_mcp::result::EXIT_CHECK_FAILED
@@ -478,8 +473,8 @@ fn daemon_command(
                 out::print_error(&error, globals.pretty);
                 return error.exit;
             }
-            if let Some(paths) = &image_paths {
-                paths.restore(&mut value);
+            if !status && command == "session.info" {
+                native::daemon_info(&mut value);
             }
             if command == "session.shutdown" && globals.socket.is_none() {
                 let paths = session::Paths::resolve(globals.runtime_dir.as_deref());

@@ -38,7 +38,7 @@ fn status(dir: &Path) -> Value {
 }
 
 #[test]
-fn evaluated_read_only_export_is_pinned_and_never_hands_off() {
+fn evaluated_read_only_export_is_pinned_and_stays_in_process() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let blend = dir.join("source.blend");
@@ -167,7 +167,7 @@ fn strict_classification_and_default_route() {
     let run = |flags: &[&str]| {
         cli(dir.path())
             .args(flags)
-            .args(["--no-start", "session.open", "--path", "legacy.blend"])
+            .args(["--no-start", "session.open", "--path", "missing.blend"])
             .output()
             .unwrap()
     };
@@ -289,7 +289,7 @@ fn cold_mug_replay() {
 
 #[test]
 #[ignore = "requires BAKU_DAEMON_BIN pointing at an installed dev-76 ba-daemon"]
-fn live_daemon_fallback() {
+fn live_daemon_serves_what_the_process_cannot() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let daemon = std::env::var_os("BAKU_DAEMON_BIN").expect("set BAKU_DAEMON_BIN");

@@ -1,7 +1,7 @@
 //! Standalone GPU fluid CLI: "ba fluid presets|solve|bench".
 //!
-//! Every verb is local: it drives "ba_fluid_gpu" in this process, so no Blender
-//! daemon, no Python and no "libbaku.so" are involved.
+//! Every verb is local: it drives "ba_fluid_gpu" in this process, so no daemon
+//! and no Python are involved.
 //!   * "presets" formats the crate's preset table and never touches "wgpu".
 //!   * "solve" runs a "FluidSession" scene or bakes a precipitation cache,
 //!     then prints a JSON summary.

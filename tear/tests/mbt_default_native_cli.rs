@@ -12,6 +12,7 @@ fn ba(dir: &Path) -> Command {
             .unwrap_or_else(|| option_env!("CARGO_BIN_EXE_ba").unwrap_or("ba").into()),
     );
     c.env_remove("BA_NATIVE")
+        .env_remove("BA_DAEMON")
         .env_remove("BA_LEGACY_BLENDER")
         .env_remove("BAKU_EXTENSIONS_PROJECT")
         .env("BAKU_RUNTIME_DIR", dir)
@@ -31,6 +32,26 @@ fn run(dir: &Path, args: &[&str]) -> Value {
     ok(ba(dir).args(args).output().unwrap())
 }
 
+/// The one store of the session these tests use.
+fn store(dir: &Path) -> std::path::PathBuf {
+    dir.join("native/session-proof")
+}
+
+/// The store's owner record.
+fn owner(dir: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(store(dir).join("session.json")).unwrap()).unwrap()
+}
+
+/// What the store holds besides its locks.
+fn files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(store(dir))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| !name.ends_with(".lock"))
+        .collect();
+    names.sort();
+    names
+}
 #[test]
 fn zero_flag_lifecycle_and_abort() {
     let tmp = tempfile::tempdir().unwrap();
@@ -67,8 +88,11 @@ fn zero_flag_lifecycle_and_abort() {
         assert_eq!(
             run(dir, &["status"]),
             before,
-            "a failed import or handoff must not commit"
+            "a failed import or move to ba-daemon must not commit"
         );
+        // A daemon that could not start leaves no owner and no copy of the document.
+        assert_eq!(owner(dir)["owner"], "ba-core");
+        assert_eq!(files(dir), ["scene.bin", "session.json", "settings.json"]);
     }
     run(dir, &["session.save", "--path", scene]);
     run(dir, &["session.reset"]);
@@ -122,7 +146,7 @@ fn zero_flag_lifecycle_and_abort() {
 
 #[test]
 #[ignore = "requires BAKU_DAEMON_BIN"]
-fn transparent_handoff_keeps_transforms_and_active_object() {
+fn move_to_daemon_keeps_transforms_and_active_object() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let daemon = std::env::var_os("BAKU_DAEMON_BIN").expect("set BAKU_DAEMON_BIN");
@@ -140,31 +164,121 @@ fn transparent_handoff_keeps_transforms_and_active_object() {
         r#"ba.mesh.cube({name:"One",location:[4,5,-3],scale:[3,4,5]});ba.mesh.cube({name:"Two",location:[8,0,1]});"#,
     ]);
     assert_eq!(call(&["status"])["engine"], "ba-core");
+    assert_eq!(owner(dir)["owner"], "ba-core");
     let data = call(&[
         "script",
         "--code",
         r#"void C.view_layer.name; return {active:C.view_layer.objects.active.name,objects:Array.from(D.objects,o=>[o.name,Array.from(o.location),Array.from(o.scale)])};"#,
     ]);
+    // One store, one owner: the daemon serves the store's own document and nothing of
+    // the in-process one is left beside it.
+    let record = owner(dir);
+    assert_eq!(record["owner"], "ba-daemon");
+    assert_eq!(record["document"], json!(store(dir).join("document.blend")));
+    assert_eq!(files(dir), ["document.blend", "session.json"]);
     let status = call(&["status"]);
+    let info = call(&["session.info"]);
     let sticky = call(&["script", "--code", "return D.objects.get('Two').name;"]);
     call(&["session.shutdown"]);
+    assert_eq!(files(dir), [] as [&str; 0]);
     assert_eq!(
         data["result"],
         json!({"active":"Two","objects":[["One",[4,5,-3],[3,4,5]],["Two",[8,0,1],[1,1,1]]]})
     );
     assert_eq!(status["engine"], "ba-daemon");
-    assert_eq!(status["libbaku_loaded"], true);
+    // The daemon's own build record says whether it loaded an engine library. A daemon on
+    // the native engine reports none; BA_NATIVE_DAEMON=1 insists on that.
+    let build = &info["build"];
+    let loaded = build["lib"] != "" || !build["lib_patch"].is_null();
+    assert_eq!(status["libbaku_loaded"], loaded, "{build}");
+    assert_eq!(info["libbaku_loaded"], loaded, "{build}");
+    if std::env::var_os("BA_NATIVE_DAEMON").is_some_and(|v| v == "1") {
+        assert_eq!(status["libbaku_loaded"], false, "{build}");
+    }
     assert_eq!(status["entities"], 2);
-    assert!(
-        status["fallback_reason"]
-            .as_str()
-            .unwrap()
-            .contains("bpy.context.view_layer")
-    );
+    let reason = status["fallback_reason"].as_str().unwrap();
+    assert!(reason.contains("bpy.context.view_layer"), "{reason}");
+    assert!(reason.ends_with("requires ba-daemon"), "{reason}");
     assert_eq!(sticky["result"], "Two");
     assert!(sticky.get("engine").is_none());
 }
 
+#[test]
+#[ignore = "requires BAKU_DAEMON_BIN"]
+fn interrupted_move_never_replays_the_in_process_document() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let daemon = std::env::var_os("BAKU_DAEMON_BIN").expect("set BAKU_DAEMON_BIN");
+    let call = |args: &[&str]| {
+        ok(ba(dir)
+            .env("BAKU_DAEMON_BIN", &daemon)
+            .env("BAKU_GPU", "0")
+            .args(args)
+            .output()
+            .unwrap())
+    };
+    call(&["script", "--code", r#"ba.mesh.cube({name:"Old"});"#]);
+    let stale = std::fs::read(store(dir).join("scene.bin")).unwrap();
+    call(&["--daemon", "session.ping"]);
+    // A CLI killed right after the owner record was written leaves the old document.
+    std::fs::write(store(dir).join("scene.bin"), &stale).unwrap();
+    call(&[
+        "script",
+        "--code",
+        "D.objects.remove(D.objects.get('Old'),{do_unlink:true});",
+    ]);
+    assert_eq!(files(dir), ["document.blend", "session.json"]);
+    let status = call(&["status"]);
+    assert_eq!(status["engine"], "ba-daemon");
+    assert_eq!(status["entities"], 0);
+    // The same leftover with the daemon gone: the session is over, not rolled back.
+    std::fs::write(store(dir).join("scene.bin"), &stale).unwrap();
+    call(&["daemon", "stop"]);
+    assert_eq!(files(dir), [] as [&str; 0]);
+    let after = call(&["status"]);
+    assert_eq!(after["engine"], "ba-core");
+    assert_eq!(after["entities"], 0);
+}
+
+#[test]
+#[ignore = "requires BAKU_DAEMON_BIN"]
+fn saved_project_is_served_in_place_and_an_edited_one_is_never_overwritten() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let daemon = std::env::var_os("BAKU_DAEMON_BIN").expect("set BAKU_DAEMON_BIN");
+    let call = |args: &[&str]| {
+        ok(ba(dir)
+            .env("BAKU_DAEMON_BIN", &daemon)
+            .env("BAKU_GPU", "0")
+            .args(args)
+            .output()
+            .unwrap())
+    };
+    let project = dir.join("project.blend");
+    let path = project.to_str().unwrap();
+    call(&["script", "--code", r#"ba.mesh.cube({name:"Saved"});"#]);
+    call(&["session.save", "--path", path]);
+    let saved = std::fs::read(&project).unwrap();
+    call(&["--daemon", "session.ping"]);
+    // A clean save is the document: no copy of it enters the store.
+    assert_eq!(owner(dir)["document"], json!(project));
+    assert_eq!(files(dir), ["session.json"]);
+    assert_eq!(call(&["status"])["filepath"], path);
+    call(&["session.shutdown"]);
+    assert_eq!(std::fs::read(&project).unwrap(), saved);
+
+    call(&["session.open", "--path", path]);
+    call(&["script", "--code", r#"ba.mesh.cube({name:"Unsaved"});"#]);
+    call(&["--daemon", "session.ping"]);
+    let checkpoint = store(dir).join("document.blend");
+    assert_eq!(owner(dir)["document"], json!(checkpoint));
+    let status = call(&["status"]);
+    assert_eq!(status["entities"], 2);
+    assert_eq!(status["filepath"], checkpoint.to_str().unwrap());
+    call(&["session.shutdown"]);
+    assert_eq!(std::fs::read(&project).unwrap(), saved);
+    assert_eq!(files(dir), [] as [&str; 0]);
+}
 #[test]
 #[ignore = "requires BA_CYCLES_WORKER"]
 fn zero_texels_preserve_original_output() {
@@ -271,7 +385,7 @@ fn zero_flag_bake_missing_uv_unwraps_simple_atlas() {
 }
 // Independent reference: launch the installed dev-77 in a disjoint runtime,
 // load the exact SDNA written by this CLI, configure deterministic CPU Cycles
-// and ask Blender itself for the frame and Combined lightmap.
+// and ask that release for the frame and Combined lightmap.
 mod oracle_parity {
     use serde_json::{Value, json};
     use std::{path::Path, process::Command};
@@ -356,18 +470,19 @@ return await ba.image.save({image:img.name,path:params.path,raw:true,bit_depth:1
         assert!(String::from_utf8_lossy(&version.stdout).contains("dev-77 "));
         let binary = std::env::var_os("BA_NATIVE_CLI")
             .unwrap_or_else(|| option_env!("CARGO_BIN_EXE_ba").unwrap_or("ba").into());
-        let run = |legacy: bool, cmd: &str, params: Value| -> Value {
-            let mut c = Command::new(if legacy { &oracle } else { &binary });
+        let run = |oracle_side: bool, cmd: &str, params: Value| -> Value {
+            let mut c = Command::new(if oracle_side { &oracle } else { &binary });
             c.env_remove("BA_NATIVE")
+                .env_remove("BA_DAEMON")
                 .env_remove("BA_LEGACY_BLENDER")
                 .env_remove("BAKU_EXTENSIONS_PROJECT")
                 .env(
                     "BAKU_RUNTIME_DIR",
-                    path(if legacy { "oracle" } else { "candidate" }),
+                    path(if oracle_side { "oracle" } else { "candidate" }),
                 )
                 .env("BAKU_SESSION", "moon")
                 .env("BAKU_GPU", "0");
-            if legacy {
+            if oracle_side {
                 c.env_remove("BAKU_DAEMON_BIN").env_remove("BA_DAEMON_BIN");
             } else {
                 c.env("BAKU_DAEMON_BIN", path("no-daemon"));
@@ -434,7 +549,7 @@ return await ba.image.save({image:img.name,path:params.path,raw:true,bit_depth:1
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore = "requires BA_CYCLES_WORKER and permission to inspect same-user process maps"]
-fn no_blender_in_session_process_tree() {
+fn no_engine_library_in_session_process_tree() {
     use std::time::{Duration, Instant};
     fn child(pid: u32, name: &str) -> u32 {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -751,21 +866,27 @@ fn daemon_generation_owns_checkpoint_and_reason() {
             .unwrap())
     };
     call(&["session.reset"]);
+    // The deprecated spelling still selects the daemon.
     call(&["--legacy-blender", "session.ping"]);
     call(&["session.ping"]);
     let status = call(&["status"]);
     let path = Path::new(status["filepath"].as_str().unwrap());
+    assert_eq!(path, store(dir).join("document.blend"));
     assert!(path.is_file());
-    assert!(status["fallback_reason"].is_string());
+    assert_eq!(status["fallback_reason"], owner(dir)["reason"]);
+    assert_eq!(
+        status["fallback_reason"],
+        "session.ping: ba-daemon explicitly selected"
+    );
     call(&["daemon", "stop"]);
     assert!(!path.exists());
+    assert_eq!(files(dir), [] as [&str; 0]);
     call(&["daemon", "start"]);
     let next = call(&["status"]);
     call(&["session.shutdown"]);
     assert_eq!(next["engine"], "ba-daemon");
     assert!(next.get("fallback_reason").is_none());
 }
-
 #[test]
 fn dot_notation_image_commands_are_measured_in_the_cli() {
     let tmp = tempfile::tempdir().unwrap();

@@ -205,7 +205,7 @@ ERROR CODES (single-line diagnostics with got, fuzzy-matched help, and copy-past
 
 const CLI: &str = r##"ba run — single-command native workflow
 Usage: ba run <script.js | -> [options]
-  Runs script in native ba-core (no legacy daemon), appends inline QA, and optionally renders/exports.
+  Runs script in native ba-core (no daemon), appends inline QA, and optionally renders/exports.
   Flags:
     --session NAME           Use a persistent session (default: ephemeral temp dir for this run)
     --root DIR               Directory confining decal/image paths (default: script parent dir or .)

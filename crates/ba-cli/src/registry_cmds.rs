@@ -6,7 +6,7 @@ use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
-const STUDIO: &str = r#"Quick start: ba-core studio (default; no Blender installation needed)
+const STUDIO: &str = r#"Quick start: ba-core studio (default; nothing else to install)
 ba script - <<'JS'
 ba.session.reset();
 ba.material.create({name:"Clay", base_color:[0.6,0.25,0.1,1], roughness:0.5});
@@ -27,7 +27,7 @@ name, base_color (linear RGBA), metallic, roughness, noise_scale, bump_strength,
 emission_color (linear RGB), emission_strength, transmission (0..1).
 One camera (location, rotation, lens), one light (POINT|AREA|SUN, location,
 rotation, energy, color, size). Use plain lint and export.glb --path FILE.
-Other APIs, including ba.scene, additional lights and Blender operators, may
+Other APIs, including ba.scene, additional lights and bpy operators, may
 move the session to ba-daemon. Render and bake require ba-cycles-worker.
 
 "#;
@@ -35,10 +35,10 @@ move the session to ba-daemon. Render and bake require ba-cycles-worker.
 pub fn help() -> i32 {
     let mut text = format!(
         r#"Baku CLI (ba {}) - native, agent-first 3D, texture, simulation, rendering
-and media engine. Use native CLI/GPU tools or a Blender-like JavaScript API.
-Compatible with .blend files. Use --native-strict to prevent daemon fallback.
+and media engine. Use native CLI/GPU tools or a bpy-style JavaScript API.
+Compatible with .blend files. Use --native-strict to keep a session in process.
 
-Quick start: native `ba.shape` studio (no Blender installation needed)
+Quick start: native `ba.shape` studio (nothing else to install)
   ba run scene.js --render hero.png --spp 32 --out model.glb --device GPU
   ba guide shape        # unified modeling, anchor & placement reference
   ba guide --list       # list all tiered shape topics (materials, scene, qa, run)
@@ -90,7 +90,7 @@ Global flags (anywhere before --)
   --request-key KEY        Retry the same session.open or session.reset
   --native                 Use ba-core when supported
   --native-strict          Require native execution
-  --legacy-blender         Use the daemon instead of native execution
+  --daemon                 Serve the session from ba-daemon
   --no-default-extensions  Skip default extensions
   --disable-extension ID   Disable one extension (repeatable)
   -p, --pretty             Pretty-print JSON
@@ -102,7 +102,7 @@ Environment
   BAKU_DAEMON_BIN          Override the daemon executable
   BAKU_CONFIG              Override the config file path
   BA_NATIVE=1              Same as --native
-  BA_LEGACY_BLENDER=1      Same as --legacy-blender; conflicts with native flags
+  BA_DAEMON=1              Same as --daemon; conflicts with native flags
 "#,
     );
     output::print_text(&text);

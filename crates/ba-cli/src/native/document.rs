@@ -1,6 +1,6 @@
 //! Stage opens out of view. Only publish a new authoring head after its
 //! re-encoded SDNA matches the source: lowering alone may omit modifiers,
-//! animation, unsupported shader inputs or Blender-only data blocks.
+//! animation, unsupported shader inputs or data blocks this host does not model.
 use super::{fallback, write_atomic};
 use anyhow::{Context, Result};
 use ba_core::{blend_bridge, studio};
@@ -51,7 +51,9 @@ pub(super) fn render_job(
         .as_array()
         .is_some_and(|v| v.iter().any(|s| s == "Camera"))
     {
-        return Err(fallback("render requires an authored camera"));
+        return Err(fallback(
+            "a render without an authored camera requires ba-daemon",
+        ));
     }
     if p["engine"].is_null()
         && state["engine"]
@@ -122,7 +124,9 @@ pub(super) fn render_job(
 
 pub(super) fn open(dir: &Path, p: &Value) -> Result<Value> {
     if !can_open(p) {
-        return Err(fallback("session.open requires NativeDocument"));
+        return Err(fallback(
+            "session.open requires ba-daemon (NativeDocument)",
+        ));
     }
     let path = std::path::absolute(p["path"].as_str().context("missing path")?)?;
     // An explicit read-only open needs no editable SDNA round trip. Pin the
@@ -156,11 +160,15 @@ pub(super) fn open(dir: &Path, p: &Value) -> Result<Value> {
         fs::write(&saved, bytes)?;
         anyhow::ensure!(
             studio::equivalent(&path, &saved)?,
-            "authoring round trip would change Blender data"
+            "authoring round trip would change the file's data"
         );
         Ok((info, settings))
     };
-    let (info, mut settings) = load().map_err(|e| fallback(format!("NativeDocument: {e:#}")))?;
+    let (info, mut settings) = load().map_err(|e| {
+        fallback(format!(
+            "session.open requires ba-daemon (NativeDocument: {e:#})"
+        ))
+    })?;
     settings["filepath"] = json!(path);
     settings["clean_revision"] = info["revision"].clone();
     write_atomic(&head, &fs::read(draft.path().join("scene.bin"))?)?;
@@ -175,7 +183,9 @@ pub(super) fn save(dir: &Path, p: &Value) -> Result<Value> {
         .as_str()
         .filter(|path| path.to_ascii_lowercase().ends_with(".blend"))
     else {
-        return Err(fallback("session.save requires a .blend file"));
+        return Err(fallback(
+            "session.save to a file other than .blend requires ba-daemon",
+        ));
     };
     let path = std::path::absolute(path)?;
     let staged = tempfile::Builder::new()
@@ -221,18 +231,17 @@ fn clear_settings(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Ends a session served in this process.
 pub(super) fn close(dir: &Path) -> Result<()> {
-    if dir.join("handoff.blend").try_exists()? {
-        fs::remove_file(dir.join("handoff.blend"))?;
-    }
-    retire(dir)
+    retire(dir)?;
+    super::store::release(dir)
 }
+
+/// Removes the in-process document; the store's owner record is not touched.
 pub(super) fn retire(dir: &Path) -> Result<()> {
-    for file in ["scene.bin", "active"] {
-        let path = dir.join(file);
-        if path.try_exists()? {
-            fs::remove_file(path)?;
-        }
+    let head = dir.join("scene.bin");
+    if head.try_exists()? {
+        fs::remove_file(head)?;
     }
     clear_settings(dir)
 }

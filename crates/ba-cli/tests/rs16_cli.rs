@@ -865,7 +865,7 @@ fn daemon_lifecycle_with_stub_daemon() {
     eprintln!("lifecycle: restart replaced pid {pid} -> {new_pid}");
 
     // auto-start a second session from a plain command
-    let auto = run(&["--legacy-blender", "--session", "auto", "session.ping"]);
+    let auto = run(&["--daemon", "--session", "auto", "session.ping"]);
     assert_eq!(
         auto.status.code(),
         Some(0),

@@ -1,10 +1,12 @@
-//! A named session has exactly one owner. Hold the routing lock across a
-//! native transaction or migration, including the triggering daemon call.
-//! The script host takes its own writer.lock inside this critical section.
+//! A named session has exactly one owner, recorded in its store. Hold the
+//! routing lock across an in-process transaction or a move to ba-daemon,
+//! including the daemon call that triggered it. The script host takes its
+//! own writer.lock inside this critical section.
 mod document;
 mod frame;
 mod ops;
 mod script;
+mod store;
 pub(crate) mod warm;
 
 use crate::{client, error::CliError, output, session};
@@ -93,6 +95,8 @@ fn worker_status() -> Value {
     }
 }
 
+const NO_WORKER: &str = "no ba-cycles-worker is installed for the CLI; the render requires ba-daemon";
+
 // This is a CLI-only lightmap job. bake.maps is a different (high-to-low
 // projection) operation; never reinterpret one as the other on fallback.
 pub fn run_script(dir: &Path, p: &Value) -> Result<Value> {
@@ -153,7 +157,7 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
         && !matches!(ba_edit::lineage::Scene::find(Path::new(path)), Ok(None))
     {
         return Err(fallback(
-            "edit project requires scene checkout and lineage validation",
+            "an edit project requires ba-daemon for scene checkout and lineage validation",
         ));
     }
     let mut request = Request::new(cmd, p.clone());
@@ -190,7 +194,7 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             },
         )?
     {
-        return Err(fallback(format!("{cmd} requires {reason:?}")));
+        return Err(fallback(format!("{cmd} requires ba-daemon ({reason:?})")));
     }
     match cmd {
         "session.info" | "session.ping" => {
@@ -227,7 +231,7 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                     "frames" if value == 1 || value == "1" || *value == json!([1]) => (),
                     _ => {
                         return Err(fallback(format!(
-                            "scene.lint option {key} requires Blender evaluation"
+                            "scene.lint option {key} requires ba-daemon"
                         )));
                     }
                 }
@@ -236,12 +240,12 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             ba_core::lint::lint(&blend, p)
         }
         "bake" => {
-            let binary = worker()?.ok_or_else(|| fallback("ba-cycles-worker is not installed"))?;
+            let binary = worker()?.ok_or_else(|| fallback(NO_WORKER))?;
             let blend = document::checkpoint(dir)?;
             ba_core::lightmap::bake(&binary, &blend, p)
         }
         "render.frame" | "render.sequence" => {
-            let binary = worker()?.ok_or_else(|| fallback("ba-cycles-worker is not installed"))?;
+            let binary = worker()?.ok_or_else(|| fallback(NO_WORKER))?;
             let (blend, params, camera) = document::render_job(dir, cmd, p)?;
             let mut value = warm::run(dir, &binary, &blend, cmd, params, camera)?;
             if cmd == "render.sequence"
@@ -312,22 +316,25 @@ fn reserved(g: &Globals) -> Result<bool> {
             .is_some())
 }
 
-// A failed migration leaves the last native revision authoritative. Never
-// retry a possibly executed user mutation or replay a stale .blend on a
-// later call after the daemon has become authoritative.
-fn handoff(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
+// The daemon is started on this store's document, and becomes the owner in
+// one step: the owner record. A failure before it leaves the in-process
+// document authoritative and no daemon behind; after it, that document is
+// obsolete. Never retry a possibly executed user mutation or replay a stale
+// checkpoint on a later call.
+fn move_to_daemon(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
     ensure!(
         !g.no_start,
-        "--no-start prevents starting ba-daemon for this handoff"
+        "--no-start prevents starting ba-daemon for this session"
     );
     let name = g.session_name();
     let checkpoint = document::checkpoint(dir)?;
     let mut state = document::selection(dir)?;
     // Use the original clean save only when it is byte-for-byte the
-    // checkpoint. Otherwise retain the private copy for the life of the
-    // transferred session; never overwrite an edited project file.
+    // checkpoint. Otherwise the checkpoint is the store's document for the
+    // life of the daemon's session; never overwrite an edited project file.
     let source = state["settings"]["filepath"].as_str().map(Path::new);
     let clean = state["settings"]["clean_revision"] == state["revision"];
+    let stored = dir.join(store::DOCUMENT);
     let path = if let Some(original) = source
         && clean
         && original.is_file()
@@ -335,15 +342,10 @@ fn handoff(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
     {
         original.to_owned()
     } else {
-        let path = dir.join("handoff.blend");
-        checkpoint.persist(&path)?;
-        path
+        checkpoint.persist(&stored)?;
+        stored.clone()
     };
     let mut manager = session::Paths::resolve(g.runtime_dir.as_deref()).manager();
-    ensure!(
-        !reserved(g)?,
-        "a separate daemon owns {name}; refusing to overwrite its scene"
-    );
     if name != ba_supervisor::DEFAULT_SESSION {
         manager.daemon = manager.daemon.env("BAKU_AUTO_SESSION", &name);
     }
@@ -354,35 +356,76 @@ fn handoff(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
     {
         state["use_gpu"] = json!(true);
     }
-    let outcome = manager.ensure_running_outcome(&name)?;
-    ensure!(
-        outcome.started && outcome.recovery.is_none(),
-        "refusing to replace an existing daemon scene"
-    );
-    let client = outcome.client;
-    let transfer = || -> Result<()> {
+    let start = || -> Result<()> {
         ensure!(
-            client.ping()?["protocol"] == ba_protocol::PROTOCOL_VERSION,
-            "incompatible daemon protocol"
+            !reserved(g)?,
+            "a separate daemon owns {name}; refusing to overwrite its scene"
         );
-        client.call("session.open", json!({"path":path,"run_scripts":false}))?;
-        let restored = client.call(
-            "script.run",
-            json!({"code":document::RESTORE_SELECTION,"params":state}),
-        )?;
+        let outcome = manager.ensure_running_outcome(&name)?;
         ensure!(
-            restored["result"] == state["entities"],
-            "checkpoint object count changed"
+            outcome.started && outcome.recovery.is_none(),
+            "refusing to replace an existing daemon scene"
         );
-        remember(g, dir, reason)
+        let client = outcome.client;
+        let open = || -> Result<()> {
+            ensure!(
+                client.ping()?["protocol"] == ba_protocol::PROTOCOL_VERSION,
+                "incompatible daemon protocol"
+            );
+            client.call("session.open", json!({"path":path,"run_scripts":false}))?;
+            let restored = client.call(
+                "script.run",
+                json!({"code":document::RESTORE_SELECTION,"params":state}),
+            )?;
+            ensure!(
+                restored["result"] == state["entities"],
+                "checkpoint object count changed"
+            );
+            store::assign(
+                dir,
+                &store::Daemon {
+                    generation: generation(g),
+                    reason: reason.to_owned(),
+                    document: Some(path.clone()),
+                },
+            )
+        };
+        open().inspect_err(|_| {
+            let _ = manager.close_if_own(&name, client.token());
+        })
     };
-    if let Err(error) = transfer() {
-        let _ = manager.close_if_own(&name, client.token());
+    if let Err(error) = start() {
+        if stored.try_exists()? {
+            fs::remove_file(&stored)?;
+        }
         return Err(error);
     }
+    retire(dir)
+}
+
+// What a move left of the in-process document once the daemon owns the session.
+fn retire(dir: &Path) -> Result<()> {
     warm::stop(dir);
-    document::retire(dir)?;
-    Ok(())
+    document::retire(dir)
+}
+
+/// Whether the daemon loaded an engine library, from the build record of its own
+/// `session.info`: a daemon on the native engine reports none.
+fn library_loaded(info: &Value) -> bool {
+    match info.get("build") {
+        Some(build) => {
+            build["lib"].as_str().is_none_or(|lib| !lib.is_empty())
+                || !build["lib_patch"].is_null()
+        }
+        None => info["libbaku_loaded"] != false,
+    }
+}
+
+/// A daemon-served `session.info` says which engine answered, like the in-process one.
+pub fn daemon_info(value: &mut Value) {
+    if value.is_object() {
+        value["libbaku_loaded"] = json!(library_loaded(value));
+    }
 }
 
 /// Called only for `ba status` (not every `session.info` RPC).
@@ -397,7 +440,7 @@ pub fn daemon_status(g: &Globals, value: &mut Value, resolved: &session::Session
     crate::tasks_cmd::augment_status(g, value).map_err(|e| anyhow::anyhow!(e.message))?;
     value["entities"] = scene["objects_total"].clone();
     value["engine"] = json!("ba-daemon");
-    value["libbaku_loaded"] = json!(true);
+    value["libbaku_loaded"] = json!(library_loaded(value));
     value["cycles_worker"] = worker_status();
     value["revision"] = value["command_count"].clone();
     value["subscribers"] = json!(0);
@@ -418,34 +461,13 @@ fn generation(g: &Globals) -> Option<u64> {
         .map(|r| r.started_at.to_bits())
 }
 
-fn remember(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
-    write_atomic(
-        &dir.join("daemon.reason"),
-        &serde_json::to_vec(&json!({"generation":generation(g),"reason":reason}))?,
-    )
-}
-
 fn reason(g: &Globals) -> Result<Option<String>> {
-    let marker = directory(g).join("daemon.reason");
-    if !marker.try_exists()? {
+    let store::Owner::Daemon(daemon) = store::owner(&directory(g))? else {
         return Ok(None);
-    }
-    let saved: Value = serde_json::from_slice(&fs::read(marker)?)?;
-    if generation(g).is_some_and(|id| Some(id) == saved["generation"].as_u64()) {
-        Ok(saved["reason"].as_str().map(str::to_owned))
-    } else {
-        Ok(None)
-    }
-}
-
-fn forget(dir: &Path) -> Result<()> {
-    for file in ["handoff.blend", "daemon.reason"] {
-        let file = dir.join(file);
-        if file.try_exists()? {
-            fs::remove_file(file)?;
-        }
-    }
-    Ok(())
+    };
+    Ok(generation(g)
+        .is_some_and(|id| Some(id) == daemon.generation)
+        .then_some(daemon.reason))
 }
 
 pub fn after_stop(g: &Globals, name: &str, all: bool) -> Result<(), CliError> {
@@ -456,7 +478,7 @@ pub fn after_stop(g: &Globals, name: &str, all: bool) -> Result<(), CliError> {
         }
         for entry in fs::read_dir(root)? {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() || !entry.path().join("daemon.reason").is_file() {
+            if !entry.file_type()?.is_dir() {
                 continue;
             }
             let file = entry.file_name();
@@ -469,15 +491,17 @@ pub fn after_stop(g: &Globals, name: &str, all: bool) -> Result<(), CliError> {
             let mut selected = g.clone();
             selected.session = Some(id.to_owned());
             let _guard = lock(&entry.path())?;
-            if !reserved(&selected)? {
-                forget(&entry.path())?;
+            if matches!(store::owner(&entry.path())?, store::Owner::Daemon(_))
+                && !reserved(&selected)?
+            {
+                retire(&entry.path())?;
+                store::release(&entry.path())?;
             }
         }
         Ok(())
     };
     clean().map_err(|e| CliError::internal(e.to_string()))
 }
-
 fn route(
     g: &Globals,
     cmd: &str,
@@ -485,7 +509,7 @@ fn route(
     status: bool,
     daemon: impl FnOnce() -> i32,
 ) -> Result<i32> {
-    let legacy = |reason: &str| {
+    let serve = |reason: &str| {
         if g.native_strict {
             return Err(fallback(reason));
         }
@@ -494,44 +518,35 @@ fn route(
     let name = g.session_name();
     if g.socket.is_some() || g.token.is_some() || ba_supervisor::validate_session_id(&name).is_err()
     {
-        return legacy("explicit daemon connection or invalid session name");
+        return serve("an explicit daemon connection or this session name requires ba-daemon");
     }
     let dir = directory(g);
     if !dir.exists()
         && (g.no_start && !g.native || cmd == "session.shutdown" || cmd.starts_with("job."))
     {
-        return legacy("no active native session");
+        return serve("no in-process session; this command requires ba-daemon");
     }
     // Unsupported opens must not create a new document or touch a daemon
     // in strict mode.
     if g.native_strict && cmd == "session.open" && !document::can_open(p) {
-        return legacy("session.open requires NativeDocument");
+        return serve("session.open requires ba-daemon (NativeDocument)");
     }
     if g.request_key.is_some() && !matches!(cmd, "session.open" | "session.reset") {
-        return legacy("--request-key only applies to session.open and session.reset");
+        return serve("--request-key only applies to session.open and session.reset");
     }
-    if !dir.join("daemon.reason").exists()
-        && !active(&dir)
-        && !reserved(g)?
-        && !g.legacy_blender
-        && !status
-        && !g.native
-        && cmd == "session.ping"
-    {
-        return legacy("daemon metadata probe");
+    let unowned = || -> Result<bool> {
+        Ok(store::owner(&dir)? == store::Owner::None && !reserved(g)?)
+    };
+    if !g.daemon && !status && !g.native && cmd == "session.ping" && unowned()? {
+        return serve("a daemon metadata probe requires ba-daemon");
     }
-    if (status || (cmd == "session.info" && (g.native || !g.no_start)))
-        && !dir.join("daemon.reason").exists()
-        && !g.legacy_blender
-        && !active(&dir)
-        && !reserved(g)?
-    {
+    if (status || (cmd == "session.info" && (g.native || !g.no_start))) && !g.daemon && unowned()? {
         let scratch = tempfile::tempdir()?;
         let mut info = match execute(scratch.path(), cmd, p) {
             // A digest or producer fingerprint needs the
-            // daemon. A disposable probe has no document to transfer first.
+            // daemon. A disposable probe has no document to move first.
             Err(e) if !status && !g.native_strict && e.is::<FallbackRequired>() => {
-                return legacy(&e.to_string());
+                return serve(&e.to_string());
             }
             result => result?,
         };
@@ -549,7 +564,7 @@ fn route(
         Ok(guard) => guard,
         Err(e) => {
             let error = CliError::connection(format!(
-                "cannot lock native session at {}: {e}",
+                "cannot lock the session store at {}: {e}",
                 dir.display()
             ))
             .with_hint(ba_protocol::platform::RUNTIME_DIR_HINT);
@@ -557,50 +572,52 @@ fn route(
             return Ok(error.exit);
         }
     };
-    let marker = dir.join("daemon.reason");
-    let mut migrated = marker.try_exists()?;
-    let native = active(&dir);
+    let mut owner = store::owner(&dir)?;
     let owned = reserved(g)?;
-    // A daemon stopped via the administrative CLI or MCP has no live,
-    // parked, pending or recoverable record. Its reason belongs to the
-    // previous generation, never to a new session reusing the same name.
-    if migrated && !native && (!owned || (generation(g).is_some() && reason(g)?.is_none())) {
-        forget(&dir)?;
-        migrated = false;
+    if let store::Owner::Daemon(daemon) = &owner {
+        // The record decides. Whatever an interrupted move left of the
+        // in-process document is obsolete and is never served again.
+        retire(&dir)?;
+        // A daemon stopped via the administrative CLI or MCP has no live,
+        // parked, pending or recoverable record. Its ownership belongs to the
+        // previous generation, never to a new session reusing the same name.
+        if !owned || generation(g).is_some_and(|id| Some(id) != daemon.generation) {
+            store::release(&dir)?;
+            owner = store::Owner::None;
+        }
     }
-    if owned && (migrated || !native) {
+    let moved = matches!(owner, store::Owner::Daemon(_));
+    let native = owner == store::Owner::Core;
+    if owned && !native {
         if cmd != "session.shutdown" {
             // Long daemon jobs and their cancellation must remain concurrent.
             drop(guard);
-            return legacy("session belongs to ba-daemon");
+            return serve("the session is served by ba-daemon");
         }
-        let exit = legacy("session belongs to ba-daemon")?;
-        if exit == 0 && migrated && !reserved(g)? {
-            forget(&dir)?;
+        let exit = serve("the session is served by ba-daemon")?;
+        if exit == 0 && moved && !reserved(g)? {
+            store::release(&dir)?;
         }
         return Ok(exit);
     }
-    if owned && native && cmd != "session.shutdown" {
+    if owned && cmd != "session.shutdown" {
         anyhow::bail!(
-            "both a native document and a daemon own {name}; use a fixed socket for the daemon or close it before editing"
+            "both an in-process document and a daemon own {name}; use a fixed socket for the daemon or close it before editing"
         );
-    }
-    if migrated && native {
-        anyhow::bail!("incomplete session handoff; refusing to replay an obsolete checkpoint");
     }
     if cmd.starts_with("job.")
         || (cmd == "session.shutdown" && !native)
         || (g.no_start && !g.native && !native)
     {
-        return legacy("attach-only daemon command");
+        return serve("an attach-only command requires ba-daemon");
     }
     if !native
         && logical::reserve_name(&session::runtime_root(g), &name).map_err(anyhow::Error::msg)?
     {
-        return legacy("reserved generated session");
+        return serve("a reserved generated session requires ba-daemon");
     }
     if !g.native_strict
-        && !g.legacy_blender
+        && !g.daemon
         && cmd == "session.open"
         && let Some(path) = p["path"].as_str()
         && path.to_ascii_lowercase().ends_with(".blend")
@@ -610,8 +627,8 @@ fn route(
         output::print_error(&error, g.pretty);
         return Ok(error.exit);
     }
-    let result = if g.legacy_blender {
-        Err(fallback("legacy Blender explicitly selected"))
+    let result = if g.daemon {
+        Err(fallback("ba-daemon explicitly selected"))
     } else if g.request_key.is_some() {
         Err(fallback("keyed session creation requires ba-daemon"))
     } else {
@@ -643,28 +660,48 @@ fn route(
             if g.native_strict {
                 return Err(e);
             }
-            let reason = format!("{cmd}: {}", f.reason);
             if g.native {
-                eprintln!("ba: {reason}. Using ba-daemon.");
+                eprintln!("ba: {cmd}: {}. Using ba-daemon.", f.reason);
             }
+            let reason = format!("{cmd}: {}", needs_daemon(&f.reason));
             if native && g.no_start {
-                let error = CliError::connection(format!("{reason}; --no-start prevents handoff"));
+                let error = CliError::connection(format!(
+                    "{reason}; --no-start prevents starting ba-daemon"
+                ));
                 output::print_error(&error, g.pretty);
                 return Ok(error.exit);
             }
             if native {
-                handoff(g, &dir, &reason).context("could not transfer native session")?;
+                move_to_daemon(g, &dir, &reason)
+                    .context("could not move the session to ba-daemon")?;
             }
-            let exit = legacy(&reason)?;
+            let exit = serve(&reason)?;
             if cmd == "session.shutdown" && exit == 0 {
                 if !reserved(g)? {
-                    forget(&dir)?;
+                    store::release(&dir)?;
                 }
-            } else if !marker.try_exists()? && reserved(g)? {
-                remember(g, &dir, &reason)?;
+            } else if !matches!(store::owner(&dir)?, store::Owner::Daemon(_)) && reserved(g)? {
+                // The session started on the daemon: there was no document to move.
+                store::assign(
+                    &dir,
+                    &store::Daemon {
+                        generation: generation(g),
+                        reason,
+                        document: None,
+                    },
+                )?;
             }
             Ok(exit)
         }
+    }
+}
+
+// Every reason names what the in-process host does not serve. Say who does.
+fn needs_daemon(reason: &str) -> String {
+    if reason.contains("ba-daemon") {
+        reason.to_owned()
+    } else {
+        format!("{reason} requires ba-daemon")
     }
 }
 
@@ -686,8 +723,11 @@ pub fn dispatch(
                 return mapped.exit;
             }
             let error = match error.downcast_ref::<FallbackRequired>() {
-                Some(f) => CliError::new("FallbackRequired", error.to_string())
-                    .with_details(json!({"reason":f.reason})),
+                Some(f) => {
+                    let reason = needs_daemon(&f.reason);
+                    CliError::new("FallbackRequired", format!("FallbackRequired: {reason}"))
+                        .with_details(json!({"reason":reason}))
+                }
                 None => CliError::new(
                     if cmd == "script.run" {
                         "SCRIPT_ERROR"
@@ -701,12 +741,6 @@ pub fn dispatch(
             error.exit
         }
     }
-}
-
-fn active(dir: &Path) -> bool {
-    ["scene.bin", "active", "renderer.json"]
-        .iter()
-        .any(|file| dir.join(file).is_file())
 }
 
 fn sessions(g: &Globals) -> Result<Vec<String>> {
@@ -723,8 +757,7 @@ fn sessions(g: &Globals) -> Result<Vec<String>> {
                 .to_str()
                 .and_then(|s| s.strip_prefix("session-"))
             && ba_supervisor::validate_session_id(name).is_ok()
-            && active(&entry.path())
-            && !entry.path().join("daemon.reason").exists()
+            && store::owner(&entry.path())? == store::Owner::Core
         {
             names.push(name.to_owned());
         }
@@ -771,15 +804,17 @@ pub fn admin(g: &Globals, operation: &str, name: &str, all: bool) -> Result<Vec<
             continue;
         }
         let _guard = lock(&dir).map_err(|e| CliError::connection(e.to_string()))?;
-        if !active(&dir) || dir.join("daemon.reason").exists() {
+        let owner = store::owner(&dir).map_err(|e| CliError::internal(e.to_string()))?;
+        if owner != store::Owner::Core {
             continue;
         }
         if operation != "stop" {
             return Err(CliError::new(
                 "INVALID_STATE",
-                format!(
-                    "{name} has a native document; use --legacy-blender with the next command to transfer it first"
-                ),
+                format!("{name} is served in this process, not by a daemon"),
+            )
+            .with_hint(
+                "Pass --daemon with the next command to move the session to ba-daemon first.",
             ));
         }
         warm::stop(&dir);
@@ -792,13 +827,7 @@ pub fn admin(g: &Globals, operation: &str, name: &str, all: bool) -> Result<Vec<
 // The process is one-shot, but command accounting belongs to the named
 // document. Keep volatile fields out of the stable `ba status` projection.
 fn metadata(dir: &Path, cmd: &str, value: &mut Value) -> Result<()> {
-    let path = dir.join("active");
-    let mut counts = if path.try_exists()? {
-        serde_json::from_slice::<Value>(&fs::read(&path)?)?
-    } else {
-        json!({})
-    };
-    let now = std::time::SystemTime::now()
+    let mut counts = store::accounting(dir)?;    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs_f64();
     let started = counts["started"].as_f64().unwrap_or(now);
@@ -826,5 +855,5 @@ fn metadata(dir: &Path, cmd: &str, value: &mut Value) -> Result<()> {
         counts["last"] = json!(now);
         counts["count"] = json!(n + 1);
     }
-    write_atomic(&path, &serde_json::to_vec(&counts)?)
+    store::account(dir, counts)
 }

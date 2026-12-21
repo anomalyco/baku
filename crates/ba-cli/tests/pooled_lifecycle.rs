@@ -445,7 +445,7 @@ fn cli_and_modern_mcp_edit_one_named_worker_in_both_directions() {
     let runtime = Runtime::new("both");
     let reset = runtime.ba_json(
         "shared",
-        &["--legacy-blender", "session.reset", "--width", "321"],
+        &["--daemon", "session.reset", "--width", "321"],
     );
     assert_eq!(reset["resolution"][0], 321);
     let pid = runtime.pid("shared").expect("CLI started the worker");
@@ -651,7 +651,7 @@ fn legacy_eof_keeps_a_session_another_caller_adopted() {
 #[test]
 fn fixed_socket_serves_one_name_and_strict_no_start_spawns_nothing() {
     let runtime = Runtime::new("fixed");
-    let reset = runtime.ba_json("fixed", &["--legacy-blender", "session.reset"]);
+    let reset = runtime.ba_json("fixed", &["--daemon", "session.reset"]);
     assert_eq!(reset["resolution"][0], 1920);
     let record = runtime.record("fixed").expect("running session record");
     let socket = record["socket_path"].as_str().unwrap().to_string();
@@ -821,7 +821,7 @@ fn schema_without_a_session_uses_a_live_worker_and_never_starts_one() {
 
     let reset = runtime.ba_json(
         "schema-live",
-        &["--legacy-blender", "session.reset", "--width", "320"],
+        &["--daemon", "session.reset", "--width", "320"],
     );
     assert_eq!(reset["resolution"][0], 320);
     let pid = runtime.pid("schema-live").unwrap();

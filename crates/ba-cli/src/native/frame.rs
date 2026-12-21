@@ -506,7 +506,7 @@ fn main() {
     }
 
     #[test]
-    fn render_frame_includes_legacy_stats_and_matches_schema() {
+    fn render_frame_includes_daemon_stats_and_matches_schema() {
         let tmp = tempfile::tempdir().unwrap();
         let worker = build_fake_worker(tmp.path());
         let blend = studio_blend(tmp.path());
