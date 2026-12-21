@@ -40,6 +40,7 @@ fn slashes(path: &Path) -> String {
 struct Recorder {
     calls: Vec<(String, Value)>,
     files: RunFiles,
+    cancel: std::sync::Arc<AtomicBool>,
 }
 
 impl CommandHost for Recorder {
@@ -59,6 +60,9 @@ impl CommandHost for Recorder {
             "script.run",
             "job.list",
             "test.panic",
+            "test.cancel",
+            "session.reset",
+            "mesh.from_buffers",
             "test.nested",
         ]
         .map(String::from)
@@ -121,6 +125,15 @@ impl CommandHost for Recorder {
                 Ok(json!({"path": path}))
             }
             "test.panic" => panic!("a handler panicked"),
+            "test.cancel" => {
+                self.cancel.store(true, Ordering::SeqCst);
+                Ok(json!({}))
+            }
+            "snapshot.save" if params["name"] == "fail" => {
+                Err(CommandError::new(ErrorCode::InvalidState, "no room"))
+            }
+            "snapshot.save" => Ok(json!({})),
+            "session.save" => Ok(json!({"path": params["path"]})),
             // A handler that tries to run a program of its own.
             "test.nested" => {
                 let scratch = tempfile::tempdir().unwrap();
@@ -166,15 +179,18 @@ impl Bench {
     fn new() -> Self {
         let scratch = tempfile::tempdir().unwrap();
         let config = BaConfig::default();
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let check = std::sync::Arc::clone(&flag);
         Self {
             engine: factory(),
             host: Recorder {
                 calls: Vec::new(),
                 files: RunFiles::new(scratch.path(), config.file_rollback_max_bytes),
+                cancel: flag,
             },
             config,
             scratch,
-            cancel: None,
+            cancel: Some(std::sync::Arc::new(move || check.load(Ordering::SeqCst))),
         }
     }
 
@@ -495,7 +511,7 @@ fn operators_run_natively_or_in_bl_ops() {
     );
     // Operators Blender defines in scripts run from the bl_ops module, over D and C.
     assert_eq!(
-        bench.result("import { has } from 'bl_ops'; const before = [C.scene.render.resolution_x, C.scene.render.resolution_y]; bpy.ops.render.swap_dimensions(); bpy.ops.object.select_camera(); return [has('render.swap_dimensions'), before, [C.scene.render.resolution_x, C.scene.render.resolution_y], C.selected_objects.map((o) => o.name)];"),
+        bench.result("const before = [C.scene.render.resolution_x, C.scene.render.resolution_y]; bpy.ops.render.swap_dimensions(); bpy.ops.object.select_camera(); return [bpy.ops.render.swap_dimensions.poll(), before, [C.scene.render.resolution_x, C.scene.render.resolution_y], C.selected_objects.map((o) => o.name)];"),
         json!([true, [1920, 1080], [1080, 1920], ["Camera"]])
     );
     for (code, needle) in [
@@ -1112,19 +1128,13 @@ fn the_budget_and_a_cancel_stop_a_run_and_roll_it_back() {
 
 #[test]
 fn post_steps_run_after_the_commit() {
-    let dir = tempfile::tempdir().unwrap();
-    let out_dir = real(dir.path());
-    let take = out_dir.join("take.blend");
     let mut bench = Bench::new();
     let out = bench
-        .request(json!({"code": "D.objects.get('Cube').location = [2, 2, 2]; return 1;", "post": {"checkpoint": "after", "save": take, "inspect": {"limit": 1}}}))
+        .request(json!({"code": "D.objects.get('Cube').location = [2, 2, 2]; return 1;", "post": {"checkpoint": "after", "inspect": {"limit": 1}}}))
         .unwrap();
     assert_eq!(out["result"], 1);
     assert_eq!(out["post"]["inspect"]["params"], json!({"limit": 1}));
-    assert_eq!(
-        out["post"]["save"]["params"],
-        json!({"path": take, "copy": true})
-    );
+    assert_eq!(out["post"]["checkpoint"], json!({}));
     // The steps run in their fixed order, after the program committed.
     let order: Vec<&str> = bench
         .host
@@ -1132,104 +1142,63 @@ fn post_steps_run_after_the_commit() {
         .iter()
         .map(|(cmd, _)| cmd.as_str())
         .collect();
-    assert_eq!(order, ["scene.inspect", "session.save", "snapshot.save"]);
+    assert_eq!(order, ["scene.inspect", "snapshot.save"]);
     assert_eq!(bench.cube_location(), json!([2.0, 2.0, 2.0]));
-    // A zero count is not repeated in a take's receipt.
-    assert_eq!(
-        out["changed"],
-        json!({"objects": {"changed": 1, "changed_names": ["Cube"]}})
-    );
-    // A preview beside a save is one new image next to it. A failed step is reported in the
-    // receipt: the edit and the steps before it stand.
-    bench.host.calls.clear();
+    // A failed step is reported in the receipt: the edit and the steps before it stand.
     let out = bench
-        .request(json!({"code": "D.objects.get('Cube').location = [3, 3, 3];", "post": {"save": take, "preview": {}, "checkpoint": "never"}}))
+        .request(json!({"code": "D.objects.get('Cube').location = [3, 3, 3];", "post": {"inspect": {}, "checkpoint": "fail"}}))
         .unwrap();
     let error = &out["post"]["error"];
     assert_eq!(
         (error["failed"].as_str(), error["code"].as_str()),
-        (Some("preview"), Some("INVALID_STATE"))
+        (Some("checkpoint"), Some("INVALID_STATE"))
     );
-    assert_eq!(error["details"]["completed"], json!(["save"]));
-    assert!(out["post"].get("checkpoint").is_none());
+    assert!(error["gpu_wait_ms"].is_number() && error["elapsed_ms"].is_number());
+    assert!(out["post"]["inspect"].is_object());
     assert_eq!(bench.cube_location(), json!([3.0, 3.0, 3.0]));
-    assert_eq!(
-        bench.host.calls[1].1,
-        json!({"path": out_dir.join("take.png"), "attach": "small"})
-    );
-    // A step that cannot be admitted stops the request before the program's first write: a
-    // take never replaces a file, goes through a link or lands among the session's own files.
-    std::fs::write(out_dir.join("taken.blend"), "mine").unwrap();
-    std::fs::write(out_dir.join("shot.png"), "mine").unwrap();
-    let scratch = real(bench.scratch.path());
-    let mut refused = vec![
+    // A step that cannot be admitted stops the request before the program's first write; a
+    // step that publishes a file is not run by this host.
+    bench.host.calls.clear();
+    for (post, needle) in [
         (
-            json!({"save": 3}),
-            "post.save: expected the path of a new .blend",
+            json!({"save": "/takes/a.blend"}),
+            "post.save: this host publishes no file",
         ),
         (
-            json!({"save": "relative.blend"}),
-            "expected an absolute path",
-        ),
-        (json!({"save": "//beside.blend"}), "no .blend file is open"),
-        (
-            json!({"save": out_dir.join("taken.blend")}),
-            "already exists; choose a new path",
+            json!({"inspect": {}, "preview": {}}),
+            "post.preview: this host publishes no file",
         ),
         (
-            json!({"save": take, "preview": {"path": out_dir.join("shot.png")}}),
-            "already exists; choose a new path",
+            json!({"log": "takes.jsonl"}),
+            "post.log: this host publishes no file",
         ),
-        (
-            json!({"save": take, "preview": {"path": take}}),
-            "Conflicting post paths",
-        ),
-        (
-            json!({"save": scratch.join("snap.blend")}),
-            "private scratch files",
-        ),
+        (json!({}), "at least one step"),
+        (json!(3), "at least one step"),
         (json!({"checkpoint": " "}), "non-blank snapshot name"),
+        (json!({"checkpoint": 3}), "non-blank snapshot name"),
+        (json!({"inspect": 3}), "expected scene.inspect's parameters"),
         (
             json!({"inspect": {"background": true}}),
             "drop background and job_name",
         ),
         (json!({"render": {}}), "unknown step"),
-        (json!({"log": "takes.jsonl"}), "post.log"),
-    ];
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(out_dir.join("elsewhere.blend"), out_dir.join("link.blend"))
-            .unwrap();
-        refused.push((
-            json!({"save": out_dir.join("link.blend")}),
-            "symlinks are refused",
-        ));
-    }
-    for (post, needle) in refused {
+    ] {
         let error = bench
             .request(json!({"code": "D.objects.get('Cube').location = [8, 8, 8];", "post": post}))
             .unwrap_err();
         assert!(error.message.contains(needle), "{}", error.message);
         assert_eq!(bench.cube_location(), json!([3.0, 3.0, 3.0]));
     }
-    assert_eq!(
-        std::fs::read_to_string(out_dir.join("taken.blend")).unwrap(),
-        "mine"
-    );
-    // A name taken while the program ran is not replaced either: the step fails, the edit stands.
-    let late = out_dir.join("late.blend");
+    assert!(bench.host.calls.is_empty());
+    // The receipt shares the inline size with the program's own result.
     let out = bench
-        .request(json!({"root": out_dir, "code": "fs.write('late.blend', 'theirs'); D.objects.get('Cube').location = [4, 4, 4];", "post": {"save": late}}))
+        .request(json!({"code": "return 'x'.repeat(32750);", "post": {"inspect": {}}}))
         .unwrap();
-    assert_eq!(out["post"]["error"]["failed"], "save");
     assert!(
-        out["post"]["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("already exists")
+        out.get("result_file").is_none() && out["post"]["result_file"].is_string(),
+        "{}",
+        out["post"]
     );
-    assert_eq!(std::fs::read_to_string(&late).unwrap(), "theirs");
-    assert_eq!(bench.cube_location(), json!([4.0, 4.0, 4.0]));
 }
 
 #[test]
@@ -1267,20 +1236,11 @@ fn a_cancel_or_a_timeout_puts_files_back_too() {
         2
     );
     untouched(&root);
-    let flag = std::sync::Arc::new(AtomicBool::new(false));
-    let check = std::sync::Arc::clone(&flag);
-    bench.cancel = Some(std::sync::Arc::new(move || check.load(Ordering::SeqCst)));
     // The program reaches its end, but the run was cancelled under it: nothing is committed.
-    bench.host.calls.clear();
-    let setter = std::sync::Arc::clone(&flag);
-    let canceller = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        setter.store(true, Ordering::SeqCst);
-    });
     let error = bench
-        .request(json!({"root": root, "code": format!("{writes} const until = Date.now() + 400; while (Date.now() < until) {{}} return 1;")}))
+        .request(json!({"root": root, "code": format!("{writes} await ba.test.cancel({{}}); return 1;")}))
         .unwrap_err();
-    canceller.join().unwrap();
+    bench.host.cancel.store(false, Ordering::SeqCst);
     assert_eq!(error.code, ErrorCode::JobCancelled);
     untouched(&root);
     assert_eq!(bench.engine.exact_save(), before);
@@ -1482,8 +1442,8 @@ fn the_dispatch_refuses_what_a_parameter_would_reach() {
 fn an_element_write_checks_its_own_element() {
     let mut bench = Bench::new();
     assert_eq!(
-        bench.result("const ob = D.objects.get('Cube'); ob.driver_add('location', 0); ob.location.y = 3; ob.location[2] = 4; let driven; try { ob.location.x = 1; } catch (e) { driven = e.code; } let whole; try { ob.location = [1, 2, 3]; } catch (e) { whole = e.code; } let range; try { ob.location[3] = 1; } catch (e) { range = e.code; } const m = D.materials.new('M'); m.diffuse_color.a = 0.5; m.diffuse_color[0] = 0.25; return [ob.location.toArray(), driven, whole, range, m.diffuse_color.toArray(), typeof m.diffuse_color.h];"),
-        json!([[0, 3, 4], "RNA_DRIVEN", "RNA_DRIVEN", null, [0.25, 0.800000011920929, 0.800000011920929, 0.5], "undefined"])
+        bench.result("const ob = D.objects.get('Cube'); ob.driver_add('location', 0); ob.location.y = 3; ob.location[2] = 4; let driven; try { ob.location.x = 1; } catch (e) { driven = e.code; } let whole; try { ob.location = [1, 2, 3]; } catch (e) { whole = e.code; } let range = 'wrote'; try { ob.location[3] = 1; } catch (e) { range = e.code === undefined ? e.name : e.code; } const m = D.materials.new('M'); m.diffuse_color.a = 0.5; m.diffuse_color[0] = 0.25; return [ob.location.toArray(), driven, whole, range, m.diffuse_color.toArray(), typeof m.diffuse_color.h];"),
+        json!([[0, 3, 4], "RNA_DRIVEN", "RNA_DRIVEN", "TypeError", [0.25, 0.800000011920929, 0.800000011920929, 0.5], "undefined"])
     );
 }
 
@@ -1603,6 +1563,198 @@ fn an_extension_is_not_imported() {
             error.message.contains("extensions are not available"),
             "{}",
             error.message
+        );
+    }
+}
+
+#[test]
+fn a_rollback_says_what_it_did_not_undo() {
+    let mut bench = Bench::new();
+    let error = bench
+        .fails("await ba.session.save({path: '/takes/a.blend'}); await ba.session.reset({}); D.objects.get('Cube').location = [1, 1, 1]; throw new Error('late');");
+    let details = error.details.unwrap();
+    assert_eq!(details["rolled_back"], true);
+    assert_eq!(details["saved"], json!(["/takes/a.blend"]));
+    assert_eq!(details["undone"], json!({"command": "session.reset"}));
+    assert_eq!(details["scene"]["objects"], 3);
+    assert_eq!(details["scene"]["camera"], "Camera");
+    assert!(
+        error
+            .fix_hint
+            .unwrap()
+            .ends_with("Saved during the run, still holding its state: /takes/a.blend.")
+    );
+    // A member that is undefined is not sent; a command whose columns this host cannot carry
+    // is refused, not handed lists of numbers.
+    assert_eq!(
+        bench.result("let code; try { await ba.mesh.from_buffers({positions: new Float32Array(3)}); } catch (e) { code = e.code; } return [(await ba.scene.inspect({limit: undefined, depth: 2})).params, code];"),
+        json!([{"depth": 2}, "INVALID_STATE"])
+    );
+    // `//` is the open file's folder, and there is none; a file's program is not read from a path.
+    let error = bench
+        .request(json!({"root": "//", "code": "return 1;"}))
+        .unwrap_err();
+    assert!(
+        !error.message.is_empty() && error.code != ErrorCode::InternalError,
+        "{}",
+        error.message
+    );
+    assert!(super::fs::Jail::root_param("//").is_err() || cfg!(windows));
+    let error = run(
+        &mut bench.session(),
+        &json!({"path": "/tmp/x.js"}),
+        ScriptOrigin::BlendAutoRun,
+    )
+    .unwrap_err();
+    assert!(
+        error.message.contains("not read from a path"),
+        "{}",
+        error.message
+    );
+    // A registered block is atomic whatever the request says.
+    let before = bench.engine.exact_save().to_vec();
+    let error = run(&mut bench.session(), &json!({"code": "D.objects.get('Cube').location = [5, 5, 5]; throw new Error('x');", "atomic": false}), ScriptOrigin::BlendAutoRun).unwrap_err();
+    assert_eq!(error.details.unwrap()["rolled_back"], true);
+    assert_eq!(bench.engine.exact_save(), before);
+}
+
+#[test]
+fn records_describe_themselves() {
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result("const ob = D.objects.get('Cube'); const mod = ob.modifiers.new('S', 'SUBSURF'); const curve = ob.driver_add('location', 1); const v = new Vector([1, 2, 3]); let light; try { D.lights.new('L', 'NOPE'); } catch (e) { light = e.code; } let group; try { D.node_groups.new('G', 'GeometryNodeTree'); } catch (e) { group = e.code; } let bad; try { D.node_groups.new('G', 'Nope'); } catch (e) { bad = e.code; } return [mod.type, curve.data_path, v.x + v.y + v.z, v instanceof Vector, light, D.lights.keys(), group, bad, D.node_groups.length];"),
+        json!(["SUBSURF", "location", 6, true, "RNA_VALUE", ["Light"], "RNA_ERROR", "RNA_VALUE", 0])
+    );
+    assert_eq!(
+        bench.result("const me = D.meshes.get('Cube'); const maps = me.uv_layers; const seen = []; for (const map of maps) { seen.push(map.name); } let made; try { maps.new({name: 'B'}); } catch (e) { made = e.code; } return [seen, Array.from(maps).map((m) => m.name), [...maps].length, maps[0].name, maps['UVMap'].name, maps.active.name, maps.get('UVMap') === maps[0], maps.items()[0][0], D.meshes.new('Bare').uv_layers.active, made];"),
+        json!([["UVMap"], ["UVMap"], 1, "UVMap", "UVMap", "UVMap", true, "UVMap", null, "RNA_ERROR"])
+    );
+    // The camera's frame, and a point on its axis lands in the middle of it.
+    let out = bench.result("import { world_to_camera_view } from 'bpy_extras.object_utils'; const cam = D.objects.get('Camera'); const frame = cam.data.view_frame({scene: C.scene}).map((v) => v.toArray()); const mid = world_to_camera_view(C.scene, cam, cam.matrix_world.matmul(Vector([0, 0, -5]))).toArray(); return [frame, mid];");
+    let near = |value: &Value, want: f64| (value.as_f64().unwrap() - want).abs() < 1e-5;
+    let corners = [
+        [0.5, 0.28125],
+        [0.5, -0.28125],
+        [-0.5, -0.28125],
+        [-0.5, 0.28125],
+    ];
+    for (corner, want) in out[0].as_array().unwrap().iter().zip(corners) {
+        assert!(
+            near(&corner[0], want[0]) && near(&corner[1], want[1]) && near(&corner[2], -25. / 18.),
+            "{corner}"
+        );
+    }
+    assert!(
+        near(&out[1][0], 0.5) && near(&out[1][1], 0.5) && near(&out[1][2], 5.),
+        "{}",
+        out[1]
+    );
+    // A data function that touches a file: not here for the caller, not allowed for the file.
+    bench.result("D.texts.new('loads').from_string(\"const out = []; for (const f of [() => D.images.load('/a.png'), () => D.texts.load('/a.txt'), () => D.libraries.write('/a.blend', []), () => D.texts.get('loads').write('x')]) { try { f(); out.push('ran'); } catch (e) { out.push(String(e.message).includes('PERMISSION_DENIED') ? 'denied' : e.code); } } return out;\");");
+    assert_eq!(
+        bench.request(json!({"text": "loads"})).unwrap()["result"],
+        json!(["denied", "denied", "denied", "denied"])
+    );
+    assert_eq!(
+        bench.result("const out = []; for (const f of [() => D.images.load('/a.png'), () => D.libraries.write('/a.blend', [])]) { try { f(); out.push('ran'); } catch (e) { out.push(e.code); } } return out;"),
+        json!(["RNA_ERROR", "RNA_ERROR"])
+    );
+    for code in ["import 'bl_ops';", "await import('bl_ops');"] {
+        let error = bench.fails(code);
+        assert!(
+            error.message.contains("through bpy.ops"),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn an_operator_works_on_the_object_it_is_given() {
+    let (_a, lib_a) = library();
+    let (_b, lib_b) = library();
+    let mut bench = Bench::new();
+    // Two libraries each hold a Cube beside the local one: a load answers with its own.
+    assert_eq!(
+        bench.result(&format!("const a = D.libraries.load('{lib_a}', {{objects: ['Cube'], link: true}}).objects[0]; const b = D.libraries.load('{lib_b}', {{objects: ['Cube'], link: true}}).objects[0]; const again = D.libraries.load('{lib_a}', {{objects: ['Cube'], link: true}}).objects[0]; return [a === again, a === b, a.library === b.library, a.library.filepath.length > 0, bpy.path.abspath('//x.png', {{library: a.library}}).endsWith('x.png')];")),
+        json!([true, false, false, true, true])
+    );
+    // The linked cube is named by what it is: the local Cube of the same name is not the target.
+    assert_eq!(
+        bench.result("const local = D.objects.values().find((o) => o.name === 'Cube' && o.library === null); const linked = D.objects.values().find((o) => o.name === 'Cube' && o.library !== null); let outcome; try { outcome = bpy.ops.object.delete({}, {object: linked, selected_objects: [linked, linked]}); } catch (e) { outcome = e.code; } const removed = []; for (const f of [() => bpy.ops.object.delete({}, {object: D.meshes.get('Cube')}), () => bpy.ops.object.delete(3), () => bpy.ops.object.delete({}, 'Cube'), () => bpy.ops.mesh.primitive_cube_add({size: NaN}), () => bpy.ops.mesh.primitive_cube_add({size: null}), () => bpy.ops.object.empty_add({radius: Infinity})]) { try { f(); removed.push('ran'); } catch (e) { removed.push(e.code); } } return [D.objects.values().includes(local), local.name, removed, D.objects.length];"),
+        json!([true, "Cube", ["RNA_VALUE", "RNA_TYPE", "RNA_TYPE", "RNA_VALUE", "RNA_VALUE", "RNA_VALUE"], bench.engine.items(Kind::Object).len()])
+    );
+    // A parent and its child go together.
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result("const p = D.objects.new('P', null), c = D.objects.new('K', null); for (const ob of [p, c]) { C.scene.collection.objects.link(ob); } c.parent = p; return [bpy.ops.object.delete({}, {selected_objects: [p, c]}), D.objects.keys()];"),
+        json!([["FINISHED"], ["Camera", "Light", "Cube"]])
+    );
+}
+
+#[test]
+fn a_distance_is_negative_only_inside_a_closed_surface() {
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result("bpy.ops.mesh.primitive_cylinder_add({end_fill_type: 'NOTHING', location: [10, 0, 0]}); const tube = C.object.name; const open = (await bulk.mesh_distance({object: tube, positions: new Float32Array([10, 0, 0])})).distances[0]; const cube = Array.from((await bulk.mesh_distance({object: 'Cube', positions: new Float32Array([0, 0, 0, 0, 0, 3])})).distances); const bad = []; for (const args of [{object: 'Cube', remove: 'g'}, {object: 'Cube', remove: [3]}, {object: 'Cube', clear: 1}, {object: 'Cube', groups: {name: 'g'}}, {object: 'Cube', groups: [, {name: 'g'}]}]) { try { await bulk.vertex_groups(args); bad.push('ran'); } catch (e) { bad.push(e.code); } } try { await bulk.vertex_group_weights({object: 'Cube', groups: 'g'}); bad.push('ran'); } catch (e) { bad.push(e.code); } return [Math.round(open * 1000), cube.map((d) => Math.round(d * 1000)), bad];"),
+        json!([995, [-1000, 2000], ["VALIDATION_ERROR", "VALIDATION_ERROR", "VALIDATION_ERROR", "VALIDATION_ERROR", "VALIDATION_ERROR", "VALIDATION_ERROR"]])
+    );
+}
+
+#[test]
+fn a_file_s_operator_names_one_file_under_its_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = real(dir.path());
+    let policy = Policy {
+        origin: ScriptOrigin::BlendText,
+        rollback: false,
+        root: Some(root.clone()),
+    };
+    let check = |kwargs: Value| {
+        policy
+            .operator_arguments_refusal("wm.obj_export", kwargs.as_object().unwrap())
+            .is_none()
+    };
+    assert!(check(json!({"filepath": "out.obj"})));
+    assert!(!check(json!({})));
+    assert!(!check(json!({"filepath": "../out.obj"})));
+    assert!(!check(json!({"filepath": "out.obj", "directory": "/etc"})));
+    assert!(!check(
+        json!({"filepath": "out.obj", "files": [{"name": "passwd"}]})
+    ));
+    assert!(!check(json!({"filepath": "frame_####.obj"})));
+    assert!(!check(json!({"filepath": ba_ext::LOCKFILE_NAME})));
+    let caller = Policy {
+        origin: ScriptOrigin::Caller,
+        rollback: false,
+        root: None,
+    };
+    assert!(
+        caller
+            .operator_arguments_refusal(
+                "wm.obj_export",
+                json!({"directory": "/etc"}).as_object().unwrap()
+            )
+            .is_none()
+    );
+    // A file with a second name is not written through: the other name may be outside the root.
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("theirs.txt"), "theirs").unwrap();
+        std::fs::hard_link(outside.path().join("theirs.txt"), root.join("alias.txt")).unwrap();
+        let mut bench = Bench::new();
+        let error = bench
+            .request(json!({"root": root, "code": "fs.write('alias.txt', 'mine');"}))
+            .unwrap_err();
+        assert!(
+            error.message.contains("more than one name"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("theirs.txt")).unwrap(),
+            "theirs"
         );
     }
 }

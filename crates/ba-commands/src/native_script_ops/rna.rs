@@ -152,6 +152,7 @@ pub(super) fn to_json(value: &HostValue) -> Rna<Value> {
         HostValue::Object(fields) => Value::Object(
             fields
                 .iter()
+                .filter(|(_, value)| !matches!(value, HostValue::Undefined))
                 .map(|(key, value)| Ok((key.to_string_lossy().into_owned(), to_json(value)?)))
                 .collect::<Rna<_>>()?,
         ),
@@ -307,9 +308,45 @@ fn get(args: Vec<HostValue>) -> Host {
         match reference.get(run.engine, &key) {
             Ok(RnaValue::Ref(target)) => Ok(wrap(run, target)),
             Ok(RnaValue::Value(value)) => Ok(HostValue::from_json(&value)),
-            Err(error) if error.code == BA_ERR_NOT_FOUND => Ok(HostValue::Undefined),
+            Err(error) if error.code == BA_ERR_NOT_FOUND => Ok(match &reference {
+                RnaRef::Record(handle) => match described(run.engine, *handle, &key)? {
+                    Some(value) => HostValue::from_json(&value),
+                    None => HostValue::Undefined,
+                },
+                _ => HostValue::Undefined,
+            }),
             Err(error) => Err(at(run, &reference, &key, error)),
         }
+    })
+}
+
+/// What a record says of itself that the engine's property table does not carry: a modifier's
+/// and a constraint's type, a node's type name, an F-curve's path, a library's file.
+fn described(engine: &ba_core::dom::NativeEngine, handle: Handle, key: &str) -> Rna<Option<Value>> {
+    Ok(match (engine.kind(handle)?, key) {
+        (Kind::Modifier, "type") => Some(json!(engine.modifier_kind(handle)?)),
+        (Kind::Constraint, "type") => Some(json!(engine.constraint_kind(handle)?)),
+        (Kind::Node, "bl_idname") => Some(json!(engine.value(handle)?.string("idname"))),
+        (Kind::Library, "filepath") => {
+            let library = engine.value(handle)?;
+            Some(json!(if library.field("filepath").is_some() {
+                library.string("filepath")
+            } else {
+                library.string("name")
+            }))
+        }
+        (Kind::FCurve, "data_path") => {
+            let curve = engine.value(handle)?;
+            // The path is a string the curve points at, or (older files) one it holds.
+            Some(match curve.data("rna_path") {
+                Some(bytes) => {
+                    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+                    json!(String::from_utf8_lossy(&bytes[..end]))
+                }
+                None => json!(curve.string("rna_path")),
+            })
+        }
+        _ => None,
     })
 }
 
@@ -446,11 +483,34 @@ fn create(args: Vec<HostValue>) -> Host {
                 ));
             }
             RnaRef::Ids(Kind::Light) => {
-                let light = run.engine.create(Kind::Light, &text(&args, 1)?)?;
-                if let Some(kind) = optional_text(&args, 2) {
-                    run.engine.set_json(light, "type", json!(kind))?;
+                // A light of a type that is none leaves no light behind.
+                let name = text(&args, 1)?;
+                let kind = optional_text(&args, 2);
+                run.engine.transaction(|engine| {
+                    let light = engine.create(Kind::Light, &name)?;
+                    if let Some(kind) = &kind {
+                        engine.set_json(light, "type", json!(kind))?;
+                    }
+                    Ok(light)
+                })?
+            }
+            RnaRef::Ids(Kind::ShaderNodeTree) => {
+                match optional_text(&args, 2).as_deref() {
+                    None | Some("ShaderNodeTree") => {}
+                    Some(
+                        other @ ("GeometryNodeTree" | "CompositorNodeTree" | "TextureNodeTree"),
+                    ) => {
+                        return Err(ShimError::unsupported(format!(
+                            "node_groups.new: this engine makes ShaderNodeTree groups, not {other}"
+                        )));
+                    }
+                    Some(other) => {
+                        return Err(ShimError::value(format!(
+                            "'{other}' is not a node tree type"
+                        )));
+                    }
                 }
-                light
+                run.engine.create(Kind::ShaderNodeTree, &text(&args, 1)?)?
             }
             RnaRef::Ids(kind) => run.engine.create(*kind, &text(&args, 1)?)?,
             RnaRef::Children(owner, key) => match key.as_str() {
@@ -798,6 +858,9 @@ fn plural(kind: Kind) -> Option<&'static str> {
         Kind::Armature => "armatures",
         Kind::Action => "actions",
         Kind::World => "worlds",
+        Kind::ShaderNodeTree => "node_groups",
+        Kind::Image => "images",
+        Kind::Text => "texts",
         _ => return None,
     })
 }
@@ -890,6 +953,26 @@ fn uv_names(args: Vec<HostValue>) -> Host {
     })
 }
 
+/// A data function this engine does not run: the policy's refusal when the run may not call
+/// it, else that it is not here.
+fn function_refuse(args: Vec<HostValue>) -> Host {
+    let outcome = with_run(|run| {
+        let ty = text(&args, 0).map_err(|e| thrown(&e))?;
+        let name = text(&args, 1).map_err(|e| thrown(&e))?;
+        if let Some(error) = run.policy.function_refusal(&ty, &name) {
+            return Err(refused(run, error));
+        }
+        // Asked only whether the run may: the function is this host's own.
+        if matches!(args.get(2), Some(HostValue::Bool(true))) {
+            return Ok(HostValue::Undefined);
+        }
+        Err(thrown(&ShimError::unsupported(format!(
+            "{ty}.{name} is not available on this engine"
+        ))))
+    });
+    outcome.unwrap_or_else(|| Err(not_serving("D")))
+}
+
 /// The policy's word on an operator whose body runs in JavaScript, before it runs.
 fn operator_check(args: Vec<HostValue>) -> Host {
     let outcome = with_run(|run| {
@@ -898,11 +981,13 @@ fn operator_check(args: Vec<HostValue>) -> Host {
         }
         let op = text(&args, 0).map_err(|e| thrown(&e))?;
         let op = super::origin::canonical_operator(&op);
-        let path = match args.get(1) {
-            Some(HostValue::String(path)) => Some(path.to_string_lossy().into_owned()),
-            _ => None,
+        let kwargs: serde_json::Map<String, Value> = match args.get(1) {
+            Some(HostValue::String(text)) => {
+                serde_json::from_str(&text.to_string_lossy()).unwrap_or_default()
+            }
+            _ => serde_json::Map::new(),
         };
-        if let Some(error) = run.policy.operator_refusal(&op, path.as_deref()) {
+        if let Some(error) = run.policy.operator_arguments_refusal(&op, &kwargs) {
             return Err(refused(run, error));
         }
         if !matches!(args.get(2), Some(HostValue::Bool(true))) {
@@ -1253,7 +1338,8 @@ pub(super) fn functions() -> HostValue {
         ("gset", global_set),
         ("Vector", vector),
     ];
-    let plain: [(&str, Plain); 34] = [
+    let plain: [(&str, Plain); 35] = [
+        ("fnrefuse", function_refuse),
         ("seti", set_element),
         ("uvnames", uv_names),
         ("opcheck", operator_check),
@@ -1291,7 +1377,16 @@ pub(super) fn functions() -> HostValue {
     ];
     let mut entries: Vec<(psychoscript::HostString, HostValue)> = direct
         .into_iter()
-        .map(|(name, f)| (name.into(), HostValue::Function(HostFunction::direct(f))))
+        .map(|(name, f)| {
+            // `new Vector(...)` makes one as `Vector(...)` does.
+            let function = HostFunction::direct(f);
+            let function = if name == "Vector" {
+                function.constructible()
+            } else {
+                function
+            };
+            (name.into(), HostValue::Function(function))
+        })
         .collect();
     entries.extend(plain.into_iter().map(|(name, f)| {
         (

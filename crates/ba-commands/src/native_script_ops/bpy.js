@@ -185,18 +185,22 @@ function __mesh_members(p) {
   for (const name of ["vertices", "edges", "polygons", "loops"]) { __member(p, name, function () { return __elements(this, name); }); }
   __member(p, "uv_layers", function () {
     const mesh = this;
-    const layer = function (name) {
+    const names = __rna.uvnames(mesh.__h);
+    /* An array of the maps, so it iterates, indexes and maps as one; a map is also found by its name. */
+    const layers = names.map(function (name) {
       const o = {};
       __member(o, "length", function () { return __rna.mlen(mesh.__h, "loops"); });
       __method(o, "foreach_get", function (attr, arr) { __rna.foreach(mesh.__h, "uv_layers." + name, attr, arr, false, __column("foreach_get", arr)); });
       __method(o, "foreach_set", function (attr, arr) { __rna.foreach(mesh.__h, "uv_layers." + name, attr, arr, true, __column("foreach_set", arr)); });
       return { name, uv: o, data: o };
-    };
-    const layers = {};
-    __member(layers, "length", function () { return __rna.uvnames(mesh.__h).length; });
-    __method(layers, "keys", function () { return __rna.uvnames(mesh.__h); });
-    __method(layers, "get", function (k, d) { const names = __rna.uvnames(mesh.__h); const name = typeof k === "number" ? names[k < 0 ? names.length + k : k] : (names.includes(String(k)) ? String(k) : undefined); return name === undefined ? (d === undefined ? null : d) : layer(name); });
-    __method(layers, "values", function () { return __rna.uvnames(mesh.__h).map(layer); });
+    });
+    __method(layers, "keys", function () { return names.slice(); });
+    __method(layers, "values", function () { return layers.slice(); });
+    __method(layers, "items", function () { return layers.map((l) => [l.name, l]); });
+    __method(layers, "get", function (k, d) { const found = typeof k === "number" ? layers[k < 0 ? names.length + k : k] : layers[names.indexOf(String(k))]; return found === undefined ? (d === undefined ? null : d) : found; });
+    __member(layers, "active", function () { return layers.length === 0 ? null : layers[0]; });
+    for (const l of layers) { if (!(l.name in layers)) { __hidden(layers, l.name, l); } }
+    __method(layers, "new", function () { throw __err(Error, "Mesh.uv_layers.new: this engine adds no UV map yet; upload uvs with bulk.mesh_upload", "RNA_ERROR"); });
     return layers;
   });
   __method(p, "from_pydata", function (vertices, edges, faces) {
@@ -223,7 +227,7 @@ function __object_members(p) {
   __method(p, "select_get", function () { return __rna.selget(this.__h); });
   __method(p, "visible_get", function () { return !this.hide_viewport; });
   __member(p, "mode", function () { return "OBJECT"; });
-  __member(p, "users_collection", function () { const out = []; for (const c of __D.collections) { if (c.objects.get(this.name) !== null) { out.push(c); } } for (const s of __D.scenes) { const c = s.collection; if (c !== null && c.objects.get(this.name) !== null) { out.push(c); } } return out; });
+  __member(p, "users_collection", function () { const out = []; for (const c of __D.collections) { if (c.objects.values().includes(this)) { out.push(c); } } for (const s of __D.scenes) { const c = s.collection; if (c !== null && c.objects.values().includes(this)) { out.push(c); } } return out; });
   __member(p, "children_recursive", function () { const out = []; const walk = (parent) => { for (const child of parent.children) { out.push(child); walk(child); } }; walk(this); return out; });
   __member(p, "active_material", function () { const slots = this.material_slots; return slots.length > 0 ? slots.get(0) : null; });
 }
@@ -251,9 +255,38 @@ function __view_layer_members(p) {
 function __text_members(p) {
   __method(p, "as_string", function () { return __rna.text(this.__h); });
   __method(p, "from_string", function (body) { __rna.settext(this.__h, String(body)); });
-  __method(p, "write", function (body) { __rna.settext(this.__h, __rna.text(this.__h) + String(body)); });
+  __method(p, "write", function (body) { __rna.fnrefuse("Text", "write", true); __rna.settext(this.__h, __rna.text(this.__h) + String(body)); });
   __method(p, "clear", function () { __rna.settext(this.__h, ""); });
 }
+function __camera_members(p) {
+  /* Blender's Camera.view_frame: the frame's four corners at the display depth, top right
+     first, then bottom right, bottom left and top left. */
+  __method(p, "view_frame", function (opts) {
+    const n = (v, d) => (typeof v === "number" ? v : d);
+    const scene = opts !== undefined && opts !== null && opts.scene !== undefined && opts.scene !== null ? opts.scene : null;
+    const fit = this.sensor_fit;
+    let ax = 1, ay = 1;
+    if (scene !== null) {
+      const r = scene.render;
+      const x = r.resolution_x * n(r.pixel_aspect_x, 1), y = r.resolution_y * n(r.pixel_aspect_y, 1);
+      if (fit === "HORIZONTAL" || (fit !== "VERTICAL" && x > y)) { ay = y / x; } else { ax = x / y; }
+    }
+    const size = n(this.display_size, 1);
+    let fx, fy, sx, sy, depth;
+    if (this.type === "ORTHO") {
+      const s = n(this.ortho_scale, 6);
+      fx = 0.5 * s * ax; fy = 0.5 * s * ay; sx = n(this.shift_x, 0) * s; sy = n(this.shift_y, 0) * s; depth = -size;
+    } else {
+      const half = 0.5 * (fit === "VERTICAL" ? n(this.sensor_height, 24) : n(this.sensor_width, 36));
+      const fac = size / 2;
+      depth = (fac * n(this.lens, 50)) / -half; fx = fac * ax; fy = fac * ay; sx = n(this.shift_x, 0) * fac * 2; sy = n(this.shift_y, 0) * fac * 2;
+    }
+    return [[sx + fx, sy + fy], [sx + fx, sy - fy], [sx - fx, sy - fy], [sx - fx, sy + fy]].map((c) => __rna.Vector([c[0], c[1], depth]));
+  });
+}
+/* Data functions that read or write a file: none runs on this engine, and a program the
+   .blend carries is told it may not call one. */
+function __refused_members(p, type, names) { for (const name of names) { __method(p, name, function () { __rna.fnrefuse(type, name); }); } }
 const __PROTOS = new Map();
 function __proto(type) {
   let p = __PROTOS.get(type); if (p !== undefined) return p;
@@ -265,6 +298,9 @@ function __proto(type) {
   else if (type === "Scene") __scene_members(p);
   else if (type === "ViewLayer") __view_layer_members(p);
   else if (type === "Text") __text_members(p);
+  else if (type === "Camera") __camera_members(p);
+  else if (type === "Image") __refused_members(p, type, ["pack", "reload", "save", "save_render", "unpack"]);
+  else if (type === "Library") __refused_members(p, type, ["reload", "unpack"]);
   __PROTOS.set(type, p); return p;
 }
 
@@ -289,6 +325,8 @@ __method(__CB, "remove", function (item) { if (item === null || item === undefin
 __method(__CB, "link", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".link(item): item is a data-block", "RNA_TYPE"); } __rna.link(this.__h, __unwrap(item)); });
 __method(__CB, "append", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".append(item): item is a data-block", "RNA_TYPE"); } __rna.link(this.__h, __unwrap(item)); });
 __method(__CB, "unlink", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".unlink(item): item is a data-block", "RNA_TYPE"); } __rna.unlink(this.__h, __unwrap(item)); });
+__method(__CB, "load", function () { __rna.fnrefuse(this.__type, "load"); });
+__method(__CB, "write", function () { __rna.fnrefuse(this.__type, "write"); });
 __method(__CB, "toString", function () { return "<" + this.__type + ">"; });
 
 /* ---- wrappers ---- */
@@ -357,33 +395,42 @@ function __libload(path, options) {
   if (got.not_in_scene !== undefined && got.not_in_scene.length > 0) { out.not_in_scene = got.not_in_scene; }
   /* A linked data-block keeps its name beside a local one of that name: pick by library. */
   const linked = got.link === true && got.override !== true;
+  /* The library this load read, among the document's: two libraries may each hold a name. */
+  const at = Array.isArray(got.libraries) ? got.libraries.indexOf(got.path) : -1;
+  const from = linked && at >= 0 ? __D.libraries.values()[at] : undefined;
   for (const type of Object.keys(got.datablocks)) {
     const list = __D[type];
     out[type] = got.datablocks[type].map((name) => {
       if (list === undefined) return name;
       const found = list.values().filter((id) => id.name === name && (id.library !== null) === linked);
-      /* Two libraries may each hold the name: the one just loaded is the newest. */
+      const mine = from === undefined ? [] : found.filter((id) => id.library === from);
+      if (mine.length > 0) return mine[mine.length - 1];
       return found.length === 0 ? list.get(name) : found[found.length - 1];
     });
   }
   return out;
 }
-function __lib_install(libraries) { __method(libraries, "load", __libload); }
+function __lib_install(libraries) { __method(libraries, "load", __libload); __method(libraries, "write", function () { __rna.fnrefuse("BlendDataLibraries", "write"); }); }
 
 /* ---- bpy.ops ---- */
 const __OM = new Map();
 function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? v.name : Array.isArray(v) ? v.map(__nm) : __unwrap(v); }
-function __names(o) { if (o === undefined || o === null) return "{}"; const r = {}; for (const k of Object.keys(o)) { r[k] = __nm(o[k]); } return JSON.stringify(r); }
+function __opargs(what, o) { if (o === undefined || o === null) return {}; if (typeof o !== "object" || Array.isArray(o) || o.__h !== undefined) { throw __err(TypeError, "bpy.ops: " + what + " is an object of named values", "RNA_TYPE"); } return o; }
+/* A number with no JSON would reach the operator as null, and null as its default. */
+function __finite(k, v) { if (typeof v === "number" && !Number.isFinite(v)) { throw __err(TypeError, "bpy.ops: '" + k + "' is not a finite number", "RNA_VALUE"); } return v; }
+function __names(o) { o = __opargs("the arguments", o); const r = {}; for (const k of Object.keys(o)) { if (o[k] !== undefined) { r[k] = __nm(o[k]); } } return JSON.stringify(r, __finite); }
+/* A context override names its objects by what they are, not by a name another may share. */
+function __ov(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? { __r: v.__h } : Array.isArray(v) ? v.map(__ov) : v; }
+function __over(o) { o = __opargs("the context override", o); const r = {}; for (const k of Object.keys(o)) { r[k] = __ov(o[k]); } return JSON.stringify(r, __finite); }
 function __opwarn(id) { try { const w = __blops_take_warnings(); if (w.length) { __rna.warn(id, JSON.stringify(w)); for (let i = 0; i < w.length; i++) { __blops_report_warning(w[i]); } } } catch (e) {} }
-function __opfile(kw) { return kw !== undefined && kw !== null && typeof kw.filepath === "string" ? kw.filepath : null; }
 function __opfn(id) {
   const f = function (kw, override) {
     if (!__rna.hasop(id) && __blops_has(id)) {
       /* The run's policy has its say before the body runs, as it has for a host operator. */
-      __rna.opcheck(id, __opfile(kw));
+      __rna.opcheck(id, __names(kw));
       try { return __blops_call(id, __C, __D, kw === undefined ? {} : kw, override); } finally { __opwarn(id); }
     }
-    return __rna.op(id, __names(kw), override === undefined || override === null ? null : __names(override));
+    return __rna.op(id, __names(kw), override === undefined || override === null ? null : __over(override));
   };
   f.poll = function (override) {
     if (!__rna.hasop(id) && __blops_has(id)) { try { __rna.opcheck(id, null, true); } catch (e) { return false; } return __blops_poll(id, __C, __D, override === undefined ? null : override); }
@@ -421,7 +468,9 @@ const __path = {
     const o = opts === undefined || opts === null ? {} : opts;
     path = __path_str("abspath", "path", path);
     if (path.slice(0, 2) !== "//") { return path; }
-    const start = o.start === undefined || o.start === null ? __path_split(__D.filepath)[0] : __path_str("abspath", "start", o.start);
+    /* A path a library stores is relative to the library's own file. */
+    const lib = o.library === undefined || o.library === null ? null : __path.abspath(String(o.library.filepath));
+    const start = lib !== null ? __path_split(lib)[0] : o.start === undefined || o.start === null ? __path_split(__D.filepath)[0] : __path_str("abspath", "start", o.start);
     const tail = __slashes(path.slice(2)).replace(/^\/+/, "");
     return start === "" ? tail : __native(__path_join(__slashes(start), tail));
   },

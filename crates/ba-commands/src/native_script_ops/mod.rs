@@ -14,6 +14,22 @@
 //! Where the program came from decides what it may reach ([`ScriptOrigin`]): a caller's own
 //! program has the session's authority, while a program a .blend carries gets a closed profile
 //! of in-memory scene editing, enforced at the host boundary below JavaScript.
+//!
+//! What this host does not do yet is refused where it is asked for, never done by halves:
+//!
+//! - `post.save`, `post.preview` and `post.log` (publishing files after a run), extensions
+//!   (`ext:` imports), `ba.mesh.from_buffers`, and `import "bl_ops"` (operators go through
+//!   `bpy.ops`).
+//! - `fs.write` through a hard link; `bulk.vertex_groups` `remove` and `clear`;
+//!   `bulk.mesh_upload` `colors` into an attribute the mesh does not have;
+//!   `Mesh.uv_layers.new`; node groups other than shader trees; data functions that read or
+//!   write a file (`D.images.load`, `Image.save`, ...).
+//!
+//! And three things it does more coarsely than Blender: `changed` counts a data-block whose
+//! stored records differ, a value-preserving rewrite included; a write to one element of a
+//! vector on a record a data-block owns (a node socket, a modifier) is checked against drivers
+//! and keys as a write of the whole vector; and a transform read back after `frame_set` is the
+//! authored one, where `matrix_world` is the animated one.
 
 mod changes;
 pub mod fs;

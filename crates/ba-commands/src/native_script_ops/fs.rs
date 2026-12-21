@@ -28,6 +28,28 @@ const MAX_LINKS: u32 = 40;
 /// followed (a dangling one to where it points), every `..` applied to the directory it is
 /// reached in. The part that does not exist yet holds no link, so it is taken as written.
 pub(super) fn real_path(path: &Path) -> Option<PathBuf> {
+    real_path_verbatim(path).map(plain)
+}
+
+/// Windows' canonical paths carry the verbatim prefix (`\\?\C:\`, `\\?\UNC\`), which a program
+/// cannot join a forward slash onto: every path this host resolves is in its plain form.
+pub(super) fn plain(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn real_path_verbatim(path: &Path) -> Option<PathBuf> {
     fn walk(path: &Path, links: &mut u32) -> Option<PathBuf> {
         let mut real = PathBuf::new();
         // Whether `real` names something that does not exist: below it nothing can be a link.
@@ -126,7 +148,7 @@ fn dir_holds(dir: &Path, device: u64, inode: u64) -> bool {
 /// A program's write may not stand in for a save, a project commit or an extension install:
 /// managed scene files, the extension lockfile and the extension store are read-only to it,
 /// under any name (a hard link to one of them included).
-fn refuse_protected_write(
+pub(super) fn refuse_protected_write(
     op: &str,
     path: &str,
     full: &Path,
@@ -222,6 +244,13 @@ impl Jail {
 
     /// The root from script.run's root param: an existing directory, canonicalised.
     pub fn root_param(path: &str) -> Result<PathBuf, String> {
+        // `//` is the open .blend's folder until it is expanded; taken as written it would be
+        // the filesystem's root.
+        if path.starts_with("//") && !cfg!(windows) {
+            return Err(format!(
+                "root '{path}' is relative to the open .blend and was not expanded"
+            ));
+        }
         let path = Path::new(path);
         if !path.is_absolute() {
             return Err(format!(
@@ -234,7 +263,7 @@ impl Jail {
         if !canonical.is_dir() {
             return Err(format!("root '{}' is not a directory", path.display()));
         }
-        Ok(canonical)
+        Ok(plain(canonical))
     }
 
     fn bases_text(&self, write: bool) -> String {
@@ -398,7 +427,7 @@ impl Jail {
         &self,
         op: &str,
         path: &str,
-        mut data: &[u8],
+        data: &[u8],
         before: &mut dyn FnMut(&Path) -> Result<(), CommandError>,
     ) -> Result<PathBuf, CommandError> {
         if data.len() as u64 > self.max_bytes {
@@ -440,15 +469,12 @@ impl Jail {
             return Err(leaves());
         }
         refuse_protected_write(op, path, &full, root)?;
-        // A file with more than one name is written in place, so every name sees the data.
+        // A file with more than one name may have one outside the root, and writing it in
+        // place would change that one too.
         if file_rollback::in_place(&full) {
-            file_rollback::copy_in_place(&full, &mut data).map_err(|(e, staged)| {
-                if let Some(staged) = staged {
-                    let _ = std::fs::remove_file(staged);
-                }
-                invalid(format!("fs.{op} '{path}': {e}"))
-            })?;
-            return Ok(full);
+            return Err(invalid(format!(
+                "fs.{op} '{path}': the file has more than one name (a hard link); this host does not write through one"
+            )));
         }
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let name = full.file_name().and_then(|n| n.to_str()).unwrap_or("file");
@@ -612,7 +638,7 @@ mod tests {
 
     fn jail() -> (tempfile::TempDir, Jail) {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = plain(dir.path().canonicalize().unwrap());
         let (root, modules) = (base.join("root"), base.join("modules"));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&modules).unwrap();
@@ -624,7 +650,7 @@ mod tests {
     #[test]
     fn a_path_resolves_under_a_base_or_is_refused() {
         let (dir, jail) = jail();
-        let base = dir.path().canonicalize().unwrap();
+        let base = plain(dir.path().canonicalize().unwrap());
         let root = base.join("root");
         for (path, write, expected) in [
             ("a.txt", true, Some(root.join("a.txt"))),
@@ -663,7 +689,7 @@ mod tests {
     #[test]
     fn a_link_out_of_the_root_is_not_followed() {
         let (dir, jail) = jail();
-        let base = dir.path().canonicalize().unwrap();
+        let base = plain(dir.path().canonicalize().unwrap());
         let root = base.join("root");
         std::os::unix::fs::symlink(&base, root.join("up")).unwrap();
         std::os::unix::fs::symlink(base.join("secret.txt"), root.join("leak.txt")).unwrap();
@@ -698,7 +724,7 @@ mod tests {
     #[test]
     fn reads_and_writes_are_bounded_and_whole() {
         let (dir, jail) = jail();
-        let root = dir.path().canonicalize().unwrap().join("root");
+        let root = plain(dir.path().canonicalize().unwrap()).join("root");
         let mut seen = Vec::new();
         let path = jail
             .write("write", "a/b.bin", &[1, 2, 3, 4], &mut |full| {
@@ -751,7 +777,7 @@ mod tests {
     #[test]
     fn an_atomic_run_s_writes_are_put_back() {
         let (dir, jail) = jail();
-        let base = dir.path().canonicalize().unwrap();
+        let base = plain(dir.path().canonicalize().unwrap());
         let root = base.join("root");
         std::fs::write(root.join("kept.txt"), "before").unwrap();
         let mut files = RunFiles::new(&base.join("scratch"), u64::MAX);
@@ -801,7 +827,7 @@ mod tests {
     #[test]
     fn a_link_cannot_make_a_folder_outside_the_root() {
         let (dir, jail) = jail();
-        let base = dir.path().canonicalize().unwrap();
+        let base = plain(dir.path().canonicalize().unwrap());
         let root = base.join("root");
         // A link whose target climbs out through a folder that does not exist yet.
         std::os::unix::fs::symlink("missing/../../outside/sub/file.txt", root.join("link"))
@@ -826,7 +852,7 @@ mod tests {
     #[test]
     fn the_extension_store_is_read_only() {
         let (dir, jail) = jail();
-        let root = dir.path().canonicalize().unwrap().join("root");
+        let root = plain(dir.path().canonicalize().unwrap()).join("root");
         std::fs::create_dir_all(root.join(".baku").join("extensions")).unwrap();
         std::fs::write(root.join(".baku").join("extensions").join("blob"), "pinned").unwrap();
         std::fs::write(root.join(ba_ext::LOCKFILE_NAME), "lock").unwrap();

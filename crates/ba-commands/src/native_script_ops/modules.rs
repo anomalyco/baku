@@ -124,6 +124,12 @@ impl ModuleLoader for NativeLoader {
         referrer: Option<&str>,
         specifier: &str,
     ) -> Result<Option<LoadedModule>, String> {
+        // The operator table runs behind bpy.ops, where the run's policy is asked first.
+        if specifier == "bl_ops" && referrer != Some("bpy") {
+            return Err(
+                "import 'bl_ops': operators are called through bpy.ops on this host".to_string(),
+            );
+        }
         if sources().iter().any(|(id, _)| *id == specifier) {
             let compiled = compiled().as_ref().map_err(Clone::clone)?;
             let (module, has_tla) = compiled

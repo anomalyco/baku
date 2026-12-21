@@ -125,6 +125,10 @@ pub(super) struct Run<'a> {
     pub(super) touched: bool,
     /// A command that writes the scene ran: the result reports what changed, were it nothing.
     pub(super) wrote: bool,
+    /// The .blend files session.save wrote during the run: a rollback does not unsave them.
+    pub(super) saved: Vec<String>,
+    /// The command that last replaced the open document during the run, if one did.
+    pub(super) replaced: Option<serde_json::Value>,
     pub(super) max_array_length: u64,
     pub(super) max_heap_bytes: u64,
 }

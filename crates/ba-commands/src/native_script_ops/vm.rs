@@ -421,11 +421,53 @@ fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, Comman
             "Run 'ba {cmd} --background true' at the top level (or the MCP tool with background: true), then job.wait for the result; a call inside script.run always runs synchronously, so drop background here."
         )));
     }
+    // Its columns are typed arrays handed to the command beside its JSON, which this host does
+    // not carry yet: refused rather than uploaded as lists of numbers.
+    if cmd == "mesh.from_buffers" {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "mesh.from_buffers is not available to a program on this host yet",
+        )
+        .with_hint("Upload the columns with bulk.mesh_upload."));
+    }
     if run.commands.writes_scene(cmd, &params) {
         run.touched = true;
         run.wrote = true;
     }
-    run.commands.dispatch(run.engine, cmd, params)
+    let result = run.commands.dispatch(run.engine, cmd, params);
+    if let Ok(value) = &result {
+        match cmd {
+            "session.save" => {
+                if let Some(path) = value["path"].as_str()
+                    && !run.saved.iter().any(|saved| saved == path)
+                {
+                    run.saved.push(path.to_owned());
+                }
+            }
+            "session.open" => {
+                run.replaced = Some(json!({"command": cmd, "path": value["path"]}));
+            }
+            "snapshot.restore" => {
+                run.replaced = Some(json!({"command": cmd, "name": value["name"]}));
+            }
+            "session.reset" => run.replaced = Some(json!({"command": cmd})),
+            _ => {}
+        }
+    }
+    result
+}
+
+/// The scene a rollback put back, in brief.
+fn restored_scene(engine: &ba_core::dom::NativeEngine) -> Value {
+    let scene = engine.active_scene().ok();
+    let objects = scene
+        .and_then(|scene| engine.collection_items(scene, "objects").ok())
+        .map_or(0, |objects| objects.len());
+    let camera = scene
+        .and_then(|scene| engine.ptr(scene, "camera").ok().flatten())
+        .and_then(|camera| engine.value(camera).ok())
+        .map(|camera| camera.id_name().to_owned());
+    json!({"filepath": engine.file_path(), "objects": objects, "camera": camera})
 }
 
 /// A command as a function of the program: it runs at the call, in order, and the program gets
@@ -1030,11 +1072,16 @@ pub(super) fn run(
         ScriptOrigin::BlendAutoRun => None,
         _ => params.get("root").and_then(Value::as_str),
     };
+    // `//` and `~` are the caller's shorthands, read against the file open before the run.
+    let blend = session.engine.file_path();
     let root = match root_param {
-        Some(path) => Some(Jail::root_param(path).map_err(|message| {
-            invalid(format!("script.run: {message}"))
-                .with_hint("root is the existing directory fs reads and writes under.")
-        })?),
+        Some(path) => {
+            let path = crate::expand_path(path, &blend)?;
+            Some(Jail::root_param(&path).map_err(|message| {
+                invalid(format!("script.run: {message}"))
+                    .with_hint("root is the existing directory fs reads and writes under.")
+            })?)
+        }
         None => None,
     };
     // A program the .blend carries never inherits the caller's module roots.
@@ -1079,8 +1126,18 @@ pub(super) fn run(
             "Pass the program one way: code with the source, path with its file, or text with the name of a Text datablock in the open .blend.",
         ));
     }
+    // A program the .blend carries is a Text block or the source its opener read from one: a
+    // path would give it a folder to import from.
+    if origin.is_file_carried() && path_param.is_some() {
+        return Err(invalid(
+            "script.run: a program the .blend carries is not read from a path",
+        ));
+    }
     let entry = match path_param {
-        Some(path) => Some(entry_path(path, root.as_deref())?),
+        Some(path) => Some(entry_path(
+            &crate::expand_path(path, &blend)?,
+            root.as_deref(),
+        )?),
         None => None,
     };
     let (code, program, program_param) = match (code_param, &entry, text_name) {
@@ -1225,10 +1282,12 @@ pub(super) fn run(
     let prep = started.elapsed();
     let (budget_ms, budget_from) = super::budget(params, config);
     let budget = Arc::new(Budget::new(budget_ms, budget_from, started));
-    let atomic = params
-        .get("atomic")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    // A block the file registers always runs whole or not at all.
+    let atomic = origin == ScriptOrigin::BlendAutoRun
+        || params
+            .get("atomic")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
     let rollback = params["rollback"] == true;
     let jail = Arc::new(Jail::new(root.clone(), fs_modules, max_source as u64));
     // What an earlier command left pending is not this run's to report or to bring back.
@@ -1255,6 +1314,8 @@ pub(super) fn run(
         previews: Vec::new(),
         touched: false,
         wrote: false,
+        saved: Vec::new(),
+        replaced: None,
         max_array_length: limits.max_array_length.unwrap_or(usize::MAX) as u64,
         max_heap_bytes: limits.max_heap_bytes.unwrap_or(u64::MAX),
     };
@@ -1395,6 +1456,23 @@ fn after_run(
                 Some(hint) => format!("{hint} {sentence}"),
                 None => sentence.into(),
             });
+        }
+    }
+    if restoring && rolled {
+        let details = error.details.get_or_insert_with(|| json!({}));
+        // The run replaced the open document: say which one is back.
+        if let Some(replaced) = &run.replaced {
+            details["undone"] = replaced.clone();
+            details["scene"] = restored_scene(run.engine);
+        }
+        // Rolling back reverts the live scene, not what the run saved.
+        if !run.saved.is_empty() {
+            details["saved"] = json!(run.saved);
+            let hint = error.fix_hint.get_or_insert_default();
+            hint.push_str(&format!(
+                " Saved during the run, still holding its state: {}.",
+                run.saved.join(", ")
+            ));
         }
     }
     // Kept changes (atomic: false, or a rollback that failed).

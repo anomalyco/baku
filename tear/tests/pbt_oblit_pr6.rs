@@ -463,8 +463,11 @@ D.objects.get('Cube')['report'] = JSON.stringify({command, operator, library, fi
 
     const WRITES: &str = r#"
 return params.paths.map((path) => {
-  try { fs.write(path, 'trial ' + params.trial); return fs.read(path) === 'trial ' + params.trial; }
-  catch (e) { return String(e.message); }
+  let write, read, seen;
+  try { fs.write(path, 'trial ' + params.trial); write = true; } catch (e) { write = String(e.message); }
+  try { read = fs.read(path) === 'trial ' + params.trial; } catch (e) { read = String(e.message); }
+  try { seen = fs.exists(path); } catch (e) { seen = String(e.message); }
+  return [write, read, seen];
 });
 "#;
 
@@ -690,15 +693,19 @@ return {
             for (path, outcome) in paths.iter().zip(seen.as_array().unwrap()) {
                 match lands(path, &root) {
                     Some(target) => {
-                        assert_eq!(outcome, true, "{path}: {outcome}");
+                        assert_eq!(outcome, &json!([true, true, true]), "{path}");
                         assert_eq!(
                             std::fs::read_to_string(&target).unwrap(),
                             format!("trial {i}"),
                             "{path}"
                         );
-                        assert!(target.canonicalize().unwrap().starts_with(&root), "{path}");
+                        assert!(real(&target).starts_with(&root), "{path}");
                     }
-                    None => assert!(outcome.is_string(), "{path} was written: {outcome}"),
+                    // Refused to write, to read and to see: each on its own.
+                    None => assert!(
+                        outcome[0].is_string() && outcome[1].is_string() && outcome[2] != true,
+                        "{path} was reached: {outcome}"
+                    ),
                 }
             }
             let mut entries: Vec<String> = std::fs::read_dir(&base)

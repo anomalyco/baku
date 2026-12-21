@@ -350,6 +350,52 @@ impl Policy {
         None
     }
 
+    /// Why this run may not call the operator `canonical` with the arguments `kwargs`, if it
+    /// may not: [`Self::operator_refusal`] on its `filepath`, and for a program the .blend
+    /// carries every other way an operator names files.
+    pub fn operator_arguments_refusal(
+        &self,
+        canonical: &str,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<CommandError> {
+        let path = kwargs.get("filepath").and_then(serde_json::Value::as_str);
+        if let Some(error) = self.operator_refusal(canonical, path) {
+            return Some(error);
+        }
+        if !self.confined()
+            || !(FILE_IO_OPS.contains(&canonical) || ba_bl_ops::requires_file_io(canonical))
+        {
+            return None;
+        }
+        let call = format!("call bpy.ops.{canonical}");
+        // The one file is `filepath`, checked above: no list, folder or pattern beside it.
+        for key in ["files", "directory", "input_filepath", "output_filepath"] {
+            if kwargs.get(key).is_some_and(|value| !value.is_null()) {
+                return Some(denied(
+                    &call,
+                    self.origin,
+                    "it may name one file, by filepath, under the run's fs root",
+                ));
+            }
+        }
+        if let (Some(root), Some(path)) = (&self.root, path) {
+            let protected = path.contains(['#', '*'])
+                || super::fs::Jail::new(Some(root.clone()), Vec::new(), u64::MAX)
+                    .resolve("path", path, false)
+                    .is_ok_and(|full| {
+                        super::fs::refuse_protected_write("write", path, &full, root).is_err()
+                    });
+            if protected {
+                return Some(denied(
+                    &call,
+                    self.origin,
+                    "its file is a pattern or one of the session's own files",
+                ));
+            }
+        }
+        None
+    }
+
     /// Why this run may not call the data function `ty.name`, if it may not.
     pub fn function_refusal(&self, ty: &str, name: &str) -> Option<CommandError> {
         let shown = format!("{ty}.{name}");
@@ -422,7 +468,7 @@ mod tests {
     #[test]
     fn a_file_s_program_runs_no_file_or_render_operator() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::native_script_ops::fs::plain(dir.path().canonicalize().unwrap());
         let inside = root.join("out.glb").to_string_lossy().into_owned();
         let confined = policy(ScriptOrigin::BlendText, false, None);
         let rooted = policy(ScriptOrigin::BlendText, false, Some(root));

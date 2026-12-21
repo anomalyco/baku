@@ -4,7 +4,7 @@
 
 use super::origin::canonical_operator;
 use super::rna::{not_serving, refused, thrown};
-use super::scope::with_run;
+use super::scope::{Run, with_run};
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, mesh::MeshGeometry};
 use ba_protocol::CommandError;
 use psychoscript::HostValue;
@@ -80,7 +80,7 @@ pub(super) fn has(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
 
 fn number(kwargs: &Map<String, Value>, key: &str, default: f64, min: f64, max: f64) -> Rna<f32> {
     match kwargs.get(key) {
-        None | Some(Value::Null) => Ok(default as f32),
+        None => Ok(default as f32),
         Some(value) => match value.as_f64() {
             Some(n) if n.is_finite() && (min..=max).contains(&n) => Ok(n as f32),
             Some(_) => Err(ShimError::range(format!("'{key}' is outside {min}..{max}"))),
@@ -110,7 +110,7 @@ fn choice<'a>(
     items: &[&str],
 ) -> Rna<&'a str> {
     let value = match kwargs.get(key) {
-        None | Some(Value::Null) => default,
+        None => default,
         Some(Value::String(s)) => s.as_str(),
         Some(_) => return Err(ShimError::value(format!("'{key}' expects a string"))),
     };
@@ -320,7 +320,7 @@ fn circle(vertices: usize, radius: f32, fill: &str) -> Shape {
 
 fn vector3(kwargs: &Map<String, Value>, key: &str) -> Rna<Option<Value>> {
     match kwargs.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::Array(items))
             if items.len() == 3 && items.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)) =>
         {
@@ -412,15 +412,27 @@ struct Targets {
 
 impl Targets {
     /// The override an operator call may carry: `selected_objects`, `active_object` and
-    /// `object`, by name. Any other member is refused rather than ignored.
-    fn of(engine: &NativeEngine, overrides: &Map<String, Value>) -> Rna<Self> {
+    /// `object`, each the object itself (the program's own reference to it) or a local
+    /// object's name. Any other member is refused rather than ignored.
+    fn of(run: &Run<'_>, overrides: &Map<String, Value>) -> Rna<Self> {
+        let not_object = || ShimError::value("a context override names objects");
         let named = |value: &Value| -> Rna<Handle> {
-            let name = value
-                .as_str()
-                .ok_or_else(|| ShimError::value("a context override names objects"))?;
-            engine.find(Kind::Object, name)
+            let handle = match value {
+                Value::String(name) => run.engine.find(Kind::Object, name)?,
+                Value::Object(fields) => {
+                    let id = fields.get("__r").and_then(Value::as_f64);
+                    run.refs.record(id.ok_or_else(not_object)?)?
+                }
+                _ => return Err(not_object()),
+            };
+            // A reference to an object that is gone fails as any other use of it does.
+            run.engine.value(handle)?;
+            if run.engine.kind(handle)? != Kind::Object {
+                return Err(not_object());
+            }
+            Ok(handle)
         };
-        let mut selected = None;
+        let mut selected: Option<Vec<Handle>> = None;
         let mut active = None;
         for (key, value) in overrides {
             match key.as_str() {
@@ -428,7 +440,14 @@ impl Targets {
                     let list = value.as_array().ok_or_else(|| {
                         ShimError::value("selected_objects: expected a list of objects")
                     })?;
-                    selected = Some(list.iter().map(named).collect::<Rna<Vec<_>>>()?);
+                    let mut objects = Vec::new();
+                    for object in list.iter().map(named) {
+                        let object = object?;
+                        if !objects.contains(&object) {
+                            objects.push(object);
+                        }
+                    }
+                    selected = Some(objects);
                 }
                 "active_object" | "object" => active = Some(named(value)?),
                 other => {
@@ -471,10 +490,10 @@ fn delete(engine: &mut NativeEngine, doomed: &[Handle]) -> Rna<()> {
         }
     }
     for object in engine.items(Kind::Object) {
-        if !doomed.contains(&object)
-            && engine
-                .ptr(object, "parent")?
-                .is_some_and(|parent| doomed.contains(&parent))
+        // A doomed child lets go too, so its doomed parent can go before it.
+        if engine
+            .ptr(object, "parent")?
+            .is_some_and(|parent| doomed.contains(&parent))
         {
             engine.set_ptr(object, "parent", None)?;
         }
@@ -697,8 +716,7 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
         if run.cancelled() {
             return Err(HostValue::Interrupt);
         }
-        let path = kwargs.get("filepath").and_then(Value::as_str);
-        let refusal = run.policy.operator_refusal(&op, path);
+        let refusal = run.policy.operator_arguments_refusal(&op, &kwargs);
         let keys = spec(&op);
         // A poll answers; it does not throw for an operator this run cannot call.
         if poll {
@@ -721,14 +739,18 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 ShimError::invalid(format!("{name}: Unknown operator argument '{unknown}'"));
             return Err(thrown(&error));
         }
+        let targets = match Targets::of(run, &overrides) {
+            Ok(targets) => targets,
+            Err(mut error) => {
+                error.message = format!("{name}: {}", error.message);
+                return Err(thrown(&error));
+            }
+        };
         let started = Instant::now();
         let mut warnings = Vec::new();
         let result = run
             .engine
-            .transaction(|engine| {
-                let targets = Targets::of(engine, &overrides)?;
-                execute(engine, &op, &kwargs, &targets, &mut warnings)
-            })
+            .transaction(|engine| execute(engine, &op, &kwargs, &targets, &mut warnings))
             .map_err(|mut error| {
                 error.message = format!("{name}: {}", error.message);
                 error

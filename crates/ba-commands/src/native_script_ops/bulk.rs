@@ -244,6 +244,18 @@ fn mesh_upload(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
                 engine.foreach_set_floats(handle, &format!("uv_layers.{uv_name}"), "uv", uvs)?;
             }
             if let Some(colors) = &colors {
+                use ba_blend::mesh::MeshDomain;
+                let existing = engine.mesh_read(handle)?;
+                if let Some(attribute) = existing.colors.iter().find(|c| c.name == color_name)
+                    && !matches!(
+                        (&attribute.domain, color_domain.as_str()),
+                        (MeshDomain::Point, "POINT") | (MeshDomain::Corner, "CORNER")
+                    )
+                {
+                    return Err(ba_core::dom::ShimError::value(format!(
+                        "colors: the color attribute '{color_name}' is not on the {color_domain} domain"
+                    )));
+                }
                 engine
                     .foreach_set_floats(
                         handle,
@@ -291,8 +303,15 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
             .follow("data")
             .is_some_and(|mesh| mesh.ptr("key") != 0)
     };
-    let modified =
-        evaluated && (shaped || !run.engine.modifiers(handle).map_err(failed)?.is_empty());
+    // An object in no scene is not evaluated: its mesh is what it holds.
+    let in_scene = run
+        .engine
+        .active_scene()
+        .and_then(|scene| run.engine.collection_items(scene, "objects"))
+        .is_ok_and(|objects| objects.contains(&handle));
+    let modified = evaluated
+        && in_scene
+        && (shaped || !run.engine.modifiers(handle).map_err(failed)?.is_empty());
     let mut fields: Vec<(psychoscript::HostString, HostValue)> = Vec::new();
     if modified {
         run.engine.depsgraph_update().map_err(failed)?;
@@ -448,6 +467,26 @@ fn triangle_distance_squared(p: Vec3, [a, b, c]: [Vec3; 3]) -> f32 {
     dot(d, d)
 }
 
+/// Whether every edge is shared by exactly two triangles that run it in opposite directions.
+fn closed_manifold(triangles: &[[u32; 3]]) -> bool {
+    let mut edges = std::collections::HashMap::<(u32, u32), (i32, u32)>::new();
+    for triangle in triangles {
+        for i in 0..3 {
+            let (a, b) = (triangle[i], triangle[(i + 1) % 3]);
+            if a == b {
+                return false;
+            }
+            let edge = edges.entry((a.min(b), a.max(b))).or_default();
+            edge.0 += if a < b { 1 } else { -1 };
+            edge.1 += 1;
+        }
+    }
+    !triangles.is_empty()
+        && edges
+            .values()
+            .all(|(balance, count)| *balance == 0 && *count == 2)
+}
+
 /// The solid angle the triangle `abc` subtends at `p`, signed by its winding (Van Oosterom and
 /// Strackee). Summed over a closed surface and divided by 4 pi it is the winding number of `p`:
 /// 1 inside, 0 outside, with no ray to graze an edge.
@@ -511,12 +550,31 @@ fn mesh_distance(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
         .and_then(|scene| run.engine.value(scene))
         .ok()
         .filter(|scene| scene.field("unit.scale_length").is_some())
+        // A scene with no unit system measures in its own units.
+        .filter(|scene| scene.field("unit.system").is_none() || scene.int("unit.system") != 0)
         .map(|scene| scene.float("unit.scale_length"))
         .filter(|scale| scale.is_finite() && *scale > 0.)
         .unwrap_or(1.);
+    // Vertices split at seams share a position: weld them to test for a closed surface. Only
+    // inside one is a distance negative.
+    let mut ids = std::collections::HashMap::<[u32; 3], u32>::new();
+    let welded: Vec<[u32; 3]> = mesh
+        .triangles
+        .iter()
+        .map(|triangle| {
+            triangle.map(|vertex| {
+                let key = world[vertex as usize].map(|c| (c + 0.).to_bits());
+                let next = ids.len() as u32;
+                *ids.entry(key).or_insert(next)
+            })
+        })
+        .collect();
+    let closed = closed_manifold(&welded);
+    // About a million triangle tests between two looks at the run's clock.
+    let batch_size = (1_000_000 / mesh.triangles.len()).clamp(1, 1024);
     let mut distances = Vec::with_capacity(points.len());
     // In batches, so a cancel or a spent budget ends a long measurement between two of them.
-    for batch in points.chunks(1024) {
+    for batch in points.chunks(batch_size) {
         if run.cancelled() {
             return Err(CommandError::new(
                 ErrorCode::JobCancelled,
@@ -535,7 +593,7 @@ fn mesh_distance(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
             // Inside a consistently wound closed surface the winding number is a whole
             // number of turns; on an open one it is a fraction and the distance is unsigned.
             let winding = angle / (4. * std::f64::consts::PI);
-            if winding > 0.5 && nearest > 0. {
+            if closed && winding.abs() > 0.5 && nearest > 0. {
                 -nearest
             } else {
                 nearest
@@ -545,15 +603,19 @@ fn mesh_distance(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
     Ok(HostValue::object([("distances", f32_array(&distances))]))
 }
 
-fn strings(value: Option<&HostValue>) -> Vec<String> {
+/// A list of names; anything else is refused rather than read as no names.
+fn string_list(name: &str, key: &str, value: Option<&HostValue>) -> Call<Vec<String>> {
+    let bad = || invalid(name, format!("{key}: expected an array of names"));
     match value {
+        None | Some(HostValue::Undefined | HostValue::Null) => Ok(Vec::new()),
         Some(HostValue::Array(items)) => items
             .iter()
-            .flatten()
-            .filter_map(HostValue::as_str)
-            .map(str::to_string)
+            .map(|item| match item.as_ref().and_then(HostValue::as_str) {
+                Some(text) => Ok(text.to_string()),
+                None => Err(bad()),
+            })
             .collect(),
-        _ => Vec::new(),
+        Some(_) => Err(bad()),
     }
 }
 
@@ -597,8 +659,22 @@ fn vertex_groups(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
         }
     };
     let default_mode = mode_of(arg.get("mode"))?.unwrap_or(0);
-    let remove = strings(arg.get("remove"));
-    let clear = matches!(arg.get("clear"), Some(HostValue::Bool(true)));
+    let remove = string_list(NAME, "remove", arg.get("remove"))?;
+    let clear = match arg.get("clear") {
+        None | Some(HostValue::Undefined | HostValue::Null) => false,
+        Some(HostValue::Bool(clear)) => *clear,
+        Some(_) => return Err(invalid(NAME, "clear: expected true or false")),
+    };
+    match arg.get("groups") {
+        None | Some(HostValue::Undefined | HostValue::Null) => {}
+        Some(HostValue::Array(items)) if items.iter().all(Option::is_some) => {}
+        Some(_) => {
+            return Err(invalid(
+                NAME,
+                "groups: expected an array of {name, weights | indices, mode}",
+            ));
+        }
+    }
     let handle = mesh_object(run, &object)?;
     if clear || !remove.is_empty() {
         return Err(CommandError::new(
@@ -690,7 +766,10 @@ fn vertex_group_weights(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue
     const NAME: &str = "bulk.vertex_group_weights";
     let arg = argument(NAME, args, &["object", "groups"])?;
     let object = object_name(NAME, arg)?;
-    let only = present(arg.get("groups")).then(|| strings(arg.get("groups")));
+    let only = match arg.get("groups") {
+        groups if present(groups) => Some(string_list(NAME, "groups", groups)?),
+        _ => None,
+    };
     let handle = mesh_object(run, &object)?;
     let (vertices, groups) = group_listing(run, handle)?;
     let mut out = Vec::new();
@@ -736,6 +815,10 @@ fn function(name: &'static str, body: Body) -> HostValue {
             let started = Instant::now();
             let result = body(run, &args);
             run.stats.record(name, &result, location, started);
+            // A call the run's end cut short is the run's end, not an error to catch.
+            if result.is_err() && run.cancelled() {
+                return Err(HostValue::Interrupt);
+            }
             result.map_err(|error| command_thrown(name, &error))
         });
         outcome.unwrap_or_else(|| Err(not_serving(name)))
