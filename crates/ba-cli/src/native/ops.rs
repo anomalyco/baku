@@ -190,7 +190,7 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                     }
                 }
                 overlaps.sort((x, y) => y.penetration_m - x.penetration_m);
-                return { ok: true, count: overlaps.length, overlaps };
+                return { ok: true, mode: "aabb", count: overlaps.length, overlaps };
                 "#,
                 json!({ "tol": tol }),
                 None,
@@ -198,11 +198,33 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             Ok(res)
         }
         "spatial.clearance" => {
+            if let Some(pairs) = p.get("pairs").and_then(Value::as_array) {
+                return eval_js(
+                    dir,
+                    r#"
+                    const out = [];
+                    for (const pr of params.pairs) {
+                        const a = Array.isArray(pr) ? pr[0] : (pr.a ?? pr.object_a ?? pr.from);
+                        const b = Array.isArray(pr) ? pr[1] : (pr.b ?? pr.object_b ?? pr.to);
+                        const r = ba.shape.clearance(a, b);
+                        out.push({ ...r, gap_mm: Math.round((r.gap_m ?? 0) * 1000 * 1000) / 1000 });
+                    }
+                    return { ok: true, count: out.length, pairs: out };
+                    "#,
+                    json!({ "pairs": pairs }),
+                    None,
+                );
+            }
             let a = p["a"].as_str().or_else(|| p["object_a"].as_str()).or_else(|| p["from"].as_str())
-                .context("spatial.clearance requires 'a' and 'b'")?;
+                .context("spatial.clearance requires 'a' and 'b' (or 'pairs')")?;
             let b = p["b"].as_str().or_else(|| p["object_b"].as_str()).or_else(|| p["to"].as_str())
-                .context("spatial.clearance requires 'a' and 'b'")?;
-            eval_js(dir, "return ba.shape.clearance(params.a, params.b);", json!({ "a": a, "b": b }), None)
+                .context("spatial.clearance requires 'a' and 'b' (or 'pairs')")?;
+            eval_js(
+                dir,
+                "const r = ba.shape.clearance(params.a, params.b); return { ...r, gap_mm: Math.round((r.gap_m ?? 0) * 1000 * 1000) / 1000 };",
+                json!({ "a": a, "b": b }),
+                None,
+            )
         }
         "mesh.compare" => {
             let a = p["a"].as_str().or_else(|| p["object_a"].as_str()).or_else(|| p["source"].as_str())

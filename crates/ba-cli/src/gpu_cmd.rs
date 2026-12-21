@@ -33,12 +33,22 @@ pub fn acquire(globals: &Globals, workload: &str) -> Result<Option<Admission>, C
         holder: Some(session.clone()),
         ..SlotRequest::new(cfg.gpu_slots, cfg.gpu_min_free_mib, prefix(globals, &cfg))
     };
+    let mut last_state: Option<(&'static str, usize, std::time::Instant)> = None;
     let waiting = |w: gpu_slot::Waiting| {
-        let event = json!({
-            "stage": "gpu_wait", "session": session, "waiting_for": w.reason.as_str(),
-            "position": w.position, "queued": w.queued
-        });
-        eprintln!("{event}");
+        let now = std::time::Instant::now();
+        let reason = w.reason.as_str();
+        let emit = match last_state {
+            None => true,
+            Some((r, pos, t)) => r != reason || pos != w.position || now.duration_since(t) >= std::time::Duration::from_secs(5),
+        };
+        if emit {
+            last_state = Some((reason, w.position, now));
+            let event = json!({
+                "stage": "gpu_wait", "session": session, "waiting_for": reason,
+                "position": w.position, "queued": w.queued
+            });
+            eprintln!("{event}");
+        }
     };
     gpu_slot::acquire(&request, &mut gpu_slot::system_free_mib, || false, waiting)
         .map(Some)

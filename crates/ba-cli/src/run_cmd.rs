@@ -78,7 +78,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
                 .with_context(|| format!("error[BA404]: {flag} expects a value"))
         };
         match a {
-            "-h" | "--help" => bail!("{}", crate::shape_guide::lookup("cli").unwrap_or_default()),
+            "-h" | "--help" => bail!("{}", crate::shape_guide::lookup("run").unwrap_or_default()),
             "--in" | "--open" => opts.inputs.push(PathBuf::from(next(&mut i, a)?)),
             "--root" => opts.root = Some(PathBuf::from(next(&mut i, "--root")?)),
             "--set" => {

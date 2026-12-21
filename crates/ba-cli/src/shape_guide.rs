@@ -38,7 +38,7 @@ SOLIDS (bbox-centered at origin; trailing opts: { at, rot, z0, mat, segs, rings 
   text3d(str, { size: 0.1, depth: 0.02, align: "center" }) | strut(pA, pB, r) [points or Anchors]
 
 FREEFORM (verbatim local coordinates; call .z0(0) to ground)
-  extrude(pts2d, h, { z0: 0, holes: [] }) | revolve(ptsRZ, { segs: 48, flutes: 0, fluteDepth: 0 }) [auto-oriented CW/CCW]
+  extrude(pts2d, h, { z0: 0, holes: [] }) | revolve(ptsRZ, { segs: 48, flutes: 0, fluteDepth /* meters, e.g. mm(3) */: 0 }) [auto-oriented CW/CCW]
   loft(rings, { loop: false, capStart: true, capEnd: true }) // [[x,y,z],...], { z, pts }, or { z, rx, ry, n }
   tube(ptsOrAnchors, r, { segs: 24, closed: false })         // r: number | number[] | (t) => number
   arcTube({ center, rx, rz, a0, a1, plane: "xz", ease: 0 }, r, { segs: 40, radial: 24 })
@@ -120,14 +120,15 @@ STUDIO, WORLD, LIGHTS & FRAMING (zero-trig; call after or before committing part
   light(kind, opts)      kind: "area" | "point" | "sun"
                          opts: { name, at, look: [x,y,z]|Anchor|Part|Shape, color, power, size, angle }
                          (sun `power` is irradiance e.g. 3; area/point `power` is watts)
-  frame(target, opts)    target: "all" | Part | Shape | array (excludes studio rig and decals)
+  sky("nishita", { sunElevation: 14, sunRotation: 35, air: 1, dust: 1.2, ozone: 1.2, strength: 0.35 })
+  frame(target, opts)    target: "all" | Part | Shape | array; opts: azimuth, elevation, view, fov, fill, offset, dof: { focus: "auto"|"Part"|m, fstop }, exclude: [...]
                          opts: { view: "hero"|"front"|"back"|"left"|"right"|"top"|"iso", azimuth, elevation, fov, fill, offset: [dx,dy,dz] }
                          Explicit azimuth/elevation override the view preset.
   camera({ at, look, fov: 36, lens })
 "##;
 
 const SCENE: &str = r##"ba.shape scene hierarchy, animation, GPU physics, sky/DOF & native import
-Destructure from `ba.shape`: group, inst, key, turntable, timeline, physics, doc.
+Destructure from `ba.shape`: group, inst, key, turntable, timeline, cloth, fluid, rigid, physics, sky, frame, camera, doc, compare.
 
 GROUPS & INSTANCING:
   group(name, children, { pivot: "center" | "bottom" | [x,y,z] | Anchor, at: [0,0,0], rot: [0,0,0], replace: false })
@@ -145,10 +146,17 @@ ANIMATION (Euler XYZ extrinsic in degrees; `ease` governs outgoing segment):
     Orbits the camera (never geometry). With loop: true, steps by 360*turns/frames (no duplicate seam frame).
     Also sets timeline start=1, end=frames, fps.
 
-PHYSICS (validated native solver recipe for ba rigid / cloth / fluid / bake.physics):
-  physics(target, { kind: "rigid", role: "active" | "passive" | "kinematic", mass: 1, friction: 0.5, bounce: 0.1 })
-  physics(target, { kind: "cloth", preset: "cotton" | "silk" | "leather" | "wool", pin: "top" | "bottom" })
-  physics(target, { kind: "fluid", role: "domain" | "inflow" | "effector", preset: "water" | "honey" | "oil" })
+NATIVE GPU PHYSICS (runs directly inside `ba run` / `ba_run`, zero daemon fallback):
+  plane(0.9, 0.9, { segs: 48 }).z0(0.85).put("Drape");
+  cloth("Drape", { preset: "linen"|"silk"|"cotton_twill"|"wool_coat"|"denim"|"leather"|"jersey", frames: 60, colliders: ["Pedestal"], thickness: 0.008, substeps: 16, pin: "top"|"corners" })
+  fluid({ preset: "water"|"honey"|"oil"|"milk", resolution: 48, frames: 24, center: [0,0,0.5], size: 0.6, colliders: ["Bowl"], mat: "water" })
+  rigid([{ name: "Box", mass: 1.0 }, { name: "Table", static: true }], { frames: 60, floorZ: 0 })
+  (Also works via `ba.cloth.solve`, `ba.fluid.solve`, `ba.rigid.solve`, or auto-solved `physics(target, { kind, frames })`.)
+
+NATIVE IMPORT, SKY & DOF:
+  doc.import("model.glb" | "scene.blend" | "part.obj" | "part.stl", { prefix, at, scale })  // or CLI: ba run --in a.blend --in b.glb edit.js
+  sky("nishita", { sunElevation: 14, sunRotation: 35, air: 1, dust: 1.2, ozone: 1.2, strength: 0.35 })
+  frame("all", { azimuth: 32, elevation: 18, dof: { focus: "auto" | "Part" | 1.5, fstop: 2.0 }, exclude: ["Sea"] })
 
 SURGICAL LIVE EDITS (on a persistent --session; never rebuilds unrelated parts!):
   doc.list(prefix)               -> [{ name, kind, mat, visible, bbox }]
@@ -158,7 +166,7 @@ SURGICAL LIVE EDITS (on a persistent --session; never rebuilds unrelated parts!)
   doc.toShape(name)              reads a live part back into an immutable Shape for CSG
   doc.cut(name, cutterShape) | doc.add(name, addShape)   in-place boolean without rebuilding
   doc.remove(name) | doc.rename(oldName, newName) | doc.ungroup(name) | doc.clearKeys(target)
-  doc.clear() | doc.bounds(names) -> { min, max, size, center } | doc.info()
+  doc.clear() | doc.bounds(nameOrNames) -> { min, max, size, center } | doc.info() | doc.import(path, opts)
 "##;
 
 const QA: &str = r##"ba.shape inline QA, contact sheets & self-teaching error codes

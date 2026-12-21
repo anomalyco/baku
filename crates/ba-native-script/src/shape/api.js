@@ -1171,6 +1171,7 @@ function __shapeLight(kind, opts = {}) {
     const color = opts.color ? __parseColor(opts.color, "light.color") : [1, 1, 1];
     const energy = opts.power ?? (t === "SUN" ? 3 : 120);
     const size = Array.isArray(opts.size) ? opts.size[0] : (opts.size ?? 0.8);
+    if (opts.name) { const ex = state.objects.find(o => o.name === opts.name && o.type === "LIGHT"); if (ex) remove(ex); }
     const name = opts.name ?? unique(state.objects, t === "SUN" ? "Sun" : "Light");
     const light = addSpecial("LIGHT", { name, type: t, location: at, rotation, color, energy, size });
     const lRec = find(state.objects, light.object);
@@ -1476,7 +1477,7 @@ function __cloth(target, opts = {}) {
     if (Array.isArray(o.colliders)) o.colliders = o.colliders.map(c => typeof c === "string" ? c : c.name);
     const res = __call("shape", { kind: "cloth", opts: o });
     const rec = state.objects.find(x => x.name === name);
-    if (rec) { rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1]; rec.smooth = true; changed(); }
+    if (rec) { rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1]; rec.smooth = true; rec.isCloth = true; changed(); }
     return res;
 }
 
@@ -1676,6 +1677,7 @@ const __doc = {
     },
     bounds(names) {
         __flush();
+        if (typeof names === "string") names = [names];
         if (!names || !names.length) return __call("shape", { kind: "bounds" });
         let box = null;
         for (const n of names) {

@@ -123,7 +123,12 @@ pub(super) fn cloth(draft: &mut Draft, p: &Value) -> Result<Value> {
     if let Some(v) = p["kg_m2"].as_f64() { fabric.kg_m2 = v as f32; }
 
     let frames = p["frames"].as_u64().unwrap_or(60).max(1) as usize;
-    let mut settings = ClothSettings::default();
+    let mut settings = ClothSettings {
+        substeps: 16,
+        thickness: 0.008,
+        self_distance: 0.008,
+        ..ClothSettings::default()
+    };
     if let Some(v) = p["fps"].as_f64() { settings.fps = (v as f32).clamp(1.0, 1000.0); }
     settings.gravity = vec3_opt(p.get("gravity"), settings.gravity);
     settings.wind = vec3_opt(p.get("wind"), settings.wind);

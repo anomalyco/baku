@@ -76,7 +76,8 @@ pub(crate) fn inspect_scene(draft: &Draft, opts: &Value) -> Result<Value> {
             if wt {
                 watertight += 1;
             } else {
-                if be > 0 {
+                let is_cloth = rec.is_some_and(|r| r["isCloth"] == true);
+                if be > 0 && !is_cloth {
                     open.push(json!({"name": obj.name, "boundaryEdges": be}));
                 } else if nm == 0 {
                     non_watertight.push(json!({"name": obj.name, "reason": "degenerate, pinched, or inconsistent winding"}));
