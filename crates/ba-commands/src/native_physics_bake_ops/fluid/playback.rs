@@ -588,6 +588,75 @@ mod tests {
     }
 
     #[test]
+    fn keyed_samples_show_on_their_own_frames_as_the_scene_seeks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let take = (1..)
+            .map(|seed| {
+                std::fs::remove_dir_all(root.path().join("take")).ok();
+                written(root.path(), "take", seed)
+            })
+            .find(|take| take.stride > 1 && take.liquid.len() > 2)
+            .unwrap();
+        session
+            .run(
+                "fluid.import_sequence",
+                json!({"sequence_dir": "take", "output_object": "Take"}),
+            )
+            .unwrap();
+        let before = session.engine.exact_save().to_vec();
+        let start = session.engine.frame();
+        for frame in take.frame_start.saturating_sub(1)..=take.frame_end + 1 {
+            session.engine.frame_set(frame as i32).unwrap();
+            for layer in [Layer::Liquid, Layer::Spray] {
+                for sample in take.track(layer) {
+                    if sample.positions.is_empty() {
+                        continue;
+                    }
+                    let name = format!("Take.{}.{:04}", layer.name(), sample.frame);
+                    let after = (sample.frame + take.stride).min(take.frame_end + 1);
+                    let plays = (sample.frame..after).contains(&frame);
+                    // What a render of this frame draws: the sample that plays, alone.
+                    let shown = session.engine.evaluated_mesh_named(&name).unwrap();
+                    assert_eq!(shown.visibility != 0, plays, "{name} at frame {frame}");
+                }
+            }
+        }
+        session.engine.frame_set(start).unwrap();
+        assert_eq!(session.engine.exact_save(), before);
+
+        // A mesh that frames are loaded into keeps the visibility its user keyed: hidden
+        // on the take's first frame, shown from the next one on.
+        let first = take.frame_start + 1;
+        let load = |session: &mut Session, frame: u32| {
+            session
+                .run(
+                    "fluid.load_sequence_frame",
+                    json!({"sequence_dir": "take", "frame": frame, "object": "Proxy"}),
+                )
+                .unwrap();
+        };
+        load(&mut session, first);
+        for (hidden, frame) in [(true, first - 1), (false, first)] {
+            let proxy = session.engine.find(Kind::Object, "Proxy").unwrap();
+            for property in VISIBILITY {
+                session.engine.set_bool(proxy, property, hidden).unwrap();
+                session
+                    .engine
+                    .keyframe_insert(proxy, property, -1, Some(f64::from(frame)))
+                    .unwrap();
+            }
+        }
+        for frame in [first - 1, first, take.frame_end] {
+            session.engine.frame_set(frame as i32).unwrap();
+            load(&mut session, frame);
+            let sample = take.sample(Layer::Liquid, frame).unwrap();
+            synthetic::assert_geometry(&session.engine, "Proxy", sample);
+            let shown = session.engine.evaluated_mesh_named("Proxy").unwrap();
+            assert_eq!(shown.visibility != 0, frame >= first, "frame {frame}");
+        }
+    }
+    #[test]
     fn seeking_loads_any_frame_of_any_layer_exactly() {
         let root = tempfile::tempdir().unwrap();
         let mut session = session(root.path());
