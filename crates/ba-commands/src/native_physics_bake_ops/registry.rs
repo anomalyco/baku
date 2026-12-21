@@ -61,7 +61,11 @@ pub(crate) fn store(engine: &mut NativeEngine, records: &[BakeRecord]) -> Result
         .active_scene()
         .map_err(|error| scene::shim("reading the active scene", error))?;
     if records.is_empty() {
-        if engine.idprop_get(scene_handle, PROPERTY).is_ok() {
+        // By key, so a property that no longer reads as records is removed as well.
+        let present = engine
+            .idprop_keys(scene_handle)
+            .is_ok_and(|keys| keys.iter().any(|key| key == PROPERTY));
+        if present {
             engine
                 .idprop_remove(scene_handle, PROPERTY)
                 .map_err(|error| scene::shim("removing the bake records", error))?;

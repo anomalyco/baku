@@ -799,12 +799,72 @@ pub fn handle_physics(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Val
     Ok(finish(result, &types, &objects, started))
 }
 
-/// The frame files of a disk cache that exist.
+/// The frame a cache file name belongs to: `<stem>_<frame>.bphys` or
+/// `<stem>_<frame>_<index>.bphys`, with the index the cache has (or none, or 00, when it has
+/// none yet).
+fn cache_frame(stem: &str, index: i64, file: &str) -> Option<i64> {
+    let rest = file
+        .strip_prefix(stem)?
+        .strip_prefix('_')?
+        .strip_suffix(".bphys")?;
+    let (frame, suffix) = match rest.split_once('_') {
+        Some((frame, suffix)) => (frame, Some(suffix)),
+        None => (rest, None),
+    };
+    let matches = match suffix {
+        None => index < 0,
+        Some(suffix) if index < 0 => suffix == "00",
+        Some(suffix) => suffix == format!("{index:02}"),
+    };
+    (matches && frame.len() >= 6 && frame.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| frame.parse().ok())
+        .flatten()
+}
+
+/// The stem of a cache's frame files: its name, or its first owner's name in hexadecimal.
+fn cache_stem(cache: &Cache<'_>) -> Option<String> {
+    let name = cache.value.string("name");
+    let stem = if name.is_empty() {
+        cache
+            .objects
+            .first()
+            .map(|owner| owner.bytes().map(|byte| format!("{byte:02X}")).collect())
+            .unwrap_or_default()
+    } else {
+        name.to_owned()
+    };
+    plain_name(&stem).then_some(stem)
+}
+
+/// The frame files of a disk cache that exist, found by listing its folders once.
 fn cache_files(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
-    cache_file_names(engine, cache)
-        .into_iter()
-        .filter(|path| path.is_file())
-        .collect()
+    let Some(stem) = cache_stem(cache) else {
+        return Vec::new();
+    };
+    let index = cache.value.int("index");
+    let frames = cache.value.int("startframe")..=cache.value.int("endframe");
+    let mut files = Vec::new();
+    for folder in cache_folders(engine, cache) {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(frame) = name
+                .to_str()
+                .and_then(|name| cache_frame(&stem, index, name))
+            else {
+                continue;
+            };
+            // A link is not a frame file: deleting through it could reach another folder.
+            let regular = entry.file_type().is_ok_and(|kind| kind.is_file());
+            if regular && frames.contains(&frame) {
+                files.push(entry.path());
+            }
+        }
+    }
+    files.sort();
+    files
 }
 
 /// One path component that names a file or folder: no separator, no `.` or `..`.
@@ -877,22 +937,12 @@ fn cache_folders(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every name a frame file of a disk cache can have: `<stem>_<frame>_<index>.bphys` in each
-/// of its folders, where the stem is the cache's name, or the owner's name in hexadecimal.
+/// Every name a frame file of a disk cache can have, in each of its folders.
+#[cfg(any(test, feature = "test-hooks"))]
 fn cache_file_names(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
-    let name = cache.value.string("name");
-    let stem = if name.is_empty() {
-        cache
-            .objects
-            .first()
-            .map(|owner| owner.bytes().map(|byte| format!("{byte:02X}")).collect())
-            .unwrap_or_default()
-    } else {
-        name.to_owned()
-    };
-    if !plain_name(&stem) {
+    let Some(stem) = cache_stem(cache) else {
         return Vec::new();
-    }
+    };
     let index = cache.value.int("index");
     let (start, end) = (cache.value.int("startframe"), cache.value.int("endframe"));
     let mut files = Vec::new();
@@ -1028,7 +1078,9 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
                 }
                 for folder in cache_folders(ctx.engine, &cache) {
                     let file = folder.join(name);
-                    if file.is_file() && !on_disk.contains(&file) {
+                    let regular = std::fs::symlink_metadata(&file)
+                        .is_ok_and(|meta| meta.file_type().is_file());
+                    if regular && !on_disk.contains(&file) {
                         on_disk.push(file);
                     }
                 }
@@ -1587,5 +1639,231 @@ mod tests {
                 "without a cache the object evaluates to its rest shape"
             );
         }
+    }
+
+    /// A baked external cloth cache for "Sheet" whose folder the document names as `path`.
+    fn external_cache(session: &mut Session, path: &str) {
+        mark_baked(session, "Sheet");
+        let mut patches = sdna::Patches::new(&session.engine);
+        let cache = point_caches(&session.engine).unwrap().remove(0).value;
+        patches
+            .int(
+                cache.field("flag").unwrap(),
+                cache.int("flag") | PTCACHE_EXTERNAL,
+            )
+            .unwrap();
+        patches.text(cache.field("path").unwrap(), path).unwrap();
+        patches.text(cache.field("name").unwrap(), "sheet").unwrap();
+        patches.int(cache.field("index").unwrap(), 0).unwrap();
+        patches.apply(&mut session.engine, &session.hooks).unwrap();
+    }
+
+    #[test]
+    fn clear_deletes_only_frame_files_in_the_documents_own_cache_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("shot");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("sheet_000001_00.bphys");
+        let keep = home.join("keep.blend");
+        let stray = home.join("caches/stray_000009_00.bphys");
+        for traversal in [
+            "//../outside",
+            "/../outside",
+            "../outside",
+            "//caches/../../outside",
+        ] {
+            let mut session = Session::rooted(testing::saved_fixture("cloth", &home), root.path());
+            external_cache(&mut session, traversal);
+            for file in [&victim, &keep] {
+                std::fs::write(file, b"mine").unwrap();
+            }
+            let result = session.run("bake.clear", json!({"all": true})).unwrap();
+            assert_eq!(result["cleared_count"], 1, "{traversal}");
+            assert!(victim.is_file() && keep.is_file(), "{traversal}");
+            assert_eq!(cache_flag(&session.engine, "Sheet") & PTCACHE_BAKED, 0);
+        }
+
+        // What a record lists is looked for by name, in the cache's folder, and nowhere else.
+        let mut session = Session::rooted(testing::saved_fixture("cloth", &home), root.path());
+        external_cache(&mut session, "//caches");
+        std::fs::create_dir_all(home.join("caches")).unwrap();
+        let frame = home.join("caches/sheet_000002_00.bphys");
+        let foreign = home.join("caches/other_000002_00.bphys");
+        for file in [&victim, &keep, &stray, &frame, &foreign] {
+            std::fs::write(file, b"mine").unwrap();
+        }
+        let listed = |kind: &str, files: &[&str]| registry::BakeRecord {
+            kind: kind.into(),
+            object: "Sheet".into(),
+            frame_start: 1,
+            frame_end: 3,
+            files: files.iter().map(|file| file.to_string()).collect(),
+            ..Default::default()
+        };
+        registry::store(
+            &mut session.engine,
+            &[
+                listed(
+                    "CLOTH",
+                    &[
+                        victim.to_str().unwrap(),
+                        keep.to_str().unwrap(),
+                        "../keep.blend",
+                        "../../outside/sheet_000001_00.bphys",
+                        "keep.blend",
+                        "stray_000009_00.bphys",
+                    ],
+                ),
+                listed("ANYTHING", &["other_000002_00.bphys"]),
+            ],
+        )
+        .unwrap();
+        let result = session.run("bake.clear", json!({})).unwrap();
+        assert_eq!(result["error_count"], 0, "{result}");
+        assert!(!frame.exists(), "a frame of the cache's range is deleted");
+        assert!(!stray.exists(), "a frame file the record names is deleted");
+        assert!(victim.is_file() && keep.is_file() && foreign.is_file());
+        // A record of an unknown kind is nobody's to undo and stays.
+        assert_eq!(registry::records(&session.engine).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_does_not_follow_a_cache_folder_or_frame_that_is_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("shot");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(home.join("caches")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("sheet_000001_00.bphys");
+        std::fs::write(&victim, b"mine").unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&victim, home.join("caches/sheet_000001_00.bphys")).unwrap();
+        for folder in ["//linked", "//caches"] {
+            let mut session = Session::rooted(testing::saved_fixture("cloth", &home), root.path());
+            external_cache(&mut session, folder);
+            let result = session.run("bake.clear", json!({"all": true})).unwrap();
+            assert_eq!(result["cleared_count"], 1);
+            assert!(victim.is_file(), "{folder}");
+        }
+        assert!(home.join("caches/sheet_000001_00.bphys").is_symlink());
+    }
+
+    #[test]
+    fn files_set_aside_come_back_unless_the_removal_is_committed() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("blendcache_shot");
+        std::fs::create_dir(&folder).unwrap();
+        let files = [folder.join("a.bphys"), folder.join("b.bphys")];
+        for (file, body) in files.iter().zip([b"one", b"two"]) {
+            std::fs::write(file, body).unwrap();
+        }
+        let mut removal = Removal::default();
+        removal.park(&files[0]).unwrap();
+        removal.park(&files[1]).unwrap();
+        assert!(removal.park(&folder.join("missing.bphys")).is_err());
+        assert!(files.iter().all(|file| !file.exists()));
+        drop(removal);
+        assert_eq!(std::fs::read(&files[0]).unwrap(), b"one");
+        assert_eq!(std::fs::read(&files[1]).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+
+        let mut removal = Removal::default();
+        for file in &files {
+            removal.park(file).unwrap();
+        }
+        removal.commit();
+        assert!(
+            !folder.exists(),
+            "an emptied cache folder goes with its files"
+        );
+    }
+
+    #[test]
+    fn frame_file_names_are_matched_exactly() {
+        assert_eq!(cache_frame("sheet", 0, "sheet_000012_00.bphys"), Some(12));
+        assert_eq!(cache_frame("sheet", 3, "sheet_000012_03.bphys"), Some(12));
+        assert_eq!(cache_frame("sheet", -1, "sheet_000012.bphys"), Some(12));
+        assert_eq!(cache_frame("sheet", -1, "sheet_000012_00.bphys"), Some(12));
+        assert_eq!(
+            cache_frame("a_b", 0, "a_b_1048574_00.bphys"),
+            Some(1_048_574)
+        );
+        for other in [
+            "sheet_000012_01.bphys",
+            "sheet_000012.bphys",
+            "sheets_000012_00.bphys",
+            "sheet_12_00.bphys",
+            "sheet_00001x_00.bphys",
+            "sheet_000012_00.bphys.bak",
+            "sheet_000012_00_00.bphys",
+        ] {
+            assert_eq!(cache_frame("sheet", 0, other), None, "{other}");
+        }
+        assert!(plain_name("blendcache_shot") && plain_name("a.bphys"));
+        for name in ["", ".", "..", "a/b", "a\\b", "/a", "../a"] {
+            assert!(!plain_name(name), "{name}");
+        }
+    }
+
+    struct Cancelled(super::super::DirectHost);
+
+    impl super::super::Host for Cancelled {
+        fn resolve(&self, path: &std::path::Path, write: bool) -> Result<PathBuf> {
+            self.0.resolve(path, write)
+        }
+        fn cancelled(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_cancelled_job_is_reported_as_cancelled_and_frames_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::rooted(testing::saved_fixture("cloth", dir.path()), dir.path());
+        let before = session.engine.exact_save().to_vec();
+        let mut host = Cancelled(session.host.clone());
+        let mut ctx = NativeContext {
+            engine: &mut session.engine,
+            host: &mut host,
+            hooks: &mut session.hooks,
+        };
+        let error =
+            super::super::dispatch(&mut ctx, "bake.physics", &json!({"frame_end": 3})).unwrap_err();
+        assert_eq!(error.code, ErrorCode::JobCancelled);
+        assert_eq!(session.engine.exact_save(), before);
+
+        for params in [
+            json!({"frame_start": 1, "frame_end": 1_000_000_000_000i64}),
+            json!({"frame_start": i64::MIN, "frame_end": 4}),
+            json!({"kind": "RIGIDBODY", "to_keyframes": true, "frame_start": -1_048_575, "frame_end": 1}),
+        ] {
+            let error = session.run("bake.physics", params.clone()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError, "{params}");
+            assert!(error.message.contains("frame limits"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn a_fluid_bake_reports_its_maps_under_gpu_fluid_only() {
+        if !testing::gpu() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::rooted(testing::factory(), root.path());
+        let params = json!({
+            "kind": "FLUID", "solver": "GPU", "frame_start": 1, "frame_end": 2,
+            "gpu_fluid": {
+                "resolution": [16, 16, 16], "allow_coarse": true, "playback": "none",
+                "domain_min": [-0.5, -0.5, 0.0], "domain_max": [0.5, 0.5, 1.0],
+                "shallow_water": {"resolution": [16, 16], "textures": {"out_dir": "maps"}},
+            },
+        });
+        let result = session.run("bake.physics", params.clone()).unwrap();
+        testing::assert_contract("bake.physics", &params, &result);
+        assert!(result.get("textures").is_none() && result.get("bake_uv").is_none());
+        assert!(result["gpu_fluid"]["textures"].is_object(), "{result}");
     }
 }

@@ -778,4 +778,189 @@ mod tests {
                 .any(|(name, _)| name == "Tri")
         );
     }
+
+    fn place(x: f64, y: f64, z: f64) -> M4 {
+        let mut m = xform::identity4();
+        m[0][3] = x;
+        m[1][3] = y;
+        m[2][3] = z;
+        m
+    }
+
+    fn close(a: M4, b: M4) -> bool {
+        (0..3).all(|r| (0..4).all(|c| (a[r][c] - b[r][c]).abs() < 1e-4))
+    }
+
+    #[test]
+    fn shaped_keys_interpolate_as_asked() {
+        let mut engine = testing::factory();
+        let world = BTreeMap::from([(
+            "Cube".to_string(),
+            vec![place(1., 0., 0.), place(5., 0., 8.)],
+        )]);
+        write_transform_keys(&mut engine, &["Cube".into()], &[1, 5], &world).unwrap();
+        // Between two keys an eased curve lags behind the straight line.
+        let eased = world_matrices(&mut engine, &["Cube".into()], &[2]).unwrap()[0]["Cube"];
+        assert!(eased[0][3] < 1.9, "{}", eased[0][3]);
+        let mut patches = super::super::sdna::Patches::new(&engine);
+        let curves = shape_keys(
+            &engine,
+            &mut patches,
+            "Cube",
+            &["location", "rotation_euler"],
+            KeyShape::Linear,
+        )
+        .unwrap();
+        assert_eq!(curves, 6);
+        patches
+            .apply(&mut engine, &super::super::GpuHooks::default())
+            .unwrap();
+        let rows = world_matrices(&mut engine, &["Cube".into()], &[1, 2, 3, 4, 5]).unwrap();
+        for (step, row) in rows.iter().enumerate() {
+            assert!(
+                close(row["Cube"], place(1. + step as f64, 0., 2. * step as f64)),
+                "{step}"
+            );
+        }
+
+        // A constant curve holds its value and is marked as a curve of discrete values.
+        let cube = object(&engine, "Cube").unwrap();
+        engine.set_bool(cube, "hide_render", true).unwrap();
+        let cube = object(&engine, "Cube").unwrap();
+        engine
+            .keyframe_insert(cube, "hide_render", -1, Some(3.0))
+            .unwrap();
+        let mut patches = super::super::sdna::Patches::new(&engine);
+        assert_eq!(
+            shape_keys(
+                &engine,
+                &mut patches,
+                "Cube",
+                &["hide_render"],
+                KeyShape::Constant
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            shape_keys(
+                &engine,
+                &mut patches,
+                "Camera",
+                &["hide_render"],
+                KeyShape::Constant
+            )
+            .unwrap(),
+            0
+        );
+        patches
+            .apply(&mut engine, &super::super::GpuHooks::default())
+            .unwrap();
+        let value = engine.value(object(&engine, "Cube").unwrap()).unwrap();
+        let action = value.follow("adt").unwrap().follow("action").unwrap();
+        let action = engine.find(Kind::Action, action.id_name()).unwrap();
+        let mut shapes = Vec::new();
+        for curve in engine.collection_items(action, "fcurves").unwrap() {
+            let curve = engine.value(curve).unwrap();
+            let path = curve.data("rna_path").unwrap();
+            let held = path.starts_with(b"hide_render");
+            for key in curve.array("bezt") {
+                assert_eq!(key.int("ipo"), if held { 0 } else { 1 });
+            }
+            shapes.push((held, curve.int("flag") & (3 << 11) == 3 << 11));
+        }
+        assert_eq!(
+            shapes
+                .iter()
+                .filter(|shape| **shape == (true, true))
+                .count(),
+            1
+        );
+        assert_eq!(
+            shapes
+                .iter()
+                .filter(|shape| **shape == (false, false))
+                .count(),
+            6
+        );
+    }
+
+    #[test]
+    fn keys_reproduce_the_sampled_matrices_for_mirrored_and_offset_objects() {
+        for (mode, scale) in [
+            ("XYZ", [1.0f32, -1.0, 1.0]),
+            ("QUATERNION", [-2.0, -1.0, 0.5]),
+            ("ZXY", [1.0, 1.0, -1.5]),
+            ("XYZ", [-1.0, -1.0, -1.0]),
+        ] {
+            let mut engine = testing::factory();
+            let cube = object(&engine, "Cube").unwrap();
+            engine.set_str(cube, "rotation_mode", mode).unwrap();
+            let cube = object(&engine, "Cube").unwrap();
+            engine.set_vec(cube, "scale", &scale).unwrap();
+            let cube = object(&engine, "Cube").unwrap();
+            engine
+                .set_vec(cube, "rotation_euler", &[0.4, -0.3, 1.1])
+                .unwrap();
+            let cube = object(&engine, "Cube").unwrap();
+            engine
+                .set_vec(cube, "rotation_quaternion", &[0.8, 0.2, -0.4, 0.4])
+                .unwrap();
+            let cube = object(&engine, "Cube").unwrap();
+            engine
+                .set_vec(cube, "delta_location", &[0.5, -1.5, 2.0])
+                .unwrap();
+            let cube = object(&engine, "Cube").unwrap();
+            engine
+                .set_vec(cube, "delta_rotation_euler", &[0.2, 0.0, -0.6])
+                .unwrap();
+            let authored = world_matrix(&engine, object(&engine, "Cube").unwrap()).unwrap();
+            // The authored pose, moved: keying it must give it back, mirrored axes included.
+            let rows: Vec<M4> = (0..3)
+                .map(|step| {
+                    let mut row = authored;
+                    row[0][3] += step as f64;
+                    row[2][3] -= 2.0 * step as f64;
+                    row
+                })
+                .collect();
+            let world = BTreeMap::from([("Cube".to_string(), rows.clone())]);
+            write_transform_keys(&mut engine, &["Cube".into()], &[4, 5, 6], &world).unwrap();
+            let played = world_matrices(&mut engine, &["Cube".into()], &[4, 5, 6]).unwrap();
+            for (row, played) in rows.iter().zip(&played) {
+                assert!(
+                    close(played["Cube"], *row),
+                    "{mode} {scale:?}: {:?} {row:?}",
+                    played["Cube"]
+                );
+            }
+            // The scene is on frame 1, before the first key: the object rests on that key.
+            let now = world_matrix(&engine, object(&engine, "Cube").unwrap()).unwrap();
+            assert!(close(now, rows[0]), "{mode} {scale:?}");
+        }
+    }
+
+    #[test]
+    fn a_collection_the_scene_does_not_reach_is_linked_before_use() {
+        let mut engine = testing::factory();
+        engine.create(Kind::Collection, "Loose").unwrap();
+        upload_triangles(
+            &mut engine,
+            "Tri",
+            &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            &[[0, 1, 2]],
+            false,
+        )
+        .unwrap();
+        let loose = ensure_collection(&mut engine, "Loose").unwrap();
+        assert!(scene_collections(&engine).unwrap().contains(&loose));
+        move_to_collection(&mut engine, "Tri", "Loose").unwrap();
+        assert!(
+            scene_objects(&engine)
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == "Tri")
+        );
+        assert!(engine.evaluated_mesh_named("Tri").is_ok());
+    }
 }

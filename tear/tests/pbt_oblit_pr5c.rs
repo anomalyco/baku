@@ -157,15 +157,16 @@ mod native {
                 })?;
             }
         }
-        let ((low, high), (rest_low, rest_high)) = (bounds(&moved), bounds(&rest));
-        for k in 0..3 {
-            let shift = axis[k] * distance;
-            check(
-                (low[k] - rest_low[k] - shift).abs() < 1e-5
-                    && (high[k] - rest_high[k] - shift).abs() < 1e-5,
-                || format!("bounds {low:?}..{high:?} did not shift by {shift} on axis {k}"),
-            )?;
-        }
+        // The stack works in object space: the object stays where it was placed.
+        let placed = session
+            .engine
+            .evaluated_mesh_named("Cube")
+            .map_err(text)?
+            .transform;
+        check(
+            (0..3).all(|k| (placed[4 * k + 3] - place[k]).abs() < 1e-5),
+            || format!("the cube sits at {placed:?}, not at {place:?}"),
+        )?;
         // Another evaluation runs the stack again and publishes the same bytes.
         session
             .engine
@@ -289,29 +290,19 @@ mod native {
         )
     }
 
-    /// The mesh object `name`: one quad of half-width `half` at height `z`, tilted by
-    /// `tilt` along X, carrying the unit UV square when `uvs`.
+    /// The mesh object `name`: one quad of half-width `half` whose height is
+    /// `z + slope * y`, carrying the unit UV square when `uvs`.
     fn quad(
         engine: &mut NativeEngine,
         name: &str,
         half: f32,
         z: f32,
-        tilt: f32,
+        slope: f32,
         uvs: bool,
     ) -> Outcome {
+        let (low, high) = (z - slope * half, z + slope * half);
         let corners = [
-            -half,
-            -half,
-            z - tilt,
-            half,
-            -half,
-            z + tilt,
-            half,
-            half,
-            z + tilt,
-            -half,
-            half,
-            z - tilt,
+            -half, -half, low, half, -half, low, half, half, high, -half, half, high,
         ];
         engine
             .mesh_upload(name, &corners, &[0, 1, 2, 3], &[4], true)
@@ -326,9 +317,10 @@ mod native {
         engine.mesh_replace(object, &geometry).map_err(text)
     }
 
-    /// `bake.maps` writes one file per requested map in request order, every texel of a flat
-    /// low mesh holds the analytic value, a second bake gives the same bytes, and a refused
-    /// bake leaves neither files nor edits.
+    /// `bake.maps` writes one file per requested map in request order, every texel holds the
+    /// analytic value for a flat low mesh baked against itself or against a sloped high mesh
+    /// in another object space, a second bake gives the same bytes, and a refused bake leaves
+    /// neither files nor edits.
     fn map_bake(i: usize, r: &mut u32) -> Outcome {
         if !testing::gpu() {
             return Ok(());
@@ -337,39 +329,63 @@ mod native {
         let mut engine = testing::factory();
         let half = between(r, 0.5, 3.);
         quad(&mut engine, "Low", half, 0., 0., true)?;
-        let low = engine.find(Kind::Object, "Low").map_err(text)?;
         let place = [
             between(r, -5., 5.),
             between(r, -5., 5.),
             between(r, -5., 5.),
         ];
-        engine.set_vec(low, "location", &place).map_err(text)?;
         let size = between(r, 0.5, 2.);
-        let low = engine.find(Kind::Object, "Low").map_err(text)?;
-        engine.set_vec(low, "scale", &[size; 3]).map_err(text)?;
-        let with_high = i % 4 == 1;
+        for (path, value) in [("location", place), ("scale", [size; 3])] {
+            let low = engine.find(Kind::Object, "Low").map_err(text)?;
+            engine.set_vec(low, path, &value).map_err(text)?;
+        }
+        // In low object space the high surface is z = lift + slope * y. It is authored in an
+        // object space `ratio` times as coarse, so the bake has to carry it across.
+        let with_high = i % 2 == 1;
+        let lift = between(r, 0.02, 0.04);
+        let slope = between(r, 0.01, 0.03) / half;
         if with_high {
-            // A high surface just above the low one, sharing its transform.
-            quad(&mut engine, "High", half * 1.5, 0.01, 0., false)?;
-            for (path, value) in [("location", place), ("scale", [size; 3])] {
+            let ratio = between(r, 0.5, 2.);
+            quad(
+                &mut engine,
+                "High",
+                1.5 * half / ratio,
+                lift / ratio,
+                slope,
+                false,
+            )?;
+            for (path, value) in [("location", place), ("scale", [size * ratio; 3])] {
                 let high = engine.find(Kind::Object, "High").map_err(text)?;
                 engine.set_vec(high, path, &value).map_err(text)?;
             }
         }
         let mut session = Session::rooted(engine, root.path());
         let resolution = 8 + (unit(r) * 17.) as u64;
-        let all = [
-            "normal",
-            "object_normal",
-            "ao",
-            "bent_normal",
-            "curvature",
-            "material_id",
-        ];
+        // Maps whose value on these surfaces is known in closed form.
+        let all: &[&str] = if with_high {
+            &[
+                "normal",
+                "object_normal",
+                "height",
+                "material_id",
+                "vertex_color",
+            ]
+        } else {
+            &[
+                "normal",
+                "object_normal",
+                "ao",
+                "bent_normal",
+                "curvature",
+                "height",
+                "material_id",
+                "vertex_color",
+            ]
+        };
         let first = (unit(r) * all.len() as f32) as usize % all.len();
         let count = 1 + (unit(r) * 3.) as usize;
         let maps: Vec<&str> = (0..count).map(|k| all[(first + k) % all.len()]).collect();
-        let directx = i % 8 == 3;
+        let directx = i % 4 >= 2;
         let mut params = json!({
             "low": "Low",
             "directory": "first",
@@ -399,34 +415,67 @@ mod native {
         check(covered == resolution * resolution, || {
             format!("{covered} texels covered of a full {resolution}² chart")
         })?;
+        // The high surface's normal in low object space; +Z when the low mesh bakes itself.
+        let length = (1. + slope * slope).sqrt();
+        let normal = if with_high {
+            [0., -slope / length, 1. / length]
+        } else {
+            [0., 0., 1.]
+        };
+        let byte = |value: f32| (value.clamp(0., 1.) * 255.).round() as i32;
         let mut bytes = Vec::new();
         for (path, map) in paths.iter().zip(&maps) {
-            check(path.ends_with(&format!("first/{map}.png")), || {
-                format!("{path} is not first/{map}.png")
-            })?;
+            check(
+                path.replace('\\', "/")
+                    .ends_with(&format!("first/{map}.png")),
+                || format!("{path} is not first/{map}.png"),
+            )?;
             let image = image::open(path).map_err(text)?.to_rgb8();
             check(
                 u64::from(image.width()) == resolution && u64::from(image.height()) == resolution,
                 || format!("{map} is {}x{}", image.width(), image.height()),
             )?;
-            // A flat +Z surface: every normal points along the tangent-space and object-space
-            // Z axis, nothing occludes it and it has no curvature. The bent normal is the mean
-            // of a finite set of open directions, so it only leans towards Z.
-            let (expected, tolerance) = match *map {
-                "normal" | "object_normal" => ([128, 128, 255], 1),
-                "bent_normal" => ([128, 128, 255], 8),
-                "ao" => ([255, 255, 255], 1),
-                "curvature" => ([128, 128, 128], 1),
-                _ => ([0, 0, 0], 1),
-            };
-            for pixel in image.pixels() {
+            for (x, row, pixel) in image.enumerate_pixels() {
+                // Row 0 is the top of the chart, v = 1, the low mesh's +Y edge.
+                let v = 1. - (row as f32 + 0.5) / resolution as f32;
+                let y = (2. * v - 1.) * half;
+                let (expected, tolerance) = match *map {
+                    // Tangent space is +X, +Y, +Z here; DirectX stores the green axis flipped.
+                    "normal" => {
+                        let green = if directx { -normal[1] } else { normal[1] };
+                        (
+                            [128, byte(0.5 + 0.5 * green), byte(0.5 + 0.5 * normal[2])],
+                            2,
+                        )
+                    }
+                    "object_normal" => (
+                        [
+                            128,
+                            byte(0.5 + 0.5 * normal[1]),
+                            byte(0.5 + 0.5 * normal[2]),
+                        ],
+                        2,
+                    ),
+                    // The mean of a finite set of open directions only leans towards +Z.
+                    "bent_normal" => ([128, 128, 255], 8),
+                    "ao" => ([255; 3], 1),
+                    "curvature" => ([128; 3], 1),
+                    // Signed distance to the high surface over the 0.1 ray reach.
+                    "height" => {
+                        let height = if with_high { lift + slope * y } else { 0. };
+                        ([byte(0.5 + 0.5 * height / 0.1); 3], 3)
+                    }
+                    "vertex_color" => ([255; 3], 1),
+                    _ => ([0; 3], 1),
+                };
                 check(
-                    pixel
-                        .0
-                        .iter()
-                        .zip(expected)
-                        .all(|(&a, b)| a.abs_diff(b) <= tolerance),
-                    || format!("{map} holds {:?}, expected {expected:?}", pixel.0),
+                    (0..3).all(|k| (i32::from(pixel.0[k]) - expected[k]).abs() <= tolerance),
+                    || {
+                        format!(
+                            "{map} holds {:?} at ({x}, {row}), expected {expected:?}",
+                            pixel.0
+                        )
+                    },
                 )?;
             }
             bytes.push(std::fs::read(path).map_err(text)?);
@@ -777,22 +826,24 @@ mod native {
         let mut session = Session::rooted(testing::factory(), root.path());
         let span = take.frame_end - take.frame_start + 1;
         for layer in [Layer::Liquid, Layer::Spray] {
-            let frame = take.frame_start + ((unit(r) * span as f32) as u32).min(span - 1);
-            let expected = take
-                .sample(layer, frame)
-                .ok_or("the take has no such sample")?;
             let object = format!("Seek.{}", layer.name());
-            let params = json!({"sequence_dir": "take", "layer": layer.name(), "frame": frame, "object": object});
-            let result = session
-                .run("fluid.load_sequence_frame", params)
-                .map_err(text)?;
-            check(
-                result["vertices"] == expected.positions.len()
-                    && result["triangles"] == expected.triangles.len()
-                    && result["frame"] == frame,
-                || format!("unexpected seek result {result}"),
-            )?;
-            if !expected.positions.is_empty() {
+            // Two seeks into one object: the second replaces whatever the first left, and
+            // an empty sample leaves an empty mesh.
+            for _ in 0..2 {
+                let frame = take.frame_start + ((unit(r) * span as f32) as u32).min(span - 1);
+                let expected = take
+                    .sample(layer, frame)
+                    .ok_or("the take has no such sample")?;
+                let params = json!({"sequence_dir": "take", "layer": layer.name(), "frame": frame, "object": object});
+                let result = session
+                    .run("fluid.load_sequence_frame", params)
+                    .map_err(text)?;
+                check(
+                    result["vertices"] == expected.positions.len()
+                        && result["triangles"] == expected.triangles.len()
+                        && result["frame"] == frame,
+                    || format!("unexpected seek result {result}"),
+                )?;
                 holds("a sought frame differs from the cache", || {
                     synthetic::assert_geometry(&session.engine, &object, expected)
                 })?;

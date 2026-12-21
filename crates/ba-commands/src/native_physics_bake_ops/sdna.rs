@@ -44,38 +44,24 @@ impl Patches {
         Ok(at)
     }
 
-    /// Store an integer in a 1, 2, 4 or 8 byte field.
+    /// Store an integer in a 1, 2, 4 or 8 byte field. The value may be given as the field's
+    /// signed or unsigned reading; either way its low bytes are what is stored.
     pub(crate) fn int(&mut self, field: Value<'_>, value: i64) -> Result<()> {
         let width = field.bytes().len();
         let at = self.slot(field, width)?;
-        let little = matches!(field.header().endian, Endian::Little);
-        let out_of_range = || scene::internal(format!("{value} does not fit a {width}-byte field"));
-        let bytes = match width {
-            1 => vec![i8::try_from(value).map_err(|_| out_of_range())? as u8],
-            2 => {
-                let value = i16::try_from(value).map_err(|_| out_of_range())?;
-                if little {
-                    value.to_le_bytes().to_vec()
-                } else {
-                    value.to_be_bytes().to_vec()
-                }
-            }
-            4 => {
-                let value = i32::try_from(value).map_err(|_| out_of_range())?;
-                if little {
-                    value.to_le_bytes().to_vec()
-                } else {
-                    value.to_be_bytes().to_vec()
-                }
-            }
-            8 => {
-                if little {
-                    value.to_le_bytes().to_vec()
-                } else {
-                    value.to_be_bytes().to_vec()
-                }
-            }
-            _ => return Err(scene::internal("Unsupported integer field width")),
+        if !matches!(width, 1 | 2 | 4 | 8) {
+            return Err(scene::internal("Unsupported integer field width"));
+        }
+        let bits = width as u32 * 8;
+        let fits = bits == 64 || (-(1i64 << (bits - 1))..(1i64 << bits)).contains(&value);
+        if !fits {
+            return Err(scene::internal(format!(
+                "{value} does not fit a {width}-byte field"
+            )));
+        }
+        let bytes = match field.header().endian {
+            Endian::Little => value.to_le_bytes()[..width].to_vec(),
+            Endian::Big => value.to_be_bytes()[8 - width..].to_vec(),
         };
         self.edits.push((at, bytes));
         Ok(())
@@ -179,6 +165,11 @@ mod tests {
             .unwrap();
         patches.int(value.field("type").unwrap(), 2).unwrap();
         assert!(patches.int(value.field("type").unwrap(), 4096).is_err());
+        assert!(patches.int(value.field("type").unwrap(), -129).is_err());
+        // A byte field reads back unsigned; both readings of 0xff are accepted.
+        patches.int(value.field("flip_axis").unwrap(), 255).unwrap();
+        patches.int(value.field("flip_axis").unwrap(), -1).unwrap();
+        patches.int(value.field("flip_axis").unwrap(), 0).unwrap();
         assert!(
             patches
                 .text(value.field("filepath").unwrap(), &"x".repeat(2048))

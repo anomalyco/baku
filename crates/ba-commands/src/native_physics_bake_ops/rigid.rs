@@ -951,4 +951,123 @@ mod tests {
             error.message
         );
     }
+
+    #[test]
+    fn concave_faces_are_cut_into_triangles_that_cover_them() {
+        // An L-shaped hexagon whose first corner is the inner one: a fan from it would fold.
+        let mesh = ba_blend::mesh::Mesh {
+            positions: vec![
+                [1., 1., 0.],
+                [1., 2., 0.],
+                [0., 2., 0.],
+                [0., 0., 0.],
+                [2., 0., 0.],
+                [2., 1., 0.],
+            ],
+            corner_verts: vec![0, 1, 2, 3, 4, 5],
+            face_offsets: vec![0, 6],
+            ..Default::default()
+        };
+        let triangles = mesh_triangles(&mesh, "L").unwrap();
+        assert_eq!(triangles.len(), 4);
+        let mut area = 0.0;
+        for triangle in &triangles {
+            let [a, b, c] = triangle.map(|index| Vec3::from(mesh.positions[index as usize]));
+            let normal = (b - a).cross(c - a);
+            assert!(normal.z > 1e-6, "{triangle:?} is folded or empty");
+            area += 0.5 * normal.z;
+        }
+        assert!((area - 3.0).abs() < 1e-6, "{area}");
+        let empty = ba_blend::mesh::Mesh::default();
+        assert_eq!(
+            mesh_triangles(&empty, "Empty").unwrap_err().code,
+            ErrorCode::InvalidState
+        );
+    }
+
+    #[test]
+    fn stepped_keys_are_linear_and_a_body_stays_in_its_scene() {
+        if !testing::gpu() {
+            return;
+        }
+        let mut session = Session::new(testing::fixture("rigid"));
+        // Make the world's collection the only scene collection that holds BoxA.
+        let scene_handle = session.engine.active_scene().unwrap();
+        let master = session
+            .engine
+            .ptr(scene_handle, "master_collection")
+            .unwrap()
+            .unwrap();
+        let world = session
+            .engine
+            .find(Kind::Collection, "RigidBodyWorld")
+            .unwrap();
+        session.engine.link_child(master, world).unwrap();
+        for (name, collection) in scene::scene_collections(&session.engine)
+            .unwrap()
+            .into_iter()
+            .map(|collection| {
+                (
+                    scene::name(&session.engine, collection).unwrap(),
+                    collection,
+                )
+            })
+            .collect::<Vec<_>>()
+        {
+            let box_a = scene::object(&session.engine, "BoxA").unwrap();
+            let holds = session
+                .engine
+                .collection_items(collection, "objects")
+                .unwrap()
+                .contains(&box_a);
+            if name != "RigidBodyWorld" && holds {
+                let collection = session.engine.find(Kind::Collection, &name).unwrap();
+                session.engine.unlink_object(collection, box_a).unwrap();
+            }
+        }
+        assert!(
+            scene::scene_objects(&session.engine)
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == "BoxA")
+        );
+        let rest = height(&mut session.engine, "BoxA", 1);
+
+        session
+            .run(
+                "rigid.solve",
+                json!({"objects": ["BoxA"], "frame_start": 2, "frame_end": 10, "frame_step": 4}),
+            )
+            .unwrap();
+        assert_eq!(
+            world_objects(&session.engine),
+            ["Floor", "BoxB", "Ball", "Pusher"]
+        );
+        assert!(
+            scene::scene_objects(&session.engine)
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == "BoxA"),
+            "a keyed body does not leave the scene with its rigid body"
+        );
+        // Between two sampled frames the body moves on a straight line.
+        let at: Vec<f64> = (2..=10)
+            .map(|frame| height(&mut session.engine, "BoxA", frame))
+            .collect();
+        assert!(at[0] > at[4] && at[4] > at[8], "{at:?}");
+        for (first, last) in [(0, 4), (4, 8)] {
+            for step in 1..4 {
+                let line = at[first] + (at[last] - at[first]) * step as f64 / 4.0;
+                assert!((at[first + step] - line).abs() < 1e-4, "{at:?}");
+            }
+        }
+        // The scene is on frame 1: the authored transform is the pose of that frame.
+        let box_a = scene::object(&session.engine, "BoxA").unwrap();
+        let authored = session.engine.get_json(box_a, "location").unwrap();
+        assert!(
+            (authored[2].as_f64().unwrap() - rest).abs() < 1e-4,
+            "{authored}"
+        );
+        assert!((height(&mut session.engine, "BoxA", 1) - rest).abs() < 1e-4);
+    }
 }

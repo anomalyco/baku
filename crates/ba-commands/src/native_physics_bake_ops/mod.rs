@@ -233,6 +233,15 @@ pub fn dispatch(
             format!("'{name}' is not a native bake or physics command"),
         )
     })?;
+    run(ctx, handler, params)
+}
+
+/// Run `handler` in a transaction on the engine and a copy of the stack registry.
+fn run(
+    ctx: &mut NativeContext<'_>,
+    handler: NativeHandler,
+    params: &Value,
+) -> Result<Value, CommandError> {
     let host = &mut *ctx.host;
     // The handler changes a copy of the stack registry; it replaces the session's only once
     // the document it belongs to was published.
@@ -283,3 +292,153 @@ pub(crate) fn round_ms(ms: f64) -> f64 {
 /// Fixtures and checks for this module's tests and its property suite.
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod testing;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_components_never_climb_above_the_root() {
+        assert_eq!(lexical(Path::new("/a/../../b/./c")), PathBuf::from("/b/c"));
+        assert_eq!(lexical(Path::new("/../x")), PathBuf::from("/x"));
+        assert_eq!(lexical(Path::new("/a/b/..")), PathBuf::from("/a"));
+    }
+
+    #[test]
+    fn a_rooted_host_refuses_what_its_root_does_not_hold() {
+        let root = tempfile::tempdir().unwrap();
+        let host = DirectHost::rooted(root.path());
+        for write in [false, true] {
+            assert_eq!(
+                host.resolve(Path::new("maps/out.png"), write).unwrap(),
+                root.path().join("maps/out.png")
+            );
+            assert_eq!(
+                host.resolve(&root.path().join("a/../b.txt"), write)
+                    .unwrap(),
+                root.path().join("b.txt")
+            );
+            for outside in ["../x", "a/../../x", "/"] {
+                let error = host.resolve(Path::new(outside), write).unwrap_err();
+                assert_eq!(error.code, ErrorCode::ValidationError, "{outside}");
+            }
+            let sibling = root.path().parent().unwrap().join("elsewhere.txt");
+            assert!(host.resolve(&sibling, write).is_err());
+        }
+        // Without a root a path only becomes absolute.
+        let free = DirectHost::default();
+        assert!(
+            free.resolve(Path::new("x/../y"), true)
+                .unwrap()
+                .ends_with("y")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_followed_before_a_path_is_judged() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let host = DirectHost::rooted(root.path());
+        symlink(outside.path(), root.path().join("escape")).unwrap();
+        symlink(outside.path().join("missing"), root.path().join("dangling")).unwrap();
+        std::fs::create_dir(root.path().join("real")).unwrap();
+        symlink(root.path().join("real"), root.path().join("alias")).unwrap();
+        for write in [false, true] {
+            for path in [
+                "escape",
+                "escape/file.png",
+                "escape/new/file.png",
+                "dangling",
+            ] {
+                assert!(host.resolve(Path::new(path), write).is_err(), "{path}");
+            }
+            // A link that stays inside the root resolves to the file it leads to.
+            let inside = host.resolve(Path::new("alias/file.png"), write).unwrap();
+            assert_eq!(
+                inside,
+                std::fs::canonicalize(root.path())
+                    .unwrap()
+                    .join("real/file.png")
+            );
+        }
+        // A root named through a link holds the paths its real folder holds.
+        let named = outside.path().join("root");
+        symlink(root.path(), &named).unwrap();
+        let through = DirectHost::rooted(&named);
+        let real = std::fs::canonicalize(root.path())
+            .unwrap()
+            .join("doc.blend");
+        assert_eq!(
+            through.resolve(&real, true).unwrap(),
+            named.join("doc.blend")
+        );
+        assert_eq!(
+            through.resolve(Path::new("doc.blend"), true).unwrap(),
+            named.join("doc.blend")
+        );
+    }
+
+    fn lift(distance: f32) -> gpu_hook::StackFn {
+        gpu_hook::fixed(vec![ba_eval_gpu::Modifier::Displace {
+            axis: Some([0., 0., 1.]),
+            distance,
+        }])
+    }
+
+    fn installs_then_fails(ctx: &mut NativeContext<'_>, _: &Value) -> Result<Value, CommandError> {
+        ctx.hooks
+            .install(ctx.engine, "Cube", lift(0.5), gpu_hook::DEFAULT_BUDGET)?;
+        Err(state("refused", "nothing"))
+    }
+
+    fn installs(ctx: &mut NativeContext<'_>, _: &Value) -> Result<Value, CommandError> {
+        ctx.hooks
+            .install(ctx.engine, "Cube", lift(0.5), gpu_hook::DEFAULT_BUDGET)?;
+        Ok(Value::Null)
+    }
+
+    #[test]
+    fn a_failed_command_keeps_neither_its_edits_nor_its_stacks() {
+        if !testing::gpu() {
+            return;
+        }
+        let mut session = testing::Session::new(testing::factory());
+        let rest = session
+            .engine
+            .evaluated_mesh_named("Cube")
+            .unwrap()
+            .positions;
+        let bytes = session.engine.exact_save().to_vec();
+        let run = |handler: NativeHandler, session: &mut testing::Session| {
+            let mut ctx = NativeContext {
+                engine: &mut session.engine,
+                host: &mut session.host,
+                hooks: &mut session.hooks,
+            };
+            run(&mut ctx, handler, &Value::Null)
+        };
+        assert!(run(installs_then_fails, &mut session).is_err());
+        assert!(!session.hooks.is_installed("Cube"));
+        assert_eq!(session.engine.exact_save(), bytes);
+        assert_eq!(
+            session
+                .engine
+                .evaluated_mesh_named("Cube")
+                .unwrap()
+                .positions,
+            rest
+        );
+        run(installs, &mut session).unwrap();
+        assert!(session.hooks.is_installed("Cube"));
+        assert_ne!(
+            session
+                .engine
+                .evaluated_mesh_named("Cube")
+                .unwrap()
+                .positions,
+            rest
+        );
+    }
+}
