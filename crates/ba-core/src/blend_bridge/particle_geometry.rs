@@ -1398,6 +1398,17 @@ pub(super) fn instances(
             if totchild > 0 {
                 continue;
             }
+            // Hair paths from the saved ParticleData only describe the
+            // emitter mesh before any earlier deform or subdivision stage.
+            if kind == PART_HAIR
+                && owner
+                    .modifiers
+                    .iter()
+                    .take_while(|m| m.old != modifier.old)
+                    .any(|m| m.show_render && !matches!(m.kind.as_str(), "COLLISION" | "PARTICLE_SYSTEM"))
+            {
+                continue;
+            }
             let whole = draw & PART_DRAW_WHOLE_GR != 0;
             let use_count = draw & PART_DRAW_COUNT_GR != 0 && !whole;
             let collection_offset = instance_collection(part).map(|v| {
