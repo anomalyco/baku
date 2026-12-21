@@ -174,7 +174,23 @@ pub fn capture(engine: &NativeEngine) -> Result<Snapshot, String> {
     capture_after(engine, None, 0)
 }
 
-fn collection_memberships(file: &ba_blend::Blend<'_>, root_old: u64) -> BTreeMap<String, Vec<String>> {
+pub(super) fn evaluated_cameras(
+    graph: &ba_scene_graph::Snapshot,
+) -> BTreeMap<String, ba_scene_graph::Camera> {
+    let mut out = BTreeMap::new();
+    for id in ba_core::scene::ids(graph, graph.root_record().cameras) {
+        if let Some(cam) = graph.camera(id)
+            && let Some(entity) = graph.entity(cam.entity)
+            && let Some(raw) = graph.bytes(entity.name)
+            && let Some(name) = decode_entity_name(raw)
+        {
+            out.insert(name, cam);
+        }
+    }
+    out
+}
+
+pub(super) fn collection_memberships(file: &ba_blend::Blend<'_>, root_old: u64) -> BTreeMap<String, Vec<String>> {
     let mut by_object = BTreeMap::<String, Vec<String>>::new();
     let mut seen = BTreeSet::new();
     let mut stack = Vec::new();
@@ -310,6 +326,7 @@ fn capture_after(
             .unwrap_or(Mat4::IDENTITY)
     };
 
+    let eval_cameras = evaluated_cameras(&graph);
     let mut active_camera = Value::Null;
     let mut cameras = Vec::new();
     for &(addr, ref kind, ref name) in &entries {
@@ -321,12 +338,16 @@ fn capture_after(
             continue;
         };
         let world = world_for(addr, name);
-        let lens = f64::from(data.float("lens")).max(1.0);
-        let sensor_w = f64::from(data.float("sensor_x")).max(1.0);
-        let ortho_scale = f64::from(data.float("ortho_scale")).max(1e-6);
-        let is_ortho = data.int("type") == 1;
-        let clip_start = f64::from(data.float("clipsta")).max(1e-6);
-        let clip_end = f64::from(data.float("clipend")).max(clip_start + 1.0);
+        let eval = eval_cameras.get(name.as_str());
+        let lens = f64::from(eval.map_or_else(|| data.float("lens"), |c| c.lens_mm)).max(1.0);
+        let sensor_w =
+            f64::from(eval.map_or_else(|| data.float("sensor_x"), |c| c.sensor_x_mm)).max(1.0);
+        let ortho_scale =
+            f64::from(eval.map_or_else(|| data.float("ortho_scale"), |c| c.ortho_scale)).max(1e-6);
+        let is_ortho = eval.map_or_else(|| data.int("type") == 1, |c| c.projection == 2);
+        let clip_start = f64::from(eval.map_or_else(|| data.float("clipsta"), |c| c.near)).max(1e-6);
+        let clip_end = f64::from(eval.map_or_else(|| data.float("clipend"), |c| c.far))
+            .max(clip_start + 1.0);
         let is_active = active_camera_name.as_deref() == Some(name.as_str());
         if is_active {
             active_camera = json!({

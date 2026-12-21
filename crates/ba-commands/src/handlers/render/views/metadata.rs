@@ -89,21 +89,41 @@ fn evaluated(
         }) => *target + *origin,
         _ => location - world.z_axis.truncate(),
     };
+    let cam_name = eng
+        .value(camera)
+        .map_err(|e| e.to_string())?
+        .id_name()
+        .to_owned();
+    let eval_cameras = crate::handlers::watch::evaluated_cameras(&eng.snapshot());
+    let eval = eval_cameras.get(&cam_name);
     let num = |k: &str, d: f64| {
         eng.get_json(data, k)
             .ok()
             .and_then(|v| v.as_f64())
             .unwrap_or(d)
     };
-    let kind = eng
-        .get_json(data, "type")
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
+    let kind = eval
+        .map(|c| if c.projection == 2 { "ORTHO" } else { "PERSP" }.to_owned())
+        .or_else(|| {
+            eng.get_json(data, "type")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
         .unwrap_or_else(|| "PERSP".into());
-    let sensor_fit = eng
-        .get_json(data, "sensor_fit")
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
+    let sensor_fit = eval
+        .map(|c| {
+            match c.fit {
+                1 => "HORIZONTAL",
+                2 => "VERTICAL",
+                _ => "AUTO",
+            }
+            .to_owned()
+        })
+        .or_else(|| {
+            eng.get_json(data, "sensor_fit")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
         .unwrap_or_else(|| "AUTO".into());
     let (horizontal, vertical) = fields_of_view(projection, kind == "ORTHO");
     let mut result = json!({
@@ -111,14 +131,14 @@ fn evaluated(
         "target": target.to_array(),
         "up": world.y_axis.truncate().to_array(),
         "projection": kind,
-        "lens_mm": num("lens", 50.0),
-        "sensor_width_mm": num("sensor_width", 36.0),
-        "sensor_height_mm": num("sensor_height", 24.0),
+        "lens_mm": eval.map_or_else(|| num("lens", 50.0), |c| f64::from(c.lens_mm)),
+        "sensor_width_mm": eval.map_or_else(|| num("sensor_width", 36.0), |c| f64::from(c.sensor_x_mm)),
+        "sensor_height_mm": eval.map_or_else(|| num("sensor_height", 24.0), |c| f64::from(c.sensor_y_mm)),
         "sensor_fit": sensor_fit,
-        "shift_x": num("shift_x", 0.0),
-        "shift_y": num("shift_y", 0.0),
-        "clip_start": num("clip_start", 0.1),
-        "clip_end": num("clip_end", 1000.0),
+        "shift_x": eval.map_or_else(|| num("shift_x", 0.0), |c| f64::from(c.shift_x)),
+        "shift_y": eval.map_or_else(|| num("shift_y", 0.0), |c| f64::from(c.shift_y)),
+        "clip_start": eval.map_or_else(|| num("clip_start", 0.1), |c| f64::from(c.near)),
+        "clip_end": eval.map_or_else(|| num("clip_end", 1000.0), |c| f64::from(c.far)),
         "matrix_world": world.to_cols_array(),
         "view_matrix": world.inverse().to_cols_array(),
         "projection_matrix": projection.to_cols_array(),
@@ -126,7 +146,8 @@ fn evaluated(
         "fov_h_deg": horizontal,
     });
     if kind == "ORTHO" {
-        result["ortho_scale"] = json!(num("ortho_scale", 6.0));
+        result["ortho_scale"] =
+            json!(eval.map_or_else(|| num("ortho_scale", 6.0), |c| f64::from(c.ortho_scale)));
     }
     Ok(result)
 }

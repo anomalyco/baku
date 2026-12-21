@@ -34,9 +34,13 @@ fn check_cancel() -> Result<()> {
     }
 }
 
-fn sample_poses(engine: &NativeEngine) -> BTreeMap<String, (Pose, Option<[f32; 2]>)> {
+fn sample_poses(
+    engine: &NativeEngine,
+    members: &std::collections::BTreeSet<String>,
+) -> BTreeMap<String, (Pose, Option<[f32; 2]>)> {
     let graph = engine.snapshot();
     let file = engine.document();
+    let eval_cameras = watch::evaluated_cameras(&graph);
     let mut transforms = BTreeMap::new();
     for entity in ba_core::scene::entities(&graph) {
         if let Some(raw) = graph.bytes(entity.name)
@@ -48,6 +52,9 @@ fn sample_poses(engine: &NativeEngine) -> BTreeMap<String, (Pose, Option<[f32; 2
     let mut out = BTreeMap::new();
     for ob in file.ids("OB") {
         let name = ob.id_name().to_owned();
+        if !members.contains(&name) {
+            continue;
+        }
         let kind = ObjectType::from_raw(ob.int("type") as i16);
         let vis_flag = if ob.field("visibility_flag").is_some() {
             ob.int("visibility_flag")
@@ -67,7 +74,11 @@ fn sample_poses(engine: &NativeEngine) -> BTreeMap<String, (Pose, Option<[f32; 2
         };
         let visible = !hidden && (!mesh || !matches!(ob.int("dt"), 1 | 2)) && entity_vis;
         let optics = if matches!(kind, ObjectType::Camera) {
-            ob.follow("data").map(|d| [d.float("lens"), d.float("ortho_scale")])
+            if let Some(cam) = eval_cameras.get(&name) {
+                Some([cam.lens_mm, cam.ortho_scale])
+            } else {
+                ob.follow("data").map(|d| [d.float("lens"), d.float("ortho_scale")])
+            }
         } else {
             None
         };
@@ -89,7 +100,7 @@ pub fn capture(engine: &mut NativeEngine, range: Range, revision: u64) -> Result
 
 fn capture_inner(engine: &mut NativeEngine, range: Range, revision: u64) -> Result<(Value, Vec<u8>)> {
     let scene_handle = engine.active_scene().map_err(|e| e.to_string())?;
-    let (start, end, include_skin, fps, initial_tracks, has_skinned) = {
+    let (start, end, include_skin, fps, members, initial_tracks, has_skinned) = {
         let scene = engine.value(scene_handle).map_err(|e| e.to_string())?;
         let (start, end, skin) = range
             .resolve(scene.int("r.sfra") as i32, scene.int("r.efra") as i32)
@@ -99,12 +110,19 @@ fn capture_inner(engine: &mut NativeEngine, range: Range, revision: u64) -> Resu
             let b = f64::from(scene.float("r.frs_sec_base"));
             if b.is_finite() && b > 0.0 { b } else { 1.0 }
         };
-        let initial = sample_poses(engine);
         let file = engine.document();
+        let members: std::collections::BTreeSet<String> =
+            watch::collection_memberships(file, scene.ptr("master_collection"))
+                .into_keys()
+                .collect();
+        let initial = sample_poses(engine, &members);
         let mut tracks = Vec::new();
         let mut has_skinned = false;
         for ob in file.ids("OB") {
             let name = ob.id_name().to_owned();
+            if !members.contains(&name) {
+                continue;
+            }
             let kind = ObjectType::from_raw(ob.int("type") as i16);
             let camera = matches!(kind, ObjectType::Camera);
             let rig = matches!(kind, ObjectType::Armature);
@@ -129,7 +147,7 @@ fn capture_inner(engine: &mut NativeEngine, range: Range, revision: u64) -> Resu
                 lenses: Vec::new(),
             });
         }
-        (start, end, skin, fps_num / fps_base, tracks, has_skinned)
+        (start, end, skin, fps_num / fps_base, members, tracks, has_skinned)
     };
     if include_skin && has_skinned {
         return Err(
@@ -151,7 +169,7 @@ fn capture_inner(engine: &mut NativeEngine, range: Range, revision: u64) -> Resu
     for (f, frame) in (start..=end).enumerate() {
         check_cancel()?;
         engine.scene_set_frame(frame).map_err(|e| e.to_string())?;
-        let sampled = sample_poses(engine);
+        let sampled = sample_poses(engine, &members);
         for t in &mut tracks {
             let (sample, optics) = sampled.get(&t.name).copied().unwrap_or((t.initial, None));
             if t.samples.is_none() && sample != t.initial {
@@ -243,5 +261,68 @@ mod tests {
         assert_eq!(eng.frame(), 7);
         assert_eq!(header["frame_count"], 4);
         assert_eq!(header["binary_bytes"], bytes.len());
+    }
+
+    #[test]
+    fn capture_ignores_orphan_objects_and_reads_evaluated_camera_optics() {
+        let mut eng = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+        // Add a second object with an active ARMATURE modifier and unlink it so it is an orphan.
+        let orphan_mesh = eng
+            .create(ba_core::dom::Kind::Mesh, "OrphanMesh")
+            .unwrap();
+        let orphan = eng
+            .create_object("Orphan", Some(orphan_mesh))
+            .unwrap();
+        eng.create_modifier(orphan, "ARMATURE", "Arm").unwrap();
+        let scene = eng.active_scene().unwrap();
+        let master = eng.ptr(scene, "master_collection").unwrap().unwrap();
+        eng.unlink_object(master, orphan).unwrap();
+
+        // Keyframe the active camera lens from 24mm at frame 1 to 85mm at frame 3.
+        let cam_obj = eng.find(ba_core::dom::Kind::Object, "Camera").unwrap();
+        let cam_data = eng.ptr(cam_obj, "data").unwrap().unwrap();
+        eng.set_f64(cam_data, "lens", 24.0).unwrap();
+        eng.keyframe_insert(cam_data, "lens", -1, Some(1.0))
+            .unwrap();
+        eng.set_f64(cam_data, "lens", 85.0).unwrap();
+        eng.keyframe_insert(cam_data, "lens", -1, Some(3.0))
+            .unwrap();
+
+        let range = Range {
+            frame_start: Some(1),
+            frame_end: Some(3),
+            include_skin: Some(true),
+        };
+        let (header, bytes) = capture(&mut eng, range, 1).unwrap();
+        // Orphan with ARMATURE did not trip include_skin or appear in animated_objects.
+        let names: Vec<&str> = header["animated_objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"Orphan"), "{names:?}");
+        let off = header["offsets"]["camera_lenses"].as_u64().unwrap() as usize;
+        let lens_at = |f: usize| f32::from_le_bytes(bytes[off + f * 8..off + f * 8 + 4].try_into().unwrap());
+        assert!((lens_at(0) - 24.0).abs() < 1e-2, "f1 lens={}", lens_at(0));
+        assert!((lens_at(2) - 85.0).abs() < 1e-2, "f3 lens={}", lens_at(2));
+
+        // watch::capture and render::views::capture report the evaluated lens at frame 3.
+        eng.scene_set_frame(3).unwrap();
+        let snap = watch::capture(&eng).unwrap();
+        let watch_lens = snap.scene["camera"]["lens_mm"].as_f64().unwrap();
+        assert!((watch_lens - 85.0).abs() < 1e-2, "watch lens={watch_lens}");
+        let meta = crate::handlers::render::views::capture_camera(&mut eng, 3, "Camera", [64, 48])
+            .unwrap();
+        let meta_lens = meta["lens_mm"].as_f64().unwrap();
+        assert!((meta_lens - 85.0).abs() < 1e-2, "meta lens={meta_lens}");
     }
 }
