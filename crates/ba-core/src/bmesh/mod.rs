@@ -83,9 +83,28 @@ fn vector(op: &Value, name: &str, default: Vec3) -> Result<Vec3> {
     }
     Ok(Vec3::from_array(serde_json::from_value(v.clone())?))
 }
+// The command validator also accepts integral JS numbers (e.g. 2.0).
+fn integer(value: &Value) -> Result<i64> {
+    if let Some(n) = value.as_i64() {
+        return Ok(n);
+    }
+    let n = value.as_f64().context("expected integer")?;
+    ensure!(
+        n.fract() == 0. && ((i64::MIN as f64)..-(i64::MIN as f64)).contains(&n),
+        "invalid integer"
+    );
+    Ok(n as i64)
+}
+fn seed(op: &Value) -> Result<u32> {
+    Ok(op.get("seed").map(integer).transpose()?.unwrap_or_default() as u32)
+}
 fn count(op: &Value, name: &str, default: usize, max: usize) -> Result<usize> {
-    let n = op[name].as_u64().unwrap_or(default as u64);
-    ensure!((1..=max as u64).contains(&n), "invalid {name}");
+    let n = op
+        .get(name)
+        .map(integer)
+        .transpose()?
+        .unwrap_or(default as i64);
+    ensure!((1..=max as i64).contains(&n), "invalid {name}");
     Ok(n as usize)
 }
 fn flag(op: &Value, name: &str, default: bool) -> bool {
@@ -205,9 +224,9 @@ impl Mesh {
         let mut ids = BTreeSet::new();
         if let Some(items) = list {
             for id in items {
-                let i = id.as_u64().context("invalid selection index")?;
-                ensure!(i < n as u64, "index {i} outside 0..{n}");
-                ids.insert(i as usize);
+                let i = usize::try_from(integer(id)?).context("negative selection index")?;
+                ensure!(i < n, "index {i} outside 0..{n}");
+                ids.insert(i);
             }
         } else {
             ids.extend(0..n);

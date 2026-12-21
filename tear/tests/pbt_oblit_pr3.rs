@@ -5,6 +5,32 @@
 #[cfg(not(feature = "standalone-mbt"))]
 #[test]
 fn live_schema_and_native_properties() {
+    let mut command = std::process::Command::new(env!("CARGO"));
+    // The snapshot includes platform-specific defaults (Metal, audio
+    // devices). Only use a matching platform as the live reference.
+    #[cfg(target_os = "macos")]
+    let reference = live_reference();
+    #[cfg(target_os = "macos")]
+    command.env("BA_OB3_LIVE", reference.path());
+    assert!(
+        command
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+            .args([
+                "test",
+                "--locked",
+                "--release",
+                "-p",
+                "ba-core",
+                "--test",
+                "pbt_oblit_pr3"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+#[cfg(all(not(feature = "standalone-mbt"), target_os = "macos"))]
+fn live_reference() -> tempfile::NamedTempFile {
     use ba_commands::{HandlerRegistry, SessionState};
     use ba_protocol::BaConfig;
     use ba_spec::SpecRegistry;
@@ -56,23 +82,7 @@ fn live_schema_and_native_properties() {
     }
     let file = tempfile::NamedTempFile::new().unwrap();
     serde_json::to_writer(&file, &json!({"describes":describes})).unwrap();
-    assert!(
-        std::process::Command::new(env!("CARGO"))
-            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
-            .env("BA_OB3_LIVE", file.path())
-            .args([
-                "test",
-                "--locked",
-                "--release",
-                "-p",
-                "ba-core",
-                "--test",
-                "pbt_oblit_pr3"
-            ])
-            .status()
-            .unwrap()
-            .success()
-    );
+    file
 }
 
 #[cfg(feature = "standalone-mbt")]
@@ -322,5 +332,97 @@ mod native {
                 assert_ne!(frame.rgba, plain.rgba);
             }
         }
+    }
+
+    #[test]
+    fn shared_bevel_arcs_and_acute_miters() {
+        let cube = prism(4, Vec3::ONE);
+        for segments in [2, 3, 5] {
+            for profile in [0., 5. / 18., 0.5, 1.] {
+                for selection in [
+                    json!({"edges":[0]}),
+                    json!({"edges":[0,1]}),
+                    json!({"faces":[0]}),
+                ] {
+                    let out=cube.apply(&[json!({"op":"bevel","segments":segments,"profile":profile,"selection":selection})]).unwrap();
+                    closed(&out);
+                    let mut points = BTreeSet::new();
+                    for p in &out.positions {
+                        assert!(points.insert(p.to_array().map(f32::to_bits)));
+                    }
+                    if selection == json!({"edges":[0]}) && segments == 2 {
+                        assert_eq!(
+                            (out.positions.len(), out.edges.len(), out.faces.len()),
+                            (12, 18, 8)
+                        );
+                    }
+                }
+            }
+        }
+        let triangle = prism(3, Vec3::ONE);
+        for width in [0.5, 0.6, 1.5] {
+            let out = triangle
+                .apply(&[json!({"op":"bevel","offset":width,"clamp_overlap":true})])
+                .unwrap();
+            closed(&out);
+            for (a, b) in triangle.faces[0].corners.iter().zip(&out.faces[0].corners) {
+                let before = triangle.positions[a.vertex].truncate();
+                let after = out.positions[b.vertex].truncate();
+                assert!(before.dot(after) > 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn integral_numbers_defaults_and_weld_cleanup() {
+        let cube = prism(4, Vec3::ONE);
+        for op in ["subdivide", "bevel", "noise_displace"] {
+            let (key, n) = match op {
+                "subdivide" => ("cuts", 3),
+                "bevel" => ("segments", 4),
+                _ => ("seed", -93),
+            };
+            let expected = cube
+                .apply(&[json!({"op":op,key:n,"selection":{"faces":[0]}})])
+                .unwrap();
+            assert_eq!(
+                expected,
+                cube.apply(&[json!({"op":op,key:n as f64,"selection":{"faces":[0.0]}})])
+                    .unwrap()
+            );
+        }
+        assert!(cube.apply(&[json!({"op":"subdivide","cuts":1.5})]).is_err());
+        assert_eq!(
+            cube.apply(&[json!({"op":"gaussian_deform","delta":1})])
+                .unwrap(),
+            cube.apply(&[json!({"op":"gaussian_deform","delta":1,"radius":0.5})])
+                .unwrap()
+        );
+        let scaled = cube
+            .apply(&[json!({"op":"extrude","selection":{"faces":[1]},"scale":0.5})])
+            .unwrap();
+        assert!(scaled.positions.iter().all(|v| v.z.abs() <= 1.));
+        let strip = cube
+            .apply(&[json!({"op":"extrude","selection":{"edges":[0]},"offset":[0,0,1]})])
+            .unwrap();
+        assert_eq!(strip.faces.len(), cube.faces.len() + 1);
+        let mut mesh = Mesh {
+            positions: vec![
+                Vec3::ZERO,
+                Vec3::X * 0.01,
+                Vec3::Y,
+                Vec3::Z,
+                Vec3::ONE,
+                Vec3::NEG_Y,
+            ],
+            faces: vec![Face::new([0, 1, 2])],
+            edges: vec![[3, 4]],
+        };
+        mesh = mesh
+            .apply(&[json!({"op":"merge_by_distance","distance":0.1})])
+            .unwrap();
+        assert!(mesh.faces.is_empty());
+        assert_eq!(mesh.edges, [[0, 1]]);
+        assert_eq!(mesh.positions, [Vec3::Z, Vec3::ONE, Vec3::NEG_Y]);
     }
 }

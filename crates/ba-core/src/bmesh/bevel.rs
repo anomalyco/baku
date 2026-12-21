@@ -1,6 +1,7 @@
 use super::*;
 
 struct Profile {
+    arcs: BTreeMap<(Edge, usize), Vec<usize>>,
     width: f32,
     segments: usize,
     curve: f32,
@@ -8,25 +9,46 @@ struct Profile {
 }
 impl Profile {
     fn cut(&self, from: Vec3, to: Vec3) -> f32 {
-        (self.width / from.distance(to)).min(if self.clamp { 0.49 } else { f32::MAX })
+        let distance = from.distance(to);
+        if distance == 0. {
+            return 0.;
+        }
+        (self.width / distance).min(if self.clamp { 0.49 } else { f32::MAX })
     }
     fn arc(
-        &self,
+        &mut self,
         mesh: &mut Mesh,
         a: Corner,
         b: Corner,
         v: usize,
         owner: &mut Vec<usize>,
     ) -> Vec<Corner> {
+        // A rail ending at another bevel or an unselected end face shares
+        // positions in either direction. Interpolate UVs independently.
+        let endpoints = key(a.vertex, b.vertex);
+        let segments = self.segments;
+        let curve = self.curve;
+        let arc = self.arcs.entry((endpoints, v)).or_insert_with(|| {
+            let [start, end] = endpoints.map(|i| mesh.positions[i]);
+            (1..segments)
+                .map(|j| {
+                    let t = j as f32 / segments as f32;
+                    let factor = 4. * t * (1. - t) * (curve * 1.8 - 0.5);
+                    owner.push(v);
+                    mesh.add(start.lerp(end, t).lerp(mesh.positions[v], factor))
+                })
+                .collect()
+        });
         let mut row = vec![a];
-        for j in 1..self.segments {
-            let t = j as f32 / self.segments as f32;
-            let linear = mesh.positions[a.vertex].lerp(mesh.positions[b.vertex], t);
-            let factor = 4. * t * (1. - t) * (self.curve * 1.8 - 0.5);
-            let vertex = mesh.add(linear.lerp(mesh.positions[v], factor));
-            owner.push(v);
+        for j in 1..segments {
+            let t = j as f32 / segments as f32;
+            let at = if a.vertex < b.vertex {
+                j - 1
+            } else {
+                segments - j - 1
+            };
             row.push(Corner {
-                vertex,
+                vertex: arc[at],
                 uv: a.uv.lerp(b.uv, t),
             });
         }
@@ -36,12 +58,17 @@ impl Profile {
 }
 impl Mesh {
     pub(super) fn bevel(&mut self, op: &Value, sel: &Selection) -> Result<()> {
-        let profile = Profile {
+        let mut profile = Profile {
+            arcs: BTreeMap::new(),
             width: number(op, "offset", 0.05),
             segments: count(op, "segments", 2, 32)?,
             clamp: flag(op, "clamp_overlap", true),
             curve: number(op, "profile", 0.5),
         };
+        ensure!(
+            profile.width.is_finite() && profile.width >= 0.,
+            "invalid bevel offset"
+        );
         if profile.width == 0. {
             return Ok(());
         }
@@ -60,6 +87,10 @@ impl Mesh {
             }
             // Like BMesh, only manifold edges have two rails to bevel.
             selected.retain(|k| incidence.get(k) == Some(&2));
+        }
+        let mut degree = vec![0usize; self.positions.len()];
+        for &v in selected.iter().flatten() {
+            degree[v] += 1;
         }
         let mut cuts = BTreeMap::new();
         for f in &self.faces {
@@ -84,6 +115,12 @@ impl Mesh {
         let mut rails = BTreeMap::new();
         let mut generated = vec![];
         for face in std::mem::take(&mut self.faces) {
+            let center = face
+                .corners
+                .iter()
+                .map(|c| self.positions[c.vertex])
+                .sum::<Vec3>()
+                / face.corners.len() as f32;
             let mut ring = vec![];
             let normal = face.area(&self.positions).normalize_or_zero();
             for [a, b, c] in triples(&face) {
@@ -99,20 +136,29 @@ impl Mesh {
                 };
                 let left = cut(a);
                 let right = cut(c);
-                if vertex && sel.ids.contains(&v) {
-                    ring.extend(profile.arc(self, left.unwrap(), right.unwrap(), v, &mut owner));
+                if let (Some(l), Some(r)) = (left, right)
+                    && ((vertex && sel.ids.contains(&v)) || (!prev && !next && degree[v] == 1))
+                {
+                    ring.extend(profile.arc(self, l, r, v, &mut owner));
                 } else if prev && next {
                     let l = self.positions[a.vertex] - p;
                     let r = self.positions[c.vertex] - p;
                     let bisector =
                         (normal.cross(r.normalize_or_zero() - l.normalize_or_zero())) * 0.5;
-                    let offset = if profile.clamp {
-                        profile.width.min(0.49 * l.length().min(r.length()))
-                    } else {
-                        profile.width
-                    };
-                    let vertex =
-                        self.add(p + bisector * offset / bisector.length_squared().max(1e-8));
+                    // Limit travel along both incident edges *after* miter
+                    // amplification; the nominal width alone misses acute corners.
+                    let step = bisector / bisector.length_squared().max(1e-8);
+                    let mut offset = profile.width;
+                    if profile.clamp {
+                        for (axis, fraction) in [(l, 0.49), (r, 0.49), (center - p, 0.9)] {
+                            let projected = step.dot(axis);
+                            if projected > 0. {
+                                offset = offset.min(fraction * axis.length_squared() / projected);
+                            }
+                        }
+                        offset = offset.min(0.49 * l.length().min(r.length()));
+                    }
+                    let vertex = self.add(p + step * offset);
                     owner.push(v);
                     ring.push(Corner { vertex, ..b });
                 } else {

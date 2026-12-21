@@ -42,7 +42,7 @@ impl Mesh {
         ensure!(radius.is_finite() && radius > 0., "invalid weld distance");
         let mut cells = BTreeMap::<[i64; 3], Vec<usize>>::new();
         let mut map = (0..self.positions.len()).collect::<Vec<_>>();
-        let mut keep = vec![true; map.len()];
+        let mut keep = self.loose();
         for &i in ids {
             let p = self.positions[i].as_dvec3();
             let cell = (p / radius as f64).floor().as_i64vec3().to_array();
@@ -69,9 +69,16 @@ impl Mesh {
                 cells.entry(cell).or_default().push(i);
             } else {
                 map[i] = target;
+                keep[target] |= keep[i];
                 keep[i] = false;
             }
         }
+        // Polygon edges of collapsed faces must not become loose wires.
+        let old = self
+            .face_edges()
+            .into_iter()
+            .map(|[a, b]| key(map[a], map[b]))
+            .collect();
         self.remap(&map);
         self.edges.retain(|[a, b]| a != b);
         let mut seen = BTreeSet::new();
@@ -80,7 +87,7 @@ impl Mesh {
             f.corners.retain(|c| verts.insert(c.vertex));
             verts.len() >= 3 && seen.insert(verts)
         });
-        self.rebuild(&BTreeSet::new());
+        self.rebuild(&old);
         self.remove_unused(keep);
         Ok(())
     }

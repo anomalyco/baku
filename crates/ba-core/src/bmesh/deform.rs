@@ -64,7 +64,7 @@ impl Mesh {
                 }
             }
             "gaussian_deform" => {
-                let radius = number(op, "radius", 0.);
+                let radius = number(op, "radius", 0.5);
                 ensure!(radius.is_finite() && radius > 0., "invalid radius");
                 let normals = self.normals();
                 let offset = vector(op, "offset", Vec3::ZERO)?;
@@ -81,7 +81,7 @@ impl Mesh {
             }
             "noise_displace" => {
                 let normals = self.normals();
-                let seed = op["seed"].as_i64().unwrap_or_default() as u32;
+                let seed = seed(op)?;
                 let freq = number(op, "scale", 1.);
                 let dir = vector(op, "direction", Vec3::Z)?.normalize_or_zero();
                 let octaves = count(op, "octaves", 4, 12)?;

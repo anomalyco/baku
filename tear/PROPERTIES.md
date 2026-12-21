@@ -1284,7 +1284,7 @@ Run `cargo test --locked --release -p ba-core --lib pbt_parity_track8a`. Each pr
 ### Native schema, polygon editing and workbench previews
 
 Run `cargo test --locked --release -p ba-core --test pbt_oblit_pr3`. The
-Tear entry point also dispatches typed describes against a fresh 5.3 session
+macOS Tear entry point also dispatches typed describes against a fresh 5.3 session
 and passes them to the same standalone runner. No live engine is needed for
 the captured differential or any geometry or pixel property.
 

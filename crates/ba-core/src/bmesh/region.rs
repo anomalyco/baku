@@ -25,7 +25,7 @@ fn miter(v: Vec3, even: bool) -> Vec3 {
 impl Mesh {
     pub(super) fn region(&mut self, op: &Value, sel: &Selection) -> Result<()> {
         let extrude = op["op"] == "extrude";
-        let delta = vector(op, "offset", Vec3::Z)?;
+        let delta = vector(op, "offset", Vec3::ZERO)?;
         let scale = number(op, "scale", 1.);
         if sel.domain != Domain::Face {
             let verts = if sel.domain == Domain::Vert {
@@ -51,11 +51,9 @@ impl Mesh {
                     .collect();
                 for &i in &sel.ids {
                     let [mut a, mut b] = self.edges[i];
-                    ensure!(
-                        !(directed.contains(&[a, b]) && directed.contains(&[b, a])),
-                        "cannot attach strip to interior edge"
-                    );
-                    if directed.contains(&[a, b]) {
+                    // Boundary strips oppose their neighbor. Explicitly
+                    // extruding an interior edge creates a fin, as in BMesh.
+                    if directed.contains(&[a, b]) && !directed.contains(&[b, a]) {
                         std::mem::swap(&mut a, &mut b);
                     }
                     self.faces.push(Face::new([a, b, copies[&b], copies[&a]]));
@@ -109,7 +107,7 @@ impl Mesh {
         all: &BTreeMap<Edge, usize>,
     ) -> Result<()> {
         let extrude = op["op"] == "extrude";
-        let delta = vector(op, "offset", Vec3::Z)?;
+        let delta = vector(op, "offset", Vec3::ZERO)?;
         let mut uses = BTreeMap::<Edge, usize>::new();
         let mut normals = BTreeMap::<usize, Vec3>::new();
         for &i in ids {

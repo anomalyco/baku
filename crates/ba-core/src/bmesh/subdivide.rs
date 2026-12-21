@@ -82,7 +82,7 @@ impl Mesh {
         let strength = number(op, "fractal", 0.);
         if strength != 0. {
             let normals = self.normals();
-            let seed = op["seed"].as_i64().unwrap_or_default() as u32;
+            let seed = seed(op)?;
             for (p, &normal) in self.positions.iter_mut().zip(&normals).skip(start) {
                 *p += normal * (strength * deform::noise(*p, seed));
             }
