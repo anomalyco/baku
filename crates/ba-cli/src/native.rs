@@ -578,20 +578,32 @@ fn route(
             return Ok(error.exit);
         }
     };
-    let mut owner = store::owner(&dir)?;
     let owned = reserved(g)?;
-    if let store::Owner::Daemon(daemon) = &owner {
-        // The record decides. Whatever an interrupted move left of the
-        // in-process document is obsolete and is never served again.
-        retire(&dir)?;
-        // A daemon stopped via the administrative CLI or MCP has no live,
-        // parked, pending or recoverable record. Its ownership belongs to the
-        // previous generation, never to a new session reusing the same name.
-        if !owned || generation(g).is_some_and(|id| Some(id) != daemon.generation) {
-            store::release(&dir)?;
-            owner = store::Owner::None;
+    let owner = match store::owner(&dir)? {
+        store::Owner::Daemon(mut daemon) => {
+            // The record decides. Whatever an interrupted move left of the
+            // in-process document is obsolete and is never served again.
+            retire(&dir)?;
+            if !owned {
+                // A daemon stopped via the administrative CLI or MCP has no
+                // live, parked, pending or recoverable record: its ownership
+                // ended, and with it the document it served.
+                store::release(&dir)?;
+                store::Owner::None
+            } else {
+                // A parked session resumes in a new daemon process, which
+                // still serves this store's document. Follow it.
+                if let Some(id) = generation(g)
+                    && Some(id) != daemon.generation
+                {
+                    daemon.generation = Some(id);
+                    store::assign(&dir, &daemon)?;
+                }
+                store::Owner::Daemon(daemon)
+            }
         }
-    }
+        owner => owner,
+    };
     let moved = matches!(owner, store::Owner::Daemon(_));
     let native = owner == store::Owner::Core;
     if owned && !native {

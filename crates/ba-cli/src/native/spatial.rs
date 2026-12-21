@@ -83,14 +83,32 @@ impl Surface {
         }
     }
 
-    /// Whether this surface, which crosses nothing of `other`, lies inside it: its box is
-    /// within the other's and one of its vertices is enclosed, by ray parity.
+    /// Whether this surface, which crosses nothing of `other`, lies inside it. Only a closed
+    /// surface has an inside, and a point on it is on neither side: the vertex farthest from
+    /// `other` decides, or the centre of a triangle when every vertex touches it.
     fn inside(&self, other: &Self) -> bool {
         let (Some((lo, hi)), Some((olo, ohi))) = (self.bounds, other.bounds) else {
             return false;
         };
-        (0..3).all(|k| lo[k] >= olo[k] && hi[k] <= ohi[k])
-            && self.positions.first().is_some_and(|p| other.bvh.contains(*p))
+        if !other.closed || !(0..3).all(|k| lo[k] >= olo[k] && hi[k] <= ohi[k]) {
+            return false;
+        }
+        // The coordinates were single precision: nearer than its rounding is touching.
+        let reach = olo.iter().chain(&ohi).fold(0f64, |m, x| m.max(x.abs()));
+        let touching = 4. * f64::from(f32::EPSILON) * reach;
+        let farthest = |points: &mut dyn Iterator<Item = V3>| {
+            points
+                .filter_map(|p| Some((other.bvh.closest_point(p)?.distance, p)))
+                .filter(|(distance, _)| *distance > touching)
+                .max_by(|x, y| x.0.total_cmp(&y.0))
+                .map(|(_, p)| p)
+        };
+        let mut centres = (0..self.bvh.len())
+            .filter_map(|i| self.bvh.triangle(u32::try_from(i).ok()?))
+            .map(|[a, b, c]| math::scale(math::add(math::add(a, b), c), 1. / 3.));
+        farthest(&mut self.positions.iter().copied())
+            .or_else(|| farthest(&mut centres))
+            .is_some_and(|p| other.bvh.contains(p))
     }
 
     /// How deep this surface reaches into the closed `solid`: the distance to the solid's
@@ -634,5 +652,92 @@ mod tests {
         assert_eq!((distance, hit), (0., true));
         assert_eq!(on_sheet, on_open);
         assert_eq!(classify(distance, hit, 0.5, 5.).unwrap(), "INTERSECTING");
+    }
+    /// The faces of [`cube`] without its top: an open tray.
+    fn tray(name: &str, centre: V3, half: f64) -> Surface {
+        let whole = cube(name, centre, half);
+        let triangles: Vec<[u32; 3]> = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4]]
+            .iter()
+            .flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]])
+            .collect();
+        Surface::new(name, true, false, whole.positions, &triangles)
+    }
+
+    /// A closed block with a closed cavity in its middle, as one surface.
+    fn hollow(name: &str, outer: f64, cavity: f64) -> Surface {
+        let (shell, hole) = (cube(name, [0.; 3], outer), cube(name, [0.; 3], cavity));
+        let mut positions = shell.positions;
+        positions.extend(hole.positions);
+        let triangles: Vec<[u32; 3]> = (0..2u32)
+            .flat_map(|part| {
+                [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]]
+                    .into_iter()
+                    .flat_map(move |[a, b, c, d]| {
+                        [[a, b, c], [a, c, d]].map(|t: [u32; 3]| t.map(|v| v + 8 * part))
+                    })
+            })
+            .collect();
+        Surface::new(name, true, true, positions, &triangles)
+    }
+
+    #[test]
+    fn a_part_in_an_open_tray_is_not_contained() {
+        let tray = tray("Tray", [0.; 3], 1.);
+        // Hovering between the walls, and resting on the tray's floor.
+        for z in [0., -0.75] {
+            let part = cube("Part", [0.2, 0.1, z], 0.25);
+            assert!(!part.inside(&tray), "z {z}");
+            assert!(exact_overlap(&part, &tray).is_none(), "z {z}");
+            assert!(exact_overlap(&tray, &part).is_none(), "z {z}");
+        }
+        // The same tray with its lid is closed, and holds both.
+        let closed = cube("Box", [0.; 3], 1.);
+        for z in [0., -0.75] {
+            let part = cube("Part", [0.2, 0.1, z], 0.25);
+            assert_eq!(exact_overlap(&part, &closed).unwrap().2, "a_in_b", "z {z}");
+            assert_eq!(exact_overlap(&closed, &part).unwrap().2, "b_in_a", "z {z}");
+        }
+    }
+
+    #[test]
+    fn a_part_resting_in_a_cavity_is_not_inside_the_block_around_it() {
+        let block = hollow("Block", 2., 1.);
+        // Flush on the cavity's floor: its lower corners are on the block's surface.
+        let resting = cube("Resting", [0., 0., -0.75], 0.25);
+        assert!(bvh::intersection_segments(&resting.bvh, &block.bvh).is_empty());
+        assert!(!resting.inside(&block));
+        assert!(exact_overlap(&resting, &block).is_none());
+        assert!(exact_overlap(&block, &resting).is_none());
+        // In the cavity's corner every corner but one touches a wall or the floor.
+        let cornered = cube("Cornered", [-0.75, -0.75, -0.75], 0.25);
+        assert!(exact_overlap(&cornered, &block).is_none());
+        // Within the block's material it is contained, also flush against the cavity.
+        let embedded = cube("Embedded", [0., 0., -1.25], 0.25);
+        assert_eq!(exact_overlap(&embedded, &block).unwrap().2, "a_in_b");
+        assert_eq!(exact_overlap(&block, &embedded).unwrap().2, "b_in_a");
+    }
+
+    #[test]
+    fn containment_is_decided_off_the_boundary() {
+        let solid = cube("Solid", [0.; 3], 1.);
+        // Every vertex on a face of the solid: the triangle's centre is inside it.
+        let spanning = Surface::new(
+            "Spanning",
+            true,
+            false,
+            vec![[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            &[[0, 1, 2]],
+        );
+        assert!(spanning.inside(&solid));
+        // A sheet lying in a face has no point off the boundary: it only touches.
+        let lying = Surface::new(
+            "Lying",
+            true,
+            false,
+            vec![[-0.5, -0.5, -1.], [0.5, -0.5, -1.], [0.5, 0.5, -1.], [-0.5, 0.5, -1.]],
+            &[[0, 1, 2], [0, 2, 3]],
+        );
+        assert!(!lying.inside(&solid));
+        assert!(exact_overlap(&lying, &solid).is_none());
     }
 }

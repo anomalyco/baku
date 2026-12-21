@@ -3,6 +3,34 @@ use ba_cli::{args::Globals, error::CliError};
 use ba_protocol::BaConfig;
 use ba_supervisor::gpu_slot::{self, Admission, SlotRequest};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// How many GPU slots this process holds.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// A slot this process holds. Dropping it gives the slot back.
+pub struct Held(Admission);
+
+impl Held {
+    fn new(admission: Admission) -> Self {
+        HELD.fetch_add(1, Ordering::SeqCst);
+        Self(admission)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = Admission;
+
+    fn deref(&self) -> &Admission {
+        &self.0
+    }
+}
 
 fn config() -> Result<BaConfig, CliError> {
     BaConfig::load().map_err(|e| CliError::validation(e.to_string()))
@@ -13,7 +41,7 @@ fn prefix(globals: &Globals, cfg: &BaConfig) -> std::path::PathBuf {
     ba_supervisor::paths::gpu_slot_prefix_in(cfg, &root)
 }
 
-pub fn acquire(globals: &Globals, workload: &str) -> Result<Option<Admission>, CliError> {
+pub fn acquire(globals: &Globals, workload: &str) -> Result<Option<Held>, CliError> {
     let cfg = config()?;
     if cfg.gpu_slots == 0 {
         return Ok(None);
@@ -51,29 +79,24 @@ pub fn acquire(globals: &Globals, workload: &str) -> Result<Option<Admission>, C
         }
     };
     gpu_slot::acquire(&request, &mut gpu_slot::system_free_mib, || false, waiting)
-        .map(Some)
+        .map(|admission| Some(Held::new(admission)))
         .map_err(|e| CliError::new("GPU_BUSY", e.to_string()))
 }
 
 /// A slot for a solver that runs inside this process: scripted physics and the solve
 /// commands. None when slots are unlimited, and when this process or the `ba gpu run`
 /// that started it already holds one.
-pub fn enter(globals: &Globals, workload: &str) -> Result<Option<Admission>, CliError> {
-    if std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty()) {
-        return Ok(None);
-    }
-    let cfg = config()?;
-    let own = std::process::id();
-    if gpu_slot::slot_states(&prefix(globals, &cfg), cfg.gpu_slots)
-        .iter()
-        .any(|slot| slot.holder.as_ref().is_some_and(|h| h.pid == own))
+pub fn enter(globals: &Globals, workload: &str) -> Result<Option<Held>, CliError> {
+    // What this process holds is counted here: a lock file may keep no record of its holder.
+    if HELD.load(Ordering::SeqCst) > 0
+        || std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty())
     {
         return Ok(None);
     }
     acquire(globals, workload)
 }
 
-pub fn wait_ms(admission: &Option<Admission>) -> f64 {
+pub fn wait_ms(admission: &Option<Held>) -> f64 {
     admission
         .as_ref()
         .map_or(0., |a| a.waited.as_secs_f64() * 1000.)
@@ -139,4 +162,32 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
         crate::output::print_error(&e, globals.pretty);
         e.exit
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_that_holds_a_slot_enters_without_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = gpu_slot::try_acquire(&dir.path().join("slot"), 1)
+            .unwrap()
+            .unwrap();
+        let held = Held::new(Admission {
+            slot,
+            slots: 1,
+            waited: std::time::Duration::ZERO,
+            waited_for: None,
+            free_mib: None,
+            others_reserved_mib: None,
+            vram_check: gpu_slot::VramCheck::Off,
+            reservation: None,
+        });
+        assert_eq!(held.slot.index, 1);
+        // Nothing is read back from lock files: the queue is never joined a second time.
+        assert!(enter(&Globals::default(), "cloth.solve").unwrap().is_none());
+        assert_eq!(wait_ms(&Some(held)), 0.);
+        assert_eq!(HELD.load(Ordering::SeqCst), 0);
+    }
 }

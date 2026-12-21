@@ -986,3 +986,134 @@ fn installed_package_worker_is_found_beside_the_bin_directory() {
     assert_eq!(status["cycles_worker"]["available"], true, "{status}");
     assert_eq!(status["cycles_worker"]["path"], json!(worker), "{status}");
 }
+#[cfg(unix)]
+#[test]
+fn run_with_physics_enters_the_slot_it_already_holds() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // A lock file this user cannot write keeps no holder record, so who holds the only
+    // slot cannot be read back from it.
+    let lock = dir.join("slot-1.lock");
+    std::fs::write(&lock, b"").unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let script = dir.join("drape.js");
+    std::fs::write(
+        &script,
+        r#"const {plane, cloth} = ba.shape;
+plane(0.4, 0.4, {segs: 12}).z0(0.24).put("Drape");
+cloth("Drape", {preset: "linen", frames: 2});
+"#,
+    )
+    .unwrap();
+    let mut child = ba(dir)
+        .env("BAKU_CONFIG", dir.join("config.json"))
+        .env("BAKU_GPU_SLOT_PREFIX", dir.join("slot"))
+        .env("BAKU_GPU_SLOTS", "1")
+        .env("BAKU_GPU_MIN_FREE_MIB", "0")
+        .env_remove("BA_GPU_SLOT_HELD")
+        .arg("run")
+        .arg(&script)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "ba run waits for the slot it holds: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // Without a graphics adapter the solve says so; it never queues behind itself.
+    assert!(out.status.success() || stderr.contains("BA403"), "{stderr}");
+    assert!(!stderr.contains("gpu_wait"), "{stderr}");
+}
+/// One request to the session's daemon on its own socket, and the reply.
+fn daemon_request(dir: &Path, cmd: &str, params: Value) -> Value {
+    use std::io::{Read, Write};
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("sessions/proof.json")).unwrap()).unwrap();
+    let body = json!({
+        "id": "test", "cmd": cmd, "params": params, "token": record["token"],
+        "protocol": ba_protocol::PROTOCOL_VERSION,
+    })
+    .to_string();
+    let mut stream =
+        ba_protocol::transport::connect(Path::new(record["socket_path"].as_str().unwrap()))
+            .unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .unwrap();
+    stream
+        .write_all(&(body.len() as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(body.as_bytes()).unwrap();
+    loop {
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).unwrap();
+        let mut frame = vec![0u8; u32::from_be_bytes(len) as usize];
+        stream.read_exact(&mut frame).unwrap();
+        let frame: Value = serde_json::from_slice(&frame).unwrap();
+        if frame.get("keepalive").is_none() {
+            return frame;
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires BAKU_DAEMON_BIN"]
+fn parked_and_resumed_daemon_keeps_the_store_document() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let daemon = std::env::var_os("BAKU_DAEMON_BIN").expect("set BAKU_DAEMON_BIN");
+    let call = |args: &[&str]| {
+        ok(ba(dir)
+            .env("BAKU_DAEMON_BIN", &daemon)
+            .env("BAKU_GPU", "0")
+            .args(args)
+            .output()
+            .unwrap())
+    };
+    call(&["script", "--code", r#"ba.mesh.cube({name:"Kept"});"#]);
+    call(&["--daemon", "session.ping"]);
+    let checkpoint = store(dir).join("document.blend");
+    let moved = owner(dir);
+    assert_eq!(moved["document"], json!(checkpoint));
+    // Park the clean session the way an upgrade does; the next command resumes it in a
+    // new daemon process.
+    call(&["session.save", "--path", checkpoint.to_str().unwrap()]);
+    let info = call(&["session.info"]);
+    let parked = daemon_request(
+        dir,
+        "session.park_clean",
+        json!({"build":info["build"]["commit"],"target":"next","session":"proof","pid":info["pid"]}),
+    );
+    assert_eq!(parked["result"]["parked"], true, "{parked}");
+    let resumed = call(&["session.info"]);
+    assert_ne!(resumed["pid"], info["pid"]);
+    // The resumed daemon still serves the store's document: it is the same session.
+    let name = call(&["script", "--code", "return D.objects.get('Kept').name;"]);
+    assert_eq!(name["result"], "Kept");
+    assert!(checkpoint.is_file(), "the served document was deleted");
+    let adopted = owner(dir);
+    assert_eq!(adopted["owner"], "ba-daemon");
+    assert_eq!(adopted["document"], moved["document"]);
+    assert_eq!(adopted["reason"], moved["reason"]);
+    assert_ne!(adopted["generation"], moved["generation"]);
+    let status = call(&["status"]);
+    assert_eq!(status["engine"], "ba-daemon");
+    assert_eq!(status["filepath"], checkpoint.to_str().unwrap());
+    assert_eq!(status["fallback_reason"], moved["reason"]);
+    assert_eq!(status["entities"], 1);
+    call(&["session.shutdown"]);
+    assert_eq!(files(dir), [] as [&str; 0]);
+}
