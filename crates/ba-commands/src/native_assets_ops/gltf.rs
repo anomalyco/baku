@@ -3,8 +3,8 @@
 use super::{
     ktx2,
     model::{
-        Camera, Light, LightKind, Material, Mesh, Model, Motion, Projection, Target, Texture, rows,
-        y_up_to_z_up,
+        Camera, Joint, Light, LightKind, Material, Mesh, Model, Motion, Projection, Skin, Target,
+        Texture, rows, y_up_to_z_up,
     },
 };
 use ba_imaging::texture_cap::{TextureUse, cap_texture};
@@ -504,6 +504,28 @@ fn decode(
         }
     };
     let roots: Vec<usize> = stack.iter().map(|(node, _)| node.index()).collect();
+    // Every node's parent and world transform at rest, for the skins.
+    let node_count = document.nodes().count();
+    let mut parents: Vec<Option<usize>> = vec![None; node_count];
+    let mut rest = vec![Mat4::IDENTITY; node_count];
+    {
+        let mut pending = stack.clone();
+        let mut seen = BTreeSet::new();
+        while let Some((node, parent)) = pending.pop() {
+            if !seen.insert(node.index()) {
+                return Err("a node is reachable more than once".into());
+            }
+            let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+            rest[node.index()] = world;
+            for child in node.children() {
+                parents[child.index()] = Some(node.index());
+                pending.push((child, world));
+            }
+        }
+    }
+    // The model's skin of each glTF skin read so far, with its bound matrices.
+    let mut skins_read: Vec<(usize, usize, Vec<Mat4>)> = Vec::new();
+    let mut jointed = BTreeSet::new();
     // The node each object came from, for the animation to find it by.
     let mut placed: Vec<(usize, Target)> = Vec::new();
     let up = y_up_to_z_up();
@@ -574,7 +596,32 @@ fn decode(
             });
         }
         let Some(source) = node.mesh() else { continue };
-        skins += usize::from(node.skin().is_some());
+        let weighted = source.primitives().all(|primitive| {
+            primitive.get(&gltf::Semantic::Joints(0)).is_some()
+                && primitive.get(&gltf::Semantic::Weights(0)).is_some()
+        });
+        let skin = match node.skin() {
+            Some(skin) if weighted => {
+                let known = skins_read
+                    .iter()
+                    .position(|(index, _, _)| *index == skin.index());
+                Some(match known {
+                    Some(known) => known,
+                    None => {
+                        let (read, bound) = read_skin(&skin, &buffers, &rest, &parents)?;
+                        jointed.extend(skin.joints().map(|joint| joint.index()));
+                        model.skins.push(read);
+                        skins_read.push((skin.index(), model.skins.len() - 1, bound));
+                        skins_read.len() - 1
+                    }
+                })
+            }
+            Some(_) => {
+                skins += 1;
+                None
+            }
+            None => None,
+        };
         let mut mesh = Mesh::named(
             node.name()
                 .or(source.name())
@@ -592,9 +639,65 @@ fn decode(
             // A mesh indexes its vertices in 32 bits.
             let too_many = || format!("mesh '{}' has more vertices than it can index", mesh.name);
             let base = u32::try_from(mesh.positions.len()).map_err(|_| too_many())?;
+            let mut positions: Vec<[f32; 3]> = positions.collect();
+            let mut normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(Iterator::collect);
+            if let Some(skin) = skin {
+                // A skinned vertex is written where the rest pose holds it.
+                let bound = &skins_read[skin].2;
+                let joints: Vec<[u16; 4]> = reader
+                    .read_joints(0)
+                    .map(|joints| joints.into_u16().collect())
+                    .unwrap_or_default();
+                let weights: Vec<[f32; 4]> = reader
+                    .read_weights(0)
+                    .map(|weights| weights.into_f32().collect())
+                    .unwrap_or_default();
+                if joints.len() != positions.len() || weights.len() != positions.len() {
+                    return Err(format!(
+                        "mesh '{}' has a vertex without joints or weights",
+                        mesh.name
+                    ));
+                }
+                for (vertex, (joints, weights)) in joints.iter().zip(&weights).enumerate() {
+                    let mut held = Vec::new();
+                    let mut blend = Mat4::ZERO;
+                    let mut total = 0.;
+                    for (&joint, &weight) in joints.iter().zip(weights) {
+                        if !(weight.is_finite() && weight > 0.) {
+                            continue;
+                        }
+                        let matrix = bound.get(joint as usize).ok_or_else(|| {
+                            format!(
+                                "mesh '{}' names joint {joint}, which its skin has not got",
+                                mesh.name
+                            )
+                        })?;
+                        blend += *matrix * weight;
+                        total += weight;
+                        held.push((u32::from(joint), weight));
+                    }
+                    let blend = if total > 0. {
+                        for (_, weight) in &mut held {
+                            *weight = (*weight / total).min(1.);
+                        }
+                        blend * (1. / total)
+                    } else {
+                        world
+                    };
+                    positions[vertex] = blend.transform_point3(positions[vertex].into()).to_array();
+                    if let Some(normals) = &mut normals
+                        && let Some(normal) = normals.get_mut(vertex)
+                    {
+                        *normal = blend
+                            .transform_vector3((*normal).into())
+                            .normalize_or_zero()
+                            .to_array();
+                    }
+                    mesh.weights.push(held);
+                }
+            }
             mesh.positions.extend(positions);
             let count = u32::try_from(mesh.positions.len()).map_err(|_| too_many())? - base;
-            let normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(Iterator::collect);
             let uvs: Option<Vec<[f32; 2]>> = reader
                 .read_tex_coords(0)
                 .map(|uvs| uvs.into_f32().collect());
@@ -671,13 +774,29 @@ fn decode(
             continue;
         }
         mesh.apply(up);
-        mesh.set_matrix(up * world * up.transpose());
-        placed.push((node.index(), Target::Mesh(model.meshes.len())));
+        match skin {
+            // Its vertices are already in the world: the joints place it, not its node.
+            Some(skin) => mesh.skin = Some(skins_read[skin].1),
+            None => {
+                mesh.set_matrix(up * world * up.transpose());
+                placed.push((node.index(), Target::Mesh(model.meshes.len())));
+            }
+        }
         model.meshes.push(mesh);
     }
     for animation in document.animations() {
         if !(fps.is_finite() && fps > 0.) {
             return Err("the frame rate to bake the animation at is not positive".into());
+        }
+        let moved = animation
+            .channels()
+            .filter(|channel| jointed.contains(&channel.target().node().index()))
+            .count();
+        if moved > 0 {
+            model.warnings.push(format!(
+                "animation {}: {moved} channel(s) move skin joints and are not imported; skinned meshes keep their rest pose",
+                animation.index()
+            ));
         }
         bake(
             &document, &animation, &buffers, &placed, &roots, fps, &mut model,
@@ -864,6 +983,99 @@ pub fn split(glb: &[u8], bin_name: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
     Ok((text, bin))
 }
 
+/// The glTF skin as a [`Skin`] at the file's rest pose, with the matrix that
+/// carries a bound vertex to where each joint holds it.
+fn read_skin(
+    skin: &gltf::Skin<'_>,
+    buffers: &[Vec<u8>],
+    rest: &[Mat4],
+    parents: &[Option<usize>],
+) -> Result<(Skin, Vec<Mat4>), String> {
+    let up = y_up_to_z_up();
+    let nodes: Vec<gltf::Node<'_>> = skin.joints().collect();
+    let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+    let inverse: Vec<Mat4> = match reader.read_inverse_bind_matrices() {
+        Some(matrices) => matrices.map(|m| Mat4::from_cols_array_2d(&m)).collect(),
+        None => vec![Mat4::IDENTITY; nodes.len()],
+    };
+    if inverse.len() != nodes.len() {
+        return Err(format!(
+            "skin {} has {} joint(s) and {} inverse bind matrices",
+            skin.index(),
+            nodes.len(),
+            inverse.len()
+        ));
+    }
+    let slot_of = |node: usize| nodes.iter().position(|joint| joint.index() == node);
+    let world = |joint: &gltf::Node<'_>| up * rest[joint.index()];
+    let head = |joint: &gltf::Node<'_>| world(joint).w_axis.truncate();
+    let mut joints = Vec::with_capacity(nodes.len());
+    for joint in &nodes {
+        // The nearest ancestor that is a joint of this skin.
+        let mut parent = parents[joint.index()];
+        let mut steps = 0;
+        let parent = loop {
+            match parent {
+                Some(node) if steps <= parents.len() => match slot_of(node) {
+                    Some(slot) => break Some(slot),
+                    None => {
+                        parent = parents[node];
+                        steps += 1;
+                    }
+                },
+                _ => break None,
+            }
+        };
+        let start = head(joint);
+        let children: Vec<glam::Vec3> = joint
+            .children()
+            .filter(|child| slot_of(child.index()).is_some())
+            .map(|child| head(&child))
+            .collect();
+        // A bone reaches its only child; otherwise it runs along the joint's
+        // own Y for as far as its parent is away.
+        let tail = match children[..] {
+            [child] if child.distance(start) > 1e-4 => child,
+            _ => {
+                let reach = parent
+                    .map(|slot| head(&nodes[slot]).distance(start))
+                    .filter(|reach| *reach > 1e-4)
+                    .unwrap_or(0.1);
+                let along = world(joint).y_axis.truncate().normalize_or_zero();
+                let along = if along == glam::Vec3::ZERO {
+                    glam::Vec3::Z
+                } else {
+                    along
+                };
+                start + along * reach
+            }
+        };
+        if !(start.is_finite() && tail.is_finite()) {
+            return Err(format!("skin {} has a non-finite joint", skin.index()));
+        }
+        joints.push(Joint {
+            name: joint
+                .name()
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Bone_{}", joint.index())),
+            head: start.to_array(),
+            tail: tail.to_array(),
+            parent,
+        });
+    }
+    let bound = nodes
+        .iter()
+        .zip(&inverse)
+        .map(|(joint, inverse)| rest[joint.index()] * *inverse)
+        .collect();
+    let name = skin
+        .name()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Armature_{}", skin.index()));
+    Ok((Skin { name, joints }, bound))
+}
 /// One animated property of a node.
 struct Curve {
     node: usize,

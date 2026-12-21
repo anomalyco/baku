@@ -2945,3 +2945,132 @@ fn image_save_honours_depth_mode_and_quality_and_tiff_decodes() {
     assert!(images.iter().all(|image| image["mimeType"] == "image/png"));
     assert!(json["materials"][0]["normalTexture"]["index"].is_u64());
 }
+
+/// A two-triangle strip held by a root joint and a tip joint that the rest
+/// pose lifts one unit above where the strip was bound.
+fn skinned_gltf() -> Vec<u8> {
+    use base64::Engine;
+    let mut data: Vec<u8> = Vec::new();
+    for v in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.]] {
+        data.extend(v.iter().flat_map(|c| c.to_le_bytes()));
+    }
+    data.extend([0u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    for _ in 0..4 {
+        data.extend([1f32, 0., 0., 0.].iter().flat_map(|c| c.to_le_bytes()));
+    }
+    data.extend([0u16, 1, 2, 1, 3, 2].iter().flat_map(|i| i.to_le_bytes()));
+    let identity = glam::Mat4::IDENTITY.to_cols_array();
+    let lowered = glam::Mat4::from_translation(glam::Vec3::new(0., -1., 0.)).to_cols_array();
+    data.extend(
+        identity
+            .iter()
+            .chain(&lowered)
+            .flat_map(|c| c.to_le_bytes()),
+    );
+    json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [
+            {"mesh": 0, "skin": 0, "name": "Strip"},
+            {"name": "Root", "children": [2]},
+            {"name": "Tip", "translation": [0.0, 2.0, 0.0]}
+        ],
+        "skins": [{"name": "Rig", "joints": [1, 2], "inverseBindMatrices": 4}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}, "indices": 3}]}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+            {"bufferView": 1, "componentType": 5121, "count": 4, "type": "VEC4"},
+            {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC4"},
+            {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+            {"bufferView": 4, "componentType": 5126, "count": 2, "type": "MAT4"}
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 48},
+            {"buffer": 0, "byteOffset": 48, "byteLength": 16},
+            {"buffer": 0, "byteOffset": 64, "byteLength": 64},
+            {"buffer": 0, "byteOffset": 128, "byteLength": 12},
+            {"buffer": 0, "byteOffset": 140, "byteLength": 128}
+        ],
+        "buffers": [{"byteLength": data.len(), "uri": format!(
+            "data:application/octet-stream;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&data)
+        )}]
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn gltf_skin_is_imported_as_an_armature_with_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("strip.gltf");
+    std::fs::write(&path, skinned_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert!(imported.get("warnings").is_none(), "{imported}");
+    assert_eq!(imported["datablocks"]["objects"], json!(["Strip", "Rig"]));
+    assert_eq!(imported["datablocks"]["armatures"], json!(["Rig"]));
+    let rig = engine.find(Kind::Object, "Rig").unwrap();
+    let armature = engine.ptr(rig, "data").unwrap().unwrap();
+    let bone = |name: &str| {
+        let bone = engine
+            .value(engine.find_bone(armature, name).unwrap())
+            .unwrap();
+        (bone.floats::<3>("arm_head"), bone.floats::<3>("arm_tail"))
+    };
+    // glTF's Y is up: the tip joint rests two above the root, which reaches it.
+    assert_eq!(bone("Root"), ([0., 0., 0.], [0., 0., 2.]));
+    let (head, tail) = bone("Tip");
+    assert_eq!(head, [0., 0., 2.]);
+    assert!(
+        (tail[2] - 4.).abs() < 1e-5 && tail[0].abs() < 1e-5,
+        "{tail:?}"
+    );
+    let tip = engine.find_bone(armature, "Tip").unwrap();
+    let root = engine.find_bone(armature, "Root").unwrap();
+    assert_eq!(engine.bone_children(root).unwrap(), [tip]);
+    // Each joint is a vertex group; the modifier binds the mesh to the rig.
+    let strip = engine.find(Kind::Object, "Strip").unwrap();
+    assert_eq!(
+        engine.mesh_vertex_group_names(strip).unwrap(),
+        ["Root", "Tip"]
+    );
+    assert_eq!(
+        engine.mesh_vertex_group_weights(strip, "Tip").unwrap(),
+        [0., 0., 1., 1.]
+    );
+    assert_eq!(
+        engine.mesh_vertex_group_weights(strip, "Root").unwrap(),
+        [1., 1., 0., 0.]
+    );
+    let modifiers = engine.modifiers(strip).unwrap();
+    assert_eq!(modifiers.len(), 1);
+    assert_eq!(engine.modifier_kind(modifiers[0]).unwrap(), "ARMATURE");
+    assert_eq!(engine.ptr(modifiers[0], "object").unwrap(), Some(rig));
+    // The vertices stand where the rest pose holds them: the tip's are lifted.
+    let geometry = engine.mesh_geometry(strip).unwrap();
+    let heights: Vec<f32> = geometry.positions.iter().map(|p| p[2]).collect();
+    assert_eq!(heights, [0., 0., 2., 2.]);
+    // Exported, the mesh is written in its pose and the result says the skin is not.
+    let out = dir.path().join("out.glb");
+    let exported = run(&mut engine, "asset.export", json!({"path": text(&out)})).unwrap();
+    let warnings = exported["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("skin")),
+        "{warnings:?}"
+    );
+    let read = gltf::read(&std::fs::read(&out).unwrap(), &|_| Err("no files".into())).unwrap();
+    assert_eq!(read.triangle_count(), 2);
+    assert!(read.skins.is_empty());
+    let top = read.meshes[0]
+        .positions
+        .iter()
+        .map(|p| p[2])
+        .fold(0f32, f32::max);
+    assert!((top - 2.).abs() < 1e-5, "{top}");
+}

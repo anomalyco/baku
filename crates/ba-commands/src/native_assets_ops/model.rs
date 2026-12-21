@@ -79,6 +79,11 @@ pub struct Mesh {
     pub face_slots: Vec<u32>,
     /// Index into [`Model::materials`] per slot.
     pub slots: Vec<Option<usize>>,
+    /// Index into [`Model::skins`] of the skin that deforms the mesh.
+    pub skin: Option<usize>,
+    /// Per position, the joints that hold it and by how much; empty for a
+    /// mesh without a skin.
+    pub weights: Vec<Vec<(u32, f32)>>,
 }
 
 impl Mesh {
@@ -93,6 +98,8 @@ impl Mesh {
             uvs: Vec::new(),
             face_slots: Vec::new(),
             slots: Vec::new(),
+            skin: None,
+            weights: Vec::new(),
         }
     }
 
@@ -302,6 +309,8 @@ impl Mesh {
         kept.transform = self.transform;
         kept.positions = std::mem::take(&mut self.positions);
         kept.slots = std::mem::take(&mut self.slots);
+        kept.skin = self.skin;
+        kept.weights = std::mem::take(&mut self.weights);
         *self = kept;
         Ok(dropped)
     }
@@ -352,6 +361,23 @@ pub struct Light {
     pub range: Option<f32>,
 }
 
+/// A bone of a skin at rest, in world space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Joint {
+    pub name: String,
+    pub head: [f32; 3],
+    pub tail: [f32; 3],
+    /// Index of the parent joint in the skin.
+    pub parent: Option<usize>,
+}
+
+/// The joints a skinned mesh's weights name by index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Skin {
+    pub name: String,
+    pub joints: Vec<Joint>,
+}
+
 /// The object a motion moves, by its index in the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -391,6 +417,7 @@ pub struct Model {
     pub meshes: Vec<Mesh>,
     pub cameras: Vec<Camera>,
     pub lights: Vec<Light>,
+    pub skins: Vec<Skin>,
     /// The name of each animation the motions belong to; the first is the
     /// one the objects play.
     pub animations: Vec<String>,

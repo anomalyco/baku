@@ -526,6 +526,25 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         ));
     }
     let mut warnings = Vec::new();
+    // No native writer carries a skin: what an armature deforms is written as it stands.
+    for name in scene::object_names(ctx.engine) {
+        let chosen = wanted.as_ref().is_none_or(|wanted| wanted.contains(&name));
+        let rigged = chosen
+            && ctx.engine.find(Kind::Object, &name).is_ok_and(|object| {
+                ctx.engine.modifiers(object).is_ok_and(|modifiers| {
+                    modifiers.iter().any(|&modifier| {
+                        ctx.engine
+                            .modifier_kind(modifier)
+                            .is_ok_and(|kind| kind == "ARMATURE")
+                    })
+                })
+            });
+        if rigged {
+            warnings.push(format!(
+                "'{name}': its skin is not exported; the mesh is written in its current pose"
+            ));
+        }
+    }
     if !qa && animations.is_none() && !animate && !ctx.engine.items(Kind::Action).is_empty() {
         warnings.push(
             "animation is not exported: the native writers write the current frame".to_owned(),

@@ -1,6 +1,7 @@
 //! The document's objects as a [`Model`], and a [`Model`] as new objects.
 use super::model::{
-    Camera, Light, LightKind, Material, Mesh, Model, Motion, Projection, Target, Texture, matrix,
+    Camera, Light, LightKind, Material, Mesh, Model, Motion, Projection, Skin, Target, Texture,
+    matrix,
 };
 use ba_core::dom::{
     Handle, Kind, NativeEngine, Result as DomResult, ShimError, StorageField, eval::EvaluatedMesh,
@@ -741,10 +742,92 @@ fn weld(mesh: &mut Mesh) {
             })
         })
         .collect();
+    // Welded vertices are held as the first of them was.
+    if !mesh.weights.is_empty() {
+        let mut weights = vec![None; positions.len()];
+        for (old, held) in std::mem::take(&mut mesh.weights).into_iter().enumerate() {
+            weights[remap[old] as usize].get_or_insert(held);
+        }
+        mesh.weights = weights.into_iter().map(Option::unwrap_or_default).collect();
+    }
     mesh.positions = positions;
     for corner in &mut mesh.corners {
         *corner = remap[*corner as usize];
     }
+}
+
+/// An armature object with the skin's joints as bones; the bones' names by
+/// joint index.
+fn create_armature(engine: &mut NativeEngine, skin: &Skin) -> DomResult<(Handle, Vec<String>)> {
+    let name = id_name(engine, &skin.name, "Armature");
+    let armature = engine.create(Kind::Armature, &name)?;
+    let object = engine.create_object(&name, Some(armature))?;
+    let mut bones: Vec<Option<Handle>> = vec![None; skin.joints.len()];
+    // A bone needs its parent first; a cycle leaves joints that never come up.
+    let mut pending: Vec<usize> = (0..skin.joints.len()).collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut waiting = Vec::new();
+        for index in pending {
+            let joint = &skin.joints[index];
+            let parent = match joint.parent {
+                Some(parent) => match bones.get(parent).copied().flatten() {
+                    Some(parent) => Some(parent),
+                    None => {
+                        waiting.push(index);
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let label = if joint.name.is_empty() {
+                "Bone"
+            } else {
+                &joint.name
+            };
+            bones[index] =
+                Some(engine.create_bone(armature, label, joint.head, joint.tail, parent)?);
+        }
+        if waiting.len() == before {
+            return Err(ShimError::value(format!(
+                "skin '{}' has joints that parent each other",
+                skin.name
+            )));
+        }
+        pending = waiting;
+    }
+    let mut names = Vec::with_capacity(bones.len());
+    for bone in bones.into_iter().flatten() {
+        names.push(engine.value(bone)?.string("name").to_owned());
+    }
+    Ok((object, names))
+}
+
+/// Give the mesh object a vertex group per joint that holds a vertex, and an
+/// Armature modifier bound to the armature object.
+fn bind_skin(
+    engine: &mut NativeEngine,
+    object: Handle,
+    weights: &[Vec<(u32, f32)>],
+    armature: Handle,
+    bones: &[String],
+) -> DomResult<()> {
+    let mut groups: BTreeMap<u32, (Vec<i32>, Vec<f32>)> = BTreeMap::new();
+    for (vertex, held) in weights.iter().enumerate() {
+        for &(joint, weight) in held {
+            let (indices, values) = groups.entry(joint).or_default();
+            indices.push(vertex as i32);
+            values.push(weight.clamp(0., 1.));
+        }
+    }
+    for (joint, (indices, values)) in groups {
+        let bone = bones
+            .get(joint as usize)
+            .ok_or_else(|| ShimError::value("a vertex names a joint its skin has not got"))?;
+        engine.vertex_group_assign(object, bone, &indices, &values, 0)?;
+    }
+    let modifier = engine.create_modifier(object, "ARMATURE", "Armature")?;
+    engine.set_ptr(modifier, "object", Some(armature))
 }
 
 /// Shading flags from corner normals: a face whose corners all carry its own
@@ -1015,6 +1098,13 @@ pub fn build(
         }
         let mut objects = Vec::new();
         let mut meshes = Vec::new();
+        let mut armatures = Vec::new();
+        let mut rigs = Vec::with_capacity(model.skins.len());
+        for skin in &model.skins {
+            let (object, bones) = create_armature(engine, skin)?;
+            armatures.push(name_of(engine, object)?);
+            rigs.push((object, bones));
+        }
         for source in &model.meshes {
             let mut mesh = source.clone();
             let (location, rotation, scale) = decompose(mesh.matrix()).unwrap_or_else(|| {
@@ -1068,6 +1158,7 @@ pub fn build(
                     .map(|&slot| slot_map.get(slot as usize).copied().unwrap_or(0))
                     .collect()
             };
+            let skin_weights = std::mem::take(&mut mesh.weights);
             engine.mesh_replace(
                 data,
                 &MeshGeometry {
@@ -1084,10 +1175,14 @@ pub fn build(
             engine.set_vec(object, "location", &location)?;
             engine.set_vec(object, "rotation_euler", &rotation)?;
             engine.set_vec(object, "scale", &scale)?;
+            if let Some((armature, bones)) = source.skin.and_then(|skin| rigs.get(skin)) {
+                bind_skin(engine, object, &skin_weights, *armature, bones)?;
+            }
             objects.push(object);
             meshes.push(name_of(engine, data)?);
         }
         let mesh_objects = objects.clone();
+        objects.extend(rigs.iter().map(|(object, _)| *object));
         let place = |engine: &mut NativeEngine,
                      object: Handle,
                      transform: &[f32; 12],
@@ -1286,6 +1381,7 @@ pub fn build(
             ("images", images),
             ("cameras", cameras),
             ("lights", lights),
+            ("armatures", armatures),
             ("actions", actions),
         ] {
             if !names.is_empty() {
