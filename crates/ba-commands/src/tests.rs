@@ -370,4 +370,57 @@ mod script {
         s.ok("session.open", json!({"path": published}));
         assert_eq!(s.cube_x(), 6.0);
     }
+    #[test]
+    fn a_program_with_roots_names_no_file_outside_them() {
+        let mut s = Session::factory();
+        let root = s.root();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = elsewhere.path().canonicalize().unwrap();
+        std::fs::write(outside.join("in.png"), b"not read").unwrap();
+        std::fs::write(outside.join("base.json"), b"{}").unwrap();
+        let out = run(
+            &mut s,
+            json!({"root": root, "params": {"out": outside}, "code": "const out = params.out; const tries = { assets_read: () => ba.image.stats({path: out + '/in.png'}), assets_write: () => ba.export.glb({path: out + '/x.glb'}), physics_write: () => ba.bake.maps({low: 'Cube', high: 'Cube', directory: out + '/maps'}), core_read: () => ba.scene.lint({baseline: out + '/base.json'}), core_write: () => ba.mesh.compare({a: 'Cube', b: 'Cube', heatmap_out: out + '/heat.png'}), core_dir: () => ba.scene.lint({crops: out + '/crops'}), fit_read: () => ba.camera.fit({reference: out + '/in.png', render: out + '/in.png'}), render_read: () => ba.render.frame({reference: out + '/in.png'}), render_write: () => ba.render.frame({path: out + '/frame.png'}), sequence_dir: () => ba.render.sequence({out_dir: out + '/frames'}), sheet_rows: () => ba.render.contact_sheet({images: [{path: out + '/in.png', frame: 1}], path: 'sheet.png'}) }; const got = {}; for (const [name, call] of Object.entries(tries)) { try { await call(); got[name] = 'ran'; } catch (e) { got[name] = [e.code, e.message.includes('outside')]; } } return got;"}),
+        )
+        .unwrap();
+        let refused = json!(["VALIDATION_ERROR", true]);
+        for (name, got) in out["result"].as_object().expect("a row per call") {
+            assert_eq!(*got, refused, "{name}: {out}");
+        }
+        assert_eq!(out["result"].as_object().unwrap().len(), 11);
+        let mut left: Vec<_> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["base.json", "in.png"]);
+
+        // Under the root the same parameters name files: a relative path is taken there.
+        let out = run(
+            &mut s,
+            json!({"root": root, "code": "await ba.scene.lint({save_baseline: 'lint/base.json'}); await ba.scene.lint({baseline: 'lint/base.json'}); return true;"}),
+        )
+        .unwrap();
+        assert_eq!(out["result"], true, "{out}");
+        assert!(root.join("lint/base.json").is_file());
+
+        // Saving is the session's, wherever the file goes.
+        let saved = outside.join("saved.blend");
+        run(
+            &mut s,
+            json!({"root": root, "params": {"path": saved}, "code": "await ba.session.save({path: params.path, copy: true});"}),
+        )
+        .unwrap();
+        assert!(saved.is_file());
+    }
+
+    #[test]
+    fn every_path_parameter_is_classified_for_a_program() {
+        for (cmd, key) in crate::PATH_PARAMS {
+            assert!(
+                crate::handlers::script::path_use(cmd, key).is_some(),
+                "{cmd} {key}: say in handlers::script::path_use how a program's path is confined"
+            );
+        }
+    }
 }

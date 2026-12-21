@@ -136,6 +136,12 @@ impl CommandHost for SessionCommands<'_> {
         let result = if function {
             self.function(engine, cmd, &params)
         } else {
+            // The files a program with roots names are files under its roots, for a command
+            // as for its own fs.
+            if let Some(jail) = super::assets::program_roots() {
+                crate::expand_path_params(cmd, &mut params, &engine.file_path())?;
+                confine(&jail, cmd, &mut params)?;
+            }
             // The program gets full results; a call can still ask for the compact one.
             if params.get("detail").is_none()
                 && self.specs.get(cmd).is_some_and(ba_spec::accepts_detail)
@@ -204,6 +210,99 @@ fn canonicalize(cmd: &str, params: &mut Value) -> Result<Vec<String>, CommandErr
     })
 }
 
+/// How a command uses a path parameter a program gave it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PathUse {
+    Read,
+    Write,
+    /// The command's own file authority confines it (`super::assets`, `super::physics`).
+    Adapter,
+    /// Not a file of the program's: a machine-wide setting, the session's own file, or a
+    /// parameter of `script.run` itself.
+    Session,
+}
+
+/// What each entry of [`crate::PATH_PARAMS`] is to a program with file roots.
+///
+/// `session.open` and `session.save` stay the session's: they name a shot by id or alias as
+/// well as by path, and saving is how a program writes the scene files its `fs` may not.
+pub(crate) fn path_use(cmd: &str, key: &str) -> Option<PathUse> {
+    use PathUse::{Adapter, Read, Session, Write};
+    Some(match (cmd, key) {
+        ("config.set" | "script.run" | "session.open" | "session.save", _) => Session,
+        ("bake.maps", _) => Adapter,
+        _ if crate::native_assets_ops::handler(cmd).is_some() => Adapter,
+        ("camera.fit", "reference" | "render") => Read,
+        ("mesh.compare", "heatmap_out") => Write,
+        ("render.contact_sheet", "images") => Read,
+        ("render.contact_sheet", "path") => Write,
+        ("render.frame", "path") => Write,
+        ("render.frame", "reference") => Read,
+        ("render.sequence", "audio") => Read,
+        ("render.sequence", "encode_mp4" | "out_dir") => Write,
+        ("scene.lint", "baseline") => Read,
+        ("scene.lint", "save_baseline" | "crops") => Write,
+        _ => return None,
+    })
+}
+
+/// Resolve the path parameters of a command a program with file roots calls under those roots:
+/// a relative path is taken under the root, and one that leads outside the roots is refused
+/// before the command runs. `params` are already expanded (`~`, `//`).
+fn confine(
+    jail: &crate::native_script_ops::fs::Jail,
+    cmd: &str,
+    params: &mut Value,
+) -> Result<(), CommandError> {
+    let Some(map) = params.as_object_mut() else {
+        return Ok(());
+    };
+    // A relative encode_mp4 is a name inside out_dir, which is confined itself.
+    let in_out_dir = |key: &str, raw: &str| {
+        cmd == "render.sequence" && key == "encode_mp4" && !Path::new(raw).is_absolute()
+    };
+    for &(name, key) in crate::PATH_PARAMS {
+        if name != cmd {
+            continue;
+        }
+        let write = match path_use(cmd, key) {
+            Some(PathUse::Read) => false,
+            // A path parameter nobody classified is held to the stricter rule.
+            Some(PathUse::Write) | None => true,
+            Some(PathUse::Adapter | PathUse::Session) => continue,
+        };
+        let one = |value: &mut Value| -> Result<(), CommandError> {
+            let Some(raw) = value.as_str().filter(|raw| !in_out_dir(key, raw)) else {
+                return Ok(());
+            };
+            let path = Path::new(raw);
+            let resolved = if write {
+                super::assets::output_in(jail, path)?
+            } else {
+                super::assets::source_in(jail, path)?
+            };
+            *value = Value::String(resolved.to_string_lossy().into_owned());
+            Ok(())
+        };
+        match map.get_mut(key) {
+            Some(Value::Array(items)) => {
+                for item in items {
+                    match item {
+                        Value::Object(row) => {
+                            if let Some(path) = row.get_mut("path") {
+                                one(path)?;
+                            }
+                        }
+                        other => one(other)?,
+                    }
+                }
+            }
+            Some(value) => one(value)?,
+            None => {}
+        }
+    }
+    Ok(())
+}
 /// The session's journal as a run's: an atomic run is one more restore point in it, beside
 /// the snapshots', so a write of a run that is not atomic still keeps what a snapshot needs.
 impl FileTracking for SessionCommands<'_> {

@@ -25,14 +25,14 @@ fn has_roots(jail: &Jail) -> bool {
 }
 
 /// The roots of the program running on this thread, when it has any.
-fn program_roots() -> Option<std::sync::Arc<Jail>> {
+pub(super) fn program_roots() -> Option<std::sync::Arc<Jail>> {
     #[cfg(feature = "script")]
     return crate::native_script_ops::active_jail().filter(|jail| has_roots(jail));
     #[cfg(not(feature = "script"))]
     None
 }
 
-fn source_in(jail: &Jail, path: &Path) -> Result<PathBuf, CommandError> {
+pub(super) fn source_in(jail: &Jail, path: &Path) -> Result<PathBuf, CommandError> {
     let raw = path.to_str().ok_or_else(|| refused("invalid path"))?;
     jail.resolve("command", raw, false).map_err(refused)
 }
@@ -44,6 +44,15 @@ fn destination_in(jail: &Jail, path: &Path) -> Result<PathBuf, CommandError> {
             fix_hint: error.fix_hint.or_else(|| Some(ROOT_HINT.into())),
             ..error
         })
+}
+
+/// The file or directory a command may write under a program's roots.
+pub(super) fn output_in(jail: &Jail, path: &Path) -> Result<PathBuf, CommandError> {
+    let raw = path.to_str().ok_or_else(|| refused("invalid path"))?;
+    jail.output("command", raw).map_err(|error| CommandError {
+        fix_hint: error.fix_hint.or_else(|| Some(ROOT_HINT.into())),
+        ..error
+    })
 }
 
 /// The path a command may read under the running program's roots, or None outside one.

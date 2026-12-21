@@ -547,6 +547,19 @@ impl Jail {
     /// confines its target, a symbolic link followed to the file it names, and never a file a
     /// program's write may not stand in for.
     pub fn destination(&self, op: &str, path: &str) -> Result<PathBuf, CommandError> {
+        let full = self.output(op, path)?;
+        if Some(&full) == self.root.as_ref() {
+            return Err(invalid(format!(
+                "fs.{op} '{path}' names the root itself, not a file under it"
+            )));
+        }
+        Ok(full)
+    }
+
+    /// The file or directory a command the program calls may write at `path`: as
+    /// [`Self::destination`], and the root itself for a command that names its own files in
+    /// the directory it is given.
+    pub fn output(&self, op: &str, path: &str) -> Result<PathBuf, CommandError> {
         let Some(root) = self.root.as_ref() else {
             return Err(invalid(format!(
                 "fs.{op} '{path}': no root was given, so fs writes nowhere; pass script.run root (the directory fs writes under; a relative path resolves under it)"
@@ -560,7 +573,7 @@ impl Jail {
         };
         let named = self.resolve(op, path, true).map_err(invalid)?;
         let full = real_path(&named).ok_or_else(leaves)?;
-        if !full.starts_with(root) || full == *root {
+        if !full.starts_with(root) {
             return Err(leaves());
         }
         refuse_protected_write(op, path, &full, root)?;
