@@ -255,3 +255,135 @@ fn a_changed_topology_keeps_a_uv_stream_and_drops_degenerate_faces() -> Result<(
     assert_eq!(mesh.tri_material.len(), 2);
     Ok(())
 }
+
+#[test]
+fn sampled_light_and_camera_channels_stay_in_their_valid_range() -> Result<()> {
+    let mut engine = factory()?;
+    let light = engine.find(Kind::Light, "Light")?;
+    let curve = engine.driver_add(light, "shadow_soft_size", 0)?[0];
+    engine.driver_set_expression(curve, "frame - 5")?;
+    engine.frame_set(1)?;
+    engine.frame_set(9)?;
+    let camera = engine.find(Kind::Camera, "Camera")?;
+    let curve = engine.driver_add(camera, "lens", 0)?[0];
+    engine.driver_set_expression(curve, "frame - 20")?;
+    engine.frame_set(2)?;
+    let graph = engine.snapshot();
+    let id = crate::scene::ids(&graph, graph.root_record().cameras)
+        .next()
+        .unwrap();
+    assert_eq!(graph.camera(id).unwrap().lens_mm, 1.);
+    Ok(())
+}
+
+#[test]
+fn a_restore_copy_supplies_the_path_of_a_session_without_one() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let recorded = dir.path().join("scene.blend");
+    let mut file = Blend::from_reader(factory()?.exact_save(), 1 << 30)?;
+    let (old, offset) = {
+        let global = file.ids("GLOB").next().unwrap();
+        (global.old(), global.field("filename").unwrap().offset())
+    };
+    let text = recorded.to_string_lossy();
+    file.data_mut(old)?[offset..offset + text.len()].copy_from_slice(text.as_bytes());
+    let copy = dir.path().join("copies");
+    std::fs::create_dir(&copy)?;
+    let copy = copy.join("rollback.blend");
+    std::fs::write(&copy, file.as_bytes())?;
+    let mut engine = NativeEngine::new()?;
+    assert_eq!(engine.file_open_copy(&copy)?, 3);
+    assert_eq!(engine.file_path(), text);
+    Ok(())
+}
+
+#[test]
+fn edits_survive_a_document_directory_that_cannot_hold_temporaries() -> Result<()> {
+    let mut engine = factory()?;
+    let dir = tempfile::tempdir()?;
+    let gone = dir.path().join("missing").join("scene.blend");
+    engine.file_set_filepath(Some(&gone.to_string_lossy()))?;
+    engine.frame_set(12)?;
+    assert_eq!(engine.snapshot().root_record().frame, 12);
+    Ok(())
+}
+
+#[test]
+fn a_stack_that_adds_faces_to_a_textured_mesh_gets_a_uv_stream() -> Result<()> {
+    use ba_scene_graph::{Entity, MaterialGraph, Mesh, Scene};
+    let mut scene = Scene::default();
+    let asset = scene
+        .assets
+        .intern_encoded(vec![std::borrow::Cow::Borrowed(&b"texture"[..])])
+        .map_err(ShimError::value)?;
+    let mut textured = MaterialGraph::principled([0.5; 3]);
+    textured.nodes.insert(
+        99,
+        ba_scene_graph::shader::Node {
+            ty: "image_texture",
+            params: [
+                (
+                    "alpha_type",
+                    ba_scene_graph::shader::Value::Enum("auto".into()),
+                ),
+                (
+                    "colorspace",
+                    ba_scene_graph::shader::Value::Enum("sRGB".into()),
+                ),
+                ("filename", ba_scene_graph::shader::Value::Asset(asset)),
+            ]
+            .into(),
+        },
+    );
+    let surface = textured
+        .nodes
+        .iter()
+        .find(|(_, node)| node.ty == "principled_bsdf")
+        .map(|(id, _)| *id)
+        .unwrap();
+    textured
+        .nodes
+        .get_mut(&surface)
+        .unwrap()
+        .params
+        .remove("base_color");
+    textured.links.push(ba_scene_graph::shader::Link {
+        src: 99,
+        out: "color",
+        dst: surface,
+        inlet: "base_color",
+    });
+    scene.materials.insert([5; 16], textured);
+    scene.meshes.insert(
+        [1; 16],
+        Mesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            slots: vec![[5; 16]],
+            ..Default::default()
+        },
+    );
+    let mut entity = Entity::new([2; 16]);
+    entity.geometry = [1; 16];
+    scene.entities.insert([2; 16], entity);
+    let graph = scene.build().map_err(ShimError::value)?;
+    let grow = |mesh: &eval::GpuMesh, _: i32| -> Result<eval::GpuMeshOutput> {
+        Ok(eval::GpuMeshOutput {
+            positions: mesh.positions.clone(),
+            normals: vec![],
+            faces: vec![vec![0, 1, 2]],
+            adapter: String::new(),
+        })
+    };
+    let next = eval::evaluate_mesh_with_hook(&graph, [2; 16], &grow, 1)?;
+    assert_eq!(next.mesh_view([1; 16]).unwrap().uv.unwrap().len(), 3);
+    let collapse = |mesh: &eval::GpuMesh, _: i32| -> Result<eval::GpuMeshOutput> {
+        Ok(eval::GpuMeshOutput {
+            positions: mesh.positions.clone(),
+            normals: vec![],
+            faces: vec![vec![0, 0, 1]],
+            adapter: String::new(),
+        })
+    };
+    assert!(eval::evaluate_mesh_with_hook(&next, [2; 16], &collapse, 1).is_err());
+    Ok(())
+}

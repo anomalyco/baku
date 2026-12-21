@@ -442,7 +442,15 @@ impl NativeEngine {
     }
     pub fn file_open_copy(&mut self, path: impl AsRef<Path>) -> Result<i32> {
         let bytes = std::fs::read(path)?;
-        let doc = Document::parse_from(&bytes, self.doc.path.clone(), None, false)?;
+        // A session without a path takes the one the copy recorded.
+        let mut home = self.doc.path.clone();
+        if home.as_os_str().is_empty() {
+            let copy = Blend::from_reader(bytes.as_slice(), 2 << 30)?;
+            if let Some(global) = copy.ids("GLOB").next() {
+                home = PathBuf::from(global.string("filename"));
+            }
+        }
+        let doc = Document::parse_from(&bytes, home, None, false)?;
         let count = doc.file.blend().ids("OB").count() as i32;
         let graph = (*doc.graph).clone();
         self.publish(doc, graph)?;

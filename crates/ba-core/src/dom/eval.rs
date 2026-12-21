@@ -14,14 +14,22 @@ use std::{collections::BTreeSet, io::Write, path::Path, sync::Arc};
 pub(super) fn lower(bytes: &[u8], path: &Path) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".ba-eval-").suffix(".blend");
-    let mut stream = if path.as_os_str().is_empty() {
-        builder.tempfile()?
-    } else {
-        builder.tempfile_in(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?
+    // A missing or read-only document directory must not block editing;
+    // relative assets are then unresolved, as for an unsaved document.
+    let beside = (!path.as_os_str().is_empty())
+        .then(|| {
+            builder
+                .tempfile_in(
+                    path.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new(".")),
+                )
+                .ok()
+        })
+        .flatten();
+    let mut stream = match beside {
+        Some(stream) => stream,
+        None => builder.tempfile()?,
     };
     stream.write_all(bytes)?;
     stream.flush()?;
@@ -433,7 +441,25 @@ pub fn evaluate_mesh_with_hook(
         };
         let input = GpuMesh::from_bsg(&original)?;
         let output = hook.evaluate(&input, frame).map_err(anyhow::Error::from)?;
-        let evaluated = output.to_bsg(&original)?;
+        let mut evaluated = output.to_bsg(&original)?;
+        ensure!(
+            output.faces.is_empty() || !evaluated.indices.is_empty(),
+            "evaluated mesh has only degenerate faces"
+        );
+        // The worker requires a UV stream for every textured slot.
+        if evaluated.uv.is_empty()
+            && evaluated.slots.iter().any(|slot| {
+                scene.materials.get(slot).is_some_and(|material| {
+                    material
+                        .nodes
+                        .values()
+                        .any(|n| matches!(n.ty, "image_texture" | "normal_map"))
+                        || material.links.iter().any(|link| link.out == "UV")
+                })
+            })
+        {
+            evaluated.uv.resize(evaluated.indices.len() * 3, [0.; 2]);
+        }
         let shared = scene
             .entities
             .values()
@@ -574,40 +600,52 @@ macro_rules! native_eval_gpu {
     }};
 }
 
-/// RNA channel to the scalar SDNA slot the bridge reads for this ID.
-fn channel_field(id: ba_blend::Value<'_>, path: &str, index: i32) -> Option<(&'static str, usize)> {
+/// RNA channel to the scalar SDNA slot the bridge reads for this ID, with
+/// the property's hard range. A curve or driver may overshoot it; the
+/// evaluated value is clamped as RNA does on assignment.
+fn channel_field(
+    id: ba_blend::Value<'_>,
+    path: &str,
+    index: i32,
+) -> Option<(&'static str, usize, [f32; 2])> {
+    const ANY: [f32; 2] = [f32::MIN, f32::MAX];
+    const POSITIVE: [f32; 2] = [0., f32::MAX];
+    const PI: f32 = std::f32::consts::PI;
     let at = usize::try_from(index.max(0)).ok()?;
-    let scalar = |field| (at == 0).then_some((field, 0));
+    let scalar = |field, range| (at == 0).then_some((field, 0, range));
     match (id.ty(), path) {
-        ("Object", "location") => Some(("loc", at)),
-        ("Object", "rotation_euler") => Some(("rot", at)),
-        ("Object", "rotation_quaternion") => Some(("quat", at)),
-        ("Object", "scale") => Some(("size", at)),
-        ("Object", "delta_location") => Some(("dloc", at)),
-        ("Object", "delta_rotation_euler") => Some(("drot", at)),
-        ("Object", "delta_scale") => Some(("dscale", at)),
-        ("Camera", "lens") => scalar("lens"),
-        ("Camera", "ortho_scale") => scalar("ortho_scale"),
-        ("Camera", "clip_start") => scalar("clipsta"),
-        ("Camera", "clip_end") => scalar("clipend"),
-        ("Camera", "shift_x") => scalar("shiftx"),
-        ("Camera", "shift_y") => scalar("shifty"),
-        ("Camera", "sensor_width") => scalar("sensor_x"),
-        ("Camera", "sensor_height") => scalar("sensor_y"),
-        ("Camera", "dof.focus_distance") => scalar("dof.focus_distance"),
-        ("Camera", "dof.aperture_fstop") => scalar("dof.aperture_fstop"),
-        ("Lamp", "energy") => scalar(if id.field("energy_new").is_some() {
-            "energy_new"
-        } else {
-            "energy"
-        }),
-        ("Lamp", "color") => ["r", "g", "b"].get(at).map(|field| (*field, 0)),
-        ("Lamp", "shadow_soft_size") => scalar("radius"),
-        ("Lamp", "spot_size") => scalar("spotsize"),
-        ("Lamp", "spot_blend") => scalar("spotblend"),
-        ("Lamp", "size") => scalar("area_size"),
-        ("Lamp", "size_y") => scalar("area_sizey"),
-        ("Lamp", "angle") => scalar("sun_angle"),
+        ("Object", "location") => Some(("loc", at, ANY)),
+        ("Object", "rotation_euler") => Some(("rot", at, ANY)),
+        ("Object", "rotation_quaternion") => Some(("quat", at, ANY)),
+        ("Object", "scale") => Some(("size", at, ANY)),
+        ("Object", "delta_location") => Some(("dloc", at, ANY)),
+        ("Object", "delta_rotation_euler") => Some(("drot", at, ANY)),
+        ("Object", "delta_scale") => Some(("dscale", at, ANY)),
+        ("Camera", "lens") => scalar("lens", [1., f32::MAX]),
+        ("Camera", "ortho_scale") => scalar("ortho_scale", [1e-6, f32::MAX]),
+        ("Camera", "clip_start") => scalar("clipsta", [1e-6, f32::MAX]),
+        ("Camera", "clip_end") => scalar("clipend", [1e-6, f32::MAX]),
+        ("Camera", "shift_x") => scalar("shiftx", ANY),
+        ("Camera", "shift_y") => scalar("shifty", ANY),
+        ("Camera", "sensor_width") => scalar("sensor_x", [1., f32::MAX]),
+        ("Camera", "sensor_height") => scalar("sensor_y", [1., f32::MAX]),
+        ("Camera", "dof.focus_distance") => scalar("dof.focus_distance", POSITIVE),
+        ("Camera", "dof.aperture_fstop") => scalar("dof.aperture_fstop", [1e-4, f32::MAX]),
+        ("Lamp", "energy") => scalar(
+            if id.field("energy_new").is_some() {
+                "energy_new"
+            } else {
+                "energy"
+            },
+            ANY,
+        ),
+        ("Lamp", "color") => ["r", "g", "b"].get(at).map(|field| (*field, 0, POSITIVE)),
+        ("Lamp", "shadow_soft_size") => scalar("radius", POSITIVE),
+        ("Lamp", "spot_size") => scalar("spotsize", [1f32.to_radians(), PI]),
+        ("Lamp", "spot_blend") => scalar("spotblend", [0., 1.]),
+        ("Lamp", "size") => scalar("area_size", [1e-5, f32::MAX]),
+        ("Lamp", "size_y") => scalar("area_sizey", [1e-5, f32::MAX]),
+        ("Lamp", "angle") => scalar("sun_angle", [0., PI]),
         _ => None,
     }
 }
@@ -664,7 +702,8 @@ impl super::Document {
                         continue;
                     };
                     if slot.bytes().len() == 4 && slot.ty() == "float" && value.is_finite() {
-                        patches.push((id.old(), slot.offset(), value));
+                        let [min, max] = field.2;
+                        patches.push((id.old(), slot.offset(), value.clamp(min, max)));
                     }
                 }
             }
