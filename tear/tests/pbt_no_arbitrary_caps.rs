@@ -331,9 +331,9 @@ mod worker {
         // displaced the previous result again would be visible.
         assert!(different_pixels(&resident[0], &resident[1]) > 64);
         assert!(different_pixels(&resident[2], &resident[3]) > 64);
-        for i in 1..steps.len() {
+        for (i, frame) in resident.iter().enumerate().skip(1) {
             let fresh = live_frames(&bin, scenes(i..i + 1));
-            assert!(different_pixels(&resident[i], &fresh[0]) <= 8, "step {i}");
+            assert!(different_pixels(frame, &fresh[0]) <= 8, "step {i}");
         }
     }
 
