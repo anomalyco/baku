@@ -289,7 +289,7 @@ struct Sync {
     Hash hash{}, layout{};
     ccl::Geometry *node = nullptr;
     uint32_t vertices = 0;
-    bool generated = false, corner_normals = false;
+    bool generated = false, corner_normals = false, displaced = false;
     uint32_t subtype = 1;
     ccl::Shader *volume_shader = nullptr;
     std::vector<Hash> attributes;
@@ -428,6 +428,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   auto slots = store.get(r.hash(), 13);
   require(!slots.bytes.empty(), "invalid material slots");
   std::vector<Id> bindings;
+  bool displaced = false;
   const auto owner = imported.slots.find(instances.begin()->second.name);
   const bool bound = owner != imported.slots.end() &&
       std::all_of(instances.begin(), instances.end(), [&](const auto &item) {
@@ -449,6 +450,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     auto mat = materials.at(id);
     m.shaders.push_back(mat.shader);
     m.generated |= mat.generated;
+    displaced |= mat.displaced;
     if (linked && mat.uv && m.uv.empty()) {
       auto it = imported.uv.find(owner->first);
       if (it != imported.uv.end() && it->second.indices == indices_hash) {
@@ -481,6 +483,13 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   if (slot.imported_motion != Hash{} &&
       (!sample || slot.imported_motion != motion_hash || slot.motion_owner != instances.begin()->first ||
        slot.hash != hash)) {
+    slot.hash = {};
+    slot.layout = {};
+  }
+  // Cycles displaces resident vertices and normals in place whenever the
+  // mesh or its shader updates. Upload the authored mesh for every revision
+  // so it never displaces, or keeps, an already displaced surface.
+  if (displaced || slot.displaced) {
     slot.hash = {};
     slot.layout = {};
   }
@@ -526,6 +535,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     slot.subtype = 4;
     slot.hash = hash;
     slot.layout = keys->hash;
+    slot.displaced = false;
     changes.meshes += changed;
     return;
   }
@@ -541,7 +551,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
                               slot.corner_normals == m.corner_normals;
   auto *mesh = sync_mesh(scene, m, existing, positions_only);
   sync_deform(scene, mesh, store, deform, v, shutter, true);
-  slot = {hash, layout, mesh, v, m.generated, m.corner_normals};
+  slot = {hash, layout, mesh, v, m.generated, m.corner_normals, displaced};
   slot.use_face_normals = use_face_normals;
   slot.attributes = std::move(attribute_hashes);
   slot.bindings = std::move(bindings);

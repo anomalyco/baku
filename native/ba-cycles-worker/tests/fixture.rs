@@ -542,6 +542,8 @@ pub(super) struct Extended {
     pub dimensions: [u32; 2],
     pub asset: Option<Vec<u8>>,
     pub volume_padding: usize,
+    pub revision: u64,
+    pub samples: u32,
 }
 
 #[allow(dead_code)]
@@ -560,8 +562,8 @@ pub(super) fn extended(dir: &Path, scene: Extended) {
         kind,
         registry,
         false,
-        1,
-        1,
+        scene.revision,
+        scene.samples,
         Live {
             extended: Some(scene),
             ..Live::default()

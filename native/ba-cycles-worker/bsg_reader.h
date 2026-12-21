@@ -39,15 +39,6 @@ inline void check_frame_shape(uint32_t width, uint32_t height)
           "invalid Cycles frame dimensions");
 }
 
-// Single-tile DenoiserGPU packs two float3 guides (albedo and normal)
-// into an int-sized allocation. OIDN indexes its float3 scratch pass by int.
-inline void check_denoise_shape(int width, int height, bool gpu)
-{
-  const int components = gpu ? 3 + 3 : 3;
-  require(int64_t(width) * height <= INT32_MAX / components,
-          "Cycles denoiser component count overflow");
-}
-
 std::string hex(Bytes bytes);
 Hash digest(std::string_view data);
 
@@ -140,6 +131,8 @@ struct Material {
   ccl::Shader *shader;
   bool generated, uv, has_assets;
   Hash volume_marker{};
+  // Cycles moves the vertices of meshes with true displacement in place.
+  bool displaced = false;
 };
 struct TextureAsset {
   std::string path;

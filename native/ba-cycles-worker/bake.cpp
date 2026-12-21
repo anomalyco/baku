@@ -1,5 +1,6 @@
 #include "bake.h"
 #include "snapshot.h"
+#include "cycles_limits.h"
 #include "scene/shader.h"
 #include "scene/background.h"
 #include "scene/bake.h"
@@ -197,6 +198,7 @@ size_t bake(Session &session, SessionParams params, Object *target, const Settin
                                               {"NORMAL", PASS_NORMAL},
                                               {"AO", PASS_AO}};
   require(types.contains(type), "invalid bake type");
+  check_gpu_work(gpu_work_states(*session.device), job.width, job.height, job.samples);
   auto driver = std::make_unique<Atlas>(job.width, job.height);
   auto *atlas = driver.get();
   auto count = atlas->rasterize(static_cast<ccl::Mesh *>(target->get_geometry()));

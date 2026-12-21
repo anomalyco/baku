@@ -366,10 +366,11 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
       volume_marker = asset->volume_binding == Hash{} ? graph : asset->volume_binding;
     }
   }
+  const bool displaced = method != DISPLACE_BUMP && g->output()->input("Displacement")->link;
   auto *result = existing ? existing : scene.create_node<Shader>();
   result->set_displacement_method(method);
   result->set_graph(std::move(g));
   result->tag_update(&scene);
-  return {result, generated, uv, has_assets, volume_marker};
+  return {result, generated, uv, has_assets, volume_marker, displaced};
 }
 } // namespace ba

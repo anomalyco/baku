@@ -2,6 +2,7 @@
 #include "aovs.h"
 #include "bake.h"
 #include "external.h"
+#include "cycles_limits.h"
 
 #include "device/device.h"
 #include "scene/background.h"
@@ -370,8 +371,10 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
     auto arena = load(options.at("--arena"));
     Store store(descriptor, arena);
     settings = populate(*session.scene, store, scratch.path, sync);
+    check_gpu_work(gpu_work_states(*session.device), settings.width, settings.height,
+                   settings.samples);
     if (denoise)
-      check_denoise_shape(settings.width, settings.height, false);
+      check_denoise(*session.scene, settings.width, settings.height, false);
     validate_display(settings.display);
     std::cout << "{\"root\":\"" << hex(store.root) << "\",\"revision\":" << store.revision
               << ",\"slabs\":" << store.entries.size() << "}\n";
