@@ -30,20 +30,17 @@ pub(super) fn stage(file: &Blend<'_>, dir: &Path, scene: &mut Scene) -> Option<(
         .or_else(|| file.ids("SC").next())?;
     let members = super::super::members(sc)?;
     let subframe = sc.float("r.subframe");
-    let objects: Vec<_> = file.objects().take(65537).collect();
-    if objects.len() > 65536
-        || !objects.iter().any(|o| {
-            o.ty == ObjectType::Mesh
-                && members.contains(&o.old)
-                && file.get(o.data).is_some_and(|m| m.ty() == "ID")
-        })
-    {
+    let objects: Vec<_> = file.objects().collect();
+    if !objects.iter().any(|o| {
+        o.ty == ObjectType::Mesh
+            && members.contains(&o.old)
+            && file.get(o.data).is_some_and(|m| m.ty() == "ID")
+    }) {
         return None;
     }
     let offsets = motion_samples::sample_offsets(shutter, 1);
     let center = offsets.iter().position(|&v| v == 0.)?;
     let mut frames = Vec::new();
-    let mut total = 0;
     for &offset in &offsets {
         let mut actors = objects.clone();
         let frame = scene.frame as f32 + subframe + offset;
@@ -59,10 +56,6 @@ pub(super) fn stage(file: &Blend<'_>, dir: &Path, scene: &mut Scene) -> Option<(
             sample.entities.insert(entity.id, entity);
         }
         constraints::solve(file, &mut sample, &rig.poses, &influences, &id);
-        total += rig.skins.values().map(Vec::len).sum::<usize>();
-        if total > 1_000_000 {
-            return None;
-        }
         frames.push((sample.entities, rig.skins, rig.linked));
     }
     let mut data = b"BAMOT001".to_vec();
@@ -82,7 +75,7 @@ pub(super) fn stage(file: &Blend<'_>, dir: &Path, scene: &mut Scene) -> Option<(
         .iter()
         .filter(|o| o.ty == ObjectType::Mesh && members.contains(&o.old))
     {
-        if obj.name.is_empty() || obj.name.len() > 255 || !names.insert(&obj.name) {
+        if obj.name.is_empty() || !names.insert(&obj.name) {
             return None;
         }
         let settings = light_settings::properties(file.get(obj.old)?, "cycles");
@@ -139,9 +132,6 @@ pub(super) fn stage(file: &Blend<'_>, dir: &Path, scene: &mut Scene) -> Option<(
         if !moving && deform.is_empty() {
             continue;
         }
-        if count >= 4096 {
-            return None;
-        }
         count += 1;
         data.extend((obj.name.len() as u32).to_le_bytes());
         data.extend(obj.name.as_bytes());
@@ -167,7 +157,7 @@ pub(super) fn stage(file: &Blend<'_>, dir: &Path, scene: &mut Scene) -> Option<(
             }
         }
     }
-    if count == 0 || data.len() > 32 << 20 {
+    if count == 0 {
         return None;
     }
     data[pos..pos + 4].copy_from_slice(&count.to_le_bytes());

@@ -19,55 +19,59 @@ struct Membership {
 }
 
 impl Membership {
-    fn visit(
-        &mut self,
-        layer: Value<'_>,
-        inherited: i64,
-        depth: usize,
-        budget: &mut usize,
-    ) -> Option<()> {
-        *budget = budget.checked_sub(1)?;
-        if depth >= 128 || layer.ty() != "LayerCollection" {
-            return None;
+    fn visit(&mut self, roots: Vec<Value<'_>>) -> Option<()> {
+        let mut pending: Vec<(Value<'_>, i64)> = Vec::new();
+        for root in roots.into_iter().rev() {
+            pending.push((root, 0));
         }
-        let collection = layer.follow("collection")?;
-        if collection.ty() != "Collection" {
-            return None;
-        }
-        let mut flags = inherited | layer.int("flag");
-        let restricted = match layer.file().evaluation() {
-            ba_blend::scene::InstanceMode::Render => {
-                collection.int("flag") & COLLECTION_HIDE_RENDER != 0
-            }
-            ba_blend::scene::InstanceMode::Viewport => {
-                collection.int("flag") & COLLECTION_HIDE_VIEWPORT != 0
-                    || flags & LAYER_COLLECTION_HIDE != 0
-            }
-        };
-        if restricted {
-            flags |= LAYER_COLLECTION_EXCLUDE;
-        }
-        for member in collection.list("gobject") {
-            *budget = budget.checked_sub(1)?;
-            let id = member.ptr("ob");
-            if flags & LAYER_COLLECTION_EXCLUDE != 0 {
-                self.hidden.insert(id);
-            } else {
-                self.visible.insert(id);
-                if flags & (1 << 5) != 0 {
-                    self.holdout.insert(id);
+        let mut visited = HashSet::new();
+        while let Some((layer, inherited)) = pending.pop() {
+            if layer.ty() != "LayerCollection" || !visited.insert(layer.old()) {
+                if layer.ty() != "LayerCollection" {
+                    return None;
                 }
-                if flags & (1 << 6) != 0 {
-                    self.indirect.insert(id);
+                continue;
+            }
+            let collection = layer.follow("collection")?;
+            if collection.ty() != "Collection" {
+                return None;
+            }
+            let mut flags = inherited | layer.int("flag");
+            let restricted = match layer.file().evaluation() {
+                ba_blend::scene::InstanceMode::Render => {
+                    collection.int("flag") & COLLECTION_HIDE_RENDER != 0
+                }
+                ba_blend::scene::InstanceMode::Viewport => {
+                    collection.int("flag") & COLLECTION_HIDE_VIEWPORT != 0
+                        || flags & LAYER_COLLECTION_HIDE != 0
+                }
+            };
+            if restricted {
+                flags |= LAYER_COLLECTION_EXCLUDE;
+            }
+            for member in collection.list("gobject") {
+                let id = member.ptr("ob");
+                if flags & LAYER_COLLECTION_EXCLUDE != 0 {
+                    self.hidden.insert(id);
+                } else {
+                    self.visible.insert(id);
+                    if flags & (1 << 5) != 0 {
+                        self.holdout.insert(id);
+                    }
+                    if flags & (1 << 6) != 0 {
+                        self.indirect.insert(id);
+                    }
                 }
             }
-        }
-        for child in layer.list("layer_collections") {
-            self.visit(child, flags, depth + 1, budget)?;
+            let children: Vec<_> = layer.list("layer_collections").collect();
+            for child in children.into_iter().rev() {
+                pending.push((child, flags));
+            }
         }
         Some(())
     }
 }
+
 pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
     let glob = file.ids("GLOB").next();
     let Some(scene) = glob
@@ -90,11 +94,8 @@ pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
         return;
     }
     let mut members = Membership::default();
-    let mut budget = file.blocks().len().saturating_mul(4).max(1024);
-    for root in roots {
-        if members.visit(root, 0, 0, &mut budget).is_none() {
-            return;
-        }
+    if members.visit(roots).is_none() {
+        return;
     }
     for object in objects {
         // A collection instance can use objects outside the active scene.

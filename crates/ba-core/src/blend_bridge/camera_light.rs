@@ -116,7 +116,7 @@ fn track_to(file: &ba_blend::Blend<'_>) -> Option<Vec<u8>> {
     for (i, v) in basis.into_iter().enumerate() {
         *evaluated.col_mut(i) = (v * world.col(i).truncate().length()).extend(0.);
     }
-    if owner.name.is_empty() || owner.name.len() > 255 {
+    if owner.name.is_empty() {
         return None;
     }
     let mut record = b"BACAM001".to_vec();

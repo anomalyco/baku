@@ -7,7 +7,6 @@ use std::collections::HashSet;
 fn split(mesh: Value<'_>) -> bool {
     if mesh
         .array("attribute_storage.dna_attributes")
-        .take(65536)
         .any(|a| a.string("name") == "custom_normal" && a.int("domain") == 3)
     {
         return true;
@@ -18,7 +17,6 @@ fn split(mesh: Value<'_>) -> bool {
         .any(|layer| {
             layer
                 .array("layers")
-                .take(65536)
                 .any(|a| matches!(a.int("type"), 8 | 41) || a.string("name") == "custom_normal")
         })
 }
@@ -33,9 +31,9 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) {
         return;
     }
     let mut data = b"BACNR001".to_vec();
-    for obj in file.ids("OB").take(65536) {
+    for obj in file.ids("OB") {
         let name = obj.id_name();
-        if custom.contains(&obj.ptr("data")) && !name.is_empty() && name.len() <= 255 {
+        if custom.contains(&obj.ptr("data")) && !name.is_empty() {
             data.extend((name.len() as u32).to_le_bytes());
             data.extend(name.as_bytes());
         }

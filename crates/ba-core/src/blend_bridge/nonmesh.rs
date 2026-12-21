@@ -25,7 +25,6 @@ pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object])
     }
     super::nodes_geometry::bind(file, objects);
     let mut bindings = HashMap::new();
-    let mut remaining = 1_000_000usize;
     // Shared data with a stack may fall back to the original ME binding.
     // Keep that same cage for every unmodified user in this case.
     let stacked: std::collections::HashSet<_> = objects
@@ -33,7 +32,7 @@ pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object])
         .filter(|o| o.modifiers.iter().any(|m| m.show_render))
         .map(|o| o.data)
         .collect();
-    let mut nodes_budget = 2_000_000;
+    let mut nodes_budget = usize::MAX;
     for o in objects {
         if !render && o.ty != ObjectType::Mesh {
             continue;
@@ -61,11 +60,9 @@ pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object])
                         usize::try_from(data.int("corners_num").max(data.int("totloop"))).ok()?;
                     let verts =
                         usize::try_from(data.int("verts_num").max(data.int("totvert"))).ok()?;
-                    let cost = corners.max(verts);
-                    if corners == 0 || cost > remaining || !polygon_caps::has_ngons(data) {
+                    if corners == 0 || verts == 0 || !polygon_caps::has_ngons(data) {
                         return None;
                     }
-                    remaining -= cost;
                     Some(o.old)
                 });
                 if let Some(address) = key {
@@ -82,16 +79,13 @@ pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object])
     }
 }
 
-pub(in crate::blend_bridge) const BUDGET: usize = 2_000_000;
-
 pub(in crate::blend_bridge) fn collect(
     file: &Blend<'_>,
     objects: &[Object],
     out: &mut BTreeMap<u64, Mesh>,
 ) {
-    let mut remaining = BUDGET;
     if file.evaluation() == ba_blend::scene::InstanceMode::Render {
-        collection_geometry::collect(file, objects, out, &mut remaining);
+        collection_geometry::collect(file, objects, out);
     }
     let mut visited = std::collections::HashSet::new();
     for o in objects {
@@ -111,13 +105,9 @@ pub(in crate::blend_bridge) fn collect(
                 out.insert(o.data, mesh);
                 continue;
             }
-            _ if remaining == 0 => continue,
-
             "Curve" if o.object_type == 4 => ba_blend::font::tessellate(file, o.data),
             "Curve" => ba_blend::curves::tessellate(file, o.data),
-            "Curves" | "PointCloud" => {
-                ba_blend::strands::tessellate_with_limit(file, o.data, remaining)
-            }
+            "Curves" | "PointCloud" => ba_blend::strands::tessellate(file, o.data),
             "MetaBall" => ba_blend::metaballs::tessellate(file, o.data),
             _ => continue,
         };
@@ -125,12 +115,6 @@ pub(in crate::blend_bridge) fn collect(
         if mesh.corner_verts.is_empty() {
             continue;
         }
-        let work = mesh.corner_verts.len().max(mesh.positions.len());
-        if work > remaining {
-            remaining = 0;
-            continue;
-        }
-        remaining -= work;
         mesh.old = o.data;
         mesh.name = data.id_name().to_owned();
         out.insert(o.data, mesh);

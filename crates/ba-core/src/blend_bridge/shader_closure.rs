@@ -76,7 +76,7 @@ pub(super) fn describe(file: &Blend<'_>, n: &BlenderNode) -> Option<Definition> 
                     .input(key)
                     .and_then(|s| s.default.as_str())
                     .unwrap_or(fallback);
-                if label.len() > 255 || label.contains('\0') {
+                if label.contains('\0') {
                     return None;
                 }
                 bytes.extend((label.len() as u32).to_le_bytes());

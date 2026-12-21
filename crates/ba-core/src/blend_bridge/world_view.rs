@@ -227,7 +227,7 @@ pub(super) fn shader(file: &Blend<'_>, n: &super::BlenderNode) -> Option<super::
         .collect::<Option<Vec<_>>>()?;
     let (mut lo, mut hi) = (f32::MAX, f32::MIN);
     for i in 0..count {
-        let mut points = map.field("cm")?.at(i)?.array("curve").take(1024);
+        let mut points = map.field("cm")?.at(i)?.array("curve");
         lo = lo.min(points.next()?.float("x"));
         hi = hi.max(points.last()?.float("x"));
     }

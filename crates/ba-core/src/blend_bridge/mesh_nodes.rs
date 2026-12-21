@@ -1462,7 +1462,6 @@ impl Geo {
             parts
                 .iter()
                 .try_fold(0usize, |sum, p| sum.checked_add(p.domain_size(domain)))
-                .filter(|&sum| sum <= super::MAX_CORNERS)
                 .context("joined geometry limit")
         };
         let totals = [

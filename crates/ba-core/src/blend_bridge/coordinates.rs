@@ -9,7 +9,7 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
         "ShaderNodeAttribute" => {
             let storage = file.get(n.old)?.follow("storage")?;
             let name = storage.string("name");
-            if storage.int("type") != 0 || name.is_empty() || name.len() > 255 {
+            if storage.int("type") != 0 || name.is_empty() {
                 return None;
             }
             Some(

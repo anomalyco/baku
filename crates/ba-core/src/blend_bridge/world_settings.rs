@@ -5,7 +5,7 @@ use ba_scene_graph::Scene;
 use std::fmt::Write;
 
 // Add-on settings moved from ID.properties to ID.system_properties in 5.x.
-// Keep lookup bounded independently of malformed cyclic IDProperty lists.
+// Value::list() detects malformed cyclic IDProperty lists.
 fn group<'a>(id: Value<'a>, name: &str) -> Option<Value<'a>> {
     ["id.system_properties", "id.properties"]
         .into_iter()
@@ -13,7 +13,6 @@ fn group<'a>(id: Value<'a>, name: &str) -> Option<Value<'a>> {
         .filter(|root| root.ty() == "IDProperty" && root.int("type") == 6)
         .find_map(|root| {
             root.list("data.group")
-                .take(256)
                 .find(|p| p.ty() == "IDProperty" && p.int("type") == 6 && p.string("name") == name)
         })
 }
@@ -21,7 +20,6 @@ fn group<'a>(id: Value<'a>, name: &str) -> Option<Value<'a>> {
 fn property(group: Option<Value<'_>>, name: &str) -> Option<f32> {
     let p = group?
         .list("data.group")
-        .take(256)
         .find(|p| p.ty() == "IDProperty" && p.string("name") == name)?;
     let v = match p.int("type") {
         1 | 10 => p.int("data.val") as f32,

@@ -13,17 +13,7 @@ use ba_blend::{
 use glam::Vec3;
 use std::collections::{HashMap, HashSet};
 
-const MAX_TREE_NODES: usize = 256;
-const MAX_TREE_LINKS: usize = 512;
-const MAX_FIELD_DEPTH: usize = 64;
-const MAX_LINE_COUNT: i64 = 10_000;
-const MAX_CIRCLE_RESOLUTION: i64 = 512;
-const MAX_WORK: usize = 4_000_000;
-
 fn charge(remaining: &mut usize, work: usize) -> Option<()> {
-    if work > MAX_WORK {
-        return None;
-    }
     *remaining = remaining.checked_sub(work)?;
     Some(())
 }
@@ -76,7 +66,6 @@ struct Reader<'a> {
     nodes: HashMap<u64, &'a Node>,
     used_links: HashSet<u64>,
     used_nodes: HashSet<u64>,
-    field_budget: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -104,7 +93,9 @@ impl<'a> Reader<'a> {
         if link.muted || link.to_node != dest.old || link.to_socket != socket.old {
             return None;
         }
-        self.used_links.insert(link.old);
+        if !self.used_links.insert(link.old) {
+            return None;
+        }
         let from_node = self.nodes.get(&link.from_node).copied()?;
         let from_socket = from_node
             .outputs
@@ -233,10 +224,7 @@ fn compile_vector<'a>(
     socket: &'a Socket,
     depth: usize,
 ) -> Option<VectorField> {
-    if depth > MAX_FIELD_DEPTH {
-        return None;
-    }
-    reader.field_budget = reader.field_budget.checked_sub(1)?;
+    let _ = depth;
     let field = match node.idname.as_str() {
         "GeometryNodeInputPosition" => {
             if !output_is(socket, "Position") {
@@ -267,10 +255,7 @@ fn compile_scalar<'a>(
     socket: &'a Socket,
     depth: usize,
 ) -> Option<ScalarField> {
-    if depth > MAX_FIELD_DEPTH {
-        return None;
-    }
-    reader.field_budget = reader.field_budget.checked_sub(1)?;
+    let _ = depth;
     let field = match node.idname.as_str() {
         "ShaderNodeSeparateXYZ" => {
             let axis = if output_is(socket, "X") {
@@ -456,9 +441,6 @@ pub(super) fn evaluate(
         .get(group_pointer)
         .filter(|value| value.ty() == "bNodeTree")?;
     let tree = NodeTree::from_value(group_value);
-    if tree.nodes.len() > MAX_TREE_NODES || tree.links.len() > MAX_TREE_LINKS {
-        return None;
-    }
     if tree.links.iter().any(|link| link.muted) {
         return None;
     }
@@ -493,7 +475,6 @@ pub(super) fn evaluate(
         nodes,
         used_links: HashSet::new(),
         used_nodes: HashSet::new(),
-        field_budget: MAX_TREE_LINKS,
     };
     reader.used_nodes.insert(group_output.old);
 
@@ -556,7 +537,7 @@ pub(super) fn evaluate(
         return None;
     }
     let resolution = socket_int(reader.unlinked(circle, "Resolution")?)?;
-    if !(3..=MAX_CIRCLE_RESOLUTION).contains(&resolution) {
+    if resolution < 3 {
         return None;
     }
     let resolution = resolution as usize;
@@ -601,7 +582,7 @@ pub(super) fn evaluate(
         return None;
     }
     let count = socket_int(reader.unlinked(mesh_line, "Count")?)?;
-    if !(2..=MAX_LINE_COUNT).contains(&count) {
+    if count < 2 {
         return None;
     }
     let count = count as usize;

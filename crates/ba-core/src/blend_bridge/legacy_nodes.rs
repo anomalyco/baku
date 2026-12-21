@@ -519,10 +519,6 @@ pub(crate) fn upgrade_tree(
 }
 
 pub(crate) fn upgrade(file: &Blend<'_>, tree: &NodeTree) -> Option<NodeTree> {
-    // The same bounds as group inlining; a larger tree is left as saved.
-    if tree.nodes.len() > super::MAX_NODES || tree.links.len() > super::MAX_LINKS {
-        return None;
-    }
     let version = version(file);
     let mut tree = tree.clone();
     // `node.cc` reads socket values as raw records in every file before 3.0.

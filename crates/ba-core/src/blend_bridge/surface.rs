@@ -313,7 +313,7 @@ fn describe_with_sources(
                 return Ok(None);
             };
             let name = storage.string("layer_name");
-            (!name.is_empty() && name.len() <= 255).then(|| {
+            (!name.is_empty()).then(|| {
                 Definition::new("attribute")
                     .param("attribute", Value::Str(name.into()))
                     .out("Color", "color")
@@ -423,7 +423,11 @@ impl<'a> Sources<'a> {
         mut node: &'a BlenderNode,
         mut input: &'a Socket,
     ) -> Option<(&'a BlenderNode, &'a Socket)> {
-        for _ in 0..64 {
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if !seen.insert((node.old, input.old)) {
+                return None;
+            }
             let link = self.links.get(&(node.old, input.old))?;
             node = *self.nodes.get(&link.from_node)?;
             let socket = node.outputs.iter().find(|s| s.old == link.from_socket)?;
@@ -452,7 +456,6 @@ impl<'a> Sources<'a> {
                 return Some((node, socket));
             }
         }
-        None
     }
 }
 
@@ -659,13 +662,9 @@ pub(super) fn graph(
     let no_libraries = linked_material::Sources::default();
     let tree = flat.as_ref().map_or(tree, |f| &f.tree);
     let mut staged = Vec::new();
-    let mut skies = 0;
-    let mut definition = |node: &BlenderNode, scene: &mut Scene| {
-        if node.idname == "ShaderNodeTexSky" {
-            if output_type != "ShaderNodeOutputWorld" || skies >= 4 {
-                return Ok(None);
-            }
-            skies += 1;
+    let definition = |node: &BlenderNode, scene: &mut Scene| {
+        if node.idname == "ShaderNodeTexSky" && output_type != "ShaderNodeOutputWorld" {
+            return Ok(None);
         }
         let original;
         let mut owner = (file, dir, &libraries);

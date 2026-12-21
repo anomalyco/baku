@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 
 fn poly(cv: Value<'_>) -> bool {
     cv.array("geometry.attribute_storage.dna_attributes")
-        .take(1024)
         .find(|v| {
             v.string("name") == "curve_type"
                 && v.int("domain") == 4
@@ -38,12 +37,12 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) {
     let mut record = b"BAHAIR02".to_vec();
     record.extend([shape, subdivisions]);
     let mut curves = BTreeMap::new();
-    for cv in file.ids("CV").take(64) {
+    for cv in file.ids("CV") {
         curves.insert(cv.old(), poly(cv));
     }
-    for object in file.ids("OB").take(65536) {
+    for object in file.ids("OB") {
         let name = object.id_name();
-        if !name.is_empty() && name.len() <= 255 && curves.get(&object.ptr("data")) == Some(&true) {
+        if !name.is_empty() && curves.get(&object.ptr("data")) == Some(&true) {
             record.extend((name.len() as u32).to_le_bytes());
             record.extend(name.as_bytes());
         }

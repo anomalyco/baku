@@ -7,7 +7,6 @@ use ba_scene_graph::{Scene, wire};
 fn attribute<'a>(cv: Value<'a>, name: &str, ty: i64, count: usize) -> Option<&'a [u8]> {
     let a = cv
         .array("geometry.attribute_storage.dna_attributes")
-        .take(1024)
         .find(|v| v.string("name") == name)?;
     if a.int("domain") != 0 || a.int("data_type") != ty || a.int("storage_type") != 0 {
         return None;
@@ -22,7 +21,7 @@ fn attribute<'a>(cv: Value<'a>, name: &str, ty: i64, count: usize) -> Option<&'a
     array.data("data")
 }
 
-fn strands(file: &Blend<'_>, cv: Value<'_>, budget: &mut usize) -> Option<Vec<u8>> {
+fn strands(file: &Blend<'_>, cv: Value<'_>) -> Option<Vec<u8>> {
     let n = usize::try_from(
         cv.int("geometry.point_num")
             .max(cv.int("geometry.point_size")),
@@ -33,10 +32,9 @@ fn strands(file: &Blend<'_>, cv: Value<'_>, budget: &mut usize) -> Option<Vec<u8
             .max(cv.int("geometry.curve_size")),
     )
     .ok()?;
-    if n < 2 || n > *budget || count == 0 || count > n / 2 {
+    if n < 2 || count == 0 || count > n / 2 {
         return None;
     }
-    *budget -= n;
     let offsets = cv.data("geometry.curve_offsets")?.get(..(count + 1) * 4)?;
     let endian = cv.header().endian;
     let indices: Vec<_> = offsets
@@ -54,11 +52,7 @@ fn strands(file: &Blend<'_>, cv: Value<'_>, budget: &mut usize) -> Option<Vec<u8
     let p = attribute(cv, "position", 7, n)?.get(..n * 12)?;
     let radius = attribute(cv, "radius", 5, n)?.get(..n * 4)?;
     // A `BAHAIR01` record only binds to a proxy mesh emitted by `nonmesh::collect`.
-    let proxy = ba_blend::strands::tessellate_with_limit(
-        file,
-        cv.old(),
-        super::super::eval::nonmesh::BUDGET,
-    )?;
+    let proxy = ba_blend::strands::tessellate(file, cv.old())?;
     let mesh = lower(&proxy, vec![[1; 16]]).ok()?;
     let mut data = b"BAHAIR01".to_vec();
     let pos: Vec<_> = mesh
@@ -99,12 +93,8 @@ fn strands(file: &Blend<'_>, cv: Value<'_>, budget: &mut usize) -> Option<Vec<u8
 }
 
 pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) {
-    let mut budget = 500_000;
-    for cv in file.ids("CV").take(64) {
-        if scene.assets.0.len() >= 256 {
-            break;
-        }
-        if let Some(bytes) = strands(file, cv, &mut budget) {
+    for cv in file.ids("CV") {
+        if let Some(bytes) = strands(file, cv) {
             let h = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
             scene
                 .assets

@@ -18,11 +18,6 @@ use ba_geonodes_gpu::{
 };
 use std::collections::{HashMap, HashSet};
 
-const MAX_TREE_NODES: usize = 4096;
-const MAX_TREE_LINKS: usize = 8192;
-const MAX_FIELD_DEPTH: usize = 48;
-const MAX_FIELD_NODES: usize = 512;
-
 const SOCK_FLOAT: i32 = 0;
 const SOCK_VECTOR: i32 = 1;
 const SOCK_RGBA: i32 = 2;
@@ -277,15 +272,12 @@ struct Decoder<'f, 'a> {
     visiting: HashSet<u64>,
     graph: NodeGraph,
     materials: Vec<u64>,
-    field_budget: usize,
+    field_visiting: HashSet<(u64, u64)>,
 }
 
 impl<'f, 'a> Decoder<'f, 'a> {
     fn new(file: &'f Blend<'a>, tree: &'f NodeTree) -> Option<Self> {
-        if tree.tree_type != 3
-            || tree.nodes.len() > MAX_TREE_NODES
-            || tree.links.len() > MAX_TREE_LINKS
-        {
+        if tree.tree_type != 3 {
             return None;
         }
         let nodes: HashMap<u64, &'f Node> =
@@ -325,7 +317,7 @@ impl<'f, 'a> Decoder<'f, 'a> {
             visiting: HashSet::new(),
             graph,
             materials: Vec::new(),
-            field_budget: MAX_FIELD_NODES,
+            field_visiting: HashSet::new(),
         })
     }
 
@@ -472,10 +464,24 @@ impl<'f, 'a> Decoder<'f, 'a> {
         socket: &'f Socket,
         depth: usize,
     ) -> Option<FieldExpr> {
-        if depth > MAX_FIELD_DEPTH || self.field_budget == 0 || node.flag & 512 != 0 {
+        if node.flag & 512 != 0 {
             return None;
         }
-        self.field_budget -= 1;
+        let key = (node.old, socket.old);
+        if !self.field_visiting.insert(key) {
+            return None;
+        }
+        let result = self.decode_field_inner(node, socket, depth);
+        self.field_visiting.remove(&key);
+        result
+    }
+
+    fn decode_field_inner(
+        &mut self,
+        node: &'f Node,
+        socket: &'f Socket,
+        depth: usize,
+    ) -> Option<FieldExpr> {
         match node.idname.as_str() {
             "GeometryNodeInputPosition" => {
                 if !output_is(socket, "Position") {
@@ -802,7 +808,7 @@ impl<'f, 'a> Decoder<'f, 'a> {
             }
             return Some(0);
         }
-        if self.visiting.len() >= 48 || self.visiting.contains(&node.old) {
+        if self.visiting.contains(&node.old) {
             return None;
         }
         if let Some(&id) = self.memo.get(&node.old) {
@@ -1037,7 +1043,7 @@ impl<'f, 'a> Decoder<'f, 'a> {
             "GeometryNodeSubdivideMesh" => {
                 let input = self.geometry_input(node, &["Mesh", "Geometry"])?;
                 let level = self.constant_int_input(node, &["Level"])?;
-                if !(0..=6).contains(&level) {
+                if !(0..=15).contains(&level) {
                     return None;
                 }
                 Some(Built::node(GpuNode::SubdivideMesh {
@@ -1325,22 +1331,45 @@ fn reserve(graph: &NodeGraph, remaining: &mut usize) -> Result<()> {
                 MeshPrimitive::Cube { .. } => 24,
                 MeshPrimitive::Grid {
                     vertices: [x, y], ..
-                } => 4 * x as usize * y as usize,
+                } => 4usize
+                    .checked_mul(x as usize)
+                    .and_then(|n| n.checked_mul(y as usize))
+                    .ok_or_else(|| anyhow!("geometry node size overflow"))?,
                 MeshPrimitive::UVSphere {
                     segments, rings, ..
-                } => 6 * segments as usize * rings as usize,
-                MeshPrimitive::IcoSphere { subdivisions, .. } => 60 * 4usize.pow(subdivisions - 1),
+                } => 6usize
+                    .checked_mul(segments as usize)
+                    .and_then(|n| n.checked_mul(rings as usize))
+                    .ok_or_else(|| anyhow!("geometry node size overflow"))?,
+                MeshPrimitive::IcoSphere { subdivisions, .. } => {
+                    let steps = 4usize
+                        .checked_pow(subdivisions.saturating_sub(1))
+                        .ok_or_else(|| anyhow!("geometry node size overflow"))?;
+                    60usize
+                        .checked_mul(steps)
+                        .ok_or_else(|| anyhow!("geometry node size overflow"))?
+                }
                 MeshPrimitive::Cylinder { vertices, .. } | MeshPrimitive::Cone { vertices, .. } => {
-                    10 * vertices as usize
+                    10usize
+                        .checked_mul(vertices as usize)
+                        .ok_or_else(|| anyhow!("geometry node size overflow"))?
                 }
                 MeshPrimitive::Torus {
                     major_segments,
                     minor_segments,
                     ..
-                } => 4 * major_segments as usize * minor_segments as usize,
+                } => 4usize
+                    .checked_mul(major_segments as usize)
+                    .and_then(|n| n.checked_mul(minor_segments as usize))
+                    .ok_or_else(|| anyhow!("geometry node size overflow"))?,
             },
             GpuNode::SubdivideMesh { input, levels } => {
-                sizes[*input].saturating_mul(4usize.pow(*levels))
+                let factor = 4usize
+                    .checked_pow(*levels)
+                    .ok_or_else(|| anyhow!("geometry node size overflow"))?;
+                sizes[*input]
+                    .checked_mul(factor)
+                    .ok_or_else(|| anyhow!("geometry node size overflow"))?
             }
             GpuNode::JoinGeometry(inputs) => inputs
                 .iter()
@@ -1458,11 +1487,6 @@ fn evaluate_decoded(
             preserves || point_source || (mesh.uvs.is_empty() && !mesh.sharp_edge.contains(&true)),
             "unsupported corner attribute propagation"
         );
-        ensure!(
-            mesh.positions.len().max(mesh.corner_verts.len())
-                <= (*remaining).min(super::MAX_CORNERS),
-            "geometry nodes input limit"
-        );
         let input = build_input(&engine, mesh, slots.len())?;
         graph.nodes[0] = GpuNode::Input(input);
     }
@@ -1479,19 +1503,9 @@ fn evaluate_decoded(
         }
     }
     reserve(&graph, remaining)?;
-    let subdivides = graph
-        .nodes
-        .iter()
-        .any(|n| matches!(n, GpuNode::SubdivideMesh { levels: 1.., .. }));
     for node in &mut graph.nodes {
         if let GpuNode::MeshPrimitive(kind) = node {
             *node = GpuNode::Input(primitive(&engine, kind)?);
-        }
-        if subdivides && let GpuNode::Input(input) = node {
-            ensure!(
-                input.topology.faces().all(|f| f.len() <= 256),
-                "geometry nodes subdivision face limit"
-            );
         }
     }
     let value = graph.evaluate(&engine)?;
@@ -1501,11 +1515,6 @@ fn evaluate_decoded(
             bail!("unrealized geometry-nodes instances are not a mesh result")
         }
     };
-    let output_cost = output.positions.len().max(output.topology.indices.len());
-    ensure!(
-        output_cost <= super::MAX_CORNERS,
-        "geometry nodes output limit"
-    );
     let mut result = lower_output(&engine, &output)?;
     if preserves {
         ensure!(

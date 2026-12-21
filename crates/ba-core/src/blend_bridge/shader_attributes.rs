@@ -25,7 +25,7 @@ pub(super) fn curvature() -> Definition {
 
 pub(super) fn named_uv(file: &Blend<'_>, node: &BlenderNode) -> Option<Definition> {
     let name = file.get(node.old)?.follow("storage")?.string("uv_map");
-    if name.is_empty() || name.len() > 63 || node.custom1 != 0 {
+    if name.is_empty() || node.custom1 != 0 {
         return None;
     }
     Some(
@@ -162,8 +162,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
     if wanted.is_empty() {
         return;
     }
-    let mut budget = 1_000_000usize;
-    let mut count = 0;
+    let mut budget = usize::MAX;
     // Use the same convex-polygon loop order as the main mesh pipeline.
     super::super::eval::nonmesh::prepare(file, &mut objects);
     let mut evaluated = BTreeMap::new();
@@ -179,16 +178,8 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
         if super::super::legacy::restore(file, &mut mesh).is_err() {
             continue;
         }
-        let cost = mesh.positions.len() + mesh.corner_verts.len() + mesh.edges.len();
-        if cost > budget {
-            continue;
-        }
-        budget -= cost;
         for name in &wanted {
             let label = name.as_str();
-            if count >= 256 {
-                return;
-            }
             let mut mesh = mesh.clone();
             if let Some(name) = label.strip_prefix(UV) {
                 let Some(map) = mesh.uv_map(name) else {
@@ -230,7 +221,6 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                 continue;
             };
             if values.is_empty()
-                || values.len() > budget
                 || !values
                     .iter()
                     .flatten()
@@ -238,7 +228,6 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             {
                 continue;
             }
-            budget -= values.len();
             let p: Vec<_> = lowered
                 .positions
                 .iter()
@@ -279,7 +268,6 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                 .0
                 .entry(h[..16].try_into().unwrap())
                 .or_insert(data);
-            count += 1;
         }
     }
 }

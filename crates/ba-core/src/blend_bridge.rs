@@ -119,7 +119,7 @@ pub fn load_blend_to_store(
 ) -> Result<LoadedBlend> {
     let base = store.base_revision();
     let path = path.as_ref();
-    let blend = Blend::from_reader(File::open(path)?, 2 << 30)?;
+    let blend = Blend::from_reader(File::open(path)?, usize::MAX)?;
     // BHead addresses are local to a particular import. Reloading the same
     // file after deleting an object must not resurrect its tombstoned ID.
     let document_id = blake3::hash(blend.as_bytes()).as_bytes()[..16]
@@ -283,7 +283,6 @@ fn members(scene: ba_blend::Value<'_>) -> Option<HashSet<u64>> {
     } else {
         let mut pending = vec![scene.follow("master_collection")?];
         let mut visited = HashSet::new();
-        let mut budget = scene.file().blocks().len();
         while let Some(collection) = pending.pop() {
             if !visited.insert(collection.old()) {
                 continue;
@@ -293,11 +292,9 @@ fn members(scene: ba_blend::Value<'_>) -> Option<HashSet<u64>> {
                 return None;
             }
             for link in collection.list("gobject") {
-                budget = budget.checked_sub(1)?;
                 out.insert(link.ptr("ob"));
             }
             for child in collection.list("children") {
-                budget = budget.checked_sub(1)?;
                 pending.push(child.follow("collection")?);
             }
         }
@@ -578,7 +575,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         let pose = matrix(scene.entities[&id].transform);
         scene.cameras.insert(id, camera(id, c, pose, focus)?);
     }
-    let mut remaining = 8_000_000;
+    let mut remaining = usize::MAX;
     for mesh in blend.meshes().chain(linked.into_values().map(Ok)) {
         let mut mesh = mesh?;
         let Some(users) = bindings.remove(&mesh.old) else {
@@ -1034,7 +1031,7 @@ pub fn studio_bytes(
     settings: &serde_json::Value,
     compressed: bool,
 ) -> Result<Vec<u8>> {
-    let mut file = Blend::from_reader(File::open(path)?, 2 << 30)?;
+    let mut file = Blend::from_reader(File::open(path)?, usize::MAX)?;
     for (key, field) in [
         ("width", "r.xsch"),
         ("height", "r.ysch"),
@@ -1087,7 +1084,7 @@ pub fn studio_bytes(
 }
 
 pub fn studio_settings(path: &Path) -> Result<serde_json::Value> {
-    let file = Blend::from_reader(File::open(path)?, 2 << 30)?;
+    let file = Blend::from_reader(File::open(path)?, usize::MAX)?;
     let sc = file.ids("SC").next().context("no scene")?;
     let placeholders: Vec<_> = file
         .objects()

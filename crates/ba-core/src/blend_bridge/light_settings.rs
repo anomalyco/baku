@@ -11,7 +11,6 @@ pub(super) fn properties<'a>(id: Value<'a>, name: &str) -> Option<Value<'a>> {
         .filter_map(|field| id.follow(field))
         .find_map(|p| {
             p.list("data.group")
-                .take(256)
                 .find(|p| p.int("type") == 6 && p.string("name") == name)
         })
 }
@@ -19,7 +18,6 @@ pub(super) fn properties<'a>(id: Value<'a>, name: &str) -> Option<Value<'a>> {
 pub(super) fn number(group: Option<Value<'_>>, name: &str) -> Option<f32> {
     let p = group?
         .list("data.group")
-        .take(256)
         .find(|p| p.string("name") == name)?;
     let v = match p.int("type") {
         1 | 10 => p.int("data.val") as f32,
@@ -53,7 +51,6 @@ fn linking(objects: &[Value<'_>], field: &str) -> Option<Sets> {
         return None;
     }
     let mut links = BTreeMap::<u64, (u64, u64)>::new();
-    let mut budget = 262144usize;
     for (i, root) in collections.values() {
         let bit = 1u64 << i;
         let mut stack = vec![(*root, None, false)];
@@ -69,7 +66,6 @@ fn linking(objects: &[Value<'_>], field: &str) -> Option<Sets> {
                 stack.push((c, inherited, true));
                 let start = stack.len();
                 for child in c.list("children") {
-                    budget = budget.checked_sub(1)?;
                     let state = inherited.unwrap_or(child.int("light_linking.link_state"));
                     stack.push((child.follow("collection")?, Some(state), false));
                 }
@@ -77,7 +73,6 @@ fn linking(objects: &[Value<'_>], field: &str) -> Option<Sets> {
                 continue;
             }
             for item in c.list("gobject") {
-                budget = budget.checked_sub(1)?;
                 let state = inherited.unwrap_or(item.int("light_linking.link_state"));
                 let old = item.ptr("ob");
                 if old == 0 {
@@ -175,7 +170,7 @@ pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) {
     data.extend(filter.to_le_bytes());
     data.extend(width.to_le_bytes());
     data.extend(threshold.abs().to_le_bytes());
-    let objects: Vec<_> = file.ids("OB").take(65536).collect();
+    let objects: Vec<_> = file.ids("OB").collect();
     let lights = linking(&objects, "receiver_collection").unwrap_or_default();
     let shadows = linking(&objects, "blocker_collection").unwrap_or_default();
     let mut unique = HashMap::new();
@@ -187,7 +182,7 @@ pub(super) fn apply(file: &Blend<'_>, scene: &mut Scene) {
     let legacy_shadow = version < (402, 39);
     for o in objects {
         let name = o.id_name();
-        if name.is_empty() || name.len() > 255 || unique[name] != 1 {
+        if name.is_empty() || unique[name] != 1 {
             continue;
         }
         let visibility = o

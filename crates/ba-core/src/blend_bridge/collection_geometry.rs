@@ -17,11 +17,6 @@ const OB_DUPLIFACES: i64 = 1 << 9;
 const OB_DUPLICOLLECTION: i16 = 1 << 8;
 const OB_DUPLI: i16 = (1 << 4) | OB_DUPLICOLLECTION | (1 << 9) | (1 << 11);
 const OB_DUPLI_FLAG_RENDER: u8 = 1 << 1;
-const LIMITS: InstanceLimits = InstanceLimits {
-    max_instances: 16_384,
-    max_depth: 8,
-    max_work: 250_000,
-};
 
 fn prototypes(file: &Blend<'_>, objects: &[Object]) -> BTreeMap<u64, Vec<Instance>> {
     if !objects.iter().any(Object::is_collection_instance) {
@@ -54,9 +49,12 @@ fn prototypes(file: &Blend<'_>, objects: &[Object]) -> BTreeMap<u64, Vec<Instanc
     if roots.is_empty() {
         return groups;
     }
-    if let Ok(instances) =
-        file.collection_instances_with(objects, &roots, InstanceMode::Render, LIMITS)
-    {
+    if let Ok(instances) = file.collection_instances_with(
+        objects,
+        &roots,
+        InstanceMode::Render,
+        InstanceLimits::default(),
+    ) {
         for instance in instances {
             if instance.object.object_type == 1 {
                 groups
@@ -71,11 +69,12 @@ fn prototypes(file: &Blend<'_>, objects: &[Object]) -> BTreeMap<u64, Vec<Instanc
     // prototypes. The raw instance API still exposes the complete graph.
     let parents: HashMap<_, _> = objects.iter().map(|o| (o.old, o.parent_old)).collect();
     let self_contained = |mut old: u64| {
-        for _ in 0..64 {
+        let mut seen = HashSet::new();
+        loop {
             if old == 0 {
                 return true;
             }
-            if direct.contains(&old) {
+            if direct.contains(&old) || !seen.insert(old) {
                 return false;
             }
             let Some(&parent) = parents.get(&old) else {
@@ -83,7 +82,6 @@ fn prototypes(file: &Blend<'_>, objects: &[Object]) -> BTreeMap<u64, Vec<Instanc
             };
             old = parent;
         }
-        false
     };
     groups.retain(|_, members| {
         members.iter().all(|m| {
@@ -127,13 +125,10 @@ pub(super) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
         .into_iter()
         .map(|(key, members)| (key, materials(&members)))
         .collect();
-    let mut remaining = 250_000usize;
     for o in objects {
         if o.is_collection_instance()
             && let Some(slots) = groups.get(&o.instance_collection)
-            && slots.len() <= remaining.min(4096)
         {
-            remaining -= slots.len();
             o.ty = ba_blend::scene::ObjectType::Mesh;
             o.data = o.instance_collection;
             o.material_slots = slots.clone();
@@ -141,12 +136,7 @@ pub(super) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
     }
 }
 
-pub(super) fn collect(
-    file: &Blend<'_>,
-    objects: &[Object],
-    out: &mut BTreeMap<u64, Mesh>,
-    remaining: &mut usize,
-) {
+pub(super) fn collect(file: &Blend<'_>, objects: &[Object], out: &mut BTreeMap<u64, Mesh>) {
     let groups = prototypes(file, objects);
     if groups.is_empty() {
         return;
@@ -201,10 +191,9 @@ pub(super) fn collect(
             let Ok(cost) = usize::try_from(cost) else {
                 continue;
             };
-            if cost == 0 || cost > *remaining {
+            if cost == 0 {
                 continue;
             }
-            *remaining -= cost;
             let Ok(src) = file.mesh(data.old()) else {
                 continue;
             };
@@ -401,8 +390,12 @@ pub(in crate::blend_bridge) fn instances(
         }
     }
     let starts = roots.keys().copied().collect();
-    let Ok(found) = file.collection_instances_with(&objects, &starts, InstanceMode::Render, LIMITS)
-    else {
+    let Ok(found) = file.collection_instances_with(
+        &objects,
+        &starts,
+        InstanceMode::Render,
+        InstanceLimits::default(),
+    ) else {
         return;
     };
     let authored: HashMap<_, _> = objects

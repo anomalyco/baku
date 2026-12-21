@@ -72,7 +72,6 @@ pub(super) fn replace(bytes: Vec<u8>, old: u64, mesh: &MeshView<'_>) -> Result<V
     let original_active_ok = original_active != 0
         && old_group.iter().any(|b| b.old == original_active)
         && !original_active_name.is_empty()
-        && original_active_name.len() < 256
         && !original_active_name.contains('\0');
 
     // Local BSG1 slots map onto the existing Blender material slot pointers.
