@@ -3,7 +3,7 @@
 //! data pointers and editable polygon cages.
 #[path = "collection_geometry.rs"]
 mod collection_geometry;
-pub(in crate::blend_bridge) use collection_geometry::instances;
+pub(in crate::blend_bridge) use collection_geometry::{instances, render_instances};
 #[path = "polygon_caps.rs"]
 pub(super) mod polygon_caps;
 
@@ -20,7 +20,6 @@ use std::collections::{BTreeMap, HashMap};
 pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object]) {
     let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
     if render {
-        collection_geometry::bind(file, objects);
         super::particle_geometry::bind(file, objects);
     }
     super::nodes_geometry::bind(file, objects);
@@ -84,9 +83,6 @@ pub(in crate::blend_bridge) fn collect(
     objects: &[Object],
     out: &mut BTreeMap<u64, Mesh>,
 ) {
-    if file.evaluation() == ba_blend::scene::InstanceMode::Render {
-        collection_geometry::collect(file, objects, out);
-    }
     let mut visited = std::collections::HashSet::new();
     for o in objects {
         if o.ty != ObjectType::Mesh || !visited.insert(o.data) {

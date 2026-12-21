@@ -87,7 +87,10 @@ Object *instance(Scene &scene, Geometry *geometry, const Instance &i, Object *ex
   object->name = ustring(i.name.c_str());
   object->set_color(make_float3(i.color[0], i.color[1], i.color[2]));
   object->set_alpha(i.color[3]);
-  object->set_random_id(hash_uint2(hash_string(i.name.c_str()), 0));
+  object->set_random_id(i.has_random_id ? i.random_id
+                                      : hash_uint2(hash_string(i.name.c_str()), 0));
+  object->set_dupli_generated(
+      make_float3(i.dupli_generated[0], i.dupli_generated[1], i.dupli_generated[2]));
   object->set_tfm(transform(i.transform));
   object->set_visibility(ray_mask(i.visibility) | PATH_RAY_VISIBILITY_RAYCAST);
   object->tag_update(&scene);

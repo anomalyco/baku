@@ -1766,6 +1766,14 @@ impl<'a> Blend<'a> {
         self.ids("LA").map(Light::from_value)
     }
 
+    /// Decode one light datablock by ID address.
+    pub fn light(&self, old: u64) -> Option<Light> {
+        let value = self
+            .get(old)
+            .filter(|v| matches!(v.ty(), "Light" | "Lamp"))?;
+        Some(Light::from_value(value))
+    }
+
     /// Iterate typed worlds in file order.
     pub fn worlds(&self) -> impl Iterator<Item = World> + '_ {
         self.ids("WO").map(World::from_value)

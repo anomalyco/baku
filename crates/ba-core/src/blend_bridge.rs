@@ -563,7 +563,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         }
         scene.entities.insert(id, entity);
     }
-    constraints::apply(blend, &mut scene, &poses, &influences, |old| {
+    let unposed = constraints::solve(blend, &mut scene, &poses, &influences, &|old| {
         key(b"OB", old)
     });
     for (id, c) in camera_objects {
@@ -652,6 +652,9 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         }
     }
     ensure!(bindings.is_empty(), "unresolved mesh bindings");
+    eval::nonmesh::render_instances(blend, dir, &mut scene, namespace, |old| {
+        !unposed.contains(&old)
+    })?;
     Ok(scene)
 }
 
