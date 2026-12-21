@@ -404,7 +404,7 @@ fn emitted_shader_defaults_and_world() {
 }
 
 #[test]
-fn bounded_strings_unsigned_char_and_pointer_types() {
+fn long_strings_unsigned_char_and_pointer_types() {
     let raw = Scene {
         materials: vec![Default::default()],
         ..Default::default()
@@ -436,12 +436,13 @@ fn bounded_strings_unsigned_char_and_pointer_types() {
     }
     .encode(file.header())
     .unwrap();
-    extra.extend([b'A'; 8192]);
+    extra.extend([b'A'; 8191]);
+    extra.push(0);
     file.data_mut(tree_id).unwrap()[offset..offset + 8].copy_from_slice(&old.to_le_bytes());
     let mut bytes = file.to_bytes(Compression::Raw).unwrap();
     bytes.splice(at..at, extra);
     let f = Blend::parse(&bytes).unwrap();
     let tree = f.get(tree_id).unwrap();
     assert_eq!(tree.data("description").unwrap().len(), 8192);
-    assert_eq!(tree.string("description"), "");
+    assert_eq!(tree.string("description"), "A".repeat(8191));
 }
