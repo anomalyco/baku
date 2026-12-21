@@ -1,13 +1,14 @@
 ---
 name: baku
-description: Use ba for 3D scenes, .blend files, animation, mesh sculpting and booleans, PBR textures, baking, rendering, physics and fluids, video/audio editing, and render farms.
+description: Baku is a native, agent-first 3D, texture, simulation, rendering and media engine. Use ba for .blend scenes, animation, mesh sculpting and booleans, PBR textures, baking, physics and fluids, video/audio editing and render farms.
 ---
 
 # Baku
 
+Baku pairs native CLI and GPU tools with a Blender-like JavaScript API.
 Use the `ba` CLI or MCP (`ba_describe`, `ba_exec` and dedicated tools).
-Run JavaScript with `ba script`. Native studio runs locally; Blender APIs
-can move the session to `ba-daemon`.
+Baku works with `.blend` files. Run JavaScript with `ba script`; operations
+outside native studio can move the session to `ba-daemon`.
 
 ## Discovery
 

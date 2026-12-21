@@ -34,8 +34,9 @@ move the session to ba-daemon. Render and bake require ba-cycles-worker.
 
 pub fn help() -> i32 {
     let mut text = format!(
-        r#"Baku CLI (ba {}) - native 3D tools with Blender 5.3 compatibility
-Use --native-strict to prevent fallback to ba-daemon.
+        r#"Baku CLI (ba {}) - native, agent-first 3D, texture, simulation, rendering
+and media engine. Use native CLI/GPU tools or a Blender-like JavaScript API.
+Compatible with .blend files. Use --native-strict to prevent daemon fallback.
 
 Quick start: native studio (no Blender installation needed)
   echo 'ba.mesh.cube({{name:"Box", size:2}});' | ba script -
