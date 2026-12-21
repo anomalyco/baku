@@ -142,7 +142,10 @@ pub const COMMANDS: &[(&str, NativeHandler)] = &[
     ("cloth.presets", cloth::handle_presets),
     ("cloth.solve", cloth::handle_solve),
     ("fluid.import_sequence", fluid::handle_import_sequence),
-    ("fluid.load_sequence_frame", fluid::handle_load_sequence_frame),
+    (
+        "fluid.load_sequence_frame",
+        fluid::handle_load_sequence_frame,
+    ),
     ("fluid.presets", fluid::handle_presets),
     ("fluid.solve", fluid::handle_solve),
     ("rigid.presets", rigid::handle_presets),

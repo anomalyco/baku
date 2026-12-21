@@ -74,6 +74,29 @@ pub(crate) fn fixture(name: &str) -> NativeEngine {
     NativeEngine::from_bytes(bytes).unwrap()
 }
 
+/// Check `params` and `result` of `command` against the schemas `ba-spec` publishes for it.
+pub(crate) fn assert_contract(command: &str, params: &Value, result: &Value) {
+    static SPECS: std::sync::OnceLock<ba_spec::SpecRegistry> = std::sync::OnceLock::new();
+    let specs = SPECS.get_or_init(ba_spec::SpecRegistry::load_all);
+    let spec = specs
+        .describable(command)
+        .unwrap_or_else(|| panic!("{command} has no spec"));
+    let problems = ba_spec::validate_params(params, &spec.params_schema);
+    assert!(problems.is_empty(), "{command} params: {problems:?}");
+    let problems = ba_spec::validate_params(result, &spec.result_schema);
+    assert!(
+        problems.is_empty(),
+        "{command} result: {problems:?}\n{result:#}"
+    );
+}
+
+/// The fixture `name` saved as `<dir>/<name>.blend` and opened from there, so files a command
+/// writes next to the document have a place.
+pub(crate) fn saved_fixture(name: &str, dir: &std::path::Path) -> NativeEngine {
+    let mut engine = fixture(name);
+    engine.save(dir.join(format!("{name}.blend"))).unwrap();
+    engine
+}
 #[cfg(test)]
 mod tests {
     use super::super::scene;
@@ -103,7 +126,12 @@ mod tests {
             assert_eq!(stack.len(), 1);
             assert_eq!(stack[0].kind, kind);
             assert!(stack[0].show_viewport && stack[0].show_render);
-            assert!(!scene::evaluated_mesh(&engine, object).unwrap().positions.is_empty());
+            assert!(
+                !scene::evaluated_mesh(&engine, object)
+                    .unwrap()
+                    .positions
+                    .is_empty()
+            );
         }
     }
 }

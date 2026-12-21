@@ -391,8 +391,8 @@ impl Plan {
         let mut library_slots: BTreeMap<PathBuf, String> = BTreeMap::new();
         let mut entries: Vec<Entry> = Vec::with_capacity(slot_by_canonical.len());
         for (canonical, (slot, _, is_library)) in slot_by_canonical {
-            let meta = std::fs::metadata(&canonical)
-                .map_err(|_| ExportError::reason(MISSING_DATA))?;
+            let meta =
+                std::fs::metadata(&canonical).map_err(|_| ExportError::reason(MISSING_DATA))?;
             if !meta.is_file() || meta.len() == 0 {
                 return Err(ExportError::reason(MISSING_DATA));
             }
@@ -459,8 +459,8 @@ impl Plan {
             owner_slot: &plan.scene,
             library_slots: &plan.library_slots,
         };
-        let mut out =
-            tempfile::tempfile_in(scratch).map_err(|_| ExportError::reason("export_open_failed"))?;
+        let mut out = tempfile::tempfile_in(scratch)
+            .map_err(|_| ExportError::reason("export_open_failed"))?;
         crate::blend_digest::copy_with_rewritten_paths(
             &bytes,
             &plan.main_rewrites,

@@ -5,7 +5,10 @@ use super::{NativeContext, bake::PhysicsRequest};
 use ba_protocol::CommandError;
 use serde_json::Value;
 
-pub fn handle_presets(_ctx: &mut NativeContext<'_>, _params: &Value) -> Result<Value, CommandError> {
+pub fn handle_presets(
+    _ctx: &mut NativeContext<'_>,
+    _params: &Value,
+) -> Result<Value, CommandError> {
     Err(super::state("fluid.presets is not available", "Pending."))
 }
 
@@ -17,14 +20,20 @@ pub fn handle_import_sequence(
     _ctx: &mut NativeContext<'_>,
     _params: &Value,
 ) -> Result<Value, CommandError> {
-    Err(super::state("fluid.import_sequence is not available", "Pending."))
+    Err(super::state(
+        "fluid.import_sequence is not available",
+        "Pending.",
+    ))
 }
 
 pub fn handle_load_sequence_frame(
     _ctx: &mut NativeContext<'_>,
     _params: &Value,
 ) -> Result<Value, CommandError> {
-    Err(super::state("fluid.load_sequence_frame is not available", "Pending."))
+    Err(super::state(
+        "fluid.load_sequence_frame is not available",
+        "Pending.",
+    ))
 }
 
 /// Bake a GPU fluid for `request`; `gpu_fluid` is the request's `gpu_fluid` object.

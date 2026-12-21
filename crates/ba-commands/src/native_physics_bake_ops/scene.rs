@@ -224,7 +224,12 @@ pub(crate) fn at_frames<T>(
     let mut failure = None;
     for &frame in frames {
         let step = i32::try_from(frame)
-            .map_err(|_| super::invalid(format!("Frame {frame} is out of range"), "Use a frame within the scene limits."))
+            .map_err(|_| {
+                super::invalid(
+                    format!("Frame {frame} is out of range"),
+                    "Use a frame within the scene limits.",
+                )
+            })
             .and_then(|frame| {
                 engine
                     .frame_set(frame)
@@ -346,7 +351,9 @@ pub(crate) fn move_to_collection(
             .ok_or_else(|| ShimError::missing("active scene has no master collection"))?;
         let handle = engine.find(Kind::Object, object_name)?;
         if master != engine.find(Kind::Collection, collection_name)?
-            && engine.collection_items(master, "objects")?.contains(&handle)
+            && engine
+                .collection_items(master, "objects")?
+                .contains(&handle)
         {
             engine.unlink_object(master, handle)?;
         }
@@ -404,14 +411,20 @@ pub(crate) fn write_transform_keys(
         let mode = rotation_mode(engine, handle);
         if mode == "AXIS_ANGLE" {
             return Err(super::state(
-                format!("'{object_name}' uses AXIS_ANGLE rotation, which the native key writer cannot key"),
+                format!(
+                    "'{object_name}' uses AXIS_ANGLE rotation, which the native key writer cannot key"
+                ),
                 "Set the object's rotation_mode to QUATERNION or an Euler order, then bake again.",
             ));
         }
         let parent_handle = parent(engine, handle)?;
-        let parent_name = parent_handle.map(|parent| name(engine, parent)).transpose()?;
+        let parent_name = parent_handle
+            .map(|parent| name(engine, parent))
+            .transpose()?;
         if let Some(parent_name) = &parent_name
-            && world.get(parent_name).is_none_or(|rows| rows.len() != frames.len())
+            && world
+                .get(parent_name)
+                .is_none_or(|rows| rows.len() != frames.len())
             && !missing.contains(parent_name)
         {
             missing.push(parent_name.clone());
@@ -492,7 +505,8 @@ pub(crate) fn write_transform_keys(
             };
             let location = location.map(|value| value as f32);
             let write = |engine: &mut NativeEngine| -> std::result::Result<(), ShimError> {
-                for (path, values) in [("location", &location[..]), (rotation_path, &rotation[..])] {
+                for (path, values) in [("location", &location[..]), (rotation_path, &rotation[..])]
+                {
                     let handle = engine.find(Kind::Object, &track.name)?;
                     engine.set_vec(handle, path, values)?;
                     let handle = engine.find(Kind::Object, &track.name)?;
@@ -544,7 +558,10 @@ mod tests {
         assert_eq!(frame_range(&engine), (1, 250));
         assert_eq!(fps(&engine), 24.0);
         assert_eq!(gravity(&engine), [0.0, 0.0, -9.81]);
-        assert_eq!(object(&engine, "Nope").unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(
+            object(&engine, "Nope").unwrap_err().code,
+            ErrorCode::NotFound
+        );
         let mesh = evaluated_mesh(&engine, "Cube").unwrap();
         assert_eq!(mesh.triangles.len(), 12);
         assert_eq!(
@@ -606,8 +623,18 @@ mod tests {
         move_to_collection(&mut engine, "Tri", "Baked").unwrap();
         let collection = engine.find(Kind::Collection, "Baked").unwrap();
         let tri = object(&engine, "Tri").unwrap();
-        assert!(engine.collection_items(collection, "objects").unwrap().contains(&tri));
-        assert!(scene_objects(&engine).unwrap().iter().any(|(name, _)| name == "Tri"));
+        assert!(
+            engine
+                .collection_items(collection, "objects")
+                .unwrap()
+                .contains(&tri)
+        );
+        assert!(
+            scene_objects(&engine)
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == "Tri")
+        );
         key_visibility(&mut engine, "Tri", 1, true).unwrap();
         key_visibility(&mut engine, "Tri", 2, false).unwrap();
         let tri = object(&engine, "Tri").unwrap();

@@ -25,7 +25,10 @@ impl PhysicsRequest {
     }
 }
 
-pub fn handle_physics(_ctx: &mut NativeContext<'_>, _params: &Value) -> Result<Value, CommandError> {
+pub fn handle_physics(
+    _ctx: &mut NativeContext<'_>,
+    _params: &Value,
+) -> Result<Value, CommandError> {
     Err(super::state("bake.physics is not available", "Pending."))
 }
 

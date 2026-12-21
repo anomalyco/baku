@@ -55,14 +55,26 @@ impl Patches {
             1 => vec![i8::try_from(value).map_err(|_| out_of_range())? as u8],
             2 => {
                 let value = i16::try_from(value).map_err(|_| out_of_range())?;
-                if little { value.to_le_bytes().to_vec() } else { value.to_be_bytes().to_vec() }
+                if little {
+                    value.to_le_bytes().to_vec()
+                } else {
+                    value.to_be_bytes().to_vec()
+                }
             }
             4 => {
                 let value = i32::try_from(value).map_err(|_| out_of_range())?;
-                if little { value.to_le_bytes().to_vec() } else { value.to_be_bytes().to_vec() }
+                if little {
+                    value.to_le_bytes().to_vec()
+                } else {
+                    value.to_be_bytes().to_vec()
+                }
             }
             8 => {
-                if little { value.to_le_bytes().to_vec() } else { value.to_be_bytes().to_vec() }
+                if little {
+                    value.to_le_bytes().to_vec()
+                } else {
+                    value.to_be_bytes().to_vec()
+                }
             }
             _ => return Err(scene::internal("Unsupported integer field width")),
         };
@@ -153,9 +165,13 @@ mod tests {
         assert_ne!(before, grown);
         let mut patches = Patches::new(&engine);
         let value = engine.value(modifier).unwrap();
-        patches.text(value.field("filepath").unwrap(), "//cache/cube.pc2").unwrap();
+        patches
+            .text(value.field("filepath").unwrap(), "//cache/cube.pc2")
+            .unwrap();
         patches.int(value.field("type").unwrap(), 2).unwrap();
-        patches.float(value.field("frame_start").unwrap(), 7.0).unwrap();
+        patches
+            .float(value.field("frame_start").unwrap(), 7.0)
+            .unwrap();
         assert!(patches.int(value.field("type").unwrap(), 4096).is_err());
         assert!(
             patches

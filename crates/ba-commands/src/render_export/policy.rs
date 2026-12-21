@@ -532,8 +532,7 @@ fn verified_handle_path(file: &File) -> Option<PathBuf> {
         let handle = file.as_raw_handle();
         let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
         // SAFETY: `handle` is an open file handle owned by `file`.
-        let needed =
-            unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, flags) };
+        let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, flags) };
         if needed == 0 {
             return None;
         }
@@ -860,7 +859,10 @@ mod tests {
         // Sibling files in the same directory share the same `_ext/<dir_hash>/` directory.
         let f1 = external_slot(Path::new("/mnt/nas/vdb/smoke_0001.vdb"));
         let f2 = external_slot(Path::new("/mnt/nas/vdb/smoke_0002.vdb"));
-        assert_eq!(f1.rsplit_once('/').unwrap().0, f2.rsplit_once('/').unwrap().0);
+        assert_eq!(
+            f1.rsplit_once('/').unwrap().0,
+            f2.rsplit_once('/').unwrap().0
+        );
         let reserved = external_slot(Path::new("/tmp/CON.png"));
         assert!(portable(&reserved));
         let weird = external_slot(Path::new("/tmp/bad:name?.exr"));

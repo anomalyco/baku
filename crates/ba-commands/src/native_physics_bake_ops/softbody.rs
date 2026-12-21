@@ -4,7 +4,10 @@ use super::{NativeContext, bake::PhysicsRequest};
 use ba_protocol::CommandError;
 use serde_json::Value;
 
-pub fn handle_presets(_ctx: &mut NativeContext<'_>, _params: &Value) -> Result<Value, CommandError> {
+pub fn handle_presets(
+    _ctx: &mut NativeContext<'_>,
+    _params: &Value,
+) -> Result<Value, CommandError> {
     Ok(serde_json::json!(ba_cloth_gpu::softbody::PRESETS))
 }
 

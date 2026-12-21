@@ -599,12 +599,10 @@ impl Bundle {
             .then(|| super::exact(engine, scratch).map_err(ExportError::reason))
             .transpose()?;
         if inputs.is_empty() {
-            let bytes = plan
-                .ok_or_else(|| ExportError::reason(LOCAL_ONLY))?
-                .seal(
-                    blend.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?,
-                    scratch,
-                )?;
+            let bytes = plan.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?.seal(
+                blend.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?,
+                scratch,
+            )?;
             return Self::parse(bytes)
                 .map(Some)
                 .map_err(|_| ExportError::reason(MISSING_DATA));
