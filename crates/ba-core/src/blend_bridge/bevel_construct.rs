@@ -833,32 +833,6 @@ pub(in crate::blend_bridge::eval) fn apply(
             }
         }
     }
-    // A face the bevel touches must have a normal and no corner folded
-    // shut. Blender takes two edges closer than BEVEL_EPSILON_ANG for
-    // parallel (offset_meet), and what it then builds from such a face
-    // hangs on the rounding of its normal.
-    for f in 0..bm.faces.len() as u32 {
-        let verts: Vec<u32> = bm
-            .loops_of_face(f)
-            .into_iter()
-            .map(|l| bm.loops.items[l as usize].v)
-            .collect();
-        if !verts.iter().any(|&v| bm.verts.items[v as usize].tag) {
-            continue;
-        }
-        let co: Vec<V3> = verts
-            .iter()
-            .map(|&v| bm.verts.items[v as usize].co)
-            .collect();
-        let folded = co
-            .iter()
-            .zip(co.iter().cycle().skip(1))
-            .zip(co.iter().cycle().skip(2))
-            .any(|((&p, &v), &q)| angle(sub(p, v), sub(q, v)) < EPSILON_ANG);
-        if folded || bm.faces.items[f as usize].no == [0.; 3] {
-            return None;
-        }
-    }
     let uv_layers = bm.uv.len();
     let mut bevel = Bevel {
         bm,
