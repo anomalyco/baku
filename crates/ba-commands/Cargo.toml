@@ -13,10 +13,12 @@ path = "tests/integration.rs"
 name = "pbt_oblit_pr5b"
 path = "../../tear/tests/pbt_oblit_pr5b.rs"
 
+[[test]]
+name = "pbt_oblit_pr5c"
+path = "../../tear/tests/pbt_oblit_pr5c.rs"
+required-features = ["test-hooks", "script"]
+
 [dependencies]
-ba-blend = { path = "../ba-blend" }
-ba-core = { path = "../ba-core" }
-ba-scene-graph = { path = "../ba-scene-graph" }
 ba-edit = { path = "../ba-edit" }
 exr.workspace = true
 png = "0.18"
@@ -30,6 +32,11 @@ manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 ba-remesh-gpu = { path = "../ba-remesh-gpu" }
 ba-bake-gpu = { path = "../ba-bake-gpu" }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }
+ba-hair-gpu = { path = "../ba-hair-gpu" }
+ba-core = { path = "../ba-core", default-features = false }
+ba-blend = { path = "../ba-blend" }
+ba-anim = { path = "../ba-anim" }
+ba-scene-graph = { path = "../ba-scene-graph" }
 sha2.workspace = true
 anyhow.workspace = true
 blender-sys = { path = "../blender-sys" }

@@ -12,6 +12,7 @@ pub mod file_rollback;
 pub mod handlers;
 pub mod mirror;
 pub mod native_assets_ops;
+pub mod native_physics_bake_ops;
 pub mod phases;
 pub mod render_bake;
 pub mod render_executor;

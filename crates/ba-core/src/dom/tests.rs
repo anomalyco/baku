@@ -418,3 +418,85 @@ fn a_stack_that_adds_faces_to_a_textured_mesh_gets_a_uv_stream() -> Result<()> {
     assert!(eval::evaluate_mesh_with_hook(&next, [2; 16], &collapse, 1).is_err());
     Ok(())
 }
+
+#[test]
+fn field_edits_preserve_live_handles_and_publish_only_valid_candidates() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    let mut engine = factory()?;
+    let cube = engine.find(Kind::Object, "Cube")?;
+    let camera = engine.find(Kind::Object, "Camera")?;
+    let cache = engine.create_modifier(cube, "MESH_CACHE", "Playback")?;
+    let mut table = HandleTable::default();
+    let token = table.encode(&engine, cache)?;
+    engine.keyframe_insert(camera, "location", 0, Some(1.))?;
+    engine.note_animated_write(camera, "location", 0);
+    let notes = engine.animated_writes();
+    assert!(!notes.is_empty());
+
+    let reject = Arc::new(AtomicBool::new(false));
+    let check = reject.clone();
+    engine.set_gpu_stack(
+        cube,
+        Some(Arc::new(move |mesh: &eval::GpuMesh, _: i32| {
+            if check.load(Ordering::Relaxed) {
+                return Err(ShimError::invalid("rejected candidate"));
+            }
+            Ok(eval::GpuMeshOutput {
+                positions: mesh
+                    .positions
+                    .iter()
+                    .map(|p| [p[0] + 1., p[1], p[2]])
+                    .collect(),
+                faces: mesh.faces.clone(),
+                normals: vec![],
+                adapter: "test".into(),
+            })
+        })),
+    )?;
+    let generation = engine.file_generation();
+    let moved = engine.evaluated_mesh_named("Cube")?.positions;
+    let mut sub = engine.subscribe("fields");
+    let batch = |engine: &NativeEngine| -> Result<FieldEdits> {
+        let mut changes = engine.field_edits();
+        let playback = engine.value(cache)?;
+        changes.int(playback.field("type").unwrap(), 2)?;
+        changes.text(playback.field("filepath").unwrap(), "//guides.pc2")?;
+        Ok(changes)
+    };
+    let before = engine.checkpoint();
+    let stale = batch(&engine)?;
+    reject.store(true, Ordering::Relaxed);
+    assert!(engine.apply_fields(batch(&engine)?).is_err());
+    assert_eq!(engine.exact_save(), before.exact_save());
+    assert_eq!(engine.snapshot().root(), before.snapshot().root());
+    assert!(sub.try_recv().is_none());
+
+    reject.store(false, Ordering::Relaxed);
+    engine.transaction(|candidate| candidate.apply_fields(batch(candidate)?))?;
+    assert_eq!(sub.try_recv().unwrap().root, engine.snapshot().root());
+    assert!(sub.try_recv().is_none());
+    assert_eq!(engine.file_generation(), generation);
+    assert_eq!(table.decode(&engine, token)?, cache);
+    assert_eq!(engine.value(cache)?.string("filepath"), "//guides.pc2");
+    assert_eq!(engine.value(camera)?.id_name(), "Camera");
+    assert_eq!(engine.animated_writes(), notes);
+    assert_eq!(engine.evaluated_mesh_named("Cube")?.positions, moved);
+    assert_eq!(engine.apply_fields(stale).unwrap_err().kind, RNA_REMOVED);
+    let mut bad = engine.field_edits();
+    assert!(
+        bad.detach(engine.value(cube)?.field("data").unwrap())
+            .is_err()
+    );
+    assert!(
+        bad.int(engine.value(cube)?.field("id.us").unwrap(), 0)
+            .is_err()
+    );
+    let other = NativeEngine::from_bytes(engine.exact_save())?;
+    let foreign = other.find_modifier(other.find(Kind::Object, "Cube")?, "Playback")?;
+    assert!(
+        bad.int(other.value(foreign)?.field("type").unwrap(), 1)
+            .is_err()
+    );
+    assert!(sub.try_recv().is_none());
+    Ok(())
+}
