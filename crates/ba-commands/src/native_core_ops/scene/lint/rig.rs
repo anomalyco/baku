@@ -137,6 +137,39 @@ fn local_scale(engine: &NativeEngine, object: &Entry) -> [f64; 3] {
     }
 }
 
+// Poses `bones` as the scene evaluates the armature object at its frame, or
+// says why it cannot. Either every bone takes its evaluated matrix or none.
+fn evaluated(
+    engine: &NativeEngine,
+    object: &Entry,
+    bones: &mut [pose::Bone],
+) -> Result<(), String> {
+    let handle = engine
+        .items(Kind::Object)
+        .into_iter()
+        .find(|handle| handle.old() == object.old)
+        .ok_or("the armature object is not in the document")?;
+    let pose = engine
+        .evaluated_bone_matrices(handle)
+        .map_err(|error| error.message)?;
+    let matrices: HashMap<&str, DMat4> = pose
+        .bones
+        .iter()
+        .map(|bone| (bone.name.as_str(), bone.matrix.as_dmat4()))
+        .collect();
+    if let Some(bone) = bones
+        .iter()
+        .find(|bone| !matrices.contains_key(bone.name.as_str()))
+    {
+        return Err(format!("bone '{}' was not evaluated", bone.name));
+    }
+    for bone in bones {
+        bone.posed = matrices[bone.name.as_str()];
+        bone.solved = true;
+    }
+    Ok(())
+}
+
 fn armature(
     engine: &NativeEngine,
     record: Record<'_>,
@@ -150,7 +183,7 @@ fn armature(
         world,
         ..Default::default()
     };
-    let Some(bones) = skeleton(file, record) else {
+    let Some(mut bones) = skeleton(file, record) else {
         return arm;
     };
     if bones.rest_position {
@@ -163,33 +196,41 @@ fn armature(
         );
     }
     // The stored channels are the pose only while nothing else moves the
-    // bones. What does is not solved here, so twist is left unjudged rather
-    // than judged on a pose the scene does not have: for the whole rig when
-    // it is animated or constrained, else for the bones that take their
-    // parent's scale in a way the stored pose is not composed for.
-    let driven = (!bones.rest_position).then(|| driven(record)).flatten();
-    let inherited: Vec<&str> = bones
+    // bones. When an action, a driver or a constraint does, or a bone takes
+    // its parent's scale in a way the stored pose is not composed for, the
+    // pose is the one the scene evaluates at this frame. Where that cannot
+    // be solved, twist is left unjudged rather than judged on a pose the
+    // scene does not have: for the whole rig when it is animated or
+    // constrained, else for the bones with such a scale inheritance.
+    let mut driven = (!bones.rest_position).then(|| driven(record)).flatten();
+    let inherited: Vec<String> = bones
         .bones
         .iter()
         .filter(|bone| bone.deform && !bone.solved)
-        .map(|bone| bone.name.as_str())
+        .map(|bone| bone.name.clone())
         .collect();
     if driven.is_some() || !inherited.is_empty() {
-        let constrained = driven
-            .as_ref()
-            .map_or(&[][..], |d| d.constrained.as_slice());
-        report.issue(
-            "rig_pose_unsolved",
-            false,
-            1.,
-            "Bone twist was not checked: an action, a driver, a bone constraint or a scale inheritance mode poses bones of this rig. Review the twist of its bones at this frame, or bake the pose into the bones.",
-            json!({
-                "animated":driven.as_ref().is_some_and(|d| d.animated),
-                "constrained_bones":constrained,
-                "scale_inheritance_bones":inherited,
-                "skipped":["rig_twist"]
-            }),
-        );
+        match evaluated(engine, object, &mut bones.bones) {
+            Ok(()) => driven = None,
+            Err(reason) => {
+                let constrained = driven
+                    .as_ref()
+                    .map_or(&[][..], |d| d.constrained.as_slice());
+                report.issue(
+                    "rig_pose_unsolved",
+                    false,
+                    1.,
+                    "Bone twist was not checked: the pose that an action, a driver, a bone constraint or a scale inheritance mode gives this rig could not be evaluated. Review the twist of its bones at this frame, or bake the pose into the bones.",
+                    json!({
+                        "animated":driven.as_ref().is_some_and(|d| d.animated),
+                        "constrained_bones":constrained,
+                        "scale_inheritance_bones":inherited,
+                        "reason":reason,
+                        "skipped":["rig_twist"]
+                    }),
+                );
+            }
+        }
     }
     for (index, b) in bones.bones.iter().enumerate() {
         let name = b.name.clone();

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 mod animation;
 mod bulk;
+pub use bulk::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
 mod custom;
 pub mod drivers;
 mod edit;
@@ -13,6 +14,8 @@ mod epochs;
 mod fields;
 pub use fields::FieldEdits;
 mod shader_slots;
+mod stack;
+pub use stack::StackDecline;
 #[cfg(test)]
 mod tests;
 pub use epochs::Subscription;
@@ -25,6 +28,8 @@ pub mod media;
 pub mod mesh;
 mod nested;
 mod paths;
+mod pose;
+pub use pose::{EvaluatedBone, EvaluatedPose};
 mod properties;
 pub mod render;
 pub use render::{RenderCancel, preview_mesh};

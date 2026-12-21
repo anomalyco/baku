@@ -658,6 +658,52 @@ fn channel_field(
     }
 }
 
+/// The bit of an object's visibility flags that RNA property `path` is.
+fn visibility_bit(path: &str) -> Option<u8> {
+    match path {
+        "hide_viewport" => Some(1),
+        "hide_render" => Some(1 << 2),
+        _ => None,
+    }
+}
+
+/// Whether an object's animation can show or hide it: an action that keys a visibility
+/// flag, or NLA strips, which name actions of their own.
+fn keys_visibility(file: &ba_blend::Blend<'_>, data: &ba_blend::rig::AnimData) -> bool {
+    !data.tracks.is_empty()
+        || file
+            .get(data.action)
+            .and_then(ba_blend::rig::action)
+            .is_some_and(|action| {
+                action
+                    .all_fcurves()
+                    .any(|curve| visibility_bit(curve.path()).is_some())
+            })
+}
+
+/// The object's address, the byte of its visibility flags that holds `bit` and whether to
+/// set it, when sampled `value` differs from what is stored. Animation writes a boolean as
+/// the integer part of the value.
+fn visibility_patch(
+    id: ba_blend::Value<'_>,
+    bit: u8,
+    value: f32,
+    endian: ba_blend::Endian,
+) -> Option<(u64, usize, u8, bool)> {
+    let flags = id
+        .field("visibility_flag")
+        .or_else(|| id.field("restrictflag"))?;
+    let hidden = value.is_finite() && value as i32 != 0;
+    if (flags.int("") & i64::from(bit) != 0) == hidden {
+        return None;
+    }
+    let low = match endian {
+        ba_blend::Endian::Little => flags.offset(),
+        ba_blend::Endian::Big => flags.offset() + flags.bytes().len().checked_sub(1)?,
+    };
+    Some((id.old(), low, bit, hidden))
+}
+
 /// Hooks are host-side evaluators, never executable data from the blend.
 pub type StackHook = Arc<dyn GpuStackEvaluator + Send + Sync>;
 
@@ -670,24 +716,29 @@ impl super::Document {
         let frame = self.frame() as f32 + super::scene(file).map_or(0., |s| s.float("r.subframe"));
         let mut actions = None;
         let mut patches = Vec::new();
+        let mut flags = Vec::new();
         for code in ["OB", "CA", "LA"] {
             for id in file.ids(code) {
                 let Some(adt) = id.follow("adt") else {
                     continue;
                 };
                 let mut values = ba_anim::action::Values::new();
-                // The bridge samples object actions itself, before parenting.
-                if code != "OB"
-                    && let Some(data) = ba_anim::action::anim_data(id)
+                // The bridge samples object actions itself, before parenting: all of an
+                // object's channels but its visibility flags, which it reads as stored.
+                if let Some(data) = ba_anim::action::anim_data(id)
                     && (data.action != 0 || !data.tracks.is_empty())
+                    && (code != "OB" || keys_visibility(file, &data))
                 {
                     let actions: &Vec<_> = actions.get_or_insert_with(|| file.actions().collect());
-                    if let Ok(sampled) = ba_anim::action::evaluate(
+                    if let Ok(mut sampled) = ba_anim::action::evaluate(
                         &data,
                         actions,
                         frame,
                         &ba_anim::action::Values::new(),
                     ) {
+                        if code == "OB" {
+                            sampled.retain(|(path, _), _| visibility_bit(path).is_some());
+                        }
                         values = sampled;
                     }
                 }
@@ -703,6 +754,12 @@ impl super::Document {
                     }
                 }
                 for ((path, index), value) in values {
+                    if code == "OB"
+                        && let Some(bit) = visibility_bit(&path)
+                    {
+                        flags.extend(visibility_patch(id, bit, value, file.header().endian));
+                        continue;
+                    }
                     let Some(field) = channel_field(id, &path, index) else {
                         continue;
                     };
@@ -717,8 +774,12 @@ impl super::Document {
             }
         }
         self.evaluated = None;
-        if !patches.is_empty() {
+        if !patches.is_empty() || !flags.is_empty() {
             let mut edit = super::Edit::new(file);
+            for (old, offset, bit, hidden) in flags {
+                let byte = &mut edit.bytes_mut(super::Key::id(old))?[offset];
+                *byte = if hidden { *byte | bit } else { *byte & !bit };
+            }
             for (old, offset, value) in patches {
                 let bytes = match file.header().endian {
                     ba_blend::Endian::Little => value.to_le_bytes(),
@@ -814,6 +875,57 @@ mod tests {
         assert_eq!(engine.value(cube)?.float("loc"), 0.);
         let reopened = NativeEngine::from_bytes(engine.exact_save())?;
         assert_eq!(reopened.snapshot().root(), engine.snapshot().root());
+        Ok(())
+    }
+    #[test]
+    fn keyed_visibility_shows_and_hides_as_the_scene_seeks() -> Result<()> {
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let cube = engine.find(crate::dom::Kind::Object, "Cube")?;
+        // Hidden up to frame 2, shown on frames 3 and 4, hidden again from frame 5.
+        for (hidden, frame) in [(true, 2.), (false, 3.), (true, 5.)] {
+            for property in ["hide_render", "hide_viewport"] {
+                engine.set_json(cube, property, serde_json::json!(hidden))?;
+                engine.keyframe_insert(cube, property, -1, Some(frame))?;
+            }
+        }
+        let stored = engine.exact_save().len();
+        for (frame, shown) in [(1, false), (2, false), (3, true), (5, false), (9, false)] {
+            engine.frame_set(frame)?;
+            let mesh = engine.evaluated_mesh_named("Cube")?;
+            assert_eq!(mesh.visibility != 0, shown, "frame {frame}");
+            // The flags the document stores are the author's, whatever the frame.
+            assert_eq!(
+                engine.get_json(cube, "hide_render")?,
+                serde_json::json!(true)
+            );
+            assert_eq!(engine.exact_save().len(), stored);
+        }
+        // Renders and viewports are keyed apart: a render shows what only viewports hide.
+        engine.keyframe_delete(cube, "hide_render", -1, Some(5.))?;
+        engine.frame_set(6)?;
+        assert_ne!(engine.evaluated_mesh_named("Cube")?.visibility, 0);
+        // A driver decides alike.
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let cube = engine.find(crate::dom::Kind::Object, "Cube")?;
+        let curve = engine.driver_add(cube, "hide_render", 0)?[0];
+        engine.driver_set_expression(curve, "frame > 3")?;
+        for (frame, shown) in [(2, true), (4, false), (3, true)] {
+            engine.frame_set(frame)?;
+            let mesh = engine.evaluated_mesh_named("Cube")?;
+            assert_eq!(mesh.visibility != 0, shown, "frame {frame}");
+        }
         Ok(())
     }
     #[test]
