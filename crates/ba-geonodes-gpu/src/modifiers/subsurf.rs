@@ -118,8 +118,12 @@ fn append_composed(
             *new_w.last_mut().unwrap() += w;
         } else {
             ensure!(
-                new_ids.len() < 32_000_000,
-                "subsurf stencil table exceeds 32M entries"
+                new_ids
+                    .len()
+                    .checked_add(1)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .is_some(),
+                "subsurf: stencil table index overflow"
             );
             new_ids.push(id);
             new_w.push(w);
@@ -294,10 +298,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
         let new_idx_len = new_face_count
             .checked_mul(4)
             .ok_or_else(|| anyhow!("subsurf: index count overflow"))?;
-        ensure!(
-            new_idx_len <= 32_000_000,
-            "subsurf: topology exceeds index limit"
-        );
+        check_size(new_idx_len)?;
 
         let cur_v_u = u32::try_from(cur_v).map_err(|_| anyhow!("subsurf: too many vertices"))?;
         let e_count_u = u32::try_from(e_count).map_err(|_| anyhow!("subsurf: too many edges"))?;

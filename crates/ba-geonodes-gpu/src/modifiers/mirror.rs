@@ -62,10 +62,7 @@ impl Mirror {
             .len()
             .checked_mul(ncopies)
             .ok_or_else(|| anyhow!("mirror index count overflow"))?;
-        ensure!(
-            idx_len <= 32_000_000,
-            "mirror output topology exceeds 32M indices"
-        );
+        check_size(idx_len)?;
 
         let signs_vec: Vec<Vec4> = (0..ncopies)
             .map(|copy| {
@@ -202,10 +199,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let idx_len = base_idx
             .checked_mul(ncopies)
             .ok_or_else(|| anyhow!("mirror index count overflow"))?;
-        ensure!(
-            idx_len <= 32_000_000,
-            "mirror output topology exceeds 32M indices"
-        );
+        check_size(idx_len)?;
 
         let mut out_pos = Vec::with_capacity(total);
         let mut out_uv = Vec::with_capacity(total);

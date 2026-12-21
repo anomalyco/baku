@@ -13,8 +13,6 @@ pub struct Array {
     pub merge: Option<f32>,
 }
 
-const MAX_TOPOLOGY_INDICES: usize = 32 * 1024 * 1024;
-
 const ARRAY_BOUNDS_WGSL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> pos_in: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> bnd_out: array<vec4<f32>>;
@@ -120,10 +118,7 @@ impl Array {
             .len()
             .checked_mul(count)
             .ok_or_else(|| anyhow!("array index count overflow"))?;
-        ensure!(
-            total_indices <= MAX_TOPOLOGY_INDICES,
-            "array index count exceeds maximum"
-        );
+        check_size(total_indices)?;
         let total_faces = f_count
             .checked_mul(count)
             .ok_or_else(|| anyhow!("array face count overflow"))?;

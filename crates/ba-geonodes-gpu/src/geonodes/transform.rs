@@ -4,8 +4,6 @@ use anyhow::{Result, bail};
 
 use crate::{Engine, Mat4, Mesh, Topology, Vec4};
 
-const MAX_TOPOLOGY_INDICES: usize = 32_000_000;
-
 const TRANSFORM_WGSL: &str = r#"
 struct BaGeoXfParams {
     xform: mat4x4<f32>, normal_xform: mat4x4<f32>,
@@ -120,9 +118,7 @@ pub fn join(e: &Engine, meshes: &[Mesh]) -> Result<Mesh> {
 
     crate::check_size(total_vertices)?;
     crate::check_size(total_faces)?;
-    if total_indices > MAX_TOPOLOGY_INDICES {
-        bail!("join: topology index count exceeds limit");
-    }
+    crate::check_size(total_indices)?;
 
     if total_vertices == 0 {
         if total_faces != 0 || total_indices != 0 {

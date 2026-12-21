@@ -1,10 +1,5 @@
 use crate::{Engine, Mesh, Result, Vec3, Vec4, check_size, ensure};
 
-const MAX_DEPTH: u32 = 64;
-const MAX_NODES: u32 = 512;
-const MAX_RAMP_STOPS: usize = 16;
-const MAX_NOISE_DETAIL: u32 = 15;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompareOp {
     Eq,
@@ -86,116 +81,103 @@ pub enum FieldExpr {
     },
 }
 
-fn validate(expr: &FieldExpr, depth: u32, count: &mut u32) -> Result<()> {
-    ensure!(
-        depth <= MAX_DEPTH,
-        "field expression exceeds maximum depth {MAX_DEPTH}"
-    );
-    *count += 1;
-    ensure!(
-        *count <= MAX_NODES,
-        "field expression exceeds maximum node count {MAX_NODES}"
-    );
-    let next = depth + 1;
-    match expr {
-        FieldExpr::Position | FieldExpr::Normal | FieldExpr::Index => Ok(()),
-        FieldExpr::Float(v) => {
-            ensure!(v.is_finite(), "field float must be finite");
-            Ok(())
-        }
-        FieldExpr::Vector(v) => {
-            ensure!(v.is_finite(), "field vector must be finite");
-            Ok(())
-        }
-        FieldExpr::Bool(_) => Ok(()),
-        FieldExpr::Dot(a, b)
-        | FieldExpr::Cross(a, b)
-        | FieldExpr::Add(a, b)
-        | FieldExpr::Subtract(a, b)
-        | FieldExpr::Multiply(a, b)
-        | FieldExpr::Divide(a, b)
-        | FieldExpr::Min(a, b)
-        | FieldExpr::Max(a, b)
-        | FieldExpr::Compare { a, b, .. } => {
-            validate(a, next, count)?;
-            validate(b, next, count)
-        }
-        FieldExpr::Clamp(a, b, c) | FieldExpr::CombineXYZ(a, b, c) => {
-            validate(a, next, count)?;
-            validate(b, next, count)?;
-            validate(c, next, count)
-        }
-        FieldExpr::Normalize(v)
-        | FieldExpr::Length(v)
-        | FieldExpr::Absolute(v)
-        | FieldExpr::Sine(v)
-        | FieldExpr::Cosine(v)
-        | FieldExpr::SeparateXYZ(v, _)
-        | FieldExpr::Voronoi3D { position: v } => validate(v, next, count),
-        FieldExpr::MapRange {
-            value,
-            from_min,
-            from_max,
-            to_min,
-            to_max,
-            ..
-        }
-        | FieldExpr::MapRangeSmooth {
-            value,
-            from_min,
-            from_max,
-            to_min,
-            to_max,
-            ..
-        } => {
-            validate(value, next, count)?;
-            validate(from_min, next, count)?;
-            validate(from_max, next, count)?;
-            validate(to_min, next, count)?;
-            validate(to_max, next, count)
-        }
-        FieldExpr::ColorRamp { fac, stops } => {
-            validate(fac, next, count)?;
-            ensure!(
-                !stops.is_empty() && stops.len() <= MAX_RAMP_STOPS,
-                "color ramp requires 1..={MAX_RAMP_STOPS} stops"
-            );
-            ensure!(
-                stops.iter().all(|(p, c)| p.is_finite() && c.is_finite()),
-                "color ramp stops must be finite"
-            );
-            ensure!(
-                stops.windows(2).all(|w| w[0].0 <= w[1].0),
-                "color ramp stops must be ordered by position"
-            );
-            Ok(())
-        }
-        FieldExpr::Noise3D {
-            position,
-            detail,
-            roughness,
-        } => {
-            validate(position, next, count)?;
-            ensure!(
-                *detail <= MAX_NOISE_DETAIL,
-                "noise detail must be at most {MAX_NOISE_DETAIL}"
-            );
-            ensure!(
-                (0.0..=1.0).contains(roughness),
-                "roughness must be in 0..=1"
-            );
-            Ok(())
-        }
-        FieldExpr::Select {
-            condition,
-            if_true,
-            if_false,
-        } => {
-            validate(condition, next, count)?;
-            validate(if_true, next, count)?;
-            validate(if_false, next, count)
+fn validate(expr: &FieldExpr) -> Result<()> {
+    let mut stack = vec![expr];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            FieldExpr::Position | FieldExpr::Normal | FieldExpr::Index => {}
+            FieldExpr::Float(v) => {
+                ensure!(v.is_finite(), "field float must be finite");
+            }
+            FieldExpr::Vector(v) => {
+                ensure!(v.is_finite(), "field vector must be finite");
+            }
+            FieldExpr::Bool(_) => {}
+            FieldExpr::Dot(a, b)
+            | FieldExpr::Cross(a, b)
+            | FieldExpr::Add(a, b)
+            | FieldExpr::Subtract(a, b)
+            | FieldExpr::Multiply(a, b)
+            | FieldExpr::Divide(a, b)
+            | FieldExpr::Min(a, b)
+            | FieldExpr::Max(a, b)
+            | FieldExpr::Compare { a, b, .. } => {
+                stack.push(a);
+                stack.push(b);
+            }
+            FieldExpr::Clamp(a, b, c) | FieldExpr::CombineXYZ(a, b, c) => {
+                stack.push(a);
+                stack.push(b);
+                stack.push(c);
+            }
+            FieldExpr::Normalize(v)
+            | FieldExpr::Length(v)
+            | FieldExpr::Absolute(v)
+            | FieldExpr::Sine(v)
+            | FieldExpr::Cosine(v)
+            | FieldExpr::SeparateXYZ(v, _)
+            | FieldExpr::Voronoi3D { position: v } => stack.push(v),
+            FieldExpr::MapRange {
+                value,
+                from_min,
+                from_max,
+                to_min,
+                to_max,
+                ..
+            }
+            | FieldExpr::MapRangeSmooth {
+                value,
+                from_min,
+                from_max,
+                to_min,
+                to_max,
+                ..
+            } => {
+                stack.push(value);
+                stack.push(from_min);
+                stack.push(from_max);
+                stack.push(to_min);
+                stack.push(to_max);
+            }
+            FieldExpr::ColorRamp { fac, stops } => {
+                stack.push(fac);
+                // Blender's ColorBand holds MAXCOLORBAND (32) stops.
+                ensure!(
+                    !stops.is_empty() && stops.len() <= 32,
+                    "color ramp requires 1..=32 stops"
+                );
+                ensure!(
+                    stops.iter().all(|(p, c)| p.is_finite() && c.is_finite()),
+                    "color ramp stops must be finite"
+                );
+                ensure!(
+                    stops.windows(2).all(|w| w[0].0 <= w[1].0),
+                    "color ramp stops must be ordered by position"
+                );
+            }
+            FieldExpr::Noise3D {
+                position,
+                roughness,
+                ..
+            } => {
+                stack.push(position);
+                ensure!(
+                    (0.0..=1.0).contains(roughness),
+                    "roughness must be in 0..=1"
+                );
+            }
+            FieldExpr::Select {
+                condition,
+                if_true,
+                if_false,
+            } => {
+                stack.push(condition);
+                stack.push(if_true);
+                stack.push(if_false);
+            }
         }
     }
+    Ok(())
 }
 
 struct CpuCtx {
@@ -330,7 +312,7 @@ fn eval_cpu(expr: &FieldExpr, ctx: &CpuCtx) -> Vec3 {
             roughness,
         } => Vec3::splat(crate::noise::noise3d(
             eval_cpu(position, ctx),
-            *detail,
+            (*detail).min(15),
             *roughness,
         )),
         FieldExpr::Voronoi3D { position } => {
@@ -560,7 +542,8 @@ impl WgslCompiler {
                 self.used_noise = true;
                 let p = self.compile(position);
                 self.let_expr(format!(
-                    "vec3<f32>(noise3d({p}, {detail}u, {}))",
+                    "vec3<f32>(noise3d({p}, {}u, {}))",
+                    (*detail).min(15),
                     f32_lit(*roughness)
                 ))
             }
@@ -648,10 +631,9 @@ pub fn set_position(
     offset: &FieldExpr,
     selection: &FieldExpr,
 ) -> Result<Mesh> {
-    let mut count = 0;
-    validate(position, 1, &mut count)?;
-    validate(offset, 1, &mut count)?;
-    validate(selection, 1, &mut count)?;
+    validate(position)?;
+    validate(offset)?;
+    validate(selection)?;
 
     let n = m.vertex_count();
     if n == 0 {

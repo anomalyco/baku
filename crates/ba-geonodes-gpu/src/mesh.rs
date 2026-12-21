@@ -4,9 +4,6 @@ use bytemuck::Pod;
 
 use crate::{Binding, Buf, Engine, Result, Vec2, Vec3, Vec4, bail, ensure};
 
-const MAX_ELEMENTS: usize = 4_000_000;
-const MAX_INDICES: usize = 32_000_000;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Topology {
     pub indices: Vec<u32>,
@@ -58,19 +55,14 @@ pub struct Mesh {
 }
 
 pub fn check_size(n: usize) -> Result<()> {
-    if n > MAX_ELEMENTS {
-        bail!("element count {} exceeds maximum {}", n, MAX_ELEMENTS);
+    if n > u32::MAX as usize {
+        bail!("element count {} exceeds the u32 index range", n);
     }
     Ok(())
 }
 
 fn validate_topology(topology: &Topology, vertex_count: usize) -> Result<()> {
-    ensure!(
-        topology.indices.len() <= MAX_INDICES,
-        "topology index count {} exceeds maximum {}",
-        topology.indices.len(),
-        MAX_INDICES
-    );
+    check_size(topology.indices.len())?;
     ensure!(
         !topology.face_offsets.is_empty(),
         "topology face offsets must not be empty"
@@ -633,7 +625,9 @@ mod tests {
 
     #[test]
     fn check_size_boundary() {
-        assert!(check_size(MAX_ELEMENTS).is_ok());
-        assert!(check_size(MAX_ELEMENTS + 1).is_err());
+        assert!(check_size(u32::MAX as usize).is_ok());
+        if usize::MAX > u32::MAX as usize {
+            assert!(check_size(u32::MAX as usize + 1).is_err());
+        }
     }
 }

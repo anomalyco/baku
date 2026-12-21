@@ -52,8 +52,8 @@ impl Bevel {
             "bevel width must be finite and positive"
         );
         ensure!(
-            (1..=64).contains(&self.segments),
-            "bevel segments must be between 1 and 64"
+            (1..=1000).contains(&self.segments),
+            "bevel segments must be between 1 and 1000"
         );
 
         let orig_n = m.vertex_count();
@@ -114,11 +114,11 @@ impl Bevel {
         );
         check_size(insts.len())?;
 
-        let total_indices: usize = faces_out.iter().map(|f| f.len()).sum();
-        ensure!(
-            total_indices <= 32_000_000,
-            "bevel topology exceeds the 32M index limit"
-        );
+        let total_indices: usize = faces_out
+            .iter()
+            .try_fold(0usize, |sum, f| sum.checked_add(f.len()))
+            .ok_or_else(|| anyhow::anyhow!("bevel topology index count overflow"))?;
+        check_size(total_indices)?;
 
         let n = insts.len();
         let (positions, uvs) = if e.is_gpu() {

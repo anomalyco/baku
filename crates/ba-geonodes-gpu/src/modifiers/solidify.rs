@@ -152,11 +152,10 @@ fn boundary_edges(m: &Mesh, v: usize) -> Result<Vec<(u32, u32, u32)>> {
 }
 
 fn push_checked(topo: &mut Topology, face: &[u32]) -> Result<()> {
-    const MAX_TOPOLOGY_INDICES: usize = 32_000_000;
-    ensure!(
-        topo.indices.len().saturating_add(face.len()) <= MAX_TOPOLOGY_INDICES,
-        "solidify topology exceeds index limit"
-    );
+    let Some(len) = topo.indices.len().checked_add(face.len()) else {
+        bail!("solidify topology index count overflow");
+    };
+    check_size(len)?;
     topo.push(face);
     Ok(())
 }

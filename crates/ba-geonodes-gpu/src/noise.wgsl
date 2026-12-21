@@ -37,7 +37,7 @@ fn bn_perlin(coord:vec3f)->f32{
 }
 fn noise3d(p:vec3f,detail:u32,roughness:f32)->f32{
     var sum=0.;var norm=0.;var amp=1.;var freq=1.;
-    for(var i=0u;i<=min(detail,15u);i++){
+    for(var i=0u;i<=detail;i++){
         sum+=bn_perlin(p*freq)*amp;
         norm+=amp;
         amp*=roughness;

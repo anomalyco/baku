@@ -6,8 +6,6 @@ use crate::{
     Buf, Engine, Mat3, Mat4, Mesh, Result, Topology, Vec2, Vec3, Vec4, anyhow, check_size, ensure,
 };
 
-const MAX_REALIZED_INDICES: usize = 32_000_000;
-
 const INSTANCE_TRANSFORMS_WGSL: &str = r#"
 struct InstanceTransformParams {
     transform: mat4x4<f32>,
@@ -194,9 +192,15 @@ fn plan_realized_topology(prototype: &Mesh, count: usize, flip: bool) -> Result<
         .len()
         .checked_mul(count)
         .ok_or_else(|| anyhow!("realization size overflow"))?;
-    ensure!(total <= MAX_REALIZED_INDICES, "too many instance corners");
+    check_size(total)?;
+    let face_total = topo
+        .face_count()
+        .checked_mul(count)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| anyhow!("realization face count overflow"))?;
+    check_size(topo.face_count() * count)?;
     let mut indices = Vec::with_capacity(total);
-    let mut face_offsets = Vec::with_capacity(topo.face_count() * count + 1);
+    let mut face_offsets = Vec::with_capacity(face_total);
     face_offsets.push(0);
     let mut local = topo.indices.clone();
     if flip {

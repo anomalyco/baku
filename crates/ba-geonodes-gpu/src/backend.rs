@@ -281,9 +281,6 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
             if let Some(error) = pollster::block_on(scope.pop()) {
                 bail!("{label}: {error}")
             }
-            if cache.len() >= 128 {
-                cache.clear();
-            }
             cache.insert(source.to_owned(), pipeline.clone());
             pipeline
         };

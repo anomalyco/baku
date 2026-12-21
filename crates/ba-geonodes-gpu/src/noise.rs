@@ -60,7 +60,7 @@ fn perlin(p: Vec3) -> f32 {
 
 pub fn noise3d(p: Vec3, detail: u32, roughness: f32) -> f32 {
     let (mut sum, mut norm, mut amp, mut freq) = (0., 0., 1., 1.);
-    for _ in 0..=detail.min(15) {
+    for _ in 0..=detail {
         sum += perlin(p * freq) * amp;
         norm += amp;
         amp *= roughness;

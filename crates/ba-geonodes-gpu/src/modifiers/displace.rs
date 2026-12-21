@@ -147,7 +147,7 @@ impl Displace {
                 scale,
                 detail,
                 roughness,
-            } => scale.is_finite() && *detail <= 15 && (0.0..=1.0).contains(roughness),
+            } => scale.is_finite() && *detail <= 30 && (0.0..=1.0).contains(roughness),
             Texture::Voronoi { scale } => scale.is_finite(),
             Texture::Wave {
                 scale,
@@ -161,7 +161,7 @@ impl Displace {
                 *w > 0
                     && *h > 0
                     && w.checked_mul(*h)
-                        .is_some_and(|n| n as usize == pixels.len() && n <= 16_777_216)
+                        .is_some_and(|n| n as usize == pixels.len())
                     && pixels.iter().all(|v| v.is_finite())
             }
         };

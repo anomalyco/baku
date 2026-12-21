@@ -119,7 +119,7 @@ pub fn merge_by_distance(e: &Engine, m: &Mesh, distance: f32) -> Result<Mesh> {
     );
 
     let raw_representatives = if e.is_gpu() {
-        let hash_len = n.max(16).next_power_of_two().min(1usize << 21);
+        let hash_len = n.max(16).checked_next_power_of_two().unwrap_or(usize::MAX);
         crate::check_size(hash_len)?;
         let hash_mask = (hash_len - 1) as u32;
         let params = [n as u32, hash_mask, distance.to_bits()];
