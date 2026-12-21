@@ -165,6 +165,11 @@ fn weight(mesh: &Mesh, settings: &Settings, vertex: usize) -> f32 {
     if settings.invert { 1.0 - w } else { w }
 }
 
+#[cfg(test)]
+pub(super) fn test_closest_on_tri(q: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f32; 3], f32) {
+    closest_on_tri(q, a, b, c)
+}
+
 #[derive(Clone, Copy)]
 struct Tri {
     corners: [usize; 3],
