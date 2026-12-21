@@ -4,7 +4,7 @@ use super::{
     model::{Material, Mesh, Model},
     *,
 };
-use ba_core::dom::{Kind, NativeEngine, ResetSpec, media::ImagePixels};
+use ba_core::dom::{Handle, Kind, NativeEngine, ResetSpec, media::ImagePixels};
 use ba_protocol::CommandError;
 use ba_spec::{SpecRegistry, validate_params};
 use serde_json::{Value, json};
@@ -1803,4 +1803,194 @@ fn a_pipe_is_refused_without_opening_it() {
         Output::bytes(dir.path().join("A.txt"), b"b".to_vec()),
     ];
     assert_eq!(files.publish(both).is_ok(), cfg!(not(target_os = "macos")));
+}
+
+/// A triangle whose material samples four images.
+fn pbr_gltf() -> Vec<u8> {
+    use base64::Engine;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut buffer = Vec::new();
+    for v in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
+        for c in v {
+            buffer.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for uv in [[0f32, 0.], [1., 0.], [0., 1.]] {
+        for c in uv {
+            buffer.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let image = |name: &str, rgba: [u8; 4]| {
+        let mut png = Vec::new();
+        ::image::RgbaImage::from_pixel(2, 2, ::image::Rgba(rgba))
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                ::image::ImageFormat::Png,
+            )
+            .unwrap();
+        json!({"name": name, "uri": format!("data:image/png;base64,{}", encode(&png))})
+    };
+    json!({
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_materials_emissive_strength"],
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "Tri"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]}],
+        "materials": [{
+            "name": "Hull",
+            "alphaMode": "BLEND",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": 0},
+                "metallicRoughnessTexture": {"index": 1}
+            },
+            "normalTexture": {"index": 2, "scale": 0.5},
+            "emissiveTexture": {"index": 3},
+            "emissiveFactor": [1.0, 1.0, 1.0],
+            "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 4.0}}
+        }],
+        "textures": [{"source": 0}, {"source": 1}, {"source": 2}, {"source": 3}],
+        "images": [
+            image("albedo", [200, 100, 50, 128]),
+            image("orm", [255, 64, 192, 255]),
+            image("normal", [128, 128, 255, 255]),
+            image("glow", [255, 0, 0, 255])
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 24}
+        ],
+        "buffers": [{"byteLength": 60,
+            "uri": format!("data:application/octet-stream;base64,{}", encode(&buffer))}]
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// The node an input of `node` is linked from, and the output's identifier.
+fn feeds(
+    engine: &NativeEngine,
+    tree: Handle,
+    node: Handle,
+    input: &str,
+) -> Option<(Handle, String)> {
+    let socket = engine.find_socket(node, input).unwrap();
+    let link = engine
+        .links(tree)
+        .unwrap()
+        .into_iter()
+        .map(|link| engine.value(link).unwrap())
+        .find(|link| link.ptr("tosock") == socket.old())?;
+    let from = engine
+        .nodes(tree)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.old() == link.ptr("fromnode"))?;
+    let output = engine
+        .outputs(from)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.old() == link.ptr("fromsock"))?;
+    let identifier = engine
+        .value(output)
+        .unwrap()
+        .string("identifier")
+        .to_owned();
+    Some((from, identifier))
+}
+
+#[test]
+fn gltf_import_wires_pbr_textures_into_the_principled_bsdf() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hull.gltf");
+    std::fs::write(&path, pbr_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert_eq!(
+        imported["datablocks"]["images"],
+        json!(["albedo", "orm", "normal", "glow"])
+    );
+    assert!(
+        imported.get("warnings").is_none(),
+        "every texture has a place: {imported}"
+    );
+    let material = engine.find(Kind::Material, "Hull").unwrap();
+    let tree = engine.node_tree(material).unwrap().unwrap();
+    let principled = engine.find_node(tree, "Principled BSDF").unwrap();
+    let idname = |node: Handle| engine.value(node).unwrap().string("idname").to_owned();
+    let image_of = |node: Handle| {
+        assert_eq!(idname(node), "ShaderNodeTexImage");
+        let storage = engine.value(node).unwrap().follow("storage").unwrap();
+        assert_eq!(storage.ty(), "NodeTexImage");
+        let image = engine.ptr(node, "image").unwrap().unwrap();
+        let image = engine.value(image).unwrap();
+        (
+            image.id_name().to_owned(),
+            image.string("colorspace_settings.name").to_owned(),
+        )
+    };
+    // Base colour and its alpha come straight from the image.
+    let (base, output) = feeds(&engine, tree, principled, "Base Color").unwrap();
+    assert_eq!(output, "Color");
+    assert_eq!(image_of(base), ("albedo".into(), "sRGB".into()));
+    let (alpha, output) = feeds(&engine, tree, principled, "Alpha").unwrap();
+    assert_eq!((alpha, output.as_str()), (base, "Alpha"));
+    // Roughness is the green and metallic the blue channel of one data image.
+    let (separate, output) = feeds(&engine, tree, principled, "Roughness").unwrap();
+    assert_eq!(
+        (idname(separate).as_str(), output.as_str()),
+        ("ShaderNodeSeparateColor", "Green")
+    );
+    let (metallic, output) = feeds(&engine, tree, principled, "Metallic").unwrap();
+    assert_eq!((metallic, output.as_str()), (separate, "Blue"));
+    let (packed, _) = feeds(&engine, tree, separate, "Color").unwrap();
+    assert_eq!(image_of(packed), ("orm".into(), "Non-Color".into()));
+    // The normal map goes through a tangent-space Normal Map node.
+    let (map, output) = feeds(&engine, tree, principled, "Normal").unwrap();
+    assert_eq!(
+        (idname(map).as_str(), output.as_str()),
+        ("ShaderNodeNormalMap", "Normal")
+    );
+    let storage = engine.value(map).unwrap().follow("storage").unwrap();
+    assert_eq!(
+        (storage.ty(), storage.int("space")),
+        ("NodeShaderNormalMap", 0)
+    );
+    let strength = engine.find_socket(map, "Strength").unwrap();
+    assert_eq!(
+        engine.get_json(strength, "default_value").unwrap(),
+        json!(0.5)
+    );
+    let (normal, _) = feeds(&engine, tree, map, "Color").unwrap();
+    assert_eq!(image_of(normal), ("normal".into(), "Non-Color".into()));
+    let (glow, _) = feeds(&engine, tree, principled, "Emission Color").unwrap();
+    assert_eq!(image_of(glow), ("glow".into(), "sRGB".into()));
+    let emission = engine.find_socket(principled, "Emission Strength").unwrap();
+    assert_eq!(
+        engine.get_json(emission, "default_value").unwrap(),
+        json!(4.0)
+    );
+
+    // The document is whole after a save and reload, and reads back as it was imported.
+    let saved = engine.exact_save().to_vec();
+    let reloaded = NativeEngine::from_bytes(&saved).unwrap();
+    let selection = scene::Selection {
+        objects: Vec::new(),
+        selected_only: false,
+        apply_modifiers: true,
+    };
+    let (model, _) = scene::collect(&reloaded, &selection).unwrap();
+    let hull = &model.materials[0];
+    let name = |index: Option<usize>| model.textures[index.unwrap()].name.as_str();
+    assert_eq!(name(hull.texture), "albedo");
+    assert_eq!(name(hull.metallic_roughness_texture), "orm");
+    assert_eq!(name(hull.normal_texture), "normal");
+    assert_eq!(hull.normal_scale, 0.5);
+    assert_eq!(name(hull.emissive_texture), "glow");
+    assert_eq!(hull.emissive, [4.0; 3]);
 }

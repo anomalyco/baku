@@ -1,7 +1,7 @@
 //! The document's objects as a [`Model`], and a [`Model`] as new objects.
 use super::model::{Material, Mesh, Model, Texture};
 use ba_core::dom::{
-    Handle, Kind, NativeEngine, Result as DomResult, ShimError, eval::EvaluatedMesh,
+    Handle, Kind, NativeEngine, Result as DomResult, ShimError, StorageField, eval::EvaluatedMesh,
     mesh::MeshGeometry,
 };
 use ba_protocol::{CommandError, ErrorCode};
@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// `Entity::AUTHORED_HIDDEN`: a real object whose render rays are all off.
 const AUTHORED_HIDDEN: u32 = 1;
-
+/// `NODE_LINK_MUTED`: a link that carries nothing.
+const LINK_MUTED: i64 = 1 << 4;
 pub struct Selection {
     pub objects: Vec<String>,
     pub selected_only: bool,
@@ -93,22 +94,94 @@ fn image_bytes(engine: &NativeEngine, image: Handle) -> Option<Vec<u8>> {
         .and_then(|pixels| pixels.encoded("PNG").ok())
 }
 
-/// The image a Principled input is fed by, when that is an Image Texture node.
-fn linked_image(engine: &NativeEngine, tree: Handle, node: Handle, input: &str) -> Option<Handle> {
+/// The node feeding an input, with the identifier of the output it leaves by.
+fn source_of(
+    engine: &NativeEngine,
+    tree: Handle,
+    node: Handle,
+    input: &str,
+) -> Option<(Handle, String)> {
     let socket = engine.find_socket(node, input).ok()?;
-    let from = engine.links(tree).ok()?.into_iter().find_map(|link| {
+    let (from, output) = engine.links(tree).ok()?.into_iter().find_map(|link| {
         let link = engine.value(link).ok()?;
-        (link.ptr("tosock") == socket.old()).then(|| link.ptr("fromnode"))
+        (link.ptr("tosock") == socket.old() && link.int("flag") & LINK_MUTED == 0)
+            .then(|| (link.ptr("fromnode"), link.ptr("fromsock")))
     })?;
     let source = engine
         .nodes(tree)
         .ok()?
         .into_iter()
         .find(|n| n.old() == from)?;
-    if engine.value(source).ok()?.string("idname") != "ShaderNodeTexImage" {
+    let output = engine
+        .outputs(source)
+        .ok()?
+        .into_iter()
+        .find(|s| s.old() == output)?;
+    let identifier = engine.value(output).ok()?.string("identifier").to_owned();
+    Some((source, identifier))
+}
+
+fn kind_of(engine: &NativeEngine, node: Handle) -> String {
+    engine
+        .value(node)
+        .map(|v| v.string("idname").to_owned())
+        .unwrap_or_default()
+}
+
+/// The image a Principled input is fed by, when that is an Image Texture node.
+fn linked_image(engine: &NativeEngine, tree: Handle, node: Handle, input: &str) -> Option<Handle> {
+    let (source, output) = source_of(engine, tree, node, input)?;
+    if kind_of(engine, source) != "ShaderNodeTexImage" || output != "Color" {
         return None;
     }
     engine.ptr(source, "image").ok()?
+}
+
+/// The image whose `channel` a Principled input reads through a Separate Color node.
+fn separated_image(
+    engine: &NativeEngine,
+    tree: Handle,
+    node: Handle,
+    input: &str,
+    channel: &str,
+) -> Option<Handle> {
+    let (separate, output) = source_of(engine, tree, node, input)?;
+    if kind_of(engine, separate) != "ShaderNodeSeparateColor" || output != channel {
+        return None;
+    }
+    linked_image(engine, tree, separate, "Color")
+}
+
+/// The image and strength of the Normal Map node feeding the Normal input.
+fn normal_image(engine: &NativeEngine, tree: Handle, node: Handle) -> Option<(Handle, f32)> {
+    let (map, _) = source_of(engine, tree, node, "Normal")?;
+    if kind_of(engine, map) != "ShaderNodeNormalMap" {
+        return None;
+    }
+    // NodeShaderNormalMap.space 0 is tangent space, the one glTF and FBX hold.
+    let tangent = engine
+        .value(map)
+        .ok()?
+        .follow("storage")
+        .is_none_or(|storage| storage.int("space") == 0);
+    let strength = socket_value(engine, map, "Strength")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0) as f32;
+    tangent
+        .then(|| linked_image(engine, tree, map, "Color"))
+        .flatten()
+        .map(|image| (image, strength))
+}
+
+/// The model's index of an image, added when it is new.
+fn texture_of(engine: &NativeEngine, image: Handle, model: &mut Model) -> Option<usize> {
+    let name = engine.value(image).ok()?.id_name().to_owned();
+    if let Some(index) = model.textures.iter().position(|t| t.name == name) {
+        return Some(index);
+    }
+    let bytes = image_bytes(engine, image)?;
+    model.textures.push(Texture { name, bytes });
+    Some(model.textures.len() - 1)
 }
 
 fn read_material(engine: &NativeEngine, handle: Handle, model: &mut Model) -> DomResult<Material> {
@@ -152,17 +225,22 @@ fn read_material(engine: &NativeEngine, handle: Handle, model: &mut Model) -> Do
     if let Some(color) = floats::<3>(socket_value(engine, node, "Emission Color")) {
         material.emissive = color.map(|c| c * strength);
     }
-    if let Some(image) = linked_image(engine, tree, node, "Base Color")
-        && let Some(bytes) = image_bytes(engine, image)
-    {
-        let name = engine.value(image)?.id_name().to_owned();
-        material.texture = Some(match model.textures.iter().position(|t| t.name == name) {
-            Some(index) => index,
-            None => {
-                model.textures.push(Texture { name, bytes });
-                model.textures.len() - 1
-            }
-        });
+    if let Some(image) = linked_image(engine, tree, node, "Base Color") {
+        material.texture = texture_of(engine, image, model);
+    }
+    // One image holds both: roughness in green, metallic in blue.
+    let roughness = separated_image(engine, tree, node, "Roughness", "Green");
+    if roughness.is_some() && roughness == separated_image(engine, tree, node, "Metallic", "Blue") {
+        material.metallic_roughness_texture =
+            roughness.and_then(|image| texture_of(engine, image, model));
+    }
+    if let Some((image, strength)) = normal_image(engine, tree, node) {
+        material.normal_texture = texture_of(engine, image, model);
+        material.normal_scale = strength;
+    }
+    if let Some(image) = linked_image(engine, tree, node, "Emission Color") {
+        material.emissive_texture = texture_of(engine, image, model);
+        material.emissive = [strength; 3];
     }
     Ok(material)
 }
@@ -552,7 +630,132 @@ fn id_name(engine: &NativeEngine, name: &str, fallback: &str) -> String {
     out
 }
 
-fn create_material(engine: &mut NativeEngine, material: &Material) -> DomResult<Handle> {
+/// An Image Texture node reading `image`: the node, its Color and its Alpha output.
+fn image_node(
+    engine: &mut NativeEngine,
+    tree: Handle,
+    image: Handle,
+    location: [f32; 2],
+) -> DomResult<[Handle; 3]> {
+    let node = engine.create_node_at(tree, "ShaderNodeTexImage", "Image Texture", location)?;
+    engine.create_input_socket(node, "NodeSocketVector", "Vector", "Vector")?;
+    let color = engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+    let alpha = engine.create_output_socket(node, "NodeSocketFloat", "Alpha", "Alpha")?;
+    let identity = Mat4::IDENTITY.to_cols_array();
+    engine.create_node_storage(
+        node,
+        "NodeTexImage",
+        &[
+            StorageField::Floats("base.tex_mapping.size", &[1.; 3]),
+            StorageField::Floats("base.tex_mapping.max", &[1.; 3]),
+            StorageField::Int("base.tex_mapping.projx", 1),
+            StorageField::Int("base.tex_mapping.projy", 2),
+            StorageField::Int("base.tex_mapping.projz", 3),
+            StorageField::Floats("base.tex_mapping.mat", &identity),
+            StorageField::Int("iuser.frames", 1),
+            StorageField::Int("iuser.sfra", 1),
+        ],
+    )?;
+    engine.set_ptr(node, "image", Some(image))?;
+    Ok([node, color, alpha])
+}
+
+/// Wire the material's images into its Principled BSDF the way Blender's glTF
+/// importer lays them out: base colour, metallic-roughness through Separate
+/// Color, the normal map through Normal Map, and emission.
+fn wire_textures(
+    engine: &mut NativeEngine,
+    tree: Handle,
+    principled: Handle,
+    material: &Material,
+    images: &[Handle],
+    warnings: &mut Vec<String>,
+) -> DomResult<()> {
+    let image = |index: Option<usize>| index.and_then(|index| images.get(index).copied());
+    let data = |engine: &mut NativeEngine, image: Handle| {
+        engine.set_json(image, "colorspace_settings.name", json!("Non-Color"))
+    };
+    let link = |engine: &mut NativeEngine, from: [Handle; 2], to: Handle, input: &str| {
+        let socket = engine.find_socket(to, input)?;
+        engine
+            .create_link(tree, from[0], from[1], to, socket)
+            .map(drop)
+    };
+    let scaled = |what: &str, warnings: &mut Vec<String>| {
+        warnings.push(format!(
+            "material '{}': the {what} factor is not multiplied into its texture",
+            material.name
+        ));
+    };
+    if let Some(base) = image(material.texture) {
+        let [node, color, alpha] = image_node(engine, tree, base, [-300., 300.])?;
+        link(engine, [node, color], principled, "Base Color")?;
+        if material.alpha_texture {
+            link(engine, [node, alpha], principled, "Alpha")?;
+        }
+        if material.base_color != [1.; 4] {
+            scaled("base colour", warnings);
+        }
+    }
+    if let Some(packed) = image(material.metallic_roughness_texture) {
+        data(engine, packed)?;
+        let [node, color, _] = image_node(engine, tree, packed, [-600., 0.])?;
+        let separate = engine.create_node_at(
+            tree,
+            "ShaderNodeSeparateColor",
+            "Separate Color",
+            [-300., 0.],
+        )?;
+        let input = engine.create_input_socket(separate, "NodeSocketColor", "Color", "Color")?;
+        let mut channels = Vec::new();
+        for name in ["Red", "Green", "Blue"] {
+            channels.push(engine.create_output_socket(separate, "NodeSocketFloat", name, name)?);
+        }
+        engine.create_node_storage(separate, "NodeCombSepColor", &[])?;
+        engine.create_link(tree, node, color, separate, input)?;
+        link(engine, [separate, channels[1]], principled, "Roughness")?;
+        link(engine, [separate, channels[2]], principled, "Metallic")?;
+        if material.metallic != 1. || material.roughness != 1. {
+            scaled("metallic or roughness", warnings);
+        }
+    }
+    if let Some(normal) = image(material.normal_texture) {
+        data(engine, normal)?;
+        let [node, color, _] = image_node(engine, tree, normal, [-600., -300.])?;
+        let map =
+            engine.create_node_at(tree, "ShaderNodeNormalMap", "Normal Map", [-300., -300.])?;
+        let strength =
+            engine.create_input_socket(map, "NodeSocketFloat", "Strength", "Strength")?;
+        let input = engine.create_input_socket(map, "NodeSocketColor", "Color", "Color")?;
+        let output = engine.create_output_socket(map, "NodeSocketVector", "Normal", "Normal")?;
+        engine.create_node_storage(map, "NodeShaderNormalMap", &[])?;
+        let scale = if material.normal_scale.is_finite() {
+            material.normal_scale.clamp(0., 10.)
+        } else {
+            1.
+        };
+        engine.set_socket_float(strength, scale)?;
+        engine.set_socket_color(input, [0.5, 0.5, 1., 1.])?;
+        engine.create_link(tree, node, color, map, input)?;
+        link(engine, [map, output], principled, "Normal")?;
+    }
+    if let Some(emissive) = image(material.emissive_texture) {
+        let [node, color, _] = image_node(engine, tree, emissive, [-300., -600.])?;
+        link(engine, [node, color], principled, "Emission Color")?;
+        let [r, g, b] = material.emissive;
+        if r != g || g != b {
+            scaled("emissive", warnings);
+        }
+    }
+    Ok(())
+}
+
+fn create_material(
+    engine: &mut NativeEngine,
+    material: &Material,
+    images: &[Handle],
+    warnings: &mut Vec<String>,
+) -> DomResult<Handle> {
     let handle = engine.create(Kind::Material, &id_name(engine, &material.name, "Material"))?;
     engine.enable_nodes(handle)?;
     let tree = engine
@@ -590,6 +793,7 @@ fn create_material(engine: &mut NativeEngine, material: &Material) -> DomResult<
             strength.max(1.),
         )?;
     }
+    wire_textures(engine, tree, node, material, images, warnings)?;
     Ok(handle)
 }
 
@@ -606,21 +810,21 @@ pub fn build(
             Ok(engine.value(handle)?.id_name().to_owned())
         };
         let mut images = Vec::new();
+        let mut image_handles = Vec::new();
         for texture in &model.textures {
             let name = id_name(engine, &texture.name, "Image");
             let handle = engine.create_packed_image(&name, "", &texture.bytes)?;
             images.push(name_of(engine, handle)?);
+            image_handles.push(handle);
         }
         let mut materials = Vec::with_capacity(model.materials.len());
         for material in &model.materials {
-            let handle = create_material(engine, material)?;
-            if let Some(texture) = material.texture.and_then(|index| images.get(index)) {
-                built.warnings.push(format!(
-                    "material '{}': base colour texture imported as image '{texture}'; connect it to Base Color",
-                    material.name
-                ));
-            }
-            materials.push(handle);
+            materials.push(create_material(
+                engine,
+                material,
+                &image_handles,
+                &mut built.warnings,
+            )?);
         }
         let mut objects = Vec::new();
         let mut meshes = Vec::new();
@@ -642,7 +846,12 @@ pub fn build(
             // at all has no slots.
             let mut slot_map = Vec::with_capacity(mesh.slots.len());
             let mut used: Vec<Option<Handle>> = Vec::new();
-            let filler = mesh.slots.iter().flatten().next().map(|&index| materials[index]);
+            let filler = mesh
+                .slots
+                .iter()
+                .flatten()
+                .next()
+                .map(|&index| materials[index]);
             for slot in &mesh.slots {
                 let (Some(filler), material) = (filler, slot.map(|index| materials[index])) else {
                     break;

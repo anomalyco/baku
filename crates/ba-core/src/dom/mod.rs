@@ -12,6 +12,8 @@ mod edit;
 mod epochs;
 mod fields;
 pub use fields::FieldEdits;
+mod shader_nodes;
+pub use shader_nodes::StorageField;
 mod shader_slots;
 #[cfg(test)]
 mod tests;

@@ -421,6 +421,48 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
         out.texture = pbr
             .base_color_texture()
             .and_then(|info| texture_image(info.texture().index()));
+        out.alpha_texture = material.alpha_mode() != gltf::material::AlphaMode::Opaque;
+        out.metallic_roughness_texture = pbr
+            .metallic_roughness_texture()
+            .and_then(|info| texture_image(info.texture().index()));
+        if let Some(normal) = material.normal_texture() {
+            out.normal_texture = texture_image(normal.texture().index());
+            out.normal_scale = normal.scale();
+        }
+        out.emissive_texture = material
+            .emissive_texture()
+            .and_then(|info| texture_image(info.texture().index()));
+        // Only the first UV set is read: a texture on another would be mapped wrongly.
+        let slots = [
+            (
+                "base colour",
+                pbr.base_color_texture().map(|t| t.tex_coord()),
+            ),
+            (
+                "metallic-roughness",
+                pbr.metallic_roughness_texture().map(|t| t.tex_coord()),
+            ),
+            ("normal", material.normal_texture().map(|t| t.tex_coord())),
+            (
+                "emissive",
+                material.emissive_texture().map(|t| t.tex_coord()),
+            ),
+        ];
+        for (what, set) in slots {
+            if set.is_some_and(|set| set != 0) {
+                model.warnings.push(format!(
+                    "material '{}': the {what} texture uses UV set {}, which is not imported; it is mapped by the first",
+                    out.name,
+                    set.unwrap_or_default()
+                ));
+            }
+        }
+        if material.occlusion_texture().is_some() {
+            model.warnings.push(format!(
+                "material '{}': the occlusion texture is not connected: Principled BSDF has no occlusion input",
+                out.name
+            ));
+        }
         model.materials.push(out);
     }
 

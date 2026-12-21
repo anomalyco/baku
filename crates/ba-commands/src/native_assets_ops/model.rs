@@ -15,6 +15,14 @@ pub struct Material {
     pub emissive: [f32; 3],
     /// Index into [`Model::textures`] of the base colour image.
     pub texture: Option<usize>,
+    /// Whether the base colour image's alpha is the surface's.
+    pub alpha_texture: bool,
+    /// The image holding roughness in green and metallic in blue.
+    pub metallic_roughness_texture: Option<usize>,
+    /// The tangent-space normal map and how strongly it bends the normal.
+    pub normal_texture: Option<usize>,
+    pub normal_scale: f32,
+    pub emissive_texture: Option<usize>,
 }
 
 impl Material {
@@ -26,7 +34,24 @@ impl Material {
             roughness: 0.5,
             emissive: [0.0; 3],
             texture: None,
+            alpha_texture: false,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            emissive_texture: None,
         }
+    }
+
+    /// Every image the material samples.
+    pub fn images(&self) -> impl Iterator<Item = usize> {
+        [
+            self.texture,
+            self.metallic_roughness_texture,
+            self.normal_texture,
+            self.emissive_texture,
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -323,7 +348,7 @@ impl Model {
         if let Some(material) = self
             .materials
             .iter()
-            .find(|m| m.texture.is_some_and(|t| t >= self.textures.len()))
+            .find(|m| m.images().any(|t| t >= self.textures.len()))
         {
             return Err(format!(
                 "material '{}' names a texture the file has not got",
