@@ -364,6 +364,9 @@ impl Bevel {
         mat_nr: i32,
     ) -> u32 {
         let f = self.bm.face_create_verts(verts);
+        if bv != NIL {
+            self.bm.faces.items[f as usize].fkind = 3;
+        }
         let source = if facerep != NIL {
             facerep
         } else {
@@ -1053,7 +1056,7 @@ impl Bevel {
             } else {
                 (None, if k <= midk { f1 } else { f2 }, None)
             };
-            self.bev_create_ngon(
+            let f_edge = self.bev_create_ngon(
                 &verts,
                 face_arr.as_ref().map(|a| a.as_slice()),
                 frep,
@@ -1062,6 +1065,12 @@ impl Bevel {
                 Some(&nv_bv_map),
                 mat_nr,
             );
+            self.bm.faces.items[f_edge as usize].fkind = 2;
+            let l0 = self.bm.faces.items[f_edge as usize].l_first;
+            let l1 = self.bm.loops.items[l0 as usize].next;
+            let l2 = self.bm.loops.items[l1 as usize].next;
+            self.bm.loops.items[l0 as usize].long_tag = true;
+            self.bm.loops.items[l2 as usize].long_tag = true;
             verts[0] = verts[3];
             verts[1] = verts[2];
         }
@@ -1209,6 +1218,7 @@ impl Bevel {
         }
         let n = vv.len();
         let f_new = self.bev_create_ngon(&vv, None, f, None, NIL, Some(&nv_bv_map), -1);
+        self.bm.faces.items[f_new as usize].fkind = 1;
         let mut bme_prev = ee[n - 1];
         for k in 0..n {
             let bme_new = self.bm.edge_exists(vv[k], vv[(k + 1) % n]);
@@ -1231,5 +1241,174 @@ impl Bevel {
         }
         let _ = f_new;
         true
+    }
+
+    pub(super) fn harden_normals(&mut self) {
+        if !self.extra.harden_normals || self.p.offset == 0.0 {
+            return;
+        }
+        let norm3 = |mut v: V3| {
+            normalize(&mut v);
+            v
+        };
+        // Update face normals and vertex normals on final BMesh.
+        let mut v_acc = vec![[0.0f32; 3]; self.bm.verts.len()];
+        for f in 0..self.bm.faces.len() {
+            if !self.bm.faces.alive[f] {
+                continue;
+            }
+            let loops = self.bm.loops_of_face(f as u32);
+            let mut n = [0.0f32; 3];
+            let len = loops.len();
+            if len >= 3 {
+                let mut a =
+                    self.bm.verts.items[self.bm.loops.items[loops[len - 1] as usize].v as usize].co;
+                for &li in &loops {
+                    let b = self.bm.verts.items[self.bm.loops.items[li as usize].v as usize].co;
+                    n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+                    n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+                    n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+                    a = b;
+                }
+            }
+            let fno = norm3(n);
+            self.bm.faces.items[f].no = fno;
+            for &li in &loops {
+                let vi = self.bm.loops.items[li as usize].v as usize;
+                v_acc[vi] = add(v_acc[vi], fno);
+            }
+        }
+        for (vi, acc) in v_acc.into_iter().enumerate() {
+            if self.bm.verts.alive[vi] {
+                self.bm.verts.items[vi].no = norm3(acc);
+            }
+        }
+
+        // BM_vert_step_fan_loop helper: steps across `e_step` if smooth & 2-manifold.
+        let step_fan = |bm: &BMesh, l: u32, mut e_step: u32| -> Option<(u32, u32)> {
+            if !bm.edges.items[e_step as usize].smooth {
+                return None;
+            }
+            let rn = bm.loops.items[l as usize].radial_next;
+            let e_first = bm.edges.items[e_step as usize].l;
+            if e_first == NIL {
+                return None;
+            }
+            // Find the loop on e_step belonging to l's face, then take its radial mate.
+            let lp = &bm.loops.items[l as usize];
+            let l_on_e = if lp.e == e_step {
+                l
+            } else if bm.loops.items[lp.prev as usize].e == e_step {
+                lp.prev
+            } else {
+                return None;
+            };
+            let mate = bm.loops.items[l_on_e as usize].radial_next;
+            if mate == NIL || mate == l_on_e || bm.loops.items[mate as usize].radial_next != l_on_e
+            {
+                return None;
+            }
+            let _ = rn;
+            let v = lp.v;
+            let next_l = if bm.loops.items[mate as usize].v == v {
+                e_step = bm.loops.items[bm.loops.items[mate as usize].prev as usize].e;
+                mate
+            } else {
+                let mn = bm.loops.items[mate as usize].next;
+                if bm.loops.items[mn as usize].v != v {
+                    return None;
+                }
+                e_step = bm.loops.items[mn as usize].e;
+                mn
+            };
+            Some((next_l, e_step))
+        };
+
+        let face_count = self.bm.faces.len();
+        let mut updates: Vec<(u32, V3)> = Vec::new();
+        for f in 0..face_count {
+            if !self.bm.faces.alive[f] {
+                continue;
+            }
+            let fkind = self.bm.faces.items[f].fkind;
+            // F_ORIG (0) and F_RECON (1) keep their geometric face normal on smooth fans,
+            // wait: in Blender, smooth F_ORIG/F_RECON loops share their fan's default smooth normal
+            // (which for flat planar reconstructed faces with hardened neighbors equals f->no!).
+            // Explicitly setting custom_no on ALL smooth loops: F_ORIG/F_RECON get their fan/face normal,
+            // while F_EDGE (2) and F_VERT (3) get pnorm from bevel_harden_normals!
+            let fno = self.bm.faces.items[f].no;
+            let loops = self.bm.loops_of_face(f as u32);
+            if fkind <= 1 {
+                for &l in &loops {
+                    updates.push((l, fno));
+                }
+                continue;
+            }
+            for &l in &loops {
+                let lp = &self.bm.loops.items[l as usize];
+                let e_prev = self.bm.loops.items[lp.prev as usize].e;
+                let lprev = step_fan(&self.bm, l, e_prev);
+                let lnext = step_fan(&self.bm, l, lp.e);
+                let fprevkind = lprev.map_or(255, |(pl, _)| {
+                    self.bm.faces.items[self.bm.loops.items[pl as usize].f as usize].fkind
+                });
+                let fnextkind = lnext.map_or(255, |(nl, _)| {
+                    self.bm.faces.items[self.bm.loops.items[nl as usize].f as usize].fkind
+                });
+                let fno_of =
+                    |li: u32| self.bm.faces.items[self.bm.loops.items[li as usize].f as usize].no;
+
+                let mut pnorm: Option<V3> = None;
+                if fkind == 2 {
+                    if fprevkind == 2 && lp.long_tag {
+                        pnorm = Some(norm3(add(fno, fno_of(lprev.unwrap().0))));
+                    } else if fnextkind == 2
+                        && self.bm.loops.items[lnext.unwrap().0 as usize].long_tag
+                    {
+                        pnorm = Some(norm3(add(fno, fno_of(lnext.unwrap().0))));
+                    } else if fprevkind <= 1 && lp.long_tag {
+                        pnorm = Some(fno_of(lprev.unwrap().0));
+                    } else if fnextkind <= 1 && self.bm.loops.items[lp.prev as usize].long_tag {
+                        pnorm = Some(fno_of(lnext.unwrap().0));
+                    }
+                } else if fkind == 3 {
+                    if fprevkind == 3 && fnextkind == 3 {
+                        pnorm = Some(self.bm.verts.items[lp.v as usize].no);
+                    } else if fprevkind <= 1 {
+                        pnorm = Some(fno_of(lprev.unwrap().0));
+                    } else if fnextkind <= 1 {
+                        pnorm = Some(fno_of(lnext.unwrap().0));
+                    } else {
+                        let lprevprev = lprev.and_then(|(pl, ep)| step_fan(&self.bm, pl, ep));
+                        let lnextnext = lnext.and_then(|(nl, en)| step_fan(&self.bm, nl, en));
+                        let fppk = lprevprev.map_or(255, |(l2, _)| {
+                            self.bm.faces.items[self.bm.loops.items[l2 as usize].f as usize].fkind
+                        });
+                        let fnnk = lnextnext.map_or(255, |(l2, _)| {
+                            self.bm.faces.items[self.bm.loops.items[l2 as usize].f as usize].fkind
+                        });
+                        if fprevkind == 2 && fppk <= 1 {
+                            pnorm = Some(fno_of(lprevprev.unwrap().0));
+                        } else if fnextkind == 2 && fnnk <= 1 {
+                            pnorm = Some(fno_of(lnextnext.unwrap().0));
+                        } else if fprevkind == 2 && fnextkind == 3 && fppk == 2 {
+                            pnorm = Some(norm3(add(
+                                fno_of(lprev.unwrap().0),
+                                fno_of(lprevprev.unwrap().0),
+                            )));
+                        } else if fnextkind == 2 && fprevkind == 3 && fnnk == 2 {
+                            pnorm = Some(norm3(add(
+                                fno_of(lnext.unwrap().0),
+                                fno_of(lnextnext.unwrap().0),
+                            )));
+                        }
+                    }
+                }
+                updates.push((l, pnorm.unwrap_or(fno)));
+            }
+        }
+        for (l, n) in updates {
+            self.bm.loops.items[l as usize].custom_no = Some(n);
+        }
     }
 }

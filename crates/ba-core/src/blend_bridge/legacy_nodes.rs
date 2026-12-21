@@ -828,6 +828,154 @@ fn principled_subsurface(tree: &mut NodeTree, ids: &mut Ids) -> Option<bool> {
     Some(changed)
 }
 
+// `versioning_replace_musgrave_texture_node` (`versioning_401.cc`): converts
+// deprecated `ShaderNodeTexMusgrave` nodes into unnormalized `ShaderNodeTexNoise`.
+fn replace_musgrave(
+    tree: &mut NodeTree,
+    ids: &mut Ids,
+    musgrave_storage: impl Fn(&Node) -> Option<(i32, u8)>,
+) -> Option<bool> {
+    let mut changed = false;
+    let indices: Vec<usize> = (0..tree.nodes.len())
+        .filter(|&i| tree.nodes[i].idname == "ShaderNodeTexMusgrave")
+        .collect();
+    for index in indices {
+        let Some((dimensions, noise_type)) = musgrave_storage(&tree.nodes[index]) else {
+            continue;
+        };
+        if let Some(dim_sock) = tree.nodes[index]
+            .inputs
+            .iter_mut()
+            .find(|s| s.identifier == "Dimension" || s.name == "Dimension")
+        {
+            dim_sock.identifier = "Roughness".into();
+            dim_sock.name = "Roughness".into();
+            let old = dim_sock.old;
+            for l in &mut tree.links {
+                if l.to_socket == old {
+                    l.to_socket_identifier = "Roughness".into();
+                    l.to_socket_name = "Roughness".into();
+                }
+            }
+        }
+        let dist_sock = ids.socket("Distortion", true, SocketValue::Float(0.0))?;
+        tree.nodes[index].inputs.push(dist_sock);
+        tree.nodes[index].idname = "ShaderNodeTexNoise".into();
+
+        let detail_pos = tree.nodes[index]
+            .inputs
+            .iter()
+            .position(|s| s.identifier == "Detail")?;
+        let rough_pos = tree.nodes[index]
+            .inputs
+            .iter()
+            .position(|s| s.identifier == "Roughness")?;
+        let lac_pos = tree.nodes[index]
+            .inputs
+            .iter()
+            .position(|s| s.identifier == "Lacunarity")?;
+        let detail_old = tree.nodes[index].inputs[detail_pos].old;
+        let rough_old = tree.nodes[index].inputs[rough_pos].old;
+        let lac_old = tree.nodes[index].inputs[lac_pos].old;
+
+        let detail_linked = tree
+            .links
+            .iter()
+            .any(|l| !l.muted && l.to_socket == detail_old);
+        let rough_linked = tree
+            .links
+            .iter()
+            .any(|l| !l.muted && l.to_socket == rough_old);
+        let lac_linked = tree
+            .links
+            .iter()
+            .any(|l| !l.muted && l.to_socket == lac_old);
+        if detail_linked || rough_linked || lac_linked {
+            // Dynamic socket graph expansion is left fail-closed if linked.
+            continue;
+        }
+
+        let mut detail = tree.nodes[index].inputs[detail_pos].float();
+        let mut roughness = tree.nodes[index].inputs[rough_pos].float().max(1e-5);
+        let lacunarity = tree.nodes[index].inputs[lac_pos].float().max(1e-5);
+        tree.nodes[index].inputs[lac_pos].default = SocketValue::Float(lacunarity);
+
+        let fac_out_old = tree.nodes[index].outputs.first()?.old;
+        if detail < 1.0 {
+            if !matches!(noise_type, 2 | 4) {
+                let orig_detail = detail;
+                let template = tree.nodes[index].clone();
+                let mut mul = ids.node(&template, "ShaderNodeMath", NODE_MATH_MULTIPLY)?;
+                mul.inputs[1].default = SocketValue::Float(orig_detail);
+                mul.inputs[0].linked = true;
+                mul.outputs[0].linked = true;
+                if noise_type == 0 {
+                    let mut add = ids.node(&template, "ShaderNodeMath", 0)?;
+                    add.inputs[1].default = SocketValue::Float(1.0 - orig_detail);
+                    add.inputs[0].linked = true;
+                    add.outputs[0].linked = true;
+                    for l in &mut tree.links {
+                        if l.from_socket == fac_out_old {
+                            l.from_node = add.old;
+                            l.from_socket = add.outputs[0].old;
+                            l.from_node_name = add.name.clone();
+                            l.from_socket_name = "Value".into();
+                            l.from_socket_identifier = "Value".into();
+                        }
+                    }
+                    tree.links.push(ids.link((&mul, 0), (&add, 0))?);
+                    tree.links
+                        .push(ids.link((&tree.nodes[index], 0), (&mul, 0))?);
+                    tree.nodes.push(add);
+                } else {
+                    for l in &mut tree.links {
+                        if l.from_socket == fac_out_old {
+                            l.from_node = mul.old;
+                            l.from_socket = mul.outputs[0].old;
+                            l.from_node_name = mul.name.clone();
+                            l.from_socket_name = "Value".into();
+                            l.from_socket_identifier = "Value".into();
+                        }
+                    }
+                    tree.links
+                        .push(ids.link((&tree.nodes[index], 0), (&mul, 0))?);
+                }
+                tree.nodes.push(mul);
+                detail = 0.0;
+            }
+        } else {
+            detail = (detail - 1.0).min(14.0);
+        }
+        roughness = lacunarity.powf(-roughness);
+        tree.nodes[index].inputs[detail_pos].default = SocketValue::Float(detail);
+        tree.nodes[index].inputs[rough_pos].default = SocketValue::Float(roughness);
+
+        let scale = tree.nodes[index].input("Scale").map_or(5.0, Socket::float);
+        let offset = tree.nodes[index].input("Offset").map_or(0.0, Socket::float);
+        let gain = tree.nodes[index].input("Gain").map_or(1.0, Socket::float);
+        let vector_v = tree.nodes[index]
+            .input("Vector")
+            .map_or([0.0; 3], Socket::vector);
+        tree.nodes[index].noise = Some(Box::new(ba_blend::material::Noise {
+            old: tree.nodes[index].old,
+            name: tree.nodes[index].name.clone(),
+            dimensions,
+            noise_type,
+            normalize: false,
+            vector: vector_v,
+            scale,
+            detail,
+            roughness,
+            lacunarity,
+            offset,
+            gain,
+            distortion: 0.0,
+        }));
+        changed = true;
+    }
+    Some(changed)
+}
+
 /// Apply the node conversions Blender runs for a file of `version`.
 /// `storage` yields the `TexMapping` a Mapping node still carries.
 pub(crate) fn upgrade_tree(
@@ -876,12 +1024,34 @@ pub(crate) fn upgrade_tree(
     Some(changed)
 }
 
+fn stored_musgrave(file: &Blend<'_>, version: (u16, i64), node: &Node) -> Option<(i32, u8)> {
+    let storage = file
+        .get(node.old)?
+        .follow("storage")
+        .filter(|v| v.ty() == "NodeTexMusgrave")?;
+    let dims = if version < (281, 9) && storage.field("dimensions").is_none() {
+        3
+    } else {
+        let d = storage.int("dimensions") as i32;
+        if (1..=4).contains(&d) { d } else { 3 }
+    };
+    let musgrave_type = u8::try_from(storage.int("musgrave_type"))
+        .ok()
+        .filter(|&t| t <= 4)?;
+    Some((dims, musgrave_type))
+}
 pub(crate) fn upgrade(file: &Blend<'_>, tree: &NodeTree) -> Option<NodeTree> {
     let version = version(file);
     let mut tree = tree.clone();
     // `node.cc` reads socket values as raw records in every file before 3.0.
     let restored = version < (300, 0) && restore_values(file, &mut tree);
     // Fresh ids that do not fit decline the tree, as group inlining does.
-    let upgraded = upgrade_tree(version, &mut tree, |node| stored_mapping(file, node))?;
+    let mut upgraded = upgrade_tree(version, &mut tree, |node| stored_mapping(file, node))?;
+    if version < (401, 4) {
+        let mut ids = Ids::new(&tree);
+        upgraded |= replace_musgrave(&mut tree, &mut ids, |node| {
+            stored_musgrave(file, version, node)
+        })?;
+    }
     (restored || upgraded).then_some(tree)
 }

@@ -413,7 +413,7 @@ impl Bevel {
             pro.plane_co = start;
             pro.plane_no = cross(start, end);
             pro.proj_dir = pro.plane_no;
-            self.calculate_profile(&mut pro);
+            self.calculate_profile(bndv, &mut pro);
             vm0.set(i, 0, 0, start);
             vm0.set(i, 0, 1, self.get_profile_point(&pro, 1, 2));
             self.bnd[bndv].profile = pro;

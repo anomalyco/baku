@@ -883,12 +883,46 @@ impl Object {
             [1.0; 3]
         };
         let rotmode = int_any(v, &["rotmode"], 1) as i32;
-        let bits = if v.field("visibility_flag").is_some() {
+        let raw_bits = if v.field("visibility_flag").is_some() {
             v.int("visibility_flag")
         } else {
             v.int("restrictflag")
         };
-        let visibility = Visibility::from_bits(bits);
+        let visibility = if file_version(blend) < (300, 17) {
+            let mut vis = Visibility::from_bits(raw_bits & 7);
+            let props = v.follow("id.properties");
+            let find_group = |gname: &str| {
+                props.and_then(|root| {
+                    root.list("data.group")
+                        .find(|p| p.int("type") == 6 && p.string("name") == gname)
+                })
+            };
+            let prop_bool = |grp: Option<Value<'_>>, key: &str, default: bool| -> bool {
+                grp.and_then(|g| g.list("data.group").find(|p| p.string("name") == key))
+                    .map_or(default, |p| p.int("data.val") != 0)
+            };
+            let cvis = find_group("cycles_visibility");
+            if cvis.is_some() {
+                vis.hide_camera = !prop_bool(cvis, "camera", true);
+                vis.hide_diffuse = !prop_bool(cvis, "diffuse", true);
+                vis.hide_glossy = !prop_bool(cvis, "glossy", true);
+                vis.hide_transmission = !prop_bool(cvis, "transmission", true);
+                vis.hide_volume_scatter = !prop_bool(cvis, "scatter", true);
+                vis.hide_shadow = !prop_bool(cvis, "shadow", true);
+            }
+            let cobj = find_group("cycles");
+            if cobj.is_some() {
+                vis.holdout = prop_bool(cobj, "is_holdout", false);
+                vis.shadow_catcher = prop_bool(cobj, "is_shadow_catcher", false);
+            }
+            if raw_type == 10 {
+                vis.hide_camera = true;
+                vis.shadow_catcher = true;
+            }
+            vis
+        } else {
+            Visibility::from_bits(raw_bits)
+        };
         let visible = visibility.viewport() && visibility.render();
         let data = v.ptr("data");
         let data_name = if data == 0 {

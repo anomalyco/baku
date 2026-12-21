@@ -32,7 +32,9 @@ const PRO_LINE_R: f32 = 1.0;
 const PRO_SQUARE_IN_R: f32 = 0.0;
 const NONE: usize = usize::MAX;
 
+#[cfg(test)]
 pub(super) use construct::apply;
+pub(super) use construct::apply_with_extra;
 
 type EH = usize;
 type BV = usize;
@@ -56,6 +58,38 @@ pub(super) enum Limit {
     None,
     Angle(f32),
     Weight,
+}
+
+pub(super) struct CustomSpacing {
+    pub xvals: Vec<f64>,
+    pub yvals: Vec<f64>,
+    pub xvals_2: Vec<f64>,
+    pub yvals_2: Vec<f64>,
+}
+
+impl Clone for CustomSpacing {
+    fn clone(&self) -> Self {
+        Self {
+            xvals: self.xvals.clone(),
+            yvals: self.yvals.clone(),
+            xvals_2: self.xvals_2.clone(),
+            yvals_2: self.yvals_2.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for CustomSpacing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomSpacing")
+            .field("len", &self.xvals.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ExtraParams {
+    pub custom_profile: Option<CustomSpacing>,
+    pub harden_normals: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +222,7 @@ struct ProfileSpacing {
 struct Bevel {
     bm: BMesh,
     p: Params,
+    extra: ExtraParams,
     pro_super_r: f32,
     offset_adjust: bool,
     eh: Vec<EdgeHalf>,

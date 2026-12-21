@@ -13,10 +13,12 @@ use ba_blend::{
 use glam::{Mat4, Vec3};
 
 const NEAREST_SURFACE: i64 = 0;
+const TARGET_PROJECT: i64 = 3;
 const ABOVE_SURFACE: i64 = 4;
 const INVERT_VGROUP: i64 = 1 << 6;
 
 struct Settings {
+    shrink_type: i64,
     mode: i64,
     keep_dist: f32,
     group: Option<usize>,
@@ -27,7 +29,8 @@ fn decode(v: Value<'_>, source: &Mesh) -> Option<(u64, Settings)> {
     if v.ty() != "ShrinkwrapModifierData" {
         return None;
     }
-    if v.int("shrinkType") != NEAREST_SURFACE || v.ptr("auxTarget") != 0 {
+    let shrink_type = v.int("shrinkType");
+    if !matches!(shrink_type, NEAREST_SURFACE | TARGET_PROJECT) || v.ptr("auxTarget") != 0 {
         return None;
     }
     let mode = v.int("shrinkMode");
@@ -44,6 +47,7 @@ fn decode(v: Value<'_>, source: &Mesh) -> Option<(u64, Settings)> {
     Some((
         v.ptr("target"),
         Settings {
+            shrink_type,
             mode,
             keep_dist,
             group,
@@ -76,6 +80,7 @@ pub(super) fn apply(
     old: u64,
     mesh: &Mesh,
     remaining: &mut usize,
+    nodes: &super::nodes_mesh::NodesContext,
 ) -> Option<Mesh> {
     let raw = file.get(old)?;
     let (target_old, settings) = decode(raw, mesh)?;
@@ -87,33 +92,37 @@ pub(super) fn apply(
         return None;
     }
     let target_data = file.get(target.data).filter(|v| v.ty() == "Mesh")?;
-    if target_data.ptr("key") != 0 {
-        return None;
-    }
-    // Reject a modified target: evaluated target geometry is only the authored
-    // mesh when no render modifier is active and no shape keys are present.
-    if target.modifiers.iter().any(|m| m.show_render) {
-        return None;
-    }
-    let owner_world = file.object_world(owner.old)?;
-    let target_world = file.object_world(target.old)?;
+    let owner_world = nodes
+        .worlds
+        .get(&owner.old)
+        .map(glam::Mat4::to_cols_array_2d)
+        .or_else(|| file.object_world(owner.old))?;
+    let target_world = nodes
+        .worlds
+        .get(&target.old)
+        .map(glam::Mat4::to_cols_array_2d)
+        .or_else(|| file.object_world(target.old))?;
     let (to_target, from_target) = relative_transform(&owner_world, &target_world)?;
 
-    // Bound target extraction and the vertex/triangle search before allocating.
-    let points =
-        usize::try_from(target_data.int("verts_num").max(target_data.int("totvert"))).ok()?;
-    let corners = usize::try_from(
-        target_data
-            .int("corners_num")
-            .max(target_data.int("totloop")),
-    )
-    .ok()?;
-    let work = corners
-        .checked_add(points)?
-        .checked_add(mesh.positions.len().checked_mul(corners)?)?;
-    charge(remaining, work).ok()?;
-
-    let mut target_mesh = file.mesh(target.data).ok()?;
+    let mut target_mesh = if target.modifiers.iter().any(|m| m.show_render)
+        || target_data.ptr("key") != 0
+    {
+        super::target_mesh(file, target_old, remaining, nodes).ok()?
+    } else {
+        let points =
+            usize::try_from(target_data.int("verts_num").max(target_data.int("totvert"))).ok()?;
+        let corners = usize::try_from(
+            target_data
+                .int("corners_num")
+                .max(target_data.int("totloop")),
+        )
+        .ok()?;
+        let work = corners
+            .checked_add(points)?
+            .checked_add(mesh.positions.len().checked_mul(corners)?)?;
+        charge(remaining, work).ok()?;
+        file.mesh(target.data).ok()?
+    };
     if target_mesh
         .positions
         .iter()
@@ -125,7 +134,23 @@ pub(super) fn apply(
     if target_mesh.positions.is_empty() || target_mesh.corner_verts.is_empty() {
         return Some(mesh.clone());
     }
-    if settings.mode == ABOVE_SURFACE && settings.keep_dist != 0.0 {
+    let need_vert_normals = settings.shrink_type == TARGET_PROJECT
+        || (settings.mode == ABOVE_SURFACE && settings.keep_dist != 0.0);
+    if need_vert_normals && target_mesh.normals.len() != target_mesh.positions.len() {
+        let mut smooth_copy = target_mesh.clone();
+        smooth_copy.sharp_face.clear();
+        smooth_copy.sharp_edge.clear();
+        smooth_copy.custom_normals = None;
+        let lowered = super::geometry::lower(&smooth_copy, vec![[1; 16]]).ok()?;
+        if lowered.normals.len() != target_mesh.positions.len() {
+            return None;
+        }
+        target_mesh.normals = lowered.normals;
+    }
+    if settings.mode == ABOVE_SURFACE
+        && settings.keep_dist != 0.0
+        && settings.shrink_type == NEAREST_SURFACE
+    {
         if matches!(
             &target_mesh.custom_normals,
             Some(CustomNormals::Encoded(..))
@@ -136,18 +161,6 @@ pub(super) fn apply(
         let sharp = &target_mesh.sharp_face;
         if sharp.contains(&true) && sharp.iter().any(|&x| !x) {
             return None;
-        }
-        if target_mesh.normals.is_empty()
-            && target_mesh.custom_normals.is_none()
-            && !sharp.contains(&true)
-        {
-            // Mesh files commonly omit the derived vertex-normal stream.
-            // Rebuild through the same angle-weighted path as the renderer.
-            let lowered = super::geometry::lower(&target_mesh, vec![[1; 16]]).ok()?;
-            if lowered.corner_normals {
-                return None;
-            }
-            target_mesh.normals = lowered.normals;
         }
     }
     deform(mesh, &target_mesh, &settings, to_target, from_target)
@@ -163,6 +176,154 @@ fn weight(mesh: &Mesh, settings: &Settings, vertex: usize) -> f32 {
         .and_then(|ws| ws.iter().find(|(g, _)| *g as usize == group))
         .map_or(0.0, |&(_, w)| w);
     if settings.invert { 1.0 - w } else { w }
+}
+
+fn target_project_solve_point_tri(
+    vco: [Vec3; 3],
+    vno: [Vec3; 3],
+    point: Vec3,
+    hit_co: Vec3,
+    bary: [f32; 3],
+    hit_dist_sq: f32,
+) -> Option<(Vec3, Vec3, [f32; 3])> {
+    let dist = hit_dist_sq.sqrt();
+    let manhattan = |v: Vec3| v.x.abs() + v.y.abs() + v.z.abs();
+    let eps = (dist + manhattan(vco[0]) + manhattan(vco[1]) + manhattan(vco[2])) * 1.0e-6;
+    let eps_sq = eps * eps;
+    let init_no = vno[0] * bary[0] + vno[1] * bary[1] + vno[2] * bary[2];
+    let mut x = [
+        bary[0],
+        bary[1],
+        if (point - hit_co).dot(init_no) < 0.0 {
+            -dist
+        } else {
+            dist
+        },
+    ];
+    let clamp_bary = |u: &mut [f32; 3]| {
+        u[0] = u[0].max(0.0);
+        u[1] = u[1].max(0.0);
+        if u[0] + u[1] > 1.0 {
+            u[0] /= u[0] + u[1];
+            u[1] = 1.0 - u[0];
+        }
+    };
+    clamp_bary(&mut x);
+    let n0_m_n2 = vno[0] - vno[2];
+    let n1_m_n2 = vno[1] - vno[2];
+    let c0_m_c2 = vco[0] - vco[2];
+    let c1_m_c2 = vco[1] - vco[2];
+    let eval = |u: [f32; 3]| -> (Vec3, Vec3, Vec3) {
+        let w2 = 1.0 - u[0] - u[1];
+        let co = vco[0] * u[0] + vco[1] * u[1] + vco[2] * w2;
+        let no = vno[0] * u[0] + vno[1] * u[1] + vno[2] * w2;
+        (co, no, co + no * u[2] - point)
+    };
+    let (mut co_interp, mut no_interp, mut fdelta) = eval(x);
+    let mut fdeltav = fdelta.length_squared();
+    let correct = |cur: [f32; 3], step: &mut [f32; 3], x_next: &mut [f32; 3]| -> bool {
+        const CEPS: f32 = 1e-5;
+        const DIR_EPS: f32 = 0.5;
+        let mut fixed = false;
+        let mut locked = false;
+        let sum = cur[0] + cur[1];
+        let sstep = -(step[0] + step[1]);
+        if sum + sstep > 1.0 {
+            let ldist = 1.0 - sum;
+            if ldist < CEPS * std::f32::consts::SQRT_2 {
+                let step_len = (step[0] * step[0] + step[1] * step[1]).sqrt();
+                if step_len > CEPS && sstep > step_len * DIR_EPS * std::f32::consts::SQRT_2 {
+                    return false;
+                }
+                let add = (sum + sstep - 1.0) * 0.5;
+                step[0] += add;
+                step[1] += add;
+                fixed = true;
+                locked = true;
+            } else {
+                let scale = ldist / sstep;
+                for s in step.iter_mut() {
+                    *s *= scale;
+                }
+                fixed = true;
+            }
+        }
+        for i in 0..2 {
+            if step[i] > cur[i] {
+                if cur[i] < CEPS {
+                    let step_len = (step[0] * step[0] + step[1] * step[1]).sqrt();
+                    if step_len > CEPS && (locked || step[i] > step_len * DIR_EPS) {
+                        return false;
+                    }
+                    step[i] = cur[i];
+                    fixed = true;
+                } else {
+                    let scale = cur[i] / step[i];
+                    for s in step.iter_mut() {
+                        *s *= scale;
+                    }
+                    fixed = true;
+                }
+            }
+        }
+        if fixed {
+            for k in 0..3 {
+                x_next[k] = cur[k] - step[k];
+            }
+            clamp_bary(x_next);
+        }
+        true
+    };
+
+    for iter in 0..20 {
+        if iter > 0 && fdeltav <= eps_sq {
+            break;
+        }
+        let j0 = c0_m_c2 + n0_m_n2 * x[2];
+        let j1 = c1_m_c2 + n1_m_n2 * x[2];
+        let j2 = vno[2] + n0_m_n2 * x[0] + n1_m_n2 * x[1];
+        let jac = glam::Mat3::from_cols(j0, j1, j2);
+        let det = jac.determinant();
+        if !det.is_finite() || det.abs() <= 1e-30 {
+            return None;
+        }
+        let st = jac.inverse() * fdelta;
+        if !st.is_finite() {
+            return None;
+        }
+        let mut step = st.to_array();
+        let mut x_next = [x[0] - step[0], x[1] - step[1], x[2] - step[2]];
+        if !correct(x, &mut step, &mut x_next) {
+            return None;
+        }
+        let (mut next_co, mut next_no, mut next_delta) = eval(x_next);
+        let mut next_fdeltav = next_delta.length_squared();
+        let mut ls_guard = 0;
+        while next_fdeltav > fdeltav && next_fdeltav > eps_sq && ls_guard < 16 {
+            ls_guard += 1;
+            let step_len = Vec3::from(step).length();
+            if step_len <= 1e-30 {
+                return None;
+            }
+            let g0 = fdeltav.sqrt();
+            let g1 = next_fdeltav.sqrt();
+            let g01 = -g0 / step_len;
+            let d = 2.0 * (g1 - g0 - g01);
+            let l = (if d == 0.0 { 0.1 } else { -g01 / d }).max(0.1);
+            for k in 0..3 {
+                step[k] *= l;
+                x_next[k] = x[k] - step[k];
+            }
+            (next_co, next_no, next_delta) = eval(x_next);
+            next_fdeltav = next_delta.length_squared();
+        }
+        x = x_next;
+        co_interp = next_co;
+        no_interp = next_no;
+        fdelta = next_delta;
+        fdeltav = next_fdeltav;
+    }
+    (fdeltav <= eps_sq).then_some((co_interp, no_interp, [x[0], x[1], 1.0 - x[0] - x[1]]))
 }
 
 #[cfg(test)]
@@ -235,16 +396,50 @@ fn deform(
         let mut best_tri = 0usize;
         let mut best_hit = Vec3::ZERO;
         let mut best_bary = [0.0f32; 3];
-        for (index, tri) in tris.iter().enumerate() {
-            let a = Vec3::from(target.positions[tri.verts[0]]);
-            let b = Vec3::from(target.positions[tri.verts[1]]);
-            let c = Vec3::from(target.positions[tri.verts[2]]);
-            let (hit, bary, dist_sq) = closest_on_tri(query, a, b, c);
-            if dist_sq < best_dist {
-                best_dist = dist_sq;
-                best_tri = index;
-                best_hit = hit;
-                best_bary = bary;
+        let mut best_tp_no: Option<Vec3> = None;
+        if settings.shrink_type == TARGET_PROJECT {
+            for (index, tri) in tris.iter().enumerate() {
+                let a = Vec3::from(target.positions[tri.verts[0]]);
+                let b = Vec3::from(target.positions[tri.verts[1]]);
+                let c = Vec3::from(target.positions[tri.verts[2]]);
+                let (raw_hit, bary, raw_dist_sq) = closest_on_tri(query, a, b, c);
+                if raw_dist_sq >= best_dist {
+                    continue;
+                }
+                let na = Vec3::from(target.normals[tri.verts[0]]);
+                let nb = Vec3::from(target.normals[tri.verts[1]]);
+                let nc = Vec3::from(target.normals[tri.verts[2]]);
+                if let Some((tp_hit, tp_no, tp_bary)) = target_project_solve_point_tri(
+                    [a, b, c],
+                    [na, nb, nc],
+                    query,
+                    raw_hit,
+                    bary,
+                    raw_dist_sq,
+                ) {
+                    let d2 = query.distance_squared(tp_hit);
+                    if d2 < best_dist {
+                        best_dist = d2;
+                        best_tri = index;
+                        best_hit = tp_hit;
+                        best_bary = tp_bary;
+                        best_tp_no = Some(tp_no.normalize_or_zero());
+                    }
+                }
+            }
+        }
+        if best_dist == f32::MAX {
+            for (index, tri) in tris.iter().enumerate() {
+                let a = Vec3::from(target.positions[tri.verts[0]]);
+                let b = Vec3::from(target.positions[tri.verts[1]]);
+                let c = Vec3::from(target.positions[tri.verts[2]]);
+                let (hit, bary, dist_sq) = closest_on_tri(query, a, b, c);
+                if dist_sq < best_dist {
+                    best_dist = dist_sq;
+                    best_tri = index;
+                    best_hit = hit;
+                    best_bary = bary;
+                }
             }
         }
         if best_dist == f32::MAX {
@@ -254,7 +449,7 @@ fn deform(
         let a = Vec3::from(target.positions[tri.verts[0]]);
         let b = Vec3::from(target.positions[tri.verts[1]]);
         let c = Vec3::from(target.positions[tri.verts[2]]);
-        let hit_no = tri_normal(a, b, c);
+        let hit_no = best_tp_no.unwrap_or_else(|| tri_normal(a, b, c));
         let smooth = if settings.mode == ABOVE_SURFACE && settings.keep_dist != 0.0 {
             Some(smooth_normal(target, &tri, best_bary)?)
         } else {
@@ -467,6 +662,7 @@ mod tests {
 
     fn settings(mode: i64, keep_dist: f32) -> Settings {
         Settings {
+            shrink_type: NEAREST_SURFACE,
             mode,
             keep_dist,
             group: None,
@@ -530,6 +726,7 @@ mod tests {
         weighted.vertex_groups = vec!["Half".into()];
         weighted.weights = vec![vec![(0, 0.5)], vec![], vec![]];
         let s = Settings {
+            shrink_type: NEAREST_SURFACE,
             mode: 0,
             keep_dist: 0.0,
             group: Some(0),
@@ -546,17 +743,26 @@ mod tests {
         let object = file.objects().find(|o| o.name == "Copies").unwrap();
         let mesh = file.mesh(object.data).unwrap();
         let mut remaining = 1000;
+        let skins = std::collections::HashMap::new();
+        let worlds = std::collections::HashMap::new();
+        let nodes = super::super::nodes_mesh::NodesContext {
+            objects: &[],
+            skins: &skins,
+            worlds: &worlds,
+            active: std::cell::RefCell::new(Vec::new()),
+        };
         assert!(
             apply(
                 &file,
                 &object,
                 object.modifiers[0].old,
                 &mesh,
-                &mut remaining
+                &mut remaining,
+                &nodes,
             )
             .is_none()
         );
-        assert!(apply(&file, &object, 0, &mesh, &mut remaining).is_none());
+        assert!(apply(&file, &object, 0, &mesh, &mut remaining, &nodes).is_none());
         assert_eq!(remaining, 1000);
     }
 }

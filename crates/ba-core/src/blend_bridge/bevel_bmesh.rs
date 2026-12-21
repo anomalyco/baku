@@ -36,6 +36,8 @@ pub(super) struct Loop {
     pub prev: u32,
     pub radial_next: u32,
     pub radial_prev: u32,
+    pub long_tag: bool,
+    pub custom_no: Option<V3>,
 }
 
 #[derive(Clone, Default)]
@@ -46,6 +48,7 @@ pub(super) struct Face {
     pub mat: i32,
     pub smooth: bool,
     pub index: u32,
+    pub fkind: u8,
 }
 
 pub(super) struct Pool<T> {
@@ -258,6 +261,23 @@ impl BMesh {
         if !any_sharp {
             out.sharp_edge.clear();
         }
+        let any_custom_no = self
+            .faces
+            .items
+            .iter()
+            .enumerate()
+            .filter(|&(slot, _)| self.faces.alive[slot])
+            .any(|(_, f)| {
+                let mut l = f.l_first;
+                for _ in 0..f.len {
+                    if self.loops.items[l as usize].custom_no.is_some() {
+                        return true;
+                    }
+                    l = self.loops.items[l as usize].next;
+                }
+                false
+            });
+        let mut corner_normals = Vec::new();
         let mut uv = vec![Vec::new(); self.uv.len()];
         for (slot, f) in self.faces.items.iter().enumerate() {
             if !self.faces.alive[slot] {
@@ -268,6 +288,9 @@ impl BMesh {
                 let lp = &self.loops.items[l as usize];
                 out.corner_verts.push(vert_index[lp.v as usize] as i32);
                 out.corner_edges.push(edge_index[lp.e as usize] as i32);
+                if any_custom_no {
+                    corner_normals.push(lp.custom_no.unwrap_or(f.no));
+                }
                 for (layer, values) in uv.iter_mut().enumerate() {
                     values.push(self.uv[layer][l as usize]);
                 }
@@ -276,6 +299,12 @@ impl BMesh {
             out.face_offsets.push(out.corner_verts.len() as i32);
             out.material_indices.push(f.mat);
             out.sharp_face.push(!f.smooth);
+        }
+        if any_custom_no {
+            out.custom_normals = Some(ba_blend::mesh::CustomNormals::Float(
+                ba_blend::mesh::MeshDomain::Corner,
+                corner_normals,
+            ));
         }
         if layers.is_empty() {
             // A generated cage carries only the active map.
@@ -431,6 +460,7 @@ impl BMesh {
             mat: 0,
             smooth: false,
             index: NIL,
+            fkind: 0,
         });
         let mut first = NIL;
         let mut last = NIL;
@@ -443,6 +473,8 @@ impl BMesh {
                 prev: last,
                 radial_next: NIL,
                 radial_prev: NIL,
+                long_tag: false,
+                custom_no: None,
             });
             for values in &mut self.uv {
                 if values.len() <= l as usize {
@@ -502,6 +534,8 @@ impl BMesh {
                 prev: NIL,
                 radial_next: NIL,
                 radial_prev: NIL,
+                long_tag: false,
+                custom_no: None,
             });
             for layer in 0..bm.uv.len() {
                 let value = bm.uv[layer][example as usize];

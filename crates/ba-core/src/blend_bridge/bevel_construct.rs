@@ -2,61 +2,387 @@
 //! modifier's edge tagging.
 use super::*;
 
+#[derive(Clone, Copy)]
+struct ProfilePt {
+    x: f32,
+    y: f32,
+    h1: u8,
+    h2: u8,
+    h1_loc: [f32; 2],
+    h2_loc: [f32; 2],
+}
+
+fn forward_diff_bezier(q0: f32, q1: f32, q2: f32, q3: f32, it: usize) -> Vec<f32> {
+    let f1 = it as f32;
+    let rt0 = q0;
+    let rt1 = 3.0 * (q1 - q0) / f1;
+    let f2 = f1 * f1;
+    let rt2 = 3.0 * (q0 - 2.0 * q1 + q2) / f2;
+    let f3 = f2 * f1;
+    let rt3 = (q3 - q0 + 3.0 * (q1 - q2)) / f3;
+    let mut a0 = rt0;
+    let mut a1 = rt1 + rt2 + rt3;
+    let mut a2 = 2.0 * rt2 + 6.0 * rt3;
+    let a3 = 6.0 * rt3;
+    let mut out = Vec::with_capacity(it + 1);
+    for _ in 0..=it {
+        out.push(a0);
+        a0 += a1;
+        a1 += a2;
+        a2 += a3;
+    }
+    out
+}
+
+fn calc_path_handles(path: &mut [ProfilePt]) {
+    let n = path.len();
+    for i in 0..n {
+        let p = path[i];
+        if p.h1 == 0 && p.h2 == 0 {
+            continue;
+        }
+        let pt = [p.x, p.y];
+        let prev = if i == 0 {
+            [2.0 * pt[0] - path[1].x, 2.0 * pt[1] - path[1].y]
+        } else {
+            [path[i - 1].x, path[i - 1].y]
+        };
+        let next = if i + 1 == n {
+            [2.0 * pt[0] - path[n - 2].x, 2.0 * pt[1] - path[n - 2].y]
+        } else {
+            [path[i + 1].x, path[i + 1].y]
+        };
+        let da = [pt[0] - prev[0], pt[1] - prev[1]];
+        let db = [next[0] - pt[0], next[1] - pt[1]];
+        let mut len_a = (da[0] * da[0] + da[1] * da[1]).sqrt();
+        let mut len_b = (db[0] * db[0] + db[1] * db[1]).sqrt();
+        if len_a == 0.0 {
+            len_a = 1.0;
+        }
+        if len_b == 0.0 {
+            len_b = 1.0;
+        }
+        if p.h1 == 1 || p.h2 == 1 {
+            let tvec = [db[0] / len_b + da[0] / len_a, db[1] / len_b + da[1] / len_a];
+            let len = (tvec[0] * tvec[0] + tvec[1] * tvec[1]).sqrt() * 2.5614;
+            if len != 0.0 {
+                if p.h1 == 1 {
+                    let la = len_a / len;
+                    path[i].h1_loc = [pt[0] - la * tvec[0], pt[1] - la * tvec[1]];
+                }
+                if p.h2 == 1 {
+                    let lb = len_b / len;
+                    path[i].h2_loc = [pt[0] + lb * tvec[0], pt[1] + lb * tvec[1]];
+                }
+            }
+        }
+        if p.h1 == 2 {
+            path[i].h1_loc = [pt[0] - da[0] / 3.0, pt[1] - da[1] / 3.0];
+        }
+        if p.h2 == 2 {
+            path[i].h2_loc = [pt[0] + db[0] / 3.0, pt[1] + db[1] / 3.0];
+        }
+    }
+}
+
+fn create_profile_samples(
+    path: &mut [ProfilePt],
+    n_segments: usize,
+    sample_straight: bool,
+) -> Vec<[f32; 2]> {
+    let totedges = path.len() - 1;
+    calc_path_handles(path);
+    let angle_v2 = |a: [f32; 2], b: [f32; 2]| -> f32 {
+        let la = (a[0] * a[0] + a[1] * a[1]).sqrt();
+        let lb = (b[0] * b[0] + b[1] * b[1]).sqrt();
+        if la == 0.0 || lb == 0.0 {
+            return 0.0;
+        }
+        let na = [a[0] / la, a[1] / la];
+        let nb = [b[0] / lb, b[1] / lb];
+        (na[0] * nb[0] + na[1] * nb[1]).clamp(-1.0, 1.0).acos()
+    };
+    let mut curve_sorted: Vec<(usize, f32)> = (0..totedges)
+        .map(|i| {
+            let s = [path[i].h2_loc[0] - path[i].x, path[i].h2_loc[1] - path[i].y];
+            let e = [
+                path[i + 1].x - path[i + 1].h1_loc[0],
+                path[i + 1].y - path[i + 1].h1_loc[1],
+            ];
+            (i, angle_v2(s, e))
+        })
+        .collect();
+    curve_sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let is_curved = |p: &[ProfilePt], i: usize| p[i].h2 != 2 || p[i + 1].h1 != 2;
+    let mut n_samples = vec![0usize; totedges];
+    let n_left = if n_segments >= totedges {
+        if sample_straight {
+            let n_common = n_segments / totedges;
+            n_samples.fill(n_common);
+            n_segments % totedges
+        } else {
+            let mut n_curved = (0..totedges).filter(|&i| is_curved(path, i)).count();
+            if n_curved == 0 {
+                n_curved = totedges;
+            }
+            let left = n_segments - (totedges - n_curved);
+            let n_common = left / n_curved;
+            if n_common > 0 {
+                for (i, s) in n_samples.iter_mut().enumerate() {
+                    if is_curved(path, i) || n_curved == totedges {
+                        *s += n_common;
+                    } else {
+                        *s = 1;
+                    }
+                }
+            }
+            left - n_common * n_curved
+        }
+    } else {
+        n_segments
+    };
+    for &(edge_idx, _) in curve_sorted.iter().take(n_left) {
+        n_samples[edge_idx] += 1;
+    }
+
+    let mut out = vec![[0.0f32; 2]; n_segments + 1];
+    let mut i_sample = 0usize;
+    for i in 0..totedges {
+        let ns = n_samples[i];
+        if ns > 0 {
+            let xs = forward_diff_bezier(
+                path[i].x,
+                path[i].h2_loc[0],
+                path[i + 1].h1_loc[0],
+                path[i + 1].x,
+                ns,
+            );
+            let ys = forward_diff_bezier(
+                path[i].y,
+                path[i].h2_loc[1],
+                path[i + 1].h1_loc[1],
+                path[i + 1].y,
+                ns,
+            );
+            for k in 0..=ns {
+                out[i_sample + k] = [xs[k], ys[k]];
+            }
+            i_sample += ns;
+        }
+    }
+    out
+}
+
+fn sample_curve_profile(
+    cp: ba_blend::Value<'_>,
+    n_segments: usize,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let path_len = usize::try_from(cp.int("path_len")).ok()?;
+    if path_len < 2 || n_segments == 0 {
+        return None;
+    }
+    let pts_raw: Vec<_> = cp.array("path").take(path_len).collect();
+    if pts_raw.len() != path_len {
+        return None;
+    }
+    let mut path = Vec::with_capacity(path_len);
+    for pt in pts_raw {
+        let x = pt.float("x");
+        let y = pt.float("y");
+        let h1 = pt.int("h1") as u8;
+        let h2 = pt.int("h2") as u8;
+        let h1_loc = pt.floats::<2>("h1_loc");
+        let h2_loc = pt.floats::<2>("h2_loc");
+        if !x.is_finite()
+            || !y.is_finite()
+            || !h1_loc[0].is_finite()
+            || !h1_loc[1].is_finite()
+            || !h2_loc[0].is_finite()
+            || !h2_loc[1].is_finite()
+        {
+            return None;
+        }
+        path.push(ProfilePt {
+            x,
+            y,
+            h1,
+            h2,
+            h1_loc,
+            h2_loc,
+        });
+    }
+    let flag = cp.int("flag");
+    let even_lengths = flag & (1 << 3) != 0;
+    let straight_edges = flag & (1 << 2) != 0;
+    let pts = if even_lengths {
+        // PROF_TABLE_MAX = 512 in curveprofile.cc:29.
+        let n_table = ((path_len - 1) * 16 + 1).clamp(1, 512);
+        let mut table = if n_table > 1 {
+            create_profile_samples(&mut path, n_table - 1, false)
+        } else {
+            vec![[0.0, 1.0]; 2]
+        };
+        table[n_table - 1] = [0.0, 1.0];
+        let dist =
+            |a: [f32; 2], b: [f32; 2]| ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+        let total_len: f32 = (0..n_table - 1).map(|i| dist(table[i], table[i + 1])).sum();
+        let seg_len = total_len / n_segments as f32;
+        let mut out = vec![[0.0f32; 2]; n_segments + 1];
+        out[0] = table[0];
+        out[n_segments] = table[n_table - 1];
+        if total_len > 0.0 {
+            let mut d_next = dist(table[0], table[1]);
+            let mut d_prev = 0.0f32;
+            let mut i_tab = 0usize;
+            let mut seg_left = seg_len;
+            for item in out.iter_mut().take(n_segments).skip(1) {
+                while d_next < seg_left && i_tab + 2 < n_table {
+                    seg_left -= d_next;
+                    i_tab += 1;
+                    d_next = dist(table[i_tab], table[i_tab + 1]);
+                    d_prev = 0.0;
+                }
+                let denom = d_prev + d_next;
+                let fac = if denom > 0.0 {
+                    ((d_prev + seg_left) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                *item = [
+                    table[i_tab][0] + (table[i_tab + 1][0] - table[i_tab][0]) * fac,
+                    table[i_tab][1] + (table[i_tab + 1][1] - table[i_tab][1]) * fac,
+                ];
+                d_next -= seg_left;
+                d_prev += seg_left;
+                seg_left = seg_len;
+            }
+        }
+        out
+    } else {
+        create_profile_samples(&mut path, n_segments, straight_edges)
+    };
+    let mut xvals = Vec::with_capacity(n_segments + 1);
+    let mut yvals = Vec::with_capacity(n_segments + 1);
+    for p in pts {
+        xvals.push(p[1] as f64);
+        yvals.push(p[0] as f64);
+    }
+    Some((xvals, yvals))
+}
+
 impl Params {
     /// The saved BevelModifierData settings this port covers.
-    pub(in crate::blend_bridge::eval) fn decode(
+    pub(in crate::blend_bridge::eval) fn decode_with_extra(
         raw: ba_blend::Value<'_>,
         material_slots: usize,
-    ) -> Option<Self> {
+    ) -> Option<(Self, ExtraParams)> {
         let flags = raw.int("flags") as u16;
         let miter = |name: &str| match raw.int(name) {
             0 => Some(Miter::Sharp),
             2 => Some(Miter::Arc),
             _ => None,
         };
-        if raw.field("affect_type").is_none()
-            || raw.int("affect_type") != 1
-            || raw.int("profile_type") != 0
+        // versioning_290.cc: pre-2.90 stored custom-profile in flags bit 7,
+        // and pre-2.91 stored vertex-bevel in flags bit 1.
+        let profile_type = if raw.field("profile_type").is_some() {
+            raw.int("profile_type")
+        } else if flags & (1 << 7) != 0 {
+            1
+        } else {
+            0
+        };
+        let affect_type = if raw.field("affect_type").is_some() {
+            raw.int("affect_type")
+        } else if flags & (1 << 1) != 0 {
+            0
+        } else {
+            1
+        };
+        let spread = if raw.field("spread").is_some() {
+            raw.float("spread")
+        } else {
+            0.1
+        };
+        if affect_type != 1
+            || !matches!(profile_type, 0 | 1)
             || raw.int("vmesh_method") != 0
             || raw.int("face_str_mode") != 0
             || raw.int("edge_flags") != 0
-            || flags & (1 << 15) != 0
         {
             return None;
         }
         let (offset, profile, segments) =
             (raw.float("value"), raw.float("profile"), raw.int("res"));
-        if !(offset > 0. && offset.is_finite() && profile > 0. && profile < 0.95)
+        if !(offset > 0.
+            && offset.is_finite()
+            && (profile_type == 1 || (profile > 0. && profile < 0.95)))
             // RNA hard range of BevelModifier.segments (rna_modifier.cc).
             || segments > 1000
-            || !raw.float("spread").is_finite()
+            || !spread.is_finite()
             || !raw.float("bevel_angle").is_finite()
         {
             return None;
         }
-        Some(Self {
-            offset: raw.float("value"),
-            offset_type: match raw.int("val_flags") {
-                0 => OffsetType::Offset,
-                1 => OffsetType::Width,
-                2 => OffsetType::Depth,
-                _ => return None,
+        let seg = usize::try_from(segments).ok()?.max(1);
+        let custom_profile = if profile_type == 1 {
+            let cp = raw
+                .follow("custom_profile")
+                .filter(|v| v.ty() == "CurveProfile")?;
+            if seg <= 1 {
+                Some(CustomSpacing {
+                    xvals: Vec::new(),
+                    yvals: Vec::new(),
+                    xvals_2: Vec::new(),
+                    yvals_2: Vec::new(),
+                })
+            } else {
+                let seg_2 = seg.next_power_of_two().max(4);
+                let (xvals, yvals) = sample_curve_profile(cp, seg)?;
+                let (xvals_2, yvals_2) = if seg_2 == seg {
+                    (xvals.clone(), yvals.clone())
+                } else {
+                    sample_curve_profile(cp, seg_2)?
+                };
+                Some(CustomSpacing {
+                    xvals,
+                    yvals,
+                    xvals_2,
+                    yvals_2,
+                })
+            }
+        } else {
+            None
+        };
+        Some((
+            Self {
+                offset: raw.float("value"),
+                offset_type: match raw.int("val_flags") {
+                    0 => OffsetType::Offset,
+                    1 => OffsetType::Width,
+                    2 => OffsetType::Depth,
+                    _ => return None,
+                },
+                seg,
+                profile: raw.float("profile"),
+                limit: match raw.int("lim_flags") {
+                    0 => Limit::None,
+                    8 => Limit::Angle(raw.float("bevel_angle")),
+                    16 => Limit::Weight,
+                    _ => return None,
+                },
+                limit_offset: flags & (1 << 13) == 0,
+                loop_slide: flags & (1 << 14) == 0,
+                mat_nr: (raw.int("mat") as i32).clamp(-1, i32::try_from(material_slots).ok()? - 1),
+                miter_outer: miter("miter_outer")?,
+                miter_inner: miter("miter_inner")?,
+                spread,
             },
-            seg: usize::try_from(raw.int("res")).ok()?.max(1),
-            profile: raw.float("profile"),
-            limit: match raw.int("lim_flags") {
-                0 => Limit::None,
-                8 => Limit::Angle(raw.float("bevel_angle")),
-                16 => Limit::Weight,
-                _ => return None,
+            ExtraParams {
+                custom_profile,
+                harden_normals: flags & (1 << 15) != 0,
             },
-            limit_offset: flags & (1 << 13) == 0,
-            loop_slide: flags & (1 << 14) == 0,
-            mat_nr: (raw.int("mat") as i32).clamp(-1, i32::try_from(material_slots).ok()? - 1),
-            miter_outer: miter("miter_outer")?,
-            miter_inner: miter("miter_inner")?,
-            spread: raw.float("spread"),
-        })
+        ))
     }
 }
 
@@ -735,6 +1061,7 @@ impl Bevel {
 
 /// MOD_bevel.cc modify_mesh for edge bevels: tag by the limit method, bevel,
 /// and convert back. None leaves the modifier to the other kernels.
+#[cfg(test)]
 pub(in crate::blend_bridge::eval) fn apply(
     mesh: &Mesh,
     params: &Params,
@@ -743,13 +1070,34 @@ pub(in crate::blend_bridge::eval) fn apply(
     paid: usize,
     remaining: &mut usize,
 ) -> Option<Mesh> {
+    apply_with_extra(
+        mesh,
+        params,
+        &ExtraParams::default(),
+        edge_weights,
+        selected,
+        paid,
+        remaining,
+    )
+}
+
+pub(in crate::blend_bridge::eval) fn apply_with_extra(
+    mesh: &Mesh,
+    params: &Params,
+    extra: &ExtraParams,
+    edge_weights: Option<&[f32]>,
+    selected: Option<&[bool]>,
+    paid: usize,
+    remaining: &mut usize,
+) -> Option<Mesh> {
     let p = params.clone();
+    let extra = extra.clone();
     if mesh.positions.is_empty()
         || mesh.edges.is_empty()
         || p.seg == 0
         || p.seg > 1000
         || !(p.offset > 0. && p.offset.is_finite())
-        || !(p.profile > 0. && p.profile < 0.95)
+        || !(extra.custom_profile.is_some() || (p.profile > 0. && p.profile < 0.95))
         || p.miter_outer == Miter::Patch
         || p.miter_inner == Miter::Patch
         || !mesh.colors.is_empty()
@@ -866,6 +1214,7 @@ pub(in crate::blend_bridge::eval) fn apply(
         offset_adjust: true,
         pro_super_r,
         p,
+        extra,
         eh: Vec::new(),
         bnd: Vec::new(),
         bvs: Vec::new(),
@@ -882,6 +1231,7 @@ pub(in crate::blend_bridge::eval) fn apply(
     // The work stays charged when the bevel declines.
     *remaining = bevel.remaining;
     done.ok()?;
+    bevel.harden_normals();
     let out = bevel.bm.to_mesh(mesh, &layers);
     (out.positions
         .iter()

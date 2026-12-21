@@ -686,8 +686,7 @@ fn hair_birth_rotation(
     let random_rotation = if randrotfac != 0. {
         let mut r = [0f32; 4];
         for (i, slot) in r.iter_mut().enumerate() {
-            *slot = 2.
-                * (psys_frand(system_seed, particle_index as u32 + 16 + i as u32) - 0.5);
+            *slot = 2. * (psys_frand(system_seed, particle_index as u32 + 16 + i as u32) - 0.5);
         }
         let q = Quat::from_xyzw(r[1], r[2], r[3], r[0]).normalize();
         Some(q * object_rot)
@@ -764,8 +763,8 @@ fn hair_particle_world(
         let face = particle_face(pa, source, face)?;
         let verts = source.face_verts(face)?;
         let fuv = pa.floats::<4>("fuv");
-        let local_normal = face_normal(source, face, &fuv)
-            .or_else(|| polygon_normal(&source.positions, verts))?;
+        let local_normal =
+            face_normal(source, face, &fuv).or_else(|| polygon_normal(&source.positions, verts))?;
         let mut nor = emitter.transform_vector3(local_normal).try_normalize()?;
         if nor.dot(vec).abs() > 0.999_999 {
             nor = if Vec3::X.dot(vec).abs() > 0.999_999 {
@@ -777,8 +776,8 @@ fn hair_particle_world(
         let mut side = nor.cross(vec).try_normalize()?;
         let mut phasefac = part.float("phasefac");
         if part.float("randphasefac") != 0. {
-            phasefac += part.float("randphasefac")
-                * psys_frand(system_seed, particle_index as u32 + 20);
+            phasefac +=
+                part.float("randphasefac") * psys_frand(system_seed, particle_index as u32 + 20);
         }
         if phasefac != 0. {
             let phase = phasefac * std::f32::consts::PI;
@@ -908,8 +907,16 @@ fn particle_instances(
         }
         let (pamat, path_scale) = if kind == PART_HAIR {
             super::charge(remaining, usize::try_from(pa.int("totkey"))?)?;
-            hair_particle_world(pa, source, part, &emitter, None, particle_index, system.int("seed"))
-                .context("missing particle hair transform")?
+            hair_particle_world(
+                pa,
+                source,
+                part,
+                &emitter,
+                None,
+                particle_index,
+                system.int("seed"),
+            )
+            .context("missing particle hair transform")?
         } else {
             let co = pa.floats::<3>("state.co");
             let rot = pa.floats::<4>("state.rot");
@@ -964,7 +971,6 @@ fn particle_instances(
     Ok(())
 }
 
-
 pub(super) struct Rng {
     state: u64,
 }
@@ -984,11 +990,7 @@ impl Rng {
         rng
     }
     fn step(&mut self) -> u32 {
-        self.state = self
-            .state
-            .wrapping_mul(0x5deece66d)
-            .wrapping_add(11)
-            & 0xffff_ffff_ffff;
+        self.state = self.state.wrapping_mul(0x5deece66d).wrapping_add(11) & 0xffff_ffff_ffff;
         (self.state >> 17) as u32
     }
     fn int(&mut self) -> i32 {
@@ -1213,12 +1215,7 @@ pub(super) fn distribution_faces_core(
     Some(element)
 }
 
-pub(super) fn member_pick(
-    draw: i64,
-    particle_index: usize,
-    len: usize,
-    rng: &mut Rng,
-) -> usize {
+pub(super) fn member_pick(draw: i64, particle_index: usize, len: usize, rng: &mut Rng) -> usize {
     if draw & PART_DRAW_RAND_GR != 0 {
         let value = rng.int();
         (value as u32) as usize % len
@@ -1226,8 +1223,6 @@ pub(super) fn member_pick(
         particle_index % len
     }
 }
-
-
 
 struct InstanceProto {
     geometry: Id,
@@ -1405,7 +1400,9 @@ pub(super) fn instances(
                     .modifiers
                     .iter()
                     .take_while(|m| m.old != modifier.old)
-                    .any(|m| m.show_render && !matches!(m.kind.as_str(), "COLLISION" | "PARTICLE_SYSTEM"))
+                    .any(|m| {
+                        m.show_render && !matches!(m.kind.as_str(), "COLLISION" | "PARTICLE_SYSTEM")
+                    })
             {
                 continue;
             }
@@ -1489,16 +1486,11 @@ pub(super) fn instances(
             let Some(source) = file.mesh(owner.data).ok() else {
                 continue;
             };
-            let emitter_mesh = match super::emitter_mesh(
-                file,
-                &source,
-                owner,
-                modifier.old,
-                remaining,
-            ) {
-                Ok(mesh) => mesh,
-                Err(_) => continue,
-            };
+            let emitter_mesh =
+                match super::emitter_mesh(file, &source, owner, modifier.old, remaining) {
+                    Ok(mesh) => mesh,
+                    Err(_) => continue,
+                };
             let emitter = scene
                 .entities
                 .get(&owner_key)
@@ -1514,9 +1506,7 @@ pub(super) fn instances(
             if !inverse.is_finite() || emitter.determinant() == 0. {
                 continue;
             }
-            let mut rng = Rng::new_srandom(
-                31415926u32.wrapping_add(system.int("seed") as u32),
-            );
+            let mut rng = Rng::new_srandom(31415926u32.wrapping_add(system.int("seed") as u32));
             let faces = if kind == PART_HAIR {
                 let distribution = if part.int("use_modifier_stack") != 0 {
                     &emitter_mesh
@@ -1535,8 +1525,7 @@ pub(super) fn instances(
                     .filter(|v| v.ty() == "ParticleData")
                     .context("invalid particle records")?;
                 if pa.int("flag") & 1 != 0
-                    || (kind == PART_EMITTER
-                        && !visible_state(pa.int("alive"), part.int("flag")))
+                    || (kind == PART_EMITTER && !visible_state(pa.int("alive"), part.int("flag")))
                 {
                     continue;
                 }

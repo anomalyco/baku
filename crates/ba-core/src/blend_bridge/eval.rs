@@ -1250,6 +1250,62 @@ pub(super) fn emitter_mesh(
     }
 }
 
+pub(super) fn target_mesh(
+    file: &Blend<'_>,
+    object_old: u64,
+    remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
+) -> Result<Mesh> {
+    ensure!(
+        !nodes.active.borrow().contains(&object_old),
+        "cyclic object info dependency"
+    );
+    ensure!(
+        file.libraries().next().is_none(),
+        "linked object info target"
+    );
+    let object = nodes
+        .objects
+        .iter()
+        .find(|o| o.old == object_old)
+        .context("missing object info target")?;
+    ensure!(
+        object.ty == ba_blend::scene::ObjectType::Mesh,
+        "unsupported object info target type"
+    );
+    let mut mesh = file.mesh(object.data)?;
+    super::legacy::restore(file, &mut mesh)?;
+    let skin = nodes.skins.get(&object_old).cloned();
+    if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
+        mesh.positions = super::shapes::positions(file, &mesh, nodes_mesh::saved_frame(file)?)?;
+        mesh.normals.clear();
+        mesh.custom_normals = None;
+    }
+    if !object
+        .modifiers
+        .iter()
+        .any(|m| m.show_render && !skip_in_stack(&m.kind))
+    {
+        return Ok(mesh);
+    }
+    let slots: Vec<Id> = vec![[0u8; 16]; object.material_slots.len().max(1)];
+    let mut eval_cage = None;
+    nodes.active.borrow_mut().push(object_old);
+    let result = lower_in_with_cage(
+        file,
+        &mut mesh,
+        object,
+        &slots,
+        skin,
+        remaining,
+        nodes,
+        Some(&mut eval_cage),
+    );
+    nodes.active.borrow_mut().pop();
+    result?;
+    eval_cage.context("target modifier stack did not produce a polygon mesh")
+}
+
 pub(super) fn target_geometry(
     file: &Blend<'_>,
     object_old: u64,
@@ -1342,7 +1398,7 @@ fn run_stack<'a>(
             && current.is_none()
             && let Some(raw) = file.get(m.old)
             && let Some(own) = own_slots
-            && let Some(params) = bm_bevel::Params::decode(raw, own)
+            && let Some((params, extra)) = bm_bevel::Params::decode_with_extra(raw, own)
             && (params.limit != bm_bevel::Limit::Weight || stack.is_empty())
         {
             // The general port's work stays charged when it declines the
@@ -1409,9 +1465,10 @@ fn run_stack<'a>(
                     .saturating_mul(4 * (1 + params.seg))
                 && charge(remaining, cost).is_ok()
                 && let Some(output) =
-                    bm_bevel::apply(
+                    bm_bevel::apply_with_extra(
                         input,
                         &params,
+                        &extra,
                         weights.as_deref(),
                         selected.as_deref(),
                         cost,
@@ -1531,7 +1588,7 @@ fn run_stack<'a>(
                     ),
                     "LATTICE" => lattice_geometry::apply(file, object, m.old, mesh),
                     "SHRINKWRAP" => {
-                        shrinkwrap_geometry::apply(file, object, m.old, mesh, remaining)
+                        shrinkwrap_geometry::apply(file, object, m.old, mesh, remaining, nodes)
                     }
                     "WEIGHTED_NORMAL" => {
                         let mut output = current.take().unwrap_or_else(|| source.clone());

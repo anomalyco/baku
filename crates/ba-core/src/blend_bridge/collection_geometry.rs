@@ -520,14 +520,14 @@ fn versioned(file: &Blend<'_>, o: &Object) -> Option<Visibility> {
         hide_viewport: o.hide_viewport,
         hide_select: o.hide_select,
         hide_render: o.hide_render,
-        hide_camera: !flag(rays, "camera", true)?,
+        hide_camera: o.object_type == 10 || !flag(rays, "camera", true)?,
         hide_diffuse: !flag(rays, "diffuse", true)?,
         hide_glossy: !flag(rays, "glossy", true)?,
         hide_transmission: !flag(rays, "transmission", true)?,
         hide_volume_scatter: !flag(rays, "scatter", true)?,
         hide_shadow: !flag(rays, "shadow", true)?,
         holdout: flag(cycles, "is_holdout", false)?,
-        shadow_catcher: flag(cycles, "is_shadow_catcher", false)?,
+        shadow_catcher: o.object_type == 10 || flag(cycles, "is_shadow_catcher", false)?,
         ..Visibility::default()
     })
 }
@@ -892,7 +892,8 @@ pub(in crate::blend_bridge) fn render_instances(
         scene.entities.entry(entity_id).or_insert(entity);
         if let Some((doc, light_file, light)) = light_data {
             let base = base_dir(dir, &linked, light_file);
-            let record = crate::blend_bridge::lower_light(doc, entity_id, &light, pose, scene, &base)?;
+            let record =
+                crate::blend_bridge::lower_light(doc, entity_id, &light, pose, scene, &base)?;
             scene.lights.insert(entity_id, record);
         }
     }

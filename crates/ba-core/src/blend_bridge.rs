@@ -587,7 +587,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                     scene.render.camera = id;
                 }
             }
-            ObjectType::Light if lights.contains_key(&o.data) => {
+            ObjectType::Light if entity.visibility != 0 && lights.contains_key(&o.data) => {
                 let pose = matrix(entity.transform);
                 let l = lower_light(blend, id, &lights[&o.data], pose, &mut scene, dir)?;
                 scene.lights.insert(id, l);

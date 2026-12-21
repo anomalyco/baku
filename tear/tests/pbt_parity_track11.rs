@@ -25,7 +25,7 @@ fn parity_track11() {
 
 #[cfg(feature = "standalone-mbt")]
 mod cases {
-// P-PC-61: inputs formerly declined by invented count, depth and work
+    // P-PC-61: inputs formerly declined by invented count, depth and work
     // ceilings follow the general Blender behaviour instead.
     mod p_pc_61_no_caps {
         use super::super::super::*;
@@ -363,7 +363,7 @@ mod cases {
         }
     }
 
-// P-PC-63: Geometry Nodes surface queries, object transforms and vector
+    // P-PC-63: Geometry Nodes surface queries, object transforms and vector
     // operations follow the Blender 5.3 rules on generated inputs.
     mod p_pc_63_geometry_nodes {
         use super::super::super::*;
@@ -664,11 +664,7 @@ mod cases {
                         sum = add(sum, scale(*face_normal, angle));
                         used = true;
                     }
-                    if used {
-                        norm(sum)
-                    } else {
-                        norm(p)
-                    }
+                    if used { norm(sum) } else { norm(p) }
                 })
                 .collect()
         }
@@ -1199,7 +1195,7 @@ mod cases {
         }
     }
 
-// P-PC-57: Cycles light and integrator settings follow Blender's sync
+    // P-PC-57: Cycles light and integrator settings follow Blender's sync
     // rules, including legacy file versioning and light node tree lowering.
     mod p_pc_57_lights_integrator {
         use super::super::super::*;
@@ -2393,7 +2389,7 @@ mod cases {
         }
     }
 
-// P-PC-59: topology modifiers on generated cages follow the general
+    // P-PC-59: topology modifiers on generated cages follow the general
     // Blender rules: exact boolean box cuts, the closed-form cube bevel and
     // nearest-point triangle projection.
     mod p_pc_59_topology_modifiers {
@@ -2918,7 +2914,7 @@ mod cases {
         }
     }
 
-// P-PC-62: particle instances use Blender's dupli matrix and member
+    // P-PC-62: particle instances use Blender's dupli matrix and member
     // pick rules, and particle-system modifiers pass the emitter mesh
     // through unchanged.
     mod p_pc_62_particle_instances {
@@ -2977,10 +2973,7 @@ mod cases {
 
         // Closed-form basis for Blender vec_to_quat(-X, OB_POSY, OB_POSZ).
         fn model_default_basis() -> Mat4 {
-            Mat4::from_quat(Quat::from_axis_angle(
-                Vec3::Z,
-                -std::f32::consts::FRAC_PI_2,
-            ))
+            Mat4::from_quat(Quat::from_axis_angle(Vec3::Z, -std::f32::consts::FRAC_PI_2))
         }
 
         fn model_dupli_matrix(
@@ -3122,7 +3115,10 @@ mod cases {
                         particle_geometry::member_pick(pick_draw, index, len, &mut native_rng);
                     let replay =
                         particle_geometry::member_pick(pick_draw, index, len, &mut mirror_rng);
-                    ensure!(got_pick < len && got_pick == replay, "trial {trial}: pick replay");
+                    ensure!(
+                        got_pick < len && got_pick == replay,
+                        "trial {trial}: pick replay"
+                    );
                     if rand_pick {
                         checked_pick += 1;
                     } else {
@@ -3181,9 +3177,8 @@ mod cases {
                     positive.push((face, accum));
                 }
             }
-            let mut rng = particle_geometry::Rng::new_srandom(
-                31415926u32.wrapping_add(seed as u32),
-            );
+            let mut rng =
+                particle_geometry::Rng::new_srandom(31415926u32.wrapping_add(seed as u32));
             let mut element = Vec::with_capacity(totpart);
             if flag & TRAND != 0 {
                 for _ in 0..totpart {
@@ -3326,9 +3321,7 @@ mod cases {
                     .collect();
                 let native: Vec<u64> = mods
                     .iter()
-                    .filter(|m| {
-                        m.show_render && !crate::blend_bridge::eval::skip_in_stack(&m.kind)
-                    })
+                    .filter(|m| m.show_render && !crate::blend_bridge::eval::skip_in_stack(&m.kind))
                     .map(|m| m.old)
                     .collect();
                 let model: Vec<u64> = without_particles
@@ -3342,9 +3335,7 @@ mod cases {
                 );
                 let stripped_native: Vec<u64> = without_particles
                     .iter()
-                    .filter(|m| {
-                        m.show_render && !crate::blend_bridge::eval::skip_in_stack(&m.kind)
-                    })
+                    .filter(|m| m.show_render && !crate::blend_bridge::eval::skip_in_stack(&m.kind))
                     .map(|m| m.old)
                     .collect();
                 ensure!(
@@ -3356,7 +3347,7 @@ mod cases {
         }
     }
 
-// P-PC-65: deform modifiers follow Blender's Smooth edge averaging and
+    // P-PC-65: deform modifiers follow Blender's Smooth edge averaging and
     // Curve frame construction on generated cages and poses.
     mod p_pc_65_deform_modifiers {
         use super::super::super::*;
@@ -3709,7 +3700,7 @@ mod cases {
         }
     }
 
-// P-PC-60: generated skinning in the armature/mesh bind space, bone
+    // P-PC-60: generated skinning in the armature/mesh bind space, bone
     // chains with constraints and driven influences, and saved pose matrices
     // only where every evaluated stage keeps the saved value.
     mod p_pc_60_rig_stacks {
@@ -4128,7 +4119,7 @@ mod cases {
         }
     }
 
-// P-PC-56: collection-instancing Empties expand off-scene members once
+    // P-PC-56: collection-instancing Empties expand off-scene members once
     // per occurrence with Blender's collection cache visibility, offsets,
     // random ids and light copies.
     mod p_pc_56_collection_instances {
@@ -5130,7 +5121,7 @@ mod cases {
         }
     }
 
-// P-PC-64: material graphs lower displacement outputs, group roots and
+    // P-PC-64: material graphs lower displacement outputs, group roots and
     // newly mapped nodes by the Blender 5.3 rules, without invented graph
     // size limits and with the legacy node versioning applied on read.
     mod p_pc_64_material_graphs {
@@ -6302,7 +6293,7 @@ mod cases {
         }
     }
 
-// P-PC-58: particle PATH hair follows Blender's key interpolation,
+    // P-PC-58: particle PATH hair follows Blender's key interpolation,
     // child offset, shaperadius and curve arc-length attributes.
     #[allow(clippy::needless_range_loop)]
     mod p_pc_58_hair {

@@ -217,12 +217,21 @@ impl Bevel {
         }
         let seg_2 = seg.next_power_of_two().max(4);
         self.spacing.seg_2 = seg_2;
-        if seg_2 != seg {
-            (self.spacing.xvals_2, self.spacing.yvals_2) =
-                find_even_superellipse_chords(seg_2, self.pro_super_r);
+        if let Some(custom) = &self.extra.custom_profile {
+            self.spacing.xvals.clone_from(&custom.xvals);
+            self.spacing.yvals.clone_from(&custom.yvals);
+            if seg_2 != seg {
+                self.spacing.xvals_2.clone_from(&custom.xvals_2);
+                self.spacing.yvals_2.clone_from(&custom.yvals_2);
+            }
+        } else {
+            if seg_2 != seg {
+                (self.spacing.xvals_2, self.spacing.yvals_2) =
+                    find_even_superellipse_chords(seg_2, self.pro_super_r);
+            }
+            (self.spacing.xvals, self.spacing.yvals) =
+                find_even_superellipse_chords(seg, self.pro_super_r);
         }
-        (self.spacing.xvals, self.spacing.yvals) =
-            find_even_superellipse_chords(seg, self.pro_super_r);
         const CIRCLE_FULLNESS: [f32; 11] = [
             0.0, 0.559, 0.642, 0.551, 0.646, 0.624, 0.646, 0.619, 0.647, 0.639, 0.647,
         ];
@@ -383,6 +392,7 @@ impl Bevel {
     fn calculate_profile_segments(
         pro: &Profile,
         map: Option<&[[f32; 4]; 4]>,
+        reversed: bool,
         ns: usize,
         xvals: &[f64],
         yvals: &[f64],
@@ -394,7 +404,12 @@ impl Bevel {
                 } else if k == ns {
                     pro.end
                 } else if let Some(map) = map {
-                    mul_m4_v3(map, [xvals[k] as f32, yvals[k] as f32, 0.])
+                    let p = if reversed {
+                        [yvals[ns - k] as f32, xvals[ns - k] as f32, 0.]
+                    } else {
+                        [xvals[k] as f32, yvals[k] as f32, 0.]
+                    };
+                    mul_m4_v3(map, p)
                 } else {
                     interp(pro.start, pro.end, k as f32 / ns as f32)
                 };
@@ -409,11 +424,13 @@ impl Bevel {
     }
 
     /// calculate_profile: the seg + 1 (and seg_2 + 1) points of a profile.
-    pub(super) fn calculate_profile(&self, pro: &mut Profile) {
+    pub(super) fn calculate_profile(&self, bndv: BV, pro: &mut Profile) {
         if self.p.seg == 1 {
             return;
         }
-        let map = if pro.super_r == PRO_LINE_R {
+        let custom = self.extra.custom_profile.is_some();
+        let reversed = custom && self.bnd[bndv].ebev != NONE && self.eh[self.bnd[bndv].ebev].is_rev;
+        let map = if !custom && pro.super_r == PRO_LINE_R {
             None
         } else {
             make_unit_square_map(pro.start, pro.middle, pro.end)
@@ -421,6 +438,7 @@ impl Bevel {
         pro.prof_co = Self::calculate_profile_segments(
             pro,
             map.as_ref(),
+            reversed,
             self.p.seg,
             &self.spacing.xvals,
             &self.spacing.yvals,
@@ -429,6 +447,7 @@ impl Bevel {
             Self::calculate_profile_segments(
                 pro,
                 map.as_ref(),
+                reversed,
                 self.spacing.seg_2,
                 &self.spacing.xvals_2,
                 &self.spacing.yvals_2,
@@ -446,7 +465,7 @@ impl Bevel {
                 self.set_profile_params(bv, bndv);
             }
             let mut pro = std::mem::take(&mut self.bnd[bndv].profile);
-            self.calculate_profile(&mut pro);
+            self.calculate_profile(bndv, &mut pro);
             self.bnd[bndv].profile = pro;
             bndv = self.bnd[bndv].next;
             if bndv == start {
