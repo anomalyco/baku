@@ -97,7 +97,7 @@ impl super::LoadedBlend {
     }
 
     fn viewport_scene(path: &std::path::Path, export: bool) -> Result<ba_scene_graph::Scene> {
-        let file = Blend::from_reader(std::fs::File::open(path)?, 2 << 30)?
+        let file = Blend::from_reader(std::fs::File::open(path)?, usize::MAX)?
             .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
         let document = blake3::hash(file.as_bytes()).as_bytes()[..16]
             .try_into()
@@ -116,12 +116,7 @@ impl super::LoadedBlend {
     }
 }
 
-// Host topology planners use transient adjacency and subdivision stencils.
-// Bound expansion before allocating, including a sequence of small arrays.
-const MAX_CORNERS: usize = 2_000_000;
-
 fn charge(remaining: &mut usize, cost: usize) -> Result<()> {
-    ensure!(cost <= MAX_CORNERS, "modifier expansion limit");
     *remaining = remaining
         .checked_sub(cost)
         .context("scene modifier work limit")?;
@@ -136,50 +131,18 @@ fn charge_factor(factor: usize, cage: &Cage, remaining: &mut usize) -> Result<()
 
 fn preflight(op: &Modifier, cage: &Cage, remaining: &mut usize) -> Result<()> {
     let factor = match op {
-        Modifier::Array(a) => {
-            // The merge grid can degenerate to a single bucket of coincident
-            // points. Bound adjacent-copy pair checks as well as output size.
-            if a.merge.is_some() {
-                let n = cage.vertex_count();
-                ensure!(
-                    n.saturating_mul(n)
-                        .saturating_mul(a.count.saturating_sub(1) as usize)
-                        <= 32_000_000,
-                    "array weld work limit"
-                );
-            }
-            a.count as usize
-        }
+        Modifier::Array(a) => a.count as usize,
         Modifier::Mirror(m) => 1 << m.axes.iter().filter(|&&axis| axis).count(),
         Modifier::Solidify(_) => 6,
-        Modifier::Bevel(b) => {
-            ensure!(
-                cage.topology.faces().all(|f| f.len() <= 256),
-                "large bevel face"
-            );
-            4 * (1 + b.segments as usize)
-        }
+        Modifier::Bevel(b) => 4 * (1 + b.segments as usize),
         Modifier::Subsurf(s) => {
-            ensure!(s.levels <= 6, "subdivision level limit");
-            // Catmull-Clark composes a face stencil for each incident edge.
-            // A single enormous polygon can otherwise cost quadratic work.
-            ensure!(
-                cage.topology.faces().all(|f| f.len() <= 256),
-                "large subdivision face"
-            );
-            // The Ptex permutation streams final quads and no longer
-            // allocates a second copy of each intermediate topology.
-            // Permit larger regular cages within the same scene budget.
+            ensure!(s.levels <= 11, "subdivision level limit");
             let cost = cage
                 .topology
                 .indices
                 .len()
                 .max(cage.vertex_count())
                 .saturating_mul(4usize.pow(s.levels));
-            ensure!(cost <= 3_000_000, "subdivision expansion limit");
-            // A multi-level quad used to pay for both the refinement
-            // and topology replay. Charge three work units per streamed
-            // quad; keep the absolute output-size guard independent.
             let work = if s.levels > 1 { cost / 4 * 3 } else { cost };
             *remaining = remaining
                 .checked_sub(work)
@@ -277,10 +240,6 @@ fn triangulate(
             }
             continue;
         }
-        ensure!(
-            topo.indices.len() + 3 * (face.len() - 2) <= MAX_CORNERS,
-            "triangulation limit"
-        );
         let point = |j: usize| positions[face[j] as usize].truncate();
         if face.len() == 4 {
             let a = point(0).distance_squared(point(2));
@@ -862,7 +821,6 @@ fn run_stack<'a>(
     let last_bevel = active.iter().rposition(|m| m.kind == "BEVEL");
     let mut active = active.into_iter().enumerate().peekable();
     while let Some((index, m)) = active.next() {
-        ensure!(index < 32 && stack.len() < 32, "modifier stack limit");
         let carried = carry.take();
         let after_bevel = std::mem::take(&mut beveled);
         // The general bevel depends on Blender's own edge order: it takes
@@ -1301,7 +1259,6 @@ fn run_stack<'a>(
             };
             for (axis, enabled) in mirror.axes.into_iter().enumerate() {
                 if enabled {
-                    ensure!(stack.len() < 32, "modifier stack limit");
                     let matrix = modifiers::mirror_axis_matrix(owner, reference, axis)
                         .context("invalid reflection")?;
                     stack.push(Step::Reflection(
@@ -1347,10 +1304,7 @@ fn run_stack<'a>(
                     stack.clear();
                 }
                 let weights = if raw.int("lim_flags") == 16 {
-                    ensure!(
-                        current.is_none() && source.edges.len() <= MAX_CORNERS,
-                        "missing authored weights"
-                    );
+                    ensure!(current.is_none(), "missing authored weights");
                     let values = file
                         .bevel_weights(source, raw.string("edge_weight_name"))?
                         .context("missing bevel weights")?;
@@ -1428,12 +1382,6 @@ fn run_stack<'a>(
     if stack.is_empty()
         && let Some(mesh) = current
     {
-        // Each mesh-domain operation already reserved this stream. Recheck
-        // its size without charging the shared scene budget a second time.
-        ensure!(
-            mesh.corner_verts.len().max(mesh.positions.len()) <= MAX_CORNERS,
-            "modifier expansion limit"
-        );
         return lower_cage(&mesh, slots);
     }
     finish(current.as_ref().unwrap_or(source), &stack, slots, remaining)
@@ -1590,7 +1538,7 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
             outer_arc,
         },
     ] = stack
-        && mesh.corner_verts.len().saturating_mul(16) <= (*remaining).min(MAX_CORNERS)
+        && mesh.corner_verts.len().saturating_mul(16) <= *remaining
     {
         if let Some(mut grid) =
             grid_bevel::apply_with_options(mesh, op.width, op.segments as usize, *angle, options)
@@ -1605,7 +1553,7 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
         }
         if *outer_arc
             && op.segments == 3
-            && mesh.corner_verts.len().saturating_mul(24) <= (*remaining).min(MAX_CORNERS)
+            && mesh.corner_verts.len().saturating_mul(24) <= *remaining
         {
             charge(remaining, mesh.corner_verts.len() * 24)?;
             return arc_geometry::apply(mesh, op.width, *angle, options, *material)
@@ -1615,7 +1563,7 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
     if let [Step::Geometry(Modifier::Bevel(bevel), Some(angle))] = stack
         && bevel.mode == ba_geonodes_gpu::BevelMode::Edges
         && (2..=3).contains(&bevel.segments)
-        && mesh.corner_verts.len().saturating_mul(16) <= (*remaining).min(MAX_CORNERS)
+        && mesh.corner_verts.len().saturating_mul(16) <= *remaining
         && let Some(mut grid) =
             grid_bevel::apply(mesh, bevel.width, bevel.segments as usize, *angle)
     {

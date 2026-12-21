@@ -75,19 +75,21 @@ pub(super) fn add_sharp_faces(bytes: Vec<u8>, address: u64, flags: &[u8]) -> Res
     let count = storage
         .field("dna_attributes_num")
         .context("attribute count")?;
-    ensure!(
-        count.bytes().len() == 4 && block.count < 65536,
-        "attribute limit"
-    );
+    ensure!(count.bytes().len() == 4, "attribute limit");
+    let next_count = block
+        .count
+        .checked_add(1)
+        .and_then(|n| u32::try_from(n).ok())
+        .context("attribute limit")?;
     let offset = blend.block(address).unwrap().start + count.offset();
     let mut out = bytes[..block.start - header.block_size()].to_vec();
     out.get_mut(offset..offset + 4)
         .context("invalid attribute storage")?
-        .copy_from_slice(&u32::try_from(block.count + 1)?.to_le_bytes());
+        .copy_from_slice(&next_count.to_le_bytes());
     out.extend(inserted);
     out.extend(
         Block {
-            count: block.count + 1,
+            count: next_count as usize,
             len: block.len + attr.len(),
             ..block
         }

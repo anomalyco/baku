@@ -139,7 +139,7 @@ pub(super) fn decode(
                 // the generated loop normals, not the selected edges.
                 && (v.int("flags") as u16) & !(4 | (1 << 13) | (1 << 15)) == 0
                 && (0.0..=1.0).contains(&v.float("profile"))
-                && (1..=64).contains(&m.segments?) =>
+                && (1..=1000).contains(&m.segments?) =>
         {
             Modifier::Bevel(
                 if v.field("affect_type").is_some() && v.int("affect_type") == 0 {
@@ -195,7 +195,7 @@ fn texture(tex: ba_blend::Value<'_>) -> Option<Texture> {
         return None;
     }
     match tex.int("type") {
-        1 if tex.int("noisetype") == 0 && (0..=15).contains(&tex.int("noisedepth")) => {
+        1 if tex.int("noisetype") == 0 && (0..=30).contains(&tex.int("noisedepth")) => {
             Some(Texture::Noise {
                 scale,
                 detail: tex.int("noisedepth") as u32,

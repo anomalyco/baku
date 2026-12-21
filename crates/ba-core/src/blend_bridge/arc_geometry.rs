@@ -162,7 +162,6 @@ pub(super) fn apply(
     options.validate().ok()?;
     let n = src.corner_verts.len();
     if n == 0
-        || n > super::MAX_CORNERS / 24
         || src.positions.len() > n
         || src.edges.len() > n
         || src.corner_edges.len() != n
@@ -190,7 +189,7 @@ pub(super) fn apply(
     let mut sides = vec![Vec::new(); src.edges.len()];
     for (face, range) in src.face_offsets.windows(2).enumerate() {
         let (a, b) = (range[0] as usize, range[1] as usize);
-        if a != loops.len() || b > n || b < a.saturating_add(3) || b - a > 256 {
+        if a != loops.len() || b > n || b < a.saturating_add(3) {
             return None;
         }
         for i in a..b {
@@ -276,7 +275,7 @@ pub(super) fn apply(
         }
     }
     for (v, disk) in disks.iter().enumerate() {
-        if disk.is_empty() || disk.len() > 64 {
+        if disk.is_empty() {
             return None;
         }
         let base = out.positions.len() as i32;
@@ -505,14 +504,11 @@ pub(super) fn apply(
             }
             triangles.push(tris);
         }
-        let mut work = 32_000_000usize;
         let mut tex = Vec::with_capacity(out.corner_verts.len());
         for (f, owner) in owners.into_iter().enumerate() {
             for &id in out.face_verts(f)? {
                 let v = id as usize;
                 let disk = &disks[parents[v]];
-                work =
-                    work.checked_sub(disk.iter().map(|&i| triangles[loops[i].face].len()).sum())?;
                 tex.push(loop_uv(
                     src,
                     &loops,

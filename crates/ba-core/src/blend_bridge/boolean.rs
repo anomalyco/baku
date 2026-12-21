@@ -21,8 +21,6 @@ use std::collections::{HashMap, HashSet};
 
 #[path = "cutters.rs"]
 mod cutters;
-const MAX_OPERANDS: usize = 64;
-const WORK_FACTOR: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
@@ -264,10 +262,7 @@ fn decode_operand(
     let mut parent = raw.ptr("parent");
     let mut seen = HashSet::new();
     while parent != 0 {
-        ensure!(
-            seen.len() < 256 && seen.insert(parent),
-            "invalid boolean operand parent chain"
-        );
+        ensure!(seen.insert(parent), "invalid boolean operand parent chain");
         let value = file.get(parent).context("missing boolean operand parent")?;
         ensure!(
             value.ty() == "Object",
@@ -314,10 +309,7 @@ fn decode_operand(
     // variable-size mesh streams into the stack.
     let points = usize::try_from(data.int("verts_num").max(data.int("totvert")))?;
     let corners = usize::try_from(data.int("corners_num").max(data.int("totloop")))?;
-    super::charge(
-        remaining,
-        points.saturating_add(corners).saturating_mul(WORK_FACTOR),
-    )?;
+    super::charge(remaining, points.saturating_add(corners))?;
     let mesh = file
         .mesh(operand.data)
         .with_context(|| format!("boolean operand mesh '{}'", operand.name))?;
@@ -439,11 +431,10 @@ pub(super) fn decode(
         operands.push(find_object(file, ptr)?);
     } else if flag & 4 != 0 {
         let ptr = value.ptr("collection");
-        operands = cutters::collection(file, ptr, object.old, MAX_OPERANDS)?;
+        operands = cutters::collection(file, ptr, object.old)?;
     } else {
         bail!("unsupported boolean operand type");
     }
-    ensure!(operands.len() <= MAX_OPERANDS, "too many boolean operands");
     let mut meshes = Vec::with_capacity(operands.len());
     for operand in &operands {
         meshes.push(decode_operand(file, object, operand, remaining)?);
@@ -497,7 +488,7 @@ pub(super) fn solver_triangles(points: &[[f32; 3]], output: &mut Vec<[usize; 3]>
                 .iter()
                 .map(|&p| [n1.dot(Vec3::from_array(p)), n2.dot(Vec3::from_array(p))])
                 .collect();
-            if !corner_tris::polyfill(&coords, output, corner_tris::WORK) {
+            if !corner_tris::polyfill(&coords, output) {
                 crate::triangulate::triangles(n, |i| points[i], output)?;
             }
         }
@@ -975,8 +966,7 @@ pub(super) fn apply(
     let input_work = base_vertices
         .saturating_add(base_corners)
         .saturating_add(operand_vertices)
-        .saturating_add(operand_corners)
-        .saturating_mul(WORK_FACTOR);
+        .saturating_add(operand_corners);
     super::charge(remaining, input_work)?;
 
     let base = prepare_target(cage, uv)?;
@@ -1683,7 +1673,7 @@ mod tests {
     }
 
     #[test]
-    fn collection_rejects_overflow_non_mesh_and_missing() -> Result<()> {
+    fn collection_reports_non_mesh_and_missing() -> Result<()> {
         let bytes = include_bytes!("../../tests/fixtures/eval/track4.blend");
         let file = Blend::parse(bytes)?;
         let scene = file.ids("SC").next().context("scene")?;
@@ -1694,16 +1684,11 @@ mod tests {
             .find(|o| o.name == "Copies")
             .context("Copies")?
             .old;
-        let err = cutters::collection(&file, collection, copies, 2)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("too many boolean operands"), "{err}");
-        assert!(cutters::collection(&file, collection, copies, 0).is_err());
-        let err = cutters::collection(&file, collection, 0, 64)
+        let err = cutters::collection(&file, collection, copies)
             .unwrap_err()
             .to_string();
         assert!(err.contains("non-mesh"), "{err}");
-        assert!(cutters::collection(&file, 0, 0, 64).is_err());
+        assert!(cutters::collection(&file, 0, 0).is_err());
         Ok(())
     }
 

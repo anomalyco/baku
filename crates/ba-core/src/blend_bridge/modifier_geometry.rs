@@ -5,7 +5,6 @@ use ba_blend::mesh::Mesh as BlendMesh;
 use glam::{Mat4, Vec3, Vec4};
 
 const FIT_LENGTH_EPSILON: f32 = 1e-6;
-const MAX_ARRAY_VERTICES: usize = 1 << 26;
 
 fn affine(matrix: Mat4) -> Option<Mat4> {
     if !matrix.is_finite() || !matrix.row(3).abs_diff_eq(Vec4::W, 1e-4) {
@@ -84,7 +83,8 @@ pub(super) fn fit_length_count(
     if !distance.is_finite() {
         return None;
     }
-    let mut count = if distance > FIT_LENGTH_EPSILON {
+    let _ = vertex_count;
+    Some(if distance > FIT_LENGTH_EPSILON {
         let raw = (length + FIT_LENGTH_EPSILON) / distance + 1.0;
         if !raw.is_finite() {
             return None;
@@ -92,9 +92,5 @@ pub(super) fn fit_length_count(
         (raw as u32).max(1)
     } else {
         1
-    };
-    if vertex_count > 0 && (count as usize).saturating_mul(vertex_count) > MAX_ARRAY_VERTICES {
-        count = 1;
-    }
-    Some(count)
+    })
 }

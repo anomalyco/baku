@@ -13,9 +13,6 @@ use ba_blend::{
 };
 use glam::{Mat3, Mat4, Vec3, Vec4};
 
-const MAX_ELEMENTS: usize = 2_000_000;
-const MAX_LATTICE_POINTS: usize = 2_000_000;
-const MAX_WORK: usize = 128_000_000;
 const OB_LATTICE: i64 = 22;
 const LATTICE_INVERT_VGROUP: i64 = 1;
 const KEY_LINEAR: i64 = 0;
@@ -393,15 +390,12 @@ fn vertex_weights(lattice: Value<'_>, points: usize) -> Option<Vec<Vec<(i64, f32
     if lattice.ptr("dvert") == 0 {
         return Some(vec![Vec::new(); points]);
     }
-    // Weights are eight bytes each in the file, as for meshes.
-    let mut remaining = lattice.file().as_bytes().len() / 8;
     let mut out = Vec::with_capacity(points);
     for vertex in lattice.array("dvert").take(points) {
         if vertex.ty() != "MDeformVert" {
             return None;
         }
         let count = usize::try_from(vertex.int("totweight")).ok()?;
-        remaining = remaining.checked_sub(count)?;
         let weights: Vec<(i64, f32)> = vertex
             .array("dw")
             .take(count)
@@ -517,17 +511,14 @@ fn deform(
     let pntsu = lattice.int("pntsu");
     let pntsv = lattice.int("pntsv");
     let pntsw = lattice.int("pntsw");
-    if !(1..=MAX_LATTICE_POINTS as i64).contains(&pntsu)
-        || !(1..=MAX_LATTICE_POINTS as i64).contains(&pntsv)
-        || !(1..=MAX_LATTICE_POINTS as i64).contains(&pntsw)
-    {
+    if !(1..=64).contains(&pntsu) || !(1..=64).contains(&pntsv) || !(1..=64).contains(&pntsw) {
         return None;
     }
     let (pntsu, pntsv, pntsw) = (pntsu as usize, pntsv as usize, pntsw as usize);
     let total_points = pntsu
         .checked_mul(pntsv)
         .and_then(|n| n.checked_mul(pntsw))?;
-    if total_points == 0 || total_points > MAX_LATTICE_POINTS {
+    if total_points == 0 {
         return None;
     }
     let typeu = lattice.int("typeu");
@@ -574,8 +565,8 @@ fn deform(
         if key.ptr("adt") != 0
             || usize::try_from(key.int("totkey"))
                 .ok()?
-                .checked_mul(total_points)?
-                > MAX_LATTICE_POINTS
+                .checked_mul(total_points)
+                .is_none()
         {
             return None;
         }
@@ -604,18 +595,10 @@ fn deform(
         hooks.apply(lattice_object, lattice, &mut control)?;
     }
 
-    if positions.len() != mesh.positions.len()
-        || mesh.positions.len() > MAX_ELEMENTS
-        || mesh.corner_verts.len() > MAX_ELEMENTS
-        || mesh.face_offsets.len() > MAX_ELEMENTS
-    {
+    if positions.len() != mesh.positions.len() {
         return None;
     }
     if positions.iter().any(|p| p.iter().any(|v| !v.is_finite())) {
-        return None;
-    }
-    let work = mesh.positions.len().checked_mul(64)?;
-    if work > MAX_WORK {
         return None;
     }
 
@@ -624,7 +607,8 @@ fn deform(
     // parenting still supplies a valid world transform here. Bone parents
     // and object constraints are resolved later and cannot use this path.
     let mut parent = file.get(owner.old)?;
-    for depth in 0..64 {
+    let mut ancestors = std::collections::HashSet::new();
+    loop {
         // The parent type only has a meaning with a parent.
         if (parent.ptr("parent") != 0 && parent.int("partype") & 15 != 0)
             || parent.list("constraints").any(constrains)
@@ -636,7 +620,7 @@ fn deform(
         if parent.ptr("parent") == 0 {
             break;
         }
-        if depth == 63 {
+        if !ancestors.insert(parent.old()) {
             return None;
         }
         parent = parent.follow("parent").filter(|v| v.ty() == "Object")?;

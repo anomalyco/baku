@@ -210,8 +210,8 @@ pub(super) fn apply_with_options(
         "bevel width must be finite and positive"
     );
     ensure!(
-        (1..=64).contains(&bevel.segments),
-        "bevel segments must be between 1 and 64"
+        (1..=1000).contains(&bevel.segments),
+        "bevel segments must be between 1 and 1000"
     );
     options.validate()?;
     if let BevelLimit::Angle(angle) = limit {
@@ -349,7 +349,6 @@ pub(super) fn apply_with_options(
         if incident_faces.is_empty() {
             continue;
         }
-        ensure!(incident_faces.len() <= 256, "bevel vertex valence limit");
         let first = incident_faces[0];
         let mut visited: Vec<usize> = vec![first];
         let mut cursor = 0;
@@ -853,10 +852,6 @@ pub(super) fn apply_with_options(
             if cursor == first {
                 break;
             }
-            ensure!(
-                poly.len() <= faces.len() + positions.len() + 3,
-                "bevel cap loop limit"
-            );
         }
         ensure!(poly.len() >= 3, "degenerate bevel cap");
         for i in 0..poly.len() {

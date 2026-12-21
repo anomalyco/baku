@@ -3,23 +3,10 @@
 //! normal and ear clipped by `BLI_polyfill_calc`. All sign tests run in
 //! single precision in Blender's operation order: they pick the diagonals.
 
-use std::cell::Cell;
-
 const UNSET: u32 = u32::MAX;
 const CONCAVE: i8 = -1;
 const TANGENTIAL: i8 = 0;
 const CONVEX: i8 = 1;
-// A face's budget of kd-tree partition steps, ear tests and tree visits:
-// the clipping budget of the bounded triangulator this stands in for. The
-// rest of an ear costs at most the height of the tree.
-pub(in crate::blend_bridge) const WORK: usize = 32_000_000;
-
-// False once a face has used up its work.
-fn spend(work: &Cell<usize>, steps: usize) -> bool {
-    let left = work.get().saturating_sub(steps);
-    work.set(left);
-    left != 0
-}
 
 #[derive(Clone, Copy)]
 struct Node {
@@ -67,7 +54,6 @@ struct Fill<'a> {
     map: Vec<u32>,
     root: u32,
     live: usize,
-    work: Cell<usize>,
 }
 
 fn signum(a: f32) -> i8 {
@@ -97,14 +83,10 @@ impl Fill<'_> {
             return ofs as u32;
         }
         let coords = self.coords;
-        let work = &self.work;
         let nodes = &mut self.nodes[ofs..ofs + len];
         let key = |nodes: &[Node], i: usize| coords[nodes[i].index as usize][axis];
         let (mut neg, mut pos, median) = (0, len - 1, len / 2);
         while pos > neg {
-            if !spend(work, pos - neg + 1) {
-                return UNSET;
-            }
             let co = key(nodes, pos);
             let mut i = neg;
             let mut j = pos;
@@ -159,9 +141,6 @@ impl Fill<'_> {
         self.live = self.nodes.len();
         self.map = vec![UNSET; n];
         self.root = self.balance(0, self.nodes.len(), 0);
-        if self.work.get() == 0 {
-            return;
-        }
         for i in 0..self.nodes.len() {
             let Node {
                 neg, pos, index, ..
@@ -221,9 +200,6 @@ impl Fill<'_> {
         bounds: [[f32; 2]; 2],
         at: u32,
     ) -> u32 {
-        if !spend(&self.work, 1) {
-            return UNSET;
-        }
         let node = &self.nodes[at as usize];
         let co = self.coords[node.index as usize];
         if !node.removed && tri.contains(co) && !ind.contains(&node.index) {
@@ -276,7 +252,7 @@ impl Fill<'_> {
     }
 
     fn is_ear(&mut self, tip: u32, accept: i8) -> bool {
-        if !spend(&self.work, 1) || self.concave == 0 {
+        if self.concave == 0 {
             return true;
         }
         let t = tip as usize;
@@ -347,9 +323,6 @@ impl Fill<'_> {
         let mut reverse = false;
         while self.count > 3 {
             let ear = self.find_ear(init, reverse);
-            if self.work.get() == 0 {
-                return false;
-            }
             if self.sign[ear as usize] != CONVEX {
                 self.concave -= 1;
             }
@@ -395,13 +368,8 @@ impl Fill<'_> {
 }
 
 /// `BLI_polyfill_calc` with `coords_sign` 1. Appends `coords.len() - 2`
-/// triangles of ring indices, or returns false once the kd-tree build, ear
-/// tests and tree visits have taken `work` steps.
-pub(in crate::blend_bridge) fn polyfill(
-    coords: &[[f32; 2]],
-    out: &mut Vec<[usize; 3]>,
-    work: usize,
-) -> bool {
+/// triangles of ring indices.
+pub(in crate::blend_bridge) fn polyfill(coords: &[[f32; 2]], out: &mut Vec<[usize; 3]>) -> bool {
     // Ring links are `u32`, with `UNSET` reserved.
     let Some(n) = u32::try_from(coords.len()).ok().filter(|&n| n != UNSET) else {
         return false;
@@ -420,7 +388,6 @@ pub(in crate::blend_bridge) fn polyfill(
         map: Vec::new(),
         root: UNSET,
         live: 0,
-        work: Cell::new(work),
     };
     for i in 0..n {
         fill.calc_sign(i);
@@ -431,7 +398,7 @@ pub(in crate::blend_bridge) fn polyfill(
     if fill.concave != 0 {
         fill.build();
     }
-    fill.work.get() != 0 && fill.triangulate(out)
+    fill.triangulate(out)
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -451,9 +418,8 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 /// Fill `out` with the face's corner triangles as local corner indices.
-/// False, with `out` unspecified, for fewer than three corners, for more
-/// than `u32` ring links can address, or when the ear clipping runs out
-/// of work.
+/// False, with `out` unspecified, for fewer than three corners or for
+/// more than `u32` ring links can address.
 pub(super) fn corner_tris(
     count: usize,
     point: impl Fn(usize) -> [f32; 3],
@@ -505,7 +471,7 @@ pub(super) fn corner_tris(
                     [dot(x, p), dot(y, p)]
                 })
                 .collect();
-            return polyfill(&coords, out, WORK);
+            return polyfill(&coords, out);
         }
     }
     true

@@ -14,7 +14,7 @@ pub(super) fn apply(
     remaining: &mut usize,
 ) -> Option<Mesh> {
     let n = src.positions.len();
-    if !(2..=65536).contains(&n)
+    if n < 2
         || !src.corner_verts.is_empty()
         || src.edges.len() != n - 1
         || loose_levels > 6
@@ -50,9 +50,6 @@ pub(super) fn apply(
     let mut edges = Vec::new();
     let div = 1usize << loose_levels;
     super::charge(remaining, div * src.edges.len()).ok()?;
-    if div * src.edges.len() >= super::MAX_CORNERS / 16 {
-        return None;
-    }
     let mut links = vec![Vec::new(); n];
     for &[a, b] in &src.edges {
         links.get_mut(a as usize)?.push(b as usize);
@@ -103,11 +100,9 @@ pub(super) fn apply(
     for (a, b) in edges {
         let r = radius[a].element_sum() * 0.5;
         let s = radius[b].element_sum() * 0.5;
+        // Blender NUM_SUBDIVISIONS_MAX (MOD_skin.cc).
         let cuts = ((points[a].distance(points[b]) / (r + s)) as usize).min(128);
         super::charge(remaining, 16 * (cuts + 1)).ok()?;
-        if points.len() + cuts > super::MAX_CORNERS / 16 {
-            return None;
-        }
         let mut u = a;
         for j in 1..=cuts {
             let t = (j as f32 / (cuts + 1) as f32).powf((s / r + 1.) * 0.5);

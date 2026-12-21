@@ -252,7 +252,7 @@ impl Subdiv<'_> {
 /// Subdivide `geo` by `level` simple subdivisions. Loose edges and corner
 /// attributes are declined.
 pub(super) fn subdivide(geo: &Geo, level: u32, budget: &mut usize) -> Result<Geo> {
-    ensure!((1..=6).contains(&level), "unsupported subdivision level");
+    ensure!((1..=11).contains(&level), "unsupported subdivision level");
     ensure!(
         geo.attrs.iter().all(|a| a.domain != Domain::Corner),
         "unsupported corner attribute subdivision"
@@ -311,11 +311,6 @@ pub(super) fn subdivide(geo: &Geo, level: u32, budget: &mut usize) -> Result<Geo
     let total_verts = (verts_inner_offset + vert_offset) as usize;
     let total_edges = (edge_inner_offset + edge_offset) as usize;
     let total_faces = face_offset as usize;
-    ensure!(
-        total_verts.max(total_faces * 4) <= super::MAX_CORNERS,
-        "subdivision size limit"
-    );
-
     super::charge(budget, total_verts.max(total_edges).max(4 * total_faces))?;
     let mut sources = vec![Source::Copy(0); total_verts];
     for (vert, source) in sources.iter_mut().take(coarse_verts as usize).enumerate() {

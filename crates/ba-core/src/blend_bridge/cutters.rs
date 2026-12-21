@@ -5,7 +5,7 @@
 //! appear more than once, and malformed files can contain cycles or dangling
 //! links, so traversal is bounded and deduplicates by block address.
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use ba_blend::{
     Blend,
     scene::{Object, ObjectType},
@@ -17,16 +17,10 @@ use std::collections::HashSet;
 /// Direct objects are returned before nested child collections, each in
 /// Blender list order; repeated objects and collections are visited once,
 /// and `skip` (the modifier target) is omitted as in Blender's collection
-/// cache. At most `limit` cutters are materialized. Transforms come from the
-/// typed `Object` records, including evaluated parent matrices.
-pub(super) fn collection(
-    file: &Blend<'_>,
-    old: u64,
-    skip: u64,
-    limit: usize,
-) -> Result<Vec<Object>> {
+/// cache. Transforms come from the typed `Object` records, including
+/// evaluated parent matrices.
+pub(super) fn collection(file: &Blend<'_>, old: u64, skip: u64) -> Result<Vec<Object>> {
     ensure!(old != 0, "missing boolean collection");
-    ensure!(limit > 0, "invalid boolean operand limit");
     let root = file
         .get(old)
         .with_context(|| format!("missing boolean collection {old:#x}"))?;
@@ -35,9 +29,6 @@ pub(super) fn collection(
     let mut seen_objects = HashSet::new();
     let mut pending = vec![root];
     let mut cutters = Vec::new();
-    // Every real CollectionObject / CollectionChild link owns a block. A valid
-    // file cannot have more links than blocks, which bounds malformed graphs.
-    let mut budget = file.blocks().len();
 
     while let Some(collection) = pending.pop() {
         if !seen_collections.insert(collection.old()) {
@@ -66,9 +57,6 @@ pub(super) fn collection(
         );
 
         for link in collection.list("gobject") {
-            budget = budget
-                .checked_sub(1)
-                .ok_or_else(|| anyhow!("boolean collection traversal limit exceeded"))?;
             ensure!(
                 link.ty() == "CollectionObject",
                 "boolean collection '{}' has an unsupported object link",
@@ -83,7 +71,6 @@ pub(super) fn collection(
             if object_old == skip || !seen_objects.insert(object_old) {
                 continue;
             }
-            ensure!(cutters.len() < limit, "too many boolean operands");
             let value = file.get(object_old).with_context(|| {
                 format!(
                     "boolean collection '{}' references missing object {object_old:#x}",
@@ -119,9 +106,6 @@ pub(super) fn collection(
 
         let mut children = Vec::new();
         for link in collection.list("children") {
-            budget = budget
-                .checked_sub(1)
-                .ok_or_else(|| anyhow!("boolean collection traversal limit exceeded"))?;
             ensure!(
                 link.ty() == "CollectionChild",
                 "boolean collection '{}' has an unsupported child link",

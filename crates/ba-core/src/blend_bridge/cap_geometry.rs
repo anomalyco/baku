@@ -86,7 +86,6 @@ pub(in crate::blend_bridge) fn split(mesh: &mut Mesh) {
     };
     let mut normals = Vec::new();
     let mut diagonals = Vec::new();
-    let mut budget = 4_000_000usize;
     for (f, pair) in mesh.face_offsets.windows(2).enumerate() {
         let start = pair[0] as usize;
         let face = &mesh.corner_verts[start..pair[1] as usize];
@@ -119,14 +118,13 @@ pub(in crate::blend_bridge) fn split(mesh: &mut Mesh) {
                 normals.push(normal);
             }
         };
-        if (5..=128).contains(&n) && n * n * n <= budget {
-            budget -= n * n * n;
-            if let Some(triangles) = ears(mesh, face) {
-                for tri in triangles {
-                    emit(&tri);
-                }
-                continue;
+        if n >= 5
+            && let Some(triangles) = ears(mesh, face)
+        {
+            for tri in triangles {
+                emit(&tri);
             }
+            continue;
         }
         emit(&(0..n).collect::<Vec<_>>());
     }
@@ -156,19 +154,18 @@ pub(super) fn flat_caps(mesh: &Mesh, output: &mut super::RenderMesh) {
         return;
     }
     let mut offset = 0;
-    let mut budget = 4_000_000usize;
     for (f, pair) in mesh.face_offsets.windows(2).enumerate() {
         let face = &mesh.corner_verts[pair[0] as usize..pair[1] as usize];
         let n = face.len();
-        if (5..=128).contains(&n) && n * n * n <= budget && mesh.sharp_face.get(f) == Some(&true) {
-            budget -= n * n * n;
-            if let Some(triangles) = ears(mesh, face) {
-                for (out, tri) in output.indices[offset..offset + n - 2]
-                    .iter_mut()
-                    .zip(triangles)
-                {
-                    *out = tri.map(|i| face[i] as u32);
-                }
+        if n >= 5
+            && mesh.sharp_face.get(f) == Some(&true)
+            && let Some(triangles) = ears(mesh, face)
+        {
+            for (out, tri) in output.indices[offset..offset + n - 2]
+                .iter_mut()
+                .zip(triangles)
+            {
+                *out = tri.map(|i| face[i] as u32);
             }
         }
         offset += n - 2;

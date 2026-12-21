@@ -147,10 +147,7 @@ pub(super) fn corrective(
     let weighted = raw.int("smooth_type") == 1;
     let iterations = usize::try_from(raw.int("repeat"))?;
     let factor = raw.float("lambda");
-    ensure!(
-        iterations <= 1000 && factor.is_finite(),
-        "invalid corrective smooth settings"
-    );
+    ensure!(factor.is_finite(), "invalid corrective smooth settings");
     edges(mesh)?;
     let n = mesh.positions.len();
     super::charge(

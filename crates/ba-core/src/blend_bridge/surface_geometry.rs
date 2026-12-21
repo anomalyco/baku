@@ -464,8 +464,6 @@ pub(super) fn evaluate(
         || mesh.custom_normals.is_some()
         || !mesh.uvs.is_empty()
         || !mesh.colors.is_empty()
-        || mesh.corner_verts.len() > super::MAX_CORNERS
-        || mesh.positions.len() > super::MAX_CORNERS
     {
         return None;
     }
@@ -505,9 +503,6 @@ pub(super) fn evaluate(
             let points = face_points(index, field.seed, area * field.density)?;
             index = index.wrapping_add(1);
             let cost = points.len().checked_mul(60)?;
-            if mesh.corner_verts.len() + instances.len() * 60 + cost > super::MAX_CORNERS {
-                return None;
-            }
             super::charge(remaining, cost).ok()?;
             for sample in points {
                 let weights = sample.weights.to_array();

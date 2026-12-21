@@ -150,9 +150,7 @@ fn build_limit_tangents(positions: &[Vec4], mesh: &Cage) -> Option<LimitTangents
         let start = offsets[v] as usize;
         let end = offsets[v + 1] as usize;
         let n = end - start;
-        // The stencil below is quadratic in the valence. A larger fan
-        // keeps the finite-difference frame.
-        if !(3..=64).contains(&n) {
+        if n < 3 {
             continue;
         }
         let mut local: Vec<(u32, u32, u32)> =

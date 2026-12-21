@@ -29,7 +29,6 @@ const PSYS_HAIR_DYNAMICS: i64 = 1 << 2;
 const PSYS_DISABLED: i64 = 1 << 13;
 const COLLECTION_HIDE_RENDER: i64 = 1 << 3;
 const OB_DUPLI_FLAG_RENDER: u8 = 1 << 1;
-const MAX_INSTANCES: usize = 1_000_000;
 
 // Renamed from `dup_ob` and `dup_group` in 2.80.
 fn instance_object(part: Value<'_>) -> u64 {
@@ -60,7 +59,6 @@ fn prototype_ids(file: &Blend<'_>, part: Value<'_>) -> Result<Vec<u64>> {
                 instance_collection(part).map_or(0, |v| v.old()),
                 &mut ids,
                 &mut HashSet::new(),
-                0,
             )?;
         }
         _ => {}
@@ -69,7 +67,6 @@ fn prototype_ids(file: &Blend<'_>, part: Value<'_>) -> Result<Vec<u64>> {
 }
 
 pub(in crate::blend_bridge) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
-    let mut remaining = 16_384usize;
     for object in objects {
         let mut active = object
             .modifiers
@@ -105,10 +102,6 @@ pub(in crate::blend_bridge) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
             });
         }
         for id in ids {
-            if remaining == 0 {
-                return;
-            }
-            remaining -= 1;
             let Some(source) = render_visible_object(file, id) else {
                 continue;
             };
@@ -119,10 +112,6 @@ pub(in crate::blend_bridge) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
                 .chain(source.material_slots.is_empty().then_some(0))
             {
                 if materials.insert(material) {
-                    if remaining == 0 {
-                        return;
-                    }
-                    remaining -= 1;
                     object.material_slots.push(ba_blend::scene::MaterialSlot {
                         index: object.material_slots.len(),
                         material,
@@ -184,11 +173,6 @@ pub(super) fn lower(
 
 fn append(mesh: &mut RenderMesh, extra: &RenderMesh, matrix: Mat4) -> Result<()> {
     let start = u32::try_from(mesh.positions.len())?;
-    ensure!(
-        mesh.positions.len() + extra.positions.len() <= super::MAX_CORNERS
-            && mesh.indices.len() + extra.indices.len() <= super::MAX_CORNERS / 3,
-        "particle mesh limit"
-    );
     let det = matrix.determinant();
     let normal = matrix.inverse().transpose();
     ensure!(
@@ -296,7 +280,7 @@ fn hair_points(pa: Value<'_>, mesh: &Mesh) -> Option<Vec<[f32; 3]>> {
         origin += Vec3::from(co(i)?) * w;
     }
     let count = usize::try_from(pa.int("totkey")).ok()?;
-    if !(2..=4096).contains(&count) {
+    if count < 2 {
         return None;
     }
     let mut path = Vec::with_capacity(count);
@@ -324,39 +308,38 @@ fn collection_members(
     collection: u64,
     out: &mut Vec<u64>,
     seen: &mut HashSet<u64>,
-    depth: usize,
 ) -> Result<()> {
-    if depth >= 8 || collection == 0 || !seen.insert(collection) {
-        return Ok(());
-    }
-    let Some(coll) = file
-        .get(collection)
-        .filter(|v| matches!(v.ty(), "Collection" | "Group"))
-    else {
-        return Ok(());
-    };
-    if coll.int("flag") & COLLECTION_HIDE_RENDER != 0 {
-        return Ok(());
-    }
-    for link in coll.list("gobject") {
-        ensure!(seen.len() < 16384, "particle collection limit");
-        if !matches!(link.ty(), "CollectionObject" | "GroupObject") {
+    let mut pending = vec![collection];
+    while let Some(collection) = pending.pop() {
+        if collection == 0 || !seen.insert(collection) {
             continue;
         }
-        let object = link.ptr("ob");
-        if object != 0 && !seen.contains(&object) {
-            seen.insert(object);
-            out.push(object);
+        let Some(coll) = file
+            .get(collection)
+            .filter(|v| matches!(v.ty(), "Collection" | "Group"))
+        else {
+            continue;
+        };
+        if coll.int("flag") & COLLECTION_HIDE_RENDER != 0 {
+            continue;
         }
-    }
-    let children: Vec<u64> = coll
-        .list("children")
-        .filter(|link| link.ty() == "CollectionChild")
-        .map(|link| link.ptr("collection"))
-        .filter(|&old| old != 0)
-        .collect();
-    for child in children {
-        collection_members(file, child, out, seen, depth + 1)?;
+        for link in coll.list("gobject") {
+            if !matches!(link.ty(), "CollectionObject" | "GroupObject") {
+                continue;
+            }
+            let object = link.ptr("ob");
+            if object != 0 && !seen.contains(&object) {
+                seen.insert(object);
+                out.push(object);
+            }
+        }
+        let children: Vec<u64> = coll
+            .list("children")
+            .filter(|link| link.ty() == "CollectionChild")
+            .map(|link| link.ptr("collection"))
+            .filter(|&old| old != 0)
+            .collect();
+        pending.extend(children.into_iter().rev());
     }
     Ok(())
 }
@@ -669,8 +652,7 @@ fn particle_instances(
     let kind = part.int("type");
     let count = usize::try_from(system.int("totpart"))?;
     ensure!(
-        count <= MAX_INSTANCES
-            && system.int("flag") & (PSYS_DISABLED | PSYS_HAIR_DYNAMICS) == 0
+        system.int("flag") & (PSYS_DISABLED | PSYS_HAIR_DYNAMICS) == 0
             && system.int("totchild") == 0
             && part.int("childtype") == 0,
         "unsupported particle system"

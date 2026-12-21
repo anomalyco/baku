@@ -10,7 +10,6 @@ use ba_blend::Value;
 use ba_blend::mesh::{CustomNormals, Mesh, MeshDomain};
 use std::collections::HashMap;
 
-const MAX_ELEMENTS: usize = 2_000_000;
 const VECTOR_EPS: f32 = 1e-6;
 const MODE_FACE: i64 = 0;
 const MODE_ANGLE: i64 = 1;
@@ -49,11 +48,7 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
         let verts = mesh.positions.len();
         let edges = mesh.edges.len();
         let faces = mesh.face_count();
-        if verts > MAX_ELEMENTS
-            || edges > MAX_ELEMENTS
-            || corners > MAX_ELEMENTS
-            || faces > MAX_ELEMENTS
-            || corners > i32::MAX as usize
+        if corners > i32::MAX as usize
             || mesh.face_offsets.is_empty()
             || mesh.face_offsets[0] != 0
             || mesh.face_offsets.last().copied()? != i32::try_from(corners).ok()?

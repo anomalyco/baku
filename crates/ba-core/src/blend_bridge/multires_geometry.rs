@@ -84,7 +84,6 @@ impl Multires {
         level: u32,
         remaining: &mut usize,
     ) -> anyhow::Result<Mesh> {
-        anyhow::ensure!(level <= 6, "multires level limit");
         if level == 0 {
             super::charge(
                 remaining,

@@ -119,7 +119,6 @@ pub(super) fn apply(
         || !width.is_finite()
         || width <= 0.
         || n == 0
-        || n > super::MAX_CORNERS / 48
         || cage.topology.indices.len() != 3 * n
         || src.positions.len() * (1 + usize::from(shell)) != n
         || !cage.topology.faces().any(|f| f.len() > 4)

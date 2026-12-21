@@ -219,8 +219,8 @@ pub(in crate::blend_bridge::eval) struct BevelProfile {
 impl BevelProfile {
     pub(in crate::blend_bridge::eval) fn new(profile: f32, segments: usize) -> Result<Self> {
         ensure!(
-            (1..=64).contains(&segments),
-            "bevel segments must be between 1 and 64"
+            (1..=1000).contains(&segments),
+            "bevel segments must be between 1 and 1000"
         );
         let r = profile_exponent(profile)?;
         let (x, y) = even_superellipse_chords(segments, r);

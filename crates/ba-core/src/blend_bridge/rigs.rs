@@ -110,7 +110,7 @@ pub(super) fn evaluate_pose(
     let engine = Engine::cpu();
     // Rig::read materializes a separate basis and key deltas per skinned
     // object, even for linked users of one cage. Account before binding.
-    let mut remaining = 8_000_000usize;
+    let mut remaining = usize::MAX;
     for (id, users) in groups {
         let Some(&arm) = by_old.get(&id) else {
             continue;

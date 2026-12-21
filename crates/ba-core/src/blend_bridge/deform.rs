@@ -12,7 +12,6 @@ use ba_blend::{
     mesh::{ColorAttribute, CustomNormals, Float2Attribute, Mesh, MeshDomain},
 };
 
-const MAX_ELEMENTS: usize = 2_000_000;
 const PI: f32 = std::f32::consts::PI;
 const EDGE_SPLIT_FROM_ANGLE: i64 = 1 << 1;
 const EDGE_SPLIT_FROM_FLAG: i64 = 1 << 2;
@@ -118,12 +117,7 @@ pub(super) fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
     if !settings.from_angle && !settings.from_flag {
         return Some(mesh.clone());
     }
-    if !settings.split_angle.is_finite()
-        || mesh.positions.len() > MAX_ELEMENTS
-        || mesh.edges.len() > MAX_ELEMENTS
-        || mesh.corner_verts.len() > MAX_ELEMENTS
-        || mesh.face_offsets.len() > MAX_ELEMENTS
-    {
+    if !settings.split_angle.is_finite() {
         return None;
     }
     let vertex_count = mesh.positions.len();
@@ -342,9 +336,6 @@ pub(super) fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
                     let moved = ring.pop_back()?;
                     ring.rotate_left(1);
                     let id = created.len();
-                    if edge_count + id >= MAX_ELEMENTS {
-                        return None;
-                    }
                     holder[moved] = edge_count + id;
                     let slot = free.pop().unwrap_or_else(|| {
                         slots.push(None);
@@ -403,7 +394,7 @@ pub(super) fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
             let mut copy = vec![-1; corners_here.len()];
             for &(_, root, wire) in groups.iter().take(groups.len().saturating_sub(1)) {
                 let id = vertices_orig.len();
-                if id >= MAX_ELEMENTS || id >= i32::MAX as usize {
+                if id >= i32::MAX as usize {
                     return None;
                 }
                 vertices_orig.push(vertex);
@@ -676,12 +667,6 @@ fn remap_custom_normals(
 }
 
 fn deform(mesh: &Mesh, settings: &SimpleDeform) -> Option<Mesh> {
-    if mesh.positions.len() > MAX_ELEMENTS
-        || mesh.corner_verts.len() > MAX_ELEMENTS
-        || mesh.face_offsets.len() > MAX_ELEMENTS
-    {
-        return None;
-    }
     if mesh.positions.is_empty() {
         return Some(mesh.clone());
     }

@@ -882,17 +882,15 @@ pub(in crate::blend_bridge::eval) fn apply(
     *remaining = bevel.remaining;
     done.ok()?;
     let out = bevel.bm.to_mesh(mesh, &layers);
-    (out.corner_verts.len().max(out.positions.len()) <= super::super::MAX_CORNERS
-        && out
-            .positions
-            .iter()
-            .flatten()
-            .chain(out.uvs.iter().flatten())
-            .chain(
-                out.uv_maps
-                    .iter()
-                    .flat_map(|layer| layer.values.iter().flatten()),
-            )
-            .all(|x| x.is_finite()))
+    (out.positions
+        .iter()
+        .flatten()
+        .chain(out.uvs.iter().flatten())
+        .chain(
+            out.uv_maps
+                .iter()
+                .flat_map(|layer| layer.values.iter().flatten()),
+        )
+        .all(|x| x.is_finite()))
     .then_some(out)
 }
