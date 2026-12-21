@@ -58,8 +58,8 @@ pub trait Host {
     }
 }
 
-/// A host without a session: paths resolve against `root` (or the working directory) and a
-/// write outside `root` is refused.
+/// A host without a session: paths resolve against `root` (or the working directory), and
+/// with a root nothing outside it is read or written.
 #[derive(Clone, Debug, Default)]
 pub struct DirectHost {
     pub root: Option<PathBuf>,
@@ -107,7 +107,8 @@ impl Host for DirectHost {
                 .map_err(|error| invalid(format!("Invalid root '{}': {error}", root.display())))?,
         );
         let full = lexical(&root.join(path));
-        if write && !full.starts_with(&root) {
+        let _ = write;
+        if !full.starts_with(&root) {
             return Err(invalid(format!(
                 "'{}' is outside the root '{}'",
                 path.display(),

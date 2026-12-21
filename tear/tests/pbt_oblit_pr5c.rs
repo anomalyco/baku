@@ -28,10 +28,12 @@ mod native {
     use ba_commands::native_physics_bake_ops::{
         Kind, NativeEngine,
         bake::test_support,
+        fluid::synthetic,
         gpu_hook::{self, DEFAULT_BUDGET},
         testing::{self, Session},
     };
     use ba_eval_gpu::Modifier;
+    use ba_fluid_gpu::sequence::Layer;
     use serde_json::{Value, json};
 
     const TRIALS: usize = 1024;
@@ -115,13 +117,24 @@ mod native {
         }
         let mut session = Session::new(testing::factory());
         let cube = session.engine.find(Kind::Object, "Cube").map_err(text)?;
-        let place = [between(r, -4., 4.), between(r, -4., 4.), between(r, -4., 4.)];
-        session.engine.set_vec(cube, "location", &place).map_err(text)?;
+        let place = [
+            between(r, -4., 4.),
+            between(r, -4., 4.),
+            between(r, -4., 4.),
+        ];
+        session
+            .engine
+            .set_vec(cube, "location", &place)
+            .map_err(text)?;
         let rest = positions(&session.engine, "Cube")?;
-        let mut axis = [between(r, -1., 1.), between(r, -1., 1.), between(r, -1., 1.)];
-        if i % 3 == 0 {
+        let mut axis = [
+            between(r, -1., 1.),
+            between(r, -1., 1.),
+            between(r, -1., 1.),
+        ];
+        if i.is_multiple_of(3) {
             axis = [0.; 3];
-            axis[i / 3 % 3] = if i % 2 == 0 { 1. } else { -1. };
+            axis[i / 3 % 3] = if i.is_multiple_of(2) { 1. } else { -1. };
         }
         let length = axis.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-3);
         let axis = axis.map(|v| v / length);
@@ -179,7 +192,10 @@ mod native {
             "a one-off evaluation was published".into()
         })?;
         check(
-            session.hooks.uninstall(&mut session.engine, "Cube").map_err(text)?,
+            session
+                .hooks
+                .uninstall(&mut session.engine, "Cube")
+                .map_err(text)?,
             || "the stack was not installed".into(),
         )?;
         check(positions(&session.engine, "Cube")? == rest, || {
@@ -190,7 +206,7 @@ mod native {
     /// `bake.clear` frees exactly the caches the request selects: baked state, frame files
     /// and nothing else, and a second call finds nothing left to free.
     fn clear_caches(i: usize, r: &mut u32) -> Outcome {
-        let (fixture, owner, kind, other_kind, pt_type) = if i % 2 == 0 {
+        let (fixture, owner, kind, other_kind, pt_type) = if i.is_multiple_of(2) {
             ("cloth", "Sheet", "CLOTH", "SOFT_BODY", 2)
         } else {
             ("soft", "Blob", "SOFT_BODY", "CLOTH", 0)
@@ -202,15 +218,13 @@ mod native {
         test_support::mark_baked(&mut session.engine, &session.hooks, owner, start, end)
             .map_err(text)?;
         let names = test_support::cache_file_names(&session.engine, owner).map_err(text)?;
-        check(!names.is_empty(), || "a disk cache has no frame files".into())?;
+        check(!names.is_empty(), || {
+            "a disk cache has no frame files".into()
+        })?;
         let folder = names[0].parent().unwrap().to_owned();
         std::fs::create_dir_all(&folder).map_err(text)?;
         // Some frames exist on disk, some were never written.
-        let written: Vec<_> = names
-            .iter()
-            .filter(|_| unit(r) < 0.7)
-            .cloned()
-            .collect();
+        let written: Vec<_> = names.iter().filter(|_| unit(r) < 0.7).cloned().collect();
         for file in &written {
             std::fs::write(file, b"BPHYSICS").map_err(text)?;
         }
@@ -252,13 +266,17 @@ mod native {
             format!("unexpected row {row}")
         })?;
         let states = test_support::baked_caches(&session.engine, owner).map_err(text)?;
-        check(states == [(pt_type, false)], || format!("still baked: {states:?}"))?;
+        check(states == [(pt_type, false)], || {
+            format!("still baked: {states:?}")
+        })?;
         check(written.iter().all(|file| !file.exists()), || {
             "a frame file survived".into()
         })?;
         check(foreign.is_file(), || "an unrelated file was deleted".into())?;
         let cleared = session.engine.exact_save().to_vec();
-        check(cleared.len() == baked.len(), || "the document changed size".into())?;
+        check(cleared.len() == baked.len(), || {
+            "the document changed size".into()
+        })?;
         let reopened = NativeEngine::from_bytes(&cleared).map_err(text)?;
         check(
             positions(&reopened, owner)?.len() == positions(&session.engine, owner)?.len(),
@@ -282,7 +300,17 @@ mod native {
         uvs: bool,
     ) -> Outcome {
         let corners = [
-            -half, -half, z - tilt, half, -half, z + tilt, half, half, z + tilt, -half, half,
+            -half,
+            -half,
+            z - tilt,
+            half,
+            -half,
+            z + tilt,
+            half,
+            half,
+            z + tilt,
+            -half,
+            half,
             z - tilt,
         ];
         engine
@@ -310,7 +338,11 @@ mod native {
         let half = between(r, 0.5, 3.);
         quad(&mut engine, "Low", half, 0., 0., true)?;
         let low = engine.find(Kind::Object, "Low").map_err(text)?;
-        let place = [between(r, -5., 5.), between(r, -5., 5.), between(r, -5., 5.)];
+        let place = [
+            between(r, -5., 5.),
+            between(r, -5., 5.),
+            between(r, -5., 5.),
+        ];
         engine.set_vec(low, "location", &place).map_err(text)?;
         let size = between(r, 0.5, 2.);
         let low = engine.find(Kind::Object, "Low").map_err(text)?;
@@ -326,7 +358,14 @@ mod native {
         }
         let mut session = Session::rooted(engine, root.path());
         let resolution = 8 + (unit(r) * 17.) as u64;
-        let all = ["normal", "object_normal", "ao", "bent_normal", "curvature", "material_id"];
+        let all = [
+            "normal",
+            "object_normal",
+            "ao",
+            "bent_normal",
+            "curvature",
+            "material_id",
+        ];
         let first = (unit(r) * all.len() as f32) as usize % all.len();
         let count = 1 + (unit(r) * 3.) as usize;
         let maps: Vec<&str> = (0..count).map(|k| all[(first + k) % all.len()]).collect();
@@ -353,7 +392,9 @@ mod native {
             .as_array()
             .map(|rows| rows.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        check(paths.len() == maps.len(), || format!("paths {paths:?} for {maps:?}"))?;
+        check(paths.len() == maps.len(), || {
+            format!("paths {paths:?} for {maps:?}")
+        })?;
         let covered = result["metrics"]["covered"].as_u64().unwrap_or(u64::MAX);
         check(covered == resolution * resolution, || {
             format!("{covered} texels covered of a full {resolution}² chart")
@@ -380,7 +421,11 @@ mod native {
             };
             for pixel in image.pixels() {
                 check(
-                    pixel.0.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= tolerance),
+                    pixel
+                        .0
+                        .iter()
+                        .zip(expected)
+                        .all(|(&a, b)| a.abs_diff(b) <= tolerance),
                     || format!("{map} holds {:?}, expected {expected:?}", pixel.0),
                 )?;
             }
@@ -390,7 +435,9 @@ mod native {
         let again = session.run("bake.maps", params.clone()).map_err(text)?;
         for (path, first) in again["paths"].as_array().into_iter().flatten().zip(&bytes) {
             let second = std::fs::read(path.as_str().unwrap_or_default()).map_err(text)?;
-            check(&second == first, || format!("{path} differs on a second bake"))?;
+            check(&second == first, || {
+                format!("{path} differs on a second bake")
+            })?;
         }
         // No UV map on the low mesh: the bake is refused before anything is written.
         quad(&mut session.engine, "Bare", 1., 0., 0., false)?;
@@ -399,7 +446,9 @@ mod native {
         params["directory"] = json!("third");
         params.as_object_mut().map(|map| map.remove("high"));
         let refused = session.run("bake.maps", params);
-        check(refused.is_err(), || "a low mesh without UVs was baked".into())?;
+        check(refused.is_err(), || {
+            "a low mesh without UVs was baked".into()
+        })?;
         check(
             !root.path().join("third").exists() && session.engine.exact_save() == before,
             || "a refused bake left something behind".into(),
@@ -423,9 +472,25 @@ mod native {
         }
         let mut session = Session::new(testing::fixture("rigid"));
         let box_a = session.engine.find(Kind::Object, "BoxA").map_err(text)?;
-        let place = [between(r, -0.4, 0.4), between(r, -0.4, 0.4), between(r, 1.6, 2.6)];
-        session.engine.set_vec(box_a, "location", &place).map_err(text)?;
-        let filter: &[&str] = pick(r, &[&[][..], &["BoxA"], &["Ball"], &["BoxA", "Ball"], &["BoxB", "Floor"]]);
+        let place = [
+            between(r, -0.4, 0.4),
+            between(r, -0.4, 0.4),
+            between(r, 1.6, 2.6),
+        ];
+        session
+            .engine
+            .set_vec(box_a, "location", &place)
+            .map_err(text)?;
+        let filter: &[&str] = pick(
+            r,
+            &[
+                &[][..],
+                &["BoxA"],
+                &["Ball"],
+                &["BoxA", "Ball"],
+                &["BoxB", "Floor"],
+            ],
+        );
         let expected: Vec<&str> = ["BoxA", "BoxB", "Ball"]
             .into_iter()
             .filter(|name| filter.is_empty() || filter.contains(name))
@@ -453,9 +518,15 @@ mod native {
         testing::assert_contract("rigid.solve", &params, &result);
         let keyed: Vec<&str> = result["keyed"]
             .as_array()
-            .map(|rows| rows.iter().filter_map(|row| row["object"].as_str()).collect())
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row["object"].as_str())
+                    .collect()
+            })
             .unwrap_or_default();
-        check(keyed == expected, || format!("keyed {keyed:?}, expected {expected:?}"))?;
+        check(keyed == expected, || {
+            format!("keyed {keyed:?}, expected {expected:?}")
+        })?;
         check(
             result["keyed_frames"] == samples
                 && result["total_frames"] == samples
@@ -470,21 +541,24 @@ mod native {
         check(result["keys_inserted"] == channels * samples as u64, || {
             format!("keys_inserted does not match the channels: {result}")
         })?;
-        check(session.engine.exact_save() != before, || "nothing was written".into())?;
+        check(session.engine.exact_save() != before, || {
+            "nothing was written".into()
+        })?;
 
         // Unselected bodies stay in the world; keyed ones have left it.
         let world: Vec<String> = result["baked"][0]["objects"]
             .as_array()
-            .map(|rows| rows.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default();
         check(world.len() == 5, || format!("world owners {world:?}"))?;
         let again = session
             .run("rigid.solve", json!({"frame_start": 1, "frame_end": 2}))
-            .map(|second| {
-                second["baked"][0]["objects"]
-                    .as_array()
-                    .map_or(0, Vec::len)
-            });
+            .map(|second| second["baked"][0]["objects"].as_array().map_or(0, Vec::len));
         match again {
             Ok(left) => check(left == 5 - expected.len(), || {
                 format!("{left} bodies left after keying {expected:?}")
@@ -508,7 +582,9 @@ mod native {
             for sample in 1..samples {
                 let frame = frame_start + sample * step;
                 let at = location(&mut session.engine, name, frame)?;
-                check(at.iter().all(|v| v.is_finite()), || format!("{name} is not finite"))?;
+                check(at.iter().all(|v| v.is_finite()), || {
+                    format!("{name} is not finite")
+                })?;
                 check(at[2] <= previous + 1e-6, || {
                     format!("{name} rises from {previous} to {} at frame {frame}", at[2])
                 })?;
@@ -516,20 +592,24 @@ mod native {
                 let time = (frame - frame_start) as f64 / fps;
                 let free_fall = 0.5 * 9.81 * time * time;
                 let dropped = first[2] - at[2];
-                check(dropped > 0.75 * free_fall && dropped < 1.6 * free_fall, || {
-                    format!("{name} dropped {dropped} in {time}s, free fall is {free_fall}")
-                })?;
+                check(
+                    dropped > 0.75 * free_fall && dropped < 1.6 * free_fall,
+                    || format!("{name} dropped {dropped} in {time}s, free fall is {free_fall}"),
+                )?;
                 check(location(&mut reopened, name, frame)? == at, || {
                     format!("{name} plays back differently after a reload")
                 })?;
             }
         }
-        if i % 16 == 0 {
+        if i.is_multiple_of(16) {
             let mut twin = Session::new(testing::fixture("rigid"));
             let box_a = twin.engine.find(Kind::Object, "BoxA").map_err(text)?;
-            twin.engine.set_vec(box_a, "location", &place).map_err(text)?;
+            twin.engine
+                .set_vec(box_a, "location", &place)
+                .map_err(text)?;
             twin.run("rigid.solve", params).map_err(text)?;
-            twin.run("rigid.solve", json!({"frame_start": 1, "frame_end": 2})).ok();
+            twin.run("rigid.solve", json!({"frame_start": 1, "frame_end": 2}))
+                .ok();
             check(twin.engine.exact_save() == reopened_bytes, || {
                 "the same request solved to a different document".into()
             })?;
@@ -564,9 +644,21 @@ mod native {
             return Ok(());
         }
         let (fixture, owner, command, kind, preset) = if cloth {
-            ("cloth", "Sheet", "cloth.solve", "CLOTH", pick(r, &CLOTH_PRESETS))
+            (
+                "cloth",
+                "Sheet",
+                "cloth.solve",
+                "CLOTH",
+                pick(r, &CLOTH_PRESETS),
+            )
         } else {
-            ("soft", "Blob", "softbody.solve", "SOFT_BODY", pick(r, &SOFT_PRESETS))
+            (
+                "soft",
+                "Blob",
+                "softbody.solve",
+                "SOFT_BODY",
+                pick(r, &SOFT_PRESETS),
+            )
         };
         let dir = tempfile::tempdir().map_err(text)?;
         let mut session = Session::rooted(testing::saved_fixture(fixture, dir.path()), dir.path());
@@ -574,7 +666,7 @@ mod native {
         let frame_start = 1 + (unit(r) * 3.) as i64;
         let frames = 2 + (unit(r) * 3.) as i64;
         let frame_end = frame_start + frames - 1;
-        let params = if i % 2 == 0 {
+        let params = if i.is_multiple_of(2) {
             json!({"objects": [owner], "frame_start": frame_start, "frames": frames, "preset": preset})
         } else {
             json!({"frame_start": frame_start, "frame_end": frame_end, "preset": preset})
@@ -592,7 +684,8 @@ mod native {
             || format!("unexpected result {result}"),
         )?;
         check(
-            test_support::baked_caches(&session.engine, owner).map_err(text)? == [(if cloth { 2 } else { 0 }, true)],
+            test_support::baked_caches(&session.engine, owner).map_err(text)?
+                == [(if cloth { 2 } else { 0 }, true)],
             || "the cache is not marked baked".into(),
         )?;
         let files: Vec<_> = test_support::cache_file_names(&session.engine, owner)
@@ -622,9 +715,10 @@ mod native {
             played.push(at);
         }
         for (first, authored) in played[0].iter().zip(&rest) {
-            check((0..3).all(|k| (first[k] - authored[k]).abs() < 1e-4), || {
-                format!("the first frame {first:?} is not the authored {authored:?}")
-            })?;
+            check(
+                (0..3).all(|k| (first[k] - authored[k]).abs() < 1e-4),
+                || format!("the first frame {first:?} is not the authored {authored:?}"),
+            )?;
         }
         let last = &played[played.len() - 1];
         check(last != &rest, || "the last frame did not move".into())?;
@@ -646,28 +740,155 @@ mod native {
                     "the blob sank through the floor".into()
                 })?;
             }
-            let mean = |frame: &[[f32; 3]]| frame.iter().map(|at| at[2]).sum::<f32>() / frame.len() as f32;
+            let mean =
+                |frame: &[[f32; 3]]| frame.iter().map(|at| at[2]).sum::<f32>() / frame.len() as f32;
             check(mean(last) < mean(&rest), || "the blob did not fall".into())?;
         }
 
-        let cleared = session.run("bake.clear", json!({"objects": [owner]})).map_err(text)?;
+        let cleared = session
+            .run("bake.clear", json!({"objects": [owner]}))
+            .map_err(text)?;
         check(
             cleared["cleared_count"] == 1 && cleared["error_count"] == 0,
             || format!("clear failed: {cleared}"),
         )?;
-        check(files.iter().all(|file| !file.exists()), || "a frame file survived".into())?;
+        check(files.iter().all(|file| !file.exists()), || {
+            "a frame file survived".into()
+        })?;
         session.engine.frame_set(frame_end as i32).map_err(text)?;
         check(positions(&session.engine, owner)? == rest, || {
             "a cleared cache still plays back".into()
         })
     }
 
+    /// Run a check that reports by panicking, as an outcome that names the trial.
+    fn holds(what: &str, check: impl FnOnce()) -> Outcome {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
+            .map_err(|_| format!("{what} (details above)"))
+    }
+
+    /// A fluid sequence on disk comes back through the engine bit for bit: any frame of any
+    /// layer seeks into one mesh, an import keys one object per sample, and a frame outside
+    /// the take is refused without touching the document.
+    fn fluid_cache_round_trip(i: usize, r: &mut u32) -> Outcome {
+        let root = tempfile::tempdir().map_err(text)?;
+        std::fs::create_dir_all(root.path().join("take")).map_err(text)?;
+        let take = synthetic::write(&root.path().join("take"), u64::from(*r) << 16 | i as u64);
+        let mut session = Session::rooted(testing::factory(), root.path());
+        let span = take.frame_end - take.frame_start + 1;
+        for layer in [Layer::Liquid, Layer::Spray] {
+            let frame = take.frame_start + ((unit(r) * span as f32) as u32).min(span - 1);
+            let expected = take
+                .sample(layer, frame)
+                .ok_or("the take has no such sample")?;
+            let object = format!("Seek.{}", layer.name());
+            let params = json!({"sequence_dir": "take", "layer": layer.name(), "frame": frame, "object": object});
+            let result = session
+                .run("fluid.load_sequence_frame", params)
+                .map_err(text)?;
+            check(
+                result["vertices"] == expected.positions.len()
+                    && result["triangles"] == expected.triangles.len()
+                    && result["frame"] == frame,
+                || format!("unexpected seek result {result}"),
+            )?;
+            if !expected.positions.is_empty() {
+                holds("a sought frame differs from the cache", || {
+                    synthetic::assert_geometry(&session.engine, &object, expected)
+                })?;
+            }
+        }
+        let before = session.engine.exact_save().to_vec();
+        let outside = json!({"sequence_dir": "take", "frame": take.frame_end + 1 + i as u32 % 7, "object": "Seek.liquid"});
+        check(
+            session.run("fluid.load_sequence_frame", outside).is_err()
+                && session.engine.exact_save() == before,
+            || "a frame outside the take was loaded or changed the document".into(),
+        )?;
+        if i.is_multiple_of(16) {
+            let params = json!({"sequence_dir": "take", "output_object": "Take"});
+            session.run("fluid.import_sequence", params).map_err(text)?;
+            holds("an imported take differs from the cache", || {
+                synthetic::assert_keyed(&session.engine, "Take", &take);
+            })?;
+            let reopened = NativeEngine::from_bytes(session.engine.exact_save()).map_err(text)?;
+            holds("a reopened import differs from the cache", || {
+                synthetic::assert_keyed(&reopened, "Take", &take);
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A liquid solve writes a sequence whose last frame is the mesh it uploads, and the
+    /// cache it wrote imports back as the same take.
+    fn fluid_solve(r: &mut u32) -> Outcome {
+        if !testing::gpu() {
+            return Ok(());
+        }
+        let root = tempfile::tempdir().map_err(text)?;
+        let mut session = Session::rooted(testing::factory(), root.path());
+        let frames = 2 + (unit(r) * 2.) as u32;
+        let params = json!({
+            "kind": "FLUID", "solver": "GPU", "frame_start": 1, "frame_end": frames,
+            "gpu_fluid": {
+                "preset": "water", "resolution": [40, 40, 40], "fps": 60,
+                "domain_min": [-0.5, -0.5, 0.0], "domain_max": [0.5, 0.5, 1.0],
+                "max_particles": 20000,
+                "emitters": [{
+                    "shape": {"type": "sphere", "center": [between(r, -0.1, 0.1), 0, 0.7], "radius": between(r, 0.08, 0.12)},
+                    "initial_velocity": [0, 0, -3], "start_frame": 1,
+                }],
+                "sequence_dir": "take", "playback": "last", "output_object": "Splash",
+            },
+        });
+        let result = session.run("bake.physics", params.clone()).map_err(text)?;
+        testing::assert_contract("bake.physics", &params, &result);
+        let take = synthetic::read(&root.path().join("take"));
+        check(take.liquid.len() == frames as usize, || {
+            format!("{} liquid samples for {frames} frames", take.liquid.len())
+        })?;
+        let last = take.liquid.last().ok_or("an empty take")?;
+        check(
+            !last.positions.is_empty() && last.positions.iter().flatten().all(|v| v.is_finite()),
+            || "the last frame has no finite surface".into(),
+        )?;
+        // The drop stays inside the domain it was solved in.
+        let (low, high) = bounds(&last.positions);
+        check(
+            low[0] >= -0.5
+                && low[1] >= -0.5
+                && low[2] >= 0.
+                && high[0] <= 0.5
+                && high[1] <= 0.5
+                && high[2] <= 1.,
+            || format!("the surface {low:?}..{high:?} left the domain"),
+        )?;
+        holds("the uploaded mesh is not the last cached frame", || {
+            synthetic::assert_geometry(&session.engine, "Splash", last)
+        })?;
+        session
+            .run(
+                "fluid.import_sequence",
+                json!({"sequence_dir": "take", "output_object": "Copy"}),
+            )
+            .map_err(text)?;
+        holds("the imported solve differs from its cache", || {
+            synthetic::assert_keyed(&session.engine, "Copy", &take);
+        })
+    }
+
     #[test]
     fn p_ob_12_physics_solves_play_back_and_caches_round_trip() {
-        cases(|i, mut r| match i % 3 {
-            0 => rigid_playback(i, &mut r),
-            1 => deformable_playback(i, &mut r, true),
-            _ => deformable_playback(i, &mut r, false),
+        cases(|i, mut r| {
+            fluid_cache_round_trip(i, &mut r)?;
+            if i.is_multiple_of(128) {
+                fluid_solve(&mut r)?;
+            }
+            match i % 3 {
+                0 => rigid_playback(i, &mut r),
+                1 => deformable_playback(i, &mut r, true),
+                _ => deformable_playback(i, &mut r, false),
+            }
         });
     }
 }

@@ -54,7 +54,8 @@ pub(crate) struct RigidPreset {
 
 /// The optional `rigid_preset` parameter; balanced (6 substeps, 4 iterations) by default.
 pub(crate) fn parse_preset(params: &Value) -> Result<RigidPreset> {
-    let accepted = json!({"fix": {"param": "rigid_preset", "accepted": ["preview", "balanced", "quality"]}});
+    let accepted =
+        json!({"fix": {"param": "rigid_preset", "accepted": ["preview", "balanced", "quality"]}});
     let raw = match params.get("rigid_preset") {
         None | Some(Value::Null) => "balanced".to_string(),
         Some(Value::String(raw)) => raw.trim().to_ascii_lowercase(),
@@ -117,7 +118,11 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
     bake::handle_physics(ctx, &Value::Object(map))
 }
 
-fn unsupported(message: impl Into<String>, hint: impl Into<String>, details: Value) -> CommandError {
+fn unsupported(
+    message: impl Into<String>,
+    hint: impl Into<String>,
+    details: Value,
+) -> CommandError {
     let mut value = details;
     if let Some(map) = value.as_object_mut() {
         map.insert("solver".into(), json!("GPU"));
@@ -338,7 +343,11 @@ fn shape_for_body(
         ));
     }
     let scale = Vec3::new(scale[0] as f32, scale[1] as f32, scale[2] as f32);
-    let vertices: Vec<Vec3> = mesh.positions.iter().map(|&p| Vec3::from(p) * scale).collect();
+    let vertices: Vec<Vec3> = mesh
+        .positions
+        .iter()
+        .map(|&p| Vec3::from(p) * scale)
+        .collect();
     if vertices.iter().any(|v| !v.is_finite()) {
         return Err(unsupported(
             format!("{name}: mesh vertex is not finite"),
@@ -346,8 +355,14 @@ fn shape_for_body(
             json!({"object": name}),
         ));
     }
-    let min = vertices.iter().copied().fold(Vec3::splat(f32::INFINITY), Vec3::min);
-    let max = vertices.iter().copied().fold(Vec3::splat(f32::NEG_INFINITY), Vec3::max);
+    let min = vertices
+        .iter()
+        .copied()
+        .fold(Vec3::splat(f32::INFINITY), Vec3::min);
+    let max = vertices
+        .iter()
+        .copied()
+        .fold(Vec3::splat(f32::NEG_INFINITY), Vec3::max);
     let half = (max - min) * 0.5;
     let degenerate = |what: &str, hint: &str| {
         unsupported(
@@ -416,7 +431,8 @@ fn shape_for_body(
 /// Remove the keyed bodies from the rigid-body world: unlink each from the world's collection
 /// and clear its rigid-body pointer, so nothing simulates over the keys.
 fn remove_bodies(ctx: &mut NativeContext<'_>, objects: &[String]) -> Result<()> {
-    let hint = "Rigid bodies could not be removed, so the keys would be overridden by a later simulation.";
+    let hint =
+        "Rigid bodies could not be removed, so the keys would be overridden by a later simulation.";
     let collection = world(ctx.engine)?.and_then(|world| world.collection);
     if let Some(collection) = collection {
         let collection_name = scene::name(ctx.engine, collection)?;
@@ -424,7 +440,10 @@ fn remove_bodies(ctx: &mut NativeContext<'_>, objects: &[String]) -> Result<()> 
             let run = |engine: &mut NativeEngine| -> ba_core::dom::Result<()> {
                 let collection = engine.find(Kind::Collection, &collection_name)?;
                 let object = engine.find(Kind::Object, name)?;
-                if engine.collection_items(collection, "objects")?.contains(&object) {
+                if engine
+                    .collection_items(collection, "objects")?
+                    .contains(&object)
+                {
                     engine.unlink_object(collection, object)?;
                 }
                 Ok(())
@@ -589,16 +608,24 @@ pub(crate) fn run(
     // Animated PASSIVE and kinematic bodies become solver keyframes; still ones stay static.
     if !animated.is_empty() {
         let moving: Vec<String> = animated.iter().map(|&index| names[index].clone()).collect();
-        let timeline: Vec<i64> = (0..simulation_frames as i64).map(|i| frames[0] + i).collect();
+        let timeline: Vec<i64> = (0..simulation_frames as i64)
+            .map(|i| frames[0] + i)
+            .collect();
         let sampled = scene::world_matrices(ctx.engine, &moving, &timeline)?;
         for index in animated {
             let name = &names[index];
             let poses = sampled
                 .iter()
                 .map(|frame| {
-                    frame.get(name).copied().map(|matrix| pose_of(matrix).0).ok_or_else(|| {
-                        scene::internal(format!("No evaluated transform for rigid body '{name}'"))
-                    })
+                    frame
+                        .get(name)
+                        .copied()
+                        .map(|matrix| pose_of(matrix).0)
+                        .ok_or_else(|| {
+                            scene::internal(format!(
+                                "No evaluated transform for rigid body '{name}'"
+                            ))
+                        })
                 })
                 .collect::<Result<Vec<_>>>()?;
             if let Some(&first) = poses.first()
@@ -648,7 +675,10 @@ pub(crate) fn run(
         )));
     }
     if ctx.host.cancelled() {
-        return Err(CommandError::new(ErrorCode::JobCancelled, "The rigid bake was cancelled"));
+        return Err(CommandError::new(
+            ErrorCode::JobCancelled,
+            "The rigid bake was cancelled",
+        ));
     }
 
     // Every solved body's world matrix: a keyed child needs its solved parent, not the rest pose.
@@ -661,7 +691,8 @@ pub(crate) fn run(
             .collect();
         solved.insert(name.clone(), rows);
     }
-    let mutated = |error: CommandError| error.with_details(json!({"mutated": true, "gpu_rigid": true}));
+    let mutated =
+        |error: CommandError| error.with_details(json!({"mutated": true, "gpu_rigid": true}));
     let keys = scene::write_transform_keys(ctx.engine, keyed_objects, &frames, &solved)
         .map_err(mutated)?;
     remove_bodies(ctx, keyed_objects).map_err(mutated)?;
@@ -703,13 +734,18 @@ mod tests {
     fn presets_are_pure_data() {
         let mut session = Session::new(testing::factory());
         let result = session.run("rigid.presets", json!({})).unwrap();
-        assert_eq!(result, json!({"presets": ["preview", "balanced", "quality"]}));
+        assert_eq!(
+            result,
+            json!({"presets": ["preview", "balanced", "quality"]})
+        );
         testing::assert_contract("rigid.presets", &json!({}), &result);
         assert_eq!(parse_preset(&json!({})).unwrap().name, "balanced");
         let quality = parse_preset(&json!({"rigid_preset": " Quality "})).unwrap();
         assert_eq!((quality.substeps, quality.iterations), (10, 8));
         assert_eq!(
-            parse_preset(&json!({"rigid_preset": "ultra"})).unwrap_err().code,
+            parse_preset(&json!({"rigid_preset": "ultra"}))
+                .unwrap_err()
+                .code,
             ErrorCode::ValidationError
         );
     }
@@ -717,9 +753,15 @@ mod tests {
     #[test]
     fn the_world_is_read_from_the_document() {
         let engine = testing::fixture("rigid");
-        assert_eq!(world_objects(&engine), ["Floor", "BoxA", "BoxB", "Ball", "Pusher"]);
+        assert_eq!(
+            world_objects(&engine),
+            ["Floor", "BoxA", "BoxB", "Ball", "Pusher"]
+        );
         assert_eq!(active_bodies(&engine, &[]), ["BoxA", "BoxB", "Ball"]);
-        assert_eq!(active_bodies(&engine, &["Ball".into(), "Floor".into()]), ["Ball"]);
+        assert_eq!(
+            active_bodies(&engine, &["Ball".into(), "Floor".into()]),
+            ["Ball"]
+        );
         assert!(present(&engine));
         assert!(!present(&testing::factory()));
         assert!(world_objects(&testing::factory()).is_empty());
@@ -758,7 +800,11 @@ mod tests {
             .collect();
         assert_eq!(
             keyed,
-            [("BoxA", "XYZ", 6), ("BoxB", "XYZ", 6), ("Ball", "QUATERNION", 7)]
+            [
+                ("BoxA", "XYZ", 6),
+                ("BoxB", "XYZ", 6),
+                ("Ball", "QUATERNION", 7)
+            ]
         );
         assert_eq!(result["keys_inserted"], (6 + 6 + 7) * 12);
 
@@ -774,7 +820,10 @@ mod tests {
         let mut previous = f64::MAX;
         for frame in 1..=12 {
             let z = height(&mut session.engine, "Ball", frame);
-            assert!(z.is_finite() && z <= previous + 1e-6 && z > 0.45, "{frame}: {z}");
+            assert!(
+                z.is_finite() && z <= previous + 1e-6 && z > 0.45,
+                "{frame}: {z}"
+            );
             previous = z;
         }
         // The keys are in the document: a reopened copy plays the same motion.
@@ -812,14 +861,18 @@ mod tests {
             return;
         }
         let mut session = Session::new(testing::fixture("rigid"));
-        let params = json!({"objects": ["BoxA"], "frame_start": 2, "frame_end": 10, "frame_step": 4});
+        let params =
+            json!({"objects": ["BoxA"], "frame_start": 2, "frame_end": 10, "frame_step": 4});
         let result = session.run("rigid.solve", params.clone()).unwrap();
         testing::assert_contract("rigid.solve", &params, &result);
         assert_eq!(result["keyed_frames"], 3);
         assert_eq!(result["total_frames"], 3);
         assert_eq!(result["keyed"].as_array().unwrap().len(), 1);
         assert_eq!(result["keys_inserted"], 18);
-        assert_eq!(world_objects(&session.engine), ["Floor", "BoxB", "Ball", "Pusher"]);
+        assert_eq!(
+            world_objects(&session.engine),
+            ["Floor", "BoxB", "Ball", "Pusher"]
+        );
         assert_eq!(result["requested_objects"], json!(["BoxA"]));
     }
 
@@ -833,8 +886,14 @@ mod tests {
             (json!({"objects": ["Floor"]}), ErrorCode::InvalidState),
             (json!({"rigid_preset": "ultra"}), ErrorCode::ValidationError),
             (json!({"solver": "CPU"}), ErrorCode::ValidationError),
-            (json!({"frame_start": 9, "frame_end": 3}), ErrorCode::ValidationError),
-            (json!({"frame_start": 1, "frame_end": 20000}), ErrorCode::InvalidState),
+            (
+                json!({"frame_start": 9, "frame_end": 3}),
+                ErrorCode::ValidationError,
+            ),
+            (
+                json!({"frame_start": 1, "frame_end": 20000}),
+                ErrorCode::InvalidState,
+            ),
         ] {
             let error = session.run("rigid.solve", params.clone()).unwrap_err();
             assert_eq!(error.code, code, "{params}: {}", error.message);
@@ -847,6 +906,10 @@ mod tests {
         let mut empty = Session::new(testing::factory());
         let error = empty.run("rigid.solve", json!({})).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidState);
-        assert!(error.message.contains("no ACTIVE rigid body"), "{}", error.message);
+        assert!(
+            error.message.contains("no ACTIVE rigid body"),
+            "{}",
+            error.message
+        );
     }
 }

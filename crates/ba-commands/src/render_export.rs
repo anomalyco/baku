@@ -306,7 +306,10 @@ pub fn seal(engine: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'s
 
 /// Like [`seal`], returning a structured [`ExportError`] with the local-only
 /// offending host path when an asset is refused by the sensitive-path denylist.
-pub fn seal_detailed(engine: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, ExportError> {
+pub fn seal_detailed(
+    engine: &BlenderEngine,
+    scratch: &Path,
+) -> Result<memmap2::Mmap, ExportError> {
     let plan = linked::Plan::capture(engine, &[])?;
     let bytes = exact(engine, scratch).map_err(ExportError::reason)?;
     plan.seal(bytes, scratch)

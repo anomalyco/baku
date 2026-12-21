@@ -95,8 +95,6 @@ fn quat_normalize(q: &mut [f64; 4]) {
     }
 }
 
-
-
 #[cfg(test)]
 fn rot_axis(axis: char, angle: f64) -> M3 {
     let (s, c) = angle.sin_cos();
@@ -199,7 +197,6 @@ pub(crate) fn mat3_to_euler(m: M3, order: &str) -> V3 {
 fn mat3_from_cols(x: V3, y: V3, z: V3) -> M3 {
     [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]]
 }
-
 
 pub(crate) fn decompose(m: [[f64; 4]; 4]) -> (V3, [f64; 4], V3) {
     let t = [m[0][3], m[1][3], m[2][3]];

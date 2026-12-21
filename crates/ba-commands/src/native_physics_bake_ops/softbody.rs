@@ -719,7 +719,7 @@ mod tests {
         };
         assert_eq!(
             registry::records(&session.engine)[0].disabled,
-            [disabled.clone()]
+            std::slice::from_ref(&disabled)
         );
         for frame in [1, 4, 6] {
             session.engine.frame_set(frame).unwrap();
@@ -887,7 +887,8 @@ mod tests {
         );
 
         // A soft body needs a surface with every vertex on it, and its settings.
-        let cases: [(&str, &[[f32; 3]], &[[u32; 3]], &str); 3] = [
+        type Case<'a> = (&'a str, &'a [[f32; 3]], &'a [[u32; 3]], &'a str);
+        let cases: [Case<'_>; 3] = [
             (
                 "Flat",
                 &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],

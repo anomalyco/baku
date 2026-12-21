@@ -78,6 +78,18 @@ impl Patches {
         Ok(())
     }
 
+    /// Store one float.
+    #[cfg(test)]
+    pub(crate) fn float(&mut self, field: Value<'_>, value: f32) -> Result<()> {
+        let at = self.slot(field, 4)?;
+        let bytes = match field.header().endian {
+            Endian::Little => value.to_le_bytes(),
+            Endian::Big => value.to_be_bytes(),
+        };
+        self.edits.push((at, bytes.to_vec()));
+        Ok(())
+    }
+
     /// Clear a pointer field.
     pub(crate) fn null_pointer(&mut self, field: Value<'_>) -> Result<()> {
         let width = field.header().pointer_size;

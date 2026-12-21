@@ -287,6 +287,7 @@ pub(crate) fn evaluated_mesh(engine: &NativeEngine, name: &str) -> Result<Evalua
 }
 
 /// Create the mesh object `name`, or replace its geometry, from triangles.
+#[cfg(test)]
 pub(crate) fn upload_triangles(
     engine: &mut NativeEngine,
     name: &str,
@@ -365,25 +366,6 @@ pub(crate) fn move_to_collection(
             error,
         )
     })
-}
-
-/// Key `hide_viewport` and `hide_render` of `object_name` to `hidden` at `frame`.
-pub(crate) fn key_visibility(
-    engine: &mut NativeEngine,
-    object_name: &str,
-    frame: i64,
-    hidden: bool,
-) -> Result<()> {
-    let run = |engine: &mut NativeEngine| -> std::result::Result<(), ShimError> {
-        for path in ["hide_viewport", "hide_render"] {
-            let handle = engine.find(Kind::Object, object_name)?;
-            engine.set_bool(handle, path, hidden)?;
-            let handle = engine.find(Kind::Object, object_name)?;
-            engine.keyframe_insert(handle, path, -1, Some(frame as f64))?;
-        }
-        Ok(())
-    };
-    run(engine).map_err(|error| shim(&format!("keying visibility of '{object_name}'"), error))
 }
 
 /// Write location and rotation keys for `objects` from world matrices sampled at `frames`.
@@ -608,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn collections_and_visibility_keys_round_trip() {
+    fn collections_hold_the_objects_moved_into_them() {
         let mut engine = testing::factory();
         upload_triangles(
             &mut engine,
@@ -635,9 +617,5 @@ mod tests {
                 .iter()
                 .any(|(name, _)| name == "Tri")
         );
-        key_visibility(&mut engine, "Tri", 1, true).unwrap();
-        key_visibility(&mut engine, "Tri", 2, false).unwrap();
-        let tri = object(&engine, "Tri").unwrap();
-        assert_eq!(engine.get_json(tri, "hide_render").unwrap(), json!(false));
     }
 }

@@ -223,7 +223,6 @@ fn bake_solver(params: &Value) -> Result<String> {
     }
 }
 
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RigidSolver {
     Auto,
@@ -612,10 +611,13 @@ fn bake_families(
             }
             Err(reason) => {
                 // One family's failure must not leave its half-written state behind.
-                ctx.engine
-                    .restore(&checkpoint)
-                    .map_err(|error| scene::shim("restoring the scene after a failed bake", error))?;
-                errors.push(format!("{}: {kind} cache did not bake: {reason}", objects.join(", ")));
+                ctx.engine.restore(&checkpoint).map_err(|error| {
+                    scene::shim("restoring the scene after a failed bake", error)
+                })?;
+                errors.push(format!(
+                    "{}: {kind} cache did not bake: {reason}",
+                    objects.join(", ")
+                ));
             }
         }
     }
@@ -732,7 +734,10 @@ pub fn handle_physics(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Val
         if cloth_only || softbody_only {
             bake_deformable(ctx, &request, params, cloth_only)?
         } else if types == ["fluid"] {
-            let gpu_fluid = params.get("gpu_fluid").cloned().unwrap_or_else(|| json!({}));
+            let gpu_fluid = params
+                .get("gpu_fluid")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             fluid::bake(ctx, &request, &gpu_fluid)?
         } else if solver == "GPU" {
             return Err(invalid(
@@ -881,16 +886,21 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         "CLOTH" => 2,
         _ => 1,
     };
-    let (undone, kept): (Vec<_>, Vec<_>) = registry::records(ctx.engine)
-        .into_iter()
-        .partition(|record| {
-            wanted.contains(&kind_of_record(record))
-                && (objects.is_empty() || objects.contains(&record.object))
-        });
+    let (undone, kept): (Vec<_>, Vec<_>) =
+        registry::records(ctx.engine)
+            .into_iter()
+            .partition(|record| {
+                wanted.contains(&kind_of_record(record))
+                    && (objects.is_empty() || objects.contains(&record.object))
+            });
 
     // Files first: a file that cannot be removed fails the command before the document changes.
     let mut errors: Vec<String> = Vec::new();
-    files.extend(undone.iter().flat_map(|record| record.files.iter().map(PathBuf::from)));
+    files.extend(
+        undone
+            .iter()
+            .flat_map(|record| record.files.iter().map(PathBuf::from)),
+    );
     files.sort();
     files.dedup();
     for file in &files {
@@ -1056,8 +1066,14 @@ mod tests {
     #[test]
     fn kinds_and_solvers_resolve_as_the_spec_says() {
         assert_eq!(resolve_types(&json!({})).unwrap(), CACHE_TYPES);
-        assert_eq!(resolve_types(&json!({"kind": "RIGID_BODY"})).unwrap(), ["rigidbody"]);
-        assert_eq!(resolve_types(&json!({"kind": "soft_body"})).unwrap(), ["softbody"]);
+        assert_eq!(
+            resolve_types(&json!({"kind": "RIGID_BODY"})).unwrap(),
+            ["rigidbody"]
+        );
+        assert_eq!(
+            resolve_types(&json!({"kind": "soft_body"})).unwrap(),
+            ["softbody"]
+        );
         assert_eq!(resolve_types(&json!({"kind": "FLUID"})).unwrap(), ["fluid"]);
         assert_eq!(
             resolve_types(&json!({"kind": "CLOTH", "all": true})).unwrap(),
@@ -1069,11 +1085,15 @@ mod tests {
         assert_eq!(pt_types(&["cloth", "rigidbody"]), [2, 6]);
         assert_eq!(bake_solver(&json!({})).unwrap(), "AUTO");
         assert_eq!(
-            bake_solver(&json!({"solver": "MANTAFLOW"})).unwrap_err().code,
+            bake_solver(&json!({"solver": "MANTAFLOW"}))
+                .unwrap_err()
+                .code,
             ErrorCode::InvalidState
         );
         assert_eq!(
-            string_list(&json!({"objects": ["A", " "]}), "objects").unwrap_err().code,
+            string_list(&json!({"objects": ["A", " "]}), "objects")
+                .unwrap_err()
+                .code,
             ErrorCode::ValidationError
         );
         let request = PhysicsRequest {
@@ -1091,18 +1111,66 @@ mod tests {
         let mut session = Session::new(testing::fixture("rigid"));
         let before = session.engine.exact_save().to_vec();
         for (params, code, text) in [
-            (json!({"kind": "CLOTH", "to_keyframes": true}), ErrorCode::ValidationError, "to_keyframes"),
-            (json!({"kind": "CLOTH", "gpu_fluid": {}}), ErrorCode::ValidationError, "gpu_fluid"),
-            (json!({"kind": "FLUID", "gpu_cloth": {}}), ErrorCode::ValidationError, "gpu_cloth"),
-            (json!({"kind": "CLOTH", "gpu_softbody": {}}), ErrorCode::ValidationError, "gpu_softbody"),
-            (json!({"kind": "PARTICLE", "solver": "BLENDER"}), ErrorCode::ValidationError, "BLENDER"),
-            (json!({"kind": "PARTICLE", "solver": "GPU"}), ErrorCode::ValidationError, "single supported"),
-            (json!({"kind": "CLOTH", "solver": "BLENDER"}), ErrorCode::InvalidState, "no CPU cloth"),
-            (json!({"kind": "SOFT_BODY", "solver": "BLENDER"}), ErrorCode::InvalidState, "no CPU soft-body"),
-            (json!({"solver": "MANTAFLOW"}), ErrorCode::InvalidState, "MANTAFLOW"),
-            (json!({"frame_step": 0}), ErrorCode::ValidationError, "frame_step"),
-            (json!({"kind": "RIGIDBODY", "rigid_preset": 3}), ErrorCode::ValidationError, "rigid_preset"),
-            (json!({"objects": "Cube"}), ErrorCode::ValidationError, "objects"),
+            (
+                json!({"kind": "CLOTH", "to_keyframes": true}),
+                ErrorCode::ValidationError,
+                "to_keyframes",
+            ),
+            (
+                json!({"kind": "CLOTH", "gpu_fluid": {}}),
+                ErrorCode::ValidationError,
+                "gpu_fluid",
+            ),
+            (
+                json!({"kind": "FLUID", "gpu_cloth": {}}),
+                ErrorCode::ValidationError,
+                "gpu_cloth",
+            ),
+            (
+                json!({"kind": "CLOTH", "gpu_softbody": {}}),
+                ErrorCode::ValidationError,
+                "gpu_softbody",
+            ),
+            (
+                json!({"kind": "PARTICLE", "solver": "BLENDER"}),
+                ErrorCode::ValidationError,
+                "BLENDER",
+            ),
+            (
+                json!({"kind": "PARTICLE", "solver": "GPU"}),
+                ErrorCode::ValidationError,
+                "single supported",
+            ),
+            (
+                json!({"kind": "CLOTH", "solver": "BLENDER"}),
+                ErrorCode::InvalidState,
+                "no CPU cloth",
+            ),
+            (
+                json!({"kind": "SOFT_BODY", "solver": "BLENDER"}),
+                ErrorCode::InvalidState,
+                "no CPU soft-body",
+            ),
+            (
+                json!({"solver": "MANTAFLOW"}),
+                ErrorCode::InvalidState,
+                "MANTAFLOW",
+            ),
+            (
+                json!({"frame_step": 0}),
+                ErrorCode::ValidationError,
+                "frame_step",
+            ),
+            (
+                json!({"kind": "RIGIDBODY", "rigid_preset": 3}),
+                ErrorCode::ValidationError,
+                "rigid_preset",
+            ),
+            (
+                json!({"objects": "Cube"}),
+                ErrorCode::ValidationError,
+                "objects",
+            ),
         ] {
             let error = session.run("bake.physics", params.clone()).unwrap_err();
             assert_eq!(error.code, code, "{params}: {}", error.message);
@@ -1126,7 +1194,11 @@ mod tests {
         let mut rigid = Session::new(testing::fixture("rigid"));
         let error = rigid.run("bake.physics", json!({})).unwrap_err();
         assert_eq!(error.code, ErrorCode::BlenderError);
-        assert!(error.message.starts_with("Nothing baked: RIGIDBODY"), "{}", error.message);
+        assert!(
+            error.message.starts_with("Nothing baked: RIGIDBODY"),
+            "{}",
+            error.message
+        );
         let filtered = rigid
             .run("bake.physics", json!({"kind": "PARTICLE"}))
             .unwrap();
@@ -1173,7 +1245,10 @@ mod tests {
         std::fs::write(&unrelated, b"keep").unwrap();
         let sheet = scene::object(&session.engine, "Sheet").unwrap();
         let cloth = session.engine.find_modifier(sheet, "Cloth").unwrap();
-        session.engine.set_bool(cloth, "show_render", false).unwrap();
+        session
+            .engine
+            .set_bool(cloth, "show_render", false)
+            .unwrap();
         registry::record(
             &mut session.engine,
             registry::BakeRecord {
@@ -1224,9 +1299,7 @@ mod tests {
         let mut session = Session::new(testing::fixture("soft"));
         mark_baked(&mut session, "Blob");
         let before = session.engine.exact_save().to_vec();
-        let other = session
-            .run("bake.clear", json!({"kind": "CLOTH"}))
-            .unwrap();
+        let other = session.run("bake.clear", json!({"kind": "CLOTH"})).unwrap();
         assert_eq!(other["cleared_count"], 0);
         assert_eq!(other["caches"], json!([]));
         assert_eq!(other["remaining_baked_point_caches"], 1);
@@ -1245,7 +1318,10 @@ mod tests {
         assert_eq!(all["requested_objects"], json!([]));
 
         assert_eq!(
-            session.run("bake.clear", json!({"kind": "FLUID"})).unwrap_err().code,
+            session
+                .run("bake.clear", json!({"kind": "FLUID"}))
+                .unwrap_err()
+                .code,
             ErrorCode::InvalidState
         );
         assert_eq!(
@@ -1275,7 +1351,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut session =
                 Session::rooted(testing::saved_fixture(fixture, dir.path()), dir.path());
-            let rest = scene::evaluated_mesh(&session.engine, owner).unwrap().positions;
+            let rest = scene::evaluated_mesh(&session.engine, owner)
+                .unwrap()
+                .positions;
             // AUTO finds the one simulation the scene holds and bakes it on the GPU.
             let params = json!({"frame_start": 1, "frame_end": 4});
             let result = session.run("bake.physics", params.clone()).unwrap();
@@ -1298,13 +1376,18 @@ mod tests {
             assert_eq!(files.len(), 4, "{files:?}");
             let folder = files[0].parent().unwrap().to_owned();
             session.engine.frame_set(4).unwrap();
-            let played = scene::evaluated_mesh(&session.engine, owner).unwrap().positions;
+            let played = scene::evaluated_mesh(&session.engine, owner)
+                .unwrap()
+                .positions;
             assert_ne!(played, rest, "the baked frame is the simulated one");
             session.engine.frame_set(1).unwrap();
 
             // Baked already: a second request keeps the cache.
             let kept = session
-                .run("bake.physics", json!({"kind": kind, "frame_end": 4, "overwrite": false}))
+                .run(
+                    "bake.physics",
+                    json!({"kind": kind, "frame_end": 4, "overwrite": false}),
+                )
                 .unwrap();
             assert_eq!(kept["count"], 0);
             assert_eq!(kept["skipped"][0]["reason"], "already_baked");
@@ -1322,11 +1405,16 @@ mod tests {
             assert!(!folder.exists(), "the emptied cache folder is removed");
             assert!(registry::records(&session.engine).is_empty());
             let cache = point_caches(&session.engine).unwrap().remove(0).value;
-            assert_eq!(cache.int("flag") & (PTCACHE_EXTERNAL | PTCACHE_DISK_CACHE), 0);
+            assert_eq!(
+                cache.int("flag") & (PTCACHE_EXTERNAL | PTCACHE_DISK_CACHE),
+                0
+            );
             assert_eq!((cache.string("name"), cache.string("path")), ("", ""));
             session.engine.frame_set(4).unwrap();
             assert_eq!(
-                scene::evaluated_mesh(&session.engine, owner).unwrap().positions,
+                scene::evaluated_mesh(&session.engine, owner)
+                    .unwrap()
+                    .positions,
                 rest,
                 "without a cache the object evaluates to its rest shape"
             );

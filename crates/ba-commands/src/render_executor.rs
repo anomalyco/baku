@@ -596,7 +596,7 @@ mod metal_watchdog_tests {
                     state: &mut state,
                     config: &mut config,
                     registry: &specs,
-                    registered_commands: &registered,
+                registered_commands: &registered,
                 };
                 let err = dispatch(&mut ctx, Operation::Frame, &serde_json::json!({})).unwrap_err();
                 assert_eq!(err.code, ErrorCode::BlenderError);
@@ -635,7 +635,7 @@ mod metal_watchdog_tests {
                     state: &mut state,
                     config: &mut config,
                     registry: &specs,
-                    registered_commands: &registered,
+                registered_commands: &registered,
                 };
                 assert!(dispatch(&mut ctx, Operation::Frame, &serde_json::json!({})).is_err());
             }
