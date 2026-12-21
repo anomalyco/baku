@@ -44,6 +44,11 @@ pub(crate) fn reserve<'a>(
                 ("LA", "lights")
             }
             Some("EMPTY") => ("", ""),
+            Some("ARMATURE") => {
+                let oname = o["name"].as_str().unwrap_or("");
+                let has_arm = studio["armatures"].as_array().is_some_and(|a| a.iter().any(|x| x["name"].as_str() == Some(oname)));
+                if has_arm { ("AR", "") } else { ("", "") }
+            }
             _ => continue,
         };
         let data = if kind.is_empty() {
@@ -123,20 +128,21 @@ pub(crate) fn expand(raw: Vec<u8>, extras: &[Extra<'_>]) -> Result<Vec<u8>> {
             let kind = match extra.template {
                 "CA" => 11,
                 "LA" => 10,
+                "AR" => 25,
                 _ => 0,
             };
             numeric(*ob, &mut bytes, "type", kind)?;
             for key in ["totcol", "actcol", "mat", "matbits"] {
                 numeric(*ob, &mut bytes, key, 0)?;
             }
-            if kind == 0 {
+            if kind == 0 || kind == 25 {
                 numeric(*ob, &mut bytes, "data", 0)?;
             }
             out.extend(b.encode(h)?);
             out.extend(bytes);
         } else if let Some(extra) = data.get(&b.old) {
             skip = true;
-            if extra.template.is_empty() {
+            if extra.template.is_empty() || extra.template == "AR" {
                 continue;
             }
             let template = file

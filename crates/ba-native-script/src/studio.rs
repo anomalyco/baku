@@ -134,7 +134,7 @@ fn apply_state(doc: &mut Document, state: Value) -> Result<()> {
                     size: serde_json::from_value(data[size].clone())?,
                 });
             }
-            "CAMERA" | "LIGHT" => {}
+            "CAMERA" | "LIGHT" | "ARMATURE" => {}
             other => return Err(fallback(format!("bpy.data.objects: {other}"))),
         }
     }

@@ -3,6 +3,7 @@
 //! corresponding ID's DATA namespace before parsing the finished container.
 mod font;
 pub(crate) mod nodes;
+pub(crate) mod rig;
 use anyhow::{Context, Result, ensure};
 use ba_blend::{Blend, Block, Dna, Header};
 use serde_json::Value;

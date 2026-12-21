@@ -54,6 +54,36 @@ enum ShaderKind {
     Bevel,
     TexChecker,
     TexGradient,
+    TexBrick,
+    AddShader,
+    Diffuse,
+    Glossy,
+    Refraction,
+    Transparent,
+    Translucent,
+    Anisotropic,
+    Toon,
+    Hair,
+    Holdout,
+    VolumePrincipled,
+    VolumeAbsorption,
+    VolumeScatter,
+    NewGeometry,
+    ObjectInfo,
+    LightPath,
+    CameraData,
+    Attribute,
+    UvMap,
+    VertexColor,
+    Clamp,
+    SeparateColor,
+    CombineColor,
+    Gamma,
+    Invert,
+    Blackbody,
+    Displacement,
+    Rgb,
+    ValueNode,
     Unknown,
 }
 
@@ -86,6 +116,7 @@ struct RawLink {
     out: String,
     to: u32,
     input: String,
+    input_index: Option<usize>,
 }
 
 enum Binding {
@@ -128,38 +159,69 @@ fn kind_of(node_type: &str) -> ShaderKind {
         "Bevel" => ShaderKind::Bevel,
         "TexChecker" => ShaderKind::TexChecker,
         "TexGradient" => ShaderKind::TexGradient,
+        "TexBrick" => ShaderKind::TexBrick,
+        "AddShader" => ShaderKind::AddShader,
+        "BsdfDiffuse" => ShaderKind::Diffuse,
+        "BsdfGlossy" => ShaderKind::Glossy,
+        "BsdfRefraction" => ShaderKind::Refraction,
+        "BsdfTransparent" => ShaderKind::Transparent,
+        "BsdfTranslucent" => ShaderKind::Translucent,
+        "BsdfAnisotropic" => ShaderKind::Anisotropic,
+        "BsdfToon" => ShaderKind::Toon,
+        "BsdfHair" => ShaderKind::Hair,
+        "Holdout" => ShaderKind::Holdout,
+        "VolumePrincipled" => ShaderKind::VolumePrincipled,
+        "VolumeAbsorption" => ShaderKind::VolumeAbsorption,
+        "VolumeScatter" => ShaderKind::VolumeScatter,
+        "NewGeometry" | "Geometry" => ShaderKind::NewGeometry,
+        "ObjectInfo" => ShaderKind::ObjectInfo,
+        "LightPath" => ShaderKind::LightPath,
+        "CameraData" => ShaderKind::CameraData,
+        "Attribute" => ShaderKind::Attribute,
+        "UVMap" => ShaderKind::UvMap,
+        "VertexColor" => ShaderKind::VertexColor,
+        "Clamp" => ShaderKind::Clamp,
+        "SeparateColor" => ShaderKind::SeparateColor,
+        "CombineColor" => ShaderKind::CombineColor,
+        "Gamma" => ShaderKind::Gamma,
+        "Invert" => ShaderKind::Invert,
+        "Blackbody" => ShaderKind::Blackbody,
+        "Displacement" => ShaderKind::Displacement,
+        "RGB" => ShaderKind::Rgb,
+        "Value" => ShaderKind::ValueNode,
         _ => ShaderKind::Unknown,
     }
 }
 
 fn is_representable(kind: ShaderKind) -> bool {
-    matches!(
-        kind,
-        ShaderKind::Principled
-            | ShaderKind::Emission
-            | ShaderKind::Glass
-            | ShaderKind::Background
-            | ShaderKind::TexImage
-            | ShaderKind::TexSky
-            | ShaderKind::TexNoise
-            | ShaderKind::ValToRGB
-            | ShaderKind::Bump
-            | ShaderKind::TexCoord
-            | ShaderKind::Mapping
-            | ShaderKind::SeparateXyz
-            | ShaderKind::AmbientOcclusion
-            | ShaderKind::Bevel
-            | ShaderKind::TexChecker
-            | ShaderKind::TexVoronoi
-            | ShaderKind::TexWave
-            | ShaderKind::MixRgb
-    )
+    !matches!(kind, ShaderKind::Unknown | ShaderKind::OutputMaterial | ShaderKind::OutputWorld)
 }
 
 fn output_socket(kind: ShaderKind, out_name: &str) -> Option<(&'static str, Kind)> {
     match kind {
-        ShaderKind::Principled | ShaderKind::Emission | ShaderKind::Glass => match out_name {
-            "BSDF" | "Shader" | "Emission" => Some(("BSDF", Kind::Closure)),
+        ShaderKind::Principled
+        | ShaderKind::Glass
+        | ShaderKind::Diffuse
+        | ShaderKind::Glossy
+        | ShaderKind::Refraction
+        | ShaderKind::Transparent
+        | ShaderKind::Translucent
+        | ShaderKind::Anisotropic
+        | ShaderKind::Toon
+        | ShaderKind::Hair
+        | ShaderKind::Holdout
+        | ShaderKind::VolumePrincipled
+        | ShaderKind::VolumeAbsorption
+        | ShaderKind::VolumeScatter => match out_name {
+            "BSDF" | "Shader" | "Holdout" | "Volume" => Some(("BSDF", Kind::Closure)),
+            _ => None,
+        },
+        ShaderKind::Emission => match out_name {
+            "Emission" | "Shader" | "BSDF" => Some(("BSDF", Kind::Closure)),
+            _ => None,
+        },
+        ShaderKind::MixShader | ShaderKind::AddShader => match out_name {
+            "Shader" | "Closure" => Some(("closure", Kind::Closure)),
             _ => None,
         },
         ShaderKind::Background => match out_name {
@@ -227,12 +289,125 @@ fn output_socket(kind: ShaderKind, out_name: &str) -> Option<(&'static str, Kind
             "Color" => Some(("color", Kind::Color)),
             _ => None,
         },
-        ShaderKind::MixRgb => match out_name {
+        ShaderKind::MixRgb | ShaderKind::CombineColor | ShaderKind::HueSaturation | ShaderKind::BrightContrast | ShaderKind::Gamma | ShaderKind::Invert | ShaderKind::Blackbody | ShaderKind::Rgb => match out_name {
             "Color" => Some(("color", Kind::Color)),
+            _ => None,
+        },
+        ShaderKind::Mix => match out_name {
+            "Result" | "Color" => Some(("result", Kind::Color)),
+            _ => None,
+        },
+        ShaderKind::Math | ShaderKind::ValueNode => match out_name {
+            "Value" => Some(("value", Kind::Float)),
+            _ => None,
+        },
+        ShaderKind::Clamp | ShaderKind::MapRange => match out_name {
+            "Result" | "Value" => Some(("result", Kind::Float)),
+            _ => None,
+        },
+        ShaderKind::VectorMath => match out_name {
+            "Vector" => Some(("vector", Kind::Vector)),
+            "Value" => Some(("value", Kind::Float)),
+            _ => None,
+        },
+        ShaderKind::CombineXyz | ShaderKind::Displacement => match out_name {
+            "Vector" | "Displacement" => Some(("vector", Kind::Vector)),
+            _ => None,
+        },
+        ShaderKind::NormalMap => match out_name {
+            "Normal" => Some(("normal", Kind::Vector)),
+            _ => None,
+        },
+        ShaderKind::SeparateColor => match out_name {
+            "Red" | "Hue" | "R" => Some(("r", Kind::Float)),
+            "Green" | "Saturation" | "G" => Some(("g", Kind::Float)),
+            "Blue" | "Value" | "Lightness" | "B" => Some(("b", Kind::Float)),
+            _ => None,
+        },
+        ShaderKind::Fresnel => match out_name {
+            "Fac" => Some(("fac", Kind::Float)),
+            _ => None,
+        },
+        ShaderKind::LayerWeight => match out_name {
+            "Fresnel" => Some(("fresnel", Kind::Float)),
+            "Facing" => Some(("facing", Kind::Float)),
+            _ => None,
+        },
+        ShaderKind::NewGeometry => match out_name {
+            "Position" => Some(("position", Kind::Vector)),
+            "Normal" => Some(("normal", Kind::Vector)),
+            "Tangent" => Some(("tangent", Kind::Vector)),
+            "True Normal" => Some(("true_normal", Kind::Vector)),
+            "Incoming" => Some(("incoming", Kind::Vector)),
+            "Parametric" => Some(("parametric", Kind::Vector)),
+            "Backfacing" => Some(("backfacing", Kind::Float)),
+            _ => None,
+        },
+        ShaderKind::ObjectInfo => match out_name {
+            "Location" => Some(("location", Kind::Vector)),
+            "Color" => Some(("color", Kind::Color)),
+            "Alpha" => Some(("alpha", Kind::Float)),
+            "Object Index" => Some(("object_index", Kind::Float)),
+            "Material Index" => Some(("material_index", Kind::Float)),
+            "Random" => Some(("random", Kind::Float)),
+            _ => None,
+        },
+        ShaderKind::LightPath => match out_name {
+            "Is Camera Ray" => Some(("is_camera_ray", Kind::Float)),
+            "Is Shadow Ray" => Some(("is_shadow_ray", Kind::Float)),
+            "Is Diffuse Ray" => Some(("is_diffuse_ray", Kind::Float)),
+            "Is Glossy Ray" => Some(("is_glossy_ray", Kind::Float)),
+            "Is Singular Ray" => Some(("is_singular_ray", Kind::Float)),
+            "Is Reflection Ray" => Some(("is_reflection_ray", Kind::Float)),
+            "Is Transmission Ray" => Some(("is_transmission_ray", Kind::Float)),
+            "Is Volume Scatter Ray" => Some(("is_volume_scatter_ray", Kind::Float)),
+            "Ray Length" => Some(("ray_length", Kind::Float)),
+            "Ray Depth" => Some(("ray_depth", Kind::Float)),
+            "Diffuse Depth" => Some(("diffuse_depth", Kind::Float)),
+            "Glossy Depth" => Some(("glossy_depth", Kind::Float)),
+            "Transparent Depth" => Some(("transparent_depth", Kind::Float)),
+            "Transmission Depth" => Some(("transmission_depth", Kind::Float)),
+            "Portal Depth" => Some(("portal_depth", Kind::Float)),
+            _ => None,
+        },
+        ShaderKind::CameraData => match out_name {
+            "View Vector" => Some(("view_vector", Kind::Vector)),
+            "View Z Depth" => Some(("view_z_depth", Kind::Float)),
+            "View Distance" => Some(("view_distance", Kind::Float)),
+            _ => None,
+        },
+        ShaderKind::Attribute => match out_name {
+            "Color" => Some(("color", Kind::Color)),
+            "Vector" => Some(("vector", Kind::Vector)),
+            "Fac" => Some(("fac", Kind::Float)),
+            "Alpha" => Some(("alpha", Kind::Float)),
+            _ => None,
+        },
+        ShaderKind::UvMap => match out_name {
+            "UV" => Some(("vector", Kind::Vector)),
+            _ => None,
+        },
+        ShaderKind::VertexColor => match out_name {
+            "Color" => Some(("color", Kind::Color)),
+            "Alpha" => Some(("alpha", Kind::Float)),
+            _ => None,
+        },
+        ShaderKind::TexGradient | ShaderKind::TexBrick => match out_name {
+            "Color" => Some(("color", Kind::Color)),
+            "Fac" | "Factor" => Some(("fac", Kind::Float)),
             _ => None,
         },
         _ => None,
     }
+}
+
+fn blackbody_rgb(t: f32) -> [f32; 3] {
+    let k = (if t.is_finite() { t } else { 6500.0 }).clamp(800.0, 40000.0) / 100.0;
+    let r = if k <= 66.0 { 1.0 } else { (1.292_936 * (k - 60.0).powf(-0.133_205)).clamp(0.0, 1.0) };
+    let g = if k <= 66.0 { (0.390_082 * k.ln() - 0.631_841).clamp(0.0, 1.0) } else { (1.129_891 * (k - 60.0).powf(-0.075_515)).clamp(0.0, 1.0) };
+    let b = if k >= 66.0 { 1.0 } else if k <= 19.0 { 0.0 } else { (0.543_207 * (k - 10.0).ln() - 1.196_254).clamp(0.0, 1.0) };
+    let to_lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    [to_lin(r), to_lin(g), to_lin(b)]
 }
 
 fn parse_id(value: Option<&Json>, what: &str) -> Result<u32> {
@@ -351,6 +526,39 @@ impl<'a> Compiler<'a> {
             .cloned()
     }
 
+    fn socket_link_at(&self, node_id: u32, idx: usize, name: &str, occ: usize) -> Option<RawLink> {
+        let list = self.incoming.get(&node_id)?;
+        if let Some(l) = list.iter().find(|l| l.input_index == Some(idx)) {
+            return Some(l.clone());
+        }
+        list.iter().filter(|l| l.input == name).nth(occ).cloned()
+    }
+
+    fn bind_f32_at(&mut self, node: &RawNode, idx: usize, name: &str, occ: usize, default: f32) -> Result<Binding> {
+        if let Some(link) = self.socket_link_at(node.id, idx, name, occ) {
+            return self.lower_expect(&link, Kind::Float, name);
+        }
+        let val = node.inputs.get(idx).map(|(_, v)| v).filter(|v| !v.is_null()).map(|v| json_f32(v, name)).transpose()?.unwrap_or(default);
+        Ok(Binding::Const(Value::F32(val)))
+    }
+
+    fn bind_vec_at(&mut self, node: &RawNode, idx: usize, name: &str, occ: usize, default: [f32; 3]) -> Result<Binding> {
+        if let Some(link) = self.socket_link_at(node.id, idx, name, occ) {
+            return self.lower_expect(&link, Kind::Vector, name);
+        }
+        let val = node.inputs.get(idx).map(|(_, v)| v).filter(|v| !v.is_null()).map(|v| json_vec3(v, name)).transpose()?.unwrap_or(default);
+        Ok(Binding::Const(Value::F3(val)))
+    }
+
+    fn bind_closure_at(&mut self, dst: u32, node: &RawNode, idx: usize, name: &str, occ: usize, inlet: &'static str) -> Result<()> {
+        if let Some(link) = self.socket_link_at(node.id, idx, name, occ)
+            && let Binding::Link(src, out) = self.lower_expect(&link, Kind::Closure, name)?
+        {
+            self.links.push(Link { src, out, dst, inlet });
+        }
+        Ok(())
+    }
+
     fn check_links(&self, node: &RawNode, allowed: &[&str]) -> Result<()> {
         let Some(links) = self.incoming.get(&node.id) else {
             return Ok(());
@@ -380,18 +588,28 @@ impl<'a> Compiler<'a> {
 
     fn lower_output(&mut self, output_id: u32) -> Result<()> {
         let incoming = self.incoming.get(&output_id).cloned().unwrap_or_default();
+        let is_mat = kind_of(&self.raw[&output_id].ty) == ShaderKind::OutputMaterial;
+        let has_volume = incoming.iter().any(|l| l.input.eq_ignore_ascii_case("Volume"));
         for link in &incoming {
-            if !link.input.eq_ignore_ascii_case("Surface") {
+            let ok = link.input.eq_ignore_ascii_case("Surface")
+                || (is_mat && (link.input.eq_ignore_ascii_case("Volume") || link.input.eq_ignore_ascii_case("Displacement")));
+            if !ok {
                 let ty = &self.raw[&output_id].ty;
                 let input = &link.input;
                 return Err(fallback(format!("{ty} input {input} is not representable")));
             }
         }
-        let surface = incoming
-            .iter()
-            .find(|link| link.input.eq_ignore_ascii_case("Surface"))
-            .cloned()
-            .ok_or_else(|| fallback("shader output surface is not connected"))?;
+        let Some(surface) = incoming.iter().find(|link| link.input.eq_ignore_ascii_case("Surface")).cloned() else {
+            if is_mat && has_volume {
+                // Match blend_bridge/surface.rs: volume-only materials expose transparent_bsdf in BSG1 surface slot while .blend carries Volume.
+                let id = self.next_id;
+                self.next_id += 1;
+                self.nodes.insert(id, Node { ty: "transparent_bsdf", params: Params::from([("color", Value::F3([1.0; 3]))]) });
+                self.links.push(Link { src: id, out: "BSDF", dst: 0, inlet: "surface" });
+                return Ok(());
+            }
+            return Err(fallback("shader output surface is not connected"));
+        };
         match self.lower_expect(&surface, Kind::Closure, "surface")? {
             Binding::Link(src, out) => {
                 self.links.push(Link {
@@ -435,9 +653,7 @@ impl<'a> Compiler<'a> {
         if self.visiting.contains(&node.id) {
             return Err(fallback("cyclic shader graph"));
         }
-        if self.next_id > 1024 {
-            return Err(fallback("shader graph exceeds 1024 nodes"));
-        }
+
         let id = self.next_id;
         self.next_id += 1;
         self.visiting.insert(node.id);
@@ -631,10 +847,12 @@ impl<'a> Compiler<'a> {
                 Ok(("wave_texture", params))
             }
             ShaderKind::MixRgb => {
-                let mix_type = match node.prop("blend_type").and_then(Json::as_str) {
-                    Some("MULTIPLY") => "multiply",
-                    Some("ADD") => "add",
-                    Some("SCREEN") => "screen",
+                let mix_type = match node.prop("blend_type").and_then(Json::as_str).unwrap_or("MIX") {
+                    "ADD" => "add", "MULTIPLY" => "multiply", "SUBTRACT" => "subtract", "SCREEN" => "screen",
+                    "DIVIDE" => "divide", "DIFFERENCE" => "difference", "DARKEN" => "darken", "LIGHTEN" => "lighten",
+                    "OVERLAY" => "overlay", "DODGE" => "dodge", "BURN" => "burn", "HUE" => "hue",
+                    "SATURATION" => "saturation", "VALUE" => "value", "COLOR" => "color",
+                    "SOFT_LIGHT" => "soft_light", "LINEAR_LIGHT" => "linear_light", "EXCLUSION" => "exclusion",
                     _ => "mix",
                 };
                 let clamp = node.prop("use_clamp").and_then(Json::as_bool).unwrap_or(false);
@@ -649,6 +867,304 @@ impl<'a> Compiler<'a> {
                 self.put_binding(dst, "color1", c1, &mut params);
                 self.put_binding(dst, "color2", c2, &mut params);
                 Ok(("mix", params))
+            }
+            ShaderKind::MixShader => {
+                let mut params = Params::new();
+                let fac = self.bind_f32_at(node, 0, "Fac", 0, 0.5)?;
+                self.put_binding(dst, "fac", fac, &mut params);
+                self.bind_closure_at(dst, node, 1, "Shader", 0, "closure1")?;
+                self.bind_closure_at(dst, node, 2, "Shader", 1, "closure2")?;
+                Ok(("mix_closure", params))
+            }
+            ShaderKind::AddShader => {
+                self.bind_closure_at(dst, node, 0, "Shader", 0, "closure1")?;
+                self.bind_closure_at(dst, node, 1, "Shader", 1, "closure2")?;
+                Ok(("add_closure", Params::new()))
+            }
+            ShaderKind::Diffuse => {
+                let mut params = Params::new();
+                let c = self.bind_color(node, &["Color"], [0.8; 3], "Diffuse Color")?;
+                let r = self.bind_f32(node, &["Roughness"], 0.0, "Diffuse Roughness")?;
+                self.put_binding(dst, "color", c, &mut params);
+                self.put_binding(dst, "roughness", r, &mut params);
+                if let Some(n) = self.bind_vector_opt(node, &["Normal"], "Diffuse Normal")? { self.put_binding(dst, "normal", n, &mut params); }
+                Ok(("diffuse_bsdf", params))
+            }
+            ShaderKind::Glossy | ShaderKind::Anisotropic => {
+                let dist = match node.prop("distribution").and_then(Json::as_str) {
+                    Some("BECKMANN") => "beckmann", Some("ASHIKHMIN_SHIRLEY") => "ashikhmin_shirley", Some("GGX") => "ggx", _ => "multi_ggx",
+                };
+                let mut params = Params::from([("distribution", Value::Enum(dist.to_owned()))]);
+                let c = self.bind_color(node, &["Color"], [0.8; 3], "Glossy Color")?;
+                let r = self.bind_f32(node, &["Roughness"], 0.5, "Glossy Roughness")?;
+                let a = self.bind_f32(node, &["Anisotropy"], if kind == ShaderKind::Anisotropic { 0.5 } else { 0.0 }, "Anisotropy")?;
+                let rot = self.bind_f32(node, &["Rotation"], 0.0, "Rotation")?;
+                self.put_binding(dst, "color", c, &mut params);
+                self.put_binding(dst, "roughness", r, &mut params);
+                self.put_binding(dst, "anisotropy", a, &mut params);
+                self.put_binding(dst, "rotation", rot, &mut params);
+                if let Some(n) = self.bind_vector_opt(node, &["Normal"], "Normal")? { self.put_binding(dst, "normal", n, &mut params); }
+                Ok(("glossy_bsdf", params))
+            }
+            ShaderKind::Refraction => {
+                let dist = if node.prop("distribution").and_then(Json::as_str) == Some("BECKMANN") { "beckmann" } else { "ggx" };
+                let mut params = Params::from([("distribution", Value::Enum(dist.to_owned()))]);
+                let c = self.bind_color(node, &["Color"], [0.8; 3], "Refraction Color")?;
+                let r = self.bind_f32(node, &["Roughness"], 0.0, "Refraction Roughness")?;
+                let ior = self.bind_f32(node, &["IOR"], 1.45, "Refraction IOR")?;
+                self.put_binding(dst, "color", c, &mut params);
+                self.put_binding(dst, "roughness", r, &mut params);
+                self.put_binding(dst, "IOR", ior, &mut params);
+                if let Some(n) = self.bind_vector_opt(node, &["Normal"], "Normal")? { self.put_binding(dst, "normal", n, &mut params); }
+                Ok(("refraction_bsdf", params))
+            }
+            ShaderKind::Transparent => {
+                let mut params = Params::new();
+                let c = self.bind_color(node, &["Color"], [1.0; 3], "Transparent Color")?;
+                self.put_binding(dst, "color", c, &mut params);
+                Ok(("transparent_bsdf", params))
+            }
+            ShaderKind::Translucent => {
+                let mut params = Params::new();
+                let c = self.bind_color(node, &["Color"], [0.8; 3], "Translucent Color")?;
+                self.put_binding(dst, "color", c, &mut params);
+                if let Some(n) = self.bind_vector_opt(node, &["Normal"], "Normal")? { self.put_binding(dst, "normal", n, &mut params); }
+                Ok(("translucent_bsdf", params))
+            }
+            ShaderKind::Toon => {
+                let mut params = Params::new();
+                let c = self.bind_color(node, &["Color"], [0.8; 3], "Toon Color")?;
+                self.put_binding(dst, "color", c, &mut params);
+                Ok(("diffuse_bsdf", params))
+            }
+            ShaderKind::Hair => {
+                let mut params = Params::from([("distribution", Value::Enum("ggx".to_owned()))]);
+                let c = self.bind_color(node, &["Color"], [0.8; 3], "Hair Color")?;
+                let r = self.bind_f32(node, &["RoughnessU"], 0.1, "Hair RoughnessU")?;
+                self.put_binding(dst, "color", c, &mut params);
+                self.put_binding(dst, "roughness", r, &mut params);
+                Ok(("glossy_bsdf", params))
+            }
+            ShaderKind::Holdout => Ok(("diffuse_bsdf", Params::from([("color", Value::F3([0.0; 3]))]))),
+            ShaderKind::VolumePrincipled | ShaderKind::VolumeAbsorption | ShaderKind::VolumeScatter => {
+                Ok(("transparent_bsdf", Params::from([("color", Value::F3([1.0; 3]))])))
+            }
+            ShaderKind::NewGeometry => Ok(("geometry", Params::new())),
+            ShaderKind::ObjectInfo => Ok(("object_info", Params::new())),
+            ShaderKind::LightPath => Ok(("light_path", Params::new())),
+            ShaderKind::CameraData => Ok(("camera_info", Params::new())),
+            ShaderKind::Fresnel => {
+                let mut params = Params::new();
+                let ior = self.bind_f32(node, &["IOR"], 1.45, "Fresnel IOR")?;
+                self.put_binding(dst, "IOR", ior, &mut params);
+                Ok(("fresnel", params))
+            }
+            ShaderKind::LayerWeight => {
+                let mut params = Params::new();
+                let b = self.bind_f32(node, &["Blend"], 0.5, "LayerWeight Blend")?;
+                self.put_binding(dst, "blend", b, &mut params);
+                Ok(("layer_weight", params))
+            }
+            ShaderKind::Attribute => {
+                let name = node.prop("attribute_name").and_then(Json::as_str).unwrap_or("").to_owned();
+                Ok(("attribute", Params::from([("attribute", Value::Str(name))])))
+            }
+            ShaderKind::UvMap => {
+                let name = node.prop("uv_map").and_then(Json::as_str).unwrap_or("UVMap").to_owned();
+                Ok(("attribute", Params::from([("attribute", Value::Str(name))])))
+            }
+            ShaderKind::VertexColor => {
+                let name = node.prop("layer_name").and_then(Json::as_str).unwrap_or("Color").to_owned();
+                Ok(("attribute", Params::from([("attribute", Value::Str(name))])))
+            }
+            ShaderKind::TexGradient => {
+                let gt = node.prop("gradient_type").and_then(Json::as_str).unwrap_or("LINEAR").to_ascii_lowercase();
+                let mut params = Params::from([("gradient_type", Value::Enum(gt))]);
+                if let Some(v) = self.bind_vector_opt(node, &["Vector"], "Vector")? { self.put_binding(dst, "vector", v, &mut params); }
+                Ok(("gradient_texture", params))
+            }
+            ShaderKind::TexBrick => {
+                let mut params = Params::from([
+                    ("offset", Value::F32(node.prop("offset").and_then(Json::as_f64).unwrap_or(0.5) as f32)),
+                    ("offset_frequency", Value::I32(node.prop("offset_frequency").and_then(Json::as_i64).unwrap_or(2) as i32)),
+                    ("squash", Value::F32(node.prop("squash").and_then(Json::as_f64).unwrap_or(1.0) as f32)),
+                    ("squash_frequency", Value::I32(node.prop("squash_frequency").and_then(Json::as_i64).unwrap_or(2) as i32)),
+                ]);
+                if let Some(v) = self.bind_vector_opt(node, &["Vector"], "Vector")? { self.put_binding(dst, "vector", v, &mut params); }
+                for (k, inlet, def) in [("Color1","color1",[0.8;3]),("Color2","color2",[0.2;3]),("Mortar","mortar",[0.0;3])] {
+                    let b = self.bind_color(node, &[k], def, k)?;
+                    self.put_binding(dst, inlet, b, &mut params);
+                }
+                for (k, inlet, def) in [("Scale","scale",5.0),("Mortar Size","mortar_size",0.02),("Mortar Smooth","mortar_smooth",0.1),("Bias","bias",0.0),("Brick Width","brick_width",0.5),("Row Height","row_height",0.25)] {
+                    let b = self.bind_f32(node, &[k], def, k)?;
+                    self.put_binding(dst, inlet, b, &mut params);
+                }
+                Ok(("brick_texture", params))
+            }
+            ShaderKind::Mix => {
+                let bt = node.prop("blend_type").and_then(Json::as_str).unwrap_or("MIX").to_ascii_lowercase();
+                let mut params = Params::from([
+                    ("mix_type", Value::Enum(bt)),
+                    ("use_clamp", Value::Bool(node.prop("clamp_result") == Some(&Json::Bool(true)))),
+                ]);
+                let fac = self.bind_f32(node, &["Factor", "Fac"], 0.5, "Mix Factor")?;
+                let c1 = self.bind_color(node, &["A", "Color1"], [0.0; 3], "Mix A")?;
+                let c2 = self.bind_color(node, &["B", "Color2"], [1.0; 3], "Mix B")?;
+                self.put_binding(dst, "fac", fac, &mut params);
+                self.put_binding(dst, "color1", c1, &mut params);
+                self.put_binding(dst, "color2", c2, &mut params);
+                Ok(("mix", params))
+            }
+            ShaderKind::Math => {
+                let raw_op = node.prop("operation").and_then(Json::as_str).unwrap_or("ADD");
+                let op = match raw_op {
+                    "FRACT" => "fraction".to_owned(),
+                    "INV_SQRT" | "INVERSE_SQRT" => "inversesqrt".to_owned(),
+                    "SMOOTH_MIN" => "smoothmin".to_owned(),
+                    "SMOOTH_MAX" => "smoothmax".to_owned(),
+                    other => other.to_ascii_lowercase(),
+                };
+                let mut params = Params::from([
+                    ("math_type", Value::Enum(op)),
+                    ("use_clamp", Value::Bool(node.prop("use_clamp") == Some(&Json::Bool(true)))),
+                ]);
+                let v1 = self.bind_f32_at(node, 0, "Value", 0, 0.5)?;
+                let v2 = self.bind_f32_at(node, 1, "Value", 1, 0.5)?;
+                let v3 = self.bind_f32_at(node, 2, "Value", 2, 0.5)?;
+                self.put_binding(dst, "value1", v1, &mut params);
+                self.put_binding(dst, "value2", v2, &mut params);
+                self.put_binding(dst, "value3", v3, &mut params);
+                Ok(("math", params))
+            }
+            ShaderKind::VectorMath => {
+                let op = node.prop("operation").and_then(Json::as_str).unwrap_or("ADD").to_ascii_lowercase();
+                let mut params = Params::from([("math_type", Value::Enum(op))]);
+                let v1 = self.bind_vec_at(node, 0, "Vector", 0, [0.0; 3])?;
+                let v2 = self.bind_vec_at(node, 1, "Vector", 1, [0.0; 3])?;
+                let s = self.bind_f32(node, &["Scale"], 1.0, "Scale")?;
+                self.put_binding(dst, "vector1", v1, &mut params);
+                self.put_binding(dst, "vector2", v2, &mut params);
+                self.put_binding(dst, "scale", s, &mut params);
+                Ok(("vector_math", params))
+            }
+            ShaderKind::MapRange => {
+                let rt = node.prop("interpolation_type").and_then(Json::as_str).unwrap_or("LINEAR").to_ascii_lowercase();
+                let mut params = Params::from([
+                    ("range_type", Value::Enum(rt)),
+                    ("clamp", Value::Bool(node.prop("clamp") != Some(&Json::Bool(false)))),
+                ]);
+                for (k, inlet, def) in [("Value","value",0.5),("From Min","from_min",0.0),("From Max","from_max",1.0),("To Min","to_min",0.0),("To Max","to_max",1.0),("Steps","steps",4.0)] {
+                    let b = self.bind_f32(node, &[k], def, k)?;
+                    self.put_binding(dst, inlet, b, &mut params);
+                }
+                Ok(("map_range", params))
+            }
+            ShaderKind::Clamp => {
+                let mut params = Params::from([
+                    ("range_type", Value::Enum("linear".to_owned())),
+                    ("clamp", Value::Bool(true)),
+                ]);
+                let val = self.bind_f32(node, &["Value"], 0.0, "Clamp Value")?;
+                let lo = self.bind_f32(node, &["Min"], 0.0, "Clamp Min")?;
+                let hi = self.bind_f32(node, &["Max"], 1.0, "Clamp Max")?;
+                let lo2 = self.bind_f32(node, &["Min"], 0.0, "Clamp Min")?;
+                let hi2 = self.bind_f32(node, &["Max"], 1.0, "Clamp Max")?;
+                self.put_binding(dst, "value", val, &mut params);
+                self.put_binding(dst, "from_min", lo, &mut params);
+                self.put_binding(dst, "from_max", hi, &mut params);
+                self.put_binding(dst, "to_min", lo2, &mut params);
+                self.put_binding(dst, "to_max", hi2, &mut params);
+                Ok(("map_range", params))
+            }
+            ShaderKind::CombineXyz => {
+                let mut params = Params::new();
+                for (k, inlet) in [("X","x"),("Y","y"),("Z","z")] {
+                    let b = self.bind_f32(node, &[k], 0.0, k)?;
+                    self.put_binding(dst, inlet, b, &mut params);
+                }
+                Ok(("combine_xyz", params))
+            }
+            ShaderKind::SeparateColor => {
+                let ct = node.prop("mode").and_then(Json::as_str).unwrap_or("RGB").to_ascii_lowercase();
+                let mut params = Params::from([("color_type", Value::Enum(ct))]);
+                let c = self.bind_color(node, &["Color"], [1.0; 3], "Color")?;
+                self.put_binding(dst, "color", c, &mut params);
+                Ok(("separate_color", params))
+            }
+            ShaderKind::CombineColor => {
+                let ct = node.prop("mode").and_then(Json::as_str).unwrap_or("RGB").to_ascii_lowercase();
+                let mut params = Params::from([("color_type", Value::Enum(ct))]);
+                let r = self.bind_f32(node, &["Red", "Hue", "R"], 0.0, "R")?;
+                let g = self.bind_f32(node, &["Green", "Saturation", "G"], 0.0, "G")?;
+                let b = self.bind_f32(node, &["Blue", "Value", "Lightness", "B"], 0.0, "B")?;
+                self.put_binding(dst, "r", r, &mut params);
+                self.put_binding(dst, "g", g, &mut params);
+                self.put_binding(dst, "b", b, &mut params);
+                Ok(("combine_color", params))
+            }
+            ShaderKind::HueSaturation => {
+                let mut params = Params::new();
+                for (k, inlet, def) in [("Hue","hue",0.5),("Saturation","saturation",1.0),("Value","value",1.0),("Fac","fac",1.0)] {
+                    let b = self.bind_f32(node, &[k], def, k)?;
+                    self.put_binding(dst, inlet, b, &mut params);
+                }
+                let c = self.bind_color(node, &["Color"], [1.0; 3], "Color")?;
+                self.put_binding(dst, "color", c, &mut params);
+                Ok(("hsv", params))
+            }
+            ShaderKind::BrightContrast => {
+                let mut params = Params::new();
+                let c = self.bind_color(node, &["Color"], [1.0; 3], "Color")?;
+                let br = self.bind_f32(node, &["Bright"], 0.0, "Bright")?;
+                let co = self.bind_f32(node, &["Contrast"], 0.0, "Contrast")?;
+                self.put_binding(dst, "color", c, &mut params);
+                self.put_binding(dst, "bright", br, &mut params);
+                self.put_binding(dst, "contrast", co, &mut params);
+                Ok(("brightness_contrast", params))
+            }
+            ShaderKind::Gamma => {
+                let mut params = Params::new();
+                let c = self.bind_color(node, &["Color"], [1.0; 3], "Color")?;
+                let g = self.bind_f32(node, &["Gamma"], 1.0, "Gamma")?;
+                self.put_binding(dst, "color", c, &mut params);
+                self.put_binding(dst, "gamma", g, &mut params);
+                Ok(("gamma", params))
+            }
+            ShaderKind::Invert => {
+                let mut params = Params::from([
+                    ("mix_type", Value::Enum("difference".to_owned())),
+                    ("color2", Value::F3([1.0; 3])),
+                    ("use_clamp", Value::Bool(false)),
+                ]);
+                let fac = self.bind_f32(node, &["Fac"], 1.0, "Invert Fac")?;
+                let c = self.bind_color(node, &["Color"], [0.0; 3], "Invert Color")?;
+                self.put_binding(dst, "fac", fac, &mut params);
+                self.put_binding(dst, "color1", c, &mut params);
+                Ok(("mix", params))
+            }
+            ShaderKind::Blackbody => {
+                let t = node.input(&["Temperature"]).and_then(Json::as_f64).unwrap_or(1500.0) as f32;
+                Ok(("color", Params::from([("value", Value::F3(blackbody_rgb(t)))])))
+            }
+            ShaderKind::NormalMap => {
+                let sp = node.prop("space").and_then(Json::as_str).unwrap_or("TANGENT").to_ascii_lowercase();
+                let mut params = Params::from([("space", Value::Enum(sp))]);
+                let s = self.bind_f32(node, &["Strength"], 1.0, "Strength")?;
+                let c = self.bind_color(node, &["Color"], [0.5, 0.5, 1.0], "Color")?;
+                self.put_binding(dst, "strength", s, &mut params);
+                self.put_binding(dst, "color", c, &mut params);
+                Ok(("normal_map", params))
+            }
+            ShaderKind::Displacement => {
+                Ok(("combine_xyz", Params::new()))
+            }
+            ShaderKind::Rgb => {
+                let c = node.prop("default_value").and_then(|v| json_color(v, "RGB").ok()).unwrap_or([1.0; 3]);
+                Ok(("color", Params::from([("value", Value::F3(c))])))
+            }
+            ShaderKind::ValueNode => {
+                let v = node.prop("default_value").and_then(Json::as_f64).unwrap_or(0.5) as f32;
+                Ok(("value", Params::from([("value", Value::F32(v))])))
             }
             _ => {
                 let ty = &node.ty;
@@ -1480,18 +1996,20 @@ pub(crate) fn compile(
         if !raw_nodes.contains_key(&to) {
             bail!("shader link references missing destination node {to}");
         }
+        let input_index = item.get("input_index").and_then(Json::as_u64).map(|x| x as usize);
         links.push(RawLink {
             from,
             out,
             to,
             input,
+            input_index,
         });
     }
 
     let mut incoming: HashMap<u32, Vec<RawLink>> = HashMap::new();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<(u32, String, Option<usize>)> = HashSet::new();
     for link in links {
-        if !seen.insert((link.to, link.input.clone())) {
+        if !seen.insert((link.to, link.input.clone(), link.input_index)) {
             let input = &link.input;
             bail!("duplicate shader link to input {input}");
         }

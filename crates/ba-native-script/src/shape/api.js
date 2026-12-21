@@ -211,6 +211,7 @@ function __shapeLoadImage(relPath) {
 }
 
 function __shapeCompileMat(spec) {
+    if (spec && spec.__graphName) return spec.__graphName;
     const p = __SHAPE_PRESETS[spec.preset];
     const baseHex = p[0];
     const color = spec.color ?? __parseColor(baseHex);
@@ -924,6 +925,7 @@ function __makePart(name) {
         scale(s) { return __doc.update(name, { scale: Array.isArray(s) ? s : [s, s, s] }); },
         mat(spec, overrides) { return __doc.update(name, { mat: __shapeMat(spec, overrides) }); },
         key(frame, pose, opts) { __key(name, frame, pose, opts); return part; },
+        skin(rigObj, mode = "auto", opts = {}) { __skinPart(name, rigObj, mode, opts); return part; },
         stats() { return __doc.toShape(name).stats(); },
         toShape() { return __doc.toShape(name); },
         remove() { return __doc.remove(name); },
@@ -1050,6 +1052,7 @@ function __stack(shapes, opts = {}) {
 
 // World, studio, light, frame, camera (zero-trig!)
 function __shapeWorld(opts = {}) {
+    if (typeof opts?.graph === "function") return __shapeWorld.graph(opts.graph, opts);
     __shapeWorldSet = true;
     const strength = opts.strength ?? 1.0;
     const name = "ShapeWorld";
@@ -1439,6 +1442,21 @@ function __key(target, frame, pose = {}, opts = {}) {
         changed();
         return;
     }
+    if (target && target.__shapeRig || (state.armatures && state.armatures.some(a => a.name === tName))) {
+        const arm = (state.armatures ?? []).find(a => a.name === tName);
+        if (!arm) throw __shapeUnknown("BA202", "rig", tName, (state.armatures ?? []).map(a => a.name));
+        const boneNames = arm.bones.map(b => b.name);
+        for (const [bn, bp] of Object.entries(pose || {})) {
+            if (!boneNames.includes(bn)) throw __shapeUnknown("BA202", "bone", bn, boneNames);
+            const q = JSON.stringify(bn);
+            if (bp.rot) { const r = bp.rot.map(v => v * Math.PI / 180); for (let i = 0; i < 3; i++) setCurve(tName, `pose.bones[${q}].rotation_euler`, i, r[i]); }
+            if (bp.loc || bp.at) { const p = __toPt(bp.loc ?? bp.at); for (let i = 0; i < 3; i++) setCurve(tName, `pose.bones[${q}].location`, i, p[i]); }
+            if (bp.scale) { const s = Array.isArray(bp.scale) ? bp.scale : [bp.scale, bp.scale, bp.scale]; for (let i = 0; i < 3; i++) setCurve(tName, `pose.bones[${q}].scale`, i, s[i]); }
+        }
+        if (state.scene.frame_end < frame) state.scene.frame_end = frame;
+        changed();
+        return;
+    }
     const obj = state.objects.find(o => o.name === tName);
     if (!obj) throw __shapeUnknown("BA202", "target", tName, state.objects.map(o => o.name));
     if (pose.at) { const p = __toPt(pose.at); for (let i = 0; i < 3; i++) setCurve(tName, "location", i, p[i]); }
@@ -1595,6 +1613,7 @@ const __doc = {
     },
     has: name => state.objects.some(o => o.name === name) || !!__ensureGroups()[name],
     import: __import,
+    skin: (part, rigObj, mode = "auto", opts = {}) => __skinPart(typeof part === "string" ? part : part.name, rigObj, mode, opts),
     get(name) {
         if (!state.objects.some(o => o.name === name)) {
             const names = state.objects.filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal).map(o => o.name);
@@ -1703,8 +1722,388 @@ const __doc = {
 };
 
 const __qa = (opts = {}) => { __flush(); return __call("shape", { kind: "qa", opts }); };
-const __clearance = (a, b) => { __flush(); return __call("shape", { kind: "clearance", a: typeof a === "string" ? a : a.name, b: typeof b === "string" ? b : b.name }); };
+const __clearance = (a, b) => { __flush(); return __call("shape", { kind: "exact_clearance", a: typeof a === "string" ? a : a.name, b: typeof b === "string" ? b : b.name }); };
 
+// --- Declarative Cycles Shader Graph Builder (`mat.graph(fn, opts)` & `world.graph(fn, opts)`) ---
+function __isSocket(v) { return !!(v && typeof v === "object" && v.__sock); }
+function __toGraphVal(v, isColor = false) {
+    if (typeof v === "string" && (isColor || v.startsWith("#"))) {
+        const c = __parseColor(v, "color");
+        return [c[0], c[1], c[2], 1];
+    }
+    if (v && typeof v === "object" && v.__linear) return [v.r, v.g, v.b, 1];
+    if (Array.isArray(v) && isColor && v.length === 3) return [v[0], v[1], v[2], 1];
+    return v;
+}
+function __makeGraphBuilder(tree) {
+    const add = (catKey, props = {}) => {
+        const def = catalog[catKey];
+        if (!def) throw __shapeErr("BA104", `unknown shader node '${catKey}'`);
+        const [nname, inputs, outputs, defProps] = def;
+        const node = {
+            id: tree.next++, name: nname, type: "ShaderNode" + catKey,
+            props: { location: [tree.next * 180 - 600, 0], label: "", ...(defProps || {}), ...props },
+            inputs: inputs.map(v => {
+                const [iname, initial] = typeof v === "string" ? [v] : v;
+                return initial === undefined ? { name: iname } : { name: iname, value: Array.isArray(initial) ? initial.slice() : initial };
+            }),
+            outputs: outputs.map(oname => ({ name: oname })),
+        };
+        tree.nodes.push(node);
+        return node;
+    };
+    const wire = (src, dst, idx) => {
+        const s = __isSocket(src) ? src : (src && src.__node ? src.__default : null);
+        if (!s) return false;
+        const inp = dst.inputs[idx];
+        tree.links.push({ from: s.node.id, to: dst.id, out: s.name, out_index: s.index, input: inp.name, input_index: idx });
+        return true;
+    };
+    const setAt = (dst, idx, val, isColor = false) => {
+        if (val === undefined) return;
+        if (idx < 0 || idx >= dst.inputs.length) return;
+        if (wire(val, dst, idx)) return;
+        dst.inputs[idx].value = __toGraphVal(val, isColor);
+    };
+    const findIdx = (dst, name) => {
+        const norm = s => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
+        const target = norm(name);
+        return dst.inputs.findIndex(i => norm(i.name) === target);
+    };
+    const isColorSock = name => /color|mortar|tint/i.test(name);
+    const applyOpts = (dst, opts, aliases = {}, propKeys = []) => {
+        if (!opts || typeof opts !== "object" || __isSocket(opts) || opts.__node) return;
+        const validInputs = dst.inputs.map(i => i.name).concat(Object.keys(aliases)).concat(propKeys);
+        for (const [k, v] of Object.entries(opts)) {
+            if (v === undefined) continue;
+            if (propKeys.includes(k)) { dst.props[k] = v; continue; }
+            const mapped = aliases[k];
+            if (typeof mapped === "number") { setAt(dst, mapped, v, isColorSock(dst.inputs[mapped]?.name || "")); continue; }
+            const sname = mapped ?? k;
+            const idx = findIdx(dst, sname);
+            if (idx >= 0) { setAt(dst, idx, v, isColorSock(dst.inputs[idx].name)); continue; }
+            if (Object.hasOwn(dst.props, k)) { dst.props[k] = v; continue; }
+            throw __shapeUnknown("BA103", `${dst.name} socket`, k, validInputs);
+        }
+    };
+    const wrap = (node, defOut = 0) => {
+        const socks = node.outputs.map((o, i) => Object.freeze({ __sock: true, node, name: o.name, index: i }));
+        const norm = s => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
+        const base = { __node: true, node, __default: socks[defOut] || socks[0], out: (name) => {
+            const i = node.outputs.findIndex(o => norm(o.name) === norm(name));
+            if (i < 0) throw __shapeUnknown("BA103", `${node.name} output`, name, node.outputs.map(o => o.name));
+            return socks[i];
+        }};
+        for (let i = 0; i < node.outputs.length; i++) {
+            const o = node.outputs[i].name;
+            const camel = o.replace(/[^a-zA-Z0-9]+(.)/g, (_, c) => c.toUpperCase()).replace(/^([A-Z]+)(?=[A-Z][a-z]|$)/, m => m.toLowerCase()).replace(/^[A-Z]/, c => c.toLowerCase());
+            base[camel] = socks[i];
+            base[o] = socks[i];
+            base[norm(o)] = socks[i];
+        }
+        return Object.freeze(base);
+    };
+    const simple = (cat, aliases = {}, propKeys = [], defOut = 0) => (opts = {}) => {
+        const nd = add(cat);
+        applyOpts(nd, opts, aliases, propKeys);
+        return wrap(nd, defOut);
+    };
+    const raw = {
+        principled: simple("BsdfPrincipled", { color: "Base Color", coat: "Coat Weight", coatRough: "Coat Roughness", transmission: "Transmission Weight", sss: "Subsurface Weight", sssScale: "Subsurface Scale", sheen: "Sheen Weight", aniso: "Anisotropic", anisoRot: "Anisotropic Rotation", thinFilm: "Thin Film Thickness", thinFilmIor: "Thin Film IOR", emission: "Emission Color", emissionStrength: "Emission Strength" }),
+        diffuse: simple("BsdfDiffuse"),
+        glossy: simple("BsdfGlossy", {}, ["distribution"]),
+        glass: simple("BsdfGlass", { ior: "IOR", thinFilm: "Thin Film Thickness", thinFilmIor: "Thin Film IOR" }, ["distribution"]),
+        refraction: simple("BsdfRefraction", { ior: "IOR" }, ["distribution"]),
+        transparent: (optsOrCol = {}) => { const nd = add("BsdfTransparent"); if (typeof optsOrCol === "string" || Array.isArray(optsOrCol) || __isSocket(optsOrCol) || optsOrCol?.__node) setAt(nd, 0, optsOrCol, true); else applyOpts(nd, optsOrCol); return wrap(nd); },
+        translucent: simple("BsdfTranslucent"),
+        anisotropic: simple("BsdfAnisotropic", { aniso: "Anisotropy" }, ["distribution"]),
+        toon: simple("BsdfToon", {}, ["component"]),
+        hair: simple("BsdfHair", {}, ["component"]),
+        holdout: () => wrap(add("Holdout")),
+        emission: (optsOrCol = {}, strength) => { const nd = add("Emission"); if (typeof optsOrCol === "string" || Array.isArray(optsOrCol) || __isSocket(optsOrCol) || optsOrCol?.__node) { setAt(nd, 0, optsOrCol, true); if (strength !== undefined) setAt(nd, 1, strength); } else applyOpts(nd, optsOrCol); return wrap(nd); },
+        mixShader: (a, b, fac = 0.5) => { const nd = add("MixShader"); if (a && !__isSocket(a) && !a.__node && typeof a === "object") { setAt(nd, 0, a.fac ?? 0.5); setAt(nd, 1, a.a ?? a.shader1); setAt(nd, 2, a.b ?? a.shader2); } else { setAt(nd, 0, fac); setAt(nd, 1, a); setAt(nd, 2, b); } return wrap(nd); },
+        addShader: (a, b) => { const nd = add("AddShader"); setAt(nd, 0, a); setAt(nd, 1, b); return wrap(nd); },
+        volumePrincipled: simple("VolumePrincipled", { color: "Color", density: "Density", anisotropy: "Anisotropy", absorption: "Absorption Color", emission: "Emission Color", emissionStrength: "Emission Strength" }),
+        volumeAbsorption: simple("VolumeAbsorption"),
+        volumeScatter: simple("VolumeScatter", {}, ["phase"]),
+        texCoord: () => wrap(add("TexCoord"), 3),
+        mapping: simple("Mapping", { rot: "Rotation", loc: "Location" }, ["vector_type"]),
+        geometry: () => wrap(add("NewGeometry")),
+        objectInfo: () => wrap(add("ObjectInfo")),
+        lightPath: () => wrap(add("LightPath")),
+        layerWeight: (blend = 0.5) => { const nd = add("LayerWeight"); if (typeof blend === "object" && !__isSocket(blend) && !blend.__node) applyOpts(nd, blend); else setAt(nd, 0, blend); return wrap(nd, 1); },
+        fresnel: (ior = 1.45) => { const nd = add("Fresnel"); if (typeof ior === "object" && !__isSocket(ior) && !ior.__node) applyOpts(nd, ior); else setAt(nd, 0, ior); return wrap(nd); },
+        ambientOcclusion: simple("AmbientOcclusion", { dist: "Distance", onlyLocal: "only_local" }, ["samples", "inside", "only_local"], 1),
+        ao: simple("AmbientOcclusion", { dist: "Distance", onlyLocal: "only_local" }, ["samples", "inside", "only_local"], 1),
+        bevel: (optsOrR = {}) => { const nd = add("Bevel"); if (typeof optsOrR === "number" || __isSocket(optsOrR) || optsOrR?.__node) setAt(nd, 0, optsOrR); else applyOpts(nd, optsOrR, {}, ["samples"]); return wrap(nd); },
+        cameraData: () => wrap(add("CameraData")),
+        attribute: (name) => wrap(add("Attribute", { attribute_name: String(typeof name === "object" ? name.name : name) })),
+        uvMap: (name = "UVMap") => wrap(add("UVMap", { uv_map: String(typeof name === "object" ? name.name : name) })),
+        vertexColor: (name = "Color") => wrap(add("VertexColor", { layer_name: String(typeof name === "object" ? name.name : name) })),
+        noise: simple("TexNoise", { dims: "noise_dimensions" }, ["noise_dimensions", "normalize", "noise_type"]),
+        voronoi: simple("TexVoronoi", {}, ["voronoi_dimensions", "feature", "distance", "normalize"]),
+        wave: simple("TexWave", {}, ["wave_type", "bands_direction", "rings_direction", "wave_profile"]),
+        brick: simple("TexBrick", {}, ["offset", "offset_frequency", "squash", "squash_frequency"]),
+        checker: simple("TexChecker"),
+        gradient: simple("TexGradient", { type: "gradient_type" }, ["gradient_type"]),
+        image: (path, opts = {}) => { const nd = add("TexImage", opts); nd.image = __shapeLoadImage(String(typeof path === "object" ? path.path : path)); if (opts.vector) setAt(nd, 0, opts.vector); return wrap(nd); },
+        sky: (opts = {}) => {
+            const elev = (opts.sunElevation ?? 15) * Math.PI / 180;
+            const rot = (opts.sunRotation ?? 0) * Math.PI / 180;
+            const nd = add("TexSky", {
+                sky_type: String(opts.model ?? "NISHITA").toUpperCase(),
+                sun_disc: opts.sunDisc ?? true, sun_elevation: elev, sun_rotation: rot,
+                sun_direction: [Math.sin(rot) * Math.cos(elev), -Math.cos(rot) * Math.cos(elev), Math.sin(elev)],
+                air_density: opts.air ?? 1, dust_density: opts.dust ?? 1.2, aerosol_density: opts.dust ?? 1.2, ozone_density: opts.ozone ?? 1.2,
+                sun_intensity: opts.sunIntensity ?? 1, altitude: opts.altitude ?? 0,
+            });
+            return wrap(nd);
+        },
+        colorRamp: (fac, stops = [[0, "#000000"], [1, "#ffffff"]], opts = {}) => {
+            const nd = add("ValToRGB");
+            setAt(nd, 0, fac);
+            nd.ramp = {
+                interpolation: String(opts.interpolation ?? "LINEAR").toUpperCase(),
+                color_mode: "RGB",
+                elements: stops.map(s => {
+                    const pos = Array.isArray(s) ? s[0] : s.pos;
+                    const col = __toGraphVal(Array.isArray(s) ? s[1] : s.color, true);
+                    return { position: pos, color: col };
+                }),
+            };
+            return wrap(nd);
+        },
+        mix: (a, b, fac = 0.5, opts = {}) => {
+            const nd = add("MixRGB", { blend_type: String(opts.blend ?? opts.mode ?? "MIX").toUpperCase(), use_clamp: !!opts.clamp });
+            if (a && !__isSocket(a) && !a.__node && !Array.isArray(a) && typeof a === "object") {
+                if (a.blend || a.mode) nd.props.blend_type = String(a.blend ?? a.mode).toUpperCase();
+                if (a.clamp) nd.props.use_clamp = true;
+                setAt(nd, 0, a.fac ?? 0.5); setAt(nd, 1, a.a ?? a.color1, true); setAt(nd, 2, a.b ?? a.color2, true);
+            } else {
+                setAt(nd, 0, fac); setAt(nd, 1, a, true); setAt(nd, 2, b, true);
+            }
+            return wrap(nd);
+        },
+        math: (op, a, b, c, opts = {}) => {
+            const nd = add("Math", { operation: String(op).toUpperCase(), use_clamp: !!opts.clamp });
+            setAt(nd, 0, a); if (b !== undefined) setAt(nd, 1, b); if (c !== undefined) setAt(nd, 2, c);
+            return wrap(nd);
+        },
+        vectorMath: (op, a, b, scale) => {
+            const map = { dot: "DOT_PRODUCT", cross: "CROSS_PRODUCT", sub: "SUBTRACT", mul: "MULTIPLY", div: "DIVIDE", norm: "NORMALIZE", len: "LENGTH", dist: "DISTANCE" };
+            const normOp = map[String(op).toLowerCase()] ?? String(op).toUpperCase();
+            const nd = add("VectorMath", { operation: normOp });
+            setAt(nd, 0, a); if (b !== undefined) setAt(nd, 1, b); if (scale !== undefined) setAt(nd, 3, scale);
+            return wrap(nd, (normOp === "DOT_PRODUCT" || normOp === "LENGTH" || normOp === "DISTANCE") ? 1 : 0);
+        },
+        mapRange: (val, opts = {}) => { const nd = add("MapRange"); setAt(nd, 0, val); applyOpts(nd, opts, { fromMin: "From Min", fromMax: "From Max", toMin: "To Min", toMax: "To Max" }, ["clamp", "interpolation_type"]); return wrap(nd); },
+        clamp: (val, min = 0, max = 1) => { const nd = add("Clamp"); setAt(nd, 0, val); setAt(nd, 1, min); setAt(nd, 2, max); return wrap(nd); },
+        separateXYZ: (v) => { const nd = add("SeparateXYZ"); setAt(nd, 0, v); return wrap(nd); },
+        combineXYZ: (x = 0, y = 0, z = 0) => { const nd = add("CombineXYZ"); setAt(nd, 0, x); setAt(nd, 1, y); setAt(nd, 2, z); return wrap(nd); },
+        separateColor: (c, mode = "RGB") => { const nd = add("SeparateColor", { mode: String(mode).toUpperCase() }); setAt(nd, 0, c, true); return wrap(nd); },
+        combineColor: (r = 0, g = 0, b = 0, mode = "RGB") => { const nd = add("CombineColor", { mode: String(mode).toUpperCase() }); setAt(nd, 0, r); setAt(nd, 1, g); setAt(nd, 2, b); return wrap(nd); },
+        hueSat: (color, opts = {}) => { const nd = add("HueSaturation"); setAt(nd, 4, color, true); applyOpts(nd, opts); return wrap(nd); },
+        brightContrast: (color, bright = 0, contrast = 0) => { const nd = add("BrightContrast"); setAt(nd, 0, color, true); setAt(nd, 1, bright); setAt(nd, 2, contrast); return wrap(nd); },
+        gamma: (color, g = 1) => { const nd = add("Gamma"); setAt(nd, 0, color, true); setAt(nd, 1, g); return wrap(nd); },
+        invert: (color, fac = 1) => { const nd = add("Invert"); setAt(nd, 0, fac); setAt(nd, 1, color, true); return wrap(nd); },
+        blackbody: (temp = 2700) => { const nd = add("Blackbody"); setAt(nd, 0, temp); return wrap(nd); },
+        bump: (height, opts = {}) => { const nd = add("Bump"); if (height && !__isSocket(height) && !height.__node && typeof height === "object") applyOpts(nd, height); else { setAt(nd, 3, height); applyOpts(nd, opts); } return wrap(nd); },
+        normalMap: (color, opts = {}) => { const nd = add("NormalMap"); setAt(nd, 1, color, true); applyOpts(nd, opts, {}, ["space", "uv_map"]); return wrap(nd); },
+        displacement: (height, opts = {}) => { const nd = add("Displacement"); if (height && !__isSocket(height) && !height.__node && typeof height === "object") applyOpts(nd, height); else { setAt(nd, 0, height); applyOpts(nd, opts, {}, ["space"]); } return wrap(nd); },
+        rgb: (col) => wrap(add("RGB", { default_value: __toGraphVal(col, true) })),
+        value: (v) => wrap(add("Value", { default_value: Number(v) })),
+        background: (col, strength = 1) => { const nd = add("Background"); setAt(nd, 0, col, true); setAt(nd, 1, strength); return wrap(nd); },
+        preset: (name, overrides = {}) => {
+            const sp = __shapeMat(name, overrides);
+            const p = __SHAPE_PRESETS[sp.preset];
+            return raw.principled({ color: sp.color ?? p[0], metallic: sp.metallic ?? p[1], roughness: sp.roughness ?? p[2], coat: sp.coat ?? p[3], coatRough: sp.coatRough ?? p[4], transmission: sp.transmission ?? p[5], ior: sp.ior ?? p[6] });
+        },
+        _add: add, _wire: wire,
+    };
+    const keys = Object.keys(raw).filter(k => !k.startsWith("_"));
+    raw.node = (name, ...args) => {
+        if (typeof raw[name] !== "function") throw __shapeUnknown("BA104", "shader node", String(name), keys);
+        return raw[name](...args);
+    };
+    raw.nodes = Object.freeze(keys);
+    return Object.freeze(raw);
+}
+
+__shapeMat.graph = function(fn, opts = {}) {
+    if (typeof fn !== "function") throw __shapeErr("BA104", "mat.graph(fn) expects a builder function (n => ...)");
+    const tree = { nodes: [], links: [], next: 1 };
+    const n = __makeGraphBuilder(tree);
+    const res = fn(n);
+    const out = n._add("OutputMaterial");
+    if (__isSocket(res) || res?.__node) {
+        n._wire(res, out, 0);
+    } else if (res && typeof res === "object") {
+        if (res.surface) n._wire(res.surface, out, 0);
+        if (res.volume) n._wire(res.volume, out, 1);
+        if (res.displacement) n._wire(res.displacement, out, 2);
+    } else {
+        throw __shapeErr("BA104", "mat.graph(fn) must return a shader node or { surface, volume?, displacement? }");
+    }
+    const baseName = opts.name ?? "GraphMat";
+    const name = unique(state.materials, baseName);
+    const rec = { ...materialDefaults(), name, use_nodes: true, tree, diffuse_color: [0.8, 0.8, 0.8, 1] };
+    if (opts.displacement) rec.displacement_method = String(opts.displacement).toLowerCase();
+    state.materials.push(rec);
+    changed();
+    return Object.freeze({ __shapeMat: true, __graphName: name, name, preset: "matte_plastic", raw: {} });
+};
+
+__shapeWorld.graph = function(fn, opts = {}) {
+    __shapeWorldSet = true;
+    const tree = { nodes: [], links: [], next: 1 };
+    const n = __makeGraphBuilder(tree);
+    const res = fn(n);
+    const out = n._add("OutputWorld");
+    if (__isSocket(res) || res?.__node) n._wire(res, out, 0);
+    else if (res && typeof res === "object") {
+        if (res.surface) n._wire(res.surface, out, 0);
+        if (res.volume) n._wire(res.volume, out, 1);
+    }
+    const name = opts.name ?? "ShapeWorld";
+    let w = state.worlds.find(x => x.name === name);
+    if (!w) { w = { name, use_nodes: true, color: [0.05, 0.05, 0.05, 1] }; state.worlds.push(w); }
+    w.use_nodes = true;
+    w.tree = tree;
+    state.scene.world = name;
+    state.scene.view_settings.view_transform = "AgX";
+    if (opts.exposure !== undefined) state.scene.view_settings.exposure = opts.exposure;
+    changed();
+};
+
+// --- Declarative Skeletal Rig, Skinning & Pose Builder (`rig(name, bones, opts)`) ---
+function __ensureEmpty(name, loc) {
+    let r = state.objects.find(o => o.name === name);
+    if (!r) r = recordFor(name, "EMPTY", name, { location: loc, rotation: [0, 0, 0], scale: [1, 1, 1] });
+    else r.location = loc.slice();
+    r.hide_render = true;
+    r.studioRig = true;
+    changed();
+    return r.name;
+}
+
+function __skinPart(partName, rigObj, mode = "auto", opts = {}) {
+    __flush();
+    const rigName = typeof rigObj === "string" ? rigObj : rigObj?.name;
+    const arm = (state.armatures ?? []).find(a => a.name === rigName);
+    if (!arm) throw __shapeUnknown("BA202", "rig", String(rigName), (state.armatures ?? []).map(a => a.name));
+    const res = __call("shape", { kind: "skin", opts: { part: partName, bones: arm.bones, mode, ...opts } });
+    if (!state.skins) state.skins = {};
+    state.skins[partName] = { armature: rigName, groups: res.groups, weights: res.weights };
+    const rec = state.objects.find(o => o.name === partName);
+    if (rec) rec.skinnedTo = rigName;
+    changed();
+    return res;
+}
+
+function __shapeRigCreate(name, bonesSpec, opts = {}) {
+    if (!name || typeof name !== "string") throw __shapeErr("BA201", "rig(name, bones) requires a string name");
+    const rawList = [];
+    if (Array.isArray(bonesSpec)) {
+        for (const item of bonesSpec) {
+            if (Array.isArray(item)) rawList.push({ name: item[0], head: item[1], tail: item[2], parent: item[3] ?? null });
+            else rawList.push({ ...item });
+        }
+    } else if (bonesSpec && typeof bonesSpec === "object") {
+        for (const [bname, spec] of Object.entries(bonesSpec)) {
+            rawList.push({ name: bname, ...spec });
+        }
+    } else {
+        throw __shapeErr("BA301", "rig bones must be an object map or array");
+    }
+    // Resolve omitted head from parent.tail (and default connect: true)
+    const byName = new Map(rawList.map(b => [b.name, b]));
+    for (const b of rawList) {
+        if (!b.head && b.parent && byName.has(b.parent)) {
+            b.head = byName.get(b.parent).tail;
+            if (b.connect === undefined) b.connect = true;
+        }
+        b.head = __toPt(b.head ?? [0, 0, 0]);
+        b.tail = __toPt(b.tail ?? [b.head[0], b.head[1] + 0.2, b.head[2]]);
+        b.roll = ((b.roll ?? 0) * Math.PI) / 180;
+    }
+    const validated = __call("shape", { kind: "rig_validate", opts: { bones: rawList } });
+    if (!state.armatures) state.armatures = [];
+    const exIdx = state.armatures.findIndex(a => a.name === name);
+    const arm = { name, bones: validated.bones, pose: {}, constraints: [] };
+    if (exIdx >= 0) state.armatures[exIdx] = arm; else state.armatures.push(arm);
+    let ob = state.objects.find(o => o.name === name);
+    const at = __toPt(opts.at ?? [0, 0, 0]);
+    if (!ob) ob = recordFor(name, "ARMATURE", name, { location: at, rotation: [0, 0, 0], scale: [1, 1, 1] });
+    else { ob.type = "ARMATURE"; ob.location = at; }
+    changed();
+
+    const boneNames = () => arm.bones.map(b => b.name);
+    const checkBone = bn => { if (!boneNames().includes(bn)) throw __shapeUnknown("BA202", "bone", bn, boneNames()); };
+    const handle = {
+        __shapeRig: true,
+        name,
+        bones: arm.bones,
+        ik(bone, ikOpts = {}) {
+            checkBone(bone);
+            let target = ikOpts.target;
+            let subtarget = ikOpts.subtarget ?? "";
+            if (Array.isArray(target) || target?.pos) target = __ensureEmpty(`${name}_IK_${bone}`, __toPt(target));
+            else if (target?.name) target = target.name;
+            let pole_target = ikOpts.pole ?? ikOpts.poleTarget ?? "";
+            if (Array.isArray(pole_target) || pole_target?.pos) pole_target = __ensureEmpty(`${name}_Pole_${bone}`, __toPt(pole_target));
+            else if (pole_target?.name) pole_target = pole_target.name;
+            arm.constraints.push({
+                bone, name: ikOpts.name ?? `IK_${bone}`, type: "IK",
+                target: target ?? "", subtarget,
+                pole_target, pole_subtarget: ikOpts.poleSubtarget ?? "",
+                pole_angle: ((ikOpts.poleAngle ?? 0) * Math.PI) / 180,
+                chain_length: ikOpts.chainLen ?? ikOpts.chain_length ?? 2,
+                iterations: ikOpts.iterations ?? 500,
+                influence: ikOpts.influence ?? 1.0,
+            });
+            changed();
+            return handle;
+        },
+        constrain(bone, kind, cOpts = {}) {
+            checkBone(bone);
+            const t = String(kind).toUpperCase().replace(/[^A-Z]/g, "_");
+            let target = cOpts.target ?? "";
+            if (Array.isArray(target) || target?.pos) target = __ensureEmpty(`${name}_C_${bone}_${t}`, __toPt(target));
+            else if (target?.name) target = target.name;
+            const entry = { bone, name: cOpts.name ?? `${t}_${bone}`, type: t, target, subtarget: cOpts.subtarget ?? "", influence: cOpts.influence ?? 1.0 };
+            if (t === "LIMIT_ROTATION") {
+                const d2r = v => (v * Math.PI) / 180;
+                let flag = 0;
+                if (cOpts.x) { entry.xmin = d2r(cOpts.x[0]); entry.xmax = d2r(cOpts.x[1]); flag |= 1; }
+                if (cOpts.y) { entry.ymin = d2r(cOpts.y[0]); entry.ymax = d2r(cOpts.y[1]); flag |= 2; }
+                if (cOpts.z) { entry.zmin = d2r(cOpts.z[0]); entry.zmax = d2r(cOpts.z[1]); flag |= 4; }
+                entry.flag = flag;
+            }
+            if (cOpts.trackAxis !== undefined) entry.track_axis = cOpts.trackAxis;
+            if (cOpts.upAxis !== undefined) entry.up_axis = cOpts.upAxis;
+            arm.constraints.push(entry);
+            changed();
+            return handle;
+        },
+        pose(poses = {}) {
+            for (const [bn, bp] of Object.entries(poses)) {
+                checkBone(bn);
+                const pe = arm.pose[bn] || (arm.pose[bn] = { loc: [0, 0, 0], eul: [0, 0, 0], scale: [1, 1, 1] });
+                if (bp.rot) pe.eul = bp.rot.map(v => (v * Math.PI) / 180);
+                if (bp.loc || bp.at) pe.loc = __toPt(bp.loc ?? bp.at);
+                if (bp.scale) pe.scale = Array.isArray(bp.scale) ? bp.scale.slice() : [bp.scale, bp.scale, bp.scale];
+            }
+            changed();
+            return handle;
+        },
+        key(frame, poses, kOpts) { __key(handle, frame, poses, kOpts); return handle; },
+        skin(part, mode = "auto", sOpts = {}) { __skinPart(typeof part === "string" ? part : part.name, handle, mode, sOpts); return handle; },
+    };
+    return handle;
+}
+
+const __exactClearance = (a, b) => { __flush(); return __call("shape", { kind: "exact_clearance", a: typeof a === "string" ? a : a.name, b: typeof b === "string" ? b : b.name }); };
+const __exactOverlaps = (tol = 0) => { __flush(); return __call("shape", { kind: "exact_overlaps", tol }); };
 const __shapeApi = Object.freeze({
     ...__builders,
     sketch: __sketch, spline: __spline, bezier: __bezier, path: __path, stack: __stack,
@@ -1715,7 +2114,7 @@ const __shapeApi = Object.freeze({
     group: __shapeGroup, inst: __shapeInst, key: __key, turntable: __turntable,
     timeline: __timeline, physics: __physics, cloth: __cloth, fluid: __fluid, rigid: __rigid,
     solvePhysics: __solvePhysics, import: __import, compare: __compare,
-    doc: __doc, qa: __qa, clearance: __clearance,
+    rig: __shapeRigCreate, doc: __doc, qa: __qa, clearance: __clearance, _exactClearance: __exactClearance, _exactOverlaps: __exactOverlaps,
     _surfaces: (names) => { __flush(); return __call("shape", { kind: "surfaces", names: names ?? null }); },
     _setRes: (w, h) => { __shapeTargetRes = [w, h]; state.scene.render.resolution_x = w; state.scene.render.resolution_y = h; },
     _evalFrame: (f) => {
@@ -1745,6 +2144,17 @@ const __shapeApi = Object.freeze({
             if (c.path === "location") { obj.location = obj.location || [0, 0, 0]; obj.location[c.index] = v; touched = true; }
             else if (c.path === "rotation_euler") { obj.rotation = obj.rotation || [0, 0, 0]; delete obj.rotation_euler; obj.rotation[c.index] = v; touched = true; }
             else if (c.path === "scale") { obj.scale = obj.scale || [1, 1, 1]; obj.scale[c.index] = v; touched = true; }
+            else if (c.path.startsWith("pose.bones[") && state.armatures) {
+                const m = /^pose\.bones\["([^"]+)"\]\.(rotation_euler|location|scale)$/.exec(c.path);
+                const arm = m && state.armatures.find(a => a.name === c.owner);
+                if (m && arm) {
+                    if (!arm.pose) arm.pose = {};
+                    const pe = arm.pose[m[1]] || (arm.pose[m[1]] = { loc: [0, 0, 0], eul: [0, 0, 0], scale: [1, 1, 1] });
+                    const key = m[2] === "rotation_euler" ? "eul" : (m[2] === "location" ? "loc" : "scale");
+                    pe[key][c.index] = v;
+                    touched = true;
+                }
+            }
         }
         if (touched) { state.scene.frame_current = f; changed(); }
         return touched;

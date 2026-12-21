@@ -8,6 +8,7 @@ mod modify;
 mod physics;
 mod placement;
 mod qa;
+mod rig;
 mod round;
 mod sdf;
 mod solids;
@@ -420,6 +421,17 @@ impl Arena {
             "fluid_presets" => return Ok(physics::fluid_presets()),
             "import" => return import::import_file(draft, &p["opts"]),
             "compare" => return import::compare_meshes(draft, &p["opts"]),
+            "rig_validate" => return rig::validate(&p["opts"]),
+            "skin" => return rig::compute_skin(draft, &p["opts"]),
+            "exact_clearance" => {
+                let a = p["a"].as_str().context("missing a")?;
+                let b = p["b"].as_str().context("missing b")?;
+                return qa::exact_pair_clearance(draft, a, b);
+            }
+            "exact_overlaps" => {
+                let tol = p["tol"].as_f64().unwrap_or(0.0) as f32;
+                return Ok(qa::exact_overlaps(draft, tol));
+            }
             _ => {}
         }
 

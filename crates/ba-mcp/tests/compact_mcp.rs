@@ -29,7 +29,7 @@ fn default_tools_list_is_4_tools_and_under_4kb() {
     let tools = list["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, TOOL_NAMES);
-    assert!(raw.len() <= 3072, "tools/list exceeded 3 KB: {} bytes\n{raw}", raw.len());
+    assert!(raw.len() <= 2560, "tools/list exceeded 2.5 KB: {} bytes\n{raw}", raw.len());
 }
 
 #[test]

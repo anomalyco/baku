@@ -52,11 +52,12 @@ ba run scene.js --render final.png --spp 32 --size 960x960 --out model.glb --dev
 
 | Area | Commands |
 | --- | --- |
-| Textures & baking | `ba texture extract \| delight \| project`, `ba bake`, `ba bake.maps`, `ba bake.physics` |
+| Textures & bake | `ba texture`, `ba bake`, `ba bake.maps`, `ba bake.physics` |
 | Physics (native) | `cloth()`, `fluid()`, `rigid()`, `ba.cloth/fluid/rigid.solve` (GPU, in `ba run`) |
-| Import / sky / DOF | `--in file.{blend,glb,obj,stl}` / `doc.import()`, `sky("nishita")`, `dof: {focus, fstop}` |
+| Shaders & rig | `mat.graph(n=>...)` (`guide shaders`), `rig()`/`.skin()`/`.ik()` (`guide rig`) |
+| Import / sky / DOF | `--in file.{blend,glb,obj,stl}`, `doc.import()`, `sky("nishita")`, `dof` |
 | Video & audio | `ba edit` (PNG/audio to MP4) |
 | Farm & jobs | `ba farm`, `ba worker`, `ba status`, `ba job.wait` |
-| QA, lint & diff | `render.contact_sheet`, `image.diff/stats`, `scene.lint/overlaps/validate`, `spatial.clearance/section`, `mesh.compare`, `snapshot.save/diff/restore`, `camera.fit/project` |
+| QA & diff | `render.contact_sheet`, `image.diff/stats`, `scene.lint/overlaps`, `spatial.clearance/section`, `mesh.compare`, `snapshot.save/diff/restore`, `camera.fit/project` |
 | MCP | `ba mcp` (4 tools: `ba_run`, `ba_call`, `ba_guide`, `ba_status`, 2.3 KB; attaches PNGs) |
 | Legacy | `ba guide "bpy to JS"` (`--legacy-blender`) |

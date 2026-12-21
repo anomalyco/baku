@@ -334,6 +334,23 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         )?;
     }
 
+    let slot_already_held = std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty());
+    let uses_gpu_physics = code.contains("cloth(")
+        || code.contains("fluid(")
+        || code.contains("rigid(")
+        || code.contains("cloth.solve")
+        || code.contains("fluid.solve")
+        || code.contains("rigid.solve")
+        || code.contains("physics(");
+    let needs_gpu_render = opts.device != "CPU" && (opts.views.is_some() || opts.render.is_some() || opts.frames.is_some());
+    let mut gpu_admission = if uses_gpu_physics && !slot_already_held {
+        crate::gpu_cmd::acquire(globals, "ba-run-physics")
+            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?
+    } else {
+        None
+    };
+    let mut gpu_wait_ms = crate::gpu_cmd::wait_ms(&gpu_admission);
+
     let (rw, rh) = opts.size.unwrap_or(if opts.preview { (400, 400) } else { (960, 960) });
     let mut wrapped = format!("ba.shape._setRes({rw},{rh});\n");
     wrapped.push_str(&code);
@@ -347,20 +364,17 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         }),
     )?;
     let script_ms = t_script.elapsed().as_secs_f64() * 1000.0;
+    if !needs_gpu_render {
+        gpu_admission = None;
+    } else if gpu_admission.is_none() && !slot_already_held {
+        gpu_admission = crate::gpu_cmd::acquire(globals, "ba-run")
+            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?;
+        gpu_wait_ms += crate::gpu_cmd::wait_ms(&gpu_admission);
+    }
 
     let (w, h) = opts.size.unwrap_or(if opts.preview { (400, 400) } else { (960, 960) });
     let spp = opts.spp.unwrap_or(if opts.preview { 8 } else { 32 });
     let mut artifacts = Map::new();
-
-    let needs_gpu_render = opts.device != "CPU" && (opts.views.is_some() || opts.render.is_some() || opts.frames.is_some());
-    let slot_already_held = std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty());
-    let gpu_admission = if needs_gpu_render && !slot_already_held {
-        crate::gpu_cmd::acquire(globals, "ba-run")
-            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?
-    } else {
-        None
-    };
-    let gpu_wait_ms = crate::gpu_cmd::wait_ms(&gpu_admission);
 
     let t_render = Instant::now();
     if let Some(ref views_name) = opts.views {

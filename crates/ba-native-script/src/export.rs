@@ -133,16 +133,18 @@ pub(crate) fn blend(doc: &Document) -> Result<Vec<u8>> {
     crate::fixed::write(&mut file, &doc.studio)?;
     crate::studio::visibility(&mut file, &doc.studio)?;
     let nodes = crate::action_blocks::nodes::write(&file, &doc.studio)?;
-    if nodes.is_some()
-        || doc.studio["curves"]
-            .as_array()
-            .is_some_and(|curves| !curves.is_empty())
-    {
-        let raw = crate::action_blocks::write(
-            nodes.unwrap_or_else(|| file.as_bytes().to_vec()),
-            &doc.studio["curves"],
-        )?;
+    let has_rigs = doc.studio["armatures"].as_array().is_some_and(|a| !a.is_empty())
+        || doc.studio["skins"].as_object().is_some_and(|s| !s.is_empty());
+    let has_curves = doc.studio["curves"].as_array().is_some_and(|c| !c.is_empty());
+    if nodes.is_some() || has_rigs || has_curves {
+        let mut raw = nodes.unwrap_or_else(|| file.as_bytes().to_vec());
         drop(file);
+        if has_rigs {
+            raw = crate::action_blocks::rig::write(raw, &doc.studio)?;
+        }
+        if has_curves {
+            raw = crate::action_blocks::write(raw, &doc.studio["curves"])?;
+        }
         return Ok(Blend::parse(&raw)?.to_bytes(Compression::Zstd)?);
     }
     Ok(file.to_bytes(Compression::Zstd)?)

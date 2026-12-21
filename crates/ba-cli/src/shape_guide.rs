@@ -4,6 +4,8 @@
 const MANIFEST: &str = r##"Baku `ba.shape` guide topics (run: ba guide <topic>)
   shape      Core geometry, anchors, placement & quick start (~4.6 KB)
   materials  36 sRGB PBR presets, modifiers, decals, studio & framing (~2.8 KB)
+  shaders    Declarative Cycles shader graph builder `mat.graph(n => ...)` & `world.graph(...)`
+  rig        Declarative skeletal rigging `rig()`, `.skin()`, `.ik()`, `.constrain()`, `.pose()`
   scene      Groups, pivots, instancing, keyframes, turntable, physics & doc edits (~1.9 KB)
   qa         Inline spatial QA, clearance, contact sheets & BA1xx-BA5xx error codes (~1.3 KB)
   run        Single-command `ba run` workflow flags & examples (~1.0 KB)
@@ -73,7 +75,8 @@ ANCHORS & ZERO-TRIG PLACEMENT (u = right, v = up when viewing a face)
 More: ba guide materials | scene | qa | run | all  (or: ba guide --list)
 "##;
 
-const MATERIALS: &str = r##"ba.shape materials, decals & studio (all colors sRGB by default; linear() escape hatch)
+const MATERIALS: &str = r##"(For custom Cycles node graphs run `ba guide shaders`; for skeletal rigging run `ba guide rig`.)
+ba.shape materials, decals & studio (all colors sRGB by default; linear() escape hatch)
 Colors: "#rrggbb", "#rgb", sRGB [r, g, b] in 0..1, rgb(r, g, b) in 0..255, or linear(r, g, b).
 Shorthand: shape.mat("walnut") | shape.mat("#c81d25") | shape.mat("enamel", { color: "#14453d", coat: 0.85 })
 Presetless mat({ ... }) and "#hex" default to matte_plastic (roughness 0.48, metallic 0).
@@ -237,10 +240,68 @@ pub fn lookup(name: &str) -> Option<String> {
     match name.to_ascii_lowercase().as_str() {
         "shape" => Some(CORE.to_owned()),
         "materials" | "mat" | "lookdev" | "studio" => Some(MATERIALS.to_owned()),
+        "shaders" | "shader" | "graph" | "nodes" => Some(SHADERS.to_owned()),
+        "rig" | "rigging" | "armature" | "skin" | "ik" | "pose" => Some(RIG.to_owned()),
         "scene" | "anim" | "doc" | "edit" | "groups" => Some(SCENE.to_owned()),
         "qa" | "errors" | "diagnostics" => Some(QA.to_owned()),
         "run" => Some(CLI.to_owned()),
-        "all" => Some(format!("{CORE}\n{MATERIALS}\n{SCENE}\n{QA}\n{CLI}")),
+        "all" => Some(format!("{CORE}\n{MATERIALS}\n{SHADERS}\n{RIG}\n{SCENE}\n{QA}\n{CLI}")),
         _ => None,
     }
 }
+const SHADERS: &str = r##"shaders — declarative Cycles shader graph builder (`mat.graph` & `world.graph`)
+Compiles straight to real Blender 5.3 `bNodeTree` SDNA (and BSG1 Cycles nodes).
+Hex/sRGB strings (`"#rrggbb"`) are automatically converted to linear RGBA.
+
+EXAMPLE:
+  const bronze = mat.graph(n => {
+    const ao = n.ambientOcclusion({ distance: 0.04, samples: 8 }).ao;
+    const ns = n.noise({ scale: 18, detail: 6, vector: n.texCoord().object }).fac;
+    const col = n.mix("#1f6e5c", "#8c6239", n.mapRange(ao, { fromMin: 0.2, fromMax: 0.85 }));
+    const rough = n.mapRange(ns, { fromMin: 0.3, fromMax: 0.7, toMin: 0.22, toMax: 0.58 });
+    const bump = n.bump(ns, { strength: 0.12, distance: 0.003, normal: n.bevel(0.004) });
+    return { surface: n.principled({ color: col, metallic: 0.88, roughness: rough, normal: bump }), displacement: n.displacement(ns, { scale: 0.002 }) };
+  }, { name: "PatinatedBronze", displacement: "both" }); // "bump" | "true" | "both"
+
+  // Volume + LightPath + Blackbody:
+  const glow = mat.graph(n => n.mixShader(n.glass({ color: "#80e0ff", ior: 1.5 }), n.transparent("#c0f4ff"), n.lightPath().isShadowRay));
+  const filament = mat.graph(n => n.emission(n.blackbody(2400), 18));
+  const haze = mat.graph(n => ({ volume: n.volumePrincipled({ color: "#d8c8b0", density: 0.08, anisotropy: 0.4 }) }));
+  world.graph(n => n.background(n.sky({ sunElevation: 4, sunRotation: 30, dust: 1.8 }), 0.3));
+
+NODES (`n.*` — unknown node/socket throws BA104/BA103 with fuzzy suggestions):
+  BSDFs:   principled, mixShader(a,b,fac), addShader(a,b), diffuse, glossy, glass, refraction,
+           transparent, translucent, emission(col,str), anisotropic, toon, hair, holdout, preset(name,overrides)
+  Volume:  volumePrincipled, volumeAbsorption, volumeScatter
+  Inputs:  texCoord, mapping, geometry, objectInfo, lightPath, layerWeight, fresnel,
+           ambientOcclusion (alias ao), bevel, cameraData, attribute(name), uvMap(name), vertexColor(name)
+  Texture: noise, voronoi, wave, brick, checker, gradient, image(path), sky(opts)
+  Math/Col:colorRamp(fac, [[pos, col], ...]), mix(a,b,fac,{blend,clamp}), math(op,a,b),
+           vectorMath(op,a,b,scale), mapRange(val,{fromMin,fromMax,toMin,toMax,clamp}), clamp(val,min,max),
+           separateXYZ, combineXYZ, separateColor, combineColor, hueSat, brightContrast, gamma, invert,
+           blackbody(K), bump(h,opts), normalMap(col,opts), displacement(h,opts), rgb(col), value(v), background
+"##;
+
+const RIG: &str = r##"rig — declarative skeletal rigging, skinning, IK & pose animation
+Compiles straight to real Blender 5.3 SDNA: `bArmature`, `Bone`, `bPose`, `bPoseChannel`,
+`bConstraint` (IK, TrackTo, DampedTrack, CopyRotation, LimitRotation), `ArmatureModifierData`,
+`bDeformGroup` + `MDeformVert` weights, and `bAction`/`ActionSlot` pose F-curves. Zero EDIT/POSE switching!
+
+EXAMPLE:
+  const { rig, capsule, key, doc } = ba.shape;
+  const r = rig("Hero", {
+    root:    { head: [0, 0, 0], tail: [0, 0, 0.4] },
+    spine:   { parent: "root", tail: [0, 0, 0.85] },       // omitted head -> parent.tail (connected!)
+    arm_L:   { parent: "spine", head: [0.2, 0, 0.8], tail: [0.5, 0, 0.8], connect: false },
+    fore_L:  { parent: "arm_L", tail: [0.8, 0, 0.8] },
+  });
+  bodyPart.skin(r, "auto");                                // smooth top-4 capsule weights
+  // or rigid: armPart.skin(r, "arm_L"); or region: p.skin(r, { spine: { zMin: 0.4 }, root: { zMax: 0.45 } });
+  r.ik("fore_L", { target: [0.65, -0.25, 0.95], chainLen: 2, pole: [0.4, 0.4, 0.8], poleAngle: 0 });
+  r.constrain("spine", "limit_rotation", { x: [-30, 30], z: [-45, 45] });
+  r.pose({ spine: { rot: [10, 0, 5] } });                  // Euler XYZ degrees
+  key(r, 1, { arm_L: { rot: [0, 0, 0] } });
+  key(r, 4, { arm_L: { rot: [35, 0, -25] }, fore_L: { rot: [45, 0, 0] } });
+  // NOTE: A static IK target overrides FK key(r, f, ...) on that chain; animate the target EMPTY `key("Hero_IK_fore_L", f, { at })` or omit IK on FK-keyed bones.
+  // Render with: ba run scene.js --frames 4 --out-dir frames --render final.png --device GPU
+"##;
