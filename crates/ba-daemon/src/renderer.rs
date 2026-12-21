@@ -4,7 +4,7 @@
 #[cfg(feature = "farm")]
 use crate::actor::CloudPermit;
 use ba_commands::{
-    HandlerRegistry, SessionState,
+    HandlerRegistry, NativeEngine, SessionState,
     handlers::{config, gpu, jobs, render},
     render_executor::{
         Operation, Outcome, ROUTING, RenderExecutor, Scene, Task, routing, staged_digest,
@@ -15,7 +15,6 @@ use ba_protocol::{
 };
 use ba_spec::SpecRegistry;
 use ba_supervisor::residency::memory;
-use blender_sys::BlenderEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -334,11 +333,6 @@ impl Lane {
             return result;
         }
         write_frame(&mut self.socket, &req).map_err(failure)?;
-        if let Request::Execute(task, _) = &req
-            && let Scene::Patch(delta) = &task.scene
-        {
-            delta.write_buffers(&mut self.socket).map_err(failure)?;
-        }
         self.receive(watch)
     }
 }
@@ -618,7 +612,7 @@ impl RenderExecutor for Local {
 struct Replica {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     external: Option<Box<stream::Transfer>>,
-    engine: BlenderEngine,
+    engine: NativeEngine,
     commands: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -631,7 +625,7 @@ struct Replica {
     /// carried as {"error"} so a recipe refuses to key on it.
     identity: Value,
 }
-fn identity_of(engine: &BlenderEngine) -> Value {
+fn identity_of(engine: &NativeEngine) -> Value {
     render::renderer_identity(engine).unwrap_or_else(|error| {
         crate::actor::log(&format!("renderer identity: {error}"));
         json!({ "error": error })
@@ -720,9 +714,12 @@ impl Replica {
     }
 
     fn set_device(&mut self, device: &str) -> Result<(), CommandError> {
-        render::activate_cycles_device(&self.engine,device).map_err(|e|{
-            CommandError::new(ErrorCode::BlenderError,format!("Cycles device '{device}' was rejected: {}",e.message))
-                .with_hint("Use AUTO or CPU, or apply_engine: false to store the preference without activating it.")
+        render::activate_cycles_device(&mut self.engine, device).map_err(|e| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!("Cycles device '{device}' was rejected: {e}"),
+            )
+            .with_hint("Use AUTO or CPU, or apply_engine: false to store the preference without activating it.")
         })?;
         self.config.cycles_device = device.to_owned();
         self.identity = identity_of(&self.engine);
@@ -758,14 +755,11 @@ impl Replica {
                 verify_routing(&expected, &routing(&self.engine))?;
                 crate::actor::trim_heap();
                 self.state.shot_tiles = Default::default();
-                ba_commands::render_bake::restore_worker(&dir.join(".render-pixels"))?;
+                ba_commands::render_bake::restore_worker(
+                    &mut self.engine,
+                    &dir.join(".render-pixels"),
+                )?;
                 (revision, None)
-            }
-            Scene::Patch(mut delta) => {
-                if !delta.apply_replica(&self.engine, self.revision.take()) {
-                    return Ok(Message::NeedBase);
-                }
-                (delta.revision, Some(delta.count()))
             }
         };
         self.revision = Some(rev);
@@ -789,7 +783,7 @@ impl Replica {
                 let raw = gpu::run_command(gpu::settings(&self.config, true), || {
                     gpu::acquire()?;
                     ba_commands::render_bake::execute_worker(
-                        &self.engine,
+                        &mut self.engine,
                         op,
                         &task.params["args"],
                         &task.params["overrides"],
@@ -801,50 +795,66 @@ impl Replica {
         };
         // Only this closed operation set can reach the engine. The worker
         // itself takes the fair render slot and measures its actual VRAM.
-        let guard = ba_commands::mirror::RenderState::capture(&self.engine);
+        let before_revision = self.engine.snapshot().revision();
         let result = render::metal_watchdog::with_tile_cap(task.metal_tile_cap, || {
             if let Some(cmd) = cmd {
-                let mut dispatch = || {
-                    self.commands.dispatch(
-                        cmd,
-                        &task.params,
-                        &self.engine,
-                        &mut self.state,
-                        &mut self.config,
-                        &self.specs,
-                    )
-                };
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if let Some(mut transfer) = self.external.take() {
                     let export = transfer
                         .export
                         .take()
                         .ok_or_else(|| failure("missing GPU export"))?;
+                    let commands = &self.commands;
+                    let params = &task.params;
+                    let state = &mut self.state;
+                    let config = &mut self.config;
+                    let specs = &self.specs;
                     // SAFETY: the author prepares only one immutable, exact proxy
                     // frame via execute_external. The private socket owns the FDs
                     // through the synchronous render; no command data names them.
                     unsafe {
                         ba_commands::external::with_surface(
-                            &self.engine,
+                            &mut self.engine,
                             transfer.surface(),
                             export,
-                            || Ok(dispatch()),
+                            |engine| {
+                                Ok(commands.dispatch(cmd, params, engine, state, config, specs))
+                            },
                         )
                     }
                     .map_err(failure)?
                     .ok_or_else(|| failure("external surface unsupported"))?
                 } else {
-                    dispatch()
+                    self.commands.dispatch(
+                        cmd,
+                        &task.params,
+                        &mut self.engine,
+                        &mut self.state,
+                        &mut self.config,
+                        &self.specs,
+                    )
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                dispatch()
+                self.commands.dispatch(
+                    cmd,
+                    &task.params,
+                    &mut self.engine,
+                    &mut self.state,
+                    &mut self.config,
+                    &self.specs,
+                )
             } else {
                 // Keep previews inside the same revision fence, even on error.
                 let samples = task.params["samples"]
                     .as_u64()
                     .and_then(|n| u8::try_from(n).ok())
                     .unwrap_or_default();
-                render::watch_preview_options(&self.engine, &self.config, samples, &task.params)
+                render::watch_preview_options(
+                    &mut self.engine,
+                    &self.config,
+                    samples,
+                    &task.params,
+                )
                     .map(|png| {
                         json!({
                             "png":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,png)
@@ -852,7 +862,7 @@ impl Replica {
                     })
             }
         });
-        if guard != ba_commands::mirror::RenderState::capture(&self.engine) {
+        if self.engine.snapshot().revision() != before_revision {
             // A handler failed to put back a render override. The pixels
             // already produced cannot be retried; fence the next revision.
             self.revision = None;
@@ -944,7 +954,7 @@ pub fn serve() -> Result<(), String> {
         if watcher.lost() {
             return Err(failure("author exited during admission"));
         }
-        let engine = BlenderEngine::init_render_worker().map_err(|e| failure(e.message))?;
+        let mut engine = NativeEngine::init_default(true).map_err(failure)?;
         if !engine.gpu_enabled() {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
@@ -952,16 +962,19 @@ pub fn serve() -> Result<(), String> {
             ));
         }
         if !matches!(cfg.cycles_device.as_str(), "AUTO" | "CPU") {
-            render::activate_cycles_device(&engine,&cfg.cycles_device).map_err(|err|
-                CommandError::new(ErrorCode::BlenderError,format!("Cycles device '{}' was rejected: {}",cfg.cycles_device,err.message))
-                .with_hint("Set cycles_device to AUTO or CPU, or choose a backend supported on this machine."))?;
-            engine
-                .cycles_warm_kernels()
-                .map_err(|e| failure(e.message))?;
+            render::activate_cycles_device(&mut engine, &cfg.cycles_device).map_err(|err| {
+                CommandError::new(
+                    ErrorCode::BlenderError,
+                    format!("Cycles device '{}' was rejected: {err}", cfg.cycles_device),
+                )
+                .with_hint(
+                    "Set cycles_device to AUTO or CPU, or choose a backend supported on this machine.",
+                )
+            })?;
         } else {
-            render::init_cycles_device(&engine, &cfg);
+            render::init_cycles_device(&mut engine, &cfg);
         }
-        let info = engine.gpu_info_json().map_err(|e| failure(e.message))?;
+        let info = engine.gpu_info_json().map_err(failure)?;
         gpu::remember_info(&serde_json::from_str(&info).map_err(failure)?);
         Ok((permit, engine))
     })();
@@ -1030,7 +1043,7 @@ pub fn serve() -> Result<(), String> {
                 // No periodic writes: an author doing CPU work cannot drain
                 // this socket. Only a pressure release or kernel transition
                 // can change the idle state.
-                let kernels = blender_sys::cycles_kernels_state();
+                let kernels = render::cycles_kernels_state();
                 if (last_status["cycles_kernels"].as_str().unwrap_or("none") != kernels)
                     || (replica.render_data.is_none()
                         && last_status["released"] != gpu::last_release())
@@ -1089,11 +1102,6 @@ pub fn serve() -> Result<(), String> {
                 replica.external = Some(transfer);
                 request = Request::Execute(task, overrides);
             }
-        }
-        if let Request::Execute(task, _) = &mut request
-            && let Scene::Patch(delta) = &mut task.scene
-        {
-            delta.read_buffers(&mut input).map_err(|e| e.to_string())?;
         }
         let result = match request {
             #[cfg(any(target_os = "linux", target_os = "macos"))]

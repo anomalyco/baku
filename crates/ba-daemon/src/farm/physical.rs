@@ -93,7 +93,8 @@ fn sequence(device: Device) -> Result<()> {
     // The editor only creates a sealed fixture. Neither it nor the broker
     // owns a GPU. All pixels are computed under the one physical reservation.
     let fixture = path.to_owned();
-    let bytes = blender_sys::shared_engine(move |engine| {
+    let bytes = {
+        let mut engine = ba_commands::NativeEngine::init_default(false)?;
         engine.file_reset(256, 144, 4, 24)?;
         let mut state = ba_commands::SessionState::new("farm-physical");
         let mut cfg = BaConfig::default();
@@ -114,7 +115,7 @@ fn sequence(device: Device) -> Result<()> {
             C.scene.collection.objects.link(l);
             l.data.energy=800; l.location=[3,-2,4];
             return true;"#}),
-                engine,
+                &mut engine,
                 &mut state,
                 &mut cfg,
                 &specs,
@@ -130,8 +131,8 @@ fn sequence(device: Device) -> Result<()> {
             "scene.cycles.device",
             if device == Device::Cpu { "CPU" } else { "GPU" },
         )?;
-        ba_commands::render_export::seal(engine, &fixture).map_err(anyhow::Error::msg)
-    })?;
+        ba_commands::render_export::seal(&engine, &fixture).map_err(anyhow::Error::msg)?
+    };
     let cfg = BaConfig {
         max_gpu_sessions: 1,
         gpu_slots: 1,

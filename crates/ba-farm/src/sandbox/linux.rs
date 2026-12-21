@@ -387,6 +387,13 @@ fn base_args() -> Result<Vec<OsString>> {
     args.push(OsString::from(SCRATCH_BYTES.to_string()));
     arg(&mut args, "--tmpfs");
     arg(&mut args, "/jobs");
+    arg(&mut args, "--size");
+    args.push(OsString::from(SCRATCH_BYTES.to_string()));
+    arg(&mut args, "--tmpfs");
+    arg(&mut args, "/dev/shm");
+    arg(&mut args, "--chmod");
+    arg(&mut args, "0700");
+    arg(&mut args, "/dev/shm");
     arg(&mut args, "--symlink");
     arg(&mut args, "/jobs/tmp");
     arg(&mut args, "/tmp");
@@ -474,7 +481,11 @@ fn child_env(device: Device, lib: &Path, jobs: &Path) -> Result<Vec<(&'static st
         ("LANG", "C.UTF-8".into()),
         ("LC_ALL", "C.UTF-8".into()),
         ("TZ", "UTC".into()),
-        ("BAKU_LIB_DIR", lib.into()),
+        ("BA_CYCLES_WORKER", lib.join("ba-cycles-worker").into()),
+        (
+            "OCIO",
+            lib.join("colormanagement").join("config.ocio").into(),
+        ),
         ("LD_LIBRARY_PATH", std::env::join_paths(libraries)?),
         ("HIP_VISIBLE_DEVICES", OsString::new()),
         ("ROCR_VISIBLE_DEVICES", OsString::new()),
@@ -631,13 +642,17 @@ fn check_lib(lib: &Path) -> Result<PathBuf> {
     if !meta.is_dir() {
         bail!("runtime root is not a directory");
     }
-    let library = lib.join("libbaku.so");
-    match std::fs::metadata(&library) {
-        Ok(meta) if meta.is_file() => {}
-        _ => bail!("runtime root has no libbaku.so"),
+    let worker = lib.join("ba-cycles-worker");
+    match std::fs::metadata(&worker) {
+        Ok(meta) if meta.is_file() => {
+            if meta.permissions().mode() & 0o111 == 0 {
+                bail!("runtime root ba-cycles-worker is not executable");
+            }
+        }
+        _ => bail!("runtime root has no ba-cycles-worker"),
     }
-    if !lib.join("5.3").is_dir() {
-        bail!("runtime root has no 5.3 resources");
+    if !lib.join("colormanagement").join("config.ocio").is_file() {
+        bail!("runtime root has no colormanagement/config.ocio");
     }
     Ok(lib.to_path_buf())
 }
@@ -1179,8 +1194,12 @@ mod tests {
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("mode");
         let lib = dir.path().join("lib");
         std::fs::create_dir(&lib).expect("lib");
-        std::fs::write(lib.join("libbaku.so"), b"lib").expect("libbaku");
-        std::fs::create_dir(lib.join("5.3")).expect("resources");
+        let worker = lib.join("ba-cycles-worker");
+        std::fs::write(&worker, b"worker").expect("ba-cycles-worker");
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755))
+            .expect("worker mode");
+        std::fs::create_dir(lib.join("colormanagement")).expect("colormanagement");
+        std::fs::write(lib.join("colormanagement").join("config.ocio"), b"ocio").expect("ocio");
         Fixture {
             dir,
             scene,
@@ -1364,10 +1383,27 @@ mod tests {
             "/app/bin/ba-daemon".to_string(),
             "--render-child".to_string()
         ]));
+        assert!(args.windows(3).any(|window| {
+            window[0] == "--setenv"
+                && window[1] == "BA_CYCLES_WORKER"
+                && window[2] == "/app/lib/ba-cycles-worker"
+        }));
+        assert!(args.windows(3).any(|window| {
+            window[0] == "--setenv"
+                && window[1] == "OCIO"
+                && window[2] == "/app/lib/colormanagement/config.ocio"
+        }));
         assert!(
-            args.windows(2)
+            !args
+                .windows(2)
                 .any(|window| window[0] == "--setenv" && window[1] == "BAKU_LIB_DIR")
         );
+        assert!(args.windows(4).any(|window| {
+            window[0] == "--size"
+                && window[1] == SCRATCH_BYTES.to_string()
+                && window[2] == "--tmpfs"
+                && window[3] == "/dev/shm"
+        }));
         assert!(
             args.windows(2)
                 .any(|window| window[0] == "--symlink" && window[1] == "/jobs/tmp")
@@ -1390,7 +1426,9 @@ mod tests {
 
         let no_resources = f.dir.path().join("lib-no-resources");
         std::fs::create_dir(&no_resources).unwrap();
-        std::fs::write(no_resources.join("libbaku.so"), b"lib").unwrap();
+        let worker = no_resources.join("ba-cycles-worker");
+        std::fs::write(&worker, b"worker").unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(command(&f.exe, &no_resources, &f.scene, &f.out, Device::Cpu, false).is_err());
 
         let linked_scene = f.dir.path().join("scene-link.blend");
@@ -1731,7 +1769,8 @@ mod tests {
             "LANG",
             "LC_ALL",
             "TZ",
-            "BAKU_LIB_DIR",
+            "BA_CYCLES_WORKER",
+            "OCIO",
             "LD_LIBRARY_PATH",
             "CUDA_VISIBLE_DEVICES",
             "HIP_VISIBLE_DEVICES",
@@ -1907,6 +1946,61 @@ mod tests {
             }
         }
         found
+    }
+
+    #[test]
+    fn cycles_runtime_env_mounts_and_validation() {
+        let f = fixture();
+        assert!(check_lib(&f.lib).is_ok());
+
+        let non_exec = f.dir.path().join("lib-non-exec");
+        std::fs::create_dir_all(non_exec.join("colormanagement")).unwrap();
+        std::fs::write(non_exec.join("ba-cycles-worker"), b"worker").unwrap();
+        std::fs::write(
+            non_exec.join("colormanagement").join("config.ocio"),
+            b"ocio",
+        )
+        .unwrap();
+        assert!(check_lib(&non_exec).is_err());
+
+        let no_ocio = f.dir.path().join("lib-no-ocio");
+        std::fs::create_dir(&no_ocio).unwrap();
+        std::fs::write(no_ocio.join("ba-cycles-worker"), b"worker").unwrap();
+        std::fs::set_permissions(
+            no_ocio.join("ba-cycles-worker"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(check_lib(&no_ocio).is_err());
+
+        let mut env_args = Vec::new();
+        push_env(&mut env_args, Device::Cpu).unwrap();
+        let env_strings: Vec<String> = env_args
+            .iter()
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect();
+        assert!(env_strings.windows(3).any(|w| {
+            w[0] == "--setenv" && w[1] == "BA_CYCLES_WORKER" && w[2] == "/app/lib/ba-cycles-worker"
+        }));
+        assert!(env_strings.windows(3).any(|w| {
+            w[0] == "--setenv" && w[1] == "OCIO" && w[2] == "/app/lib/colormanagement/config.ocio"
+        }));
+        assert!(env_strings.windows(3).any(|w| {
+            w[0] == "--setenv" && w[1] == "LD_LIBRARY_PATH" && w[2] == "/app/lib:/app/lib/lib"
+        }));
+        assert!(!env_strings.iter().any(|s| s == "BAKU_LIB_DIR"));
+
+        let base: Vec<String> = base_args()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect();
+        assert!(base.windows(4).any(|w| {
+            w[0] == "--size"
+                && w[1] == SCRATCH_BYTES.to_string()
+                && w[2] == "--tmpfs"
+                && w[3] == "/dev/shm"
+        }));
     }
 
     #[test]

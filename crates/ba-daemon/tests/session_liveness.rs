@@ -262,22 +262,6 @@ fn after_a_stop_no_process_keeps_the_session_lock_open() {
     assert_eq!(processes_with_open(&lock), Vec::<String>::new());
 }
 
-/// The `blender_*` session temp dirs Blender made in `dir`.
-fn blender_temp_dirs(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("blender_"))
-        })
-        .collect()
-}
-
 #[test]
 fn blenders_temp_dir_is_in_the_sessions_scratch_and_a_killed_ones_goes_with_the_next_start() {
     let tmp = Tmp::new("tempdir");
@@ -287,22 +271,28 @@ fn blenders_temp_dir_is_in_the_sessions_scratch_and_a_killed_ones_goes_with_the_
     manager.ensure_running(&session).expect("daemon");
     let pid = daemon_pid(&manager, &session);
     let own = manager.scratch().join(format!("{session}-{pid}"));
-    // Blender makes exactly one session temp dir at init: here, not in the system temp dir.
-    let blender_tmp = blender_temp_dirs(&own);
-    assert_eq!(blender_tmp.len(), 1, "{}: {blender_tmp:?}", own.display());
+    assert!(
+        own.is_dir(),
+        "missing session scratch dir {}",
+        own.display()
+    );
+    // The native engine creates its temp dir lazily; plant a temp subdir in scratch to verify
+    // the next start reaps leftover scratch contents after an ungraceful exit.
+    let scratch_tmp = own.join("session_tmp");
+    std::fs::create_dir(&scratch_tmp).expect("create scratch temp dir");
 
     let lock = manager.life_lock_path(&session).unwrap();
     ba_supervisor::signal(&lock, ba_supervisor::liveness::KILL).expect("kill the daemon");
     wait_for("the daemon exits", Duration::from_secs(10), || {
         process_gone(pid)
     });
-    // Killed without teardown, Blender removed nothing; it is the session's to clean up.
-    assert!(blender_tmp[0].is_dir());
+    // Killed without teardown, nothing was removed; it is the next start's to clean up.
+    assert!(scratch_tmp.is_dir());
 
     manager.ensure_running(&session).expect("the next start");
     assert!(
         !own.exists(),
-        "the next start removes the killed daemon's scratch dir, Blender's temp dir included"
+        "the next start removes the killed daemon's scratch dir"
     );
     assert!(manager.stop(&session).unwrap());
 }

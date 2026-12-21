@@ -67,10 +67,10 @@ mod observe;
 pub mod renderer;
 mod server;
 
+use ba_commands::NativeEngine;
 use ba_commands::handlers::config;
 use ba_protocol::transport;
 use ba_supervisor::boot::{self, Stage};
-use blender_sys::BlenderEngine;
 use server::{ActorMsg, Shared};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -362,6 +362,81 @@ pub fn serve_with_parking(opts: ServerOptions, park_on_idle: bool) -> Result<(),
     serve_with_setup(opts, park_on_idle, |_| {})
 }
 
+/// File name of the standalone Cycles worker executable on this platform.
+pub const CYCLES_WORKER_EXE: &str = if cfg!(windows) {
+    "ba-cycles-worker.exe"
+} else {
+    "ba-cycles-worker"
+};
+
+fn is_cycles_runtime_dir(dir: &Path) -> bool {
+    let worker = dir.join(CYCLES_WORKER_EXE);
+    let ocio = dir.join("colormanagement").join("config.ocio");
+    if !ocio.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&worker)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        worker.is_file()
+    }
+}
+
+/// Locate the `lib/cycles` directory holding `ba-cycles-worker[.exe]` and
+/// `colormanagement/config.ocio`.
+pub fn cycles_runtime_dir() -> Result<PathBuf, String> {
+    for key in ["BA_CYCLES_WORKER", "BA_CORE_CYCLES_WORKER", "BA_CCL_WORKER"] {
+        if let Some(value) = std::env::var_os(key)
+            && !value.is_empty()
+        {
+            let path = PathBuf::from(value);
+            let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+            if let Some(parent) = resolved.parent()
+                && is_cycles_runtime_dir(parent)
+            {
+                return Ok(parent.to_path_buf());
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(exe_dir) = exe.parent() {
+            if let Some(prefix) = exe_dir.parent() {
+                candidates.push(prefix.join("lib").join("cycles"));
+            }
+            candidates.push(exe_dir.to_path_buf());
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("baku")
+                .join("current")
+                .join("lib")
+                .join("cycles"),
+        );
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path));
+    }
+    for dir in candidates {
+        if is_cycles_runtime_dir(&dir) {
+            return Ok(std::fs::canonicalize(&dir).unwrap_or(dir));
+        }
+    }
+    Err(format!(
+        "Cycles runtime directory not found (expected {CYCLES_WORKER_EXE} and colormanagement/config.ocio); set BA_CYCLES_WORKER"
+    ))
+}
+
 /// The author and its render worker run in separate processes;
 /// each must seed the process-local identity used by render receipts.
 pub(crate) fn install_build_identity() {
@@ -475,8 +550,8 @@ fn serve_in_runtime(
             )
         })
         .transpose()?;
-    let engine =
-        BlenderEngine::init_default(local_gpu).map_err(|e| format!("ba_init failed: {e}"))?;
+    let mut engine =
+        NativeEngine::init_default(local_gpu).map_err(|e| format!("ba_init failed: {e}"))?;
     if !local_gpu {
         ba_commands::handlers::gpu::renderer_state(
             serde_json::json!({
@@ -490,9 +565,9 @@ fn serve_in_runtime(
         }
     }
     boot::enter(Stage::Devices);
-    let started = actor::start(&engine, &opts);
+    let started = actor::start(&mut engine, &opts);
     if restore.is_none() {
-        ba_commands::handlers::session::init_scene_device(&engine, &started.0)
+        ba_commands::handlers::session::init_scene_device(&mut engine, &started.0)
             .map_err(|e| e.message)?;
     }
 
@@ -514,7 +589,7 @@ fn serve_in_runtime(
             ba_supervisor::parking::resolve_previews(row, dir, Some(&state.scratch_dir))
                 .map_err(retained)?;
         }
-        ba_commands::checkpoint::restore(dir, meta, &engine, &mut state)
+        ba_commands::checkpoint::restore(dir, meta, &mut engine, &mut state)
             .and_then(|()| queue.restore(&meta["job_history"]))
             .and_then(|()| state.inputs.rebase(&engine).map_err(|e| e.message))
             .map_err(retained)?;
@@ -729,5 +804,33 @@ mod tests {
             ba_protocol::BaConfig::default().shader_cache_size,
             4 * 1024 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn cycles_runtime_dir_requires_worker_and_ocio() {
+        let dir =
+            std::env::temp_dir().join(format!("ba-cycles-runtime-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_cycles_runtime_dir(&dir));
+
+        let worker = dir.join(CYCLES_WORKER_EXE);
+        std::fs::write(&worker, b"worker").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(!is_cycles_runtime_dir(&dir));
+            std::fs::create_dir(dir.join("colormanagement")).unwrap();
+            std::fs::write(dir.join("colormanagement").join("config.ocio"), b"ocio").unwrap();
+            assert!(!is_cycles_runtime_dir(&dir));
+            std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(dir.join("colormanagement")).unwrap();
+            std::fs::write(dir.join("colormanagement").join("config.ocio"), b"ocio").unwrap();
+        }
+        assert!(is_cycles_runtime_dir(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

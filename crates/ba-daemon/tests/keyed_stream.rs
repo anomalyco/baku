@@ -4,10 +4,9 @@
     feature = "farm",
     any(target_os = "macos", target_os = "linux")
 ))]
-use ba_commands::{HandlerRegistry, SessionState, handlers::render};
+use ba_commands::{HandlerRegistry, NativeEngine, SessionState, handlers::render};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -35,9 +34,11 @@ fn keyed_cache_streams_and_restores_the_proxy() {
         &ba_supervisor::gpu_slot_prefix(&config),
     )
     .unwrap();
-    let engine = BlenderEngine::init_default(true).unwrap();
+    let mut engine = NativeEngine::init_default(true).unwrap();
     assert_eq!(
-        render::activate_cycles_device(&engine, backend).unwrap().0,
+        render::activate_cycles_device(&mut engine, backend)
+            .unwrap()
+            .0,
         backend
     );
     let mut state = SessionState::new("cache-stream");
@@ -46,7 +47,7 @@ fn keyed_cache_streams_and_restores_the_proxy() {
     let preview_config = config.clone();
     let mut call = |cmd: &str, params: Value| {
         handlers
-            .dispatch(cmd, &params, &engine, &mut state, &mut config, &specs)
+            .dispatch(cmd, &params, &mut engine, &mut state, &mut config, &specs)
             .unwrap()
     };
     call("session.reset", json!({"width":96,"height":64}));
@@ -210,7 +211,7 @@ return ba.fluid.solve({
     assert_eq!(ba_commands::render_export::fluids::streamed_frames(), 5);
     engine.scene_set_frame(2).unwrap();
     let preview = render::watch_preview_options(
-        &engine,
+        &mut engine,
         &preview_config,
         2,
         &json!({"width":96,"height":64}),
@@ -222,6 +223,11 @@ return ba.fluid.solve({
         "preview lost the live fluid"
     );
     assert_eq!(ba_commands::render_export::fluids::streamed_frames(), 6);
+    let mut call = |cmd: &str, params: Value| {
+        handlers
+            .dispatch(cmd, &params, &mut engine, &mut state, &mut config, &specs)
+            .unwrap()
+    };
     let blend = dir.path().join("portable.blend");
     call("session.save", json!({"path":blend,"copy":true}));
     assert_eq!(call("script.run", inspect)["result"], json!([1, 0]));

@@ -1,13 +1,10 @@
-// Same build identity as the ba CLI (BA_BUILD_COMMIT, BA_BUILD_DATE), and the runtime search
-// path for libbaku (blender-sys/rpath.rs).
+// Same build identity as the ba CLI (BA_BUILD_COMMIT, BA_BUILD_DATE).
 mod identity {
     include!("../ba-cli/build_identity.rs");
 }
-include!("../blender-sys/rpath.rs");
 
 fn main() {
     identity::main();
-    embed_lib_rpath();
     if std::env::var_os("CARGO_FEATURE_FARM").is_some() {
         let full = std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])

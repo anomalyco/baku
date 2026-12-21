@@ -78,8 +78,10 @@ pub fn command(
         "expected installed renderer"
     );
     ensure!(
-        lib.join("libbaku.dylib").is_file() && lib.join("5.3").is_dir(),
-        "missing Blender runtime"
+        fs::metadata(lib.join("ba-cycles-worker"))
+            .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+            && lib.join("colormanagement").join("config.ocio").is_file(),
+        "missing Cycles runtime"
     );
     let mut cmd = launch(exe, lib, scene, output, device, cache)?;
     cmd.arg("--render-child");
@@ -190,6 +192,8 @@ fn launch(
         cmd.env("CYCLES_METAL_DISABLE_BINARY_ARCHIVES", "1");
     }
     cmd.env("CFFIXED_USER_HOME", out.join("home"))
+        .env("BA_CYCLES_WORKER", lib.join("ba-cycles-worker"))
+        .env("OCIO", lib.join("colormanagement").join("config.ocio"))
         .env("USER", "renderer")
         .env("LOGNAME", "renderer")
         .env("LANG", "en_US.UTF-8")
@@ -280,7 +284,7 @@ pub fn child_paths() -> Result<(PathBuf, PathBuf)> {
         .open(&probe)?;
     permission(c"file-write-data", &probe, true)?;
     fs::remove_file(probe)?;
-    for operation in [c"network-outbound", c"network-inbound", c"process-fork"] {
+    for operation in [c"network-outbound", c"network-inbound"] {
         // SAFETY: filter zero takes no variadic arguments.
         ensure!(
             unsafe { sandbox_check(libc::getpid(), operation.as_ptr(), 0) } == 1,
@@ -288,6 +292,7 @@ pub fn child_paths() -> Result<(PathBuf, PathBuf)> {
             operation.to_string_lossy()
         );
     }
+    permission(c"process-exec*", Path::new("/bin/sh"), false)?;
     let m = fs::symlink_metadata(&scene)?;
     ensure!(
         m.is_file() && m.nlink() == 1 && (1..=crate::MAX_SCENE as u64).contains(&m.len()),
@@ -327,6 +332,20 @@ mod tests {
         assert!(fs::write(out.parent().unwrap().join("scene.blend"), b"overwrite").is_err());
         assert!(std::net::TcpListener::bind(("127.0.0.1", 0)).is_err());
         assert!(Command::new("/usr/bin/true").status().is_err());
+        assert!(
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg("true")
+                .status()
+                .is_err()
+        );
+        let worker = std::env::var_os("BA_CYCLES_WORKER").expect("BA_CYCLES_WORKER");
+        let ocio = std::env::var_os("OCIO").expect("OCIO");
+        assert!(Path::new(&worker).ends_with("ba-cycles-worker"));
+        assert!(Path::new(&ocio).ends_with("colormanagement/config.ocio"));
+        assert!(std::env::var_os("BAKU_LIB_DIR").is_none());
+        permission(c"process-exec*", Path::new(&worker), true).unwrap();
+        assert!(Command::new(&worker).status().unwrap().success());
         let port = fs::read_to_string(out.join("port")).unwrap();
         assert!(std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).is_err());
         fs::write(out.join("frame.png"), b"ok").unwrap();
@@ -344,6 +363,8 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let lib = root.join("lib");
         fs::create_dir(&lib).unwrap();
+        let worker = lib.join("ba-cycles-worker");
+        fs::copy("/usr/bin/true", &worker).unwrap();
         for (device, cache) in [
             (Device::Cpu, false),
             (Device::Metal, false),
@@ -389,5 +410,49 @@ mod tests {
             fs::remove_dir_all(&out).unwrap();
         }
         assert!(child_paths().is_err());
+    }
+
+    #[test]
+    fn command_requires_cycles_runtime_and_sets_env() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let exe = root.join("install").join("bin").join("ba-daemon");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"daemon").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let job = root.join("job");
+        fs::create_dir(&job).unwrap();
+        let scene = job.join("scene.blend");
+        fs::write(&scene, b"scene").unwrap();
+        let lib = root.join("install").join("lib").join("cycles");
+        fs::create_dir_all(&lib).unwrap();
+
+        let out = job.join("out");
+        assert!(command(&exe, &lib, &scene, &out, Device::Cpu, false).is_err());
+
+        let worker = lib.join("ba-cycles-worker");
+        fs::write(&worker, b"worker").unwrap();
+        let ocio_dir = lib.join("colormanagement");
+        fs::create_dir(&ocio_dir).unwrap();
+        fs::write(ocio_dir.join("config.ocio"), b"ocio").unwrap();
+        // Not executable yet.
+        assert!(command(&exe, &lib, &scene, &out, Device::Cpu, false).is_err());
+
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        let cmd = command(&exe, &lib, &scene, &out, Device::Cpu, false).unwrap();
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .collect();
+        assert_eq!(
+            envs.get("BA_CYCLES_WORKER").map(String::as_str),
+            worker.to_str()
+        );
+        assert_eq!(
+            envs.get("OCIO").map(String::as_str),
+            ocio_dir.join("config.ocio").to_str()
+        );
+        assert!(!envs.contains_key("BAKU_LIB_DIR"));
     }
 }

@@ -15,14 +15,13 @@ fn main() {}
 fn main() {
     use ba_cloth_gpu::{PRESETS, Settings, Solver, Topology};
     use ba_commands::{
-        HandlerRegistry, SessionState,
+        HandlerRegistry, NativeEngine, SessionState,
         external::Surface,
         render_executor::{Operation, Outcome, RenderExecutor, Scene, Task},
     };
     use ba_daemon::{ServerOptions, renderer::Local};
     use ba_protocol::BaConfig;
     use ba_spec::SpecRegistry;
-    use blender_sys::BlenderEngine;
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -44,7 +43,7 @@ fn main() {
         ),
         ..Default::default()
     };
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let mut state = SessionState::new("m2-xpbd");
     engine.file_reset(96, 96, 4, 24).unwrap();
     let code = r#"
@@ -68,7 +67,7 @@ return true;
         .dispatch(
             "script.run",
             &json!({"code":code}),
-            &engine,
+            &mut engine,
             &mut state,
             &mut config,
             &SpecRegistry::load_all(),
@@ -81,12 +80,12 @@ return true;
     };
     let mut worker = Local::new(&opts);
     let scratch = tempfile::tempdir().unwrap();
-    let stage = |name: &str| {
-        ba_commands::render_flush::prepare(&engine).unwrap();
+    let stage = |engine: &NativeEngine, name: &str| {
         let path = scratch.path().join(".render.blend");
         engine.file_save_exact(&path).unwrap();
         let digest = ba_commands::render_executor::staged_digest(&path).unwrap();
-        ba_commands::render_bake::capture_scoped(&scratch.path().join(".render-pixels")).unwrap();
+        ba_commands::render_bake::capture_scoped(engine, &scratch.path().join(".render-pixels"))
+            .unwrap();
         Task {
             farm_job: None,
             op: Operation::Frame,
@@ -95,7 +94,7 @@ return true;
             params: json!({"engine":"CYCLES","device":"GPU","path":dir.join(name),"file_format":"PNG"}),
             scene: Scene::Exact {
                 revision: 1,
-                routing: ba_commands::render_executor::routing(&engine),
+                routing: ba_commands::render_executor::routing(engine),
                 digest,
             },
             scratch: scratch.path().to_owned(),
@@ -128,7 +127,7 @@ return true;
     // SAFETY: a dedicated local identity proxy and a single exact Cycles
     // frame. The producer validates the snapshot; no file supplies handles.
     let streamed =
-        unsafe { worker.execute_external(stage("stream.png"), surface, export) }.unwrap();
+        unsafe { worker.execute_external(stage(&engine, "stream.png"), surface, export) }.unwrap();
     assert!(matches!(streamed, Outcome::Rendered(_)));
     // Independent reference: read back the same snapshot only after rendering.
     let points = solver.drain().unwrap().remove(0);
@@ -143,7 +142,7 @@ return true;
         .unwrap();
     let _ = std::fs::remove_dir_all(scratch.path().join(".render-pixels"));
     worker.reserve(&config).unwrap();
-    let standard = worker.execute(stage("reference.png")).unwrap();
+    let standard = worker.execute(stage(&engine, "reference.png")).unwrap();
     assert!(matches!(standard, Outcome::Rendered(_)));
     let pixels = |name: &str| image::open(dir.join(name)).unwrap().to_rgba8().into_raw();
     let actual = pixels("stream.png");

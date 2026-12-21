@@ -10,9 +10,9 @@
 //!
 //! * `/app/bin/ba-daemon` - read-only runtime executable, invoked as
 //!   `--render-child`,
-//! * `/app/lib` - read-only Blender runtime root (with `5.3` resources and
-//!   `lib/libbaku.so`), reachable through `LD_LIBRARY_PATH` and
-//!   `BAKU_LIB_DIR`,
+//! * `/app/lib` - read-only Cycles runtime root (with `ba-cycles-worker` and
+//!   `colormanagement/config.ocio`), reachable through `LD_LIBRARY_PATH`,
+//!   `BA_CYCLES_WORKER` and `OCIO`,
 //! * `/in/scene.blend` - one read-only scene, optionally accompanied by
 //!   its private read-only `/in/linked` input tree,
 //! * `/out/frame.png` - the only writable host file, created by the broker,

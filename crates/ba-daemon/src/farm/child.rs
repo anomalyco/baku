@@ -13,15 +13,16 @@
 //! parent discards the scratch.
 
 use anyhow::{Context, Result, anyhow, bail};
+use ba_commands::NativeEngine;
 use ba_commands::handlers::render::{
-    activate_cycles_device, enabled_cycles_devices, metal_watchdog, render_farm_unit,
-    retry_cold_metal,
+    activate_cycles_device, cycles_kernels_state, enabled_cycles_devices, metal_watchdog,
+    render_farm_unit, retry_cold_metal,
 };
 use ba_commands::render_export::fluids::Bundle;
 use ba_commands::shots::MAX_FRAME;
+use ba_core::dom::ResetSpec;
 use ba_farm::wire::Reason;
 use ba_protocol::farm::{Device, Recipe, Unit};
-use blender_sys::BlenderEngine;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -548,27 +549,27 @@ pub(super) fn serve() -> Result<()> {
             error
         }
     };
-    // Like the local GPU replica, defer viewport evaluation on load.
-    let engine = if cfg!(target_os = "linux") && gpu {
-        BlenderEngine::init_render_worker()
-    } else {
-        BlenderEngine::init_default(gpu)
-    }
-    .context(Failure(Reason::DeviceInit))
-    .map_err(backend)?;
+    let mut engine = NativeEngine::init_default(gpu)
+        .context(Failure(Reason::DeviceInit))
+        .map_err(backend)?;
 
-    // Baku always compiles auto-run off, but verify what this library reports
-    // before opening a file: a mismatched build must not run scene scripts.
+    // The native engine never executes embedded scripts.
     if let Some(bundle) = &input {
-        open_scene(&engine, bundle, prepared.input())?;
+        open_scene(&mut engine, bundle, prepared.input())?;
     } else {
-        require_autorun_disabled()?;
-        // The bundled factory document has a camera and geometry. No peer
+        // The bundled factory document has a camera, cube and light. No peer
         // data is opened on this branch and both RNA keys are fixed.
+        engine.reset(ResetSpec {
+            width: 64,
+            height: 64,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        })?;
         engine.rna_set_str("scene.render.engine", "CYCLES")?;
         engine.rna_set_str("scene.cycles.device", if gpu { "GPU" } else { "CPU" })?;
     }
-    ensure_backend(&engine, task.recipe)
+    ensure_backend(&mut engine, task.recipe)
         .context(Failure(Reason::DeviceActivation))
         .map_err(backend)?;
 
@@ -576,16 +577,18 @@ pub(super) fn serve() -> Result<()> {
     let started = super::timestamp_us();
     let bound = input
         .as_ref()
-        .map(|bundle| bundle.bind(&engine, task.unit.frame, prepared.scratch()))
+        .map(|bundle| bundle.bind(&mut engine, task.unit.frame, prepared.scratch()))
         .transpose()
         .context(Failure(Reason::FrameAssets))?;
     let frame = task
-        .render(|| render_farm_unit(&engine, task.recipe, task.unit, prepared.scratch()))
-        .map_err(|e| render_failure(&task, e, blender_sys::cycles_kernels_state()))?;
+        .render(|| render_farm_unit(&mut engine, task.recipe, task.unit, prepared.scratch()))
+        .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
     if let Some(bound) = bound {
-        bound.finish().context(Failure(Reason::FrameAssets))?;
+        bound
+            .finish(&mut engine)
+            .context(Failure(Reason::FrameAssets))?;
     }
-    if gpu && !matches!(blender_sys::cycles_kernels_state(), "none" | "ready") {
+    if gpu && !matches!(cycles_kernels_state(), "none" | "ready") {
         return Err(backend(anyhow!(Failure(Reason::Kernels))));
     }
     validate_frame(&frame, dimensions).context(Failure(Reason::FrameOutput))?;
@@ -594,12 +597,12 @@ pub(super) fn serve() -> Result<()> {
         .context(Failure(Reason::FrameOutput))?;
     #[cfg(target_os = "macos")]
     if task.retain {
-        return control.finish(&engine, &prepared, &task, started);
+        return control.finish(&mut engine, &prepared, &task, started);
     }
     #[cfg(target_os = "linux")]
     if let Some(control) = linux_control {
         let bundle = input.as_ref().context("missing sealed scene")?;
-        return control.finish(&engine, &prepared, bundle, &task, started);
+        return control.finish(&mut engine, &prepared, bundle, &task, started);
     }
     Ok(())
 }
@@ -657,7 +660,7 @@ mod linux_warm {
     impl Control {
         pub(super) fn finish(
             mut self,
-            engine: &BlenderEngine,
+            engine: &mut NativeEngine,
             prepared: &platform::Prepared,
             bundle: &Bundle,
             first: &Task,
@@ -681,9 +684,9 @@ mod linux_warm {
                     .context(Failure(Reason::FrameAssets))?;
                 let png = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
-                    .map_err(|e| render_failure(&task, e, blender_sys::cycles_kernels_state()))?;
-                bound.finish().context(Failure(Reason::FrameAssets))?;
-                if gpu && !matches!(blender_sys::cycles_kernels_state(), "none" | "ready") {
+                    .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
+                bound.finish(engine).context(Failure(Reason::FrameAssets))?;
+                if gpu && !matches!(cycles_kernels_state(), "none" | "ready") {
                     bail!(Failure(Reason::Kernels));
                 }
                 validate_frame(&png, dimensions).context(Failure(Reason::FrameOutput))?;
@@ -765,7 +768,7 @@ mod metal {
     impl Control {
         pub(super) fn finish(
             mut self,
-            engine: &BlenderEngine,
+            engine: &mut NativeEngine,
             prepared: &platform::Prepared,
             first: &Task,
             started: u64,
@@ -806,9 +809,9 @@ mod metal {
                     .context(Failure(Reason::FrameAssets))?;
                 let png = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
-                    .map_err(|e| render_failure(&task, e, blender_sys::cycles_kernels_state()))?;
-                bound.finish().context(Failure(Reason::FrameAssets))?;
-                if !matches!(blender_sys::cycles_kernels_state(), "none" | "ready") {
+                    .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
+                bound.finish(engine).context(Failure(Reason::FrameAssets))?;
+                if !matches!(cycles_kernels_state(), "none" | "ready") {
                     bail!(Failure(Reason::Kernels));
                 }
                 validate_frame(&png, dimensions).context(Failure(Reason::FrameOutput))?;
@@ -874,17 +877,15 @@ fn input_bundle(input: &std::path::Path) -> Result<Bundle> {
     Bundle::parse(bytes)
 }
 
-fn open_scene(engine: &BlenderEngine, bundle: &Bundle, path: &std::path::Path) -> Result<()> {
-    require_autorun_disabled()?;
+fn open_scene(engine: &mut NativeEngine, bundle: &Bundle, path: &std::path::Path) -> Result<()> {
     let objects = super::linked::open(engine, bundle, path)?;
     verify_reload(engine, objects).context(Failure(Reason::SceneOpen))
 }
 
 // The spool is already dual-hash verified and linked::open rechecks the
 // complete dependency set inside containment. Check the actual live scene,
-// not a second serialization of Blender's evaluated runtime state.
-fn verify_reload(engine: &BlenderEngine, objects: i32) -> Result<()> {
-    require_autorun_disabled()?;
+// not a second serialization of evaluated runtime state.
+fn verify_reload(engine: &NativeEngine, objects: i32) -> Result<()> {
     anyhow::ensure!(objects > 0, "empty scene");
     for key in ["scene.name", "scene.camera.name", "scene.camera.data.name"] {
         let name: String = serde_json::from_str(&engine.rna_get_json(key)?)?;
@@ -900,86 +901,70 @@ fn verify_reload(engine: &BlenderEngine, objects: i32) -> Result<()> {
 #[cfg(all(test, feature = "script"))]
 #[test]
 fn exact_ik_rig_reload_preserves_authored_pose() {
-    blender_sys::shared_engine(|engine| {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pose.blend");
-        let mut state = ba_commands::SessionState::new("farm-ik");
-        engine.file_reset(64, 64, 1, 24).unwrap();
-        let run = |state: &mut ba_commands::SessionState, code: &str| {
-            ba_commands::HandlerRegistry::new()
-                .dispatch(
-                    "script.run",
-                    &serde_json::json!({"code":code}),
-                    engine,
-                    state,
-                    &mut ba_protocol::BaConfig::default(),
-                    &ba_spec::SpecRegistry::load_all(),
-                )
-                .unwrap()["result"]
-                .clone()
-        };
-        run(
-            &mut state,
-            r#"
-            const arm=D.armatures.new("Skeleton"), rig=D.objects.new("Rig",arm);
-            const goal=D.objects.new("Goal",null);
-            C.scene.collection.objects.link(rig); C.scene.collection.objects.link(goal);
-            const cam=D.objects.new("Camera",D.cameras.new("Camera"));
-            C.scene.collection.objects.link(cam); C.scene.camera=cam;
-            goal.location=[0.4,0.7,0.2];
-            C.view_layer.objects.active=rig; rig.select_set(true);
-            await bpy.ops.object.mode_set({mode:"EDIT"},{object:rig});
-            const bone=arm.edit_bones.new("Joint"); bone.tail=[0,0,1];
-            await bpy.ops.object.mode_set({mode:"OBJECT"},{object:rig});
-            const joint=rig.pose.bones.get("Joint");
-            joint.location=[0.25,0,0];
-            const ik=joint.constraints.new("IK"); ik.target=goal; ik.chain_count=1;
-            C.view_layer.update();
-        "#,
-        );
-        let pose = r#"
-            const joint=D.objects.get("Rig").pose.bones.get("Joint");
-            const ik=joint.constraints[0];
-            return [joint.location[0],ik.type,ik.target.name,ik.chain_count];
-        "#;
-        let authored = run(&mut state, pose);
-        assert_eq!(authored, serde_json::json!([0.25, "IK", "Goal", 1]));
-        engine.file_save_exact(&path).unwrap();
-        let count = engine.file_open_copy(&path).unwrap();
-        verify_reload(engine, count).unwrap();
-        assert_eq!(run(&mut state, pose), authored);
-        run(
-            &mut state,
-            r#"D.objects.get("Rig").pose.bones.get("Joint").location=[0.125,0,0];"#,
-        );
-        assert_ne!(run(&mut state, pose), authored);
-        run(&mut state, "C.scene.camera=null;");
-        assert!(verify_reload(engine, count).is_err());
-        engine.file_reset(64, 64, 1, 24).unwrap();
-    });
-}
-
-fn require_autorun_disabled() -> Result<()> {
-    let raw = blender_sys::app::values_json().context("cannot read bpy.app values")?;
-    let values: serde_json::Value =
-        serde_json::from_str(&raw).context("bpy.app values are not JSON")?;
-    match values.get("autoexec") {
-        Some(serde_json::Value::Bool(false)) => {}
-        _ => bail!("Blender reports script auto-run enabled"),
-    }
-    if matches!(
-        values.get("autoexec_override"),
-        Some(serde_json::Value::Bool(true))
-    ) {
-        bail!("Blender reports a script auto-run override");
-    }
-    Ok(())
+    let mut engine = NativeEngine::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pose.blend");
+    let mut state = ba_commands::SessionState::new("farm-ik");
+    engine.file_reset(64, 64, 1, 24).unwrap();
+    let run = |engine: &mut NativeEngine, state: &mut ba_commands::SessionState, code: &str| {
+        ba_commands::HandlerRegistry::new()
+            .dispatch(
+                "script.run",
+                &serde_json::json!({"code":code}),
+                engine,
+                state,
+                &mut ba_protocol::BaConfig::default(),
+                &ba_spec::SpecRegistry::load_all(),
+            )
+            .unwrap()["result"]
+            .clone()
+    };
+    run(
+        &mut engine,
+        &mut state,
+        r#"
+        const arm=D.armatures.new("Skeleton"), rig=D.objects.new("Rig",arm);
+        const goal=D.objects.new("Goal",null);
+        C.scene.collection.objects.link(rig); C.scene.collection.objects.link(goal);
+        const cam=D.objects.new("Camera",D.cameras.new("Camera"));
+        C.scene.collection.objects.link(cam); C.scene.camera=cam;
+        goal.location=[0.4,0.7,0.2];
+        C.view_layer.objects.active=rig; rig.select_set(true);
+        await bpy.ops.object.mode_set({mode:"EDIT"},{object:rig});
+        const bone=arm.edit_bones.new("Joint"); bone.tail=[0,0,1];
+        await bpy.ops.object.mode_set({mode:"OBJECT"},{object:rig});
+        const joint=rig.pose.bones.get("Joint");
+        joint.location=[0.25,0,0];
+        const ik=joint.constraints.new("IK"); ik.target=goal; ik.chain_count=1;
+        C.view_layer.update();
+    "#,
+    );
+    let pose = r#"
+        const joint=D.objects.get("Rig").pose.bones.get("Joint");
+        const ik=joint.constraints[0];
+        return [joint.location[0],ik.type,ik.target.name,ik.chain_count];
+    "#;
+    let authored = run(&mut engine, &mut state, pose);
+    assert_eq!(authored, serde_json::json!([0.25, "IK", "Goal", 1]));
+    engine.file_save_exact(&path).unwrap();
+    let count = engine.file_open_copy(&path).unwrap();
+    verify_reload(&engine, count).unwrap();
+    assert_eq!(run(&mut engine, &mut state, pose), authored);
+    run(
+        &mut engine,
+        &mut state,
+        r#"D.objects.get("Rig").pose.bones.get("Joint").location=[0.125,0,0];"#,
+    );
+    assert_ne!(run(&mut engine, &mut state, pose), authored);
+    run(&mut engine, &mut state, "C.scene.camera=null;");
+    assert!(verify_reload(&engine, count).is_err());
+    engine.file_reset(64, 64, 1, 24).unwrap();
 }
 
 /// Make the requested compute backend exact. A CPU recipe runs in a GPU-free
 /// process; a GPU recipe must have brought the backend up and switched on at
 /// least one device of exactly the requested kind.
-fn ensure_backend(engine: &BlenderEngine, recipe: Recipe) -> Result<()> {
+fn ensure_backend(engine: &mut NativeEngine, recipe: Recipe) -> Result<()> {
     let requested = recipe.device.backend();
     if matches!(recipe.device, Device::Cpu) {
         if engine.gpu_enabled() {
@@ -1025,7 +1010,7 @@ fn ensure_backend(engine: &BlenderEngine, recipe: Recipe) -> Result<()> {
 }
 
 /// The scene's own Cycles device switch, when the property exists.
-fn scene_cycles_device(engine: &BlenderEngine) -> Option<String> {
+fn scene_cycles_device(engine: &NativeEngine) -> Option<String> {
     engine
         .rna_get_json("scene.cycles.device")
         .ok()
@@ -1105,9 +1090,8 @@ mod platform {
         require_no_new_privs()?;
         require_pipe_and_no_sockets()?;
         if std::env::current_dir()? != Path::new(OUTPUT_DIR) {
-            let lib = blender_sys::loaded_lib_path();
-            return ba_farm::sandbox::linux::prove_container(lib.parent().context("runtime")?)
-                .map(Some);
+            let lib = super::super::launcher::cycles_runtime_dir()?;
+            return ba_farm::sandbox::linux::prove_container(&lib).map(Some);
         }
         require_bwrap_init()?;
         require_no_network()?;
@@ -1235,11 +1219,8 @@ mod platform {
                 bail!("environment still carries {name}");
             }
         }
-        for (name, value) in std::env::vars_os() {
+        for (name, _) in std::env::vars_os() {
             let name = name.to_string_lossy();
-            if name == "BAKU_LIB_DIR" && value == "/app/lib" {
-                continue;
-            }
             if name.to_ascii_uppercase().starts_with("BAKU_") {
                 bail!("environment still carries {name}");
             }

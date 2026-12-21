@@ -127,15 +127,21 @@ fn job_state(client: &SessionClient, id: &str) -> Value {
     call(client, "job.status", json!({"job_id": id}))
 }
 
-/// Cycles' adaptive sampling off, so a frame really renders its samples.
+/// Native Cycles runs fixed sample counts without Blender's adaptive sampling toggle.
 fn no_adaptive() -> String {
-    "C.scene.cycles.use_adaptive_sampling = false;\n".to_string()
+    String::new()
 }
 
 /// Cycles on the CPU at a tiny size; samples set how long one frame takes.
 fn scene(samples: u32) -> String {
     format!(
         "const sc = C.scene;\n\
+         if (!sc.camera) {{\n\
+           const cam = D.objects.new('Cam', D.cameras.new('Cam'));\n\
+           sc.collection.objects.link(cam);\n\
+           cam.location = [0, -4, 1.5];\n\
+           sc.camera = cam;\n\
+         }}\n\
          sc.render.engine = 'CYCLES';\n\
          sc.cycles.samples = {samples};\n\
          sc.cycles.device = 'CPU';\n\

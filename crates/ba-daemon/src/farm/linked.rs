@@ -110,7 +110,7 @@ pub(super) async fn stage(input: &Path, job: &Path) -> Result<bool> {
 }
 
 pub(super) fn open(
-    engine: &blender_sys::BlenderEngine,
+    engine: &mut ba_commands::NativeEngine,
     bundle: &ba_commands::render_export::fluids::Bundle,
     input: &Path,
 ) -> Result<i32> {

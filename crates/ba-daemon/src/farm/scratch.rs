@@ -102,7 +102,7 @@ fn legacy_windows_job_does_not_escape_cache_retention() {
     let cache = state.path().join("cache");
     let job = cache.join("job-badf00de01234567");
     fs::create_dir_all(job.join("runtime")).unwrap();
-    fs::write(job.join("runtime/baku.dll"), b"runtime").unwrap();
+    fs::write(job.join("runtime/ba-cycles-worker.exe"), b"runtime").unwrap();
     let keep = cache.join("job-not-a-render-job");
     fs::create_dir(&keep).unwrap();
     sweep(state.path());

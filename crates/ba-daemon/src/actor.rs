@@ -25,10 +25,9 @@ use crate::ServerOptions;
 use crate::jobs::{JobKind, JobOutcome, JobQueue, JobRecord};
 use crate::server::{ActorMsg, Shared, Work};
 use ba_commands::handlers::{self, jobs as cmd_jobs};
-use ba_commands::{Admitted, CommandContext, HandlerRegistry, SessionState};
+use ba_commands::{Admitted, CommandContext, HandlerRegistry, NativeEngine, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, Response};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,7 +84,7 @@ struct Upgrade {
 struct Actor {
     upgrade: Option<Upgrade>,
     playback: handlers::watch::Playback,
-    engine: BlenderEngine,
+    engine: NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -130,7 +129,7 @@ impl Actor {
         if next.cycles_device != self.config.cycles_device
             && self.engine.gpu_enabled()
             && let Err(error) =
-                handlers::render::activate_cycles_device(&self.engine, &next.cycles_device)
+                handlers::render::activate_cycles_device(&mut self.engine, &next.cycles_device)
         {
             log(&format!(
                 "config: Cycles device '{}' rejected ({}); keeping '{}'",
@@ -195,33 +194,63 @@ impl Actor {
                 .filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from),
         );
-        let result = if handlers::config::is_control(admitted.cmd()) {
-            // Config commands may consult scene state: evaluate what is pending first.
-            if let Err(error) = ba_commands::eval::flush(&self.engine, &mut self.state) {
-                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-                return Response::err(req.id.clone(), error.to_body(), elapsed);
-            }
+        let mut result = if handlers::config::is_control(admitted.cmd()) {
+            let prev_config = self.config.clone();
             let names = self.handlers.names();
             let gpu = handlers::gpu::settings(&self.config, self.engine.gpu_enabled());
             let mut ctx = CommandContext {
-                engine: &self.engine,
+                engine: &mut self.engine,
                 state: &mut self.state,
                 config: &mut self.config,
                 registry: &self.specs,
                 registered_commands: &names,
             };
-            handlers::gpu::run_command(gpu, || {
+            let outcome = handlers::gpu::run_command(gpu, || {
                 handlers::config::control(admitted, &mut ctx).unwrap_or_else(|| {
                     Err(CommandError::new(
                         ErrorCode::InternalError,
                         format!("No control handler for '{}'", req.cmd),
                     ))
                 })
-            })
+            });
+            if admitted.cmd() == "config.set"
+                && let Ok(ref value) = outcome
+            {
+                let persisted = value["persisted"].as_bool() == Some(true);
+                let apply_engine = admitted
+                    .params()
+                    .get("apply_engine")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if apply_engine
+                    && self.config.cycles_device != prev_config.cycles_device
+                    && ba_commands::render_executor::enabled()
+                    && let Err(error) = ba_commands::render_executor::configure(&self.config)
+                {
+                    self.config = prev_config;
+                    self.state.extensions_project = prev_ext;
+                    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                    return Response::err(req.id.clone(), error.to_body(), elapsed);
+                }
+                if let Ok(Value::Object(live_map)) = serde_json::to_value(&self.config)
+                    && let Some(updated) = value["updated"].as_array()
+                {
+                    let mut updates = std::collections::BTreeMap::new();
+                    for key in updated.iter().filter_map(Value::as_str) {
+                        if let Some(val) = live_map.get(key) {
+                            updates.insert(key.to_string(), val.clone());
+                        }
+                    }
+                    if !updates.is_empty() {
+                        handlers::config::live_set(&updates, persisted, &self.config);
+                    }
+                }
+            }
+            outcome
         } else {
             self.handlers.run(
                 admitted,
-                &self.engine,
+                &mut self.engine,
                 &mut self.state,
                 &mut self.config,
                 &self.specs,
@@ -233,6 +262,21 @@ impl Actor {
             "session.reset" | "session.open" | "snapshot.restore"
         ) {
             trim_heap();
+        }
+        if admitted.cmd() == "session.info"
+            && let Ok(Value::Object(ref mut info)) = result
+        {
+            if let Some(cache) = handlers::session::cache_fallback()
+                && let Some(Value::Object(gpu)) = info.get_mut("gpu")
+                && !gpu.contains_key("cache_fallback")
+            {
+                gpu.insert("cache_fallback".to_string(), cache.clone());
+            }
+            if let Some(fs) = handlers::session::runtime_fs()
+                && !info.contains_key("runtime_fs")
+            {
+                info.insert("runtime_fs".to_string(), json!(fs));
+            }
         }
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         match result {
@@ -249,7 +293,7 @@ impl Actor {
         let outcome = match &job.kind {
             JobKind::Command(admitted) => self.handlers.run(
                 admitted,
-                &self.engine,
+                &mut self.engine,
                 &mut self.state,
                 &mut self.config,
                 &self.specs,
@@ -472,7 +516,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                 response
             }
             Work::SetFrame(frame) => {
-                match handlers::watch::set_frame(&actor.engine, &mut actor.state, *frame) {
+                match handlers::watch::set_frame(&mut actor.engine, &mut actor.state, *frame) {
                     Ok(()) => {
                         actor.playback.frame_changed();
                         Response::ok(None, json!({"frame":frame}), 0.0)
@@ -486,21 +530,19 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
             #[cfg(feature = "farm")]
             Work::FarmPreflight(admitted, require_gpu) => {
                 let started = Instant::now();
-                let res = ba_commands::eval::flush(&actor.engine, &mut actor.state).and_then(|()| {
-                    let names = actor.handlers.names();
-                    let mut ctx = CommandContext {
-                        engine: &actor.engine,
-                        state: &mut actor.state,
-                        config: &mut actor.config,
-                        registry: &actor.specs,
-                        registered_commands: &names,
-                    };
-                    handlers::render::preflight_farm_sequence(
-                        &mut ctx,
-                        admitted.params(),
-                        *require_gpu,
-                    )
-                });
+                let names = actor.handlers.names();
+                let mut ctx = CommandContext {
+                    engine: &mut actor.engine,
+                    state: &mut actor.state,
+                    config: &mut actor.config,
+                    registry: &actor.specs,
+                    registered_commands: &names,
+                };
+                let res = handlers::render::preflight_farm_sequence(
+                    &mut ctx,
+                    admitted.params(),
+                    *require_gpu,
+                );
                 let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                 match res {
                     Ok(value) => Response::ok(req.id.clone(), value, elapsed),
@@ -529,7 +571,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
 /// first call. It takes no GPU slot. Runs before the socket is bound: every answer, the control
 /// plane's session.ping included, then reports the resolved device.
 pub(crate) fn start(
-    engine: &BlenderEngine,
+    engine: &mut NativeEngine,
     opts: &ServerOptions,
 ) -> (BaConfig, handlers::config::ConfigStatus) {
     // --log-level is this session's own setting, kept over config file changes.
@@ -554,7 +596,7 @@ pub(crate) fn start(
 
 /// Run the actor loop until shutdown, idle timeout or channel close.
 pub(crate) fn run(
-    engine: BlenderEngine,
+    engine: NativeEngine,
     opts: ServerOptions,
     (config, status): (BaConfig, handlers::config::ConfigStatus),
     state: SessionState,
@@ -781,10 +823,9 @@ impl Actor {
     ) -> Result<crate::observe::Sample, String> {
         use crate::observe::Sample;
         use ba_commands::render_executor::{self, Operation};
-        ba_commands::eval::flush(&self.engine, &mut self.state).map_err(|e| e.to_string())?;
         if let crate::observe::Read::Pack(range) = read {
             self.playback.invalidate();
-            let (header, bytes) = handlers::playback::capture(&self.engine, range, revision)?;
+            let (header, bytes) = handlers::playback::capture(&mut self.engine, range, revision)?;
             return Ok(Sample::Pack(header, bytes));
         }
         if let crate::observe::Read::Lint(params) = read {
@@ -794,7 +835,7 @@ impl Actor {
                 .dispatch(
                     "scene.lint",
                     &params,
-                    &self.engine,
+                    &mut self.engine,
                     &mut self.state,
                     &mut self.config,
                     &self.specs,
@@ -810,7 +851,7 @@ impl Actor {
                     .and_then(|n| u8::try_from(n).ok())
                     .unwrap_or_default();
                 return handlers::render::watch_preview_options(
-                    &self.engine,
+                    &mut self.engine,
                     &self.config,
                     samples,
                     &params,
@@ -820,7 +861,7 @@ impl Actor {
             }
             let names = self.handlers.names();
             let mut ctx = CommandContext {
-                engine: &self.engine,
+                engine: &mut self.engine,
                 state: &mut self.state,
                 config: &mut self.config,
                 registry: &self.specs,
@@ -835,7 +876,7 @@ impl Actor {
             .map_err(|e| e.to_string())?;
             return Ok(Sample::Png(png));
         }
-        Ok(Sample::Scene(self.playback.sample()?, revision))
+        Ok(Sample::Scene(self.playback.sample(&self.engine)?, revision))
     }
 }
 

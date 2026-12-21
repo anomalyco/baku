@@ -139,11 +139,11 @@ impl Lane {
         } else {
             scene.to_path_buf()
         };
-        let lib = blender_sys::loaded_lib_path();
+        let lib = super::launcher::cycles_runtime_dir()?;
         let linked = super::linked::stage(&input_path, dir.path()).await?;
         let warm = ctx.isolation.warm_command(
             &ctx.exe,
-            lib.parent().context("runtime")?,
+            &lib,
             &input_path,
             &output_dir,
             recipe.device,
