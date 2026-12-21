@@ -84,7 +84,7 @@ fn quat_from_mat3(m: M3) -> [f64; 4] {
     q
 }
 
-fn quat_normalize(q: &mut [f64; 4]) {
+pub(crate) fn quat_normalize(q: &mut [f64; 4]) {
     let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     if l > 1e-12 {
         for v in q.iter_mut() {
@@ -95,7 +95,19 @@ fn quat_normalize(q: &mut [f64; 4]) {
     }
 }
 
-#[cfg(test)]
+pub(crate) fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+
+pub(crate) fn quat_conj(q: [f64; 4]) -> [f64; 4] {
+    [q[0], -q[1], -q[2], -q[3]]
+}
+
 fn rot_axis(axis: char, angle: f64) -> M3 {
     let (s, c) = angle.sin_cos();
     match axis {
@@ -105,7 +117,6 @@ fn rot_axis(axis: char, angle: f64) -> M3 {
     }
 }
 
-#[cfg(test)]
 fn mat3_mul(a: M3, b: M3) -> M3 {
     let mut out = [[0.0f64; 3]; 3];
     for r in 0..3 {
@@ -116,7 +127,6 @@ fn mat3_mul(a: M3, b: M3) -> M3 {
     out
 }
 
-#[cfg(test)]
 pub(crate) fn euler_to_quat(e: V3, order: &str) -> [f64; 4] {
     let mut m = [[1.0f64, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     // Blender applies the axes in string order: "XYZ" = Rz * Ry * Rx.

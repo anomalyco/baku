@@ -1547,9 +1547,14 @@ mod tests {
     }
 
     #[test]
-    fn the_installed_worker_bakes_the_factory_cube() {
-        let Ok(worker) = find_worker(&DirectHost::default()) else {
-            eprintln!("no ba-cycles-worker found; skipping the end-to-end bake");
+    fn a_named_worker_bakes_the_factory_cube() {
+        // Only a worker the environment names: one found on PATH or in a build folder may
+        // be older than this scene format.
+        let named = ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"]
+            .iter()
+            .find_map(|key| std::env::var_os(key).filter(|value| !value.is_empty()));
+        let Some(worker) = named.map(PathBuf::from) else {
+            eprintln!("no ba-cycles-worker named in the environment; skipping the end-to-end bake");
             return;
         };
         let root = tempfile::tempdir().unwrap();

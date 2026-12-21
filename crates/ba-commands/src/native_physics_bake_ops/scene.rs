@@ -313,22 +313,56 @@ pub(crate) fn upload_triangles(
     object(engine, name)
 }
 
-/// The collection named `name`, created under the scene's master collection when missing.
+/// The collection named `name`, linked under the scene's master collection: created when
+/// missing, linked when it exists but the active scene does not reach it.
 pub(crate) fn ensure_collection(engine: &mut NativeEngine, name: &str) -> Result<Handle> {
-    if let Ok(found) = engine.find(Kind::Collection, name) {
-        return Ok(found);
-    }
     let build = |engine: &mut NativeEngine| -> std::result::Result<Handle, ShimError> {
-        let collection = engine.create(Kind::Collection, name)?;
         let scene = engine.active_scene()?;
         let master = engine
             .ptr(scene, "master_collection")?
             .ok_or_else(|| ShimError::missing("active scene has no master collection"))?;
+        let collection = match engine.find(Kind::Collection, name) {
+            Ok(found) => {
+                if scene_collections(engine)?.contains(&found) {
+                    return Ok(found);
+                }
+                found
+            }
+            Err(_) => engine.create(Kind::Collection, name)?,
+        };
         engine.link_child(master, collection)?;
-        // An edit reissues handles for records it rewrites; resolve by name again.
         engine.find(Kind::Collection, name)
     };
     build(engine).map_err(|error| shim(&format!("creating collection '{name}'"), error))
+}
+
+/// The collections of the active scene: its master collection first, then every collection
+/// below it.
+pub(crate) fn scene_collections(
+    engine: &NativeEngine,
+) -> std::result::Result<Vec<Handle>, ShimError> {
+    fn walk(
+        engine: &NativeEngine,
+        collection: Handle,
+        out: &mut Vec<Handle>,
+        depth: usize,
+    ) -> std::result::Result<(), ShimError> {
+        if depth > 64 || out.contains(&collection) {
+            return Ok(());
+        }
+        out.push(collection);
+        for child in engine.collection_items(collection, "children")? {
+            walk(engine, child, out, depth + 1)?;
+        }
+        Ok(())
+    }
+    let scene = engine.active_scene()?;
+    let master = engine
+        .ptr(scene, "master_collection")?
+        .ok_or_else(|| ShimError::missing("active scene has no master collection"))?;
+    let mut out = Vec::new();
+    walk(engine, master, &mut out, 0)?;
+    Ok(out)
 }
 
 /// Link `object` into `collection` only, removing it from the scene's master collection.
@@ -385,6 +419,11 @@ pub(crate) fn write_transform_keys(
         mode: String,
         parent: Option<String>,
         parent_inverse: M4,
+        /// Sign of the authored scale per axis, delta scale included.
+        mirror: [f64; 3],
+        delta_location: [f64; 3],
+        /// Inverse of the delta rotation, as a quaternion.
+        undo_delta_rotation: [f64; 4],
     }
     let mut tracks = Vec::with_capacity(objects.len());
     let mut missing = Vec::new();
@@ -411,6 +450,29 @@ pub(crate) fn write_transform_keys(
         {
             missing.push(parent_name.clone());
         }
+        let value = engine
+            .value(handle)
+            .map_err(|error| shim("reading an object's transform", error))?;
+        let scale = if value.field("scale").is_some() {
+            "scale"
+        } else {
+            "size"
+        };
+        let (scale, delta_scale) = (value.floats::<3>(scale), value.floats::<3>("dscale"));
+        let mirror = [0, 1, 2].map(|axis| {
+            if f64::from(scale[axis]) * f64::from(delta_scale[axis]) < 0.0 {
+                -1.0
+            } else {
+                1.0
+            }
+        });
+        let delta_rotation = if mode == "QUATERNION" {
+            let mut quat = value.floats::<4>("dquat").map(f64::from);
+            xform::quat_normalize(&mut quat);
+            quat
+        } else {
+            xform::euler_to_quat(value.floats::<3>("drot").map(f64::from), &mode)
+        };
         tracks.push(Track {
             name: object_name.clone(),
             mode,
@@ -419,6 +481,9 @@ pub(crate) fn write_transform_keys(
                 None => xform::identity4(),
             },
             parent: parent_name,
+            mirror,
+            delta_location: value.floats::<3>("dloc").map(f64::from),
+            undo_delta_rotation: xform::quat_conj(delta_rotation),
         });
     }
     let evaluated = if missing.is_empty() {
@@ -444,6 +509,7 @@ pub(crate) fn write_transform_keys(
         };
         let mut previous_euler: Option<[f64; 3]> = None;
         let mut previous_quat: Option<[f64; 4]> = None;
+        let mut poses: Vec<([f32; 3], Vec<f32>)> = Vec::with_capacity(frames.len());
         for (position, &frame) in frames.iter().enumerate() {
             let matrix = sampled(&track.name, position).ok_or_else(|| {
                 internal(format!(
@@ -473,7 +539,17 @@ pub(crate) fn write_transform_keys(
                     xform::mat4_mul(inverse, matrix)
                 }
             };
+            // The object keeps its authored scale, so take its mirrored axes out of the basis
+            // before reading the rotation; the delta transform is applied on top of the keys.
+            let mut basis = basis;
+            for row in basis.iter_mut().take(3) {
+                for (axis, sign) in track.mirror.iter().enumerate() {
+                    row[axis] *= sign;
+                }
+            }
             let (location, quat, _) = xform::decompose(basis);
+            let location = [0, 1, 2].map(|axis| location[axis] - track.delta_location[axis]);
+            let quat = xform::quat_mul(track.undo_delta_rotation, quat);
             let rotation: Vec<f32> = if track.mode == "QUATERNION" {
                 let flip = previous_quat
                     .is_some_and(|p| (0..4).map(|i| p[i] * quat[i]).sum::<f64>() < 0.0);
@@ -499,6 +575,32 @@ pub(crate) fn write_transform_keys(
             write(engine).map_err(|error| {
                 shim(&format!("keying '{}' at frame {frame}", track.name), error)
             })?;
+            poses.push((location, rotation));
+        }
+        // Leave the authored transform on the sample the scene's frame plays, as a seek does.
+        let current = i64::from(engine.frame());
+        let at = frames
+            .partition_point(|&frame| frame <= current)
+            .saturating_sub(1);
+        if at + 1 != frames.len() {
+            poses.truncate(at + 1);
+            if let Some((location, rotation)) = poses.pop() {
+                let write = |engine: &mut NativeEngine| -> std::result::Result<(), ShimError> {
+                    for (path, values) in
+                        [("location", &location[..]), (rotation_path, &rotation[..])]
+                    {
+                        let handle = engine.find(Kind::Object, &track.name)?;
+                        engine.set_vec(handle, path, values)?;
+                    }
+                    Ok(())
+                };
+                write(engine).map_err(|error| {
+                    shim(
+                        &format!("placing '{}' on the current frame", track.name),
+                        error,
+                    )
+                })?;
+            }
         }
         let channels = 3 + rotation_channels(&track.mode);
         keys_inserted += channels * frames.len();
@@ -514,6 +616,64 @@ pub(crate) fn write_transform_keys(
         "keyed": keyed,
         "keyed_frames": frames.len(),
     }))
+}
+
+/// How the keys of a curve interpolate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyShape {
+    /// Hold each key's value until the next key, as the curve of a boolean property does.
+    Constant,
+    Linear,
+}
+
+/// Queue edits that make every key of `object`'s curves for the properties in `paths`
+/// interpolate as `shape`. A constant curve is also marked as holding discrete integer values.
+/// Returns the number of curves found.
+pub(crate) fn shape_keys(
+    engine: &NativeEngine,
+    patches: &mut super::sdna::Patches,
+    object_name: &str,
+    paths: &[&str],
+    shape: KeyShape,
+) -> Result<usize> {
+    const INT_VALUES: i64 = 1 << 11;
+    const DISCRETE_VALUES: i64 = 1 << 12;
+    let read =
+        |what: &str, error: ShimError| shim(&format!("reading {what} of '{object_name}'"), error);
+    let value = engine
+        .value(object(engine, object_name)?)
+        .map_err(|error| read("the animation", error))?;
+    let Some(action) = value.follow("adt").and_then(|data| data.follow("action")) else {
+        return Ok(0);
+    };
+    let action = engine
+        .find(Kind::Action, action.id_name())
+        .map_err(|error| read("the action", error))?;
+    let mut found = 0;
+    for curve in engine
+        .collection_items(action, "fcurves")
+        .map_err(|error| read("the curves", error))?
+    {
+        let curve = engine
+            .value(curve)
+            .map_err(|error| read("a curve", error))?;
+        let path = curve.data("rna_path").unwrap_or_default();
+        let path = path.split(|&byte| byte == 0).next().unwrap_or_default();
+        if !paths.iter().any(|wanted| wanted.as_bytes() == path) {
+            continue;
+        }
+        found += 1;
+        let missing = |name: &str| internal(format!("A curve has no '{name}' field"));
+        for key in curve.array("bezt") {
+            let slot = key.field("ipo").ok_or_else(|| missing("ipo"))?;
+            patches.int(slot, if shape == KeyShape::Constant { 0 } else { 1 })?;
+        }
+        if shape == KeyShape::Constant {
+            let flag = curve.int("flag") | INT_VALUES | DISCRETE_VALUES;
+            patches.int(curve.field("flag").ok_or_else(|| missing("flag"))?, flag)?;
+        }
+    }
+    Ok(found)
 }
 
 fn rotation_channels(mode: &str) -> usize {

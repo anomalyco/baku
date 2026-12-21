@@ -3,7 +3,10 @@
 //!
 //! A write never changes a block's size or address: the edited stream differs from the
 //! document only in the patched bytes, and the engine reloads it as a copy that keeps the
-//! document's path. A reload issues new handles, so callers look objects up by name again.
+//! document's path. The engine has no in-place entry point for such an edit, so the reload
+//! counts as a new file generation: it issues new handles (callers look objects up by name
+//! again) and drops the engine's pending animated-write notes. A command applies its edits
+//! in one reload, after its last engine edit.
 
 use super::{GpuHooks, scene};
 use ba_blend::{Endian, Value};
@@ -134,6 +137,15 @@ impl Patches {
         let dir = tempfile::tempdir().map_err(io)?;
         let staged = dir.path().join("edit.blend");
         std::fs::write(&staged, &bytes).map_err(io)?;
+        if unsaved {
+            // A reload without a path adopts the file name the stream recorded, which may be
+            // a folder of the machine that authored it. Reload against the empty staging
+            // folder instead, and drop the path again below.
+            let home = dir.path().join("unsaved.blend");
+            engine
+                .file_set_filepath(home.to_str())
+                .map_err(|error| scene::shim("staging the unsaved document", error))?;
+        }
         engine
             .file_open_copy(&staged)
             .map_err(|error| scene::shim("reloading the edited document", error))?;

@@ -34,11 +34,12 @@ use std::path::{Path, PathBuf};
 pub trait Host {
     /// The absolute path a command may read (`write: false`) or replace (`write: true`).
     fn resolve(&self, path: &Path, write: bool) -> Result<PathBuf, CommandError>;
-    /// Called once before a file is created or replaced, so a rollback can restore it.
+    /// Called once before a file is created, replaced or deleted, so a rollback can restore it.
     fn before_write(&mut self, _path: &Path) -> Result<(), CommandError> {
         Ok(())
     }
-    /// Called after a file announced with [`Host::before_write`] was published.
+    /// Called once the attempt announced with [`Host::before_write`] has ended, whether or not
+    /// it changed the file.
     fn after_write(&mut self, _path: &Path) {}
     /// Whether this session may use a GPU at all.
     fn gpu_enabled(&self) -> bool {
@@ -75,20 +76,61 @@ impl DirectHost {
     }
 }
 
+/// `path` without `.` and `..` components; `..` never climbs above the root of the path.
 fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
+                let at_root = matches!(
+                    out.components().next_back(),
+                    None | Some(std::path::Component::RootDir | std::path::Component::Prefix(_))
+                );
+                if !at_root {
+                    out.pop();
                 }
             }
             other => out.push(other),
         }
     }
     out
+}
+
+/// `path` with every symbolic link in it followed: its deepest existing ancestor made
+/// canonical, the components that do not exist yet appended, and a link in the last place
+/// followed even when its target is missing.
+pub(crate) fn physical(path: &Path) -> std::io::Result<PathBuf> {
+    let mut path = path.to_owned();
+    'follow: for _ in 0..32 {
+        let mut missing = Vec::new();
+        let mut existing = path.clone();
+        loop {
+            let error = match std::fs::canonicalize(&existing) {
+                Ok(mut resolved) => {
+                    resolved.extend(missing.iter().rev());
+                    return Ok(resolved);
+                }
+                Err(error) => error,
+            };
+            let (Some(parent), Some(name)) = (
+                existing.parent().map(Path::to_owned),
+                existing.file_name().map(std::ffi::OsStr::to_owned),
+            ) else {
+                return Err(error);
+            };
+            // A link whose target is missing still exists as a link: follow it by hand.
+            if let Ok(target) = std::fs::read_link(&existing) {
+                let mut next = lexical(&std::fs::canonicalize(&parent)?.join(target));
+                next.extend(missing.iter().rev());
+                path = next;
+                continue 'follow;
+            }
+            missing.push(name);
+            existing = parent;
+        }
+    }
+    Err(std::io::Error::other("too many levels of symbolic links"))
 }
 
 impl Host for DirectHost {
@@ -106,16 +148,32 @@ impl Host for DirectHost {
             &std::path::absolute(root)
                 .map_err(|error| invalid(format!("Invalid root '{}': {error}", root.display())))?,
         );
-        let full = lexical(&root.join(path));
-        let _ = write;
-        if !full.starts_with(&root) {
-            return Err(invalid(format!(
+        let outside = || {
+            invalid(format!(
                 "'{}' is outside the root '{}'",
                 path.display(),
                 root.display()
-            )));
-        }
-        Ok(full)
+            ))
+        };
+        let full = lexical(&root.join(path));
+        // Confinement is decided on the files the names lead to, not on the names: a link
+        // inside the root must not reach outside it, and a root named through a link still
+        // holds the paths the document reports.
+        let real_root = physical(&root).map_err(|_| outside())?;
+        let real = physical(&full).map_err(|_| outside())?;
+        let Ok(inside) = real.strip_prefix(&real_root) else {
+            return Err(outside());
+        };
+        // Keep the caller's spelling of the root unless a link redirected the path.
+        let spelled = full
+            .strip_prefix(&root)
+            .ok()
+            .or_else(|| full.strip_prefix(&real_root).ok());
+        let _ = write;
+        Ok(match spelled {
+            Some(relative) if relative == inside => root.join(relative),
+            _ => real,
+        })
     }
     fn cycles_worker(&self) -> Option<PathBuf> {
         self.cycles_worker.clone()
@@ -175,9 +233,10 @@ pub fn dispatch(
             format!("'{name}' is not a native bake or physics command"),
         )
     })?;
-    let hooks = ctx.hooks.clone();
     let host = &mut *ctx.host;
-    let installed = &mut *ctx.hooks;
+    // The handler changes a copy of the stack registry; it replaces the session's only once
+    // the document it belongs to was published.
+    let mut installed = ctx.hooks.clone();
     let mut outcome = None;
     // The handler works on a private copy; subscribers see the document change once, or not
     // at all.
@@ -185,7 +244,7 @@ pub fn dispatch(
         let mut staged = NativeContext {
             engine,
             host,
-            hooks: installed,
+            hooks: &mut installed,
         };
         let result = handler(&mut staged, params);
         let failed = result.is_err();
@@ -197,13 +256,12 @@ pub fn dispatch(
         }
     });
     match outcome {
-        Some(Err(error)) => {
-            *ctx.hooks = hooks;
-            Err(error)
+        Some(Err(error)) => Err(error),
+        Some(Ok(value)) => {
+            committed.map_err(|error| scene::shim("publishing the command's changes", error))?;
+            *ctx.hooks = installed;
+            Ok(value)
         }
-        Some(Ok(value)) => committed
-            .map(|()| value)
-            .map_err(|error| scene::shim("publishing the command's changes", error)),
         None => Err(scene::internal("The command did not run")),
     }
 }

@@ -34,7 +34,8 @@ pub(crate) struct BakeRecord {
     /// Playback modifiers the bake added to `object`, by name.
     #[serde(default)]
     pub modifiers: Vec<String>,
-    /// Cache files the bake wrote, as absolute paths.
+    /// Cache files the bake wrote, as file names inside the cache's folder. A name with a
+    /// path in it is ignored when the record is read back.
     #[serde(default)]
     pub files: Vec<String>,
     #[serde(default)]

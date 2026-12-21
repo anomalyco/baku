@@ -273,26 +273,44 @@ fn same_pose(a: ba_rigid_gpu::Pose, b: ba_rigid_gpu::Pose) -> bool {
     (a.position - b.position).length() <= 1e-6 && a.rotation.abs_diff_eq(b.rotation, 1e-6)
 }
 
-/// Fan triangles of the mesh's faces; a face that repeats a vertex is refused.
+/// Triangles of the mesh's faces, concave polygons included; a triangle that repeats a
+/// vertex is refused.
 fn mesh_triangles(mesh: &ba_blend::mesh::Mesh, name: &str) -> Result<Vec<[u32; 3]>> {
-    let malformed = || {
+    let malformed = |what: &str| {
         CommandError::new(
             ErrorCode::BlenderError,
-            format!("Rigid-body GPU {name}: degenerate mesh triangle"),
+            format!("Rigid-body GPU {name}: {what}"),
         )
     };
     let mut faces = Vec::new();
+    let mut local = Vec::new();
     for range in mesh.face_offsets.windows(2) {
-        let (start, end) = (range[0] as usize, range[1] as usize);
-        let corners = mesh.corner_verts.get(start..end).ok_or_else(malformed)?;
-        for i in 1..corners.len().saturating_sub(1) {
-            let face = [corners[0], corners[i], corners[i + 1]]
-                .map(|index| u32::try_from(index).map_err(|_| malformed()));
-            let face = [face[0].clone()?, face[1].clone()?, face[2].clone()?];
-            if face[0] == face[1] || face[1] == face[2] || face[0] == face[2] {
-                return Err(malformed());
+        let corners = usize::try_from(range[0])
+            .ok()
+            .zip(usize::try_from(range[1]).ok())
+            .and_then(|(start, end)| mesh.corner_verts.get(start..end))
+            .ok_or_else(|| malformed("mesh face is outside its corner table"))?;
+        if corners.len() < 3 {
+            continue;
+        }
+        let point = |corner: usize| {
+            usize::try_from(corners[corner])
+                .ok()
+                .and_then(|vertex| mesh.positions.get(vertex))
+                .copied()
+                .unwrap_or([f32::NAN; 3])
+        };
+        ba_blend::triangulate::triangles(corners.len(), point, &mut local)
+            .map_err(|error| malformed(&format!("cannot triangulate mesh: {error}")))?;
+        for triangle in &local {
+            let [a, b, c] = triangle.map(|corner| u32::try_from(corners[corner]));
+            let (Ok(a), Ok(b), Ok(c)) = (a, b, c) else {
+                return Err(malformed("negative triangle index"));
+            };
+            if a == b || b == c || a == c {
+                return Err(malformed("degenerate mesh triangle"));
             }
-            faces.push(face);
+            faces.push([a, b, c]);
         }
     }
     if faces.is_empty() {
@@ -428,9 +446,10 @@ fn shape_for_body(
     })
 }
 
-/// Remove the keyed bodies from the rigid-body world: unlink each from the world's collection
-/// and clear its rigid-body pointer, so nothing simulates over the keys.
-fn remove_bodies(ctx: &mut NativeContext<'_>, objects: &[String]) -> Result<()> {
+/// Finish the keyed bodies: make their keys linear, take each out of the rigid-body world's
+/// collection and clear its rigid-body pointer, so nothing simulates over the keys. A body
+/// whose only link into the scene was that collection stays in the scene.
+fn release_bodies(ctx: &mut NativeContext<'_>, objects: &[String]) -> Result<()> {
     let hint =
         "Rigid bodies could not be removed, so the keys would be overridden by a later simulation.";
     let collection = world(ctx.engine)?.and_then(|world| world.collection);
@@ -440,13 +459,23 @@ fn remove_bodies(ctx: &mut NativeContext<'_>, objects: &[String]) -> Result<()> 
             let run = |engine: &mut NativeEngine| -> ba_core::dom::Result<()> {
                 let collection = engine.find(Kind::Collection, &collection_name)?;
                 let object = engine.find(Kind::Object, name)?;
-                if engine
+                if !engine
                     .collection_items(collection, "objects")?
                     .contains(&object)
                 {
-                    engine.unlink_object(collection, object)?;
+                    return Ok(());
                 }
-                Ok(())
+                let in_scene = scene::scene_collections(engine)?;
+                let mut elsewhere = false;
+                for &other in in_scene.iter().filter(|&&other| other != collection) {
+                    elsewhere |= engine.collection_items(other, "objects")?.contains(&object);
+                }
+                if !elsewhere && in_scene.contains(&collection) {
+                    engine.link_object(in_scene[0], object)?;
+                }
+                let collection = engine.find(Kind::Collection, &collection_name)?;
+                let object = engine.find(Kind::Object, name)?;
+                engine.unlink_object(collection, object)
             };
             run(ctx.engine).map_err(|error| {
                 scene::shim(&format!("removing the rigid body of '{name}'"), error).with_hint(hint)
@@ -455,6 +484,13 @@ fn remove_bodies(ctx: &mut NativeContext<'_>, objects: &[String]) -> Result<()> 
     }
     let mut patches = sdna::Patches::new(ctx.engine);
     for name in objects {
+        scene::shape_keys(
+            ctx.engine,
+            &mut patches,
+            name,
+            &["location", "rotation_euler", "rotation_quaternion"],
+            scene::KeyShape::Linear,
+        )?;
         let value = ctx
             .engine
             .value(scene::object(ctx.engine, name)?)
@@ -519,9 +555,9 @@ pub(crate) fn run(
             "Add objects to the rigid-body world with an ACTIVE or PASSIVE rigid body.",
         ));
     }
-    let frames = request.frames();
-    let frame_count = frames.len();
-    let simulation_frames = (frame_count - 1) * request.frame_step as usize + 1;
+    // The request's range is within the scene's frame limits, so this cannot overflow.
+    let samples = (request.frame_end - request.frame_start) / request.frame_step + 1;
+    let simulation_frames = (samples - 1) * request.frame_step + 1;
     if simulation_frames > 16384 {
         return Err(unsupported(
             "Rigid GPU frame range exceeds 16384",
@@ -529,6 +565,9 @@ pub(crate) fn run(
             json!({"frames": simulation_frames}),
         ));
     }
+    let simulation_frames = simulation_frames as usize;
+    let frames = request.frames();
+    let frame_count = frames.len();
     let initial = scene::world_matrices(ctx.engine, &names, &frames[..1])?
         .pop()
         .unwrap_or_default();
@@ -695,7 +734,7 @@ pub(crate) fn run(
         |error: CommandError| error.with_details(json!({"mutated": true, "gpu_rigid": true}));
     let keys = scene::write_transform_keys(ctx.engine, keyed_objects, &frames, &solved)
         .map_err(mutated)?;
-    remove_bodies(ctx, keyed_objects).map_err(mutated)?;
+    release_bodies(ctx, keyed_objects).map_err(mutated)?;
 
     Ok(json!({
         "count": 1,

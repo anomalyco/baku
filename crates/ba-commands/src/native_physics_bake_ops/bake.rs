@@ -263,6 +263,14 @@ fn frame_range(engine: &NativeEngine, params: &Value) -> Result<(i64, i64, i64)>
     let frame_start = int_param(params, "frame_start", scene_start)?;
     let frame_end = int_param(params, "frame_end", scene_end)?;
     let frame_step = int_param(params, "frame_step", 1)?;
+    for (key, frame) in [("frame_start", frame_start), ("frame_end", frame_end)] {
+        if !(-SCENE_FRAME_LIMIT..=SCENE_FRAME_LIMIT).contains(&frame) {
+            return Err(invalid(
+                format!("{key} ({frame}) is outside the scene's frame limits"),
+                format!("Use frames from -{SCENE_FRAME_LIMIT} to {SCENE_FRAME_LIMIT}."),
+            ));
+        }
+    }
     if frame_end < frame_start {
         return Err(invalid(
             format!(
@@ -279,6 +287,9 @@ fn frame_range(engine: &NativeEngine, params: &Value) -> Result<(i64, i64, i64)>
     }
     Ok((frame_start, frame_end, frame_step))
 }
+
+/// The largest frame number a scene can be on.
+const SCENE_FRAME_LIMIT: i64 = 1_048_574;
 
 const PTCACHE_BAKED: i64 = 1 << 0;
 const PTCACHE_OUTDATED: i64 = 1 << 1;
@@ -314,8 +325,13 @@ fn point_caches(engine: &NativeEngine) -> Result<Vec<Cache<'_>>> {
         if let Some(soft) = value.follow("soft") {
             let cache = soft
                 .follow("shared")
-                .and_then(|shared| shared.follow("pointcache"))
-                .or_else(|| soft.follow("pointcache"));
+                .and_then(|shared| {
+                    shared
+                        .follow("pointcache")
+                        .or_else(|| shared.list("ptcaches").next())
+                })
+                .or_else(|| soft.follow("pointcache"))
+                .or_else(|| soft.list("ptcaches").next());
             if let Some(cache) = cache {
                 caches.push(Cache {
                     pt_type: 0,
@@ -336,7 +352,10 @@ fn point_caches(engine: &NativeEngine) -> Result<Vec<Cache<'_>>> {
         for modifier in value.list("modifiers") {
             match modifier.ty() {
                 "ClothModifierData" => {
-                    if let Some(cache) = modifier.follow("point_cache") {
+                    let cache = modifier
+                        .follow("point_cache")
+                        .or_else(|| modifier.list("ptcaches").next());
+                    if let Some(cache) = cache {
                         caches.push(Cache {
                             pt_type: 2,
                             objects: vec![name.clone()],
@@ -576,6 +595,12 @@ fn bake_families(
             objects: objects.clone(),
             ..request.clone()
         };
+        if ctx.host.cancelled() {
+            return Err(CommandError::new(
+                ErrorCode::JobCancelled,
+                "The bake was cancelled",
+            ));
+        }
         let checkpoint = ctx.engine.checkpoint();
         let outcome = if request.frame_step != 1 {
             Err(format!("GPU {kind} bakes require frame_step: 1"))
@@ -589,10 +614,19 @@ fn bake_families(
             };
             match reason {
                 Some(reason) => Err(reason),
-                None if family == "cloth" => {
-                    cloth::bake(ctx, &scoped, &Value::Null).map_err(|error| error.message)
+                None => {
+                    let solved = if family == "cloth" {
+                        cloth::bake(ctx, &scoped, &Value::Null)
+                    } else {
+                        softbody::bake(ctx, &scoped, &Value::Null)
+                    };
+                    match solved {
+                        Ok(result) => Ok(result),
+                        // A cancelled job ends here; it is not one family's failure.
+                        Err(error) if error.code == ErrorCode::JobCancelled => return Err(error),
+                        Err(error) => Err(error.message),
+                    }
                 }
-                None => softbody::bake(ctx, &scoped, &Value::Null).map_err(|error| error.message),
             }
         };
         match outcome {
@@ -738,7 +772,14 @@ pub fn handle_physics(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Val
                 .get("gpu_fluid")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            fluid::bake(ctx, &request, &gpu_fluid)?
+            let mut result = fluid::bake(ctx, &request, &gpu_fluid)?;
+            // The fluid solver also reports its maps at the top level for `fluid.solve`; this
+            // command's result carries them under `gpu_fluid` only.
+            if let Some(map) = result.as_object_mut() {
+                map.remove("textures");
+                map.remove("bake_uv");
+            }
+            result
         } else if solver == "GPU" {
             return Err(invalid(
                 format!(
@@ -766,31 +807,79 @@ fn cache_files(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every name a frame file of a disk cache can have, by Blender's naming: the folder is the
-/// cache's own path when it is external, `blendcache_<document>` next to the document
-/// otherwise; the stem is the cache's name, or the owner's name in hexadecimal.
-fn cache_file_names(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
+/// One path component that names a file or folder: no separator, no `.` or `..`.
+fn plain_name(name: &str) -> bool {
+    let mut parts = std::path::Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(part)), None) if part == name
+    ) && !name.contains(['/', '\\'])
+}
+
+/// The folders that can hold the frame files of a disk cache, by Blender's naming: the
+/// cache's own path when it is external, `blendcache_<document>` otherwise. Every folder
+/// is inside the document's folder, links followed; a path that leads elsewhere is not a
+/// cache of this document and is left alone.
+fn cache_folders(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
     let flag = cache.value.int("flag");
     if flag & (PTCACHE_DISK_CACHE | PTCACHE_EXTERNAL) == 0 {
         return Vec::new();
     }
     let document = PathBuf::from(engine.file_path());
-    let Some(directory) = document.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+    if document.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let directory = match document.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
+        _ => PathBuf::from("."),
+    };
+    let mut relative: Vec<PathBuf> = Vec::new();
+    if flag & PTCACHE_EXTERNAL != 0 {
+        let path = cache.value.string("path");
+        let path = std::path::Path::new(path.strip_prefix("//").unwrap_or(path));
+        let plain = path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        });
+        if plain && path.components().next().is_some() {
+            relative.push(path.to_owned());
+        }
+    } else {
+        // The name the document was last saved under in Blender, then the name it has now.
+        let recorded = engine.document().ids("GLOB").next().and_then(|global| {
+            [global.string("filepath"), global.string("filename")]
+                .into_iter()
+                .find(|name| !name.is_empty())
+                .and_then(|name| name.rsplit(['/', '\\']).next())
+                .and_then(|name| name.strip_suffix(".blend"))
+                .map(str::to_owned)
+        });
+        let current = document
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_owned);
+        for stem in [recorded, current].into_iter().flatten() {
+            let folder = PathBuf::from(format!("blendcache_{stem}"));
+            if plain_name(&format!("blendcache_{stem}")) && !relative.contains(&folder) {
+                relative.push(folder);
+            }
+        }
+    }
+    let Ok(home) = super::physical(&directory) else {
         return Vec::new();
     };
-    let folder = if flag & PTCACHE_EXTERNAL != 0 {
-        let path = cache.value.string("path");
-        let relative = path.strip_prefix("//").unwrap_or(path);
-        if relative.is_empty() {
-            return Vec::new();
-        }
-        directory.join(relative)
-    } else {
-        let Some(stem) = document.file_stem().and_then(|stem| stem.to_str()) else {
-            return Vec::new();
-        };
-        directory.join(format!("blendcache_{stem}"))
-    };
+    relative
+        .into_iter()
+        .map(|folder| directory.join(folder))
+        .filter(|folder| super::physical(folder).is_ok_and(|real| real.starts_with(&home)))
+        .collect()
+}
+
+/// Every name a frame file of a disk cache can have: `<stem>_<frame>_<index>.bphys` in each
+/// of its folders, where the stem is the cache's name, or the owner's name in hexadecimal.
+fn cache_file_names(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
     let name = cache.value.string("name");
     let stem = if name.is_empty() {
         cache
@@ -801,41 +890,84 @@ fn cache_file_names(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
     } else {
         name.to_owned()
     };
-    if stem.is_empty() || stem.contains(['/', '\\']) {
+    if !plain_name(&stem) {
         return Vec::new();
     }
     let index = cache.value.int("index");
     let (start, end) = (cache.value.int("startframe"), cache.value.int("endframe"));
     let mut files = Vec::new();
-    for frame in start..=end.min(start.saturating_add(1_048_574)) {
-        let candidates = if index >= 0 {
-            vec![format!("{stem}_{frame:06}_{index:02}.bphys")]
-        } else {
-            vec![
-                format!("{stem}_{frame:06}.bphys"),
-                format!("{stem}_{frame:06}_00.bphys"),
-            ]
-        };
-        files.extend(candidates.into_iter().map(|file| folder.join(file)));
+    for folder in cache_folders(engine, cache) {
+        for frame in start..=end.min(start.saturating_add(SCENE_FRAME_LIMIT)) {
+            if index >= 0 {
+                files.push(folder.join(format!("{stem}_{frame:06}_{index:02}.bphys")));
+            } else {
+                files.push(folder.join(format!("{stem}_{frame:06}.bphys")));
+                files.push(folder.join(format!("{stem}_{frame:06}_00.bphys")));
+            }
+        }
     }
     files
 }
 
-fn remove_file(ctx: &mut NativeContext<'_>, path: &std::path::Path) -> Result<bool> {
-    let path = ctx.host.resolve(path, true)?;
-    if !path.is_file() {
-        return Ok(false);
+/// Frame files set aside for deletion. Dropping the value puts back every file that was not
+/// committed, so a command that fails later leaves the cache as it found it.
+#[derive(Default)]
+struct Removal {
+    /// The file's own path and where it waits.
+    parked: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Removal {
+    fn park(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        let folder = path.parent().unwrap_or(std::path::Path::new("."));
+        let waiting = tempfile::Builder::new()
+            .prefix(".ba-clear-")
+            .tempfile_in(folder)?
+            .into_temp_path()
+            .keep()
+            .map_err(|error| error.error)?;
+        match std::fs::rename(path, &waiting) {
+            Ok(()) => {
+                self.parked.push((path.to_owned(), waiting));
+                Ok(())
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&waiting);
+                Err(error)
+            }
+        }
     }
-    ctx.host.before_write(&path)?;
-    std::fs::remove_file(&path).map_err(|error| {
-        CommandError::new(
-            ErrorCode::BlenderError,
-            format!("Could not delete cache file '{}': {error}", path.display()),
-        )
-        .with_hint("Check that the cache directory is writable.")
-    })?;
-    ctx.host.after_write(&path);
-    Ok(true)
+
+    /// Delete the parked files, and each cache folder they leave empty.
+    fn commit(mut self) {
+        let mut folders = Vec::new();
+        for (path, waiting) in self.parked.drain(..) {
+            let _ = std::fs::remove_file(waiting);
+            if let Some(folder) = path.parent()
+                && !folders.contains(&folder.to_owned())
+            {
+                folders.push(folder.to_owned());
+            }
+        }
+        for folder in folders {
+            let named_for_caches = folder
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("blendcache_"));
+            if named_for_caches {
+                // Fails, as intended, when the folder still holds something.
+                let _ = std::fs::remove_dir(folder);
+            }
+        }
+    }
+}
+
+impl Drop for Removal {
+    fn drop(&mut self) {
+        for (path, waiting) in self.parked.drain(..).rev() {
+            let _ = std::fs::rename(waiting, path);
+        }
+    }
 }
 
 /// `bake.clear`: free baked simulation caches.
@@ -858,68 +990,74 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         scene::object(ctx.engine, name)?;
     }
     let wanted = pt_types(&types);
+    // A record's kind is document data: one that names no cache family is not a record.
+    let family = |record: &registry::BakeRecord| match record.kind.as_str() {
+        "SOFT_BODY" => Some(0),
+        "CLOTH" => Some(2),
+        _ => None,
+    };
+    let (undone, kept): (Vec<_>, Vec<_>) =
+        registry::records(ctx.engine)
+            .into_iter()
+            .partition(|record| {
+                family(record).is_some_and(|pt_type| wanted.contains(&pt_type))
+                    && (objects.is_empty() || objects.contains(&record.object))
+            });
 
-    // What to free, decided on the document as it is now.
+    // What to free, decided on the document as it is now. A cache is identified by its
+    // owner and its address: one object can own several caches of one family.
     let mut rows = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut freed: Vec<(i64, Vec<String>)> = Vec::new();
+    let mut freed: Vec<(String, u64)> = Vec::new();
     for cache in point_caches(ctx.engine)? {
         if !wanted.contains(&cache.pt_type) || !cache.selected(&objects) {
             continue;
         }
+        let owner = cache.objects.first().cloned().unwrap_or_default();
         let has_frames = cache.value.ptr("mem_cache.first") != 0;
-        let on_disk = cache_files(ctx.engine, &cache);
+        let mut on_disk = cache_files(ctx.engine, &cache);
+        // Frames a native bake wrote outside the range the cache has now, by file name only:
+        // a record cannot point outside the cache's own folders.
+        for record in &undone {
+            if family(record) != Some(cache.pt_type) || !cache.objects.contains(&record.object) {
+                continue;
+            }
+            for name in &record.files {
+                if !plain_name(name) || !name.ends_with(".bphys") {
+                    continue;
+                }
+                for folder in cache_folders(ctx.engine, &cache) {
+                    let file = folder.join(name);
+                    if file.is_file() && !on_disk.contains(&file) {
+                        on_disk.push(file);
+                    }
+                }
+            }
+        }
         let cleared = cache.baked() || has_frames || !on_disk.is_empty();
         rows.push(json!({
-            "object": cache.objects.first().cloned().unwrap_or_default(),
+            "object": owner,
             "objects": cache.objects,
             "type": cache.pt_type,
             "cleared": cleared,
         }));
         if cleared {
             files.extend(on_disk);
-            freed.push((cache.pt_type, cache.objects.clone()));
+            freed.push((owner, cache.value.old()));
         }
     }
-    let kind_of_record = |record: &registry::BakeRecord| match record.kind.as_str() {
-        "SOFT_BODY" => 0,
-        "CLOTH" => 2,
-        _ => 1,
-    };
-    let (undone, kept): (Vec<_>, Vec<_>) =
-        registry::records(ctx.engine)
-            .into_iter()
-            .partition(|record| {
-                wanted.contains(&kind_of_record(record))
-                    && (objects.is_empty() || objects.contains(&record.object))
-            });
-
-    // Files first: a file that cannot be removed fails the command before the document changes.
-    let mut errors: Vec<String> = Vec::new();
-    files.extend(
-        undone
-            .iter()
-            .flat_map(|record| record.files.iter().map(PathBuf::from)),
-    );
     files.sort();
     files.dedup();
+    // Every file is cleared with the host before any is touched.
+    let files = files
+        .iter()
+        .map(|file| ctx.host.resolve(file, true))
+        .collect::<Result<Vec<_>>>()?;
     for file in &files {
-        remove_file(ctx, file)?;
+        ctx.host.before_write(file)?;
     }
-    // A cache folder this call emptied goes too; one that still holds anything stays.
-    let mut folders: Vec<_> = files.iter().filter_map(|file| file.parent()).collect();
-    folders.sort();
-    folders.dedup();
-    for folder in folders {
-        let named_for_caches = folder
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("blendcache_"));
-        if named_for_caches {
-            // Fails, as intended, when the folder is not empty.
-            let _ = std::fs::remove_dir(folder);
-        }
-    }
+
+    let mut errors: Vec<String> = Vec::new();
     for record in &undone {
         for disabled in &record.disabled {
             let restore = |engine: &mut NativeEngine| -> ba_core::dom::Result<()> {
@@ -951,50 +1089,80 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
             }
         }
     }
-    if !undone.is_empty() {
-        registry::store(ctx.engine, &kept)?;
+    if types.contains(&"geometry_nodes") {
+        for name in simulation_zone_objects(ctx.engine, &objects)? {
+            errors.push(format!(
+                "{name}: Geometry Nodes simulation caches have no native support and were not freed"
+            ));
+        }
     }
+    let stored = if undone.is_empty() {
+        Ok(())
+    } else {
+        registry::store(ctx.engine, &kept)
+    };
 
     // The cache state itself has no engine property: patch the flags and drop embedded frames.
-    let mut patches = sdna::Patches::new(ctx.engine);
-    for cache in point_caches(ctx.engine)? {
-        if !freed
-            .iter()
-            .any(|(pt_type, owners)| *pt_type == cache.pt_type && *owners == cache.objects)
-        {
-            continue;
+    let patched = stored.and_then(|()| {
+        let mut patches = sdna::Patches::new(ctx.engine);
+        for cache in point_caches(ctx.engine)? {
+            let owner = cache.objects.first().cloned().unwrap_or_default();
+            if !freed.contains(&(owner, cache.value.old())) {
+                continue;
+            }
+            let value = cache.value;
+            let native = undone.iter().any(|record| {
+                family(record) == Some(cache.pt_type) && cache.objects.contains(&record.object)
+            });
+            let mut flag = value.int("flag") & !(PTCACHE_BAKED | PTCACHE_SIMULATION_VALID);
+            flag |= PTCACHE_OUTDATED;
+            let field = |name: &str| {
+                value
+                    .field(name)
+                    .ok_or_else(|| scene::internal(format!("PointCache has no field '{name}'")))
+            };
+            // A native bake points the cache at its own folder; hand it back as an ordinary
+            // cache.
+            if native {
+                flag &= !(PTCACHE_EXTERNAL | PTCACHE_DISK_CACHE);
+                patches.text(field("name")?, "")?;
+                patches.text(field("path")?, "")?;
+            }
+            patches.int(field("flag")?, flag)?;
+            let rewind = value.int("startframe").min(0);
+            patches.int(field("last_exact")?, rewind)?;
+            patches.int(field("last_valid")?, rewind)?;
+            patches.int(field("simframe")?, 0)?;
+            patches.null_pointer(field("mem_cache.first")?)?;
+            patches.null_pointer(field("mem_cache.last")?)?;
         }
-        let value = cache.value;
-        let native = undone.iter().any(|record| {
-            kind_of_record(record) == cache.pt_type && cache.objects.contains(&record.object)
-        });
-        let mut flag = value.int("flag") & !(PTCACHE_BAKED | PTCACHE_SIMULATION_VALID);
-        flag |= PTCACHE_OUTDATED;
-        let field = |name: &str| {
-            value
-                .field(name)
-                .ok_or_else(|| scene::internal(format!("PointCache has no field '{name}'")))
-        };
-        // A native bake points the cache at its own folder; hand it back as an ordinary cache.
-        if native {
-            flag &= !(PTCACHE_EXTERNAL | PTCACHE_DISK_CACHE);
-            patches.text(field("name")?, "")?;
-            patches.text(field("path")?, "")?;
-        }
-        patches.int(field("flag")?, flag)?;
-        let rewind = value.int("startframe").min(0);
-        patches.int(field("last_exact")?, rewind)?;
-        patches.int(field("last_valid")?, rewind)?;
-        patches.int(field("simframe")?, 0)?;
-        patches.null_pointer(field("mem_cache.first")?)?;
-        patches.null_pointer(field("mem_cache.last")?)?;
-    }
-    patches.apply(ctx.engine, ctx.hooks)?;
+        patches.apply(ctx.engine, ctx.hooks)
+    });
 
+    // Files last: the document edits above are only published when this command succeeds,
+    // and a file that cannot be set aside puts the earlier ones back.
+    let removed = patched.and_then(|()| {
+        let mut removal = Removal::default();
+        for file in files.iter().filter(|file| file.is_file()) {
+            removal.park(file).map_err(|error| {
+                CommandError::new(
+                    ErrorCode::BlenderError,
+                    format!("Could not delete cache file '{}': {error}", file.display()),
+                )
+                .with_hint("Check that the cache directory is writable.")
+            })?;
+        }
+        Ok(removal)
+    });
+    for file in &files {
+        ctx.host.after_write(file);
+    }
+    let removal = removed?;
     let remaining = point_caches(ctx.engine)?
         .iter()
         .filter(|cache| cache.baked())
         .count();
+    removal.commit();
     Ok(json!({
         "caches": rows,
         "cleared_count": freed.len(),

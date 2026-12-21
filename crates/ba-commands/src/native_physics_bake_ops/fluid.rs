@@ -1217,6 +1217,8 @@ impl MapBatch {
     }
 
     fn install(&mut self, overwrite: bool) -> std::io::Result<()> {
+        // Frames in name order, whatever order the directory listed them in; the manifest last.
+        self.staged.sort_by(|(_, a), (_, b)| a.cmp(b));
         self.staged
             .sort_by_key(|(_, path)| path.ends_with(MANIFEST) || path.ends_with(RAIN_MANIFEST));
         for (file, path) in self.staged.drain(..) {
@@ -1256,7 +1258,9 @@ impl MapBatch {
         overwrite: bool,
         apply: impl FnOnce(&mut NativeContext<'_>) -> Result<T, CommandError>,
     ) -> Result<T, CommandError> {
-        let targets: Vec<PathBuf> = self.staged.iter().map(|(_, path)| path.clone()).collect();
+        let mut targets: Vec<PathBuf> = self.staged.iter().map(|(_, path)| path.clone()).collect();
+        targets.sort();
+        targets.sort_by_key(|path| path.ends_with(MANIFEST) || path.ends_with(RAIN_MANIFEST));
         for path in &targets {
             if file_identity(path).is_some_and(|(_, _, n)| n > 1) {
                 return Err(validation(

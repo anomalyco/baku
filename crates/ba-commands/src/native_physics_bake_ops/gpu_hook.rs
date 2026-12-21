@@ -82,7 +82,7 @@ impl GpuHooks {
 
     /// Detach the stack of `object`. Returns whether it had one.
     pub fn uninstall(&mut self, engine: &mut NativeEngine, object: &str) -> Result<bool> {
-        if self.installed.remove(object).is_none() {
+        if !self.installed.contains_key(object) {
             return Ok(false);
         }
         // The object may be gone already; its stack went with it.
@@ -91,22 +91,30 @@ impl GpuHooks {
                 .set_gpu_stack(handle, None)
                 .map_err(|error| failed(object, error))?;
         }
+        self.installed.remove(object);
         Ok(true)
     }
 
     /// Attach every recorded stack again after the document was reloaded. A stack whose object
-    /// no longer exists is skipped and stays recorded for a later reload.
+    /// no longer exists is skipped and stays recorded for a later reload. When one stack fails,
+    /// none stays attached.
     pub fn reinstall(&self, engine: &mut NativeEngine) -> Result<()> {
+        let checkpoint = engine.checkpoint();
         for (object, installed) in &self.installed {
             let Ok(handle) = engine.find(Kind::Object, object) else {
                 continue;
             };
-            engine
-                .set_gpu_stack(
-                    handle,
-                    Some(hook(installed.stack.clone(), installed.budget)),
-                )
-                .map_err(|error| failed(object, error))?;
+            let attached = engine.set_gpu_stack(
+                handle,
+                Some(hook(installed.stack.clone(), installed.budget)),
+            );
+            if let Err(error) = attached {
+                // All of the stacks or none: do not leave the earlier ones attached.
+                engine
+                    .restore(&checkpoint)
+                    .map_err(|restore| failed(object, restore))?;
+                return Err(failed(object, error));
+            }
         }
         Ok(())
     }
