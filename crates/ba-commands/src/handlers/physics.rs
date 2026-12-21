@@ -115,10 +115,13 @@ const COMMANDS: &[(&str, HandlerFn)] = &[
 ];
 
 /// The entries a program calls as functions: `ba.cloth.solve(...)`, `ba.fluid.solve(...)`.
+/// `bake` is not one: it is the body of an operator, and as `ba.bake` it would stand where
+/// the `ba.bake.*` commands are.
 pub(crate) fn script_functions() -> impl Iterator<Item = &'static str> {
     native::COMMANDS
         .iter()
         .map(|(name, _)| *name)
+        .filter(|name| name.contains('.'))
         .filter(|name| !COMMANDS.iter().any(|(command, _)| command == name))
 }
 
@@ -141,6 +144,14 @@ mod tests {
         }
         for name in script_functions() {
             assert!(specs.get(name).is_none(), "{name} is a command");
+            // A function never takes the place of a group of commands.
+            assert!(
+                !specs
+                    .names()
+                    .iter()
+                    .any(|cmd| cmd.starts_with(&format!("{name}."))),
+                "{name} hides its commands"
+            );
         }
     }
 }
