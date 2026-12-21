@@ -12,31 +12,6 @@ use std::collections::HashMap;
 mod bfont;
 mod builtin;
 
-// Built-in glyphs share these types with the text mesh builder. Its
-// offsets and vertex indices are signed 32-bit, like the source DNA.
-const MAX_TEXT_BYTES: usize = isize::MAX as usize;
-const MAX_CHARS: usize = isize::MAX as usize;
-const MAX_VERTICES: usize = i32::MAX as usize;
-const MAX_FACES: usize = i32::MAX as usize;
-#[derive(Default)]
-struct Budget {
-    work: usize,
-    points: usize,
-}
-impl Budget {
-    fn new() -> Self {
-        Self::default()
-    }
-    fn work(&mut self, n: usize) -> Option<()> {
-        self.work = self.work.checked_add(n)?;
-        Some(())
-    }
-    fn points(&mut self, n: usize) -> Option<()> {
-        self.points = self.points.checked_add(n)?;
-        Some(())
-    }
-}
-
 const FLATNESS_EM: f64 = 0.00025;
 
 #[derive(Clone, Copy)]
@@ -945,7 +920,7 @@ fn build_glyph_geom(
                 holes.push(ring_ids[j].clone());
             }
         }
-        let tris = triangulate_group(&ring_ids[i], &holes, &points, &mut Budget::new())?;
+        let tris = triangulate_group(&ring_ids[i], &holes, &points)?;
         triangles.extend_from_slice(&tris);
     }
     Some(GlyphGeom {
@@ -1009,9 +984,7 @@ fn triangulate_group(
     outer: &[usize],
     holes: &[Vec<usize>],
     points: &[[f64; 2]],
-    budget: &mut Budget,
 ) -> Option<Vec<[usize; 3]>> {
-    budget.work(outer.len())?;
     if outer.len() < 3 {
         return None;
     }
@@ -1485,13 +1458,7 @@ mod tests {
             [3., 4.],
             [3., 1.],
         ];
-        let tris = triangulate_group(
-            &[0, 1, 2, 3],
-            &[vec![4, 5, 6, 7]],
-            &points,
-            &mut Budget::new(),
-        )
-        .unwrap();
+        let tris = triangulate_group(&[0, 1, 2, 3], &[vec![4, 5, 6, 7]], &points).unwrap();
         let mut area = 0.;
         for [a, b, c] in tris {
             let twice = orient(points[a], points[b], points[c]);

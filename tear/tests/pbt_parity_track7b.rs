@@ -262,7 +262,7 @@ mod cases {
             let mut scene = Scene::default();
             let h = [(i % 255 + 1) as u8; 32];
             volume_grid::import(&f, &m, &mut scene, Path::new("."), h)?;
-            let asset = scene.assets.0.values().find(|v| v.starts_with(b"BAVDB001"));
+            let asset = scene.assets.0.values().find(|v| v.starts_with(b"BAVDB002"));
             if clip < 0. {
                 assert!(asset.is_none());
             } else {

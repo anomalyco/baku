@@ -6,15 +6,11 @@
 //! extruded side grid, with per-loop UV coordinates.
 
 use super::builtin::{self, Glyph, Point, Spline};
-use super::{
-    Budget, MAX_CHARS, MAX_FACES, MAX_TEXT_BYTES, MAX_VERTICES, point_in_ring, signed_area,
-    triangulate_group,
-};
+use super::{point_in_ring, signed_area, triangulate_group};
 use crate::mesh::{Float2Attribute, Mesh, MeshDomain};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const MAX_RESOLUTION: usize = 1024;
 const CU_3D: i64 = 1 << 0;
 const CU_FRONT: i64 = 1 << 1;
 const CU_BACK: i64 = 1 << 2;
@@ -36,9 +32,6 @@ struct Layout {
 fn curve_text<'a>(curve: crate::Value<'a>) -> Option<&'a [u8]> {
     let str_ptr = curve.data("str")?;
     let len = usize::try_from(curve.int("len_bytes").max(curve.int("len"))).ok()?;
-    if len > MAX_TEXT_BYTES {
-        return None;
-    }
     let raw = if len == 0 {
         let n = str_ptr
             .iter()
@@ -100,13 +93,10 @@ fn read_layout(curve: crate::Value<'_>) -> Option<Layout> {
     if resolu <= 0 {
         resolu = 12;
     }
-    if resolu > MAX_RESOLUTION as i64 {
-        return None;
-    }
     Some(Layout {
         size,
         extrude,
-        resolu: resolu as usize,
+        resolu: usize::try_from(resolu).ok()?,
         spacing,
         wordspace,
         spacemode,
@@ -144,7 +134,6 @@ fn sample_curve(
     off_y: f32,
     size: f32,
     out: &mut Vec<[f32; 2]>,
-    budget: &mut Budget,
 ) -> Option<()> {
     let pts = &spline.points;
     let n = pts.len();
@@ -161,9 +150,10 @@ fn sample_curve(
     let co: Vec<[f32; 2]> = (0..n).map(|i| tf(pts[i]).0).collect();
     let hr: Vec<[f32; 2]> = (0..n).map(|i| tf(pts[i]).1).collect();
     let hl: Vec<[f32; 2]> = (0..n).map(|i| tf(pts[i]).2).collect();
-    budget.work(n * resolu)?;
-    let mut tmp_x = Vec::with_capacity(resolu);
-    let mut tmp_y = Vec::with_capacity(resolu);
+    let mut tmp_x = Vec::new();
+    tmp_x.try_reserve_exact(resolu).ok()?;
+    let mut tmp_y = Vec::new();
+    tmp_y.try_reserve_exact(resolu).ok()?;
     let mut push_bez = |a0: [f32; 2],
                         a1: [f32; 2],
                         a2: [f32; 2],
@@ -175,9 +165,6 @@ fn sample_curve(
         forward_diff(a0[0], a1[0], a2[0], a3[0], resolu, &mut tmp_x);
         forward_diff(a0[1], a1[1], a2[1], a3[1], resolu, &mut tmp_y);
         for i in 0..resolu {
-            if out.len() >= MAX_VERTICES {
-                return None;
-            }
             out.push([tmp_x[i], tmp_y[i]]);
         }
         Some(())
@@ -188,9 +175,6 @@ fn sample_curve(
     let mut cur = 0usize;
     for _ in 0..n {
         if pts[prev].vr == HD_VECT && pts[cur].vl == HD_VECT {
-            if out.len() >= MAX_VERTICES {
-                return None;
-            }
             out.push(co[prev]);
         } else {
             push_bez(co[prev], hr[prev], hl[cur], co[cur], out)?;
@@ -204,7 +188,7 @@ fn sample_curve(
     Some(())
 }
 
-fn bevel_prepare(contours: &mut [Vec<[f32; 2]>], resolu: usize, budget: &mut Budget) -> Option<()> {
+fn bevel_prepare(contours: &mut [Vec<[f32; 2]>], resolu: usize) -> Option<()> {
     let threshold = 1e-5f32 / resolu as f32;
     let close = |a: [f32; 2], b: [f32; 2]| -> bool {
         (a[0] - b[0]).abs() <= threshold && (a[1] - b[1]).abs() <= threshold
@@ -275,7 +259,6 @@ fn bevel_prepare(contours: &mut [Vec<[f32; 2]>], resolu: usize, budget: &mut Bud
                 .iter()
                 .map(|p| [f64::from(p[0]), f64::from(p[1])])
                 .collect();
-            budget.work(ring.len())?;
             if point_in_ring([f64::from(sample[0]), f64::from(sample[1])], &ring) == Some(true) {
                 hole[i] = 1 - hole[j];
                 break;
@@ -290,19 +273,11 @@ fn bevel_prepare(contours: &mut [Vec<[f32; 2]>], resolu: usize, budget: &mut Bud
     Some(())
 }
 
-struct Contour {
-    points: Vec<[f32; 2]>,
-}
-
 struct CharCaps {
     contours: Vec<Vec<[f32; 2]>>,
 }
 
-fn triangulate_char(
-    contours: &[Vec<[f32; 2]>],
-    size: f32,
-    budget: &mut Budget,
-) -> Option<Vec<[usize; 3]>> {
+fn triangulate_char(contours: &[Vec<[f32; 2]>], size: f32) -> Option<Vec<[usize; 3]>> {
     let count = contours.len();
     if count == 0 {
         return Some(Vec::new());
@@ -344,7 +319,6 @@ fn triangulate_char(
             if i == j {
                 continue;
             }
-            budget.work(ids[j].len())?;
             let ring: Vec<[f64; 2]> = ids[j].iter().map(|&k| points[k]).collect();
             if point_in_ring(sample, &ring)? {
                 let area = areas[j].abs();
@@ -380,7 +354,7 @@ fn triangulate_char(
                 holes.push(oriented[j].clone());
             }
         }
-        let tris = triangulate_group(&oriented[i], &holes, &points, budget)?;
+        let tris = triangulate_group(&oriented[i], &holes, &points)?;
         triangles.extend_from_slice(&tris);
     }
     Some(triangles)
@@ -389,7 +363,7 @@ fn triangulate_char(
 pub fn tessellate(curve: crate::Value<'_>) -> Option<Mesh> {
     let text_bytes = curve_text(curve)?;
     let text = std::str::from_utf8(text_bytes).ok()?;
-    if text.is_empty() || text.chars().count() > MAX_CHARS {
+    if text.is_empty() {
         return None;
     }
     for ch in text.chars() {
@@ -404,7 +378,6 @@ fn build(text: &str, lay: Layout) -> Option<Mesh> {
     let size = lay.size;
     let cu_offset_x = if size != 0.0 { lay.xof / size } else { 0.0 };
     let cu_offset_y = if size != 0.0 { lay.yof / size } else { 0.0 };
-    let mut budget = Budget::new();
 
     // X layout in em units, matching vfont_to_curve().
     let xtrax_contract = lay.spacing < 1.0;
@@ -458,7 +431,6 @@ fn build(text: &str, lay: Layout) -> Option<Mesh> {
     }
 
     // Sample glyph contours in character order (side walls follow this order).
-    let mut contours: Vec<Contour> = Vec::new();
     let mut chars: Vec<CharCaps> = Vec::new();
     for (off, glyph) in &char_offsets {
         let mut caps = CharCaps {
@@ -466,34 +438,15 @@ fn build(text: &str, lay: Layout) -> Option<Mesh> {
         };
         for spline in &glyph.splines {
             let mut pts = Vec::new();
-            sample_curve(
-                spline,
-                lay.resolu,
-                off[0],
-                off[1],
-                size,
-                &mut pts,
-                &mut budget,
-            )?;
+            sample_curve(spline, lay.resolu, off[0], off[1], size, &mut pts)?;
             if pts.is_empty() {
                 return None;
             }
-            if caps.contours.len().checked_add(1)? > 4096 {
-                return None;
-            }
-            budget.points(pts.len())?;
             caps.contours.push(pts);
         }
-        bevel_prepare(&mut caps.contours, lay.resolu, &mut budget)?;
-        for c in &caps.contours {
-            contours.push(Contour { points: c.clone() });
-        }
+        bevel_prepare(&mut caps.contours, lay.resolu)?;
         chars.push(caps);
     }
-    if contours.is_empty() {
-        return None;
-    }
-
     let fill_front = lay.flag & CU_FRONT != 0;
     let fill_back = lay.flag & CU_BACK != 0;
     let extrude = lay.extrude;
@@ -524,7 +477,6 @@ fn build(text: &str, lay: Layout) -> Option<Mesh> {
                 continue;
             }
             let local_start = positions.len();
-            let mut local_count = 0usize;
             for contour in &cap.contours {
                 for p in contour {
                     let x = p[0];
@@ -532,24 +484,21 @@ fn build(text: &str, lay: Layout) -> Option<Mesh> {
                     if !x.is_finite() || !y.is_finite() {
                         return None;
                     }
-                    if positions.len() >= MAX_VERTICES {
-                        return None;
-                    }
                     positions.push([x, y, z]);
-                    local_count += 1;
                 }
             }
+            let local_count = positions.len() - local_start;
             if local_count < 3 {
                 continue;
             }
-            let tris = triangulate_char(&cap.contours, size, &mut budget)?;
+            let tris = triangulate_char(&cap.contours, size)?;
             for [a, b, c] in tris {
                 if a >= local_count || b >= local_count || c >= local_count {
                     return None;
                 }
-                let ia = (local_start + a) as i32;
-                let ib = (local_start + b) as i32;
-                let ic = (local_start + c) as i32;
+                let ia = i32::try_from(local_start + a).ok()?;
+                let ib = i32::try_from(local_start + b).ok()?;
+                let ic = i32::try_from(local_start + c).ok()?;
                 let ordered = if z >= 0.0 { [ia, ib, ic] } else { [ia, ic, ib] };
                 faces.push((vec![ordered[0], ordered[1], ordered[2]], true));
                 face_mats.push(0);
@@ -560,30 +509,24 @@ fn build(text: &str, lay: Layout) -> Option<Mesh> {
                     uvs.push([local / denom, 0.0]);
                 }
             }
-            if faces.len() > MAX_FACES {
-                return None;
-            }
         }
     }
 
     // Side wall grid: one DL_SURF per contour, rows = sampled points, 2 verts
     // per row ordered [z=-extrude, z=+extrude].
     if extruded {
-        for contour in &contours {
-            let n = contour.points.len();
+        for contour in chars.iter().flat_map(|glyph| &glyph.contours) {
+            let n = contour.len();
             if n < 2 {
                 return None;
             }
             let start = positions.len();
-            if start.checked_add(n * 2)? > MAX_VERTICES {
-                return None;
-            }
-            for p in &contour.points {
+            let added = n.checked_mul(2)?;
+            i32::try_from(start.checked_add(added)?).ok()?;
+            positions.try_reserve(added).ok()?;
+            for p in contour {
                 positions.push([p[0], p[1], -extrude]);
                 positions.push([p[0], p[1], extrude]);
-            }
-            if faces.len().checked_add(n)? > MAX_FACES {
-                return None;
             }
             for row in 0..n {
                 let next = (row + 1) % n;
@@ -638,14 +581,14 @@ fn build(text: &str, lay: Layout) -> Option<Mesh> {
             let edge = if let Some(&idx) = edge_lookup.get(&key) {
                 idx
             } else {
-                let idx = edges.len() as i32;
+                let idx = i32::try_from(edges.len()).ok()?;
                 edges.push([key.0 as i32, key.1 as i32]);
                 edge_lookup.insert(key, idx);
                 idx
             };
             corner_edges.push(edge);
         }
-        face_offsets.push(corner_verts.len() as i32);
+        face_offsets.push(i32::try_from(corner_verts.len()).ok()?);
     }
 
     // Side quads can have very different widths. Weight by corner
@@ -728,6 +671,22 @@ mod tests {
             assert!((nx - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
             assert!((nx - ny).abs() < 1e-6 && nz == 0.);
         }
+    }
+
+    #[test]
+    fn fine_side_walls_keep_every_sample() {
+        let mesh = build(
+            ".",
+            Layout {
+                resolu: 1025,
+                flag: 0,
+                ..label()
+            },
+        )
+        .unwrap();
+        assert_eq!(mesh.positions.len(), 2 * 4 * 1025);
+        assert_eq!(mesh.face_count(), 4 * 1025);
+        assert_eq!(mesh.corner_verts.len(), mesh.uvs.len());
     }
 
     #[test]
