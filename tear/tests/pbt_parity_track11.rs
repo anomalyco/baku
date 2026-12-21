@@ -362,4 +362,442 @@ mod cases {
             Ok(())
         }
     }
+
+    // P-PC-62: particle instances use Blender's dupli matrix and member
+    // pick rules, and particle-system modifiers pass the emitter mesh
+    // through unchanged.
+    mod p_pc_62_particle_instances {
+        use super::super::super::*;
+        use crate::blend_bridge::eval::particle_geometry;
+        use ba_blend::mesh::Mesh as Cage;
+        use ba_blend::scene::ModifierSummary;
+        use glam::{Mat4, Quat, Vec3, Vec4};
+
+        const TRIALS: usize = 1024;
+        const ROTATE_OB: i64 = 1 << 7;
+        const NO_SCALE_OB: i64 = 1 << 16;
+        const GLOBAL_OB: i64 = 1 << 1;
+        const WHOLE_GR: i64 = 1 << 14;
+        const RAND_GR: i64 = 1 << 10;
+        const TRAND: i64 = 1 << 7;
+        const EDISTR: i64 = 1 << 8;
+
+        fn rng(seed: usize) -> impl FnMut() -> u32 {
+            let mut s = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            move || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 32) as u32
+            }
+        }
+
+        fn unit(next: &mut impl FnMut() -> u32) -> f32 {
+            (next() % 4096) as f32 / 4096.
+        }
+
+        fn signed(next: &mut impl FnMut() -> u32) -> f32 {
+            unit(next) * 4. - 2.
+        }
+
+        fn random_world(next: &mut impl FnMut() -> u32) -> Mat4 {
+            let axis = Vec3::new(signed(next), signed(next), signed(next)).normalize_or_zero();
+            let axis = if axis.length_squared() < 1e-6 {
+                Vec3::Y
+            } else {
+                axis
+            };
+            let rotation = Quat::from_axis_angle(axis, signed(next) * 2.);
+            let scale = Vec3::new(
+                0.2 + unit(next) * 2.,
+                0.2 + unit(next) * 2.,
+                0.2 + unit(next) * 2.,
+            );
+            Mat4::from_scale_rotation_translation(
+                scale,
+                rotation,
+                Vec3::new(signed(next) * 8., signed(next) * 8., signed(next) * 8.),
+            )
+        }
+
+        // Closed-form basis for Blender vec_to_quat(-X, OB_POSY, OB_POSZ).
+        fn model_default_basis() -> Mat4 {
+            Mat4::from_quat(Quat::from_axis_angle(
+                Vec3::Z,
+                -std::f32::consts::FRAC_PI_2,
+            ))
+        }
+
+        fn model_dupli_matrix(
+            pamat: Mat4,
+            world: Mat4,
+            draw: i64,
+            size: f32,
+            path_scale: f32,
+            offset: Option<[f32; 3]>,
+        ) -> Mat4 {
+            let factor = size * path_scale;
+            let mut matrix = if draw & WHOLE_GR != 0 && offset.is_some() {
+                let offset = offset.unwrap_or([0.; 3]);
+                let mut member = world;
+                member.w_axis = Vec4::new(
+                    member.w_axis.x - offset[0],
+                    member.w_axis.y - offset[1],
+                    member.w_axis.z - offset[2],
+                    1.,
+                );
+                let columns = member.to_cols_array();
+                let mut rows = [[0f32; 4]; 4];
+                for r in 0..4 {
+                    for c in 0..4 {
+                        rows[r][c] = columns[c * 4 + r];
+                    }
+                }
+                for row in rows.iter_mut().take(3) {
+                    for cell in row.iter_mut() {
+                        *cell *= factor;
+                    }
+                }
+                let mut out = [0f32; 16];
+                for r in 0..4 {
+                    for c in 0..4 {
+                        out[c * 4 + r] = rows[r][c];
+                    }
+                }
+                pamat * Mat4::from_cols_array(&out)
+            } else {
+                let scale = Vec3::new(
+                    world.x_axis.truncate().length(),
+                    world.y_axis.truncate().length(),
+                    world.z_axis.truncate().length(),
+                );
+                let mut obmat = world;
+                obmat.w_axis = Vec4::new(0., 0., 0., 1.);
+                if draw & ROTATE_OB == 0 {
+                    let mut basis = model_default_basis();
+                    if draw & NO_SCALE_OB == 0 {
+                        basis *= Mat4::from_scale(scale);
+                    }
+                    obmat = basis;
+                } else if draw & NO_SCALE_OB != 0 {
+                    let inv = Vec3::new(1. / scale.x, 1. / scale.y, 1. / scale.z);
+                    obmat *= Mat4::from_scale(inv);
+                }
+                let mut tmat = pamat * obmat;
+                tmat.x_axis *= factor;
+                tmat.y_axis *= factor;
+                tmat.z_axis *= factor;
+                tmat.w_axis.w = 1.;
+                if draw & GLOBAL_OB != 0 {
+                    let t = world.w_axis.truncate();
+                    tmat.w_axis.x += t.x;
+                    tmat.w_axis.y += t.y;
+                    tmat.w_axis.z += t.z;
+                }
+                tmat
+            };
+            matrix.w_axis.w = 1.;
+            matrix
+        }
+
+        #[test]
+        fn p_pc_62_dupli_matrix_and_member_pick() -> Result<()> {
+            let mut checked_pick = 0;
+            for trial in 0..TRIALS {
+                let mut next = rng(trial);
+                let proto = random_world(&mut next);
+                let translation = proto.w_axis.truncate();
+                let pamat = random_world(&mut next);
+                let size = 0.05 + unit(&mut next);
+                let path_scale = 0.1 + unit(&mut next) * 2.;
+                let whole = next().is_multiple_of(2);
+                let mut draw = 0i64;
+                if whole {
+                    draw |= WHOLE_GR;
+                }
+                if next().is_multiple_of(2) {
+                    draw |= ROTATE_OB;
+                }
+                if next().is_multiple_of(2) {
+                    draw |= NO_SCALE_OB;
+                }
+                if next().is_multiple_of(2) {
+                    draw |= GLOBAL_OB;
+                }
+                let offset = whole.then(|| {
+                    [
+                        signed(&mut next) * 5.,
+                        signed(&mut next) * 5.,
+                        signed(&mut next) * 5.,
+                    ]
+                });
+                let got = particle_geometry::place_instance_matrix(
+                    pamat,
+                    proto,
+                    translation,
+                    1,
+                    2,
+                    draw,
+                    size,
+                    path_scale,
+                    offset,
+                );
+                let want = model_dupli_matrix(pamat, proto, draw, size, path_scale, offset);
+                let err = got
+                    .to_cols_array()
+                    .into_iter()
+                    .zip(want.to_cols_array())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                ensure!(
+                    err < 2e-4,
+                    "trial {trial}: dupli matrix differs by {err}: got {got:?} want {want:?}"
+                );
+
+                let len = 1 + (next() as usize % 16);
+                let rand_pick = next().is_multiple_of(2);
+                let pick_draw = if rand_pick { RAND_GR } else { 0 };
+                let seed = next();
+                let mut native_rng =
+                    particle_geometry::Rng::new_srandom(31415926u32.wrapping_add(seed));
+                let mut mirror_rng =
+                    particle_geometry::Rng::new_srandom(31415926u32.wrapping_add(seed));
+                for index in 0..8usize {
+                    let got_pick =
+                        particle_geometry::member_pick(pick_draw, index, len, &mut native_rng);
+                    let replay =
+                        particle_geometry::member_pick(pick_draw, index, len, &mut mirror_rng);
+                    ensure!(got_pick < len && got_pick == replay, "trial {trial}: pick replay");
+                    if rand_pick {
+                        checked_pick += 1;
+                    } else {
+                        ensure!(
+                            got_pick == index % len,
+                            "trial {trial}: deterministic member pick"
+                        );
+                    }
+                }
+            }
+            ensure!(checked_pick > 0);
+            Ok(())
+        }
+
+        fn model_faces(
+            cage: &Cage,
+            totpart: usize,
+            from: i64,
+            flag: i64,
+            seed: i64,
+            virtual_parents: bool,
+        ) -> Option<Vec<usize>> {
+            let count = cage.face_count();
+            if count == 0 || totpart == 0 || !matches!(from, 1 | 2) {
+                return None;
+            }
+            let mut weight = vec![0f32; count];
+            if flag & EDISTR != 0 {
+                let mut total = 0f32;
+                for (face, slot) in weight.iter_mut().enumerate() {
+                    let verts = cage.face_verts(face)?;
+                    let mut n = [0f32; 3];
+                    let mut prev = cage.positions[*verts.last()? as usize];
+                    for &i in verts {
+                        let curr = cage.positions[i as usize];
+                        n[0] += (prev[1] - curr[1]) * (prev[2] + curr[2]);
+                        n[1] += (prev[2] - curr[2]) * (prev[0] + curr[0]);
+                        n[2] += (prev[0] - curr[0]) * (prev[1] + curr[1]);
+                        prev = curr;
+                    }
+                    *slot = 0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    total += *slot;
+                }
+                for w in &mut weight {
+                    *w /= total;
+                }
+            } else {
+                weight.fill(1. / count.min(totpart) as f32);
+            }
+            let sum_total: f32 = weight.iter().copied().filter(|&w| w > 0.).sum();
+            let mut accum = 0f32;
+            let mut positive = Vec::new();
+            for (face, &w) in weight.iter().enumerate() {
+                if w > 0. {
+                    accum += w / sum_total;
+                    positive.push((face, accum));
+                }
+            }
+            let mut rng = particle_geometry::Rng::new_srandom(
+                31415926u32.wrapping_add(seed as u32),
+            );
+            let mut element = Vec::with_capacity(totpart);
+            if flag & TRAND != 0 {
+                for _ in 0..totpart {
+                    let pos = rng.float() * positive.last()?.1;
+                    let face = positive
+                        .iter()
+                        .find(|&&(_, end)| end >= pos)
+                        .map(|&(face, _)| face)?;
+                    element.push(face);
+                }
+            } else {
+                let step = if totpart < 2 {
+                    0.5f64
+                } else {
+                    1. / totpart as f64
+                };
+                let mut pos = if totpart < positive.len() {
+                    0.5 / positive.len() as f64
+                } else {
+                    step * 0.5
+                };
+                for _ in 0..totpart {
+                    let face = positive
+                        .iter()
+                        .find(|&&(_, end)| pos <= f64::from(end))
+                        .map(|&(face, _)| face)
+                        .unwrap_or(positive.last()?.0);
+                    element.push(face);
+                    pos += step;
+                }
+            }
+            if !virtual_parents {
+                element.sort_unstable();
+            }
+            Some(element)
+        }
+
+        fn sample_cage(next: &mut impl FnMut() -> u32, faces: usize) -> Cage {
+            let mut positions = Vec::new();
+            let mut corner_verts = Vec::new();
+            let mut face_offsets = vec![0];
+            for face in 0..faces {
+                let n = if face % 3 == 0 { 3 } else { 4 };
+                let base = positions.len() as i32;
+                for _ in 0..n {
+                    positions.push([signed(next), signed(next), signed(next) * 0.3]);
+                }
+                corner_verts.extend(base..base + n);
+                face_offsets.push(corner_verts.len() as i32);
+            }
+            Cage {
+                positions,
+                corner_verts,
+                face_offsets,
+                sharp_face: vec![false; faces],
+                ..Cage::default()
+            }
+        }
+
+        fn modifier(next: &mut impl FnMut() -> u32, old: u64) -> ModifierSummary {
+            let kinds = [
+                "MIRROR",
+                "SUBSURF",
+                "SOLIDIFY",
+                "PARTICLE_SYSTEM",
+                "PARTICLE_SYSTEM",
+                "COLLISION",
+                "BEVEL",
+            ];
+            let kind = kinds[next() as usize % kinds.len()].to_string();
+            ModifierSummary {
+                old,
+                name: String::new(),
+                kind: kind.clone(),
+                ty: kind,
+                type_id: 19,
+                mode: 0,
+                enabled: true,
+                show_viewport: next().is_multiple_of(2),
+                show_render: !next().is_multiple_of(4),
+                show_in_editmode: false,
+                show_on_cage: false,
+                persistent_uid: 0,
+                error: String::new(),
+                target: None,
+                node_group: None,
+                levels: None,
+                render_levels: None,
+                simple: false,
+                count: None,
+                width: None,
+                segments: None,
+                thickness: None,
+                offset: None,
+                axes: None,
+                clipping: false,
+            }
+        }
+
+        #[test]
+        fn p_pc_62_face_distribution_and_pass_through() -> Result<()> {
+            for trial in 0..TRIALS {
+                let mut next = rng(trial + 17);
+                let faces = 1 + (next() as usize % 24);
+                let cage = sample_cage(&mut next, faces);
+                let totpart = 1 + next() as usize % 400;
+                let from = if next().is_multiple_of(3) { 2 } else { 1 };
+                let mut flag = 0;
+                if next().is_multiple_of(2) {
+                    flag |= TRAND;
+                }
+                if next().is_multiple_of(2) {
+                    flag |= EDISTR;
+                }
+                let seed = next() as i64;
+                let virtual_parents = next().is_multiple_of(4);
+                let got = particle_geometry::distribution_faces_core(
+                    &cage,
+                    totpart,
+                    from,
+                    flag,
+                    seed,
+                    virtual_parents,
+                );
+                let want = model_faces(&cage, totpart, from, flag, seed, virtual_parents);
+                ensure!(
+                    got == want,
+                    "trial {trial}: face distribution differs: got {got:?} want {want:?}"
+                );
+
+                let count = 1 + (next() as usize % 12);
+                let mut mods = Vec::new();
+                for i in 0..count {
+                    mods.push(modifier(&mut next, i as u64 + 1));
+                }
+                let without_particles: Vec<_> = mods
+                    .iter()
+                    .filter(|m| m.kind != "PARTICLE_SYSTEM")
+                    .cloned()
+                    .collect();
+                let native: Vec<u64> = mods
+                    .iter()
+                    .filter(|m| {
+                        m.show_render && !crate::blend_bridge::eval::skip_in_stack(&m.kind)
+                    })
+                    .map(|m| m.old)
+                    .collect();
+                let model: Vec<u64> = without_particles
+                    .iter()
+                    .filter(|m| m.show_render && m.kind != "COLLISION")
+                    .map(|m| m.old)
+                    .collect();
+                ensure!(
+                    native == model,
+                    "trial {trial}: particle stack pass-through differs: {native:?} vs {model:?}"
+                );
+                let stripped_native: Vec<u64> = without_particles
+                    .iter()
+                    .filter(|m| {
+                        m.show_render && !crate::blend_bridge::eval::skip_in_stack(&m.kind)
+                    })
+                    .map(|m| m.old)
+                    .collect();
+                ensure!(
+                    native == stripped_native,
+                    "trial {trial}: removing particle modifiers changed the evaluated stack"
+                );
+            }
+            Ok(())
+        }
+    }
 }

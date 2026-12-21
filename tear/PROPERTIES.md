@@ -1419,3 +1419,4 @@ Run `cargo test --locked --release -p ba-core --lib pbt_parity_track11`. Each te
 | ID | Invariant |
 |---|---|
 | P-PC-61 | Invented size, count and depth ceilings are removed: modifier preflight accepts subdivision levels 0..=11, faces beyond 256 corners and array weld work beyond the old budget; deep and wide geometry-node fields and color ramps beyond 16 stops evaluate to their independent piecewise values; and max-sized mesh header counts return errors instead of allocating. |
+| P-PC-62 | Particle instance matrices follow Blender object_duplis placement for rotate/no-scale/global/whole-collection flags and collection offsets, member picks are deterministic index modulo or the seeded Blender RNG stream, hair parent face assignment follows particle_distribute area-weighted selection and original-index sorting, and particle-system modifiers pass through emissive stacks unchanged. |

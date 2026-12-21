@@ -745,6 +745,7 @@ pub(super) fn lower(
     if let Some(&m) = single.peek()
         && m.kind == "PARTICLE_SYSTEM"
         && single.clone().count() == 1
+        && particle_geometry::is_path_hair(file, m.old)
     {
         return particle_geometry::lower(
             file.get(m.old).context("missing particle modifier")?,
@@ -759,7 +760,7 @@ pub(super) fn lower(
     let mut active = object
         .modifiers
         .iter()
-        .filter(|m| m.show_render && !matches!(m.kind.as_str(), "COLLISION" | "PARTICLE_SYSTEM"))
+        .filter(|m| m.show_render && !skip_in_stack(&m.kind))
         .peekable();
     let armature = active.peek().is_some_and(|m| m.kind == "ARMATURE");
     let cached = active
@@ -777,7 +778,7 @@ pub(super) fn lower(
     // A skin changes positions, not polygon connectivity. Temporarily
     // replace the position domain instead of cloning the entire cage for
     // each skinned user. Always restore the authored streams on failure.
-    if armature || cached {
+    let result = if armature || cached {
         let mut positions = skin.context("unresolved armature or saved cache")?;
         ensure!(
             positions.len() == mesh.positions.len(),
@@ -786,13 +787,74 @@ pub(super) fn lower(
         std::mem::swap(&mut mesh.positions, &mut positions);
         let normals = std::mem::take(&mut mesh.normals);
         let custom = mesh.custom_normals.take();
-        let result = run_stack(file, object, mesh, active, slots, remaining);
+        let result = run_stack(file, object, mesh, active, slots, remaining, None);
         mesh.custom_normals = custom;
         mesh.normals = normals;
         mesh.positions = positions;
         result
     } else {
-        run_stack(file, object, mesh, active, slots, remaining)
+        run_stack(file, object, mesh, active, slots, remaining, None)
+    }?;
+    match result {
+        StackResult::Render(mesh) => Ok(mesh),
+        StackResult::Mesh(_) => unreachable!("complete stack has a render mesh"),
+    }
+}
+
+enum StackResult {
+    Render(RenderMesh),
+    Mesh(Mesh),
+}
+
+pub(super) fn skip_in_stack(kind: &str) -> bool {
+    matches!(kind, "COLLISION" | "PARTICLE_SYSTEM")
+}
+
+pub(super) fn particle_instances(
+    file: &Blend<'_>,
+    scene: &mut ba_scene_graph::Scene,
+    key: &impl Fn(&[u8], u64) -> Id,
+    objects: &[Object],
+    remaining: &mut usize,
+) -> Result<()> {
+    particle_geometry::instances(file, scene, key, objects, remaining)
+}
+
+/// Evaluate the emitter mesh at the particle system modifier's position.
+pub(super) fn emitter_mesh(
+    file: &Blend<'_>,
+    source: &Mesh,
+    object: &Object,
+    modifier_old: u64,
+    remaining: &mut usize,
+) -> Result<Mesh> {
+    let mut active = object
+        .modifiers
+        .iter()
+        .filter(|m| {
+            m.show_render
+                && m.kind != "COLLISION"
+                && (m.old == modifier_old || m.kind != "PARTICLE_SYSTEM")
+        })
+        .peekable();
+    ensure!(
+        !active
+            .peek()
+            .is_some_and(|m| matches!(m.kind.as_str(), "ARMATURE")
+                || cache_geometry::is_cache_modifier(&m.kind)),
+        "unsupported particle emitter skin"
+    );
+    match run_stack(
+        file,
+        object,
+        source,
+        active,
+        &[],
+        remaining,
+        Some(modifier_old),
+    )? {
+        StackResult::Mesh(mesh) => Ok(mesh),
+        StackResult::Render(_) => anyhow::bail!("particle modifier not in stack"),
     }
 }
 
@@ -806,7 +868,8 @@ fn run_stack<'a>(
     active: impl Iterator<Item = &'a ba_blend::scene::ModifierSummary>,
     slots: &[Id],
     remaining: &mut usize,
-) -> Result<RenderMesh> {
+    stop: Option<u64>,
+) -> Result<StackResult> {
     let mut current: Option<Mesh> = None;
     // Attributes of `current` while it is the result of a node graph.
     let mut carry: Option<mesh_nodes::Geo> = None;
@@ -828,6 +891,14 @@ fn run_stack<'a>(
     let last_bevel = active.iter().rposition(|m| m.kind == "BEVEL");
     let mut active = active.into_iter().enumerate().peekable();
     while let Some((index, m)) = active.next() {
+        if stop == Some(m.old) {
+            let mesh = if stack.is_empty() {
+                current.take().unwrap_or_else(|| source.clone())
+            } else {
+                evaluate(current.as_ref().unwrap_or(source), &stack, remaining)?
+            };
+            return Ok(StackResult::Mesh(mesh));
+        }
         let carried = carry.take();
         let after_bevel = std::mem::take(&mut beveled);
         // The general bevel depends on Blender's own edge order: it takes
@@ -1061,7 +1132,10 @@ fn run_stack<'a>(
             if active.peek().is_none() {
                 // The subdivision planner has already checked its 3M
                 // corner limit. Stream the final cage straight to BSG1.
-                return geometry::lower_owned(output, slots.to_vec());
+                return Ok(StackResult::Render(geometry::lower_owned(
+                    output,
+                    slots.to_vec(),
+                )?));
             }
             current = Some(output);
             continue;
@@ -1389,9 +1463,14 @@ fn run_stack<'a>(
     if stack.is_empty()
         && let Some(mesh) = current
     {
-        return lower_cage(&mesh, slots);
+        return Ok(StackResult::Render(lower_cage(&mesh, slots)?));
     }
-    finish(current.as_ref().unwrap_or(source), &stack, slots, remaining)
+    Ok(StackResult::Render(finish(
+        current.as_ref().unwrap_or(source),
+        &stack,
+        slots,
+        remaining,
+    )?))
 }
 
 // Solidify copies the edge attributes to both shells (`edge_interp.copy` in

@@ -664,6 +664,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         }
     }
     ensure!(bindings.is_empty(), "unresolved mesh bindings");
+    eval::particle_instances(blend, &mut scene, &key, &objects, &mut remaining)?;
     Ok(scene)
 }
 
