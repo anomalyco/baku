@@ -14,6 +14,33 @@ use std::time::{Duration, Instant};
 /// broker renews it on its heartbeat while the worker is alive.
 pub const LEASE_TTL: Duration = Duration::from_secs(15);
 
+/// Random scheduler prefix plus a globally monotonic sequence number.
+pub const ATTEMPT_PREFIX_BYTES: usize = 8;
+
+/// Build an attempt token. The prefix keeps the token unpredictable while the
+/// trailing big-endian sequence gives every newly issued attempt a strictly
+/// increasing order, even across reconnects and schedulers.
+pub fn attempt_token(prefix: [u8; ATTEMPT_PREFIX_BYTES], sequence: u64) -> Id {
+    let mut attempt = [0u8; 16];
+    attempt[..ATTEMPT_PREFIX_BYTES].copy_from_slice(&prefix);
+    attempt[ATTEMPT_PREFIX_BYTES..].copy_from_slice(&sequence.to_be_bytes());
+    attempt
+}
+
+/// The scheduler prefix encoded in an attempt token.
+pub fn attempt_prefix(attempt: Id) -> [u8; ATTEMPT_PREFIX_BYTES] {
+    let mut prefix = [0u8; ATTEMPT_PREFIX_BYTES];
+    prefix.copy_from_slice(&attempt[..ATTEMPT_PREFIX_BYTES]);
+    prefix
+}
+
+/// The monotonic sequence encoded in an attempt token.
+pub fn attempt_sequence(attempt: Id) -> u64 {
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&attempt[ATTEMPT_PREFIX_BYTES..]);
+    u64::from_be_bytes(raw)
+}
+
 /// Which connection may produce results, not which machine.
 ///
 /// A peer that reconnects is `peer` with a fresh `epoch`, so it cannot commit
@@ -56,7 +83,8 @@ impl Owner {
 pub struct Lease {
     /// Who may compute these units.
     pub owner: Owner,
-    /// Random fencing token for every result from this slice.
+    /// Fencing token for every result from this slice. The trailing 8 bytes
+    /// carry a monotonic sequence repeated by `Lease::attempt_sequence`.
     pub attempt: Id,
     /// Contiguous units in run order; never empty.
     pub units: Vec<Unit>,
@@ -73,6 +101,11 @@ impl Lease {
     /// Whether a result for these units may still be accepted at `now`.
     pub fn current(&self, now: Instant) -> bool {
         now < self.expires
+    }
+
+    /// Monotonic sequence of this attempt token.
+    pub fn attempt_sequence(&self) -> u64 {
+        attempt_sequence(self.attempt)
     }
 
     /// Ordinals of the slice, in run order.

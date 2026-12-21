@@ -23,6 +23,7 @@ use ba_farm::wire::Reason;
 use ba_protocol::farm::{Device, Recipe, Unit};
 use blender_sys::BlenderEngine;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 
 /// The only task shape the child accepts. Unknown fields are refused so a
 /// newer parent cannot smuggle a second command, extra paths or settings in.
@@ -171,68 +172,109 @@ pub(super) fn exit_error(code: Option<i32>, probe: bool) -> anyhow::Error {
     anyhow!(Failure(reason))
 }
 
-#[cfg(unix)]
-fn signal_name(sig: i32) -> Option<&'static str> {
-    match sig {
-        libc::SIGILL => Some("SIGILL"),
-        libc::SIGABRT => Some("SIGABRT"),
-        libc::SIGBUS => Some("SIGBUS"),
-        libc::SIGFPE => Some("SIGFPE"),
-        libc::SIGKILL => Some("SIGKILL"),
-        libc::SIGSEGV => Some("SIGSEGV"),
-        libc::SIGPIPE => Some("SIGPIPE"),
-        libc::SIGTERM => Some("SIGTERM"),
-        libc::SIGXCPU => Some("SIGXCPU"),
-        libc::SIGXFSZ => Some("SIGXFSZ"),
-        libc::SIGSYS => Some("SIGSYS"),
-        _ => None,
+/// One renderer call at a time owns the launcher. This slot is cleared at
+/// admission and consumed exactly once when reporting the failure to Home.
+#[derive(Clone, Default)]
+pub(super) struct Diagnostic(Arc<Mutex<Option<ba_farm::wire::RenderChildDiagnostic>>>);
+
+impl Diagnostic {
+    pub(super) fn take(&self) -> Option<ba_farm::wire::RenderChildDiagnostic> {
+        self.0.lock().unwrap().take()
     }
-}
-
-#[cfg(not(unix))]
-fn signal_name(_sig: i32) -> Option<&'static str> {
-    None
-}
-
-/// Purely numeric + static allowlisted worker-stderr diagnostic for a failed
-/// render child. Never includes host paths, scene data, or untrusted stderr.
-pub(super) fn exit_diagnostic(code: Option<i32>, signal: Option<i32>, probe: bool) -> String {
-    let tag = if probe { " [probe]" } else { "" };
-    let sig = signal.or({
-        #[cfg(target_os = "linux")]
-        {
-            match code {
-                Some(c @ 129..=192) => Some(c - 128),
-                _ => None,
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
-    });
-    if let Some(sig) = sig {
-        return match signal_name(sig) {
-            Some(name) => format!("render child killed by signal {sig} ({name}){tag}"),
-            None => format!("render child killed by signal {sig}{tag}"),
+    pub(super) fn record(&self, code: Option<i32>, signal: Option<i32>, tail: &[u8]) {
+        let d = ba_farm::wire::RenderChildDiagnostic::new(code, signal, tail);
+        eprintln!("ba-daemon: {d}");
+        *self.0.lock().unwrap() = Some(d);
+    }
+    #[cfg(unix)]
+    pub(super) async fn exited(
+        &self,
+        status: std::process::ExitStatus,
+        pipe: Option<StderrCapture>,
+        wrapped: bool,
+        probe: bool,
+    ) -> anyhow::Error {
+        use std::os::unix::process::ExitStatusExt;
+        let tail = match pipe {
+            Some(p) => p.finish().await,
+            None => Vec::new(),
         };
+        // Only bubblewrap encodes namespace-child signals as 128 + signal.
+        let signal = status.signal().or_else(|| {
+            status
+                .code()
+                .filter(|c| wrapped && (129..=192).contains(c))
+                .map(|c| c - 128)
+        });
+        self.record(status.code(), signal, &tail);
+        exit_error(status.code(), probe)
     }
-    if probe && code == Some(BACKEND_UNAVAILABLE) {
-        return format!(
-            "render child exited with status {BACKEND_UNAVAILABLE} (backend_unavailable){tag}"
-        );
+}
+
+#[cfg(any(unix, test))]
+const MAX_STDERR_TAIL: usize = 4096;
+
+/// Continuously drains a child stderr pipe so the child can never block on a
+/// full pipe, while retaining only a bounded tail in parent memory.
+#[cfg(any(unix, test))]
+pub(super) struct StderrCapture {
+    tail: Arc<Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(any(unix, test))]
+impl StderrCapture {
+    pub(super) fn spawn<R>(mut reader: R) -> Self
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
+        use tokio::io::AsyncReadExt;
+        let tail = Arc::new(Mutex::new(Vec::new()));
+        let retained = tail.clone();
+        let task = tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut tail = retained.lock().unwrap_or_else(|e| e.into_inner());
+                        push_stderr_tail(&mut tail, &chunk[..n]);
+                    }
+                }
+            }
+        });
+        Self { tail, task }
     }
-    match code {
-        Some(c) => {
-            let label = u8::try_from(c)
-                .ok()
-                .and_then(Reason::from_code)
-                .and_then(Reason::render_failure)
-                .map_or("failed", |(code_name, _)| code_name);
-            format!("render child exited with status {c} ({label}){tag}")
-        }
-        None => format!("render child terminated abnormally{tag}"),
+
+    pub(super) async fn finish(mut self) -> Vec<u8> {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), &mut self.task).await;
+        self.task.abort();
+        self.tail.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+}
+
+#[cfg(any(unix, test))]
+impl Drop for StderrCapture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(any(unix, test))]
+fn push_stderr_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.len() >= MAX_STDERR_TAIL {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - MAX_STDERR_TAIL..]);
+        return;
+    }
+    let excess = tail
+        .len()
+        .saturating_add(chunk.len())
+        .saturating_sub(MAX_STDERR_TAIL);
+    if excess > 0 {
+        tail.drain(..excess);
+    }
+    tail.extend_from_slice(chunk);
 }
 
 fn render_failure(task: &Task, error: ba_protocol::CommandError, kernels: &str) -> anyhow::Error {
@@ -288,67 +330,49 @@ fn render_child_statuses_preserve_failures_and_reject_policy_codes() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn exit_diagnostic_reports_redacted_signals_and_allowlisted_codes() {
+    use std::os::unix::process::ExitStatusExt;
+    let diag = Diagnostic::default();
+    let status = std::process::ExitStatus::from_raw(libc::SIGKILL);
+    let _ = diag.exited(status, None, false, false).await;
+    let actual = diag.take().unwrap();
+    assert_eq!(actual.signal(), Some(libc::SIGKILL as u8));
+    assert!(diag.take().is_none());
+    let status = std::process::ExitStatus::from_raw(137 << 8);
+    let _ = diag.exited(status, None, false, false).await;
+    assert_eq!(diag.take().unwrap().exit_code(), Some(137));
+    let _ = diag.exited(status, None, true, false).await;
+    assert_eq!(diag.take().unwrap().signal(), Some(9));
+}
+
 #[test]
-fn exit_diagnostic_reports_redacted_signals_and_allowlisted_codes() {
-    #[cfg(unix)]
-    {
-        assert_eq!(
-            exit_diagnostic(None, Some(libc::SIGSEGV), false),
-            format!("render child killed by signal {} (SIGSEGV)", libc::SIGSEGV)
-        );
-        assert_eq!(
-            exit_diagnostic(None, Some(libc::SIGABRT), false),
-            format!("render child killed by signal {} (SIGABRT)", libc::SIGABRT)
-        );
-        assert_eq!(
-            exit_diagnostic(None, Some(libc::SIGKILL), true),
-            format!(
-                "render child killed by signal {} (SIGKILL) [probe]",
-                libc::SIGKILL
-            )
-        );
-        assert_eq!(
-            exit_diagnostic(None, Some(libc::SIGXFSZ), false),
-            format!("render child killed by signal {} (SIGXFSZ)", libc::SIGXFSZ)
-        );
-        assert_eq!(
-            exit_diagnostic(None, Some(libc::SIGBUS), false),
-            format!("render child killed by signal {} (SIGBUS)", libc::SIGBUS)
-        );
-        assert_eq!(
-            exit_diagnostic(None, Some(libc::SIGSYS), false),
-            format!("render child killed by signal {} (SIGSYS)", libc::SIGSYS)
-        );
-    }
-    #[cfg(not(unix))]
-    assert_eq!(
-        exit_diagnostic(None, Some(11), false),
-        "render child killed by signal 11"
-    );
-    assert_eq!(
-        exit_diagnostic(Some(BACKEND_UNAVAILABLE), None, true),
-        "render child exited with status 78 (backend_unavailable) [probe]"
-    );
-    assert_eq!(
-        exit_diagnostic(Some(Reason::Kernels.code().into()), None, false),
-        format!(
-            "render child exited with status {} (cycles_kernel_failed)",
-            Reason::Kernels.code()
-        )
-    );
-    assert_eq!(
-        exit_diagnostic(Some(1), None, false),
-        "render child exited with status 1 (failed)"
-    );
-    assert_eq!(
-        exit_diagnostic(None, None, false),
-        "render child terminated abnormally"
-    );
-    #[cfg(target_os = "linux")]
-    assert_eq!(
-        exit_diagnostic(Some(128 + 11), None, false),
-        "render child killed by signal 11 (SIGSEGV)"
-    );
+fn stderr_tail_is_bounded_and_keeps_the_end() {
+    let mut tail = Vec::new();
+    push_stderr_tail(&mut tail, b"first\n");
+    push_stderr_tail(&mut tail, &vec![b'a'; MAX_STDERR_TAIL]);
+    push_stderr_tail(&mut tail, b"last\n");
+    assert_eq!(tail.len(), MAX_STDERR_TAIL);
+    assert!(tail.ends_with(b"last\n"));
+    assert!(!tail.windows(5).any(|window| window == b"first"));
+}
+
+#[tokio::test]
+async fn stderr_capture_drains_and_retains_a_bounded_tail() {
+    use tokio::io::AsyncWriteExt;
+    let (mut writer, reader) = tokio::io::duplex(MAX_STDERR_TAIL * 2);
+    let capture = StderrCapture::spawn(reader);
+    writer.write_all(b"first\n").await.unwrap();
+    writer
+        .write_all(&vec![b'x'; MAX_STDERR_TAIL + 1024])
+        .await
+        .unwrap();
+    drop(writer);
+    let raw = capture.finish().await;
+    assert_eq!(raw.len(), MAX_STDERR_TAIL);
+    assert!(raw.ends_with(b"xxxx"));
+    assert!(!raw.windows(5).any(|window| window == b"first"));
 }
 
 #[test]
@@ -454,7 +478,10 @@ fn metal_watchdog_errors_mark_only_non_probe_metal_units() {
     assert!(render_failure(&metal_unit, victim, "ready").is::<MetalWatchdog>());
 
     // Probes, non-Metal backends and OOM errors must NOT classify as MetalWatchdog.
-    assert!(!render_failure(&Task::probe(Device::Metal), impacting.clone(), "ready").is::<MetalWatchdog>());
+    assert!(
+        !render_failure(&Task::probe(Device::Metal), impacting.clone(), "ready")
+            .is::<MetalWatchdog>()
+    );
     let mut optix_unit = Task::probe(Device::Optix);
     optix_unit.probe = false;
     assert!(!render_failure(&optix_unit, impacting, "ready").is::<MetalWatchdog>());

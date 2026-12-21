@@ -1,14 +1,27 @@
 //! One admission domain per authenticated identity, shared by both ALPNs.
 //! Registration and revocation run under the owning Trust lock. Never hold
 //! either lock over a network wait.
+use crate::watch::WatchError;
 use crate::wire::StreamClass;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use iroh::{EndpointId, endpoint::Connection, protocol::DynProtocolHandler};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, Weak},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+
+/// Watch-specific capacity. These bounds cover 30+ concurrent local, routed
+/// and UI watchers with immediate close/reopen churn, without raising the
+/// unrelated interactive, output or bulk stream budgets.
+pub const WATCH_ROSTERS: usize = 64;
+/// Concurrent watch-service stream openings reading their request header.
+pub const WATCH_OPENINGS: usize = 64;
+/// Incoming watch/UI session connections admitted per identity.
+pub const WATCH_ROUTES: usize = 64;
+/// Room on one QUIC connection for the full roster, the existing control,
+/// interactive, output and bulk budgets, and transient churn overlap.
+pub const MAX_BIDI_STREAMS: usize = WATCH_ROSTERS + 32;
 
 #[derive(Default)]
 pub(crate) struct Registry {
@@ -71,9 +84,9 @@ impl Default for ChannelLimiter {
                 let limit = if c == Control { 2 } else { c.limit() };
                 Arc::new(Semaphore::new(limit))
             }),
-            opening: Arc::new(Semaphore::new(16)),
+            opening: Arc::new(Semaphore::new(WATCH_OPENINGS)),
             ui_control: Arc::new(Semaphore::new(4)),
-            rosters: Arc::new(Semaphore::new(16)),
+            rosters: Arc::new(Semaphore::new(WATCH_ROSTERS)),
             routes: Mutex::default(),
             dial: Default::default(),
         }
@@ -85,37 +98,33 @@ fn live(conn: &Connection) -> bool {
 }
 
 impl ChannelLimiter {
+    fn take(semaphore: &Arc<Semaphore>, busy: &'static str) -> Result<OwnedSemaphorePermit> {
+        match semaphore.clone().try_acquire_owned() {
+            Ok(permit) => Ok(permit),
+            Err(TryAcquireError::NoPermits) => Err(WatchError::busy(busy).into()),
+            Err(TryAcquireError::Closed) => Err(WatchError::denied("revoked").into()),
+        }
+    }
+
     pub fn revoked(&self) -> bool {
         self.opening.is_closed()
     }
     pub fn opening(&self) -> Result<OwnedSemaphorePermit> {
-        self.opening
-            .clone()
-            .try_acquire_owned()
-            .context("peer busy")
+        Self::take(&self.opening, "peer busy")
     }
     pub fn roster(&self) -> Result<OwnedSemaphorePermit> {
-        self.rosters
-            .clone()
-            .try_acquire_owned()
-            .context("farm watch busy")
+        Self::take(&self.rosters, "farm watch busy")
     }
     pub fn ui(&self, class: StreamClass) -> Result<OwnedSemaphorePermit> {
         if class == StreamClass::Control {
-            self.ui_control
-                .clone()
-                .try_acquire_owned()
-                .context("control busy")
+            Self::take(&self.ui_control, "control busy")
         } else {
             self.acquire(class)
         }
     }
 
     pub fn acquire(&self, class: StreamClass) -> Result<OwnedSemaphorePermit> {
-        self.slots[class as usize]
-            .clone()
-            .try_acquire_owned()
-            .context("channel busy")
+        Self::take(&self.slots[class as usize], "channel busy")
     }
 
     pub(crate) async fn credited(&self, kind: crate::wire::Kind) -> Result<OwnedSemaphorePermit> {
@@ -132,9 +141,11 @@ impl ChannelLimiter {
         let routes = self.routes.lock().unwrap();
         if self.revoked() {
             conn.close(0u32.into(), b"stale route");
-            anyhow::bail!("revoked");
+            return Err(WatchError::denied("revoked").into());
         }
-        ensure!(live(conn), "connection closed");
+        if !live(conn) {
+            return Err(WatchError::denied("connection closed").into());
+        }
         Ok(routes)
     }
 
@@ -153,13 +164,13 @@ impl ChannelLimiter {
 
     pub(crate) fn enable(&self, conn: &Connection) -> Result<()> {
         let mut routes = self.registration(conn)?;
-        ensure!(
-            routes
-                .render
-                .as_ref()
-                .is_some_and(|c| c.stable_id() == conn.stable_id()),
-            "stale render"
-        );
+        if !routes
+            .render
+            .as_ref()
+            .is_some_and(|c| c.stable_id() == conn.stable_id())
+        {
+            return Err(WatchError::denied("stale render").into());
+        }
         routes.ready = true;
         Ok(())
     }
@@ -179,16 +190,33 @@ impl ChannelLimiter {
             // Independent UI processes may dial concurrently. They share the
             // same identity budgets and are all closed together on revocation.
             routes.incoming.retain(live);
-            ensure!(routes.incoming.len() < 16, "too many session routes");
+            if routes.incoming.len() >= WATCH_ROUTES {
+                return Err(WatchError::busy("too many session routes").into());
+            }
             routes.incoming.push(conn.clone());
         } else {
-            ensure!(
-                !routes.outgoing.as_ref().is_some_and(live),
-                "duplicate route"
-            );
+            if routes.outgoing.as_ref().is_some_and(live) {
+                return Err(WatchError::busy("duplicate route").into());
+            }
             routes.outgoing = Some(conn.clone());
         }
         Ok(())
+    }
+
+    /// Reclaim a closed connection's route immediately. Stable ids never
+    /// alias a later connection, so a late close cannot drop a live route.
+    pub(crate) fn expire_route(&self, stable_id: usize) {
+        let mut routes = self.routes.lock().unwrap();
+        routes
+            .incoming
+            .retain(|conn| conn.stable_id() != stable_id && live(conn));
+        if routes
+            .outgoing
+            .as_ref()
+            .is_some_and(|conn| conn.stable_id() == stable_id || !live(conn))
+        {
+            routes.outgoing = None;
+        }
     }
 
     fn close(&self, revoked: bool) {
@@ -264,6 +292,45 @@ pub(crate) async fn loopback_with(
             .map_err(anyhow::Error::from)
     });
     Ok((a, b, client?, server?))
+}
+
+#[test]
+fn watch_capacity_is_busy_and_revocation_is_peer_denied() {
+    use crate::watch::{PEER_DENIED, WATCH_BUSY, WatchErrorKind, classify, error_header};
+    let peer = Arc::new(ChannelLimiter::default());
+    let rosters: Vec<_> = (0..WATCH_ROSTERS)
+        .map(|_| peer.roster().expect("roster within cap"))
+        .collect();
+    let busy = match peer.roster() {
+        Ok(_) => panic!("roster cap was not enforced"),
+        Err(error) => error,
+    };
+    assert_eq!(classify(&busy), Some(WatchErrorKind::Busy));
+    assert_eq!(busy.to_string(), "farm watch busy");
+    assert_eq!(
+        error_header(&busy).unwrap()["error"]["code"].as_str(),
+        Some(WATCH_BUSY)
+    );
+    drop(rosters);
+    let openings: Vec<_> = (0..WATCH_OPENINGS)
+        .map(|_| peer.opening().expect("opening within cap"))
+        .collect();
+    let opening_busy = match peer.opening() {
+        Ok(_) => panic!("opening cap was not enforced"),
+        Err(error) => error,
+    };
+    assert_eq!(classify(&opening_busy), Some(WatchErrorKind::Busy));
+    drop(openings);
+    peer.close(true);
+    let denied = match peer.roster() {
+        Ok(_) => panic!("revoked roster admitted"),
+        Err(error) => error,
+    };
+    assert_eq!(classify(&denied), Some(WatchErrorKind::Denied));
+    assert_eq!(
+        error_header(&denied).unwrap()["error"]["code"].as_str(),
+        Some(PEER_DENIED)
+    );
 }
 
 #[tokio::test]

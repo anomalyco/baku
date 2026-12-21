@@ -17,6 +17,8 @@
 //! that triggers one is reset, never downgraded. Epoch zero exists only on the
 //! initial `Pair`/`Resume` request; the reply assigns a fresh nonzero epoch,
 //! which a [`Reader`] adopts from `Paired`/`Welcome` at sequence one.
+use crate::diagnostic::{MAX_STDERR_LINES, MAX_STDERR_TOKENS_PER_LINE};
+pub use crate::diagnostic::{RenderChildDiagnostic, RenderStderrToken};
 use crate::{Device, Hash, Id, Unit};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -198,6 +200,8 @@ pub enum Reason {
     AssetOutsideRoot = 11,
     /// The lane is still warming and cannot accept work yet.
     Warming = 12,
+    /// A real upload from a lease attempt that is no longer current/superseded.
+    StaleLease = 13,
     // Scene diagnostics are only sent after matching the render ABI.
     // Never send child stderr, exception text, scene names or paths.
     SceneInput = 80,
@@ -270,7 +274,7 @@ impl Reason {
             Self::RenderTimeout => ("render_timeout", "Render child exceeded its time limit"),
             Self::RenderCrash => (
                 "render_child_terminated",
-                "Render child terminated abnormally",
+                "Render child exited without a reported status",
             ),
             _ => return None,
         })
@@ -292,6 +296,7 @@ impl Reason {
             10 => Self::LocalOnly,
             11 => Self::AssetOutsideRoot,
             12 => Self::Warming,
+            13 => Self::StaleLease,
             80 => Self::SceneInput,
             81 => Self::SceneOpen,
             82 => Self::SceneIneligible,
@@ -507,6 +512,13 @@ pub enum Message {
         attempt: Id,
         reason: Reason,
     },
+    /// Same wire tag 23 as `Failed`, with an optional structured diagnostic
+    /// suffix. The legacy `Failed` body remains byte-for-byte unchanged.
+    FailedDiagnostic {
+        attempt: Id,
+        reason: Reason,
+        diagnostic: RenderChildDiagnostic,
+    },
     Yield {
         attempt: Id,
         reason: Reason,
@@ -560,7 +572,7 @@ impl Message {
             Self::Result { .. } => 20,
             Self::Receive { .. } => 21,
             Self::Committed { .. } => 22,
-            Self::Failed { .. } => 23,
+            Self::Failed { .. } | Self::FailedDiagnostic { .. } => 23,
             Self::Yield { .. } => 24,
             Self::Cancel { .. } => 25,
             Self::Stopped { .. } => 26,
@@ -1038,6 +1050,35 @@ fn validate(msg: &Message) -> Result<()> {
                 bail!("renewal with a zero ttl");
             }
         }
+        Message::Decline {
+            reason: Reason::StaleLease,
+            ..
+        }
+        | Message::Error {
+            reason: Reason::StaleLease,
+        }
+        | Message::Yield {
+            reason: Reason::StaleLease,
+            ..
+        }
+        | Message::Stopped {
+            reason: Reason::StaleLease,
+            ..
+        }
+        | Message::Failed {
+            reason: Reason::StaleLease,
+            ..
+        } => bail!("stale lease is a flush response"),
+        Message::FailedDiagnostic {
+            reason, diagnostic, ..
+        } => {
+            ensure!(
+                reason.render_failure().is_some()
+                    && diagnostic.is_valid()
+                    && !diagnostic.is_empty(),
+                "invalid render child diagnostic"
+            );
+        }
         Message::Bsg1Caps(caps) => caps.validate()?,
         Message::Result {
             w,
@@ -1100,6 +1141,45 @@ fn check_hints(hints: &[u8]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn encode_diagnostic(e: &mut Enc, diagnostic: &RenderChildDiagnostic) {
+    let (exit_code, signal, stderr_lines) = diagnostic.parts();
+    e.option_u32(exit_code);
+    e.option_u32(signal.map(u32::from));
+    e.u32v(u32::try_from(stderr_lines.len()).expect("bounded diagnostic lines"));
+    for line in stderr_lines {
+        e.u32v(u32::try_from(line.len()).expect("bounded diagnostic tokens"));
+        for token in line {
+            e.byte(token.code());
+        }
+    }
+}
+
+fn decode_diagnostic(d: &mut Dec<'_>) -> Result<RenderChildDiagnostic> {
+    let exit_code = d.option_u32()?;
+    let signal = match d.option_u32()? {
+        Some(value) => Some(u8::try_from(value).context("render diagnostic signal exceeds u8")?),
+        None => None,
+    };
+    let line_count = d.len(MAX_STDERR_LINES)?;
+    let mut stderr_lines = Vec::with_capacity(line_count);
+    for _ in 0..line_count {
+        let token_count = d.len(MAX_STDERR_TOKENS_PER_LINE)?;
+        if token_count == 0 {
+            bail!("render diagnostic with an empty stderr line");
+        }
+        let mut line = Vec::with_capacity(token_count);
+        for _ in 0..token_count {
+            let code = d.byte()?;
+            let token = RenderStderrToken::from_code(code)
+                .with_context(|| format!("unknown render diagnostic token {code}"))?;
+            line.push(token);
+        }
+        stderr_lines.push(line);
+    }
+    RenderChildDiagnostic::from_wire(exit_code, signal, stderr_lines)
+        .context("invalid render child diagnostic")
 }
 
 fn encode_body(msg: &Message) -> Result<Vec<u8>> {
@@ -1392,9 +1472,21 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.u32v(*ordinal);
             e.raw(sha256);
         }
-        Message::Failed { attempt, reason }
-        | Message::Yield { attempt, reason }
-        | Message::Stopped { attempt, reason } => {
+        Message::Failed { attempt, reason } => {
+            e.raw(attempt);
+            e.u32v(u32::from(reason.code()));
+        }
+        Message::FailedDiagnostic {
+            attempt,
+            reason,
+            diagnostic,
+        } => {
+            e.raw(attempt);
+            e.u32v(u32::from(reason.code()));
+            // Same tag 23 with a backward-compatible optional suffix.
+            encode_diagnostic(&mut e, diagnostic);
+        }
+        Message::Yield { attempt, reason } | Message::Stopped { attempt, reason } => {
             e.raw(attempt);
             e.u32v(u32::from(reason.code()));
         }
@@ -1606,10 +1698,19 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             ordinal: d.u32v()?,
             sha256: d.hash()?,
         },
-        23 => Message::Failed {
-            attempt: d.id()?,
-            reason: reason_from_code(d.u32v()?)?,
-        },
+        23 => {
+            let attempt = d.id()?;
+            let reason = reason_from_code(d.u32v()?)?;
+            if d.remaining() == 0 {
+                Message::Failed { attempt, reason }
+            } else {
+                Message::FailedDiagnostic {
+                    attempt,
+                    reason,
+                    diagnostic: decode_diagnostic(&mut d)?,
+                }
+            }
+        }
         24 => Message::Yield {
             attempt: d.id()?,
             reason: reason_from_code(d.u32v()?)?,
@@ -2250,7 +2351,7 @@ mod tests {
                 assert_eq!(
                     encode_body(&Message::Failed {
                         attempt: [0; 16],
-                        reason
+                        reason,
                     })
                     .unwrap(),
                     body
@@ -2259,6 +2360,104 @@ mod tests {
                 assert!(decoded.is_err(), "unexpected reason {code}");
             }
         }
+    }
+
+    #[test]
+    fn failed_diagnostic_suffix_is_optional_bounded_and_closed() {
+        let diagnostic = RenderChildDiagnostic::new(
+            Some(1),
+            None,
+            b"CUDA error: out of memory at /asset/hidden/private.blend opaque-value",
+        );
+        let full = Message::FailedDiagnostic {
+            attempt: id(44),
+            reason: Reason::Kernels,
+            diagnostic: diagnostic.clone(),
+        };
+        let body = encode_body(&full).expect("encode diagnostic");
+        assert_eq!(decode_body(23, &body).expect("decode diagnostic"), full);
+        // No raw stderr, secret or host path survives in the wire bytes.
+        for forbidden in [
+            &b"CUDA"[..],
+            &b"hidden"[..],
+            &b"private.blend"[..],
+            &b"opaque-value"[..],
+            &b"/asset"[..],
+            &b"stderr"[..],
+        ] {
+            assert!(
+                !body
+                    .windows(forbidden.len())
+                    .any(|window| window == forbidden),
+                "wire body leaked {forbidden:?}"
+            );
+        }
+
+        // A legacy body without the optional suffix still decodes unchanged.
+        let legacy = encode_body(&Message::Failed {
+            attempt: id(44),
+            reason: Reason::Kernels,
+        })
+        .expect("encode legacy");
+        assert_eq!(
+            decode_body(23, &legacy).expect("decode legacy"),
+            Message::Failed {
+                attempt: id(44),
+                reason: Reason::Kernels,
+            }
+        );
+        assert_eq!(legacy.len(), 16 + 1);
+
+        // Malformed suffix invariants are rejected: both statuses, invalid
+        // signal, empty line, too many lines/tokens and unknown tokens.
+        let mut both = Enc::new();
+        both.raw(&[0; 16]);
+        both.u32v(u32::from(Reason::RenderCrash.code()));
+        both.option_u32(Some(1));
+        both.option_u32(Some(11));
+        both.u32v(0);
+        assert!(decode_body(23, &both.buf).is_err());
+
+        let mut bad_signal = Enc::new();
+        bad_signal.raw(&[0; 16]);
+        bad_signal.u32v(u32::from(Reason::RenderCrash.code()));
+        bad_signal.option_u32(None);
+        bad_signal.option_u32(Some(0));
+        bad_signal.u32v(0);
+        assert!(decode_body(23, &bad_signal.buf).is_err());
+
+        let mut too_many_lines = Enc::new();
+        too_many_lines.raw(&[0; 16]);
+        too_many_lines.u32v(u32::from(Reason::RenderCrash.code()));
+        too_many_lines.option_u32(None);
+        too_many_lines.option_u32(None);
+        too_many_lines.u32v((MAX_STDERR_LINES + 1) as u32);
+        assert!(decode_body(23, &too_many_lines.buf).is_err());
+
+        let mut unknown_token = Enc::new();
+        unknown_token.raw(&[0; 16]);
+        unknown_token.u32v(u32::from(Reason::RenderCrash.code()));
+        unknown_token.option_u32(None);
+        unknown_token.option_u32(Some(11));
+        unknown_token.u32v(1);
+        unknown_token.u32v(1);
+        unknown_token.byte(0);
+        assert!(decode_body(23, &unknown_token.buf).is_err());
+
+        // The whole diagnostic body remains bounded well inside one control frame.
+        let max_lines =
+            vec![
+                vec![RenderStderrToken::from_code(9).unwrap(); MAX_STDERR_TOKENS_PER_LINE];
+                MAX_STDERR_LINES
+            ];
+        let max = RenderChildDiagnostic::from_wire(None, Some(11), max_lines).unwrap();
+        let body = encode_body(&Message::FailedDiagnostic {
+            attempt: id(44),
+            reason: Reason::RenderCrash,
+            diagnostic: max,
+        })
+        .unwrap();
+        assert!(body.len() < 256);
     }
 
     #[test]

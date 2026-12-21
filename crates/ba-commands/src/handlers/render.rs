@@ -5328,6 +5328,8 @@ fn render_sequence(
     console: &mut render_console::Console,
 ) -> Result<Value, CommandError> {
     let started = Instant::now();
+    #[cfg(feature = "farm")]
+    let _publication = crate::render_plan::PublicationScope::new();
     let eng = ctx.engine;
     // One clear per command: a failure in one chunk's style modules stops the sequence.
     clear_render_errors();
@@ -5860,7 +5862,11 @@ fn render_sequence(
     #[cfg(feature = "farm")]
     let device = match farm {
         Some(f) => {
-            f.publish(&frames, &out_dir, video_path.as_str())?;
+            if let Some(detail) = f.publish(&frames, &out_dir, video_path.as_str())?
+                && detail["reason"] == "worker_render_failed"
+            {
+                farm_report.ineligibility = Some(detail);
+            }
             if let Some(worker) = f.worker {
                 worker.device.backend().to_owned()
             } else if f.mixed {

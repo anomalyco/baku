@@ -452,3 +452,99 @@ async fn concurrent_lan_and_mixed_runs_have_independent_document_fences() -> Res
     server.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_pods_and_hourly_rates_drop_with_actual_loss() -> Result<()> {
+    use crate::{
+        broker::telemetry::{Costs, Encoder, Pod},
+        health::HealthStatus,
+    };
+    let tmp = tempfile::tempdir()?;
+    let home = broker(tmp.path())?.with_document_check(|name, doc| name == "film" && doc == DOC);
+    let server = home.listen(NET).await?;
+    let addr = server.address()?;
+    let (first, first_ticket) = home.invite("film", DOC, addr.clone(), 300)?;
+    let (second, second_ticket) = home.invite("film", DOC, addr, 300)?;
+    let a = Arc::new(worker(tmp.path(), "rates-a", false).await?);
+    let session = a.connect(Some(&first_ticket)).await?;
+    let peer = a.clone();
+    let serving_a = tokio::spawn(async move { peer.serve(session).await });
+    let b = Arc::new(worker(tmp.path(), "rates-b", false).await?);
+    let session = b.connect(Some(&second_ticket)).await?;
+    let peer = b.clone();
+    let serving_b = tokio::spawn(async move { peer.serve(session).await });
+    wait(|| home.invite_state(&first) == "idle" && home.invite_state(&second) == "idle").await?;
+
+    let mut costs = Costs::default();
+    for (invite, rate) in [(&first, 1_390_000), (&second, 2_500_000)] {
+        costs.pods.insert(
+            invite.clone(),
+            Pod {
+                instance_id: invite.clone(),
+                provider: "mock".into(),
+                preset: "studio".into(),
+                hourly: rate,
+                ttl: 60,
+                retiring: false,
+            },
+        );
+    }
+    // A stale ledger row (for example a revoked or still-settling pod) must
+    // remain a budget liability without inflating the live pod/rate display.
+    let stale = "0".repeat(32);
+    costs.hourly = 3_890_000 + 7_500_000;
+    costs.spent = 500_000;
+    costs.headroom = Some(8_000_000);
+    costs.pods.insert(
+        stale,
+        Pod {
+            instance_id: "stale".into(),
+            provider: "mock".into(),
+            preset: "studio".into(),
+            hourly: 7_500_000,
+            ttl: 0,
+            retiring: false,
+        },
+    );
+    home.update_costs(costs);
+
+    let u32_at =
+        |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let u64_at =
+        |bytes: &[u8], at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let check = |active: u32, hourly: u64, summary: &serde_json::Value| -> Result<()> {
+        let snapshot = home.telemetry();
+        assert_eq!(snapshot.active_pods, active);
+        assert_eq!(snapshot.hourly_micro, hourly);
+        assert_eq!(snapshot.spent_micro, 500_000);
+        assert_eq!(snapshot.headroom_micro, Some(8_000_000));
+        assert_eq!(summary["active_pods"], active);
+        assert!((summary["usd_per_hour"].as_f64().unwrap() - hourly as f64 / 1e6).abs() < 1e-9);
+        assert!((summary["spent_usd"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(summary["headroom_micro_hr"], 8_000_000);
+        let mut encoder = Encoder::default();
+        let bytes = encoder.encode(&snapshot).context("encode")?;
+        assert_eq!(u32_at(&bytes, 0), 2);
+        assert_eq!(u32_at(&bytes, 16), active);
+        assert_eq!(u64_at(&bytes, 20), hourly);
+        assert_eq!(u64_at(&bytes, 28), 500_000);
+        assert_eq!(u64_at(&bytes, 36), 8_000_000);
+        Ok(())
+    };
+    check(2, 3_890_000, &home.snapshot()["cloud_summary"])?;
+
+    // Provider-confirmed termination revokes the grant in the same tick. Both
+    // the JSON summary and BKU1 summary lose the pod and its rate immediately.
+    assert!(home.report_cloud_health(&first, HealthStatus::Terminated));
+    assert_eq!(home.invite_state(&first), "gone");
+    check(1, 2_500_000, &home.snapshot()["cloud_summary"])?;
+
+    assert!(home.revoke(&second)?);
+    check(0, 0, &home.snapshot()["cloud_summary"])?;
+    let _ = timeout(Duration::from_secs(10), serving_a).await??;
+    let _ = timeout(Duration::from_secs(10), serving_b).await??;
+    a.shutdown().await?;
+    b.shutdown().await?;
+    server.shutdown().await?;
+    Ok(())
+}

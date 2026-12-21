@@ -1,0 +1,484 @@
+//! Out-of-process render-farm fault runner. All state belongs to a fresh run;
+//! pairing, rendering and observation use the same interfaces as the CLI and UI.
+pub mod config;
+mod lan;
+mod process;
+mod scenarios;
+
+use anyhow::{Context, Result, ensure};
+use config::{Config, Profile, Workload};
+use process::{Process, capture, isolated, stop_broker};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    cell::{Cell, RefCell},
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Request orderly shutdown. Ctrl-C and SIGTERM use the same path as a timeout.
+pub fn interrupt() {
+    STOP.store(true, Ordering::Release);
+}
+
+fn check_until(deadline: Instant) -> Result<()> {
+    ensure!(!STOP.load(Ordering::Acquire), "interrupted");
+    ensure!(Instant::now() < deadline, "run deadline reached");
+    Ok(())
+}
+
+struct Harness {
+    cfg: Config,
+    root: PathBuf,
+    rt: PathBuf,
+    workers: Vec<lan::Lane>,
+    deadline: Instant,
+    home_id: String,
+    private: tempfile::TempDir,
+    viewers: Vec<RefCell<lan::Viewer>>,
+    cloud_pending: Cell<bool>,
+    resumed: RefCell<Option<Child>>,
+    closed: bool,
+    store: bool,
+}
+
+struct Render(Process);
+impl Render {
+    fn finished(&mut self) -> Result<bool> {
+        self.0.finished()
+    }
+    fn wait(self) -> Result<Value> {
+        let text = self.0.wait()?;
+        serde_json::from_str(&text).context("invalid render receipt")
+    }
+}
+
+impl Harness {
+    fn new(cfg: Config, root: PathBuf) -> Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(cfg.run.timeout_s);
+        let private = tempfile::Builder::new()
+            .prefix("ba-cm-")
+            .tempdir_in(&cfg.home.workdir)?;
+        let base = private.path().canonicalize()?;
+        let rt = base.join("rt");
+        for sub in ["rt", "state", "baku", "tmp"] {
+            fs::create_dir(base.join(sub))?;
+        }
+        let loopback =
+            cfg.providers.is_empty() && cfg.workers.iter().all(|w| w.transport == "local");
+        let workers = cfg
+            .workers
+            .iter()
+            .map(|w| lan::Lane::prepare(w, loopback, deadline))
+            .collect::<Result<Vec<_>>>()?;
+        let grants = workers
+            .iter()
+            .filter(|l| {
+                cfg.watchers
+                    .iter()
+                    .any(|w| w.kind != "unix" && w.host == l.worker.host)
+            })
+            .map(|l| (l.id.clone(), json!("watch")))
+            .collect::<serde_json::Map<_, _>>();
+        fs::write(
+            base.join("baku/farm-policy.json"),
+            json!({
+                "device":cfg.home.device,"loopback":loopback,"relay":!cfg.providers.is_empty(),
+                "farm_peers":grants
+            })
+            .to_string(),
+        )?;
+        fs::write(
+            base.join("baku/config.json"),
+            json!({"farm":true,"cycles_device":cfg.home.device}).to_string(),
+        )?;
+        let mut h = Self {
+            cfg,
+            root,
+            rt,
+            workers,
+            deadline,
+            private,
+            home_id: String::new(),
+            viewers: vec![],
+            cloud_pending: Cell::new(false),
+            resumed: RefCell::new(None),
+            closed: false,
+            store: false,
+        };
+        for lane in &h.workers {
+            let ticket = h
+                .ba(&["worker", "host", &lane.id])
+                .context("authorizing private worker")?;
+            lane.join(ticket.trim())
+                .with_context(|| format!("pairing {}", lane.worker.name))?;
+        }
+        if !h.workers.is_empty() {
+            let trust: Value = serde_json::from_slice(&fs::read(base.join("baku/workers.json"))?)?;
+            h.home_id = trust["self_id"]
+                .as_str()
+                .context("missing Home identity")?
+                .to_owned();
+            h.ready()?;
+        }
+        for w in h.cfg.watchers.iter().filter(|w| w.kind == "baku_ui") {
+            let lane = h
+                .workers
+                .iter()
+                .find(|l| l.worker.host == w.host)
+                .context("no paired UI route")?;
+            for _ in 0..w.count {
+                h.viewers.push(RefCell::new(lane.viewer(
+                    &w.binary,
+                    &["--farm-mode", "--peer", &format!("iroh://{}", h.home_id)],
+                    Stdio::null(),
+                )?));
+            }
+        }
+        Ok(h)
+    }
+
+    fn check(&self) -> Result<()> {
+        check_until(self.deadline)
+    }
+    fn pause(&self, duration: Duration) -> Result<()> {
+        let until = Instant::now() + duration;
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            self.check()?;
+            thread::sleep(left.min(Duration::from_millis(100)));
+        }
+        self.check()
+    }
+    fn ready(&self) -> Result<()> {
+        loop {
+            if let Ok(s) = self.status()
+                && let Some(ws) = s["workers"].as_array()
+                && self
+                    .workers
+                    .iter()
+                    .all(|l| ws.iter().any(|w| w["id"] == l.id && w["state"] == "idle"))
+            {
+                return Ok(());
+            }
+            self.pause(Duration::from_millis(150))
+                .context("waiting for idle workers")?;
+        }
+    }
+    fn status(&self) -> Result<Value> {
+        let mut doc: Value = serde_json::from_slice(&fs::read(self.rt.join("farm/status.json"))?)?;
+        ensure!(doc["snapshot"]["role"] == "home", "missing Home snapshot");
+        Ok(doc["snapshot"].take())
+    }
+    fn command(&self) -> Command {
+        let mut cmd = isolated(self, &self.cfg.home.ba_bin);
+        cmd.args(["--session", "chaos"]);
+        cmd
+    }
+    fn ba(&self, args: &[&str]) -> Result<String> {
+        self.check()?;
+        capture(self.command().args(args), self.deadline)
+            .with_context(|| args.first().unwrap_or(&"ba").to_string())
+    }
+    fn open(&self, w: &Workload) -> Result<()> {
+        if w.scene == "synthetic" {
+            self.ba(&["session.reset"])?;
+            self.ba(&[
+                "script.run",
+                "--code",
+                SYNTHETIC,
+                "--params",
+                &json!({"end":w.frames}).to_string(),
+            ])?;
+        } else {
+            self.ba(&["session.open", "--path", &w.scene])?;
+        }
+        Ok(())
+    }
+    fn render_args(&self, w: &Workload, out: &Path) -> Vec<String> {
+        vec![
+            "render.sequence".into(),
+            "--out_dir".into(),
+            out.display().to_string(),
+            "--frame_start".into(),
+            "1".into(),
+            "--frame_end".into(),
+            w.frames.to_string(),
+            "--width".into(),
+            w.width.to_string(),
+            "--height".into(),
+            w.height.to_string(),
+            "--samples".into(),
+            w.samples.to_string(),
+            "--chunk_size".into(),
+            w.chunk_size.to_string(),
+            "--device".into(),
+            if self.cfg.home.device == "CPU" {
+                "CPU"
+            } else {
+                "GPU"
+            }
+            .into(),
+            "--farm_calibration".into(),
+            w.calibration.clone(),
+            "--detail".into(),
+        ]
+    }
+    fn render(&self, w: &Workload, out: &Path, extra: &[&str]) -> Result<Render> {
+        self.check()?;
+        let mut cmd = self.command();
+        cmd.args(self.render_args(w, out)).args(extra);
+        Ok(Render(Process::spawn(&mut cmd, self.deadline)?))
+    }
+    fn audit(&self, w: &Workload, out: &Path) -> Result<Vec<String>> {
+        let names = fs::read_dir(out)?
+            .map(|f| Ok(f?.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let count = names
+            .iter()
+            .filter(|f| Path::new(f).extension().is_some_and(|e| e == "png"))
+            .count();
+        ensure!(
+            count == w.frames as usize,
+            "expected {} PNGs at publication, found {count}",
+            w.frames
+        );
+        (1..=w.frames)
+            .map(|i| {
+                self.check()?;
+                let data = fs::read(out.join(format!("frame_{i:04}.png")))?;
+                let png = image::load_from_memory_with_format(&data, image::ImageFormat::Png)?;
+                ensure!(
+                    (png.width(), png.height()) == (w.width, w.height),
+                    "frame {i} dimensions"
+                );
+                Ok(format!("{:x}", Sha256::digest(data)))
+            })
+            .collect()
+    }
+    fn cleanup(&mut self) -> Result<Value> {
+        if self.closed {
+            return Ok(json!({}));
+        }
+        let mut failures = vec![];
+        self.viewers.clear();
+        for l in &self.workers {
+            if let Err(e) = l.cleanup() {
+                failures.push(format!("{}: {e}", l.worker.name))
+            }
+        }
+        // Cleanup has an independent, finite time budget even after interruption.
+        if let Err(e) = process::shutdown(self) {
+            failures.push(e.to_string())
+        }
+        if let Err(e) = stop_broker(&self.rt, "TERM") {
+            failures.push(e.to_string())
+        }
+        if let Some(child) = self.resumed.get_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if self.cloud_pending.get() {
+            failures.push("provider ledger needs reconciliation".to_owned());
+        }
+        if !failures.is_empty() {
+            // Keep the original absolute roots: a running provider reaper
+            // reopens the registry and ledger there on every tick.
+            self.private.disable_cleanup(true);
+            anyhow::bail!(
+                "teardown: {}; retained private state at {}",
+                failures.join("; "),
+                self.private.path().display()
+            );
+        }
+        self.closed = true;
+        Ok(json!({"workers_released":self.workers.len(),"home_stopped":true}))
+    }
+}
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+const SYNTHETIC: &str = r#"
+const s=C.scene;
+s.render.engine='CYCLES';
+s.cycles.use_denoising=false;
+s.render.dither_intensity=0;
+const cam=D.objects.new('Camera',D.cameras.new('Camera'));
+s.collection.objects.link(cam); cam.location=[4,-4,3];
+cam.rotation_euler=Vector([0,0,0]).sub(cam.location).to_track_quat('-Z','Y').to_euler();
+s.camera=cam;
+await bpy.ops.mesh.primitive_cube_add({size:1.4});
+const box=C.object;
+for(const [frame,x] of [[1,-0.8],[params.end,0.8]]) {
+  box.location.x=x;
+  box.keyframe_insert('location',{frame});
+}
+const light=D.objects.new('Light',D.lights.new('Light','POINT'));
+s.collection.objects.link(light);light.data.energy=800;light.location=[3,-2,4];
+s.frame_set(1);
+return true;"#;
+
+#[derive(Default, serde::Serialize)]
+struct Report {
+    checks: Vec<Value>,
+    failures: usize,
+}
+impl Report {
+    fn record(&mut self, name: &str, result: Result<Value>) {
+        let row = match result {
+            Ok(measurements) => {
+                json!({"scenario":name,"status":"pass","measurements":measurements})
+            }
+            Err(e) => {
+                self.failures += 1;
+                eprintln!("{name}: {e:#}");
+                json!({"scenario":name,"status":"fail","error":format!("{e:#}")})
+            }
+        };
+        self.checks.push(row);
+    }
+    fn write(&self, root: &Path) -> Result<()> {
+        fs::write(root.join("report.json"), serde_json::to_vec_pretty(self)?)?;
+        let mut md =
+            String::from("# Farm fault report\n\n|Scenario|Result|Evidence|\n|---|---|---|\n");
+        for row in &self.checks {
+            let data = row.get("error").unwrap_or(&row["measurements"]);
+            md.push_str(&format!(
+                "|{}|{}|{}|\n",
+                row["scenario"].as_str().unwrap(),
+                row["status"].as_str().unwrap(),
+                data.to_string().replace('|', "\\|").replace('\n', " ")
+            ));
+        }
+        fs::write(root.join("report.md"), md)?;
+        Ok(())
+    }
+}
+
+fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
+    let selection = h.cfg.run.scenarios.clone();
+    let selected = |id: &str| selection.is_empty() || selection.iter().any(|s| s == id);
+    let workloads = h.cfg.workloads.clone();
+    let w = &workloads[0];
+    h.open(w)?;
+    if selected("F5") {
+        r.record("F5", scenarios::watch::storm(h));
+    }
+    for lane in &h.workers {
+        for fault in &lane.worker.faults {
+            h.check()?;
+            let id = config::fault_id(fault);
+            if !selected(id) {
+                continue;
+            }
+            h.ready()?;
+            r.record(
+                &format!("{id}-{}-{fault}", lane.worker.name),
+                scenarios::lan::exercise(h, w, lane, fault),
+            );
+        }
+    }
+    let mut crashed = false;
+    for p in h
+        .cfg
+        .providers
+        .iter()
+        .filter(|p| selected("F9") || selected("F6") || (selected("F4") && p.count >= 3))
+    {
+        let mut cloud = scenarios::cloud::Cloud::setup(h, p)?;
+        if p.count >= 3 && selected("F4") {
+            r.record(
+                &format!("F4-{}", p.name),
+                scenarios::cloud::loss(h, w, p, &mut cloud),
+            );
+        }
+        h.check()?;
+        if selected("F6") {
+            r.record(
+                &format!("F6-{}", p.name),
+                scenarios::cloud::reuse(h, w, p, &mut cloud),
+            );
+        }
+        if selected("F9") && !crashed {
+            h.ready()?;
+            let args = cloud.render_flags();
+            let flags: Vec<_> = args.iter().map(String::as_str).collect();
+            r.record("F9", scenarios::crash(h, w, &flags));
+            crashed = true;
+        }
+        let audit = cloud.cleanup(h);
+        let clean = audit.is_ok();
+        r.record(&format!("F11-{}", p.name), audit);
+        ensure!(clean, "provider cleanup incomplete");
+    }
+    if selected("F7") {
+        h.ready()?;
+        r.record("F7", scenarios::jobs::cancel(h, w));
+    }
+    if selected("F9") && !crashed {
+        h.ready()?;
+        r.record("F9", scenarios::crash(h, w, &[]));
+    }
+    for w in workloads.iter().filter(|_| selected("F10")) {
+        h.ready()?;
+        h.open(w)?;
+        r.record(&format!("F10-{}", w.name), scenarios::endurance(h, w));
+    }
+    if !selected("F8") {
+        return Ok(());
+    }
+    // Start the verified-store session only for repair. Cache hits must
+    // never silently take the place of production leases in fault tests.
+    h.ba(&["session.shutdown"])?;
+    h.store = true;
+    let mut repair = w.clone();
+    repair.scene = "synthetic".into();
+    repair.frames = repair.frames.clamp(4, 12);
+    h.open(&repair)?;
+    r.record("F8", scenarios::jobs::repair(h, &repair));
+    Ok(())
+}
+
+/// Execute a validated configuration on Home. Each run has its own output
+/// directory and independent, disposable pairing and session roots.
+pub fn run(mut cfg: Config) -> Result<PathBuf> {
+    cfg.validate()?;
+    ensure!(
+        cfg.home.host == "local",
+        "remote Home must be invoked through the CLI"
+    );
+    fs::create_dir_all(&cfg.home.workdir)?;
+    cfg.home.workdir = cfg.home.workdir.canonicalize()?;
+    fs::create_dir_all(&cfg.run.output_dir)?;
+    let root = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(cfg.run.output_dir.canonicalize()?)?
+        .keep();
+    eprintln!("Report directory: {}", root.display());
+    let mut r = Report::default();
+    match Harness::new(cfg, root.clone()) {
+        Ok(mut h) => {
+            if let Err(e) = suite(&mut h, &mut r) {
+                r.record("suite", Err(e))
+            }
+            r.record("F11", h.cleanup());
+        }
+        Err(e) => r.record("setup", Err(e)),
+    }
+    r.write(&root)?;
+    ensure!(
+        r.failures == 0,
+        "{} failed checks; see {}",
+        r.failures,
+        root.join("report.json").display()
+    );
+    Ok(root)
+}

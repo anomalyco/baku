@@ -2,12 +2,124 @@
 //! authenticated path cache. Pending invites and pinned routes are not grants.
 use crate::channels::ChannelLimiter;
 use crate::{Id, broker::Home, endpoint::Network, trust::Trust};
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use ba_protocol::watch::ALPN;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, endpoint::Connection, protocol::DynProtocolHandler,
 };
 use std::sync::{Arc, Mutex};
+
+/// Stable admission codes carried in watch error headers. `WATCH_BUSY` is a
+/// transient capacity limit; `PEER_DENIED` is absent, stale or revoked access.
+pub const WATCH_BUSY: &str = "WATCH_BUSY";
+pub const PEER_DENIED: &str = "PEER_DENIED";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchErrorKind {
+    Busy,
+    Denied,
+}
+
+impl WatchErrorKind {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Busy => WATCH_BUSY,
+            Self::Denied => PEER_DENIED,
+        }
+    }
+
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Busy => "watch capacity is busy; retry",
+            Self::Denied => "watch access denied",
+        }
+    }
+
+    pub fn header(self) -> serde_json::Value {
+        serde_json::json!({"error":{"code":self.code(),"message":self.message()}})
+    }
+}
+
+/// Admission failure detail retained for existing logs and generic handling.
+#[derive(Debug)]
+pub struct WatchError {
+    kind: WatchErrorKind,
+    detail: &'static str,
+}
+
+impl WatchError {
+    pub fn busy(detail: &'static str) -> Self {
+        Self {
+            kind: WatchErrorKind::Busy,
+            detail,
+        }
+    }
+
+    pub fn denied(detail: &'static str) -> Self {
+        Self {
+            kind: WatchErrorKind::Denied,
+            detail,
+        }
+    }
+
+    pub fn kind(&self) -> WatchErrorKind {
+        self.kind
+    }
+
+    pub fn code(&self) -> &'static str {
+        self.kind.code()
+    }
+
+    pub fn detail(&self) -> &'static str {
+        self.detail
+    }
+
+    pub fn header(&self) -> serde_json::Value {
+        serde_json::json!({"error":{"code":self.code(),"message":self.detail}})
+    }
+}
+
+impl std::fmt::Display for WatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.detail)
+    }
+}
+
+impl std::error::Error for WatchError {}
+
+/// Distinguish watch admission failures from transport or protocol errors so
+/// replies can say `WATCH_BUSY` instead of blaming access.
+pub fn classify(error: &anyhow::Error) -> Option<WatchErrorKind> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<WatchError>().map(WatchError::kind))
+}
+
+pub fn is_busy(error: &anyhow::Error) -> bool {
+    classify(error) == Some(WatchErrorKind::Busy)
+}
+
+/// Watch error header with distinct code and original admission detail.
+pub fn error_header(error: &anyhow::Error) -> Option<serde_json::Value> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<WatchError>())
+        .map(WatchError::header)
+}
+
+/// Drop a session route as soon as its connection closes instead of waiting
+/// for the next registration to prune it.
+fn reclaim_on_close(channels: &Arc<ChannelLimiter>, conn: &Connection) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let channels = channels.clone();
+    let conn = conn.clone();
+    rt.spawn(async move {
+        let _ = conn.closed().await;
+        channels.expire_route(conn.stable_id());
+    });
+}
 
 /// Explicit, full identity keys only. This narrows live pairing/session grants,
 /// never substitutes for them. An absent entry always means inspect.
@@ -98,16 +210,20 @@ impl Peers {
     }
 
     pub fn channels(&self, id: EndpointId) -> Result<Arc<ChannelLimiter>> {
-        self.with(|t| {
-            ensure!(t.admitted(id), "not paired");
+        self.with(|t| -> Result<Arc<ChannelLimiter>> {
+            if !t.admitted(id) {
+                return Err(WatchError::denied("not paired").into());
+            }
             Ok(t.channels.peer(id))
         })
     }
 
     pub fn incoming(&self, conn: &Connection) -> Result<Arc<ChannelLimiter>> {
-        self.with(|t| {
+        let channels = self.with(|t| -> Result<Arc<ChannelLimiter>> {
             let id = conn.remote_id();
-            ensure!(t.admitted(id), "not paired");
+            if !t.admitted(id) {
+                return Err(WatchError::denied("not paired").into());
+            }
             let channels = t.channels.peer(id);
             match conn.alpn() {
                 ALPN => channels.session(conn, true)?,
@@ -115,10 +231,14 @@ impl Peers {
                 | crate::wire::SWARM_ALPN
                 | crate::wire::METERED_ALPN
                 | crate::wire::BSG1_ALPN => channels.enable(conn)?,
-                _ => anyhow::bail!("unsupported ALPN"),
+                _ => return Err(WatchError::denied("unsupported ALPN").into()),
             }
             Ok(channels)
-        })
+        })?;
+        if conn.alpn() == ALPN {
+            reclaim_on_close(&channels, conn);
+        }
+        Ok(channels)
     }
 
     /// Prefer the authenticated render link. Coalesce concurrent dials when
@@ -130,7 +250,9 @@ impl Peers {
         channels: &Arc<ChannelLimiter>,
     ) -> Result<Connection> {
         let id = addr.id;
-        ensure!(Arc::ptr_eq(channels, &self.channels(id)?), "stale pairing");
+        if !Arc::ptr_eq(channels, &self.channels(id)?) {
+            return Err(WatchError::denied("stale pairing").into());
+        }
         if let Some(conn) = channels.route() {
             return Ok(conn);
         }
@@ -139,37 +261,43 @@ impl Peers {
             return Ok(conn);
         }
         let conn = ep.connect(addr, ALPN).await?;
-        self.with(|t| {
+        self.with(|t| -> Result<()> {
             if conn.remote_id() != id
                 || conn.alpn() != ALPN
                 || !t.admitted(id)
                 || !Arc::ptr_eq(channels, &t.channels.peer(id))
             {
                 conn.close(2u32.into(), b"denied");
-                anyhow::bail!("peer denied");
+                return Err(WatchError::denied("peer denied").into());
             }
-            channels.session(&conn, false)?;
-            Ok(conn)
-        })
+            channels.session(&conn, false)
+        })?;
+        reclaim_on_close(channels, &conn);
+        Ok(conn)
     }
 
     pub fn resolve(&self, prefix: &str) -> Result<EndpointAddr> {
-        ensure!(
-            !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid peer"
-        );
+        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(WatchError::denied("invalid peer").into());
+        }
         let prefix = prefix.to_ascii_lowercase();
-        self.with(|trust| {
+        self.with(|trust| -> Result<EndpointAddr> {
             let mut ids = trust
                 .peers()
                 .into_iter()
                 .filter(|id| id.to_string().starts_with(&prefix));
-            let id = ids.next().context("not paired")?;
-            ensure!(ids.next().is_none(), "ambiguous peer");
+            let Some(id) = ids.next() else {
+                return Err(WatchError::denied("not paired").into());
+            };
+            if ids.next().is_some() {
+                return Err(WatchError::denied("ambiguous peer").into());
+            }
             match &self.0 {
                 Source::Home(_) => Ok(EndpointAddr::new(id)),
                 Source::Worker(_, network) => {
-                    let mut addr = trust.home().filter(|a| a.id == id).context("not paired")?;
+                    let Some(mut addr) = trust.home().filter(|a| a.id == id) else {
+                        return Err(WatchError::denied("not paired").into());
+                    };
                     addr.addrs.retain(|a| network.permitted(a));
                     Ok(addr)
                 }

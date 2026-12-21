@@ -77,9 +77,10 @@ impl Network {
                     .keep_alive_interval(crate::link::BEAT)
                     .default_path_keep_alive_interval(crate::link::BEAT)
                     .max_idle_timeout(Some(Duration::from_secs(60).try_into()?))
-                    // Independent room for 16 persistent roster streams plus the
-                    // existing control, interactive and output budget.
-                    .max_concurrent_bidi_streams(32u32.into())
+                    // Independent room for the persistent watch roster plus the
+                    // existing control, interactive and output budget and churn
+                    // overlap. Per-class and per-peer admission stays unchanged.
+                    .max_concurrent_bidi_streams((crate::channels::MAX_BIDI_STREAMS as u32).into())
                     .max_concurrent_uni_streams(8u32.into())
                     .stream_receive_window((2u32 << 20u32).into())
                     .receive_window((16u32 << 20u32).into())

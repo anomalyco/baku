@@ -189,6 +189,7 @@ pub(super) fn metal_cache_key() -> Result<Hash> {
 }
 
 pub(super) struct Launcher {
+    pub diagnostic: child::Diagnostic,
     #[cfg(target_os = "linux")]
     pub isolation: sandbox::linux::Isolation,
     #[cfg(target_os = "linux")]
@@ -208,6 +209,9 @@ pub(super) struct Launcher {
 }
 
 impl Renderer for Launcher {
+    fn take_failure_diagnostic(&self) -> Option<ba_farm::wire::RenderChildDiagnostic> {
+        self.diagnostic.take()
+    }
     fn warm_after_offer(&self) -> bool {
         cfg!(target_os = "macos")
             && self.device == Device::Metal
@@ -225,6 +229,7 @@ impl Renderer for Launcher {
         }
     }
     async fn warmup(&self) -> Result<(), Reason> {
+        self.diagnostic.take();
         if self.ready.load(Ordering::Acquire) {
             return self.residency_credit();
         }
@@ -271,6 +276,7 @@ impl Renderer for Launcher {
         unit: Unit,
         stop: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
+        self.diagnostic.take();
         if !self.contained() || self.device != recipe.device {
             return Err(Reason::NoSandbox);
         }
@@ -340,6 +346,7 @@ impl Launcher {
         let cfg = self.config.clone();
         let dir = self.state.clone();
         let running = self.running.clone();
+        let diagnostic = self.diagnostic.clone();
         // A dropped connection cancels the task, but never drops its kernel
         // admission handles while the child might still be alive.
         let _cancel = stop.clone().drop_guard();
@@ -356,7 +363,7 @@ impl Launcher {
                 &cfg,
                 &dir,
                 &exe,
-                (scene, task),
+                (scene, task, diagnostic),
                 stop,
                 &running,
                 #[cfg(target_os = "linux")]
@@ -402,7 +409,11 @@ async fn render(
     cfg: &BaConfig,
     state: &Path,
     exe: &Path,
-    (scene, task): (Option<Arc<tempfile::TempPath>>, child::Task),
+    (scene, task, diagnostic): (
+        Option<Arc<tempfile::TempPath>>,
+        child::Task,
+        child::Diagnostic,
+    ),
     stop: CancellationToken,
     running: &AtomicBool,
     #[cfg(target_os = "linux")] isolation: sandbox::linux::Isolation,
@@ -522,11 +533,8 @@ async fn render(
         loop {
             if let Some(success) = job.try_wait()? {
                 if !success {
-                    let code = job.exit_code().and_then(|v| i32::try_from(v).ok());
-                    eprintln!(
-                        "ba-daemon: {}",
-                        child::exit_diagnostic(code, None, task.probe)
-                    );
+                    let code = job.exit_code().map(|v| v as i32);
+                    diagnostic.record(code, None, &[]);
                     return Err(child::exit_error(code, task.probe));
                 }
                 break;
@@ -555,24 +563,26 @@ async fn render(
         let wrapped = !isolation.direct();
         #[cfg(target_os = "macos")]
         let wrapped = false;
-        let mut process = tokio::process::Command::from(command)
-            .kill_on_drop(true)
+        let mut cmd = tokio::process::Command::from(command);
+        cmd.kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(if wrapped {
                 Stdio::piped()
             } else {
                 Stdio::null()
             })
-            .stderr(if cfg!(test) {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            })
-            .spawn()?;
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        let (mut process, _parent) = super::linux_pool::spawn(cmd).await?;
+        #[cfg(not(target_os = "linux"))]
+        let mut process = cmd.spawn()?;
+        let mut stderr = process.stderr.take().map(child::StderrCapture::spawn);
         let pid = match render_pid(&mut process, wrapped).await {
             Ok(pid) => pid,
             Err(error) => {
                 let _ = process.kill().await;
+                let _ = process.wait().await;
+                drop(stderr.take());
                 return Err(error);
             }
         };
@@ -611,16 +621,12 @@ async fn render(
             result = process.wait() => {
                 let status = result?;
                 if !status.success() {
-                    use std::os::unix::process::ExitStatusExt;
-                    eprintln!(
-                        "ba-daemon: {}",
-                        child::exit_diagnostic(status.code(), status.signal(), task.probe)
-                    );
-                    return Err(child::exit_error(status.code(), task.probe));
+                    return Err(diagnostic.exited(status,stderr.take(),wrapped,task.probe).await);
                 }
                 true
             },
         };
+        drop(stderr);
         drop(slot);
         drop(permit);
         ensure!(success, "render child refused unit");
@@ -781,6 +787,7 @@ async fn cached_warmup_withholds_credit_until_residency_returns() {
         exe: PathBuf::new(),
         running: Default::default(),
         ready: AtomicBool::new(true),
+        diagnostic: Default::default(),
         reaping: Default::default(),
         demand: ba_supervisor::farm::demand_file(root.path()).unwrap(),
     };

@@ -9,6 +9,36 @@ const MAX_STRIP: usize = 65536;
 const MAX_ARCHIVE: usize = 8192;
 type Key = (Hash, Hash, &'static str);
 
+/// One bounded structured log line for an explicit stale lease rejection.
+/// It contains only public identifiers and numeric counters, never paths,
+/// tickets or credentials. Home and worker both use the same event schema.
+pub(crate) fn stale_event(
+    role: &'static str,
+    source: &'static str,
+    run: Id,
+    worker: &[u8],
+    attempt: Id,
+    ordinal: u32,
+    frame: Option<i32>,
+) -> Value {
+    json!({
+        "event": "stale_lease_rejected",
+        "role": role,
+        "source": source,
+        "reason": "stale_lease_rejected",
+        "run": hex::encode(run),
+        "worker": hex::encode(worker),
+        "attempt": hex::encode(attempt),
+        "attempt_seq": crate::leases::attempt_sequence(attempt),
+        "ordinal": ordinal,
+        "frame": frame,
+    })
+}
+
+pub(crate) fn emit_stale_event(event: &Value) {
+    eprintln!("{event}");
+}
+
 #[derive(Default)]
 pub(crate) struct Meter {
     pub used: u64,
@@ -95,6 +125,7 @@ pub struct Job {
     pub total: u32,
     pub in_flight: u32,
     pub retries: u32,
+    pub stale_rejections: u32,
     pub eta_s: u64,
     pub elapsed_ms: u64,
     pub frames: Arc<[Frame]>,
@@ -116,17 +147,12 @@ impl Job {
         Self {
             session,
             scene_label,
-            stage: if r.scheduler.complete() {
-                "complete"
-            } else if r.cancel.is_cancelled() {
-                "cancelled"
-            } else {
-                "render"
-            },
+            stage: r.stage(),
             verified: r.scheduler.verified() as u32,
             total: r.spec.frames.len() as u32,
             in_flight: r.scheduler.in_flight() as u32,
             retries: r.scheduler.retries() as u32,
+            stale_rejections: r.stale_rejections.min(u32::MAX as u64) as u32,
             eta_s: r.scheduler.eta_s(),
             elapsed_ms: r.started.elapsed().as_millis() as u64,
             frames: r.scheduler.strip().take(limit).collect(),
@@ -231,6 +257,7 @@ pub struct Snapshot {
     pub hourly_micro: u64,
     pub spent_micro: u64,
     pub headroom_micro: Option<u64>,
+    pub stale_rejections: u64,
 }
 
 struct Counter {
@@ -312,7 +339,8 @@ impl Live {
     }
     pub(super) fn cost_summary(&self, s: &State) -> Value {
         let c = &self.costs;
-        json!({"active_pods":s.cloud.active_pods(s,c),"usd_per_hour":c.hourly as f64/1e6,"spent_usd":c.spent as f64/1e6,"headroom_micro_hr":c.headroom})
+        let (active_pods, hourly) = s.cloud.active_rates(s, c);
+        json!({"active_pods":active_pods,"usd_per_hour":hourly as f64/1e6,"spent_usd":c.spent as f64/1e6,"headroom_micro_hr":c.headroom})
     }
     fn edge(&mut self, key: Key) -> &mut Counter {
         let now = Instant::now();
@@ -428,11 +456,13 @@ impl Home {
         let now_clock = self.now();
         let mut assignments = s.assignments();
         let costs = s.live.costs.clone();
+        let (active_pods, hourly_micro) = s.cloud.active_rates(&s, &costs);
         let mut snapshot = Snapshot {
-            active_pods: s.cloud.active_pods(&s, &costs),
-            hourly_micro: costs.hourly,
+            active_pods,
+            hourly_micro,
             spent_micro: costs.spent,
             headroom_micro: costs.headroom,
+            stale_rejections: s.stale_rejections,
             ..Default::default()
         };
         let nodes = &mut snapshot.nodes;
@@ -535,7 +565,7 @@ impl Home {
         let mut left = MAX_STRIP;
         for r in runs.values() {
             let job = Job::capture(r, left);
-            if job.stage == "render" {
+            if matches!(job.stage, "render" | "publishing") {
                 for key in r.contributors.keys() {
                     if let Some(identity) = r.identities.get(key) {
                         owners.insert(*key, identity.clone());
@@ -810,7 +840,11 @@ impl Snapshot {
                 s.headroom_micro.unwrap_or(u64::MAX),
             ],
             data: [nodes.0.into(), links.0.into(), jobs.0.into()],
-            idle: s.links.is_empty() && !s.jobs.iter().any(|j| j.stage == "render"),
+            idle: s.links.is_empty()
+                && !s
+                    .jobs
+                    .iter()
+                    .any(|j| matches!(j.stage, "render" | "publishing")),
         }
     }
 }
@@ -853,6 +887,26 @@ mod tests {
         assert_eq!(health("direct", 2000, 2500, true), "stalled");
         assert_eq!(health("direct", 2000, 2500, false), "ok");
     }
+    #[test]
+    fn stale_event_is_structured_and_bounded() {
+        let event = stale_event(
+            "home",
+            "flush_completed_other",
+            [1; 16],
+            &[2; 32],
+            crate::leases::attempt_token([3; 8], 42),
+            7,
+            Some(8),
+        );
+        assert_eq!(event["event"], "stale_lease_rejected");
+        assert_eq!(event["reason"], "stale_lease_rejected");
+        assert_eq!(event["role"], "home");
+        assert_eq!(event["attempt_seq"], 42);
+        assert_eq!(event["ordinal"], 7);
+        assert_eq!(event["frame"], 8);
+        assert!(event.to_string().len() < 512);
+    }
+
     #[test]
     fn labels_are_not_routes_or_secrets() {
         for s in [

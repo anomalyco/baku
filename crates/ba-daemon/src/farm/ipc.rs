@@ -161,6 +161,8 @@ enum Reply {
         done: u32,
     },
     Complete(Option<ba_farm::Device>, Option<serde_json::Value>),
+    /// Every verified frame was delivered; the invocation may publish and then confirm completion.
+    Rendered(Option<ba_farm::Device>, Option<serde_json::Value>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -172,6 +174,13 @@ struct Pixels {
     unit: Unit,
     bytes: u64,
     elapsed_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum ClientMessage {
+    Pixels(Pixels),
+    Published { published: bool },
 }
 
 pub(super) fn read<T: DeserializeOwned>(s: &mut Stream) -> Result<T> {
@@ -374,6 +383,8 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         return write(&mut s, &Reply::Local);
     };
     write(&mut s, &Reply::Upload)?;
+    let total = spec.frames.len() as u32;
+    let publication = spec.recipe.product == Product::Sequence;
     let run = match admission {
         Admission::Cloud(p) => home.start_cloud_stream(spec, generation, p.id(), size, &mut s)?,
         Admission::Lan(id) => home.start_stream(spec, id, size, &mut s)?,
@@ -381,6 +392,9 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     let Some(mut run) = run else {
         return write(&mut s, &Reply::Local);
     };
+    if publication {
+        run.require_publication()?;
+    }
     if let Some(name) = scene_label {
         run.set_scene_label(&name);
     }
@@ -394,17 +408,31 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     // waiting for a remote frame or the local Blender call has not returned.
     let pump = thread::spawn(move || {
         let mut reader = &*reader;
-        while let Ok(Some(p)) = read_frame_with_limit::<_, Pixels>(&mut reader, REQUEST_LIMIT) {
-            let Ok(bytes) = body(&mut reader, p.bytes, MAX_IMAGE) else {
-                break;
-            };
-            if send.try_send((p, bytes)).is_err() {
-                break;
+        let mut acknowledged = false;
+        while let Ok(Some(message)) =
+            read_frame_with_limit::<_, ClientMessage>(&mut reader, REQUEST_LIMIT)
+        {
+            match message {
+                ClientMessage::Pixels(p) => {
+                    let Ok(bytes) = body(&mut reader, p.bytes, MAX_IMAGE) else {
+                        break;
+                    };
+                    if send.try_send((p, bytes)).is_err() {
+                        break;
+                    }
+                }
+                ClientMessage::Published { published } => {
+                    acknowledged = true;
+                    owner.finish_publication(id, published);
+                    break;
+                }
             }
         }
-        owner.cancel(id);
+        if !acknowledged {
+            owner.cancel(id);
+        }
     });
-    let mut result = drive(&mut run, &mut s, &rx, rt);
+    let mut result = drive(&mut run, &mut s, &rx, rt, publication, total);
     if direct && result.is_err() {
         let detail = run
             .refusal()
@@ -429,6 +457,8 @@ fn drive(
     s: &mut Stream,
     rx: &mpsc::Receiver<(Pixels, Vec<u8>)>,
     rt: &Handle,
+    publication: bool,
+    total: u32,
 ) -> Result<()> {
     loop {
         match rt.block_on(run.next())? {
@@ -468,8 +498,20 @@ fn drive(
                     },
                 )?;
                 s.write_all(&png)?;
+                if publication && done == total {
+                    write(s, &Reply::Rendered(run.mixed(), run.home_only()))?;
+                }
             }
-            Event::Complete => return write(s, &Reply::Complete(run.mixed(), run.home_only())),
+            Event::Complete => {
+                // A recovered run may still have lost a lane. Include that
+                // refusal in the receipt without relabelling mixed pixels.
+                let detail = if publication {
+                    run.refusal()
+                } else {
+                    run.home_only()
+                };
+                return write(s, &Reply::Complete(run.mixed(), detail));
+            }
         }
     }
 }
@@ -510,6 +552,26 @@ fn failed(error: impl std::fmt::Display) -> CommandError {
             format!("Render broker lost the run before publication: {error}"),
         )
         .with_hint("Check ba status and retry the render.")
+    }
+}
+
+fn publication_failed(error: impl std::fmt::Display) -> CommandError {
+    if jobs::is_cancelled() {
+        CommandError::new(ErrorCode::JobCancelled, "Render cancelled")
+    } else {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Render output was published but the farm broker did not confirm completion: {error}"),
+        )
+        .with_hint("Check ba status before retrying; the verified files are already published.")
+    }
+}
+
+fn complete_outcome(other: Option<ba_farm::Device>, refusal: Option<serde_json::Value>) -> Outcome {
+    if let Some(detail) = refusal {
+        Outcome::HomeOnly(detail)
+    } else {
+        other.map_or(Outcome::Complete, Outcome::Mixed)
     }
 }
 
@@ -604,6 +666,7 @@ impl FarmClient for Client {
             return Ok(Outcome::Local("broker_offline"));
         };
         let total = spec.frames.len() as i32;
+        let publication = spec.recipe.product == Product::Sequence;
         let open = Open::Start {
             scene_label: lane.scene_label(),
             actor: Some(actor),
@@ -649,6 +712,7 @@ impl FarmClient for Client {
                 }
             }
         });
+        let mut rendered = false;
         let result = (|| {
             broker_wait(|| std::io::copy(&mut &scene[..], &mut socket)).map_err(failed)?;
             let mut delivered = 0;
@@ -689,11 +753,14 @@ impl FarmClient for Client {
                         lane.verified(unit, &png, elapsed_ms)?;
                         delivered = done;
                     }
-                    Reply::Complete(other, refusal) if delivered == total as u32 => {
-                        if let Some(detail) = refusal {
-                            return Ok(Outcome::HomeOnly(detail));
-                        }
-                        return Ok(other.map_or(Outcome::Complete, Outcome::Mixed));
+                    Reply::Rendered(other, refusal) if publication && delivered == total as u32 => {
+                        rendered = true;
+                        return Ok(complete_outcome(other, refusal));
+                    }
+                    Reply::Complete(other, refusal)
+                        if !publication && delivered == total as u32 =>
+                    {
+                        return Ok(complete_outcome(other, refusal));
                     }
                     _ => return Err(failed("invalid local receipt")),
                 }
@@ -701,6 +768,28 @@ impl FarmClient for Client {
         })();
         drop(guard);
         let _ = pump.join();
+        if result.is_ok() && rendered {
+            let callback: ba_commands::render_plan::PublicationCallback = Box::new(move |ok| {
+                let accepted = ok && !jobs::is_cancelled();
+                let sent = write(
+                    &mut socket,
+                    &ClientMessage::Published {
+                        published: accepted,
+                    },
+                );
+                if !accepted {
+                    let _ = sent;
+                    return Err(publication_failed("publication aborted"));
+                }
+                sent.map_err(publication_failed)?;
+                match read::<Reply>(&mut socket).map_err(publication_failed)? {
+                    Reply::Complete(_, refusal) => Ok(refusal),
+                    _ => Err(publication_failed("invalid publication receipt")),
+                }
+            });
+            ba_commands::render_plan::install_publication(callback)
+                .map_err(|error| publication_failed(error.message))?;
+        }
         result
     }
 }
@@ -881,4 +970,30 @@ fn old_or_different_actors_cannot_authorize_an_upload() {
     ] {
         assert!(!compatible(&home, stale, device));
     }
+}
+
+#[test]
+fn publication_control_frame_is_distinct_from_pixels() {
+    let pixels = Pixels {
+        started_us: 1,
+        ended_us: 2,
+        attempt: [3; 16],
+        unit: Unit {
+            ordinal: 0,
+            frame: 1,
+            recipe_index: 0,
+        },
+        bytes: 4,
+        elapsed_ms: 5,
+    };
+    let bytes = serde_json::to_vec(&pixels).unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<ClientMessage>(&bytes).unwrap(),
+        ClientMessage::Pixels(_)
+    ));
+    let bytes = serde_json::to_vec(&ClientMessage::Published { published: true }).unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<ClientMessage>(&bytes).unwrap(),
+        ClientMessage::Published { published: true }
+    ));
 }

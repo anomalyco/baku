@@ -83,7 +83,9 @@ impl Driver {
                 client_nonce: [0; 16],
             }
         };
-        let (_, cloud) = self.home.authenticate(lane.id, message, Vec::new(), false)?;
+        let (_, cloud) = self
+            .home
+            .authenticate(lane.id, message, Vec::new(), false)?;
         self.epoch += 1;
         lane.owner.epoch = self.epoch;
         let accepted = self.home.register(
@@ -138,7 +140,11 @@ impl Driver {
         Ok(matches!(outcome, crate::broker::FlushCommit::Committed(_)))
     }
 
-    pub fn connect_reconnecting(&mut self, lane: &mut Participant, mesh_relay: Option<EndpointId>) -> Result<bool> {
+    pub fn connect_reconnecting(
+        &mut self,
+        lane: &mut Participant,
+        mesh_relay: Option<EndpointId>,
+    ) -> Result<bool> {
         let (_, cloud) = self.home.authenticate(
             lane.id,
             Message::Resume {
@@ -218,7 +224,7 @@ impl Driver {
     }
 
     pub fn yield_to_local(&self, envelope: &Envelope) {
-        self.home.release(&envelope.0, Reason::LocalPriority);
+        self.home.release(&envelope.0, Reason::LocalPriority, None);
     }
 
     /// The transport has delivered a complete, authenticated frame. A bad

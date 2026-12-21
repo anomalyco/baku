@@ -138,26 +138,35 @@ impl Pool {
         self.grants.get(&id)?.peer()
     }
 
-    pub(super) fn active_pods(&self, s: &State, costs: &super::telemetry::Costs) -> u32 {
-        // A stale ledger observation must not resurrect a revoked grant.
-        // Include acknowledged boots and preserve reconnect grace, but a
-        // paired grant with no remaining transport or lease is not a lane.
-        self.grants
-            .iter()
-            .filter(|(id, g)| {
-                costs
-                    .pods
-                    .get(&hex::encode(id))
-                    .is_some_and(|pod| !pod.retiring)
-                    && g.peer().is_none_or(|peer| {
-                        s.peers.get(&peer).is_some_and(|p| {
-                            p.cloud == Some(**id)
-                                && !p.health_status.is_dead()
-                                && (p.conn.open() || p.state == "reconnecting")
-                        })
-                    })
-            })
-            .count() as u32
+    /// The live lane count and its configured hourly ceiling. A stale ledger
+    /// observation must not resurrect a revoked grant, and a lost lane must
+    /// stop contributing to both figures before its liability is settled.
+    /// Accounting and headroom still use the full ledger in Costs.
+    pub(super) fn active_rates(&self, s: &State, costs: &super::telemetry::Costs) -> (u32, u64) {
+        let mut pods = 0u32;
+        let mut hourly = 0u64;
+        for (id, grant) in &self.grants {
+            let Some(pod) = costs.pods.get(&hex::encode(id)) else {
+                continue;
+            };
+            if pod.retiring {
+                continue;
+            }
+            if let Some(peer) = grant.peer() {
+                let Some(p) = s.peers.get(&peer) else {
+                    continue;
+                };
+                if p.cloud != Some(*id)
+                    || p.health_status.is_dead()
+                    || !(p.conn.open() || p.state == "reconnecting")
+                {
+                    continue;
+                }
+            }
+            pods = pods.saturating_add(1);
+            hourly = hourly.saturating_add(pod.hourly);
+        }
+        (pods, hourly)
     }
 }
 

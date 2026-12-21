@@ -931,9 +931,8 @@ async fn regression_6_racing_local_commit_and_grace_flap_ceiling() -> Result<()>
         "flap reconnect without commit MUST NOT extend 60 s grace ceiling"
     );
 
-    // Part B: Home drains until it pulls reassigned u1 locally; WHILE Home is
-    // mid-render on u1, lane_a reconnects and flushes u1 first -> then Home calls
-    // run.rendered() -> MUST deduplicate cleanly with ZERO error & ZERO double delivery!
+    // Part B: A reconnects while Home is rendering the reassigned unit.
+    // The expired attempt cannot win, even with byte-identical pixels.
     let mut verified = BTreeSet::from([u0.ordinal]);
     let mut raced = false;
     loop {
@@ -944,12 +943,14 @@ async fn regression_6_racing_local_commit_and_grace_flap_ceiling() -> Result<()>
                     let committed = driver
                         .flush_reconnected(lane_a, env.run(), lease.attempt, u1, pixels(u1.ordinal))
                         .await?;
-                    assert!(committed, "worker A's racing flush should commit cleanly");
+                    assert!(!committed, "expired attempt stole the replacement lease");
+                    assert_eq!(driver.home.stale_rejections(), 1);
+                    assert_eq!(driver.home.snapshot()["jobs"][0]["stale_rejections"], 1);
                     raced = true;
                 }
                 run.rendered(attempt, unit, pixels(unit.ordinal), 10_000)
                     .await
-                    .context("racing LOCAL commit after late outbox flush must deduplicate cleanly")?;
+                    .context("replacement LOCAL lease must still commit after a stale flush")?;
             }
             Event::Verified { unit, .. } => {
                 ensure!(verified.insert(unit.ordinal), "double verified delivery!");

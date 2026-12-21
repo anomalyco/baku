@@ -720,7 +720,7 @@ impl SequenceFarm {
         frames: &[i32],
         dir: &Path,
         video: Option<&str>,
-    ) -> Result<(), CommandError> {
+    ) -> Result<Option<serde_json::Value>, CommandError> {
         let mut files: Vec<_> = frames
             .iter()
             .map(|&frame| {
@@ -762,7 +762,7 @@ impl SequenceFarm {
                 )
             }
         })?;
-        Ok(())
+        crate::render_plan::published()
     }
 
     pub fn dispatch(

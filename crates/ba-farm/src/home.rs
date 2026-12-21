@@ -161,15 +161,14 @@ impl ProtocolHandler for MeshUpstreamHandler {
             conn.close(1u32.into(), b"busy");
             return Ok(());
         };
-        let Ok(Ok((tx, rx, header))) =
-            timeout(crate::mesh::MESH_HANDSHAKE_TIMEOUT, async {
-                let (tx, mut rx) = conn.accept_bi().await?;
-                let mut raw = [0u8; crate::mesh::MESH_UPSTREAM_LEN];
-                rx.read_exact(&mut raw).await?;
-                let header = crate::mesh::MeshUpstreamHeader::decode(&raw)?;
-                Ok::<_, anyhow::Error>((tx, rx, header))
-            })
-            .await
+        let Ok(Ok((tx, rx, header))) = timeout(crate::mesh::MESH_HANDSHAKE_TIMEOUT, async {
+            let (tx, mut rx) = conn.accept_bi().await?;
+            let mut raw = [0u8; crate::mesh::MESH_UPSTREAM_LEN];
+            rx.read_exact(&mut raw).await?;
+            let header = crate::mesh::MeshUpstreamHeader::decode(&raw)?;
+            Ok::<_, anyhow::Error>((tx, rx, header))
+        })
+        .await
         else {
             drop(hs_permit);
             conn.close(2u32.into(), b"invalid");
@@ -680,7 +679,7 @@ impl Home {
                             if err.is::<crate::transfer::RelayBudget>() {
                                 // Fence the partially consumed credit exchange and
                                 // keep this lane from retrying the same run.
-                                self.release(&offer, Reason::RelayBudget);
+                                self.release(&offer, Reason::RelayBudget, None);
                             }
                             return Err(err);
                         } else {
@@ -965,19 +964,20 @@ impl Home {
                     ) => res?,
                 };
                 let outcome = self
-                    .commit_flush(
-                        f.run,
-                        owner,
-                        f.attempt,
-                        unit,
-                        f.sha256,
-                        image,
-                        f.timing_ms,
-                    )
+                    .commit_flush(f.run, owner, f.attempt, unit, f.sha256, image, f.timing_ms)
                     .await?;
                 let digest = match outcome {
                     crate::broker::FlushCommit::Committed(h)
                     | crate::broker::FlushCommit::Duplicate(h) => h,
+                    crate::broker::FlushCommit::StaleRejected => {
+                        link.send(Message::FlushDiscard {
+                            attempt: f.attempt,
+                            ordinal: f.ordinal,
+                            reason: Reason::StaleLease,
+                        })
+                        .await?;
+                        return Ok(());
+                    }
                 };
                 if let Some(r) = self.lock().runs.get_mut(&f.run) {
                     r.output += traffic.output - before;
@@ -1043,13 +1043,7 @@ impl Home {
         let epoch = u64::from_be_bytes(random()).max(1);
         let owner = Owner::new(*source.as_bytes(), epoch);
         let mut channel = crate::mesh::MeshChannel::accept_home(
-            rx,
-            tx,
-            home_key,
-            header.run,
-            source,
-            relay_peer,
-            epoch,
+            rx, tx, home_key, header.run, source, relay_peer, epoch,
         )
         .await?;
         drop(hs_guard);
@@ -1080,11 +1074,7 @@ impl Home {
             );
             let (cancel, grant_cancel, relay_budget) = {
                 let r = s.runs.get(&header.run).context("mesh run closed")?;
-                (
-                    r.cancel.clone(),
-                    r.swarm.cancel_token(),
-                    r.relay.clone(),
-                )
+                (r.cancel.clone(), r.swarm.cancel_token(), r.relay.clone())
             };
             ensure!(
                 self.register_locked(
@@ -1307,8 +1297,7 @@ impl Home {
                             ch.send_msg(&crate::mesh::MeshMsg::NeedChunks { attempt, ordinal })
                                 .await?;
                             let mut image = Vec::with_capacity(len.min(1 << 20) as usize);
-                            let max_chunks =
-                                len.div_ceil(crate::mesh::MESH_CHUNK_BYTES as u64) + 1;
+                            let max_chunks = len.div_ceil(crate::mesh::MESH_CHUNK_BYTES as u64) + 1;
                             let mut chunks_seen = 0u64;
                             let transfer_deadline =
                                 tokio::time::Instant::now() + Duration::from_secs(600);
@@ -1376,6 +1365,21 @@ impl Home {
                             let digest = match outcome {
                                 crate::broker::FlushCommit::Committed(h)
                                 | crate::broker::FlushCommit::Duplicate(h) => h,
+                                crate::broker::FlushCommit::StaleRejected => {
+                                    active_attempts.remove(&attempt);
+                                    render_deadline = if active_attempts.is_empty() {
+                                        None
+                                    } else {
+                                        Some(tokio::time::Instant::now() + Duration::from_secs(600))
+                                    };
+                                    ch.send_msg(&crate::mesh::MeshMsg::FlushDiscard {
+                                        attempt,
+                                        ordinal,
+                                        reason_code: Reason::StaleLease.code(),
+                                    })
+                                    .await?;
+                                    continue;
+                                }
                             };
                             let still_holding = {
                                 let mut s = self.lock();
@@ -1386,8 +1390,7 @@ impl Home {
                                 } else {
                                     false
                                 };
-                                if let Some(p) =
-                                    s.peers.get_mut(&peer).filter(|p| p.owner == owner)
+                                if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner)
                                 {
                                     p.outbox_frames = clamped_outbox.saturating_sub(1);
                                 }
@@ -1428,8 +1431,7 @@ impl Home {
                                     || r.slices.is_some()
                                     || !r.scheduler.held_by(owner).is_empty()
                                     || !self.allowed(&s, peer, owner, r)
-                            })
-                        {
+                            }) {
                             None
                         } else {
                             let r = &s.runs[&run_id];
@@ -1483,7 +1485,10 @@ impl Home {
                         .peers
                         .get(&peer)
                         .is_some_and(|p| p.owner == owner && p.cohort.profile == profile);
-                    ensure!(valid && active_attempts.contains(&attempt), "unexpected mesh started");
+                    ensure!(
+                        valid && active_attempts.contains(&attempt),
+                        "unexpected mesh started"
+                    );
                 }
                 crate::mesh::MeshMsg::Yield { attempt, .. }
                 | crate::mesh::MeshMsg::Failed { attempt, .. } => {
@@ -1705,10 +1710,20 @@ impl Home {
             match started {
                 Message::Started { attempt, profile }
                     if attempt == lease.attempt && profile == o.profile => {}
-                Message::Yield { attempt, reason } | Message::Failed { attempt, reason }
-                    if attempt == lease.attempt =>
-                {
-                    self.release(o, reason);
+                Message::Yield { attempt, reason } if attempt == lease.attempt => {
+                    self.release(o, reason, None);
+                    return Ok(());
+                }
+                Message::Failed { attempt, reason } if attempt == lease.attempt => {
+                    self.release(o, reason, None);
+                    return Ok(());
+                }
+                Message::FailedDiagnostic {
+                    attempt,
+                    reason,
+                    diagnostic,
+                } if attempt == lease.attempt => {
+                    self.release(o, reason, Some(&diagnostic));
                     return Ok(());
                 }
                 _ => bail!("expected start"),
@@ -1820,7 +1835,12 @@ impl Home {
         Ok(lease)
     }
 
-    fn release(&self, o: &Offer, reason: Reason) {
+    fn release(
+        &self,
+        o: &Offer,
+        reason: Reason,
+        diagnostic: Option<&crate::wire::RenderChildDiagnostic>,
+    ) {
         let mut s = self.lock();
         if s.peers.get(&o.peer).is_none_or(|p| p.owner != o.owner) {
             return;
@@ -1838,9 +1858,10 @@ impl Home {
             Reason::Warming => "warming",
             Reason::AssetOutsideRoot => "asset_outside_root",
             Reason::LocalOnly => "local_only",
+            Reason::StaleLease => "stale_lease_rejected",
             _ => "worker_render_failed",
         };
-        let failure = crate::worker::render_refusal(reason);
+        let failure = crate::worker::render_refusal(reason, diagnostic);
         if let Some(r) = s.runs.get_mut(&o.scope.run) {
             if let Some(mut refusal) = failure.clone() {
                 refusal["worker"] = o.peer.to_string().into();
@@ -1851,7 +1872,15 @@ impl Home {
                 );
             }
             r.release(o.owner);
-            if !matches!(reason, Reason::LocalPriority) {
+            // A single external child kill need not quarantine the broker.
+            // Require normal warmup/admission again; a second crash, a pinned
+            // render or a failed calibration still fails closed.
+            let restart = reason == Reason::RenderCrash
+                && diagnostic.is_some_and(|d| d.signal() == Some(9))
+                && r.direct.is_none()
+                && !r.probing(o.owner)
+                && r.restarted.insert(o.owner.peer);
+            if !restart && !matches!(reason, Reason::LocalPriority) {
                 r.declined.insert(o.owner.peer);
             }
         }
@@ -2061,11 +2090,11 @@ impl Home {
                     if let Some(r) = self.lock().runs.get_mut(&o.scope.run) {
                         r.refusal = Some(refusal);
                     }
-                    self.release(o, Reason::CacheFull);
+                    self.release(o, Reason::CacheFull, None);
                     return Ok(false);
                 }
                 Message::Decline { offer, reason } if offer == o.scope.offer => {
-                    self.release(o, reason);
+                    self.release(o, reason, None);
                     return Ok(false);
                 }
                 _ => bail!("expected preparation"),
@@ -2128,8 +2157,16 @@ impl Home {
                     }
                 }
                 msg=link.recv()=>match msg?.1 {
-                    Message::Yield{attempt:a,reason}|Message::Failed{attempt:a,reason} if a==attempt=>{
-                        self.release(o,reason);
+                    Message::Yield{attempt:a,reason} if a==attempt=>{
+                        self.release(o,reason,None);
+                        return Ok(false);
+                    }
+                    Message::Failed{attempt:a,reason} if a==attempt=>{
+                        self.release(o,reason,None);
+                        return Ok(false);
+                    }
+                    Message::FailedDiagnostic{attempt:a,reason,diagnostic} if a==attempt=>{
+                        self.release(o,reason,Some(&diagnostic));
                         return Ok(false);
                     }
                     Message::Progress{attempt:a,ordinal,..} if a==attempt && ordinal==unit.ordinal=>continue,
@@ -2166,31 +2203,51 @@ impl Home {
                 && warning_codes.is_empty(),
             "invalid frame receipt"
         );
-        let early_ack = {
+        let (early_ack, stale_result) = {
             let s = self.lock();
             self.authorize(&s, o)?;
             let r = &s.runs[&run];
-            let raced_other = !r.probing(o.owner)
+            let raced_other = o.owner.is_home()
+                && !r.probing(o.owner)
                 && r.issued_attempts
                     .get(&(attempt, ordinal))
                     .is_some_and(|&(p, u)| p == o.owner.peer && u == unit)
-                && r.scheduler
-                    .done_by_other(ordinal, o.owner.peer)
-                    .is_some();
+                && r.scheduler.done_by_other(ordinal, o.owner.peer).is_some();
             if raced_other {
-                matches!(
-                    link.conn.alpn(),
-                    crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+                (
+                    matches!(
+                        link.conn.alpn(),
+                        crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+                    ),
+                    false,
                 )
+            } else if r
+                .authority(o.owner)
+                .current(o.owner, attempt, ordinal, self.now())
+            {
+                (false, false)
             } else {
-                ensure!(
-                    r.authority(o.owner)
-                        .current(o.owner, attempt, ordinal, self.now()),
-                    "stale result"
-                );
-                false
+                let genuine = r
+                    .issued_attempts
+                    .get(&(attempt, ordinal))
+                    .is_some_and(|&(p, u)| p == o.owner.peer && u == unit)
+                    && r.scheduler
+                        .stale_upload(o.owner, attempt, ordinal, self.now());
+                ensure!(genuine, "stale result");
+                (false, true)
             }
         };
+        if stale_result {
+            self.note_stale_upload(
+                run,
+                o.owner,
+                attempt,
+                ordinal,
+                Some(unit.frame),
+                "result_precheck",
+            );
+            bail!("stale_lease_rejected");
+        }
         if early_ack {
             link.send(Message::Committed {
                 attempt,
@@ -2233,7 +2290,12 @@ impl Home {
                 let end = (start + out_window).min(manifest.chunks.len());
                 if end - start == 1 {
                     let data = traffic
-                        .receive_result(link, scope, start as u32, Expected::Chunk(manifest.chunks[start]))
+                        .receive_result(
+                            link,
+                            scope,
+                            start as u32,
+                            Expected::Chunk(manifest.chunks[start]),
+                        )
                         .await?;
                     download.advance(data.len() as u64);
                     image.extend_from_slice(&data);
@@ -2353,8 +2415,13 @@ fn native_handshake_never_redeems_an_ephemeral_invite() -> Result<()> {
     let home = Home::new(
         Trust::open(&root.path().join("home"), Role::Home)?,
         root.path().join("jobs"),
-        vec![Cohort { abi: [1; 32], profile: [2; 32], device: crate::Device::Cpu }],
-    )?.with_document_check(|_, _| true);
+        vec![Cohort {
+            abi: [1; 32],
+            profile: [2; 32],
+            device: crate::Device::Cpu,
+        }],
+    )?
+    .with_document_check(|_, _| true);
     let peer = iroh::SecretKey::generate().public();
     let addr = EndpointAddr::new(home.id()).with_ip_addr("127.0.0.1:3750".parse()?);
     let (_, ticket) = home.invite("film", [3; 16], addr, 600)?;

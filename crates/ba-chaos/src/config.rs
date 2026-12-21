@@ -1,0 +1,369 @@
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    Quick,
+    Standard,
+    Nightmare,
+}
+
+impl Profile {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "quick" => Ok(Self::Quick),
+            "standard" => Ok(Self::Standard),
+            "nightmare" => Ok(Self::Nightmare),
+            _ => anyhow::bail!("unknown profile {s:?}; expected quick, standard or nightmare"),
+        }
+    }
+}
+
+impl std::fmt::Display for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Quick => "quick",
+            Self::Standard => "standard",
+            Self::Nightmare => "nightmare",
+        })
+    }
+}
+
+impl std::str::FromStr for Profile {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub run: Run,
+    pub home: Home,
+    pub workers: Vec<Worker>,
+    pub watchers: Vec<Watcher>,
+    #[serde(default)]
+    pub providers: Vec<Provider>,
+    pub workloads: Vec<Workload>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Run {
+    #[serde(default)]
+    pub scenarios: Vec<String>,
+    pub profile: Profile,
+    pub output_dir: PathBuf,
+    pub timeout_s: u64,
+    pub max_usd: f64,
+    pub strict_parity_db: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Home {
+    pub host: String,
+    pub ba_bin: String,
+    pub device: String,
+    pub workdir: PathBuf,
+    #[serde(default)]
+    pub extra_env: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Worker {
+    pub name: String,
+    pub transport: String,
+    pub host: String,
+    pub ba_bin: String,
+    pub device: String,
+    #[serde(default)]
+    pub faults: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provider {
+    pub name: String,
+    pub builtin: String,
+    pub api_key_env: String,
+    pub image: String,
+    pub preset: String,
+    pub count: u32,
+    pub max_usd: f64,
+    pub max_usd_per_hour: f64,
+    pub delete_hook: Option<String>,
+    pub list_cmd: Option<String>,
+    pub delete_cmd: Option<String>,
+    pub funding_project: String,
+    /// Custom adapter descriptor accepted by `ba farm provider add --file`.
+    pub provider_file: Option<String>,
+    pub origin: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Watcher {
+    pub name: String,
+    pub kind: String,
+    pub host: String,
+    pub binary: String,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workload {
+    pub name: String,
+    pub scene: String,
+    pub width: u32,
+    pub height: u32,
+    pub samples: u32,
+    pub frames: u32,
+    pub chunk_size: u32,
+    pub calibration: String,
+}
+
+impl Config {
+    pub fn local_only() -> Self {
+        Self::parse(include_str!("../examples/local-only.toml")).expect("checked local profile")
+    }
+    pub fn parse(text: &str) -> Result<Self> {
+        let cfg: Self = if text.trim_start().starts_with('{') {
+            serde_json::from_str(text).context("invalid JSON configuration")?
+        } else {
+            toml::from_str(text).map_err(|e| anyhow::anyhow!("invalid TOML: {}", e.message()))?
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+    pub fn validate(&self) -> Result<()> {
+        let run = &self.run;
+        for scenario in &run.scenarios {
+            let eligible = match scenario.as_str() {
+                "F1" | "F2" | "F3" => self
+                    .workers
+                    .iter()
+                    .any(|l| l.faults.iter().any(|f| fault_id(f) == scenario)),
+                "F4" => self.providers.iter().any(|p| p.count >= 3),
+                "F6" => !self.providers.is_empty(),
+                "F5" | "F7" | "F8" | "F9" | "F10" | "F11" => true,
+                _ => false,
+            };
+            ensure!(eligible, "unknown or inapplicable scenario {scenario}");
+        }
+        ensure!(
+            (1..=604800).contains(&run.timeout_s)
+                && (0.0..=1_000_000.0).contains(&run.max_usd)
+                && (0.0..=200.0).contains(&run.strict_parity_db),
+            "invalid timeout, budget or parity threshold"
+        );
+        ensure!(
+            !run.output_dir.as_os_str().is_empty() && !self.home.workdir.as_os_str().is_empty(),
+            "missing work or output directory"
+        );
+        ensure!(
+            host(&self.home.host) && bin(&self.home.ba_bin) && device(&self.home.device),
+            "invalid Home host, binary or device"
+        );
+        for (key, value) in &self.home.extra_env {
+            ensure!(
+                env_key(key)
+                    && !value.contains('\0')
+                    && !matches!(
+                        key.as_str(),
+                        "PATH"
+                            | "HOME"
+                            | "BAKU_CONFIG"
+                            | "BAKU_RUNTIME_DIR"
+                            | "BAKU_STATE_DIR"
+                            | "BAKU_FRAME_STORE"
+                    ),
+                "invalid or reserved environment name"
+            );
+        }
+        ensure!(
+            !self.workers.is_empty(),
+            "a paired worker is required; use a local CPU worker for loopback"
+        );
+        ensure!(!self.workloads.is_empty(), "missing workload");
+        let mut names = HashSet::new();
+        for name in self
+            .workers
+            .iter()
+            .map(|l| &l.name)
+            .chain(self.providers.iter().map(|p| &p.name))
+            .chain(self.watchers.iter().map(|w| &w.name))
+            .chain(self.workloads.iter().map(|w| &w.name))
+        {
+            ensure!(
+                safe(name) && name.len() <= 64 && names.insert(name),
+                "unsafe or duplicate topology name"
+            );
+        }
+        for l in &self.workers {
+            ensure!(
+                matches!((l.transport.as_str(), l.host.as_str()), ("local", "local"))
+                    || (l.transport == "ssh" && l.host != "local" && host(&l.host)),
+                "invalid transport for {}",
+                l.name
+            );
+            ensure!(
+                device(&l.device) && bin(&l.ba_bin),
+                "invalid device or binary for {}",
+                l.name
+            );
+            let mut faults = HashSet::new();
+            for f in &l.faults {
+                ensure!(
+                    matches!(
+                        f.as_str(),
+                        "flap" | "stale_freeze" | "sigkill" | "child_kill"
+                    ) && faults.insert(f),
+                    "invalid or repeated fault for {}",
+                    l.name
+                );
+            }
+        }
+        let mut count = 0;
+        for w in &self.watchers {
+            ensure!(
+                bin(&w.binary) && (1..=64).contains(&w.count),
+                "invalid watcher {}",
+                w.name
+            );
+            match w.kind.as_str() {
+                "unix" => ensure!(w.host == "local", "unix watcher must run on Home"),
+                "iroh" | "baku_ui" => ensure!(
+                    self.workers.iter().any(|l| l.host == w.host),
+                    "watcher needs a paired worker"
+                ),
+                _ => anyhow::bail!("unknown watcher type"),
+            }
+            if w.kind != "baku_ui" {
+                count += w.count;
+            }
+        }
+        ensure!((30..=64).contains(&count), "configure 30–64 watch streams");
+        let mut budget = 0.0;
+        for p in &self.providers {
+            ensure!(
+                p.max_usd_per_hour.is_finite()
+                    && p.max_usd_per_hour > 0.0
+                    && p.max_usd > 0.0
+                    && (1..=32).contains(&p.count),
+                "invalid provider limits"
+            );
+            budget += p.max_usd;
+            ensure!(
+                p.api_key_env.starts_with("BAKU_")
+                    && p.api_key_env.ends_with("_API_KEY")
+                    && env_key(&p.api_key_env)
+                    && safe(&p.preset)
+                    && safe(&p.funding_project),
+                "invalid provider or funding project"
+            );
+            match p.builtin.as_str() {
+                "runpod" => ensure!(
+                    p.image
+                        .split_once("@sha256:")
+                        .is_some_and(|(name, d)| !name.is_empty()
+                            && d.len() == 64
+                            && d.bytes().all(|b| b.is_ascii_hexdigit())),
+                    "pin the worker image by digest"
+                ),
+                "custom" => ensure!(
+                    p.provider_file.as_deref().is_some_and(|s| !s.is_empty())
+                        && p.origin
+                            .as_deref()
+                            .is_some_and(|s| s.starts_with("https://"))
+                        && p.list_cmd.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        && p.delete_cmd
+                            .as_ref()
+                            .or(p.delete_hook.as_ref())
+                            .is_some_and(|s| !s.trim().is_empty()),
+                    "custom provider needs provider_file, HTTPS origin, list_cmd and delete_cmd or delete_hook"
+                ),
+                _ => anyhow::bail!("unknown provider"),
+            }
+        }
+        ensure!(
+            budget <= run.max_usd,
+            "combined provider caps exceed run budget"
+        );
+        for w in &self.workloads {
+            ensure!(
+                w.scene == "synthetic" || w.scene.ends_with(".blend"),
+                "invalid scene"
+            );
+            ensure!(
+                (4..=65536).contains(&w.width)
+                    && (4..=65536).contains(&w.height)
+                    && (16384..=64000000).contains(&(u64::from(w.width) * u64::from(w.height))),
+                "scene dimensions outside distributed-render limits"
+            );
+            ensure!(
+                (1..=16777216).contains(&w.samples)
+                    && (2..=100000).contains(&w.frames)
+                    && (1..=10000).contains(&w.chunk_size)
+                    && matches!(w.calibration.as_str(), "default" | "strict" | "off"),
+                "invalid render settings"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn safe(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+fn host(s: &str) -> bool {
+    s.split_once('@')
+        .map_or_else(|| safe(s), |(user, machine)| safe(user) && safe(machine))
+}
+fn bin(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./+".contains(&b))
+}
+fn env_key(s: &str) -> bool {
+    !s.is_empty()
+        && !s.as_bytes()[0].is_ascii_digit()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+fn device(s: &str) -> bool {
+    matches!(s, "CPU" | "CUDA" | "METAL" | "OPTIX")
+}
+
+pub(crate) fn fault_id(fault: &str) -> &'static str {
+    match fault {
+        "flap" => "F1",
+        "stale_freeze" => "F2",
+        _ => "F3",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn examples_and_budget_boundaries() {
+        let cfg = Config::local_only();
+        assert!(cfg.providers.is_empty());
+        Config::parse(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        let mut hybrid = Config::parse(include_str!("../examples/hybrid-lan-cloud.toml")).unwrap();
+        hybrid.run.max_usd = 0.0;
+        assert!(hybrid.validate().is_err());
+        hybrid.providers.clear();
+        hybrid.workers[0].host = "-V".into();
+        assert!(hybrid.validate().is_err());
+    }
+}

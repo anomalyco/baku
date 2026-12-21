@@ -418,8 +418,14 @@ pub(super) fn control(g: &Globals, name: &str, verb: &str) -> Result<Value> {
             watcher?;
         }
     }
+    // The ledger is a provider-specific liability, not a live roster.
+    // Report the broker-wide live total from the same sample as the UI.
+    // Status stays read-only and never needs provider credentials or traffic.
+    let live = ba_supervisor::farm::snapshot(&crate::session::runtime_root(g), true)
+        .filter(|s| s["role"] == "home" && s["stale"] == false)
+        .and_then(|mut s| s.get_mut("cloud_summary").map(Value::take));
     Ok(
-        json!({"provider":name,"instances":store.ledger.instances,"spent_micro":store.ledger.spent_micro,
+        json!({"provider":name,"cloud_summary":live,"instances":store.ledger.instances,"spent_micro":store.ledger.spent_micro,
         "limits":c.limits}),
     )
 }

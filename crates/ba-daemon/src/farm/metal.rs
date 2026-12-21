@@ -49,6 +49,7 @@ pub(super) struct Pool {
 
 struct Lane {
     child: Child,
+    stderr: Option<super::child::StderrCapture>,
     // A cancelled exchange still owns the child until retire() reaps it.
     admission: Option<gpu_slot::FarmSlot>,
     cache_key: Option<ba_farm::Hash>,
@@ -93,32 +94,41 @@ impl Lane {
             Device::Metal,
             budget > 0,
         )?;
-        let cache_key = (budget > 0)
-            .then(super::launcher::metal_cache_key)
-            .transpose()?
-            .filter(|key| {
-                !super::shader::restore(
-                    &launcher.state,
-                    &dir.path().join("out/cache/cycles"),
-                    super::shader::METAL,
-                    budget,
-                    key,
-                )
-            });
+        let cache_key = if budget > 0 {
+            let key = super::launcher::metal_cache_key()?;
+            // A restored snapshot still gets refreshed after the trusted
+            // probe: background specialization may have completed expensive
+            // pipelines that an older persisted generation did not contain.
+            super::shader::restore(
+                &launcher.state,
+                &dir.path().join("out/cache/cycles"),
+                super::shader::METAL,
+                budget,
+                &key,
+            );
+            let cache =
+                ba_supervisor::ShaderCache::resolve(cfg, &ba_protocol::platform::runtime_dir());
+            let _ = super::shader::repair_metal(
+                &dir.path().join("out/cache/cycles"),
+                &cache.root,
+                budget,
+            );
+            Some(key)
+        } else {
+            None
+        };
         let mut child = Command::from(command)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if cfg!(test) {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            })
+            .stderr(Stdio::piped())
             .spawn()?;
+        let stderr = child.stderr.take().map(super::child::StderrCapture::spawn);
         let input = child.stdin.take().context("input pipe")?;
         let output = child.stdout.take().context("reply pipe")?;
         Ok(Some(Self {
             child,
+            stderr,
             admission: None,
             cache_key,
             input,
@@ -229,17 +239,14 @@ impl Lane {
                         )
                     }) =>
                 {
-                    use std::os::unix::process::ExitStatusExt;
                     let status = self.child.wait().await?;
-                    let code = status.code();
-                    eprintln!(
-                        "ba-daemon: {}",
-                        super::child::exit_diagnostic(code, status.signal(), task.probe)
-                    );
-                    if !task.probe && code == Some(super::child::METAL_WATCHDOG) {
+                    if !task.probe && status.code() == Some(super::child::METAL_WATCHDOG) {
                         return Err(anyhow::anyhow!(super::child::MetalWatchdog));
                     }
-                    return Err(super::child::exit_error(code, task.probe));
+                    return Err(launcher
+                        .diagnostic
+                        .exited(status, self.stderr.take(), false, task.probe)
+                        .await);
                 }
                 Err(error) => return Err(error),
             };
@@ -265,17 +272,22 @@ impl Lane {
         let Some(done) = result? else { return Ok(None) };
         let out = work.join("out");
         let png = sandbox::read_output(&out)?;
-        if task.probe
-            && let Some(key) = self.cache_key.take()
-            && ba_farm::png::validate(&png, [64, 64]).is_ok()
-        {
-            super::shader::save_probe(
-                &launcher.state,
-                &out.join("cache/cycles"),
-                super::shader::METAL,
-                launcher.config.shader_cache_size,
-                &key,
-            );
+        if task.probe {
+            if ba_farm::png::validate(&png, [64, 64]).is_ok() {
+                if let Some(key) = self.cache_key
+                    && super::shader::try_save_probe(
+                        &launcher.state,
+                        &out.join("cache/cycles"),
+                        super::shader::METAL,
+                        launcher.config.shader_cache_size,
+                        &key,
+                    )
+                {
+                    self.cache_key = None;
+                }
+            } else {
+                self.cache_key = None;
+            }
         }
         fs::remove_file(out.join(sandbox::FRAME_FILE))?;
         Ok(Some((png, done)))
@@ -355,6 +367,19 @@ impl Pool {
                 launcher.ready.store(false, Ordering::Release);
                 return Err(Reason::Warming);
             };
+            if !task.probe
+                && lane.scene.is_none()
+                && let Some(key) = lane.cache_key
+                && super::shader::try_save_probe(
+                    &launcher.state,
+                    &lane.dir.path().join("out/cache/cycles"),
+                    super::shader::METAL,
+                    launcher.config.shader_cache_size,
+                    &key,
+                )
+            {
+                lane.cache_key = None;
+            }
             if let Some(current_scene) = &scene {
                 if !lane
                     .scene
@@ -475,9 +500,23 @@ async fn metal_probe_survives_sigkill() -> Result<()> {
     use ba_farm::worker::Renderer;
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;
+    if let Some(seed) = std::env::var_os("BA_METAL_PROBE_SEED") {
+        let key = super::launcher::metal_cache_key()?;
+        super::shader::save_probe(
+            &root,
+            std::path::Path::new(&seed),
+            super::shader::METAL,
+            512 << 20,
+            &key,
+        );
+    }
     let mut previous = None;
     for round in 0..2 {
-        let mut launcher = super::worker_launcher(&root, &root, Default::default(), Device::Metal)?;
+        let mut config = ba_protocol::BaConfig::default();
+        if round == 0 {
+            config.cache_dir = std::env::var_os("BAKU_CACHE_DIR").map(Into::into);
+        }
+        let mut launcher = super::worker_launcher(&root, &root, config, Device::Metal)?;
         launcher.exe = std::path::PathBuf::from(
             std::env::var_os("BA_METAL_DAEMON").context("BA_METAL_DAEMON")?,
         )
@@ -500,8 +539,32 @@ async fn metal_probe_survives_sigkill() -> Result<()> {
         // The marker can only be published with non-empty generic binaries.
         assert!(root.join("cycles-metal-cache/data/kernels").is_dir());
         assert!(root.join("cycles-metal-cache/version").is_file());
+        let mut stack = vec![root.join("cycles-metal-cache/data/kernels")];
+        let mut bins = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "bin") {
+                    bins.push(path);
+                }
+            }
+        }
+        let generic = bins
+            .iter()
+            .filter(|p| p.parent().is_some_and(|p| p.ends_with("PSO_GENERIC")))
+            .count();
+        eprintln!("archive: {} binaries ({generic} generic)", bins.len());
+        for shader in ["integrator_shade_shadow", "integrator_shade_surface"] {
+            ensure!(
+                bins.iter()
+                    .any(|p| p.components().any(|v| v.as_os_str() == shader)),
+                "missing {shader}"
+            );
+        }
         if round == 1 {
-            ensure!(elapsed < Duration::from_secs(30), "cold restart");
+            ensure!(elapsed < Duration::from_secs(25), "cold restart");
         }
     }
     Ok(())

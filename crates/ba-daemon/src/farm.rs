@@ -524,6 +524,7 @@ fn worker_launcher(
         pool: Default::default(),
         exe: std::env::current_exe()?.canonicalize()?,
         ready: Default::default(),
+        diagnostic: Default::default(),
         reaping: Default::default(),
         demand: farm::demand_file(root)?,
         config,

@@ -20,12 +20,17 @@
 //! * slice size follows a per-lane EWMA of steady frame time, targeting about
 //!   20 s of work per lease.
 
-use crate::leases::{LEASE_TTL, Lease, Owner};
+use crate::leases::{
+    ATTEMPT_PREFIX_BYTES, LEASE_TTL, Lease, Owner, attempt_prefix, attempt_sequence, attempt_token,
+};
 use crate::{Hash, Id, Unit};
 use anyhow::{Result, bail};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+static NEXT_ATTEMPT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// A unit is handed out at most this many times, home fallback included.
 pub const MAX_ATTEMPTS: u8 = 3;
@@ -73,8 +78,16 @@ impl std::error::Error for Reject {}
 #[derive(Clone, Copy, Debug)]
 enum State {
     Pending,
-    Leased { owner: Owner, attempt: Id },
-    Done { sha256: Hash, peer: Hash, ms: u32 },
+    Leased {
+        owner: Owner,
+        attempt: Id,
+    },
+    Done {
+        sha256: Hash,
+        peer: Hash,
+        ms: u32,
+        attempt: Id,
+    },
     Dropped,
 }
 
@@ -142,9 +155,12 @@ pub struct Scheduler {
     // polling progress must not rescan a hundred thousand slots.
     verified: usize,
     retries: usize,
-    /// Ordinals with `State::Pending`, in issue order. A retry re-enters at the
-    /// back so the head of the run keeps moving.
+    /// Fresh ordinals with `State::Pending`, in issue order.
     queue: VecDeque<u32>,
+    /// Retried ordinals, ahead of all fresh work. Keeping retries in their own
+    /// ordered set preserves contiguous slices without letting fresh frames
+    /// postpone an expired lease.
+    retry: BTreeSet<u32>,
     /// Live leases by attempt token.
     live: BTreeMap<Id, Live>,
     /// Per-peer steady estimates.
@@ -155,6 +171,9 @@ pub struct Scheduler {
     cancelled: bool,
     /// Owners whose lease ran out since the last `expire`; reported once.
     losses: Vec<Owner>,
+    attempt_prefix: [u8; ATTEMPT_PREFIX_BYTES],
+    last_attempt_sequence: u64,
+    stale_rejections: u64,
 }
 
 impl Scheduler {
@@ -210,12 +229,16 @@ impl Scheduler {
             retries: 0,
             slots,
             queue,
+            retry: BTreeSet::new(),
             live: BTreeMap::new(),
             lanes: BTreeMap::new(),
             global: LaneStats::default(),
             chunk_size,
             cancelled: false,
             losses: Vec::new(),
+            attempt_prefix: crate::random(),
+            last_attempt_sequence: 0,
+            stale_rejections: 0,
         })
     }
 
@@ -239,7 +262,10 @@ impl Scheduler {
     }
 
     pub(crate) fn can_delegate(&self) -> bool {
-        self.queue.front().is_some_and(|&n| self.delegable(n))
+        self.retry
+            .first()
+            .or_else(|| self.queue.front())
+            .is_some_and(|&n| self.delegable(n))
     }
 
     pub(crate) fn pull_remote(
@@ -262,18 +288,28 @@ impl Scheduler {
         if self.cancelled {
             return None;
         }
-        let remaining = self.queue.len();
+        let remaining = self.pending();
         if remaining == 0 {
             return None;
         }
-        let head = *self.queue.front()?;
+        let from_retry = !self.retry.is_empty();
+        let head = if from_retry {
+            *self.retry.first()?
+        } else {
+            *self.queue.front()?
+        };
         let limit = self.slice(owner, remaining, ready_lanes.max(1));
         let mut wanted = 0;
         while wanted < limit {
             let Some(next) = head.checked_add(wanted) else {
                 break;
             };
-            if self.queue.get(wanted as usize) != Some(&next) || (remote && !self.delegable(next)) {
+            let present = if from_retry {
+                self.retry.contains(&next)
+            } else {
+                self.queue.get(wanted as usize) == Some(&next)
+            };
+            if !present || (remote && !self.delegable(next)) {
                 break;
             }
             wanted += 1;
@@ -286,8 +322,16 @@ impl Scheduler {
         let mut units = Vec::with_capacity(wanted as usize);
         let mut ordinals = Vec::with_capacity(wanted as usize);
         for _ in 0..wanted {
-            let Some(ordinal) = self.queue.pop_front() else {
-                break;
+            let ordinal = if from_retry {
+                let Some(ordinal) = self.retry.pop_first() else {
+                    break;
+                };
+                ordinal
+            } else {
+                let Some(ordinal) = self.queue.pop_front() else {
+                    break;
+                };
+                ordinal
             };
             let Some(slot) = self.slots.get_mut(ordinal as usize) else {
                 continue;
@@ -335,6 +379,86 @@ impl Scheduler {
         live.owner == owner && live.deadline > now && live.units.binary_search(&ordinal).is_ok()
     }
 
+    /// True when `attempt` was issued by this scheduler and is now stale for
+    /// `owner`/`ordinal` at `now`. Forged or never-issued tokens are not stale
+    /// uploads and do not inflate the metric.
+    pub fn stale_upload(&self, owner: Owner, attempt: Id, ordinal: u32, now: Instant) -> bool {
+        if self.cancelled || !self.issued_attempt(attempt) {
+            return false;
+        }
+        let Ok(index) = usize::try_from(ordinal) else {
+            return false;
+        };
+        let Some(slot) = self.slots.get(index) else {
+            return false;
+        };
+        match slot.state {
+            State::Done {
+                attempt: winner, ..
+            } => winner != attempt,
+            State::Leased {
+                owner: held,
+                attempt: held_attempt,
+            } => {
+                if held != owner || held_attempt != attempt {
+                    return true;
+                }
+                self.live.get(&attempt).is_none_or(|live| {
+                    live.owner != owner
+                        || live.deadline <= now
+                        || live.progress_deadline <= now
+                        || live.units.binary_search(&ordinal).is_err()
+                })
+            }
+            State::Pending | State::Dropped => true,
+        }
+    }
+
+    /// Random prefix shared by every attempt token of this scheduler.
+    pub fn attempt_prefix(&self) -> [u8; ATTEMPT_PREFIX_BYTES] {
+        self.attempt_prefix
+    }
+
+    /// Highest monotonic attempt sequence issued by this scheduler.
+    pub fn last_attempt_sequence(&self) -> u64 {
+        self.last_attempt_sequence
+    }
+
+    /// Exact count of rejected genuine stale attempts in this scheduler.
+    pub fn stale_rejections(&self) -> u64 {
+        self.stale_rejections
+    }
+
+    /// Winning attempt of an already-verified ordinal.
+    pub fn done_attempt(&self, ordinal: u32) -> Option<Id> {
+        let index = usize::try_from(ordinal).ok()?;
+        match self.slots.get(index)?.state {
+            State::Done { attempt, .. } => Some(attempt),
+            _ => None,
+        }
+    }
+
+    /// True when an ordinal exhausted its retry budget.
+    pub fn dropped(&self, ordinal: u32) -> bool {
+        usize::try_from(ordinal)
+            .ok()
+            .and_then(|index| self.slots.get(index))
+            .is_some_and(|slot| matches!(slot.state, State::Dropped))
+    }
+
+    fn issued_attempt(&self, attempt: Id) -> bool {
+        let sequence = attempt_sequence(attempt);
+        attempt_prefix(attempt) == self.attempt_prefix
+            && sequence >= 1
+            && sequence <= self.last_attempt_sequence
+    }
+
+    fn note_stale(&mut self, owner: Owner, attempt: Id, ordinal: u32, now: Instant) {
+        if self.stale_upload(owner, attempt, ordinal, now) {
+            self.stale_rejections = self.stale_rejections.saturating_add(1);
+        }
+    }
+
     /// Extend a live lease to 15 s from `now`.
     ///
     /// A lease that already ran out is not renewed: its units may have been
@@ -378,35 +502,47 @@ impl Scheduler {
         let Some(slot) = self.slots.get(index) else {
             return Err(Reject::Stale.into());
         };
-        match slot.state {
+        let (state, attempts) = (slot.state, slot.attempts);
+        match state {
             State::Done {
-                sha256: accepted, ..
+                sha256: accepted,
+                attempt: winner,
+                ..
             } => {
-                return if accepted == sha256 {
-                    Ok(false)
-                } else {
-                    Err(Reject::Conflict.into())
-                };
+                if accepted != sha256 {
+                    return Err(Reject::Conflict.into());
+                }
+                if winner == attempt {
+                    return Ok(false);
+                }
+                self.note_stale(owner, attempt, ordinal, now);
+                return Err(Reject::Stale.into());
             }
             State::Leased {
                 owner: held,
                 attempt: held_attempt,
             } => {
                 if held != owner || held_attempt != attempt {
+                    self.note_stale(owner, attempt, ordinal, now);
                     return Err(Reject::Stale.into());
                 }
             }
-            State::Pending | State::Dropped => return Err(Reject::Stale.into()),
+            State::Pending | State::Dropped => {
+                self.note_stale(owner, attempt, ordinal, now);
+                return Err(Reject::Stale.into());
+            }
         }
-        let first_attempt = slot.attempts == 1;
+        let first_attempt = attempts == 1;
         let Some((held_by, deadline)) = self
             .live
             .get(&attempt)
             .map(|live| (live.owner, live.deadline))
         else {
+            self.note_stale(owner, attempt, ordinal, now);
             return Err(Reject::Stale.into());
         };
         if held_by != owner || deadline <= now {
+            self.note_stale(owner, attempt, ordinal, now);
             if deadline <= now {
                 self.expire_inner(now);
             }
@@ -418,6 +554,7 @@ impl Scheduler {
                 sha256,
                 peer: owner.peer,
                 ms: elapsed_ms.min(u32::MAX as u64) as u32,
+                attempt,
             };
         }
         let empty = if let Some(live) = self.live.get_mut(&attempt) {
@@ -509,7 +646,7 @@ impl Scheduler {
 
     /// Units that are unclaimed right now.
     pub fn pending(&self) -> usize {
-        self.queue.len()
+        self.queue.len().saturating_add(self.retry.len())
     }
 
     /// Units with an accepted result.
@@ -553,7 +690,7 @@ impl Scheduler {
             && self.can_delegate()
             && self.active_attempts(owner) < 2
             && self.is_warm(owner)
-            && self.queue.len() > other_idle_lanes
+            && self.pending() > other_idle_lanes
     }
 
     /// Project the live attempts directly. Release, completion, expiry and
@@ -631,8 +768,8 @@ impl Scheduler {
         let mut effective: Option<Instant> = None;
         for live in self.live.values_mut() {
             if live.owner == owner && !live.units.is_empty() {
-                let ceiling = (*live.grace_ceiling.get_or_insert(grace_deadline))
-                    .min(live.progress_deadline);
+                let ceiling =
+                    (*live.grace_ceiling.get_or_insert(grace_deadline)).min(live.progress_deadline);
                 if ceiling <= now {
                     continue;
                 }
@@ -650,12 +787,7 @@ impl Scheduler {
     /// Rebind live leases of `old` to the same authenticated peer's fresh
     /// connection epoch `new`. Preserves remaining grace deadline (never
     /// shrinking it below `now + LEASE_TTL` during multi-frame outbox flushes).
-    pub fn rebind_owner(
-        &mut self,
-        old: Owner,
-        new: Owner,
-        now: Instant,
-    ) -> Vec<(Id, Vec<u32>)> {
+    pub fn rebind_owner(&mut self, old: Owner, new: Owner, now: Instant) -> Vec<(Id, Vec<u32>)> {
         debug_assert_eq!(old.peer, new.peer);
         if self.cancelled || old.peer != new.peer {
             return Vec::new();
@@ -669,7 +801,10 @@ impl Scheduler {
             {
                 live.owner = new;
                 live.suspended = false;
-                live.deadline = live.deadline.max(now + LEASE_TTL).min(live.progress_deadline);
+                live.deadline = live
+                    .deadline
+                    .max(now + LEASE_TTL)
+                    .min(live.progress_deadline);
                 for &ordinal in &live.units {
                     if let Some(slot) = self.slots.get_mut(ordinal as usize) {
                         slot.state = State::Leased {
@@ -692,7 +827,10 @@ impl Scheduler {
         let mut renewed = Vec::new();
         for (&attempt, live) in &mut self.live {
             if live.owner == owner && live.deadline > now && live.progress_deadline > now {
-                live.deadline = live.deadline.max(now + LEASE_TTL).min(live.progress_deadline);
+                live.deadline = live
+                    .deadline
+                    .max(now + LEASE_TTL)
+                    .min(live.progress_deadline);
                 renewed.push(attempt);
             }
         }
@@ -702,12 +840,15 @@ impl Scheduler {
     /// Idempotent commit for a verified frame flushed after a worker reconnects
     /// (directly, via relay, or via 1-hop mesh).
     ///
-    /// * Already verified (even by another lane after grace expiry): returns
-    ///   `Ok(false)` cleanly without error so the worker can drop its outbox
-    ///   entry idempotently.
-    /// * Still leased to `(owner, attempt)`: commits normally (`Ok(true)`).
-    /// * Requeued to `Pending` or re-leased to another lane (not yet done):
-    ///   commits immediately (`Ok(true)`) so zero GPU compute is wasted.
+    /// * Already verified by this same attempt: returns `Ok(false)` cleanly
+    ///   without error so a lost ACK can drop its outbox entry idempotently.
+    /// * Already verified by a different attempt: rejects the real stale
+    ///   upload with `Reject::Stale` even when the pixels match.
+    /// * Still leased to `(owner, attempt)` inside its live deadline (including
+    ///   a valid within-grace epoch rebinding): commits normally (`Ok(true)`).
+    /// * Requeued to `Pending`, re-leased to another lane, expired, dropped or
+    ///   otherwise superseded: rejects with `Reject::Stale`, never accepting a
+    ///   stale upload even when its pixels match an eventual replacement.
     pub fn commit_reconnected(
         &mut self,
         owner: Owner,
@@ -726,38 +867,53 @@ impl Scheduler {
         let Some(slot) = self.slots.get(index) else {
             return Err(Reject::Stale.into());
         };
-        match slot.state {
-            State::Done { .. } => return Ok(false),
-            State::Leased {
-                attempt: held_attempt,
-                ..
+        let (state, attempts) = (slot.state, slot.attempts);
+        match state {
+            State::Done {
+                attempt: winner, ..
             } => {
-                let empty = if let Some(live) = self.live.get_mut(&held_attempt) {
+                if winner == attempt {
+                    return Ok(false);
+                }
+                self.note_stale(owner, attempt, ordinal, now);
+                return Err(Reject::Stale.into());
+            }
+            State::Leased {
+                owner: held_owner,
+                attempt: held_attempt,
+            } if held_owner == owner && held_attempt == attempt => {
+                let valid = self.live.get(&attempt).is_some_and(|live| {
+                    live.owner == owner
+                        && live.deadline > now
+                        && live.progress_deadline > now
+                        && live.units.binary_search(&ordinal).is_ok()
+                });
+                if !valid {
+                    self.note_stale(owner, attempt, ordinal, now);
+                    return Err(Reject::Stale.into());
+                }
+                if let Some(live) = self.live.get_mut(&attempt) {
                     live.units.retain(|&u| u != ordinal);
-                    if held_attempt == attempt {
-                        // A verified commit resets the grace ceiling and progress deadline.
-                        live.grace_ceiling = None;
-                        live.progress_deadline = now + MAX_PROGRESS_TTL;
+                    // A verified commit resets the grace ceiling and progress deadline.
+                    live.grace_ceiling = None;
+                    live.progress_deadline = now + MAX_PROGRESS_TTL;
+                    if live.units.is_empty() {
+                        self.live.remove(&attempt);
                     }
-                    live.units.is_empty()
-                } else {
-                    false
-                };
-                if empty {
-                    self.live.remove(&held_attempt);
                 }
             }
-            State::Pending => {
-                self.queue.retain(|&u| u != ordinal);
+            State::Leased { .. } | State::Pending | State::Dropped => {
+                self.note_stale(owner, attempt, ordinal, now);
+                return Err(Reject::Stale.into());
             }
-            State::Dropped => return Err(Reject::Stale.into()),
         }
-        let first_attempt = self.slots[index].attempts <= 1;
+        let first_attempt = attempts <= 1;
         self.verified += 1;
         self.slots[index].state = State::Done {
             sha256,
             peer: owner.peer,
             ms: elapsed_ms.min(u32::MAX as u64) as u32,
+            attempt,
         };
         if first_attempt {
             self.observe(owner, elapsed_ms);
@@ -855,7 +1011,7 @@ impl Scheduler {
             State::Pending
         };
         if matches!(slot.state, State::Pending) {
-            self.queue.push_back(ordinal);
+            self.retry.insert(ordinal);
         }
     }
 
@@ -884,13 +1040,12 @@ impl Scheduler {
         (ideal as u32).clamp(1, cap)
     }
 
-    fn fresh_attempt(&self) -> Id {
-        loop {
-            let attempt: Id = crate::random();
-            if !self.live.contains_key(&attempt) {
-                return attempt;
-            }
-        }
+    fn fresh_attempt(&mut self) -> Id {
+        let sequence = NEXT_ATTEMPT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        self.last_attempt_sequence = sequence;
+        let attempt = attempt_token(self.attempt_prefix, sequence);
+        debug_assert!(!self.live.contains_key(&attempt));
+        attempt
     }
 
     fn observe(&mut self, owner: Owner, elapsed_ms: u64) {
@@ -1354,6 +1509,170 @@ mod tests {
         assert_eq!(rotation.next(3, |index| index != 1), Some(2));
         assert_eq!(rotation.next(3, |_| false), None);
         assert_eq!(Rotation::new().next(0, |_| true), None);
+    }
+
+    #[test]
+    fn attempts_are_monotonic_and_stale_rejections_are_exact() {
+        let t = Instant::now();
+        let mut s = sched(4, 1);
+        let a = owner(1);
+        let b = owner(2);
+        let first = s.pull(a, 1, t).expect("first attempt");
+        let retired = first.attempt;
+        let first_seq = first.attempt_sequence();
+        assert_eq!(
+            first_seq,
+            super::attempt_sequence(first.attempt),
+            "lease exposes the token sequence"
+        );
+        let later = t + LEASE_TTL;
+        assert_eq!(s.expire(later), vec![a]);
+        let second = s.pull(b, 1, later).expect("retry attempt");
+        assert_eq!(second.units[0].ordinal, 0);
+        assert!(second.attempt_sequence() > first_seq);
+        assert_eq!(
+            super::attempt_prefix(second.attempt),
+            s.attempt_prefix(),
+            "a scheduler keeps one attempt prefix"
+        );
+        assert_eq!(s.last_attempt_sequence(), second.attempt_sequence());
+        assert!(
+            s.commit(b, second.attempt, 0, sha(0), 10, later)
+                .expect("commit")
+        );
+
+        // Same attempt retransmission is idempotent, not a stale rejection.
+        assert!(
+            !s.commit(b, second.attempt, 0, sha(0), 10, later)
+                .expect("retransmit")
+        );
+        assert_eq!(s.stale_rejections(), 0);
+
+        // A real older attempt with identical pixels is rejected explicitly.
+        let err = s
+            .commit(a, retired, 0, sha(0), 10, later)
+            .expect_err("stale upload");
+        assert_eq!(err.downcast_ref::<Reject>(), Some(&Reject::Stale));
+        assert_eq!(s.stale_rejections(), 1);
+        assert!(s.stale_upload(a, retired, 0, later));
+        assert!(!s.stale_upload(b, second.attempt, 0, later));
+        assert_eq!(s.done_attempt(0), Some(second.attempt));
+
+        // A forged token is refused but never counted as a stale lease.
+        let forged = s.commit(a, [9; 16], 1, sha(1), 10, later);
+        assert_eq!(
+            forged.expect_err("forged").downcast_ref::<Reject>(),
+            Some(&Reject::Stale)
+        );
+        assert_eq!(s.stale_rejections(), 1);
+        assert!(!s.stale_upload(a, [9; 16], 1, later));
+    }
+
+    #[test]
+    fn retries_are_issued_before_fresh_frames() {
+        let t = Instant::now();
+        let mut s = sched(4, 1);
+        let a = owner(1);
+        let b = owner(2);
+        let first = s.pull(a, 1, t).expect("first slice");
+        assert_eq!(first.units[0].ordinal, 0);
+        let later = t + LEASE_TTL;
+        assert_eq!(s.expire(later), vec![a]);
+        let retry = s.pull(b, 1, later).expect("retry slice");
+        assert_eq!(
+            retry.units[0].ordinal, 0,
+            "an expired frame must be retried before fresh frames"
+        );
+        assert_eq!(s.retries(), 1);
+        let fresh = s.pull(b, 1, later).expect("fresh slice");
+        assert_eq!(fresh.units[0].ordinal, 1);
+    }
+
+    #[test]
+    fn connected_replay_rejects_other_attempt_but_accepts_same_attempt() {
+        let t = Instant::now();
+        let mut s = sched(2, 1);
+        let a = owner(1);
+        let b = owner(2);
+        let old = s.pull(a, 1, t).expect("old lease");
+        let later = t + LEASE_TTL;
+        assert_eq!(s.expire(later), vec![a]);
+        let new = s.pull(b, 1, later).expect("new lease");
+        assert!(
+            s.commit(b, new.attempt, 0, sha(0), 10, later)
+                .expect("commit")
+        );
+        assert!(
+            !s.commit_reconnected(b, new.attempt, 0, sha(0), 10, later)
+                .expect("duplicate")
+        );
+        let err = s
+            .commit_reconnected(a, old.attempt, 0, sha(0), 10, later)
+            .expect_err("stale replay");
+        assert_eq!(err.downcast_ref::<Reject>(), Some(&Reject::Stale));
+        assert_eq!(s.stale_rejections(), 1);
+    }
+
+    #[test]
+    fn connected_replay_rejects_pending_expired_and_reassigned_but_accepts_rebind() {
+        let t = Instant::now();
+        let a = owner(1);
+        let b = owner(2);
+
+        let mut pending = sched(1, 1);
+        let old = pending.pull(a, 1, t).expect("lease");
+        pending.release(a);
+        let err = pending
+            .commit_reconnected(a, old.attempt, 0, sha(0), 10, t)
+            .expect_err("pending stale");
+        assert_eq!(err.downcast_ref::<Reject>(), Some(&Reject::Stale));
+        assert_eq!(pending.stale_rejections(), 1);
+
+        let mut expired = sched(1, 1);
+        let old = expired.pull(a, 1, t).expect("lease");
+        let err = expired
+            .commit_reconnected(a, old.attempt, 0, sha(0), 10, t + LEASE_TTL)
+            .expect_err("expired stale");
+        assert_eq!(err.downcast_ref::<Reject>(), Some(&Reject::Stale));
+        assert_eq!(expired.stale_rejections(), 1);
+
+        let mut reassigned = sched(1, 1);
+        let old = reassigned.pull(a, 1, t).expect("old lease");
+        let later = t + LEASE_TTL;
+        assert_eq!(reassigned.expire(later), vec![a]);
+        let new = reassigned.pull(b, 1, later).expect("new lease");
+        let err = reassigned
+            .commit_reconnected(a, old.attempt, 0, sha(0), 10, later)
+            .expect_err("reassigned stale");
+        assert_eq!(err.downcast_ref::<Reject>(), Some(&Reject::Stale));
+        assert_eq!(reassigned.stale_rejections(), 1);
+        assert!(
+            reassigned
+                .commit_reconnected(b, new.attempt, 0, sha(0), 10, later)
+                .expect("current lease still commits")
+        );
+
+        let mut rebound = sched(1, 1);
+        let old_owner = owner(3);
+        let new_owner = Owner::new(old_owner.peer, old_owner.epoch + 1);
+        let lease = rebound.pull(old_owner, 1, t).expect("lease");
+        let rebound_at = t + Duration::from_secs(1);
+        assert_eq!(
+            rebound.rebind_owner(old_owner, new_owner, rebound_at),
+            vec![(lease.attempt, vec![0])]
+        );
+        assert!(
+            rebound
+                .commit_reconnected(
+                    new_owner,
+                    lease.attempt,
+                    0,
+                    sha(0),
+                    10,
+                    rebound_at + Duration::from_secs(1),
+                )
+                .expect("within-grace rebinding is valid")
+        );
     }
 
     #[test]

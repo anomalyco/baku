@@ -11,7 +11,7 @@ use ba_farm::{
         endpoint::{Connection, RecvStream, SendStream},
         protocol::{AcceptError, ProtocolHandler, RouterBuilder},
     },
-    watch::Peers,
+    watch::{Peers, WatchError, error_header, is_busy},
     wire::StreamClass,
 };
 use ba_protocol::{
@@ -199,10 +199,33 @@ impl Sampler {
 
 // The sampler shares immutable sections, but cursors and backpressure belong
 // to a single stream. Opening a stream always starts at sequence 0, mask 7.
-const ROSTERS: usize = 32;
-const IPC_SLOTS: usize = ROSTERS + 8 + 8; // watch + control
+// Keep a bounded headroom for chooser/control traffic above the watch cap so
+// saturation is reported as WATCH_BUSY rather than turning into a dead listener.
+const ROSTERS: usize = ba_farm::channels::WATCH_ROSTERS;
+const SHORT: usize = 8;
+const IPC_SLOTS: usize = ROSTERS + SHORT + SHORT; // watch + control
 const LISTENERS: usize = 2;
 const PERIOD: Duration = Duration::from_millis(100);
+const RECLAIM: Duration = Duration::from_millis(20);
+const LEGACY_DENIED: &str = "session unavailable or peer denied";
+
+fn watch_header(error: &anyhow::Error) -> Value {
+    error_header(error).unwrap_or_else(|| WatchError::denied(LEGACY_DENIED).header())
+}
+
+/// Structured errors preserve the code for binary clients while keeping the
+/// established top-level error field for legacy local readers.
+fn reject_local(reply: &mut Reply<'_>, header: Value) {
+    let _ = reply.message(&header);
+}
+
+async fn reject_remote(send: &mut SendStream, query: &Routed, header: Value) -> Result<()> {
+    let bytes = query.response(&header)?;
+    timeout(OPEN, send.write_all(&bytes)).await??;
+    send.finish()?;
+    timeout(OPEN, send.stopped()).await??;
+    Ok(())
+}
 struct Feed<'a> {
     home: &'a ba_farm::broker::Home,
     sampler: &'a Sampler,
@@ -257,7 +280,7 @@ impl Service {
             peers,
             control: Default::default(),
             farm_grants: Default::default(),
-            incoming: Arc::new(Semaphore::new(64)),
+            incoming: Arc::new(Semaphore::new(IPC_SLOTS)),
             edits: Edits::open(&[], true, String::new()).expect("empty registry"),
             local_slots: Arc::default(),
             telemetry: Arc::default(),
@@ -288,13 +311,18 @@ impl Service {
     }
 
     fn subscribe(&self) -> Result<Feed<'_>> {
+        let home = self.peers.broker().context("no home")?;
+        let permit = self
+            .subscribers
+            .try_acquire()
+            .map_err(|_| anyhow::Error::new(WatchError::busy("farm watch busy")))?;
         Ok(Feed {
-            home: self.peers.broker().context("no home")?,
+            home,
             sampler: &self.telemetry,
             encoder: Encoder::default(),
             next: tokio::time::Instant::now(),
             idle: false,
-            _permit: self.subscribers.try_acquire()?,
+            _permit: permit,
         })
     }
 
@@ -362,8 +390,12 @@ impl Service {
         endpoint: Endpoint,
         names: Arc<BTreeMap<String, String>>,
     ) {
-        // Long-lived watches cannot use up the eight chooser/control lanes.
-        let slots = Arc::new(Semaphore::new(if control { 8 } else { ROSTERS + 8 }));
+        // Long-lived watches cannot use up the short chooser/control lanes.
+        let slots = Arc::new(Semaphore::new(if control {
+            SHORT
+        } else {
+            ROSTERS + SHORT
+        }));
         let rt = Handle::current();
         let listener_slot = self
             .handlers
@@ -383,7 +415,9 @@ impl Service {
                     continue;
                 };
                 let Ok(handler) = self.handlers.clone().try_acquire_owned() else {
-                    break;
+                    // Reject this connection only; never stop serving future
+                    // clients because one saturated wave used all handlers.
+                    continue;
                 };
                 let (service, ep, rt, names) =
                     (self.clone(), endpoint.clone(), rt.clone(), names.clone());
@@ -408,8 +442,12 @@ impl Service {
         control: bool,
     ) {
         let mut reply = Reply::new(stream);
-        if self.client(&mut reply, ep, rt, names, control).is_err() {
-            reply.fail("session unavailable or peer denied");
+        if let Err(error) = self.client(&mut reply, ep, rt, names, control) {
+            if is_busy(&error) {
+                reply.fail(ba_farm::watch::WATCH_BUSY);
+            } else {
+                reply.fail(LEGACY_DENIED);
+            }
         }
     }
 
@@ -432,16 +470,23 @@ impl Service {
                 .socket
                 .set_write_timeout(Some(Duration::from_secs(2)))?;
             if peer.is_none() {
-                let mut feed = self.subscribe()?;
+                let mut feed = match self.subscribe() {
+                    Ok(feed) => feed,
+                    Err(error) => {
+                        reject_local(reply, watch_header(&error));
+                        return Ok(());
+                    }
+                };
                 while !crate::server::peer_closed(reply.socket) {
                     let next = rt.block_on(async {
                         let tick = feed.next(*id);
                         tokio::pin!(tick);
                         loop {
                             tokio::select! {
+                                biased;
                                 _ = self.stopping.cancelled() => return None,
                                 frame = &mut tick => return Some(frame),
-                                _ = tokio::time::sleep(PERIOD) => {
+                                _ = tokio::time::sleep(RECLAIM) => {
                                     if crate::server::peer_closed(reply.socket) { return None; }
                                 }
                             }
@@ -511,13 +556,35 @@ impl Service {
             }
             None => &peer,
         };
-        let addr = self.peers.resolve(peer)?;
+        let farm_watch = matches!(&q, Routed::Binary(_, Call::FarmWatch {}));
+        let addr = match self.peers.resolve(peer) {
+            Ok(addr) => addr,
+            Err(error) if farm_watch => {
+                reject_local(reply, watch_header(&error));
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         let id = addr.id;
         let request = q.request()?;
         ensure!(request.len() <= LIMIT, "oversize request");
-        let channels = self.peers.channels(id)?;
-        let _slot = q.permit(&channels)?;
-        let recv = rt.block_on(async {
+        let channels = match self.peers.channels(id) {
+            Ok(channels) => channels,
+            Err(error) if farm_watch => {
+                reject_local(reply, watch_header(&error));
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let _slot = match q.permit(&channels) {
+            Ok(slot) => slot,
+            Err(error) if farm_watch => {
+                reject_local(reply, watch_header(&error));
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let recv = match rt.block_on(async {
             timeout(OPEN, async {
                 let conn = self.peers.connect(&ep, addr, &channels).await?;
                 let (mut send, recv) = conn.open_bi().await?;
@@ -527,7 +594,14 @@ impl Service {
                 Ok::<_, anyhow::Error>(recv)
             })
             .await?
-        })?;
+        }) {
+            Ok(recv) => recv,
+            Err(error) if farm_watch => {
+                reject_local(reply, watch_header(&error));
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         // Validate untrusted lengths here too: a native local consumer may
         // rely on the broker's bounds. Never buffer a whole scene in the proxy.
         let mut source = RemoteReader {
@@ -585,28 +659,54 @@ impl Service {
         let bytes = timeout(OPEN, recv.read_to_end(LIMIT)).await??;
         drop(opening);
         let query = Routed::remote(&bytes)?;
-        let _slot = query.permit(&channels)?;
+        let farm_watch = matches!(&query, Routed::Binary(_, Call::FarmWatch {}));
+        let slot = match query.permit(&channels) {
+            Ok(slot) => slot,
+            Err(error) if farm_watch => {
+                reject_remote(&mut send, &query, watch_header(&error)).await?;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         query.class().apply(&send)?;
-        ensure!(self.peers.admitted(id), "denied");
+        if !self.peers.admitted(id) {
+            drop(slot);
+            if farm_watch {
+                reject_remote(&mut send, &query, WatchError::denied("not paired").header()).await?;
+                return Ok(());
+            }
+            anyhow::bail!("denied");
+        }
         if let Routed::Binary(request_id, Call::FarmWatch {}) = &query {
             if !self.peers.is_home() || !self.farm_grants.watches(id) {
+                drop(slot);
                 let bytes = query.response(&serde_json::json!({"error":"PERMISSION_DENIED"}))?;
                 timeout(OPEN, send.write_all(&bytes)).await??;
-            } else {
-                let mut feed = self.subscribe()?;
-                loop {
-                    let (header, body) = tokio::select! {
-                        _ = send.stopped() => return Ok(()),
-                        _ = self.stopping.cancelled() => return Ok(()),
-                        result = feed.next(*request_id) => result?,
-                    };
-                    ensure!(!channels.revoked() && self.peers.admitted(id), "revoked");
-                    timeout(Duration::from_secs(2), async {
-                        send.write_all(&header).await?;
-                        send.write_all(&body).await
-                    })
-                    .await??;
+                send.finish()?;
+                timeout(OPEN, send.stopped()).await??;
+                return Ok(());
+            }
+            let mut feed = match self.subscribe() {
+                Ok(feed) => feed,
+                Err(error) => {
+                    drop(slot);
+                    reject_remote(&mut send, &query, watch_header(&error)).await?;
+                    return Ok(());
                 }
+            };
+            loop {
+                let (header, body) = tokio::select! {
+                    biased;
+                    _ = send.stopped() => return Ok(()),
+                    _ = self.stopping.cancelled() => return Ok(()),
+                    result = feed.next(*request_id) => result?,
+                };
+                ensure!(!channels.revoked() && self.peers.admitted(id), "revoked");
+                timeout(Duration::from_secs(2), async {
+                    send.write_all(&header).await?;
+                    send.write_all(&body).await
+                })
+                .await??;
             }
         } else if let Routed::Binary(request_id, call) = &query
             && call.is_edit()
@@ -788,7 +888,7 @@ impl Read for RemoteReader<'_> {
         {
             let result = self
                 .rt
-                .block_on(async { timeout(PERIOD, self.recv.read(buf)).await });
+                .block_on(async { timeout(RECLAIM, self.recv.read(buf)).await });
             if let Ok(n) = result
                 && self.peers.admitted(self.id)
                 && !self.pairing.revoked()
@@ -800,17 +900,29 @@ impl Read for RemoteReader<'_> {
     }
 }
 
+impl Drop for RemoteReader<'_> {
+    fn drop(&mut self) {
+        // Explicitly stop the remote stream so its Feed permit is reclaimed
+        // before the local proxy thread finishes tearing down.
+        let _ = self.recv.stop(0u32.into());
+    }
+}
+
 impl ProtocolHandler for Service {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let id = conn.remote_id();
         let channels = self.peers.incoming(&conn);
-        if channels.is_err()
+        if let Err(error) = &channels
             && !matches!(
                 conn.alpn(),
                 ba_farm::wire::ALPN | ba_farm::wire::SWARM_ALPN | ba_farm::wire::METERED_ALPN
             )
         {
-            conn.close(2u32.into(), b"denied");
+            if is_busy(error) {
+                conn.close(1u32.into(), b"busy");
+            } else {
+                conn.close(2u32.into(), b"denied");
+            }
             return Ok(());
         }
         let slots = Arc::new(ClientSlots::default());
@@ -830,8 +942,16 @@ impl ProtocolHandler for Service {
                     };
                     // Never queue behind a watch or wait for a partial request
                     // in the accept loop. Reject only the excess stream.
-                    let Ok(slot) = self.incoming.clone().try_acquire_owned() else { continue };
-                    let Ok(opening) = channels.opening() else { continue };
+                    let Ok(slot) = self.incoming.clone().try_acquire_owned() else {
+                        let _ = recv.stop(2u32.into());
+                        let _ = send.reset(2u32.into());
+                        continue;
+                    };
+                    let Ok(opening) = channels.opening() else {
+                        let _ = recv.stop(2u32.into());
+                        let _ = send.reset(2u32.into());
+                        continue;
+                    };
                     let service = self.clone();
                     let peer = channels.clone();
                     let slots=slots.clone();
@@ -971,5 +1091,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod limits;
 #[cfg(test)]
 mod multiplex;

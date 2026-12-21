@@ -5,7 +5,7 @@
 //! rename). On reconnect (direct, relay or 1-hop mesh), every entry is
 //! re-verified against its SHA-256 digest before flushing to Home, and removed
 //! immediately upon `Committed`, `Cancel` or `Revoke`.
-use crate::{Hash, Id, Recipe, sha256, transfer::MAX_IMAGE};
+use crate::{Hash, Id, Recipe, leases::attempt_sequence, sha256, transfer::MAX_IMAGE};
 use anyhow::{Context, Result, bail, ensure};
 use ba_protocol::platform::{OwnerOnly, replace_file};
 use serde::{Deserialize, Serialize};
@@ -158,7 +158,10 @@ fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
-    ensure!(meta.file_type().is_file(), "outbox entry is not a regular file");
+    ensure!(
+        meta.file_type().is_file(),
+        "outbox entry is not a regular file"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -291,9 +294,7 @@ impl Outbox {
                 unlink_entry(&dir, meta.key);
                 continue;
             }
-            let created = now_i
-                .checked_sub(Duration::from_secs(age))
-                .unwrap_or(now_i);
+            let created = now_i.checked_sub(Duration::from_secs(age)).unwrap_or(now_i);
             recovered.push((meta, created));
             if recovered.len() >= max_entries * 4 {
                 break;
@@ -551,6 +552,46 @@ impl Outbox {
         }
     }
 
+    /// Remove locally superseded attempts for the same leased unit.
+    ///
+    /// Attempt tokens carry a monotonic sequence, so when a reconnect finds
+    /// two completed results for one `(run, offer, ordinal)`, the older
+    /// attempt is stale. Returning the removed metadata lets the worker keep
+    /// its local stale-rejection metric and structured log observable even
+    /// when the frame never reaches Home.
+    pub fn drop_superseded(&self) -> Vec<OutboxMeta> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut newest: BTreeMap<(Id, Id, u32), (u64, Id)> = BTreeMap::new();
+        for key in inner.entries.keys() {
+            let sequence = attempt_sequence(key.attempt);
+            let slot = (key.run, key.offer, key.ordinal);
+            match newest.get(&slot) {
+                Some((best, _)) if *best >= sequence => {}
+                _ => {
+                    newest.insert(slot, (sequence, key.attempt));
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for key in inner.order.iter().copied().collect::<Vec<_>>() {
+            let winner = newest
+                .get(&(key.run, key.offer, key.ordinal))
+                .map(|(_, attempt)| *attempt);
+            if winner.is_some_and(|attempt| attempt != key.attempt)
+                && let Some(old) = inner.entries.remove(&key)
+            {
+                inner.total_bytes = inner.total_bytes.saturating_sub(old.meta.len);
+                unlink_entry(&self.dir, key);
+                removed.push(old.meta);
+            }
+        }
+        if !removed.is_empty() {
+            let stale: BTreeSet<_> = removed.iter().map(|meta| meta.key).collect();
+            inner.order.retain(|key| !stale.contains(key));
+        }
+        removed
+    }
+
     /// Evict entries older than `OUTBOX_TTL`.
     pub fn prune_expired(&self) -> usize {
         let now = Instant::now();
@@ -672,6 +713,34 @@ mod tests {
                 .push(make_key(9), 9, recipe, [0; 32], 1, &valid_png(9))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn outbox_drops_only_superseded_attempts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outbox = Outbox::open(dir.path())?;
+        let older = crate::leases::attempt_token([1; 8], 10);
+        let newer = crate::leases::attempt_token([1; 8], 11);
+        let old_key = OutboxKey {
+            run: [1; 16],
+            offer: [2; 16],
+            attempt: older,
+            ordinal: 4,
+        };
+        let new_key = OutboxKey {
+            attempt: newer,
+            ..old_key
+        };
+        outbox.push(old_key, 7, sample_recipe(), [0; 32], 1, &valid_png(1))?;
+        outbox.push(new_key, 7, sample_recipe(), [0; 32], 1, &valid_png(2))?;
+        let removed = outbox.drop_superseded();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].key, old_key);
+        assert_eq!(outbox.len(), 1);
+        assert!(outbox.read_verified(old_key).is_err());
+        assert!(outbox.read_verified(new_key).is_ok());
+        assert!(outbox.drop_superseded().is_empty());
         Ok(())
     }
 

@@ -1,0 +1,38 @@
+# Run with ba-chaos --local-only --profile quick, or pass this file to --config.
+[run]
+profile = "quick"
+output_dir = "ba-chaos-out"
+timeout_s = 300
+max_usd = 0
+strict_parity_db = 35
+
+[home]
+host = "local"
+ba_bin = "ba"
+device = "CPU"
+workdir = "."
+
+[[workers]]
+name = "cpu"
+transport = "local"
+host = "local"
+ba_bin = "ba"
+device = "CPU"
+faults = []
+
+[[watchers]]
+name = "local-streams"
+kind = "unix"
+host = "local"
+binary = "ba"
+count = 30
+
+[[workloads]]
+name = "synthetic-local"
+scene = "synthetic"
+width = 192
+height = 128
+samples = 2
+frames = 12
+chunk_size = 2
+calibration = "off"

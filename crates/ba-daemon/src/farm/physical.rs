@@ -148,6 +148,7 @@ fn sequence(device: Device) -> Result<()> {
         exe,
         running: Default::default(),
         ready: Default::default(),
+        diagnostic: Default::default(),
         reaping: Default::default(),
         demand: ba_supervisor::farm::demand_file(path)?,
     })));

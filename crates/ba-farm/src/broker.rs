@@ -9,7 +9,7 @@ use crate::{
     },
     invite::Invite,
     journal::{Journal, Receipt},
-    leases::{Lease, Owner},
+    leases::{Lease, Owner, attempt_prefix, attempt_sequence},
     manifest::Manifest,
     png, random,
     scheduler::Scheduler,
@@ -74,6 +74,7 @@ const LOCAL: Owner = Owner::HOME;
 const MAX_RUNS: usize = 16;
 use ba_protocol::farm::MAX_PEERS;
 const HISTORY: usize = 8;
+const RETIRED_RUNS: usize = 32;
 
 pub(crate) struct Bundle {
     pub view: Option<Arc<crate::slices::View>>,
@@ -127,6 +128,16 @@ impl Drop for RunJournal {
     }
 }
 
+/// A run whose frames are durably committed but whose public invocation has not yet published
+/// them to its destination cannot report completion. Absent for direct broker runs that never
+/// opted into publication tracking. Dropping or failing a pending run fails closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publication {
+    Pending,
+    Published,
+    Failed,
+}
+
 /// The optional durable name and the ephemeral document are independent
 /// authorities. At least one must be present, including on a cloud-only run.
 struct Access {
@@ -176,12 +187,14 @@ pub(crate) struct Run {
     pub scheduler: Scheduler,
     pub cancel: CancellationToken,
     pub declined: BTreeSet<Hash>,
+    pub restarted: BTreeSet<Hash>,
     pub refusal: Option<Value>,
     last_committed: Option<i32>,
     pub input: u64,
     pub hits: u64,
     pub output: u64,
     pub relay: Arc<std::sync::atomic::AtomicU64>,
+    publication: Option<Publication>,
     journal: Arc<RunJournal>,
     receipts: VecDeque<(u32, u64)>,
     pub local_count: u32,
@@ -189,6 +202,8 @@ pub(crate) struct Run {
     next_probe_slot: u32,
     mixed: Option<Device>,
     trace: VecDeque<Value>,
+    /// Exact count of genuine older/superseded lease uploads rejected here.
+    pub stale_rejections: u64,
     pub started: Instant,
     contributors: BTreeMap<Hash, u32>,
     /// Every `(attempt, ordinal)` issued by Home in this run, mapped to its
@@ -207,6 +222,27 @@ impl Run {
 
     pub(crate) fn access_current(&self, home: &Home) -> bool {
         self.access.current(home, &self.spec.session)
+    }
+
+    /// Terminal success requires both every frame commit and, when tracked, publication.
+    fn completed(&self) -> bool {
+        self.scheduler.complete() && matches!(self.publication, None | Some(Publication::Published))
+    }
+
+    pub(crate) fn stage(&self) -> &'static str {
+        match self.publication {
+            Some(Publication::Failed) => "failed",
+            Some(Publication::Pending) if self.scheduler.complete() => {
+                if self.cancel.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "publishing"
+                }
+            }
+            _ if self.scheduler.complete() => "complete",
+            _ if self.cancel.is_cancelled() => "cancelled",
+            _ => "render",
+        }
     }
 
     pub(crate) fn lan_grant(&self) -> Option<Id> {
@@ -331,9 +367,10 @@ impl Run {
             .collect();
         json!({
             "session":self.spec.session, "job":self.spec.job,
-            "stage":if self.scheduler.complete() {"complete"} else if self.cancel.is_cancelled() {"cancelled"} else {"render"},
+            "stage":self.stage(),
             "verified":self.scheduler.verified(), "total":self.spec.frames.len(),
             "in_flight":self.scheduler.in_flight(), "retries":self.scheduler.retries(),
+            "stale_rejections":self.stale_rejections,
             "p2p_saved_bytes":self.peer_bytes,"home_bytes_sent":self.input,"peer_bytes_transferred":self.peer_bytes,"fluid_sample_bytes":self.sample_bytes,"max_fluid_slice_bytes":self.max_sample_bytes,
             "input_bytes_sent":self.input, "cache_hit_bytes":self.hits,
             "output_bytes":self.output, "eta_s":self.scheduler.eta_s(),
@@ -423,6 +460,15 @@ pub(crate) struct Peer {
     pub reconnecting_owner: Option<Owner>,
 }
 
+/// Bounded identity of a retired run so a late reconnect upload can still be
+/// classified explicitly as a stale lease instead of a generic discard.
+#[derive(Clone, Debug)]
+pub(crate) struct RetiredRun {
+    pub id: Id,
+    pub prefixes: Vec<[u8; crate::leases::ATTEMPT_PREFIX_BYTES]>,
+    pub last_attempt_sequence: u64,
+}
+
 pub(crate) struct State {
     pub trust: Trust,
     cloud: cloud::Pool,
@@ -434,9 +480,48 @@ pub(crate) struct State {
     pub history: VecDeque<Value>,
     pub live: telemetry::Live,
     pub reason: Option<&'static str>,
+    /// Exact total of genuine stale lease uploads rejected by this broker.
+    pub stale_rejections: u64,
+    pub retired: VecDeque<RetiredRun>,
 }
 
 impl State {
+    /// Count and describe one genuine stale lease rejection. Bounded fields
+    /// only; the caller emits the structured log after releasing the lock.
+    pub(crate) fn record_stale(
+        &mut self,
+        run: Id,
+        owner: Owner,
+        attempt: Id,
+        ordinal: u32,
+        frame: Option<i32>,
+        source: &'static str,
+    ) -> Value {
+        self.stale_rejections = self.stale_rejections.saturating_add(1);
+        if let Some(r) = self.runs.get_mut(&run) {
+            r.stale_rejections = r.stale_rejections.saturating_add(1);
+        }
+        telemetry::stale_event("home", source, run, &owner.peer, attempt, ordinal, frame)
+    }
+
+    fn retire_run(&mut self, run: &Run) {
+        let mut prefixes = vec![run.scheduler.attempt_prefix()];
+        for probe in run.probes.values() {
+            let prefix = probe.scheduler.attempt_prefix();
+            if !prefixes.contains(&prefix) {
+                prefixes.push(prefix);
+            }
+        }
+        self.retired.push_back(RetiredRun {
+            id: run.id,
+            prefixes,
+            last_attempt_sequence: run.scheduler.last_attempt_sequence(),
+        });
+        while self.retired.len() > RETIRED_RUNS {
+            self.retired.pop_front();
+        }
+    }
+
     fn fail_worker(&mut self, peer: EndpointId) -> bool {
         // A confirmed dead cloud instance must not resume with the old
         // grant. LAN pairing, by contrast, outlives a failed connection.
@@ -463,11 +548,7 @@ impl State {
     }
 
     pub(crate) fn evict_reconnecting(&mut self, peer: EndpointId, reason: &'static str) -> bool {
-        let Some(p) = self
-            .peers
-            .get(&peer)
-            .filter(|p| p.state == "reconnecting")
-        else {
+        let Some(p) = self.peers.get(&peer).filter(|p| p.state == "reconnecting") else {
             return false;
         };
         let cloud = p.cloud;
@@ -479,9 +560,8 @@ impl State {
                 && !run.scheduler.complete()
                 && !run.declined.contains(&owner.peer)
             {
-                run.refusal.get_or_insert_with(
-                    || json!({"reason":reason,"worker":peer.to_string()}),
-                );
+                run.refusal
+                    .get_or_insert_with(|| json!({"reason":reason,"worker":peer.to_string()}));
             }
             run.swarm.leave(owner);
             run.release(owner);
@@ -594,6 +674,8 @@ impl Home {
                 history: VecDeque::new(),
                 live: Default::default(),
                 reason: None,
+                stale_rejections: 0,
+                retired: VecDeque::new(),
             }),
             dir,
             cohorts,
@@ -1011,7 +1093,40 @@ impl Home {
             })
             .collect();
         let costs = s.live.cost_summary(&s);
-        json!({"role":"home","epoch":s.trust.epoch(),"workers":workers,"jobs":jobs,"reason":s.reason,"cloud_summary":costs})
+        json!({"role":"home","epoch":s.trust.epoch(),"workers":workers,"jobs":jobs,"reason":s.reason,"cloud_summary":costs,"stale_rejections":s.stale_rejections})
+    }
+
+    /// Exact broker-wide count of genuine stale lease uploads rejected.
+    pub fn stale_rejections(&self) -> u64 {
+        self.lock().stale_rejections
+    }
+
+    /// Record an explicit stale rejection for a live run upload when the
+    /// scheduler confirms this is a genuine issued older attempt. Returns
+    /// false for forged, cancelled or duplicate uploads.
+    pub(crate) fn note_stale_upload(
+        &self,
+        run: Id,
+        owner: Owner,
+        attempt: Id,
+        ordinal: u32,
+        frame: Option<i32>,
+        source: &'static str,
+    ) -> bool {
+        let now = self.now();
+        let event = {
+            let mut s = self.lock();
+            if !s
+                .runs
+                .get(&run)
+                .is_some_and(|r| r.scheduler.stale_upload(owner, attempt, ordinal, now))
+            {
+                return false;
+            }
+            s.record_stale(run, owner, attempt, ordinal, frame, source)
+        };
+        telemetry::emit_stale_event(&event);
+        true
     }
 
     /// Recheck the exact session binding and live peer grant even on an
@@ -1319,6 +1434,7 @@ impl Home {
                 }),
                 cancel: CancellationToken::new(),
                 declined: BTreeSet::new(),
+                restarted: BTreeSet::new(),
                 refusal: None,
                 last_committed: None,
                 input: 0,
@@ -1326,11 +1442,13 @@ impl Home {
                 output: 0,
                 contributors: BTreeMap::new(),
                 relay: Default::default(),
+                publication: None,
                 local_count: 0,
                 probes: Default::default(),
                 next_probe_slot: 0,
                 mixed: None,
                 trace: Default::default(),
+                stale_rejections: 0,
                 started: self.now(),
                 issued_attempts: local
                     .iter()
@@ -1597,40 +1715,80 @@ impl Home {
         ordinal: u32,
         profile: Hash,
     ) -> FlushCheck {
-        let s = self.lock();
-        let Some(r) = s.runs.get(&run) else {
-            return FlushCheck::Discard(crate::wire::Reason::Cancelled);
+        let now = self.now();
+        let mut s = self.lock();
+        let mut stale: Option<(Option<i32>, &'static str)> = None;
+        let outcome = if !s.runs.contains_key(&run) {
+            let retired = s
+                .retired
+                .iter()
+                .rev()
+                .find(|retired| retired.id == run)
+                .is_some_and(|retired| {
+                    let sequence = attempt_sequence(attempt);
+                    sequence >= 1
+                        && sequence <= retired.last_attempt_sequence
+                        && retired.prefixes.contains(&attempt_prefix(attempt))
+                });
+            if retired {
+                stale = Some((None, "flush_retired_run"));
+                FlushCheck::Discard(crate::wire::Reason::StaleLease)
+            } else {
+                FlushCheck::Discard(crate::wire::Reason::Cancelled)
+            }
+        } else {
+            let r = &s.runs[&run];
+            if r.cancel.is_cancelled()
+                || r.declined.contains(&owner.peer)
+                || !self.allowed(&s, id, owner, r)
+            {
+                FlushCheck::Discard(crate::wire::Reason::Cancelled)
+            } else if s
+                .peers
+                .get(&id)
+                .is_none_or(|p| p.owner != owner || p.cohort.profile != profile)
+            {
+                FlushCheck::Discard(crate::wire::Reason::Invalid)
+            } else if let Some(&(issued_peer, unit)) = r.issued_attempts.get(&(attempt, ordinal)) {
+                if issued_peer != owner.peer {
+                    FlushCheck::Discard(crate::wire::Reason::Invalid)
+                } else if let Some(existing_hash) = r.scheduler.done_hash(ordinal) {
+                    if r.scheduler.done_attempt(ordinal) == Some(attempt) {
+                        FlushCheck::AlreadyCommitted(existing_hash)
+                    } else {
+                        stale = Some((Some(unit.frame), "flush_completed_other"));
+                        FlushCheck::Discard(crate::wire::Reason::StaleLease)
+                    }
+                } else if !r.scheduler.current(owner, attempt, ordinal, now) {
+                    stale = Some((
+                        Some(unit.frame),
+                        if r.scheduler.dropped(ordinal) {
+                            "flush_dropped"
+                        } else {
+                            "flush_not_current"
+                        },
+                    ));
+                    FlushCheck::Discard(crate::wire::Reason::StaleLease)
+                } else if let Ok(recipe) = r
+                    .bundle
+                    .for_device(s.peers[&id].cohort.device)
+                    .map(|b| b.manifest.recipe)
+                {
+                    FlushCheck::NeedBytes { unit, recipe }
+                } else {
+                    FlushCheck::Discard(crate::wire::Reason::Invalid)
+                }
+            } else {
+                FlushCheck::Discard(crate::wire::Reason::Invalid)
+            }
         };
-        if r.cancel.is_cancelled()
-            || r.declined.contains(&owner.peer)
-            || !self.allowed(&s, id, owner, r)
-        {
-            return FlushCheck::Discard(crate::wire::Reason::Cancelled);
+        let event = stale
+            .map(|(frame, source)| s.record_stale(run, owner, attempt, ordinal, frame, source));
+        drop(s);
+        if let Some(event) = event {
+            telemetry::emit_stale_event(&event);
         }
-        if s.peers
-            .get(&id)
-            .is_none_or(|p| p.owner != owner || p.cohort.profile != profile)
-        {
-            return FlushCheck::Discard(crate::wire::Reason::Invalid);
-        }
-        let Some(&(issued_peer, unit)) = r.issued_attempts.get(&(attempt, ordinal)) else {
-            return FlushCheck::Discard(crate::wire::Reason::Invalid);
-        };
-        if issued_peer != owner.peer {
-            return FlushCheck::Discard(crate::wire::Reason::Invalid);
-        }
-        if let Some(existing_hash) = r.scheduler.done_hash(ordinal) {
-            return FlushCheck::AlreadyCommitted(existing_hash);
-        }
-        let Some(recipe) = r
-            .bundle
-            .for_device(s.peers[&id].cohort.device)
-            .ok()
-            .map(|b| b.manifest.recipe)
-        else {
-            return FlushCheck::Discard(crate::wire::Reason::Invalid);
-        };
-        FlushCheck::NeedBytes { unit, recipe }
+        outcome
     }
 
     /// Verify and idempotently commit a flushed PNG from a reconnected worker
@@ -1660,7 +1818,8 @@ impl Home {
         let _cancel = stopped.clone().drop_guard();
         let mut work = tokio::task::spawn_blocking(move || {
             let received = this.now();
-            let (dimensions, journal) = {
+            let mut stale: Option<&'static str> = None;
+            let prepared = {
                 let s = this.lock();
                 let r = s.runs.get(&run).context("run closed")?;
                 ensure!(this.allowed(&s, id, owner, r), "grant closed");
@@ -1674,16 +1833,33 @@ impl Home {
                     "wrong flush owner"
                 );
                 if let Some(done) = r.scheduler.done_hash(unit.ordinal) {
-                    return Ok(FlushCommit::Duplicate(done));
+                    if r.scheduler.done_attempt(unit.ordinal) == Some(attempt) {
+                        return Ok(FlushCommit::Duplicate(done));
+                    }
+                    stale = Some("flush_commit_other");
+                    None
+                } else if !r.scheduler.current(owner, attempt, unit.ordinal, received) {
+                    stale = Some(if r.scheduler.dropped(unit.ordinal) {
+                        "flush_commit_dropped"
+                    } else {
+                        "flush_commit_not_current"
+                    });
+                    None
+                } else {
+                    Some((
+                        r.spec
+                            .recipe
+                            .dimensions()
+                            .context("invalid image dimensions")?,
+                        r.journal.clone(),
+                    ))
                 }
-                (
-                    r.spec
-                        .recipe
-                        .dimensions()
-                        .context("invalid image dimensions")?,
-                    r.journal.clone(),
-                )
             };
+            if let Some(source) = stale {
+                this.note_stale_upload(run, owner, attempt, unit.ordinal, Some(unit.frame), source);
+                return Ok(FlushCommit::StaleRejected);
+            }
+            let (dimensions, journal) = prepared.context("stale flush")?;
             let image = (this.0.decode)(&bytes, dimensions)?;
             let stored = sha256(&image);
             let receipt = Receipt {
@@ -1694,7 +1870,7 @@ impl Home {
                 frame: unit.frame,
                 sha256: stored,
             };
-            journal.access(|j| {
+            let flushed = journal.access(|j| {
                 if j.contains(unit.ordinal) {
                     let s = this.lock();
                     let hash = s
@@ -1757,7 +1933,25 @@ impl Home {
                     })
                 };
                 j.commit_checked(receipt, &image, accept)
-            })
+            });
+            match flushed {
+                Ok(outcome) => Ok(outcome),
+                Err(err)
+                    if err.downcast_ref::<crate::scheduler::Reject>()
+                        == Some(&crate::scheduler::Reject::Stale) =>
+                {
+                    this.note_stale_upload(
+                        run,
+                        owner,
+                        attempt,
+                        unit.ordinal,
+                        Some(unit.frame),
+                        "flush_commit_not_current",
+                    );
+                    Ok(FlushCommit::StaleRejected)
+                }
+                Err(err) => Err(err),
+            }
         });
         let mut beat = tokio::time::interval(crate::link::BEAT);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
@@ -1804,7 +1998,8 @@ impl Home {
         let _cancel = stopped.clone().drop_guard();
         let mut work = tokio::task::spawn_blocking(move || {
             let received = this.now();
-            let (dimensions, journal, probe) = {
+            let mut stale_rejected = false;
+            let prepared = {
                 let s = this.lock();
                 let r = s.runs.get(&run).context("run closed")?;
                 if let Some(id) = remote {
@@ -1818,7 +2013,8 @@ impl Home {
                 // If a racing late outbox flush already committed this ordinal while
                 // this authorized `LOCAL` or sibling attempt was rendering, deduplicate
                 // cleanly without failing the run or tearing down the sibling worker.
-                if probe.is_none()
+                if owner == LOCAL
+                    && probe.is_none()
                     && !r.cancel.is_cancelled()
                     && r.issued_attempts
                         .get(&(attempt, unit.ordinal))
@@ -1830,21 +2026,46 @@ impl Home {
                     this.0.changed.notify_waiters();
                     return Ok(sha256(&bytes));
                 }
-                ensure!(
-                    r.authority(owner)
-                        .current(owner, attempt, unit.ordinal, received)
-                        && unit == r.unit(unit.ordinal),
-                    "stale result"
-                );
-                (
-                    r.spec
-                        .recipe
-                        .dimensions()
-                        .context("invalid image dimensions")?,
-                    r.journal.clone(),
-                    probe,
-                )
+                let current = r
+                    .authority(owner)
+                    .current(owner, attempt, unit.ordinal, received)
+                    && unit == r.unit(unit.ordinal);
+                if !current {
+                    let genuine = r
+                        .issued_attempts
+                        .get(&(attempt, unit.ordinal))
+                        .is_some_and(|&(p, u)| p == owner.peer && u == unit)
+                        && r.scheduler
+                            .stale_upload(owner, attempt, unit.ordinal, received);
+                    if genuine {
+                        stale_rejected = true;
+                        None
+                    } else {
+                        bail!("stale result");
+                    }
+                } else {
+                    Some((
+                        r.spec
+                            .recipe
+                            .dimensions()
+                            .context("invalid image dimensions")?,
+                        r.journal.clone(),
+                        probe,
+                    ))
+                }
             };
+            if stale_rejected {
+                this.note_stale_upload(
+                    run,
+                    owner,
+                    attempt,
+                    unit.ordinal,
+                    Some(unit.frame),
+                    "result_rejected",
+                );
+                bail!("stale_lease_rejected");
+            }
+            let (dimensions, journal, probe) = prepared.context("stale result")?;
             let reference = probe.map(|_| journal.access(|j| j.read(0))).transpose()?;
             let digest = sha256(&bytes);
             let image = (this.0.decode)(&bytes, dimensions)?;
@@ -1861,7 +2082,7 @@ impl Home {
                 sha256: stored,
             };
             journal.access(|j| {
-                if probe.is_none() && j.contains(unit.ordinal) {
+                if owner == LOCAL && probe.is_none() && j.contains(unit.ordinal) {
                     let s = this.lock();
                     if let Some(r) = s.runs.get(&run)
                         && !r.cancel.is_cancelled()
@@ -1975,10 +2196,7 @@ impl Home {
 }
 
 pub(crate) enum FlushCheck {
-    NeedBytes {
-        unit: Unit,
-        recipe: crate::Recipe,
-    },
+    NeedBytes { unit: Unit, recipe: crate::Recipe },
     AlreadyCommitted(Hash),
     Discard(crate::wire::Reason),
 }
@@ -1987,6 +2205,9 @@ pub(crate) enum FlushCheck {
 pub(crate) enum FlushCommit {
     Committed(Hash),
     Duplicate(Hash),
+    /// A real older/superseded attempt; the caller must send
+    /// `FlushDiscard(Reason::StaleLease)` and count the rejection.
+    StaleRejected,
 }
 
 fn queue(lease: Lease) -> VecDeque<(Id, Unit)> {
@@ -2058,6 +2279,37 @@ impl RunHandle {
         self.id
     }
 
+    /// Hold `Event::Complete` and terminal telemetry until the invocation confirms publication
+    /// via [`RunHandle::finish_publication`]. Set before driving the run; a dropped handle fails
+    /// closed instead of reporting complete.
+    pub fn require_publication(&mut self) -> Result<()> {
+        let mut state = self.home.lock();
+        let run = state.runs.get_mut(&self.id).context("run closed")?;
+        ensure!(run.publication.is_none(), "publication already tracked");
+        ensure!(
+            !run.cancel.is_cancelled() && run.access.current(&self.home, &run.spec.session),
+            "run closed"
+        );
+        run.publication = Some(Publication::Pending);
+        drop(state);
+        self.home.0.changed.notify_waiters();
+        Ok(())
+    }
+
+    /// Record the invocation's publication result. Returns true only when publication succeeded
+    /// after every frame was committed and delivered, authority is live and the run was tracked.
+    pub fn finish_publication(&self, ok: bool) -> bool {
+        self.home.finish_publication(self.id, ok)
+    }
+
+    pub fn publication_pending(&self) -> bool {
+        self.home
+            .lock()
+            .runs
+            .get(&self.id)
+            .is_some_and(|r| r.publication == Some(Publication::Pending) && r.scheduler.complete())
+    }
+
     pub fn cancel(&self) {
         self.home.cancel(self.id);
     }
@@ -2115,6 +2367,10 @@ impl RunHandle {
                     r.access.current(&self.home, &r.spec.session),
                     "generation closed"
                 );
+                ensure!(
+                    !matches!(r.publication, Some(Publication::Failed)),
+                    "publication failed"
+                );
                 let expired = r.scheduler.expire(now);
                 if !expired.is_empty() {
                     self.home.0.changed.notify_waiters();
@@ -2128,10 +2384,12 @@ impl RunHandle {
                 }
                 if let Some((n, elapsed_ms)) = r.receipts.pop_front() {
                     Some((r.journal.clone(), r.unit(n), elapsed_ms))
-                } else {
-                    if r.scheduler.complete() {
-                        return Ok(Event::Complete);
+                } else if r.scheduler.complete() {
+                    match r.publication {
+                        Some(Publication::Pending) => None,
+                        _ => return Ok(Event::Complete),
                     }
+                } else {
                     if r.scheduler.failed() {
                         bail!("attempt limit exceeded");
                     }
@@ -2213,6 +2471,31 @@ impl State {
 }
 
 impl Home {
+    /// Mark a publication-tracked run complete only after its public files were durably
+    /// published. Invalid, duplicate, cancelled or closed runs fail closed.
+    pub fn finish_publication(&self, id: Id, ok: bool) -> bool {
+        let mut state = self.lock();
+        let accepted = match state.runs.get_mut(&id) {
+            Some(run) if run.publication == Some(Publication::Pending) => {
+                let accepted = ok
+                    && run.scheduler.complete()
+                    && run.receipts.is_empty()
+                    && !run.cancel.is_cancelled()
+                    && run.access.current(self, &run.spec.session);
+                run.publication = Some(if accepted {
+                    Publication::Published
+                } else {
+                    Publication::Failed
+                });
+                accepted
+            }
+            _ => false,
+        };
+        drop(state);
+        self.0.changed.notify_waiters();
+        accepted
+    }
+
     pub fn cancel(&self, id: Id) {
         {
             let mut s = self.lock();
@@ -2236,7 +2519,10 @@ impl Drop for RunHandle {
         if let Some(mut r) = s.runs.remove(&self.id) {
             s.order.retain(|id| id != &self.id);
             r.swarm.revoke();
-            if !r.scheduler.complete() {
+            if !r.cancel.is_cancelled() {
+                s.retire_run(&r);
+            }
+            if !r.completed() {
                 r.cancel.cancel();
                 r.scheduler.cancel();
                 for probe in r.probes.values_mut() {
@@ -2251,5 +2537,194 @@ impl Drop for RunHandle {
             self.home.0.changed.notify_waiters();
             drop(r);
         }
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use crate::{Product, Recipe, trust::Role};
+    use ba_protocol::farm::RunSpec;
+
+    fn pixels() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = ::png::Encoder::new(&mut bytes, 8, 8);
+        encoder.set_color(::png::ColorType::Rgba);
+        encoder.set_depth(::png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[128; 8 * 8 * 4])
+            .unwrap();
+        bytes
+    }
+
+    fn run() -> (tempfile::TempDir, Home, RunHandle) {
+        let dir = tempfile::tempdir().unwrap();
+        let cohort = Cohort {
+            abi: [1; 32],
+            profile: [2; 32],
+            device: Device::Cpu,
+        };
+        let home = Home::new(
+            Trust::open(&dir.path().join("home"), Role::Home).unwrap(),
+            dir.path().join("runs"),
+            vec![cohort],
+        )
+        .unwrap();
+        let spec = RunSpec {
+            worker: None,
+            calibration: Default::default(),
+            session: "film".into(),
+            job: None,
+            recipe: Recipe {
+                product: Product::Sequence,
+                device: Device::Cpu,
+                width: 8,
+                height: 8,
+                percentage: 100,
+                samples: 1,
+            },
+            frames: vec![1],
+            chunk_size: 1,
+        };
+        let generation = [9; 16];
+        let mut scene = vec![57; 4096];
+        scene[..7].copy_from_slice(b"BLENDER");
+        let manifest = Manifest::from_bytes(&scene, spec.recipe).unwrap();
+        let descriptor = manifest.encode().unwrap();
+        let digest = sha256(&descriptor);
+        let id = random();
+        std::fs::create_dir_all(dir.path().join("runs")).unwrap();
+        let journal = Journal::create(
+            &dir.path().join("runs"),
+            id,
+            generation,
+            digest,
+            manifest.recipe_hash(),
+        )
+        .unwrap();
+        let mut scheduler = Scheduler::new(&spec.frames, spec.chunk_size).unwrap();
+        let first = scheduler.pull(LOCAL, 1, home.now()).unwrap();
+        let local = queue(first);
+        let run = Run {
+            id,
+            access: Access {
+                lan: Some(generation),
+                cloud: None,
+            },
+            identities: BTreeMap::new(),
+            spec,
+            scene_label: String::new(),
+            direct: None,
+            bundle: Arc::new(Bundle {
+                view: None,
+                scene: Arc::new(scene),
+                manifest,
+                descriptor,
+                digest,
+            }),
+            slices: None,
+            swarm: Default::default(),
+            peer_bytes: 0,
+            sample_bytes: 0,
+            max_sample_bytes: 0,
+            scheduler,
+            cancel: CancellationToken::new(),
+            declined: BTreeSet::new(),
+            restarted: BTreeSet::new(),
+            refusal: None,
+            last_committed: None,
+            input: 0,
+            hits: 0,
+            output: 0,
+            relay: Default::default(),
+            publication: None,
+            journal: Arc::new(RunJournal(Mutex::new(Some(journal)))),
+            receipts: VecDeque::new(),
+            local_count: 0,
+            probes: BTreeMap::new(),
+            next_probe_slot: 0,
+            mixed: None,
+            trace: VecDeque::new(),
+            stale_rejections: 0,
+            started: home.now(),
+            contributors: BTreeMap::new(),
+            issued_attempts: local
+                .iter()
+                .map(|&(attempt, unit)| ((attempt, unit.ordinal), (LOCAL.peer, unit)))
+                .collect(),
+        };
+        home.lock().runs.insert(id, run);
+        home.0.changed.notify_waiters();
+        (
+            dir,
+            home.clone(),
+            RunHandle {
+                home,
+                id,
+                local,
+                delivered: 0,
+            },
+        )
+    }
+
+    async fn commit(run: &mut RunHandle) {
+        let Event::Render { attempt, unit } = run.next().await.unwrap() else {
+            panic!("missing local render");
+        };
+        run.rendered(attempt, unit, pixels(), 1).await.unwrap();
+        let Event::Verified { done, .. } = run.next().await.unwrap() else {
+            panic!("missing verified receipt");
+        };
+        assert_eq!(done, 1);
+    }
+
+    #[tokio::test]
+    async fn complete_waits_for_publication_ack() {
+        let (_dir, home, mut run) = run();
+        run.require_publication().unwrap();
+        commit(&mut run).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), run.next())
+                .await
+                .is_err()
+        );
+        assert!(run.publication_pending());
+        let jobs = home.telemetry().jobs;
+        assert_eq!(jobs[0].verified, 1);
+        assert_eq!(jobs[0].stage, "publishing");
+        assert!(run.finish_publication(true));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), run.next())
+                .await
+                .unwrap()
+                .unwrap(),
+            Event::Complete
+        ));
+        assert_eq!(home.telemetry().jobs[0].stage, "complete");
+    }
+
+    #[tokio::test]
+    async fn failed_publication_never_reports_complete() {
+        let (_dir, home, mut run) = run();
+        run.require_publication().unwrap();
+        commit(&mut run).await;
+        assert!(!run.finish_publication(false));
+        assert!(run.next().await.is_err());
+        assert_eq!(home.telemetry().jobs[0].stage, "failed");
+        drop(run);
+        assert_ne!(home.snapshot()["jobs"][0]["stage"], "complete");
+    }
+
+    #[tokio::test]
+    async fn dropped_pending_publication_fails_closed() {
+        let (_dir, home, mut run) = run();
+        run.require_publication().unwrap();
+        commit(&mut run).await;
+        drop(run);
+        let snapshot = home.snapshot();
+        let job = &snapshot["jobs"][0];
+        assert_eq!(job["stage"], "cancelled");
     }
 }

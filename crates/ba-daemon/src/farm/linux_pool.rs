@@ -6,7 +6,10 @@
 //! pressure, timeout, error, or disconnect. Execution runs inside a detached
 //! supervisor task owning `reaping` and `FarmSlot` so dropping the caller's
 //! future can never orphan a live GPU process or release `FarmSlot` early.
-use super::{child::Task, launcher::Launcher};
+use super::{
+    child::{self, Task},
+    launcher::Launcher,
+};
 use anyhow::{Context, Result, ensure};
 use ba_farm::{CancellationToken, Device, Recipe, Unit, sandbox, wire::Reason};
 use ba_protocol::BaConfig;
@@ -63,6 +66,7 @@ impl Drop for PermitFlag {
 
 struct Lane {
     child: Child,
+    _parent: Parent,
     pid: u32,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -74,6 +78,7 @@ struct Lane {
     recipe: Recipe,
     direct: bool,
     frames: u32,
+    stderr: Option<child::StderrCapture>,
 }
 
 struct Running(Arc<AtomicBool>);
@@ -85,6 +90,7 @@ impl Drop for Running {
 }
 
 struct SpawnCtx {
+    diagnostic: child::Diagnostic,
     exe: PathBuf,
     isolation: sandbox::linux::Isolation,
     config: BaConfig,
@@ -152,16 +158,14 @@ impl Lane {
                 env!("BA_FARM_COMMIT").as_bytes(),
             );
         }
-        let mut child = Command::from(warm.command)
+        let mut command = Command::from(warm.command);
+        command
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if cfg!(test) {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            })
-            .spawn()?;
+            .stderr(Stdio::piped());
+        let (mut child, parent) = spawn(command).await?;
+        let mut stderr = child.stderr.take().map(child::StderrCapture::spawn);
         // Close parent's write end of --info-fd immediately after spawn.
         drop(warm.info_write);
 
@@ -171,7 +175,14 @@ impl Lane {
             Ok(pid) => pid,
             Err(err) => {
                 let _ = child.kill().await;
-                let _ = child.wait().await;
+                if let Ok(status) = child.wait().await
+                    && !status.success()
+                {
+                    return Err(ctx
+                        .diagnostic
+                        .exited(status, stderr.take(), !direct, false)
+                        .await);
+                }
                 return Err(err);
             }
         };
@@ -179,6 +190,7 @@ impl Lane {
 
         Ok(Some(Self {
             child,
+            _parent: parent,
             pid,
             input,
             output,
@@ -189,6 +201,7 @@ impl Lane {
             recipe,
             direct,
             frames: 0,
+            stderr,
         }))
     }
 
@@ -208,6 +221,7 @@ impl Lane {
     async fn stop(&mut self) {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
+        self.stderr.take();
     }
 
     async fn run(
@@ -267,8 +281,11 @@ impl Lane {
                         )
                     }) =>
                 {
-                    let code = self.child.wait().await?.code();
-                    return Err(super::child::exit_error(code, false));
+                    let status = self.child.wait().await?;
+                    return Err(ctx
+                        .diagnostic
+                        .exited(status, self.stderr.take(), !self.direct, false)
+                        .await);
                 }
                 Err(error) => return Err(error),
             };
@@ -303,10 +320,7 @@ impl Lane {
 /// Read bubblewrap's dedicated `--info-fd 901` JSON pipe and resolve the inner
 /// renderer PID for `gpu_slot` accounting, keeping stdout completely clean as
 /// the child's reply pipe from byte 0.
-async fn resolve_pid(
-    child: &mut Child,
-    info_read: Option<std::io::PipeReader>,
-) -> Result<u32> {
+async fn resolve_pid(child: &mut Child, info_read: Option<std::io::PipeReader>) -> Result<u32> {
     let Some(reader) = info_read else {
         return child.id().context("child exited before admission");
     };
@@ -381,6 +395,7 @@ impl Pool {
         let _cancel = stop.clone().drop_guard();
         let demand = launcher.demand.try_clone().map_err(|_| Reason::Failed)?;
         let ctx = SpawnCtx {
+            diagnostic: launcher.diagnostic.clone(),
             exe: launcher.exe.clone(),
             isolation: launcher.isolation,
             config: launcher.config.clone(),
@@ -459,4 +474,68 @@ impl Pool {
         .await
         .map_err(|_| Reason::Failed)?
     }
+}
+
+/// Linux delivers PR_SET_PDEATHSIG when the *thread* that forked exits.
+/// A Tokio worker can be retired even while its runtime and the child are
+/// healthy (e.g. following block_in_place during the kernel cache restore).
+/// Keep the spawning thread alive exactly as long as this child. The thread
+/// owns no child handle, so cancellation still kills and reaps normally.
+pub(super) struct Parent(std::sync::mpsc::Sender<()>);
+
+pub(super) async fn spawn(mut command: Command) -> Result<(Child, Parent)> {
+    let handle = tokio::runtime::Handle::current();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("render-parent".into())
+        .spawn(move || {
+            let child = {
+                let _enter = handle.enter();
+                command.spawn()
+            };
+            let (hold, done) = std::sync::mpsc::channel();
+            let result = child.map(|child| (child, Parent(hold)));
+            if tx.send(result).is_ok() {
+                let _ = done.recv();
+            }
+        })?;
+    Ok(rx.await??)
+}
+
+impl Drop for Parent {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parent_death_fence_tracks_lane_not_request_thread() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    let mut cmd = Command::new("/bin/cat");
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    // SAFETY: prctl sets the calling child's process-local parent-death signal.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let handle = tokio::runtime::Handle::current();
+    let (mut child, guard) = std::thread::spawn(move || handle.block_on(spawn(cmd)))
+        .join()
+        .unwrap()?;
+    let _stdin = child.stdin.take();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), child.wait())
+            .await
+            .is_err()
+    );
+    drop(guard);
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait()).await??;
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    Ok(())
 }

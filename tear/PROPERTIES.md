@@ -930,6 +930,33 @@ scene and the native output reopened by dev-76. Check exact float32 positions,
 triangle indices, object translation and material base color on both exports.
 The fixture generator and oracle require `ba 0.0.0-dev-76` on `PATH`.
 
+## Farm fault and publication regressions (`pbt_chaos_v4_fixes.rs`)
+
+Build `ba-chaos`, `ba-cli`, and `ba-daemon` from the same checkout. Put the
+build directory on `PATH`; for a custom Cargo target directory set
+`BA_CHAOS_BIN` to the absolute controller path. The tests share one fresh
+`--local-only --profile quick` run, with an isolated CPU worker and no provider.
+
+| ID | Observable property |
+|---|---|
+| P-CM-1 | 1,024 seeded expiry/release and delayed-upload schedules. The next attempt precedes fresh work, has a higher sequence, and is the only writer. Every rejected stale replay increments the counter exactly once. |
+| P-CM-2 | Capture the first terminal BKU1 update after observing a live run. Immediately enumerate, decode and hash all destination PNGs before waiting for CLI success; after teardown independently verify geometry and bytes. |
+| P-CM-3 | Saturate and release the roster budget; distinguish `WATCH_BUSY` from `PEER_DENIED`. Exercise 30 live subscribers, half-roster replacement waves, strict v2 decoding and concurrent CLI calls. The broker FD count returns to baseline. |
+| P-CM-4 | Persist generic and specialized Metal binaries, leave a torn staging tree, then attempt an invalid replacement. Only the prior complete generation can be restored. |
+| P-CM-5 | Validate topology configuration using the public CLI; require successful local execution, cleanup, and both reports. |
+
+For a hardware or hybrid run use `ba-chaos --config mesh.toml`. The optional
+`--only F2,F5` selector limits faults; teardown still runs. F1–F3 require
+the corresponding worker faults and a workload long enough for real leases.
+F4 needs three fresh provider instances, and F6 verifies subsequent warm reuse.
+The custom adapter takes `provider_file` and `origin` as for `ba farm provider
+add`, plus a `list_cmd` returning JSON rows with `id` and `name` (the ledger
+tag), and `delete_cmd` or `delete_hook` with `{id}` and optionally `{tag}`.
+No credentials belong in the configuration: `api_key_env` names a variable
+available on Home. A missing topology or an unobserved event is not proof of
+a passing fault. Warm-up time measures probe readiness; production recovery
+includes calibration, a newly issued lease and a verified frame.
+
 ## Progressive Cycles (`tests/mbt_cycles_progressive.rs`)
 
 Set `BA_CYCLES_WORKER` to the packaged binary and run `cargo test --locked

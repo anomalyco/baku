@@ -16,9 +16,72 @@ use ba_protocol::{CommandError, ErrorCode};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+pub type PublicationCallback =
+    Box<dyn FnOnce(bool) -> Result<Option<serde_json::Value>, CommandError>>;
+
 thread_local! {
     /// The farm client of the thread running render handlers.
     static CLIENT: RefCell<Option<Rc<dyn FarmClient>>> = const { RefCell::new(None) };
+    /// Publication acknowledgement for the farm run that produced this invocation's frames.
+    static PUBLICATION: RefCell<Option<PublicationCallback>> = const { RefCell::new(None) };
+}
+
+/// Arm the calling thread's publication acknowledgement. The render client installs this only
+/// after the broker has delivered every verified unit; [`published`] consumes it after the
+/// destination files are durably in place, while dropping it without publication fails closed.
+pub fn install_publication(callback: PublicationCallback) -> Result<(), CommandError> {
+    PUBLICATION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_some() {
+            return Err(CommandError::new(
+                ErrorCode::InternalError,
+                "A farm publication acknowledgement is already pending",
+            ));
+        }
+        *slot = Some(callback);
+        Ok(())
+    })
+}
+
+/// Acknowledge that the invocation's stage has been published durably. A no-op when the run did
+/// not use the farm. Errors mean the broker did not confirm completion.
+pub fn published() -> Result<Option<serde_json::Value>, CommandError> {
+    let callback = PUBLICATION.with(|slot| slot.borrow_mut().take());
+    match callback {
+        Some(callback) => callback(true),
+        None => Ok(None),
+    }
+}
+
+fn cancel_publication() {
+    let callback = PUBLICATION.with(|slot| slot.borrow_mut().take());
+    if let Some(callback) = callback {
+        let _ = callback(false);
+    }
+}
+
+/// Bound one public render invocation. If it returns without publishing (failure, cancellation or
+/// an early exit), the pending acknowledgement is withdrawn and the broker fails closed.
+#[must_use]
+pub struct PublicationScope;
+
+impl PublicationScope {
+    pub fn new() -> Self {
+        cancel_publication();
+        Self
+    }
+}
+
+impl Default for PublicationScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PublicationScope {
+    fn drop(&mut self) {
+        cancel_publication();
+    }
 }
 
 /// Install (or remove, with `None`) the farm client of the calling thread.
@@ -181,5 +244,43 @@ pub fn export_warning_detail(reason: &str, detail: Option<&str>) -> String {
             format!("Rendered locally: scene export refused ({reason}: {detail}). {next}")
         }
         _ => format!("Rendered locally: scene export refused ({reason}). {next}"),
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn publication_ack_is_consumed_before_scope_drop() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let seen = calls.clone();
+        {
+            let _scope = PublicationScope::new();
+            install_publication(Box::new(move |ok| {
+                seen.borrow_mut().push(ok);
+                Ok(None)
+            }))
+            .unwrap();
+            published().unwrap();
+            published().unwrap();
+        }
+        assert_eq!(*calls.borrow(), vec![true]);
+    }
+
+    #[test]
+    fn dropping_scope_without_publish_fails_closed() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let seen = calls.clone();
+        {
+            let _scope = PublicationScope::new();
+            install_publication(Box::new(move |ok| {
+                seen.borrow_mut().push(ok);
+                Ok(None)
+            }))
+            .unwrap();
+        }
+        assert_eq!(*calls.borrow(), vec![false]);
+        published().unwrap();
     }
 }

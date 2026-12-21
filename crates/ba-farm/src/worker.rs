@@ -11,7 +11,7 @@ use crate::{
     store::Store,
     transfer::{Expected, MAX_IMAGE, MAX_SCENE, Scope, Traffic},
     trust::Trust,
-    wire::{Kind, Message, Reason},
+    wire::{Kind, Message, Reason, RenderChildDiagnostic},
 };
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::Connection};
@@ -24,8 +24,14 @@ use std::{
 };
 use tokio::time::{sleep_until, timeout};
 
-pub(crate) fn render_refusal(reason: Reason) -> Option<Value> {
+pub(crate) fn render_refusal(
+    reason: Reason,
+    diagnostic: Option<&RenderChildDiagnostic>,
+) -> Option<Value> {
     let (code, detail) = reason.render_failure()?;
+    let detail = diagnostic
+        .filter(|diagnostic| !diagnostic.is_empty())
+        .map_or_else(|| detail.to_string(), |diagnostic| diagnostic.detail());
     Some(json!({"reason":"worker_render_failed", "error_code":code, "detail":detail}))
 }
 
@@ -54,6 +60,12 @@ pub trait Renderer: Send + Sync + 'static {
     }
     fn contained(&self) -> bool {
         true
+    }
+    /// Structured sanitized diagnostic for the most recent failed warmup or
+    /// render call. Implementations replace it per call and return it once;
+    /// the default preserves renderers that do not capture child stderr.
+    fn take_failure_diagnostic(&self) -> Option<RenderChildDiagnostic> {
+        None
     }
     fn busy(&self) -> bool;
     fn render(
@@ -105,6 +117,7 @@ struct Status {
     path_override: Option<&'static str>,
     relay_peer_id: Option<Hash>,
     outbox_frames: u32,
+    stale_rejections: u64,
 }
 
 pub struct Worker<R> {
@@ -280,6 +293,7 @@ impl<R: Renderer> Worker<R> {
                 path_override: None,
                 relay_peer_id: None,
                 outbox_frames: initial_outbox,
+                stale_rejections: 0,
             }),
         })
     }
@@ -312,6 +326,53 @@ impl<R: Renderer> Worker<R> {
     /// Number of verified frames currently queued in the local outbox.
     pub fn outbox_len(&self) -> usize {
         self.outbox.len()
+    }
+
+    /// Exact worker-side count of stale lease uploads rejected by Home or
+    /// dropped locally as superseded on reconnect.
+    pub fn stale_rejections(&self) -> u64 {
+        self.status.lock().unwrap().stale_rejections
+    }
+
+    fn note_stale_rejection(
+        &self,
+        source: &'static str,
+        run: Id,
+        attempt: Id,
+        ordinal: u32,
+        frame: Option<i32>,
+    ) {
+        let event = {
+            let mut s = self.status.lock().unwrap();
+            s.stale_rejections = s.stale_rejections.saturating_add(1);
+            crate::broker::telemetry::stale_event(
+                "worker",
+                source,
+                run,
+                self.id().as_bytes(),
+                attempt,
+                ordinal,
+                frame,
+            )
+        };
+        crate::broker::telemetry::emit_stale_event(&event);
+    }
+
+    fn prune_superseded_outbox(&self) {
+        let removed = self.outbox.drop_superseded();
+        if removed.is_empty() {
+            return;
+        }
+        for meta in removed {
+            self.note_stale_rejection(
+                "outbox_superseded",
+                meta.key.run,
+                meta.key.attempt,
+                meta.key.ordinal,
+                Some(meta.frame),
+            );
+        }
+        self.sync_outbox_count();
     }
 
     pub fn with_hostname(mut self, name: String) -> Self {
@@ -397,6 +458,7 @@ impl<R: Renderer> Worker<R> {
             "state":s.state,"reason":s.reason,"ineligibility":s.refusal,"leased":s.leased,"path":path,
             "relay_peer_id":s.relay_peer_id.map(hex::encode),
             "outbox_frames":s.outbox_frames,
+            "stale_rejections":s.stale_rejections,
             "rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
             "home_bytes_sent":s.input,"peer_bytes_transferred":s.peer_bytes,"cache_budget_bytes":self.cache.budget(),
             "cache_hit_bytes":s.hits,"input_bytes_sent":s.input
@@ -745,6 +807,7 @@ impl<R: Renderer> Worker<R> {
                     Ok(()) => warmed = true,
                     Err(Reason::LocalPriority) => busy = true,
                     Err(reason) => {
+                        let _ = self.take_render_diagnostic();
                         let failed = reason == Reason::Failed;
                         {
                             let mut status = self.status.lock().unwrap();
@@ -1215,8 +1278,11 @@ impl<R: Renderer> Worker<R> {
         let mut p2p_guard = AbortOnDrop(p2p_cancel, p2p_task);
 
         let metered = link.conn.alpn() == crate::wire::METERED_ALPN;
-        let mut home_queue: std::collections::VecDeque<(u32, crate::manifest::Chunk, Arc<Vec<u64>>)> =
-            my_primaries.into();
+        let mut home_queue: std::collections::VecDeque<(
+            u32,
+            crate::manifest::Chunk,
+            Arc<Vec<u64>>,
+        )> = my_primaries.into();
         let mut cache_full = false;
         let mut p2p_done = p2p_guard.1.is_none();
 
@@ -1392,9 +1458,11 @@ impl<R: Renderer> Worker<R> {
         // and linked-scene framing magic) before advertising Prepared.
         let verify_writer = writer;
         let expected_sha256 = manifest.sha256;
-        let tail = tokio::task::spawn_blocking(move || -> Result<[u8; ba_protocol::farm::linked::MAGIC.len()]> {
-            verify_writer.verify_and_tail(logical, expected_sha256)
-        })
+        let tail = tokio::task::spawn_blocking(
+            move || -> Result<[u8; ba_protocol::farm::linked::MAGIC.len()]> {
+                verify_writer.verify_and_tail(logical, expected_sha256)
+            },
+        )
         .await??;
         manifest.verify_framing(&tail)?;
         if native.is_some() {
@@ -1774,16 +1842,26 @@ impl<R: Renderer> Worker<R> {
                             );
                             upload.handle_receive(link, work, seq, kind, &indices)?;
                         }
-                        Ok((_, Message::DataAck { transfer, hash, status })) => {
-                            let upload = pending_upload
-                                .as_mut()
-                                .context("unsolicited data ack")?;
+                        Ok((
+                            _,
+                            Message::DataAck {
+                                transfer,
+                                hash,
+                                status,
+                            },
+                        )) => {
+                            let upload = pending_upload.as_mut().context("unsolicited data ack")?;
                             upload.handle_data_ack(transfer, hash, status)?;
                         }
-                        Ok((_, Message::Committed { attempt: a, ordinal, sha256 })) => {
-                            let upload = pending_upload
-                                .as_mut()
-                                .context("unsolicited commit")?;
+                        Ok((
+                            _,
+                            Message::Committed {
+                                attempt: a,
+                                ordinal,
+                                sha256,
+                            },
+                        )) => {
+                            let upload = pending_upload.as_mut().context("unsolicited commit")?;
                             upload.handle_committed(a, ordinal, sha256)?;
                             pending_upload = None;
                         }
@@ -1931,11 +2009,15 @@ impl<R: Renderer> Worker<R> {
                         .await?
                     {
                         DrainResult::Done => {}
-                        DrainResult::LocalTimedOut => bail!("upload backpressure deadline exceeded"),
+                        DrainResult::LocalTimedOut => {
+                            bail!("upload backpressure deadline exceeded")
+                        }
                         DrainResult::Disconnected => {
                             save_pending_to_outbox!();
-                            let rem =
-                                collect_remaining(Some((attempt, &units[idx..])), prefetched.take());
+                            let rem = collect_remaining(
+                                Some((attempt, &units[idx..])),
+                                prefetched.take(),
+                            );
                             return self.finish_heal(link, work, &rem).await;
                         }
                     }
@@ -1973,8 +2055,10 @@ impl<R: Renderer> Worker<R> {
                         }
                         DrainResult::Disconnected => {
                             save_pending_to_outbox!();
-                            let rem =
-                                collect_remaining(Some((attempt, &units[idx..])), prefetched.take());
+                            let rem = collect_remaining(
+                                Some((attempt, &units[idx..])),
+                                prefetched.take(),
+                            );
                             return self.finish_heal(link, work, &rem).await;
                         }
                     }
@@ -1990,14 +2074,13 @@ impl<R: Renderer> Worker<R> {
                     stop.clone(),
                 ));
                 let mut pressure = tokio::time::interval(Duration::from_millis(250));
-                let hard_offline_deadline =
-                    tokio::time::Instant::now() + Duration::from_secs(600);
+                let hard_offline_deadline = tokio::time::Instant::now() + Duration::from_secs(600);
                 let mut link_dropped = false;
 
                 enum StepResult {
                     Online(Vec<u8>),
                     Offline(Vec<u8>),
-                    YieldOrFail(Reason),
+                    YieldOrFail(Reason, Option<RenderChildDiagnostic>),
                     Stop(Reason),
                 }
 
@@ -2012,7 +2095,10 @@ impl<R: Renderer> Worker<R> {
                             }
                             result = &mut render => match result {
                                 Ok(png) => break StepResult::Offline(png),
-                                Err(_) => break StepResult::Stop(Reason::Failed),
+                                Err(_) => {
+                                    let _ = self.take_render_diagnostic();
+                                    break StepResult::Stop(Reason::Failed);
+                                }
                             }
                         }
                         continue;
@@ -2047,6 +2133,15 @@ impl<R: Renderer> Worker<R> {
                     tokio::select! {
                         biased;
                         _ = sleep_until(effective_deadline) => {
+                            // After system suspension the timer may fire before QUIC
+                            // reports EOF. Fence this transport, preserve only work
+                            // already in flight and ask Home to validate the outbox.
+                            // Never extend the upload deadline or reuse the old grant.
+                            if tokio::time::Instant::now() >= deadline + Duration::from_secs(1)
+                                && !self.is_revoked_local() && link.conn.close_reason().is_none()
+                            {
+                                link.conn.close(0u32.into(), b"lease elapsed during suspension");
+                            }
                             if link.conn.close_reason().is_some() && !is_revoked(&link.conn) {
                                 save_pending_to_outbox!();
                                 link_dropped = true;
@@ -2172,7 +2267,10 @@ impl<R: Renderer> Worker<R> {
                         }
                         result = &mut render => match result {
                             Ok(png) => break StepResult::Online(png),
-                            Err(reason) => break StepResult::YieldOrFail(reason),
+                            Err(reason) => {
+                                let diagnostic = self.take_render_diagnostic();
+                                break StepResult::YieldOrFail(reason, diagnostic);
+                            }
                         }
                     }
                 };
@@ -2207,10 +2305,10 @@ impl<R: Renderer> Worker<R> {
                         );
                         return self.finish_heal(link, work, &rem).await;
                     }
-                    StepResult::YieldOrFail(reason) => {
+                    StepResult::YieldOrFail(reason, diagnostic) => {
                         self.renderer.retire().await;
-                        let max_wait = (reason == Reason::LocalPriority)
-                            .then_some(Duration::from_secs(5));
+                        let max_wait =
+                            (reason == Reason::LocalPriority).then_some(Duration::from_secs(5));
                         match self
                             .drain_uploads(
                                 link,
@@ -2226,8 +2324,17 @@ impl<R: Renderer> Worker<R> {
                                 if reason == Reason::LocalPriority {
                                     let _ = link.send(Message::Yield { attempt, reason }).await;
                                 } else {
-                                    self.status.lock().unwrap().refusal = render_refusal(reason);
-                                    let _ = link.send(Message::Failed { attempt, reason }).await;
+                                    self.status.lock().unwrap().refusal =
+                                        render_refusal(reason, diagnostic.as_ref());
+                                    let message = match diagnostic {
+                                        Some(diagnostic) => Message::FailedDiagnostic {
+                                            attempt,
+                                            reason,
+                                            diagnostic,
+                                        },
+                                        None => Message::Failed { attempt, reason },
+                                    };
+                                    let _ = link.send(message).await;
                                 }
                                 expect_release(link, work_offer).await?;
                                 return Ok(LeasesOutcome::Released);
@@ -2561,6 +2668,7 @@ impl<R: Renderer> Worker<R> {
                     }
                 }
                 res = &mut render => {
+                    let _ = self.take_render_diagnostic();
                     return res.map_err(|r| anyhow::anyhow!("offline render failed: {r:?}"));
                 }
             }
@@ -2648,6 +2756,7 @@ impl<R: Renderer> Worker<R> {
                     }
                 }
                 res = &mut render => {
+                    let _ = self.take_render_diagnostic();
                     return res.map_err(|r| anyhow::anyhow!("resumed render failed: {r:?}"));
                 }
             }
@@ -2742,6 +2851,9 @@ impl<R: Renderer> Worker<R> {
                         return Ok(MeshRenderResult::Yielded);
                     }
                     Err(reason) => {
+                        let diagnostic = self.take_render_diagnostic();
+                        self.status.lock().unwrap().refusal =
+                            render_refusal(reason, diagnostic.as_ref());
                         let _ = ch.send_msg(&crate::mesh::MeshMsg::Failed {
                             attempt,
                             reason_code: reason.code(),
@@ -2794,7 +2906,10 @@ impl<R: Renderer> Worker<R> {
                     }
                     result = &mut render => match result {
                         Ok(png) => return Ok(ComputeOutcome::RenderedOffline(png)),
-                        Err(_) => bail!("offline render failed"),
+                        Err(_) => {
+                            let _ = self.take_render_diagnostic();
+                            bail!("offline render failed");
+                        }
                     }
                 }
                 continue;
@@ -2802,6 +2917,11 @@ impl<R: Renderer> Worker<R> {
             tokio::select! {
                 biased;
                 _ = sleep_until(deadline) => {
+                    if tokio::time::Instant::now() >= deadline + Duration::from_secs(1)
+                        && !self.is_revoked_local() && link.conn.close_reason().is_none()
+                    {
+                        link.conn.close(0u32.into(), b"lease elapsed during suspension");
+                    }
                     if link.conn.close_reason().is_some() && !is_revoked(&link.conn) {
                         link_dropped = true;
                         let mut s = self.status.lock().unwrap();
@@ -2842,8 +2962,18 @@ impl<R: Renderer> Worker<R> {
                         return Ok(ComputeOutcome::YieldedOrFailed);
                     }
                     Err(reason) => {
-                        self.status.lock().unwrap().refusal = render_refusal(reason);
-                        let _ = link.send(Message::Failed { attempt, reason }).await;
+                        let diagnostic = self.take_render_diagnostic();
+                        self.status.lock().unwrap().refusal =
+                            render_refusal(reason, diagnostic.as_ref());
+                        let message = match diagnostic {
+                            Some(diagnostic) => Message::FailedDiagnostic {
+                                attempt,
+                                reason,
+                                diagnostic,
+                            },
+                            None => Message::Failed { attempt, reason },
+                        };
+                        let _ = link.send(message).await;
                         return Ok(ComputeOutcome::YieldedOrFailed);
                     }
                 }
@@ -2869,6 +2999,12 @@ impl<R: Renderer> Worker<R> {
             self.sync_outbox_count();
         }
         bail!("lease stopped")
+    }
+
+    fn take_render_diagnostic(&self) -> Option<RenderChildDiagnostic> {
+        self.renderer
+            .take_failure_diagnostic()
+            .filter(|diagnostic| !diagnostic.is_empty())
     }
 
     fn is_revoked_local(&self) -> bool {
@@ -2955,7 +3091,10 @@ impl<R: Renderer> Worker<R> {
                             mesh_conn.close(0u32.into(), b"end");
                             match outcome {
                                 Ok(res) => return Ok(res),
-                                Err(err) if err.to_string().contains("cancelled") || err.to_string().contains("revoked") => {
+                                Err(err)
+                                    if err.to_string().contains("cancelled")
+                                        || err.to_string().contains("revoked") =>
+                                {
                                     return Err(err);
                                 }
                                 Err(_) => {
@@ -3139,7 +3278,10 @@ impl<R: Renderer> Worker<R> {
                     .await?;
                     for unit in units {
                         let start = Instant::now();
-                        match self.render_mesh_cancellable(ch, work, attempt, unit).await? {
+                        match self
+                            .render_mesh_cancellable(ch, work, attempt, unit)
+                            .await?
+                        {
                             MeshRenderResult::Rendered(png) => {
                                 let ms = start.elapsed().as_millis() as u64;
                                 self.enqueue_outbox(work, attempt, unit, &png, ms)?;
@@ -3168,6 +3310,7 @@ impl<R: Renderer> Worker<R> {
         R2: tokio::io::AsyncRead + Unpin,
         W2: tokio::io::AsyncWrite + Unpin,
     {
+        self.prune_superseded_outbox();
         let entries: Vec<_> = self
             .outbox
             .entries()
@@ -3213,8 +3356,19 @@ impl<R: Renderer> Worker<R> {
                         break;
                     }
                     crate::mesh::MeshMsg::FlushDiscard {
-                        attempt, ordinal, ..
+                        attempt,
+                        ordinal,
+                        reason_code,
                     } if attempt == meta.key.attempt && ordinal == meta.key.ordinal => {
+                        if Reason::from_code(reason_code) == Some(Reason::StaleLease) {
+                            self.note_stale_rejection(
+                                "mesh_flush_discard",
+                                meta.key.run,
+                                meta.key.attempt,
+                                meta.key.ordinal,
+                                Some(meta.frame),
+                            );
+                        }
                         self.outbox.remove(meta.key);
                         self.sync_outbox_count();
                         break;
@@ -3252,15 +3406,22 @@ impl<R: Renderer> Worker<R> {
                                 crate::mesh::MeshMsg::FlushDiscard {
                                     attempt: a,
                                     ordinal: o,
-                                    ..
+                                    reason_code,
                                 } if a == meta.key.attempt && o == meta.key.ordinal => {
+                                    if Reason::from_code(reason_code) == Some(Reason::StaleLease) {
+                                        self.note_stale_rejection(
+                                            "mesh_flush_discard",
+                                            meta.key.run,
+                                            meta.key.attempt,
+                                            meta.key.ordinal,
+                                            Some(meta.frame),
+                                        );
+                                    }
                                     self.outbox.remove(meta.key);
                                     self.sync_outbox_count();
                                     break;
                                 }
-                                crate::mesh::MeshMsg::Cancel { run, .. }
-                                    if run == meta.key.run =>
-                                {
+                                crate::mesh::MeshMsg::Cancel { run, .. } if run == meta.key.run => {
                                     self.outbox.clear_run(run);
                                     self.swarm.clear_mesh_grant(Some(run));
                                     self.sync_outbox_count();
@@ -3286,6 +3447,7 @@ impl<R: Renderer> Worker<R> {
     }
 
     async fn flush_outbox_direct(&self, link: &mut Link) -> Result<()> {
+        self.prune_superseded_outbox();
         let entries = self.outbox.entries();
         let mut remaining = entries.len() as u32;
         let mut traffic = Traffic::default();
@@ -3326,18 +3488,20 @@ impl<R: Renderer> Worker<R> {
             })
             .await?;
             let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(600);
-            let (first_seq, first_msg) =
-                match self.feedback_bounded(link, meta.key.attempt, flush_deadline).await {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        if err.to_string().contains("cancelled") {
-                            self.outbox.clear_run(meta.key.run);
-                            self.swarm.clear_mesh_grant(Some(meta.key.run));
-                            self.sync_outbox_count();
-                        }
-                        return Err(err);
+            let (first_seq, first_msg) = match self
+                .feedback_bounded(link, meta.key.attempt, flush_deadline)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if err.to_string().contains("cancelled") {
+                        self.outbox.clear_run(meta.key.run);
+                        self.swarm.clear_mesh_grant(Some(meta.key.run));
+                        self.sync_outbox_count();
                     }
-                };
+                    return Err(err);
+                }
+            };
             match first_msg {
                 Message::Committed {
                     attempt, ordinal, ..
@@ -3346,8 +3510,19 @@ impl<R: Renderer> Worker<R> {
                     self.sync_outbox_count();
                 }
                 Message::FlushDiscard {
-                    attempt, ordinal, ..
+                    attempt,
+                    ordinal,
+                    reason,
                 } if attempt == meta.key.attempt && ordinal == meta.key.ordinal => {
+                    if reason == Reason::StaleLease {
+                        self.note_stale_rejection(
+                            "flush_discard",
+                            meta.key.run,
+                            meta.key.attempt,
+                            meta.key.ordinal,
+                            Some(meta.frame),
+                        );
+                    }
                     self.outbox.remove(meta.key);
                     self.sync_outbox_count();
                 }
@@ -3379,9 +3554,7 @@ impl<R: Renderer> Worker<R> {
                             bail!("expected flush chunk credit");
                         };
                         ensure!(
-                            a == meta.key.attempt
-                                && o == meta.key.ordinal
-                                && indices == [n as u32],
+                            a == meta.key.attempt && o == meta.key.ordinal && indices == [n as u32],
                             "wrong flush chunk credit"
                         );
                         let data = manifest.chunk(n as u32, &png)?;
@@ -3407,8 +3580,17 @@ impl<R: Renderer> Worker<R> {
                         Message::FlushDiscard {
                             attempt: a,
                             ordinal: o,
-                            ..
+                            reason,
                         } if a == meta.key.attempt && o == meta.key.ordinal => {
+                            if reason == Reason::StaleLease {
+                                self.note_stale_rejection(
+                                    "flush_discard",
+                                    meta.key.run,
+                                    meta.key.attempt,
+                                    meta.key.ordinal,
+                                    Some(meta.frame),
+                                );
+                            }
                             self.outbox.remove(meta.key);
                             self.sync_outbox_count();
                         }
@@ -3698,7 +3880,8 @@ impl PendingUpload {
                 awaiting_acks,
                 ..
             } => {
-                let all_acked = *next_stage == manifest.chunks.len() + 1 && awaiting_acks.is_empty();
+                let all_acked =
+                    *next_stage == manifest.chunks.len() + 1 && awaiting_acks.is_empty();
                 if all_acked {
                     self.deadline
                 } else {
@@ -3714,7 +3897,9 @@ impl PendingUpload {
         while i < self.stream_tasks.len() {
             if self.stream_tasks[i].is_finished() {
                 let handle = self.stream_tasks.swap_remove(i);
-                if let Some(res) = futures_lite::future::block_on(futures_lite::future::poll_once(handle)) {
+                if let Some(res) =
+                    futures_lite::future::block_on(futures_lite::future::poll_once(handle))
+                {
                     res??;
                 }
             } else {
@@ -3793,7 +3978,10 @@ impl PendingUpload {
         );
         match kind {
             Kind::Table => {
-                ensure!(*next_stage == 0 && indices == [0], "unsolicited table request");
+                ensure!(
+                    *next_stage == 0 && indices == [0],
+                    "unsolicited table request"
+                );
                 let (acks, handle) = work.traffic.send_window_async(
                     link,
                     self.scope,
@@ -3903,7 +4091,11 @@ impl LeasesOutcome {
     /// Only after all credited uploads have committed and Home has
     /// explicitly released the offer, on either transport.
     fn clean_release(had_lease: bool) -> Self {
-        if had_lease { Self::Committed } else { Self::Released }
+        if had_lease {
+            Self::Committed
+        } else {
+            Self::Released
+        }
     }
 }
 
@@ -3919,8 +4111,6 @@ fn is_revoked(conn: &Connection) -> bool {
             if c.error_code == 2u32.into() && &c.reason[..] == b"revoked"
     )
 }
-
-
 
 async fn stopped(link: &Link, attempt: Id) -> Result<()> {
     link.send(Message::Stopped {
