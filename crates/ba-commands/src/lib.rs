@@ -316,6 +316,24 @@ impl HandlerRegistry {
                         started.saturating_duration_since(admitted.queued_at.unwrap_or(started));
                     clock.report(&mut val, queued, total, now);
                 }
+                // A render runs in another process and reads the scene's external files
+                // itself: what the session read is stamped where it loads them.
+                let inspection = match cmd {
+                    "session.open" | "session.reset" | "snapshot.restore" => {
+                        ctx.state.inputs.rebase(ctx.engine)
+                    }
+                    "asset.load" | "asset.import" => ctx.state.inputs.imported(ctx.engine),
+                    "session.save" if render_executor::enabled() => {
+                        ctx.state.inputs.refresh(ctx.engine)
+                    }
+                    _ => Ok(()),
+                };
+                // Unavailable disk inputs block the next GPU call, never authoring.
+                if let Err(err) = inspection
+                    && render_executor::enabled()
+                {
+                    val["render_input_error"] = Value::String(err.message);
+                }
                 ctx.state.command_count += 1;
                 if ba_spec::accepts_detail(spec) && !compact::wants_detail(&clean_params) {
                     compact::compact(cmd, &clean_params, &mut val);

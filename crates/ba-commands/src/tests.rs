@@ -130,6 +130,31 @@ fn a_command_writes_through_the_sessions_journal() {
     assert!(s.state.files.touched_since(point));
 }
 
+#[test]
+fn loading_a_scene_stamps_the_files_it_reads() {
+    let mut s = Session::factory();
+    let library = s.dir.path().join("library.blend");
+    let library = library.to_string_lossy().into_owned();
+    s.ok("session.save", json!({"path": library}));
+    s.ok("session.reset", json!({}));
+    assert!(s.state.inputs.library_receipts().is_empty());
+    // A linked library is read at the load: its receipt is taken then, so a render of this
+    // session verifies the file instead of refusing one it never saw.
+    s.ok(
+        "asset.load",
+        json!({"path": library, "link": true, "datablocks": {"objects": ["Cube"]}}),
+    );
+    let receipts = s.state.inputs.library_receipts();
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    assert!(receipts.values().all(Option::is_some), "{receipts:?}");
+    s.state.inputs.verify_libraries().unwrap();
+
+    // A scene that replaces this one starts from its own files.
+    s.ok("session.reset", json!({}));
+    assert!(s.state.inputs.library_receipts().is_empty());
+    assert!(s.state.inputs.inspection_error().is_none());
+}
+
 #[cfg(feature = "script")]
 mod script {
     use super::*;
