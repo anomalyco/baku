@@ -250,19 +250,16 @@ fn unit_scale(engine: &NativeEngine) -> f32 {
 /// The managed material `name`, created with a Principled surface when it does not exist.
 /// Returns the graph and whether it still has to be filled in.
 fn managed<'a>(engine: &'a mut NativeEngine, name: &str) -> Result<(Graph<'a>, bool)> {
-    if let Ok(found) = engine.find(Kind::Material, name)
-        && tagged(engine, found, name)
-    {
-        return Ok((
-            Graph {
-                engine,
-                material: name.to_owned(),
-            },
-            false,
-        ));
+    // A material of this name that this module does not own stays as it is. The managed
+    // one then has a suffixed name, so it is found by its tag.
+    let earlier = engine
+        .items(Kind::Material)
+        .into_iter()
+        .find(|&material| tagged(engine, material, name));
+    if let Some(earlier) = earlier {
+        let material = id_name(engine, earlier)?;
+        return Ok((Graph { engine, material }, false));
     }
-    // A material of this name that this module does not own stays as it is; the new one
-    // then gets a suffixed name.
     let created = engine.create(Kind::Material, name).map_err(text)?;
     let material = id_name(engine, created)?;
     engine.enable_nodes(created).map_err(text)?;
@@ -405,12 +402,15 @@ fn droplet_material(engine: &mut NativeEngine, look: &BeerLambertLiquidShader) -
     finish(graph, &name)
 }
 
-/// The materials of one take, by name.
+/// The materials of one take, by name: the ones the request names per layer, and the
+/// automatic ones.
 pub(super) struct Materials {
     custom: BTreeMap<Layer, String>,
     default: Option<String>,
     liquid: Option<String>,
     droplets: Option<String>,
+    /// The open film of a turbid look.
+    thin_film: Option<String>,
 }
 
 impl Materials {
@@ -442,10 +442,11 @@ impl Materials {
         let mut default = None;
         let mut liquid = None;
         let mut droplets = None;
+        let mut thin_film = None;
         if has_liquid || has_spray || has_other || has_thin {
             let look = resolved_look(seq)?;
             if has_thin && look.clear_fraction < 1. {
-                custom.insert(Layer::ThinFilm, dielectric(engine, &look, true)?);
+                thin_film = Some(dielectric(engine, &look, true)?);
             }
             if seq.legacy_foam() {
                 default = Some(dielectric(engine, &look, false)?);
@@ -466,6 +467,7 @@ impl Materials {
             default,
             liquid,
             droplets,
+            thin_film,
         })
     }
 
@@ -481,6 +483,7 @@ impl Materials {
         let automatic = match layer {
             Layer::Liquid => self.liquid.as_ref().or(self.default.as_ref()),
             Layer::Spray => self.droplets.as_ref().or(self.default.as_ref()),
+            Layer::ThinFilm => self.thin_film.as_ref().or(self.default.as_ref()),
             _ => self.default.as_ref(),
         };
         let Some(name) = self

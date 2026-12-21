@@ -255,6 +255,61 @@ pub fn keys(engine: &NativeEngine, object: &str, property: &str) -> Vec<(i64, bo
     keys
 }
 
+/// Check that the keys of `property` on `object` hold: every key interpolates as a constant
+/// and the curve is marked as one of discrete integer values, so a frame between two keys
+/// reads the earlier key's value and not a blend towards the next.
+pub fn assert_held(engine: &NativeEngine, object: &str, property: &str) {
+    const INT_VALUES: i64 = 1 << 11;
+    const DISCRETE_VALUES: i64 = 1 << 12;
+    let handle = engine.find(Kind::Object, object).unwrap();
+    let action = engine
+        .value(handle)
+        .unwrap()
+        .follow("adt")
+        .and_then(|animation| animation.follow("action"))
+        .unwrap_or_else(|| panic!("{object} has no action"))
+        .id_name()
+        .to_owned();
+    let action = engine.find(Kind::Action, &action).unwrap();
+    let mut curves = 0;
+    for curve in engine.collection_items(action, "fcurves").unwrap() {
+        let curve = engine.value(curve).unwrap();
+        let path = curve.data("rna_path").unwrap_or_default();
+        let path = path.split(|&byte| byte == 0).next().unwrap_or_default();
+        if path != property.as_bytes() {
+            continue;
+        }
+        curves += 1;
+        let interpolation: Vec<i64> = curve.array("bezt").map(|key| key.int("ipo")).collect();
+        assert_eq!(
+            interpolation,
+            [0, 0, 0],
+            "{object}: {property} keys must be constant"
+        );
+        assert_eq!(
+            curve.int("flag") & (INT_VALUES | DISCRETE_VALUES),
+            INT_VALUES | DISCRETE_VALUES,
+            "{object}: {property} curve must hold discrete integer values"
+        );
+    }
+    assert_eq!(curves, 1, "{object}: one {property} curve");
+    // The parsed animation agrees with the raw keys.
+    let animation = ba_blend::rig::anim_data(engine.value(handle).unwrap()).unwrap();
+    let parsed = engine
+        .document()
+        .get(animation.action)
+        .and_then(ba_blend::rig::action)
+        .unwrap();
+    for curve in parsed
+        .all_fcurves()
+        .filter(|curve| curve.rna_path == property)
+    {
+        assert!(
+            curve.keyframes.iter().all(|key| key.interpolation == 0),
+            "{object}: {property} keys parse as constant"
+        );
+    }
+}
 /// Check that the mesh object `object` holds exactly `written`: the same vertices in the
 /// same order, bit for bit, and the same triangles, both as authored and as evaluated.
 pub fn assert_geometry(engine: &NativeEngine, object: &str, written: &Frame) {
@@ -289,7 +344,7 @@ pub fn assert_geometry(engine: &NativeEngine, object: &str, written: &Frame) {
 
 /// Check what `fluid.import_sequence` leaves for `take` under `base`: one object per
 /// nonempty sample, in the collection only, with exact geometry and visibility keyed to
-/// the sample's interval. Returns the number of objects.
+/// the sample's interval and held between the keys. Returns the number of objects.
 pub fn assert_keyed(engine: &NativeEngine, base: &str, take: &Take) -> usize {
     let collection = engine.find(Kind::Collection, base).unwrap();
     let mut found: Vec<String> = engine
@@ -315,6 +370,7 @@ pub fn assert_keyed(engine: &NativeEngine, base: &str, take: &Take) -> usize {
                     [(first - 1, true), (first, false), (after, true)],
                     "{name}: {property} keys"
                 );
+                assert_held(engine, &name, property);
             }
             expected.push(name);
         }

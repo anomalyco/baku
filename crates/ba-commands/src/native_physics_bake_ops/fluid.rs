@@ -26,6 +26,7 @@ pub mod synthetic;
 
 use super::xform::M4;
 use super::{Host, NativeContext, bake::PhysicsRequest, scene};
+use crate::file_rollback::file_identity;
 use ba_core::dom::{Kind, NativeEngine};
 use ba_fluid_gpu::bench_scene;
 use ba_fluid_gpu::collider::Collider;
@@ -118,17 +119,45 @@ pub fn shader_preset_json(name: &str) -> Result<Value, CommandError> {
 // ---------------------------------------------------------------------------
 
 /// Every built-in preset, or the one material preset `name` selects.
+///
+/// `preset` is another spelling of `name`. Anything else in the request is refused, so a
+/// misspelled key never answers with the whole catalogue.
 pub fn handle_presets(_ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let name = params
-        .as_object()
-        .and_then(|map| get(map, "name").or_else(|| get(map, "preset")));
+    const HINT: &str = "Pass {\"name\": \"arterial_blood\"}, or no name for every preset.";
+    let empty = Map::new();
+    let map = match params {
+        Value::Null => &empty,
+        Value::Object(map) => map,
+        other => {
+            return Err(validation(
+                format!("'params' must be an object, got {other}"),
+                HINT,
+            ));
+        }
+    };
+    let mut name: Option<&str> = None;
+    for (key, value) in map {
+        if !matches!(key.as_str(), "name" | "preset") {
+            return Err(validation(format!("Unknown fluid.presets.{key}"), HINT));
+        }
+        let given = match value {
+            Value::Null => continue,
+            Value::String(given) => given.as_str(),
+            other => {
+                return Err(validation(
+                    format!("'{key}' must be a string, got {other}"),
+                    HINT,
+                ));
+            }
+        };
+        if name.is_some_and(|earlier| earlier != given) {
+            return Err(validation("Conflicting 'name' and 'preset'", HINT));
+        }
+        name = Some(given);
+    }
     match name {
         None => Ok(presets_json()),
-        Some(Value::String(name)) => shader_preset_json(name),
-        Some(other) => Err(validation(
-            format!("'name' must be a string, got {other}"),
-            "Pass {\"name\": \"arterial_blood\"}, or no name for every preset.",
-        )),
+        Some(name) => shader_preset_json(name),
     }
 }
 
@@ -153,21 +182,31 @@ pub fn handle_load_sequence_frame(
 /// Bake a GPU fluid for `request`; `gpu_fluid` is the request's `gpu_fluid` object.
 ///
 /// A fluid samples its output with `gpu_fluid.stride`; the request's frame step does not
-/// apply and the result reports a step of 1.
+/// apply and the result reports a step of 1. The result is a `bake.physics` result: the raw
+/// map summaries are under `gpu_fluid` only, where `fluid.solve` repeats them at the top.
 pub(crate) fn bake(
     ctx: &mut NativeContext<'_>,
     request: &PhysicsRequest,
     gpu_fluid: &Value,
 ) -> Result<Value, CommandError> {
-    run_gpu_fluid_bake(
+    let mut result = run_gpu_fluid_bake(
         ctx,
         &request.objects,
         request.frame_start,
         request.frame_end,
         gpu_fluid,
         request.overwrite,
-    )
+    )?;
+    if let Some(map) = result.as_object_mut() {
+        for key in SOLVE_ONLY_KEYS {
+            map.remove(key);
+        }
+    }
+    Ok(result)
 }
+
+/// Top-level result keys of `fluid.solve` that the `bake.physics` result has no place for.
+const SOLVE_ONLY_KEYS: [&str; 2] = ["textures", "bake_uv"];
 
 /// Shared script boundary for introspection, solving and playback.
 ///
@@ -214,12 +253,14 @@ fn run_gpu_fluid_script(
                 blend_file: &blend_file,
                 host: Some(&*ctx.host),
             };
-            let dir = directory(&paths, map, "sequence_dir", false)?.ok_or_else(|| {
-                validation(
-                    "Missing sequence_dir",
-                    "Pass the directory containing sequence.json or rain.json.",
-                )
-            })?;
+            let dir = directory(&paths, map, "sequence_dir", false)
+                .map_err(CommandError::from)?
+                .ok_or_else(|| {
+                    validation(
+                        "Missing sequence_dir",
+                        "Pass the directory containing sequence.json or rain.json.",
+                    )
+                })?;
             playback::load(ctx, map, &dir, action == "import_sequence")
         }
         "bake" | "solve" => {
@@ -289,18 +330,47 @@ struct Paths<'a> {
     host: Option<&'a dyn Host>,
 }
 
+/// Why a directory did not resolve.
+enum PathError {
+    /// The request spelled it in a way that cannot be expanded.
+    Request(CommandError),
+    /// The host refused it. The error keeps the host's code, hint and details.
+    Host(CommandError),
+}
+
+impl From<PathError> for CommandError {
+    fn from(error: PathError) -> Self {
+        match error {
+            PathError::Request(error) | PathError::Host(error) => error,
+        }
+    }
+}
+
 impl Paths<'_> {
     /// The directory `raw` names under `key`, for writing (`write`) or reading.
-    fn resolve(&self, key: &str, raw: &str, write: bool) -> Result<PathBuf, CommandError> {
-        let expanded = expand_path(raw, self.blend_file)?;
+    fn resolve(&self, key: &str, raw: &str, write: bool) -> Result<PathBuf, PathError> {
+        let expanded = expand_path(raw, self.blend_file).map_err(PathError::Request)?;
         let Some(host) = self.host else {
             return Ok(PathBuf::from(expanded));
         };
         host.resolve(Path::new(&expanded), write)
             .map_err(|mut error| {
                 error.message = format!("{key} '{raw}': {}", error.message);
-                error
+                PathError::Host(error)
             })
+    }
+}
+
+/// A directory of a plan: a host's refusal ends the plan as the host's own error, and a
+/// badly spelled request joins the plan's other errors.
+fn settle<T>(
+    result: Result<T, PathError>,
+    errors: &mut Vec<String>,
+) -> Result<Option<T>, CommandError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(PathError::Host(error)) => Err(error),
+        Err(PathError::Request(error)) => Ok(collect(Err(error), errors)),
     }
 }
 
@@ -512,6 +582,31 @@ fn mirrors(world: &M4) -> bool {
     determinant < 0.0
 }
 
+/// Whether the object or one of its parents has a zero scale component. The evaluated
+/// graph places such an object at the identity, so its world matrix does not describe it.
+fn collapsed(engine: &NativeEngine, object: ba_core::dom::Handle) -> bool {
+    let mut at = Some(object);
+    for _ in 0..64 {
+        let Some(handle) = at else {
+            break;
+        };
+        for path in ["scale", "delta_scale"] {
+            let zero = engine.get_json(handle, path).ok().is_some_and(|value| {
+                value.as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.as_f64().is_some_and(|component| component == 0.0))
+                })
+            });
+            if zero {
+                return true;
+            }
+        }
+        at = scene::parent(engine, handle).ok().flatten();
+    }
+    false
+}
+
 /// Triangles of an authored mesh as face-corner indices, in face order.
 fn corner_triangles(mesh: &ba_blend::mesh::Mesh) -> Result<Vec<[usize; 3]>, String> {
     let mut out = Vec::new();
@@ -556,7 +651,7 @@ fn scene_uv_candidates(
         if scene::object_type(engine, handle).is_ok_and(|kind| kind != "MESH") {
             continue;
         }
-        if name == output_object || name.starts_with(&out_prefix) {
+        if name == output_object || name.starts_with(&out_prefix) || collapsed(engine, handle) {
             continue;
         }
         let Ok(mesh) = engine.mesh_read(handle) else {
@@ -605,6 +700,11 @@ fn extract_scene_uv_mesh(
     let kind = scene::object_type(engine, handle).map_err(|e| e.message)?;
     if kind != "MESH" {
         return Err(format!("scene object '{name}' is {kind}, expected MESH"));
+    }
+    if collapsed(engine, handle) {
+        return Err(format!(
+            "scene object '{name}' or one of its parents has a zero scale, so it has no surface to wet"
+        ));
     }
     let mesh = engine.mesh_read(handle).map_err(|e| e.to_string())?;
     if mesh.uvs.is_empty() {
@@ -1018,29 +1118,6 @@ fn check_map(path: &Path, overwrite: bool) -> std::io::Result<bool> {
     }
 }
 
-/// The file's device, inode and number of names. Without inode numbers the size and
-/// modification time stand in, and the file counts as having one name.
-fn file_identity(path: &Path) -> Option<(u64, u64, u64)> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some((meta.dev(), meta.ino(), meta.nlink()))
-    }
-    #[cfg(not(unix))]
-    {
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |since| since.as_nanos() as u64);
-        Some((meta.len(), modified, 1))
-    }
-}
-
 /// The directories `create_dir_all(dir)` would make, outermost first.
 fn missing_dirs(dir: Option<&Path>) -> Vec<PathBuf> {
     let mut missing = Vec::new();
@@ -1252,6 +1329,8 @@ impl MapBatch {
 
     /// Keep cache files and scene publication in the same rollback scope: every destination
     /// is announced to the host before it is replaced, and a failed `apply` puts the files back.
+    /// The host hears the end of the attempt for every file it was told about, after a
+    /// failed attempt has been undone.
     fn publish<T>(
         mut self,
         ctx: &mut NativeContext<'_>,
@@ -1270,16 +1349,26 @@ impl MapBatch {
             }
             check_map(path, overwrite).map_err(|e| fluid_error(e.into()))?;
         }
+        let mut announced = Vec::with_capacity(targets.len());
+        let mut refused = Ok(());
         for path in &targets {
-            ctx.host.before_write(path)?;
+            if let Err(error) = ctx.host.before_write(path) {
+                refused = Err(error);
+                break;
+            }
+            announced.push(path);
         }
-        self.install(overwrite).map_err(|e| fluid_error(e.into()))?;
-        let result = apply(ctx)?;
-        self.commit();
-        for path in &targets {
+        let result = refused
+            .and_then(|()| self.install(overwrite).map_err(|e| fluid_error(e.into())))
+            .and_then(|()| apply(ctx));
+        match &result {
+            Ok(_) => self.commit(),
+            Err(_) => drop(self),
+        }
+        for path in announced {
             ctx.host.after_write(path);
         }
-        Ok(result)
+        result
     }
 
     fn commit(mut self) {
@@ -1493,14 +1582,14 @@ impl MapWriter<'_> {
 }
 
 /// Where a raw map section's `out_dir` resolves for writing.
-fn map_dir(paths: &Paths<'_>, key: &str, dir: &Path) -> Result<PathBuf, CommandError> {
+fn map_dir(paths: &Paths<'_>, key: &str, dir: &Path) -> Result<PathBuf, PathError> {
     let raw = dir.to_string_lossy();
     let raw = raw.trim();
     if raw.is_empty() {
-        return Err(validation(
+        return Err(PathError::Request(validation(
             "Missing texture out_dir",
             "Choose a nonempty destination.",
-        ));
+        )));
     }
     paths.resolve(key, raw, true)
 }
@@ -2092,6 +2181,9 @@ fn run_gpu_fluid_bake(
     let mut sequence =
         Sequence::new(&session, first_frame, frame_end as u32, output).map_err(fluid_error)?;
     MapBatch::preflight(&sequence, textures.as_ref(), bake_uv.as_ref(), overwrite)?;
+    // Declared before everything staged below it, so the directories it made are emptied
+    // before a failed bake removes them again.
+    let mut staging_dirs = CreatedDirs::default();
     let mut map_batch = MapBatch::default();
     sequence.auto_material = Some(auto_material);
     if vdb_dir.is_none() {
@@ -2190,6 +2282,35 @@ fn run_gpu_fluid_bake(
             "elapsed_ms": 0.0,
         }));
     }
+    // Names are checked before the solve: publication must not fail on one afterwards.
+    match playback {
+        Playback::Keyed => playback::check_limits(&output_object, frame_end as u32)?,
+        Playback::Last => playback::check_last_names(&output_object, &layers)?,
+        Playback::None => {}
+    }
+    if !ctx.host.gpu_enabled() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "GPU fluid needs a GPU, and this session has none enabled",
+        )
+        .with_hint("Enable the GPU for this session, then run the bake again."));
+    }
+    let slot = ctx.host.gpu_slot()?;
+    // Drop GPU buffers before releasing admission, including on cancellation.
+    let mut session = session;
+    // Nothing is written before the session may solve. Staged files then stay where the
+    // host lets this bake write.
+    for dir in [
+        bfluid_dir.as_deref().filter(|_| has_mesh),
+        vdb_dir.as_deref().filter(|_| layers.contains(&Layer::Vdb)),
+        textures.as_ref().map(|maps| maps.out_dir.as_path()),
+        bake_uv.as_ref().map(|bake| bake.out_dir.as_path()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        confine_staging(&*ctx.host, dir, &mut staging_dirs).map_err(|e| fluid_error(e.into()))?;
+    }
     // Stage a keyed bake without a requested cache on scratch disk, keeping
     // only one decoded sample in memory. The resulting .blend is self-contained.
     let scratch = (playback == Playback::Keyed && bfluid_dir.is_none())
@@ -2219,16 +2340,6 @@ fn run_gpu_fluid_bake(
     let sample_mesh = staged_mesh.as_ref().map(|d| d.path()).or(mesh_dir);
     let sample_vdb = staged_vdb.as_ref().map(|d| d.path());
 
-    if !ctx.host.gpu_enabled() {
-        return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            "GPU fluid needs a GPU, and this session has none enabled",
-        )
-        .with_hint("Enable the GPU for this session, then run the bake again."));
-    }
-    let slot = ctx.host.gpu_slot()?;
-    // Drop GPU buffers before releasing admission, including on cancellation.
-    let mut session = session;
     let started = Instant::now();
     let mut step_ms = 0.0f64;
     let mut mesh_ms = 0.0f64;
@@ -2436,6 +2547,7 @@ fn run_gpu_fluid_bake(
         };
         Ok((published, publish_start))
     })?;
+    staging_dirs.commit();
     let publish_ms = round_ms(publish_start.elapsed().as_secs_f64() * 1000.0);
     let mut layers = sequence.summary();
     if mesh_dir.is_none() {
@@ -2986,15 +3098,15 @@ fn gpu_fluid_plan(paths: &Paths<'_>, params: &Value) -> Result<GpuFluidPlan, Com
         if mode == SolverMode::Gas || get(map, "receivers").is_some_and(Value::is_array) {
             errors.push("wetting.bake_uv requires automatic liquid receivers".into());
         }
-        match map_dir(paths, "wetting.bake_uv.out_dir", &bake.out_dir) {
-            Ok(path) => bake.out_dir = path,
-            Err(e) => errors.push(e.message),
+        let dir = map_dir(paths, "wetting.bake_uv.out_dir", &bake.out_dir);
+        if let Some(path) = settle(dir, &mut errors)? {
+            bake.out_dir = path;
         }
     }
     if let Some(maps) = &mut textures {
-        match map_dir(paths, "shallow_water.textures.out_dir", &maps.out_dir) {
-            Ok(path) => maps.out_dir = path,
-            Err(e) => errors.push(e.message),
+        let dir = map_dir(paths, "shallow_water.textures.out_dir", &maps.out_dir);
+        if let Some(path) = settle(dir, &mut errors)? {
+            maps.out_dir = path;
         }
     }
     thin_film = film_patch(get(map, "thin_film"), thin_film, &mut errors);
@@ -3005,7 +3117,7 @@ fn gpu_fluid_plan(paths: &Paths<'_>, params: &Value) -> Result<GpuFluidPlan, Com
     // The `objects` filter says what to bake, never consent to overwriting one of those
     // meshes: without `output_object` the surface goes to its own dedicated object.
     let output_object = collect(output_name(map, "output_object"), &mut errors).unwrap_or_default();
-    let dirs = collect(cache_dirs(paths, map, mode), &mut errors).unwrap_or_default();
+    let dirs = settle(cache_dirs(paths, map, mode), &mut errors)?.unwrap_or_default();
     let explicit_colliders = get(map, "colliders").is_some();
     let explicit_thin_film = get(map, "thin_film").is_some();
     finish_plan(
@@ -3099,15 +3211,15 @@ fn cache_dirs(
     paths: &Paths<'_>,
     map: &Map<String, Value>,
     mode: SolverMode,
-) -> Result<(Option<PathBuf>, Option<PathBuf>), CommandError> {
+) -> Result<(Option<PathBuf>, Option<PathBuf>), PathError> {
     let vdb_dir = directory(paths, map, "vdb_dir", true)?;
     let bfluid_dir = directory(paths, map, "bfluid_dir", true)?;
     let sequence = directory(paths, map, "sequence_dir", true)?;
     if sequence.is_some() && bfluid_dir.is_some() {
-        return Err(validation(
+        return Err(PathError::Request(validation(
             "Conflicting cache directories",
             "Pass sequence_dir or bfluid_dir, not both.",
-        ));
+        )));
     }
     let volume = sequence
         .as_ref()
@@ -3624,15 +3736,15 @@ fn directory(
     map: &Map<String, Value>,
     key: &str,
     write: bool,
-) -> Result<Option<PathBuf>, CommandError> {
+) -> Result<Option<PathBuf>, PathError> {
     let Some(value) = get(map, key) else {
         return Ok(None);
     };
     let Some(raw) = value.as_str() else {
-        return Err(validation(
+        return Err(PathError::Request(validation(
             format!("'{key}' must be a directory path, got {value}"),
             format!("Pass {key}: \"//fluid_frames\" or an absolute path, or omit it."),
-        ));
+        )));
     };
     let raw = raw.trim();
     if raw.is_empty() {
@@ -3641,6 +3753,17 @@ fn directory(
     paths.resolve(key, raw, write).map(Some)
 }
 
+/// Keep the files staged for `dir` where the host allows writing. Staging uses the nearest
+/// existing directory above `dir`; when the host refuses that one, as it does while its
+/// root does not exist yet, `dir` is created and staging happens inside it.
+fn confine_staging(host: &dyn Host, dir: &Path, created: &mut CreatedDirs) -> std::io::Result<()> {
+    if host.resolve(&staging_parent(dir)?, true).is_ok() {
+        return Ok(());
+    }
+    created.create(dir)
+}
+
+/// The nearest existing directory at or above `dir`, on the volume its files will be on.
 fn staging_parent(dir: &Path) -> std::io::Result<PathBuf> {
     let absolute = std::path::absolute(dir)?;
     absolute
@@ -5210,6 +5333,36 @@ mod tests {
         assert!(pixels.iter().any(|[mask, h, _]| *mask > 0. && *h > 0.));
         assert!(dir.join("000008.depth.png").exists());
         assert!(dir.join("000008.flow_accum.png").exists());
+        // bake.physics has no top-level place for the map summaries: the same bake through
+        // it reports them under gpu_fluid only, and its result honours the contract.
+        let mut gpu_fluid = params.clone();
+        gpu_fluid.as_object_mut().unwrap().remove("frames");
+        let physics = PhysicsRequest {
+            objects: Vec::new(),
+            frame_start: 1,
+            frame_end: 2,
+            frame_step: 1,
+            overwrite: true,
+        };
+        let mut ctx = NativeContext {
+            engine: &mut session.engine,
+            host: &mut session.host,
+            hooks: &mut session.hooks,
+        };
+        let baked = bake(&mut ctx, &physics, &gpu_fluid).unwrap();
+        testing::assert_contract(
+            "bake.physics",
+            &json!({"kind": "FLUID", "solver": "GPU", "frame_start": 1, "frame_end": 2,
+                "gpu_fluid": gpu_fluid}),
+            &baked,
+        );
+        for key in ["textures", "bake_uv"] {
+            assert!(baked.get(key).is_none(), "{key}");
+            assert_eq!(baked["gpu_fluid"][key]["frames"], 2, "{key}");
+            assert_eq!(baked["gpu_fluid"][key]["out_dir"], json!(dir), "{key}");
+            // fluid.solve repeats exactly that summary at the top.
+            assert_eq!(result[key], result["gpu_fluid"][key], "{key}");
+        }
         // Existing maps are kept unless the bake may overwrite them.
         let mut kept = params.clone();
         kept["overwrite"] = json!(false);
@@ -5467,5 +5620,353 @@ mod tests {
             let bytes = std::fs::read(dir.join(Layer::Vdb.file(frame))).unwrap();
             assert!(bytes.len() > 64, "frame {frame}: {} bytes", bytes.len());
         }
+
+        // A root that does not exist yet is created by the bake, with nothing left
+        // beside it.
+        let fresh = root.path().join("later/root");
+        let mut host = super::super::DirectHost::rooted(&fresh);
+        let mut ctx = NativeContext {
+            engine: &mut session.engine,
+            host: &mut host,
+            hooks: &mut session.hooks,
+        };
+        bake(&mut ctx, &physics, &gpu_fluid).unwrap();
+        let dir = fresh.join("smoke");
+        Sequence::open(&dir)
+            .unwrap()
+            .verify(&dir, Some(&dir))
+            .unwrap();
+        assert_eq!(files(&dir).len(), 4);
+        assert_eq!(std::fs::read_dir(&fresh).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("later"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn fluid_presets_refuses_what_it_does_not_understand() {
+        let mut session = Session::new(testing::factory());
+        let water = shader_preset_json("water").unwrap();
+        for params in [
+            json!({"name": "water"}),
+            json!({"preset": "water"}),
+            json!({"name": "water", "preset": "water"}),
+            json!({"name": "water", "preset": null}),
+        ] {
+            assert_eq!(session.run("fluid.presets", params).unwrap(), water);
+        }
+        assert_eq!(
+            session.run("fluid.presets", Value::Null).unwrap(),
+            presets_json()
+        );
+        for (params, needle) in [
+            (json!("arterial_blood"), "'params' must be an object"),
+            (json!(["arterial_blood"]), "'params' must be an object"),
+            (
+                json!({"shader": "arterial_blood"}),
+                "Unknown fluid.presets.shader",
+            ),
+            (
+                json!({"name": "water", "preset": 123}),
+                "'preset' must be a string",
+            ),
+            (json!({"name": "water", "preset": "milk"}), "Conflicting"),
+            (json!({"name": 3}), "'name' must be a string"),
+        ] {
+            let error = session.run("fluid.presets", params.clone()).unwrap_err();
+            assert_eq!(
+                error.code,
+                ErrorCode::ValidationError,
+                "{params}: {error:?}"
+            );
+            assert!(error.message.contains(needle), "{params}: {error:?}");
+        }
+    }
+
+    /// A host that refuses every write with its own error.
+    struct ReadOnly(super::super::DirectHost);
+
+    impl Host for ReadOnly {
+        fn resolve(&self, path: &Path, write: bool) -> Result<PathBuf, CommandError> {
+            if write {
+                return Err(
+                    CommandError::new(ErrorCode::ScriptError, "the store is read-only")
+                        .with_hint("Write somewhere else.")
+                        .with_details(json!({"store": "extensions"})),
+                );
+            }
+            self.0.resolve(path, write)
+        }
+    }
+
+    #[test]
+    fn a_hosts_refusal_of_a_directory_is_the_commands_error() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::rooted(testing::factory(), root.path());
+        let mut host = ReadOnly(super::super::DirectHost::rooted(root.path()));
+        for (key, params) in [
+            (
+                "sequence_dir",
+                json!({"sequence_dir": "cache", "resolution": "bad"}),
+            ),
+            ("vdb_dir", json!({"mode": "gas", "vdb_dir": "cache"})),
+            ("bfluid_dir", json!({"bfluid_dir": "cache"})),
+            (
+                "shallow_water.textures.out_dir",
+                json!({"shallow_water": {"resolution": [8, 8], "textures": {"out_dir": "cache"}}}),
+            ),
+            (
+                "wetting.bake_uv.out_dir",
+                json!({"wetting": {"bake_uv": {"out_dir": "cache", "resolution": 32}}}),
+            ),
+        ] {
+            let mut ctx = NativeContext {
+                engine: &mut session.engine,
+                host: &mut host,
+                hooks: &mut session.hooks,
+            };
+            let error = super::super::dispatch(&mut ctx, "fluid.solve", &params).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ScriptError, "{key}: {error:?}");
+            assert_eq!(
+                error.message,
+                format!("{key} 'cache': the store is read-only")
+            );
+            assert_eq!(error.fix_hint.as_deref(), Some("Write somewhere else."));
+            assert_eq!(error.details, Some(json!({"store": "extensions"})));
+        }
+        // A directory the request spells badly is still one of the plan's listed errors.
+        let error = session
+            .run(
+                "fluid.solve",
+                json!({"sequence_dir": 4, "resolution": "bad"}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert!(
+            error.message.contains("'sequence_dir' must be"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("resolution"), "{error:?}");
+    }
+
+    /// A host that records what it is told about files and can refuse one of them.
+    #[derive(Default)]
+    struct Ledger {
+        before: Vec<PathBuf>,
+        after: Vec<PathBuf>,
+        /// Contents of each file when the host heard its attempt had ended.
+        seen: Vec<Option<Vec<u8>>>,
+        refuse: Option<PathBuf>,
+    }
+
+    impl Host for Ledger {
+        fn resolve(&self, path: &Path, _write: bool) -> Result<PathBuf, CommandError> {
+            Ok(path.to_owned())
+        }
+        fn before_write(&mut self, path: &Path) -> Result<(), CommandError> {
+            if self.refuse.as_deref() == Some(path) {
+                return Err(CommandError::new(
+                    ErrorCode::ScriptError,
+                    "the journal is full",
+                ));
+            }
+            self.before.push(path.to_owned());
+            Ok(())
+        }
+        fn after_write(&mut self, path: &Path) {
+            self.after.push(path.to_owned());
+            self.seen.push(std::fs::read(path).ok());
+        }
+    }
+
+    #[test]
+    fn the_host_hears_the_end_of_every_announced_write() {
+        let root = tempfile::tempdir().unwrap();
+        let names = ["frame_0002.bfluid", "frame_0001.bfluid", MANIFEST];
+        let targets: Vec<PathBuf> = ["frame_0001.bfluid", "frame_0002.bfluid", MANIFEST]
+            .iter()
+            .map(|name| root.path().join("cache").join(name))
+            .collect();
+        let batch = || {
+            let mut batch = MapBatch::default();
+            for name in names {
+                let file = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+                std::fs::write(file.path(), b"fresh").unwrap();
+                batch
+                    .staged
+                    .push((file.into_temp_path(), root.path().join("cache").join(name)));
+            }
+            batch
+        };
+        let mut engine = testing::factory();
+        let mut hooks = super::super::GpuHooks::default();
+        let mut run = |host: &mut Ledger, fail: bool| {
+            let mut ctx = NativeContext {
+                engine: &mut engine,
+                host,
+                hooks: &mut hooks,
+            };
+            batch().publish(&mut ctx, true, |_| {
+                if fail {
+                    Err(validation("playback failed", "Retry."))
+                } else {
+                    Ok(7)
+                }
+            })
+        };
+
+        // Publication fails after the files were installed: they are gone again before
+        // the host hears about them, in the order it was told.
+        let mut host = Ledger::default();
+        let error = run(&mut host, true).unwrap_err();
+        assert_eq!(error.message, "playback failed");
+        assert_eq!(host.before, targets);
+        assert_eq!(host.after, targets);
+        assert_eq!(host.seen, [None, None, None]);
+        assert!(!root.path().join("cache").exists());
+
+        // The host refuses the second file: nothing is installed, and the one file it
+        // was told about is closed.
+        let mut host = Ledger {
+            refuse: Some(targets[1].clone()),
+            ..Ledger::default()
+        };
+        let error = run(&mut host, false).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ScriptError);
+        assert_eq!(host.before, targets[..1]);
+        assert_eq!(host.after, targets[..1]);
+        assert!(!root.path().join("cache").exists());
+
+        // A destination that cannot be replaced fails before anything is announced.
+        std::fs::create_dir_all(&targets[0]).unwrap();
+        let mut host = Ledger::default();
+        run(&mut host, false).unwrap_err();
+        assert!(host.before.is_empty() && host.after.is_empty());
+        std::fs::remove_dir_all(root.path().join("cache")).unwrap();
+
+        // Success: every file is in place when the host hears it.
+        let mut host = Ledger::default();
+        assert_eq!(run(&mut host, false).unwrap(), 7);
+        assert_eq!(host.before, targets);
+        assert_eq!(host.after, targets);
+        assert_eq!(host.seen, vec![Some(b"fresh".to_vec()); 3]);
+    }
+
+    #[test]
+    fn staging_stays_inside_a_root_that_does_not_exist_yet() {
+        let above = tempfile::tempdir().unwrap();
+        let root = above.path().join("project/root");
+        let host = super::super::DirectHost::rooted(&root);
+        let dir = host.resolve(Path::new("cache/take"), true).unwrap();
+        // The nearest existing directory is above the root, where the host allows nothing.
+        let outside = staging_parent(&dir).unwrap();
+        assert!(host.resolve(&outside, true).is_err());
+        {
+            let mut created = CreatedDirs::default();
+            confine_staging(&host, &dir, &mut created).unwrap();
+            let inside = staging_parent(&dir).unwrap();
+            assert_eq!(inside, std::path::absolute(&dir).unwrap());
+            host.resolve(&inside, true).unwrap();
+            // A bake that fails drops the directories it made.
+        }
+        assert!(!above.path().join("project").exists());
+        // An existing root is staged in as before, and nothing is created.
+        std::fs::create_dir_all(&root).unwrap();
+        let mut created = CreatedDirs::default();
+        confine_staging(&host, &dir, &mut created).unwrap();
+        assert!(!root.join("cache").exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_without_a_gpu_is_refused_before_anything_is_staged() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::rooted(testing::factory(), root.path());
+        let mut host = NoGpu(super::super::DirectHost::rooted(root.path()));
+        // Nothing can be created in the root, so staging there would fail first.
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut ctx = NativeContext {
+            engine: &mut session.engine,
+            host: &mut host,
+            hooks: &mut session.hooks,
+        };
+        let error = super::super::dispatch(
+            &mut ctx,
+            "fluid.solve",
+            &splash(json!({"frames": 2, "sequence_dir": "cache", "playback": "keyed"})),
+        );
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = error.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState, "{error:?}");
+        assert!(error.message.contains("needs a GPU"), "{error:?}");
+    }
+
+    #[test]
+    fn a_scene_mesh_with_a_zero_scale_is_not_a_receiver() {
+        let mut engine = testing::factory();
+        let domain = DomainConfig {
+            domain_min: [-2.0; 3],
+            domain_max: [2.0; 3],
+            ..DomainConfig::default()
+        };
+        let names = |engine: &NativeEngine| -> Vec<String> {
+            scene_uv_candidates(engine, &domain, "FluidGPU")
+                .into_iter()
+                .map(|candidate| candidate.name)
+                .collect()
+        };
+        assert_eq!(names(&engine), ["Cube"]);
+        let (mesh, corners) = extract_scene_uv_mesh(&engine, "Cube").unwrap();
+        assert_eq!((mesh.triangles.len(), corners.len()), (12, 12));
+        // A parent with a zero scale collapses the cube as well.
+        engine.create_object("Parent", None).unwrap();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let parent = engine.find(Kind::Object, "Parent").unwrap();
+        engine.set_ptr(cube, "parent", Some(parent)).unwrap();
+        assert_eq!(names(&engine), ["Cube"]);
+        for (object, path) in [
+            ("Cube", "scale"),
+            ("Cube", "delta_scale"),
+            ("Parent", "scale"),
+        ] {
+            let checkpoint = engine.checkpoint();
+            let handle = engine.find(Kind::Object, object).unwrap();
+            engine.set_vec(handle, path, &[1.0, 0.0, 1.0]).unwrap();
+            assert!(names(&engine).is_empty(), "{object}.{path}");
+            let error = extract_scene_uv_mesh(&engine, "Cube").unwrap_err();
+            assert!(error.contains("zero scale"), "{object}.{path}: {error}");
+            engine.restore(&checkpoint).unwrap();
+        }
+    }
+
+    #[test]
+    fn object_names_too_long_to_publish_fail_before_the_solve() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::rooted(testing::factory(), root.path());
+        let before = session.engine.exact_save().to_vec();
+        let water = json!({"resolution": [16, 16]});
+        for (params, needle) in [
+            (
+                splash(json!({"frames": 2, "playback": "keyed", "output_object": "x".repeat(228)})),
+                "Sequence exceeds Blender frame or name limits",
+            ),
+            (
+                splash(
+                    json!({"frames": 1, "playback": "last", "shallow_water": water,
+                    "output_object": "x".repeat(242)}),
+                ),
+                "Layer object names exceed Blender name limits",
+            ),
+        ] {
+            let error = session.run("fluid.solve", params).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError, "{error:?}");
+            assert_eq!(error.message, needle);
+        }
+        assert_eq!(session.engine.exact_save(), before);
     }
 }

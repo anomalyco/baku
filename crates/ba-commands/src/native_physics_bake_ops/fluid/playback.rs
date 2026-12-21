@@ -2,7 +2,7 @@
 //! variable topology, empty intervals and visibility survive a .blend round trip and need
 //! no frame callback.
 
-use super::super::{NativeContext, scene};
+use super::super::{NativeContext, scene, sdna};
 use super::material::{self, Materials};
 use super::{
     DEFAULT_OUTPUT_OBJECT, RAIN_MANIFEST, count, fluid_error, get, option, output_name, round_ms,
@@ -19,6 +19,8 @@ use std::time::Instant;
 
 /// Custom property on a keyed collection and its objects: the take's output name.
 const OWNER: &str = "baku_fluid_sequence";
+/// The object properties a keyed sample is shown and hidden with.
+const VISIBILITY: [&str; 2] = ["hide_render", "hide_viewport"];
 
 fn error(message: String) -> CommandError {
     CommandError::new(
@@ -87,11 +89,7 @@ pub(super) fn last(
     let materials = Materials::resolve(engine, seq, materials).map_err(error)?;
     let mut names = vec![];
     for (layer, surface) in surfaces {
-        let name = if layer == Layer::Liquid {
-            base.to_owned()
-        } else {
-            format!("{base}.{}", layer.name())
-        };
+        let name = last_name(base, layer);
         let user = material::user_material(engine, &name);
         upload(engine, &name, &surface)?;
         materials
@@ -104,7 +102,7 @@ pub(super) fn last(
 
 /// Show the object on `first..after` only: `hide_render` and `hide_viewport` are keyed
 /// hidden before its sample and from the next one. The value each property is left with
-/// is the one its keys give at the scene's current frame.
+/// is the one its keys give at the scene's current frame. The caller makes the keys hold.
 fn visibility(
     engine: &mut NativeEngine,
     object: &str,
@@ -120,7 +118,7 @@ fn visibility(
     } else {
         [shown_keys, hidden_keys]
     };
-    for property in ["hide_render", "hide_viewport"] {
+    for property in VISIBILITY {
         for (hidden, frames) in &order {
             let handle = engine.find(Kind::Object, object).map_err(text)?;
             engine.set_bool(handle, property, *hidden).map_err(text)?;
@@ -149,7 +147,8 @@ fn set_owner(engine: &mut NativeEngine, kind: Kind, name: &str, base: &str) -> R
 }
 
 /// Only replace our own unshared collection in this scene. An object added
-/// by the caller, or now linked elsewhere as well, is not disposable.
+/// by the caller, or now linked elsewhere as well (in another collection or in another
+/// scene), is not disposable.
 fn replaceable(engine: &NativeEngine, group: Handle, base: &str) -> Result<bool, String> {
     let scene_handle = engine.active_scene().map_err(text)?;
     let master = engine
@@ -168,7 +167,12 @@ fn replaceable(engine: &NativeEngine, group: Handle, base: &str) -> Result<bool,
     {
         return Ok(false);
     }
+    // Every other place a link can come from: the collections of the document and the
+    // master collection of each scene, which is not among them.
     let mut others = engine.items(Kind::Collection);
+    for other_scene in engine.items(Kind::Scene) {
+        others.extend(engine.ptr(other_scene, "master_collection").map_err(text)?);
+    }
     others.retain(|&collection| collection != group && collection != master);
     for &other in &others {
         if children(other)?.contains(&group) {
@@ -191,7 +195,7 @@ fn replaceable(engine: &NativeEngine, group: Handle, base: &str) -> Result<bool,
     Ok(true)
 }
 
-/// Remove a keyed object with the mesh and the visibility action nothing else uses.
+/// Remove a keyed object, and its mesh and visibility action when nothing else uses them.
 fn remove_mesh(engine: &mut NativeEngine, name: &str) -> Result<(), String> {
     let object = engine.find(Kind::Object, name).map_err(text)?;
     let value = engine.value(object).map_err(text)?;
@@ -216,7 +220,9 @@ fn remove_mesh(engine: &mut NativeEngine, name: &str) -> Result<(), String> {
             && let Ok(handle) = engine.find(kind, &id)
             && !in_use(engine, kind, handle)
         {
-            engine.remove(handle).map_err(text)?;
+            // The engine refuses to remove a datablock something else still points at
+            // (a constraint, a modifier, another datablock's animation); that one stays.
+            let _ = engine.remove(handle);
         }
     }
     Ok(())
@@ -259,11 +265,46 @@ fn take_previous(
     Ok(looks)
 }
 
+/// Longest datablock name, in bytes.
+const MAX_NAME: usize = 255;
+/// Longest `output_object` of a keyed take: the visibility action of the longest sample
+/// name, `<base>.shallow_water.1048574Action`, still has to fit a datablock name.
+const MAX_KEYED_BASE: usize = MAX_NAME - ".shallow_water.1048574Action".len();
+
 pub(super) fn check_limits(base: &str, end: u32) -> Result<(), CommandError> {
-    if end > 1_048_574 || base.len() > 228 {
+    if end > 1_048_574 || base.len() > MAX_KEYED_BASE {
         return Err(validation(
             "Sequence exceeds Blender frame or name limits",
-            "Use frames up to 1048574 and an output_object up to 228 bytes.",
+            format!("Use frames up to 1048574 and an output_object up to {MAX_KEYED_BASE} bytes."),
+        ));
+    }
+    Ok(())
+}
+
+/// The name of the object `playback: last` publishes a layer into.
+fn last_name(base: &str, layer: Layer) -> String {
+    if layer == Layer::Liquid {
+        base.to_owned()
+    } else {
+        format!("{base}.{}", layer.name())
+    }
+}
+
+/// Refuse an `output_object` whose per-layer object names would not fit a datablock name.
+pub(super) fn check_last_names(base: &str, layers: &[Layer]) -> Result<(), CommandError> {
+    let longest = layers
+        .iter()
+        .filter(|&&layer| layer != Layer::Vdb)
+        .map(|&layer| last_name(base, layer).len() - base.len())
+        .max()
+        .unwrap_or(0);
+    if base.len() + longest > MAX_NAME {
+        return Err(validation(
+            "Layer object names exceed Blender name limits",
+            format!(
+                "Use an output_object up to {} bytes for these layers.",
+                MAX_NAME - longest
+            ),
         ));
     }
     Ok(())
@@ -350,7 +391,58 @@ pub(super) fn keyed(
             .map_err(|e| error(e.to_string()))?;
         upload(engine, name, &surface)?;
     }
+    // A visibility key holds until the next one: without that, a sample that plays for
+    // several frames would fade to hidden between its keys.
+    let mut patches = sdna::Patches::new(engine);
+    for (_, _, name) in &samples {
+        scene::shape_keys(
+            engine,
+            &mut patches,
+            name,
+            &VISIBILITY,
+            scene::KeyShape::Constant,
+        )?;
+    }
+    patches.apply(engine, ctx.hooks)?;
     Ok(samples.into_iter().map(|(_, _, name)| name).collect())
+}
+
+/// Put one sample of `layer` into the mesh object `object` with the layer's material. A
+/// look the user gave the object stays unless the request names a material for the layer.
+fn seek(
+    engine: &mut NativeEngine,
+    seq: &Sequence,
+    materials: &BTreeMap<Layer, String>,
+    object: &str,
+    layer: Layer,
+    surface: &Surface,
+) -> Result<(), CommandError> {
+    let user = material::user_material(engine, object);
+    let materials = Materials::resolve(engine, seq, materials).map_err(error)?;
+    upload(engine, object, surface)?;
+    materials
+        .bind(engine, object, layer, user.as_deref())
+        .map_err(error)
+}
+
+/// Names of the attributes stored on the mesh of `object`.
+pub(super) fn mesh_attributes(
+    engine: &NativeEngine,
+    object: &str,
+) -> Result<Vec<String>, CommandError> {
+    let read = |e: ShimError| error(text(e));
+    let handle = engine.find(Kind::Object, object).map_err(read)?;
+    let value = engine.value(handle).map_err(read)?;
+    let Some(mesh) = value.follow("data") else {
+        return Ok(Vec::new());
+    };
+    let count = usize::try_from(mesh.int("attribute_storage.dna_attributes_num")).unwrap_or(0);
+    Ok(mesh
+        .array("attribute_storage.dna_attributes")
+        .take(count)
+        .map(|attribute| attribute.string("name").to_owned())
+        .filter(|name| !name.is_empty())
+        .collect())
 }
 
 pub(crate) fn bounds(positions: &[[f32; 3]]) -> Option<[[f32; 3]; 2]> {
@@ -426,16 +518,18 @@ pub(super) fn load(
     let bounds = bounds(&surface.mesh.positions);
     let decoded = started.elapsed();
     let engine = &mut *ctx.engine;
-    let user = material::user_material(engine, &object);
-    let materials = Materials::resolve(engine, &seq, &materials).map_err(error)?;
-    upload(engine, &object, &surface)?;
-    materials
-        .bind(engine, &object, layer, user.as_deref())
-        .map_err(error)?;
+    seek(engine, &seq, &materials, &object, layer, &surface)?;
+    // Only what the uploaded mesh really carries is reported.
+    let carried = mesh_attributes(engine, &object)?;
+    let attributes: Vec<&str> = seq
+        .attributes(layer)
+        .into_iter()
+        .filter(|name| carried.iter().any(|found| found == name))
+        .collect();
     let elapsed = started.elapsed();
     Ok(json!({
         "object":object, "frame":frame, "layer":layer, "vertices":vertices, "triangles":triangles,
-        "attributes": seq.attributes(layer), "bounds":bounds, "uploads":1,
+        "attributes": attributes, "bounds":bounds, "uploads":1,
         "decode_ms":round_ms(decoded.as_secs_f64()*1000.0),
         "upload_ms":round_ms((elapsed-decoded).as_secs_f64()*1000.0),
         "elapsed_ms":round_ms(elapsed.as_secs_f64()*1000.0),
@@ -445,10 +539,8 @@ pub(super) fn load(
 #[cfg(test)]
 mod tests {
     use super::super::super::testing::{self, Session};
-    use super::super::super::{DirectHost, Host};
     use super::super::synthetic::{self, Frame, Take};
     use super::*;
-    use std::path::PathBuf;
 
     fn session(root: &Path) -> Session {
         Session::rooted(testing::factory(), root)
@@ -533,8 +625,23 @@ mod tests {
                 assert_eq!(result["triangles"], expected.triangles.len());
                 assert_eq!(result["uploads"], 1);
                 assert_eq!(result["bounds"], json!(bounds(&expected.positions)));
-                let attributes = result["attributes"].as_array().unwrap();
-                assert!(attributes.iter().any(|name| name == "velocity"));
+                // The mesh carries positions and topology only, and the result says so:
+                // none of the layer's point attributes is on it.
+                let carried = mesh_attributes(&session.engine, &object).unwrap();
+                let sequence = Sequence::open(&root.path().join("take")).unwrap();
+                let named = sequence.attributes(layer);
+                assert!(named.contains(&"velocity"));
+                for name in named {
+                    assert!(
+                        !carried.iter().any(|found| found == name),
+                        "{name}: {carried:?}"
+                    );
+                }
+                assert!(
+                    carried.iter().any(|found| found == "position"),
+                    "{carried:?}"
+                );
+                assert_eq!(result["attributes"], json!([]));
             }
         }
         // One mesh per target, however often it was replaced.
@@ -548,15 +655,6 @@ mod tests {
             .unwrap();
         assert_eq!(result["layer"], "liquid");
         synthetic::assert_geometry(&session.engine, "Default", &take.liquid[0]);
-    }
-
-    /// A host that also keeps reads inside its root.
-    struct Confined(DirectHost);
-
-    impl Host for Confined {
-        fn resolve(&self, path: &Path, _write: bool) -> Result<PathBuf, CommandError> {
-            self.0.resolve(path, true)
-        }
     }
 
     #[test]
@@ -757,18 +855,12 @@ mod tests {
         assert_eq!(session.engine.exact_save(), named);
 
         // The host decides what may be read; its refusal names the key.
-        let mut host = Confined(DirectHost::rooted(root.path()));
-        let mut ctx = NativeContext {
-            engine: &mut session.engine,
-            host: &mut host,
-            hooks: &mut session.hooks,
-        };
-        let error = super::super::super::dispatch(
-            &mut ctx,
-            "fluid.import_sequence",
-            &json!({"sequence_dir": "../outside"}),
-        )
-        .unwrap_err();
+        let error = session
+            .run(
+                "fluid.import_sequence",
+                json!({"sequence_dir": "../outside"}),
+            )
+            .unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
         assert!(
             error.message.starts_with("sequence_dir '../outside': "),
@@ -982,5 +1074,292 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sequence_dir_that_links_out_of_the_root_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let take = synthetic::write(outside.path(), 11);
+        std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
+        // The same take reached through a link that stays inside the root is read.
+        written(root.path(), "real", 11);
+        std::os::unix::fs::symlink(root.path().join("real"), root.path().join("near")).unwrap();
+        let mut session = session(root.path());
+        let before = session.engine.exact_save().to_vec();
+        for (command, params) in [
+            (
+                "fluid.import_sequence",
+                json!({"sequence_dir": "link", "output_object": "Take"}),
+            ),
+            (
+                "fluid.load_sequence_frame",
+                json!({"sequence_dir": "link", "frame": take.frame_start, "object": "Seek"}),
+            ),
+            (
+                "fluid.load_sequence_frame",
+                json!({"sequence_dir": "link/../link", "frame": take.frame_start,
+                    "object": "Seek"}),
+            ),
+        ] {
+            let error = session.run(command, params.clone()).unwrap_err();
+            assert_eq!(
+                error.code,
+                ErrorCode::ValidationError,
+                "{params}: {error:?}"
+            );
+            assert!(
+                error.message.starts_with("sequence_dir 'link"),
+                "{params}: {error:?}"
+            );
+            assert!(error.message.contains("outside the root"), "{error:?}");
+            assert_eq!(session.engine.exact_save(), before, "{params}");
+        }
+        session
+            .run(
+                "fluid.load_sequence_frame",
+                json!({"sequence_dir": "near", "frame": take.frame_start, "object": "Seek"}),
+            )
+            .unwrap();
+        synthetic::assert_geometry(&session.engine, "Seek", &take.liquid[0]);
+    }
+
+    #[test]
+    fn a_take_linked_into_another_scene_is_not_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let take = written(root.path(), "take", 7);
+        let import = json!({"sequence_dir": "take", "output_object": "Take"});
+        session
+            .run("fluid.import_sequence", import.clone())
+            .unwrap();
+        let sample = take
+            .liquid
+            .iter()
+            .find(|f| !f.positions.is_empty())
+            .unwrap();
+        let sample = format!("Take.liquid.{:04}", sample.frame);
+        let active = session.engine.active_scene().unwrap();
+        let active = session.engine.value(active).unwrap().id_name().to_owned();
+        session.engine.create(Kind::Scene, "Other").unwrap();
+        let other_master = |engine: &NativeEngine| {
+            let other = engine.find(Kind::Scene, "Other").unwrap();
+            engine.ptr(other, "master_collection").unwrap().unwrap()
+        };
+        let scene_now = session.engine.active_scene().unwrap();
+        assert_eq!(
+            session.engine.value(scene_now).unwrap().id_name(),
+            active.as_str()
+        );
+        let unlinked = session.engine.checkpoint();
+
+        // The other scene shows one object of the take.
+        let object = session.engine.find(Kind::Object, &sample).unwrap();
+        let master = other_master(&session.engine);
+        session.engine.link_object(master, object).unwrap();
+        let linked = session.engine.exact_save().to_vec();
+        let error = session
+            .run("fluid.import_sequence", import.clone())
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert!(
+            error.message.contains("collection 'Take' is in use"),
+            "{error:?}"
+        );
+        assert_eq!(session.engine.exact_save(), linked);
+
+        // The other scene shows the whole collection.
+        session.engine.restore(&unlinked).unwrap();
+        let collection = session.engine.find(Kind::Collection, "Take").unwrap();
+        let master = other_master(&session.engine);
+        session.engine.link_child(master, collection).unwrap();
+        let linked = session.engine.exact_save().to_vec();
+        let error = session
+            .run("fluid.import_sequence", import.clone())
+            .unwrap_err();
+        assert!(
+            error.message.contains("collection 'Take' is in use"),
+            "{error:?}"
+        );
+        assert_eq!(session.engine.exact_save(), linked);
+
+        // With a second scene that does not use the take, a retake replaces it.
+        session.engine.restore(&unlinked).unwrap();
+        session.run("fluid.import_sequence", import).unwrap();
+        synthetic::assert_keyed(&session.engine, "Take", &take);
+    }
+
+    #[test]
+    fn a_retake_leaves_an_action_that_something_else_still_uses() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let take = written(root.path(), "take", 7);
+        let import = json!({"sequence_dir": "take", "output_object": "Take"});
+        session
+            .run("fluid.import_sequence", import.clone())
+            .unwrap();
+        let sample = take
+            .liquid
+            .iter()
+            .find(|f| !f.positions.is_empty())
+            .unwrap();
+        let shared = format!("Take.liquid.{:04}Action", sample.frame);
+        // Point the light's animation at the visibility action of one sample.
+        let engine = &mut session.engine;
+        let light = engine.find(Kind::Light, "Light").unwrap();
+        engine
+            .keyframe_insert(light, "energy", -1, Some(1.0))
+            .unwrap();
+        let address = engine.find(Kind::Action, &shared).unwrap().old();
+        let light = engine.find(Kind::Light, "Light").unwrap();
+        let mut patches = sdna::Patches::new(engine);
+        let animation = engine.value(light).unwrap().follow("adt").unwrap();
+        patches
+            .int(animation.field("action").unwrap(), address as i64)
+            .unwrap();
+        patches.apply(engine, &session.hooks).unwrap();
+        let light = engine.find(Kind::Light, "Light").unwrap();
+        let used = engine.value(light).unwrap().follow("adt").unwrap();
+        assert_eq!(used.follow("action").unwrap().id_name(), shared.as_str());
+
+        session.run("fluid.import_sequence", import).unwrap();
+        // The new samples have their own actions; the one the light uses is still there.
+        let engine = &session.engine;
+        let light = engine.find(Kind::Light, "Light").unwrap();
+        let used = engine.value(light).unwrap().follow("adt").unwrap();
+        assert_eq!(used.follow("action").unwrap().id_name(), shared.as_str());
+        synthetic::assert_keyed(engine, "Take", &take);
+    }
+
+    /// A sequence with one empty thin-film sample and the look `look`, without files.
+    fn thin_film_sequence(look: &str) -> Sequence {
+        serde_json::from_value(json!({
+            "version": 9, "recipe": "thin", "frame_start": 1, "frame_end": 1,
+            "output": {"layers": null, "preroll": 0, "stride": 1, "include_velocity": true,
+                "no_mesh": false, "sidecar": null},
+            "fps": 24.0, "resolution": [16, 16, 16],
+            "domain_min": [-1.0, -1.0, 0.0], "domain_max": [1.0, 1.0, 2.0],
+            "thin_film": ba_fluid_gpu::thin_film::ThinFilmConfig::default(),
+            "shallow_water": null, "look": look,
+            "layers": {"thin_film": [
+                {"frame": 1, "vertices": 0, "triangles": 0, "bytes": 0, "blake3": ""}
+            ]},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_users_material_outranks_the_automatic_thin_film() {
+        let mut engine = testing::factory();
+        let slot = |engine: &NativeEngine, object: &str| -> Option<String> {
+            let handle = engine.find(Kind::Object, object).unwrap();
+            let material = engine
+                .material_slots(handle)
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .next()?;
+            Some(engine.value(material).unwrap().id_name().to_owned())
+        };
+        let none = BTreeMap::new();
+        let film = Surface::default();
+        // Blood is turbid, so its film has a material of its own; water's film shares
+        // the body's.
+        for (look, prefix) in [
+            ("arterial_blood", "BA Fluid p1 thin · "),
+            ("water", "BA Fluid p1 · "),
+        ] {
+            let seq = thin_film_sequence(look);
+            let object = format!("Film.{look}");
+            seek(&mut engine, &seq, &none, &object, Layer::ThinFilm, &film).unwrap();
+            let automatic = slot(&engine, &object).unwrap();
+            assert!(automatic.starts_with(prefix), "{automatic}");
+
+            // A material the user put on the object survives the next seek.
+            engine.create(Kind::Material, "Mine").ok();
+            let handle = engine.find(Kind::Object, &object).unwrap();
+            let mine = engine.find(Kind::Material, "Mine").unwrap();
+            engine.set_material_slot(handle, 0, Some(mine)).unwrap();
+            seek(&mut engine, &seq, &none, &object, Layer::ThinFilm, &film).unwrap();
+            assert_eq!(slot(&engine, &object).as_deref(), Some("Mine"), "{look}");
+
+            // A material the request names for the layer replaces it.
+            engine.create(Kind::Material, "Asked").ok();
+            let asked = BTreeMap::from([(Layer::ThinFilm, "Asked".to_owned())]);
+            seek(&mut engine, &seq, &asked, &object, Layer::ThinFilm, &film).unwrap();
+            assert_eq!(slot(&engine, &object).as_deref(), Some("Asked"), "{look}");
+        }
+    }
+
+    #[test]
+    fn a_managed_material_is_found_again_beside_a_users_namesake() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let take = written(root.path(), "take", 7);
+        let seek = json!({"sequence_dir": "take", "frame": take.frame_start, "object": "Seek",
+            "auto_material": true});
+        session
+            .run("fluid.load_sequence_frame", seek.clone())
+            .unwrap();
+        let managed: Vec<String> = session
+            .engine
+            .items(Kind::Material)
+            .into_iter()
+            .map(|material| session.engine.value(material).unwrap().id_name().to_owned())
+            .filter(|name| name.starts_with("BA Fluid p1 · "))
+            .collect();
+        assert_eq!(managed.len(), 1, "{managed:?}");
+        // The user makes that material their own: without the tag it is no longer managed.
+        let material = session.engine.find(Kind::Material, &managed[0]).unwrap();
+        session
+            .engine
+            .idprop_remove(material, "baku_fluid_graph")
+            .unwrap();
+        let object = session.engine.find(Kind::Object, "Seek").unwrap();
+        session.engine.remove_material_slot(object, 0).unwrap();
+        // The next seek builds one managed material beside it, and later seeks reuse it.
+        session
+            .run("fluid.load_sequence_frame", seek.clone())
+            .unwrap();
+        let materials = count(&session.engine, Kind::Material);
+        let object = session.engine.find(Kind::Object, "Seek").unwrap();
+        let bound = session.engine.material_slots(object).unwrap()[0].unwrap();
+        let bound = session.engine.value(bound).unwrap().id_name().to_owned();
+        assert_ne!(bound, managed[0]);
+        for _ in 0..2 {
+            session
+                .run("fluid.load_sequence_frame", seek.clone())
+                .unwrap();
+        }
+        assert_eq!(count(&session.engine, Kind::Material), materials);
+        let object = session.engine.find(Kind::Object, "Seek").unwrap();
+        let again = session.engine.material_slots(object).unwrap()[0].unwrap();
+        assert_eq!(
+            session.engine.value(again).unwrap().id_name(),
+            bound.as_str()
+        );
+    }
+
+    #[test]
+    fn names_that_cannot_be_published_are_refused_up_front() {
+        // The longest keyed name is `<base>.shallow_water.1048574`, and its action adds
+        // six bytes: 227 bytes of base fill a 255-byte datablock name exactly.
+        let base = "x".repeat(227);
+        assert_eq!(format!("{base}.shallow_water.1048574Action").len(), 255);
+        check_limits(&base, 1_048_574).unwrap();
+        let error = check_limits(&"x".repeat(228), 1).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert!(error.fix_hint.unwrap().contains("227 bytes"));
+        assert!(check_limits("Take", 1_048_575).is_err());
+        // `last` names one object per layer.
+        let layers = [Layer::Liquid, Layer::ShallowWater, Layer::Vdb];
+        check_last_names(&"x".repeat(255), &[Layer::Liquid, Layer::Vdb]).unwrap();
+        check_last_names(&"x".repeat(241), &layers).unwrap();
+        let error = check_last_names(&"x".repeat(242), &layers).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert!(error.fix_hint.unwrap().contains("241 bytes"));
+        assert_eq!(last_name("Take", Layer::ShallowWater), "Take.shallow_water");
+        assert_eq!(last_name("Take", Layer::Liquid), "Take");
     }
 }
