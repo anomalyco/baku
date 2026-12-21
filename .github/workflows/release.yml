@@ -65,6 +65,9 @@ defaults:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # The lib, the CLI and the SDK carry the standalone Cycles worker (tools/ci-build-lib.sh,
+  # tools/build-blender.ps1), and the release tools fail without it.
+  BAKU_BUNDLE_CYCLES: "1"
 
 jobs:
   plan:
@@ -92,8 +95,10 @@ jobs:
             /.github/workflows/release.yml
             /patches/
             /tools/
+            /native/ba-cycles-worker/
             /crates/ba-edit/src/codec/sys.rs
             /Cargo.toml
+            /Cargo.lock
             /changelog/
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -140,7 +145,7 @@ jobs:
         run: |
           dnf -y -q install dnf-plugins-core epel-release
           dnf config-manager --set-enabled powertools
-          dnf -y -q install gcc-toolset-14 lld git git-lfs ninja-build cmake zstd xz patch \
+          dnf -y -q install gcc-toolset-14 gcc-toolset-14-libatomic-devel lld git git-lfs ninja-build cmake zstd xz patch \
             which findutils diffutils file jq tar curl openssl3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -243,7 +248,8 @@ jobs:
 
   # x64 MSVC (VS 2022) with Ninja, as tools/build-blender.ps1 and tools/release-build.ps1 build it
   # (tools/windows.md). The stage goes to sign-windows unsigned,
-  # and pack-windows zips it once ba.exe, ba-daemon.exe, baku.dll, ba_media.dll and ba_ffi.dll are signed.
+  # and pack-windows zips it once ba.exe, ba-daemon.exe, baku.dll, ba_media.dll, ba_ffi.dll and
+  # ba-cycles-worker.exe are signed.
   build-windows-x64:
     name: Build Windows x64
     needs: plan
@@ -445,7 +451,8 @@ jobs:
         with:
           pattern: build-windows-x64-stage
           digests: build-windows-x64-stage=${{ needs.build-windows-x64.outputs.digest }}
-      # Only the five files Baku builds; Blender's and the vendors' DLLs keep their own signatures.
+      # Only the six files Baku builds; Blender's and the vendors' DLLs keep their own signatures.
+      # The CLI and the SDK ship the same worker: one signed file goes back into both.
       - name: Gather the files to sign
         if: steps.credentials.outputs.available == 'true'
         run: |
@@ -454,7 +461,10 @@ jobs:
           mkdir -p "$temp/work"
           cp "$bin/ba.exe" "$bin/ba-daemon.exe" "$bin/baku.dll" "$temp/work/"
           cp "$bin/../lib/edit/ba_media.dll" "$temp/work/"
-          cp "$temp/in/build-windows-x64-stage/baku-lib-$RELEASE_VERSION-windows-x64/bin/ba_ffi.dll" "$temp/work/"
+          sdk="$temp/in/build-windows-x64-stage/baku-lib-$RELEASE_VERSION-windows-x64"
+          cp "$sdk/bin/ba_ffi.dll" "$temp/work/"
+          cmp "$bin/../lib/cycles/ba-cycles-worker.exe" "$sdk/lib/cycles/ba-cycles-worker.exe"
+          cp "$sdk/lib/cycles/ba-cycles-worker.exe" "$temp/work/"
       - name: Sign in to Azure
         if: steps.credentials.outputs.available == 'true'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
@@ -527,12 +537,16 @@ jobs:
           tar -xJf "$RUNNER_TEMP/in/sign-darwin-arm64/$prefix.tar.xz" -C "$check"
           sdk="baku-lib-$RELEASE_VERSION-darwin-arm64"
           tar -xJf "$RUNNER_TEMP/in/sign-darwin-arm64/$sdk.tar.xz" -C "$check"
-          for file in "$prefix/bin/ba" "$prefix/bin/ba-daemon" "$sdk/lib/libba_ffi.dylib"; do
+          for file in "$prefix/bin/ba" "$prefix/bin/ba-daemon" "$prefix/lib/cycles/ba-cycles-worker" \
+            "$sdk/lib/libba_ffi.dylib" "$sdk/lib/cycles/ba-cycles-worker"; do
             codesign --verify --strict --verbose=2 "$check/$file"
             spctl --assess --type open --context context:primary-signature --verbose=2 "$check/$file"
             codesign -dv --verbose=2 "$check/$file" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer|Runtime)' | tee -a "$GITHUB_STEP_SUMMARY"
           done
           "$check/$prefix/bin/ba" --version | tee -a "$GITHUB_STEP_SUMMARY"
+          for worker in "$prefix" "$sdk"; do
+            "$check/$worker/lib/cycles/ba-cycles-worker" --version --features | tee -a "$GITHUB_STEP_SUMMARY"
+          done
 
   # Puts the signed files back in the verified stage and zips it with tools/release-build.ps1 -Pack,
   # which reruns its import, kernel and version gates, then checks the zip as a user gets it: the
@@ -576,6 +590,9 @@ jobs:
             }
             Copy-Item -Force -ErrorAction Stop "$env:RUNNER_TEMP\in\sign-windows-x64\ba_media.dll" "C:\out\stage\$name\lib\edit\ba_media.dll"
             Copy-Item -Force -ErrorAction Stop "$env:RUNNER_TEMP\in\sign-windows-x64\ba_ffi.dll" "C:\out\stage\$sdk\bin\ba_ffi.dll"
+            foreach ($prefix in $name, $sdk) {
+              Copy-Item -Force -ErrorAction Stop "$env:RUNNER_TEMP\in\sign-windows-x64\ba-cycles-worker.exe" "C:\out\stage\$prefix\lib\cycles\ba-cycles-worker.exe"
+            }
           }
           .\tools\release-build.ps1 C:\out -Pack
           if ($LASTEXITCODE) { throw "release-build.ps1 failed ($LASTEXITCODE)" }
@@ -597,6 +614,9 @@ jobs:
             $files = foreach ($file in 'ba.exe', 'ba-daemon.exe', 'baku.dll') { Get-Item (Join-Path $bin $file) }
             $files += Get-Item -LiteralPath (Join-Path $check 'lib\edit\ba_media.dll') -ErrorAction Stop
             $files += Get-Item -LiteralPath (Join-Path $sdk 'bin\ba_ffi.dll') -ErrorAction Stop
+            foreach ($root in $check, $sdk) {
+              $files += Get-Item -LiteralPath (Join-Path $root 'lib\cycles\ba-cycles-worker.exe') -ErrorAction Stop
+            }
             foreach ($file in $files) {
               $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
               if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
