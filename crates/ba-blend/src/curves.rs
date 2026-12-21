@@ -2387,13 +2387,13 @@ impl DeformPath {
         let a = &self.points[i];
         let b = &self.points[(i + 1) % self.points.len()];
         let point = v_add(v_mul(a.vec, 1. - u), v_mul(b.vec, u));
-        let u = u.clamp(0., 1.);
+        let clamped = u.clamp(0., 1.);
         let radius = if self.radius {
-            a.radius * (1. - u) + b.radius * u
+            a.radius * (1. - clamped) + b.radius * clamped
         } else {
             1.
         };
-        let quat = qt_normalize(qt_interp(a.quat, b.quat, u));
+        let quat = qt_normalize(qt_interp(a.quat, b.quat, clamped));
         Some((point, quat, radius))
     }
 }
