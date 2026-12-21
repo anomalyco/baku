@@ -461,6 +461,19 @@ function __opfn(id) {
   };
   return f;
 }
+/* The operator table as a program imports it ("bl_ops"): call and poll ask the run's policy and
+   keep a failed operator's changes out of the document, as bpy.ops does. */
+function __table_call(id, context, data, kw, override) {
+  if (!__blops_has(id)) { return __blops_call(id, context, data, kw, override); }
+  __host.opcheck(id, __names(kw));
+  __host.opbegin();
+  let done = false;
+  try { const out = __blops_call(id, context === undefined || context === null ? __C : context, data === undefined || data === null ? __D : data, kw === undefined || kw === null ? {} : kw, override); done = true; return out; } finally { __host.opend(done); __opwarn(id); }
+}
+function __table_poll(id, context, data, override) {
+  if (__blops_has(id)) { try { __host.opcheck(id, null, true); } catch (e) { return false; } }
+  return __blops_poll(id, context === undefined || context === null ? __C : context, data === undefined || data === null ? __D : data, override === undefined ? null : override);
+}
 function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __host.hi(Object.prototype, function (n) { if (n === "then" || n === "toJSON") return undefined; let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }
 const __ops = __host.hi(Object.prototype, function (m) { return m === "then" || m === "toJSON" ? undefined : __opmod(m); }, undefined);
 
@@ -515,7 +528,7 @@ const __path = {
 /* The native operators' bodies reach bpy through this one handle. */
 __blops_bind({ data: __D, context: __C, ops: __ops, get path() { return __path; } });
 const __app = Object.freeze({ version: Object.freeze([5, 3, 0]), version_string: "5.3.0", background: true });
-export { __D as data, __C as context, __ops as ops, __path as path };
+export { __D as data, __C as context, __ops as ops, __path as path, __table_call, __table_poll };
 export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path, app: __app });
 
 /* fs: reading a member it does not have throws a TypeError naming its methods, at the read. */

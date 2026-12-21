@@ -41,6 +41,7 @@
 //! through `D` and `C`, and it is their host functions that hold the boundary.
 
 mod changes;
+mod columns;
 pub mod fs;
 mod origin;
 pub mod texts;
@@ -75,6 +76,7 @@ pub use origin::{
 
 #[cfg(feature = "script")]
 pub use budget::{budget_expired, outside_budget};
+pub use columns::{ColumnKind, with_column};
 pub use fs::{FileTracking, RunFiles};
 #[cfg(feature = "script")]
 pub use scope::{active_jail, in_script};
@@ -104,6 +106,14 @@ pub trait CommandHost {
     /// parameters). A run of calls that cannot reports no change.
     fn writes_scene(&self, _cmd: &str, _params: &Value) -> bool {
         true
+    }
+
+    /// Whether the command reads the typed arrays a program passes it through [`with_column`]
+    /// (`mesh.from_buffers`'s vertex columns). Such a call's parameters hold an empty list
+    /// where a typed array was passed; a command that does not gets each one as the list of its
+    /// numbers.
+    fn reads_columns(&self, _cmd: &str) -> bool {
+        false
     }
 
     /// Check a call without running it, so `post` can refuse a bad step before the program's

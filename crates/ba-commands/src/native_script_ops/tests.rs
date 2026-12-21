@@ -44,6 +44,7 @@ struct Recorder {
     scratch: PathBuf,
     review: Option<PathBuf>,
     extensions: Option<PathBuf>,
+    columns: bool,
 }
 
 impl CommandHost for Recorder {
@@ -139,6 +140,43 @@ impl CommandHost for Recorder {
                 }
                 Ok(json!({"path": path}))
             }
+            // The columns as a command reads them: each one's kind, length and last element.
+            "mesh.from_buffers" if self.columns => {
+                let read = |path: &[&str]| {
+                    with_column(path, |kind, bytes| {
+                        let last =
+                            match kind {
+                                ColumnKind::F32 => bytes.rchunks_exact(4).next().map(|b| {
+                                    f64::from(f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                                }),
+                                ColumnKind::I32 => bytes.rchunks_exact(4).next().map(|b| {
+                                    f64::from(i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                                }),
+                                ColumnKind::U32 => bytes.rchunks_exact(4).next().map(|b| {
+                                    f64::from(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                                }),
+                                ColumnKind::U16 => bytes
+                                    .rchunks_exact(2)
+                                    .next()
+                                    .map(|b| f64::from(u16::from_ne_bytes([b[0], b[1]]))),
+                                ColumnKind::U8 => bytes.last().map(|b| f64::from(*b)),
+                            };
+                        json!([format!("{kind:?}"), bytes.len() / kind.size(), last])
+                    })
+                };
+                let columns: Vec<Option<Value>> = [
+                    &["positions"][..],
+                    &["indices"],
+                    &["colors"],
+                    &["attributes", "id", "data"],
+                    &["attributes", "mask"],
+                    &["normals"],
+                ]
+                .into_iter()
+                .map(read)
+                .collect();
+                Ok(json!({"params": params, "columns": columns}))
+            }
             "test.panic" => panic!("a handler panicked"),
             "test.cancel" => {
                 self.cancel.store(true, Ordering::SeqCst);
@@ -206,6 +244,10 @@ impl CommandHost for Recorder {
     fn extensions_project(&self) -> Option<PathBuf> {
         self.extensions.clone()
     }
+
+    fn reads_columns(&self, cmd: &str) -> bool {
+        self.columns && cmd == "mesh.from_buffers"
+    }
 }
 
 struct Bench {
@@ -231,6 +273,7 @@ impl Bench {
                 scratch: scratch.path().to_path_buf(),
                 review: None,
                 extensions: None,
+                columns: false,
             },
             config,
             scratch,
@@ -2073,11 +2116,35 @@ fn a_rollback_says_what_it_did_not_undo() {
             .unwrap()
             .ends_with("Saved during the run, still holding its state: /takes/a.blend.")
     );
-    // A member that is undefined is not sent; a command whose columns this host cannot carry
-    // is refused, not handed lists of numbers.
+    // A member that is undefined is not sent.
     assert_eq!(
-        bench.result("let code; try { await ba.mesh.from_buffers({positions: new Float32Array(3)}); } catch (e) { code = e.code; } return [(await ba.scene.inspect({limit: undefined, depth: 2})).params, code];"),
-        json!([{"depth": 2}, "INVALID_STATE"])
+        bench.result("return (await ba.scene.inspect({limit: undefined, depth: 2})).params;"),
+        json!({"depth": 2})
+    );
+    // mesh.from_buffers' columns: lists of numbers for a command that reads its JSON, a byte
+    // colour as the float it stands for.
+    let upload = "const packed = new Float32Array([9, 0, 0, 0, 1, 0, 0, 0, 1, 7]); return await ba.mesh.from_buffers({name: 'Tri', skip: undefined, positions: packed.subarray(1, 10), indices: new Uint16Array([0, 1, 2]), colors: new Uint8Array([255, 0, 51, 255]), attributes: {id: {data: new Int32Array([4, 5, 6]), domain: 'POINT'}, mask: new Uint8Array([1, 0, 1])}});";
+    assert_eq!(
+        bench.result(upload)["params"],
+        json!({"name": "Tri", "positions": [0, 0, 0, 1, 0, 0, 0, 1, 7], "indices": [0, 1, 2], "colors": [1, 0, 0.2, 1], "attributes": {"id": {"data": [4, 5, 6], "domain": "POINT"}, "mask": [1, 0, 1]}})
+    );
+    // A command that reads the columns gets the program's own bytes, and only for that call.
+    bench.host.columns = true;
+    assert_eq!(
+        bench.result(upload),
+        json!({
+            "params": {"name": "Tri", "positions": [], "indices": [], "colors": [], "attributes": {"id": {"data": [], "domain": "POINT"}, "mask": []}},
+            "columns": [["F32", 9, 7], ["U16", 3, 2], ["U8", 4, 255], ["I32", 3, 6], ["U8", 3, 1], null],
+        })
+    );
+    assert!(with_column(&["positions"], |_, _| ()).is_none());
+    bench.host.columns = false;
+    let error =
+        bench.fails("await ba.mesh.from_buffers({positions: new Float32Array([NaN, 0, 0])});");
+    assert!(
+        error.message.contains("non-finite number"),
+        "{}",
+        error.message
     );
     // `//` is the open file's folder, and there is none; a file's program is not read from a path.
     let error = bench
@@ -2148,14 +2215,36 @@ fn records_describe_themselves() {
         bench.result("const out = []; for (const f of [() => D.images.load('/a.png'), () => D.libraries.write('/a.blend', [])]) { try { f(); out.push('ran'); } catch (e) { out.push(e.code); } } return out;"),
         json!(["RNA_ERROR", "RNA_ERROR"])
     );
-    for code in ["import 'bl_ops';", "await import('bl_ops');"] {
-        let error = bench.fails(code);
-        assert!(
-            error.message.contains("through bpy.ops"),
-            "{}",
-            error.message
-        );
-    }
+}
+
+#[test]
+fn the_operator_table_is_a_module_under_the_run_s_policy() {
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result("import * as bl_ops from 'bl_ops'; const again = await import('bl_ops'); const before = C.scene.render.resolution_x; const status = bl_ops.call('render.swap_dimensions', C, D, {}); let bound; try { bl_ops.bind({}); } catch (e) { bound = e.message; } return [again.call === bl_ops.call, bl_ops.has('render.swap_dimensions'), bl_ops.has('mesh.primitive_cube_add'), bl_ops.has('no.such'), bl_ops.poll('render.swap_dimensions', C, D), status, before, C.scene.render.resolution_x, Array.isArray(bl_ops.warnings()), bound, bpy.ops.render.swap_dimensions()];"),
+        json!([true, true, false, false, true, ["FINISHED"], 1920, 1080, true, "bl_ops.bind: the operator table is bound to this run's bpy", ["FINISHED"]])
+    );
+    // The module's call is bpy.ops' call: a file's program and a probe are refused the same.
+    bench.result("D.texts.new('direct').from_string(\"import { call, poll } from 'bl_ops'; const polled = poll('render.swap_dimensions', C, D); try { call('render.swap_dimensions', C, D, {}); } catch (e) { return [polled, e.message]; }\");");
+    let out = bench.request(json!({"text": "direct"})).unwrap();
+    assert_eq!(out["result"][0], false);
+    assert!(
+        out["result"][1]
+            .as_str()
+            .unwrap()
+            .contains("blend_text script may not call bpy.ops.render.swap_dimensions"),
+        "{out}"
+    );
+    let error = bench
+        .request(json!({"rollback": true, "code": "import { call } from 'bl_ops'; call('render.swap_dimensions', C, D, {});"}))
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("rollback:true does not support bpy.ops.render.swap_dimensions"),
+        "{}",
+        error.message
+    );
 }
 
 #[test]

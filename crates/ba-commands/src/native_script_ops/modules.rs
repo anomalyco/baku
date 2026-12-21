@@ -19,6 +19,17 @@ const MATHUTILS: &str = include_str!("../handlers/mathutils.js");
 /// The builtin module "bpy_extras.object_utils": world_to_camera_view.
 const BPY_EXTRAS_OBJECT_UTILS: &str = include_str!("../handlers/bpy_extras_object_utils.js");
 
+/// "bl_ops" as a program imports it: the operator table's module with `call` and `poll` going
+/// through the checks of bpy.ops. The table itself is bpy's, bound once per run.
+const BL_OPS_PROGRAM: &str = r#"import { __table_call as call, __table_poll as poll } from "bpy";
+import { has, register, install_specs, object_data_add, add_object_align_init, report_warning, warnings, drain_warnings } from "bl_ops";
+function bind() { throw new Error("bl_ops.bind: the operator table is bound to this run's bpy"); }
+export { bind, register, has, poll, call, install_specs, object_data_add, add_object_align_init, report_warning, warnings, drain_warnings };
+"#;
+
+/// The id of [`BL_OPS_PROGRAM`] among the builtins.
+const BL_OPS_PROGRAM_ID: &str = "bl_ops.program";
+
 /// The program's first line: it imports the builtins, so their one instance in the run is the
 /// program's, and makes the program's conveniences globals (D, C, bpy, mathutils and its types,
 /// globalThis), which the program may shadow.
@@ -39,6 +50,7 @@ pub(super) fn sources() -> &'static [(&'static str, String)] {
                 BPY_EXTRAS_OBJECT_UTILS.to_string(),
             ),
             ("bl_ops", ba_bl_ops::js_module_source()),
+            (BL_OPS_PROGRAM_ID, BL_OPS_PROGRAM.to_string()),
         ]
     })
 }
@@ -127,12 +139,12 @@ impl ModuleLoader for NativeLoader {
         referrer: Option<&str>,
         specifier: &str,
     ) -> Result<Option<LoadedModule>, String> {
-        // The operator table runs behind bpy.ops, where the run's policy is asked first.
-        if specifier == "bl_ops" && referrer != Some("bpy") {
-            return Err(
-                "import 'bl_ops': operators are called through bpy.ops on this host".to_string(),
-            );
-        }
+        // The table itself is imported by bpy and by the module a program gets in its place.
+        let specifier = match (specifier, referrer) {
+            ("bl_ops", Some("bpy" | BL_OPS_PROGRAM_ID)) => specifier,
+            ("bl_ops", _) => BL_OPS_PROGRAM_ID,
+            _ => specifier,
+        };
         if sources().iter().any(|(id, _)| *id == specifier) {
             let compiled = compiled().as_ref().map_err(Clone::clone)?;
             let (module, has_tla) = compiled

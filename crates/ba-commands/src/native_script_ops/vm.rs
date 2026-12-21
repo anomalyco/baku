@@ -2,6 +2,7 @@
 //! thread against the document engine, then commit what it did or put everything back.
 
 use super::budget::{Budget, round3, with_budget};
+use super::columns::Columns;
 use super::fs::Jail;
 use super::modules::{self, STUB, STUB_LINES};
 use super::origin::{PERMISSION_DENIED, Policy, ScriptOrigin, denied};
@@ -441,15 +442,6 @@ fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, Comman
             "Run 'ba {cmd} --background true' at the top level (or the MCP tool with background: true), then job.wait for the result; a call inside script.run always runs synchronously, so drop background here."
         )));
     }
-    // Its columns are typed arrays handed to the command beside its JSON, which this host does
-    // not carry yet: refused rather than uploaded as lists of numbers.
-    if cmd == "mesh.from_buffers" {
-        return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            "mesh.from_buffers is not available to a program on this host yet",
-        )
-        .with_hint("Upload the columns with bulk.mesh_upload."));
-    }
     if run.commands.writes_scene(cmd, &params) {
         run.touched = true;
         run.wrote = true;
@@ -537,13 +529,6 @@ fn rolled_back_to(run: &Run<'_>) -> Option<(Value, String)> {
 /// a promise of its result.
 fn command_fn(cmd: String) -> HostFunction {
     HostFunction::new(move |args, call| {
-        let params = match args.first() {
-            None | Some(HostValue::Undefined | HostValue::Null) => Ok(json!({})),
-            // A typed array reaches the command as an array of its numbers.
-            Some(value) => super::rna::to_json(value).map_err(|error| {
-                invalid(format!("Invalid parameters for '{cmd}': {}", error.message))
-            }),
-        };
         let location = call.location().map(program_location);
         let result = with_run(|run| {
             if run.cancelled() {
@@ -553,7 +538,22 @@ fn command_fn(cmd: String) -> HostFunction {
                 ));
             }
             let started = Instant::now();
-            let result = params.and_then(|params| dispatch(run, &cmd, params));
+            let params = match args.first() {
+                None | Some(HostValue::Undefined | HostValue::Null) => {
+                    Ok((json!({}), Columns::default()))
+                }
+                // The vertex columns stay typed arrays for a command that reads them as such.
+                Some(value) if cmd == "mesh.from_buffers" => {
+                    super::columns::split(value, run.commands.reads_columns(&cmd))
+                }
+                // A typed array reaches any other command as an array of its numbers.
+                Some(value) => {
+                    super::rna::to_json(value).map(|params| (params, Columns::default()))
+                }
+            }
+            .map_err(|error| invalid(format!("Invalid parameters for '{cmd}': {}", error.message)));
+            let result =
+                params.and_then(|(params, columns)| columns.lend(|| dispatch(run, &cmd, params)));
             run.stats.record(&cmd, &result, location, started);
             if let Ok(value) = &result {
                 collect(run, &cmd, value);
