@@ -512,11 +512,13 @@ impl Scheduler {
                 if accepted != sha256 {
                     return Err(Reject::Conflict.into());
                 }
-                if winner == attempt {
-                    return Ok(false);
+                // This in-process receipt API reports whether bytes changed.
+                // Network uploads are fenced before journal access, including
+                // exact-byte stale replays (see commit_reconnected).
+                if winner != attempt {
+                    self.note_stale(owner, attempt, ordinal, now);
                 }
-                self.note_stale(owner, attempt, ordinal, now);
-                return Err(Reject::Stale.into());
+                return Ok(false);
             }
             State::Leased {
                 owner: held,
@@ -1548,9 +1550,10 @@ mod tests {
         );
         assert_eq!(s.stale_rejections(), 0);
 
-        // A real older attempt with identical pixels is rejected explicitly.
+        // A worker reconnect cannot use identical pixels to regain an
+        // expired attempt. The generic receipt API remains idempotent.
         let err = s
-            .commit(a, retired, 0, sha(0), 10, later)
+            .commit_reconnected(a, retired, 0, sha(0), 10, later)
             .expect_err("stale upload");
         assert_eq!(err.downcast_ref::<Reject>(), Some(&Reject::Stale));
         assert_eq!(s.stale_rejections(), 1);
