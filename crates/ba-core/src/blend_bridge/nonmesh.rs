@@ -81,12 +81,14 @@ pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object])
     }
 }
 
+pub(in crate::blend_bridge) const BUDGET: usize = 2_000_000;
+
 pub(in crate::blend_bridge) fn collect(
     file: &Blend<'_>,
     objects: &[Object],
     out: &mut BTreeMap<u64, Mesh>,
 ) {
-    let mut remaining = 2_000_000usize;
+    let mut remaining = BUDGET;
     if file.evaluation() == ba_blend::scene::InstanceMode::Render {
         collection_geometry::collect(file, objects, out, &mut remaining);
     }
@@ -112,7 +114,9 @@ pub(in crate::blend_bridge) fn collect(
 
             "Curve" if o.object_type == 4 => ba_blend::font::tessellate(file, o.data),
             "Curve" => ba_blend::curves::tessellate(file, o.data),
-            "Curves" | "PointCloud" => ba_blend::strands::tessellate(file, o.data),
+            "Curves" | "PointCloud" => {
+                ba_blend::strands::tessellate_with_limit(file, o.data, remaining)
+            }
             "MetaBall" => ba_blend::metaballs::tessellate(file, o.data),
             _ => continue,
         };
