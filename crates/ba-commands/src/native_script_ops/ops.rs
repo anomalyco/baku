@@ -123,13 +123,16 @@ fn choice<'a>(
     Ok(value)
 }
 
-/// The most vertices one primitive may have: its keywords multiply.
-const MAX_PRIMITIVE_VERTICES: usize = 4_000_000;
+/// Blender's own ranges for an added object's sizes and a primitive's vertex counts.
+const SIZE_MAX: f64 = 1.0e12;
+const VERTICES_MAX: u32 = 10_000_000;
 
-fn bounded(vertices: usize) -> Rna<()> {
-    if vertices > MAX_PRIMITIVE_VERTICES {
+/// A primitive's keywords multiply: its vertices and face corners must be ones a mesh's 32-bit
+/// indices can address. No other bound is put on its size.
+fn addressable(vertices: usize) -> Rna<()> {
+    if vertices.saturating_mul(4) > i32::MAX as usize {
         return Err(ShimError::range(format!(
-            "the primitive would have {vertices} vertices, over {MAX_PRIMITIVE_VERTICES}"
+            "the primitive would have {vertices} vertices, more than a mesh's indices can address"
         )));
     }
     Ok(())
@@ -516,33 +519,35 @@ fn execute(
     if op.starts_with("mesh.primitive_") {
         let placement = Placement::of(kwargs)?;
         let (name, shape) = match op {
-            "mesh.primitive_plane_add" => ("Plane", plane(number(kwargs, "size", 2., 0., 1e6)?)),
-            "mesh.primitive_cube_add" => ("Cube", cube(number(kwargs, "size", 2., 0., 1e6)?)),
+            "mesh.primitive_plane_add" => {
+                ("Plane", plane(number(kwargs, "size", 2., 0., SIZE_MAX)?))
+            }
+            "mesh.primitive_cube_add" => ("Cube", cube(number(kwargs, "size", 2., 0., SIZE_MAX)?)),
             "mesh.primitive_uv_sphere_add" => {
                 let segments = count(kwargs, "segments", 32, 3, 100_000)?;
                 let rings = count(kwargs, "ring_count", 16, 3, 100_000)?;
-                bounded(segments.saturating_mul(rings))?;
+                addressable(segments.saturating_mul(rings))?;
                 (
                     "Sphere",
-                    uv_sphere(segments, rings, number(kwargs, "radius", 1., 0., 1e6)?),
+                    uv_sphere(segments, rings, number(kwargs, "radius", 1., 0., SIZE_MAX)?),
                 )
             }
             "mesh.primitive_cylinder_add" => {
-                let radius = number(kwargs, "radius", 1., 1e-6, 1e6)?;
+                let radius = number(kwargs, "radius", 1., 0., SIZE_MAX)?;
                 (
                     "Cylinder",
                     frustum(
-                        count(kwargs, "vertices", 32, 3, 1_000_000)?,
+                        count(kwargs, "vertices", 32, 3, VERTICES_MAX)?,
                         radius,
                         radius,
-                        number(kwargs, "depth", 2., 0., 1e6)?,
+                        number(kwargs, "depth", 2., 0., SIZE_MAX)?,
                         choice(kwargs, "end_fill_type", "NGON", FILL)?,
                     ),
                 )
             }
             "mesh.primitive_cone_add" => {
-                let bottom = number(kwargs, "radius1", 1., 0., 1e6)?;
-                let top = number(kwargs, "radius2", 0., 0., 1e6)?;
+                let bottom = number(kwargs, "radius1", 1., 0., SIZE_MAX)?;
+                let top = number(kwargs, "radius2", 0., 0., SIZE_MAX)?;
                 if bottom == 0. && top == 0. {
                     return Err(ShimError::value(
                         "radius1 and radius2 are both 0: the cone has no surface",
@@ -551,25 +556,28 @@ fn execute(
                 (
                     "Cone",
                     frustum(
-                        count(kwargs, "vertices", 32, 3, 1_000_000)?,
+                        count(kwargs, "vertices", 32, 3, VERTICES_MAX)?,
                         bottom,
                         top,
-                        number(kwargs, "depth", 2., 0., 1e6)?,
+                        number(kwargs, "depth", 2., 0., SIZE_MAX)?,
                         choice(kwargs, "end_fill_type", "NGON", FILL)?,
                     ),
                 )
             }
             "mesh.primitive_grid_add" => {
-                let xs = count(kwargs, "x_subdivisions", 10, 1, 10_000)?;
-                let ys = count(kwargs, "y_subdivisions", 10, 1, 10_000)?;
-                bounded((xs + 1).saturating_mul(ys + 1))?;
-                ("Grid", grid(xs, ys, number(kwargs, "size", 2., 0., 1e6)?))
+                let xs = count(kwargs, "x_subdivisions", 10, 1, VERTICES_MAX)?;
+                let ys = count(kwargs, "y_subdivisions", 10, 1, VERTICES_MAX)?;
+                addressable((xs + 1).saturating_mul(ys + 1))?;
+                (
+                    "Grid",
+                    grid(xs, ys, number(kwargs, "size", 2., 0., SIZE_MAX)?),
+                )
             }
             "mesh.primitive_circle_add" => (
                 "Circle",
                 circle(
-                    count(kwargs, "vertices", 32, 3, 1_000_000)?,
-                    number(kwargs, "radius", 1., 0., 1e6)?,
+                    count(kwargs, "vertices", 32, 3, VERTICES_MAX)?,
+                    number(kwargs, "radius", 1., 0., SIZE_MAX)?,
                     choice(kwargs, "fill_type", "NOTHING", FILL)?,
                 ),
             ),
@@ -605,7 +613,7 @@ fn execute(
         "object.light_add" => {
             let placement = Placement::of(kwargs)?;
             let kind = choice(kwargs, "type", "POINT", &["POINT", "SUN", "SPOT", "AREA"])?;
-            let radius = number(kwargs, "radius", 1., 0., 1e6)?;
+            let radius = number(kwargs, "radius", 1., 0., SIZE_MAX)?;
             let name = match kind {
                 "SUN" => "Sun",
                 "SPOT" => "Spot",

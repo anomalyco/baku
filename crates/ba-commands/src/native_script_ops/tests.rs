@@ -529,11 +529,11 @@ fn operators_run_natively_or_in_bl_ops() {
         ),
         (
             "bpy.ops.mesh.primitive_uv_sphere_add({segments: 100000, ring_count: 100000});",
-            "over 4000000",
+            "more than a mesh's indices can address",
         ),
         (
-            "bpy.ops.mesh.primitive_grid_add({x_subdivisions: 10000, y_subdivisions: 10000});",
-            "over 4000000",
+            "bpy.ops.mesh.primitive_grid_add({x_subdivisions: 10000000, y_subdivisions: 10000000});",
+            "more than a mesh's indices can address",
         ),
         ("bpy.ops.wm.save_mainfile();", "is not available"),
         (
@@ -1826,11 +1826,11 @@ fn half_done_work_is_not_left_behind() {
     let image = bench.engine.find(Kind::Image, "Tex").unwrap();
     let pixels = bench.engine.image_pixels(image).unwrap();
     assert_eq!((pixels.width, pixels.height), (8, 4));
-    // What a bulk call returns is bounded like an array the program makes.
-    let error = bench
-        .request(json!({"max_heap_mb": 16, "code": "await bulk.mesh_upload({object: 'M', positions: new Float32Array(300000), face_vertices: new Int32Array(0), face_sizes: new Int32Array(0)}); await bulk.vertex_groups({object: 'M', groups: [{name: 'g', indices: new Int32Array([0]), weights: 1}]}); let twice; try { await bulk.vertex_group_weights({object: 'M', groups: ['g', 'g']}); } catch (e) { twice = e.code; } if (twice !== 'VALIDATION_ERROR') throw new Error('twice: ' + twice); const many = []; for (let i = 0; i < 60; i++) { many.push({name: 'g' + i, indices: new Int32Array([0]), weights: 1}); } const listed = await bulk.vertex_groups({object: 'M', groups: many}); if (listed.groups.length !== 61) throw new Error('listed ' + listed.groups.length); await bulk.vertex_group_weights({object: 'M'});"}))
-        .unwrap_err();
-    assert!(error.message.contains("max_heap_mb"), "{}", error.message);
+    // Only the groups asked for are read, as often as they are asked for.
+    assert_eq!(
+        bench.result("await bulk.vertex_groups({object: 'Cube', groups: [{name: 'g', indices: new Int32Array([0, 1]), weights: 1}, {name: 'h', indices: new Int32Array([2]), weights: 0.5}]}); const got = await bulk.vertex_group_weights({object: 'Cube', groups: ['g', 'g']}); let missing; try { await bulk.vertex_group_weights({object: 'Cube', groups: ['g', 'nope']}); } catch (e) { missing = e.code; } return [got.groups.map((group) => group.name), got.groups.map((group) => Array.from(group.weights).filter((w) => w !== 0).length), got.vertices, missing];"),
+        json!([["g", "g"], [2, 2], 8, "NOT_FOUND"])
+    );
     // A save alone is undone as far as the session goes, and named.
     let error =
         bench.fails("await ba.session.save({path: '/takes/b.blend'}); throw new Error('late');");

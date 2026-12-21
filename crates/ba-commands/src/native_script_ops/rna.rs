@@ -562,23 +562,29 @@ fn create(args: Vec<HostValue>) -> Host {
                 let side = |index: usize, what: &str| -> Rna<u32> {
                     match args.get(index) {
                         Some(HostValue::Number(n)) if n.is_finite() && n.fract() == 0. => {
-                            if (1. ..=65536.).contains(n) {
+                            if (1. ..=f64::from(u32::MAX)).contains(n) {
                                 Ok(*n as u32)
                             } else {
-                                Err(ShimError::range(format!("{what} is outside 1..65536")))
+                                Err(ShimError::range(format!(
+                                    "{what} is not a size an image has"
+                                )))
                             }
                         }
                         _ => Err(ShimError::value(format!("{what} expects a whole number"))),
                     }
                 };
                 let (width, height) = (side(2, "width")?, side(3, "height")?);
-                let texels = u64::from(width) * u64::from(height);
-                if texels.saturating_mul(16) > run.max_heap_bytes {
-                    return Err(ShimError::range(format!(
-                        "a {width} x {height} image is over the run's max_heap_mb"
-                    )));
-                }
-                let mut rgba = vec![0f32; texels as usize * 4];
+                // No bound but what can be counted and allocated.
+                let no_room = || {
+                    ShimError::range(format!("a {width} x {height} image does not fit in memory"))
+                };
+                let floats = usize::try_from(u64::from(width) * u64::from(height))
+                    .ok()
+                    .and_then(|texels| texels.checked_mul(4))
+                    .ok_or_else(no_room)?;
+                let mut rgba: Vec<f32> = Vec::new();
+                rgba.try_reserve_exact(floats).map_err(|_| no_room())?;
+                rgba.resize(floats, 0.);
                 for texel in rgba.as_chunks_mut::<4>().0 {
                     texel[3] = 1.;
                 }
