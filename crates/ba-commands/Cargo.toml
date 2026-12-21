@@ -9,6 +9,11 @@ autotests = false
 name = "integration"
 path = "tests/integration.rs"
 
+[[test]]
+name = "pbt_oblit_pr5c"
+path = "../../tear/tests/pbt_oblit_pr5c.rs"
+required-features = ["test-hooks"]
+
 [dependencies]
 ba-edit = { path = "../ba-edit" }
 exr.workspace = true
@@ -23,7 +28,6 @@ manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 ba-remesh-gpu = { path = "../ba-remesh-gpu" }
 ba-bake-gpu = { path = "../ba-bake-gpu" }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }
-ba-hair-gpu = { path = "../ba-hair-gpu" }
 ba-core = { path = "../ba-core", default-features = false }
 ba-blend = { path = "../ba-blend" }
 ba-scene-graph = { path = "../ba-scene-graph" }

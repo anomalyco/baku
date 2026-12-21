@@ -909,6 +909,20 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
     for file in &files {
         remove_file(ctx, file)?;
     }
+    // A cache folder this call emptied goes too; one that still holds anything stays.
+    let mut folders: Vec<_> = files.iter().filter_map(|file| file.parent()).collect();
+    folders.sort();
+    folders.dedup();
+    for folder in folders {
+        let named_for_caches = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("blendcache_"));
+        if named_for_caches {
+            // Fails, as intended, when the folder is not empty.
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
     for record in &undone {
         for disabled in &record.disabled {
             let restore = |engine: &mut NativeEngine| -> ba_core::dom::Result<()> {
@@ -959,14 +973,17 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         });
         let mut flag = value.int("flag") & !(PTCACHE_BAKED | PTCACHE_SIMULATION_VALID);
         flag |= PTCACHE_OUTDATED;
-        if native {
-            flag &= !PTCACHE_EXTERNAL;
-        }
         let field = |name: &str| {
             value
                 .field(name)
                 .ok_or_else(|| scene::internal(format!("PointCache has no field '{name}'")))
         };
+        // A native bake points the cache at its own folder; hand it back as an ordinary cache.
+        if native {
+            flag &= !(PTCACHE_EXTERNAL | PTCACHE_DISK_CACHE);
+            patches.text(field("name")?, "")?;
+            patches.text(field("path")?, "")?;
+        }
         patches.int(field("flag")?, flag)?;
         let rewind = value.int("startframe").min(0);
         patches.int(field("last_exact")?, rewind)?;
@@ -1258,5 +1275,75 @@ mod tests {
         assert_eq!(rigid["caches"][0]["type"], 6);
         assert_eq!(rigid["caches"][0]["objects"].as_array().unwrap().len(), 5);
         assert_eq!(rigid["caches"][0]["cleared"], false);
+    }
+
+    #[test]
+    fn a_native_bake_is_undone_by_clear_and_auto_bakes_what_the_scene_holds() {
+        if !testing::gpu() {
+            return;
+        }
+        for (fixture, owner, kind, pt_type, diagnostics) in [
+            ("cloth", "Sheet", "CLOTH", 2, "gpu_cloth"),
+            ("soft", "Blob", "SOFT_BODY", 0, "gpu_softbody"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut session =
+                Session::rooted(testing::saved_fixture(fixture, dir.path()), dir.path());
+            let rest = scene::evaluated_mesh(&session.engine, owner).unwrap().positions;
+            // AUTO finds the one simulation the scene holds and bakes it on the GPU.
+            let params = json!({"frame_start": 1, "frame_end": 4});
+            let result = session.run("bake.physics", params.clone()).unwrap();
+            testing::assert_contract("bake.physics", &params, &result);
+            assert_eq!(result["count"], 1, "{result}");
+            assert_eq!(result["baked"][0]["object"], owner);
+            assert_eq!(result["baked"][0]["kind"], kind);
+            assert_eq!(result["baked"][0]["frame_count"], 4);
+            assert_eq!(result["errors"], json!([]));
+            assert!(result[diagnostics].is_object(), "{result}");
+            assert_eq!(
+                test_support::baked_caches(&session.engine, owner).unwrap(),
+                [(pt_type, true)]
+            );
+            let files: Vec<PathBuf> = test_support::cache_file_names(&session.engine, owner)
+                .unwrap()
+                .into_iter()
+                .filter(|file| file.is_file())
+                .collect();
+            assert_eq!(files.len(), 4, "{files:?}");
+            let folder = files[0].parent().unwrap().to_owned();
+            session.engine.frame_set(4).unwrap();
+            let played = scene::evaluated_mesh(&session.engine, owner).unwrap().positions;
+            assert_ne!(played, rest, "the baked frame is the simulated one");
+            session.engine.frame_set(1).unwrap();
+
+            // Baked already: a second request keeps the cache.
+            let kept = session
+                .run("bake.physics", json!({"kind": kind, "frame_end": 4, "overwrite": false}))
+                .unwrap();
+            assert_eq!(kept["count"], 0);
+            assert_eq!(kept["skipped"][0]["reason"], "already_baked");
+
+            let cleared = session.run("bake.clear", json!({"all": true})).unwrap();
+            testing::assert_contract("bake.clear", &json!({"all": true}), &cleared);
+            assert_eq!(cleared["cleared_count"], 1);
+            assert_eq!(cleared["error_count"], 0, "{cleared}");
+            assert_eq!(cleared["remaining_baked_point_caches"], 0);
+            assert_eq!(
+                test_support::baked_caches(&session.engine, owner).unwrap(),
+                [(pt_type, false)]
+            );
+            assert!(files.iter().all(|file| !file.exists()));
+            assert!(!folder.exists(), "the emptied cache folder is removed");
+            assert!(registry::records(&session.engine).is_empty());
+            let cache = point_caches(&session.engine).unwrap().remove(0).value;
+            assert_eq!(cache.int("flag") & (PTCACHE_EXTERNAL | PTCACHE_DISK_CACHE), 0);
+            assert_eq!((cache.string("name"), cache.string("path")), ("", ""));
+            session.engine.frame_set(4).unwrap();
+            assert_eq!(
+                scene::evaluated_mesh(&session.engine, owner).unwrap().positions,
+                rest,
+                "without a cache the object evaluates to its rest shape"
+            );
+        }
     }
 }

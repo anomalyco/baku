@@ -1,9 +1,1582 @@
 //! Cycles UV bakes through the standalone render worker: `bake`.
+//!
+//! One map of a mesh object's material (combined lighting, diffuse colour, emission, ambient
+//! occlusion or normals) is baked in the object's UV space. The evaluated scene is exported
+//! as a `BSG1` descriptor and arena, `ba-cycles-worker` bakes it in a child process, and the
+//! image replaces the destination only after it was checked.
 
-use super::NativeContext;
-use ba_protocol::CommandError;
-use serde_json::Value;
+use super::bake_maps::{Staging, destination};
+use super::{Host, NativeContext, invalid, scene, state};
+use ba_core::dom::NativeEngine;
+use ba_protocol::{CommandError, ErrorCode};
+use ba_scene_graph::{Affine, Id, NULL, Scene, Snapshot};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-pub fn handle(_ctx: &mut NativeContext<'_>, _params: &Value) -> Result<Value, CommandError> {
-    Err(super::state("bake is not available", "Pending."))
+const PASSES: &[&str] = &["COMBINED", "DIFFUSE", "EMIT", "AO", "NORMAL"];
+const DEVICES: &[&str] = &["CPU", "METAL", "OPTIX"];
+
+/// Slab and arena limits of the worker's scene reader.
+const MAX_SLABS: usize = 262_144;
+const MAX_ARENA: u64 = 1 << 30;
+
+/// How often a running worker is checked for its exit and for cancellation.
+const POLL: Duration = Duration::from_millis(10);
+
+/// The parameters `bake` accepts.
+pub fn params_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["object", "path"],
+        "properties": {
+            "object": {"type": "string", "minLength": 1},
+            "path": {"type": "string", "minLength": 1},
+            "type": {"type": "string", "enum": PASSES},
+            "resolution": {"type": "integer", "minimum": 1, "maximum": 4096},
+            "samples": {"type": "integer", "minimum": 1, "maximum": 65536},
+            "margin": {"type": "integer", "minimum": 0, "maximum": 16384},
+            "device": {"type": "string", "enum": DEVICES},
+            "uv": {
+                "type": "array",
+                "items": {
+                    "type": "array", "minItems": 2, "maxItems": 2,
+                    "items": {"type": "number"}
+                }
+            },
+            "unwrap": {"type": "boolean"}
+        }
+    })
+}
+
+/// The result `bake` returns.
+pub fn result_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "path", "object", "type", "texels", "bytes", "width", "height", "resolution",
+            "device", "samples", "margin", "uv"
+        ],
+        "properties": {
+            "path": {"type": "string"},
+            "object": {"type": "string"},
+            "type": {"type": "string", "enum": PASSES},
+            "texels": {"type": "integer", "minimum": 1},
+            "bytes": {"type": "integer", "minimum": 1},
+            "width": {"type": "integer", "minimum": 1},
+            "height": {"type": "integer", "minimum": 1},
+            "resolution": {"type": "integer", "minimum": 1},
+            "device": {"type": "string", "enum": DEVICES},
+            "samples": {"type": "integer", "minimum": 1},
+            "margin": {"type": "integer", "minimum": 0},
+            "uv": {"type": "string", "enum": ["mesh", "generated"]}
+        }
+    })
+}
+
+fn params_hint() -> &'static str {
+    "Check ba bake --help for the parameters and their ranges."
+}
+
+/// A validated `bake` request.
+#[derive(Clone, Debug, PartialEq)]
+struct Request {
+    object: String,
+    /// The destination image, resolved by the host.
+    path: PathBuf,
+    exr: bool,
+    pass: String,
+    resolution: u32,
+    samples: u32,
+    margin: u32,
+    device: String,
+    /// One UV pair per triangle corner, for a mesh without a UV map.
+    uv: Option<Vec<[f32; 2]>>,
+    unwrap: bool,
+}
+
+fn integer(params: &Value, key: &str, default: u32) -> u32 {
+    // The parameter check admits integral JSON floats.
+    params
+        .get(key)
+        .and_then(Value::as_f64)
+        .map_or(default, |value| value as u32)
+}
+
+fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
+    for (key, message) in [
+        ("object", "missing bake object"),
+        ("path", "missing bake path"),
+    ] {
+        if params.get(key).and_then(Value::as_str).is_none() {
+            return Err(invalid(message, params_hint()));
+        }
+    }
+    let problems = ba_spec::validate_params(params, &params_schema());
+    if !problems.is_empty() {
+        return Err(invalid(
+            format!("Invalid bake parameters: {}", problems.join("; ")),
+            params_hint(),
+        ));
+    }
+    let text = |key: &str, default: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or(default)
+            .to_owned()
+    };
+    let requested = PathBuf::from(text("path", ""));
+    let extension = |wanted: &str| {
+        requested
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case(wanted))
+    };
+    let exr = extension("exr");
+    if !exr && !extension("png") {
+        return Err(invalid(
+            "expected .png or .exr output",
+            "Give path a .png or .exr file name.",
+        ));
+    }
+    let uv = match params.get("uv") {
+        None | Some(Value::Null) => None,
+        Some(uv) => Some(serde_json::from_value(uv.clone()).map_err(|error| {
+            invalid(
+                format!("Invalid bake parameters: params.uv: {error}"),
+                params_hint(),
+            )
+        })?),
+    };
+    Ok(Request {
+        object: text("object", ""),
+        path: destination(host, &requested)?,
+        exr,
+        pass: text("type", "COMBINED"),
+        resolution: integer(params, "resolution", 1024),
+        samples: integer(params, "samples", 16),
+        margin: integer(params, "margin", 0),
+        device: text("device", "CPU"),
+        uv,
+        unwrap: params.get("unwrap") == Some(&Value::Bool(true)),
+    })
+}
+
+/// One triangle of a square grid per mesh triangle, so every triangle gets its own texels.
+fn atlas_uvs(count: usize) -> Vec<[f32; 2]> {
+    let side = (count as f64).sqrt().ceil() as usize;
+    let mut uv = Vec::with_capacity(3 * count);
+    for i in 0..count {
+        let x = (i % side) as f32;
+        let y = (i / side) as f32;
+        let n = side as f32;
+        uv.extend([
+            [x / n, y / n],
+            [(x + 1.) / n, y / n],
+            [(x + 0.5) / n, (y + 1.) / n],
+        ]);
+    }
+    uv
+}
+
+/// The power of two that brings a miniature object's local units back into a range the
+/// worker's intersection code handles, 1 for everything else.
+fn unit_scale(m: &Affine) -> f32 {
+    let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8])
+        + m[2] * (m[4] * m[9] - m[5] * m[8]);
+    let mut d = det.abs();
+    let mut scale = 1.;
+    while d > 0. && d <= 1e-12 {
+        d *= 8.;
+        scale *= 2.;
+    }
+    scale
+}
+
+/// Reduce `scene` to what the worker accepts: meshes that an object uses, the active camera
+/// and the lights, all placed in world space. UV maps no shader reads are dropped, except on
+/// the bake target `target`, whose UV map is the atlas.
+fn project(scene: &mut Scene, target: Id) {
+    let active = scene
+        .cameras
+        .contains_key(&scene.render.camera)
+        .then_some(scene.render.camera)
+        .or_else(|| scene.cameras.keys().next().copied());
+    let mut actors: HashSet<Id> = scene.lights.values().map(|light| light.entity).collect();
+    if let Some(camera) = active.and_then(|id| scene.cameras.get(&id)) {
+        actors.insert(camera.entity);
+    }
+    // Shared geometry stays in its own units.
+    let mut used: HashMap<Id, f32> = HashMap::new();
+    for entity in scene.entities.values() {
+        if scene
+            .meshes
+            .get(&entity.geometry)
+            .is_some_and(|mesh| !mesh.indices.is_empty())
+        {
+            used.entry(entity.geometry)
+                .and_modify(|scale| *scale = 1.)
+                .or_insert_with(|| unit_scale(&entity.transform));
+        }
+    }
+    scene.cameras.retain(|id, _| Some(*id) == active);
+    scene.render.camera = active.unwrap_or_default();
+    scene.meshes.retain(|id, _| used.contains_key(id));
+    let materials = &scene.materials;
+    for (id, mesh) in &mut scene.meshes {
+        let reads_uv = mesh.slots.iter().any(|slot| {
+            materials.get(slot).is_some_and(|graph| {
+                graph
+                    .nodes
+                    .values()
+                    .any(|node| matches!(node.ty, "image_texture" | "normal_map"))
+                    || graph.links.iter().any(|link| link.out == "UV")
+            })
+        });
+        if *id != target && !reads_uv {
+            mesh.uv = Vec::new();
+        }
+    }
+    scene.entities.retain(|id, entity| {
+        // Transforms are already in world space.
+        entity.parent = [0; 16];
+        actors.contains(id) || used.contains_key(&entity.geometry)
+    });
+    for entity in scene.entities.values_mut() {
+        let Some(&scale) = used.get(&entity.geometry) else {
+            continue;
+        };
+        if scale == 1. || entity.motion != NULL {
+            continue;
+        }
+        let Some(mesh) = scene.meshes.get_mut(&entity.geometry) else {
+            continue;
+        };
+        let textured = mesh.slots.iter().any(|slot| {
+            materials.get(slot).is_some_and(|graph| {
+                graph
+                    .nodes
+                    .values()
+                    .any(|node| node.ty.ends_with("_texture") || node.ty == "texture_coordinate")
+            })
+        });
+        if mesh.deform != NULL || textured {
+            continue;
+        }
+        for value in mesh.positions.iter_mut().flatten() {
+            *value /= scale;
+        }
+        for row in entity.transform.as_chunks_mut::<4>().0 {
+            for value in &mut row[..3] {
+                *value *= scale;
+            }
+        }
+    }
+}
+
+/// The scene the worker bakes and the entity it bakes.
+#[derive(Debug)]
+struct Export {
+    snapshot: Snapshot,
+    entity: Id,
+    /// Whether the atlas was generated for this bake instead of read from the mesh.
+    generated: bool,
+}
+
+fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandError> {
+    let object = &request.object;
+    let handle = scene::object(engine, object).map_err(|_| {
+        CommandError::new(
+            ErrorCode::NotFound,
+            format!("unknown bake target {object:?}"),
+        )
+        .with_hint("Run scene.inspect to list object names.")
+    })?;
+    if scene::object_type(engine, handle)? != "MESH" {
+        return Err(state("bake target is not a mesh", "Pass a mesh object."));
+    }
+    let evaluated = engine
+        .evaluated_mesh_named(object)
+        .map_err(|error| scene::shim(&format!("evaluating bake target '{object}'"), error))?;
+    let failed = |what: &str, error: &dyn std::fmt::Display| {
+        CommandError::new(ErrorCode::BlenderError, format!("{what}: {error}"))
+    };
+    let mut scene = ba_core::scene::rebuild(&engine.snapshot())
+        .map_err(|error| failed("Reading the evaluated scene", &format!("{error:#}")))?;
+    let mesh = scene
+        .meshes
+        .get_mut(&evaluated.geometry)
+        .ok_or_else(|| state("bake target is not a mesh", "Pass a mesh object."))?;
+    if mesh.indices.is_empty() {
+        return Err(state(
+            "bake wrote 0 texels: empty mesh",
+            "Give the bake target at least one face.",
+        ));
+    }
+    if let Some(uv) = &request.uv {
+        if request.unwrap || !mesh.uv.is_empty() {
+            return Err(invalid(
+                "cannot replace authored UVs or combine --uv and --unwrap",
+                "Pass uv only for a mesh without a UV map, and not together with unwrap.",
+            ));
+        }
+        if uv.len() != mesh.indices.len() * 3 {
+            return Err(invalid(
+                "expected one UV pair per triangle corner",
+                format!(
+                    "'{object}' has {} triangles: pass {} pairs.",
+                    mesh.indices.len(),
+                    mesh.indices.len() * 3
+                ),
+            ));
+        }
+        mesh.uv = uv.clone();
+    }
+    let generated = mesh.uv.is_empty();
+    if generated {
+        if !request.unwrap {
+            return Err(state(
+                format!("object {object:?} has no UV map; pass --unwrap true to generate an atlas"),
+                "Unwrap the mesh, or pass unwrap: true or one uv pair per triangle corner.",
+            ));
+        }
+        mesh.uv = atlas_uvs(mesh.indices.len());
+    }
+    scene.render.width = request.resolution;
+    scene.render.height = request.resolution;
+    scene.render.samples = request.samples;
+    scene.render.shutter = [0.; 2];
+    project(&mut scene, evaluated.geometry);
+    let snapshot = scene
+        .build()
+        .map_err(|error| failed("Encoding the scene for the worker", &error))?;
+    Ok(Export {
+        snapshot,
+        entity: evaluated.entity,
+        generated,
+    })
+}
+
+/// Write `snapshot` as the worker reads it: the descriptor to `bsg`, and every slab, padded
+/// to 64 bytes, to `arena`.
+fn write_scene(snapshot: &Snapshot, bsg: &Path, arena: &Path) -> Result<(), String> {
+    let descriptor = snapshot.descriptor();
+    if descriptor.len() < 128 || descriptor.len() > 128 + 64 * MAX_SLABS {
+        return Err(format!(
+            "scene descriptor length {} out of range",
+            descriptor.len()
+        ));
+    }
+    let slabs = snapshot.slabs().len();
+    if slabs == 0 || slabs > MAX_SLABS {
+        return Err(format!("scene slab count {slabs} out of range"));
+    }
+    let padded = |len: usize| if len == 0 { 64 } else { len.div_ceil(64) * 64 };
+    let total: u64 = snapshot
+        .slabs()
+        .map(|slab| padded(slab.bytes().len()) as u64)
+        .sum();
+    if total > MAX_ARENA {
+        return Err("scene arena exceeds the worker limit".into());
+    }
+    let write = || -> std::io::Result<()> {
+        std::fs::write(bsg, &descriptor)?;
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(arena)?);
+        let zeros = [0u8; 64];
+        for slab in snapshot.slabs() {
+            let bytes = slab.bytes();
+            writer.write_all(bytes)?;
+            writer.write_all(&zeros[..padded(bytes.len()) - bytes.len()])?;
+        }
+        writer.flush()
+    };
+    write().map_err(|error| error.to_string())
+}
+
+/// The worker's command line for one bake; the image path comes last.
+fn arguments(
+    request: &Request,
+    entity: Id,
+    bsg: &Path,
+    arena: &Path,
+    output: &Path,
+) -> Vec<OsString> {
+    let entity: String = entity.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut args: Vec<OsString> =
+        vec!["--scene".into(), bsg.into(), "--arena".into(), arena.into()];
+    args.extend(
+        [
+            "--device",
+            &request.device,
+            "--bake-object",
+            &entity,
+            "--bake-type",
+            &request.pass,
+            "--bake-margin",
+            &request.margin.to_string(),
+            if request.exr {
+                "--out-exr"
+            } else {
+                "--out-png"
+            },
+        ]
+        .map(OsString::from),
+    );
+    args.push(output.into());
+    args
+}
+
+fn executable_name() -> &'static str {
+    if cfg!(windows) {
+        "ba-cycles-worker.exe"
+    } else {
+        "ba-cycles-worker"
+    }
+}
+
+fn missing_worker(message: String) -> CommandError {
+    state(
+        message,
+        "Install the ba-cycles-worker package next to ba, or set BA_CYCLES_WORKER to the worker executable.",
+    )
+}
+
+/// The worker the environment names, else one on PATH, else one in a build or install
+/// directory above this executable or the working directory.
+fn discover_worker() -> Option<PathBuf> {
+    for key in ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"] {
+        if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(value));
+        }
+    }
+    let name = executable_name();
+    let on_path = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    });
+    if on_path.is_some() {
+        return on_path;
+    }
+    let mut roots: Vec<PathBuf> = std::env::current_exe()
+        .ok()
+        .iter()
+        .flat_map(|exe| exe.ancestors().skip(1).take(6))
+        .map(Path::to_path_buf)
+        .collect();
+    roots.extend(std::env::current_dir().ok());
+    roots.iter().find_map(|root| {
+        [
+            "",
+            "build/ba-cycles-worker/package",
+            "target/release",
+            "target/debug",
+        ]
+        .iter()
+        .map(|suffix| root.join(suffix).join(name))
+        .find(|candidate| candidate.is_file())
+    })
+}
+
+/// The worker executable: the one the host names, else a discovered one.
+fn find_worker(host: &dyn Host) -> Result<PathBuf, CommandError> {
+    let binary = host
+        .cycles_worker()
+        .or_else(discover_worker)
+        .ok_or_else(|| missing_worker("ba-cycles-worker is not installed".into()))?;
+    if !binary.is_file() {
+        return Err(missing_worker(format!(
+            "ba-cycles-worker not found at '{}'",
+            binary.display()
+        )));
+    }
+    Ok(binary)
+}
+
+/// The last lines of a worker's error output.
+fn tail(output: &[u8]) -> String {
+    let text = String::from_utf8_lossy(output);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut tail = lines[lines.len().saturating_sub(12)..].join("\n");
+    if tail.len() > 2000 {
+        let mut start = tail.len() - 2000;
+        while !tail.is_char_boundary(start) {
+            start += 1;
+        }
+        tail.drain(..start);
+    }
+    tail
+}
+
+fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+/// Run the worker to its end and return what it printed. The child is killed when the host
+/// cancels the command.
+fn run_worker(host: &dyn Host, binary: &Path, args: &[OsString]) -> Result<Vec<u8>, CommandError> {
+    let mut child = Command::new(binary)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            missing_worker(format!(
+                "Could not start ba-cycles-worker at '{}': {error}",
+                binary.display()
+            ))
+        })?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let failed = |message: String| {
+        CommandError::new(ErrorCode::BlenderError, message)
+            .with_hint("Check the worker's message; a GPU device needs a worker built for it.")
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if host.cancelled() => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CommandError::new(
+                    ErrorCode::JobCancelled,
+                    "The bake was cancelled",
+                ));
+            }
+            Ok(None) => std::thread::sleep(POLL),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(failed(format!("Waiting for ba-cycles-worker: {error}")));
+            }
+        }
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    if !status.success() {
+        let ended = match status.code() {
+            Some(code) => format!("exited with status {code}"),
+            None => "was stopped by a signal".into(),
+        };
+        return Err(failed(format!(
+            "ba-cycles-worker {ended}: {}",
+            tail(&stderr)
+        )));
+    }
+    Ok(stdout)
+}
+
+/// Covered texels, from the last line of worker output that reports them.
+fn texels(stdout: &[u8]) -> Option<u64> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|value| value["texels"].as_u64())
+}
+
+/// Check that the worker's image is the square lightmap that was asked for: 32-bit float
+/// RGBA for EXR, raw 16-bit RGBA for PNG.
+fn check_image(path: &Path, request: &Request) -> Result<(), String> {
+    let image = image::open(path).map_err(|error| error.to_string())?;
+    if image.width() != request.resolution || image.height() != request.resolution {
+        return Err("wrong lightmap dimensions".into());
+    }
+    if request.exr {
+        if !image
+            .as_rgba32f()
+            .is_some_and(|pixels| pixels.as_raw().iter().all(|value| value.is_finite()))
+        {
+            return Err("invalid float lightmap".into());
+        }
+    } else if image.as_rgba16().is_none() {
+        return Err("expected raw RGBA16 lightmap".into());
+    }
+    Ok(())
+}
+
+/// bake: bake one map of a mesh object's material into an image, in its UV space.
+pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let request = parse(&*ctx.host, params)?;
+    let binary = find_worker(&*ctx.host)?;
+    let exported = export(ctx.engine, &request)?;
+    let on_gpu = request.device != "CPU";
+    if on_gpu && !ctx.host.gpu_enabled() {
+        return Err(state(
+            format!(
+                "bake on {} needs a GPU and this session runs without one",
+                request.device
+            ),
+            "Pass device: CPU, or run the command in a session that has GPU access.",
+        ));
+    }
+    let failed = |error: &dyn std::fmt::Display| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Could not write bake '{}': {error}", request.path.display()),
+        )
+        .with_hint("Check that the output directory is writable and has free space.")
+    };
+
+    ctx.host.before_write(&request.path)?;
+    let parent = request.path.parent().unwrap_or(Path::new(""));
+    let staging = Staging::new(parent).map_err(|error| failed(&error))?;
+    let unstaged = |error: &dyn std::fmt::Display| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Could not export the scene for ba-cycles-worker: {error}"),
+        )
+        .with_hint("Check that the temporary directory is writable and has free space.")
+    };
+    let lease = tempfile::Builder::new()
+        .prefix("ba-cycles-bake-")
+        .tempdir()
+        .map_err(|error| unstaged(&error))?;
+    let (bsg, arena) = (
+        lease.path().join("scene.bsg"),
+        lease.path().join("scene.bin"),
+    );
+    write_scene(&exported.snapshot, &bsg, &arena).map_err(|error| unstaged(&error))?;
+    // The worker tells the format from a lower-case extension.
+    let output = staging.file(Path::new(if request.exr { "bake.exr" } else { "bake.png" }));
+    let stdout = {
+        let _slot = if on_gpu {
+            Some(ctx.host.gpu_slot()?)
+        } else {
+            None
+        };
+        run_worker(
+            &*ctx.host,
+            &binary,
+            &arguments(&request, exported.entity, &bsg, &arena, &output),
+        )?
+    };
+    let worker_error = |message: &str| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("ba-cycles-worker: {message}"),
+        )
+        .with_hint("Check the bake target's UV map and material, then bake again.")
+    };
+    let covered = texels(&stdout).ok_or_else(|| worker_error("missing bake coverage"))?;
+    if covered == 0 {
+        return Err(worker_error("bake wrote 0 texels"));
+    }
+    check_image(&output, &request).map_err(|error| worker_error(&error))?;
+    let bytes = std::fs::metadata(&output)
+        .map_err(|error| failed(&error))?
+        .len();
+    std::fs::rename(&output, staging.file(&request.path)).map_err(|error| failed(&error))?;
+    staging
+        .publish(std::slice::from_ref(&request.path))
+        .map_err(|error| failed(&error))?;
+    ctx.host.after_write(&request.path);
+    Ok(json!({
+        "path": request.path.to_string_lossy(),
+        "object": request.object,
+        "type": request.pass,
+        "texels": covered,
+        "bytes": bytes,
+        "width": request.resolution,
+        "height": request.resolution,
+        "resolution": request.resolution,
+        "device": request.device,
+        "samples": request.samples,
+        "margin": request.margin,
+        "uv": if exported.generated { "generated" } else { "mesh" },
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{DirectHost, GpuHooks, dispatch, testing};
+    use super::*;
+    use ba_core::dom::Kind;
+
+    const HINT: &str = "Check ba bake --help for the parameters and their ranges.";
+
+    /// A host with a switchable GPU and cancellation that records what it was asked.
+    struct TestHost {
+        inner: DirectHost,
+        gpu: bool,
+        cancelled: bool,
+        slots: usize,
+        events: Vec<(&'static str, PathBuf, bool)>,
+    }
+
+    impl TestHost {
+        fn new(root: &Path, worker: Option<PathBuf>) -> Self {
+            Self {
+                inner: DirectHost {
+                    root: Some(root.to_path_buf()),
+                    cycles_worker: worker,
+                },
+                gpu: true,
+                cancelled: false,
+                slots: 0,
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl Host for TestHost {
+        fn resolve(&self, path: &Path, write: bool) -> Result<PathBuf, CommandError> {
+            self.inner.resolve(path, write)
+        }
+        fn before_write(&mut self, path: &Path) -> Result<(), CommandError> {
+            self.events
+                .push(("before", path.to_path_buf(), path.exists()));
+            Ok(())
+        }
+        fn after_write(&mut self, path: &Path) {
+            self.events
+                .push(("after", path.to_path_buf(), path.exists()));
+        }
+        fn gpu_enabled(&self) -> bool {
+            self.gpu
+        }
+        fn gpu_slot(&mut self) -> Result<Box<dyn std::any::Any>, CommandError> {
+            self.slots += 1;
+            Ok(Box::new(()))
+        }
+        fn cycles_worker(&self) -> Option<PathBuf> {
+            self.inner.cycles_worker()
+        }
+        fn cancelled(&self) -> bool {
+            self.cancelled
+        }
+    }
+
+    fn run(
+        engine: &mut NativeEngine,
+        host: &mut TestHost,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        let mut hooks = GpuHooks::default();
+        let mut ctx = NativeContext {
+            engine,
+            host,
+            hooks: &mut hooks,
+        };
+        dispatch(&mut ctx, "bake", params)
+    }
+
+    fn listing(root: &Path) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn hex(id: Id) -> String {
+        id.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn request(root: &Path, params: Value) -> Request {
+        parse(&DirectHost::rooted(root), &params).unwrap()
+    }
+
+    /// A mesh object without a UV map: one quad as two triangles.
+    fn bare_quad(engine: &mut NativeEngine, name: &str) {
+        scene::upload_triangles(
+            engine,
+            name,
+            &[[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
+            &[[0, 1, 2], [0, 2, 3]],
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn requests_are_validated_and_defaulted() {
+        let root = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(root.path()).unwrap();
+        std::fs::create_dir(base.join("taken.png")).unwrap();
+        let host = DirectHost::rooted(&base);
+        let exact = [
+            (json!({}), "missing bake object", HINT),
+            (json!([1, 2]), "missing bake object", HINT),
+            (
+                json!({"object": 5, "path": "a.png"}),
+                "missing bake object",
+                HINT,
+            ),
+            (json!({"object": "Cube"}), "missing bake path", HINT),
+            (
+                json!({"object": "Cube", "path": "a.jpg"}),
+                "expected .png or .exr output",
+                "Give path a .png or .exr file name.",
+            ),
+            (
+                json!({"object": "Cube", "path": "png"}),
+                "expected .png or .exr output",
+                "Give path a .png or .exr file name.",
+            ),
+        ];
+        for (params, message, hint) in exact {
+            let error = parse(&host, &params).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError, "{params}");
+            assert_eq!(error.message, message, "{params}");
+            assert_eq!(error.fix_hint.as_deref(), Some(hint), "{params}");
+        }
+        for (key, value) in [
+            ("object", json!("")),
+            ("type", json!("ROUGHNESS")),
+            ("type", json!("ao")),
+            ("resolution", json!(0)),
+            ("resolution", json!(4097)),
+            ("resolution", json!(12.5)),
+            ("samples", json!(0)),
+            ("samples", json!(65537)),
+            ("margin", json!(-1)),
+            ("margin", json!(16385)),
+            ("device", json!("CUDA")),
+            ("unwrap", json!("maybe")),
+            ("uv", json!([[0.5]])),
+            ("uv", json!([[0.5, 0.5, 0.5]])),
+            ("uv", json!("auto")),
+            ("frame", json!(3)),
+        ] {
+            let mut params = json!({"object": "Cube", "path": "a.png"});
+            params[key] = value;
+            let error = parse(&host, &params).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError, "{params}");
+            assert!(
+                error.message.starts_with("Invalid bake parameters: ")
+                    && error.message.contains(key),
+                "{params}: {}",
+                error.message
+            );
+            assert_eq!(error.fix_hint.as_deref(), Some(HINT));
+        }
+        let error = parse(&host, &json!({"object": "Cube", "path": "taken.png"})).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert_eq!(
+            error.message,
+            format!("{} is not a regular file", base.join("taken.png").display())
+        );
+        let error = parse(&host, &json!({"object": "Cube", "path": "../a.png"})).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+
+        assert_eq!(
+            request(&base, json!({"object": "Cube", "path": "maps/Light.PNG"})),
+            Request {
+                object: "Cube".into(),
+                path: base.join("maps/Light.PNG"),
+                exr: false,
+                pass: "COMBINED".into(),
+                resolution: 1024,
+                samples: 16,
+                margin: 0,
+                device: "CPU".into(),
+                uv: None,
+                unwrap: false,
+            }
+        );
+        assert_eq!(
+            request(
+                &base,
+                json!({
+                    "object": "Cube", "path": "ao.exr", "type": "AO", "resolution": 256,
+                    "samples": 4, "margin": 8, "device": "METAL", "unwrap": true,
+                    "uv": [[0, 0.5], [1, 0], [0.25, 1]],
+                })
+            ),
+            Request {
+                object: "Cube".into(),
+                path: base.join("ao.exr"),
+                exr: true,
+                pass: "AO".into(),
+                resolution: 256,
+                samples: 4,
+                margin: 8,
+                device: "METAL".into(),
+                uv: Some(vec![[0., 0.5], [1., 0.], [0.25, 1.]]),
+                unwrap: true,
+            }
+        );
+        for pass in PASSES {
+            let params = json!({"object": "Cube", "path": "a.png", "type": pass});
+            assert_eq!(request(&base, params).pass, *pass);
+        }
+    }
+
+    #[test]
+    fn the_exported_scene_is_the_evaluated_scene_set_up_for_the_bake() {
+        let root = tempfile::tempdir().unwrap();
+        let mut engine = testing::factory();
+        bare_quad(&mut engine, "Bare");
+        engine.create_object("Marker", None).unwrap();
+        let camera = engine.create(Kind::Camera, "Spare").unwrap();
+        engine.create_object("Spare", Some(camera)).unwrap();
+        let source = ba_core::scene::rebuild(&engine.snapshot()).unwrap();
+        assert_eq!((source.cameras.len(), source.entities.len()), (2, 6));
+
+        let params = json!({
+            "object": "Cube", "path": "cube.png", "resolution": 64, "samples": 3,
+        });
+        let exported = export(&engine, &request(root.path(), params)).unwrap();
+        let cube = engine.evaluated_mesh_named("Cube").unwrap();
+        assert_eq!(exported.entity, cube.entity);
+        assert!(!exported.generated);
+        let baked = ba_core::scene::rebuild(&exported.snapshot).unwrap();
+        assert_eq!(
+            (
+                baked.render.width,
+                baked.render.height,
+                baked.render.samples
+            ),
+            (64, 64, 3)
+        );
+        assert_eq!(baked.render.shutter, [0.; 2]);
+        // The empty and the spare camera are gone; meshes, the light and the scene camera stay.
+        assert_eq!(baked.cameras.len(), 1);
+        assert_eq!(baked.render.camera, source.render.camera);
+        assert_eq!(baked.lights.len(), source.lights.len());
+        assert_eq!(baked.entities.len(), 4);
+        assert!(
+            baked
+                .entities
+                .values()
+                .all(|entity| entity.parent == [0; 16])
+        );
+        assert_eq!(baked.entities[&cube.entity].transform, cube.transform);
+        let target = &baked.meshes[&cube.geometry];
+        assert_eq!(target.uv, cube.uvs);
+        assert_eq!(target.indices, cube.triangles);
+        assert_eq!(target.positions, cube.positions);
+        assert_eq!(baked.meshes.len(), 2);
+
+        // A mesh without a UV map takes supplied pairs or a generated atlas.
+        let bare = engine.evaluated_mesh_named("Bare").unwrap();
+        let pairs = [
+            [0., 0.],
+            [0.5, 0.],
+            [0.5, 0.5],
+            [0., 0.],
+            [0.5, 0.5],
+            [0., 0.5],
+        ];
+        let params = json!({"object": "Bare", "path": "bare.png", "uv": pairs});
+        let export_uv = export(&engine, &request(root.path(), params)).unwrap();
+        assert!(!export_uv.generated);
+        let baked = ba_core::scene::rebuild(&export_uv.snapshot).unwrap();
+        assert_eq!(baked.meshes[&bare.geometry].uv, pairs);
+        // The cube's UV map is not read by its material, so only the target carries one.
+        assert!(baked.meshes[&cube.geometry].uv.is_empty());
+        let params = json!({"object": "Bare", "path": "bare.png", "unwrap": true});
+        let unwrapped = export(&engine, &request(root.path(), params)).unwrap();
+        assert!(unwrapped.generated);
+        let baked = ba_core::scene::rebuild(&unwrapped.snapshot).unwrap();
+        assert_eq!(
+            baked.meshes[&bare.geometry].uv,
+            [
+                [0., 0.],
+                [0.5, 0.],
+                [0.25, 0.5],
+                [0.5, 0.],
+                [1., 0.],
+                [0.75, 0.5]
+            ]
+        );
+        assert_eq!(atlas_uvs(5).len(), 15);
+        assert!(
+            atlas_uvs(5)
+                .iter()
+                .flatten()
+                .all(|value| (0. ..=1.).contains(value))
+        );
+
+        engine
+            .mesh_upload("Points", &[0., 0., 0., 1., 0., 0.], &[], &[], false)
+            .unwrap();
+        let cases = [
+            (
+                json!({"object": "Nope", "path": "a.png"}),
+                ErrorCode::NotFound,
+                "unknown bake target \"Nope\"",
+            ),
+            (
+                json!({"object": "Camera", "path": "a.png"}),
+                ErrorCode::InvalidState,
+                "bake target is not a mesh",
+            ),
+            (
+                json!({"object": "Points", "path": "a.png"}),
+                ErrorCode::InvalidState,
+                "bake wrote 0 texels: empty mesh",
+            ),
+            (
+                json!({"object": "Bare", "path": "a.png"}),
+                ErrorCode::InvalidState,
+                "object \"Bare\" has no UV map; pass --unwrap true to generate an atlas",
+            ),
+            (
+                json!({"object": "Cube", "path": "a.png", "uv": pairs}),
+                ErrorCode::ValidationError,
+                "cannot replace authored UVs or combine --uv and --unwrap",
+            ),
+            (
+                json!({"object": "Bare", "path": "a.png", "uv": pairs, "unwrap": true}),
+                ErrorCode::ValidationError,
+                "cannot replace authored UVs or combine --uv and --unwrap",
+            ),
+            (
+                json!({"object": "Bare", "path": "a.png", "uv": [[0, 0], [1, 0], [1, 1]]}),
+                ErrorCode::ValidationError,
+                "expected one UV pair per triangle corner",
+            ),
+        ];
+        for (params, code, message) in cases {
+            let error = export(&engine, &request(root.path(), params.clone())).unwrap_err();
+            assert_eq!(error.code, code, "{params}");
+            assert_eq!(error.message, message, "{params}");
+            assert!(error.fix_hint.is_some(), "{params}");
+        }
+        assert!(listing(root.path()).is_empty());
+    }
+
+    #[test]
+    fn the_export_is_the_scene_a_load_of_the_saved_document_gives() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = testing::factory();
+        let blend = root.path().join("scene.blend");
+        std::fs::write(&blend, engine.exact_save()).unwrap();
+        let mut store = ba_core::SceneStore::new(Scene::default().build().unwrap());
+        let loaded = ba_core::blend_bridge::load_blend_to_store(&blend, &mut store).unwrap();
+        let mut scene = ba_core::scene::rebuild(&store.head()).unwrap();
+        scene.render.width = 48;
+        scene.render.height = 48;
+        scene.render.samples = 5;
+        scene.render.shutter = [0.; 2];
+        let expected = scene.build().unwrap();
+
+        let params = json!({
+            "object": "Cube", "path": "cube.png", "resolution": 48, "samples": 5,
+        });
+        let exported = export(&engine, &request(root.path(), params)).unwrap();
+        assert_eq!(Some(exported.entity), loaded.sidecar.object_id("Cube"));
+        assert_eq!(exported.snapshot.root(), expected.root());
+        assert_eq!(exported.snapshot.descriptor(), expected.descriptor());
+    }
+    #[test]
+    fn miniature_meshes_are_rebalanced_and_shared_ones_left_alone() {
+        let mut engine = testing::factory();
+        let cube = scene::object(&engine, "Cube").unwrap();
+        engine.set_vec(cube, "scale", &[1e-5, 1e-5, 1e-5]).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let params = json!({"object": "Cube", "path": "cube.png"});
+        let exported = export(&engine, &request(root.path(), params)).unwrap();
+        let cube = engine.evaluated_mesh_named("Cube").unwrap();
+        let baked = ba_core::scene::rebuild(&exported.snapshot).unwrap();
+        // det = 1e-15 takes four steps of 8 to pass 1e-12: positions / 16, axes * 16.
+        assert_eq!(unit_scale(&cube.transform), 16.);
+        let entity = &baked.entities[&cube.entity];
+        assert!(
+            (entity.transform[0] - 1.6e-4).abs() < 1e-9,
+            "{:?}",
+            entity.transform
+        );
+        assert_eq!(entity.transform[3], cube.transform[3]);
+        let mesh = &baked.meshes[&cube.geometry];
+        assert_eq!(
+            mesh.positions[0],
+            cube.positions[0].map(|value| value / 16.)
+        );
+        assert_eq!(mesh.uv, cube.uvs);
+        assert_eq!(unit_scale(&ba_scene_graph::IDENTITY), 1.);
+    }
+
+    #[test]
+    fn scene_files_are_deterministic_and_padded_for_the_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = testing::factory();
+        let params = json!({"object": "Cube", "path": "cube.png", "resolution": 32});
+        let mut files = Vec::new();
+        for run in 0..2 {
+            let exported = export(&engine, &request(root.path(), params.clone())).unwrap();
+            let bsg = root.path().join(format!("{run}.bsg"));
+            let arena = root.path().join(format!("{run}.bin"));
+            write_scene(&exported.snapshot, &bsg, &arena).unwrap();
+            let descriptor = std::fs::read(&bsg).unwrap();
+            assert_eq!(descriptor, exported.snapshot.descriptor());
+            let bytes = std::fs::read(&arena).unwrap();
+            let mut at = 0;
+            for slab in exported.snapshot.slabs() {
+                let slab = slab.bytes();
+                assert_eq!(&bytes[at..at + slab.len()], slab);
+                let padded = slab.len().max(1).div_ceil(64) * 64;
+                assert!(
+                    bytes[at + slab.len()..at + padded]
+                        .iter()
+                        .all(|&byte| byte == 0)
+                );
+                at += padded;
+            }
+            assert_eq!(at, bytes.len());
+            files.push((descriptor, bytes));
+        }
+        assert_eq!(files[0], files[1]);
+        // Another request is another scene.
+        let params = json!({"object": "Cube", "path": "cube.png", "resolution": 64});
+        let other = export(&engine, &request(root.path(), params)).unwrap();
+        assert_ne!(other.snapshot.descriptor(), files[0].0);
+    }
+
+    #[test]
+    fn the_worker_command_line_names_the_scene_the_target_and_the_image() {
+        let root = tempfile::tempdir().unwrap();
+        let mut id = [0u8; 16];
+        id[0] = 0xab;
+        id[15] = 0x07;
+        let params = json!({
+            "object": "Cube", "path": "ao.png", "type": "AO", "margin": 3, "device": "METAL",
+        });
+        let args = arguments(
+            &request(root.path(), params),
+            id,
+            Path::new("/lease/scene.bsg"),
+            Path::new("/lease/scene.bin"),
+            Path::new("/maps/.stage/bake.png"),
+        );
+        assert_eq!(
+            args,
+            [
+                "--scene",
+                "/lease/scene.bsg",
+                "--arena",
+                "/lease/scene.bin",
+                "--device",
+                "METAL",
+                "--bake-object",
+                "ab000000000000000000000000000007",
+                "--bake-type",
+                "AO",
+                "--bake-margin",
+                "3",
+                "--out-png",
+                "/maps/.stage/bake.png",
+            ]
+            .map(OsString::from)
+        );
+        let params = json!({"object": "Cube", "path": "light.EXR"});
+        let args = arguments(
+            &request(root.path(), params),
+            id,
+            Path::new("a"),
+            Path::new("b"),
+            Path::new("c.exr"),
+        );
+        assert_eq!(
+            args[4..],
+            [
+                "--device",
+                "CPU",
+                "--bake-object",
+                "ab000000000000000000000000000007",
+                "--bake-type",
+                "COMBINED",
+                "--bake-margin",
+                "0",
+                "--out-exr",
+                "c.exr",
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn a_missing_worker_is_reported_before_anything_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let mut engine = testing::factory();
+        let before = engine.exact_save().to_vec();
+        let missing = root.path().join("bin/ba-cycles-worker");
+        let mut host = TestHost::new(root.path(), Some(missing.clone()));
+        let params = json!({"object": "Cube", "path": "maps/cube.png"});
+        let error = run(&mut engine, &mut host, &params).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert_eq!(
+            error.message,
+            format!("ba-cycles-worker not found at '{}'", missing.display())
+        );
+        assert!(
+            error
+                .fix_hint
+                .unwrap()
+                .contains("Install the ba-cycles-worker package")
+        );
+        assert!(host.events.is_empty());
+        assert!(listing(root.path()).is_empty());
+        assert_eq!(engine.exact_save(), before);
+    }
+
+    #[test]
+    fn worker_output_is_reduced_to_its_last_lines() {
+        assert_eq!(tail(b"one\n\n  two  \nthree\n"), "one\n  two\nthree");
+        let long: String = (0..40).map(|line| format!("line {line}\n")).collect();
+        let kept = tail(long.as_bytes());
+        assert_eq!(kept.lines().count(), 12);
+        assert!(kept.starts_with("line 28") && kept.ends_with("line 39"));
+        assert_eq!(tail("é".repeat(1500).as_bytes()).len(), 2000);
+        assert_eq!(
+            texels(b"{\"root\":\"00\"}\n{\"texels\":7}\nnoise\n"),
+            Some(7)
+        );
+        assert_eq!(texels(b"{\"texels\":7}\n{\"texels\":9}\n"), Some(9));
+        assert_eq!(texels(b"done\n"), None);
+    }
+
+    #[cfg(unix)]
+    mod with_a_stand_in_worker {
+        use super::*;
+
+        /// An executable script that stands in for the worker. `--probe` exits at once.
+        fn script(dir: &Path, body: &str) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("ba-cycles-worker");
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n{body}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // A process forked by another test may still hold the script open for writing.
+            for _ in 0..500 {
+                match Command::new(&path).arg("--probe").output() {
+                    Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    other => {
+                        assert!(other.unwrap().status.success());
+                        break;
+                    }
+                }
+            }
+            path
+        }
+
+        /// A worker that records its arguments and scene files, then answers with `image`
+        /// and `texels`.
+        fn answering(dir: &Path, image: &Path, texels: &str) -> PathBuf {
+            let dir_text = dir.display();
+            script(
+                dir,
+                &format!(
+                    "printf '%s\\n' \"$@\" > '{dir_text}/argv'\n\
+                     cp \"$2\" '{dir_text}/scene.bsg'\n\
+                     cp \"$4\" '{dir_text}/scene.bin'\n\
+                     for last; do :; done\n\
+                     cp '{}' \"$last\"\n\
+                     echo 'device=CPU id=CPU' >&2\n\
+                     echo '{{\"root\":\"ab\",\"revision\":0,\"slabs\":9}}'\n\
+                     {texels}",
+                    image.display()
+                ),
+            )
+        }
+
+        fn png16(path: &Path, size: u32) {
+            image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_pixel(
+                size,
+                size,
+                image::Rgba([1000, 2000, 3000, 65535]),
+            )
+            .save(path)
+            .unwrap();
+        }
+
+        #[test]
+        fn a_bake_publishes_the_checked_image_and_reports_it() {
+            let root = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(root.path()).unwrap();
+            let tools = base.join("tools");
+            let out = base.join("out");
+            std::fs::create_dir_all(&tools).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("ao.png"), b"stale").unwrap();
+            png16(&tools.join("answer.png"), 32);
+            let worker = answering(&tools, &tools.join("answer.png"), "echo '{\"texels\":640}'");
+            let mut engine = testing::factory();
+            let before = engine.exact_save().to_vec();
+            let mut host = TestHost::new(&out, Some(worker));
+            let params = json!({
+                "object": "Cube", "path": "ao.png", "type": "AO", "resolution": 32,
+                "samples": 2, "margin": 1,
+            });
+            let result = run(&mut engine, &mut host, &params).unwrap();
+            assert!(ba_spec::validate_params(&params, &params_schema()).is_empty());
+            let problems = ba_spec::validate_params(&result, &result_schema());
+            assert!(problems.is_empty(), "{problems:?}\n{result:#}");
+            let image = std::fs::read(tools.join("answer.png")).unwrap();
+            assert_eq!(
+                result,
+                json!({
+                    "path": out.join("ao.png").to_string_lossy(), "object": "Cube",
+                    "type": "AO", "texels": 640, "bytes": image.len(), "width": 32,
+                    "height": 32, "resolution": 32, "device": "CPU", "samples": 2,
+                    "margin": 1, "uv": "mesh",
+                })
+            );
+            assert_eq!(std::fs::read(out.join("ao.png")).unwrap(), image);
+            assert_eq!(listing(&out), ["ao.png"]);
+            assert_eq!(
+                host.events,
+                [
+                    ("before", out.join("ao.png"), true),
+                    ("after", out.join("ao.png"), true),
+                ]
+            );
+            assert_eq!(host.slots, 0);
+            assert_eq!(engine.exact_save(), before);
+
+            // The worker got the exported scene and the command line built for it.
+            let exported = export(&engine, &request(&out, params)).unwrap();
+            let argv = std::fs::read_to_string(tools.join("argv")).unwrap();
+            let argv: Vec<&str> = argv.lines().collect();
+            assert_eq!(argv.len(), 14);
+            assert!(argv[1].ends_with("/scene.bsg") && argv[3].ends_with("/scene.bin"));
+            assert_eq!([argv[0], argv[2]], ["--scene", "--arena"]);
+            assert_eq!(
+                argv[4..13],
+                [
+                    "--device",
+                    "CPU",
+                    "--bake-object",
+                    &hex(exported.entity),
+                    "--bake-type",
+                    "AO",
+                    "--bake-margin",
+                    "1",
+                    "--out-png",
+                ]
+            );
+            let staged = Path::new(argv[13]);
+            assert_eq!(staged.file_name().unwrap(), "bake.png");
+            assert_eq!(staged.parent().unwrap().parent().unwrap(), out);
+            // The scene lease is gone with the command.
+            assert!(!Path::new(argv[1]).exists() && !Path::new(argv[3]).exists());
+            assert_eq!(
+                std::fs::read(tools.join("scene.bsg")).unwrap(),
+                exported.snapshot.descriptor()
+            );
+            let arena: u64 = exported
+                .snapshot
+                .slabs()
+                .map(|slab| (slab.bytes().len().max(1).div_ceil(64) * 64) as u64)
+                .sum();
+            assert_eq!(
+                std::fs::metadata(tools.join("scene.bin")).unwrap().len(),
+                arena
+            );
+        }
+
+        #[test]
+        fn a_float_bake_on_a_gpu_device_takes_a_slot_and_generates_an_atlas() {
+            let root = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(root.path()).unwrap();
+            let tools = base.join("tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            image::Rgba32FImage::from_pixel(8, 8, image::Rgba([0.25, 0.5, 2., 1.]))
+                .save(tools.join("answer.exr"))
+                .unwrap();
+            let worker = answering(&tools, &tools.join("answer.exr"), "echo '{\"texels\":21}'");
+            let mut engine = testing::factory();
+            bare_quad(&mut engine, "Bare");
+            let mut host = TestHost::new(&base, Some(worker));
+            let params = json!({
+                "object": "Bare", "path": "new/deep/light.exr", "resolution": 8,
+                "device": "METAL", "unwrap": true,
+            });
+            host.gpu = false;
+            let error = run(&mut engine, &mut host, &params).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidState);
+            assert_eq!(
+                error.message,
+                "bake on METAL needs a GPU and this session runs without one"
+            );
+            assert_eq!(listing(&base), ["tools"]);
+            host.gpu = true;
+            let result = run(&mut engine, &mut host, &params).unwrap();
+            let problems = ba_spec::validate_params(&result, &result_schema());
+            assert!(problems.is_empty(), "{problems:?}\n{result:#}");
+            assert_eq!(result["uv"], "generated");
+            assert_eq!(result["type"], "COMBINED");
+            assert_eq!(result["device"], "METAL");
+            assert_eq!(
+                (result["samples"].as_u64(), result["margin"].as_u64()),
+                (Some(16), Some(0))
+            );
+            assert_eq!(host.slots, 1);
+            let path = base.join("new/deep/light.exr");
+            assert_eq!(result["path"], json!(path.to_string_lossy()));
+            let image = image::open(&path).unwrap().to_rgba32f();
+            assert_eq!(image.dimensions(), (8, 8));
+            assert_eq!(image.get_pixel(3, 4).0, [0.25, 0.5, 2., 1.]);
+            assert_eq!(listing(&base.join("new/deep")), ["light.exr"]);
+            let argv = std::fs::read_to_string(tools.join("argv")).unwrap();
+            let argv: Vec<&str> = argv.lines().collect();
+            assert_eq!(argv[5], "METAL");
+            assert_eq!(argv[12], "--out-exr");
+            assert!(argv[13].ends_with("/bake.exr"));
+            assert_eq!(
+                host.events,
+                [("before", path.clone(), false), ("after", path, true)]
+            );
+            // The CPU needs no GPU.
+            host.gpu = false;
+            let params = json!({
+                "object": "Bare", "path": "cpu.exr", "resolution": 8, "unwrap": true,
+            });
+            run(&mut engine, &mut host, &params).unwrap();
+            assert_eq!(host.slots, 1);
+        }
+
+        #[test]
+        fn a_failing_or_wrong_worker_leaves_nothing_behind() {
+            let root = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(root.path()).unwrap();
+            let tools = base.join("tools");
+            let out = base.join("out");
+            std::fs::create_dir_all(&tools).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("kept.png"), b"previous").unwrap();
+            png16(&tools.join("answer.png"), 16);
+            image::RgbaImage::from_pixel(16, 16, image::Rgba([1, 2, 3, 255]))
+                .save(tools.join("eight.png"))
+                .unwrap();
+            let mut engine = testing::factory();
+            let before = engine.exact_save().to_vec();
+            // The image the worker answers with (none: it fails), then the rest of its script.
+            let cases = [
+                (
+                    None,
+                    "echo 'device=CPU id=CPU' >&2\necho 'error: bake target has no active UV map' >&2\nexit 3",
+                    16,
+                    "ba-cycles-worker exited with status 3: device=CPU id=CPU\nerror: bake target has no active UV map",
+                ),
+                (
+                    Some("answer.png"),
+                    "echo '{\"texels\":0}'",
+                    16,
+                    "ba-cycles-worker: bake wrote 0 texels",
+                ),
+                (
+                    Some("answer.png"),
+                    "echo done",
+                    16,
+                    "ba-cycles-worker: missing bake coverage",
+                ),
+                (
+                    Some("answer.png"),
+                    "echo '{\"texels\":5}'",
+                    32,
+                    "ba-cycles-worker: wrong lightmap dimensions",
+                ),
+                (
+                    Some("eight.png"),
+                    "echo '{\"texels\":5}'",
+                    16,
+                    "ba-cycles-worker: expected raw RGBA16 lightmap",
+                ),
+            ];
+            for (image, body, resolution, message) in cases {
+                let worker = match image {
+                    Some(image) => answering(&tools, &tools.join(image), body),
+                    None => script(&tools, body),
+                };
+                let mut host = TestHost::new(&out, Some(worker));
+                for path in ["kept.png", "fresh/deep/map.png"] {
+                    let params = json!({"object": "Cube", "path": path, "resolution": resolution});
+                    let error = run(&mut engine, &mut host, &params).unwrap_err();
+                    assert_eq!(error.code, ErrorCode::BlenderError, "{message}");
+                    assert_eq!(error.message, message);
+                    assert!(error.fix_hint.is_some());
+                }
+                assert_eq!(listing(&out), ["kept.png"]);
+                assert_eq!(std::fs::read(out.join("kept.png")).unwrap(), b"previous");
+                assert!(host.events.iter().all(|(event, _, _)| *event == "before"));
+                assert_eq!(engine.exact_save(), before);
+            }
+        }
+
+        #[test]
+        fn cancelling_the_command_stops_the_worker() {
+            let root = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(root.path()).unwrap();
+            let tools = base.join("tools");
+            let out = base.join("out");
+            std::fs::create_dir_all(&tools).unwrap();
+            let worker = script(
+                &tools,
+                &format!(
+                    "echo started > '{}/started'\nexec sleep 60",
+                    tools.display()
+                ),
+            );
+            let mut engine = testing::factory();
+            let mut host = TestHost::new(&out, Some(worker));
+            host.cancelled = true;
+            let started = std::time::Instant::now();
+            let params = json!({"object": "Cube", "path": "map.png", "resolution": 16});
+            let error = run(&mut engine, &mut host, &params).unwrap_err();
+            assert_eq!(error.code, ErrorCode::JobCancelled);
+            assert_eq!(error.message, "The bake was cancelled");
+            assert!(started.elapsed() < Duration::from_secs(20));
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    fn the_installed_worker_bakes_the_factory_cube() {
+        let Ok(worker) = find_worker(&DirectHost::default()) else {
+            eprintln!("no ba-cycles-worker found; skipping the end-to-end bake");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(root.path()).unwrap();
+        let mut engine = testing::factory();
+        let mut host = TestHost::new(&base, Some(worker));
+        for (path, pass) in [("combined.png", "COMBINED"), ("ao.exr", "AO")] {
+            let params = json!({
+                "object": "Cube", "path": path, "type": pass, "resolution": 32, "samples": 1,
+                "margin": 1,
+            });
+            let result = run(&mut engine, &mut host, &params).unwrap();
+            let problems = ba_spec::validate_params(&result, &result_schema());
+            assert!(problems.is_empty(), "{problems:?}\n{result:#}");
+            assert!(result["texels"].as_u64().unwrap() > 0);
+            let image = image::open(base.join(path)).unwrap();
+            assert_eq!((image.width(), image.height()), (32, 32));
+            assert_eq!(
+                result["bytes"].as_u64().unwrap(),
+                std::fs::metadata(base.join(path)).unwrap().len()
+            );
+            let lit = image
+                .to_rgba32f()
+                .pixels()
+                .any(|pixel| pixel.0[..3] != [0.; 3]);
+            assert!(lit, "{pass} bake is black");
+        }
+        assert_eq!(listing(&base), ["ao.exr", "combined.png"]);
+    }
 }

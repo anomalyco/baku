@@ -15,7 +15,6 @@ pub mod cloth;
 pub mod cycles_bake;
 pub mod fluid;
 pub mod gpu_hook;
-pub mod hair;
 pub(crate) mod registry;
 pub mod rigid;
 pub(crate) mod scene;

@@ -1,0 +1,407 @@
+//! P-OB-11..12: native map bakes, cache clearing, resident GPU stacks and GPU physics
+//! playback on the native scene engine.
+//! Registered in ba-commands as well as the isolated Tear workspace.
+#![allow(unexpected_cfgs)]
+#[cfg(not(feature = "test-hooks"))]
+#[test]
+fn native_bake_and_physics_properties() {
+    assert!(
+        std::process::Command::new(env!("CARGO"))
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+            .args([
+                "test",
+                "--locked",
+                "-p",
+                "ba-commands",
+                "--test",
+                "pbt_oblit_pr5c"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(feature = "test-hooks")]
+mod native {
+    use ba_commands::native_physics_bake_ops::{
+        Kind, NativeEngine,
+        bake::test_support,
+        gpu_hook::{self, DEFAULT_BUDGET},
+        testing::{self, Session},
+    };
+    use ba_eval_gpu::Modifier;
+    use serde_json::{Value, json};
+
+    const TRIALS: usize = 1024;
+
+    type Outcome = Result<(), String>;
+
+    /// Run `test` for every trial on two lanes, each trial with its own seed.
+    fn cases(test: impl Fn(usize, u32) -> Outcome + Sync) {
+        std::thread::scope(|scope| {
+            for lane in 0..2 {
+                let f = &test;
+                scope.spawn(move || {
+                    for i in (lane..TRIALS).step_by(2) {
+                        let mut r = (i as u32).wrapping_add(0x5c0b_11e5);
+                        r ^= r << 13;
+                        r ^= r >> 17;
+                        r ^= r << 5;
+                        f(i, r).unwrap_or_else(|err| panic!("case {i}, seed {r}: {err}"));
+                    }
+                });
+            }
+        });
+    }
+
+    /// The next value of the trial's generator, in 0..1.
+    fn unit(r: &mut u32) -> f32 {
+        *r ^= *r << 13;
+        *r ^= *r >> 17;
+        *r ^= *r << 5;
+        (*r >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    fn between(r: &mut u32, low: f32, high: f32) -> f32 {
+        low + (high - low) * unit(r)
+    }
+
+    fn pick<T: Copy>(r: &mut u32, items: &[T]) -> T {
+        items[((unit(r) * items.len() as f32) as usize).min(items.len() - 1)]
+    }
+
+    fn check(condition: bool, what: impl FnOnce() -> String) -> Outcome {
+        if condition { Ok(()) } else { Err(what()) }
+    }
+
+    fn text<E: std::fmt::Debug>(error: E) -> String {
+        format!("{error:?}")
+    }
+
+    fn positions(engine: &NativeEngine, object: &str) -> Result<Vec<[f32; 3]>, String> {
+        Ok(engine.evaluated_mesh_named(object).map_err(text)?.positions)
+    }
+
+    fn bounds(points: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+        let mut low = [f32::MAX; 3];
+        let mut high = [f32::MIN; 3];
+        for point in points {
+            for axis in 0..3 {
+                low[axis] = low[axis].min(point[axis]);
+                high[axis] = high[axis].max(point[axis]);
+            }
+        }
+        (low, high)
+    }
+
+    /// World translation of `object` at `frame`; the scene is left on the frame it was on.
+    fn location(engine: &mut NativeEngine, object: &str, frame: i64) -> Result<[f64; 3], String> {
+        let home = engine.frame();
+        engine.frame_set(frame as i32).map_err(text)?;
+        let handle = engine.find(Kind::Object, object).map_err(text)?;
+        let matrix = engine.get_json(handle, "matrix_world").map_err(text)?;
+        engine.frame_set(home).map_err(text)?;
+        let at = |index: usize| matrix[index].as_f64().unwrap_or(f64::NAN);
+        Ok([at(12), at(13), at(14)])
+    }
+
+    /// A resident stack moves the evaluated mesh by exactly what it says, on every
+    /// evaluation, and leaves nothing behind when it is removed.
+    fn resident_stack(i: usize, r: &mut u32) -> Outcome {
+        if !testing::gpu() {
+            return Ok(());
+        }
+        let mut session = Session::new(testing::factory());
+        let cube = session.engine.find(Kind::Object, "Cube").map_err(text)?;
+        let place = [between(r, -4., 4.), between(r, -4., 4.), between(r, -4., 4.)];
+        session.engine.set_vec(cube, "location", &place).map_err(text)?;
+        let rest = positions(&session.engine, "Cube")?;
+        let mut axis = [between(r, -1., 1.), between(r, -1., 1.), between(r, -1., 1.)];
+        if i % 3 == 0 {
+            axis = [0.; 3];
+            axis[i / 3 % 3] = if i % 2 == 0 { 1. } else { -1. };
+        }
+        let length = axis.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-3);
+        let axis = axis.map(|v| v / length);
+        let distance = between(r, -0.5, 0.5);
+        let stack = gpu_hook::fixed(vec![Modifier::Displace {
+            axis: Some(axis),
+            distance,
+        }]);
+        session
+            .hooks
+            .install(&mut session.engine, "Cube", stack.clone(), DEFAULT_BUDGET)
+            .map_err(text)?;
+        let moved = positions(&session.engine, "Cube")?;
+        check(moved.len() == rest.len(), || "vertex count changed".into())?;
+        for (after, before) in moved.iter().zip(&rest) {
+            for k in 0..3 {
+                let expected = before[k] + axis[k] * distance;
+                check((after[k] - expected).abs() < 1e-5, || {
+                    format!("vertex {after:?} is not {before:?} + {distance} * {axis:?}")
+                })?;
+            }
+        }
+        let ((low, high), (rest_low, rest_high)) = (bounds(&moved), bounds(&rest));
+        for k in 0..3 {
+            let shift = axis[k] * distance;
+            check(
+                (low[k] - rest_low[k] - shift).abs() < 1e-5
+                    && (high[k] - rest_high[k] - shift).abs() < 1e-5,
+                || format!("bounds {low:?}..{high:?} did not shift by {shift} on axis {k}"),
+            )?;
+        }
+        // Another evaluation runs the stack again and publishes the same bytes.
+        session
+            .engine
+            .frame_set(2 + (i % 200) as i32)
+            .map_err(text)?;
+        check(positions(&session.engine, "Cube")? == moved, || {
+            "a second evaluation differs".into()
+        })?;
+        let trial = gpu_hook::evaluate_once(
+            &session.engine,
+            "Cube",
+            gpu_hook::fixed(vec![Modifier::Displace {
+                axis: Some([0., 0., 1.]),
+                distance: 1.,
+            }]),
+            DEFAULT_BUDGET,
+        )
+        .map_err(text)?;
+        check(
+            (bounds(&trial.positions).1[2] - bounds(&moved).1[2] - 1.).abs() < 1e-5,
+            || "a one-off evaluation did not stack on the resident one".into(),
+        )?;
+        check(positions(&session.engine, "Cube")? == moved, || {
+            "a one-off evaluation was published".into()
+        })?;
+        check(
+            session.hooks.uninstall(&mut session.engine, "Cube").map_err(text)?,
+            || "the stack was not installed".into(),
+        )?;
+        check(positions(&session.engine, "Cube")? == rest, || {
+            "removing the stack did not restore the mesh".into()
+        })
+    }
+
+    /// `bake.clear` frees exactly the caches the request selects: baked state, frame files
+    /// and nothing else, and a second call finds nothing left to free.
+    fn clear_caches(i: usize, r: &mut u32) -> Outcome {
+        let (fixture, owner, kind, other_kind, pt_type) = if i % 2 == 0 {
+            ("cloth", "Sheet", "CLOTH", "SOFT_BODY", 2)
+        } else {
+            ("soft", "Blob", "SOFT_BODY", "CLOTH", 0)
+        };
+        let dir = tempfile::tempdir().map_err(text)?;
+        let mut session = Session::rooted(testing::saved_fixture(fixture, dir.path()), dir.path());
+        let start = 1 + (unit(r) * 5.) as i64;
+        let end = start + (unit(r) * 6.) as i64;
+        test_support::mark_baked(&mut session.engine, &session.hooks, owner, start, end)
+            .map_err(text)?;
+        let names = test_support::cache_file_names(&session.engine, owner).map_err(text)?;
+        check(!names.is_empty(), || "a disk cache has no frame files".into())?;
+        let folder = names[0].parent().unwrap().to_owned();
+        std::fs::create_dir_all(&folder).map_err(text)?;
+        // Some frames exist on disk, some were never written.
+        let written: Vec<_> = names
+            .iter()
+            .filter(|_| unit(r) < 0.7)
+            .cloned()
+            .collect();
+        for file in &written {
+            std::fs::write(file, b"BPHYSICS").map_err(text)?;
+        }
+        let foreign = folder.join("unrelated.bphys");
+        std::fs::write(&foreign, b"keep").map_err(text)?;
+        let baked = session.engine.exact_save().to_vec();
+
+        let selecting = match i / 2 % 4 {
+            0 => json!({"all": true}),
+            1 => json!({"objects": [owner]}),
+            2 => json!({"objects": [owner], "kind": kind}),
+            _ => {
+                let miss = json!({"kind": other_kind});
+                let result = session.run("bake.clear", miss.clone()).map_err(text)?;
+                testing::assert_contract("bake.clear", &miss, &result);
+                check(
+                    result["cleared_count"] == 0
+                        && result["remaining_baked_point_caches"] == 1
+                        && session.engine.exact_save() == baked
+                        && written.iter().all(|file| file.is_file()),
+                    || format!("a request for another family freed something: {result}"),
+                )?;
+                json!({"kind": kind})
+            }
+        };
+        let result = session.run("bake.clear", selecting.clone()).map_err(text)?;
+        testing::assert_contract("bake.clear", &selecting, &result);
+        check(
+            result["cleared_count"] == 1
+                && result["error_count"] == 0
+                && result["remaining_baked_point_caches"] == 0,
+            || format!("unexpected counts: {result}"),
+        )?;
+        let row = result["caches"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["object"] == owner))
+            .ok_or("the cache has no row")?;
+        check(row["type"] == pt_type && row["cleared"] == true, || {
+            format!("unexpected row {row}")
+        })?;
+        let states = test_support::baked_caches(&session.engine, owner).map_err(text)?;
+        check(states == [(pt_type, false)], || format!("still baked: {states:?}"))?;
+        check(written.iter().all(|file| !file.exists()), || {
+            "a frame file survived".into()
+        })?;
+        check(foreign.is_file(), || "an unrelated file was deleted".into())?;
+        let cleared = session.engine.exact_save().to_vec();
+        check(cleared.len() == baked.len(), || "the document changed size".into())?;
+        let reopened = NativeEngine::from_bytes(&cleared).map_err(text)?;
+        check(
+            positions(&reopened, owner)?.len() == positions(&session.engine, owner)?.len(),
+            || "the cleared document does not evaluate".into(),
+        )?;
+        let again = session.run("bake.clear", selecting).map_err(text)?;
+        check(
+            again["cleared_count"] == 0 && session.engine.exact_save() == cleared,
+            || format!("a second clear changed something: {again}"),
+        )
+    }
+
+    #[test]
+    fn p_ob_11_map_bakes_cache_clearing_and_resident_stacks() {
+        cases(|i, mut r| {
+            resident_stack(i, &mut r)?;
+            clear_caches(i, &mut r)
+        });
+    }
+
+    /// A rigid solve keys exactly the ACTIVE bodies the request selects; the keys start at
+    /// the authored pose, fall under gravity and play back identically after a reload.
+    fn rigid_playback(i: usize, r: &mut u32) -> Outcome {
+        if !testing::gpu() {
+            return Ok(());
+        }
+        let mut session = Session::new(testing::fixture("rigid"));
+        let box_a = session.engine.find(Kind::Object, "BoxA").map_err(text)?;
+        let place = [between(r, -0.4, 0.4), between(r, -0.4, 0.4), between(r, 1.6, 2.6)];
+        session.engine.set_vec(box_a, "location", &place).map_err(text)?;
+        let filter: &[&str] = pick(r, &[&[][..], &["BoxA"], &["Ball"], &["BoxA", "Ball"], &["BoxB", "Floor"]]);
+        let expected: Vec<&str> = ["BoxA", "BoxB", "Ball"]
+            .into_iter()
+            .filter(|name| filter.is_empty() || filter.contains(name))
+            .collect();
+        let frame_start = 1 + (unit(r) * 3.) as i64;
+        let step = 1 + (unit(r) * 2.) as i64;
+        let samples = 2 + (unit(r) * 3.) as i64;
+        let frame_end = frame_start + (samples - 1) * step + (unit(r) * step as f32) as i64;
+        let preset = pick(r, &["preview", "balanced", "quality"]);
+        let mut params = json!({
+            "frame_start": frame_start,
+            "frame_end": frame_end,
+            "frame_step": step,
+            "rigid_preset": preset,
+        });
+        if !filter.is_empty() {
+            params["objects"] = json!(filter);
+        }
+        let mut authored = Vec::new();
+        for name in &expected {
+            authored.push(location(&mut session.engine, name, frame_start)?);
+        }
+        let before = session.engine.exact_save().to_vec();
+        let result = session.run("rigid.solve", params.clone()).map_err(text)?;
+        testing::assert_contract("rigid.solve", &params, &result);
+        let keyed: Vec<&str> = result["keyed"]
+            .as_array()
+            .map(|rows| rows.iter().filter_map(|row| row["object"].as_str()).collect())
+            .unwrap_or_default();
+        check(keyed == expected, || format!("keyed {keyed:?}, expected {expected:?}"))?;
+        check(
+            result["keyed_frames"] == samples
+                && result["total_frames"] == samples
+                && result["rigid_preset"] == preset
+                && result["solver"] == "GPU",
+            || format!("unexpected result {result}"),
+        )?;
+        let channels: u64 = result["keyed"]
+            .as_array()
+            .map(|rows| rows.iter().filter_map(|row| row["channels"].as_u64()).sum())
+            .unwrap_or(0);
+        check(result["keys_inserted"] == channels * samples as u64, || {
+            format!("keys_inserted does not match the channels: {result}")
+        })?;
+        check(session.engine.exact_save() != before, || "nothing was written".into())?;
+
+        // Unselected bodies stay in the world; keyed ones have left it.
+        let world: Vec<String> = result["baked"][0]["objects"]
+            .as_array()
+            .map(|rows| rows.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        check(world.len() == 5, || format!("world owners {world:?}"))?;
+        let again = session
+            .run("rigid.solve", json!({"frame_start": 1, "frame_end": 2}))
+            .map(|second| {
+                second["baked"][0]["objects"]
+                    .as_array()
+                    .map_or(0, Vec::len)
+            });
+        match again {
+            Ok(left) => check(left == 5 - expected.len(), || {
+                format!("{left} bodies left after keying {expected:?}")
+            })?,
+            Err(error) => check(expected.len() == 3, || {
+                format!("a second solve failed with bodies left: {error:?}")
+            })?,
+        }
+
+        let fps = 24.0;
+        let reopened_bytes = session.engine.exact_save().to_vec();
+        let mut reopened = NativeEngine::from_bytes(&reopened_bytes).map_err(text)?;
+        for (name, authored) in expected.iter().zip(&authored) {
+            let first = location(&mut session.engine, name, frame_start)?;
+            for k in 0..3 {
+                check((first[k] - authored[k]).abs() < 1e-4, || {
+                    format!("{name} starts at {first:?}, authored {authored:?}")
+                })?;
+            }
+            let mut previous = first[2];
+            for sample in 1..samples {
+                let frame = frame_start + sample * step;
+                let at = location(&mut session.engine, name, frame)?;
+                check(at.iter().all(|v| v.is_finite()), || format!("{name} is not finite"))?;
+                check(at[2] <= previous + 1e-6, || {
+                    format!("{name} rises from {previous} to {} at frame {frame}", at[2])
+                })?;
+                previous = at[2];
+                let time = (frame - frame_start) as f64 / fps;
+                let free_fall = 0.5 * 9.81 * time * time;
+                let dropped = first[2] - at[2];
+                check(dropped > 0.75 * free_fall && dropped < 1.6 * free_fall, || {
+                    format!("{name} dropped {dropped} in {time}s, free fall is {free_fall}")
+                })?;
+                check(location(&mut reopened, name, frame)? == at, || {
+                    format!("{name} plays back differently after a reload")
+                })?;
+            }
+        }
+        if i % 16 == 0 {
+            let mut twin = Session::new(testing::fixture("rigid"));
+            let box_a = twin.engine.find(Kind::Object, "BoxA").map_err(text)?;
+            twin.engine.set_vec(box_a, "location", &place).map_err(text)?;
+            twin.run("rigid.solve", params).map_err(text)?;
+            twin.run("rigid.solve", json!({"frame_start": 1, "frame_end": 2})).ok();
+            check(twin.engine.exact_save() == reopened_bytes, || {
+                "the same request solved to a different document".into()
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn p_ob_12_physics_solves_play_back_and_caches_round_trip() {
+        cases(|i, mut r| rigid_playback(i, &mut r));
+    }
+}
