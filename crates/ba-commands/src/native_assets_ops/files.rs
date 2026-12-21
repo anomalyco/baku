@@ -79,6 +79,26 @@ pub fn normalized(path: &Path) -> PathBuf {
     out
 }
 
+/// A directory as the filesystem resolves it, links and `..` in order, for
+/// as far as it exists; what is still to be made follows by its text.
+fn real_directory(path: &Path) -> PathBuf {
+    let mut real = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                real.pop();
+            }
+            std::path::Component::Normal(name) => {
+                let next = real.join(name);
+                real = std::fs::canonicalize(&next).unwrap_or(next);
+            }
+            other => real.push(other),
+        }
+    }
+    real
+}
+
 /// Follow a chain of links at the leaf, so the target is replaced and the link kept.
 fn resolve_leaf(path: PathBuf) -> Result<PathBuf, CommandError> {
     let mut current = path;
@@ -99,10 +119,7 @@ fn resolve_leaf(path: PathBuf) -> Result<PathBuf, CommandError> {
                 if followed
                     && let (Some(parent), Some(name)) = (current.parent(), current.file_name())
                 {
-                    current = match std::fs::canonicalize(parent) {
-                        Ok(real) => real.join(name),
-                        Err(_) => normalized(&current),
-                    };
+                    current = real_directory(parent).join(name);
                 }
                 return Ok(current);
             }

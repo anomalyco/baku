@@ -1428,6 +1428,24 @@ fn links_cannot_reach_outside_or_alias_outputs() {
     run(&mut scene, "asset.export", json!({"path": link})).unwrap();
     assert!(real.join("cube.gltf").is_file() && real.join("cube.bin").is_file());
     assert!(!work.join("shared").exists());
+    // The same holds when the link's target directory is still to be made.
+    std::fs::create_dir_all(work.join("out")).unwrap();
+    std::fs::write(work.join("out/new.glb"), "precious").unwrap();
+    symlink("../out/new.glb", work.join("releases/v2/new.glb")).unwrap();
+    let target = files.destination(&work.join("current/new.glb")).unwrap();
+    let releases = std::fs::canonicalize(work.join("releases")).unwrap();
+    assert_eq!(target, releases.join("out/new.glb"));
+    files
+        .publish(vec![Output::bytes(target, b"glb".to_vec())])
+        .unwrap();
+    assert_eq!(
+        std::fs::read(work.join("out/new.glb")).unwrap(),
+        b"precious"
+    );
+    assert_eq!(
+        std::fs::read(work.join("releases/out/new.glb")).unwrap(),
+        b"glb"
+    );
     // A device is not a file to read to its end.
     assert!(files.read(Path::new("/dev/zero")).is_err());
 }
