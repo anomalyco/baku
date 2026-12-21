@@ -1211,8 +1211,7 @@ fn effective_denoise(eng: &NativeEngine) -> bool {
         return v;
     }
     if let Ok(scene) = eng.active_scene()
-        && let Ok(group) = eng.idprop_get(scene, "cycles")
-        && let Some(val) = group.get("use_denoising")
+        && let Ok(Some(val)) = eng.scene_cycles_setting(scene, "use_denoising")
     {
         return val.as_bool().unwrap_or_else(|| val.as_i64().unwrap_or(0) != 0);
     }

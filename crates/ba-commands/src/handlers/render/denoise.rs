@@ -33,9 +33,9 @@ impl Override {
         }
         let scene = eng.active_scene().ok()?;
         let explicitly_set = eng
-            .idprop_get(scene, "cycles")
+            .scene_cycles_setting(scene, "denoising_use_gpu")
             .ok()
-            .and_then(|v| v.get("denoising_use_gpu").cloned())
+            .flatten()
             .is_some();
         let use_denoising = eng
             .get_json(scene, "cycles.use_denoising")
