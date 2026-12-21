@@ -8,7 +8,7 @@
 mod scan;
 
 #[cfg(feature = "farm")]
-pub(crate) use scan::resolve_export_path;
+pub(crate) use scan::{library_chain, record_path, resolve_export_path};
 pub use scan::library_owners;
 
 use crate::file_rollback;

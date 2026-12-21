@@ -68,7 +68,7 @@ fn restore_buffers(
     let index: Vec<(String, u32, u32, bool)> =
         serde_json::from_slice(&fs::read(&index_path).map_err(invalid)?).map_err(invalid)?;
     if let Some(expected) = expected
-        && (expected.is_empty() || !expected.keys().eq(index.iter().map(|v| &v.0)))
+        && !expected.keys().eq(index.iter().map(|v| &v.0))
     {
         return Err(invalid(format!(
             "Incomplete bake transfer; expected image/object pairs {expected:?}"
@@ -273,4 +273,20 @@ pub(crate) fn run(
         "polled": true,
         "status": ["FINISHED"],
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_baked_allows_empty_expectation_with_empty_index() {
+        let mut eng = NativeEngine::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("images.json"), "[]").unwrap();
+        restore_baked(&mut eng, dir.path(), &Targets::new()).unwrap();
+
+        fs::write(dir.path().join("images.json"), r#"[["Img",1,1,true]]"#).unwrap();
+        assert!(restore_baked(&mut eng, dir.path(), &Targets::new()).is_err());
+    }
 }

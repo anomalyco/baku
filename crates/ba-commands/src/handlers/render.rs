@@ -851,6 +851,7 @@ fn film_transparent(eng: &NativeEngine) -> bool {
 thread_local! {
     static WIREFRAME_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DENOISE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static CAMERA_OVERRIDE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static LAST_DISPLAY_RGBA: RefCell<Option<(Vec<u8>, u32, u32)>> = const { RefCell::new(None) };
 }
 
@@ -919,6 +920,7 @@ impl FilmOverride {
 
 struct CameraOverride {
     checkpoint: Option<Checkpoint>,
+    active: bool,
 }
 impl CameraOverride {
     fn apply(eng: &mut NativeEngine, params: &Value) -> Result<Option<Self>, CommandError> {
@@ -949,15 +951,31 @@ impl CameraOverride {
     fn through(eng: &mut NativeEngine, camera: &str) -> Result<Self, CommandError> {
         let checkpoint = eng.checkpoint();
         set_camera_pointer(eng, "scene.camera", Some(camera))?;
+        CAMERA_OVERRIDE_DEPTH.set(CAMERA_OVERRIDE_DEPTH.get().saturating_add(1));
         Ok(Self {
             checkpoint: Some(checkpoint),
+            active: true,
         })
     }
 
+    fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            CAMERA_OVERRIDE_DEPTH.set(CAMERA_OVERRIDE_DEPTH.get().saturating_sub(1));
+        }
+    }
+
     fn restore(mut self, eng: &mut NativeEngine) {
+        self.release();
         if let Some(cp) = self.checkpoint.take() {
             let _ = eng.restore(&cp);
         }
+    }
+}
+
+impl Drop for CameraOverride {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -972,9 +990,10 @@ impl CpuCompositor {
 }
 
 struct DeviceOverride {
-    previous: String,
+    previous: Option<String>,
     previous_reason: Option<String>,
     scene_checkpoint: Option<Checkpoint>,
+    active: bool,
 }
 impl DeviceOverride {
     fn apply(
@@ -1003,7 +1022,7 @@ impl DeviceOverride {
         if effective != "CYCLES" && effective != "BLENDER_EEVEE" {
             return Err(invalid(
                 format!(
-                    "device {requested} applies to Cycles renders, but this call renders with {}                      ({engine_source})",
+                    "device {requested} applies to Cycles renders, but this call renders with {} ({engine_source})",
                     if effective.is_empty() {
                         "another engine"
                     } else {
@@ -1013,12 +1032,16 @@ impl DeviceOverride {
                 "Drop device (or pass AUTO), or render with Cycles.",
             ));
         }
-        let previous = Self::current_device(ctx);
-        let previous_reason = cycles_device_reason();
-        let mut scene_checkpoint = None;
+        let mut guard = Self {
+            previous: last_cycles_device(),
+            previous_reason: cycles_device_reason(),
+            scene_checkpoint: None,
+            active: false,
+        };
         if requested == "CPU" {
             activate_cycles_device(ctx.engine, "CPU")
                 .map_err(|e| err_hint(e, "Could not pin Cycles to the CPU for this render."))?;
+            guard.active = true;
             super::gpu::skip_slot();
         } else {
             if !ctx.engine.gpu_enabled() {
@@ -1029,35 +1052,39 @@ impl DeviceOverride {
                 .with_hint(GPU_OPT_IN_HINT));
             }
             activate_cycles_gpu_device(ctx.engine)?;
+            guard.active = true;
             if rna_str(ctx.engine, "scene.cycles.device").as_deref() != Some("GPU") {
-                scene_checkpoint = Some(ctx.engine.checkpoint());
+                guard.scene_checkpoint = Some(ctx.engine.checkpoint());
                 ctx.engine
                     .rna_set_str("scene.cycles.device", "GPU")
                     .map_err(|e| err_hint(e, "Could not have this render use the GPU."))?;
             }
         }
-        Ok(Some(Self {
-            previous,
-            previous_reason,
-            scene_checkpoint,
-        }))
+        Ok(Some(guard))
     }
 
-    fn current_device(ctx: &CommandContext<'_>) -> String {
-        if let Some(device) = last_cycles_device() {
-            return device;
+    fn restore_global(&mut self) {
+        if !self.active {
+            return;
         }
-        match cycles_device_state(ctx.engine).compute_type {
-            compute_type if compute_type != "NONE" => compute_type,
-            _ => ctx.config.cycles_device.to_uppercase(),
+        self.active = false;
+        match self.previous.take() {
+            Some(device) => record_cycles_device(&device, self.previous_reason.take()),
+            None => clear_last_cycles_device(),
         }
     }
 
     fn restore(mut self, eng: &mut NativeEngine) {
-        record_cycles_device(&self.previous, self.previous_reason.take());
+        self.restore_global();
         if let Some(cp) = self.scene_checkpoint.take() {
             let _ = eng.restore(&cp);
         }
+    }
+}
+
+impl Drop for DeviceOverride {
+    fn drop(&mut self) {
+        self.restore_global();
     }
 }
 
@@ -1227,20 +1254,52 @@ fn native_render_one(
     if super::jobs::is_cancelled() {
         return Err(cancelled_render());
     }
-    let frame_cp = if let Some(target) = frame
-        && eng.frame() != target
-    {
-        let cp = eng.checkpoint();
-        eng.frame_set(target).map_err(render_err)?;
-        Some(cp)
-    } else {
-        None
-    };
     let effective = engine
         .map(str::to_string)
         .or_else(|| rna_str(eng, "scene.render.engine"))
         .unwrap_or_else(|| "CYCLES".into());
     let (w, h) = scale_dims(eng, width, height, percentage);
+    let crop_rect = if rna_bool(eng, "scene.render.use_crop_to_border") == Some(true)
+        && let Some(bounds) = window::border(eng)
+    {
+        let rect = window::render_window([w, h], bounds).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InvalidState,
+                format!("Invalid cropped render border: {e}"),
+            )
+            .with_hint(
+                "Set scene.render.border_min_x/min_y/max_x/max_y to a non-empty sub-rectangle                  within [0, 1], or disable use_crop_to_border.",
+            )
+        })?;
+        (rect != [0, 0, w, h]).then_some(rect)
+    } else {
+        None
+    };
+    let target_frame = frame.unwrap_or_else(|| eng.frame());
+    let mut frame_cp = if eng.frame() != target_frame {
+        let cp = eng.checkpoint();
+        eng.frame_set(target_frame).map_err(render_err)?;
+        Some(cp)
+    } else {
+        None
+    };
+    if CAMERA_OVERRIDE_DEPTH.get() == 0
+        && let Some(shot) = crate::shots::scene_shots(eng, target_frame, target_frame)
+            .0
+            .into_iter()
+            .next()
+        && rna_str(eng, "scene.camera").as_deref() != Some(shot.camera.as_str())
+    {
+        if frame_cp.is_none() {
+            frame_cp = Some(eng.checkpoint());
+        }
+        if let Err(err) = set_camera_pointer(eng, "scene.camera", Some(&shot.camera)) {
+            if let Some(cp) = frame_cp {
+                let _ = eng.restore(&cp);
+            }
+            return Err(err);
+        }
+    }
     let outcome = if effective == "BLENDER_WORKBENCH" {
         let preset = if WIREFRAME_MODE.get() {
             preview_raster::Preset::Wireframe
@@ -1295,7 +1354,41 @@ fn native_render_one(
     if let Some(cp) = frame_cp {
         let _ = eng.restore(&cp);
     }
-    outcome
+    match (outcome, crop_rect) {
+        (Ok(out), Some(rect)) => Ok(crop_render_output(out, rect)),
+        (other, _) => other,
+    }
+}
+
+fn crop_render_output(mut out: RenderOutput, [x, y, cw, ch]: [u32; 4]) -> RenderOutput {
+    let full_w = out.width as usize;
+    let full_h = out.height as usize;
+    let (x, y, cw_u, ch_u) = (x as usize, y as usize, cw as usize, ch as usize);
+    let mut rgba = Vec::with_capacity(cw_u * ch_u * 4);
+    for row in y..y + ch_u {
+        let start = (row * full_w + x) * 4;
+        rgba.extend_from_slice(&out.rgba[start..start + cw_u * 4]);
+    }
+    out.rgba = rgba;
+    if out.depth.len() == full_w * full_h {
+        let mut depth = Vec::with_capacity(cw_u * ch_u);
+        for row in y..y + ch_u {
+            let start = row * full_w + x;
+            depth.extend_from_slice(&out.depth[start..start + cw_u]);
+        }
+        out.depth = depth;
+    }
+    if out.linear.len() == full_w * full_h {
+        let mut linear = Vec::with_capacity(cw_u * ch_u);
+        for row in y..y + ch_u {
+            let start = row * full_w + x;
+            linear.extend_from_slice(&out.linear[start..start + cw_u]);
+        }
+        out.linear = linear;
+    }
+    out.width = cw;
+    out.height = ch;
+    out
 }
 
 fn srgb_to_linear(u: u8) -> f32 {
@@ -2670,12 +2763,6 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         let guard = CameraOverride::through(ctx.engine, &name)?;
         camera_name = Some(name);
         camera_source = Some("override");
-        Some(guard)
-    } else if camera_source == Some("marker") && rna_str(ctx.engine, "scene.camera").is_none() {
-        let guard = CameraOverride {
-            checkpoint: Some(ctx.engine.checkpoint()),
-        };
-        set_camera_pointer(ctx.engine, "scene.camera", camera_name.as_deref())?;
         Some(guard)
     } else {
         CameraOverride::apply(ctx.engine, params)?
@@ -6956,6 +7043,206 @@ mod tests {
         ] {
             assert_eq!(active_renderer_gpu(&state), None, "{state}");
         }
+    }
+
+    #[test]
+    fn device_override_drop_restores_last_cycles_device_without_restore_call() {
+        let mut eng = NativeEngine::init_default(true).unwrap();
+        let mut state = crate::SessionState::new("dev-override-drop");
+        let mut cfg = ba_protocol::BaConfig::default();
+        let specs = ba_spec::SpecRegistry::load_all();
+        let mut ctx = CommandContext {
+            engine: &mut eng,
+            state: &mut state,
+            config: &mut cfg,
+            registry: &specs,
+            registered_commands: &[],
+        };
+        let saved = (last_cycles_device(), cycles_device_reason());
+        // Case 1: previously set GPU device is restored on drop.
+        let gpu_name = if cfg!(target_os = "macos") { "METAL" } else { "OPTIX" };
+        record_cycles_device(gpu_name, Some("prior".into()));
+        {
+            let _guard = DeviceOverride::apply(&mut ctx, &json!({"device": "CPU"}), Some("CYCLES"), "test")
+                .unwrap()
+                .unwrap();
+            assert_eq!(last_cycles_device().as_deref(), Some("CPU"));
+        }
+        assert_eq!(last_cycles_device().as_deref(), Some(gpu_name));
+        assert_eq!(cycles_device_reason().as_deref(), Some("prior"));
+
+        // Case 2: previously unset state clears back to None on drop.
+        clear_last_cycles_device();
+        {
+            let _guard = DeviceOverride::apply(&mut ctx, &json!({"device": "CPU"}), Some("CYCLES"), "test")
+                .unwrap()
+                .unwrap();
+            assert_eq!(last_cycles_device().as_deref(), Some("CPU"));
+        }
+        assert_eq!(last_cycles_device(), None);
+
+        match saved.0 {
+            Some(d) => record_cycles_device(&d, saved.1),
+            None => clear_last_cycles_device(),
+        }
+    }
+
+    #[test]
+    fn cropped_render_border_crops_exr_and_png_and_rejects_empty_border() {
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        eng.rna_set_bool("scene.render.use_border", true).unwrap();
+        eng.rna_set_bool("scene.render.use_crop_to_border", true)
+            .unwrap();
+        eng.rna_set_f64("scene.render.border_min_x", 0.25).unwrap();
+        eng.rna_set_f64("scene.render.border_max_x", 0.75).unwrap();
+        eng.rna_set_f64("scene.render.border_min_y", 0.25).unwrap();
+        eng.rna_set_f64("scene.render.border_max_y", 0.75).unwrap();
+
+        let exr_path = dir.path().join("crop.exr");
+        let exr = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": exr_path,
+                    "file_format": "OPEN_EXR",
+                    "width": 64,
+                    "height": 48,
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(exr["width"], 32);
+        assert_eq!(exr["height"], 24);
+        assert_eq!(exr["render_window"], json!([16, 12, 32, 24]));
+        assert!(exr["sha256"].is_string());
+
+        let png_path = dir.path().join("crop.png");
+        let png = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": png_path,
+                    "file_format": "PNG",
+                    "width": 64,
+                    "height": 48,
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(png["width"], 32);
+        assert_eq!(png["height"], 24);
+
+        // Inverted/empty border is refused up front with InvalidState and a hint.
+        eng.rna_set_f64("scene.render.border_min_x", 0.8).unwrap();
+        eng.rna_set_f64("scene.render.border_max_x", 0.2).unwrap();
+        let err = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": dir.path().join("bad.exr"),
+                    "file_format": "OPEN_EXR",
+                    "width": 64,
+                    "height": 48,
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidState);
+        assert!(err.fix_hint.is_some());
+    }
+
+    #[test]
+    fn timeline_marker_switches_camera_for_frame_and_sequence_unless_overridden() {
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        // Add a second camera pointing far away so its rendered pixels differ from Camera (sees Cube).
+        let cam_data = eng.create(Kind::Camera, "AwayCam").unwrap();
+        let cam_obj = eng.create_object("AwayCam", Some(cam_data)).unwrap();
+        eng.set_vec(cam_obj, "location", &[500.0, 500.0, 500.0]).unwrap();
+        // Keep the default Camera as scene.camera.
+        assert_eq!(rna_str(&eng, "scene.camera").as_deref(), Some("Camera"));
+        let mut eng = crate::native_core_ops::camera::project::fixtures::with_markers(
+            &eng,
+            &[(1, "ShotA", Some("Camera")), (5, "ShotB", Some("AwayCam"))],
+        );
+
+        let f1_path = dir.path().join("f1.png");
+        let f1 = reg
+            .dispatch(
+                "render.frame",
+                &json!({"path": f1_path, "frame": 1, "preset": "workbench", "width": 32, "height": 24, "attach": "none"}),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(f1["camera"], "Camera");
+        assert_eq!(f1["camera_source"], "marker");
+        let f1_bytes = std::fs::read(&f1_path).unwrap();
+
+        // At frame 5, scene.camera is still "Camera", yet the marker binds AwayCam.
+        let f5_path = dir.path().join("f5.png");
+        let f5 = reg
+            .dispatch(
+                "render.frame",
+                &json!({"path": f5_path, "frame": 5, "preset": "workbench", "width": 32, "height": 24, "attach": "none"}),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(f5["camera"], "AwayCam");
+        assert_eq!(f5["camera_source"], "marker");
+        assert_eq!(rna_str(&eng, "scene.camera").as_deref(), Some("Camera"));
+        let f5_bytes = std::fs::read(&f5_path).unwrap();
+        assert_ne!(f1_bytes, f5_bytes, "marker at frame 5 must render through AwayCam");
+
+        // Explicit per-call camera override suppresses the marker.
+        let ov_path = dir.path().join("ov.png");
+        let ov = reg
+            .dispatch(
+                "render.frame",
+                &json!({"path": ov_path, "frame": 5, "camera": "Camera", "preset": "workbench", "width": 32, "height": 24, "attach": "none"}),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(ov["camera"], "Camera");
+        assert_eq!(ov["camera_source"], "override");
+        assert_eq!(std::fs::read(&ov_path).unwrap(), f1_bytes);
+
+        // render.sequence also switches cameras at frame 5.
+        let seq_dir = dir.path().join("seq");
+        reg.dispatch(
+            "render.sequence",
+            &json!({"out_dir": seq_dir, "frame_start": 4, "frame_end": 5, "width": 32, "height": 24}),
+            &mut eng,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .unwrap();
+        assert_ne!(
+            std::fs::read(seq_dir.join("frame_0004.png")).unwrap(),
+            std::fs::read(seq_dir.join("frame_0005.png")).unwrap()
+        );
+        assert_eq!(rna_str(&eng, "scene.camera").as_deref(), Some("Camera"));
+        assert_eq!(CAMERA_OVERRIDE_DEPTH.get(), 0);
     }
 
     #[test]

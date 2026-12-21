@@ -7,6 +7,16 @@ use ba_core::dom::{Checkpoint, Handle, Kind, NativeEngine};
 use ba_protocol::{CommandError, ErrorCode};
 use glam::{DMat3, DMat4, DQuat, DVec3};
 pub(super) use metadata::capture;
+
+#[cfg(test)]
+pub(in crate::handlers) fn capture_camera(
+    eng: &mut NativeEngine,
+    frame: i32,
+    name: &str,
+    size: [u32; 2],
+) -> Result<Value, CommandError> {
+    metadata::capture(eng, frame, Some(name), None, size)
+}
 use serde_json::Value;
 
 const SENSOR_HEIGHT: f64 = 24.;
