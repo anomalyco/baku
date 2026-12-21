@@ -851,6 +851,7 @@ fn film_transparent(eng: &NativeEngine) -> bool {
 thread_local! {
     static WIREFRAME_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DENOISE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static CAMERA_OVERRIDE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static LAST_DISPLAY_RGBA: RefCell<Option<(Vec<u8>, u32, u32)>> = const { RefCell::new(None) };
 }
 
@@ -919,6 +920,7 @@ impl FilmOverride {
 
 struct CameraOverride {
     checkpoint: Option<Checkpoint>,
+    active: bool,
 }
 impl CameraOverride {
     fn apply(eng: &mut NativeEngine, params: &Value) -> Result<Option<Self>, CommandError> {
@@ -949,15 +951,31 @@ impl CameraOverride {
     fn through(eng: &mut NativeEngine, camera: &str) -> Result<Self, CommandError> {
         let checkpoint = eng.checkpoint();
         set_camera_pointer(eng, "scene.camera", Some(camera))?;
+        CAMERA_OVERRIDE_DEPTH.set(CAMERA_OVERRIDE_DEPTH.get().saturating_add(1));
         Ok(Self {
             checkpoint: Some(checkpoint),
+            active: true,
         })
     }
 
+    fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            CAMERA_OVERRIDE_DEPTH.set(CAMERA_OVERRIDE_DEPTH.get().saturating_sub(1));
+        }
+    }
+
     fn restore(mut self, eng: &mut NativeEngine) {
+        self.release();
         if let Some(cp) = self.checkpoint.take() {
             let _ = eng.restore(&cp);
         }
+    }
+}
+
+impl Drop for CameraOverride {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -1236,15 +1254,6 @@ fn native_render_one(
     if super::jobs::is_cancelled() {
         return Err(cancelled_render());
     }
-    let frame_cp = if let Some(target) = frame
-        && eng.frame() != target
-    {
-        let cp = eng.checkpoint();
-        eng.frame_set(target).map_err(render_err)?;
-        Some(cp)
-    } else {
-        None
-    };
     let effective = engine
         .map(str::to_string)
         .or_else(|| rna_str(eng, "scene.render.engine"))
@@ -1266,6 +1275,31 @@ fn native_render_one(
     } else {
         None
     };
+    let target_frame = frame.unwrap_or_else(|| eng.frame());
+    let mut frame_cp = if eng.frame() != target_frame {
+        let cp = eng.checkpoint();
+        eng.frame_set(target_frame).map_err(render_err)?;
+        Some(cp)
+    } else {
+        None
+    };
+    if CAMERA_OVERRIDE_DEPTH.get() == 0
+        && let Some(shot) = crate::shots::scene_shots(eng, target_frame, target_frame)
+            .0
+            .into_iter()
+            .next()
+        && rna_str(eng, "scene.camera").as_deref() != Some(shot.camera.as_str())
+    {
+        if frame_cp.is_none() {
+            frame_cp = Some(eng.checkpoint());
+        }
+        if let Err(err) = set_camera_pointer(eng, "scene.camera", Some(&shot.camera)) {
+            if let Some(cp) = frame_cp {
+                let _ = eng.restore(&cp);
+            }
+            return Err(err);
+        }
+    }
     let outcome = if effective == "BLENDER_WORKBENCH" {
         let preset = if WIREFRAME_MODE.get() {
             preview_raster::Preset::Wireframe
@@ -2729,12 +2763,6 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         let guard = CameraOverride::through(ctx.engine, &name)?;
         camera_name = Some(name);
         camera_source = Some("override");
-        Some(guard)
-    } else if camera_source == Some("marker") && rna_str(ctx.engine, "scene.camera").is_none() {
-        let guard = CameraOverride {
-            checkpoint: Some(ctx.engine.checkpoint()),
-        };
-        set_camera_pointer(ctx.engine, "scene.camera", camera_name.as_deref())?;
         Some(guard)
     } else {
         CameraOverride::apply(ctx.engine, params)?
@@ -7133,6 +7161,88 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidState);
         assert!(err.fix_hint.is_some());
+    }
+
+    #[test]
+    fn timeline_marker_switches_camera_for_frame_and_sequence_unless_overridden() {
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        // Add a second camera pointing far away so its rendered pixels differ from Camera (sees Cube).
+        let cam_data = eng.create(Kind::Camera, "AwayCam").unwrap();
+        let cam_obj = eng.create_object("AwayCam", Some(cam_data)).unwrap();
+        eng.set_vec(cam_obj, "location", &[500.0, 500.0, 500.0]).unwrap();
+        // Keep the default Camera as scene.camera.
+        assert_eq!(rna_str(&eng, "scene.camera").as_deref(), Some("Camera"));
+        let mut eng = crate::native_core_ops::camera::project::fixtures::with_markers(
+            &eng,
+            &[(1, "ShotA", Some("Camera")), (5, "ShotB", Some("AwayCam"))],
+        );
+
+        let f1_path = dir.path().join("f1.png");
+        let f1 = reg
+            .dispatch(
+                "render.frame",
+                &json!({"path": f1_path, "frame": 1, "preset": "workbench", "width": 32, "height": 24, "attach": "none"}),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(f1["camera"], "Camera");
+        assert_eq!(f1["camera_source"], "marker");
+        let f1_bytes = std::fs::read(&f1_path).unwrap();
+
+        // At frame 5, scene.camera is still "Camera", yet the marker binds AwayCam.
+        let f5_path = dir.path().join("f5.png");
+        let f5 = reg
+            .dispatch(
+                "render.frame",
+                &json!({"path": f5_path, "frame": 5, "preset": "workbench", "width": 32, "height": 24, "attach": "none"}),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(f5["camera"], "AwayCam");
+        assert_eq!(f5["camera_source"], "marker");
+        assert_eq!(rna_str(&eng, "scene.camera").as_deref(), Some("Camera"));
+        let f5_bytes = std::fs::read(&f5_path).unwrap();
+        assert_ne!(f1_bytes, f5_bytes, "marker at frame 5 must render through AwayCam");
+
+        // Explicit per-call camera override suppresses the marker.
+        let ov_path = dir.path().join("ov.png");
+        let ov = reg
+            .dispatch(
+                "render.frame",
+                &json!({"path": ov_path, "frame": 5, "camera": "Camera", "preset": "workbench", "width": 32, "height": 24, "attach": "none"}),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(ov["camera"], "Camera");
+        assert_eq!(ov["camera_source"], "override");
+        assert_eq!(std::fs::read(&ov_path).unwrap(), f1_bytes);
+
+        // render.sequence also switches cameras at frame 5.
+        let seq_dir = dir.path().join("seq");
+        reg.dispatch(
+            "render.sequence",
+            &json!({"out_dir": seq_dir, "frame_start": 4, "frame_end": 5, "width": 32, "height": 24}),
+            &mut eng,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .unwrap();
+        assert_ne!(
+            std::fs::read(seq_dir.join("frame_0004.png")).unwrap(),
+            std::fs::read(seq_dir.join("frame_0005.png")).unwrap()
+        );
+        assert_eq!(rna_str(&eng, "scene.camera").as_deref(), Some("Camera"));
+        assert_eq!(CAMERA_OVERRIDE_DEPTH.get(), 0);
     }
 
     #[test]
