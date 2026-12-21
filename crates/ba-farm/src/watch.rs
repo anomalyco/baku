@@ -230,6 +230,7 @@ impl Peers {
                 crate::wire::ALPN
                 | crate::wire::SWARM_ALPN
                 | crate::wire::METERED_ALPN
+                | crate::wire::METERED_V2_ALPN
                 | crate::wire::BSG1_ALPN => channels.enable(conn)?,
                 _ => return Err(WatchError::denied("unsupported ALPN").into()),
             }

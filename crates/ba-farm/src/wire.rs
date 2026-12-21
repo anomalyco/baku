@@ -26,7 +26,46 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Opt-in render v1 extension. Legacy endpoints negotiate ALPN instead.
 /// Adds per-leaf verified peer receipts and cache gauges. Old peers
 /// negotiate the original swarm or single-source protocol unchanged.
-pub const METERED_ALPN: &[u8] = b"baku/render+swarm/2";
+pub const METERED_V2_ALPN: &[u8] = b"baku/render+swarm/2";
+/// Only v3 can authorize relay bulk and report per-leaf failures.
+pub const METERED_ALPN: &[u8] = b"baku/render+swarm/3";
+pub(crate) fn metered(alpn: &[u8]) -> bool {
+    matches!(alpn, METERED_ALPN | METERED_V2_ALPN)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedFailure {
+    Grant,
+    Revoked,
+    Unreachable,
+    Quarantined,
+    Timeout,
+    Verification,
+    Transfer,
+}
+impl SeedFailure {
+    const ALL: [Self; 7] = [
+        Self::Grant,
+        Self::Revoked,
+        Self::Unreachable,
+        Self::Quarantined,
+        Self::Timeout,
+        Self::Verification,
+        Self::Transfer,
+    ];
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Grant => "grant_rejected",
+            Self::Revoked => "revoked_or_expired",
+            Self::Unreachable => "dial_failed",
+            Self::Quarantined => "peer_quarantined",
+            Self::Timeout => "peer_timeout",
+            Self::Verification => "invalid_proof",
+            Self::Transfer => "transfer_failed",
+        }
+    }
+}
+
 pub const SWARM_ALPN: &[u8] = b"baku/render+swarm/1";
 pub const MAX_GRANT: usize = 40 << 10;
 
@@ -361,6 +400,21 @@ pub enum Message {
     Routes {
         route_hints: Vec<u8>,
     },
+    SeedCredit {
+        run: Id,
+        nonce: u64,
+        recipient: Hash,
+        leaf: Hash,
+    },
+    SeedBudget {
+        nonce: u64,
+        allowed: bool,
+    },
+    SeedFallback {
+        offer: Id,
+        index: u32,
+        reason: SeedFailure,
+    },
     // Only negotiated swarm links carry these messages.
     Swarm {
         run: Id,
@@ -589,6 +643,9 @@ impl Message {
             Self::ResumeLease { .. } => 37,
             Self::Bsg1Caps(_) => 38,
             Self::Warming => 39,
+            Self::SeedCredit { .. } => 40,
+            Self::SeedBudget { .. } => 41,
+            Self::SeedFallback { .. } => 42,
         }
     }
 
@@ -639,6 +696,9 @@ pub fn tag_name(tag: u8) -> Option<&'static str> {
         37 => "ResumeLease",
         38 => "Bsg1Caps",
         39 => "Warming",
+        40 => "SeedCredit",
+        41 => "SeedBudget",
+        42 => "SeedFallback",
         _ => return None,
     })
 }
@@ -1317,6 +1377,30 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.u32v(*ordinal);
             e.u32v(*outbox_frames);
         }
+        Message::SeedCredit {
+            run,
+            nonce,
+            recipient,
+            leaf,
+        } => {
+            e.raw(run);
+            e.u64v(*nonce);
+            e.raw(recipient);
+            e.raw(leaf);
+        }
+        Message::SeedBudget { nonce, allowed } => {
+            e.u64v(*nonce);
+            e.u32v(u32::from(*allowed));
+        }
+        Message::SeedFallback {
+            offer,
+            index,
+            reason,
+        } => {
+            e.raw(offer);
+            e.u32v(*index);
+            e.u32v(*reason as u32);
+        }
         Message::Warming => {}
         Message::Ready {
             lane,
@@ -1560,6 +1644,27 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             route_hints: d.bytes(MAX_ROUTE_HINTS)?,
         },
         39 => Message::Warming,
+        40 => Message::SeedCredit {
+            run: d.id()?,
+            nonce: d.u64v()?,
+            recipient: d.hash()?,
+            leaf: d.hash()?,
+        },
+        41 => Message::SeedBudget {
+            nonce: d.u64v()?,
+            allowed: match d.u32v()? {
+                0 => false,
+                1 => true,
+                _ => bail!("invalid credit"),
+            },
+        },
+        42 => Message::SeedFallback {
+            offer: d.id()?,
+            index: d.u32v()?,
+            reason: *SeedFailure::ALL
+                .get(d.u32v()? as usize)
+                .context("invalid fallback")?,
+        },
         10 => Message::Ready {
             lane: d.byte()?,
             caps_rev: d.u64v()?,
@@ -2139,6 +2244,21 @@ mod tests {
             Message::Routes {
                 route_hints: vec![9; 10],
             },
+            Message::SeedCredit {
+                run: id(1),
+                nonce: 12,
+                recipient: hash(1),
+                leaf: hash(2),
+            },
+            Message::SeedBudget {
+                nonce: 12,
+                allowed: true,
+            },
+            Message::SeedFallback {
+                offer: id(9),
+                index: 4,
+                reason: SeedFailure::Timeout,
+            },
             Message::Warming,
             Message::Ready {
                 lane: 1,
@@ -2323,10 +2443,10 @@ mod tests {
             seen.push(tag);
         }
         seen.sort_unstable();
-        assert_eq!(seen, (1..=39).filter(|tag| *tag != 9).collect::<Vec<u8>>());
+        assert_eq!(seen, (1..=42).filter(|tag| *tag != 9).collect::<Vec<u8>>());
         assert_eq!(tag_name(0), None);
         assert_eq!(tag_name(9), None);
-        assert_eq!(tag_name(40), None);
+        assert_eq!(tag_name(43), None);
     }
 
     #[test]

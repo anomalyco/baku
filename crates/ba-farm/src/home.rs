@@ -248,6 +248,7 @@ impl Home {
             Router::builder(ep)
                 .accept(crate::wire::BSG1_ALPN, handler.clone())
                 .accept(crate::wire::METERED_ALPN, handler.clone())
+                .accept(crate::wire::METERED_V2_ALPN, handler.clone())
                 .accept(crate::wire::SWARM_ALPN, handler.clone())
                 .accept(ALPN, handler)
                 .accept(crate::mesh::MESH_UPSTREAM_ALPN, mesh_handler),
@@ -310,7 +311,7 @@ impl Home {
         };
         let route = if matches!(
             conn.alpn(),
-            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
         ) {
             let Message::Routes { route_hints } = link.recv().await?.1 else {
                 bail!("expected routes")
@@ -630,7 +631,18 @@ impl Home {
                 peer,
                 profile: cohort.profile,
             };
-            let route = lane.route.clone();
+            let mut route = lane.route.clone();
+            // Routes is sent immediately after Pair, before hole punching
+            // necessarily settles. Include the authenticated socket Home
+            // observes now, even for ephemeral workers with private NICs.
+            if let (Some(addr), PeerLink::Quic(conn)) = (&mut route, &lane.conn) {
+                let observed = conn
+                    .paths()
+                    .iter()
+                    .find(|p| p.is_selected() && p.is_ip())
+                    .map(|p| p.remote_addr().clone());
+                crate::endpoint::seed_routes(addr, observed);
+            }
             if offer.slices.is_some() {
                 let lanes = r.lanes(&s);
                 let run = s.runs.get_mut(&id).context("missing run")?;
@@ -1578,31 +1590,50 @@ impl Home {
     async fn grant(&self, link: &Link, o: &Offer) -> Result<bool> {
         if !matches!(
             link.conn.alpn(),
-            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
         ) {
             return Ok(false);
         }
-        let wait = {
-            let s = self.lock();
-            let run = s.runs.get(&o.scope.run).context("run closed")?;
-            s.peers.iter().any(|(id, p)| {
-                p.route.is_some() && p.state == "idle" && self.allowed(&s, *id, p.owner, run)
-            })
-        };
-        if wait {
-            // Bound rendezvous; never wait for an unavailable or yielding lane.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        // Sign the first wave once every runnable sibling has had an
+        // opportunity to join. Register before inspecting the roster to
+        // avoid missing the final select() notification. A declined or
+        // suspended lane cannot hold staging indefinitely.
+        let until = tokio::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            let changed = self.0.changed.notified();
+            let waiting = {
+                let s = self.lock();
+                let run = s.runs.get(&o.scope.run).context("run closed")?;
+                s.peers.iter().any(|(id, p)| {
+                    p.route.is_some()
+                        && p.state == "idle"
+                        && !run.declined.contains(&p.owner.peer)
+                        && self.allowed(&s, *id, p.owner, run)
+                })
+            };
+            if !waiting || tokio::time::timeout_at(until, changed).await.is_err() {
+                break;
+            }
         }
         let mut s = self.lock();
         self.authorize(&s, o)?;
         let run = &s.runs[&o.scope.run];
-        if run.swarm.participants.len() < 2
-            || !run
-                .swarm
-                .participants
-                .iter()
-                .all(|(owner, addr)| self.allowed(&s, addr.id, *owner, run))
+        let skip = if s.peers[&o.peer].route.is_none() {
+            Some("no_route")
+        } else if run.swarm.participants.len() < 2 {
+            Some("no_sibling")
+        } else if !run
+            .swarm
+            .participants
+            .iter()
+            .all(|(owner, addr)| self.allowed(&s, addr.id, *owner, run))
         {
+            Some("ineligible_sibling")
+        } else {
+            None
+        };
+        if let Some(reason) = skip {
+            s.runs.get_mut(&o.scope.run).unwrap().swarm.skipped(reason);
             return Ok(false);
         }
         let producer = run
@@ -1618,7 +1649,13 @@ impl Home {
         };
         let key = s.trust.key();
         let run = s.runs.get_mut(&o.scope.run).unwrap();
-        run.swarm.send(link, run.id, o.owner, manifest, &key)
+        let granted = run
+            .swarm
+            .send(link, run.id, o.owner, manifest, &key, o.relay.clone())?;
+        if !granted {
+            run.swarm.skipped("grant_unavailable");
+        }
+        Ok(granted)
     }
 
     async fn stage_and_lease(
@@ -1682,7 +1719,7 @@ impl Home {
                 }
             }
         }
-        let can_pipeline = link.conn.alpn() == crate::wire::METERED_ALPN && o.slices.is_none();
+        let can_pipeline = crate::wire::metered(link.conn.alpn()) && o.slices.is_none();
         let mut prefetched: Option<Lease> = None;
         loop {
             let (lease, already_sent) = match reserved.take() {
@@ -1952,9 +1989,10 @@ impl Home {
         swarm: bool,
     ) -> Result<bool> {
         let mut peer_bytes = None;
-        let metered = link.conn.alpn() == crate::wire::METERED_ALPN;
+        let metered = crate::wire::metered(link.conn.alpn());
         let mut cache = false;
         let mut seeded = 0u64;
+        let mut fallbacks = BTreeSet::new();
         let mut descriptor = false;
         let mut sent = BTreeSet::new();
         let mut misses = 0;
@@ -2021,6 +2059,30 @@ impl Home {
                     meter.budget = budget;
                     cache = true;
                 }
+                Message::SeedFallback {
+                    offer,
+                    index,
+                    reason,
+                } if link.conn.alpn() == crate::wire::METERED_ALPN
+                    && swarm
+                    && descriptor
+                    && offer == o.scope.offer
+                    && peer_bytes.is_none() =>
+                {
+                    ensure!(
+                        (index as usize) < o.bundle.manifest.chunks.len()
+                            && !sent.contains(&index)
+                            && fallbacks.insert(index),
+                        "invalid fallback"
+                    );
+                    let mut s = self.lock();
+                    self.authorize(&s, o)?;
+                    let plan = &mut s.runs.get_mut(&o.scope.run).unwrap().swarm;
+                    plan.skipped(reason.name());
+                    if reason != crate::wire::SeedFailure::Grant {
+                        plan.failed += 1;
+                    }
+                }
                 Message::Seeded {
                     offer,
                     source,
@@ -2039,13 +2101,25 @@ impl Home {
                         .get(index as usize)
                         .context("invalid leaf")?;
                     ensure!(
-                        sent.insert(index) && source != o.owner.peer,
+                        sent.insert(index) && !fallbacks.contains(&index) && source != o.owner.peer,
                         "duplicate or self seed"
                     );
                     let len = u64::from(chunk.len);
                     seeded += len;
                     let mut s = self.lock();
                     self.authorize(&s, o)?;
+                    let plan = &mut s.runs.get_mut(&o.scope.run).unwrap().swarm;
+                    ensure!(
+                        plan.scope.members.contains(&source)
+                            && plan
+                                .scope
+                                .leaves
+                                .lock()
+                                .unwrap()
+                                .contains_key(&chunk.blake3),
+                        "ungranted seed"
+                    );
+                    plan.succeeded += 1;
                     // A seeder may already have left. Never add a new identity
                     // on the strength of a worker-supplied observation.
                     if s.runs[&o.scope.run]
@@ -2217,7 +2291,9 @@ impl Home {
                 (
                     matches!(
                         link.conn.alpn(),
-                        crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+                        crate::wire::SWARM_ALPN
+                            | crate::wire::METERED_ALPN
+                            | crate::wire::METERED_V2_ALPN
                     ),
                     false,
                 )
@@ -2276,7 +2352,7 @@ impl Home {
             );
             let mut download = self.track(o.owner, "frame_download", len);
             let mut image = Vec::with_capacity(len as usize);
-            let out_window = if link.conn.alpn() == crate::wire::METERED_ALPN {
+            let out_window = if crate::wire::metered(link.conn.alpn()) {
                 crate::transfer::INPUT_WINDOW
             } else {
                 1
@@ -2321,7 +2397,7 @@ impl Home {
             })
             .await?
         };
-        let send_wire_renew = link.conn.alpn() == crate::wire::METERED_ALPN;
+        let send_wire_renew = crate::wire::metered(link.conn.alpn());
         let image = transfer_with_renewal(
             transfer,
             || {

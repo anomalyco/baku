@@ -58,7 +58,53 @@ fn lan(a: &TransportAddr) -> bool {
     }
 }
 
+/// Prefer observed NAT mappings and relay rendezvous over a long list of
+/// interface addresses. The dialler still applies its own route policy.
+pub(crate) fn seed_routes(addr: &mut EndpointAddr, observed: Option<TransportAddr>) {
+    let mut all = std::mem::take(&mut addr.addrs);
+    if let Some(addr) = &observed {
+        all.remove(addr);
+    }
+    addr.addrs = observed
+        .into_iter()
+        .chain(
+            all.iter()
+                .filter(|a| matches!(a, TransportAddr::Relay(_)))
+                .cloned(),
+        )
+        .chain(
+            all.iter()
+                .filter(|a| matches!(a, TransportAddr::Ip(_)))
+                .cloned(),
+        )
+        .take(16)
+        .collect();
+}
+
+// Tear can run the same invite protocol against an isolated iroh-relay
+// process with all IP transports removed. Never accept an arbitrary URL.
+#[cfg(feature = "test-hooks")]
+static LOCAL_RELAY: std::sync::OnceLock<iroh::RelayUrl> = std::sync::OnceLock::new();
+
+#[cfg(feature = "test-hooks")]
+pub fn relay_only(port: u16) {
+    assert_ne!(port, 0);
+    let url: iroh::RelayUrl = format!("http://127.0.0.1:{port}/").parse().unwrap();
+    assert_eq!(LOCAL_RELAY.get_or_init(|| url.clone()), &url);
+}
+
 impl Network {
+    fn relay_mode(self) -> RelayMode {
+        if !self.relay {
+            return RelayMode::Disabled;
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(url) = LOCAL_RELAY.get() {
+            return RelayMode::custom([url.clone()]);
+        }
+        RelayMode::Default
+    }
+
     pub async fn bind(self, key: SecretKey) -> Result<Endpoint> {
         self.bind_on(key, 0).await
     }
@@ -88,11 +134,11 @@ impl Network {
                     .datagram_receive_buffer_size(None)
                     .build(),
             )
-            .relay_mode(if self.relay {
-                RelayMode::Default
-            } else {
-                RelayMode::Disabled
-            });
+            .relay_mode(self.relay_mode());
+        #[cfg(feature = "test-hooks")]
+        if self.relay && LOCAL_RELAY.get().is_some() {
+            builder = builder.clear_ip_transports();
+        }
         if self.loopback {
             builder = builder
                 .clear_ip_transports()
@@ -127,14 +173,14 @@ impl Network {
             );
         }
         addr.addrs.retain(|a| self.permitted(a));
-        addr.addrs = addr.addrs.into_iter().take(16).collect();
+        seed_routes(&mut addr, None);
         ensure!(!addr.is_empty(), "no permitted route");
         Ok(addr)
     }
 
     pub(crate) fn permitted(self, a: &TransportAddr) -> bool {
         match a {
-            TransportAddr::Relay(r) => self.relay && RelayMode::Default.relay_map().contains(r),
+            TransportAddr::Relay(r) => self.relay && self.relay_mode().relay_map().contains(r),
             TransportAddr::Ip(s) => {
                 let ip = s.ip().to_canonical();
                 s.port() != 0
@@ -170,6 +216,7 @@ impl Network {
                 let mut fallback = Vec::new();
                 if swarm {
                     fallback.push(crate::wire::METERED_ALPN.to_vec());
+                    fallback.push(crate::wire::METERED_V2_ALPN.to_vec());
                     fallback.push(crate::wire::SWARM_ALPN.to_vec());
                 }
                 fallback.push(ALPN.to_vec());
@@ -180,8 +227,11 @@ impl Network {
                         .await?,
                 )
             } else if swarm {
-                let opts = iroh::endpoint::ConnectOptions::new()
-                    .with_additional_alpns(vec![crate::wire::SWARM_ALPN.to_vec(), ALPN.to_vec()]);
+                let opts = iroh::endpoint::ConnectOptions::new().with_additional_alpns(vec![
+                    crate::wire::METERED_V2_ALPN.to_vec(),
+                    crate::wire::SWARM_ALPN.to_vec(),
+                    ALPN.to_vec(),
+                ]);
                 Ok::<_, anyhow::Error>(
                     ep.connect_with_opts(addr, crate::wire::METERED_ALPN, opts)
                         .await?
@@ -198,6 +248,7 @@ impl Network {
                     conn.alpn(),
                     ALPN | crate::wire::SWARM_ALPN
                         | crate::wire::METERED_ALPN
+                        | crate::wire::METERED_V2_ALPN
                         | crate::wire::BSG1_ALPN
                 ),
             "wrong home"
@@ -246,6 +297,20 @@ mod tests {
         Ok(alpn)
     }
 
+    #[test]
+    fn mapped_socket_and_relay_survive_interface_limit() {
+        let mut addr = EndpointAddr::from_parts(
+            SecretKey::generate().public(),
+            (1..=16).map(|p| TransportAddr::Ip(([10, 0, 0, 1], p).into())),
+        );
+        let relay = TransportAddr::Relay("https://relay.example.org/".parse().unwrap());
+        let observed = TransportAddr::Ip(([192, 0, 2, 3], 4242).into());
+        addr.addrs.insert(relay.clone());
+        seed_routes(&mut addr, Some(observed.clone()));
+        assert_eq!(addr.addrs.len(), 16);
+        assert!(addr.addrs.contains(&relay) && addr.addrs.contains(&observed));
+    }
+
     #[tokio::test]
     async fn native_negotiates_bsg1_with_legacy_fallback() -> Result<()> {
         let net = Network {
@@ -267,6 +332,12 @@ mod tests {
 
         // A legacy home only selects a legacy ALPN; the worker rejects it
         // itself instead of sending BSG1 frames on that connection.
+        let metered_v2 = net.bind(SecretKey::generate()).await?;
+        metered_v2.set_alpns(vec![crate::wire::METERED_V2_ALPN.to_vec(), ALPN.to_vec()]);
+        assert_eq!(
+            chosen(&metered_v2, &client, net, true, false).await?,
+            crate::wire::METERED_V2_ALPN
+        );
         let legacy = net.bind(SecretKey::generate()).await?;
         legacy.set_alpns(vec![ALPN.to_vec()]);
         assert_eq!(chosen(&legacy, &client, net, false, true).await?, ALPN);

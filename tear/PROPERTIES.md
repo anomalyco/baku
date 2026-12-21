@@ -460,6 +460,27 @@ each (`FARM_CASES` and `MBT_RUNS` override the counts). No physical GPU is neede
   reporting backend failure. Check the same GPU after resumption. Repeated mid-lease
   yields fence stale attempts; a fresh claim and the home lane finish every frame once.
 
+### P-FP cold farm staging (`tests/pbt_farm_p2p_invariant.rs`)
+
+- **P-FP-1** In 1,024 randomized controlled-transport trials, authenticate 2–8
+  LAN and disposable invite workers and sign a simultaneous cold wave for 1–32
+  distinct leaves. Exactly one primary per leaf; Home sends exactly one payload
+  plus per-worker descriptors (≤1.25× unique bytes). Peers serve the other
+  copies; savings are positive. Verify every recipient against the source.
+- **P-FP-2** In 1,024 fault schedules, disconnect a primary after a credited
+  read or stall its response at the transport boundary. Exercise the production
+  revoke/timeout race, reauthorize missing reads at Home and verify every
+  surviving spool byte-for-byte and by BLAKE3 under a deadline.
+- **P-FP-3** Run real Home and three separate disposable worker processes over
+  iroh with fresh caches, single-use cloud invites and a >24 MiB scene.
+  Advertise an unreachable private NIC plus relay hint; only the authenticated
+  Home path supplies the reachable mapped address. Require ≥50% secondary
+  peer bytes, positive savings, ≤1.25× Home bytes and exact per-leaf BLAKE3
+  proofs at the renderer boundary. Repeat with a process kill after its first
+  seed receipt; both survivors must finish. Set `BAKU_TEAR_RELAY_PORT` to a
+  loopback iroh-relay HTTP port to repeat with IP transports disabled and
+  check that relay traffic includes peer bytes.
+
 ### P-CFG config (`ba-protocol::config`)
 - **P-CFG-1** `save_to` then `load_file` round-trips every config.
 - **P-CFG-2** Env override > file > default for every key in `ENV_OVERRIDES`; an invalid env value

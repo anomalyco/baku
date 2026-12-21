@@ -315,3 +315,79 @@ pub fn throttle(home: &Home, bytes_per_second: u32) {
         bytes_per_second,
     });
 }
+
+impl Driver {
+    /// An authenticated Routes frame at the controlled transport boundary.
+    pub fn advertise(&self, lane: Participant, addr: iroh::EndpointAddr) -> Result<()> {
+        ensure!(addr.id == lane.id && !addr.is_empty());
+        let mut s = self.home.lock();
+        let peer = s.peers.get_mut(&lane.id).context("unregistered lane")?;
+        ensure!(peer.owner == lane.owner);
+        peer.route = Some(addr);
+        Ok(())
+    }
+
+    /// Issue and verify the production signed wave after all selects.
+    pub fn wave(&self, envelope: &Envelope) -> Result<Vec<EndpointId>> {
+        let o = &envelope.0;
+        let mut s = self.home.lock();
+        self.home.authorize(&s, o)?;
+        let key = s.trust.key();
+        let run = s.runs.get_mut(&o.scope.run).context("missing run")?;
+        run.swarm
+            .wave(run.id, o.owner, &o.bundle.manifest.chunks, &key)
+    }
+
+    /// Controlled transport: None deliberately withholds the peer response.
+    /// Use the production cancellation/timeout race and real Home credits.
+    pub async fn resolve<'a>(
+        &self,
+        envelope: &'a Envelope,
+        index: usize,
+        response: Option<&'a [u8]>,
+        deadline: Duration,
+    ) -> Result<(&'a [u8], bool)> {
+        let token = self
+            .home
+            .lock()
+            .runs
+            .get(&envelope.run())
+            .context("missing run")?
+            .swarm
+            .cancel_token();
+        let attempt = async {
+            match response {
+                Some(bytes) => bytes,
+                None => std::future::pending().await,
+            }
+        };
+        if let Ok(Ok(bytes)) = crate::swarm::probe(token.cancelled(), deadline, attempt).await {
+            envelope.0.bundle.manifest.chunks[index].check(bytes)?;
+            Ok((bytes, true))
+        } else {
+            Ok((self.leaf(envelope, index)?, false))
+        }
+    }
+
+    pub fn descriptor(&self, envelope: &Envelope) -> Result<Manifest> {
+        Manifest::decode(self.home.input(&envelope.0, Kind::Manifest, 0)?)
+    }
+
+    pub fn leaf<'a>(&self, envelope: &'a Envelope, index: usize) -> Result<&'a [u8]> {
+        self.home.input(&envelope.0, Kind::Input, index.try_into()?)
+    }
+
+    pub fn prepared(&self, envelope: &Envelope, scene: &[u8], peer_bytes: u64) -> Result<()> {
+        let o = &envelope.0;
+        o.bundle.manifest.verify(scene)?;
+        let misses = (scene.len() as u64)
+            .checked_sub(peer_bytes)
+            .context("invalid peer bytes")?;
+        self.home.prepared(
+            o,
+            misses + envelope.descriptor_len() as u64,
+            misses,
+            peer_bytes,
+        )
+    }
+}

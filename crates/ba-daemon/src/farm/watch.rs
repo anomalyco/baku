@@ -915,7 +915,10 @@ impl ProtocolHandler for Service {
         if let Err(error) = &channels
             && !matches!(
                 conn.alpn(),
-                ba_farm::wire::ALPN | ba_farm::wire::SWARM_ALPN | ba_farm::wire::METERED_ALPN
+                ba_farm::wire::ALPN
+                    | ba_farm::wire::SWARM_ALPN
+                    | ba_farm::wire::METERED_ALPN
+                    | ba_farm::wire::METERED_V2_ALPN
             )
         {
             if is_busy(error) {

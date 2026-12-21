@@ -123,6 +123,8 @@ struct Status {
 pub struct Worker<R> {
     #[cfg(feature = "test-hooks")]
     hold_input: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "test-hooks")]
+    advertised_routes: Option<EndpointAddr>,
     hostname: String,
     net: Network,
     endpoint: Endpoint,
@@ -266,6 +268,8 @@ impl<R: Renderer> Worker<R> {
         Ok(Self {
             #[cfg(feature = "test-hooks")]
             hold_input: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            advertised_routes: None,
             hostname: String::new(),
             net,
             endpoint,
@@ -296,6 +300,14 @@ impl<R: Renderer> Worker<R> {
                 stale_rejections: 0,
             }),
         })
+    }
+
+    /// Exercise a private interface behind NAT. No change to the actual
+    /// bind, authenticated Home path or receiver-side address policy.
+    #[cfg(feature = "test-hooks")]
+    pub fn advertise_routes(&mut self, routes: EndpointAddr) {
+        assert_eq!(routes.id, self.id());
+        self.advertised_routes = Some(routes);
     }
 
     #[cfg(feature = "test-hooks")]
@@ -709,12 +721,12 @@ impl<R: Renderer> Worker<R> {
         }
         if matches!(
             conn.alpn(),
-            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
         ) {
-            let route_hints = self
-                .net
-                .address(&self.endpoint)
-                .ok()
+            let routes = self.net.address(&self.endpoint).ok();
+            #[cfg(feature = "test-hooks")]
+            let routes = self.advertised_routes.clone().or(routes);
+            let route_hints = routes
                 .map(|addr| EndpointTicket::new(addr).encode_bytes())
                 .filter(|h| h.len() <= crate::wire::MAX_ROUTE_HINTS)
                 .unwrap_or_default();
@@ -864,7 +876,9 @@ impl<R: Renderer> Worker<R> {
                 Message::Swarm { run, grant }
                     if matches!(
                         link.conn.alpn(),
-                        crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+                        crate::wire::SWARM_ALPN
+                            | crate::wire::METERED_ALPN
+                            | crate::wire::METERED_V2_ALPN
                     ) =>
                 {
                     (Some((run, grant)), link.recv().await?.1)
@@ -1079,6 +1093,16 @@ impl<R: Renderer> Worker<R> {
             })
             .map(Arc::new);
 
+        let diagnostics = link.conn.alpn() == crate::wire::METERED_ALPN;
+        if diagnostics && grant.is_some() && swarm.is_none() {
+            link.send(Message::SeedFallback {
+                offer,
+                index: 0,
+                reason: crate::wire::SeedFailure::Grant,
+            })
+            .await?;
+        }
+
         // Deduplicate unique leaves and record every exact file offset so
         // concurrent Home and P2P streams write directly in bounded memory.
         let mut unique_index = std::collections::HashMap::<crate::manifest::Chunk, usize>::new();
@@ -1180,7 +1204,12 @@ impl<R: Renderer> Worker<R> {
                 rtt_us: u32,
                 len: u32,
             },
-            Fallback(u32, crate::manifest::Chunk, Arc<Vec<u64>>),
+            Fallback(
+                u32,
+                crate::manifest::Chunk,
+                Arc<Vec<u64>>,
+                crate::wire::SeedFailure,
+            ),
             CacheFull,
             IoError(String),
         }
@@ -1224,7 +1253,7 @@ impl<R: Renderer> Worker<R> {
                             return;
                         }
                         let event = match session.fetch(&ep, net, chunk).await {
-                            Some((bytes, source, rtt_us)) => {
+                            Ok((bytes, source, rtt_us)) => {
                                 if task_cancel.is_cancelled() {
                                     return;
                                 }
@@ -1250,7 +1279,7 @@ impl<R: Renderer> Worker<R> {
                                     }
                                 }
                             }
-                            None => P2pEvent::Fallback(index, chunk, offsets),
+                            Err(reason) => P2pEvent::Fallback(index, chunk, offsets, reason),
                         };
                         tokio::select! {
                             biased;
@@ -1277,7 +1306,7 @@ impl<R: Renderer> Worker<R> {
         }
         let mut p2p_guard = AbortOnDrop(p2p_cancel, p2p_task);
 
-        let metered = link.conn.alpn() == crate::wire::METERED_ALPN;
+        let metered = crate::wire::metered(link.conn.alpn());
         let mut home_queue: std::collections::VecDeque<(
             u32,
             crate::manifest::Chunk,
@@ -1309,7 +1338,15 @@ impl<R: Renderer> Worker<R> {
                         hits -= u64::from(len);
                         peer_bytes += u64::from(len);
                     }
-                    Ok(P2pEvent::Fallback(index, chunk, offsets)) => {
+                    Ok(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
+                        if diagnostics {
+                            link.send(Message::SeedFallback {
+                                offer,
+                                index,
+                                reason,
+                            })
+                            .await?;
+                        }
                         home_queue.push_back((index, chunk, offsets));
                     }
                     Ok(P2pEvent::CacheFull) => {
@@ -1432,7 +1469,10 @@ impl<R: Renderer> Worker<R> {
                         hits -= u64::from(len);
                         peer_bytes += u64::from(len);
                     }
-                    Some(P2pEvent::Fallback(index, chunk, offsets)) => {
+                    Some(P2pEvent::Fallback(index, chunk, offsets,reason)) => {
+                        if diagnostics {
+                            link.send(Message::SeedFallback {offer,index,reason}).await?;
+                        }
                         home_queue.push_back((index, chunk, offsets));
                     }
                     Some(P2pEvent::CacheFull) => {
@@ -1480,7 +1520,7 @@ impl<R: Renderer> Worker<R> {
             })
             .await??;
         }
-        if link.conn.alpn() == crate::wire::METERED_ALPN {
+        if crate::wire::metered(link.conn.alpn()) {
             let stats = self.cache.stats().await;
             link.send(Message::Cache {
                 offer,
@@ -1510,7 +1550,7 @@ impl<R: Renderer> Worker<R> {
     }
 
     async fn leases(&self, link: &mut Link, work: &mut Work) -> Result<LeasesOutcome> {
-        if link.conn.alpn() == crate::wire::METERED_ALPN {
+        if crate::wire::metered(link.conn.alpn()) {
             return self.leases_pipelined(link, work).await;
         }
         let mut had_lease = false;
@@ -3458,7 +3498,7 @@ impl<R: Renderer> Worker<R> {
                 continue;
             };
             let [w, h] = meta.recipe.dimensions().context("outbox dimensions")?;
-            let manifest = if link.conn.alpn() == crate::wire::METERED_ALPN {
+            let manifest = if crate::wire::metered(link.conn.alpn()) {
                 Manifest::from_output_bytes(&png, meta.recipe)?
             } else {
                 Manifest::from_bytes(&png, meta.recipe)?

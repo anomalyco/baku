@@ -1,7 +1,7 @@
 //! One ordered control stream. A reader owns the partial frame, so timing
 //! out or cancelling a consumer can never lose bytes in the next message.
 use crate::{
-    Id,
+    Hash, Id,
     channels::Control,
     random,
     trust::Trust,
@@ -48,8 +48,19 @@ pub(crate) struct Link {
     // The reader can fence an in-flight peer transfer even while the
     // consumer is blocked on disk, a render or another QUIC stream.
     swarm: Arc<Mutex<Fence>>,
+    seed_budget: Arc<Mutex<std::sync::Weak<SeedBudget>>>,
     protocol_error: Arc<std::sync::atomic::AtomicBool>,
 }
+
+// The run's Revoker is the only strong owner. A relay request can only
+// debit this link's issued grant, never select another run's budget.
+struct SeedBudget {
+    run: Id,
+    traffic: crate::transfer::Traffic,
+    scope: Arc<crate::swarm::RelayScope>,
+}
+
+type PendingCredit = Option<(u64, oneshot::Sender<bool>)>;
 
 // One authenticated control stream per epoch. Only the home can renew
 // an installed grant; neither bulk traffic nor a seeder can extend it.
@@ -61,9 +72,46 @@ pub(crate) struct Fence {
     /// `Release`, ONLY by `RevokeSwarm`, `Cancel`, or link teardown.
     pub mesh_cancel: crate::CancellationToken,
     expiry: Arc<Mutex<Option<Instant>>>,
+    credit_tx: Option<mpsc::Sender<Outbound>>,
+    credit_lock: Arc<tokio::sync::Mutex<()>>,
+    pending: Arc<Mutex<PendingCredit>>,
 }
 
 impl Fence {
+    // At most one outstanding request per sender. The reader handles
+    // replies independently of Need/DataAck and render progress. A cancelled
+    // or late response cannot be applied to a different leaf.
+    pub async fn reserve_relay(&self, recipient: Hash, leaf: Hash) -> Result<()> {
+        let tx = self
+            .credit_tx
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("direct only"))?;
+        timeout(HELLO, async {
+            let _serial = self.credit_lock.lock().await;
+            ensure!(
+                !self.cancel.is_cancelled() && Instant::now() < self.deadline(),
+                "revoked"
+            );
+            let nonce = u64::from_be_bytes(random());
+            let (send, recv) = oneshot::channel();
+            *self.pending.lock().unwrap() = Some((nonce, send));
+            tx.send((
+                Message::SeedCredit {
+                    run: self.run,
+                    nonce,
+                    recipient,
+                    leaf,
+                },
+                None,
+            ))
+            .await
+            .map_err(|_| anyhow::anyhow!("home closed"))?;
+            ensure!(recv.await?, "relay budget refused");
+            Ok(())
+        })
+        .await?
+    }
+
     pub fn install(&self, remaining: Duration) {
         *self.expiry.lock().unwrap() = Some(Instant::now() + remaining);
     }
@@ -95,7 +143,7 @@ impl Hello {
         };
         StreamClass::Control.apply(&send)?;
         Ok(Self {
-            metered_home: !initiator && conn.alpn() == crate::wire::METERED_ALPN,
+            metered_home: !initiator && crate::wire::metered(conn.alpn()),
             control,
             conn,
             send,
@@ -122,6 +170,9 @@ impl Hello {
         let mut tasks = JoinSet::new();
         let swarm = Arc::new(Mutex::new(Fence::default()));
         let protocol_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seed_budget = Arc::new(Mutex::new(std::sync::Weak::<SeedBudget>::new()));
+        let budget = seed_budget.clone();
+        let v3 = conn.alpn() == crate::wire::METERED_ALPN;
         let fence = swarm.clone();
         let proto_flag = protocol_error.clone();
         let replies = tx.clone();
@@ -140,6 +191,43 @@ impl Hello {
                 };
                 let (seq, msg) = frame;
                 match &msg {
+                    Message::SeedCredit {
+                        run,
+                        nonce,
+                        recipient,
+                        leaf,
+                    } if v3 && metered_home => {
+                        let allowed = budget.lock().unwrap().upgrade().is_some_and(|b| {
+                            b.run == *run
+                                && b.scope.charge(
+                                    *closing.remote_id().as_bytes(),
+                                    *recipient,
+                                    *leaf,
+                                    &b.traffic,
+                                )
+                        });
+                        if replies
+                            .try_send((
+                                Message::SeedBudget {
+                                    nonce: *nonce,
+                                    allowed,
+                                },
+                                None,
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    Message::SeedBudget { nonce, allowed } if v3 && !metered_home => {
+                        let token = fence.lock().unwrap();
+                        let mut pending = token.pending.lock().unwrap();
+                        if let Some((_, reply)) = pending.take_if(|(id, _)| id == nonce) {
+                            let _ = reply.send(*allowed);
+                        }
+                        continue;
+                    }
                     Message::Ping { active, .. } => fence.lock().unwrap().heartbeat(active),
                     Message::Swarm { run, .. } => {
                         let mut token = fence.lock().unwrap();
@@ -147,6 +235,7 @@ impl Hello {
                         token.mesh_cancel.cancel();
                         *token = Fence {
                             run: *run,
+                            credit_tx: (v3 && !metered_home).then(|| replies.clone()),
                             ..Fence::default()
                         };
                     }
@@ -230,22 +319,32 @@ impl Hello {
             rx,
             _tasks: tasks,
             swarm,
+            seed_budget,
             protocol_error,
         }
     }
 }
 
 /// Held only by the owning run. A full control queue fails closed.
-pub(crate) struct Revoker(mpsc::Sender<Outbound>, Connection, Id);
+pub(crate) struct Revoker {
+    tx: mpsc::Sender<Outbound>,
+    conn: Connection,
+    budget: Arc<SeedBudget>,
+}
 
 impl Drop for Revoker {
     fn drop(&mut self) {
         if self
-            .0
-            .try_send((Message::RevokeSwarm { run: self.2 }, None))
+            .tx
+            .try_send((
+                Message::RevokeSwarm {
+                    run: self.budget.run,
+                },
+                None,
+            ))
             .is_err()
         {
-            self.1.close(1u32.into(), b"swarm ended");
+            self.conn.close(1u32.into(), b"swarm ended");
         }
     }
 }
@@ -260,14 +359,33 @@ impl Link {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub fn grant(&self, run: Id, grant: Vec<u8>) -> Result<Revoker> {
+    pub fn grant(
+        &self,
+        run: Id,
+        grant: Vec<u8>,
+        relay_bytes: Arc<std::sync::atomic::AtomicU64>,
+        scope: Arc<crate::swarm::RelayScope>,
+    ) -> Result<Revoker> {
+        let budget = Arc::new(SeedBudget {
+            run,
+            traffic: crate::transfer::Traffic {
+                relay_bytes,
+                ..Default::default()
+            },
+            scope,
+        });
+        *self.seed_budget.lock().unwrap() = Arc::downgrade(&budget);
         ensure!(
             self.tx
                 .try_send((Message::Swarm { run, grant }, None))
                 .is_ok(),
             "control backpressure"
         );
-        Ok(Revoker(self.tx.clone(), self.conn.clone(), run))
+        Ok(Revoker {
+            tx: self.tx.clone(),
+            conn: self.conn.clone(),
+            budget,
+        })
     }
 
     pub fn fence(&self, run: Id) -> Result<Fence> {
@@ -319,6 +437,11 @@ impl Link {
             !matches!(&msg, Message::Bsg1Caps(_)) || self.conn.alpn() == crate::wire::BSG1_ALPN,
             "BSG1 capabilities require the negotiated ALPN"
         );
+        // A mesh revoker can outlive Release. Its routing lifetime must
+        // never extend the offer's right to spend seed relay credit.
+        if matches!(msg, Message::Release { .. } | Message::Cancel { .. }) {
+            *self.seed_budget.lock().unwrap() = std::sync::Weak::new();
+        }
         let (ack, receipt) = oneshot::channel();
         ensure!(
             self.tx.try_send((msg, Some(ack))).is_ok(),

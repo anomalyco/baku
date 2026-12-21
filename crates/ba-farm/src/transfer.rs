@@ -543,6 +543,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn seed_credit_is_fenced_and_charged_against_home_traffic() -> Result<()> {
+        let (_a, _b, mut worker, home) = links_with(crate::wire::METERED_ALPN).await?;
+        let counter = Arc::new(AtomicU64::new(MAX_RELAY_BYTES - 12));
+        let scope = crate::swarm::RelayScope {
+            members: vec![*home.conn.remote_id().as_bytes(), [2; 32]],
+            leaves: std::sync::Mutex::new([([3; 32], (8, 0)), ([4; 32], (5, 0))].into()),
+        };
+        let grant = home.grant([1; 16], vec![1], counter.clone(), Arc::new(scope))?;
+        worker.recv().await?;
+        let fence = worker.fence([1; 16])?;
+        fence.install(Duration::from_secs(20));
+        assert!(fence.reserve_relay([7; 32], [3; 32]).await.is_err());
+        assert!(fence.reserve_relay([2; 32], [7; 32]).await.is_err());
+        fence.reserve_relay([2; 32], [3; 32]).await?;
+        assert!(fence.reserve_relay([2; 32], [3; 32]).await.is_err());
+        assert!(fence.reserve_relay([2; 32], [4; 32]).await.is_err());
+        assert_eq!(counter.load(Relaxed), MAX_RELAY_BYTES - 4);
+        drop(grant);
+        timeout(crate::link::HELLO, fence.cancel.cancelled()).await?;
+        assert!(fence.reserve_relay([2; 32], [3; 32]).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn metered_burst_survives_a_paused_consumer() -> Result<()> {
         let (_a, _b, tx, mut rx) = links_with(crate::wire::METERED_ALPN).await?;
         let receipt = |index| Message::Seeded {
@@ -571,11 +595,11 @@ mod tests {
     #[tokio::test]
     async fn revocation_is_bound_to_the_installed_run_even_while_staging() -> Result<()> {
         let (_a, _b, tx, mut rx) = links().await?;
-        let old = tx.grant([1; 16], vec![1])?;
+        let old = tx.grant([1; 16], vec![1], Default::default(), Default::default())?;
         rx.recv().await?;
         assert!(rx.fence([2; 16]).is_err());
         let first = rx.fence([1; 16])?.cancel;
-        let new = tx.grant([2; 16], vec![2])?;
+        let new = tx.grant([2; 16], vec![2], Default::default(), Default::default())?;
         rx.recv().await?;
         assert!(first.is_cancelled());
         let second = rx.fence([2; 16])?.cancel;
