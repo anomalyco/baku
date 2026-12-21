@@ -1964,3 +1964,74 @@ fn search_turns_compositor_and_reload_errors_into_concrete_next_steps() {
         assert!(json["count"].as_u64().unwrap() > 0);
     }
 }
+
+#[test]
+fn help_summary_and_guide_aliases() {
+    let runtime = TempDir::new("guide");
+    let run = |args: &[&str]| {
+        let output = ba(runtime.path(), args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            stderr_text(&output)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{args:?}: {}",
+            stderr_text(&output)
+        );
+        stdout_text(&output)
+    };
+    let summary = run(&["--help"]);
+    assert_eq!(summary, run(&["-h"]));
+    assert!(summary.lines().count() <= 75);
+    for cue in [
+        "--native-strict",
+        "ba script",
+        "ba guide",
+        "ba help",
+        "ba describe",
+        "ba commands",
+        "ba search",
+    ] {
+        assert!(summary.contains(cue), "{cue}");
+    }
+    let guide = run(&["guide"]);
+    assert_eq!(run(&["help"]), guide);
+    assert!(guide.ends_with(&ba_spec::guide::guide()));
+    assert_eq!(run(&["help", "--help"]), run(&["guide", "--help"]));
+
+    for alias in ["help", "guide"] {
+        for command in [
+            "render.sequence",
+            "texture.extract",
+            "mesh.boolean",
+            "script",
+        ] {
+            assert_eq!(run(&[alias, command]), run(&["describe", command]));
+        }
+        assert_eq!(
+            run(&[alias, "session.ping", "--full", "--json"]),
+            run(&["describe", "session.ping", "--full", "--json"])
+        );
+        let edit = run(&[alias, "EdIt"]);
+        assert!(edit.starts_with("edit\n") && guide.contains(&edit));
+        assert_eq!(run(&[alias, "bpy to JS"]), run(&["guide", "BPY TO JS"]));
+
+        let unknown = ba(runtime.path(), &[alias, "missing"]);
+        assert_eq!(unknown.status.code(), Some(2));
+        assert!(unknown.stdout.is_empty());
+        let error = stderr_json(&unknown);
+        let hint = error["error"]["fix_hint"].as_str().unwrap();
+        for cue in [
+            "Model",
+            "bpy to JS",
+            "CLI",
+            "physics",
+            "ba commands",
+            "ba search <words>",
+        ] {
+            assert!(hint.contains(cue), "{hint}");
+        }
+    }
+}

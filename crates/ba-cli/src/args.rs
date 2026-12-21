@@ -75,7 +75,7 @@ pub enum Invocation {
     Guide,
     Update(Vec<String>),
     Changelog(Vec<String>),
-    /// "ba describe" / "ba help" (no argument means help).
+    /// Command descriptions and guide topic lookups.
     Describe(Vec<String>),
     Commands(Vec<String>),
     Search(Vec<String>),
@@ -430,16 +430,9 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
     }
     let invocation = match command.as_str() {
         "commands" => Invocation::Commands(rest),
-        "describe" => Invocation::Describe(rest),
-        "help" => {
-            if !rest.is_empty() {
-                eprintln!(
-                    "[ba] warning: ba help <command> is deprecated; use ba describe <command> instead"
-                );
-            }
-            Invocation::Describe(rest)
-        }
-        "guide" => Invocation::Guide,
+        "describe" if rest.is_empty() => Invocation::Help,
+        "guide" if rest.is_empty() => Invocation::Guide,
+        "guide" | "help" | "describe" => Invocation::Describe(rest),
         "update" => Invocation::Update(rest),
         "changelog" => Invocation::Changelog(rest),
         "search" => Invocation::Search(rest),
@@ -850,13 +843,15 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "JSON array); relative paths are made absolute. --post '{\"preview\": {\"path\": \"/tmp/p.png\"}}'\n",
             "renders one preview after a successful caller program.\n"
         ),
-        "guide" => {
-            "Usage: ba guide\n\nPrint the guide: what to use when, the workflow, errors, jobs and sessions.\n"
-        }
+        "guide" | "help" => concat!(
+            "Usage: ba guide [TOPIC|CMD]\n       ba help [TOPIC|CMD]\n\n",
+            "Print the full reference, one topic (e.g. physics or \"The loop\"),\n",
+            "or a command description (e.g. render.sequence).\n"
+        ),
         "commands" => {
             "Usage: ba commands [--full] [--json] [--category NAME]\n\nList each category with its commands; --full adds every summary (or every spec with --json).\n"
         }
-        "describe" | "help" => {
+        "describe" => {
             "Usage: ba describe <command> [--full] [--json]\n       ba describe --errors [--json]\n\nPrint a command's signature (parameters with types, units and defaults, result keys)\nand one example; --full adds the full description, parameter texts, result schema and\nevery example. --errors lists every error code with its meaning, fix and retryability.\n"
         }
         "search" => {

@@ -113,7 +113,7 @@ fn dispatch(argv: &[String]) -> i32 {
         }
     }
     match parsed.invocation {
-        Invocation::Help => registry_cmds::help(&globals),
+        Invocation::Help => registry_cmds::help(),
         Invocation::SubHelp(text) => {
             out::print_text(text);
             0
@@ -121,11 +121,7 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Version => version(),
         Invocation::Update(args) => update::run(&globals, &args),
         Invocation::Changelog(args) => changelog::run(&globals, &args),
-        Invocation::Guide => {
-            out::print_text(registry_cmds::STUDIO);
-            out::print_text(&ba_spec::guide::guide());
-            0
-        }
+        Invocation::Guide => registry_cmds::describe(&globals, &[]),
         Invocation::Describe(list) => registry_cmds::describe(&globals, &list),
         Invocation::Commands(list) => registry_cmds::commands(&globals, &list),
         Invocation::Search(list) => registry_cmds::search(&globals, &list),

@@ -1,4 +1,4 @@
-//! Local registry commands: commands, describe/help and search.
+//! Local registry commands: commands, guide/help, describe and search.
 
 use crate::args::Globals;
 use crate::error::CliError;
@@ -6,7 +6,7 @@ use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
-pub const STUDIO: &str = r#"Quick start: ba-core studio (default; no Blender installation needed)
+const STUDIO: &str = r#"Quick start: ba-core studio (default; no Blender installation needed)
 ba script - <<'JS'
 ba.session.reset();
 ba.material.create({name:"Clay", base_color:[0.6,0.25,0.1,1], roughness:0.5});
@@ -32,100 +32,126 @@ move the session to ba-daemon. Render and bake require ba-cycles-worker.
 
 "#;
 
-pub fn help(globals: &Globals) -> i32 {
-    let mut text = String::new();
-    text.push_str(&format!(
-        "Baku CLI (ba {}) - native scene editing and rendering, with Blender 5.3 compatibility.\n\n",
+pub fn help() -> i32 {
+    let mut text = format!(
+        r#"Baku CLI (ba {}) - native 3D tools with Blender 5.3 compatibility
+Use --native-strict to prevent fallback to ba-daemon.
+
+Quick start: native studio (no Blender installation needed)
+  echo 'ba.mesh.cube({{name:"Box", size:2}});' | ba script -
+  ba lint
+  ba export.glb --path box.glb
+  Native rendering and baking require ba-cycles-worker.
+
+Capabilities
+  Scene       ba script | ba session.open | ba scene.inspect | ba session.save
+  Mesh        ba mesh.boolean | ba mesh.remesh | ba mesh.decimate
+  Sculpt      ba mesh.sculpt_strokes | ba snapshot.save | ba snapshot.restore
+  Texture     ba texture extract | ba texture delight | ba texture project
+  Bake        ba bake | ba bake.maps | ba bake.physics
+  Render      ba render.frame | ba render.contact_sheet | ba render.sequence
+  Spatial     ba spatial.clearance | ba spatial.section | ba camera.fit
+  Checks      ba lint | ba image stats | ba image diff
+  Assets      ba asset.import | ba asset.export | ba export.glb
+  Edit        ba edit (video and audio)
+  Physics     ba fluid | ba rigid | ba cloth | ba softbody
+"#,
         env!("BA_BUILD_VERSION")
-    ));
-    text.push_str(
-        r#"Capabilities & discovery
-  Find       ba commands | ba search <words> | ba describe <cmd> | ba guide
-  Schema     ba schema.search | ba schema.describe --id <type>
-  Scene      ba script | ba session.open | ba scene.inspect | ba camera.fit
-  Mesh       ba mesh.boolean | ba mesh.remesh | ba mesh.decimate
-  Sculpt     ba mesh.sculpt_strokes | ba snapshot.save | ba snapshot.restore
-  Textures   ba texture extract | ba texture delight | ba texture project
-  Baking     ba bake | ba bake.maps | ba bake.physics
-  Physics    ba cloth | ba softbody | ba fluid | ba rigid
-  Checks     ba spatial.clearance | ba spatial.section | ba lint | ba image
-  Render     ba render.frame | ba render.contact_sheet | ba render.sequence
-  Assets     ba asset.import | ba asset.export | ba export.glb
-  Runtime    ba status | ba config.get | ba daemon | ba gpu | ba mcp
-  Projects   ba edit | ba tasks | ba ext | ba job.wait"#,
     );
     #[cfg(feature = "farm")]
-    text.push_str(" | ba farm | ba worker");
-    text.push_str("\n\nUse --native-strict to prevent fallback to ba-daemon.\n\n");
-    text.push_str(STUDIO);
-    text.push_str(&ba_spec::guide::guide());
-    text.push_str("\nUsage:\n");
-    text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");
-    text.push_str("  ba update [--channel stable|dev] [--check | --force]   verify and update this installation\n");
-    text.push_str("  ba changelog [--since VER | --version VER | --check VER | --all | --list] [--json]   read release notes\n");
-    text.push_str("  ba [GLOBAL FLAGS] script <FILE | -> [--params OBJ] [--module_paths DIRS]\n");
-    text.push_str("  ba [GLOBAL FLAGS] bake --object NAME --path FILE.png|.exr [--type COMBINED|DIFFUSE|EMIT|AO|NORMAL]\n");
-    text.push_str("                     [--resolution 1024] [--samples 16] [--margin 0] [--device CPU|METAL|OPTIX] [--unwrap true | --uv JSON_PAIRS]\n");
-    text.push_str("      bake one material map to an image; --unwrap true only for a mesh with no UVs (separate from bake.maps)\n");
+    text.push_str("  Farm        ba farm | ba worker\n");
     text.push_str(
-        "  ba gpu status | gpu run -- PROGRAM [ARG...]   share GPU admission with external jobs\n",
+        r#"  Extensions  ba ext
+  Tasks       ba tasks | ba job.wait | ba status
+  Runtime     ba session.list | ba daemon list | ba gpu status | ba mcp
+  Updates     ba update | ba changelog
+
+Discovery
+  ba guide [TOPIC]             Full reference or one section
+  ba help [TOPIC|CMD]          Same as ba guide; both accept commands
+  ba describe <CMD> [--full]   Signature and example or full specification
+  ba search <WORDS>            Find matching commands
+  ba commands                  List commands by category
+  ba schema.describe <RNA>     Inspect live properties and sockets
+
+Usage
+  ba [GLOBAL FLAGS] <command> [--param value ...] [--json OBJ]
+  ba [GLOBAL FLAGS] script <FILE | -> [--root DIR] [--params OBJ]
+  Typed flags override JSON keys. Use --json - for stdin or --json @file.
+  Run ba <command> --help for command usage.
+
+Global flags (anywhere before --)
+  --session NAME           Select a session ($BAKU_SESSION or "default")
+  --runtime-dir PATH       Runtime directory ($BAKU_RUNTIME_DIR or ~/.baku)
+  --socket PATH            Connect directly without starting a daemon
+  --token TOKEN            Authenticate ($BAKU_TOKEN or session record)
+  --no-start               Never start a daemon
+  --request-key KEY        Retry the same session.open or session.reset
+  --native                 Use ba-core when supported
+  --native-strict          Require native execution
+  --legacy-blender         Use the daemon instead of native execution
+  --no-default-extensions  Skip default extensions
+  --disable-extension ID   Disable one extension (repeatable)
+  -p, --pretty             Pretty-print JSON
+  -h, --help               Show this summary
+  -V, --version            Print the version
+
+Environment
+  BAKU_GPU=auto|1|0        Select daemon GPU support
+  BAKU_DAEMON_BIN          Override the daemon executable
+  BAKU_CONFIG              Override the config file path
+  BA_NATIVE=1              Same as --native
+  BA_LEGACY_BLENDER=1      Same as --legacy-blender; conflicts with native flags
+"#,
     );
-    text.push_str("  ba guide | commands | search <words> | describe <cmd> [--full] [--json] | describe --errors\n");
-    text.push_str("  ba session.list [--pretty]  running, starting, pending and parked ids in this runtime root (starts none)\n");
-    #[cfg(feature = "farm")]
-    text.push_str(
-        "  ba worker <join|host|revoke> [ARG]   pair render-farm machines (ba worker --help)\n",
-    );
-    text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]   stop waits until the processes\n");
-    text.push_str(if cfg!(windows) {
-        "    exited (up to 15 s; --kill then force-ends the session's own processes)\n"
-    } else {
-        "    exited (up to 15 s; --kill then SIGTERMs/SIGKILLs the session's own processes)\n"
-    });
-    text.push_str("  ba edit help | conform | init | summary | get | apply | undo | redo | snapshot | build | export | verify | sheet | index | deltas\n");
-    text.push_str("  ba ext <install|list|describe|verify|remove|enable|disable> [--project DIR]\n  Global: --no-default-extensions, --disable-extension ID (repeatable)\n");
-    text.push_str("  ba mcp [--no-output-schema] [--edit DIR] [--extensions DIR]\n\n");
-    text.push_str("Parameters:\n");
-    text.push_str("  --NAME VALUE, --NAME=VALUE  one typed flag per parameter, read as its schema type: a bare\n");
-    text.push_str("                              boolean flag is true, --a.b nests, null where allowed, a union\n");
-    text.push_str("                              type tries its types in declared order\n");
-    text.push_str("  --json OBJ                  the whole params object; OBJ may be '-' (stdin) or '@file'\n");
-    text.push_str("  Typed flags override that object per key wherever they stand; its other keys are kept.\n");
-    text.push_str("  Several --json objects deep-merge in order, the later one winning per key.\n");
-    text.push_str(
-        "  Bad params fail locally (VALIDATION_ERROR, exit 2) naming the flag and how to fix it.\n\n",
-    );
-    text.push_str("Global flags:\n");
-    text.push_str("  (May appear anywhere on the command line before '--'.)\n");
-    text.push_str("  --session NAME      named session (default: $BAKU_SESSION or \"default\")\n");
-    text.push_str("  --socket PATH       connect to an explicit daemon socket (no auto-start)\n");
-    text.push_str(
-        "  --token TOKEN       auth token (default: $BAKU_TOKEN or the session record)\n",
-    );
-    text.push_str("  --runtime-dir PATH  runtime folder (default: $BAKU_RUNTIME_DIR or ~/.baku)\n");
-    text.push_str("  --pretty            pretty-print JSON output\n");
-    text.push_str(
-        "  --legacy-blender    use the legacy Blender daemon path (BA_LEGACY_BLENDER=1)\n",
-    );
-    text.push_str("  --native            explicitly use the local ba-core document when supported (BA_NATIVE=1); ba --native status\n");
-    text.push_str(
-        "  --native-strict     report FallbackRequired instead of sending a command to ba-daemon\n",
-    );
-    text.push_str(
-        "                      --legacy-blender conflicts with --native/--native-strict\n",
-    );
-    text.push_str("  --no-start          never auto-start a daemon\n");
-    text.push_str("  --request-key KEY   stable retry key for session.open/session.reset (one logical call, replayed)\n");
-    text.push_str("  -h, --help          show this help; --version prints the version\n\n");
-    text.push_str("Environment:\n");
-    text.push_str("  BAKU_GPU=auto|1|0       spawn the daemon with or without a GPU backend, also from ba mcp\n                                   (default: config gpu, auto = when a usable GPU device exists)\n");
-    text.push_str("  BAKU_DAEMON_BIN         daemon binary to spawn (default: sibling of ba)\n");
-    text.push_str("  BAKU_CONFIG             config file path override\n");
-    text.push_str("  BA_NATIVE=1             explicitly use the local native path (conflicts with BA_LEGACY_BLENDER=1)\n");
-    text.push_str("  BA_LEGACY_BLENDER=1     explicitly use the legacy Blender daemon path\n\n");
     output::print_text(&text);
-    let _ = globals;
     0
+}
+
+fn guide() -> i32 {
+    output::print_text(STUDIO);
+    output::print_text(&ba_spec::guide::guide());
+    0
+}
+
+// The core uses one blank-line-delimited block per topic. CLI extends to
+// the end of the expanded reference, including its code and registry tables.
+fn topics() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ba_spec::guide::core()
+        .trim()
+        .split("\n\n")
+        .filter_map(|block| {
+            let (heading, _) = block.split_once('\n')?;
+            Some((heading.split(" (").next()?, block))
+        })
+}
+
+fn topic(name: &str) -> Result<String, CliError> {
+    if name.eq_ignore_ascii_case("CLI") {
+        let guide = ba_spec::guide::guide();
+        return Ok(guide[ba_spec::guide::core().len()..]
+            .trim_start()
+            .to_owned());
+    }
+    // The loop covers stills, contact sheets and sequences.
+    let key = if name.eq_ignore_ascii_case("Renders") {
+        "The loop"
+    } else {
+        name
+    };
+    if let Some((_, block)) = topics().find(|(title, _)| title.eq_ignore_ascii_case(key)) {
+        return Ok(format!("{block}\n"));
+    }
+    let names = topics()
+        .map(|(title, _)| title)
+        .chain(["CLI", "Renders"])
+        .collect::<Vec<_>>();
+    Err(
+        CliError::unknown_command(format!("Unknown topic or command '{name}'")).with_hint(format!(
+            "Topics: {}. Try ba commands or ba search <words>.",
+            names.join("; ")
+        )),
+    )
 }
 
 /// `ba commands`: one line per category with its commands' names; --full adds each command's
@@ -259,7 +285,7 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
         return describe_errors(globals, as_json);
     }
     let Some(name) = name else {
-        return help(globals);
+        return if args.is_empty() { guide() } else { help() };
     };
     // The CLI's own subcommands are not in the registry; session.list, the README's way to
     // find ids, included. Describe answers them with their usage.
@@ -274,7 +300,17 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
 
     let registry = SpecRegistry::load_all();
     let Some(spec) = registry.describable(&name) else {
-        let error = unknown_command(&name);
+        let error = match topic(&name) {
+            Ok(text) => {
+                if as_json {
+                    output::print_json(&json!({"topic": name, "guide": text}), globals.pretty);
+                } else {
+                    output::print_text(&text);
+                }
+                return 0;
+            }
+            Err(error) => error,
+        };
         output::print_error(&error, globals.pretty);
         return error.exit;
     };
@@ -636,4 +672,39 @@ fn property_type(property: &Value) -> String {
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_topics_are_complete_sections() {
+        let guide = ba_spec::guide::guide();
+        for name in [
+            "Model",
+            "Sessions",
+            "The loop",
+            "Trusting edits",
+            "Actions, slots, keys",
+            "Append from a library .blend",
+            "Blender 5.3 itself",
+            "bpy to JS",
+            "Errors, jobs, config",
+            "extensions",
+            "edit",
+            "farm",
+            "physics",
+        ] {
+            let section = topic(&name.to_ascii_uppercase()).unwrap();
+            assert!(section.starts_with(name));
+            assert!(guide.contains(&format!("\n{section}\n")));
+            assert!(!section.contains("\n\n"));
+        }
+        assert_eq!(topic("Renders").unwrap(), topic("The loop").unwrap());
+        let cli = topic("cli").unwrap();
+        assert!(cli.starts_with("CLI\n") && guide.ends_with(&cli));
+        assert!(cli.contains("Config keys:") && !cli.contains("{config_keys}"));
+        assert!(topic("MCP primer").is_err());
+    }
 }
