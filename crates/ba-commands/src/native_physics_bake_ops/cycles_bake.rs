@@ -229,6 +229,40 @@ fn unit_scale(m: &Affine) -> f32 {
 /// and the lights, all placed in world space. UV maps no shader reads are dropped, except on
 /// the bake target `target`, whose UV map is the atlas.
 fn project(scene: &mut Scene, target: Id) {
+    // UV rays do not use a camera, but the worker populates its camera before it selects
+    // the bake pass. Give camera-less assets one in the exported scene only.
+    if scene.cameras.is_empty() {
+        let mut candidate = 1u128;
+        while scene.entities.contains_key(&candidate.to_le_bytes()) {
+            candidate += 1;
+        }
+        let id = candidate.to_le_bytes();
+        let mut entity = ba_scene_graph::Entity::new(id);
+        entity.transform[11] = 10.;
+        scene.entities.insert(id, entity);
+        scene.cameras.insert(
+            id,
+            ba_scene_graph::Camera {
+                entity: id,
+                projection: 1,
+                fit: 0,
+                lens_mm: 50.,
+                sensor_x_mm: 36.,
+                sensor_y_mm: 24.,
+                shift_x: 0.,
+                shift_y: 0.,
+                ortho_scale: 1.,
+                near: 0.1,
+                far: 1000.,
+                focus_m: 10.,
+                fstop: 0.,
+                aperture_ratio: 1.,
+                blade_rotation: 0.,
+                blades: 0,
+                options: NULL,
+            },
+        );
+    }
     let active = scene
         .cameras
         .contains_key(&scene.render.camera)
@@ -2130,6 +2164,23 @@ mod tests {
     }
 
     #[test]
+    fn a_camera_less_asset_gets_one_export_only_camera() {
+        let root = tempfile::tempdir().unwrap();
+        let mut engine = NativeEngine::new().unwrap();
+        bare_quad(&mut engine, "Bare");
+        let before = engine.exact_save().to_vec();
+        let params = json!({"object":"Bare","path":"bare.png","type":"AO","unwrap":true});
+        let exported = export(&engine, &request(root.path(), params)).unwrap();
+        let scene = ba_core::scene::rebuild(&exported.snapshot).unwrap();
+        assert_eq!(scene.cameras.len(), 1);
+        let camera = &scene.cameras[&scene.render.camera];
+        assert_ne!(camera.entity, exported.entity);
+        assert!(scene.entities.contains_key(&camera.entity));
+        assert!(engine.items(Kind::Camera).is_empty());
+        assert_eq!(engine.exact_save(), before);
+    }
+
+    #[test]
     fn a_named_worker_bakes_the_factory_cube() {
         // Only a worker the environment names: one found on PATH or in a build folder may
         // be older than this scene format.
@@ -2165,7 +2216,8 @@ mod tests {
                 .any(|pixel| pixel.0[..3] != [0.; 3]);
             assert!(lit, "{pass} bake is black");
         }
-        // A mesh without a UV map bakes into a generated atlas.
+        // A camera-less mesh without a UV map bakes into a generated atlas.
+        let mut engine = NativeEngine::new().unwrap();
         bare_quad(&mut engine, "Bare");
         let params = json!({
             "object": "Bare", "path": "bare.png", "type": "AO", "resolution": 32, "samples": 1,
