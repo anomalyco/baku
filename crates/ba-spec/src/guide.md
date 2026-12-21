@@ -571,6 +571,36 @@ return out;
 {commands}
   Config keys: {config_keys}
 
+shape
+  Native JS. Z up, metres, degrees. Shapes are centered; chains return new shapes. Only .commit(name) adds to the scene.
+  ba --native-strict --session demo script - <<'JS'
+ba.session.reset({width:960,height:960}); const s=ba.shape;
+const base=s.box(1.6,1,.08,{z0:0}).fillet("all",.025).mat("walnut").commit("Base");
+s.cyl(.32,.45).fillet("top_rim",.02).on(base).mat(ba.mat("brass",{roughness:.24})).commit("Drum");
+ba.studio("product"); ba.camera.frame("all",{azimuth:32,elevation:22,fill:.86}); return base.stats();
+JS
+  ba --session demo render.frame --width 960 --height 960 --samples 32 --path still.png   # optional: --device GPU
+  ba --session demo export.glb --path model.glb   # or: ba --session demo session.save --path scene.blend
+  const s=ba.shape; s.box(sx,sy=sx,sz=sy), cyl(r,h,{axis:"z"}), cone(r0,r1,h), sphere(r), icosphere(r,subdiv),
+  torus(R,r), pipe(ro,ri,h), polygon(n,r,h), plane(sx,sy). Final options object on any builder:
+  {rot:[rx,ry,rz],z0:bottom,at:[x,y,z] or [[x,y,z],...],segs,rings,mat} — rotate, ground, then offset/copy.
+  revolve([[radius,z],...]) around Z; repeat first to close a ring. extrude2d(pointsXY,z0,z1,{holes:[ringXY,...]}).
+  tube(pathXYZ,r or radii,{closed,caps}), arcTube(center,rx,rz,startDeg,endDeg,r) in XZ. spline(pointsXYorXYZ,samples=8) per span.
+  sweep(profileXY,pathXYZ,{closed,scale,twistDeg}), loft(ringsXYZ,{closed,capStart,capEnd}). Match ring counts and winding.
+  Caps default on. For watertight parts keep caps, or .solidify(t) open surfaces. Use .stats() before committing.
+  sdf([{type:"sphere",at:[0,0,0],r:1},{type:"box",size:[1,2,1],op:"subtract",k:.1}],{res:40,bounds:[minXYZ,maxXYZ]})
+  Types also capsule(a,b,r), ellipsoid(r:xyz), torus(R,r). op: union|subtract|intersect. k blends seams. Bounds optional.
+  .add(b) .cut(b) .intersect(b) also take {at,rot,z0}. Overlap solids; extend cutters through. .join([b,c]) just groups.
+  .bevel(mask,w,segs=1) .fillet(mask,w,segs=4) masks: vertical horizontal top_rim bottom_rim outer_rim rim convex all
+  .shell(t,{openTop:true}) .solidify(t) .subsurf(levels) .smooth(angleDeg=35) .flat() .move(x,y,z) .rot(rx,ry,rz,origin?)
+  .scale(sx,sy?,sz?) .mirror(axis) .array(n,stepXYZ) .radial(n,r=0,axis="z") .z0(z) .on(base,{gap:0})
+  .align(axis,"min"|"center"|"max",shapeOrNumber) axis "x"|"y"|"z". .stats(): verts tris watertight volume bbox.min/max boundary_edges non_manifold
+  .mat(preset or spec) or ba.mat(preset,{color:[r,g,b],metallic,roughness,clearcoat,transmission,emission,bump}) linear RGB
+  steel brushed_steel chrome aluminum gold brass copper glass tinted_glass water plastic rubber leather crimson_clearcoat
+  ceramic wood walnut oak marble concrete terracotta fabric carbon neon
+  ba.studio("product"|"daylight"|"dramatic") adds ground + lights. ba.camera.frame(shape|array|"all",{azimuth,elevation,fov,fill})
+  Front is −Y, azimuth 0 faces front; fill 0..1. Use ba.session.reset({width,height}) to match the output aspect.
+
 MCP primer
   Baku: one live scene/session. Run independent shots concurrently in separate pooled sessions. Open once; never reset or reopen to inspect.
   Start: scene_inspect {} (type_filter, name_prefix, limit); scene_object_inspect for one.

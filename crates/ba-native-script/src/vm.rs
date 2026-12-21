@@ -24,10 +24,20 @@ static PRELUDE: LazyLock<String> = LazyLock::new(|| {
         "Matrix.prototype.mul = Matrix.prototype.matmul;",
         // A homogeneous 4x4 scale must not scale the implicit w coordinate.
         "const __scale = Matrix.Scale; Matrix.Scale = (...args) => { const m=__scale(...args); if(m.n===4)m.m[15]=1; return m; };",
+        // The CLI wraps session and export to intercept file effects. Retain
+        // the pure modeling facets when it re-groups the native mesh API.
+        "const __facets = new Map();",
+        "function __items(fields,...hooks){",
+        "  const extra=Object.hasOwn(fields,'mesh') && __facets.get(fields.mesh);",
+        "  return __hostItems(extra?Object.freeze({...extra,...fields}):fields,...hooks);",
+        "}",
         "const {ba,bpy,D,C,__flush} = (() => {",
         include_str!("node_api.js"),
         include_str!("timeline.js"),
         include_str!("modifier_api.js"),
+        include_str!("shape/material.js"),
+        include_str!("shape/rig.js"),
+        include_str!("shape/api.js"),
         include_str!("api.js"),
         "})(); const __builtin = {bpy,mathutils};",
     ].join("\n")
@@ -132,7 +142,11 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
         max_value_depth: Some(64),
         ..Default::default()
     };
-    let state = Arc::new(Mutex::new((std::mem::take(draft), None::<String>)));
+    let state = Arc::new(Mutex::new((
+        std::mem::take(draft),
+        None::<String>,
+        crate::shape::Arena::default(),
+    )));
     let host = state.clone();
     let call = HostFunction::new(move |args, _| {
         let mut state = host.lock().unwrap();
@@ -148,6 +162,9 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
             Err(fallback(
                 options["path"].as_str().unwrap_or("unsupported API"),
             ))
+        } else if cmd == "shape" {
+            let (draft, _, shapes) = &mut *state;
+            shapes.call(draft, &options)
         } else {
             state.0.call(cmd, &options)
         };
@@ -168,7 +185,7 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
         .globals(move |_| {
             [
                 ("__call", HostValue::from(call.clone())),
-                ("__items", items.clone().into()),
+                ("__hostItems", items.clone().into()),
                 ("params", params.clone()),
             ]
         });

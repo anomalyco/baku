@@ -24,6 +24,7 @@ ba --session NAME schema.describe <RNA>  # Live properties and sockets
 
 Topics include `Model`, `"The loop"`, `"bpy to JS"`, `edit`, `physics`,
 `farm`, `extensions` and `CLI`. Use `ba <command> --help` for CLI flags.
+Model solids with `ba.shape`: `ba guide shape`.
 
 ## Capabilities
 

@@ -895,6 +895,19 @@ normal fan, color-ramp, world-limit, generated-coordinate and tiny-instance
 projection checks. The corpus render gate compares each image against
 stock independently; successful import alone is not a render pass.
 
+### Native modeling — `pbt_shape_dsl`
+
+Run `cargo test --locked -p ba-native-script --test pbt_shape_dsl` (1,024 seeded trials per property).
+Set `BA_CYCLES_WORKER` to the worker executable to require pixel checks in P-SH-4.
+
+| ID | Property |
+|---|---|
+| P-SH-1 | Closed primitives, lathe, holed extrusion, variable-radius spline tube, arc, sweep, loft and smooth SDF have finite bounds, oriented closed topology and positive volume. |
+| P-SH-2 | Chain union, subtraction, intersection, rim fillet, chamfer, shell and subdivision. Check closed, nondegenerate results, including open-top shells and thickened sheets. |
+| P-SH-3 | Ground, stack and align reflected, rotated parts against scalar and shape anchors within 1e-5 on each axis. |
+| P-SH-4 | Commit all 24 presets with randomized overrides, project to BSG1, reload saved swatches into a SceneStore and check each rendered tile for finite, nonblank output with the worker. |
+| P-SH-5 | Bad radii, masks, profiles, axes and presets throw single-line diagnostics naming a correction. |
+
 ### Native session broker (`mbt_core_mvcc_live`)
 
 Run `cargo test --locked --release -p ba-core -- --nocapture` at the workspace

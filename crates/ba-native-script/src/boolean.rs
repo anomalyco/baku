@@ -610,6 +610,23 @@ pub(crate) fn boolean(doc: &Document, p: &Value) -> Result<Option<Geometry>> {
     Ok(Some(geometry_from_mesh(result.get_mesh_gl(-1))?))
 }
 
+/// Shape handles are already in world space, with outward winding.
+pub(crate) fn combine(a: &Geometry, b: &Geometry, kind: &str) -> Result<Geometry> {
+    let op = match kind {
+        "add" => OpType::Add,
+        "cut" => OpType::Subtract,
+        "intersect" => OpType::Intersect,
+        _ => bail!("use add, cut or intersect"),
+    };
+    let left = mesh_solid(a, Mat4::IDENTITY, false)?;
+    let right = mesh_solid(b, Mat4::IDENTITY, false)?;
+    let result = checked(left.boolean(&right, op))?;
+    if result.is_empty() {
+        bail!("empty result; check overlap or cutter size");
+    }
+    geometry_from_mesh(result.get_mesh_gl(-1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

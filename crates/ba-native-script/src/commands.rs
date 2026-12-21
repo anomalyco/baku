@@ -55,7 +55,7 @@ fn torus(p: &Value) -> Result<Geometry> {
     Ok(g)
 }
 
-fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)> {
+pub(crate) fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)> {
     let mut keys = vec![
         "name",
         "location",
@@ -212,7 +212,7 @@ impl Document {
 }
 
 impl Draft {
-    fn add(&mut self, name: &str, p: &Value, geometry: Geometry) -> Result<Value> {
+    pub(crate) fn add(&mut self, name: &str, p: &Value, geometry: Geometry) -> Result<Value> {
         let name = self.doc.unique(p["name"].as_str().unwrap_or(name))?;
         let object = Object {
             name: name.clone(),

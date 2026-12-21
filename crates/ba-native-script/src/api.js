@@ -598,7 +598,7 @@ const objectOps={
     shade_smooth:(opts,ctx)=>shade(true,opts,ctx),shade_flat:(opts,ctx)=>shade(false,opts,ctx),
     shade_smooth_by_angle:(opts={},ctx)=>shade(true,{angle:Math.PI/6,...opts},ctx)
 };
-const save=p=>call("session.save",p);
+const save=p=>{shapeFinish();return call("session.save",p);};
 const bpy=group("bpy",{context:C,data:D,ops:group("bpy.ops",{
     mesh:group("bpy.ops.mesh",meshOps),object:group("bpy.ops.object",objectOps),
     wm:group("bpy.ops.wm",{save_as_mainfile:opts=>{
@@ -609,6 +609,7 @@ const bpy=group("bpy",{context:C,data:D,ops:group("bpy.ops",{
 const rawMaterial=m=>({...materialDefaults(),name:m.name,diffuse_color:m.base_color,
     metallic:m.metallic,roughness:m.roughness,noise_scale:m.noise_scale,bump_strength:m.bump_strength});
 const ba=group("ba",{
+    shape:group("ba.shape",shapeBuilders),mat:shapeMat,studio:shapeStudio,
     mesh:group("ba.mesh",mesh),
     object:group("ba.object",{transform,remove:p=>{check("object.remove",p,["object"]);remove(byName(p.object));return {};}}),
     material:group("ba.material",{create:p=>{
@@ -619,19 +620,20 @@ const ba=group("ba",{
         state.materials.push({...materialDefaults(),...p,name:result.name,diffuse_color:p.base_color??[0.8,0.8,0.8,1]});
         changed();return result;
     }}),
-    camera:group("ba.camera",{add:objectOps.camera_add}),
+    camera:group("ba.camera",{add:objectOps.camera_add,frame:shapeFrame}),
     light:group("ba.light",{add:(opts={})=>objectOps.light_add({energy:1000,...opts})}),
     session:group("ba.session",{save,reset:(opts={})=>{
         check("session.reset",opts,["width","height","fps"]);
         const result=call("session.reset",{});
-        state=initial();wrappers.clear();dirty=false;
+        state=initial();wrappers.clear();dirty=false;shapeReset();
         for(const cache of [__timeline_pose_cache,__timeline_bone_cache])for(const k of Object.keys(cache))delete cache[k];
         for(const [k,key] of [["width","resolution_x"],["height","resolution_y"],["fps","fps"]])
             if(opts[k]!=null){state.scene.render[key]=opts[k];changed();}
         return result;
     }}),
-    export:group("ba.export",{glb:p=>call("export.glb",p)})
+    export:group("ba.export",{glb:p=>{shapeFinish();return call("export.glb",p);}})
 });
+__facets.set(ba.mesh,{shape:ba.shape,mat:ba.mat,studio:ba.studio});
 // Include objects created through the direct command API, and migrate BANS2
 // documents lazily on their first edit. A read alone never bumps revision.
 for(const item of snapshot.meshes) {
@@ -655,4 +657,4 @@ if(!snapshot.state) {
     for(const r of state.objects)r.selected=r.name===snapshot.active;
 }
 state.active=snapshot.active;
-return {ba,bpy,D,C,__flush};
+return {ba,bpy,D,C,__flush:()=>{shapeFinish();__flush();}};

@@ -544,6 +544,20 @@ fn parse_subsurf(m: &Value, geometry: &Geometry, bounds: Bounds) -> Result<Plan>
     })))
 }
 
+pub(crate) fn subdivide(geometry: &Geometry, levels: u32) -> Result<Geometry> {
+    preflight_subsurf(geometry, validate_input(geometry)?, levels)?;
+    let op = Modifier::Subsurf(Subsurf {
+        levels,
+        simple: false,
+    });
+    // Avoid graphics context setup for the small meshes used in design loops.
+    if geometry.indices.len() <= 4096 && levels <= 2 {
+        run_modifier(&Engine::cpu(), geometry, &op)
+    } else {
+        execute_modifier(geometry, &op)
+    }
+}
+
 fn preflight_subsurf(geometry: &Geometry, bounds: Bounds, levels: u32) -> Result<()> {
     bounds.validate()?;
     if geometry.positions.is_empty() || geometry.indices.is_empty() || levels == 0 {
