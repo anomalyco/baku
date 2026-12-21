@@ -1,16 +1,16 @@
 //! An install is relocatable: a prefix laid out as
 //!
-//! - Unix: <prefix>/bin/ba-daemon and <prefix>/lib (libbaku with Blender's lib/ and its data dir);
-//!   the daemon finds libbaku through its RUNPATH $ORIGIN/../lib.
-//! - Windows: <prefix>/bin/ba-daemon.exe with baku.dll and every runtime DLL beside it (the
-//!   loader searches the executable's own folder), and <prefix>/lib/5.3 (Blender's data dir).
+//! - Unix: <prefix>/bin/ba-daemon and <prefix>/lib/cycles (ba-cycles-worker, its lib/ dylibs/so,
+//!   and colormanagement/config.ocio).
+//! - Windows: <prefix>/bin/ba-daemon.exe and <prefix>/lib/cycles (ba-cycles-worker.exe, sibling
+//!   DLLs, and colormanagement/config.ocio).
 //!
-//! Copied anywhere, it runs with no environment pointing at it: the daemon loads the prefix's
-//! library, takes Blender's data from beside it (AgX needs the data dir's colour management
-//! config) and renders a frame. GPU-free.
+//! Copied anywhere, it runs with no environment pointing at it: the daemon locates the prefix's
+//! Cycles runtime and OCIO config beside it (AgX needs colormanagement/config.ocio) and renders a
+//! frame. GPU-free.
 //!
-//! The tree is built from the library this test loaded, with symlinks dereferenced (a lane's lib
-//! dir links into the installed one) and files hard-linked, in the target dir's temp folder.
+//! The tree is built from the discovered Cycles runtime, with symlinks dereferenced and files
+//! hard-linked, in the target dir's temp folder.
 
 use ba_supervisor::SessionClient;
 use serde_json::json;
@@ -64,35 +64,8 @@ fn a_prefix_copied_anywhere_runs_without_environment() {
         prefix.join("bin").join(daemon_exe_name()),
     )
     .unwrap();
-    // This test launches a separate executable. MSVC can discard all unused imports
-    // of baku.dll from the test itself, so take the development tree used by Cargo.
-    #[cfg(windows)]
-    let lib = std::env::var_os("BAKU_LIB_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::home_dir().unwrap().join("opt/baku/lib"));
-    #[cfg(unix)]
-    let lib = blender_sys::loaded_lib_path().parent().unwrap().to_owned();
-    #[cfg(unix)]
-    link_tree(&lib, &prefix.join("lib"));
-    #[cfg(windows)]
-    {
-        // bin/: baku.dll and every runtime DLL from the lib's root, as the release package lays
-        // it out; lib/: Blender's data dir (5.3) only, where the shim looks beside bin.
-        for entry in std::fs::read_dir(&lib).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
-            {
-                std::fs::copy(&path, prefix.join("bin").join(entry.file_name())).unwrap();
-            }
-        }
-        for folder in ["usd", "materialx"] {
-            link_tree(&lib.join(folder), &prefix.join("bin").join(folder));
-        }
-        link_tree(&lib.join("5.3"), &prefix.join("lib").join("5.3"));
-    }
+    let cycles = ba_daemon::cycles_runtime_dir().expect("Cycles runtime for relocation test");
+    link_tree(&cycles, &prefix.join("lib").join("cycles"));
     let prefix = std::fs::canonicalize(&prefix).unwrap();
 
     let home = root.join("home");
@@ -117,6 +90,10 @@ fn a_prefix_copied_anywhere_runs_without_environment() {
         )
         .env_remove("BAKU_LIB_DIR")
         .env_remove("BAKU_GPU")
+        .env_remove("BA_CYCLES_WORKER")
+        .env_remove("BA_CORE_CYCLES_WORKER")
+        .env_remove("BA_CCL_WORKER")
+        .env_remove("OCIO")
         .env("HOME", &home)
         .env("USERPROFILE", &home);
     let mut daemon = command
@@ -153,14 +130,9 @@ fn a_prefix_copied_anywhere_runs_without_environment() {
     }
 
     let info = client.call("session.info", json!({})).unwrap();
-    let loaded = Path::new(info["build"]["lib"].as_str().unwrap_or_default()).to_path_buf();
-    let loaded = std::fs::canonicalize(&loaded).unwrap_or(loaded);
-    #[cfg(unix)]
-    let expected = prefix.join("lib").join(blender_sys::lib_file_name());
-    #[cfg(windows)]
-    let expected = prefix.join("bin").join(blender_sys::lib_file_name());
-    let expected = std::fs::canonicalize(&expected).unwrap_or(expected);
-    assert_eq!(loaded, expected, "{info}");
+    assert_eq!(info["build"]["lib"], "", "{info}");
+    assert!(info["build"]["lib_patch"].is_null(), "{info}");
+    assert_eq!(info["blender_version"], "5.3.0", "{info}");
     client
         .call(
             "script.run",
@@ -171,6 +143,9 @@ sc.cycles.samples = 1;
 sc.render.resolution_x = 32;
 sc.render.resolution_y = 18;
 sc.view_settings.view_transform = 'AgX';
+const cam = D.objects.new('Cam', D.cameras.new('Cam'));
+sc.collection.objects.link(cam);
+sc.camera = cam;
 return sc.view_settings.view_transform;"}),
         )
         .unwrap();

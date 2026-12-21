@@ -64,6 +64,7 @@ fn main() {
         }
         return;
     }
+    seed_cycles_env();
     if first.as_deref() == Some(std::ffi::OsStr::new("--render-worker")) {
         if let Err(e) = ba_daemon::renderer::serve() {
             eprintln!("render worker: {e}");
@@ -313,6 +314,27 @@ fn configure_cache(
     ) {
         // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
         unsafe { std::env::set_var(name, value) };
+    }
+}
+
+/// Populate `BA_CYCLES_WORKER` and `OCIO` from the discovered `lib/cycles` runtime
+/// when the caller did not set them (e.g. a relocated install started with a clean env).
+fn seed_cycles_env() {
+    let Ok(dir) = ba_daemon::cycles_runtime_dir() else {
+        return;
+    };
+    let need_worker = ["BA_CYCLES_WORKER", "BA_CORE_CYCLES_WORKER", "BA_CCL_WORKER"]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none_or(|v| v.is_empty()));
+    let need_ocio = std::env::var_os("OCIO").is_none_or(|v| v.is_empty());
+    // SAFETY: called once at single-threaded process startup before any worker thread exists.
+    unsafe {
+        if need_worker {
+            std::env::set_var("BA_CYCLES_WORKER", dir.join(ba_daemon::CYCLES_WORKER_EXE));
+        }
+        if need_ocio {
+            std::env::set_var("OCIO", dir.join("colormanagement").join("config.ocio"));
+        }
     }
 }
 

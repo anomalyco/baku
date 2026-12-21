@@ -38,12 +38,7 @@ fn peer() {
     assert!(matches!(next(&mut s), Request::Reserve));
     ready(&mut s);
     let Request::Execute(task, _) = next(&mut s) else {
-        panic!("expected patch")
-    };
-    assert!(matches!(task.scene, Scene::Patch(_)));
-    write_frame(&mut s, &Message::NeedBase).unwrap();
-    let Request::Execute(task, _) = next(&mut s) else {
-        panic!("expected resync")
+        panic!("expected exact scene")
     };
     let Scene::Exact { digest, .. } = task.scene else {
         panic!("expected exact copy")
@@ -98,7 +93,7 @@ fn peer() {
     let Request::Execute(task, _) = next(&mut s) else {
         panic!("expected reusable lane")
     };
-    assert!(matches!(task.scene, Scene::Patch(_)));
+    assert!(matches!(task.scene, Scene::Exact { .. }));
     std::thread::sleep(Duration::from_millis(5));
     write_frame(
         &mut s,
@@ -143,70 +138,66 @@ fn resync_progress_rejection_and_capacity_cross_the_private_protocol() {
         assert!(status.success(), "renderer protocol author: {status}");
         return;
     }
-    blender_sys::shared_engine(|eng| {
-        eng.file_reset(32, 32, 1, 24).unwrap();
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.env("RENDER_PROTOCOL_PEER", "1")
-            .arg(NAME)
-            .arg("--nocapture")
-            .stdout(Stdio::null());
-        let lane = Lane::spawn(cmd, None).unwrap();
-        let mut local = Local::new(&Default::default());
-        local.lane = Some(lane);
-        render_executor::install(Some(Box::new(local)));
-        let mut state = SessionState::new("protocol");
-        state.mirror.acknowledge();
-        let cfg = &mut BaConfig::default();
-        let specs = SpecRegistry::load_all();
-        let handlers = HandlerRegistry::new();
-        let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = progress.clone();
-        let job = Arc::new(jobs::JobScope::new(
-            "author",
-            Arc::new(AtomicBool::new(false)),
-            move |e| {
-                seen.lock()
-                    .unwrap()
-                    .push((e.stage, e.frame, e.frames_done, e.total_frames));
-            },
-        ));
-        let run = |state: &mut SessionState, cfg: &mut BaConfig| {
-            handlers.dispatch(
-                "render.frame",
-                &json!({"engine":"BLENDER_EEVEE"}),
-                eng,
-                state,
-                cfg,
-                &specs,
-            )
-        };
-        let err = jobs::with_job_scope(job, || run(&mut state, cfg)).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
-        assert!(state.mirror.active());
-        assert_eq!(
-            *progress.lock().unwrap(),
-            [("cache_hit".into(), 5, 1, 2), ("render".into(), 2, 2, 2)]
-        );
-        assert!(!state.scratch_dir.join(".render.blend").exists());
-        let receipt = run(&mut state, cfg).unwrap();
-        assert_eq!(receipt["device"], "fake");
-        assert_eq!(receipt["queue_wait_ms"], 1.0);
-        assert_eq!(receipt["exec_ms"], 2.0);
-        let elapsed = receipt["elapsed_ms"].as_f64().unwrap();
-        assert!((elapsed - receipt["eval_ms"].as_f64().unwrap() - 3.0).abs() < 0.01);
-        let err = run(&mut state, cfg).unwrap_err();
-        assert_eq!(err.code, ErrorCode::SessionCapacity, "{err:?}");
-        assert!(err.code.is_retryable());
-        assert!(!state.mirror.active());
-        assert!(
-            render_executor::probe(cfg)
-                .unwrap_err()
-                .message
-                .contains("unexpected reservation")
-        );
-        assert!(gpu::state(true, false)["worker_pid"].is_null());
-        render_executor::install(None);
-    });
+    let mut eng = NativeEngine::new().unwrap();
+    eng.file_reset(32, 32, 1, 24).unwrap();
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.env("RENDER_PROTOCOL_PEER", "1")
+        .arg(NAME)
+        .arg("--nocapture")
+        .stdout(Stdio::null());
+    let lane = Lane::spawn(cmd, None).unwrap();
+    let mut local = Local::new(&Default::default());
+    local.lane = Some(lane);
+    render_executor::install(Some(Box::new(local)));
+    let mut state = SessionState::new("protocol");
+    let cfg = &mut BaConfig::default();
+    let specs = SpecRegistry::load_all();
+    let handlers = HandlerRegistry::new();
+    let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = progress.clone();
+    let job = Arc::new(jobs::JobScope::new(
+        "author",
+        Arc::new(AtomicBool::new(false)),
+        move |e| {
+            seen.lock()
+                .unwrap()
+                .push((e.stage, e.frame, e.frames_done, e.total_frames));
+        },
+    ));
+    let mut run = |state: &mut SessionState, cfg: &mut BaConfig| {
+        handlers.dispatch(
+            "render.frame",
+            &json!({"engine":"BLENDER_EEVEE"}),
+            &mut eng,
+            state,
+            cfg,
+            &specs,
+        )
+    };
+    let err = jobs::with_job_scope(job, || run(&mut state, cfg)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
+    assert_eq!(
+        *progress.lock().unwrap(),
+        [("cache_hit".into(), 5, 1, 2), ("render".into(), 2, 2, 2)]
+    );
+    assert!(!state.scratch_dir.join(".render.blend").exists());
+    let receipt = run(&mut state, cfg).unwrap();
+    assert_eq!(receipt["device"], "fake");
+    assert_eq!(receipt["queue_wait_ms"], 1.0);
+    assert_eq!(receipt["exec_ms"], 2.0);
+    let elapsed = receipt["elapsed_ms"].as_f64().unwrap();
+    assert!((elapsed - receipt["eval_ms"].as_f64().unwrap() - 3.0).abs() < 0.01);
+    let err = run(&mut state, cfg).unwrap_err();
+    assert_eq!(err.code, ErrorCode::SessionCapacity, "{err:?}");
+    assert!(err.code.is_retryable());
+    assert!(
+        render_executor::probe(cfg)
+            .unwrap_err()
+            .message
+            .contains("unexpected reservation")
+    );
+    assert!(gpu::state(true, false)["worker_pid"].is_null());
+    render_executor::install(None);
 }
 
 /// A live lane is silent from Blender's side while it reserves, waits behind
@@ -810,7 +801,8 @@ fn cancelled_publisher_rolls_back_before_returning_to_author() {
 #[test]
 fn metal_watchdog_failure_retires_wedged_renderer_immediately() {
     const ROLE: &str = "RENDER_WATCHDOG_RETIRE_ROLE";
-    const NAME: &str = "renderer::tests::metal_watchdog_failure_retires_wedged_renderer_immediately";
+    const NAME: &str =
+        "renderer::tests::metal_watchdog_failure_retires_wedged_renderer_immediately";
     match std::env::var(ROLE).as_deref() {
         Ok("peer") => {
             let mut s = inherited().unwrap();
@@ -872,7 +864,10 @@ fn metal_watchdog_failure_retires_wedged_renderer_immediately() {
                 .env(ROLE, "author")
                 .status()
                 .unwrap();
-            assert!(status.success(), "metal watchdog retire test failed: {status}");
+            assert!(
+                status.success(),
+                "metal watchdog retire test failed: {status}"
+            );
         }
     }
 }

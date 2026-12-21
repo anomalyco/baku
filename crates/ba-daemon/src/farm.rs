@@ -541,9 +541,7 @@ async fn bind_worker(
     launcher: launcher::Launcher,
 ) -> Result<Worker<launcher::Launcher>> {
     #[cfg(windows)]
-    let runtime_bytes = ba_farm::sandbox::windows::runtime_bytes(
-        blender_sys::loaded_lib_path().parent().context("runtime")?,
-    )?;
+    let runtime_bytes = ba_farm::sandbox::windows::runtime_bytes(&launcher::cycles_runtime_dir()?)?;
     #[cfg(not(windows))]
     let runtime_bytes = 0;
     let device = launcher.device;

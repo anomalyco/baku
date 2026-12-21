@@ -42,6 +42,10 @@ fn fingerprint(h: &mut Sha256, path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn cycles_runtime_dir() -> Result<PathBuf> {
+    crate::cycles_runtime_dir().map_err(anyhow::Error::msg)
+}
+
 pub(super) fn known_release() -> bool {
     let commit = env!("BA_FARM_COMMIT");
     commit.len() == 40
@@ -55,29 +59,15 @@ pub(super) fn known_release() -> bool {
 /// comparison on this scene before a worker can receive a production lease.
 pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
     let mut h = Sha256::new();
-    h.update(b"baku/render/1:bundle/2:");
+    h.update(b"baku/render/2:bundle/2:");
     let commit = env!("BA_FARM_COMMIT");
     h.update(commit);
     h.update(env!("BA_BUILD_VERSION"));
     h.update([u8::from(cfg!(feature = "script"))]);
-    let patch = blender_sys::lib_patch().context("unknown Blender shim")?;
-    ensure!(
-        patch.len() == 64 && patch.bytes().all(|b| b.is_ascii_hexdigit()),
-        "unknown shim ABI"
-    );
-    h.update(patch);
-    let lib = blender_sys::loaded_lib_path();
-    let base = lib.parent().context("library directory")?;
-    #[cfg(windows)]
-    let base = if base.join("5.3").is_dir() {
-        base.to_path_buf()
-    } else {
-        base.parent().context("install root")?.join("lib")
-    };
-    fingerprint(
-        &mut h,
-        &base.join("5.3/datafiles/colormanagement/config.ocio"),
-    )?;
+    let runtime = cycles_runtime_dir()?;
+    let worker = runtime.join(crate::CYCLES_WORKER_EXE);
+    let ocio = runtime.join("colormanagement").join("config.ocio");
+    fingerprint(&mut h, &ocio)?;
     if mixed {
         ensure!(known_release(), "unknown release identity");
         h.update(if device == Device::Cpu {
@@ -90,7 +80,7 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
     h.update(std::env::consts::OS);
     h.update(std::env::consts::ARCH);
     fingerprint(&mut h, &std::env::current_exe()?)?;
-    fingerprint(&mut h, &lib)?;
+    fingerprint(&mut h, &worker)?;
     let native: Hash = h.finalize().into();
     let abi = if mixed { common } else { native };
     let mut profile = Sha256::new();
@@ -175,16 +165,21 @@ fn apple_profile(profile: &mut Sha256) -> Result<()> {
 pub(super) fn metal_cache_key() -> Result<Hash> {
     let mut hash = Sha256::new();
     apple_profile(&mut hash)?;
-    hash.update(blender_sys::lib_patch().context("unknown Blender shim")?);
-    let library = fs::metadata(blender_sys::loaded_lib_path())?;
-    hash.update(library.len().to_le_bytes());
-    hash.update(
-        library
-            .modified()?
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-            .to_le_bytes(),
-    );
+    hash.update(env!("BA_FARM_COMMIT"));
+    let runtime = cycles_runtime_dir()?;
+    for path in [
+        runtime.join(crate::CYCLES_WORKER_EXE),
+        runtime.join("colormanagement").join("config.ocio"),
+    ] {
+        let meta = fs::metadata(path)?;
+        hash.update(meta.len().to_le_bytes());
+        hash.update(
+            meta.modified()?
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+                .to_le_bytes(),
+        );
+    }
     Ok(hash.finalize().into())
 }
 
@@ -444,18 +439,11 @@ async fn render(
             input
         }
     };
-    let lib = blender_sys::loaded_lib_path();
+    let lib = cycles_runtime_dir()?;
     #[cfg(unix)]
     let linked = scene.is_some() && super::linked::stage(&input, scratch.path()).await?;
     #[cfg(target_os = "linux")]
-    let command = isolation.command(
-        exe,
-        lib.parent().context("runtime")?,
-        &input,
-        &output,
-        task.recipe.device,
-        linked,
-    )?;
+    let command = isolation.command(exe, &lib, &input, &output, task.recipe.device, linked)?;
     // direct_command has just created jobs/cache. Only the direct cloud
     // container exposes this tree, never the namespace launcher's tmpfs.
     #[cfg(target_os = "linux")]
@@ -471,14 +459,8 @@ async fn render(
             )
         });
     #[cfg(target_os = "macos")]
-    let command = sandbox::command_with_tree(
-        exe,
-        lib.parent().context("runtime")?,
-        &input,
-        &output,
-        task.recipe.device,
-        linked,
-    )?;
+    let command =
+        sandbox::command_with_tree(exe, &lib, &input, &output, task.recipe.device, linked)?;
     let gpu = task.recipe.device != Device::Cpu;
     let permit = if gpu {
         let prefix = ba_supervisor::gpu_slot_prefix(cfg);
@@ -504,13 +486,7 @@ async fn render(
         let destination = output.clone();
         let mut job = tokio::task::spawn_blocking(move || {
             fs::create_dir(&destination)?;
-            sandbox::windows::Job::spawn(
-                &daemon,
-                lib.parent().context("runtime")?,
-                &input,
-                &destination,
-                task.recipe.device,
-            )
+            sandbox::windows::Job::spawn(&daemon, &lib, &input, &destination, task.recipe.device)
         })
         .await??;
         // Job::spawn returns a suspended process already in its kill-on-close
