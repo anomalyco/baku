@@ -4,8 +4,8 @@
 //! lights are nodes of their own; motion is one animation stack per
 //! animation, keyed or baked once a frame.
 use super::model::{
-    Camera, Joint, Light, LightKind, Material, Mesh, Model, Motion, Projection, Skin, Target,
-    Texture, Weights, matrix, z_up_to_y_up,
+    Camera, IDENTITY, Joint, Light, LightKind, Material, Mesh, Model, Motion, Projection, Skin,
+    Target, Texture, Weights, matrix, z_up_to_y_up,
 };
 use glam::{DMat4, Mat4};
 use std::collections::HashMap;
@@ -458,13 +458,56 @@ fn read_optics(node: &ufbx::Node, index: usize, model: &mut Model) -> Option<Tar
     Some(Target::Light(model.lights.len() - 1))
 }
 
-/// The deformer's bones at their bind pose as a [`Skin`], and each vertex's
-/// joints and weights.
+fn dmat(m: &ufbx::Matrix) -> DMat4 {
+    DMat4::from_cols_array(&[
+        m.m00, m.m10, m.m20, 0., m.m01, m.m11, m.m21, 0., m.m02, m.m12, m.m22, 0., m.m03, m.m13,
+        m.m23, 1.,
+    ])
+}
+
+/// Move a skinned mesh's vertices and normals to where the bind pose holds
+/// them in the world, by the weighted sum of its bones' bind matrices, and
+/// leave the mesh no transform of its own. A vertex no bone holds stays where
+/// `unheld`, the mesh node's transform, puts it.
+fn bind(mesh: &mut Mesh, bound: &[DMat4], unheld: DMat4) -> Result<(), String> {
+    let mut blends = Vec::with_capacity(mesh.weights.len());
+    for held in &mesh.weights {
+        let total: f64 = held.iter().map(|(_, weight)| f64::from(*weight)).sum();
+        let mut blend = if total > 0. { DMat4::ZERO } else { unheld };
+        if total > 0. {
+            for &(joint, weight) in held {
+                blend += bound[joint as usize] * (f64::from(weight) / total);
+            }
+        }
+        if !blend.is_finite() {
+            return Err(format!(
+                "the skin of '{}' has a non-finite bind matrix",
+                mesh.name
+            ));
+        }
+        blends.push(blend);
+    }
+    for (position, blend) in mesh.positions.iter_mut().zip(&blends) {
+        let moved = blend.transform_point3(glam::DVec3::from(position.map(f64::from)));
+        *position = moved.as_vec3().to_array();
+    }
+    for (normal, &corner) in mesh.normals.iter_mut().zip(&mesh.corners) {
+        let blend = blends[corner as usize];
+        let turned = blend.transform_vector3(glam::DVec3::from(normal.map(f64::from)));
+        *normal = turned.normalize_or_zero().as_vec3().to_array();
+    }
+    mesh.transform = IDENTITY;
+    Ok(())
+}
+
+/// The deformer's bones at their bind pose as a [`Skin`], each vertex's
+/// joints and weights, and each bone's matrix from the geometry to the world
+/// at the bind pose.
 fn read_skin(
     name: &str,
     deformer: &ufbx::SkinDeformer,
     vertices: usize,
-) -> Result<(Skin, Weights), String> {
+) -> Result<(Skin, Weights, Vec<DMat4>), String> {
     let clusters: Vec<_> = deformer
         .clusters
         .iter()
@@ -548,7 +591,12 @@ fn read_skin(
         name: format!("{name}_Armature"),
         joints,
     };
-    Ok((skin, weights))
+    // Where each bone held the geometry when it was bound.
+    let bound = clusters
+        .iter()
+        .map(|(cluster, _)| dmat(&cluster.bind_to_world) * dmat(&cluster.geometry_to_bone))
+        .collect();
+    Ok((skin, weights, bound))
 }
 /// Bake each animation stack to the world transform of every object it moves,
 /// once a frame.
@@ -808,12 +856,15 @@ pub fn read_at(bytes: &[u8], fps: f64) -> Result<Model, String> {
             if let Some(deformer) = source.skin_deformers.iter().next()
                 && deformer.clusters.iter().any(|c| c.bone_node.is_some())
             {
-                let (skin, weights) = read_skin(&mesh.name, deformer, mesh.positions.len())?;
+                let (skin, weights, bound) = read_skin(&mesh.name, deformer, mesh.positions.len())?;
                 mesh.skin = Some(model.skins.len());
                 mesh.weights = weights;
+                bind(&mut mesh, &bound, dmat(&node.geometry_to_world))?;
                 model.skins.push(skin);
+            } else {
+                // A skinned mesh is placed by its joints, not by its node.
+                placed.push((node_index, Target::Mesh(model.meshes.len())));
             }
-            placed.push((node_index, Target::Mesh(model.meshes.len())));
             model.meshes.push(mesh);
         }
     }

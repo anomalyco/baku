@@ -3075,14 +3075,12 @@ fn gltf_skin_is_imported_as_an_armature_with_weights() {
     assert!((top - 2.).abs() < 1e-5, "{top}");
 }
 
-#[test]
-fn fbx_skin_is_imported_as_an_armature_with_weights() {
+/// A strip one metre wide and high, in centimetres with Y up, bound to a root
+/// bone at its foot and a tip bone at its top. `moved` slides the mesh node
+/// three metres along X after the binding and keys it sliding further.
+fn skinned_fbx(path: &Path, moved: bool) {
     use ufbx_write::{BoneType, Matrix, Scene, Vec3};
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("strip.fbx");
     let vec3 = |x: f64, y: f64, z: f64| Vec3 { x, y, z };
-    // A strip one metre wide and high, in centimetres with Y up, held by a
-    // root bone at its foot and a tip bone at its top.
     let mut fbx = Scene::new(true).unwrap();
     fbx.set_coordinate_axes(ufbx_write::CoordinateAxes {
         right: ufbx_write::CoordinateAxis::PositiveX,
@@ -3102,6 +3100,11 @@ fn fbx_skin_is_imported_as_an_armature_with_weights() {
         ],
     );
     fbx.mesh_set_polygons(mesh, &[0, 1, 3, 2], &[0, 4]).unwrap();
+    fbx.mesh_set_normals(
+        mesh,
+        &[vec3(0., 0., 1.); 4],
+        ufbx_write::AttributeMapping::PolygonVertex,
+    );
     fbx.mesh_add_instance(mesh, node);
     let root = fbx.create_node("Root");
     let tip = fbx.create_node("Tip");
@@ -3110,30 +3113,49 @@ fn fbx_skin_is_imported_as_an_armature_with_weights() {
     fbx.create_bone(BoneType::Root, root, "Root");
     fbx.create_bone(BoneType::LimbNode, tip, "Tip");
     let skin = fbx.create_skin_deformer(mesh, "Skin");
-    let lifted = {
+    // A cluster holds its bone's world matrix at the binding and the matrix
+    // from the mesh to that bone.
+    let shifted = |y: f64| {
         let mut matrix = Matrix::IDENTITY;
-        matrix.m[13] = 100.;
+        matrix.m[13] = y;
         matrix
     };
-    for (bone, name, link, vertices) in [
-        (root, "Root", Matrix::IDENTITY, [0, 1]),
-        (tip, "Tip", lifted, [2, 3]),
-    ] {
+    for (bone, name, height, vertices) in [(root, "Root", 0., [0, 1]), (tip, "Tip", 100., [2, 3])] {
         let cluster = fbx.create_skin_cluster(skin, bone, name);
         fbx.skin_cluster_set_weights(cluster, &vertices, &[1., 1.])
             .unwrap();
-        fbx.skin_cluster_set_link_transform(cluster, link);
+        fbx.skin_cluster_set_link_transform(cluster, shifted(height));
+        fbx.skin_cluster_set_transform(cluster, shifted(-height));
+    }
+    if moved {
+        fbx.node_set_translation(node, vec3(300., 0., 0.));
+        let stack = fbx.create_anim_stack("Slide");
+        let layer = fbx.create_anim_layer(stack, "Layer");
+        let slide = fbx.node_animate_translation(node, layer).unwrap();
+        for (second, x) in [(0, 300.), (1, 500.)] {
+            let time = second * ufbx_write::KTIME_SECOND;
+            fbx.anim_add_keyframe_vec3(slide, time, vec3(x, 0., 0.), ufbx_write::KEYFRAME_LINEAR);
+        }
+        fbx.anim_finish_keyframes(slide);
+        fbx.anim_stack_set_time_range(stack, 0, ufbx_write::KTIME_SECOND);
+        fbx.set_active_anim_stack(stack);
     }
     fbx.prepare(true);
     assert!(fbx.fatal_error().is_none());
     fbx.save_file(
-        &path,
+        path,
         ufbx_write::FBX_VERSION_7400,
         false,
         Some(ufbx_write::BLENDER_COMPAT_CREATOR),
     )
     .unwrap();
+}
 
+#[test]
+fn fbx_skin_is_imported_as_an_armature_with_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("strip.fbx");
+    skinned_fbx(&path, false);
     let mut engine = NativeEngine::new().unwrap();
     let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
     assert!(imported.get("warnings").is_none(), "{imported}");
@@ -3175,6 +3197,47 @@ fn fbx_skin_is_imported_as_an_armature_with_weights() {
     assert_eq!(engine.ptr(modifiers[0], "object").unwrap(), Some(rig));
 }
 
+#[test]
+fn fbx_skinned_mesh_is_read_at_its_bind_pose_not_where_its_node_went() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("moved.fbx");
+    skinned_fbx(&path, true);
+    let read = fbx::read(&std::fs::read(&path).unwrap()).unwrap();
+    let mesh = &read.meshes[0];
+    // The binding holds the strip over its bones, whatever its node did since.
+    assert_eq!(mesh.transform, model::IDENTITY);
+    let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+    let expected = [[0., 0., 0.], [1., 0., 0.], [0., 0., 1.], [1., 0., 1.]];
+    for (position, want) in mesh.positions.iter().zip(expected) {
+        assert!(near(*position, want), "{:?}", mesh.positions);
+    }
+    // FBX's +Z normal faces Blender's -Y.
+    assert_eq!(mesh.normals.len(), 4);
+    for normal in &mesh.normals {
+        assert!(near(*normal, [0., -1., 0.]), "{:?}", mesh.normals);
+    }
+    let joints = &read.skins[mesh.skin.unwrap()].joints;
+    assert!(near(joints[0].head, [0., 0., 0.]) && near(joints[1].head, [0., 0., 1.]));
+    // A skinned mesh is placed by its joints: its node's animation is not its motion.
+    assert!(read.motions.is_empty(), "{:?}", read.motions);
+    assert!(read.warnings.iter().any(|w| w.contains("bone animation")));
+    // Imported, mesh and rig stand together at the origin.
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert!(
+        imported["datablocks"].get("actions").is_none(),
+        "{imported}"
+    );
+    let strip = engine.find(Kind::Object, "Strip").unwrap();
+    assert_eq!(
+        engine.get_json(strip, "location").unwrap(),
+        json!([0.0, 0.0, 0.0])
+    );
+    let geometry = engine.mesh_geometry(strip).unwrap();
+    for (position, want) in geometry.positions.iter().zip(expected) {
+        assert!(near(*position, want), "{:?}", geometry.positions);
+    }
+}
 #[test]
 fn an_unset_view_gamma_does_not_blacken_a_save() {
     let dir = tempfile::tempdir().unwrap();
