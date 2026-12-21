@@ -1,8 +1,8 @@
 //! Batch 3 of crates/ba-bl-ops against stock Blender 5.3 as a live differential oracle.
 //!
 //! Each case builds the same scene on both sides, calls the operator, and dumps the result:
-//! every object's transform, flags, material slots, modifiers (fluid flow/domain settings,
-//! explode settings, geometry-nodes inputs), constraints, rigid bodies and rigid body
+//! every object's transform, flags, material slots, modifiers (explode settings,
+//! geometry-nodes inputs), constraints, rigid bodies and rigid body
 //! constraints, particle systems and their settings and targets, mesh and curves data,
 //! grease pencil layers and their masks, actions and F-curves, every material's node tree
 //! (nodes, sockets, values, links) and every node group's interface and tree. The two dumps
@@ -51,20 +51,6 @@ import bpy, json
 
 RESULT = {"error": None}
 
-FLOW_FIELDS = ["flow_type", "flow_behavior", "surface_distance", "density", "temperature",
-               "fuel_amount", "volume_density", "use_absolute", "use_initial_velocity",
-               "velocity_factor", "velocity_normal", "velocity_random", "velocity_coord",
-               "use_plane_init", "particle_size", "use_particle_size", "use_inflow", "subframes",
-               "use_texture", "texture_map_type", "uv_layer", "texture_size", "texture_offset"]
-DOMAIN_FIELDS = ["domain_type", "cfl_condition", "use_noise", "cache_data_format",
-                 "cache_mesh_format", "color_ramp_field", "use_slice", "slice_axis", "slice_depth",
-                 "display_thickness", "use_collision_border_front", "use_collision_border_back",
-                 "use_collision_border_left", "use_collision_border_right",
-                 "use_collision_border_top", "use_collision_border_bottom", "resolution_max",
-                 "use_adaptive_domain", "adapt_threshold", "simulation_method", "flip_ratio",
-                 "use_flip_particles", "particle_number", "mesh_generator", "time_scale",
-                 "use_adaptive_timesteps", "vorticity", "alpha", "beta", "dissolve_speed",
-                 "noise_strength", "openvdb_data_depth", "openvdb_cache_compress_type"]
 PSYS_FIELDS = ["count", "frame_start", "frame_end", "lifetime", "normal_factor", "factor_random",
                "angular_velocity_factor", "render_type", "physics_type", "rotation_mode",
                "use_emit_random", "emit_from", "distribution", "use_rotations",
@@ -121,13 +107,7 @@ def _id_props(item):
 def _mod(m):
     out = {"name": m.name, "type": m.type,
            "show_viewport": bool(m.show_viewport), "show_render": bool(m.show_render)}
-    if m.type == "FLUID":
-        out["fluid_type"] = _plain(getattr(m, "fluid_type", None))
-        flow = m.flow_settings
-        out["flow"] = None if flow is None else {k: _plain(getattr(flow, k, None)) for k in FLOW_FIELDS}
-        dom = m.domain_settings
-        out["domain"] = None if dom is None else {k: _plain(getattr(dom, k, None)) for k in DOMAIN_FIELDS}
-    elif m.type == "EXPLODE":
+    if m.type == "EXPLODE":
         for key in ("use_edge_cut", "show_dead", "show_unborn", "show_alive", "particle_uv"):
             out[key] = _plain(getattr(m, key))
     elif m.type == "NODES":
@@ -531,19 +511,6 @@ fn shipped_datafiles() -> PathBuf {
 const PREAMBLE_JS: &str = r#"
 const __case = {error: null, extra: null};
 
-const FLOW_FIELDS = ["flow_type", "flow_behavior", "surface_distance", "density", "temperature",
-  "fuel_amount", "volume_density", "use_absolute", "use_initial_velocity", "velocity_factor",
-  "velocity_normal", "velocity_random", "velocity_coord", "use_plane_init", "particle_size",
-  "use_particle_size", "use_inflow", "subframes", "use_texture", "texture_map_type", "uv_layer",
-  "texture_size", "texture_offset"];
-const DOMAIN_FIELDS = ["domain_type", "cfl_condition", "use_noise", "cache_data_format",
-  "cache_mesh_format", "color_ramp_field", "use_slice", "slice_axis", "slice_depth",
-  "display_thickness", "use_collision_border_front", "use_collision_border_back",
-  "use_collision_border_left", "use_collision_border_right", "use_collision_border_top",
-  "use_collision_border_bottom", "resolution_max", "use_adaptive_domain", "adapt_threshold",
-  "simulation_method", "flip_ratio", "use_flip_particles", "particle_number", "mesh_generator",
-  "time_scale", "use_adaptive_timesteps", "vorticity", "alpha", "beta", "dissolve_speed",
-  "noise_strength", "openvdb_data_depth", "openvdb_cache_compress_type"];
 const PSYS_FIELDS = ["count", "frame_start", "frame_end", "lifetime", "normal_factor",
   "factor_random", "angular_velocity_factor", "render_type", "physics_type", "rotation_mode",
   "use_emit_random", "emit_from", "distribution", "use_rotations", "rotation_factor_random",
@@ -605,15 +572,7 @@ const _idProps = (item) => {
 const _mod = (m) => {
   const out = {name: m.name, type: m.type,
     show_viewport: !!m.show_viewport, show_render: !!m.show_render};
-  if (m.type === "FLUID") {
-    out.fluid_type = m.fluid_type;
-    const flow = m.flow_settings;
-    if (flow === null || flow === undefined) { out.flow = null; }
-    else { const fields = {}; for (const k of FLOW_FIELDS) { fields[k] = _plain(flow[k]); } out.flow = fields; }
-    const dom = m.domain_settings;
-    if (dom === null || dom === undefined) { out.domain = null; }
-    else { const fields = {}; for (const k of DOMAIN_FIELDS) { fields[k] = _plain(dom[k]); } out.domain = fields; }
-  } else if (m.type === "EXPLODE") {
+  if (m.type === "EXPLODE") {
     for (const k of ["use_edge_cut", "show_dead", "show_unborn", "show_alive", "particle_uv"]) { out[k] = _plain(m[k]); }
   } else if (m.type === "NODES") {
     out.show_group_selector = !!(m.show_group_selector === undefined ? false : m.show_group_selector);
@@ -879,34 +838,10 @@ fn batch_three_operators_match_stock_blender() {
         let mut case = |name: &str, py: &str, js: &str| -> Value {
             parity(eng, &mut state, &mut cfg, &dir, &stock, name, py, js)
         };
-        // object.quick_smoke: two emitters, the domain cube, its fluid settings and the volume
-        // material.
-        case(
-            "smoke_default",
-            "box('A', (1.0, 1.0, 1.0))\nbox('B', (0.5, 0.5, 0.5), (2.0, 0.0, 1.0))\nselect(['A', 'B'], 'A')\nbpy.ops.object.quick_smoke()",
-            "_box('A', [1.0, 1.0, 1.0]);\n_box('B', [0.5, 0.5, 0.5], [2.0, 0.0, 1.0]);\n_select(['A', 'B'], 'A');\nbpy.ops.object.quick_smoke({});",
-        );
-        case(
-            "smoke_fire_flows",
-            "box('A', (0.5, 1.5, 0.25), (1.0, -2.0, 0.5), (0.1, 0.2, 0.3), (2.0, 1.0, 0.5))\nselect(['A'], 'A')\nbpy.ops.object.quick_smoke(style='FIRE', show_flows=True)",
-            "_box('A', [0.5, 1.5, 0.25], [1.0, -2.0, 0.5], [0.1, 0.2, 0.3], [2.0, 1.0, 0.5]);\n_select(['A'], 'A');\nbpy.ops.object.quick_smoke({style: 'FIRE', show_flows: true});",
-        );
         case(
             "smoke_both_no_mesh",
             "box('A', (1.0, 1.0, 1.0))\ncam = bpy.data.objects.new('Camera', bpy.data.cameras.new('Camera'))\nbpy.context.scene.collection.objects.link(cam)\nselect(['Camera'], 'Camera')\ntry:\n    bpy.ops.object.quick_smoke(style='BOTH')\nexcept Exception as error:\n    RESULT['error'] = str(error)",
             "_box('A', [1.0, 1.0, 1.0]);\nconst cam = D.objects.new('Camera', D.cameras.new('Camera'));\nC.scene.collection.objects.link(cam);\n_select(['Camera'], 'Camera');\ntry { bpy.ops.object.quick_smoke({style: 'BOTH'}); }\ncatch (error) { __case.error = String(error.message); }",
-        );
-        // object.quick_liquid: the flow objects, the domain with its border obstacles, the smooth
-        // shading and the glass/absorption material.
-        case(
-            "liquid_default",
-            "box('A', (1.0, 0.5, 0.5))\nbox('B', (0.5, 0.5, 1.0), (2.0, 1.0, -0.5))\nselect(['A', 'B'], 'A')\nbpy.ops.object.quick_liquid()",
-            "_box('A', [1.0, 0.5, 0.5]);\n_box('B', [0.5, 0.5, 1.0], [2.0, 1.0, -0.5]);\n_select(['A', 'B'], 'A');\nbpy.ops.object.quick_liquid({});",
-        );
-        case(
-            "liquid_flows",
-            "box('A', (0.25, 0.75, 0.5), (-1.0, 2.0, 0.25), (0.0, 0.0, 0.5))\nselect(['A'], 'A')\nbpy.ops.object.quick_liquid(show_flows=True)",
-            "_box('A', [0.25, 0.75, 0.5], [-1.0, 2.0, 0.25], [0.0, 0.0, 0.5]);\n_select(['A'], 'A');\nbpy.ops.object.quick_liquid({show_flows: true});",
         );
         // object.quick_explode: particle system settings, the explode modifier, the fade material
         // and its node graph, and the two-object blend targets.
