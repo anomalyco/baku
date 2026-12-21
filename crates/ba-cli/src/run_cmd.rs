@@ -1,5 +1,5 @@
 //! Single-command transactional `ba run <script|->` workflow.
-//! Runs strictly on `ba-core` + `ba-cycles-worker` (zero legacy daemon fallback),
+//! Runs strictly on `ba-core` + `ba-cycles-worker` (never ba-daemon),
 //! emits inline QA, denoises with OIDN by default, and composites multi-angle
 //! contact sheets in pure Rust.
 
@@ -462,7 +462,7 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         "ok": true,
         "schema": "baku.run/1",
         "engine": "ba-core",
-        "legacy_loaded": false,
+        "libbaku_loaded": false,
         "elapsed_ms": {
             "script": round2(script_ms),
             "gpu_wait": round2(gpu_wait_ms),

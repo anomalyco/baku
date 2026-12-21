@@ -21,6 +21,8 @@ mod tests;
 pub use epochs::Subscription;
 mod error;
 pub mod eval;
+pub mod geom;
+pub mod gpu_gate;
 mod ids;
 mod inspect;
 mod library;

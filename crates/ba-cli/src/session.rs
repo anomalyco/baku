@@ -177,7 +177,7 @@ fn upgrade_requires_positive_evidence_of_age() {
     assert!(!older_build(&Value::Null, "1.0.2", "40"));
 }
 
-/// Ask for a checkpoint *before* sending the user's command. No legacy
+/// Ask for a checkpoint *before* sending the user's command. No
 /// shutdown fallback: a dirty check on a separate request would race writes.
 pub fn park_stale(session: &Session) -> bool {
     // Only the colocated daemon can be assumed to match this CLI.

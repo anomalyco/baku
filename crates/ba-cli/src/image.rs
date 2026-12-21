@@ -1,95 +1,8 @@
-//! Local frame QA. No registry, Blender session or MCP round trip.
+//! Local frame QA. No session or MCP round trip.
 use crate::{CliError, Globals, out};
-use ba_imaging::stats::{DiffFrame, Stats, StatsOptions, stats_file, stats_file_serial};
+use ba_imaging::stats::{Crop, DiffFrame, Stats, StatsOptions, stats_file, stats_file_serial};
 use serde_json::Value;
 use std::{path::PathBuf, thread};
-
-/// The daemon may have been launched in a different directory. Keep the
-/// caller's spelling for receipts, including dots in single-file arguments.
-pub struct CallerPaths {
-    cwd: PathBuf,
-    relative_sequence: bool,
-    exact_batch: Vec<Option<String>>,
-    singles: Vec<(&'static str, String)>,
-}
-
-impl CallerPaths {
-    pub fn resolve(command: &str, params: &mut Value) -> Option<Self> {
-        if !matches!(command, "image.stats" | "image.diff") {
-            return None;
-        }
-        let cwd = std::env::current_dir().ok()?;
-        let mut singles = Vec::new();
-        let absolute = |v: &mut Value| -> Option<String> {
-            let raw = v.as_str()?;
-            if raw.is_empty() || raw.starts_with('~') || std::path::Path::new(raw).is_absolute() {
-                return None;
-            }
-            let path = cwd.join(raw);
-            let original = raw.to_owned();
-            *v = Value::String(path.to_str()?.to_owned());
-            Some(original)
-        };
-        for key in ["path", "a", "b"] {
-            if let Some(raw) = params.get_mut(key).and_then(absolute) {
-                singles.push((key, raw));
-            }
-        }
-        let relative_batch = params.get_mut("sequence").and_then(absolute).is_some();
-        let mut exact_batch = Vec::new();
-        if let Some(paths) = params.get_mut("paths").and_then(Value::as_array_mut) {
-            // Expand caller-relative globs here so that mixed absolute and
-            // relative batches retain their spelling and input order.
-            let mut expanded = Vec::new();
-            for p in paths.iter() {
-                let raw = p.as_str()?;
-                let matches = if raw.starts_with('~') || raw.starts_with("//") {
-                    None
-                } else {
-                    expand(raw).ok()
-                };
-                for path in matches.unwrap_or_else(|| vec![PathBuf::from(raw)]) {
-                    let mut value = Value::String(path.to_string_lossy().into_owned());
-                    exact_batch.push(absolute(&mut value));
-                    expanded.push(value);
-                }
-            }
-            *paths = expanded;
-        }
-        Some(Self {
-            cwd,
-            singles,
-            relative_sequence: relative_batch,
-            exact_batch,
-        })
-    }
-
-    pub fn restore(&self, value: &mut Value) {
-        for (key, raw) in &self.singles {
-            if let Some(path) = value.get_mut(*key) {
-                *path = Value::String(raw.clone());
-            }
-        }
-        if let Some(rows) = value.get_mut("results").and_then(Value::as_array_mut) {
-            let exact = self.exact_batch.len() == rows.len();
-            for (i, row) in rows.iter_mut().enumerate() {
-                if exact && let Some(raw) = &self.exact_batch[i] {
-                    row["path"] = Value::String(raw.clone());
-                }
-                if !self.relative_sequence {
-                    continue;
-                }
-                for key in ["a", "b"] {
-                    if let Some(raw) = row[key].as_str()
-                        && let Ok(rel) = std::path::Path::new(raw).strip_prefix(&self.cwd)
-                    {
-                        row[key] = Value::String(rel.to_string_lossy().into_owned());
-                    }
-                }
-            }
-        }
-    }
-}
 
 const HELP: &str = "\
 ba image stats PATH|GLOB... [--box BOX] [--luma-above N] [--luma-below N] [--mask 'r>80,g<25,b<40']
@@ -119,7 +32,101 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
     }
 }
 
-fn execute(args: &[String], mut emit: impl FnMut(Value)) -> Result<(), String> {
+/// `ba image.stats` and `ba image.diff`: the registered commands' parameters, measured in
+/// this process like `ba image stats|diff`. Relative paths belong to the working directory.
+pub fn run_command(globals: &Globals, command: &str, params: &Value) -> i32 {
+    match measure_command(command, params) {
+        Ok(value) => {
+            out::print_json(&value, globals.pretty);
+            0
+        }
+        Err(message) => {
+            let error = CliError::validation(message)
+                .with_hint("See ba describe image.stats or image.diff.");
+            out::print_error(&error, globals.pretty);
+            error.exit
+        }
+    }
+}
+
+fn measure_command(command: &str, p: &Value) -> Result<Value, String> {
+    let diff = command == "image.diff";
+    let crop = match &p["box"] {
+        Value::Null => Crop::default(),
+        Value::String(s) => s.parse()?,
+        Value::Array(v) => v
+            .iter()
+            .map(|n| n.as_f64().unwrap_or(f64::NAN).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+            .parse()?,
+        _ => return Err("Invalid box".into()),
+    };
+    let options = StatsOptions {
+        crop,
+        luma_above: p["luma_above"].as_f64(),
+        luma_below: p["luma_below"].as_f64(),
+        mask: p["mask"].as_str().map(str::parse).transpose()?,
+    };
+    let threshold = p["threshold"]
+        .as_u64()
+        .map_or(Ok(0), u8::try_from)
+        .map_err(|_| "threshold expects an integer in 0..255")?;
+    let batch = p.get("sequence").is_some() || p.get("paths").is_some();
+    let mut files = Vec::new();
+    let mut add = |raw: &Value| -> Result<(), String> {
+        let raw = raw.as_str().ok_or("Expected image path")?;
+        // A path relative to the open scene's file has no meaning without a session.
+        if raw.starts_with("//") {
+            return Err(format!(
+                "{raw}: scene-relative paths are not measured here; pass a path relative to the working directory, or an absolute one"
+            ));
+        }
+        let path = if raw.starts_with('~') {
+            ba_protocol::platform::expand_home(raw)
+        } else {
+            PathBuf::from(raw)
+        };
+        if batch {
+            files.extend(expand(&path.to_string_lossy())?);
+        } else {
+            files.push(path);
+        }
+        Ok(())
+    };
+    if diff {
+        if batch {
+            if p.get("a").is_some() || p.get("b").is_some() {
+                return Err("Pass either a and b, or sequence".into());
+            }
+            add(&p["sequence"])?;
+        } else {
+            add(&p["a"])?;
+            add(&p["b"])?;
+        }
+        if files.len() < 2 {
+            return Err("sequence needs at least two images".into());
+        }
+    } else if let Some(list) = p["paths"].as_array() {
+        for path in list {
+            add(path)?;
+        }
+    } else {
+        add(&p["path"])?;
+    }
+    let mut rows = Vec::new();
+    if diff {
+        diff_rows(&files, crop, threshold, |row| rows.push(row))?;
+    } else {
+        stats_rows(&files, &options, |row| rows.push(row))?;
+    }
+    if batch {
+        Ok(serde_json::json!({ "results": rows }))
+    } else {
+        rows.pop().ok_or_else(|| "No image".into())
+    }
+}
+fn execute(args: &[String], emit: impl FnMut(Value)) -> Result<(), String> {
     let mut args = args.iter().map(String::as_str);
     let action = match args.next() {
         Some(cmd @ ("stats" | "diff")) => cmd,
@@ -183,13 +190,7 @@ fn execute(args: &[String], mut emit: impl FnMut(Value)) -> Result<(), String> {
         for path in paths {
             files.extend(expand(path)?);
         }
-        for (path, result) in files.iter().zip(measure(&files, &options)?) {
-            let mut value = serde_json::to_value(result).map_err(|e| e.to_string())?;
-            value["path"] = path.to_string_lossy().as_ref().into();
-            value["space"] = "srgb8".into();
-            emit(value);
-        }
-        return Ok(());
+        return stats_rows(&files, &options, emit);
     }
 
     let files = match (sequence, paths.as_slice()) {
@@ -200,6 +201,29 @@ fn execute(args: &[String], mut emit: impl FnMut(Value)) -> Result<(), String> {
     if files.len() < 2 {
         return Err("--sequence needs at least two frames".into());
     }
+    diff_rows(&files, options.crop, threshold, emit)
+}
+
+fn stats_rows(
+    files: &[PathBuf],
+    options: &StatsOptions,
+    mut emit: impl FnMut(Value),
+) -> Result<(), String> {
+    for (path, result) in files.iter().zip(measure(files, options)?) {
+        let mut value = serde_json::to_value(result).map_err(|e| e.to_string())?;
+        value["path"] = path.to_string_lossy().as_ref().into();
+        value["space"] = "srgb8".into();
+        emit(value);
+    }
+    Ok(())
+}
+
+fn diff_rows(
+    files: &[PathBuf],
+    crop: Crop,
+    threshold: u8,
+    mut emit: impl FnMut(Value),
+) -> Result<(), String> {
     // One ordered rendezvous per lane. A failed comparison drops
     // the receivers before joining, even if later frames are ready.
     let workers = thread::available_parallelism()
@@ -225,7 +249,7 @@ fn execute(args: &[String], mut emit: impl FnMut(Value)) -> Result<(), String> {
         for (i, pair) in files.windows(2).enumerate() {
             let next = read(i + 1)?;
             let result = last
-                .compare(&next, options.crop, threshold)
+                .compare(&next, crop, threshold)
                 .map_err(|e| format!("{} vs {}: {e}", pair[0].display(), pair[1].display()))?;
             let mut value = serde_json::to_value(result).map_err(|e| e.to_string())?;
             value["a"] = pair[0].to_string_lossy().as_ref().into();
@@ -390,6 +414,56 @@ mod tests {
                     .unwrap_err()
                     .contains(name)
             );
+        }
+    }
+    #[test]
+    fn registered_commands_measure_here_in_the_spec_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        for (name, value) in [("f1.png", 40), ("f2.png", 70), ("f3.png", 70)] {
+            RgbImage::from_pixel(2, 3, Rgb([value; 3]))
+                .save(path(name))
+                .unwrap();
+        }
+        let single = measure_command("image.stats", &json!({"path": path("f1.png")})).unwrap();
+        assert_eq!(
+            single,
+            invoke(&["stats", &path("f1.png")]).unwrap()[0],
+            "one row, like ba image stats"
+        );
+        let batch = measure_command(
+            "image.stats",
+            &json!({"paths": [path("f2.png"), path("f?.png")], "box": [0, 0, 1, 1], "luma_above": 50}),
+        )
+        .unwrap();
+        let rows = batch["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["path"], path("f2.png"));
+        assert_eq!(rows[1]["path"], path("f1.png"));
+        assert_eq!(rows[1]["luma_above"]["pixels"], 0);
+        assert_eq!(rows[3]["luma_above"]["pixels"], 4);
+        let pair = measure_command(
+            "image.diff",
+            &json!({"a": path("f1.png"), "b": path("f2.png"), "threshold": 3}),
+        )
+        .unwrap();
+        assert_eq!(
+            pair,
+            invoke(&["diff", &path("f1.png"), &path("f2.png"), "--threshold", "3"]).unwrap()[0]
+        );
+        let series = measure_command("image.diff", &json!({"sequence": path("f*.png")})).unwrap();
+        let rows = series["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["identical"], false);
+        assert_eq!(rows[1]["identical"], true);
+        for (command, params) in [
+            ("image.diff", json!({"sequence": path("f1.png")})),
+            ("image.diff", json!({"sequence": path("f*.png"), "a": path("f1.png")})),
+            ("image.stats", json!({"path": "//textures/f1.png"})),
+            ("image.stats", json!({"path": path("absent.png")})),
+            ("image.stats", json!({"path": path("f1.png"), "box": [0, 0, 1]})),
+        ] {
+            assert!(measure_command(command, &params).is_err(), "{params}");
         }
     }
 }

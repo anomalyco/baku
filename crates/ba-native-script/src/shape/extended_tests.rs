@@ -341,3 +341,29 @@ fn cloth_and_rigid_physics_execute_natively() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn open_cloth_is_neither_open_nor_non_watertight() -> Result<()> {
+    let sheet = |cloth: bool| -> Result<Value> {
+        let mut draft = Draft::default();
+        draft.doc.meshes.push(crate::Object {
+            name: "Sheet".into(),
+            geometry: crate::Geometry {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
+                indices: vec![[0, 1, 2], [0, 2, 3]],
+            },
+            ..Default::default()
+        });
+        draft.doc.studio = json!({"objects": [{"name": "Sheet", "type": "MESH", "isCloth": cloth}]});
+        super::qa::inspect_scene(&draft, &json!({}))
+    };
+    let cloth = sheet(true)?;
+    assert_eq!(cloth["open"], json!([]), "{cloth}");
+    assert_eq!(cloth["nonWatertight"], json!([]), "{cloth}");
+    assert_eq!(cloth["geometryOk"], true, "{cloth}");
+    let plain = sheet(false)?;
+    assert_eq!(plain["open"][0]["boundaryEdges"], 4, "{plain}");
+    assert_eq!(plain["nonWatertight"], json!([]), "{plain}");
+    assert_eq!(plain["geometryOk"], false, "{plain}");
+    Ok(())
+}

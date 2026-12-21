@@ -146,6 +146,7 @@ fn build_fake_worker(dir: &Path) -> PathBuf {
 fn ba(runtime_dir: &Path, worker: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ba"));
     cmd.env_remove("BA_NATIVE")
+        .env_remove("BA_DAEMON")
         .env_remove("BA_LEGACY_BLENDER")
         .env_remove("BAKU_EXTENSIONS_PROJECT")
         .env("BAKU_RUNTIME_DIR", runtime_dir)

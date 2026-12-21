@@ -37,8 +37,8 @@ pub struct Globals {
     pub no_start: bool,
     pub native: bool,
     pub native_strict: bool,
-    /// Explicitly use the legacy Blender daemon instead of the default path.
-    pub legacy_blender: bool,
+    /// Serve the session from ba-daemon instead of in process (`--daemon`).
+    pub daemon: bool,
     pub extensions: ba_ext::Policy,
 }
 
@@ -86,7 +86,7 @@ pub enum Invocation {
     /// "ba extension <install|fetch|list|describe|verify|remove>": generic extension host CLI.
     Extension(Vec<String>),
     /// "ba fluid <presets|solve|bench>": the standalone pure-Rust + WGSL GPU fluid CLI,
-    /// answered locally so it never needs a Blender daemon or `libbaku.so`.
+    /// answered locally so it never needs a daemon.
     Fluid(Vec<String>),
     ClothPresets,
     SoftbodyPresets,
@@ -237,6 +237,7 @@ const BOOL_GLOBALS: &[&str] = &[
     "pretty",
     "no-start",
     "no-default-extensions",
+    "daemon",
     "legacy-blender",
 ];
 
@@ -249,12 +250,12 @@ fn env_enabled(name: &str) -> bool {
 }
 
 fn check_backend_conflict(globals: &Globals) -> Result<(), CliError> {
-    if globals.legacy_blender && (globals.native || globals.native_strict) {
+    if globals.daemon && (globals.native || globals.native_strict) {
         return Err(CliError::parse(
-            "cannot combine --legacy-blender with --native or --native-strict",
+            "cannot combine --daemon with --native or --native-strict",
         )
         .with_hint(
-            "Choose one backend (BA_LEGACY_BLENDER=1 conflicts with BA_NATIVE=1); omit both for the default.",
+            "Choose one host (BA_DAEMON=1 conflicts with BA_NATIVE=1); omit both for the default.",
         ));
     }
     Ok(())
@@ -263,7 +264,8 @@ fn check_backend_conflict(globals: &Globals) -> Result<(), CliError> {
 pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
     let mut globals = Globals {
         native: env_enabled("BA_NATIVE"),
-        legacy_blender: env_enabled("BA_LEGACY_BLENDER"),
+        // BA_LEGACY_BLENDER and --legacy-blender are the deprecated spellings.
+        daemon: env_enabled("BA_DAEMON") || env_enabled("BA_LEGACY_BLENDER"),
         ..Globals::default()
     };
     check_backend_conflict(&globals)?;
@@ -348,8 +350,8 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                 i += 1;
                 continue;
             }
-            "--legacy-blender" => {
-                globals.legacy_blender = true;
+            "--daemon" | "--legacy-blender" => {
+                globals.daemon = true;
                 check_backend_conflict(&globals)?;
                 i += 1;
                 continue;
@@ -735,7 +737,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         }
         "fluid" => concat!(
             "Usage: ba fluid <presets|solve|bench> [OPTIONS]\n\n",
-            "Run the standalone pure-Rust + WGSL GPU fluid solver: no Blender daemon, no Python.\n",
+            "Run the standalone pure-Rust + WGSL GPU fluid solver: no daemon, no Python.\n",
             "For a release, build the visible set first. In ba.fluid.solve use <=25 mm cells, one head,\n",
             "  a sealed lintel/jamb and matching collider keyframes:[{frame:12,translation:[0,0,0]},\n",
             "  {frame:35,translation:[1,0,0]}]. Check every opening frame with scene.overlaps exact:true.\n",
@@ -802,7 +804,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "  shallow_water_0001.ba_mseq: displaced wave grid with height (m) + foam crest mask.\n",
             "  --format obj|ply adds per-layer mesh files. --thin-film / --shallow-water attach a grid.\n",
             "  --preroll warms up before frame 1 (or --frame-start); --stride holds samples without skipping physics.\n",
-            "  In Blender: ba.fluid.import_sequence({sequence_dir:'/tmp/splat'}) then ba.render.sequence(...).\n",
+            "  In a session: ba.fluid.import_sequence({sequence_dir:'/tmp/splat'}) then ba.render.sequence(...).\n",
             "  Native Cycles Beer-Lambert materials are automatic; materials:{liquid:'Custom'} or auto_material:false.\n",
             "  Seek: ba.fluid.load_sequence_frame({object:'Wet',sequence_dir:'/tmp/splat',layer:'thin_film',frame:8}).\n\n",
             "Authoring rules (enforced fail-closed with fix_hint):\n",
@@ -832,7 +834,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         "session.list" => concat!(
             "Usage: ba session.list [--pretty]\n\n",
             "List the running, starting, pending and parked session ids of this runtime root as JSON\n",
-            "(always; --json is accepted for symmetry), without starting Blender or pinging a\n",
+            "(always; --json is accepted for symmetry), without starting a daemon or pinging a\n",
             "session. 'ba daemon list' stays the physical view: pids, sockets and stale records.\n"
         ),
         #[cfg(feature = "farm")]
@@ -1056,13 +1058,10 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
                 )
             })?;
         }
-        "legacy-blender" => {
-            globals.legacy_blender = parse_bool(&value).ok_or_else(|| {
-                CliError::parse(format!(
-                    "--legacy-blender expects true/false, got '{value}'"
-                ))
-                .with_hint(
-                    "Use bare --legacy-blender or --legacy-blender=true|false (also 1/0, yes/no, on/off).",
+        "daemon" | "legacy-blender" => {
+            globals.daemon = parse_bool(&value).ok_or_else(|| {
+                CliError::parse(format!("--daemon expects true/false, got '{value}'")).with_hint(
+                    "Use a bare --daemon, or --daemon=true|false (also 1/0, yes/no, on/off).",
                 )
             })?;
             check_backend_conflict(globals)?;
@@ -1610,19 +1609,25 @@ mod tests {
     }
 
     #[test]
-    fn legacy_blender_flag_conflicts_with_native() {
-        let parsed = parsed_for(&["--legacy-blender", "commands"]);
-        assert!(parsed.globals.legacy_blender);
-        assert!(!parsed.globals.native);
+    fn daemon_flag_conflicts_with_native() {
+        // --legacy-blender is the deprecated spelling of --daemon.
+        for flag in ["--daemon", "--daemon=true", "--legacy-blender", "--legacy-blender=1"] {
+            let parsed = parsed_for(&[flag, "commands"]);
+            assert!(parsed.globals.daemon, "{flag}");
+            assert!(!parsed.globals.native);
+        }
+        assert!(!parsed_for(&["--daemon=false", "commands"]).globals.daemon);
 
         for argv in [
+            &["--daemon", "--native", "commands"][..],
+            &["--native", "--daemon", "commands"][..],
+            &["--daemon", "--native-strict", "commands"][..],
             &["--legacy-blender", "--native", "commands"][..],
-            &["--native", "--legacy-blender", "commands"][..],
-            &["--legacy-blender", "--native-strict", "commands"][..],
+            &["--native", "--legacy-blender=true", "commands"][..],
         ] {
             let err = err_for(argv);
             assert_eq!(err.code, "PARSE_ERROR");
-            assert!(err.message.contains("legacy-blender"), "{}", err.message);
+            assert!(err.message.contains("--daemon"), "{}", err.message);
         }
     }
 

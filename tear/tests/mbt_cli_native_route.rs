@@ -38,7 +38,7 @@ fn status(dir: &Path) -> Value {
 }
 
 #[test]
-fn evaluated_read_only_export_is_pinned_and_never_hands_off() {
+fn evaluated_read_only_export_is_pinned_and_stays_in_process() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let blend = dir.join("source.blend");
@@ -167,7 +167,7 @@ fn strict_classification_and_default_route() {
     let run = |flags: &[&str]| {
         cli(dir.path())
             .args(flags)
-            .args(["--no-start", "session.open", "--path", "legacy.blend"])
+            .args(["--no-start", "session.open", "--path", "missing.blend"])
             .output()
             .unwrap()
     };
@@ -289,7 +289,7 @@ fn cold_mug_replay() {
 
 #[test]
 #[ignore = "requires BAKU_DAEMON_BIN pointing at an installed dev-76 ba-daemon"]
-fn live_daemon_fallback() {
+fn live_daemon_serves_what_the_process_cannot() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let daemon = std::env::var_os("BAKU_DAEMON_BIN").expect("set BAKU_DAEMON_BIN");
@@ -373,5 +373,115 @@ fn explicit_entry_does_not_extend_script_root() {
             .success()
     );
     assert!(!root.join("bad.glb").exists());
+    assert_eq!(status(dir), before);
+}
+
+#[test]
+fn overlaps_and_clearance_measure_triangles_in_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let run = |command: &str, params: Value| {
+        cli(dir)
+            .args(["--native-strict", command, "--json", &params.to_string()])
+            .output()
+            .unwrap()
+    };
+    // The result of a command, which must have the shape its spec declares.
+    let call = |command: &str, params: Value| {
+        let result = ok(run(command, params));
+        let spec = ba_spec::SpecRegistry::find_command(command).unwrap();
+        let errors = ba_spec::validate_params(&result, &spec.result_schema);
+        assert!(errors.is_empty(), "{command}: {errors:?} in {result}");
+        result
+    };
+    ok(run(
+        "script.run",
+        json!({"code": r#"
+            ba.mesh.cube({name:"Base"});
+            ba.mesh.cube({name:"Near",location:[2.001,0,0]});
+            ba.mesh.cube({name:"Inner",size:0.5,location:[0.25,0,0]});
+            ba.mesh.cube({name:"Crossing",location:[0.5,1.5,0.5]});
+            ba.mesh.uv_sphere({name:"Ball",radius:1,location:[0,0,5]});
+            ba.mesh.cube({name:"Corner",size:0.2,location:[0.8,0.8,5.8]});
+        "#}),
+    ));
+    let before = status(dir);
+
+    // A millimetre between two faces.
+    let near = call("spatial.clearance", json!({"a":"Base","b":"Near"}));
+    assert_eq!(near["state"], "NEAR_GAP");
+    assert!((near["gap_mm"].as_f64().unwrap() - 1.).abs() < 0.001, "{near}");
+    assert_eq!(near["gap_mm"], near["signed_distance_mm"]);
+    assert_eq!(near["closest_a"][0], 1.0);
+    assert!((near["closest_b"][0].as_f64().unwrap() - 1.001).abs() < 1e-6);
+
+    // A cube in the corner of a ball's bounding box is clear of the ball itself.
+    let pair = json!({"objects":["Ball","Corner"]});
+    let boxes = call("scene.overlaps", pair.clone());
+    assert_eq!(boxes["mode"], "aabb");
+    assert_eq!(boxes["overlap_count"], 1);
+    let mut exact = pair;
+    exact["exact"] = json!(true);
+    exact["gap"] = json!(true);
+    let surfaces = call("scene.overlaps", exact);
+    assert_eq!(surfaces["mode"], "exact");
+    assert_eq!(surfaces["aabb_candidates"], 1);
+    assert_eq!(surfaces["overlap_count"], 0);
+    assert_eq!(surfaces["pairs"], json!([]));
+    assert_eq!(surfaces["gaps"], json!([{"a":"Ball","b":"Corner","distance":0.0}]));
+    let clear = call("spatial.clearance", json!({"a":"Corner","b":"Ball"}));
+    assert_eq!(clear["state"], "DISJOINT");
+    let gap = clear["gap_mm"].as_f64().unwrap();
+    assert!((212.0..260.0).contains(&gap), "{clear}");
+
+    // Containment and crossing, each with a depth.
+    let all = call("scene.overlaps", json!({"exact":true}));
+    assert_eq!(all["objects_checked"], 6);
+    // Near and Crossing overlap too; the ball and the cube in its corner do not.
+    assert_eq!(all["aabb_candidates"], 4);
+    assert_eq!(all["overlap_count"], 3);
+    let row = |b: &str| {
+        all["pairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["a"] == "Base" && row["b"] == b)
+            .unwrap_or_else(|| panic!("no Base/{b} in {all}"))
+    };
+    assert_eq!(row("Inner")["contained"], "b_in_a");
+    assert_eq!(row("Inner")["intersecting_tris"], 0);
+    assert_eq!(row("Crossing")["contained"], Value::Null);
+    assert!(row("Crossing")["intersecting_tris"].as_u64().unwrap() > 0);
+    assert_eq!(row("Crossing")["intersection"]["min"], json!([-0.5, 0.5, -0.5]));
+    assert_eq!(row("Crossing")["intersection"]["max"], json!([1.0, 1.0, 1.0]));
+    let batch = call(
+        "spatial.clearance",
+        json!({"pairs":[["Base","Near"],{"a":"Inner","b":"Base"},["Crossing","Base"]]}),
+    );
+    assert_eq!(batch["worst_pair"], 1);
+    assert_eq!(batch["worst_state"], "INTERSECTING");
+    assert_eq!(batch["min_distance_mm"], 0.0);
+    assert_eq!(batch["failing_frames"], json!([1]));
+    let results = batch["results"].as_array().unwrap();
+    assert_eq!(results[0]["state"], "NEAR_GAP");
+    assert_eq!(results[1]["signed_distance_mm"], -750.0);
+    assert_eq!(results[2]["signed_distance_mm"], -500.0);
+    assert!(results.iter().all(|row| row["frame"] == 1));
+
+    // What this host does not measure is named, never answered by halves.
+    for (command, params) in [
+        ("spatial.clearance", json!({"a":"Base","b":"Near","frame":5})),
+        ("scene.overlaps", json!({"include_children":true})),
+    ] {
+        let refused = run(command, params);
+        assert!(!refused.status.success());
+        let body: Value = serde_json::from_slice(&refused.stderr).unwrap();
+        assert_eq!(body["error"]["code"], "FallbackRequired", "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.ends_with("requires ba-daemon"), "{message}");
+    }
+    let missing = run("spatial.clearance", json!({"a":"Base","b":"Absent"}));
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Absent"));
     assert_eq!(status(dir), before);
 }

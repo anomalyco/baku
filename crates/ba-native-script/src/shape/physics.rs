@@ -99,6 +99,15 @@ fn aabb_of(pts: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
     (lo.to_array(), hi.to_array())
 }
 
+/// The machine GPU slot a solve holds while it runs, when the hosting process queues for
+/// one: a solve started from the CLI then waits its turn behind renders and other solves
+/// instead of sharing the GPU with them.
+fn gpu_slot(solver: &str) -> Result<Option<ba_core::dom::gpu_gate::Guard>> {
+    ba_core::dom::gpu_gate::enter(solver).map_err(|e| {
+        diag::err("BA403", format!("no GPU slot for {solver}: {e:#}"), None, "wait for the GPU work in progress, or raise gpu_slots in the config", None)
+    })
+}
+
 /// Run native GPU XPBD cloth (`ba-cloth-gpu`) on a committed mesh in `Draft::doc`.
 /// Updates `target`'s geometry in-place to the final frame (baked in world space, identity transform).
 pub(super) fn cloth(draft: &mut Draft, p: &Value) -> Result<Value> {
@@ -232,6 +241,7 @@ pub(super) fn cloth(draft: &mut Draft, p: &Value) -> Result<Value> {
 
     let topo = ClothTopology::new(&rest, &tris, &[], &pins, fabric)
         .map_err(|e| diag::err("BA303", format!("cloth topology failed: {e}"), None, "ensure the cloth is a subdivided mesh (e.g. plane(w, d, { segs: 48 }))", None))?;
+    let _slot = gpu_slot("cloth.solve")?;
     let mut solver = ClothSolver::new(topo, settings, &body_pts, &body_tris)
         .map_err(|e| diag::err("BA403", format!("GPU cloth solver init failed: {e}"), None, "ensure a compatible GPU/Vulkan/Metal adapter is available", None))?;
     let adapter = solver.adapter();
@@ -316,6 +326,7 @@ pub(super) fn fluid(draft: &mut Draft, p: &Value) -> Result<Value> {
         cfg.domain_max = [c[0] + sz[0] * 0.5, c[1] + sz[1] * 0.5, c[2] + sz[2] * 0.5];
     }
 
+    let _slot = gpu_slot("fluid.solve")?;
     let mut session = FluidSession::new();
     session
         .init_domain(cfg.clone())
@@ -495,6 +506,7 @@ pub(super) fn rigid(draft: &mut Draft, p: &Value) -> Result<Value> {
         ));
     }
 
+    let _slot = gpu_slot("rigid.solve")?;
     let ctx = GpuContext::acquire()
         .map_err(|e| diag::err("BA403", format!("GPU context unavailable for rigid(): {e}"), None, "", None))?;
     let timeline = ba_rigid_gpu::solve(&ctx.device, &ctx.queue, &bodies, settings)

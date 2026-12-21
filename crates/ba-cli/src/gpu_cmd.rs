@@ -55,6 +55,24 @@ pub fn acquire(globals: &Globals, workload: &str) -> Result<Option<Admission>, C
         .map_err(|e| CliError::new("GPU_BUSY", e.to_string()))
 }
 
+/// A slot for a solver that runs inside this process: scripted physics and the solve
+/// commands. None when slots are unlimited, and when this process or the `ba gpu run`
+/// that started it already holds one.
+pub fn enter(globals: &Globals, workload: &str) -> Result<Option<Admission>, CliError> {
+    if std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty()) {
+        return Ok(None);
+    }
+    let cfg = config()?;
+    let own = std::process::id();
+    if gpu_slot::slot_states(&prefix(globals, &cfg), cfg.gpu_slots)
+        .iter()
+        .any(|slot| slot.holder.as_ref().is_some_and(|h| h.pid == own))
+    {
+        return Ok(None);
+    }
+    acquire(globals, workload)
+}
+
 pub fn wait_ms(admission: &Option<Admission>) -> f64 {
     admission
         .as_ref()

@@ -1,6 +1,7 @@
 //! Inline spatial QA: topology, 3D AABB contact-graph connectivity, clearances, scale and framing.
 use crate::{Draft, Object, topology};
 use anyhow::Result;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use glam::Vec3;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -77,8 +78,11 @@ pub(crate) fn inspect_scene(draft: &Draft, opts: &Value) -> Result<Value> {
                 watertight += 1;
             } else {
                 let is_cloth = rec.is_some_and(|r| r["isCloth"] == true);
-                if be > 0 && !is_cloth {
-                    open.push(json!({"name": obj.name, "boundaryEdges": be}));
+                // Cloth is an open sheet by design: its boundary is not a defect.
+                if be > 0 {
+                    if !is_cloth {
+                        open.push(json!({"name": obj.name, "boundaryEdges": be}));
+                    }
                 } else if nm == 0 {
                     non_watertight.push(json!({"name": obj.name, "reason": "degenerate, pinched, or inconsistent winding"}));
                 }
@@ -243,4 +247,52 @@ pub(crate) fn pair_clearance(draft: &Draft, a: &str, b: &str) -> Result<Value> {
     let gap = aabb_gap(a0, a1, b0, b1);
     let status = if gap < -0.0005 { "intersecting" } else if gap <= 0.0005 { "contact" } else if gap <= 0.005 { "near" } else { "clear" };
     Ok(json!({"a": a, "b": b, "gap_m": round4(gap), "status": status}))
+}
+/// The evaluated world-space triangles of the scene's meshes, for exact spatial queries:
+/// per object whether it is a user part and whether it is watertight, its vertices as
+/// little-endian f64 triples and its triangles as little-endian u32 triples, in base64.
+/// `names` selects objects, hidden ones included; without it every visible mesh is read.
+pub(crate) fn surfaces(draft: &Draft, names: &Value) -> Result<Value> {
+    let evaluated = crate::studio::evaluated(&draft.doc)?;
+    let wanted: Option<Vec<&str>> = names
+        .as_array()
+        .map(|list| list.iter().filter_map(Value::as_str).collect());
+    let mut found: Vec<(&Object, bool)> = evaluated
+        .meshes
+        .iter()
+        .filter(|obj| wanted.as_ref().is_none_or(|w| w.contains(&obj.name.as_str())))
+        .map(|obj| (obj, true))
+        .collect();
+    // A hidden object is not evaluated; a request that names it still measures its mesh.
+    for name in wanted.iter().flatten() {
+        if !found.iter().any(|(obj, _)| obj.name == *name)
+            && let Some(obj) = draft.doc.meshes.iter().find(|obj| obj.name == *name)
+        {
+            found.push((obj, false));
+        }
+    }
+    let mut out = Vec::with_capacity(found.len());
+    for (obj, visible) in found {
+        let rec = crate::studio::named(&draft.doc.studio["objects"], &obj.name);
+        let world = obj.transform.matrix().as_dmat4();
+        let mut positions = Vec::with_capacity(obj.geometry.positions.len() * 24);
+        for &p in &obj.geometry.positions {
+            for x in world.transform_point3(Vec3::from_array(p).as_dvec3()).to_array() {
+                positions.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        let mut triangles = Vec::with_capacity(obj.geometry.indices.len() * 12);
+        for corner in obj.geometry.indices.iter().flatten() {
+            triangles.extend_from_slice(&corner.to_le_bytes());
+        }
+        out.push(json!({
+            "name": obj.name,
+            "visible": visible,
+            "part": rec.is_none_or(|r| r["studioRig"] != true && r["isDecal"] != true),
+            "closed": topology::inspect(obj).is_ok_and(|rep| rep["watertight"] == true),
+            "positions": STANDARD.encode(positions),
+            "triangles": STANDARD.encode(triangles),
+        }));
+    }
+    Ok(json!(out))
 }

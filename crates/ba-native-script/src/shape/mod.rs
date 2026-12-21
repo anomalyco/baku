@@ -402,6 +402,7 @@ impl Arena {
                 let b = p["b"].as_str().context("missing b")?;
                 return qa::pair_clearance(draft, a, b);
             }
+            "surfaces" => return qa::surfaces(draft, &p["names"]),
             "nearest" => {
                 let needle = p["input"].as_str().unwrap_or_default();
                 let cands: Vec<&str> = p["candidates"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
