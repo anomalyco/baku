@@ -108,10 +108,13 @@ Environment
     0
 }
 
-fn guide() -> i32 {
-    output::print_text(STUDIO);
-    output::print_text(&ba_spec::guide::guide());
-    0
+pub fn guide(globals: &Globals, args: &[String]) -> i32 {
+    if args.is_empty() {
+        output::print_text(STUDIO);
+        output::print_text(&ba_spec::guide::guide());
+        return 0;
+    }
+    lookup(globals, args, true)
 }
 
 // The core uses one blank-line-delimited block per topic. CLI extends to
@@ -129,9 +132,10 @@ fn topics() -> impl Iterator<Item = (&'static str, &'static str)> {
 fn topic(name: &str) -> Result<String, CliError> {
     if name.eq_ignore_ascii_case("CLI") {
         let guide = ba_spec::guide::guide();
-        return Ok(guide[ba_spec::guide::core().len()..]
-            .trim_start()
-            .to_owned());
+        let (_, body) = guide
+            .split_once("\nCLI\n")
+            .expect("guide has a CLI section");
+        return Ok(format!("CLI\n{body}"));
     }
     // The loop covers stills, contact sheets and sequences.
     let key = if name.eq_ignore_ascii_case("Renders") {
@@ -249,6 +253,10 @@ pub fn commands(globals: &Globals, args: &[String]) -> i32 {
 }
 
 pub fn describe(globals: &Globals, args: &[String]) -> i32 {
+    lookup(globals, args, false)
+}
+
+fn lookup(globals: &Globals, args: &[String], allow_topics: bool) -> i32 {
     if args.iter().any(|arg| arg == "--search") {
         let query: Vec<_> = args
             .iter()
@@ -272,10 +280,14 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
             continue;
         } else if arg.starts_with('-') {
             return usage(&format!("unknown flag '{arg}' for describe"));
-        } else if name.is_none() {
-            name = Some(arg.clone());
+        } else if let Some(name) = &mut name {
+            if !allow_topics {
+                return usage(&format!("unexpected argument '{arg}' for describe"));
+            }
+            name.push(' ');
+            name.push_str(arg);
         } else {
-            return usage(&format!("unexpected argument '{arg}' for describe"));
+            name = Some(arg.clone());
         }
     }
     if errors {
@@ -285,7 +297,11 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
         return describe_errors(globals, as_json);
     }
     let Some(name) = name else {
-        return if args.is_empty() { guide() } else { help() };
+        return if allow_topics {
+            usage("Expected a topic or command before --full or --json")
+        } else {
+            help()
+        };
     };
     // The CLI's own subcommands are not in the registry; session.list, the README's way to
     // find ids, included. Describe answers them with their usage.
@@ -300,7 +316,12 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
 
     let registry = SpecRegistry::load_all();
     let Some(spec) = registry.describable(&name) else {
-        let error = match topic(&name) {
+        let result = if allow_topics {
+            topic(&name)
+        } else {
+            Err(unknown_command(&name))
+        };
+        let error = match result {
             Ok(text) => {
                 if as_json {
                     output::print_json(&json!({"topic": name, "guide": text}), globals.pretty);

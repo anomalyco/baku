@@ -56,7 +56,7 @@ Code Mode, in an open session:
 ```js
 // @input: js <<'END'
 return await ba.scene.inspect({});
-// END
+END
 const run = await tools.shell({
   command: "ba --session NAME script - --root . <<'JS'\n" + inputs.js + "\nJS",
 });

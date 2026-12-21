@@ -218,6 +218,8 @@ fn set_edit(args: &mut McpArgs, value: &str) -> Result<(), CliError> {
 
 #[derive(Debug, Clone)]
 pub struct Parsed {
+    /// Original command before alias expansion, if present.
+    pub command: Option<String>,
     pub globals: Globals,
     pub invocation: Invocation,
 }
@@ -286,12 +288,14 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         // Before the command, -h/--help and -V/--version short-circuit.
         if command.is_none() && (arg == "-h" || arg == "--help") {
             return Ok(Parsed {
+                command: None,
                 globals,
                 invocation: Invocation::Help,
             });
         }
         if command.is_none() && (arg == "-V" || arg == "--version") {
             return Ok(Parsed {
+                command: None,
                 globals,
                 invocation: Invocation::Version,
             });
@@ -405,6 +409,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
 
     let Some(command) = command else {
         return Ok(Parsed {
+            command: None,
             globals,
             invocation: Invocation::Help,
         });
@@ -416,6 +421,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         .any(|arg| arg == "-h" || arg == "--help");
     if wants_help && let Some(text) = subcommand_help(&command, rest.first()) {
         return Ok(Parsed {
+            command: Some(command),
             globals,
             invocation: Invocation::SubHelp(text),
         });
@@ -430,7 +436,6 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
     }
     let invocation = match command.as_str() {
         "commands" => Invocation::Commands(rest),
-        "describe" if rest.is_empty() => Invocation::Help,
         "guide" if rest.is_empty() => Invocation::Guide,
         "guide" | "help" | "describe" => Invocation::Describe(rest),
         "update" => Invocation::Update(rest),
@@ -579,6 +584,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         },
     };
     Ok(Parsed {
+        command: Some(command),
         globals,
         invocation,
     })
@@ -1287,6 +1293,15 @@ mod tests {
             Invocation::Help
         ));
         assert!(matches!(parsed_for(&[]).invocation, Invocation::Help));
+    }
+
+    #[test]
+    fn describe_and_help_retain_their_command_after_global_flags() {
+        for command in ["describe", "help"] {
+            let parsed = parsed_for(&["--session", "guide", command, "--pretty"]);
+            assert_eq!(parsed.command.as_deref(), Some(command));
+            assert!(matches!(parsed.invocation, Invocation::Describe(args) if args.is_empty()));
+        }
     }
 
     #[test]

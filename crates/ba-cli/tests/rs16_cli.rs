@@ -1984,6 +1984,15 @@ fn help_summary_and_guide_aliases() {
     };
     let summary = run(&["--help"]);
     assert_eq!(summary, run(&["-h"]));
+    assert_eq!(summary, run(&["--session", "help", "describe"]));
+    let typo = ba(runtime.path(), &["describe", "render.sequenc"]);
+    assert_eq!(error_code(&typo), "UNKNOWN_COMMAND");
+    assert!(
+        stderr_json(&typo)["error"]["details"]["suggestions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("render.sequence"))
+    );
     assert!(summary.lines().count() <= 75);
     for cue in [
         "--native-strict",
@@ -2016,7 +2025,10 @@ fn help_summary_and_guide_aliases() {
         );
         let edit = run(&[alias, "EdIt"]);
         assert!(edit.starts_with("edit\n") && guide.contains(&edit));
-        assert_eq!(run(&[alias, "bpy to JS"]), run(&["guide", "BPY TO JS"]));
+        assert_eq!(
+            run(&[alias, "bpy", "to", "JS"]),
+            run(&["guide", "BPY TO JS"])
+        );
 
         let unknown = ba(runtime.path(), &[alias, "missing"]);
         assert_eq!(unknown.status.code(), Some(2));

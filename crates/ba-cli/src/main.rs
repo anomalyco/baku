@@ -121,8 +121,11 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Version => version(),
         Invocation::Update(args) => update::run(&globals, &args),
         Invocation::Changelog(args) => changelog::run(&globals, &args),
-        Invocation::Guide => registry_cmds::describe(&globals, &[]),
-        Invocation::Describe(list) => registry_cmds::describe(&globals, &list),
+        Invocation::Guide => registry_cmds::guide(&globals, &[]),
+        Invocation::Describe(list) if parsed.command.as_deref() == Some("describe") => {
+            registry_cmds::describe(&globals, &list)
+        }
+        Invocation::Describe(list) => registry_cmds::guide(&globals, &list),
         Invocation::Commands(list) => registry_cmds::commands(&globals, &list),
         Invocation::Search(list) => registry_cmds::search(&globals, &list),
         Invocation::Daemon(list) => run_daemon(&globals, &list),
