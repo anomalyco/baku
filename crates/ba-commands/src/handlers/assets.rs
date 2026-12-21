@@ -43,10 +43,12 @@ pub(super) fn confined_destination(path: &Path) -> Option<Result<PathBuf, Comman
     #[cfg(feature = "script")]
     if let Some(jail) = program_roots() {
         return Some(match path.to_str() {
-            Some(raw) => jail.destination("command", raw).map_err(|error| CommandError {
-                fix_hint: error.fix_hint.or_else(|| Some(ROOT_HINT.into())),
-                ..error
-            }),
+            Some(raw) => jail
+                .destination("command", raw)
+                .map_err(|error| CommandError {
+                    fix_hint: error.fix_hint.or_else(|| Some(ROOT_HINT.into())),
+                    ..error
+                }),
             None => Err(refused("invalid path")),
         });
     }

@@ -115,7 +115,7 @@ const COMMANDS: &[(&str, HandlerFn)] = &[
 ];
 
 /// The entries a program calls as functions: `ba.cloth.solve(...)`, `ba.fluid.solve(...)`.
-pub(super) fn script_functions() -> impl Iterator<Item = &'static str> {
+pub(crate) fn script_functions() -> impl Iterator<Item = &'static str> {
     native::COMMANDS
         .iter()
         .map(|(name, _)| *name)

@@ -273,8 +273,8 @@ fn run_registered_blocks(
     ctx: &mut CommandContext<'_>,
     _blocks: &[String],
 ) -> Result<Vec<String>, CommandError> {
-    let request = crate::native_core_ops::session::open_request()
-        .unwrap_or_else(|| serde_json::json!({}));
+    let request =
+        crate::native_core_ops::session::open_request().unwrap_or_else(|| serde_json::json!({}));
     let (ran, wrote) = with_session(ctx, |session| {
         native_script_ops::run_text_scripts(session, &request)
     });

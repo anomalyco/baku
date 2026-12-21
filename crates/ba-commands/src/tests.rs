@@ -1,0 +1,266 @@
+//! The registry on the native engine: every command of the spec is served, a failed command
+//! leaves the session as it found it, and a program reaches the session's commands, files and
+//! journal through `script.run`.
+
+use crate::{CommandContext, HandlerRegistry, SessionState};
+use ba_core::dom::{NativeEngine, ResetSpec};
+use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use ba_spec::SpecRegistry;
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct Session {
+    engine: NativeEngine,
+    state: SessionState,
+    config: BaConfig,
+    specs: SpecRegistry,
+    reg: HandlerRegistry,
+    dir: tempfile::TempDir,
+}
+
+impl Session {
+    /// Blender's factory scene: Cube, Camera and Light.
+    fn factory() -> Self {
+        let bytes = ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()
+        .expect("reset scene");
+        let id = format!(
+            "registry-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        Self {
+            engine: NativeEngine::from_bytes(&bytes).expect("native engine"),
+            state: SessionState::new(id),
+            config: BaConfig::default(),
+            specs: SpecRegistry::load_all(),
+            reg: HandlerRegistry::new(),
+            dir: tempfile::tempdir().expect("temp dir"),
+        }
+    }
+
+    fn call(&mut self, cmd: &str, params: Value) -> Result<Value, CommandError> {
+        self.reg.dispatch(
+            cmd,
+            &params,
+            &mut self.engine,
+            &mut self.state,
+            &mut self.config,
+            &self.specs,
+        )
+    }
+
+    fn ok(&mut self, cmd: &str, params: Value) -> Value {
+        self.call(cmd, params)
+            .unwrap_or_else(|e| panic!("{cmd} failed: {:?} {} {:?}", e.code, e.message, e.details))
+    }
+
+    fn err(&mut self, cmd: &str, params: Value) -> CommandError {
+        match self.call(cmd, params) {
+            Ok(value) => panic!("{cmd} succeeded: {value:#}"),
+            Err(error) => error,
+        }
+    }
+
+    /// The real path of this session's private directory, as a program's root.
+    fn root(&self) -> std::path::PathBuf {
+        self.dir.path().canonicalize().expect("temp dir")
+    }
+
+    fn cube_x(&self) -> f64 {
+        let location = crate::shots::rna_value(&self.engine, "data.objects[\"Cube\"].location");
+        location.expect("location")[0].as_f64().expect("x")
+    }
+}
+
+#[test]
+fn every_command_of_the_spec_has_a_handler() {
+    let specs = SpecRegistry::load_all();
+    assert_eq!(HandlerRegistry::new().names(), specs.names());
+    for name in crate::handlers::physics::script_functions() {
+        assert!(specs.get(name).is_none(), "{name} is a command");
+    }
+}
+
+fn moved_then_failed(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
+    let cube = ctx
+        .engine
+        .find(ba_core::dom::Kind::Object, "Cube")
+        .expect("Cube");
+    ctx.engine
+        .set_vec(cube, "location", &[4., 0., 0.])
+        .expect("write");
+    Err(CommandError::new(ErrorCode::InvalidState, "after the edit"))
+}
+
+#[test]
+fn a_failed_command_leaves_the_scene_and_the_dirty_flag() {
+    let mut s = Session::factory();
+    // camera.fit writes the scene, so the registry marks the session dirty before the handler.
+    s.reg.register("camera.fit", moved_then_failed);
+    let bytes = s.engine.exact_save().to_vec();
+    let count = s.state.command_count;
+    let error = s.err("camera.fit", json!({}));
+    assert_eq!(error.message, "after the edit");
+    assert_eq!(s.engine.exact_save(), bytes.as_slice());
+    assert!(!s.state.dirty);
+    assert_eq!(s.state.command_count, count);
+    assert_eq!(s.cube_x(), 0.0);
+}
+
+#[test]
+fn a_command_writes_through_the_sessions_journal() {
+    let mut s = Session::factory();
+    let path = s.dir.path().join("scene.glb");
+    let path = path.to_string_lossy().into_owned();
+    s.ok("export.glb", json!({"path": path}));
+    assert!(std::path::Path::new(&path).is_file());
+    // Without a restore point nothing is kept.
+    assert!(s.state.files.is_empty());
+    // A snapshot is a restore point for the files the session writes after it.
+    s.ok("snapshot.save", json!({"name": "before"}));
+    let point = s.state.latest_file_point().expect("a restore point");
+    assert!(!s.state.files.touched_since(point));
+    s.ok("export.glb", json!({"path": path}));
+    assert!(s.state.files.touched_since(point));
+}
+
+#[cfg(feature = "script")]
+mod script {
+    use super::*;
+
+    fn run(s: &mut Session, params: Value) -> Result<Value, CommandError> {
+        s.call("script.run", params)
+    }
+
+    #[test]
+    fn a_program_calls_the_sessions_commands_and_functions() {
+        let mut s = Session::factory();
+        let out = run(
+            &mut s,
+            json!({"code": "const scene = await ba.scene.inspect({}); const cube = await ba.scene.object_inspect({name: 'Cube'}); const presets = await ba.cloth.presets(); return [scene.objects.length, cube.name, Array.isArray(presets) && presets.length > 0, typeof ba.fluid.solve, typeof ba.rigid.solve, typeof ba.script, typeof ba.job];"}),
+        )
+        .unwrap();
+        assert_eq!(
+            out["result"],
+            json!([
+                3,
+                "Cube",
+                true,
+                "function",
+                "function",
+                "undefined",
+                "undefined"
+            ])
+        );
+        // Reads only: nothing changed, nothing to save.
+        assert!(out.get("changed").is_none(), "{out}");
+        assert!(!s.state.dirty);
+    }
+
+    #[test]
+    fn a_call_from_a_program_is_admitted_like_a_clients() {
+        let mut s = Session::factory();
+        let out = run(
+            &mut s,
+            json!({"code": "try { await ba.spatial.clearance({a: 'Cube'}); } catch (e) { return [e.code, e.command]; }"}),
+        )
+        .unwrap();
+        assert_eq!(
+            out["result"],
+            json!(["VALIDATION_ERROR", "spatial.clearance"])
+        );
+    }
+
+    #[test]
+    fn the_dirty_flag_follows_what_the_program_left() {
+        let mut s = Session::factory();
+        let write = "D.objects.get('Cube').location = [2, 0, 0];";
+        let out = run(&mut s, json!({"code": write})).unwrap();
+        assert!(out.get("changed").is_some(), "{out}");
+        assert!(s.state.dirty);
+        assert_eq!(s.cube_x(), 2.0);
+
+        // A save the program makes after its last write leaves the session clean.
+        let file = s.dir.path().join("saved.blend");
+        let file = file.to_string_lossy().replace('\\', "/");
+        run(
+            &mut s,
+            json!({"code": format!("D.objects.get('Cube').location = [3, 0, 0]; await ba.session.save({{path: '{file}'}});")}),
+        )
+        .unwrap();
+        assert!(!s.state.dirty);
+        assert_eq!(s.cube_x(), 3.0);
+
+        // A run that fails is put back whole, the flag included.
+        let error = run(
+            &mut s,
+            json!({"code": format!("{write} throw new Error('boom');")}),
+        )
+        .unwrap_err();
+        assert_eq!(error.details.as_ref().unwrap()["rolled_back"], true);
+        assert!(!s.state.dirty);
+        assert_eq!(s.cube_x(), 3.0);
+
+        // Without atomic the write stays, and so the session has something to save.
+        run(
+            &mut s,
+            json!({"atomic": false, "code": format!("{write} throw new Error('boom');")}),
+        )
+        .unwrap_err();
+        assert!(s.state.dirty);
+        assert_eq!(s.cube_x(), 2.0);
+    }
+
+    #[test]
+    fn a_program_s_commands_write_under_its_root() {
+        let mut s = Session::factory();
+        let root = s.root();
+        let out = run(
+            &mut s,
+            json!({"root": root, "code": "const made = await ba.export.glb({path: 'out/scene.glb'}); let refused; try { await ba.export.glb({path: '/outside.glb'}); } catch (e) { refused = e.code; } return [made.path, refused];"}),
+        )
+        .unwrap();
+        let made = root.join("out/scene.glb");
+        assert!(made.is_file(), "{out}");
+        assert_eq!(out["result"][1], "VALIDATION_ERROR", "{out}");
+        assert!(!std::path::Path::new("/outside.glb").exists());
+
+        // A failed atomic run takes the files its commands wrote back with it.
+        let error = run(
+            &mut s,
+            json!({"root": root, "code": "await ba.export.glb({path: 'gone.glb'}); throw new Error('boom');"}),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ScriptError);
+        assert!(!root.join("gone.glb").exists());
+        assert!(made.is_file());
+    }
+
+    #[test]
+    fn opening_a_file_runs_the_blocks_it_registers() {
+        let mut s = Session::factory();
+        let file = s.dir.path().join("blocks.blend");
+        let file = file.to_string_lossy().replace('\\', "/");
+        run(
+            &mut s,
+            json!({"code": "const t = D.texts.new('move'); t.from_string(\"D.objects.get('Cube').location = [5, 0, 0];\"); t.use_module = true;"}),
+        )
+        .unwrap();
+        s.ok("session.save", json!({"path": file}));
+        s.ok("session.reset", json!({}));
+        let plain = s.ok("session.open", json!({"path": file}));
+        assert!(plain.get("scripts_ran").is_none(), "{plain}");
+        assert_eq!(s.cube_x(), 0.0);
+        let opened = s.ok("session.open", json!({"path": file, "run_scripts": true}));
+        assert_eq!(opened["scripts_ran"], json!(["move"]));
+        assert_eq!(opened["dirty"], true);
+        assert!(s.state.dirty);
+        assert_eq!(s.cube_x(), 5.0);
+    }
+}

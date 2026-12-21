@@ -13,6 +13,8 @@ pub mod phases;
 pub mod render_inputs;
 pub mod shots;
 pub mod state;
+#[cfg(test)]
+mod tests;
 
 pub use ba_core::dom::NativeEngine;
 pub use native_core_ops::checkpoint;

@@ -1,10 +1,10 @@
 //! A .blend stores paths, not the loaded contents of external files.
 //! A render runs in another process and reads those files itself, so a file
 //! that changed after the session read it would render bytes the author never
-//! saw. Stamp every external input when the session loads it: [`Inputs::rebase`]
-//! for a scene that was just opened, and [`Inputs::loaded`] for a file a program
-//! read. A refresh never blesses a path it has not seen; an input without a
-//! load-time stamp fails closed.
+//! saw. Stamp every external input when the session loads it: [`Inputs::loaded`]
+//! for a file a program read; the walk that stamps the files of a scene that was
+//! just opened is `render_inputs/scan.rs`. A refresh never blesses a path it has
+//! not seen; an input without a load-time stamp fails closed.
 use crate::file_rollback;
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::json;
@@ -408,4 +408,3 @@ fn normalize(path: PathBuf) -> PathBuf {
     }
     out
 }
-
