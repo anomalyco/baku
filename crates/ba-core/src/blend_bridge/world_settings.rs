@@ -188,7 +188,7 @@ pub(in crate::blend_bridge) fn integrator_profile(
     let fast_gi_method = cycles("fast_gi_method")
         .filter(|v| matches!(v, 0. | 1.))
         .unwrap_or(0.) as u32;
-    let (ao_energy, ao_distance) = match world_ao {
+    let (mut ao_energy, mut ao_distance) = match world_ao {
         Some((energy, distance)) => (
             energy
                 .filter(|v| v.is_finite() && (0.0..=2_147_483_647.).contains(v))
@@ -199,6 +199,14 @@ pub(in crate::blend_bridge) fn integrator_profile(
         ),
         None => (0., 10.),
     };
+    if world_ao.is_some() && version.0 <= 232 {
+        if ao_distance == 0. {
+            ao_distance = 10.;
+        }
+        if ao_energy == 0. {
+            ao_energy = 1.;
+        }
+    }
     IntegratorProfile {
         total: bounces("max_bounces", 12.),
         diffuse: bounces("diffuse_bounces", 4.),

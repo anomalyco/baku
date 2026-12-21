@@ -509,7 +509,7 @@ mod cases {
                 bounded(scene, "ao_bounces_render", 1024.).map_or(1, |v| v as u32)
             };
             let fast_gi_method = bounded(scene, "fast_gi_method", 1.).unwrap_or(0.) as u32;
-            let (ao_energy, ao_distance) = match world_ao {
+            let (mut ao_energy, mut ao_distance) = match world_ao {
                 Some((energy, distance)) => (
                     energy
                         .filter(|v| v.is_finite() && (0.0..=2_147_483_647.).contains(v))
@@ -520,6 +520,14 @@ mod cases {
                 ),
                 None => (0., 10.),
             };
+            if world_ao.is_some() && version.0 <= 232 {
+                if ao_distance == 0. {
+                    ao_distance = 10.;
+                }
+                if ao_energy == 0. {
+                    ao_energy = 1.;
+                }
+            }
             vec![
                 bounce("max_bounces", 12.) as f32,
                 bounce("diffuse_bounces", 4.) as f32,
