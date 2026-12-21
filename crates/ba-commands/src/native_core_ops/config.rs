@@ -91,12 +91,14 @@ fn set(
     for (key, value) in &updates {
         apply_update(&mut next, key, value)?;
     }
-    // A machine-wide backend must be verified on its device before publication. This session
-    // runs no renderer to verify it on, whatever apply_engine asks for.
-    if persist
+    let executor = crate::render_executor::enabled();
+    let changed = next.cycles_device != ctx.config.cycles_device;
+    // A machine-wide backend must be verified on its device before publication, and only a
+    // renderer can verify it: this session's own engine opens no device.
+    let publish_backend = persist
         && updates.contains_key("cycles_device")
-        && !matches!(next.cycles_device.as_str(), "AUTO" | "CPU")
-    {
+        && !matches!(next.cycles_device.as_str(), "AUTO" | "CPU");
+    if publish_backend && !(apply_engine && executor) {
         let hint = if apply_engine && ctx.engine.gpu_enabled() {
             "This session has no running GPU renderer to verify cycles_device on (apply_engine): persist AUTO or CPU, or set the backend without persist."
         } else {
@@ -104,7 +106,12 @@ fn set(
         };
         return Err(invalid_state("Cannot persist an unverified Cycles backend").with_hint(hint));
     }
-    if apply_engine && next.cycles_device != ctx.config.cycles_device {
+    // The renderer says whether it has the device before anything is changed, stored or
+    // published: a device it rejects leaves the session, the file and the live record alone.
+    if apply_engine && executor && (publish_backend || changed) {
+        crate::render_executor::configure(&next)?;
+    }
+    if apply_engine && changed {
         // A renderer this session started runs on the device it resolved at its start: the
         // next render starts one on the device set here.
         ctx.engine.stop_renderer();
@@ -450,5 +457,105 @@ mod tests {
             );
             assert_eq!(set.unwrap()["persisted"], true, "{device}");
         }
+    }
+    /// A renderer that verifies a device by name and records what it was asked.
+    struct Verifier {
+        asked: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl crate::render_executor::RenderExecutor for Verifier {
+        fn reserve(&mut self, _config: &BaConfig) -> Result<bool, CommandError> {
+            Ok(true)
+        }
+        fn configure(&mut self, device: &str) -> Result<(), CommandError> {
+            self.asked.borrow_mut().push(device.to_string());
+            if device == "OPTIX" {
+                return Err(invalid_state("no OptiX device on this machine"));
+            }
+            Ok(())
+        }
+        fn execute(
+            &mut self,
+            _task: crate::render_executor::Task,
+        ) -> Result<crate::render_executor::Outcome, CommandError> {
+            Err(invalid_state("this renderer only verifies devices"))
+        }
+        fn tick(&mut self) {}
+        fn identity(&self) -> Option<Value> {
+            None
+        }
+    }
+
+    /// Takes the renderer off this thread again however the test ends.
+    struct Installed;
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            crate::render_executor::install(None);
+        }
+    }
+
+    #[test]
+    fn a_device_is_verified_on_the_renderer_before_anything_changes() {
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        crate::render_executor::install(Some(Box::new(Verifier {
+            asked: std::rc::Rc::clone(&asked),
+        })));
+        let _installed = Installed;
+        let mut h = Harness::empty();
+        let file = h.dir.path().join("config.json");
+        let before = h.config.clone();
+        let generation = h.state.producer_generation;
+
+        // A device the renderer rejects changes nothing: not the session, not the file.
+        for persist in [false, true] {
+            let error = set_in(
+                &mut h,
+                json!({"cycles_device": "OPTIX", "gpu_slots": 7, "persist": persist}),
+                &file,
+            )
+            .expect_err("rejected device");
+            assert_eq!(error.message, "no OptiX device on this machine");
+            assert_eq!(h.config, before);
+            assert_eq!(h.state.producer_generation, generation);
+            assert!(!file.exists());
+        }
+        assert_eq!(*asked.borrow(), ["OPTIX", "OPTIX"]);
+
+        // One it accepts is applied, and with persist published: it was verified once.
+        asked.borrow_mut().clear();
+        let result = set_in(
+            &mut h,
+            json!({"cycles_device": "METAL", "persist": true}),
+            &file,
+        )
+        .unwrap();
+        assert_eq!(result["persisted"], true);
+        assert_eq!(h.config.cycles_device, "METAL");
+        assert_eq!(*asked.borrow(), ["METAL"]);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written, json!({"cycles_device": "METAL"}));
+
+        // A stored preference is not the renderer's business, and without apply_engine a
+        // backend is not verified, so it is not published either.
+        asked.borrow_mut().clear();
+        set_in(
+            &mut h,
+            json!({"cycles_device": "CUDA", "apply_engine": false}),
+            &file,
+        )
+        .unwrap();
+        let unverified = set_in(
+            &mut h,
+            json!({"cycles_device": "CUDA", "apply_engine": false, "persist": true}),
+            &file,
+        )
+        .expect_err("unverified backend");
+        assert_eq!(
+            unverified.message,
+            "Cannot persist an unverified Cycles backend"
+        );
+        assert!(asked.borrow().is_empty());
     }
 }
