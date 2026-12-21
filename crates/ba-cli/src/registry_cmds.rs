@@ -134,7 +134,7 @@ fn topics() -> impl Iterator<Item = (&'static str, &'static str)> {
 fn topic(name: &str) -> Result<String, CliError> {
     let local = ["CLI", "shape"];
     if let Some(k) = local.iter().find(|k| k.eq_ignore_ascii_case(name)) {
-        let guide = ba_spec::guide::guide();
+        let guide = ba_spec::guide::guide().replace("\r\n", "\n");
         let pos = guide.find(&format!("\n{k}\n")).expect("CLI guide section");
         return Ok(guide[pos + 1..].to_owned());
     }

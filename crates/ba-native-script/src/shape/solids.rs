@@ -8,11 +8,17 @@ use std::f32::consts::{PI, TAU};
 
 fn lathe(mut profile: Vec<[f32; 2]>, n: usize, mut closed: bool) -> Result<Geometry> {
     ensure!(profile.len() >= 2, "provide at least two [radius,z] points");
-    if closed && let Some(pole) = profile.iter().position(|p| p[0] == 0.) {
-        profile.rotate_left(pole);
-        if profile.last().unwrap()[0] != 0. {
-            profile.reverse();
-        }
+    if closed && profile.iter().any(|p| p[0] == 0.) {
+        // Cut the ring along the axis segment, never invent a horizontal
+        // cap at a non-pole. A single isolated pole pinches two shells.
+        let start = (0..profile.len())
+            .find(|&i| profile[i][0] == 0. && profile[(i + 1) % profile.len()][0] > 0.)
+            .context("include a positive profile radius")?;
+        profile.rotate_left(start);
+        ensure!(
+            profile.last().unwrap()[0] == 0.,
+            "a closed ring touching the axis needs two adjacent poles; use distinct bottom and top heights"
+        );
         closed = false;
     }
     if closed {

@@ -102,7 +102,7 @@ pub(crate) fn uv(g: &Geometry) -> Vec<[f32; 2]> {
     for face in &g.indices {
         let xyz = face.map(|i| Vec3::from_array(g.positions[i as usize]));
         let [a, b, c] = xyz;
-        let n = (b - a).cross(c - a);
+        let n = (b.as_dvec3() - a.as_dvec3()).cross(c.as_dvec3() - a.as_dvec3());
         let axis = n.abs().max_position();
         uv.extend(xyz.map(|v| {
             let p = (v - lo) / size;
@@ -160,6 +160,7 @@ fn require_solid(geometry: Geometry, fix: &str) -> Result<Geometry> {
 pub(crate) struct Arena {
     meshes: Vec<Object>,
     elements: usize,
+    sdf_evaluations: usize,
 }
 
 impl Arena {
@@ -176,9 +177,24 @@ impl Arena {
             "empty mesh; check dimensions and overlap"
         );
         ensure!(
-            g.positions.iter().flatten().all(|v| v.is_finite()),
-            "reduce dimensions to keep coordinates finite"
+            g.positions.iter().flatten().all(|v| v.abs() <= 1e6),
+            "use finite coordinates within ±1e6"
         );
+        let (lo, hi) = bounds(&g);
+        ensure!(
+            (hi - lo).max_element() >= 1e-9,
+            "increase the overall part size to at least 1e-9"
+        );
+        // Even finite coordinates can round onto the same point in f32,
+        // e.g. a small part moved far from the origin. Reject it before
+        // downstream modeling kernels see collapsed triangles.
+        for face in &g.indices {
+            let [a, b, c] = face.map(|v| Vec3::from_array(g.positions[v as usize]).as_dvec3());
+            ensure!(
+                (b - a).cross(c - a).length_squared() > 0.,
+                "collapsed triangle; increase dimensions or move closer to the origin"
+            );
+        }
         self.charge(&g)?;
         let id = self.meshes.len();
         self.meshes.push(Object {
@@ -210,7 +226,7 @@ impl Arena {
             let mut hi = -lo;
             for obj in &draft.doc.meshes {
                 let rec = crate::studio::named(&draft.doc.studio["objects"], &obj.name);
-                if !rec.is_some_and(|r| r["shape"] == true && r["linked"] != false) {
+                if !rec.is_some_and(|r| r["studioRig"] != true && r["linked"] != false) {
                     continue;
                 }
                 let world = obj.transform.matrix();
@@ -278,7 +294,7 @@ impl Arena {
             | "plane" | "revolve" => solids::build(kind, a, o)?,
             "extrude2d" => extrude::build(a, o)?,
             "tube" | "arcTube" | "sweep" | "loft" => sweep::build(kind, a, o)?,
-            "sdf" => sdf::build(a, o)?,
+            "sdf" => sdf::build(a, o, &mut self.sdf_evaluations)?,
             _ => {
                 let base = &self.get(id)?.geometry;
                 let target = if p["target"].is_null() {

@@ -25,6 +25,9 @@ fn accum(planes: &mut (DMat3, DVec3), n: DVec3) {
 }
 
 pub(super) fn apply(g: &Geometry, mask: &str, width: f32, segs: usize) -> Result<Geometry> {
+    if mask == "vertical" {
+        return super::extrude::vertical(g, width, segs);
+    }
     let w = width as f64;
     let (lo, hi) = super::bounds(g);
     let center = ((hi + lo) * 0.5).as_dvec3();
@@ -48,41 +51,36 @@ pub(super) fn apply(g: &Geometry, mask: &str, width: f32, segs: usize) -> Result
                 .context("remove degenerate faces before rounding")?,
         );
     }
-    // A rim on a turned part follows the cap, even if its axis is not Z.
-    // Cap vertices are shared by coplanar sectors; the outer edge has a
-    // sharp dihedral and at least one end on a curved run of side faces.
+    // A curved wall can meet either end cap. Detect shallow turns across
+    // adjacent faces, independent of the order of cap and wall triangles.
     let mut curved = vec![false; points.len()];
-    if mask == "rim" {
-        let mut first = vec![None; points.len()];
-        for i in 0..corners.len() {
-            let v = vertex(i);
-            let n = normals[i / 3];
-            let reference = first[v].get_or_insert(n);
-            let d = n.dot(*reference);
-            if (0.8660254..0.99999999).contains(&d) {
-                curved[v] = true;
+    let mut pairs = Vec::with_capacity(corners.len() / 2);
+    for i in 0..corners.len() {
+        let (x, y) = (vertex(i), vertex(next(i)));
+        if let Some(j) = adjacent.remove(&(y, x)) {
+            let dot = normals[i / 3].dot(normals[j / 3]);
+            if (0.8660254..0.99999999).contains(&dot) {
+                curved[x] = true;
+                curved[y] = true;
             }
+            pairs.push((i, j));
+        } else {
+            adjacent.insert((x, y), i);
         }
     }
     let mut selected = vec![];
-    for i in 0..corners.len() {
+    for (i, j) in pairs {
         let (x, y) = (vertex(i), vertex(next(i)));
-        let Some(j) = adjacent.remove(&(y, x)) else {
-            adjacent.insert((x, y), i);
-            continue;
-        };
         let a = points[x];
         let b = points[y];
         let edge = (b - a).normalize();
         let (left, right): (DVec3, DVec3) = (normals[i / 3], normals[j / 3]);
-        let vertical = edge.z.abs() > 0.99999;
         let horizontal = edge.z.abs() < 1e-5;
         let sharp = left.dot(right) < 0.8660254;
         let convex = left.cross(right).dot(edge) > 0.;
         let radial = (a + b) * 0.5 - center;
         let choose = sharp
             && match mask {
-                "vertical" => vertical,
                 "horizontal" => horizontal,
                 "rim" => horizontal || curved[x] || curved[y],
                 "outer_rim" => horizontal && (left + right).truncate().dot(radial.truncate()) > 0.,
@@ -92,6 +90,10 @@ pub(super) fn apply(g: &Geometry, mask: &str, width: f32, segs: usize) -> Result
                 _ => true,
             };
         if choose {
+            ensure!(
+                convex,
+                "concave crease: use 'convex', round the vertical profile, or fillet before combining solids"
+            );
             selected.push((i, j));
         } else {
             for (a, b) in [(i, next(j)), (next(i), j)] {
@@ -136,6 +138,12 @@ pub(super) fn apply(g: &Geometry, mask: &str, width: f32, segs: usize) -> Result
         let tri = [id(i * 3), id(i * 3 + 1), id(i * 3 + 2)];
         out.indices.push(tri);
     }
+    ensure!(
+        selected
+            .iter()
+            .any(|&(i, j)| id(i) != id(next(j)) || id(next(i)) != id(j)),
+        "no separable edge fan; select a continuous rim or round the profile before extrusion"
+    );
     retessellate(&mut out, &normals)?;
     let mut arcs = BTreeMap::new();
     let mut gaps: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
@@ -201,7 +209,7 @@ pub(super) fn apply(g: &Geometry, mask: &str, width: f32, segs: usize) -> Result
 // CSG often leaves a planar cap triangulated to a nearly tangent hole
 // edge. Moving the rim can invert that diagonal even at a legal radius.
 // Flip only coplanar internal diagonals; never change a boundary edge.
-fn retessellate(g: &mut Geometry, normals: &[DVec3]) -> Result<()> {
+pub(super) fn retessellate(g: &mut Geometry, normals: &[DVec3]) -> Result<()> {
     let positive = |t: [u32; 3], n: DVec3| {
         let [a, b, c] = t.map(|v| Vec3::from_array(g.positions[v as usize]).as_dvec3());
         (b - a).cross(c - a).dot(n) > 0.

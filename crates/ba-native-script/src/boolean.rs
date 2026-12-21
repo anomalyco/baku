@@ -4,14 +4,14 @@ use anyhow::{Result, anyhow, bail};
 use glam::{Mat4, Vec3};
 use manifold_rust::{
     boolean3::compose_meshes,
+    collider::Collider,
     disjoint_sets::DisjointSets,
     linalg::Vec3 as ManifoldVec3,
     manifold::Manifold,
     properties::Property,
-    types::{Error, MeshGL, OpType},
+    types::{Box as BBox, Error, MeshGL, OpType},
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
 
 const MAX_TRIANGLES: usize = 2_000_000;
 const MAX_CUTTERS: usize = 4096;
@@ -409,48 +409,116 @@ fn solid_bounds(m: &Manifold) -> Bounds {
     ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z])
 }
 
-fn groups(operands: &[Operand<'_>]) -> Vec<Vec<usize>> {
-    let count = operands.len();
-    let sets = DisjointSets::new(count as u32);
-    let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by(|&a, &b| operands[a].bounds.0[0].total_cmp(&operands[b].bounds.0[0]));
-    for (pos, &i) in order.iter().enumerate() {
-        let max_x = operands[i].bounds.1[0];
-        for &j in &order[pos + 1..] {
-            if operands[j].bounds.0[0] > max_x {
-                break;
-            }
-            if overlaps(&operands[i].bounds, &operands[j].bounds) {
-                sets.unite(i as u32, j as u32);
-            }
-        }
-    }
-    let mut grouped = BTreeMap::<u32, Vec<usize>>::new();
-    for i in 0..count {
-        grouped.entry(sets.find(i as u32)).or_default().push(i);
-    }
-    grouped.into_values().collect()
+// A flat index list avoids a heap allocation per disjoint copy.
+pub(crate) struct Groups {
+    pub(crate) disjoint: bool,
+    order: Vec<usize>,
+    sets: DisjointSets,
 }
 
-// A fixed tree keeps scheduling from changing the result. Unlike a left fold,
-// no large intermediate is rebuilt once per remaining cutter.
-fn reduce(mut parts: Vec<Manifold>, op: OpType) -> Result<Manifold> {
-    if parts.len() == 1 {
-        return Ok(parts.pop().unwrap());
+impl Groups {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[usize]> {
+        self.order
+            .chunk_by(|&a, &b| self.sets.same(a as u32, b as u32))
     }
-    let right = parts.split_off(parts.len() / 2);
-    let left = reduce(parts, op)?;
-    let right = reduce(right, op)?;
-    checked(left.boolean(&right, op))
+}
+
+// A sweep on a fixed axis becomes quadratic even for a disjoint column of
+// copies. Query the manifold BVH one box at a time; never store a pair list.
+fn groups(bounds: impl Iterator<Item = Bounds>) -> Result<Groups> {
+    let boxes: Vec<_> = bounds
+        .map(|(lo, hi)| BBox {
+            min: lo.into(),
+            max: hi.into(),
+        })
+        .collect();
+    let scene = boxes.iter().fold(BBox::default(), |a, b| a.union_box(b));
+    let mut order: Vec<_> = boxes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (Collider::morton_code(b.center(), &scene), i))
+        .collect();
+    order.sort_unstable();
+    let tree = Collider::new(
+        order.iter().map(|&(_, i)| boxes[i]).collect(),
+        order.iter().map(|&(code, _)| code).collect(),
+    );
+    let sets = DisjointSets::new(boxes.len() as u32);
+    let mut active = vec![false; boxes.len()];
+    let mut count = 0;
+    for (i, b) in boxes.iter().enumerate() {
+        tree.collisions_one(b, i, |i, leaf| {
+            let j = order[leaf].1;
+            if i < j {
+                sets.unite(i as u32, j as u32);
+                for k in [i, j] {
+                    if !active[k] {
+                        active[k] = true;
+                        count += 1;
+                    }
+                }
+            }
+        });
+        if count > MAX_CUTTERS {
+            bail!("reduce overlapping copies to at most {MAX_CUTTERS}");
+        }
+    }
+    let mut order: Vec<_> = (0..boxes.len()).collect();
+    if count > 0 {
+        order.sort_by_key(|&i| sets.find(i as u32));
+    }
+    Ok(Groups {
+        disjoint: count == 0,
+        order,
+        sets,
+    })
+}
+
+// A fixed tree keeps scheduling from changing the result. Build leaves on
+// demand so repeated copies need only one live subtree per level.
+fn reduce(
+    mut parts: impl ExactSizeIterator<Item = Result<Manifold>>,
+    op: OpType,
+) -> Result<Manifold> {
+    fn tree(
+        parts: &mut impl Iterator<Item = Result<Manifold>>,
+        n: usize,
+        op: OpType,
+    ) -> Result<Manifold> {
+        if n <= 1 {
+            return parts
+                .next()
+                .ok_or_else(|| anyhow!("mesh.boolean: empty operand set"))?;
+        }
+        let left = tree(parts, n / 2, op)?;
+        let right = tree(parts, n - n / 2, op)?;
+        let result = checked(left.boolean(&right, op))?;
+        if result.num_tri() > MAX_TRIANGLES {
+            bail!("mesh.boolean: reduce copies or resolution to at most {MAX_TRIANGLES} triangles");
+        }
+        Ok(result)
+    }
+    let n = parts.len();
+    tree(&mut parts, n, op)
+}
+
+pub(crate) fn copy_groups(g: &Geometry, transforms: &[Mat4]) -> Result<Groups> {
+    groups(transforms.iter().map(|&m| mesh_bounds(g, m)))
+}
+
+pub(crate) fn union_copies(g: &Geometry, transforms: &[Mat4], group: &[usize]) -> Result<Geometry> {
+    let parts = group.iter().map(|&i| mesh_solid(g, transforms[i], false));
+    let solid = reduce(parts, OpType::Add)?;
+    geometry_from_mesh(solid.get_mesh_gl(-1))
 }
 
 // Build one overlap group at a time and retain only compact manifold solids,
 // so large input meshes and intermediates do not accumulate at peak.
 fn union_cutters(operands: &[Operand<'_>], base: Option<&Bounds>) -> Result<Option<Manifold>> {
     let mut parts = Vec::new();
-    for group in groups(operands) {
+    for group in groups(operands.iter().map(|p| p.bounds))?.iter() {
         let mut solids = Vec::with_capacity(group.len());
-        for index in group {
+        for &index in group {
             let solid = operands[index].solid()?;
             if let Some(base) = base
                 && !overlaps(&solid_bounds(&solid), base)
@@ -462,7 +530,7 @@ fn union_cutters(operands: &[Operand<'_>], base: Option<&Bounds>) -> Result<Opti
         if solids.is_empty() {
             continue;
         }
-        parts.push(reduce(solids, OpType::Add)?.into_impl());
+        parts.push(reduce(solids.into_iter().map(Ok), OpType::Add)?.into_impl());
     }
     match parts.len() {
         0 => Ok(None),
@@ -601,7 +669,7 @@ pub(crate) fn boolean(doc: &Document, p: &Value) -> Result<Option<Geometry>> {
             for cutter in &cutters {
                 parts.push(cutter.solid()?);
             }
-            reduce(parts, OpType::Intersect)?
+            reduce(parts.into_iter().map(Ok), OpType::Intersect)?
         }
     };
     if result.is_empty() {

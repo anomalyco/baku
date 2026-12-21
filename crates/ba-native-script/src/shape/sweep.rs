@@ -61,24 +61,25 @@ fn parse_points3(v: &Value, label: &str, min: usize, max: usize) -> Result<Vec<V
     Ok(points)
 }
 
-fn clean_path(mut points: Vec<Vec3>, closed: bool, label: &str) -> Result<Vec<Vec3>> {
-    let mut out = Vec::with_capacity(points.len());
-    for p in points.drain(..) {
-        if out.last() != Some(&p) {
-            out.push(p);
+fn clean_path(points: Vec<Vec3>, values: Vec<f32>, closed: bool) -> Result<(Vec<Vec3>, Vec<f32>)> {
+    let mut path = Vec::with_capacity(points.len());
+    let mut attributes = Vec::with_capacity(points.len());
+    for (p, v) in points.into_iter().zip(values) {
+        if path.last() != Some(&p) {
+            path.push(p);
+            attributes.push(v);
         }
     }
-    if closed {
-        while out.len() > 1 && out.last() == out.first() {
-            out.pop();
-        }
+    if closed && path.first() == path.last() {
+        path.pop();
+        attributes.pop();
     }
     let min = if closed { 3 } else { 2 };
     ensure!(
-        out.len() >= min,
-        "{label}: use at least {min} distinct points"
+        path.len() >= min,
+        "path: use at least {min} distinct points"
     );
-    Ok(out)
+    Ok((path, attributes))
 }
 
 fn newell_normal(ring: &[Vec3]) -> DVec3 {
@@ -260,7 +261,7 @@ fn push_grid_faces(indices: &mut Vec<[u32; 3]>, rings: usize, sides: usize, clos
     }
 }
 
-fn finish(mut g: Geometry) -> Result<Geometry> {
+fn finish(mut g: Geometry, sealed: bool) -> Result<Geometry> {
     ensure!(
         !g.positions.is_empty() && !g.indices.is_empty(),
         "shape has no faces; check points and caps"
@@ -290,7 +291,9 @@ fn finish(mut g: Geometry) -> Result<Geometry> {
             "move points apart or closer to the origin to avoid degenerate triangles"
         );
     }
-    orient(&mut g);
+    if sealed {
+        orient(&mut g);
+    }
     Ok(g)
 }
 
@@ -336,7 +339,7 @@ fn build_tube(
             indices.push([end, end + j, end + jn]);
         }
     }
-    finish(Geometry { positions, indices })
+    finish(Geometry { positions, indices }, closed || caps)
 }
 
 fn tube(a: &[Value], o: &Value) -> Result<Geometry> {
@@ -364,25 +367,7 @@ fn tube(a: &[Value], o: &Value) -> Result<Geometry> {
             }
         }
     };
-    let mut points = Vec::with_capacity(raw_len);
-    let mut rs = Vec::with_capacity(raw_len);
-    for (p, r) in raw.into_iter().zip(radii) {
-        if points.last() != Some(&p) {
-            points.push(p);
-            rs.push(r);
-        }
-    }
-    if closed {
-        while points.len() > 1 && points.last() == points.first() {
-            points.pop();
-            rs.pop();
-        }
-    }
-    let min = if closed { 3 } else { 2 };
-    ensure!(
-        points.len() >= min,
-        "path: use at least {min} distinct points"
-    );
+    let (points, rs) = clean_path(raw, radii, closed)?;
     build_tube(&points, &rs, segs, closed, caps, "path")
 }
 
@@ -470,7 +455,8 @@ fn sweep(a: &[Value], o: &Value) -> Result<Geometry> {
     let tris = super::extrude::triangulate(&profile)?;
     let raw_path = parse_points3(arg(a, 1, "path")?, "path", 2, MAX_PATH)?;
     let closed = opt_flag(o, "closed", false)?;
-    let path = clean_path(raw_path, closed, "path")?;
+    let scales = sweep_scales(o.get("scale"), raw_path.len())?;
+    let (path, scales) = clean_path(raw_path, scales, closed)?;
     let twist_deg = opt_num(o, "twistDeg", 0.)?;
     ensure!(
         twist_deg.abs() <= MAX_DEGREES,
@@ -483,7 +469,6 @@ fn sweep(a: &[Value], o: &Value) -> Result<Geometry> {
             "closed path: twistDeg must be a multiple of 360"
         );
     }
-    let scales = sweep_scales(o.get("scale"), path.len())?;
     let frames = build_frames(&path, closed, twist_deg, "path")?;
     let m = path.len();
     let n = profile.len();
@@ -513,7 +498,7 @@ fn sweep(a: &[Value], o: &Value) -> Result<Geometry> {
             indices.push([end + i, end + j, end + k]);
         }
     }
-    finish(Geometry { positions, indices })
+    finish(Geometry { positions, indices }, true)
 }
 
 fn parse_rings(v: &Value) -> Result<Vec<Vec<Vec3>>> {
@@ -659,8 +644,19 @@ fn loft(a: &[Value], o: &Value) -> Result<Geometry> {
             indices.push([base + i, base + j, base + k]);
         }
     }
+    if !(closed || cap_start && cap_end) {
+        let center = |r: &[Vec3]| r.iter().map(|p| p.as_dvec3()).sum::<DVec3>() / r.len() as f64;
+        if newell_normal(&rings[0]).dot(center(&rings[1]) - center(&rings[0])) < 0. {
+            for tri in &mut indices {
+                tri.swap(1, 2);
+            }
+        }
+    }
     check_size(positions.len(), indices.len())?;
-    finish(Geometry { positions, indices })
+    finish(
+        Geometry { positions, indices },
+        closed || (cap_start && cap_end),
+    )
 }
 
 pub(super) fn build(kind: &str, a: &[Value], o: &Value) -> Result<Geometry> {

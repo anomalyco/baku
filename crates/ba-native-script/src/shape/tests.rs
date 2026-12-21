@@ -169,3 +169,120 @@ fn studio_glb_exports_subject_with_uvs_and_normals_atomically() -> Result<()> {
     assert!(base[0].as_f64() > base[1].as_f64());
     Ok(())
 }
+
+#[test]
+fn regression_profiles_and_open_tube_normals() -> Result<()> {
+    let mut draft = Draft::default();
+    let report = vm::run(
+        &mut draft,
+        &json!({"code":r#"
+        const s=ba.shape;
+        const box=s.box(2,1,.5);
+        const prism=s.polygon(6,1,.5);
+        const sheet=s.extrude2d([[0,0],[2,0],[2,1],[0,1]],0,.5);
+        const cut=sheet.bevel("vertical",.08);
+        const rounded=box.fillet("vertical",.08,4);
+        const pole=s.revolve([[1,0],[1,1],[0,1],[0,0],[1,0]]);
+        const half=s.sdf([{type:"sphere",r:.5},{type:"box",size:[100,100,100],at:[0,0,50],op:"subtract"}],{res:24});
+        s.tube([[0,0,0],[2,0,0],[2.1,0,0]],[.02,.02,.5],{caps:false}).commit("Flare");
+        const bad=[
+          ()=>box.fillet("vertical",999,8),
+          ()=>s.sdf([{type:"sphere",r:1,operation:"subtract"}]),
+          ()=>s.revolve([[0,0],[1,0],[1,1],[0,0]])
+        ].map(f=>{try{f();return null;}catch(e){return e.message;}});
+        return {bad,cut:cut.stats(),rounded:rounded.stats(),pole:pole.stats(),half:half.stats(),
+            hex:prism.stats(),chamfer:prism.bevel("vertical",.05).stats()};
+    "#}),
+    )?;
+    let r = &report["result"];
+    for msg in r["bad"].as_array().unwrap() {
+        assert!(msg.is_string(), "{r}");
+    }
+    for key in ["cut", "rounded", "pole", "half", "chamfer"] {
+        assert_eq!(r[key]["watertight"], true, "{r}");
+    }
+    assert!((r["cut"]["volume"].as_f64().unwrap() - (1. - 0.08 * 0.08)).abs() < 1e-6);
+    assert!(r["rounded"]["volume"].as_f64().unwrap() < 1.);
+    assert!(r["rounded"]["volume"].as_f64() > r["cut"]["volume"].as_f64());
+    assert!(r["chamfer"]["volume"].as_f64() < r["hex"]["volume"].as_f64());
+    assert!((r["pole"]["volume"].as_f64().unwrap() - std::f64::consts::PI).abs() < 0.01);
+    assert!((r["half"]["volume"].as_f64().unwrap() - std::f64::consts::PI / 12.).abs() < 0.025);
+    let g = &draft.doc.meshes[0].geometry;
+    for t in &g.indices {
+        let [a, b, c] = t.map(|i| glam::Vec3::from_array(g.positions[i as usize]));
+        let radial = glam::Vec3::new(0., a.y, a.z);
+        assert!((b - a).cross(c - a).dot(radial) > 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn deferred_framing_and_checkpoint_view() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut draft = Draft::default();
+    vm::run(
+        &mut draft,
+        &json!({"root":tmp.path(),"code":r#"
+        ba.session.reset({width:640,height:640});
+        ba.shape.box(1).commit("A");
+        ba.camera.frame("all",{azimuth:0,elevation:0});
+        ba.studio("product");ba.session.save({path:"first.blend"});
+        ba.shape.box(1,{at:[10,0,0]}).commit("B");
+        ba.session.save({path:"view.blend"});
+    "#}),
+    )?;
+    assert_eq!(draft.doc.camera.unwrap().transform.location[0], 5.);
+    assert_eq!(draft.writes.len(), 2);
+    let file = ba_blend::Blend::parse(&draft.writes[1].1)?;
+    let scene = file.ids("SC").next().unwrap();
+    assert_eq!(
+        scene
+            .field("view_settings")
+            .unwrap()
+            .string("view_transform"),
+        "AgX"
+    );
+    Ok(())
+}
+
+#[test]
+fn rounds_both_caps_preserves_smooth_samples_and_rejects_folds() -> Result<()> {
+    let report = vm::run(
+        &mut Draft::default(),
+        &json!({"code":r#"
+        const s=ba.shape;
+        for(const n of [15,48]) {
+            const cyl=s.cyl(.35,.3,{axis:"y",segs:n});
+            const a=cyl.fillet("rim",.03).stats();
+            const b=cyl.fillet("all",.03).stats();
+            if(a.tris!==b.tris || Math.abs(a.volume-b.volume)>1e-6 || a.tris<=cyl.stats().tris)
+                throw new Error("both rims must round");
+        }
+        const arc=Array.from({length:33},(_,i)=>[Math.cos(i*Math.PI/32),Math.sin(i*Math.PI/32)]);
+        const d=s.extrude2d(arc,0,.5).fillet("vertical",.08,4);
+        const failures=[
+            ()=>s.box(2,2,1).add(s.box(1,1,1),{at:[0,0,1]}).fillet("all",.05),
+            ()=>s.extrude2d([[0,0],[2,0],[2,1],[1,1],[1,2],[0,2]],0,1).fillet("all",.05),
+            ()=>s.box(.1,.1,.08).fillet("all",.002,4).shell(.005),
+            ()=>s.box(2e20),()=>s.box(1e-20),()=>s.cyl(.5,1).fillet("vertical",.04)
+        ].map(f=>{try{f();return null;}catch(e){return e.message;}});
+        return [d.stats(),failures];
+    "#}),
+    )?;
+    let result = &report["result"];
+    assert_eq!(result[0]["watertight"], true);
+    for (message, hint) in result[1].as_array().unwrap().iter().zip([
+        "convex",
+        "convex",
+        "thickness",
+        "coordinates",
+        "size",
+        "vertical",
+    ]) {
+        assert!(
+            message.as_str().is_some_and(|s| s.contains(hint)),
+            "{result}"
+        );
+    }
+    Ok(())
+}

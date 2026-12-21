@@ -141,6 +141,11 @@ pub(super) fn build(a: &[Value], o: &Value) -> Result<Geometry> {
             rings.push(pts);
         }
     }
+    prism(rings, lo, hi)
+}
+
+fn prism(mut rings: Vec<Vec<[f32; 2]>>, lo: f32, hi: f32) -> Result<Geometry> {
+    let n: usize = rings.iter().map(Vec::len).sum();
     for (i, p) in rings.iter_mut().enumerate() {
         if (area(p) > 0.) != (i == 0) {
             p.reverse();
@@ -166,4 +171,99 @@ pub(super) fn build(a: &[Value], o: &Value) -> Result<Geometry> {
         start += count;
     }
     require_solid(g, "remove collinear profile points")
+}
+
+// A single selected edge ending on a flat cap cannot split its fan:
+// both adjacent walls are still connected through the cap. For a straight
+// prism, round the contour itself and re-triangulate the two caps.
+pub(super) fn vertical(g: &Geometry, width: f32, segs: usize) -> Result<Geometry> {
+    let (lo, hi) = super::bounds(g);
+    let mut boundary = std::collections::BTreeMap::new();
+    let hint = "round vertical edges on a straight prism before rotating, stacking or cutting";
+    ensure!(hi.z > lo.z, hint);
+    for face in &g.indices {
+        let p = face.map(|v| g.positions[v as usize]);
+        if p.iter().all(|v| v[2] == p[0][2]) {
+            ensure!(p[0][2] == hi.z || p[0][2] == lo.z, hint);
+            continue;
+        }
+        ensure!(p.iter().all(|v| v[2] == hi.z || v[2] == lo.z), hint);
+        ensure!(
+            (0..3).any(|i| {
+                let (a, b) = (p[i], p[(i + 1) % 3]);
+                a[2] != b[2] && a[..2] == b[..2]
+            }),
+            hint
+        );
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            if p[i][2] == hi.z && p[j][2] == hi.z {
+                ensure!(boundary.insert(face[j], face[i]).is_none(), hint);
+            }
+        }
+    }
+    ensure!(
+        !boundary.is_empty() && boundary.len() * (segs + 1) <= 4096,
+        "use a simple prism and reduce segments to at most 4096 contour points"
+    );
+    let mut rings = Vec::new();
+    let mut changed = false;
+    while let Some((&first, _)) = boundary.first_key_value() {
+        let mut contour = Vec::new();
+        let mut v = first;
+        loop {
+            let [x, y, _] = g.positions[v as usize];
+            contour.push(DVec2::new(x as f64, y as f64));
+            v = boundary.remove(&v).context(hint)?;
+            if v == first {
+                break;
+            }
+        }
+        let mut ring = Vec::new();
+        let n = contour.len();
+        for i in 0..n {
+            let (a, b, c) = (contour[(i + n - 1) % n], contour[i], contour[(i + 1) % n]);
+            let u = (b - a).try_normalize().context(hint)?;
+            let v = (c - b).try_normalize().context(hint)?;
+            let angle = u.perp_dot(v).atan2(u.dot(v));
+            if angle.abs() < 1e-5 {
+                continue;
+            }
+            if u.dot(v) >= 0.8660254 {
+                ring.push(b.as_vec2().to_array());
+                continue;
+            }
+            let w = f64::from(width);
+            let before = contour[(i + n - 2) % n];
+            let after = contour[(i + 2) % n];
+            let use_in = if (a - before).normalize().dot(u) < 0.8660254 {
+                2.
+            } else {
+                1.
+            };
+            let use_out = if (after - c).normalize().dot(v) < 0.8660254 {
+                2.
+            } else {
+                1.
+            };
+            ensure!(
+                w * use_in < a.distance(b) && w * use_out < c.distance(b),
+                "use a width smaller than half the neighboring edge length"
+            );
+            changed = true;
+            let start = b - w * u;
+            let radius = w / (angle / 2.).tan();
+            let center = start + radius * u.perp();
+            for j in 0..=segs {
+                let rot = DVec2::from_angle(angle * j as f64 / segs as f64);
+                let q = center + rot.rotate(start - center);
+                ring.push(q.as_vec2().to_array());
+            }
+        }
+        rings.push(ring);
+    }
+    ensure!(changed, "choose vertical edges with a real corner");
+    let outer = rings.iter().position(|p| area(p) > 0.).context(hint)?;
+    rings.swap(0, outer);
+    prism(rings, lo.z, hi.z)
 }

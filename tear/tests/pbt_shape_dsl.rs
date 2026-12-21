@@ -111,6 +111,9 @@ mod native {
             solid(hollow);solid(hollow.subsurf(1));
             solid(s.cyl(r,h,{segs:n}).shell(.04));solid(s.plane(r,h).solidify(w));
             solid(s.box(r,h,1).fillet("all",w,2+i%5));
+            const bevel=s.box(2,1,h).bevel("vertical",w);
+            solid(bevel);
+            near(bevel.stats().volume,(2-2*w*w)*h);
         "#,
         )
     }

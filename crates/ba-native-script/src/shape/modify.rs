@@ -2,7 +2,7 @@
 //! planes. Closing only the boundary halfedges leaves a continuous rim.
 use super::{bounds, check_size, count, flag, positive};
 use crate::Geometry;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use glam::{DMat3, DVec3, Vec3};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -29,6 +29,7 @@ pub(super) fn apply(g: &Geometry, kind: &str, a: &[Value], o: &Value) -> Result<
     let mut edges = BTreeMap::new();
     let mut planes = vec![(DMat3::ZERO, DVec3::ZERO); g.positions.len()];
     let mut faces = Vec::new();
+    let mut normals = Vec::new();
     for &face in &g.indices {
         let [a, b, c] = face.map(|i| Vec3::from_array(g.positions[i as usize]).as_dvec3());
         let Some(n) = (b - a).cross(c - a).try_normalize() else {
@@ -44,6 +45,7 @@ pub(super) fn apply(g: &Geometry, kind: &str, a: &[Value], o: &Value) -> Result<
             continue;
         }
         faces.push(face);
+        normals.push(n);
         for j in 0..3 {
             let (x, y) = (face[j], face[(j + 1) % 3]);
             let entry = edges.entry((x.min(y), x.max(y))).or_insert((x, y, 0));
@@ -84,10 +86,21 @@ pub(super) fn apply(g: &Geometry, kind: &str, a: &[Value], o: &Value) -> Result<
     }
     let layer = layer as u32;
     let mut indices = Vec::with_capacity(faces.len() * 2 + boundary * 2);
+    let mut inner = Geometry {
+        positions,
+        indices: Vec::with_capacity(faces.len()),
+    };
     for face in faces {
         let [a, b, c] = face.map(|v| remap[v as usize]);
-        indices.extend([[a, b, c], [c + layer, b + layer, a + layer]]);
+        indices.push([a, b, c]);
+        inner.indices.push([a + layer, b + layer, c + layer]);
     }
+    // Check orientation before reversing the inner surface. A near-tangent
+    // planar diagonal can be repaired; a folded radius must be rejected.
+    super::edges::retessellate(&mut inner, &normals)
+        .context("reduce thickness below the local corner radius to avoid folding an inner wall")?;
+    let positions = inner.positions;
+    indices.extend(inner.indices.into_iter().map(|[a, b, c]| [c, b, a]));
     for (x, y, count) in edges.into_values() {
         if count == 1 {
             let (a, b) = (remap[x as usize], remap[y as usize]);

@@ -555,7 +555,7 @@ function duplicate(opts={},ctx) {
         call("studio.duplicate",{object:src.name,name});
         const o=registerMesh(name);
         o.modifiers=JSON.parse(JSON.stringify(src.modifiers));
-        o.smooth=src.smooth;o.faces=src.faces;o.collections=src.collections.slice();o.primitive=src.primitive??null;
+        o.smooth=src.smooth;o.angle=src.angle??null;o.shape=src.shape??false;o.faces=src.faces;o.collections=src.collections.slice();o.primitive=src.primitive??null;
         copies.push(o);
     }
     if(copies.length)selectOnly(copies[copies.length-1]);

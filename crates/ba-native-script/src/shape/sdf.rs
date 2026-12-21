@@ -12,7 +12,8 @@ use crate::Geometry;
 const MAX_OPS: usize = 256;
 const DEFAULT_RES: usize = 48;
 const MIN_RES: usize = 8;
-const MAX_RES: usize = 160;
+// Stay inside a 128-cell power-of-two grid including the halo.
+const MAX_RES: usize = 124;
 const MIN_LEN: f64 = 1e-5;
 const MAX_LEN: f64 = 1e6;
 
@@ -179,6 +180,20 @@ fn parse_item(v: &Value, i: usize) -> Result<Item> {
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("sdf ops[{i}].type must be a string"))?;
+    let fields: &[&str] = match ty {
+        "sphere" | "ellipsoid" => &["r"],
+        "capsule" => &["a", "b", "r"],
+        "torus" => &["R", "r"],
+        "box" => &["size"],
+        _ => bail!("sdf ops[{i}].type must be sphere, capsule, box, ellipsoid, or torus"),
+    };
+    for key in v.as_object().unwrap().keys() {
+        ensure!(
+            matches!(key.as_str(), "type" | "op" | "at" | "k") || fields.contains(&key.as_str()),
+            "sdf ops[{i}]: unknown {key}; use type, op, at, k and {}",
+            fields.join(", ")
+        );
+    }
     let kind = match v.get("op") {
         None | Some(Value::Null) => Kind::Union,
         Some(Value::String(s)) => match s.as_str() {
@@ -246,24 +261,7 @@ fn parse_item(v: &Value, i: usize) -> Result<Item> {
     Ok(Item { prim, kind, k })
 }
 
-fn sealed(indices: &[[u32; 3]]) -> bool {
-    let mut edges: HashMap<(u32, u32), (u8, i8)> =
-        HashMap::with_capacity(indices.len().saturating_mul(2));
-    for t in indices {
-        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            let (key, dir) = if a < b { ((a, b), 1) } else { ((b, a), -1) };
-            let e = edges.entry(key).or_insert((0, 0));
-            if e.0 == 2 {
-                return false;
-            }
-            e.0 += 1;
-            e.1 += dir;
-        }
-    }
-    edges.values().all(|&(n, dir)| n == 2 && dir == 0)
-}
-
-pub(super) fn build(a: &[Value], o: &Value) -> Result<Geometry> {
+pub(super) fn build(a: &[Value], o: &Value, evaluations: &mut usize) -> Result<Geometry> {
     ensure!(
         o.is_object() || o.is_null(),
         "sdf options must be an object"
@@ -311,22 +309,30 @@ pub(super) fn build(a: &[Value], o: &Value) -> Result<Geometry> {
 
     let mut lo = items[0].prim.bounds().0;
     let mut hi = items[0].prim.bounds().1;
-    for item in &items[1..] {
+    // Subtractions and intersections cannot grow the occupied domain.
+    // Huge or distant cutters must not reduce the sampling density.
+    for item in items[1..].iter().filter(|item| item.kind == Kind::Union) {
         let (blo, bhi) = item.prim.bounds();
         lo = lo.min(blo);
         hi = hi.max(bhi);
     }
-    let blend = items[1..].iter().map(|item| item.k).sum::<f64>() * 0.25;
+    let blend = items[1..]
+        .iter()
+        .filter(|item| item.kind == Kind::Union)
+        .map(|item| item.k)
+        .sum::<f64>()
+        * 0.25;
     ensure!(blend.is_finite(), "sdf blend k sum is too large");
     lo -= DVec3::splat(blend);
     hi += DVec3::splat(blend);
-    ensure!(
-        within_limit(lo) && within_limit(hi),
-        "sdf automatic bounds exceed ±{MAX_LEN:e}; reduce coordinates or blend k"
-    );
     if let Some((elo, ehi)) = explicit {
         lo = elo;
         hi = ehi;
+    } else {
+        ensure!(
+            within_limit(lo) && within_limit(hi),
+            "reduce coordinates or blend k, or supply explicit SDF bounds within ±1e6"
+        );
     }
     let span = hi - lo;
     let max_span = span.x.max(span.y).max(span.z);
@@ -343,6 +349,11 @@ pub(super) fn build(a: &[Value], o: &Value) -> Result<Geometry> {
     );
 
     let bbox = MBox::from_points(MVec3::new(lo.x, lo.y, lo.z), MVec3::new(hi.x, hi.y, hi.z));
+    *evaluations = evaluations.saturating_add(arr.len() * res.pow(3));
+    ensure!(
+        *evaluations <= 128_000_000,
+        "SDF script budget exceeded; reduce res or the number of operations"
+    );
     let mesh = Manifold::level_set(
         |p: MVec3| -field(&items, DVec3::new(p.x, p.y, p.z)),
         bbox,
@@ -413,11 +424,7 @@ pub(super) fn build(a: &[Value], o: &Value) -> Result<Geometry> {
         !indices.is_empty(),
         "sdf produced only degenerate triangles; increase res"
     );
-    ensure!(
-        sealed(&indices),
-        "sdf mesh is not watertight; adjust bounds or res"
-    );
     let mut g = Geometry { positions, indices };
     super::orient(&mut g);
-    Ok(g)
+    super::require_solid(g, "adjust SDF bounds or resolution")
 }

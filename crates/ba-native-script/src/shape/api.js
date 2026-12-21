@@ -34,11 +34,10 @@ Shape.prototype.flat=function(){return new Shape(this.id,this.surface,null);};
 Shape.prototype.commit=function(name){
     drain();
     const n=unique(state.objects,name);
-    const material=this.surface==null?null:shapeMaterial(this.surface);
     const result=__call("shape",{kind:"commit",id:this.id,name:n});
     const rec=registerMesh(result.object);
     rec.shape=true;
-    rec.material=material;
+    rec.material=this.surface==null?null:shapeMaterial(this.surface);
     rec.smooth=this.angle!==null;
     if(rec.smooth)rec.angle=this.angle*Math.PI/180;
     selectOnly(rec);

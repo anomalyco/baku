@@ -1,11 +1,11 @@
 // Delay rig creation until export or end of script: the floor and lights
 // follow the finished subject even when studio() precedes the first commit.
-let shapeRig=null,shapeView=null;
-function shapeReset(){shapeRig=null;shapeView=null;}
+let shapeRig=null,shapeView=null,shapeApplied=false;
+function shapeReset(){shapeRig=null;shapeView=null;shapeApplied=false;}
 function shapeStudio(preset="product"){
     if(!["product","daylight","dramatic"].includes(preset))
         throw new TypeError("ba.studio: choose product, daylight or dramatic");
-    shapeRig=preset;
+    shapeRig=preset;shapeApplied=false;
 }
 function shapeFrame(target="all",opts={}){
     if(!opts || typeof opts!=="object" || Array.isArray(opts))
@@ -30,10 +30,10 @@ function shapeFrame(target="all",opts={}){
             }
         }
     }
-    shapeView={box:box??shapeBounds(),azimuth,elevation,fov,fill};
+    shapeView={box,azimuth,elevation,fov,fill};shapeApplied=false;
 }
 function shapeFinish(){
-    if(!shapeView && !shapeRig)return;
+    if((!shapeView && !shapeRig) || (shapeApplied && !dirty))return;
     const all=shapeBounds()??shapeView?.box??(shapeRig?{min:[-.5,-.5,0],max:[.5,.5,1]}:null);
     if(!all)throw new TypeError("ba.camera.frame: commit a subject or pass a shape");
     const center=b=>b.min.map((v,i)=>(v+b.max[i])/2);
@@ -58,7 +58,6 @@ function shapeFinish(){
         area("Rim",.5,1.35,1.25,dark?170:115,1.15,[1,.96,.89]);
         state.scene.view_settings.view_transform="AgX";
         if(!shapeView && !state.scene.camera)shapeFrame();
-        shapeRig=null;
         changed();
     }
     if(shapeView){
@@ -84,7 +83,7 @@ function shapeFinish(){
         const data=find(state.cameras,find(state.objects,camera.object).data);
         data.clip_start=distance*.0001;
         data.clip_end=distance*100;
-        shapeView=null;
         changed();
     }
+    shapeApplied=true;
 }
