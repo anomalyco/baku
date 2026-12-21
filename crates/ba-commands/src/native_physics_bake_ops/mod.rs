@@ -116,7 +116,8 @@ pub(crate) fn physical(path: &Path) -> std::io::Result<PathBuf> {
                     resolved.extend(missing.iter().rev());
                     return Ok(resolved);
                 }
-                Err(error) => error,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => error,
+                Err(error) => return Err(error),
             };
             let (Some(parent), Some(name)) = (
                 existing.parent().map(Path::to_owned),
@@ -139,7 +140,7 @@ pub(crate) fn physical(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 impl Host for DirectHost {
-    fn resolve(&self, path: &Path, write: bool) -> Result<PathBuf, CommandError> {
+    fn resolve(&self, path: &Path, _write: bool) -> Result<PathBuf, CommandError> {
         let invalid = |message: String| {
             CommandError::new(ErrorCode::ValidationError, message)
                 .with_hint("Pass a path inside the command's root directory.")
@@ -174,7 +175,6 @@ impl Host for DirectHost {
             .strip_prefix(&root)
             .ok()
             .or_else(|| full.strip_prefix(&real_root).ok());
-        let _ = write;
         Ok(match spelled {
             Some(relative) if relative == inside => root.join(relative),
             _ => real,

@@ -836,14 +836,15 @@ fn cache_stem(cache: &Cache<'_>) -> Option<String> {
 }
 
 /// The frame files of a disk cache that exist, found by listing its folders once.
-fn cache_files(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
+fn cache_files(ctx: &NativeContext<'_>, cache: &Cache<'_>) -> Result<Vec<PathBuf>> {
     let Some(stem) = cache_stem(cache) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let index = cache.value.int("index");
     let frames = cache.value.int("startframe")..=cache.value.int("endframe");
     let mut files = Vec::new();
-    for folder in cache_folders(engine, cache) {
+    for folder in cache_folders(ctx.engine, cache) {
+        let folder = ctx.host.resolve(&folder, true)?;
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
         };
@@ -863,7 +864,7 @@ fn cache_files(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
         }
     }
     files.sort();
-    files
+    Ok(files)
 }
 
 /// One path component that names a file or folder: no separator, no `.` or `..`.
@@ -906,23 +907,11 @@ fn cache_folders(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
             relative.push(path.to_owned());
         }
     } else {
-        // The name the document was last saved under in Blender, then the name it has now.
-        let recorded = engine.document().ids("GLOB").next().and_then(|global| {
-            [global.string("filepath"), global.string("filename")]
-                .into_iter()
-                .find(|name| !name.is_empty())
-                .and_then(|name| name.rsplit(['/', '\\']).next())
-                .and_then(|name| name.strip_suffix(".blend"))
-                .map(str::to_owned)
-        });
-        let current = document
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(str::to_owned);
-        for stem in [recorded, current].into_iter().flatten() {
-            let folder = PathBuf::from(format!("blendcache_{stem}"));
-            if plain_name(&format!("blendcache_{stem}")) && !relative.contains(&folder) {
-                relative.push(folder);
+        // Save As must never free the original document's cache.
+        if let Some(stem) = document.file_stem().and_then(|s| s.to_str()) {
+            let folder = format!("blendcache_{stem}");
+            if plain_name(&folder) {
+                relative.push(folder.into());
             }
         }
     }
@@ -1064,7 +1053,7 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         }
         let owner = cache.objects.first().cloned().unwrap_or_default();
         let has_frames = cache.value.ptr("mem_cache.first") != 0;
-        let on_disk = cache_files(ctx.engine, &cache);
+        let on_disk = cache_files(ctx, &cache)?;
         let cleared = cache.baked() || has_frames || !on_disk.is_empty();
         rows.push(json!({
             "object": owner,
