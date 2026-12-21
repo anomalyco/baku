@@ -986,3 +986,54 @@ fn installed_package_worker_is_found_beside_the_bin_directory() {
     assert_eq!(status["cycles_worker"]["available"], true, "{status}");
     assert_eq!(status["cycles_worker"]["path"], json!(worker), "{status}");
 }
+#[cfg(unix)]
+#[test]
+fn run_with_physics_enters_the_slot_it_already_holds() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // A lock file this user cannot write keeps no holder record, so who holds the only
+    // slot cannot be read back from it.
+    let lock = dir.join("slot-1.lock");
+    std::fs::write(&lock, b"").unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let script = dir.join("drape.js");
+    std::fs::write(
+        &script,
+        r#"const {plane, cloth} = ba.shape;
+plane(0.4, 0.4, {segs: 12}).z0(0.24).put("Drape");
+cloth("Drape", {preset: "linen", frames: 2});
+"#,
+    )
+    .unwrap();
+    let mut child = ba(dir)
+        .env("BAKU_CONFIG", dir.join("config.json"))
+        .env("BAKU_GPU_SLOT_PREFIX", dir.join("slot"))
+        .env("BAKU_GPU_SLOTS", "1")
+        .env("BAKU_GPU_MIN_FREE_MIB", "0")
+        .env_remove("BA_GPU_SLOT_HELD")
+        .arg("run")
+        .arg(&script)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "ba run waits for the slot it holds: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // Without a graphics adapter the solve says so; it never queues behind itself.
+    assert!(out.status.success() || stderr.contains("BA403"), "{stderr}");
+    assert!(!stderr.contains("gpu_wait"), "{stderr}");
+}
