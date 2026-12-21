@@ -1,45 +1,23 @@
-//! Blender owns colour conversion and metadata. Ask for stored DEFLATE
-//! blocks on the render thread; compress the finished file off-thread.
-use super::{FrameCb, frame_png_path};
+//! Off-thread PNG compression pipeline for uncached GPU sequences.
+use super::frame_png_path;
+use ba_core::dom::NativeEngine;
 use ba_protocol::CommandError;
 use std::{
-    ffi::c_void,
     path::Path,
-    sync::mpsc::{SyncSender, sync_channel},
+    sync::mpsc::sync_channel,
     thread,
 };
 
-struct Completion {
-    progress: FrameCb,
-    cancel: fn(),
-    queue: SyncSender<i32>,
-}
-
-// SAFETY: `run` passes a live Completion for the synchronous frame list. The
-// shim calls this on the render thread after closing each native output.
-unsafe extern "C" fn written(frame: i32, done: i32, total: i32, progress: f32, data: *mut c_void) {
-    let state = unsafe { &*data.cast::<Completion>() };
-    // Never let a disconnected queue or a Rust panic escape the C boundary.
-    let sent = std::panic::catch_unwind(|| state.queue.send(frame));
-    if !matches!(sent, Ok(Ok(()))) || crate::handlers::jobs::is_cancelled() {
-        (state.cancel)();
-        return;
-    }
-    unsafe { (state.progress)(frame, done, total, progress, std::ptr::null_mut()) };
-}
-
+#[allow(dead_code)]
 pub(super) fn run<T>(
     stage: &Path,
     size: [u32; 2],
-    cb: FrameCb,
-    cancel: fn(),
-    draw: impl FnOnce(FrameCb, *mut c_void) -> T,
+    cancel: &(dyn Fn() + Send + Sync),
+    draw: impl FnOnce(&mut dyn FnMut(i32)) -> T,
 ) -> Result<T, CommandError> {
     thread::scope(|scope| {
-        // At most one file being compressed and one waiting. Only the worker
-        // holds decoded pixels; no Blender pointers or RNA handles cross threads.
         let cancelled = crate::handlers::jobs::cancel_check();
-        let (queue, frames) = sync_channel(1);
+        let (queue, frames) = sync_channel::<i32>(1);
         let worker = thread::Builder::new()
             .name("ba-png".into())
             .spawn_scoped(scope, move || {
@@ -54,8 +32,6 @@ pub(super) fn run<T>(
                         ba_protocol::platform::replace_file,
                     )
                     .map_err(|e| {
-                        // cancel is the thread-safe shim hook; the active render
-                        // owns the engine for this entire scoped operation.
                         cancel();
                         super::io_err(
                             format!("PNG frame {frame}: {e:#}"),
@@ -66,13 +42,13 @@ pub(super) fn run<T>(
                 Ok::<_, CommandError>(())
             })
             .map_err(|e| super::io_err(format!("Cannot start PNG writer: {e}"), ""))?;
-        let mut state = Completion {
-            progress: cb,
-            cancel,
-            queue,
+        let mut notify = |frame: i32| {
+            if queue.send(frame).is_err() || crate::handlers::jobs::is_cancelled() {
+                cancel();
+            }
         };
-        let result = draw(written, std::ptr::from_mut(&mut state).cast());
-        drop(state);
+        let result = draw(&mut notify);
+        drop(queue);
         worker
             .join()
             .map_err(|_| super::io_err("PNG writer panicked", ""))??;
@@ -80,8 +56,9 @@ pub(super) fn run<T>(
     })
 }
 
+#[allow(dead_code)]
 pub(super) fn eligible(
-    eng: &super::BlenderEngine,
+    eng: &NativeEngine,
     width: i32,
     height: i32,
     percentage: i32,
@@ -110,7 +87,6 @@ pub(super) fn eligible(
     }
     let w = u32::try_from(value(width, "scene.render.resolution_x")?).ok()?;
     let h = u32::try_from(value(height, "scene.render.resolution_y")?).ok()?;
-    // Limit extra decode/encode buffers even for very large film jobs.
     (512 * 512..=4096 * 2160)
         .contains(&w.checked_mul(h)?)
         .then_some([w, h])
@@ -120,21 +96,10 @@ pub(super) fn eligible(
 mod tests {
     use super::*;
 
-    unsafe extern "C" fn noop(_: i32, _: i32, _: i32, _: f32, _: *mut c_void) {}
-
     #[test]
     fn joins_and_propagates_missing_frame_errors() {
         let dir = tempfile::tempdir().unwrap();
-        let err = run(
-            dir.path(),
-            [8, 8],
-            noop,
-            || {},
-            |cb, data| unsafe {
-                cb(7, 1, 1, 1., data);
-            },
-        )
-        .unwrap_err();
+        let err = run(dir.path(), [8, 8], &|| {}, |cb| cb(7)).unwrap_err();
         assert!(err.message.contains("frame 7"));
     }
 
@@ -144,20 +109,17 @@ mod tests {
             Arc,
             atomic::{AtomicBool, Ordering},
         };
-        static STOPPED: AtomicBool = AtomicBool::new(false);
+        let stopped = AtomicBool::new(false);
         let dir = tempfile::tempdir().unwrap();
         let gone = Arc::new(AtomicBool::new(false));
         let result = crate::handlers::jobs::with_request_cancel(gone.clone(), || {
             run(
                 dir.path(),
                 [640, 480],
-                noop,
-                || STOPPED.store(true, Ordering::SeqCst),
-                |cb, data| {
+                &|| stopped.store(true, Ordering::SeqCst),
+                |cb| {
                     gone.store(true, Ordering::SeqCst);
-                    // There is no file for this frame. Opening it would turn a
-                    // cancellation into an I/O error.
-                    unsafe { cb(1, 1, 1, 1., data) };
+                    cb(1);
                 },
             )
         });
@@ -165,31 +127,25 @@ mod tests {
             result.unwrap_err().code,
             ba_protocol::ErrorCode::JobCancelled
         );
-        assert!(STOPPED.load(Ordering::SeqCst));
+        assert!(stopped.load(Ordering::SeqCst));
     }
 
     #[test]
     fn completed_frames_are_drained_before_publication() {
         let dir = tempfile::tempdir().unwrap();
-        run(
-            dir.path(),
-            [640, 480],
-            noop,
-            || {},
-            |cb, data| {
-                for frame in 1..=5 {
-                    let file = std::fs::File::create(frame_png_path(dir.path(), frame)).unwrap();
-                    let mut enc = png::Encoder::new(file, 640, 480);
-                    enc.set_color(png::ColorType::Rgba);
-                    enc.set_compression(png::Compression::NoCompression);
-                    enc.write_header()
-                        .unwrap()
-                        .write_image_data(&vec![frame as u8; 640 * 480 * 4])
-                        .unwrap();
-                    unsafe { cb(frame, frame, 5, frame as f32 / 5., data) };
-                }
-            },
-        )
+        run(dir.path(), [640, 480], &|| {}, |cb| {
+            for frame in 1..=5 {
+                let file = std::fs::File::create(frame_png_path(dir.path(), frame)).unwrap();
+                let mut enc = png::Encoder::new(file, 640, 480);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_compression(png::Compression::NoCompression);
+                enc.write_header()
+                    .unwrap()
+                    .write_image_data(&vec![frame as u8; 640 * 480 * 4])
+                    .unwrap();
+                cb(frame);
+            }
+        })
         .unwrap();
         for frame in 1..=5 {
             let path = frame_png_path(dir.path(), frame);

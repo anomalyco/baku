@@ -5,6 +5,12 @@
 //! for a file a program read; the walk that stamps the files of a scene that was
 //! just opened is `render_inputs/scan.rs`. A refresh never blesses a path it has
 //! not seen; an input without a load-time stamp fails closed.
+mod scan;
+
+#[cfg(feature = "farm")]
+pub(crate) use scan::resolve_export_path;
+pub use scan::library_owners;
+
 use crate::file_rollback;
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::json;

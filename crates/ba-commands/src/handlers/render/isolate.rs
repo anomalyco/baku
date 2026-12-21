@@ -1,6 +1,8 @@
-//! Scope render visibility to the local render, including partial setup failures.
+//! Scope render visibility to the local render using an owned `NativeEngine`
+//! checkpoint so callers restore exact visibility on exit (including errors).
 use super::{invalid, wildcard_match};
-use crate::handlers::asset::{Handles, action_fcurves, rna::R};
+use ba_blend::scene::ObjectType;
+use ba_core::dom::{Checkpoint, Kind, NativeEngine};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::Value;
 
@@ -42,10 +44,10 @@ fn select(patterns: &[Value], objects: &[(String, bool)]) -> Result<Vec<bool>, C
             .filter(|s| !s.is_empty())
             .ok_or_else(|| missing("expected nonempty names"))?;
         let mut found = false;
-        for ((name, geometry), keep) in objects.iter().zip(&mut selected) {
+        for ((name, is_geom), keep) in objects.iter().zip(&mut selected) {
             if wildcard_match(pattern, name) {
                 found = true;
-                *keep |= geometry;
+                *keep |= is_geom;
             }
         }
         if !found && !pattern.contains(['*', '?']) {
@@ -58,104 +60,71 @@ fn select(patterns: &[Value], objects: &[(String, bool)]) -> Result<Vec<bool>, C
     Ok(selected)
 }
 
-fn failed(why: String) -> CommandError {
+fn failed(why: impl std::fmt::Display) -> CommandError {
     CommandError::new(ErrorCode::BlenderError, format!("Render isolation: {why}"))
 }
 
 pub(super) struct IsolateGuard {
-    previous: Vec<(R, bool)>,
-    muted: Vec<R>,
+    checkpoint: Option<Checkpoint>,
     pub targets: Vec<String>,
-    _handles: Handles,
 }
 
 impl IsolateGuard {
-    pub fn apply(params: &Value) -> Result<Option<Self>, CommandError> {
+    pub fn apply(eng: &mut NativeEngine, params: &Value) -> Result<Option<Self>, CommandError> {
         let Some(patterns) = params.get("isolate") else {
             return Ok(None);
         };
+        if patterns.is_null() {
+            return Ok(None);
+        }
         let patterns = patterns
             .as_array()
             .ok_or_else(|| invalid("Expected an isolate array", "Pass isolate:[\"Cube\"]."))?;
-        let handles = Handles::acquire().map_err(failed)?;
-        let objects = R::context()
-            .and_then(|c| c.ptr("scene")?.ptr("objects")?.items())
-            .map_err(failed)?;
-        let names = objects
-            .iter()
-            .map(|ob| Ok((ob.string("name")?, geometry(&ob.string("type")?))))
-            .collect::<Result<Vec<_>, String>>()
-            .map_err(failed)?;
+        let objects = eng.items(Kind::Object);
+        let mut names = Vec::with_capacity(objects.len());
+        for &h in &objects {
+            let v = eng.value(h).map_err(failed)?;
+            let kind = ObjectType::from_raw(v.int("type") as i16).as_str();
+            names.push((v.id_name().to_owned(), geometry(kind)));
+        }
         let selected = select(patterns, &names)?;
-        let mut guard = Self {
-            previous: Vec::new(),
-            muted: Vec::new(),
-            targets: Vec::new(),
-            _handles: handles,
-        };
-        for ((ob, (name, geometry)), keep) in objects.into_iter().zip(names).zip(selected) {
-            if !geometry {
+        let checkpoint = eng.checkpoint();
+        let mut targets = Vec::new();
+        for ((handle, (name, is_geom)), keep) in objects.into_iter().zip(names).zip(selected) {
+            if !is_geom {
                 continue;
             }
             if keep {
-                guard.targets.push(name);
+                targets.push(name);
             }
-            let hidden = ob.boolean("hide_render").map_err(failed)?;
-            guard.previous.push((ob, hidden));
-            guard.pause_visibility(ob).map_err(failed)?;
-            if hidden == keep {
-                ob.set_bool("hide_render", !keep).map_err(failed)?;
+            let hidden = eng
+                .get_json(handle, "hide_render")
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if hidden == keep
+                && let Err(err) = eng.set_bool(handle, "hide_render", !keep)
+            {
+                let _ = eng.restore(&checkpoint);
+                return Err(failed(err));
             }
         }
         if crate::handlers::jobs::is_cancelled() {
+            let _ = eng.restore(&checkpoint);
             return Err(super::cancelled_render());
         }
-        blender_sys::rna::sync(false);
-        Ok(Some(guard))
+        Ok(Some(Self {
+            checkpoint: Some(checkpoint),
+            targets,
+        }))
     }
 
-    // A render evaluates the frame again. Without this a keyed hide_render
-    // can reveal an excluded mesh even when the command never changes frame.
-    fn pause_visibility(&mut self, ob: R) -> Result<(), String> {
-        let Some(anim) = ob.opt("animation_data")? else {
-            return Ok(());
-        };
-        let mut curves = anim.ptr("drivers")?.items()?;
-        let mut sources = vec![anim];
-        for track in anim.ptr("nla_tracks")?.items()? {
-            sources.extend(track.ptr("strips")?.items()?);
+    pub fn restore(mut self, eng: &mut NativeEngine) {
+        if let Some(cp) = self.checkpoint.take()
+            && let Err(err) = eng.restore(&cp)
+        {
+            eprintln!("[baku] restoring render visibility: {err}");
         }
-        for source in sources {
-            if let Some(action) = source.opt("action")? {
-                curves
-                    .extend(action_fcurves(action, source.opt("action_slot")?).unwrap_or_default());
-            }
-        }
-        for curve in curves {
-            if curve.string("data_path")? == "hide_render" && !curve.boolean("mute")? {
-                self.muted.push(curve);
-                curve.set_bool("mute", true)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for IsolateGuard {
-    fn drop(&mut self) {
-        for (ob, hidden) in self.previous.drain(..).rev() {
-            if ob.boolean("hide_render") != Ok(hidden)
-                && let Err(e) = ob.set_bool("hide_render", hidden)
-            {
-                eprintln!("[baku] restoring render visibility: {e}");
-            }
-        }
-        for curve in self.muted.drain(..).rev() {
-            if let Err(e) = curve.set_bool("mute", false) {
-                eprintln!("[baku] restoring render visibility animation: {e}");
-            }
-        }
-        blender_sys::rna::sync(true);
     }
 }
 
