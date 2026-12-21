@@ -283,9 +283,18 @@ pub fn precheck(bytes: &[u8], limit: u64) -> Result<(), String> {
                 }))
             })
             .collect();
-    let nodes = json["nodes"].as_array().into_iter().flatten();
-    let drawn =
-        total(&mut nodes.filter_map(|node| per_mesh.get(node["mesh"].as_u64()? as usize).copied()));
+    // An index a reader would truncate into range is no index.
+    let mut drawn = 0u64;
+    for node in json["nodes"].as_array().into_iter().flatten() {
+        let Some(mesh) = node["mesh"].as_u64() else {
+            continue;
+        };
+        let elements = usize::try_from(mesh)
+            .ok()
+            .and_then(|mesh| per_mesh.get(mesh))
+            .ok_or("a node names a missing mesh")?;
+        drawn = drawn.saturating_add(*elements);
+    }
     if drawn > limit {
         return Err(format!(
             "the mesh has {drawn} vertices and indices, more than {limit}"
@@ -658,7 +667,7 @@ pub fn measure(json: &Value, bin: &[u8], total_bytes: u64) -> Result<Value, Stri
                         _ => 0,
                     }
                 })
-                .sum();
+                .fold(0u64, u64::saturating_add);
             (triangles, primitives.len() as u64)
         })
         .collect();

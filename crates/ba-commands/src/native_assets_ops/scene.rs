@@ -318,7 +318,8 @@ fn polygons(
             .map(|&slot| slot.max(0) as u32)
             .collect();
     }
-    let evaluated = same_points && fans(&mesh, em);
+    // What a modifier did to normals or UVs is not the base mesh's.
+    let evaluated = !modified && same_points && fans(&mesh, em);
     if apply_modifiers && !evaluated {
         return None;
     }
@@ -334,14 +335,6 @@ fn polygons(
         .then(|| evaluated_normals(&mesh, em))
         .flatten()
         .unwrap_or_else(|| shaded_normals(&mesh, &geometry.sharp_face));
-    // A flat polygon has one normal, whichever way it was split to be drawn.
-    let faces: Vec<_> = mesh.faces().collect();
-    for (index, face) in faces.into_iter().enumerate() {
-        if geometry.sharp_face.get(index).copied().unwrap_or(false) {
-            let normal = mesh.face_normal(face.clone()).to_array();
-            mesh.normals[face].fill(normal);
-        }
-    }
     Some(mesh)
 }
 

@@ -211,8 +211,10 @@ fn stored_pixels(
     }
     let stored = ctx.engine.image_filepath(image)?;
     let value = ctx.engine.value(image)?;
-    // IMA_SRC_GENERATED: a fill colour, not a file.
-    if stored.is_empty() || value.int("source") == 4 {
+    // IMA_SRC_GENERATED with a size is a fill colour; without a path there is
+    // no file either. Everything else is a file, and files are the host's.
+    let filled = value.int("source") == 4 && value.int("gen_x") > 0 && value.int("gen_y") > 0;
+    if stored.is_empty() || filled {
         return Ok((ctx.engine.image_pixels(image)?, false));
     }
     // IMA_SRC_SEQUENCE and IMA_SRC_MOVIE name a frame the scene picks.

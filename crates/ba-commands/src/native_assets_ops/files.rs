@@ -85,11 +85,11 @@ fn resolve_leaf(path: PathBuf) -> Result<PathBuf, CommandError> {
     for _ in 0..32 {
         match std::fs::read_link(&current) {
             Ok(target) => {
-                // Each hop is taken by its text, like the path it started from.
-                current = normalized(&match current.parent() {
+                // A link's target is the filesystem's to resolve, `..` included.
+                current = match current.parent() {
                     Some(parent) if target.is_relative() => parent.join(target),
                     _ => target,
-                });
+                };
             }
             Err(_) => return Ok(current),
         }

@@ -1400,6 +1400,22 @@ fn links_cannot_reach_outside_or_alias_outputs() {
     ];
     assert!(files.publish(both).is_err());
     assert!(!out.join("real.txt").exists());
+    // A link's own `..` is the filesystem's: it leaves the directory the link
+    // is really in, not the one it was reached through.
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(work.join("releases/v2")).unwrap();
+    std::fs::create_dir_all(work.join("releases/shared")).unwrap();
+    symlink("releases/v2", work.join("current")).unwrap();
+    symlink("../shared/hero.glb", work.join("releases/v2/hero.glb")).unwrap();
+    let target = files.destination(&work.join("current/hero.glb")).unwrap();
+    files
+        .publish(vec![Output::bytes(target, b"glb".to_vec())])
+        .unwrap();
+    assert_eq!(
+        std::fs::read(work.join("releases/shared/hero.glb")).unwrap(),
+        b"glb"
+    );
+    assert!(!work.join("shared").exists());
     // A device is not a file to read to its end.
     assert!(files.read(Path::new("/dev/zero")).is_err());
 }
@@ -1589,6 +1605,14 @@ fn third_review_regressions() {
         obj::read(many.as_bytes(), "x", &|_| None)
             .unwrap_err()
             .contains("materials")
+    );
+    // A node index a reader would truncate into range is refused.
+    let wrapped = json!({"asset": {"version": "2.0"}, "nodes": [{"mesh": 4294967296u64}],
+        "meshes": [{"primitives": [{"attributes": {}}]}]});
+    assert!(
+        gltf::precheck(wrapped.to_string().as_bytes(), 1 << 24)
+            .unwrap_err()
+            .contains("missing mesh")
     );
     // A GLB whose header disagrees with its length is not a GLB to trust.
     let mut glb = std::fs::read(dir.path().join("out/rel.glb")).unwrap();

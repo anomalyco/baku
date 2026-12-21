@@ -186,7 +186,13 @@ fn authorize(
     let nested = seen.len() > 1;
     let bytes = match files.read(&source) {
         Ok(bytes) => bytes,
-        Err(_) if nested => return Ok(()),
+        // A file the system itself will not open is the linker's to report;
+        // one the host refuses is refused.
+        Err(error)
+            if nested && matches!(error.code, ErrorCode::NotFound | ErrorCode::BlenderError) =>
+        {
+            return Ok(());
+        }
         Err(error) => return Err(error),
     };
     let Ok(file) = Blend::parse(&bytes) else {
