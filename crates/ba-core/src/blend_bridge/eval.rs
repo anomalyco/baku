@@ -55,6 +55,8 @@ mod shrinkwrap_geometry;
 mod skin_geometry;
 #[path = "smooth_geometry.rs"]
 mod smooth_geometry;
+#[path = "smooth_modifier.rs"]
+mod smooth_modifier;
 #[path = "stack_geometry.rs"]
 mod stack_geometry;
 #[path = "subdiv_order.rs"]
@@ -730,6 +732,18 @@ pub(super) fn lower(
     skin: Option<Vec<[f32; 3]>>,
     remaining: &mut usize,
 ) -> Result<RenderMesh> {
+    lower_with_cage(file, mesh, object, slots, skin, remaining, None)
+}
+
+pub(super) fn lower_with_cage(
+    file: &Blend<'_>,
+    mesh: &mut Mesh,
+    object: &Object,
+    slots: &[Id],
+    skin: Option<Vec<[f32; 3]>>,
+    remaining: &mut usize,
+    evaluated_cage: Option<&mut Option<Mesh>>,
+) -> Result<RenderMesh> {
     let objects = [];
     let skins = std::collections::HashMap::new();
     let worlds = std::collections::HashMap::new();
@@ -739,7 +753,7 @@ pub(super) fn lower(
         worlds: &worlds,
         active: std::cell::RefCell::new(Vec::new()),
     };
-    lower_in(file, mesh, object, slots, skin, remaining, &nodes)
+    lower_in_with_cage(file, mesh, object, slots, skin, remaining, &nodes, evaluated_cage)
 }
 
 pub(super) fn lower_in(
@@ -750,6 +764,20 @@ pub(super) fn lower_in(
     skin: Option<Vec<[f32; 3]>>,
     remaining: &mut usize,
     nodes: &nodes_mesh::NodesContext,
+) -> Result<RenderMesh> {
+    lower_in_with_cage(file, mesh, object, slots, skin, remaining, nodes, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_in_with_cage(
+    file: &Blend<'_>,
+    mesh: &mut Mesh,
+    object: &Object,
+    slots: &[Id],
+    skin: Option<Vec<[f32; 3]>>,
+    remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
+    mut evaluated_cage: Option<&mut Option<Mesh>>,
 ) -> Result<RenderMesh> {
     // Fully disabled objects stay available as authored cages for
     // round-tripping. They have no active viewport or render stack.
@@ -809,13 +837,33 @@ pub(super) fn lower_in(
         std::mem::swap(&mut mesh.positions, &mut positions);
         let normals = std::mem::take(&mut mesh.normals);
         let custom = mesh.custom_normals.take();
-        let result = run_stack(file, object, mesh, active, slots, remaining, nodes, None);
+        let result = run_stack(
+            file,
+            object,
+            mesh,
+            active,
+            slots,
+            remaining,
+            nodes,
+            None,
+            evaluated_cage.as_deref_mut(),
+        );
         mesh.custom_normals = custom;
         mesh.normals = normals;
         mesh.positions = positions;
         result
     } else {
-        run_stack(file, object, mesh, active, slots, remaining, nodes, None)
+        run_stack(
+            file,
+            object,
+            mesh,
+            active,
+            slots,
+            remaining,
+            nodes,
+            None,
+            evaluated_cage,
+        )
     }?;
     match result {
         StackResult::Render(mesh) => Ok(mesh),
@@ -884,6 +932,7 @@ pub(super) fn emitter_mesh(
         remaining,
         &nodes,
         Some(modifier_old),
+        None,
     )? {
         StackResult::Mesh(mesh) => Ok(mesh),
         StackResult::Render(_) => anyhow::bail!("particle modifier not in stack"),
@@ -941,6 +990,7 @@ fn run_stack<'a>(
     remaining: &mut usize,
     nodes: &nodes_mesh::NodesContext,
     stop: Option<u64>,
+    mut evaluated_cage: Option<&mut Option<Mesh>>,
 ) -> Result<StackResult> {
     let mut current: Option<Mesh> = None;
     // Attributes of `current` while it is the result of a node graph.
@@ -1087,6 +1137,7 @@ fn run_stack<'a>(
                 | "SIMPLE_DEFORM"
                 | "CORRECTIVE_SMOOTH"
                 | "CURVE"
+                | "SMOOTH"
                 | "LATTICE"
                 | "MASK"
                 | "WEIGHTED_NORMAL"
@@ -1161,6 +1212,12 @@ fn run_stack<'a>(
                         Some(masked)
                     }
                     "CURVE" => curve_geometry::apply(file, object, m.old, mesh),
+                    "SMOOTH" => smooth_modifier::apply(
+                        file.get(m.old).context("missing smooth")?,
+                        object,
+                        file,
+                        mesh,
+                    ),
                     "LATTICE" => lattice_geometry::apply(file, object, m.old, mesh),
                     "SHRINKWRAP" => {
                         shrinkwrap_geometry::apply(file, object, m.old, mesh, remaining)
@@ -1202,6 +1259,7 @@ fn run_stack<'a>(
             if active.peek().is_none() {
                 // The subdivision planner has already checked its 3M
                 // corner limit. Stream the final cage straight to BSG1.
+                store_cage(&mut evaluated_cage, &output);
                 return Ok(StackResult::Render(geometry::lower_owned(
                     output,
                     slots.to_vec(),
@@ -1534,13 +1592,15 @@ fn run_stack<'a>(
     if stack.is_empty()
         && let Some(mesh) = current
     {
+        store_cage(&mut evaluated_cage, &mesh);
         return Ok(StackResult::Render(lower_cage(&mesh, slots)?));
     }
-    Ok(StackResult::Render(finish(
+    Ok(StackResult::Render(finish_with_cage(
         current.as_ref().unwrap_or(source),
         &stack,
         slots,
         remaining,
+        evaluated_cage,
     )?))
 }
 
@@ -1685,12 +1745,33 @@ fn lower_cage(mesh: &Mesh, slots: &[Id]) -> Result<RenderMesh> {
     Ok(output)
 }
 
+fn store_cage(evaluated: &mut Option<&mut Option<Mesh>>, mesh: &Mesh) {
+    if let Some(out) = evaluated {
+        let mut cage = mesh.clone();
+        let _ = stack_geometry::edges(&mut cage);
+        **out = Some(cage);
+    }
+}
+
+#[cfg(test)]
 fn finish(mesh: &Mesh, stack: &[Step], slots: &[Id], remaining: &mut usize) -> Result<RenderMesh> {
+    finish_with_cage(mesh, stack, slots, remaining, None)
+}
+
+fn finish_with_cage(
+    mesh: &Mesh,
+    stack: &[Step],
+    slots: &[Id],
+    remaining: &mut usize,
+    mut evaluated_cage: Option<&mut Option<Mesh>>,
+) -> Result<RenderMesh> {
     if stack.is_empty() {
         charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
+        store_cage(&mut evaluated_cage, mesh);
         return lower_cage(mesh, slots);
     }
     let mut final_mesh = evaluate(mesh, stack, remaining)?;
+    store_cage(&mut evaluated_cage, &final_mesh);
     if matches!(stack.last(), Some(Step::Geometry(Modifier::Bevel(_), _))) {
         cap_geometry::split(&mut final_mesh);
     }

@@ -201,8 +201,20 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                 mesh.custom_normals = None;
             }
             let slots = vec![[1; 16]; o.material_slots.len().max(1)];
-            let lowered = if label != POINTINESS && o.modifiers.iter().any(|m| m.show_render) {
+            let mut cage = None;
+            let has_stack = o.modifiers.iter().any(|m| m.show_render);
+            let lowered = if label != POINTINESS && has_stack {
                 super::super::eval::lower(file, &mut mesh, &o, &slots, None, &mut budget)
+            } else if label == POINTINESS && has_stack {
+                super::super::eval::lower_with_cage(
+                    file,
+                    &mut mesh,
+                    &o,
+                    &slots,
+                    None,
+                    &mut budget,
+                    Some(&mut cage),
+                )
             } else {
                 super::super::geometry::lower(&mesh, slots)
             };
@@ -215,7 +227,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             let corners = label != POINTINESS;
             let values = if corners {
                 lowered.uv.iter().map(|&[u, v]| [u, v, 0., 1.]).collect()
-            } else if let Some(v) = pointiness(&mesh, &lowered.normals) {
+            } else if let Some(v) = pointiness(cage.as_ref().unwrap_or(&mesh), &lowered.normals) {
                 v
             } else {
                 continue;
