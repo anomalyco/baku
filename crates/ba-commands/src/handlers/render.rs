@@ -207,23 +207,25 @@ fn with_gpu_free_retry(err: CommandError, cmd: &str) -> CommandError {
 /// It is also where a render takes its GPU slot (see `super::gpu`), held while it renders.
 /// A render that does not use the card takes none and waits for none: that is decided here,
 /// from [`cycles_uses_gpu`], and said once through `gpu::skip_slot`.
-fn discover_cycles_worker() -> Result<PathBuf, CommandError> {
+fn missing_cycles_worker_error(detail: &str) -> CommandError {
     let exe = cycles_live::executable_name();
-    let missing = |detail: &str| {
-        CommandError::new(
-            ErrorCode::InvalidState,
-            format!(
-                "{detail}. Set BA_CYCLES_WORKER (or BA_CORE_CYCLES_WORKER / BA_CCL_WORKER) or                  install it at <prefix>/lib/cycles/{exe}."
-            ),
-        )
-        .with_hint(format!(
-            "Export BA_CYCLES_WORKER=/path/to/{exe} or place it under <prefix>/lib/cycles/{exe}."
-        ))
-    };
+    CommandError::new(
+        ErrorCode::InvalidState,
+        format!(
+            "{detail}. Set BA_CYCLES_WORKER (or BA_CORE_CYCLES_WORKER / BA_CCL_WORKER) or \
+             install it at <prefix>/lib/cycles/{exe}."
+        ),
+    )
+    .with_hint(format!(
+        "Export BA_CYCLES_WORKER=/path/to/{exe} or place it under <prefix>/lib/cycles/{exe}."
+    ))
+}
+
+fn discover_cycles_worker() -> Result<PathBuf, CommandError> {
     let path = cycles_live::discover_binary(Path::new(""))
-        .map_err(|e| missing(&e.to_string()))?;
+        .map_err(|e| missing_cycles_worker_error(&e.to_string()))?;
     if !path.is_file() {
-        return Err(missing(&format!(
+        return Err(missing_cycles_worker_error(&format!(
             "ba-cycles-worker not found at '{}'",
             path.display()
         )));
@@ -909,7 +911,7 @@ impl FilmOverride {
     }
 }
 
-pub(super) struct CameraOverride {
+struct CameraOverride {
     checkpoint: Option<Checkpoint>,
 }
 impl CameraOverride {
@@ -938,7 +940,7 @@ impl CameraOverride {
         Self::through(eng, camera).map(Some)
     }
 
-    pub(super) fn through(eng: &mut NativeEngine, camera: &str) -> Result<Self, CommandError> {
+    fn through(eng: &mut NativeEngine, camera: &str) -> Result<Self, CommandError> {
         let checkpoint = eng.checkpoint();
         set_camera_pointer(eng, "scene.camera", Some(camera))?;
         Ok(Self {
@@ -953,9 +955,9 @@ impl CameraOverride {
     }
 }
 
-pub(super) struct CpuCompositor;
+struct CpuCompositor;
 impl CpuCompositor {
-    pub(super) fn apply(
+    fn apply(
         _eng: &NativeEngine,
         _engine: Option<&str>,
     ) -> Result<Option<Self>, CommandError> {
@@ -1145,12 +1147,10 @@ fn set_camera_pointer(
 // Raw render calls through the C ABI
 // --------------------------------------------------------------------------- //
 
-pub(super) type FrameCb = fn(i32, i32, i32, f32);
+type FrameCb = fn(i32, i32, i32, f32);
 
 #[derive(Default, Clone, Copy, Debug)]
 struct RenderResult {
-    width: i32,
-    height: i32,
     render_ms: f64,
 }
 
@@ -1208,7 +1208,7 @@ fn scale_dims(eng: &NativeEngine, width: i32, height: i32, percentage: i32) -> (
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn native_render_one(
+fn native_render_one(
     eng: &mut NativeEngine,
     engine: Option<&str>,
     frame: Option<i32>,
@@ -1301,7 +1301,7 @@ fn srgb_to_linear(u: u8) -> f32 {
     }
 }
 
-pub(super) fn encode_render_output(
+fn encode_render_output(
     out: &RenderOutput,
     format: &str,
     color_mode: &str,
@@ -1331,7 +1331,7 @@ pub(super) fn encode_render_output(
                     _ => 8,
                 };
                 let mut data = Vec::with_capacity((w as usize) * (h as usize) * stride);
-                for px in out.rgba.chunks_exact(4) {
+                for px in out.rgba.as_chunks::<4>().0 {
                     let push16 = |dst: &mut Vec<u8>, v: u8| {
                         dst.extend_from_slice(&(u16::from(v) * 257).to_be_bytes());
                     };
@@ -1374,7 +1374,7 @@ pub(super) fn encode_render_output(
         }
         "JPEG" => {
             let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-            for px in out.rgba.chunks_exact(4) {
+            for px in out.rgba.as_chunks::<4>().0 {
                 rgb.extend_from_slice(&px[..3]);
             }
             let mut buf = Vec::new();
@@ -1391,7 +1391,9 @@ pub(super) fn encode_render_output(
                 out.linear.iter().flatten().copied().collect()
             } else {
                 out.rgba
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|px| {
                         [
                             srgb_to_linear(px[0]),
@@ -1456,8 +1458,6 @@ fn render_frame_raw(
         *slot.borrow_mut() = Some((out.rgba, out.width, out.height));
     });
     Ok(RenderResult {
-        width: out.width as i32,
-        height: out.height as i32,
         render_ms: out.render_ms,
     })
 }
@@ -1661,6 +1661,7 @@ impl RgbaImage {
     }
 
     /// Decode a Blender TARGA/TARGA_RAW raster (24/32-bit, uncompressed or RLE).
+    #[cfg(test)]
     fn from_tga(bytes: &[u8]) -> Result<Self, String> {
         ba_imaging::decode_tga(bytes).map(|(width, height, data)| Self {
             width,
@@ -2110,8 +2111,6 @@ fn render_frame_rgba(
         )
     })?;
     let res = RenderResult {
-        width: out.width as i32,
-        height: out.height as i32,
         render_ms: out.render_ms,
     };
     Ok((
@@ -2149,7 +2148,7 @@ fn render_tiles(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_tiles_cb(
+fn render_tiles_cb(
     eng: &mut NativeEngine,
     engine: Option<&str>,
     frames: &[i32],
@@ -2905,8 +2904,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     drop(_wireframe);
     drop(_denoise_param);
     film.restore(ctx.engine);
-    drop(_compositor);
-    drop(_bloom);
+    let _ = (_compositor, _bloom);
     if let Some(camera) = camera {
         camera.restore(ctx.engine);
     }
@@ -6952,5 +6950,302 @@ mod tests {
         ] {
             assert_eq!(active_renderer_gpu(&state), None, "{state}");
         }
+    }
+
+    #[test]
+    fn missing_cycles_worker_error_names_env_and_prefix_path() {
+        let exe = cycles_live::executable_name();
+        let err = missing_cycles_worker_error("ba-cycles-worker not found");
+        assert_eq!(err.code, ErrorCode::InvalidState);
+        assert!(err.message.contains("BA_CYCLES_WORKER"), "{}", err.message);
+        assert!(
+            err.message.contains(&format!("<prefix>/lib/cycles/{exe}")),
+            "{}",
+            err.message
+        );
+    }
+
+    type NativeSession = (
+        NativeEngine,
+        crate::SessionState,
+        ba_protocol::BaConfig,
+        ba_spec::SpecRegistry,
+        crate::HandlerRegistry,
+        tempfile::TempDir,
+    );
+
+    fn factory_render_session() -> NativeSession {
+        let bytes = ba_core::dom::ResetSpec {
+            width: 64,
+            height: 48,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        }
+        .encode()
+        .unwrap();
+        let mut eng = NativeEngine::from_bytes(&bytes).unwrap();
+        eng.rna_set_str("scene.render.engine", "BLENDER_WORKBENCH")
+            .unwrap();
+        let state = crate::SessionState::new(format!(
+            "render-native-test-{}",
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cfg = ba_protocol::BaConfig::default();
+        let specs = ba_spec::SpecRegistry::load_all();
+        let reg = crate::HandlerRegistry::new();
+        let dir = tempfile::tempdir().unwrap();
+        (eng, state, cfg, specs, reg, dir)
+    }
+
+    #[test]
+    fn native_render_frame_workbench_wireframe_and_formats() {
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        let before = eng.exact_save().to_vec();
+
+        let wb_path = dir.path().join("wb.png");
+        let wb = reg
+            .dispatch(
+                "render.frame",
+                &json!({"path": wb_path, "preset": "workbench", "width": 64, "height": 48, "attach": "none"}),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(wb["width"], 64);
+        assert_eq!(wb["height"], 48);
+        assert_eq!(wb["preset"], "workbench");
+        assert!(wb_path.is_file());
+        let wb_bytes = std::fs::read(&wb_path).unwrap();
+
+        let wf_path = dir.path().join("wf.png");
+        let wf = reg
+            .dispatch(
+                "render.frame",
+                &json!({"path": wf_path, "preset": "wireframe", "width": 64, "height": 48, "attach": "none"}),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(wf["preset"], "wireframe");
+        assert_ne!(std::fs::read(&wf_path).unwrap(), wb_bytes);
+
+        let jpg_path = dir.path().join("out.jpg");
+        let jpg = reg
+            .dispatch(
+                "render.frame",
+                &json!({"path": jpg_path, "file_format": "JPEG", "width": 32, "height": 24, "attach": "none"}),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(jpg["file_format"], "JPEG");
+        assert_eq!(jpg["width"], 32);
+        assert_eq!(&std::fs::read(&jpg_path).unwrap()[..2], &[0xFF, 0xD8]);
+
+        let exr_path = dir.path().join("out.exr");
+        let exr = reg
+            .dispatch(
+                "render.frame",
+                &json!({"path": exr_path, "file_format": "OPEN_EXR", "width": 32, "height": 24, "attach": "none"}),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(exr["file_format"], "OPEN_EXR");
+        assert!(exr["sha256"].is_string());
+        assert_eq!(exr["render_window"], json!([0, 0, 32, 24]));
+
+        let iso_path = dir.path().join("iso.png");
+        let _ = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": iso_path,
+                    "preset": "workbench",
+                    "width": 32,
+                    "height": 24,
+                    "film_transparent": true,
+                    "isolate": ["Cube"],
+                    "view": {"location": [0, -5, 2], "target": [0, 0, 0]},
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert!(iso_path.is_file());
+        assert_eq!(eng.exact_save(), before.as_slice());
+        assert!(!state.dirty);
+    }
+
+    #[test]
+    fn native_render_contact_sheet_scene_and_images() {
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        let sheet_path = dir.path().join("scene_sheet.png");
+        let out = reg
+            .dispatch(
+                "render.contact_sheet",
+                &json!({
+                    "path": sheet_path,
+                    "preset": "workbench",
+                    "frames": [1, 2],
+                    "tile_width": 32,
+                    "tile_height": 24
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(out["frames"], json!([1, 2]));
+        assert!(sheet_path.is_file());
+        assert!(Path::new(out["cells"].as_str().unwrap()).is_file());
+
+        let f1 = dir.path().join("a.png");
+        let f2 = dir.path().join("b.png");
+        let tile = gradient_tile(32, 24, 120);
+        tile.write_png(&f1, ba_imaging::PngChannels::Rgb).unwrap();
+        tile.write_png(&f2, ba_imaging::PngChannels::Rgb).unwrap();
+        let img_sheet = dir.path().join("img_sheet.png");
+        let img_out = reg
+            .dispatch(
+                "render.contact_sheet",
+                &json!({"path": img_sheet, "images": [f1, f2]}),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(img_out["cols"], 2);
+        assert!(img_sheet.is_file());
+    }
+
+    #[test]
+    fn native_render_sequence_workbench() {
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        let out_dir = dir.path().join("seq");
+        let res = reg
+            .dispatch(
+                "render.sequence",
+                &json!({
+                    "out_dir": out_dir,
+                    "frame_start": 1,
+                    "frame_end": 3,
+                    "width": 32,
+                    "height": 24,
+                    "detail": true
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(res["frames_rendered"], 3);
+        assert_eq!(res["engine"], "BLENDER_WORKBENCH");
+        for f in 1..=3 {
+            assert!(out_dir.join(format!("frame_{f:04}.png")).is_file());
+        }
+    }
+
+    #[test]
+    fn native_render_sequence_verified_cache() {
+        let _ = crate::BUILD.set(("0.0.1-test", "deadbeef", "2026-01-01"));
+        let (mut eng, mut state, mut cfg, specs, _reg, dir) = factory_render_session();
+        let store_dir = dir.path().join("store");
+        let out_dir = dir.path().join("out");
+        let no_cmds: &[String] = &[];
+        let mut ctx = CommandContext {
+            engine: &mut eng,
+            state: &mut state,
+            config: &mut cfg,
+            registry: &specs,
+            registered_commands: no_cmds,
+        };
+        let proof = freeze_sequence(&mut ctx, [32, 24], [32, 24, 100], None, "CPU", None).unwrap();
+        let store = ba_frames::Store::new(&store_dir);
+        let (_, first) = store
+            .resolve(&proof, &[1, 2], 1, 10, Some(&out_dir), |run, stage| {
+                render_sequence_run(ctx.engine, run, 1, [32, 24, 100, 0], stage, on_timed_frame, false)
+                    .map(|_| ())
+                    .map_err(|e| anyhow::anyhow!(e.message))
+            })
+            .unwrap();
+        assert_eq!((first.rendered, first.hit_verified), (2, 0));
+
+        let (_, second) = store
+            .resolve(&proof, &[1, 2], 1, 10, Some(&out_dir), |_, _| {
+                anyhow::bail!("cache hit should not re-render")
+            })
+            .unwrap();
+        assert_eq!((second.rendered, second.hit_verified), (0, 2));
+    }
+
+    #[test]
+    fn native_render_cycles_and_eevee_fallback() {
+        if std::env::var_os("BA_CYCLES_WORKER").is_none() {
+            return;
+        }
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        let cyc_path = dir.path().join("cycles.png");
+        let cyc = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": cyc_path,
+                    "engine": "CYCLES",
+                    "device": "CPU",
+                    "width": 32,
+                    "height": 24,
+                    "samples": 2,
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(cyc["engine"], "CYCLES");
+        assert_eq!(cyc["device"], "CPU");
+        assert_eq!(cyc["samples"], 2);
+        assert!(cyc.get("fallback_engine").is_none());
+        assert!(cyc_path.is_file());
+
+        let eevee_path = dir.path().join("eevee.png");
+        let eevee = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": eevee_path,
+                    "engine": "BLENDER_EEVEE",
+                    "device": "CPU",
+                    "width": 16,
+                    "height": 16,
+                    "samples": 1,
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(eevee["engine"], "CYCLES");
+        assert_eq!(eevee["fallback_engine"], "CYCLES");
+        assert!(eevee_path.is_file());
     }
 }

@@ -211,6 +211,7 @@ impl Inputs {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn has_cache(&self) -> bool {
         self.has_cache
     }

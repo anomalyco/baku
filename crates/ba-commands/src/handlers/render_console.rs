@@ -356,9 +356,46 @@ impl Console {
     }
 }
 
+static CAPTURE_OWNER: (
+    std::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
+    std::sync::Condvar,
+) = (std::sync::Mutex::new((None, 0)), std::sync::Condvar::new());
+
+/// Reentrant cross-thread lock guarding process-wide stdout/stderr redirection
+/// so concurrent renders cannot interleave `dup2` restore order.
+struct CaptureLock;
+
+impl CaptureLock {
+    fn acquire() -> Self {
+        let me = std::thread::current().id();
+        let mut guard = CAPTURE_OWNER.0.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.0.is_some() && guard.0 != Some(me) {
+            guard = CAPTURE_OWNER
+                .1
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        guard.0 = Some(me);
+        guard.1 += 1;
+        Self
+    }
+}
+
+impl Drop for CaptureLock {
+    fn drop(&mut self) {
+        let mut guard = CAPTURE_OWNER.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = guard.1.saturating_sub(1);
+        if guard.1 == 0 {
+            guard.0 = None;
+            CAPTURE_OWNER.1.notify_all();
+        }
+    }
+}
+
 pub(super) fn run_with_chunks(
     f: impl FnOnce(&mut Console) -> Result<Value, CommandError>,
 ) -> Result<Value, CommandError> {
+    let _lock = CaptureLock::acquire();
     let mut console = Console {
         capture: Capture::start(),
         chunks: Vec::new(),
@@ -518,6 +555,7 @@ impl Capture {
 /// Keep the initial draw's diagnostics separate until the caller knows whether it
 /// needs a CPU denoise retry. Otherwise an OOM in a discarded draw poisons a valid frame.
 pub(super) fn attempt<T>(draw: impl FnOnce() -> T) -> (T, Vec<u8>) {
+    let _lock = CaptureLock::acquire();
     let capture = Capture::start();
     let result = draw();
     (result, capture.map(Capture::take).unwrap_or_default())

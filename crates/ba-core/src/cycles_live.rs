@@ -1631,6 +1631,18 @@ def emit(rev, w, h, spp, seq, den):
 "#;
 
     #[test]
+    fn discovery_candidates_includes_lib_cycles() {
+        let suffix = Path::new("lib/cycles").join(executable_name());
+        assert!(
+            discovery_candidates()
+                .iter()
+                .any(|candidate| candidate.ends_with(&suffix)),
+            "expected a candidate ending in {}",
+            suffix.display()
+        );
+    }
+
+    #[test]
     fn validates_configuration_before_spawning() {
         let store = store();
         let empty = PathBuf::new();

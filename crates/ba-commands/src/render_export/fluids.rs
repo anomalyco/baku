@@ -837,22 +837,13 @@ impl Bundle {
 
 struct Proxy {
     surface: Surface,
-    time: f32,
-    mixed: bool,
-    foam: bool,
-    current: bool,
 }
 
 impl Proxy {
     fn indexed(seq: &Sequence, dir: &Path, layer: Layer, frame: i32) -> Result<Self> {
         let frame = u32::try_from(frame)?;
-        let liquid = layer == Layer::Liquid;
         Ok(Self {
             surface: seq.load(dir, layer, frame)?,
-            time: seq.sample_time(frame),
-            mixed: liquid && seq.mixed,
-            foam: liquid && seq.foam.is_some(),
-            current: liquid && !seq.legacy_foam(),
         })
     }
 
@@ -863,10 +854,6 @@ impl Proxy {
                 mesh: cache.mesh,
                 scalars: vec![],
             },
-            time: 0.,
-            mixed: false,
-            foam: false,
-            current: false,
         })
     }
 }
