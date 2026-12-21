@@ -1399,6 +1399,8 @@ pub(super) fn run(
         max_array_length: limits.max_array_length.unwrap_or(usize::MAX) as u64,
         max_heap_bytes: limits.max_heap_bytes.unwrap_or(u64::MAX),
         asset_pins: Default::default(),
+        held: Default::default(),
+        flushed: Default::default(),
     };
     let cancel = run.cancel.clone();
     let active_jail = Arc::clone(&run.jail);
@@ -1421,7 +1423,8 @@ pub(super) fn run(
             })
         }))
     });
-    let animated = run.engine.take_animated_writes();
+    let mut animated = run.engine.take_animated_writes();
+    animated.retain(|entry| !run.flushed.values().flatten().any(|own| own == entry));
     run.warnings.extend(animated_write_warnings(&animated));
     let stats = std::mem::take(&mut run.stats);
     let (calls, errors) = (

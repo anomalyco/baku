@@ -548,6 +548,51 @@ fn keyframes_make_a_slotted_layered_action() {
 }
 
 #[test]
+fn a_property_reads_as_the_frame_has_it() {
+    let mut bench = Bench::new();
+    let out = bench
+        .run("const ob = D.objects.get('Cube'); const r = (a) => Array.from(a).map((v) => Math.round(v * 1000) / 1000); ob.location = [0, 0, 0]; ob.keyframe_insert('location', -1, 1); ob.location = [10, 20, 30]; ob.keyframe_insert('location', -1, 11); ob.rotation_euler = [0, 0, 0]; ob.keyframe_insert('rotation_euler', -1, 1); ob.rotation_euler = [1, 0, 0]; ob.keyframe_insert('rotation_euler', 0, 11); ob.scale = [1, 1, 1]; ob.keyframe_insert('scale', -1, 1); ob.scale = [3, 3, 3]; ob.keyframe_insert('scale', -1, 11); const out = {}; out.before = r(ob.location); C.scene.frame_set(1); out.at1 = [r(ob.location), r(ob.rotation_euler), r(ob.scale)]; C.scene.frame_set(11); out.at11 = [r(ob.location), r(ob.rotation_euler), r(ob.scale)]; C.scene.frame_set(6); out.at6 = [r(ob.location), r(ob.rotation_euler), r(ob.scale), r(ob.matrix_world.to_translation())]; ob.location.x = 99; out.held = r(ob.location); C.view_layer.update(); out.updated = r(ob.location); ob.location = [7, 7, 7]; out.written = r(ob.location); C.scene.frame_set(6); ob.keyframe_insert('location', -1, 20); C.scene.frame_set(20); out.rekey = r(ob.location); const light = D.lights.get('Light'); light.energy = 10; light.keyframe_insert('energy', -1, 1); light.energy = 110; light.keyframe_insert('energy', -1, 11); C.scene.frame_set(1); out.energy = [light.energy]; C.scene.frame_set(11); out.energy.push(light.energy); C.scene.frame_set(6); out.energy.push(Math.round(light.energy)); return out;")
+        .unwrap();
+    // What Blender gives for the same program: a read after frame_set is the F-curve's value
+    // at that frame, a write holds until the frame changes, and a key inserted after a frame
+    // change stores the animated value.
+    assert_eq!(
+        out["result"],
+        json!({
+            "before": [10, 20, 30],
+            "at1": [[0, 0, 0], [0, 0, 0], [1, 1, 1]],
+            "at11": [[10, 20, 30], [1, 0, 0], [3, 3, 3]],
+            "at6": [[5, 10, 15], [0.5, 0, 0], [2, 2, 2], [5, 10, 15]],
+            "held": [99, 10, 15],
+            "updated": [99, 10, 15],
+            "written": [7, 7, 7],
+            "rekey": [5, 10, 15],
+            "energy": [10, 110, 60],
+        })
+    );
+    // The program's own writes over an F-curve are warned about, once for each property.
+    let warnings = out["warnings"].as_array().unwrap();
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|warning| warning.as_str().unwrap().contains("Object 'Cube' location"))
+            .count(),
+        1,
+        "{warnings:?}"
+    );
+    // The next run reads the frame's values, and a key settles nothing it warns about.
+    let out = bench
+        .run("const ob = D.objects.get('Cube'); C.scene.frame_set(6); const at6 = ob.location.toArray(); ob.keyframe_insert('scale', -1, 30); C.scene.frame_set(30); return [at6, ob.scale.toArray(), ob.location.x];")
+        .unwrap();
+    assert_eq!(out["result"], json!([[5, 10, 15], [2, 2, 2], 5]));
+    assert!(out.get("warnings").is_none(), "{out}");
+    // A driven element reads as its driver has it.
+    assert_eq!(
+        bench.result("const ob = D.objects.get('Camera'); const curve = ob.driver_add('location', 2); curve.driver.expression = 'frame * 2'; C.scene.frame_set(4); return ob.location.z;"),
+        json!(8)
+    );
+}
+#[test]
 fn operators_run_natively_or_in_bl_ops() {
     let mut bench = Bench::new();
     assert_eq!(

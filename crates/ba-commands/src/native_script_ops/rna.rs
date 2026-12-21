@@ -323,7 +323,10 @@ fn get(args: Vec<HostValue>) -> Host {
         }
         match reference.get(run.engine, &key) {
             Ok(RnaValue::Ref(target)) => Ok(wrap(run, target)),
-            Ok(RnaValue::Value(value)) => Ok(HostValue::from_json(&value)),
+            Ok(RnaValue::Value(value)) => Ok(HostValue::from_json(&match &reference {
+                RnaRef::Record(handle) => animated(run, *handle, &key, value),
+                _ => value,
+            })),
             Err(error) if error.code == BA_ERR_NOT_FOUND => Ok(match &reference {
                 RnaRef::Record(handle) => match described(run.engine, *handle, &key)? {
                     Some(value) => HostValue::from_json(&value),
@@ -336,6 +339,99 @@ fn get(args: Vec<HostValue>) -> Host {
     })
 }
 
+/// Whether animation may reach the record: its data-block has animation data, or it is part
+/// of a node tree, which holds its own.
+fn may_be_animated(run: &Run<'_>, handle: Handle) -> bool {
+    let Ok(value) = run.engine.value(handle) else {
+        return false;
+    };
+    if matches!(value.ty(), "bNode" | "bNodeSocket" | "bNodeTree") {
+        return true;
+    }
+    let owner = if value.field("id.name").is_some() {
+        Some(value)
+    } else {
+        value.get(handle.owner())
+    };
+    owner.is_some_and(|owner| owner.field("adt").is_some() && owner.ptr("adt") != 0)
+}
+
+/// A property as the scene's frame has it: where an F-curve or a driver animates an element,
+/// its value at the current frame, as Blender's last evaluation left it in the data-block.
+/// What the program wrote since the frame last changed is still what it wrote.
+fn animated(run: &Run<'_>, handle: Handle, key: &str, authored: Value) -> Value {
+    let scalar = |value: &Value| matches!(value, Value::Number(_) | Value::Bool(_));
+    let len = match &authored {
+        Value::Array(items) if !items.is_empty() && items.iter().all(scalar) => items.len(),
+        value if scalar(value) => 1,
+        _ => return authored,
+    };
+    if !may_be_animated(run, handle) || run.held.contains(&(handle, key.to_owned(), -1)) {
+        return authored;
+    }
+    let Ok(Some(sampled)) = run.engine.animated_values(handle, key, len) else {
+        return authored;
+    };
+    // An integer or a flag takes the whole part of the curve's value, as RNA is written.
+    let coerce = |authored: &Value, value: f32| match authored {
+        Value::Bool(_) => json!(value as i64 != 0),
+        Value::Number(n) if n.is_f64() => json!(value),
+        _ => json!(value as i64),
+    };
+    let element = |index: usize, authored: &Value| match sampled.get(index).copied().flatten() {
+        Some(value) if !run.held.contains(&(handle, key.to_owned(), index as i32)) => {
+            coerce(authored, value)
+        }
+        _ => authored.clone(),
+    };
+    match &authored {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| element(index, item))
+                .collect(),
+        ),
+        value => element(0, value),
+    }
+}
+
+/// The program wrote the property: it reads back what it wrote until the frame changes.
+fn hold(run: &mut Run<'_>, handle: Handle, key: &str, index: i32) {
+    if may_be_animated(run, handle) {
+        run.held.insert((handle, key.to_owned(), index));
+        run.flushed.remove(&(handle, key.to_owned()));
+    }
+}
+
+/// Before a key is inserted, the property holds what the scene's frame has for it, so a key
+/// inserted after a frame change stores the animated value, as Blender's does. The engine
+/// takes this for a write over an F-curve; it is remembered as the host's own.
+fn settle(run: &mut Run<'_>, handle: Handle, path: &str) -> Rna<()> {
+    if !may_be_animated(run, handle) {
+        return Ok(());
+    }
+    let Ok(authored) = run.engine.get_json(handle, path) else {
+        return Ok(());
+    };
+    let now = animated(run, handle, path, authored.clone());
+    if now == authored {
+        return Ok(());
+    }
+    let before = run.engine.animated_writes();
+    run.engine.set_json(handle, path, now)?;
+    let noted: Vec<Value> = run
+        .engine
+        .animated_writes()
+        .into_iter()
+        .filter(|entry| !before.contains(entry))
+        .collect();
+    run.flushed
+        .entry((handle, path.to_owned()))
+        .or_default()
+        .extend(noted);
+    Ok(())
+}
 /// What a record says of itself that the engine's property table does not carry: a modifier's
 /// and a constraint's type, a node's type name, an F-curve's path, a library's file.
 fn described(engine: &ba_core::dom::NativeEngine, handle: Handle, key: &str) -> Rna<Option<Value>> {
@@ -409,6 +505,9 @@ fn set(args: Vec<HostValue>) -> Host {
             .set(run.engine, &key, value)
             .map_err(|error| at(run, &reference, &key, error))?;
         run.touched = true;
+        if let RnaRef::Record(handle) = &reference {
+            hold(run, *handle, &key, -1);
+        }
         Ok(HostValue::Undefined)
     })
 }
@@ -787,9 +886,10 @@ fn keyframe_insert(args: Vec<HostValue>) -> Host {
         let handle = run.refs.record(number(&args, 0)?)?;
         let path = text(&args, 1)?;
         let index = number(&args, 2)? as i32;
+        let frame = frame_of(args.get(3))?;
         run.touched = true;
-        run.engine
-            .keyframe_insert(handle, &path, index, frame_of(args.get(3))?)?;
+        settle(run, handle, &path)?;
+        run.engine.keyframe_insert(handle, &path, index, frame)?;
         Ok(HostValue::Bool(true))
     })
 }
@@ -898,6 +998,8 @@ fn frame_set(args: Vec<HostValue>) -> Host {
         };
         run.touched = true;
         run.engine.frame_set_subframe(frame as i32, subframe)?;
+        // The frame's evaluation writes every animated property over what was written.
+        run.held.clear();
         Ok(HostValue::Undefined)
     })
 }
@@ -1040,6 +1142,7 @@ fn set_element(args: Vec<HostValue>) -> Host {
             }
         }
         run.touched = true;
+        hold(run, *handle, &key, index as i32);
         Ok(HostValue::Undefined)
     })
 }
