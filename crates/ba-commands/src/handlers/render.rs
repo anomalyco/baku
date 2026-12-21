@@ -421,6 +421,12 @@ fn record_cycles_device(device: &str, why_cpu: Option<String>) {
     }
 }
 
+pub(crate) fn clear_last_cycles_device() {
+    if let Ok(mut last) = LAST_CYCLES_DEVICE.lock() {
+        *last = None;
+    }
+}
+
 /// The devices a request tries, in order. In a GPU session `AUTO` walks
 /// [`ba_protocol::CYCLES_AUTO_ORDER`] and any other name is the only candidate; a GPU-free
 /// session resolves every request to CPU without probing (enumerating a GPU backend opens the

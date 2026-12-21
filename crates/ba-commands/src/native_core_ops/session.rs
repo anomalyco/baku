@@ -439,6 +439,21 @@ mod tests {
     }
     #[test]
     fn init_gpu_needs_a_gpu_session() {
+        // LAST_CYCLES_DEVICE is process-global; run in a child process so parallel render tests
+        // cannot pin a resolved device before this test reads config.cycles_device.
+        const CHILD: &str = "BAKU_INIT_GPU_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "native_core_ops::session::tests::init_gpu_needs_a_gpu_session",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
         let mut h = Harness::factory();
         let refused = h.err("session.ping", json!({"init_gpu": true}));
         assert_eq!(refused.code, ErrorCode::InvalidState);

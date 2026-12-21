@@ -108,6 +108,7 @@ fn set(
         // A renderer this session started runs on the device it resolved at its start: the
         // next render starts one on the device set here.
         ctx.engine.stop_renderer();
+        crate::handlers::render::clear_last_cycles_device();
     }
     if *ctx.config != next {
         ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
@@ -351,6 +352,21 @@ mod tests {
     }
     #[test]
     fn a_changed_cycles_device_is_the_one_the_session_reports() {
+        // LAST_CYCLES_DEVICE is process-global; run in a child process so parallel render tests
+        // cannot pin a resolved device across this test's apply_engine: false assertion.
+        const CHILD: &str = "BAKU_CONFIG_DEVICE_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "native_core_ops::config::tests::a_changed_cycles_device_is_the_one_the_session_reports",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
         let mut h = Harness::empty();
         h.engine = ba_core::dom::NativeEngine::init_default(true).expect("engine");
         for (device, apply_engine) in [("OPTIX", true), ("METAL", false), ("CPU", true)] {
