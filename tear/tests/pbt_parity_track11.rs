@@ -362,4 +362,310 @@ mod cases {
             Ok(())
         }
     }
+
+    // P-PC-58: particle PATH hair follows Blender's key interpolation,
+    // child offset, shaperadius and curve arc-length attributes.
+    mod p_pc_58_hair {
+        use super::super::super::*;
+
+        const TRIALS: usize = 1024;
+
+        fn rng(seed: usize) -> impl FnMut() -> u32 {
+            let mut s = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            move || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 32) as u32
+            }
+        }
+
+        fn unit(next: &mut impl FnMut() -> u32) -> f32 {
+            (next() % 1_000_001) as f32 / 1_000_000.0
+        }
+
+        fn signed(next: &mut impl FnMut() -> u32) -> f32 {
+            unit(next) * 2.0 - 1.0
+        }
+
+        fn key_weights(t: f64, bspline: bool) -> [f64; 4] {
+            if bspline {
+                [
+                    (1.0 - t).powi(3) / 6.0,
+                    (3.0 * t.powi(3) - 6.0 * t * t + 4.0) / 6.0,
+                    (-3.0 * t.powi(3) + 3.0 * t * t + 3.0 * t + 1.0) / 6.0,
+                    t.powi(3) / 6.0,
+                ]
+            } else {
+                let fc = 0.71;
+                [
+                    -fc * t.powi(3) + 2.0 * fc * t * t - fc * t,
+                    (2.0 - fc) * t.powi(3) + (fc - 3.0) * t * t + 1.0,
+                    (fc - 2.0) * t.powi(3) + (3.0 - 2.0 * fc) * t * t + fc * t,
+                    fc * t.powi(3) - fc * t * t,
+                ]
+            }
+        }
+
+        #[test]
+        fn p_pc_58_parent_path_interpolation() {
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                let n = 2 + (next() % 7) as usize;
+                let mut time = signed(&mut next);
+                let mut keys = Vec::new();
+                let mut co = [0f32; 3];
+                for _ in 0..n {
+                    time += 0.05 + unit(&mut next) * 0.5;
+                    for c in &mut co {
+                        *c += signed(&mut next) * 2.0;
+                    }
+                    keys.push((co, time));
+                }
+                let axes = std::array::from_fn::<_, 3, _>(|_| {
+                    std::array::from_fn::<_, 3, _>(|_| signed(&mut next))
+                });
+                let origin = std::array::from_fn::<_, 3, _>(|_| signed(&mut next) * 4.0);
+                let segments = 2 + (next() % 15) as usize;
+                let bspline = next() & 1 == 0;
+                let got =
+                    ba_blend::hair::sample_parent_path(&keys, &axes, origin, bspline, segments)
+                        .context("parent path")
+                        .unwrap();
+                assert_eq!(got.len(), segments + 1, "seed {seed}");
+                let birth = keys[0].1 as f64;
+                let diet = keys[n - 1].1 as f64;
+                let mut hi = 1usize;
+                for k in 0..=segments {
+                    let t = k as f64 / segments as f64;
+                    let real_t = birth + t * (diet - birth);
+                    while hi + 1 < n && (keys[hi].1 as f64) < real_t {
+                        hi += 1;
+                    }
+                    let lo = hi - 1;
+                    let p0 = keys[lo.saturating_sub(1)].0;
+                    let p1 = keys[lo].0;
+                    let p2 = keys[hi].0;
+                    let p3 = keys[(hi + 1).min(n - 1)].0;
+                    let span = keys[hi].1 as f64 - keys[lo].1 as f64;
+                    let kt = if span != 0.0 {
+                        (real_t - keys[lo].1 as f64) / span
+                    } else {
+                        0.0
+                    };
+                    let w = key_weights(kt, bspline);
+                    assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-9, "seed {seed}");
+                    let local = std::array::from_fn::<f64, 3, _>(|c| {
+                        w[0] * p0[c] as f64
+                            + w[1] * p1[c] as f64
+                            + w[2] * p2[c] as f64
+                            + w[3] * p3[c] as f64
+                    });
+                    let expected = std::array::from_fn::<f64, 3, _>(|c| {
+                        origin[c] as f64
+                            + axes[0][c] as f64 * local[0]
+                            + axes[1][c] as f64 * local[1]
+                            + axes[2][c] as f64 * local[2]
+                    });
+                    for c in 0..3 {
+                        assert!(
+                            (got[k][c] as f64 - expected[c]).abs() < 2e-4,
+                            "seed {seed} key {k} axis {c}: {} vs {}",
+                            got[k][c],
+                            expected[c]
+                        );
+                    }
+                }
+                if !bspline {
+                    let mapped = |p: [f32; 3]| -> [f64; 3] {
+                        std::array::from_fn(|c| {
+                            origin[c] as f64
+                                + axes[0][c] as f64 * p[0] as f64
+                                + axes[1][c] as f64 * p[1] as f64
+                                + axes[2][c] as f64 * p[2] as f64
+                        })
+                    };
+                    let first = mapped(keys[0].0);
+                    let last = mapped(keys[n - 1].0);
+                    for c in 0..3 {
+                        assert!((got[0][c] as f64 - first[c]).abs() < 2e-4);
+                        assert!((got[segments][c] as f64 - last[c]).abs() < 2e-4);
+                    }
+                }
+            }
+        }
+
+        fn rotate(q: [f64; 4], p: [f64; 3]) -> [f64; 3] {
+            let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
+            let t = [
+                2.0 * (y * p[2] - z * p[1]),
+                2.0 * (z * p[0] - x * p[2]),
+                2.0 * (x * p[1] - y * p[0]),
+            ];
+            [
+                p[0] + w * t[0] + (y * t[2] - z * t[1]),
+                p[1] + w * t[1] + (z * t[0] - x * t[2]),
+                p[2] + w * t[2] + (x * t[1] - y * t[0]),
+            ]
+        }
+
+        #[test]
+        fn p_pc_58_child_offset_and_face_weights() {
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                for quad in [false, true] {
+                    let u = unit(&mut next);
+                    let v = unit(&mut next);
+                    let w = ba_blend::hair::mean_value_weights(u, v, quad);
+                    let mut sum = 0f64;
+                    for value in w {
+                        assert!(value.is_finite() && value >= -1e-5, "seed {seed}");
+                        sum += value as f64;
+                    }
+                    assert!((sum - 1.0).abs() < 2e-4, "seed {seed} quad {quad}");
+                    let (pu, pv) = if quad {
+                        (u as f64, v as f64)
+                    } else if u + v > 1.0 {
+                        (u as f64, 1.0 - v as f64)
+                    } else {
+                        (1.0 - u as f64, v as f64)
+                    };
+                    let verts: &[[f64; 2]] = if quad {
+                        &[[0., 0.], [1., 0.], [1., 1.], [0., 1.]]
+                    } else {
+                        &[[0., 0.], [1., 0.], [1., 1.]]
+                    };
+                    let x: f64 = w.iter().zip(verts).map(|(wi, p)| *wi as f64 * p[0]).sum();
+                    let y: f64 = w.iter().zip(verts).map(|(wi, p)| *wi as f64 * p[1]).sum();
+                    assert!((x - pu).abs() < 2e-4, "seed {seed} quad {quad} x");
+                    assert!((y - pv).abs() < 2e-4, "seed {seed} quad {quad} y");
+                }
+                let mut q = std::array::from_fn::<f64, 4, _>(|_| signed(&mut next) as f64);
+                let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if norm < 1e-3 {
+                    q = [1., 0., 0., 0.];
+                } else {
+                    for v in &mut q {
+                        *v /= norm;
+                    }
+                }
+                let parent = std::array::from_fn::<_, 3, _>(|_| signed(&mut next) * 3.0);
+                let fuv = std::array::from_fn::<_, 4, _>(|_| signed(&mut next));
+                let flat = unit(&mut next);
+                let radius = 0.01 + unit(&mut next) * 0.5;
+                let got =
+                    ba_blend::hair::place_child(&fuv, parent, q.map(|v| v as f32), flat, radius);
+                let local = [
+                    fuv[0] as f64 * radius as f64 * flat as f64,
+                    fuv[1] as f64 * radius as f64,
+                    fuv[2] as f64 * radius as f64,
+                ];
+                let rot = rotate(q, local);
+                for c in 0..3 {
+                    let expected = parent[c] as f64 + rot[c];
+                    assert!(
+                        (got[c] as f64 - expected).abs() < 2e-4,
+                        "seed {seed} child axis {c}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn p_pc_58_shape_radius() {
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                let shape = (signed(&mut next) * 0.95) as f64;
+                let root = 0.001 + unit(&mut next) * 0.05;
+                let tip = unit(&mut next) * root;
+                let time = unit(&mut next);
+                let got = ba_blend::hair::shape_radius(shape as f32, root, tip, time);
+                let base = 1.0 - time as f64;
+                let shaped = if shape == 0.0 {
+                    base
+                } else if shape < 0.0 {
+                    base.powf(1.0 + shape)
+                } else {
+                    base.powf(1.0 / (1.0 - shape))
+                };
+                let expected = shaped * (root as f64 - tip as f64) + tip as f64;
+                assert!(
+                    (got as f64 - expected).abs() < 5e-5 * (root as f64).max(1e-3),
+                    "seed {seed}: {got} vs {expected}"
+                );
+                let start = ba_blend::hair::shape_radius(shape as f32, root, tip, 0.0);
+                let end = ba_blend::hair::shape_radius(shape as f32, root, tip, 1.0);
+                assert!((start as f64 - root as f64).abs() < 1e-5, "seed {seed}");
+                assert!((end as f64 - tip as f64).abs() < 1e-5, "seed {seed}");
+            }
+        }
+
+        #[test]
+        fn p_pc_58_hair_info() {
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                let curves = 1 + (next() % 8) as usize;
+                let mut positions = Vec::new();
+                let mut offsets = vec![0u32];
+                let mut expected_lengths = Vec::new();
+                for _ in 0..curves {
+                    let keys = 2 + (next() % 7) as usize;
+                    let mut p = std::array::from_fn::<_, 3, _>(|_| signed(&mut next) * 2.0);
+                    positions.push(p);
+                    let mut length = 0.0f64;
+                    for _ in 1..keys {
+                        let q = std::array::from_fn::<_, 3, _>(|_| signed(&mut next) * 2.0);
+                        let mut d = 0.0f64;
+                        for c in 0..3 {
+                            let delta = q[c] as f64 - p[c] as f64;
+                            d += delta * delta;
+                        }
+                        if next() % 11 != 0 {
+                            p = q;
+                            positions.push(p);
+                            length += d.sqrt();
+                        } else {
+                            positions.push(p);
+                        }
+                    }
+                    expected_lengths.push(length);
+                    offsets.push(positions.len() as u32);
+                }
+                let (intercept, length) = ba_blend::hair::hair_info(&positions, &offsets);
+                assert_eq!(intercept.len(), positions.len(), "seed {seed}");
+                assert_eq!(length.len(), curves, "seed {seed}");
+                for (curve, &expected) in expected_lengths.iter().enumerate() {
+                    let start = offsets[curve] as usize;
+                    let end = offsets[curve + 1] as usize;
+                    assert!(
+                        (length[curve] as f64 - expected).abs() < 5e-5,
+                        "seed {seed} curve {curve}: {} vs {expected}",
+                        length[curve]
+                    );
+                    let mut acc = 0.0f64;
+                    for key in start..end {
+                        let norm = if expected > 0.0 { acc / expected } else { 0.0 };
+                        assert!(
+                            (intercept[key] as f64 - norm).abs() < 5e-5,
+                            "seed {seed} curve {curve} key {key}"
+                        );
+                        if key + 1 < end {
+                            let a = positions[key];
+                            let b = positions[key + 1];
+                            let mut d = 0.0f64;
+                            for c in 0..3 {
+                                let delta = b[c] as f64 - a[c] as f64;
+                                d += delta * delta;
+                            }
+                            acc += d.sqrt();
+                        }
+                    }
+                    assert!((intercept[start] - 0.0).abs() < 1e-6, "seed {seed}");
+                    if expected > 0.0 {
+                        assert!((intercept[end - 1] - 1.0).abs() < 5e-5, "seed {seed}");
+                    }
+                }
+            }
+        }
+    }
 }

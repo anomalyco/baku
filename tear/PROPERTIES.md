@@ -1418,4 +1418,5 @@ Run `cargo test --locked --release -p ba-core --lib pbt_parity_track11`. Each te
 
 | ID | Invariant |
 |---|---|
+| P-PC-58 | Particle PATH hair follows Blender 5.3 saved-key interpolation (Cardinal and B-spline), mean-value emission weights and simple child offsets, the shaperadius root/tip shape curve, and normalized per-key intercept and per-curve length attributes. |
 | P-PC-61 | Invented size, count and depth ceilings are removed: modifier preflight accepts subdivision levels 0..=11, faces beyond 256 corners and array weld work beyond the old budget; deep and wide geometry-node fields and color ramps beyond 16 stops evaluate to their independent piecewise values; and max-sized mesh header counts return errors instead of allocating. |
