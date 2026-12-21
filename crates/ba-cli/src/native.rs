@@ -6,6 +6,7 @@ mod document;
 mod frame;
 mod ops;
 mod script;
+mod spatial;
 mod store;
 pub(crate) mod warm;
 
@@ -488,12 +489,17 @@ pub fn after_stop(g: &Globals, name: &str, all: bool) -> Result<(), CliError> {
             if (!all && name != id) || ba_supervisor::validate_session_id(id).is_err() {
                 continue;
             }
+            let moved = |dir: &Path| -> Result<bool> {
+                Ok(matches!(store::owner(dir)?, store::Owner::Daemon(_)))
+            };
+            // A store served in this process may be busy for long: leave it alone.
+            if !moved(&entry.path())? {
+                continue;
+            }
             let mut selected = g.clone();
             selected.session = Some(id.to_owned());
             let _guard = lock(&entry.path())?;
-            if matches!(store::owner(&entry.path())?, store::Owner::Daemon(_))
-                && !reserved(&selected)?
-            {
+            if moved(&entry.path())? && !reserved(&selected)? {
                 retire(&entry.path())?;
                 store::release(&entry.path())?;
             }

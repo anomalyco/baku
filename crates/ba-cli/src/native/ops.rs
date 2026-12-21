@@ -38,7 +38,7 @@ fn cwd_root(p: &Value) -> Result<PathBuf> {
     }
 }
 
-fn eval_js(dir: &Path, code: &str, params: Value, root: Option<&Path>) -> Result<Value> {
+pub(super) fn eval_js(dir: &Path, code: &str, params: Value, root: Option<&Path>) -> Result<Value> {
     let mut req = json!({ "code": code, "params": params });
     if let Some(r) = root {
         req["root"] = json!(r);
@@ -168,64 +168,8 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                 "info": qa["info"],
             }))
         }
-        "scene.overlaps" => {
-            let tol = p["tolerance"].as_f64().unwrap_or(0.0005);
-            let res = eval_js(
-                dir,
-                r#"
-                const tol = params.tol;
-                const parts = ba.shape.doc.list().filter(x => x.visible !== false && x.bbox);
-                const overlaps = [];
-                for (let i = 0; i < parts.length; i++) {
-                    const a = parts[i], am = a.bbox.min, ax = a.bbox.max;
-                    for (let j = i + 1; j < parts.length; j++) {
-                        const b = parts[j], bm = b.bbox.min, bx = b.bbox.max;
-                        const ox = Math.min(ax[0], bx[0]) - Math.max(am[0], bm[0]);
-                        const oy = Math.min(ax[1], bx[1]) - Math.max(am[1], bm[1]);
-                        const oz = Math.min(ax[2], bx[2]) - Math.max(am[2], bm[2]);
-                        const pen = Math.min(ox, oy, oz);
-                        if (pen > tol) {
-                            overlaps.push({ a: a.name, b: b.name, penetration_m: Math.round(pen * 1e6) / 1e6, penetration_mm: Math.round(pen * 1e5) / 1e2 });
-                        }
-                    }
-                }
-                overlaps.sort((x, y) => y.penetration_m - x.penetration_m);
-                return { ok: true, mode: "aabb", count: overlaps.length, overlaps };
-                "#,
-                json!({ "tol": tol }),
-                None,
-            )?;
-            Ok(res)
-        }
-        "spatial.clearance" => {
-            if let Some(pairs) = p.get("pairs").and_then(Value::as_array) {
-                return eval_js(
-                    dir,
-                    r#"
-                    const out = [];
-                    for (const pr of params.pairs) {
-                        const a = Array.isArray(pr) ? pr[0] : (pr.a ?? pr.object_a ?? pr.from);
-                        const b = Array.isArray(pr) ? pr[1] : (pr.b ?? pr.object_b ?? pr.to);
-                        const r = ba.shape.clearance(a, b);
-                        out.push({ ...r, gap_mm: Math.round((r.gap_m ?? 0) * 1000 * 1000) / 1000 });
-                    }
-                    return { ok: true, count: out.length, pairs: out };
-                    "#,
-                    json!({ "pairs": pairs }),
-                    None,
-                );
-            }
-            let a = p["a"].as_str().or_else(|| p["object_a"].as_str()).or_else(|| p["from"].as_str())
-                .context("spatial.clearance requires 'a' and 'b' (or 'pairs')")?;
-            let b = p["b"].as_str().or_else(|| p["object_b"].as_str()).or_else(|| p["to"].as_str())
-                .context("spatial.clearance requires 'a' and 'b' (or 'pairs')")?;
-            eval_js(
-                dir,
-                "const r = ba.shape.clearance(params.a, params.b); return { ...r, gap_mm: Math.round((r.gap_m ?? 0) * 1000 * 1000) / 1000 };",
-                json!({ "a": a, "b": b }),
-                None,
-            )
-        }
+        "scene.overlaps" => super::spatial::overlaps(dir, p),
+        "spatial.clearance" => super::spatial::clearance(dir, p),
         "mesh.compare" => {
             let a = p["a"].as_str().or_else(|| p["object_a"].as_str()).or_else(|| p["source"].as_str())
                 .context("mesh.compare requires 'a' and 'b'")?;

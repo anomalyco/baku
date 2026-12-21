@@ -1716,6 +1716,7 @@ const __shapeApi = Object.freeze({
     timeline: __timeline, physics: __physics, cloth: __cloth, fluid: __fluid, rigid: __rigid,
     solvePhysics: __solvePhysics, import: __import, compare: __compare,
     doc: __doc, qa: __qa, clearance: __clearance,
+    _surfaces: (names) => { __flush(); return __call("shape", { kind: "surfaces", names: names ?? null }); },
     _setRes: (w, h) => { __shapeTargetRes = [w, h]; state.scene.render.resolution_x = w; state.scene.render.resolution_y = h; },
     _evalFrame: (f) => {
         if (!state.curves || !state.curves.length) return false;
