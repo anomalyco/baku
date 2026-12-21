@@ -172,9 +172,11 @@ INLINE QA (auto-appended to `ba run` and `ba script` JSON when `ba.shape` is use
       Thresholds: < -0.0005 intersecting | <= 0.0005 contact | <= 0.005 near | else clear.
   clearance(a, b) -> { a, b, gap_m, status }
 
-MULTI-ANGLE CONTACT SHEETS (pure Rust compositing, zero Python/PIL):
-  ba run scene.js --views four_angles --render sheet.png --spp 16
-  Presets: four_angles (hero, front, right, top-iso 2x2), orbit (8 angles 4x2), ortho3 (front, right, top 3x1).
+MULTI-ANGLE CONTACT SHEETS, LINT, DIFF & SNAPSHOTS (CLI or MCP `ba_call`; attaches PNGs):
+  ba run scene.js --views four_angles|orbit|ortho3 --render sheet.png --spp 16
+  Visual QA:  render.contact_sheet | image.diff (PSNR/SSIM + diff heatmap) | image.stats
+  Audits:     scene.lint | scene.overlaps | scene.validate | scene.inspect | spatial.clearance | spatial.section | mesh.compare | mesh.inspect
+  Versions:   snapshot.save | snapshot.diff | snapshot.restore | camera.fit | camera.project
 
 ERROR CODES (single-line diagnostics with got, fuzzy-matched help, and copy-pasteable fix):
   BA1xx  Lookdev/Material/Decal (BA101 color, BA102 preset, BA103 mat key, BA104 range, BA105 image path)

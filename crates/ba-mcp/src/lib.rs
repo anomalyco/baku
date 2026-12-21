@@ -7,6 +7,7 @@
 //! that forwards to `ba_edit`; without the flag that catalog is byte-identical.
 
 pub mod client;
+pub mod compact;
 mod edit;
 pub mod image;
 pub mod jsonrpc;

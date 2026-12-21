@@ -5,7 +5,7 @@ description: Native agent-first 3D engine. Use `ba run` and the unified `ba.shap
 
 # Baku
 
-Author 3D scenes in native JavaScript using the unified `ba.shape` API (global alias `shape`, plus `ba.mat`, `ba.studio`, `ba.camera.frame`) — Z-up, meters (`cm()`, `mm()`), degrees, sRGB colors (`"#rrggbb"`). Execute in one command with `ba run`: strictly native (`ba-core`), atomic rollback on throw, inline spatial QA, and OpenImageDenoise enabled by default.
+Author 3D scenes in JS with `ba.shape` (alias `shape`) — Z-up, meters (`cm()`, `mm()`), degrees, sRGB `"#rrggbb"`. Run with `ba run`: native `ba-core`, atomic rollback, inline QA, OIDN on.
 
 ## Discovery (tiered)
 
@@ -46,7 +46,7 @@ ba run scene.js --render final.png --spp 32 --size 960x960 --out model.glb --dev
 - **sRGB-first PBR:** Pass `"#hex"` or sRGB `[r,g,b]` (use `linear(r,g,b)` only for linear light). Use `mat("preset", { roughness, coat, sss, aniso, anisoRot, dirt, pattern, bump, round })`.
 - **Decals:** `.decal("logo.png", { face: "front", at: [0.5, 0.5], size: 0.05 })` (path confined to `--root`, scalar `size` preserves PNG aspect ratio).
 - **Surgical live edits:** Pass `--session NAME` and use `doc.update(name, patch)`, `doc.replace`, `doc.cut`, `doc.add`, `doc.remove`, `group(..., { pivot })`, `key(...)`, and `turntable(frames)` without rebuilding unrelated parts.
-- **Self-teaching errors:** Every failure prints single-line `error[BAxxx]` with `got`, fuzzy-matched `help`, and a copy-pasteable `fix`. Inspect the returned `qa` object for `watertight`, `open`, `nonWatertight`, `floating`, `clearances`, and `warnings`.
+- **Self-teaching errors:** Single-line `error[BAxxx]` with `got`, `help`, and `fix`. Check `qa` for `watertight`, `open`, `nonWatertight`, `floating`, `clearances`, `warnings`.
 
 ## Other capabilities
 
@@ -54,6 +54,8 @@ ba run scene.js --render final.png --spp 32 --size 960x960 --out model.glb --dev
 | --- | --- |
 | Textures & baking | `ba texture extract \| delight \| project`, `ba bake`, `ba bake.maps`, `ba bake.physics` |
 | Physics solvers | `ba fluid`, `ba rigid`, `ba cloth`, `ba softbody` |
-| Video & audio edit | `ba edit` (conform PNG sequences + audio to MP4) |
-| Render farm & status | `ba farm`, `ba worker`, `ba status`, `ba tasks`, `ba job.wait` |
-| Legacy scripting | `ba guide "bpy to JS"` (use `--legacy-blender` only for legacy `.blend` workflows) |
+| Video & audio | `ba edit` (PNG/audio to MP4) |
+| Farm & jobs | `ba farm`, `ba worker`, `ba status`, `ba job.wait` |
+| QA, lint & diff | `render.contact_sheet`, `image.diff/stats`, `scene.lint/overlaps/validate`, `spatial.clearance/section`, `mesh.compare`, `snapshot.save/diff/restore`, `camera.fit/project` |
+| MCP | `ba mcp` (4 tools: `ba_run`, `ba_call`, `ba_guide`, `ba_status`, 2.3 KB; attaches PNGs) |
+| Legacy | `ba guide "bpy to JS"` (`--legacy-blender`) |

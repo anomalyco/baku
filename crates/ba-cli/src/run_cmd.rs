@@ -234,11 +234,21 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
             .unwrap_or_else(|| PathBuf::from("contact_sheet.png"));
         let (cols, angles) = view_angles(views_name)?;
         let tile_tmp = tempfile::Builder::new().prefix("baku-sheet-").tempdir()?;
+        let view_dir = tile_tmp.path().join("session");
+        fs::create_dir_all(&view_dir)?;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_file() && name != "renderer.json" && name != "writer.lock" && name != "routing.lock" {
+                let _ = fs::copy(entry.path(), view_dir.join(name));
+            }
+        }
+        let _view_stop = StopOnDrop(Some(view_dir.clone()));
         let (tw, th) = opts.size.unwrap_or((480, 480));
         let mut tile_paths = Vec::with_capacity(angles.len());
         for (idx, (_label, az, el)) in angles.iter().enumerate() {
             native::run_script(
-                &dir,
+                &view_dir,
                 &json!({
                     "code": format!("ba.shape._setRes({tw},{th});ba.shape.frame('all', {{ azimuth: {az}, elevation: {el}, fill: 0.82 }});"),
                     "root": root,
@@ -246,7 +256,7 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
             )?;
             let tp = tile_tmp.path().join(format!("tile_{idx}.png"));
             native::run_render(
-                &dir,
+                &view_dir,
                 "render.frame",
                 &json!({
                     "path": tp,

@@ -80,6 +80,7 @@ pub fn run_mcp_stdio_with_options(options: StdioOptions) -> i32 {
     if let Some(project) = options.edit {
         server.enable_edit(project);
     }
+    server.set_compact_runtime_dir(client.runtime_dir.clone());
     server.routing = Some(client.clone());
     // The task system's tools exist only while config `tasks` is on (read once, at start).
     if let Ok(config) = ba_protocol::BaConfig::load()

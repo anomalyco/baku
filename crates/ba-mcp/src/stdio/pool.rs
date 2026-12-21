@@ -121,6 +121,16 @@ fn classify(tools: &ToolIndex, message: &Value) -> (Lane, String) {
         .unwrap_or_default()
         .to_string();
     let name = tool_name(tools, message);
+    if name == crate::compact::TOOL_GUIDE {
+        return (Lane::Quick, String::new());
+    }
+    if name == crate::compact::TOOL_STATUS {
+        let action = arguments.and_then(|a| a.get("action")).and_then(Value::as_str);
+        return (if action == Some("wait") { Lane::Wait } else { Lane::Quick }, String::new());
+    }
+    if name == crate::compact::TOOL_RUN || name == crate::compact::TOOL_CALL {
+        return if session.is_empty() { (Lane::Wait, String::new()) } else { (Lane::Work, session) };
+    }
     if name == crate::edit::TOOL {
         // The opt-in edit tool is local and session-less. A build or write may take as long
         // as a wait, so it takes the wait lane instead of holding one of the few control

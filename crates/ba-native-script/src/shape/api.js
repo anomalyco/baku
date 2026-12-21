@@ -847,6 +847,7 @@ class __Shape {
             rec.smooth = this.angle !== null;
             if (rec.smooth) rec.angle = this.angle * Math.PI / 180;
             rec.shapeAnchors = this.anchors;
+            changed();
         }
         if (opts.parent) rec.shapeParent = opts.parent;
         // Emit attached decal patches tagged isDecal so QA & framing skip them.
@@ -1373,6 +1374,8 @@ function __key(target, frame, pose = {}, opts = {}) {
 
 function __turntable(frames = 24, opts = {}) {
     __shapeFinish();
+    __shapeView = null;
+    __flush();
     const fps = opts.fps ?? 24, azimuth = opts.azimuth ?? 32, elevation = opts.elevation ?? 18;
     const fov = opts.fov ?? 36, fill = opts.fill ?? 0.82, turns = opts.turns ?? 1, loop = opts.loop !== false;
     __timeline({ fps, start: 1, end: frames, frame: 1 });

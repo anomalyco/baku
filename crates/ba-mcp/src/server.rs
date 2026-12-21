@@ -100,23 +100,35 @@ pub struct McpServer {
     /// Explicit project directory for installed extensions (`ba mcp --extensions <dir>`).
     /// Never affects initialize/server/discover or tools/list (+0 tokens per extension).
     extensions_project: Option<std::path::PathBuf>,
+    /// Serve the compact 4-tool surface (`ba_run`, `ba_call`, `ba_guide`, `ba_status`).
+    compact: bool,
+    /// CLI executor backing the compact 4-tool surface.
+    exec: crate::compact::CliExec,
+    /// Optional explicit runtime directory for compact CLI invocations.
+    compact_runtime_dir: Option<PathBuf>,
 }
 
 impl McpServer {
     /// Build a server over the global ba-spec registry.
     pub fn new(client: Box<dyn RpcClient>) -> Self {
-        Self::try_new(client, SpecRegistry::load_all())
-            .expect("ba-spec registry contains duplicate or invalid MCP tool names")
+        let mut server = Self::try_new(client, SpecRegistry::load_all())
+            .expect("ba-spec registry contains duplicate or invalid MCP tool names");
+        server.compact = true;
+        server
     }
 
     pub fn try_new(client: Box<dyn RpcClient>, registry: SpecRegistry) -> Result<Self, String> {
         let tools = ToolIndex::from_registry(&registry)?;
-        Ok(Self::with_index(client, tools))
+        let mut server = Self::with_index(client, tools);
+        server.compact = false;
+        Ok(server)
     }
 
     pub fn with_specs(client: Box<dyn RpcClient>, specs: Vec<CommandSpec>) -> Result<Self, String> {
         let tools = ToolIndex::from_specs(&specs)?;
-        Ok(Self::with_index(client, tools))
+        let mut server = Self::with_index(client, tools);
+        server.compact = false;
+        Ok(server)
     }
 
     fn with_index(client: Box<dyn RpcClient>, tools: ToolIndex) -> Self {
@@ -137,7 +149,26 @@ impl McpServer {
             tasks: None,
             edit: None,
             extensions_project: None,
+            compact: true,
+            exec: crate::compact::default_exec(),
+            compact_runtime_dir: std::env::var_os("BAKU_RUNTIME_DIR").map(PathBuf::from),
         }
+    }
+
+    /// Override the CLI executor backing `ba_run`/`ba_call`/`ba_guide`/`ba_status` (used by tests).
+    pub fn set_cli_exec(&mut self, exec: crate::compact::CliExec) {
+        self.exec = exec;
+    }
+
+    /// Override the runtime directory passed to compact tool CLI invocations.
+    pub fn set_compact_runtime_dir(&mut self, dir: Option<PathBuf>) {
+        self.compact_runtime_dir = dir;
+    }
+
+    /// Toggle the legacy full-registry catalog (internal helper for low-level RS-17 protocol tests).
+    #[doc(hidden)]
+    pub fn set_legacy_registry_catalog(&mut self, enabled: bool) {
+        self.compact = !enabled;
     }
 
     /// Bind an approved project directory for local read-only extension search and deep help.
@@ -249,6 +280,9 @@ impl McpServer {
             tasks: self.tasks.clone(),
             edit: self.edit.clone(),
             extensions_project: self.extensions_project.clone(),
+            compact: self.compact,
+            exec: self.exec.clone(),
+            compact_runtime_dir: self.compact_runtime_dir.clone(),
         }
     }
 
@@ -489,7 +523,7 @@ impl McpServer {
                 "supportedVersions": supported_versions(),
                 "capabilities": {"tools": {}},
                 "_meta": {"io.modelcontextprotocol/serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}},
-                "instructions": self.instructions,
+                "instructions": if self.compact { crate::compact::COMPACT_INSTRUCTIONS } else { self.instructions.as_str() },
             }),
             "initialize" => {
                 return Err(ProtocolError::new(
@@ -547,7 +581,7 @@ impl McpServer {
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": false}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": self.instructions,
+            "instructions": if self.compact { crate::compact::COMPACT_INSTRUCTIONS } else { self.instructions.as_str() },
         }))
     }
 
@@ -558,6 +592,9 @@ impl McpServer {
             && !cursor.is_string()
         {
             return Err(ProtocolError::invalid_params("'cursor' must be a string"));
+        }
+        if self.compact {
+            return Ok(json!({"tools": crate::compact::definitions()}));
         }
         let mut tools = self.tools.definitions();
         if !self.stateless() && self.sessions.is_some() {
@@ -649,6 +686,11 @@ impl McpServer {
                     Some(name),
                 ));
             }
+        }
+        if crate::compact::is_compact_tool(name) {
+            let rt = self.compact_runtime_dir.clone().or_else(|| self.routing.as_ref().and_then(|r| r.runtime_dir.clone()));
+            let cur = self.sessions.as_ref().map(|s| s.current.clone());
+            return Ok(crate::compact::call(name, args, &self.exec, rt.as_deref(), cur.as_deref()));
         }
         if name == sessions::LIST
             && let Some(options) = &self.routing

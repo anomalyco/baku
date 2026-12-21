@@ -222,3 +222,19 @@ fn preset_count_is_exact_36_and_blend_roundtrips_all_patterns() -> Result<()> {
     assert!(store.head().revision() >= 1);
     Ok(())
 }
+#[test]
+fn frame_then_turntable_keeps_camera_keyframes() -> Result<()> {
+    let mut draft = Draft::default();
+    run_session(&mut draft, r##"
+        const { box, studio, frame, turntable } = ba.shape;
+        box(0.2).z0(0).put("Cube");
+        studio("product");
+        frame("all", { azimuth: 42, elevation: 18, fill: 0.82 });
+        turntable(4, { azimuth: 42, elevation: 18, fill: 0.82 });
+    "##)?;
+    let ev1 = run_session(&mut draft, "return ba.shape._evalFrame(1);")?;
+    let ev2 = run_session(&mut draft, "return ba.shape._evalFrame(2);")?;
+    assert_eq!(ev1["result"], true, "frame 1 should evaluate camera curves");
+    assert_eq!(ev2["result"], true, "frame 2 should evaluate camera curves");
+    Ok(())
+}

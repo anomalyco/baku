@@ -133,6 +133,7 @@ impl Mcp {
             ..SessionClientOptions::default()
         };
         let mut server = McpServer::new(Box::new(SessionClient::new(options.clone())));
+        server.set_legacy_registry_catalog(true);
         server.enable_routing(options);
         let (stdin, feed) = transport::pair().unwrap();
         let (stdout, sink) = transport::pair().unwrap();

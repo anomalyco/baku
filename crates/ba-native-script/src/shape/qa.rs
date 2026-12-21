@@ -21,7 +21,7 @@ fn world_aabb(obj: &Object) -> Option<(Vec3, Vec3)> {
         lo = lo.min(w);
         hi = hi.max(w);
     }
-    lo.is_finite().then_some((lo, hi))
+    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
 }
 
 /// Signed axis-aligned box gap: negative = minimum penetration depth, positive = Euclidean distance.
