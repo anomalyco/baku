@@ -4,9 +4,7 @@
 //! EXR. A colour-managed save applies the Standard view (the sRGB transfer with
 //! the scene's exposure and gamma); another view transform is refused by name.
 use super::{
-    NativeContext, elapsed_ms, failed,
-    files::{Output, absolute},
-    invalid, required_text,
+    NativeContext, elapsed_ms, failed, files::Output, invalid, required_name, required_text,
 };
 use ba_core::dom::{
     Kind, NativeEngine,
@@ -212,24 +210,41 @@ fn stored_pixels(
         return Ok((decode_image_pixels(&bytes)?, linear(&bytes)));
     }
     let stored = ctx.engine.image_filepath(image)?;
+    let value = ctx.engine.value(image)?;
     // IMA_SRC_GENERATED: a fill colour, not a file.
-    if stored.is_empty() || ctx.engine.value(image)?.int("source") == 4 {
+    if stored.is_empty() || value.int("source") == 4 {
         return Ok((ctx.engine.image_pixels(image)?, false));
     }
+    // IMA_SRC_SEQUENCE and IMA_SRC_MOVIE name a frame the scene picks.
+    if matches!(value.int("source"), 2 | 3) {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "an image sequence or movie has no single frame to save",
+        ));
+    }
+    // `//` is relative to the file that owns the image: its library when it
+    // is linked, the document otherwise.
     let document = ctx.engine.file_path();
-    let base = Path::new(&document).parent();
-    let file = match (stored.strip_prefix("//"), base) {
-        (Some(relative), Some(base)) => base.join(relative),
-        (Some(_), None) => {
-            return Err(CommandError::new(
-                ErrorCode::InvalidState,
-                format!("'{stored}' is relative to a document that has no path"),
-            ));
+    let owner = match value.follow("id.lib") {
+        Some(library) => {
+            let path = if library.field("filepath").is_some() {
+                library.string("filepath")
+            } else {
+                library.string("name")
+            };
+            ba_blend::linked::resolve_library_path(Some(&document), path)
         }
-        (None, Some(base)) => base.join(&stored),
-        (None, None) => Path::new(&stored).to_owned(),
+        None => document,
     };
-    let bytes = ctx.files.read(&ctx.files.source(&file)?)?;
+    let relative = stored.starts_with("//") || !Path::new(&stored).is_absolute();
+    if relative && (owner.is_empty() || owner.starts_with("//")) {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("'{stored}' is relative to a document that has no path"),
+        ));
+    }
+    let file = ba_blend::linked::resolve_library_path(Some(&owner), &stored);
+    let bytes = ctx.files.read(&ctx.files.source(Path::new(&file))?)?;
     Ok((decode_image_pixels(&bytes)?, linear(&bytes)))
 }
 
@@ -237,9 +252,9 @@ fn stored_pixels(
 pub fn save(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
     let hint = "Pass the image's name and the file to write, e.g. {\"image\": \"AtlasBake\", \"path\": \"/tmp/atlas.png\"}.";
-    let name = required_text(params, "image", hint)?;
+    let name = required_name(params, "image", hint)?;
     let raw_path = required_text(params, "path", hint)?;
-    let given = absolute(Path::new(raw_path))?;
+    let given = ctx.files.locate(Path::new(raw_path))?;
     if given.is_dir() {
         return Err(invalid(
             format!("Image save path is a directory: '{}'", given.display()),

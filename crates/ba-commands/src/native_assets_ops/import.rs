@@ -91,6 +91,16 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
     let files = &*ctx.files;
     // Every byte handed out is charged, so a resource named a thousand times
     // costs a thousand reads' worth.
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(invalid(
+            format!(
+                "'{}' is larger than {} MiB",
+                path.display(),
+                MAX_BYTES >> 20
+            ),
+            "Split the asset into smaller files.",
+        ));
+    }
     let spent = std::cell::Cell::new(bytes.len() as u64);
     let load = |relative: &str| -> Result<Vec<u8>, String> {
         let file = beside(&dir, relative)?;

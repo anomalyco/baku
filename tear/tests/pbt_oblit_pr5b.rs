@@ -490,20 +490,29 @@ mod native {
                 };
                 assert_eq!(used(&first), used(&second), "{extension}");
             } else if extension != "stl" {
-                // The GLB writer keeps a material's values, not its name.
-                for material in &second.materials {
-                    let [r, g, b, _] = material.base_color;
+                // The GLB writer keeps a material's values, not its name: the
+                // colours faces use are the same set on both sides.
+                let colours = |model: &Model| {
+                    let mut used = Vec::new();
+                    for mesh in &model.meshes {
+                        for face in 0..mesh.face_count() {
+                            let slot = mesh.slots[mesh.slot_of(face) as usize].unwrap();
+                            let [r, g, b, _] = model.materials[slot].base_color;
+                            if !used.iter().any(|other| close(*other, [r, g, b], 1e-3)) {
+                                used.push([r, g, b]);
+                            }
+                        }
+                    }
+                    used
+                };
+                let (before, after) = (colours(&first), colours(&second));
+                assert_eq!(before.len(), after.len(), "{extension}");
+                for colour in &before {
                     assert!(
-                        first.materials.iter().any(|m| close(
-                            [r, g, b],
-                            [m.base_color[0], m.base_color[1], m.base_color[2]],
-                            1e-3
-                        )),
-                        "{extension}: {:?}",
-                        material.base_color
+                        after.iter().any(|other| close(*colour, *other, 1e-3)),
+                        "{extension}: {colour:?} is missing"
                     );
                 }
-                assert!(!second.materials.is_empty());
             }
             {
                 // No native writer: refused by name, and an over-budget glTF keeps the old file.
@@ -1149,14 +1158,24 @@ mod native {
             assert!(near(&edge.0, &far.0, 6), "({x}, {y}): {edge:?} vs {far:?}");
         }
         // A pack is replaced where it stands.
+        std::fs::write(flat.join("albedo.png"), b"stale").unwrap();
         let again = run(
             &mut engine,
             "texture.delight",
-            json!({"image": text(&lit_file), "out": text(&flat)}),
+            json!({"image": text(&lit_file), "out": text(&flat), "pbr": true}),
         );
-        assert_eq!(again["files"], delit["files"]);
+        assert_eq!(again["files"][0], delit["files"][0]);
         assert_eq!(rgba8(&flat.join("albedo.png")), result);
-        assert_eq!(names_in(&flat), ["albedo.png"]);
+        assert_eq!(
+            names_in(&flat),
+            [
+                "albedo.png",
+                "cavity.png",
+                "height.png",
+                "normal.png",
+                "roughness.png"
+            ]
+        );
 
         // Projection: one camera above a quad, with half the UV square masked on odd trials.
         let view = color(rng);

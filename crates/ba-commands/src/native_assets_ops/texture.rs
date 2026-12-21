@@ -2,7 +2,7 @@
 //! tools of `ba_imaging::texture`, fed bytes through the host's file authority.
 use super::{
     NativeContext,
-    files::{FileHost, Output, absolute},
+    files::{FileHost, Output},
 };
 use ba_imaging::texture::{self, Lighting, Mesh, PeriodHint, Region};
 use ba_protocol::{CommandError, ErrorCode};
@@ -133,7 +133,7 @@ fn run(files: &mut dyn FileHost, p: &Value, op: &str) -> Result<Value, CommandEr
             .ok_or_else(|| invalid(format!("missing {key}")))
     };
     // The output directory; each map in it is a destination of its own.
-    let out = absolute(raw("out")?)?;
+    let out = files.locate(raw("out")?)?;
     if out.exists() && !out.is_dir() {
         return Err(invalid(format!("'{}' is not a directory", out.display())));
     }
@@ -166,7 +166,14 @@ fn run(files: &mut dyn FileHost, p: &Value, op: &str) -> Result<Value, CommandEr
             if gltf {
                 super::gltf::precheck(&read(&input).map_err(invalid)?).map_err(invalid)?;
             }
-            let mesh = Mesh::load_with(&input, p["material"].as_str(), &read).map_err(invalid)?;
+            // The loaders it hands the file to assert on what they parse: a
+            // malformed mesh is a refusal here, not the end of the process.
+            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Mesh::load_with(&input, p["material"].as_str(), &read)
+            }));
+            let mesh = loaded
+                .map_err(|_| invalid("the mesh file is malformed"))?
+                .map_err(invalid)?;
             let mask = p.get("mask").map(|_| source(reader, "mask")).transpose()?;
             let bake = texture::project_with(
                 &mesh,

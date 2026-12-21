@@ -32,6 +32,9 @@ impl Output {
 }
 
 pub trait FileHost {
+    /// The absolute path a name stands for, its links unfollowed: where a
+    /// relative path is rooted is the host's to say.
+    fn locate(&self, path: &Path) -> Result<PathBuf, CommandError>;
     /// The absolute path a command may read.
     fn source(&self, path: &Path) -> Result<PathBuf, CommandError>;
     fn read(&self, path: &Path) -> Result<Vec<u8>, CommandError>;
@@ -49,12 +52,31 @@ pub fn absolute(path: &Path) -> Result<PathBuf, CommandError> {
     if path.as_os_str().is_empty() {
         return Err(invalid("Empty path", "Pass a file path."));
     }
-    std::path::absolute(path).map_err(|e| {
-        invalid(
-            format!("Invalid path '{}': {e}", path.display()),
-            "Pass an absolute path.",
-        )
-    })
+    // `.` and `..` go by the path's text, so a directory that is still to
+    // be made is never asked what its parent is.
+    std::path::absolute(path)
+        .map(|path| normalized(&path))
+        .map_err(|e| {
+            invalid(
+                format!("Invalid path '{}': {e}", path.display()),
+                "Pass an absolute path.",
+            )
+        })
+}
+
+/// Remove `.`, `..` and a trailing separator from a path by its text.
+pub fn normalized(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Follow a chain of links at the leaf, so the target is replaced and the link kept.
@@ -101,6 +123,10 @@ pub fn stage_beside(destination: &Path) -> Result<tempfile::TempPath, CommandErr
 const MAX_READ: u64 = 4 << 30;
 
 impl FileHost for DirectFiles {
+    fn locate(&self, path: &Path) -> Result<PathBuf, CommandError> {
+        absolute(path)
+    }
+
     fn source(&self, path: &Path) -> Result<PathBuf, CommandError> {
         absolute(path)
     }
@@ -115,7 +141,14 @@ impl FileHost for DirectFiles {
             CommandError::new(code, format!("Cannot read '{}': {e}", path.display()))
                 .with_hint("Check that the file exists and is readable.")
         };
-        // A device or a pipe has no end to read to.
+        // A device or a pipe has no end to read to, and a pipe not even a
+        // beginning: ask what the path is before opening it.
+        if !std::fs::metadata(path).map_err(error)?.is_file() {
+            return Err(invalid(
+                format!("'{}' is not a regular file", path.display()),
+                "Pass the path of a file.",
+            ));
+        }
         let file = std::fs::File::open(path).map_err(error)?;
         let metadata = file.metadata().map_err(error)?;
         if !metadata.is_file() {
@@ -193,7 +226,13 @@ fn identity(path: &Path) -> PathBuf {
     let name = path.file_name().unwrap_or_default();
     let parent = path.parent().unwrap_or(Path::new("."));
     let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_owned());
-    PathBuf::from(parent.join(name).to_string_lossy().to_lowercase())
+    let file = parent.join(name);
+    // Names differing only in case are one file where the filesystem folds case.
+    if cfg!(any(windows, target_os = "macos")) {
+        PathBuf::from(file.to_string_lossy().to_lowercase())
+    } else {
+        file
+    }
 }
 
 /// A second name for `path`'s current file, so it can be put back.
@@ -203,10 +242,11 @@ fn keep_previous(path: &Path) -> std::io::Result<tempfile::TempPath> {
         .prefix(".ba-previous-")
         .tempfile_in(dir)?
         .into_temp_path();
-    std::fs::remove_file(&aside)?;
-    if std::fs::hard_link(path, &aside).is_err() {
-        std::fs::copy(path, &aside)?;
-    }
+    // The reserved name is kept: the copy goes into the file it already is.
+    let mut from = std::fs::File::open(path)?;
+    let mut to = std::fs::OpenOptions::new().write(true).open(&aside)?;
+    std::io::copy(&mut from, &mut to)?;
+    to.flush()?;
     Ok(aside)
 }
 

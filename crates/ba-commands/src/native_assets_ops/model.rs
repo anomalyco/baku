@@ -9,6 +9,9 @@ pub const IDENTITY: [f32; 12] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.]
 /// Vertices and face corners one imported scene may hold in total.
 pub const MAX_ELEMENTS: usize = 1 << 27;
 
+/// Meshes, materials, images or material slots one imported scene may hold.
+pub const MAX_DATABLOCKS: usize = 1 << 14;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
     pub name: String,
@@ -254,8 +257,14 @@ impl Mesh {
         let mut dropped = 0;
         for (index, face) in self.faces().enumerate() {
             let ring = &self.corners[face.clone()];
-            let distinct =
-                ring.len() >= 3 && ring.iter().enumerate().all(|(i, v)| !ring[..i].contains(v));
+            // A long ring is checked through a set, not against itself.
+            let distinct = ring.len() >= 3
+                && if ring.len() > 32 {
+                    let mut seen = std::collections::HashSet::with_capacity(ring.len());
+                    ring.iter().all(|v| seen.insert(*v))
+                } else {
+                    ring.iter().enumerate().all(|(i, v)| !ring[..i].contains(v))
+                };
             if !distinct {
                 dropped += 1;
                 continue;
@@ -327,6 +336,24 @@ impl Model {
             return Err(format!(
                 "the scene has {elements} vertices and corners, more than {MAX_ELEMENTS}"
             ));
+        }
+        // Every data-block is an edit of the whole document.
+        let slots = self
+            .meshes
+            .iter()
+            .map(|mesh| mesh.slots.len())
+            .sum::<usize>();
+        for (what, count) in [
+            ("meshes", self.meshes.len()),
+            ("materials", self.materials.len()),
+            ("images", self.textures.len()),
+            ("material slots", slots),
+        ] {
+            if count > MAX_DATABLOCKS {
+                return Err(format!(
+                    "the scene has {count} {what}, more than {MAX_DATABLOCKS}"
+                ));
+            }
         }
         for mesh in &mut self.meshes {
             let dropped = mesh.sanitize()?;

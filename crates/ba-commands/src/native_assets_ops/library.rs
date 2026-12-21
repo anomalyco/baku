@@ -36,7 +36,15 @@ fn library_path(
     ctx: &NativeContext<'_>,
     params: &Value,
 ) -> Result<(String, PathBuf), CommandError> {
-    let (_, path) = path_param(params)?;
+    let (raw, path) = path_param(params)?;
+    // `//` is relative to the open document, as in a Library's own path.
+    let path = match raw.strip_prefix("//") {
+        Some(_) => PathBuf::from(ba_blend::linked::resolve_library_path(
+            Some(&document_path(ctx.engine)),
+            &raw,
+        )),
+        None => path,
+    };
     let path = ctx.files.source(&path)?;
     let metadata = std::fs::metadata(&path).map_err(|e| {
         CommandError::new(
@@ -70,22 +78,15 @@ fn library_json(
 
 /// Absolute paths of the libraries the document links data from.
 pub fn linked_libraries(engine: &NativeEngine) -> Vec<String> {
-    let document = engine.file_path();
-    let base = Path::new(&document).parent().map(Path::to_owned);
+    let document = document_path(engine);
     engine
         .document()
-        .ids("LI")
+        .libraries()
         .map(|library| {
-            let stored = if library.field("filepath").is_some() {
-                library.string("filepath")
-            } else {
-                library.string("name")
-            };
-            match (stored.strip_prefix("//"), &base) {
-                (Some(relative), Some(base)) => normalized(&base.join(relative))
-                    .to_string_lossy()
-                    .into_owned(),
-                _ => stored.to_owned(),
+            let resolved = ba_blend::linked::resolve_library_path(Some(&document), &library.path);
+            match std::path::absolute(&resolved) {
+                Ok(path) if !resolved.is_empty() => path.to_string_lossy().into_owned(),
+                _ => resolved,
             }
         })
         .collect()
@@ -155,52 +156,61 @@ fn read_catalogs(
     Ok((text, catalogs))
 }
 
-/// Remove `.` and `..` from a path by its text.
-fn normalized(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
+/// The document's path, or a name in the working directory for one unsaved,
+/// for resolving `//` as the engine does.
+fn document_path(engine: &NativeEngine) -> String {
+    let path = engine.file_path();
+    if !path.is_empty() {
+        return path;
     }
-    out
+    std::env::current_dir()
+        .unwrap_or_default()
+        .join("untitled.blend")
+        .to_string_lossy()
+        .into_owned()
 }
 
-/// Every library file a load opens is the host's to allow: the library and,
-/// through its Library data-blocks, the files it links from in turn.
+/// Every library file a load may open is the host's to allow: the library
+/// and, through the Library data-blocks its IDs are linked from, the files
+/// those name in turn. Paths resolve exactly as the linker resolves them, from
+/// the path as it was declared. The linker itself reads inside the engine:
+/// this asks first, it cannot stand in the way.
 fn authorize(
     files: &dyn FileHost,
-    path: &Path,
-    seen: &mut HashSet<PathBuf>,
+    path: &str,
+    seen: &mut HashSet<String>,
 ) -> Result<(), CommandError> {
-    if !seen.insert(path.to_owned()) || seen.len() > 256 {
+    if !seen.insert(path.to_owned()) {
         return Ok(());
     }
-    let bytes = files.read(path)?;
+    if seen.len() > 256 {
+        return Err(invalid(
+            "The library links through more than 256 files",
+            "Flatten the library's links.",
+        ));
+    }
+    let bytes = files.read(&files.source(Path::new(path))?)?;
     // What is not a .blend is the linker's to refuse.
     let Ok(file) = Blend::parse(&bytes) else {
         return Ok(());
     };
-    let dir = path.parent().unwrap_or(Path::new("."));
-    for library in file.ids("LI") {
-        let stored = if library.field("filepath").is_some() {
-            library.string("filepath")
-        } else {
-            library.string("name")
-        };
-        if stored.is_empty() {
+    // Only a library some data-block is linked from can be opened.
+    let used: HashSet<u64> = linker::inspect(&file, false)
+        .into_iter()
+        .map(|entry| entry.library)
+        .filter(|&library| library != 0)
+        .collect();
+    for library in file
+        .libraries()
+        .filter(|library| used.contains(&library.old))
+    {
+        let linked = ba_blend::linked::resolve_library_path(Some(path), &library.path);
+        if linked.is_empty() {
             continue;
         }
-        let linked = match stored.strip_prefix("//") {
-            Some(relative) => dir.join(relative),
-            None => dir.join(stored),
-        };
-        let linked = files.source(&normalized(&linked))?;
-        if linked.is_file() {
+        files.source(Path::new(&linked))?;
+        // Whatever is there is read through the host, a pipe included.
+        if std::fs::symlink_metadata(&linked).is_ok() {
             authorize(files, &linked, seen)?;
         }
     }
@@ -221,7 +231,10 @@ pub fn library(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Com
     let mut result = library_json(ctx.engine, "list", &payload)?;
     // A .blend stores a catalog's UUID; its path comes from the catalog file.
     // A catalog file this reader cannot parse leaves the listing without paths.
-    let catalogs = read_catalogs(&*ctx.files, &catalog_file(&file))
+    let catalogs = ctx
+        .files
+        .source(&catalog_file(&file))
+        .and_then(|file| read_catalogs(&*ctx.files, &file))
         .map(|(_, catalogs)| catalogs)
         .unwrap_or_default();
     for asset in result["assets"].as_array_mut().into_iter().flatten() {
@@ -296,7 +309,7 @@ pub fn load(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comman
         wanted.insert(plural.clone(), listed);
     }
 
-    authorize(&*ctx.files, &file, &mut HashSet::new())?;
+    authorize(&*ctx.files, &path, &mut HashSet::new())?;
     // Every name is checked against the library's index first, so a missing
     // one fails before anything is loaded.
     let types: Vec<&String> = wanted.keys().collect();
@@ -451,7 +464,7 @@ pub fn catalog(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Com
     };
     let mut created = Vec::new();
     for wanted in requested {
-        let wanted = wanted.trim_matches('/').to_owned();
+        let wanted = wanted.trim().trim_matches('/').trim().to_owned();
         if wanted.is_empty() || wanted.contains([':', '\n', '\r']) {
             return Err(invalid(
                 "'create' contains an invalid catalog path",
@@ -563,13 +576,20 @@ pub fn tag_asset(
     let mut owner = 0;
     let mut tagged = false;
     for block in file.blocks() {
-        if block.code != *b"DATA" {
+        // Only an ID owns the DATA that follows it. Blocks outside the ID map
+        // may reuse an address, so the code decides; a screen is stored as SN.
+        let code = &block.code[..2];
+        let is_id = !matches!(
+            &block.code,
+            b"DATA" | b"REND" | b"TEST" | b"GLOB" | b"DNA1" | b"ENDB"
+        );
+        if is_id {
             owner = block.old;
         }
         let mut payload = file.payload(block).to_vec();
         let mut extra = None;
-        // Blocks outside the ID map may reuse an address: the code decides.
-        let target = block.old == entry.old && block.code[..2] == *entry.code.as_bytes();
+        let named = code == entry.code.as_bytes() || (entry.code == "SR" && code == b"SN");
+        let target = is_id && block.old == entry.old && named;
         if target {
             if existing == 0 {
                 put(&mut payload, pointer, &fresh.to_le_bytes())?;

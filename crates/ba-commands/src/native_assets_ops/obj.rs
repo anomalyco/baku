@@ -26,6 +26,11 @@ fn line_name(name: &str) -> String {
     }
 }
 
+/// Whether a name can stand on an OBJ line as it is.
+pub fn representable(name: &str) -> bool {
+    line_name(name) == name
+}
+
 /// A material's name in the file. "None" and "(null)" mean no material there.
 fn material_name(name: &str) -> String {
     let name = line_name(name);
@@ -50,7 +55,8 @@ pub fn write(model: &Model, mtl_name: &str) -> Written {
         .iter()
         .any(|m| m.slots.iter().any(Option::is_some));
     if used {
-        let _ = writeln!(out, "mtllib {}", line_name(mtl_name));
+        // The file's real name: a name the line cannot hold is the caller's to report.
+        let _ = writeln!(out, "mtllib {mtl_name}");
     }
     let (mut v0, mut vt0, mut vn0) = (1usize, 1usize, 1usize);
     let mut current: Option<usize> = None;
@@ -197,6 +203,14 @@ impl Pending {
     }
 }
 
+/// The text after its first word.
+fn skip_word(words: &str) -> &str {
+    words
+        .trim_start()
+        .split_once(char::is_whitespace)
+        .map_or("", |(_, tail)| tail)
+}
+
 fn parse_mtl(text: &str, model: &mut Model, load: &dyn Fn(&str) -> Option<Vec<u8>>) {
     let mut current = None;
     for raw in text.lines() {
@@ -249,16 +263,26 @@ fn parse_mtl(text: &str, model: &mut Model, load: &dyn Fn(&str) -> Option<Vec<u8
                     .next()
                     .filter(|w| w.starts_with('-'))
                 {
-                    let arguments = match option {
+                    // Up to three numbers follow -s, -o and -t and two -mm; the
+                    // other options take one word.
+                    let numbers = match option {
                         "-s" | "-o" | "-t" => 3,
                         "-mm" => 2,
-                        _ => 1,
+                        _ => 0,
                     };
-                    for _ in 0..=arguments {
-                        words = words.trim_start();
-                        words = words
-                            .split_once(char::is_whitespace)
-                            .map_or("", |(_, tail)| tail);
+                    words = skip_word(words);
+                    if numbers == 0 {
+                        words = skip_word(words);
+                    }
+                    for _ in 0..numbers {
+                        let numeric = words
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|word| word.parse::<f32>().is_ok());
+                        if !numeric {
+                            break;
+                        }
+                        words = skip_word(words);
                     }
                 }
                 let file = words.trim();

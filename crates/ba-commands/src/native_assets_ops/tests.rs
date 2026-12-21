@@ -1390,3 +1390,149 @@ fn links_cannot_reach_outside_or_alias_outputs() {
     // A device is not a file to read to its end.
     assert!(files.read(Path::new("/dev/zero")).is_err());
 }
+
+#[test]
+fn second_review_regressions() {
+    // A scale no float determinant holds is baked, not turned into infinities.
+    let mut model = quad();
+    for p in &mut model.meshes[0].positions {
+        *p = p.map(|v| v * 1e-20);
+    }
+    model.meshes[0].set_matrix(glam::Mat4::from_scale(glam::Vec3::splat(1e20)));
+    let mut engine = NativeEngine::new().unwrap();
+    let options = scene::BuildOptions {
+        merge_vertices: false,
+        merge_material_slots: true,
+    };
+    scene::build(&mut engine, &model, &options).unwrap();
+    let object = engine.find(Kind::Object, "Quad").unwrap();
+    let scale = engine.get_json(object, "scale").unwrap();
+    assert!(
+        scale
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v.as_f64().unwrap().is_finite())
+    );
+    // A texture option takes as many numbers as it was given.
+    let mut png = Vec::new();
+    ::image::RgbaImage::new(1, 1)
+        .write_to(
+            &mut std::io::Cursor::new(&mut png),
+            ::image::ImageFormat::Png,
+        )
+        .unwrap();
+    for line in [
+        "map_Kd -s 2 2 wood.png",
+        "map_Kd -s 2 2 -o 0.5 0.5 -clamp on wood.png",
+        "map_Kd wood.png",
+    ] {
+        let mtl = format!("newmtl Wood\n{line}\n");
+        let load = |name: &str| match name {
+            "a.mtl" => Some(mtl.clone().into_bytes()),
+            "wood.png" => Some(png.clone()),
+            _ => None,
+        };
+        let source = b"mtllib a.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Wood\nf 1 2 3\n";
+        let read = obj::read(source, "x", &load).unwrap();
+        assert_eq!(read.textures.len(), 1, "{line}");
+        assert!(read.warnings.is_empty(), "{line}: {:?}", read.warnings);
+    }
+    // Sizes no texture has do not overflow the estimate.
+    let mut header = ktx2_file(1, 1, &[0; 4], false);
+    header[20..24].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    header[24..28].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    assert_eq!(ktx2::header(&header).unwrap().resident_bytes(), u64::MAX);
+    header[12..16].copy_from_slice(&172u32.to_le_bytes());
+    header[20..24].copy_from_slice(&1024u32.to_le_bytes());
+    header[24..28].copy_from_slice(&1024u32.to_le_bytes());
+    assert_eq!(
+        ktx2::header(&header).unwrap().resident_bytes(),
+        128 * 128 * 16,
+        "ASTC 8x8"
+    );
+    // The binary chunk is range-checked whatever the file calls its buffer.
+    let json = json!({
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": 16, "uri": "x.bin"}],
+        "bufferViews": [{"buffer": 0, "byteLength": 16, "byteStride": 4}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 2, "type": "VEC3"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]
+    })
+    .to_string();
+    let mut glb = b"glTF".to_vec();
+    let padded = json.len().next_multiple_of(4);
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&((12 + 8 + padded + 8 + 16) as u32).to_le_bytes());
+    glb.extend_from_slice(&(padded as u32).to_le_bytes());
+    glb.extend_from_slice(b"JSON");
+    glb.extend_from_slice(json.as_bytes());
+    glb.resize(20 + padded, b' ');
+    glb.extend_from_slice(&16u32.to_le_bytes());
+    glb.extend_from_slice(b"BIN\0");
+    glb.extend_from_slice(&[0; 16]);
+    assert!(gltf::precheck(&glb).unwrap_err().contains("byteStride"));
+    // `//` is the open document's directory; names are exact; a long ring is checked.
+    let dir = tempfile::tempdir().unwrap();
+    library_file(dir.path());
+    engine
+        .file_set_filepath(Some(&text(&dir.path().join("scene.blend"))))
+        .unwrap();
+    let listed = run(
+        &mut engine,
+        "asset.library",
+        json!({"path": "//library.blend"}),
+    )
+    .unwrap();
+    assert_eq!(listed["path"], text(&dir.path().join("library.blend")));
+    let padded = json!({"path": text(dir.path()), "create": ["/ /"]});
+    assert!(run(&mut engine, "asset.catalog", padded).is_err());
+    let trimmed = json!({"path": text(dir.path()), "create": [" props/crates "]});
+    assert_eq!(
+        run(&mut engine, "asset.catalog", trimmed).unwrap()["created"],
+        json!(["props/crates"])
+    );
+    let mut ring = Mesh::named("Ring");
+    ring.positions = (0..100).map(|i| [i as f32, 0., 0.]).collect();
+    let mut corners: Vec<u32> = (0..100).collect();
+    ring.push_face(&corners);
+    corners[99] = 0;
+    ring.push_face(&corners);
+    assert_eq!(ring.sanitize().unwrap(), 1);
+    assert_eq!(ring.face_count(), 1);
+    let mut crowd = Model {
+        meshes: vec![Mesh::named("m"); model::MAX_DATABLOCKS + 1],
+        ..Default::default()
+    };
+    assert!(crowd.sanitize().unwrap_err().contains("meshes"));
+    // An output's place is the host's to say, with `..` taken by the text.
+    let files = DirectFiles;
+    let missing = dir.path().join("missing/../out.png");
+    assert_eq!(
+        files.destination(&missing).unwrap(),
+        dir.path().join("out.png")
+    );
+    assert_eq!(
+        files.locate(&dir.path().join("a/./b/")).unwrap(),
+        dir.path().join("a/b")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_refused_without_opening_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("pipe.glb");
+    let name = std::ffi::CString::new(text(&pipe)).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mut engine = NativeEngine::new().unwrap();
+    let error = run(&mut engine, "asset.import", json!({"path": text(&pipe)})).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ValidationError, "{}", error.message);
+    // Names that differ only in case are two files where the filesystem says so.
+    let mut files = DirectFiles;
+    let both = vec![
+        Output::bytes(dir.path().join("a.txt"), b"a".to_vec()),
+        Output::bytes(dir.path().join("A.txt"), b"b".to_vec()),
+    ];
+    assert_eq!(files.publish(both).is_ok(), cfg!(not(target_os = "macos")));
+}

@@ -94,14 +94,23 @@ pub(crate) fn text<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, 
     }
 }
 
+/// A required path, trimmed.
 pub(crate) fn required_text<'a>(
     params: &'a Value,
     key: &str,
     hint: &str,
 ) -> Result<&'a str, CommandError> {
+    required_name(params, key, hint).map(str::trim)
+}
+
+/// A required name, exactly as given: a data-block's name may end in a space.
+pub(crate) fn required_name<'a>(
+    params: &'a Value,
+    key: &str,
+    hint: &str,
+) -> Result<&'a str, CommandError> {
     text(params, key)?
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| invalid(format!("Missing required field '{key}'"), hint))
 }
 

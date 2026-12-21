@@ -5,7 +5,7 @@ use ba_core::dom::{
     mesh::MeshGeometry,
 };
 use ba_protocol::{CommandError, ErrorCode};
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat4, Vec3};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -26,7 +26,7 @@ pub(super) fn resource_name(bytes: Option<&[u8]>) -> Option<String> {
 }
 
 /// The objects of the evaluated scene. A data-block no scene uses is not one.
-fn object_names(engine: &NativeEngine) -> Vec<String> {
+pub(super) fn object_names(engine: &NativeEngine) -> Vec<String> {
     let snapshot = engine.snapshot();
     ba_core::scene::entities(&snapshot)
         .filter(|entity| entity.name != ba_scene_graph::NULL)
@@ -185,23 +185,29 @@ fn evaluated_normals(mesh: &Mesh, em: &EvaluatedMesh) -> Option<Vec<[f32; 3]>> {
                 .collect()
         });
     }
-    if em.normals.len() != em.triangles.len() * 3 || em.triangles.len() != mesh.triangle_count() {
+    fan_corners(mesh, em, &em.normals)
+}
+
+/// A value per polygon corner from one per evaluated triangle corner. The
+/// triangles follow the faces in order with a fan each.
+fn fan_corners<T: Copy>(mesh: &Mesh, em: &EvaluatedMesh, values: &[T]) -> Option<Vec<T>> {
+    if values.len() != em.triangles.len() * 3 || em.triangles.len() != mesh.triangle_count() {
         return None;
     }
-    let mut out = vec![[f32::NAN; 3]; mesh.corners.len()];
+    let mut out: Vec<Option<T>> = vec![None; mesh.corners.len()];
     let mut triangle = 0;
     for face in mesh.faces() {
-        for _ in 0..face.len() - 2 {
+        for _ in 0..face.len().saturating_sub(2) {
             for (k, vertex) in em.triangles[triangle].iter().enumerate() {
                 let corner = face
                     .clone()
                     .find(|&corner| mesh.corners[corner] == *vertex)?;
-                out[corner] = em.normals[triangle * 3 + k];
+                out[corner] = Some(values[triangle * 3 + k]);
             }
             triangle += 1;
         }
     }
-    out.iter().all(|n| n[0].is_finite()).then_some(out)
+    out.into_iter().collect()
 }
 
 /// Face normals for sharp faces, the average of the faces around a vertex otherwise.
@@ -235,7 +241,7 @@ fn fans(mesh: &Mesh, em: &EvaluatedMesh) -> bool {
         return false;
     }
     let mut triangle = 0;
-    for face in mesh.faces() {
+    for (index, face) in mesh.faces().enumerate() {
         let ring = &mesh.corners[face.clone()];
         for _ in 0..face.len() - 2 {
             let at = em.triangles[triangle].map(|v| ring.iter().position(|&r| r == v));
@@ -243,6 +249,14 @@ fn fans(mesh: &Mesh, em: &EvaluatedMesh) -> bool {
                 return false;
             };
             if !((a < b && b < c) || (b < c && c < a) || (c < a && a < b)) {
+                return false;
+            }
+            // Evaluation may also have moved a face to another material.
+            if em
+                .tri_material
+                .get(triangle)
+                .is_some_and(|&slot| slot != mesh.slot_of(index))
+            {
                 return false;
             }
             triangle += 1;
@@ -274,6 +288,26 @@ fn polygons(
     if geometry.uvs.len() == mesh.corners.len() {
         mesh.uvs = geometry.uvs;
     }
+    // The base mesh of a file is indexed before it is trusted.
+    let corners = mesh.corners.len();
+    let whole = mesh.face_offsets.first() == Some(&0)
+        && mesh
+            .face_offsets
+            .last()
+            .is_some_and(|&end| end as usize == corners)
+        && mesh
+            .face_offsets
+            .windows(2)
+            .all(|pair| pair[1] >= pair[0].saturating_add(3))
+        && mesh
+            .corners
+            .iter()
+            .all(|&v| (v as usize) < mesh.positions.len())
+        && matches!(geometry.material_indices.len(), 0)
+            | (geometry.material_indices.len() == mesh.face_count());
+    if !whole {
+        return None;
+    }
     if geometry.material_indices.iter().any(|&slot| slot != 0) {
         mesh.face_slots = geometry
             .material_indices
@@ -284,6 +318,14 @@ fn polygons(
     let evaluated = same_points && fans(&mesh, em);
     if apply_modifiers && !evaluated {
         return None;
+    }
+    // UVs the evaluation made, where the base mesh has none.
+    if evaluated
+        && mesh.uvs.is_empty()
+        && em.uvs.len() == em.triangles.len() * 3
+        && let Some(uvs) = fan_corners(&mesh, em, &em.uvs)
+    {
+        mesh.uvs = uvs;
     }
     mesh.normals = evaluated
         .then(|| evaluated_normals(&mesh, em))
@@ -384,11 +426,13 @@ pub struct Built {
 
 /// Location, XYZ Euler rotation and scale, when they reproduce the matrix.
 fn decompose(m: Mat4) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    // In doubles: a scale of 1e20 has a determinant no float holds.
+    let m = m.as_dmat4();
     if !m.is_finite() || m.determinant() <= 0. {
         return None;
     }
     // Rotation and scale reproduce the matrix only when its axes are perpendicular.
-    let axes = [m.x_axis, m.y_axis, m.z_axis].map(|axis| axis.truncate().as_dvec3());
+    let axes = [m.x_axis, m.y_axis, m.z_axis].map(|axis| axis.truncate());
     if axes.iter().any(|axis| axis.length() < 1e-12) {
         return None;
     }
@@ -398,8 +442,16 @@ fn decompose(m: Mat4) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
         }
     }
     let (scale, rotation, translation) = m.to_scale_rotation_translation();
-    let (z, y, x) = Quat::to_euler(rotation.normalize(), EulerRot::ZYX);
-    Some((translation.to_array(), [x, y, z], scale.to_array()))
+    let (z, y, x) = rotation.normalize().to_euler(EulerRot::ZYX);
+    let (location, rotation, scale) = (
+        translation.as_vec3().to_array(),
+        [x as f32, y as f32, z as f32],
+        scale.as_vec3().to_array(),
+    );
+    // What a float cannot hold, or holds as nothing, is baked instead.
+    let usable = location.iter().chain(&rotation).all(|v| v.is_finite())
+        && scale.iter().all(|v| v.is_finite() && *v > 0.);
+    usable.then_some((location, rotation, scale))
 }
 
 /// One vertex per distinct position; corners keep their own normals and UVs.

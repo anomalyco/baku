@@ -149,7 +149,7 @@ fn check_primitives(json: &Value) -> Result<(), String> {
 
 /// Every accessor must lie inside its view, and every view inside its buffer:
 /// the document validator checks indices, not byte ranges.
-fn check_ranges(json: &Value, buffers: &[Vec<u8>]) -> Result<(), String> {
+fn check_ranges(json: &Value, buffers: &[&[u8]]) -> Result<(), String> {
     let list = |key: &str| json[key].as_array().cloned().unwrap_or_default();
     let number = |value: &Value| value.as_u64().unwrap_or(0);
     let views = list("bufferViews");
@@ -250,13 +250,14 @@ fn check_ranges(json: &Value, buffers: &[Vec<u8>]) -> Result<(), String> {
     Ok(())
 }
 
-/// The checks a reader needs before it iterates accessors: byte ranges where
-/// the binary chunk is the only buffer, and attribute types always.
+/// The checks a reader needs before it iterates accessors: byte ranges
+/// against the binary chunk, and attribute types.
 pub fn precheck(bytes: &[u8]) -> Result<(), String> {
     let Container { json, bin } = container(bytes)?;
-    let buffers = json["buffers"].as_array().map_or(0, Vec::len);
-    if let Some(bin) = bin.filter(|_| buffers == 1 && json["buffers"][0]["uri"].is_null()) {
-        check_ranges(&json, &[bin])?;
+    // A loader hands the binary chunk to whatever the file calls a buffer.
+    if let Some(bin) = &bin {
+        let buffers = json["buffers"].as_array().map_or(0, Vec::len);
+        check_ranges(&json, &vec![bin.as_slice(); buffers])?;
     }
     check_primitives(&json)
 }
@@ -334,7 +335,10 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
         }
         buffers.push(data);
     }
-    check_ranges(&json, &buffers)?;
+    check_ranges(
+        &json,
+        &buffers.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    )?;
     check_primitives(&json)?;
 
     // Images, by file index; None when the image could not be decoded.
@@ -357,8 +361,11 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
                 None => Err("image has neither a bufferView nor a uri".into()),
             },
         };
-        let decoded = data.and_then(|data| {
+        // Past the budget the import stops: it is not one image's warning.
+        if let Ok(data) = &data {
             charge(data.len())?;
+        }
+        let decoded = data.and_then(|data| {
             if ktx2::is_ktx2(&data) {
                 ktx2::to_png(&data).map_err(|e| format!("KTX2: {e}"))
             } else if matches!(
@@ -372,6 +379,8 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
         });
         images.push(match decoded {
             Ok(bytes) => {
+                // What a KTX2 image decodes to is held as well.
+                charge(bytes.len())?;
                 model.textures.push(Texture { name, bytes });
                 Some(model.textures.len() - 1)
             }
@@ -440,7 +449,7 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
     let mut elements = 0usize;
     let up = y_up_to_z_up();
     let mut visited = BTreeSet::new();
-    let (mut skins, mut loose, mut cameras) = (0usize, 0usize, 0usize);
+    let (mut skins, mut loose, mut cameras, mut lights) = (0usize, 0usize, 0usize, 0usize);
     while let Some((node, parent)) = stack.pop() {
         if !visited.insert(node.index()) {
             return Err("a node is reachable more than once".into());
@@ -451,6 +460,7 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
         }
         stack.extend(node.children().map(|child| (child, world)));
         cameras += usize::from(node.camera().is_some());
+        lights += usize::from(node.light().is_some());
         let Some(source) = node.mesh() else { continue };
         skins += usize::from(node.skin().is_some());
         let mut mesh = Mesh::named(
@@ -566,6 +576,7 @@ pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Res
             "point or line primitive(s) imported as loose vertices",
         ),
         (cameras, "camera(s) not imported"),
+        (lights, "light(s) not imported"),
         (document.animations().count(), "animation(s) not imported"),
     ] {
         if count > 0 {
@@ -694,9 +705,13 @@ pub fn measure(json: &Value, bin: &[u8], total_bytes: u64) -> Result<Value, Stri
         } else {
             let (width, height) = ba_imaging::texture_cap::encoded_dimensions(data)
                 .map_err(|e| format!("image {image}: {e}"))?;
-            (width, height, ktx2::level_bytes(width, height, 0, 1, 1, 4))
+            (
+                width,
+                height,
+                ktx2::level_bytes(width, height, 0, (1, 1), 1, 4),
+            )
         };
-        texture_bytes += resident;
+        texture_bytes = texture_bytes.saturating_add(resident);
         max_edge = max_edge.max(width.max(height));
     }
     Ok(json!({

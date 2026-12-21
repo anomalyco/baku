@@ -5,7 +5,7 @@
 //! are refused by name, as is anything else this writer would silently drop.
 use super::{
     NativeContext, elapsed_ms, failed, fbx,
-    files::{Output, Payload, absolute, stage_beside},
+    files::{Output, Payload, stage_beside},
     flag, gltf, invalid, names, obj, required_text,
     scene::{self, Selection},
     stl, text,
@@ -303,8 +303,8 @@ fn violations(receipt: &Value, budget: &Map<String, Value>) -> Vec<Value> {
 }
 
 /// Follow an existing chain of links, never create what a dangling one names.
-fn dangling(path: &Path) -> Result<(), CommandError> {
-    let given = absolute(path)?;
+fn dangling(ctx: &NativeContext<'_>, path: &Path) -> Result<(), CommandError> {
+    let given = ctx.files.locate(path)?;
     if given.is_symlink() && !given.exists() {
         return Err(failed(format!(
             "'{}' is a symbolic link to nothing; export to its target or remove it",
@@ -325,7 +325,7 @@ fn sidecar(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    dangling(&beside)?;
+    dangling(ctx, &beside)?;
     let destination = ctx.files.destination(&beside)?;
     if destination == path {
         return Err(invalid(
@@ -352,7 +352,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         "Pass the absolute file path, e.g. {\"path\": \"/tmp/hero.glb\"}.",
     )?;
     if !qa {
-        dangling(Path::new(path_text))?;
+        dangling(ctx, Path::new(path_text))?;
     }
     let path = ctx.files.destination(Path::new(path_text))?;
     if qa && Format::from_path(&path) != Some(Format::Glb) {
@@ -472,17 +472,20 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
     let bytes;
     let objects;
     if is_gltf {
-        let (staged, report, written) = stage_glb(ctx.engine, wanted.as_ref(), &path)?;
         if !selection.apply_modifiers {
-            // The frame is evaluated: an object it changes cannot be left unapplied.
-            let evaluated = written.iter().find(|name| {
-                ctx.engine.find(Kind::Object, name).is_ok_and(|object| {
-                    let keyed = ctx.engine.value(object).is_ok_and(|v| {
-                        v.follow("data")
-                            .is_some_and(|data| data.ty() == "Mesh" && data.ptr("key") != 0)
-                    });
-                    keyed || ctx.engine.modifiers(object).is_ok_and(|m| !m.is_empty())
-                })
+            // The frame is evaluated: an object it changes cannot be left
+            // unapplied, also when the change leaves nothing of it to write.
+            let members = scene::object_names(ctx.engine);
+            let evaluated = members.iter().find(|name| {
+                let chosen = wanted.as_ref().is_none_or(|wanted| wanted.contains(*name));
+                chosen
+                    && ctx.engine.find(Kind::Object, name).is_ok_and(|object| {
+                        let keyed = ctx.engine.value(object).is_ok_and(|v| {
+                            v.follow("data")
+                                .is_some_and(|data| data.ty() == "Mesh" && data.ptr("key") != 0)
+                        });
+                        keyed || ctx.engine.modifiers(object).is_ok_and(|m| !m.is_empty())
+                    })
             });
             if let Some(name) = evaluated {
                 return Err(unsupported(
@@ -493,6 +496,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                 ));
             }
         }
+        let (staged, report, written) = stage_glb(ctx.engine, wanted.as_ref(), &path)?;
         objects = written;
         if qa {
             if report["triangles"].as_u64() == Some(0) {
@@ -580,6 +584,11 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             Format::Obj => {
                 let (mtl_path, mtl_name) = sidecar(ctx, &path, "mtl")?;
                 let written = obj::write(&model, &mtl_name);
+                if written.mtl.is_some() && !obj::representable(&mtl_name) {
+                    warnings.push(format!(
+                        "an OBJ line cannot name '{mtl_name}': readers will not find the material library"
+                    ));
+                }
                 bytes = written.obj.len() as u64;
                 outputs.push(Output::bytes(path.clone(), written.obj));
                 if let Some(mtl) = written.mtl {

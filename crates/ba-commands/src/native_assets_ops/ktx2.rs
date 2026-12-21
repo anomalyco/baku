@@ -58,19 +58,20 @@ pub fn header(bytes: &[u8]) -> Result<Header, String> {
 }
 
 /// GPU bytes of `levels` mip levels from `width` x `height` down (0: the full
-/// chain), in blocks of `block` x `block` texels of `bytes` each.
+/// chain), in blocks of `block` texels of `bytes` each.
 pub fn level_bytes(
     width: u32,
     height: u32,
     levels: u32,
-    block: u64,
+    block: (u64, u64),
     copies: u64,
     bytes: u64,
 ) -> u64 {
     let (mut w, mut h) = (u64::from(width.max(1)), u64::from(height.max(1)));
     let (mut total, mut level) = (0u64, 0);
     loop {
-        total = total.saturating_add(w.div_ceil(block) * h.div_ceil(block) * bytes);
+        let blocks = w.div_ceil(block.0).saturating_mul(h.div_ceil(block.1));
+        total = total.saturating_add(blocks.saturating_mul(bytes));
         level += 1;
         if (w == 1 && h == 1) || (levels > 0 && level >= levels) {
             return total.saturating_mul(copies);
@@ -85,17 +86,38 @@ impl Header {
     /// levels, layers and faces. Basis Universal counts as BC7 or ASTC 4x4,
     /// and a format not listed as RGBA8.
     pub fn resident_bytes(&self) -> u64 {
+        // ASTC block sizes in VkFormat order, sixteen bytes a block.
+        const ASTC: [(u64, u64); 14] = [
+            (4, 4),
+            (5, 4),
+            (5, 5),
+            (6, 5),
+            (6, 6),
+            (8, 5),
+            (8, 6),
+            (8, 8),
+            (10, 5),
+            (10, 6),
+            (10, 8),
+            (10, 10),
+            (12, 10),
+            (12, 12),
+        ];
         let (block, bytes) = match self.vk_format {
-            0 | 135..=138 | 141..=146 | 151 | 152 | 155 | 156 => (4, 16),
-            131..=134 | 139 | 140 | 147..=150 | 153 | 154 => (4, 8),
-            1 | 9..=15 | 127 => (1, 1),
-            2..=8 | 16..=22 | 70..=76 | 124 => (1, 2),
-            23..=36 => (1, 3),
-            84..=90 => (1, 6),
-            91..=97 | 101..=103 | 110..=112 => (1, 8),
-            104..=106 => (1, 12),
-            107..=109 | 113..=115 => (1, 16),
-            _ => (1, 4),
+            0 | 135..=138 | 141..=146 | 151 | 152 | 155 | 156 => ((4, 4), 16),
+            131..=134 | 139 | 140 | 147..=150 | 153 | 154 => ((4, 4), 8),
+            format @ 157..=184 => (ASTC[(format as usize - 157) / 2], 16),
+            format @ 1_000_066_000..=1_000_066_013 => (ASTC[format as usize - 1_000_066_000], 16),
+            1 | 9..=15 | 127 => ((1, 1), 1),
+            2..=8 | 16..=22 | 70..=76 | 124 => ((1, 1), 2),
+            23..=36 => ((1, 1), 3),
+            84..=90 => ((1, 1), 6),
+            91..=97 | 101..=103 | 110..=112 => ((1, 1), 8),
+            104..=106 => ((1, 1), 12),
+            107..=109 | 113..=115 => ((1, 1), 16),
+            116..=118 => ((1, 1), 24),
+            119..=121 => ((1, 1), 32),
+            _ => ((1, 1), 4),
         };
         let copies = u64::from(self.layers.max(1)) * u64::from(self.faces.max(1));
         level_bytes(
