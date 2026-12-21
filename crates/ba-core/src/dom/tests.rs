@@ -308,8 +308,9 @@ fn edits_survive_a_document_directory_that_cannot_hold_temporaries() -> Result<(
     Ok(())
 }
 
-#[test]
-fn a_stack_that_adds_faces_to_a_textured_mesh_gets_a_uv_stream() -> Result<()> {
+/// A triangle without UVs whose textured material is bound by its mesh slot
+/// or by an entity override.
+fn textured_triangle(overridden: bool) -> Result<ba_scene_graph::Snapshot> {
     use ba_scene_graph::{Entity, MaterialGraph, Mesh, Scene};
     let mut scene = Scene::default();
     let asset = scene
@@ -354,18 +355,48 @@ fn a_stack_that_adds_faces_to_a_textured_mesh_gets_a_uv_stream() -> Result<()> {
         inlet: "base_color",
     });
     scene.materials.insert([5; 16], textured);
+    let mut entity = Entity::new([2; 16]);
+    entity.geometry = [1; 16];
+    if overridden {
+        scene
+            .materials
+            .insert([6; 16], MaterialGraph::principled([0.5; 3]));
+        entity.override_slots = scene
+            .resources
+            .raw(1, vec![5; 16])
+            .map_err(ShimError::value)?;
+    }
     scene.meshes.insert(
         [1; 16],
         Mesh {
             positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
-            slots: vec![[5; 16]],
+            slots: vec![if overridden { [6; 16] } else { [5; 16] }],
             ..Default::default()
         },
     );
-    let mut entity = Entity::new([2; 16]);
-    entity.geometry = [1; 16];
     scene.entities.insert([2; 16], entity);
-    let graph = scene.build().map_err(ShimError::value)?;
+    scene.build().map_err(ShimError::value)
+}
+
+#[test]
+fn a_stack_on_a_mesh_with_a_textured_override_gets_a_uv_stream() -> Result<()> {
+    let graph = textured_triangle(true)?;
+    let grow = |mesh: &eval::GpuMesh, _: i32| -> Result<eval::GpuMeshOutput> {
+        Ok(eval::GpuMeshOutput {
+            positions: mesh.positions.clone(),
+            normals: vec![],
+            faces: vec![vec![0, 1, 2]],
+            adapter: String::new(),
+        })
+    };
+    let next = eval::evaluate_mesh_with_hook(&graph, [2; 16], &grow, 1)?;
+    assert_eq!(next.mesh_view([1; 16]).unwrap().uv.unwrap().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn a_stack_that_adds_faces_to_a_textured_mesh_gets_a_uv_stream() -> Result<()> {
+    let graph = textured_triangle(false)?;
     let grow = |mesh: &eval::GpuMesh, _: i32| -> Result<eval::GpuMeshOutput> {
         Ok(eval::GpuMeshOutput {
             positions: mesh.positions.clone(),

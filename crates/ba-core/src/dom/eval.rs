@@ -446,9 +446,17 @@ pub fn evaluate_mesh_with_hook(
             output.faces.is_empty() || !evaluated.indices.is_empty(),
             "evaluated mesh has only degenerate faces"
         );
-        // The worker requires a UV stream for every textured slot.
+        // The worker requires a UV stream for every textured slot, whether
+        // the mesh binds the material or an entity overrides it.
+        let overrides: Vec<Id> = scene
+            .entities
+            .values()
+            .filter(|user| user.geometry == geometry_id)
+            .filter_map(|user| scene.resources.bytes(user.override_slots))
+            .flat_map(|ids| ids.as_chunks::<16>().0.iter().copied())
+            .collect();
         if evaluated.uv.is_empty()
-            && evaluated.slots.iter().any(|slot| {
+            && evaluated.slots.iter().chain(&overrides).any(|slot| {
                 scene.materials.get(slot).is_some_and(|material| {
                     material
                         .nodes
