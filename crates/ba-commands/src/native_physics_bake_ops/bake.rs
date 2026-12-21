@@ -1,8 +1,20 @@
 //! Physics bakes and cache clearing: `bake.physics` and `bake.clear`.
+//!
+//! `bake.physics` validates the request and hands each simulation family to its GPU solver:
+//! rigid bodies to keyframes, cloth and soft bodies to point caches, fluids to sequences. A
+//! family the native engine has no solver for is reported, never silently skipped.
+//! `bake.clear` frees point caches in the document: it clears the baked state, removes the
+//! cache's frame files and undoes what a native bake switched off.
 
-use super::NativeContext;
-use ba_protocol::CommandError;
-use serde_json::Value;
+use super::{NativeContext, cloth, fluid, registry, rigid, scene, sdna, softbody};
+use ba_blend::Value as Sdna;
+use ba_core::dom::{Kind, NativeEngine};
+use ba_protocol::{CommandError, ErrorCode};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::time::Instant;
+
+type Result<T> = std::result::Result<T, CommandError>;
 
 /// What `bake.physics` asks one solver for, after validation.
 #[derive(Clone, Debug)]
@@ -25,13 +37,1226 @@ impl PhysicsRequest {
     }
 }
 
-pub fn handle_physics(
-    _ctx: &mut NativeContext<'_>,
-    _params: &Value,
-) -> Result<Value, CommandError> {
-    Err(super::state("bake.physics is not available", "Pending."))
+use super::invalid;
+const CACHE_TYPES: [&str; 6] = [
+    "point_cache",
+    "cloth",
+    "softbody",
+    "rigidbody",
+    "particle",
+    "geometry_nodes",
+];
+
+/// Blender PTCACHE_TYPE_* ids. Never include the legacy smoke caches (3 and 4).
+fn pt_types(types: &[&str]) -> Vec<i64> {
+    if types.contains(&"point_cache") {
+        return vec![0, 1, 2, 5, 6, 7];
+    }
+    let mut ids = Vec::new();
+    for ty in types {
+        ids.extend_from_slice(match *ty {
+            "softbody" => &[0][..],
+            "cloth" => &[2],
+            "rigidbody" => &[6],
+            "particle" => &[1, 7],
+            _ => &[],
+        });
+    }
+    ids
 }
 
-pub fn handle_clear(_ctx: &mut NativeContext<'_>, _params: &Value) -> Result<Value, CommandError> {
-    Err(super::state("bake.clear is not available", "Pending."))
+/// The spec's kind (BAKE_KINDS) for a Blender PTCACHE_TYPE_* id.
+fn kind_of_pt_type(pt_type: i64) -> &'static str {
+    match pt_type {
+        0 => "SOFT_BODY",
+        1 | 7 => "PARTICLE",
+        2 => "CLOTH",
+        6 => "RIGIDBODY",
+        _ => "POINT_CACHE",
+    }
+}
+
+fn string_list(params: &Value, key: &str) -> Result<Vec<String>> {
+    let Some(value) = params.get(key) else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err(invalid(
+            format!("'{}' must be an array of object names", key),
+            format!(
+                "Pass '{}': [\"Cloth\", \"Flag\"] or omit it to target every object.",
+                key
+            ),
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item.as_str() else {
+            return Err(invalid(
+                format!("'{}' must contain only strings", key),
+                "Object names are exact Blender object names, e.g. \"Cube\".",
+            ));
+        };
+        if name.trim().is_empty() {
+            return Err(invalid(
+                format!("'{}' contains an empty object name", key),
+                "Use exact non-empty object names, or omit the filter.",
+            ));
+        }
+        out.push(name.to_string());
+    }
+    Ok(out)
+}
+
+fn int_param(params: &Value, key: &str, default: i64) -> Result<i64> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value.as_i64().ok_or_else(|| {
+            invalid(
+                format!("'{}' must be an integer, got {}", key, value),
+                "Frames and steps are whole numbers (e.g. frame_start: 1).",
+            )
+        }),
+    }
+}
+
+fn canonical_bake_type(raw: &str) -> Option<&'static str> {
+    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match normalized.as_str() {
+        "point_cache" | "pointcache" | "cache" | "caches" | "dynamic_paint" => Some("point_cache"),
+        "particle" | "particles" => Some("particle"),
+        "cloth" => Some("cloth"),
+        "softbody" | "soft_body" => Some("softbody"),
+        "rigidbody" | "rigid_body" | "rb" => Some("rigidbody"),
+        "fluid" | "liquid" | "smoke" | "gas" => Some("fluid"),
+        "geometry_nodes" | "geonodes" | "geometry_node" | "simulation" | "simulation_zone" => {
+            Some("geometry_nodes")
+        }
+        "all" | "everything" | "auto" => Some("all"),
+        _ => None,
+    }
+}
+
+fn resolve_types(params: &Value) -> Result<Vec<&'static str>> {
+    let hint = || {
+        format!(
+            "Use kind: \"AUTO\", \"FLUID\" or one of the cache families {:?}.",
+            CACHE_TYPES
+        )
+    };
+    let mut requested: Vec<String> = Vec::new();
+    // `kind` is the documented parameter; `types`/`type` are older aliases.
+    if params.get("all").and_then(Value::as_bool) == Some(true) {
+        requested.push("all".to_string());
+    } else if let Some(value) = params.get("kind")
+        && !value.is_null()
+    {
+        let Some(name) = value.as_str() else {
+            return Err(invalid("'kind' must be a string", hint()));
+        };
+        requested.push(name.to_string());
+    }
+    if let Some(value) = params.get("types")
+        && requested.is_empty()
+        && !value.is_null()
+    {
+        let Some(items) = value.as_array() else {
+            return Err(invalid("'types' must be an array of bake types", hint()));
+        };
+        for item in items {
+            let Some(name) = item.as_str() else {
+                return Err(invalid("'types' must contain only strings", hint()));
+            };
+            requested.push(name.to_string());
+        }
+    }
+    if requested.is_empty() {
+        match params.get("type") {
+            None | Some(Value::Null) => requested.push("all".to_string()),
+            Some(value) => {
+                let Some(name) = value.as_str() else {
+                    return Err(invalid("'type' must be a string", hint()));
+                };
+                requested.push(name.to_string());
+            }
+        }
+    }
+
+    let mut out: Vec<&'static str> = Vec::new();
+    for raw in &requested {
+        let Some(canonical) = canonical_bake_type(raw) else {
+            return Err(invalid(format!("Unknown bake type '{}'", raw), hint()));
+        };
+        if canonical == "all" {
+            for ty in CACHE_TYPES {
+                if !out.contains(&ty) {
+                    out.push(ty);
+                }
+            }
+        } else if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    if out.contains(&"fluid") && out.len() != 1 {
+        return Err(invalid(
+            "FLUID cannot be combined with other cache types",
+            "Request kind: \"FLUID\" separately.",
+        ));
+    }
+    Ok(out)
+}
+
+fn bake_solver(params: &Value) -> Result<String> {
+    match params.get("solver") {
+        None | Some(Value::Null) => Ok("AUTO".into()),
+        Some(Value::String(raw)) => {
+            let solver = raw.trim().to_ascii_uppercase();
+            match solver.as_str() {
+                "AUTO" | "BLENDER" | "GPU" => Ok(solver),
+                "MANTAFLOW" => Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    "MANTAFLOW is no longer available",
+                ).with_hint("Use kind: \"FLUID\" with solver: \"GPU\" and gpu_fluid settings.")),
+                other => Err(invalid(
+                    format!("Unknown bake solver '{other}'"),
+                    "Use AUTO, BLENDER for cloth and soft body, or GPU for cloth, soft body, fluid and rigid bodies.",
+                )
+                .with_details(json!({"fix": {"param": "solver", "accepted": ["AUTO", "BLENDER", "GPU"]}}))),
+            }
+        }
+        Some(other) => Err(invalid(
+            format!("'solver' must be a string, got {other}"),
+            "Use AUTO, BLENDER or GPU.",
+        )),
+    }
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RigidSolver {
+    Auto,
+    Bullet,
+    Gpu,
+}
+
+fn parse_rigid_solver(params: &Value) -> Result<RigidSolver> {
+    let raw = match params.get("solver") {
+        None | Some(Value::Null) => return Ok(RigidSolver::Auto),
+        Some(Value::String(raw)) => raw.trim().to_ascii_uppercase(),
+        Some(other) => {
+            return Err(invalid(
+                format!("'solver' must be a string, got {other}"),
+                "Use solver: \"AUTO\" (GPU when available, else Blender Bullet), \"BULLET\" or \"GPU\".",
+            )
+            .with_details(json!({
+                "fix": {"param": "solver", "accepted": ["AUTO", "BULLET", "GPU"]}
+            })));
+        }
+    };
+    match raw.as_str() {
+        "AUTO" => Ok(RigidSolver::Auto),
+        "BULLET" => Ok(RigidSolver::Bullet),
+        "GPU" => Ok(RigidSolver::Gpu),
+        other => Err(invalid(
+            format!("Unknown rigid-body solver '{other}'"),
+            "Use solver: \"AUTO\" (GPU when available, else Blender Bullet), \"BULLET\" for Blender's Bullet cache, or \"GPU\" to require the GPU solver.",
+        )
+        .with_details(json!({
+            "fix": {"param": "solver", "accepted": ["AUTO", "BULLET", "GPU"]}
+        }))),
+    }
+}
+
+/// Whether the daemon has a usable GPU for the pure-Rust rigid solver. The engine must have
+
+fn frame_range(engine: &NativeEngine, params: &Value) -> Result<(i64, i64, i64)> {
+    let (scene_start, scene_end) = scene::frame_range(engine);
+    let frame_start = int_param(params, "frame_start", scene_start)?;
+    let frame_end = int_param(params, "frame_end", scene_end)?;
+    let frame_step = int_param(params, "frame_step", 1)?;
+    if frame_end < frame_start {
+        return Err(invalid(
+            format!(
+                "frame_end ({frame_end}) must be greater than or equal to frame_start ({frame_start})"
+            ),
+            "For a single-frame bake pass frame_start: 12, frame_end: 12.",
+        ));
+    }
+    if frame_step < 1 {
+        return Err(invalid(
+            format!("frame_step must be >= 1, got {frame_step}"),
+            "Use frame_step: 1 for every frame, or e.g. 2 to cache every second frame.",
+        ));
+    }
+    Ok((frame_start, frame_end, frame_step))
+}
+
+const PTCACHE_BAKED: i64 = 1 << 0;
+const PTCACHE_OUTDATED: i64 = 1 << 1;
+const PTCACHE_SIMULATION_VALID: i64 = 1 << 2;
+const PTCACHE_DISK_CACHE: i64 = 1 << 6;
+const PTCACHE_EXTERNAL: i64 = 1 << 9;
+
+/// One point cache of the document with the objects it belongs to.
+struct Cache<'a> {
+    /// Blender's PTCACHE_TYPE_* id.
+    pt_type: i64,
+    objects: Vec<String>,
+    value: Sdna<'a>,
+}
+
+impl Cache<'_> {
+    fn baked(&self) -> bool {
+        self.value.int("flag") & PTCACHE_BAKED != 0
+    }
+    fn selected(&self, filter: &[String]) -> bool {
+        filter.is_empty() || self.objects.iter().any(|name| filter.contains(name))
+    }
+}
+
+/// Every cloth, soft-body, particle, dynamic-paint and rigid-body point cache of the active
+/// scene. The rigid-body world is one cache owned by all its bodies.
+fn point_caches(engine: &NativeEngine) -> Result<Vec<Cache<'_>>> {
+    let mut caches = Vec::new();
+    for (name, object) in scene::scene_objects(engine)? {
+        let value = engine
+            .value(object)
+            .map_err(|error| scene::shim("reading an object", error))?;
+        if let Some(soft) = value.follow("soft") {
+            let cache = soft
+                .follow("shared")
+                .and_then(|shared| shared.follow("pointcache"))
+                .or_else(|| soft.follow("pointcache"));
+            if let Some(cache) = cache {
+                caches.push(Cache {
+                    pt_type: 0,
+                    objects: vec![name.clone()],
+                    value: cache,
+                });
+            }
+        }
+        for system in value.list("particlesystem") {
+            if let Some(cache) = system.follow("pointcache") {
+                caches.push(Cache {
+                    pt_type: 1,
+                    objects: vec![name.clone()],
+                    value: cache,
+                });
+            }
+        }
+        for modifier in value.list("modifiers") {
+            match modifier.ty() {
+                "ClothModifierData" => {
+                    if let Some(cache) = modifier.follow("point_cache") {
+                        caches.push(Cache {
+                            pt_type: 2,
+                            objects: vec![name.clone()],
+                            value: cache,
+                        });
+                    }
+                }
+                "DynamicPaintModifierData" => {
+                    for surface in modifier
+                        .follow("canvas")
+                        .into_iter()
+                        .flat_map(|canvas| canvas.list("surfaces"))
+                    {
+                        if let Some(cache) = surface.follow("pointcache") {
+                            caches.push(Cache {
+                                pt_type: 5,
+                                objects: vec![name.clone()],
+                                value: cache,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let scene_value = engine
+        .active_scene()
+        .and_then(|scene| engine.value(scene))
+        .map_err(|error| scene::shim("reading the active scene", error))?;
+    if let Some(world) = scene_value.follow("rigidbody_world") {
+        let cache = world
+            .follow("shared")
+            .and_then(|shared| shared.follow("pointcache"))
+            .or_else(|| world.follow("pointcache"));
+        let objects = rigid::world_objects(engine);
+        if let Some(cache) = cache
+            && !objects.is_empty()
+        {
+            caches.push(Cache {
+                pt_type: 6,
+                objects,
+                value: cache,
+            });
+        }
+    }
+    Ok(caches)
+}
+
+/// Mesh objects the filter selects that carry a modifier of `kind`, in scene order.
+fn objects_with_modifier(
+    engine: &NativeEngine,
+    filter: &[String],
+    kind: &str,
+) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for (name, object) in scene::scene_objects(engine)? {
+        if !filter.is_empty() && !filter.contains(&name) {
+            continue;
+        }
+        if scene::modifiers(engine, object)?
+            .iter()
+            .any(|modifier| modifier.kind == kind)
+        {
+            found.push(name);
+        }
+    }
+    Ok(found)
+}
+
+/// Objects the filter selects that own a particle system.
+fn particle_objects(engine: &NativeEngine, filter: &[String]) -> Result<Vec<String>> {
+    Ok(scene::scene_objects(engine)?
+        .into_iter()
+        .filter(|(name, _)| filter.is_empty() || filter.contains(name))
+        .filter(|(_, object)| {
+            engine
+                .value(*object)
+                .is_ok_and(|value| value.ptr("particlesystem.first") != 0)
+        })
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// Objects the filter selects whose geometry-nodes modifier has a simulation zone.
+fn simulation_zone_objects(engine: &NativeEngine, filter: &[String]) -> Result<Vec<String>> {
+    Ok(scene::scene_objects(engine)?
+        .into_iter()
+        .filter(|(name, _)| filter.is_empty() || filter.contains(name))
+        .filter(|(_, object)| {
+            engine.value(*object).is_ok_and(|value| {
+                value
+                    .list("modifiers")
+                    .filter(|modifier| modifier.ty() == "NodesModifierData")
+                    .filter_map(|modifier| modifier.follow("node_group"))
+                    .any(|tree| {
+                        tree.list("nodes")
+                            .any(|node| node.string("idname") == "GeometryNodeSimulationOutput")
+                    })
+            })
+        })
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// Add the fields every `bake.physics` result carries, without replacing a solver's own.
+fn finish(mut result: Value, types: &[&str], objects: &[String], started: Instant) -> Value {
+    if let Some(map) = result.as_object_mut() {
+        map.insert("types".into(), json!(types));
+        map.insert("requested_objects".into(), json!(objects));
+        if types == ["cloth"] || types == ["softbody"] {
+            map.entry("solver_used").or_insert(json!("GPU"));
+        }
+        map.insert(
+            "elapsed_ms".into(),
+            json!(super::round_ms(started.elapsed().as_secs_f64() * 1000.0)),
+        );
+    }
+    result
+}
+
+fn gpu_ready(ctx: &NativeContext<'_>) -> bool {
+    ctx.host.gpu_enabled() && ba_fluid_gpu::gpu_context::gpu_available()
+}
+
+fn no_cpu_solver(family: &str) -> CommandError {
+    super::state(
+        format!("solver BLENDER is not available: this build has no CPU {family} solver"),
+        "Use solver: \"GPU\" or \"AUTO\".",
+    )
+}
+
+/// Bake one cloth or soft-body family on the GPU, or say why the GPU solver cannot.
+fn bake_deformable(
+    ctx: &mut NativeContext<'_>,
+    request: &PhysicsRequest,
+    params: &Value,
+    cloth_family: bool,
+) -> Result<Value> {
+    let (label, family, options_key) = if cloth_family {
+        ("GPU cloth", "cloth", "gpu_cloth")
+    } else {
+        ("GPU soft body", "soft-body", "gpu_softbody")
+    };
+    if bake_solver(params)? == "BLENDER" {
+        return Err(no_cpu_solver(family));
+    }
+    let reason = if request.frame_step != 1 {
+        Some(format!("{label} requires frame_step: 1"))
+    } else if !gpu_ready(ctx) {
+        Some(format!("{label} needs a GPU, and this session has none"))
+    } else if cloth_family {
+        cloth::unsupported(ctx, &request.objects)?
+    } else {
+        softbody::unsupported(ctx, &request.objects)?
+    };
+    if let Some(reason) = reason {
+        return Err(CommandError::new(ErrorCode::InvalidState, reason).with_hint(format!(
+            "The native engine bakes {family} on the GPU only; change the scene or the request so the GPU solver supports it."
+        )));
+    }
+    let options = params.get(options_key).cloned().unwrap_or(Value::Null);
+    if cloth_family {
+        cloth::bake(ctx, request, &options)
+    } else {
+        softbody::bake(ctx, request, &options)
+    }
+}
+
+fn bake_rigid(
+    ctx: &mut NativeContext<'_>,
+    request: &PhysicsRequest,
+    params: &Value,
+    to_keyframes: bool,
+) -> Result<Value> {
+    let preset = rigid::parse_preset(params)?;
+    let solver = parse_rigid_solver(params)?;
+    if solver == RigidSolver::Bullet {
+        return Err(super::state(
+            "solver BULLET is not available: this build has no Bullet rigid-body engine",
+            "Use solver: \"GPU\" or \"AUTO\" with to_keyframes: true.",
+        )
+        .with_details(json!({"fix": {"param": "solver", "accepted": ["AUTO", "GPU"]}})));
+    }
+    if !to_keyframes {
+        return Err(super::state(
+            "Rigid-body bakes write keyframes and require to_keyframes: true",
+            "Pass to_keyframes: true, or use rigid.solve.",
+        )
+        .with_details(json!({"fix": {"param": "to_keyframes", "value": true}})));
+    }
+    let keyed_objects = rigid::active_bodies(ctx.engine, &request.objects);
+    if keyed_objects.is_empty() {
+        return Err(super::state(
+            "to_keyframes found no ACTIVE rigid body to key",
+            "Add the objects to the scene's rigid-body world with an ACTIVE body (a PASSIVE body keeps its own animation), or omit objects to key every ACTIVE body.",
+        )
+        .with_details(json!({
+            "requested_objects": request.objects,
+            "rigidbody_world_objects": rigid::world_objects(ctx.engine),
+        })));
+    }
+    if !gpu_ready(ctx) {
+        return Err(super::state(
+            "This session has no usable GPU for the rigid-body solver",
+            "Enable the GPU for this session and make sure a wgpu adapter is available.",
+        )
+        .with_details(json!({"solver": "GPU", "engine_gpu": ctx.host.gpu_enabled()})));
+    }
+    rigid::run(ctx, request, &keyed_objects, &preset)
+}
+
+/// Bake every family a mixed request (AUTO, POINT_CACHE, PARTICLE, GEONODES) selects that the
+/// scene actually contains. Families without a native solver are listed in `errors`.
+fn bake_families(
+    ctx: &mut NativeContext<'_>,
+    request: &PhysicsRequest,
+    types: &[&str],
+) -> Result<Value> {
+    let wants = |family: &str| types.contains(&family) || types.contains(&"point_cache");
+    let mut baked = Vec::new();
+    let mut skipped = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut diagnostics = serde_json::Map::new();
+    for (family, kind, modifier, key) in [
+        ("cloth", "CLOTH", "CLOTH", "gpu_cloth"),
+        ("softbody", "SOFT_BODY", "SOFT_BODY", "gpu_softbody"),
+    ] {
+        if !wants(family) {
+            continue;
+        }
+        let objects = objects_with_modifier(ctx.engine, &request.objects, modifier)?;
+        if objects.is_empty() {
+            continue;
+        }
+        let scoped = PhysicsRequest {
+            objects: objects.clone(),
+            ..request.clone()
+        };
+        let checkpoint = ctx.engine.checkpoint();
+        let outcome = if request.frame_step != 1 {
+            Err(format!("GPU {kind} bakes require frame_step: 1"))
+        } else if !gpu_ready(ctx) {
+            Err("this session has no usable GPU".to_string())
+        } else {
+            let reason = if family == "cloth" {
+                cloth::unsupported(ctx, &objects)?
+            } else {
+                softbody::unsupported(ctx, &objects)?
+            };
+            match reason {
+                Some(reason) => Err(reason),
+                None if family == "cloth" => {
+                    cloth::bake(ctx, &scoped, &Value::Null).map_err(|error| error.message)
+                }
+                None => softbody::bake(ctx, &scoped, &Value::Null).map_err(|error| error.message),
+            }
+        };
+        match outcome {
+            Ok(mut result) => {
+                for (rows, key) in [(&mut baked, "baked"), (&mut skipped, "skipped")] {
+                    if let Some(Value::Array(items)) = result.get_mut(key).map(Value::take) {
+                        rows.extend(items);
+                    }
+                }
+                if let Some(Value::Array(items)) = result.get_mut("errors").map(Value::take) {
+                    errors.extend(items.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
+                if let Some(value) = result.get_mut(key).map(Value::take) {
+                    diagnostics.insert(key.into(), value);
+                }
+            }
+            Err(reason) => {
+                // One family's failure must not leave its half-written state behind.
+                ctx.engine
+                    .restore(&checkpoint)
+                    .map_err(|error| scene::shim("restoring the scene after a failed bake", error))?;
+                errors.push(format!("{}: {kind} cache did not bake: {reason}", objects.join(", ")));
+            }
+        }
+    }
+    if wants("rigidbody") && rigid::present(ctx.engine) {
+        let owners = rigid::world_objects(ctx.engine);
+        if request.objects.is_empty() || owners.iter().any(|name| request.objects.contains(name)) {
+            errors.push(
+                "RIGIDBODY: the rigid-body world bakes to keyframes; request kind: \"RIGIDBODY\" with to_keyframes: true"
+                    .into(),
+            );
+        }
+    }
+    if wants("particle") {
+        for name in particle_objects(ctx.engine, &request.objects)? {
+            errors.push(format!(
+                "{name}: PARTICLE caches have no native solver and did not bake"
+            ));
+        }
+    }
+    if types.contains(&"geometry_nodes") {
+        for name in simulation_zone_objects(ctx.engine, &request.objects)? {
+            errors.push(format!(
+                "{name}: GEONODES simulation zones have no native solver and did not bake"
+            ));
+        }
+    }
+    if baked.is_empty() && skipped.is_empty() && !errors.is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Nothing baked: {}", errors.join("; ")),
+        )
+        .with_hint("Every matching simulation failed to bake; bake cloth and soft bodies with kind CLOTH or SOFT_BODY, rigid bodies with kind RIGIDBODY and to_keyframes: true, fluids with kind FLUID.")
+        .with_details(json!({"errors": errors, "frame_start": request.frame_start, "frame_end": request.frame_end})));
+    }
+    let total_frames: i64 = baked
+        .iter()
+        .filter_map(|row| row.get("frame_count").and_then(Value::as_i64))
+        .sum();
+    let mut result = json!({
+        "count": baked.len(),
+        "baked": baked,
+        "skipped": skipped,
+        "errors": errors,
+        "frame_start": request.frame_start,
+        "frame_end": request.frame_end,
+        "frame_step": request.frame_step,
+        "total_frames": total_frames,
+    });
+    if let Some(map) = result.as_object_mut() {
+        map.extend(diagnostics);
+    }
+    Ok(result)
+}
+
+/// `bake.physics`: bake simulations over a frame range.
+pub fn handle_physics(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value> {
+    let started = Instant::now();
+    let types = resolve_types(params)?;
+    let objects = string_list(params, "objects")?;
+    let (frame_start, frame_end, frame_step) = frame_range(ctx.engine, params)?;
+    let to_keyframes = params
+        .get("to_keyframes")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let request = PhysicsRequest {
+        objects: objects.clone(),
+        frame_start,
+        frame_end,
+        frame_step,
+        overwrite: params
+            .get("overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    };
+    if to_keyframes && types != ["rigidbody"] {
+        return Err(invalid(
+            "to_keyframes bakes rigid bodies only",
+            "Pass kind: \"RIGIDBODY\" with to_keyframes, or drop to_keyframes to bake caches.",
+        )
+        .with_details(json!({"fix": {"param": "kind", "accepted": ["RIGIDBODY"]}})));
+    }
+    let rigid_only = types == ["rigidbody"];
+    let cloth_only = types == ["cloth"];
+    let softbody_only = types == ["softbody"];
+    rigid::parse_preset(params)?;
+    if params.get("gpu_fluid").is_some() && types != ["fluid"] {
+        return Err(invalid(
+            "gpu_fluid requires kind: \"FLUID\"",
+            "Request the GPU fluid bake separately.",
+        ));
+    }
+    if params.get("gpu_cloth").is_some() && !cloth_only {
+        return Err(invalid(
+            "gpu_cloth needs GPU cloth",
+            "Use kind: \"CLOTH\", solver: \"AUTO\" or \"GPU\".",
+        ));
+    }
+    if params.get("gpu_softbody").is_some() && !softbody_only {
+        return Err(invalid(
+            "gpu_softbody needs GPU soft body",
+            "Use kind: \"SOFT_BODY\", solver: \"AUTO\" or \"GPU\".",
+        ));
+    }
+    let result = if rigid_only {
+        bake_rigid(ctx, &request, params, to_keyframes)?
+    } else {
+        let solver = bake_solver(params)?;
+        if solver == "BLENDER" && !cloth_only && !softbody_only {
+            return Err(invalid(
+                "BLENDER selects native cloth or soft body",
+                "Use kind: \"CLOTH\" or \"SOFT_BODY\".",
+            ));
+        }
+        if cloth_only || softbody_only {
+            bake_deformable(ctx, &request, params, cloth_only)?
+        } else if types == ["fluid"] {
+            let gpu_fluid = params.get("gpu_fluid").cloned().unwrap_or_else(|| json!({}));
+            fluid::bake(ctx, &request, &gpu_fluid)?
+        } else if solver == "GPU" {
+            return Err(invalid(
+                format!(
+                    "solver=GPU requires a single supported simulation family: this request selects {}",
+                    types.join(", ")
+                ),
+                "Pass kind: \"FLUID\", \"CLOTH\", \"SOFT_BODY\" or \"RIGIDBODY\" with solver: \"GPU\", or omit solver for every cache.",
+            )
+            .with_details(json!({
+                "fix": {"param": "kind", "accepted": ["FLUID", "CLOTH", "SOFT_BODY", "RIGIDBODY"]},
+                "selected": types,
+            })));
+        } else {
+            bake_families(ctx, &request, &types)?
+        }
+    };
+    Ok(finish(result, &types, &objects, started))
+}
+
+/// The frame files of a disk cache that exist.
+fn cache_files(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
+    cache_file_names(engine, cache)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+/// Every name a frame file of a disk cache can have, by Blender's naming: the folder is the
+/// cache's own path when it is external, `blendcache_<document>` next to the document
+/// otherwise; the stem is the cache's name, or the owner's name in hexadecimal.
+fn cache_file_names(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
+    let flag = cache.value.int("flag");
+    if flag & (PTCACHE_DISK_CACHE | PTCACHE_EXTERNAL) == 0 {
+        return Vec::new();
+    }
+    let document = PathBuf::from(engine.file_path());
+    let Some(directory) = document.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return Vec::new();
+    };
+    let folder = if flag & PTCACHE_EXTERNAL != 0 {
+        let path = cache.value.string("path");
+        let relative = path.strip_prefix("//").unwrap_or(path);
+        if relative.is_empty() {
+            return Vec::new();
+        }
+        directory.join(relative)
+    } else {
+        let Some(stem) = document.file_stem().and_then(|stem| stem.to_str()) else {
+            return Vec::new();
+        };
+        directory.join(format!("blendcache_{stem}"))
+    };
+    let name = cache.value.string("name");
+    let stem = if name.is_empty() {
+        cache
+            .objects
+            .first()
+            .map(|owner| owner.bytes().map(|byte| format!("{byte:02X}")).collect())
+            .unwrap_or_default()
+    } else {
+        name.to_owned()
+    };
+    if stem.is_empty() || stem.contains(['/', '\\']) {
+        return Vec::new();
+    }
+    let index = cache.value.int("index");
+    let (start, end) = (cache.value.int("startframe"), cache.value.int("endframe"));
+    let mut files = Vec::new();
+    for frame in start..=end.min(start.saturating_add(1_048_574)) {
+        let candidates = if index >= 0 {
+            vec![format!("{stem}_{frame:06}_{index:02}.bphys")]
+        } else {
+            vec![
+                format!("{stem}_{frame:06}.bphys"),
+                format!("{stem}_{frame:06}_00.bphys"),
+            ]
+        };
+        files.extend(candidates.into_iter().map(|file| folder.join(file)));
+    }
+    files
+}
+
+fn remove_file(ctx: &mut NativeContext<'_>, path: &std::path::Path) -> Result<bool> {
+    let path = ctx.host.resolve(path, true)?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    ctx.host.before_write(&path)?;
+    std::fs::remove_file(&path).map_err(|error| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Could not delete cache file '{}': {error}", path.display()),
+        )
+        .with_hint("Check that the cache directory is writable.")
+    })?;
+    ctx.host.after_write(&path);
+    Ok(true)
+}
+
+/// `bake.clear`: free baked simulation caches.
+pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value> {
+    let started = Instant::now();
+    let types = resolve_types(params)?;
+    if types.contains(&"fluid") {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "bake.clear cannot clear GPU fluid sequences",
+        )
+        .with_hint("Rebake kind: \"FLUID\" with overwrite: true to replace a sequence."));
+    }
+    let objects = if params.get("all").and_then(Value::as_bool) == Some(true) {
+        Vec::new()
+    } else {
+        string_list(params, "objects")?
+    };
+    for name in &objects {
+        scene::object(ctx.engine, name)?;
+    }
+    let wanted = pt_types(&types);
+
+    // What to free, decided on the document as it is now.
+    let mut rows = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut freed: Vec<(i64, Vec<String>)> = Vec::new();
+    for cache in point_caches(ctx.engine)? {
+        if !wanted.contains(&cache.pt_type) || !cache.selected(&objects) {
+            continue;
+        }
+        let has_frames = cache.value.ptr("mem_cache.first") != 0;
+        let on_disk = cache_files(ctx.engine, &cache);
+        let cleared = cache.baked() || has_frames || !on_disk.is_empty();
+        rows.push(json!({
+            "object": cache.objects.first().cloned().unwrap_or_default(),
+            "objects": cache.objects,
+            "type": cache.pt_type,
+            "cleared": cleared,
+        }));
+        if cleared {
+            files.extend(on_disk);
+            freed.push((cache.pt_type, cache.objects.clone()));
+        }
+    }
+    let kind_of_record = |record: &registry::BakeRecord| match record.kind.as_str() {
+        "SOFT_BODY" => 0,
+        "CLOTH" => 2,
+        _ => 1,
+    };
+    let (undone, kept): (Vec<_>, Vec<_>) = registry::records(ctx.engine)
+        .into_iter()
+        .partition(|record| {
+            wanted.contains(&kind_of_record(record))
+                && (objects.is_empty() || objects.contains(&record.object))
+        });
+
+    // Files first: a file that cannot be removed fails the command before the document changes.
+    let mut errors: Vec<String> = Vec::new();
+    files.extend(undone.iter().flat_map(|record| record.files.iter().map(PathBuf::from)));
+    files.sort();
+    files.dedup();
+    for file in &files {
+        remove_file(ctx, file)?;
+    }
+    for record in &undone {
+        for disabled in &record.disabled {
+            let restore = |engine: &mut NativeEngine| -> ba_core::dom::Result<()> {
+                let object = engine.find(Kind::Object, &disabled.object)?;
+                let modifier = engine.find_modifier(object, &disabled.modifier)?;
+                engine.set_bool(modifier, "show_viewport", disabled.show_viewport)?;
+                let object = engine.find(Kind::Object, &disabled.object)?;
+                let modifier = engine.find_modifier(object, &disabled.modifier)?;
+                engine.set_bool(modifier, "show_render", disabled.show_render)
+            };
+            if let Err(error) = restore(ctx.engine) {
+                errors.push(format!(
+                    "{}: modifier '{}' was not restored: {error}",
+                    disabled.object, disabled.modifier
+                ));
+            }
+        }
+        for modifier in &record.modifiers {
+            let remove = |engine: &mut NativeEngine| -> ba_core::dom::Result<()> {
+                let object = engine.find(Kind::Object, &record.object)?;
+                let modifier = engine.find_modifier(object, modifier)?;
+                engine.remove_modifier(object, modifier)
+            };
+            if let Err(error) = remove(ctx.engine) {
+                errors.push(format!(
+                    "{}: playback modifier '{modifier}' was not removed: {error}",
+                    record.object
+                ));
+            }
+        }
+    }
+    if !undone.is_empty() {
+        registry::store(ctx.engine, &kept)?;
+    }
+
+    // The cache state itself has no engine property: patch the flags and drop embedded frames.
+    let mut patches = sdna::Patches::new(ctx.engine);
+    for cache in point_caches(ctx.engine)? {
+        if !freed
+            .iter()
+            .any(|(pt_type, owners)| *pt_type == cache.pt_type && *owners == cache.objects)
+        {
+            continue;
+        }
+        let value = cache.value;
+        let native = undone.iter().any(|record| {
+            kind_of_record(record) == cache.pt_type && cache.objects.contains(&record.object)
+        });
+        let mut flag = value.int("flag") & !(PTCACHE_BAKED | PTCACHE_SIMULATION_VALID);
+        flag |= PTCACHE_OUTDATED;
+        if native {
+            flag &= !PTCACHE_EXTERNAL;
+        }
+        let field = |name: &str| {
+            value
+                .field(name)
+                .ok_or_else(|| scene::internal(format!("PointCache has no field '{name}'")))
+        };
+        patches.int(field("flag")?, flag)?;
+        let rewind = value.int("startframe").min(0);
+        patches.int(field("last_exact")?, rewind)?;
+        patches.int(field("last_valid")?, rewind)?;
+        patches.int(field("simframe")?, 0)?;
+        patches.null_pointer(field("mem_cache.first")?)?;
+        patches.null_pointer(field("mem_cache.last")?)?;
+    }
+    patches.apply(ctx.engine, ctx.hooks)?;
+
+    let remaining = point_caches(ctx.engine)?
+        .iter()
+        .filter(|cache| cache.baked())
+        .count();
+    Ok(json!({
+        "caches": rows,
+        "cleared_count": freed.len(),
+        "remaining_baked_point_caches": remaining,
+        "error_count": errors.len(),
+        "errors": errors,
+        "types": types,
+        "requested_objects": objects,
+        "elapsed_ms": super::round_ms(started.elapsed().as_secs_f64() * 1000.0),
+    }))
+}
+/// Point-cache states a property test needs but no command produces on its own.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod test_support {
+    use super::*;
+
+    /// Mark the point cache of `object` as a baked disk cache over `start..=end`, as a bake in
+    /// Blender leaves it.
+    pub fn mark_baked(
+        engine: &mut NativeEngine,
+        hooks: &super::super::GpuHooks,
+        object: &str,
+        start: i64,
+        end: i64,
+    ) -> Result<()> {
+        let mut patches = sdna::Patches::new(engine);
+        for cache in point_caches(engine)? {
+            if cache.objects.iter().any(|name| name == object) {
+                let field = |name: &str| {
+                    cache
+                        .value
+                        .field(name)
+                        .ok_or_else(|| scene::internal("PointCache layout"))
+                };
+                let flag = (cache.value.int("flag") | PTCACHE_BAKED | PTCACHE_DISK_CACHE)
+                    & !PTCACHE_OUTDATED;
+                patches.int(field("flag")?, flag)?;
+                patches.int(field("startframe")?, start)?;
+                patches.int(field("endframe")?, end)?;
+            }
+        }
+        patches.apply(engine, hooks)
+    }
+
+    /// Whether each point cache owned by `object` is baked, with Blender's cache type id.
+    pub fn baked_caches(engine: &NativeEngine, object: &str) -> Result<Vec<(i64, bool)>> {
+        Ok(point_caches(engine)?
+            .into_iter()
+            .filter(|cache| cache.objects.iter().any(|name| name == object))
+            .map(|cache| (cache.pt_type, cache.baked()))
+            .collect())
+    }
+
+    /// Every frame-file name `bake.clear` looks for to free the caches of `object`.
+    pub fn cache_file_names(engine: &NativeEngine, object: &str) -> Result<Vec<PathBuf>> {
+        Ok(point_caches(engine)?
+            .iter()
+            .filter(|cache| cache.objects.iter().any(|name| name == object))
+            .flat_map(|cache| super::cache_file_names(engine, cache))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::{self, Session};
+    use super::*;
+
+    #[test]
+    fn kinds_and_solvers_resolve_as_the_spec_says() {
+        assert_eq!(resolve_types(&json!({})).unwrap(), CACHE_TYPES);
+        assert_eq!(resolve_types(&json!({"kind": "RIGID_BODY"})).unwrap(), ["rigidbody"]);
+        assert_eq!(resolve_types(&json!({"kind": "soft_body"})).unwrap(), ["softbody"]);
+        assert_eq!(resolve_types(&json!({"kind": "FLUID"})).unwrap(), ["fluid"]);
+        assert_eq!(
+            resolve_types(&json!({"kind": "CLOTH", "all": true})).unwrap(),
+            CACHE_TYPES
+        );
+        assert!(resolve_types(&json!({"kind": "WIND"})).is_err());
+        assert!(resolve_types(&json!({"types": ["fluid", "cloth"]})).is_err());
+        assert_eq!(pt_types(&["point_cache"]), [0, 1, 2, 5, 6, 7]);
+        assert_eq!(pt_types(&["cloth", "rigidbody"]), [2, 6]);
+        assert_eq!(kind_of_pt_type(7), "PARTICLE");
+        assert_eq!(bake_solver(&json!({})).unwrap(), "AUTO");
+        assert_eq!(
+            bake_solver(&json!({"solver": "MANTAFLOW"})).unwrap_err().code,
+            ErrorCode::InvalidState
+        );
+        assert_eq!(
+            string_list(&json!({"objects": ["A", " "]}), "objects").unwrap_err().code,
+            ErrorCode::ValidationError
+        );
+        let request = PhysicsRequest {
+            objects: vec![],
+            frame_start: 3,
+            frame_end: 10,
+            frame_step: 3,
+            overwrite: true,
+        };
+        assert_eq!(request.frames(), [3, 6, 9]);
+    }
+
+    #[test]
+    fn a_request_is_validated_before_anything_runs() {
+        let mut session = Session::new(testing::fixture("rigid"));
+        let before = session.engine.exact_save().to_vec();
+        for (params, code, text) in [
+            (json!({"kind": "CLOTH", "to_keyframes": true}), ErrorCode::ValidationError, "to_keyframes"),
+            (json!({"kind": "CLOTH", "gpu_fluid": {}}), ErrorCode::ValidationError, "gpu_fluid"),
+            (json!({"kind": "FLUID", "gpu_cloth": {}}), ErrorCode::ValidationError, "gpu_cloth"),
+            (json!({"kind": "CLOTH", "gpu_softbody": {}}), ErrorCode::ValidationError, "gpu_softbody"),
+            (json!({"kind": "PARTICLE", "solver": "BLENDER"}), ErrorCode::ValidationError, "BLENDER"),
+            (json!({"kind": "PARTICLE", "solver": "GPU"}), ErrorCode::ValidationError, "single supported"),
+            (json!({"kind": "CLOTH", "solver": "BLENDER"}), ErrorCode::InvalidState, "no CPU cloth"),
+            (json!({"kind": "SOFT_BODY", "solver": "BLENDER"}), ErrorCode::InvalidState, "no CPU soft-body"),
+            (json!({"solver": "MANTAFLOW"}), ErrorCode::InvalidState, "MANTAFLOW"),
+            (json!({"frame_step": 0}), ErrorCode::ValidationError, "frame_step"),
+            (json!({"kind": "RIGIDBODY", "rigid_preset": 3}), ErrorCode::ValidationError, "rigid_preset"),
+            (json!({"objects": "Cube"}), ErrorCode::ValidationError, "objects"),
+        ] {
+            let error = session.run("bake.physics", params.clone()).unwrap_err();
+            assert_eq!(error.code, code, "{params}: {}", error.message);
+            assert!(error.message.contains(text), "{params}: {}", error.message);
+            assert_eq!(session.engine.exact_save(), before, "{params}");
+        }
+    }
+
+    #[test]
+    fn a_mixed_request_reports_what_it_could_not_bake() {
+        let mut empty = Session::new(testing::factory());
+        let params = json!({"frame_start": 1, "frame_end": 4});
+        let result = empty.run("bake.physics", params.clone()).unwrap();
+        testing::assert_contract("bake.physics", &params, &result);
+        assert_eq!(result["count"], 0);
+        assert_eq!(result["errors"], json!([]));
+        assert_eq!(result["types"], json!(CACHE_TYPES));
+        assert_eq!(result["total_frames"], 0);
+
+        // A rigid-body world only bakes to keyframes, so AUTO matches it and bakes nothing.
+        let mut rigid = Session::new(testing::fixture("rigid"));
+        let error = rigid.run("bake.physics", json!({})).unwrap_err();
+        assert_eq!(error.code, ErrorCode::BlenderError);
+        assert!(error.message.starts_with("Nothing baked: RIGIDBODY"), "{}", error.message);
+        let filtered = rigid
+            .run("bake.physics", json!({"kind": "PARTICLE"}))
+            .unwrap();
+        assert_eq!(filtered["count"], 0);
+    }
+
+    fn cache_flag(engine: &NativeEngine, object: &str) -> i64 {
+        point_caches(engine)
+            .unwrap()
+            .into_iter()
+            .find(|cache| cache.objects.iter().any(|name| name == object))
+            .unwrap()
+            .value
+            .int("flag")
+    }
+
+    fn mark_baked(session: &mut Session, object: &str) {
+        test_support::mark_baked(&mut session.engine, &session.hooks, object, 1, 3).unwrap();
+    }
+
+    #[test]
+    fn clear_frees_a_baked_cache_its_files_and_what_a_bake_switched_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::rooted(testing::saved_fixture("cloth", dir.path()), dir.path());
+        mark_baked(&mut session, "Sheet");
+        assert_ne!(cache_flag(&session.engine, "Sheet") & PTCACHE_BAKED, 0);
+        let folder = dir.path().join("blendcache_cloth");
+        std::fs::create_dir_all(&folder).unwrap();
+        let frames = test_support::cache_file_names(&session.engine, "Sheet").unwrap();
+        // The owner's name in hexadecimal and the frame; a cache that was never written has
+        // no stack index yet, so both the bare and the indexed name are looked for.
+        assert_eq!(
+            frames[..2],
+            [
+                folder.join("5368656574_000001.bphys"),
+                folder.join("5368656574_000001_00.bphys")
+            ]
+        );
+        assert_eq!(frames.len(), 6);
+        for file in &frames {
+            std::fs::write(file, b"BPHYSICS").unwrap();
+        }
+        let unrelated = folder.join("notes.txt");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let sheet = scene::object(&session.engine, "Sheet").unwrap();
+        let cloth = session.engine.find_modifier(sheet, "Cloth").unwrap();
+        session.engine.set_bool(cloth, "show_render", false).unwrap();
+        registry::record(
+            &mut session.engine,
+            registry::BakeRecord {
+                kind: "CLOTH".into(),
+                object: "Sheet".into(),
+                frame_start: 1,
+                frame_end: 3,
+                disabled: vec![registry::Disabled {
+                    object: "Sheet".into(),
+                    modifier: "Cloth".into(),
+                    show_viewport: true,
+                    show_render: true,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let params = json!({"objects": ["Sheet"], "kind": "CLOTH"});
+        let result = session.run("bake.clear", params.clone()).unwrap();
+        testing::assert_contract("bake.clear", &params, &result);
+        assert_eq!(result["cleared_count"], 1);
+        assert_eq!(result["remaining_baked_point_caches"], 0);
+        assert_eq!(result["error_count"], 0);
+        assert_eq!(
+            result["caches"],
+            json!([{"object": "Sheet", "objects": ["Sheet"], "type": 2, "cleared": true}])
+        );
+        assert_eq!(result["types"], json!(["cloth"]));
+        let flag = cache_flag(&session.engine, "Sheet");
+        assert_eq!(flag & PTCACHE_BAKED, 0);
+        assert_ne!(flag & PTCACHE_OUTDATED, 0);
+        assert!(frames.iter().all(|file| !file.exists()));
+        assert!(unrelated.exists());
+        assert!(registry::records(&session.engine).is_empty());
+        let sheet = scene::object(&session.engine, "Sheet").unwrap();
+        let stack = scene::modifiers(&session.engine, sheet).unwrap();
+        assert!(stack[0].show_render && stack[0].show_viewport);
+
+        // Clearing again finds nothing to free and is not an error.
+        let again = session.run("bake.clear", params).unwrap();
+        assert_eq!(again["cleared_count"], 0);
+        assert_eq!(again["caches"][0]["cleared"], false);
+    }
+
+    #[test]
+    fn clear_selects_by_kind_and_object_and_counts_what_stays_baked() {
+        let mut session = Session::new(testing::fixture("soft"));
+        mark_baked(&mut session, "Blob");
+        let before = session.engine.exact_save().to_vec();
+        let other = session
+            .run("bake.clear", json!({"kind": "CLOTH"}))
+            .unwrap();
+        assert_eq!(other["cleared_count"], 0);
+        assert_eq!(other["caches"], json!([]));
+        assert_eq!(other["remaining_baked_point_caches"], 1);
+        assert_eq!(session.engine.exact_save(), before);
+        let ground = session
+            .run("bake.clear", json!({"objects": ["Ground"]}))
+            .unwrap();
+        assert_eq!(ground["cleared_count"], 0);
+        assert_eq!(ground["remaining_baked_point_caches"], 1);
+
+        let all = session.run("bake.clear", json!({"all": true})).unwrap();
+        testing::assert_contract("bake.clear", &json!({"all": true}), &all);
+        assert_eq!(all["cleared_count"], 1);
+        assert_eq!(all["caches"][0]["type"], 0);
+        assert_eq!(all["remaining_baked_point_caches"], 0);
+        assert_eq!(all["requested_objects"], json!([]));
+
+        assert_eq!(
+            session.run("bake.clear", json!({"kind": "FLUID"})).unwrap_err().code,
+            ErrorCode::InvalidState
+        );
+        assert_eq!(
+            session
+                .run("bake.clear", json!({"objects": ["Missing"]}))
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        let rigid = Session::new(testing::fixture("rigid"))
+            .run("bake.clear", json!({"kind": "RIGIDBODY"}))
+            .unwrap();
+        assert_eq!(rigid["caches"][0]["type"], 6);
+        assert_eq!(rigid["caches"][0]["objects"].as_array().unwrap().len(), 5);
+        assert_eq!(rigid["caches"][0]["cleared"], false);
+    }
 }

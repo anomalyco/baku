@@ -4,8 +4,8 @@
 //! solver in a workspace GPU crate. Nothing in this module loads the Blender library, so the
 //! command registry can adopt these handlers without changing a command's contract.
 //!
-//! A command that fails leaves the document as it found it: [`dispatch`] restores the checkpoint
-//! it took before the handler ran.
+//! A command that fails leaves the document as it found it: [`dispatch`] runs the handler in a
+//! transaction and publishes only a successful result.
 #![forbid(unsafe_code)]
 
 pub mod bake;
@@ -162,8 +162,8 @@ pub fn handler(name: &str) -> Option<NativeHandler> {
 }
 
 /// Run one command. On an error the document, its evaluated graph and its resident GPU stacks
-/// are restored to what they were before the call; files a handler published are the host's to
-/// roll back through its journal.
+/// stay as they were before the call; files a handler published are the host's to roll back
+/// through its journal.
 pub fn dispatch(
     ctx: &mut NativeContext<'_>,
     name: &str,
@@ -175,16 +175,37 @@ pub fn dispatch(
             format!("'{name}' is not a native bake or physics command"),
         )
     })?;
-    let checkpoint = ctx.engine.checkpoint();
     let hooks = ctx.hooks.clone();
-    let result = handler(ctx, params);
-    if result.is_err() {
-        *ctx.hooks = hooks;
-        ctx.engine
-            .restore(&checkpoint)
-            .map_err(|error| scene::shim("restoring the scene after a failed command", error))?;
+    let host = &mut *ctx.host;
+    let installed = &mut *ctx.hooks;
+    let mut outcome = None;
+    // The handler works on a private copy; subscribers see the document change once, or not
+    // at all.
+    let committed = ctx.engine.transaction(|engine| {
+        let mut staged = NativeContext {
+            engine,
+            host,
+            hooks: installed,
+        };
+        let result = handler(&mut staged, params);
+        let failed = result.is_err();
+        outcome = Some(result);
+        if failed {
+            Err(ba_core::dom::ShimError::invalid("command failed"))
+        } else {
+            Ok(())
+        }
+    });
+    match outcome {
+        Some(Err(error)) => {
+            *ctx.hooks = hooks;
+            Err(error)
+        }
+        Some(Ok(value)) => committed
+            .map(|()| value)
+            .map_err(|error| scene::shim("publishing the command's changes", error)),
+        None => Err(scene::internal("The command did not run")),
     }
-    result
 }
 
 /// `message` as a validation error with a fix hint.
@@ -201,5 +222,6 @@ pub(crate) fn round_ms(ms: f64) -> f64 {
     (ms * 1000.0).round() / 1000.0
 }
 
-#[cfg(test)]
-pub(crate) mod testing;
+/// Fixtures and checks for this module's tests and its property suite.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod testing;

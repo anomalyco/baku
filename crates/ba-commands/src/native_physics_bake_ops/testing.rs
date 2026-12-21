@@ -5,7 +5,7 @@ use ba_protocol::CommandError;
 use serde_json::Value;
 
 /// The factory document: a cube, a light and a camera.
-pub(crate) fn factory() -> NativeEngine {
+pub fn factory() -> NativeEngine {
     NativeEngine::from_bytes(
         &ResetSpec {
             factory: true,
@@ -18,7 +18,7 @@ pub(crate) fn factory() -> NativeEngine {
 }
 
 /// Whether this machine has a GPU adapter. A GPU test returns early without one.
-pub(crate) fn gpu() -> bool {
+pub fn gpu() -> bool {
     static GPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *GPU.get_or_init(|| {
         let found = ba_fluid_gpu::gpu_context::GpuContext::acquire().is_ok();
@@ -30,28 +30,28 @@ pub(crate) fn gpu() -> bool {
 }
 
 /// An engine with its host and hook registry, for running a command through `dispatch`.
-pub(crate) struct Session {
+pub struct Session {
     pub engine: NativeEngine,
     pub host: DirectHost,
     pub hooks: GpuHooks,
 }
 
 impl Session {
-    pub(crate) fn new(engine: NativeEngine) -> Self {
+    pub fn new(engine: NativeEngine) -> Self {
         Self {
             engine,
             host: DirectHost::default(),
             hooks: GpuHooks::default(),
         }
     }
-    pub(crate) fn rooted(engine: NativeEngine, root: &std::path::Path) -> Self {
+    pub fn rooted(engine: NativeEngine, root: &std::path::Path) -> Self {
         Self {
             engine,
             host: DirectHost::rooted(root),
             hooks: GpuHooks::default(),
         }
     }
-    pub(crate) fn run(&mut self, name: &str, params: Value) -> Result<Value, CommandError> {
+    pub fn run(&mut self, name: &str, params: Value) -> Result<Value, CommandError> {
         let mut ctx = NativeContext {
             engine: &mut self.engine,
             host: &mut self.host,
@@ -64,7 +64,7 @@ impl Session {
 /// A document authored in Blender: `rigid` (a floor, three active bodies and an animated
 /// kinematic pusher), `cloth` (a pinned sheet over a collision sphere) or `soft` (a soft blob
 /// over a collision floor).
-pub(crate) fn fixture(name: &str) -> NativeEngine {
+pub fn fixture(name: &str) -> NativeEngine {
     let bytes: &[u8] = match name {
         "rigid" => include_bytes!("fixtures/rigid.blend"),
         "cloth" => include_bytes!("fixtures/cloth.blend"),
@@ -75,7 +75,7 @@ pub(crate) fn fixture(name: &str) -> NativeEngine {
 }
 
 /// Check `params` and `result` of `command` against the schemas `ba-spec` publishes for it.
-pub(crate) fn assert_contract(command: &str, params: &Value, result: &Value) {
+pub fn assert_contract(command: &str, params: &Value, result: &Value) {
     static SPECS: std::sync::OnceLock<ba_spec::SpecRegistry> = std::sync::OnceLock::new();
     let specs = SPECS.get_or_init(ba_spec::SpecRegistry::load_all);
     let spec = specs
@@ -92,7 +92,7 @@ pub(crate) fn assert_contract(command: &str, params: &Value, result: &Value) {
 
 /// The fixture `name` saved as `<dir>/<name>.blend` and opened from there, so files a command
 /// writes next to the document have a place.
-pub(crate) fn saved_fixture(name: &str, dir: &std::path::Path) -> NativeEngine {
+pub fn saved_fixture(name: &str, dir: &std::path::Path) -> NativeEngine {
     let mut engine = fixture(name);
     engine.save(dir.join(format!("{name}.blend"))).unwrap();
     engine
