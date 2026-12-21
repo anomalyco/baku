@@ -12,8 +12,6 @@ pub(super) fn describe(file: &Blend<'_>, n: &BlenderNode) -> Option<Definition> 
         "ShaderNodeVolumeScatter" if (0..=4).contains(&n.custom1) => (2, "Density"),
         "ShaderNodeVolumePrincipled" => (3, "Density"),
         "ShaderNodeBsdfHairPrincipled" => (4, "Roughness"),
-        "ShaderNodeBsdfSheen" => (5, "Roughness"),
-        "ShaderNodeBsdfVelvet" => (5, "Sigma"),
         "ShaderNodeBsdfHair" => (6, "RoughnessU"),
         _ => return None,
     };
@@ -169,6 +167,24 @@ pub(super) fn attach(graph: &mut MaterialGraph, id: u32, bytes: &mut [u8]) -> Op
         inlet: "color",
     });
     Some(hash)
+}
+
+pub(super) fn displacement(surface: &mut MaterialGraph, displacement: MaterialGraph) -> Option<()> {
+    let offset = *surface.nodes.keys().next_back().unwrap_or(&0);
+    let offset = offset.checked_add(0)?;
+    let mut links = displacement.links;
+    for link in &mut links {
+        link.src = link.src.checked_add(offset)?;
+        if link.dst != 0 {
+            link.dst = link.dst.checked_add(offset)?;
+        }
+    }
+    for (id, node) in displacement.nodes {
+        let id = id.checked_add(offset)?;
+        surface.nodes.insert(id, node);
+    }
+    surface.links.extend(links);
+    surface.encode().ok().map(|_| ())
 }
 
 // The compact output has one closure socket. Preserve separate surface and

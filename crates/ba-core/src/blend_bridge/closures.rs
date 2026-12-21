@@ -196,10 +196,45 @@ pub(super) fn describe(_file: &Blend<'_>, n: &Node) -> Option<Definition> {
                 .input("Normal", "normal")
                 .param(
                     "method",
-                    Value::Enum(subsurface_method(n.custom1)?.to_owned()),
+                    Value::Enum(
+                        subsurface_method(n.custom1)
+                            .unwrap_or("random_walk")
+                            .to_owned(),
+                    ),
                 )
                 .out("BSSRDF", "BSSRDF"),
         ),
+        "ShaderNodeBsdfToon" => {
+            let component = match n.custom1 {
+                0 => "diffuse",
+                1 => "glossy",
+                _ => return None,
+            };
+            Some(
+                Definition::new("toon_bsdf")
+                    .input("Color", "color")
+                    .input("Size", "size")
+                    .input("Smooth", "smooth")
+                    .input("Normal", "normal")
+                    .param("component", Value::Enum(component.to_owned()))
+                    .out("BSDF", "BSDF"),
+            )
+        }
+        "ShaderNodeBsdfSheen" => {
+            let distribution = match n.custom1 {
+                0 => "ashikhmin",
+                1 => "microfiber",
+                _ => return None,
+            };
+            Some(
+                Definition::new("sheen_bsdf")
+                    .input("Color", "color")
+                    .input("Roughness", "roughness")
+                    .input("Normal", "normal")
+                    .param("distribution", Value::Enum(distribution.to_owned()))
+                    .out("BSDF", "BSDF"),
+            )
+        }
         "ShaderNodeEmission" => Some(
             Definition::new("emission")
                 .input("Color", "color")

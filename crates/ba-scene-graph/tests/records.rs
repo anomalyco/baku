@@ -208,7 +208,7 @@ fn portable_fixture() {
     let digest = blake3::hash(&descriptor);
     assert_eq!(
         digest.to_hex().as_str(),
-        "5a3492d94a7f2dee98580f6399e5c1062c17237da0c3a91aec1c7a576c816794"
+        "c13ab241957d99b4a5732a8c97764e6d2a20255cffc815f68d25da68b8081752"
     );
     for (row, slab) in descriptor[128..]
         .as_chunks::<64>()

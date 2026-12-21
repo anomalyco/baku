@@ -18,7 +18,7 @@ macro_rules! registry {
             },
         )*];
         pub const REGISTRY: &str = concat!(
-            "BSG1/shader/v2;cycles=5.3.0;options=0;casts=numeric-int;output(surface:closure);",
+            "BSG1/shader/v2;cycles=5.3.0;options=0;casts=numeric-int;output(surface:closure,displacement:vector);",
             $(stringify!($node), "(",
                 $(stringify!($key), ":", stringify!($ty), $("[", $($item, ",",)* "]",)? $("=", stringify!($req),)? $("@", stringify!($link),)? ";",)*
                 ")->", $(stringify!($output), ":", stringify!($out), ";",)* ";",
@@ -102,6 +102,14 @@ registry! {
         normal: Vector,
         roughness: F32,
     } -> { BSDF: Closure };
+    displacement {
+        displacement_method: Enum["both", "bump", "true"],
+        height: F32,
+        midlevel: F32,
+        normal: Vector,
+        scale: F32,
+        space: Enum["object", "world"],
+    } -> { displacement: Vector };
     emission {
         color: Color,
         strength: F32,
@@ -255,6 +263,10 @@ registry! {
         vector: Vector,
         w: F32,
     } -> { color: Color, fac: F32 };
+    normal {
+        direction: Vector,
+        normal: Vector,
+    } -> { dot: F32, normal: Vector };
     normal_map {
         base: Enum["displaced", "original"],
         color: Color,
@@ -264,6 +276,8 @@ registry! {
     } -> { normal: Vector };
     object_info {
     } -> { alpha: F32, color: Color, location: Vector, material_index: F32, object_index: F32, random: F32 };
+    particle_info {
+    } -> { age: F32, angular_velocity: Vector, index: F32, lifetime: F32, location: Vector, random: F32, size: F32, velocity: Vector };
     principled_bsdf {
         alpha: F32 = true,
         anisotropic: F32,
@@ -320,6 +334,28 @@ registry! {
     separate_xyz {
         vector: Color,
     } -> { x: F32, y: F32, z: F32 };
+    sheen_bsdf {
+        color: Color,
+        distribution: Enum["ashikhmin", "microfiber"],
+        normal: Vector,
+        roughness: F32,
+    } -> { BSDF: Closure };
+    sky_texture {
+        aerosol_density: F32,
+        air_density: F32,
+        altitude: F32,
+        ground_albedo: F32,
+        ozone_density: F32,
+        sky_type: Enum["hosek_wilkie", "multiple_scattering", "preetham", "single_scattering"],
+        sun_direction: Vector,
+        sun_disc: Bool,
+        sun_elevation: F32,
+        sun_intensity: F32,
+        sun_rotation: F32,
+        sun_size: F32,
+        turbidity: F32,
+        vector: Vector,
+    } -> { color: Color };
     subsurface_scattering {
         color: Color,
         method: Enum["burley", "random_walk", "random_walk_legacy", "random_walk_skin"],
@@ -333,6 +369,13 @@ registry! {
     texture_coordinate {
         from_dupli: Bool,
     } -> { UV: Vector, camera: Vector, generated: Vector, normal: Vector, object: Vector, reflection: Vector, window: Vector };
+    toon_bsdf {
+        color: Color,
+        component: Enum["diffuse", "glossy"],
+        normal: Vector,
+        size: F32,
+        smooth: F32,
+    } -> { BSDF: Closure };
     translucent_bsdf {
         color: Color,
         normal: Vector,
@@ -343,6 +386,13 @@ registry! {
     value {
         value: F32 @ false,
     } -> { value: F32 };
+    vector_displacement {
+        displacement_method: Enum["both", "bump", "true"],
+        midlevel: F32,
+        scale: F32,
+        space: Enum["object", "tangent", "world"],
+        vector: Color,
+    } -> { displacement: Vector };
     vector_map_range {
         from_max: Vector,
         from_min: Vector,

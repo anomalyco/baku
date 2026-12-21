@@ -13,9 +13,6 @@ pub use registry::REGISTRY;
 const MAX_STRINGS: usize = 4096;
 const MAX_STRING_LEN: usize = 1024;
 const MAX_STRINGS_BYTES: usize = 1 << 20;
-const MAX_NODES: u32 = 64;
-const MAX_LINKS: u32 = 128;
-const MAX_DEPTH: u16 = 64;
 /// Extra references carry distinct stream contracts, even though both
 /// payloads have kind 13. A LUT is not interchangeable with an encoded image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -148,7 +145,10 @@ const fn input(
         enums,
     }
 }
-static OUT_INPUTS: &[InputSpec] = &[input("surface", Ty::Closure, true, true, &[])];
+static OUT_INPUTS: &[InputSpec] = &[
+    input("surface", Ty::Closure, true, true, &[]),
+    input("displacement", Ty::Vector, false, true, &[]),
+];
 
 static OUTPUT_SPEC: NodeSpec = NodeSpec {
     name: "output",
@@ -319,9 +319,6 @@ impl MaterialGraph {
     pub fn encode(&self) -> Result<(Vec<u8>, Vec<u8>), Error> {
         let node_count = u32::try_from(self.nodes.len()).map_err(|_| Error::Size)?;
         let link_count = u32::try_from(self.links.len()).map_err(|_| Error::Size)?;
-        if node_count > MAX_NODES || link_count > MAX_LINKS {
-            return Err(Error::Invalid("shader graph too large"));
-        }
 
         let mut names = BTreeSet::new();
         for node in self.nodes.values() {
@@ -491,9 +488,6 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
     }
     let node_count = u32::read(&mut r)?;
     let link_count = u32::read(&mut r)?;
-    if node_count > MAX_NODES || link_count > MAX_LINKS {
-        return Err(Error::Invalid("shader graph too large"));
-    }
     let options = H::read(&mut r)?;
     if !is_zero_h(&options) {
         return Err(Error::Invalid("unsupported shader options"));
@@ -671,10 +665,11 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
             queue.push_back(idx);
         }
     }
-    let mut depth = vec![0u16; total_nodes];
+    let mut depth = vec![0u32; total_nodes];
     let mut processed = 0usize;
     let mut expanded = nodes.len() + links.len();
-    let mut ancestors = vec![0u64; total_nodes];
+    let words = total_nodes.div_ceil(64);
+    let mut ancestors = vec![vec![0u64; words]; total_nodes];
     let mut extra = vec![0usize; total_nodes];
     while let Some(u) = queue.pop_front() {
         processed += 1;
@@ -682,25 +677,33 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
         // two extra samples. Count shared ancestors once per branch, not
         // once per path. Index zero is the implicit output, never a source.
         if let Some(source) = height[u] {
-            let mut mask = ancestors[source] | (1u64 << (source - 1));
-            let mut cost = 1;
-            while mask != 0 {
-                let i = mask.trailing_zeros() as usize + 1;
-                cost += 1 + incoming[i].len() + extra[i];
-                mask &= mask - 1;
+            let mut cost = 1 + incoming[source].len() + extra[source];
+            for (word, &bits) in ancestors[source].iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let i = word * 64 + bits.trailing_zeros() as usize + 1;
+                    if i < total_nodes {
+                        cost += 1 + incoming[i].len() + extra[i];
+                    }
+                    bits &= bits - 1;
+                }
             }
             extra[u] = 2 * cost;
             expanded += extra[u];
             crate::require(expanded <= 16384, "shader bump expansion exceeded")?;
         }
         let current = depth[u];
+        let upstream = ancestors[u].clone();
         for &v in &adjacency[u] {
-            ancestors[v] |= ancestors[u] | (1u64 << (u - 1));
+            if u > 0 {
+                let bit = u - 1;
+                ancestors[v][bit / 64] |= 1u64 << (bit % 64);
+            }
+            for (slot, bits) in ancestors[v].iter_mut().zip(&upstream) {
+                *slot |= bits;
+            }
             let next = current.checked_add(1).ok_or(Error::Size)?;
             if next > depth[v] {
-                if next > MAX_DEPTH {
-                    return Err(Error::Depth);
-                }
                 depth[v] = next;
             }
             indegree[v] -= 1;
@@ -1260,7 +1263,7 @@ mod tests {
             nodes: deep_nodes,
             links: deep_links,
         };
-        assert!(too_deep.encode().is_err());
+        assert!(too_deep.encode().is_ok());
     }
 
     #[test]

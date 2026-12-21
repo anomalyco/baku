@@ -132,9 +132,7 @@ Store::Store(Bytes descriptor, Bytes arena)
   // The compact v1 producer fingerprints its layout + reduced socket vocabulary.
   // Require the corresponding graph fingerprint as well; never infer a dialect
   // from a socket that failed to resolve.
-  // The light_falloff/ies_light vocabulary extends the pinned schema; the
-  // previous fingerprint stays readable for existing snapshots.
-  extended_registry = hex(schema) == "9a8ef3380e70643bb12dd43435820518a28d6d6770476feeac02a2a7f3349bd4" ||
+  extended_registry = hex(schema) == "df595a9c6e2e5a916b3ff2734a22f5f85b5579f82b474afbbfa0a93d94b587c8" ||
       hex(schema) == "13505b81a9dacc0fb6c5aa8ba2f2480b111f99ff02afe3b054bc61d61ee837a8";
   compact_registry = extended_registry ||
       hex(schema) == "ad6a2330d40d50ae7cc03d1aed12ea804522791d3bf0f8983d04660e2a270e1f";

@@ -311,6 +311,139 @@ fn halve_distortion(tree: &mut NodeTree, ids: &mut Ids) -> Option<bool> {
     Some(changed)
 }
 
+fn displacement_node_insert(tree: &mut NodeTree, ids: &mut Ids) -> Option<bool> {
+    if !tree
+        .nodes
+        .iter()
+        .any(|n| n.idname == "ShaderNodeOutputMaterial")
+    {
+        return Some(false);
+    }
+    let mut changed = false;
+    for index in (0..tree.links.len()).rev() {
+        let link = &tree.links[index];
+        if link.muted {
+            continue;
+        }
+        let Some(target) = tree.nodes.iter().find(|n| n.old == link.to_node) else {
+            continue;
+        };
+        if target.idname != "ShaderNodeOutputMaterial"
+            || !target
+                .inputs
+                .iter()
+                .any(|s| s.old == link.to_socket && s.identifier == "Displacement")
+        {
+            continue;
+        }
+        let Some(source) = tree.nodes.iter().find(|n| n.old == link.from_node) else {
+            continue;
+        };
+        if source.idname == "ShaderNodeDisplacement" {
+            continue;
+        }
+        let template = source.clone();
+        let mut node = ids.node(&template, "ShaderNodeDisplacement", 0)?;
+        node.inputs = vec![
+            ids.socket("Height", true, SocketValue::Float(0.))?,
+            ids.socket("Midlevel", true, SocketValue::Float(0.))?,
+            ids.socket("Scale", true, SocketValue::Float(0.1))?,
+            ids.socket("Normal", true, SocketValue::Vector([0.; 4]))?,
+        ];
+        node.outputs = vec![ids.socket("Displacement", false, SocketValue::Vector([0.; 4]))?];
+        node.custom1 = 1;
+        let target_slot = tree.nodes.iter().position(|n| n.old == link.to_node)?;
+        let height = node.inputs[0].old;
+        let out_socket = node.outputs[0].old;
+        let node_old = node.old;
+        let node_name = node.name.clone();
+        let target_socket = tree.links[index].to_socket;
+        let target_ref = &tree.nodes[target_slot];
+        let target_old = target_ref.old;
+        let target_name = target_ref.name.clone();
+        let (target_socket_name, target_socket_identifier) = target_ref
+            .inputs
+            .iter()
+            .find(|s| s.old == target_socket)
+            .map(|s| (s.name.clone(), s.identifier.clone()))
+            .unwrap_or_else(|| ("Displacement".into(), "Displacement".into()));
+        tree.links[index].to_node = node_old;
+        tree.links[index].to_socket = height;
+        tree.links[index].to_node_name = node_name.clone();
+        tree.links[index].to_socket_name = "Height".into();
+        tree.links[index].to_socket_identifier = "Height".into();
+        tree.links[index].flag = 0;
+        tree.links[index].muted = false;
+        let out = Link {
+            old: ids.next()?,
+            from_node: node_old,
+            to_node: target_old,
+            from_socket: out_socket,
+            to_socket: target_socket,
+            from_node_name: node_name,
+            to_node_name: target_name,
+            from_socket_name: "Displacement".into(),
+            to_socket_name: target_socket_name,
+            from_socket_identifier: "Displacement".into(),
+            to_socket_identifier: target_socket_identifier,
+            flag: 0,
+            multi_input_index: 0,
+            muted: false,
+        };
+        tree.links.push(out);
+        tree.nodes.push(node);
+        changed = true;
+    }
+    Some(changed)
+}
+
+fn displacement_spaces(tree: &mut NodeTree) -> bool {
+    let mut changed = false;
+    for node in tree.nodes.iter_mut() {
+        if node.idname == "ShaderNodeDisplacement" && node.custom1 != 2 {
+            node.custom1 = 1;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn velvet_to_sheen(tree: &mut NodeTree) -> bool {
+    let mut changed = false;
+    for node in tree.nodes.iter_mut() {
+        if node.idname != "ShaderNodeBsdfVelvet" {
+            continue;
+        }
+        node.idname = "ShaderNodeBsdfSheen".into();
+        node.custom1 = 0;
+        if let Some(socket) = node
+            .inputs
+            .iter_mut()
+            .find(|s| s.identifier == "Sigma" || s.name == "Sigma")
+        {
+            socket.identifier = "Roughness".into();
+            socket.name = "Roughness".into();
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn voronoi_fac_output(tree: &mut NodeTree) -> bool {
+    let mut changed = false;
+    for node in tree.nodes.iter_mut() {
+        if node.idname != "ShaderNodeTexVoronoi" {
+            continue;
+        }
+        if let Some(socket) = node.outputs.get_mut(1) {
+            socket.identifier = "Distance".into();
+            socket.name = "Distance".into();
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// The `TexMapping` a Mapping node stored before 2.81.8.
 pub(crate) struct LegacyMapping {
     pub kind: i16,
@@ -496,6 +629,19 @@ pub(crate) fn upgrade_tree(
 ) -> Option<bool> {
     let mut changed = false;
     let mut ids = Ids::new(tree);
+    if version < (279, 2) || ((280, 0)..(280, 4)).contains(&version) {
+        changed |= displacement_node_insert(tree, &mut ids)?;
+        ids = Ids::new(tree);
+    }
+    if version < (279, 3) {
+        changed |= displacement_spaces(tree);
+    }
+    if version < (281, 11) {
+        changed |= voronoi_fac_output(tree);
+    }
+    if version < (400, 12) {
+        changed |= velvet_to_sheen(tree);
+    }
     if version < (279, 4) || ((280, 0)..(280, 5)).contains(&version) {
         changed |= square_roughness(tree, &mut ids)?;
     }
