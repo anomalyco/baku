@@ -709,13 +709,18 @@ impl ImageSequence {
         );
         let start = sequence_frame_info(&self.path).map_or(1, |(frame, _)| frame);
         let mut count: i32 = 0;
-        for frame in start..=start.saturating_add(1_000_000) {
+        let mut frame = start;
+        loop {
             let expanded = expand_sequence_path(&self.path, frame)?;
             let path = resolve_blend_path(&expanded, self.blend_dir.as_deref())?;
             if !path.is_file() {
                 break;
             }
             count = count.saturating_add(1);
+            let Some(next) = frame.checked_add(1) else {
+                break;
+            };
+            frame = next;
         }
         ensure!(
             count > 0,

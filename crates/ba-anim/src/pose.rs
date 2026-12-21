@@ -154,7 +154,6 @@ impl PosePlan {
             "stretch constraint channel count mismatch"
         );
         let n = armature.bones.len();
-        ensure!(n <= 16384, "too many bones");
         let mut names = HashMap::new();
         for (i, bone) in armature.bones.iter().enumerate() {
             ensure!(bone.parent.is_none_or(|p| p < i), "invalid bone parent");

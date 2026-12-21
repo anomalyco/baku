@@ -46,17 +46,13 @@ impl Sources {
             ) && matches!(c.target_space, 0..=2),
             "unsupported external bone target"
         );
-        if !self.rigs.contains_key(&c.target) {
-            ensure!(self.rigs.len() < 16, "external pose limit");
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.rigs.entry(c.target) {
             // One level only: never recurse through a dependency cycle.
             let rig = Rig::bind_resolved(object.file(), object.id_name(), &[], resolve, false)?;
-            self.rigs.insert(
-                c.target,
-                Source {
-                    rig,
-                    targets: Vec::new(),
-                },
-            );
+            entry.insert(Source {
+                rig,
+                targets: Vec::new(),
+            });
         }
         let source = self
             .rigs

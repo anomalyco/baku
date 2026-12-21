@@ -562,8 +562,8 @@ impl Rig {
                 }
                 ensure!(v.ty() == "Object", "expected object parent or target");
                 ensure!(
-                    path.len() < 256 && path.iter().all(|o: &Object| o.id != object_id),
-                    "cyclic or too deep object parenting"
+                    path.iter().all(|o: &Object| o.id != object_id),
+                    "cyclic object parenting"
                 );
                 current = if v.ptr("parent") == 0 {
                     None
