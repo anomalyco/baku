@@ -116,7 +116,14 @@ pub(crate) fn physical(path: &Path) -> std::io::Result<PathBuf> {
                     resolved.extend(missing.iter().rev());
                     return Ok(resolved);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => error,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    error
+                }
                 Err(error) => return Err(error),
             };
             let (Some(parent), Some(name)) = (
