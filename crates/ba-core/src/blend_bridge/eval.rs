@@ -1858,3 +1858,7 @@ mod pbt_parity_track9a;
 #[cfg(all(test, feature = "standalone-mbt"))]
 #[path = "../../../../tear/tests/pbt_parity_track10a.rs"]
 mod pbt_parity_track10a;
+
+#[cfg(all(test, feature = "standalone-mbt"))]
+#[path = "../../../../tear/tests/pbt_parity_track11.rs"]
+mod pbt_parity_track11;

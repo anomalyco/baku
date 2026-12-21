@@ -1411,3 +1411,10 @@ Run `cargo test --locked --release -p ba-core --lib pbt_parity_track10a`. Each t
 | P-PC-53 | A bevelled cuboid is the offset of the shrunk box and a prism rim bevel matches the fillet's closed form. An unselected bevel keeps every element in order, Array repeats the edge list per copy, and subdivided quads take Blender's edge and corner order. Boolean triangulation and merge follow the exact solver's source faces. Viewport normals round like the glTF exporter before corners merge. |
 | P-PC-54 | A pose with a constraint cycle evaluates only where every bone on a cycle keeps its saved matrix through each stage, and saved matrices never change an acyclic pose. Floor, Locked Track and Action constraints match Blender's matrices and lattice hooks match all seven falloff types. |
 | P-PC-55 | Simple subdivision keeps Blender's element order and interpolation. Selection copies keep order and attributes, face-region extrusion keeps order and offsets, fields follow Blender's math and domain rules, Sample Index reads or defaults, the Normal field matches Newell face normals and angle-weighted vertex normals, and Join appends and fills defaults. |
+
+### Blender linked libraries, collection copies, shader graphs, hair, modifiers and rigs (Track 11)
+
+Run `cargo test --locked --release -p ba-core --lib pbt_parity_track11`. Each test checks 1,024 or more generated inputs against an independent model of the Blender 5.3 rule.
+
+| ID | Invariant |
+|---|---|
