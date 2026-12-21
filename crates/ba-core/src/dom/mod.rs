@@ -14,6 +14,8 @@ mod epochs;
 mod fields;
 pub use fields::FieldEdits;
 mod shader_slots;
+mod stack;
+pub use stack::StackDecline;
 #[cfg(test)]
 mod tests;
 pub use epochs::Subscription;

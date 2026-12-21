@@ -17,7 +17,7 @@ use crate::native_core_ops::support::{
 };
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_blend::mesh::CustomNormals;
-use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
+use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, StackDecline};
 use ba_eval_gpu::{DEFAULT_BUDGET, Mesh, Modifier, Output};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
@@ -445,6 +445,27 @@ fn viewport_stack(
 /// polygons; a generated one reports the evaluated triangles.
 fn reference(engine: &NativeEngine, name: &str) -> Result<Row, CommandError> {
     let object = mesh_object(engine, name)?;
+    // Where the scene's evaluator gives up on a stack the scene holds the authored mesh,
+    // which is not the evaluated one. An object disabled in viewports and renders is not
+    // evaluated in the scene at all: its mesh there is the authored one.
+    if let Some(StackDecline::Modifier {
+        name: modifier,
+        kind,
+        index,
+    }) = engine.mesh_stack_decline(object).map_err(shim)?
+    {
+        return Err(invalid_state(format!(
+            "{name}: the modifier stack cannot be evaluated: the BLENDER solver stops at {kind} modifier '{modifier}'"
+        ))
+        .with_hint("The evaluator supports the modifiers before this one and not this one as it is set, and it evaluates a stack whole or not at all. Apply or remove the modifier or change its settings, or pass solver GPU where the GPU evaluates the stack.")
+        .with_details(json!({
+            "object": name,
+            "modifier": modifier,
+            "kind": kind,
+            "index": index,
+            "solver": "BLENDER",
+        })));
+    }
     let surface = capture::surface(engine, name)?;
     let base = engine.mesh_read(object).ok();
     let stack = viewport_stack(engine, object, base.as_ref())?;
@@ -1052,6 +1073,63 @@ pub(super) fn with_viewport_stacks<T>(
     })
 }
 
+/// The modifiers of an object's viewport stack that do nothing as they are set: one that
+/// deforms by another object and names none, a boolean without its operand, a rig without
+/// bones. Blender skips them; the scene's evaluator gives up on a stack that holds one.
+fn idle_modifiers(engine: &NativeEngine, object: Handle) -> Result<Vec<Handle>, CommandError> {
+    let cap = viewport_level_cap(engine);
+    let mut idle = Vec::new();
+    for handle in engine.modifiers(object).map_err(shim)? {
+        let m = engine.value(handle).map_err(shim)?;
+        let kind = engine.modifier_kind(handle).map_err(shim)?;
+        let levels = subdivision_levels(kind, m, cap);
+        if !in_viewport_mesh(kind, m.int("modifier.mode"), levels) {
+            continue;
+        }
+        let unset = |pointer: &str| m.ptr(pointer) == 0;
+        let does_nothing = match kind {
+            "ARMATURE" => m
+                .follow("object")
+                .filter(|rig| rig.int("type") == OBJECT_ARMATURE)
+                .and_then(|rig| rig.follow("data"))
+                .is_none_or(|armature| armature.list("bonebase").next().is_none()),
+            "BOOLEAN" => match geometry_pointers(kind, m) {
+                ["object"] => m
+                    .follow("object")
+                    .is_none_or(|operand| operand.int("type") != OBJECT_MESH),
+                operands => operands.is_empty(),
+            },
+            "CURVE" | "LATTICE" | "HOOK" | "MESH_DEFORM" => unset("object"),
+            "SHRINKWRAP" | "SURFACE_DEFORM" => unset("target"),
+            _ => false,
+        };
+        if does_nothing {
+            idle.push(handle);
+        }
+    }
+    Ok(idle)
+}
+
+/// Runs `read` with the idle modifiers of `name` taken out of its stack, on a private copy
+/// when there are any. One that cannot be taken out stays, for the evaluator to stop at.
+fn without_idle_modifiers<T>(
+    engine: &mut NativeEngine,
+    name: &str,
+    read: impl FnOnce(&mut NativeEngine) -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    let object = mesh_object(engine, name)?;
+    let idle = idle_modifiers(engine, object)?;
+    if idle.is_empty() {
+        return read(engine);
+    }
+    on_copy(engine, |copy| {
+        for handle in idle {
+            let _ = copy.set_json(handle, "show_render", json!(false));
+        }
+        read(copy)
+    })
+}
+
 /// The rows of every object at every frame. Frames that were not asked for (`explicit` off)
 /// are not sought: the one frame is the scene as it stands.
 fn evaluate(
@@ -1108,19 +1186,31 @@ fn evaluate(
             // Only this read needs the stack as viewports show it.
             let shown = std::slice::from_ref(name);
             with_viewport_stacks(engine, shown, |engine| {
-                sweep(
-                    engine,
-                    explicit.then_some(frames),
-                    shown,
-                    |engine, frame| {
-                        let mut row = reference(engine, name)?;
-                        row.frame = frame;
-                        row.fallback = fallback.clone();
-                        charge(&row)?;
-                        rows.push(row);
-                        Ok(())
-                    },
-                )
+                without_idle_modifiers(engine, name, |engine| {
+                    sweep(
+                        engine,
+                        explicit.then_some(frames),
+                        shown,
+                        |engine, frame| {
+                            let mut row = reference(engine, name).map_err(|mut error| {
+                                // Neither solver evaluates the stack: say why the GPU did not.
+                                if let (Some(reason), Some(details)) =
+                                    (&fallback, error.details.as_mut())
+                                {
+                                    error.message =
+                                        format!("{}; the GPU solver: {reason}", error.message);
+                                    details["gpu"] = json!(reason);
+                                }
+                                error
+                            })?;
+                            row.frame = frame;
+                            row.fallback = fallback.clone();
+                            charge(&row)?;
+                            rows.push(row);
+                            Ok(())
+                        },
+                    )
+                })
             })?;
         }
     }
@@ -2411,8 +2501,10 @@ mod tests {
         let cube = author::object_handle(&other.engine, "Cube").unwrap();
         other
             .engine
-            .create_modifier(cube, "TRIANGULATE", "Triangulate")
+            .create_modifier(cube, "EDGE_SPLIT", "Split")
             .unwrap();
+        // Only at edges marked sharp, of which the cube has none.
+        poke(&mut other, "Cube", "Split", "flags", &4i32.to_le_bytes());
         let split = other.ok("mesh.evaluate", request.clone());
         assert_eq!(positions(&split["results"][0]).len(), 8);
         assert_eq!(faces(&split["results"][0]).len(), 12);
@@ -2602,6 +2694,116 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stack_the_reference_evaluator_gives_up_on_is_refused() {
+        let mut h = Harness::factory();
+        let cube = author::object_handle(&h.engine, "Cube").unwrap();
+        h.engine
+            .create_modifier(cube, "SUBSURF", "Subdivision")
+            .unwrap();
+        h.engine.create_modifier(cube, "WAVE", "Ripple").unwrap();
+        let before = h.engine.exact_save().to_vec();
+        let objects = capture::objects(&h.engine).unwrap().len();
+        // The scene holds the authored cube for such a stack: that is not the evaluated mesh.
+        let stopped = "Cube: the modifier stack cannot be evaluated: the BLENDER solver stops at WAVE modifier 'Ripple'";
+        for request in [
+            json!({"objects": ["Cube"], "solver": "BLENDER"}),
+            json!({"objects": ["Cube"], "solver": "BLENDER", "frames": [1, 2]}),
+            json!({"objects": ["Cube"], "solver": "BLENDER", "apply": true}),
+        ] {
+            let refused = h.err("mesh.evaluate", request);
+            assert_eq!(refused.code, ErrorCode::InvalidState);
+            assert_eq!(refused.message, stopped);
+            assert_eq!(
+                refused.details,
+                Some(json!({
+                    "object": "Cube",
+                    "modifier": "Ripple",
+                    "kind": "WAVE",
+                    "index": 1,
+                    "solver": "BLENDER",
+                }))
+            );
+            assert!(refused.fix_hint.as_deref().unwrap().contains("solver GPU"));
+        }
+        // AUTO has tried the GPU first and says why that did not evaluate the stack either.
+        let refused = h.err("mesh.evaluate", json!({"objects": ["Cube"]}));
+        assert_eq!(refused.code, ErrorCode::InvalidState);
+        let gpu = "unsupported WAVE modifier: Ripple";
+        assert_eq!(refused.message, format!("{stopped}; the GPU solver: {gpu}"));
+        let details = refused.details.unwrap();
+        assert_eq!(
+            (&details["modifier"], &details["gpu"]),
+            (&json!("Ripple"), &json!(gpu))
+        );
+        assert_eq!(h.engine.exact_save(), before.as_slice());
+        assert_eq!(capture::objects(&h.engine).unwrap().len(), objects);
+        assert_eq!(h.engine.frame(), 1);
+
+        // Hidden from viewports, the modifier is not part of the mesh that is asked for.
+        let ripple = h.engine.find_modifier(cube, "Ripple").unwrap();
+        h.engine
+            .set_json(ripple, "show_viewport", json!(false))
+            .unwrap();
+        let out = h.ok(
+            "mesh.evaluate",
+            json!({"objects": ["Cube"], "solver": "BLENDER"}),
+        );
+        assert_eq!(positions(&out["results"][0]).len(), 26);
+    }
+
+    #[test]
+    fn modifiers_that_do_nothing_as_set_do_not_stop_a_stack() {
+        let mut h = Harness::factory();
+        let cube = author::object_handle(&h.engine, "Cube").unwrap();
+        // Each deforms by an object it does not name, which Blender skips.
+        for (kind, name) in [
+            ("ARMATURE", "Armature"),
+            ("CURVE", "Curve"),
+            ("HOOK", "Hook"),
+            ("SHRINKWRAP", "Shrinkwrap"),
+            ("MESH_DEFORM", "MeshDeform"),
+            ("BOOLEAN", "Boolean"),
+        ] {
+            h.engine.create_modifier(cube, kind, name).unwrap();
+        }
+        h.engine
+            .create_modifier(cube, "SUBSURF", "Subdivision")
+            .unwrap();
+        assert_eq!(idle_modifiers(&h.engine, cube).unwrap().len(), 6);
+        let before = h.engine.exact_save().to_vec();
+        let revision = h.engine.snapshot().revision();
+        for frames in [json!(null), json!([1, 2])] {
+            let mut request = json!({"objects": ["Cube"], "solver": "BLENDER"});
+            if !frames.is_null() {
+                request["frames"] = frames;
+            }
+            let out = h.ok("mesh.evaluate", request);
+            for row in out["results"].as_array().unwrap() {
+                // The subdivision after them is evaluated.
+                assert_eq!(positions(row).len(), 26);
+                assert_eq!(faces(row).len(), 48);
+            }
+        }
+        assert_eq!(h.engine.exact_save(), before.as_slice());
+        assert_eq!(h.engine.snapshot().revision(), revision);
+
+        // A rig without bones deforms nothing; one with a bone is the evaluator's to pose.
+        let mut h = Harness::factory();
+        let cube = author::object_handle(&h.engine, "Cube").unwrap();
+        let skin = h
+            .engine
+            .create_modifier(cube, "ARMATURE", "Armature")
+            .unwrap();
+        let data = h.engine.create(Kind::Armature, "Rig").unwrap();
+        let rig = h.engine.create_object("Rig", Some(data)).unwrap();
+        h.engine.set_ptr(skin, "object", Some(rig)).unwrap();
+        assert_eq!(idle_modifiers(&h.engine, cube).unwrap(), [skin]);
+        h.engine
+            .create_bone(data, "Bone", [0., 0., 0.], [0., 0., 1.], None)
+            .unwrap();
+        assert_eq!(idle_modifiers(&h.engine, cube).unwrap(), []);
+    }
     #[test]
     fn requests_that_cannot_run_change_nothing() {
         let mut h = Harness::factory();
