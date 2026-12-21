@@ -1,86 +1,83 @@
-//! Sample evaluated transforms and optics. Use Blender's own projection:
-//! reconstructing it from lens alone loses sensor fit, shift and pixel aspect.
-use super::{Handles, Pose, R, View, failed};
+//! Sample evaluated camera transforms and optics via `NativeEngine`.
+use super::{Pose, View, failed};
+use ba_core::dom::{Kind, NativeEngine};
 use ba_protocol::CommandError;
-use glam::DMat4;
+use glam::{DMat4, Mat4};
 use serde_json::{Value, json};
 
-struct Playhead {
-    scene: R,
-    frame: i32,
-    subframe: f32,
-    camera: Option<R>,
-}
-
-impl Drop for Playhead {
-    fn drop(&mut self) {
-        if let Err(e) = self.scene.frame_set(self.frame, self.subframe) {
-            eprintln!("[baku] restoring sheet playhead: {e}");
-        }
-        if self.scene.opt("camera").map(|c| c.map(|o| o.0)) != Ok(self.camera.map(|o| o.0))
-            && let Err(e) = self.scene.set_ptr("camera", self.camera)
-        {
-            eprintln!("[baku] restoring sheet camera: {e}");
-        }
-    }
-}
-
 pub(in crate::handlers::render) fn capture(
+    eng: &mut NativeEngine,
     frame: i32,
     name: Option<&str>,
     view: Option<&View>,
     size: [u32; 2],
 ) -> Result<Value, CommandError> {
-    let _handles = Handles::acquire().map_err(failed)?;
-    evaluated(frame, name, view, size).map_err(failed)
+    let checkpoint = (view.is_none() && eng.frame() != frame).then(|| eng.checkpoint());
+    if checkpoint.is_some()
+        && let Err(err) = eng.frame_set(frame)
+    {
+        return Err(failed(err.to_string()));
+    }
+    let result = evaluated(eng, name, view, size).map_err(failed);
+    if let Some(cp) = checkpoint
+        && let Err(err) = eng.restore(&cp)
+    {
+        eprintln!("[baku] restoring sheet playhead: {err}");
+    }
+    result
 }
 
 fn evaluated(
-    frame: i32,
+    eng: &NativeEngine,
     name: Option<&str>,
     view: Option<&View>,
     size: [u32; 2],
 ) -> Result<Value, String> {
-    let ctx = R::context()?;
-    let scene = ctx.ptr("scene")?;
-    // Temporary cameras are unanimated. Named cameras (including shots
-    // served from cache) may have animated parents, constraints and lenses.
-    let current = scene.int("frame_current")?;
-    let subframe = scene.num("frame_subframe")?;
-    let _restore = if view.is_none() && (current != frame || subframe != 0.) {
-        let guard = Playhead {
-            scene,
-            frame: current,
-            subframe,
-            camera: scene.opt("camera")?,
-        };
-        scene.frame_set(frame, 0.)?;
-        Some(guard)
-    } else {
-        None
-    };
+    let scene = eng.active_scene().map_err(|e| e.to_string())?;
     let camera = match name {
-        Some(name) => scene
-            .ptr("objects")?
-            .named(name)?
-            .ok_or_else(|| format!("No camera '{name}'"))?,
-        None => scene.ptr("camera")?,
+        Some(name) => eng
+            .find(Kind::Object, name)
+            .map_err(|_| format!("No camera '{name}'"))?,
+        None => eng
+            .ptr(scene, "camera")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Scene has no active camera".to_owned())?,
     };
-    let graph = ctx.call("evaluated_depsgraph_get", &[])?;
-    let camera = camera.call("evaluated_get", &[graph])?;
-    let data = camera.ptr("data")?;
-    let mut world = camera.matrix("matrix_world")?.as_dmat4();
-    // Blender removes object scale before inverting the camera transform.
+    let data = eng
+        .ptr(camera, "data")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Camera object has no camera data".to_owned())?;
+    let world_json = eng
+        .get_json(camera, "matrix_world")
+        .map_err(|e| e.to_string())?;
+    let cols: Vec<f32> = world_json
+        .as_array()
+        .ok_or("invalid camera matrix_world")?
+        .iter()
+        .map(|v| v.as_f64().map(|n| n as f32).ok_or("invalid matrix entry"))
+        .collect::<Result<_, _>>()?;
+    let mut world = Mat4::from_cols_slice(&cols).as_dmat4();
     for axis in [&mut world.x_axis, &mut world.y_axis, &mut world.z_axis] {
         *axis = axis.try_normalize().ok_or("Zero camera axis")?;
     }
     if let Some(view) = view {
-        world.w_axis += view.origin.extend(0.);
+        world.w_axis += view.origin.extend(0.0);
     }
-    let projection = camera
-        .camera_projection(graph, size, scene.ptr("render")?)?
+    let asp_x = eng
+        .get_json(scene, "render.pixel_aspect_x")
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0) as f32;
+    let asp_y = eng
+        .get_json(scene, "render.pixel_aspect_y")
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0) as f32;
+    let projection = eng
+        .camera_projection(camera, size, [asp_x, asp_y])
+        .map_err(|e| e.to_string())?
         .as_dmat4();
-    if world.determinant() == 0. || !world.inverse().is_finite() || !projection.is_finite() {
+    if world.determinant() == 0.0 || !world.inverse().is_finite() || !projection.is_finite() {
         return Err("Invalid evaluated camera matrix".into());
     }
     let location = world.w_axis.truncate();
@@ -92,29 +89,54 @@ fn evaluated(
         }) => *target + *origin,
         _ => location - world.z_axis.truncate(),
     };
-    let kind = data.string("type")?;
+    let num = |k: &str, d: f64| {
+        eng.get_json(data, k)
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(d)
+    };
+    let kind = eng
+        .get_json(data, "type")
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "PERSP".into());
+    let sensor_fit = eng
+        .get_json(data, "sensor_fit")
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "AUTO".into());
     let (horizontal, vertical) = fields_of_view(projection, kind == "ORTHO");
     let mut result = json!({
-        "location": location.to_array(), "target":target.to_array(), "up":world.y_axis.truncate().to_array(),
-        "projection":kind, "lens_mm":f64::from(data.num("lens")?),
-        "sensor_width_mm":f64::from(data.num("sensor_width")?), "sensor_height_mm":f64::from(data.num("sensor_height")?),
-        "sensor_fit":data.string("sensor_fit")?, "shift_x":data.num("shift_x")?, "shift_y":data.num("shift_y")?,
-        "clip_start":f64::from(data.num("clip_start")?), "clip_end":f64::from(data.num("clip_end")?),
-        "matrix_world":world.to_cols_array(), "view_matrix":world.inverse().to_cols_array(),
-        "projection_matrix":projection.to_cols_array(), "fov_v_deg":vertical,"fov_h_deg":horizontal,
+        "location": location.to_array(),
+        "target": target.to_array(),
+        "up": world.y_axis.truncate().to_array(),
+        "projection": kind,
+        "lens_mm": num("lens", 50.0),
+        "sensor_width_mm": num("sensor_width", 36.0),
+        "sensor_height_mm": num("sensor_height", 24.0),
+        "sensor_fit": sensor_fit,
+        "shift_x": num("shift_x", 0.0),
+        "shift_y": num("shift_y", 0.0),
+        "clip_start": num("clip_start", 0.1),
+        "clip_end": num("clip_end", 1000.0),
+        "matrix_world": world.to_cols_array(),
+        "view_matrix": world.inverse().to_cols_array(),
+        "projection_matrix": projection.to_cols_array(),
+        "fov_v_deg": vertical,
+        "fov_h_deg": horizontal,
     });
     if kind == "ORTHO" {
-        result["ortho_scale"] = json!(f64::from(data.num("ortho_scale")?));
+        result["ortho_scale"] = json!(num("ortho_scale", 6.0));
     }
     Ok(result)
 }
 
 fn fields_of_view(matrix: DMat4, ortho: bool) -> (f64, f64) {
     let degrees = |scale: f64| {
-        if ortho {
-            0.
+        if ortho || scale == 0.0 {
+            0.0
         } else {
-            2. * scale.recip().atan().to_degrees()
+            2.0 * scale.recip().atan().to_degrees()
         }
     };
     (degrees(matrix.x_axis.x), degrees(matrix.y_axis.y))

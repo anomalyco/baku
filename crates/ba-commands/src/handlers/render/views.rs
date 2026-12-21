@@ -3,12 +3,8 @@
 mod geometry;
 mod metadata;
 use super::{CameraOverride, invalid};
-use crate::handlers::asset::{
-    Handles,
-    rna::{Arg, R},
-};
+use ba_core::dom::{Checkpoint, Handle, Kind, NativeEngine};
 use ba_protocol::{CommandError, ErrorCode};
-use blender_sys::BlenderEngine;
 use glam::{DMat3, DMat4, DQuat, DVec3};
 pub(super) use metadata::capture;
 use serde_json::Value;
@@ -274,32 +270,29 @@ fn framed(min: DVec3, max: DVec3, aspect: f64) -> Result<View, CommandError> {
 }
 
 pub(super) fn targets(
+    eng: &NativeEngine,
     names: &[Value],
     labels: &mut [Option<String>],
     overlay: bool,
     aspect: f64,
     simplify: i32,
 ) -> Result<Vec<View>, CommandError> {
-    let _handles = Handles::acquire().map_err(failed)?;
-    let context = R::context().map_err(failed)?;
-    let scene = context.ptr("scene").map_err(failed)?;
-    let objects = scene.ptr("objects").map_err(failed)?;
     names
         .iter()
         .zip(labels)
         .map(|(name, label)| {
             let name = name.as_str().unwrap_or_default();
-            let ob = objects.named(name).map_err(failed)?.ok_or_else(|| {
-                CommandError::new(
+            if eng.find(Kind::Object, name).is_err() {
+                return Err(CommandError::new(
                     ErrorCode::NotFound,
                     format!("No scene object named '{name}'"),
-                )
-            })?;
+                ));
+            }
             let geometry::Bounds {
                 min,
                 max,
                 triangles,
-            } = geometry::Bounds::measure(scene, ob, simplify).map_err(|why| {
+            } = geometry::Bounds::measure(eng, name, simplify).map_err(|why| {
                 invalid(
                     format!("Cannot frame '{name}': {why}"),
                     "Choose a render-visible geometry object.",
@@ -310,7 +303,7 @@ pub(super) fn targets(
                     .to_array()
                     .map(|n| {
                         if n > 0. && n < 0.001 {
-                            format!("{:.3e}", n)
+                            format!("{n:.3e}")
                         } else {
                             format!("{n:.3}")
                                 .trim_end_matches('0')
@@ -323,82 +316,64 @@ pub(super) fn targets(
             }
             let mut view = framed(min, max, aspect)?;
             if view.origin != DVec3::ZERO {
-                geometry::instance_sources(ob, &mut view.instance_sources).map_err(failed)?;
-                if !view.instance_sources.is_empty()
-                    && view
-                        .instance_sources
-                        .contains(&geometry::root_name(ob).map_err(failed)?)
-                {
-                    view.shared_instancer = Some(ob.string("name_full").map_err(failed)?);
-                }
+                geometry::instance_sources(eng, name, &mut view.instance_sources);
             }
             Ok(view)
         })
         .collect()
 }
 
-/// Even a representable camera cannot recover detail once the GPU's f32
-/// object-to-world step rounds all the corners to a single world position.
-/// For those tiles only, offset scene roots and the eye by the same amount.
-/// Children inherit the shift. Restore before the next tile, including on error.
 #[derive(Default)]
-pub(super) struct TileOrigin(Vec<(R, Vec<f32>)>);
+pub(super) struct TileOrigin(Option<Checkpoint>);
 
 impl TileOrigin {
-    pub(super) fn apply(camera: &ViewCamera<'_>, view: &View) -> Result<Self, CommandError> {
-        let mut guard = Self::default();
+    pub(super) fn apply(
+        eng: &mut NativeEngine,
+        camera: &ViewCamera,
+        view: &View,
+    ) -> Result<Self, CommandError> {
         if view.origin == DVec3::ZERO {
-            return Ok(guard);
+            return Ok(Self(None));
         }
-        let camera = camera
-            .object
-            .expect("temporary camera")
-            .string("name")
-            .map_err(failed)?;
-        let roots = R::context()
-            .and_then(|ctx| ctx.ptr("scene")?.ptr("objects")?.items())
-            .map_err(failed)?;
-        for ob in roots {
-            let name = ob.string("name_full").map_err(failed)?;
-            let offset = if let Some(parent) = ob.opt("parent").map_err(failed)? {
-                if view.shared_instancer.as_ref() != Some(&name) {
-                    continue;
-                }
-                // The shared root must stay fixed for the source. Apply the
-                // world shift once, in the instancer's delta_location space.
-                let basis = parent.matrix("matrix_world").map_err(failed)?.as_dmat4()
-                    * ob.matrix("matrix_parent_inverse")
-                        .map_err(failed)?
-                        .as_dmat4();
-                let shift = basis.inverse().transform_vector3(view.origin);
-                if !shift.is_finite() {
-                    return Err(failed("singular instancer parent transform".into()));
-                }
-                shift
-            } else {
-                if name == camera || view.instance_sources.contains(&name) {
-                    continue;
-                }
-                view.origin
-            };
-            let previous = ob.array("delta_location").map_err(failed)?;
-            let delta = (glam::Vec3::from_slice(&previous).as_dvec3() - offset)
-                .as_vec3()
-                .to_array();
-            guard.0.push((ob, previous));
-            ob.write("delta_location", Arg::Array(&delta))
-                .map_err(failed)?;
-        }
-        Ok(guard)
-    }
-}
-
-impl Drop for TileOrigin {
-    fn drop(&mut self) {
-        for (ob, value) in self.0.drain(..).rev() {
-            if let Err(e) = ob.write("delta_location", Arg::Array(&value)) {
-                eprintln!("[baku] restoring tile origin: {e}");
+        let cam_name = eng
+            .value(camera.object)
+            .map_err(|e| failed(e.to_string()))?
+            .id_name()
+            .to_owned();
+        let checkpoint = eng.checkpoint();
+        for ob in eng.items(Kind::Object) {
+            let Ok(v) = eng.value(ob) else { continue };
+            let name = v.id_name().to_owned();
+            if name == cam_name || v.ptr("parent") != 0 || view.instance_sources.contains(&name) {
+                continue;
             }
+            let prev = eng
+                .get_json(ob, "delta_location")
+                .ok()
+                .and_then(|val| val.as_array().cloned())
+                .filter(|a| a.len() == 3)
+                .map(|a| {
+                    [
+                        a[0].as_f64().unwrap_or(0.0),
+                        a[1].as_f64().unwrap_or(0.0),
+                        a[2].as_f64().unwrap_or(0.0),
+                    ]
+                })
+                .unwrap_or([0.0; 3]);
+            let delta = (DVec3::from(prev) - view.origin).as_vec3().to_array();
+            if let Err(err) = eng.set_vec(ob, "delta_location", &delta) {
+                let _ = eng.restore(&checkpoint);
+                return Err(failed(err.to_string()));
+            }
+        }
+        Ok(Self(Some(checkpoint)))
+    }
+
+    pub(super) fn restore(mut self, eng: &mut NativeEngine) {
+        if let Some(cp) = self.0.take()
+            && let Err(e) = eng.restore(&cp)
+        {
+            eprintln!("[baku] restoring tile origin: {e}");
         }
     }
 }
@@ -473,93 +448,105 @@ fn failed(reason: String) -> CommandError {
 
 /// Keep the RNA table alive until both IDs are gone. Track each acquisition
 /// immediately so an error in the next step also unwinds a partial setup.
-pub(super) struct ViewCamera<'a> {
-    through: Option<CameraOverride<'a>>,
-    object: Option<R>,
-    data: Option<R>,
-    _handles: Handles,
+pub(super) struct ViewCamera {
+    checkpoint: Option<Checkpoint>,
+    pub(super) object: Handle,
+    data: Handle,
+    _through: Option<CameraOverride>,
 }
 
-impl<'a> ViewCamera<'a> {
-    pub(super) fn new(eng: &'a BlenderEngine) -> Result<Self, CommandError> {
-        let mut guard = Self {
-            through: None,
-            object: None,
-            data: None,
-            _handles: Handles::acquire().map_err(failed)?,
-        };
-        let name = guard.create().map_err(failed)?;
-        guard.through = Some(CameraOverride::through(eng, &name)?);
-        Ok(guard)
+impl ViewCamera {
+    pub(super) fn new(eng: &mut NativeEngine) -> Result<Self, CommandError> {
+        let checkpoint = eng.checkpoint();
+        let created = (|| -> Result<(Handle, Handle, CameraOverride), CommandError> {
+            let data = eng
+                .create(Kind::Camera, ".Baku View")
+                .map_err(|e| failed(e.to_string()))?;
+            let object = eng
+                .create_object(".Baku View", Some(data))
+                .map_err(|e| failed(e.to_string()))?;
+            eng.set_str(object, "rotation_mode", "QUATERNION")
+                .map_err(|e| failed(e.to_string()))?;
+            let scene = eng.active_scene().map_err(|e| failed(e.to_string()))?;
+            if let Some(col) = eng
+                .ptr(scene, "master_collection")
+                .map_err(|e| failed(e.to_string()))?
+            {
+                eng.link_object(col, object)
+                    .map_err(|e| failed(e.to_string()))?;
+            }
+            let name = eng
+                .value(object)
+                .map_err(|e| failed(e.to_string()))?
+                .id_name()
+                .to_owned();
+            let through = CameraOverride::through(eng, &name)?;
+            Ok((object, data, through))
+        })();
+        match created {
+            Ok((object, data, through)) => Ok(Self {
+                checkpoint: Some(checkpoint),
+                object,
+                data,
+                _through: Some(through),
+            }),
+            Err(err) => {
+                let _ = eng.restore(&checkpoint);
+                Err(err)
+            }
+        }
     }
 
-    fn create(&mut self) -> Result<String, String> {
-        let main = R::data()?;
-        let name = Arg::Str(".Baku View");
-        let camera = main.ptr("cameras")?.make("new", &[name])?;
-        self.data = Some(camera);
-        let ob = main
-            .ptr("objects")?
-            .make("new", &[name, Arg::Ptr(camera)])?;
-        self.object = Some(ob);
-        ob.write("rotation_mode", Arg::Str("QUATERNION"))?;
-        R::context()?
-            .ptr("scene")?
-            .ptr("collection")?
-            .ptr("objects")?
-            .exec("link", &[Arg::Ptr(ob)])?;
-        ob.string("name")
-    }
-
-    pub(super) fn aim(&self, view: &View) -> Result<(), CommandError> {
-        let ob = self.object.expect("view camera created");
-        let cam = self.data.expect("view data created");
+    pub(super) fn aim(&self, eng: &mut NativeEngine, view: &View) -> Result<(), CommandError> {
         match &view.pose {
             Pose::LookAt {
                 location, rotation, ..
             } => {
-                ob.write("scale", Arg::Array(&[1.; 3])).map_err(failed)?;
-                ob.write("location", Arg::Array(location)).map_err(failed)?;
-                ob.write("rotation_quaternion", Arg::Array(rotation))
-                    .map_err(failed)?;
+                eng.set_vec(self.object, "scale", &[1.0; 3])
+                    .map_err(|e| failed(e.to_string()))?;
+                eng.set_vec(self.object, "location", location)
+                    .map_err(|e| failed(e.to_string()))?;
+                eng.set_vec(self.object, "rotation_quaternion", rotation)
+                    .map_err(|e| failed(e.to_string()))?;
             }
-            Pose::Matrix(cols) => ob.write("matrix_world", Arg::Array(cols)).map_err(failed)?,
+            Pose::Matrix(cols) => {
+                let mat = glam::Mat4::from_cols_array(cols);
+                let (scale, rot, loc) = mat.to_scale_rotation_translation();
+                eng.set_vec(self.object, "scale", &scale.to_array())
+                    .map_err(|e| failed(e.to_string()))?;
+                eng.set_vec(self.object, "location", &loc.to_array())
+                    .map_err(|e| failed(e.to_string()))?;
+                eng.set_vec(
+                    self.object,
+                    "rotation_quaternion",
+                    &[rot.w, rot.x, rot.y, rot.z],
+                )
+                .map_err(|e| failed(e.to_string()))?;
+            }
         }
-        cam.write(
+        eng.set_str(
+            self.data,
             "sensor_fit",
-            Arg::Str(if view.vertical { "VERTICAL" } else { "AUTO" }),
+            if view.vertical { "VERTICAL" } else { "AUTO" },
         )
-        .map_err(failed)?;
-        cam.write("sensor_height", Arg::Num(SENSOR_HEIGHT))
-            .map_err(failed)?;
-        cam.write("lens", Arg::Num(view.lens.into()))
-            .map_err(failed)?;
-        cam.write("clip_start", Arg::Num(view.near.into()))
-            .map_err(failed)?;
-        cam.write("clip_end", Arg::Num(view.far.into()))
-            .map_err(failed)?;
-        // A sheet can render the same frame repeatedly with different poses.
-        blender_sys::rna::sync(false);
+        .map_err(|e| failed(e.to_string()))?;
+        eng.set_f64(self.data, "sensor_height", SENSOR_HEIGHT)
+            .map_err(|e| failed(e.to_string()))?;
+        eng.set_f64(self.data, "lens", f64::from(view.lens))
+            .map_err(|e| failed(e.to_string()))?;
+        eng.set_f64(self.data, "clip_start", f64::from(view.near))
+            .map_err(|e| failed(e.to_string()))?;
+        eng.set_f64(self.data, "clip_end", f64::from(view.far))
+            .map_err(|e| failed(e.to_string()))?;
         Ok(())
     }
-}
 
-impl Drop for ViewCamera<'_> {
-    fn drop(&mut self) {
-        drop(self.through.take());
-        for (collection, id) in [("objects", self.object), ("cameras", self.data)] {
-            if let Some(id) = id
-                && let Err(error) = R::data().and_then(|main| {
-                    main.ptr(collection)?
-                        .exec("remove", &[Arg::Ptr(id), Arg::Bool(true)])
-                })
-            {
-                eprintln!("[baku] removing temporary view {collection}: {error}");
-            }
+    pub(super) fn restore(mut self, eng: &mut NativeEngine) {
+        if let Some(cp) = self.checkpoint.take()
+            && let Err(e) = eng.restore(&cp)
+        {
+            eprintln!("[baku] removing temporary view camera: {e}");
         }
-        // script.run flushes caller writes before dispatch. Consume only our
-        // internal writes so the outer script remains a read-only operation.
-        blender_sys::rna::sync(true);
     }
 }
 

@@ -4,7 +4,7 @@
 use super::policy::{self, ExportError};
 use super::{ASSET_OUTSIDE_ROOT, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
 use ba_protocol::farm::linked::{Index, MAX_FILES, portable};
-use blender_sys::BlenderEngine;
+use ba_core::dom::NativeEngine;
 use memmap2::Mmap;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -237,7 +237,7 @@ fn unique_external_slot(canonical: &Path, used_lower: &mut BTreeSet<String>) -> 
 }
 
 impl Plan {
-    pub(super) fn capture(engine: &BlenderEngine, volumes: &[&str]) -> Result<Self, ExportError> {
+    pub(super) fn capture(engine: &NativeEngine, volumes: &[&str]) -> Result<Self, ExportError> {
         let blend = PathBuf::from(engine.file_path());
         let collected = super::eligible_with_mode(engine, super::Mode::Home, volumes)?;
         let refs = collected.refs;

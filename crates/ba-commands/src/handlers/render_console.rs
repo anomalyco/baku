@@ -363,18 +363,7 @@ pub(super) fn run_with_chunks(
         capture: Capture::start(),
         chunks: Vec::new(),
     };
-    let changes = blender_sys::cycles_denoiser_changes();
-    let mut result = f(&mut console);
-    if blender_sys::cycles_denoiser_changes() != changes
-        && let Ok(out) = &mut result
-    {
-        let warning = "Cycles used OPENIMAGEDENOISE for this render because OPTIX denoising requires the OPTIX backend.";
-        if let Some(Value::Array(existing)) = out.get_mut("warnings") {
-            existing.push(json!(warning));
-        } else {
-            out["warnings"] = json!([warning]);
-        }
-    }
+    let result = f(&mut console);
     let bytes = console.capture.map(Capture::finish).unwrap_or_default();
     let mut report = ConsoleReport::default();
     let mut pos = 0;

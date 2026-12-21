@@ -3,6 +3,8 @@
 
 pub mod blend_digest;
 pub mod compact;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod external;
 pub mod file_rollback;
 pub mod handlers;
 pub mod native_assets_ops;
@@ -10,7 +12,14 @@ pub mod native_core_ops;
 pub mod native_physics_bake_ops;
 pub mod native_script_ops;
 pub mod phases;
+pub mod render_bake;
+pub mod render_executor;
+#[cfg(feature = "farm")]
+pub mod render_export;
+pub mod render_flush;
 pub mod render_inputs;
+#[cfg(feature = "farm")]
+pub mod render_plan;
 pub mod shots;
 pub mod state;
 #[cfg(test)]

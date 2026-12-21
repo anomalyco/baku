@@ -1,84 +1,70 @@
-//! The exact-save shim flushes Edit Mode without changing the author's
-//! mode. Check unsupported modes and record live library overrides before
-//! taking the copy; do not auto-pack or mutate the author's filepath.
-use crate::mirror::{descriptor, index, prop};
+//! Prepare the native scene document before copying or hashing it for a render.
+//!
+//! `NativeEngine` commits every edit straight to the SDNA document with no
+//! separate unsaved Edit Mode geometry buffer; this check rejects any object
+//! left in an unsupported interactive paint/sculpt mode before staging.
+use ba_core::dom::{Kind, NativeEngine};
 use ba_protocol::{CommandError, ErrorCode};
-use blender_sys::{BlenderEngine, rna};
 use serde_json::json;
 
-fn invalid(e: impl std::fmt::Display) -> CommandError {
-    CommandError::new(
-        ErrorCode::InvalidState,
-        format!("Cannot prepare render scene: {e}"),
-    )
-}
+/// Blender `eObjectMode` bitmask values (`DNA_object_enums.h`).
+const OB_MODE_OBJECT: i64 = 0;
+const OB_MODE_EDIT: i64 = 1 << 0;
+const OB_MODE_SCULPT: i64 = 1 << 1;
+const OB_MODE_VERTEX_PAINT: i64 = 1 << 2;
+const OB_MODE_WEIGHT_PAINT: i64 = 1 << 3;
+const OB_MODE_TEXTURE_PAINT: i64 = 1 << 4;
+const OB_MODE_PARTICLE_EDIT: i64 = 1 << 5;
+const OB_MODE_POSE: i64 = 1 << 6;
+const OB_MODE_EDIT_GPENCIL: i64 = 1 << 7;
+const OB_MODE_PAINT_GPENCIL: i64 = 1 << 8;
+const OB_MODE_SCULPT_GPENCIL: i64 = 1 << 9;
+const OB_MODE_WEIGHT_GPENCIL: i64 = 1 << 10;
+const OB_MODE_VERTEX_GPENCIL: i64 = 1 << 11;
+const OB_MODE_SCULPT_CURVES: i64 = 1 << 12;
+const OB_MODE_PAINT_GREASE_PENCIL: i64 = 1 << 13;
 
-fn text(h: f64, field: &str) -> Result<String, CommandError> {
-    let i = prop(h, field).ok_or_else(|| invalid(field))?;
-    Ok(rna::get(h, i).map_err(invalid)?.text().into_owned())
-}
-
-fn call(h: f64, name: &str) -> Result<rna::Value, CommandError> {
-    let ty = descriptor(h).ok_or_else(|| invalid(name))?;
-    let func = index(&ty, "funcs", name).ok_or_else(|| invalid(name))?;
-    rna::call(h, func, &[]).map_err(invalid)
-}
-
-fn check_mode(object: f64) -> Result<(), CommandError> {
-    let mode = text(object, "mode")?;
-    // Weight painting edits deform weights on the mesh itself; the
-    // active brush is UI state, not a separate unsaved geometry buffer.
-    if matches!(mode.as_str(), "OBJECT" | "POSE" | "EDIT" | "WEIGHT_PAINT") {
-        return Ok(());
+fn mode_name(bits: i64) -> &'static str {
+    match bits {
+        OB_MODE_OBJECT => "OBJECT",
+        OB_MODE_EDIT => "EDIT",
+        OB_MODE_POSE => "POSE",
+        OB_MODE_WEIGHT_PAINT => "WEIGHT_PAINT",
+        OB_MODE_SCULPT => "SCULPT",
+        OB_MODE_VERTEX_PAINT => "VERTEX_PAINT",
+        OB_MODE_TEXTURE_PAINT => "TEXTURE_PAINT",
+        OB_MODE_PARTICLE_EDIT => "PARTICLE_EDIT",
+        OB_MODE_EDIT_GPENCIL => "EDIT_GPENCIL",
+        OB_MODE_PAINT_GPENCIL => "PAINT_GPENCIL",
+        OB_MODE_SCULPT_GPENCIL => "SCULPT_GPENCIL",
+        OB_MODE_WEIGHT_GPENCIL => "WEIGHT_GPENCIL",
+        OB_MODE_VERTEX_GPENCIL => "VERTEX_GPENCIL",
+        OB_MODE_SCULPT_CURVES => "SCULPT_CURVES",
+        OB_MODE_PAINT_GREASE_PENCIL => "PAINT_GREASE_PENCIL",
+        _ => "UNKNOWN",
     }
-    let name = text(object, "name")?;
-    Err(invalid(format!(
-        "'{name}' has {mode} buffers not verified for isolated rendering"
-    ))
-    .with_hint("Switch to Object mode before rendering.")
-    .with_details(json!({"object":name,"mode":mode})))
 }
 
-pub fn prepare(_engine: &BlenderEngine) -> Result<(), CommandError> {
-    crate::mirror::with_scope(|| {
-        let data = rna::root(0).map_err(invalid)?;
-        let ty = descriptor(data).ok_or_else(|| invalid("bpy.data"))?;
-        let props = ty["props"]
-            .as_array()
-            .ok_or_else(|| invalid("bpy.data properties"))?;
-        let libraries = rna::get(
-            data,
-            prop(data, "libraries").ok_or_else(|| invalid("libraries"))?,
+pub fn prepare(engine: &NativeEngine) -> Result<(), CommandError> {
+    for handle in engine.items(Kind::Object) {
+        let Ok(value) = engine.value(handle) else {
+            continue;
+        };
+        let bits = value.int("mode");
+        let mode = mode_name(bits);
+        if matches!(mode, "OBJECT" | "POSE" | "EDIT" | "WEIGHT_PAINT") {
+            continue;
+        }
+        let name = value.id_name();
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Cannot prepare render scene: '{name}' has {mode} buffers not verified for \
+                 isolated rendering"
+            ),
         )
-        .map_err(invalid)?;
-        let linked = rna::coll_len(libraries.num).map_err(invalid)? > 0;
-        let mut overrides = vec![];
-        for (i, property) in props.iter().enumerate() {
-            let objects = property[0] == "objects";
-            if property[1] != "c" || (!objects && !linked) {
-                continue;
-            }
-            let collection = rna::get(data, i as u32).map_err(invalid)?;
-            if collection.tag != rna::HANDLE {
-                return Err(invalid("unreadable datablock collection"));
-            }
-            let handles =
-                rna::coll_items(collection.num, |items| items.to_vec()).map_err(invalid)?;
-            for id in handles {
-                if objects {
-                    check_mode(id)?
-                }
-                if linked && let Some(i) = prop(id, "override_library") {
-                    let library = rna::get(id, i).map_err(invalid)?;
-                    if library.tag == rna::HANDLE {
-                        overrides.push(library.num)
-                    }
-                }
-            }
-        }
-        for library in overrides {
-            call(library, "operations_update")?;
-        }
-        Ok(())
-    })
+        .with_hint("Switch to Object mode before rendering.")
+        .with_details(json!({"object": name, "mode": mode})));
+    }
+    Ok(())
 }

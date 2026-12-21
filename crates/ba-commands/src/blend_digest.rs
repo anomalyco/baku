@@ -37,8 +37,12 @@
 //! left out: they belong to the request, not to what it shows.
 
 mod exact;
+#[cfg(feature = "farm")]
+mod farm_paths;
 
 pub use exact::ExactSave;
+#[cfg(feature = "farm")]
+pub(crate) use farm_paths::{LibraryRewriteContext, copy_with_rewritten_paths};
 use sha2::{Digest as _, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
