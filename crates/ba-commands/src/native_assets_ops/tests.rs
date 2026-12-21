@@ -2840,3 +2840,108 @@ fn fbx_round_trips_cameras_lights_and_object_motion() {
         |engine: &NativeEngine, light| engine.get_json(light, "energy").unwrap().as_f64().unwrap();
     assert!((energy(&target, spot) / energy(&engine, light) - 1.).abs() < 1e-4);
 }
+
+#[test]
+fn image_save_honours_depth_mode_and_quality_and_tiff_decodes() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    set_view(&mut engine, "Standard");
+    let pixels = gradient(48, 32);
+    engine
+        .create_packed_image("Hdr", "", &image::encode_exr(&pixels, 32).unwrap())
+        .unwrap();
+    let save = |engine: &mut NativeEngine, name: &str, file: &str| {
+        let path = dir.path().join(file);
+        run(
+            engine,
+            "image.save",
+            json!({"image": name, "path": text(&path)}),
+        )
+        .map(|_| path)
+    };
+    let open = |path: &Path| ::image::open(path).unwrap();
+    let plain = save(&mut engine, "Hdr", "plain.png").unwrap();
+    assert!(matches!(open(&plain), ::image::DynamicImage::ImageRgba8(_)));
+    set_scene(
+        &mut engine,
+        "render.image_settings.color_depth",
+        json!("16"),
+    );
+    let deep = save(&mut engine, "Hdr", "deep.png").unwrap();
+    assert!(matches!(open(&deep), ::image::DynamicImage::ImageRgba16(_)));
+    let tiff = save(&mut engine, "Hdr", "deep.tif").unwrap();
+    assert!(matches!(open(&tiff), ::image::DynamicImage::ImageRgba16(_)));
+    assert_eq!(open(&tiff).to_rgba16(), open(&deep).to_rgba16());
+    set_scene(
+        &mut engine,
+        "render.image_settings.color_mode",
+        json!("RGB"),
+    );
+    let opaque = save(&mut engine, "Hdr", "opaque.png").unwrap();
+    assert!(matches!(
+        open(&opaque),
+        ::image::DynamicImage::ImageRgb16(_)
+    ));
+    assert_eq!(open(&opaque).to_rgb16(), open(&deep).to_rgb16());
+    set_scene(&mut engine, "render.image_settings.color_mode", json!("BW"));
+    let refused = save(&mut engine, "Hdr", "grey.png").unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidState);
+    assert!(refused.message.contains("black and white"));
+    set_scene(
+        &mut engine,
+        "render.image_settings.color_mode",
+        json!("RGBA"),
+    );
+    // A JPEG follows the scene's quality.
+    let size = |engine: &mut NativeEngine, quality: u32| {
+        set_scene(engine, "render.image_settings.quality", json!(quality));
+        let path = save(engine, "Hdr", &format!("q{quality}.jpg")).unwrap();
+        std::fs::metadata(path).unwrap().len()
+    };
+    let (rough, fine) = (size(&mut engine, 10), size(&mut engine, 95));
+    assert!(rough < fine, "{rough} vs {fine}");
+
+    // A TIFF image is read: as a document's image, in a glTF and from an FBX.
+    let eight = ImagePixels::new(2, 2, [0.2, 0.4, 0.6, 1.0].repeat(4)).unwrap();
+    let tiff = image::encode_tiff(&eight, 8).unwrap();
+    assert!(image::is_tiff(&tiff));
+    engine.create_packed_image("Scan", "", &tiff).unwrap();
+    let raw = dir.path().join("scan.png");
+    let params = json!({"image": "Scan", "path": text(&raw), "raw": true});
+    run(&mut engine, "image.save", params).unwrap();
+    assert_eq!(open(&raw).to_rgba8().get_pixel(0, 0).0, [51, 102, 153, 255]);
+    let mut document: Value = serde_json::from_slice(&pbr_gltf()).unwrap();
+    document["images"][0] = json!({
+        "name": "albedo",
+        "uri": format!(
+            "data:image/tiff;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&tiff)
+        ),
+    });
+    let read = gltf::read(document.to_string().as_bytes(), &|_| Err("no files".into())).unwrap();
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    let albedo = &read.textures[read.materials[0].texture.unwrap()];
+    assert!(albedo.bytes.starts_with(b"\x89PNG"));
+    let mut model = read.clone();
+    model.textures[read.materials[0].texture.unwrap()].bytes = tiff.clone();
+    let fbx_path = dir.path().join("scan.fbx");
+    fbx::write(&model, &fbx_path).unwrap();
+    let back = fbx::read(&std::fs::read(&fbx_path).unwrap()).unwrap();
+    let scanned = &back.textures[back.materials[0].texture.unwrap()];
+    assert!(scanned.bytes.starts_with(b"\x89PNG") && scanned.name.ends_with(".png"));
+    // A glTF file embeds PNG or JPEG only: a document's TIFF goes out as PNG.
+    let source = dir.path().join("hull.gltf");
+    std::fs::write(&source, pbr_gltf()).unwrap();
+    let mut scene = NativeEngine::new().unwrap();
+    run(&mut scene, "asset.import", json!({"path": text(&source)})).unwrap();
+    let normal = scene.find(Kind::Image, "normal").unwrap();
+    scene.set_image_packed_bytes(normal, &tiff).unwrap();
+    let out = dir.path().join("out.glb");
+    run(&mut scene, "asset.export", json!({"path": text(&out)})).unwrap();
+    let json = gltf::container(&std::fs::read(&out).unwrap()).unwrap().json;
+    let images = json["images"].as_array().unwrap();
+    assert_eq!(images.len(), 4);
+    assert!(images.iter().all(|image| image["mimeType"] == "image/png"));
+    assert!(json["materials"][0]["normalTexture"]["index"].is_u64());
+}

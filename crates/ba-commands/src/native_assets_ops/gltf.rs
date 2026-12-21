@@ -383,13 +383,15 @@ fn decode(
         let decoded = data.and_then(|data| {
             if ktx2::is_ktx2(&data) {
                 ktx2::to_png(&data).map_err(|e| format!("KTX2: {e}"))
+            } else if super::image::is_tiff(&data) {
+                super::image::tiff_to_png(&data)
             } else if matches!(
                 image::guess_format(&data),
                 Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
             ) {
                 Ok(data)
             } else {
-                Err("not a PNG, JPEG, WebP or KTX2 image".into())
+                Err("not a PNG, JPEG, WebP, TIFF or KTX2 image".into())
             }
         });
         images.push(match decoded {

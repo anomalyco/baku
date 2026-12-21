@@ -257,6 +257,7 @@ fn frame(params: &Value, key: &str) -> Result<Option<i64>, CommandError> {
 fn embeddable(bytes: &[u8]) -> Option<Arc<[u8]>> {
     match image::guess_format(bytes) {
         Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg) => Some(bytes.into()),
+        Ok(image::ImageFormat::Tiff) => super::image::tiff_to_png(bytes).ok().map(Into::into),
         _ => decode_image_pixels(bytes)
             .and_then(|pixels| pixels.encoded("PNG"))
             .ok()

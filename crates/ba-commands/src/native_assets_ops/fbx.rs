@@ -574,6 +574,11 @@ pub fn read_at(bytes: &[u8], fps: f64) -> Result<Model, String> {
             return Some(*index);
         }
         let bytes: &[u8] = texture.content.as_ref();
+        // A TIFF is kept as the PNG a document's image can be read from.
+        let converted = super::image::is_tiff(bytes)
+            .then(|| super::image::tiff_to_png(bytes).ok())
+            .flatten();
+        let bytes = converted.as_deref().unwrap_or(bytes);
         let readable = matches!(
             image::guess_format(bytes),
             Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
@@ -589,8 +594,12 @@ pub fn read_at(bytes: &[u8], fps: f64) -> Result<Model, String> {
         } else {
             name
         };
+        let name = match (&converted, name.rsplit_once('.')) {
+            (Some(_), Some((stem, _))) => format!("{stem}.png"),
+            _ => name.to_owned(),
+        };
         model.textures.push(Texture {
-            name: name.to_owned(),
+            name,
             bytes: bytes.to_vec(),
         });
         embedded.push((id, model.textures.len() - 1));

@@ -123,6 +123,15 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "view_settings.gamma") => Number("view_settings.gamma", 0., 5.),
         ("Scene", "view_settings.view_transform") => Text("view_settings.view_transform"),
         ("Scene", "view_settings.look") => Text("view_settings.look"),
+        ("Scene", "render.image_settings.color_depth") => Enum(
+            "r.im_format.depth",
+            &[("8", 2), ("10", 4), ("12", 8), ("16", 16), ("32", 64)],
+        ),
+        ("Scene", "render.image_settings.color_mode") => Enum(
+            "r.im_format.planes",
+            &[("BW", 8), ("RGB", 24), ("RGBA", 32)],
+        ),
+        ("Scene", "render.image_settings.quality") => Int("r.im_format.quality", 0, 100),
         ("Scene", "display_settings.display_device") => Text("display_settings.display_device"),
         ("Object", "location") => Vector("loc", 3),
         ("Object", "scale") => Vector(

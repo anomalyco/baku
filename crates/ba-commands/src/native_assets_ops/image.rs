@@ -3,7 +3,8 @@
 //! A raw save writes the image's stored pixels: 8- or 16-bit PNG, half or float
 //! EXR. A colour-managed save applies the scene's view settings for an sRGB
 //! display: the view transform, its look, exposure and gamma. What the writer
-//! has no transform for is refused by name.
+//! has no transform for is refused by name. The scene's output settings pick
+//! 8 or 16 bits, RGB or RGBA and the JPEG quality. A TIFF source is read.
 use super::{
     NativeContext, elapsed_ms, failed, files::Output, invalid, required_name, required_text,
 };
@@ -60,12 +61,52 @@ fn raw_depth(params: &Value, format: &str) -> Result<Option<u32>, CommandError> 
     }
 }
 
+/// Whether the bytes are a TIFF file.
+pub fn is_tiff(bytes: &[u8]) -> bool {
+    matches!(image::guess_format(bytes), Ok(image::ImageFormat::Tiff))
+}
+
+/// A TIFF file's first image as a PNG of the same channels, 8 or 16 bits a
+/// sample; float samples become 16-bit.
+pub fn tiff_to_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use image::DynamicImage;
+    let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::Tiff)
+        .map_err(|e| format!("cannot decode the TIFF image: {e}"))?;
+    let decoded = match decoded {
+        DynamicImage::ImageRgb32F(_) => DynamicImage::ImageRgb16(decoded.to_rgb16()),
+        DynamicImage::ImageRgba32F(_) => DynamicImage::ImageRgba16(decoded.to_rgba16()),
+        other => other,
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    decoded
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| format!("cannot encode the TIFF image as PNG: {e}"))?;
+    Ok(out.into_inner())
+}
+
+/// Decode an image file; a TIFF is read through its PNG form.
+fn decode(bytes: &[u8]) -> Result<ImagePixels, CommandError> {
+    if is_tiff(bytes) {
+        return Ok(decode_image_pixels(&tiff_to_png(bytes).map_err(failed)?)?);
+    }
+    Ok(decode_image_pixels(bytes)?)
+}
+
 /// Stored pixels as a PNG, clamped and rounded to nearest. PNG keeps 16-bit
 /// samples in network order; rows are written top first.
 pub fn encode_png(pixels: &ImagePixels, depth: u32) -> Result<Vec<u8>, String> {
+    encode_png_as(pixels, depth, true)
+}
+
+/// [`encode_png`], with or without the alpha channel.
+pub fn encode_png_as(pixels: &ImagePixels, depth: u32, alpha: bool) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, pixels.width, pixels.height);
-    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_color(if alpha {
+        png::ColorType::Rgba
+    } else {
+        png::ColorType::Rgb
+    });
     encoder.set_depth(if depth == 8 {
         png::BitDepth::Eight
     } else {
@@ -77,7 +118,9 @@ pub fn encode_png(pixels: &ImagePixels, depth: u32) -> Result<Vec<u8>, String> {
         .chunks_exact(pixels.width as usize * 4)
         .rev()
         .flatten()
-        .map(|x| f64::from(x.clamp(0., 1.)));
+        .enumerate()
+        .filter(|(index, _)| alpha || index % 4 != 3)
+        .map(|(_, x)| f64::from(x.clamp(0., 1.)));
     let bytes: Vec<u8> = if depth == 8 {
         samples.map(|v| (v * 255.).round() as u8).collect()
     } else {
@@ -183,6 +226,71 @@ pub fn encode_tiff(pixels: &ImagePixels, depth: u32) -> Result<Vec<u8>, String> 
         out.extend(samples.flat_map(|v| ((v * 65535.).round() as u16).to_le_bytes()));
     }
     Ok(out)
+}
+
+/// A JPEG of the pixels' colour at a quality from 1 to 100.
+pub fn encode_jpeg(pixels: &ImagePixels, quality: u8) -> Result<Vec<u8>, String> {
+    let rgb: Vec<u8> = pixels
+        .rgba8_top_down()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode(
+            &rgb,
+            pixels.width,
+            pixels.height,
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// How the scene's output settings write a colour-managed file.
+struct Output8 {
+    /// 8 or 16 bits a channel, where the format has both.
+    depth: u32,
+    alpha: bool,
+    /// JPEG quality.
+    quality: u8,
+}
+
+fn output_settings(engine: &NativeEngine, name: &str) -> Result<Output8, CommandError> {
+    let scene = engine.value(engine.active_scene()?)?;
+    // R_IMF_CHAN_DEPTH_16 and R_IMF_PLANES_*; a document that sets neither
+    // writes 8-bit RGBA.
+    let depth = if scene.int("r.im_format.depth") == 16 {
+        16
+    } else {
+        8
+    };
+    let alpha = match scene.int("r.im_format.planes") {
+        8 => {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!(
+                    "Cannot save '{name}' in black and white: the native writer writes RGB or RGBA"
+                ),
+            )
+            .with_hint(
+                "Set the scene's image_settings.color_mode to RGB or RGBA, or pass raw: true.",
+            ));
+        }
+        24 => false,
+        _ => true,
+    };
+    let quality = match scene.int("r.im_format.quality") {
+        quality @ 1..=100 => quality as u8,
+        _ => 90,
+    };
+    Ok(Output8 {
+        depth,
+        alpha,
+        quality,
+    })
 }
 
 fn srgb_decode(v: f32) -> f32 {
@@ -292,7 +400,7 @@ fn stored_pixels(
     let linear =
         |bytes: &[u8]| matches!(image::guess_format(bytes), Ok(image::ImageFormat::OpenExr));
     if let Some(bytes) = ctx.engine.image_packed_bytes(image)? {
-        return Ok((decode_image_pixels(&bytes)?, linear(&bytes)));
+        return Ok((decode(&bytes)?, linear(&bytes)));
     }
     let stored = ctx.engine.image_filepath(image)?;
     let value = ctx.engine.value(image)?;
@@ -336,7 +444,7 @@ fn stored_pixels(
         stored
     };
     let bytes = ctx.files.read(&ctx.files.source(Path::new(&file))?)?;
-    Ok((decode_image_pixels(&bytes)?, linear(&bytes)))
+    Ok((decode(&bytes)?, linear(&bytes)))
 }
 
 /// image.save: an Image's pixels written to a file.
@@ -399,9 +507,22 @@ pub fn save(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comman
                 data,
                 format,
             )?;
+            let settings = output_settings(ctx.engine, name)?;
+            let mut pixels = pixels;
+            // A file without alpha shows the image over black.
+            if format != "OPEN_EXR" && !data && (format == "JPEG" || !settings.alpha) {
+                for pixel in pixels.rgba.as_chunks_mut::<4>().0 {
+                    let alpha = pixel[3].clamp(0., 1.);
+                    for channel in &mut pixel[..3] {
+                        *channel *= alpha;
+                    }
+                }
+            }
             match format {
                 "OPEN_EXR" => encode_exr(&pixels, 32).map_err(fail)?,
-                "TIFF" => encode_tiff(&pixels, 8).map_err(fail)?,
+                "TIFF" => encode_tiff(&pixels, settings.depth).map_err(fail)?,
+                "PNG" => encode_png_as(&pixels, settings.depth, settings.alpha).map_err(fail)?,
+                "JPEG" => encode_jpeg(&pixels, settings.quality).map_err(fail)?,
                 _ => pixels.encoded(format).map_err(|e| fail(e.message))?,
             }
         }
