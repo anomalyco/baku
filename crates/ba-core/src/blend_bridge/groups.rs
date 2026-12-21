@@ -157,6 +157,9 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
             true
         }
     });
+    let valid = |l: &Link| {
+        !l.muted && l.from_node != 0 && l.to_node != 0 && l.from_socket != 0 && l.to_socket != 0
+    };
     let source = |l: &Link| -> Option<Source> {
         if let Some(&id) = remap.get(&l.from_node) {
             return Some(Source::Link(id, l.from_socket));
@@ -181,7 +184,7 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
         }
         Source::Default(value) => defaults.push((link, *value)),
     };
-    for link in inner.links.iter().filter(|l| !l.muted) {
+    for link in inner.links.iter().filter(|l| valid(l)) {
         if let Some(&dst) = remap.get(&link.to_node) {
             let mut new = link.clone();
             new.to_node = dst;
@@ -194,7 +197,7 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
         let src = match inner
             .links
             .iter()
-            .find(|l| !l.muted && l.to_node == output.old && l.to_socket == socket.old)
+            .find(|l| valid(l) && l.to_node == output.old && l.to_socket == socket.old)
         {
             Some(l) => source(l)?,
             None => Source::Default(Box::new(socket.clone())),

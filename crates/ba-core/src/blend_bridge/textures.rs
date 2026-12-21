@@ -121,7 +121,16 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                 4 => "4D",
                 _ => return None,
             };
-            let feature = match integer(storage, "feature", 0) {
+            let version = (
+                file.header().version,
+                file.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
+            );
+            let saved_feature = integer(storage, "feature", 0);
+            let feature = match if version < (281, 11) && (2..=3).contains(&saved_feature) {
+                1
+            } else {
+                saved_feature
+            } {
                 0 => "f1",
                 1 => "f2",
                 2 => "smooth_f1",

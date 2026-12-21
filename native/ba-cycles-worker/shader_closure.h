@@ -119,25 +119,60 @@ inline bool restore_closure(ccl::ShaderGraph &g, ccl::ShaderNode *marker, Bytes 
     g.relink(emission, node->output("BSDF"));
     return false;
   }
+  require(emission->links.size() == 1, "invalid volume closure output");
+  auto *dest = emission->links.front();
+  g.disconnect(dest);
+  g.connect(node->output("Volume"), dest);
+  return true;
+}
+
+inline bool volume_closure_tree(ccl::ShaderNode *node);
+
+inline bool volume_closure_input(ccl::ShaderInput *input)
+{
+  return input && input->link && volume_closure_tree(input->link->parent);
+}
+
+inline bool volume_closure_tree(ccl::ShaderNode *node)
+{
+  using namespace ccl;
+  if (node->type == AbsorptionVolumeNode::get_node_type() ||
+      node->type == ScatterVolumeNode::get_node_type() ||
+      node->type == PrincipledVolumeNode::get_node_type()) {
+    return true;
+  }
+  if (node->type == AddClosureNode::get_node_type() ||
+      node->type == MixClosureNode::get_node_type()) {
+    return volume_closure_input(node->input("Closure1")) &&
+           volume_closure_input(node->input("Closure2"));
+  }
+  return false;
+}
+
+inline void finalize_volume(ccl::ShaderGraph &g)
+{
+  using namespace ccl;
   auto *surface = g.output()->input("Surface");
   auto *boundary = g.output()->input("Volume");
-  require(surface->link && !boundary->link && emission->links.size() == 1,
-          "invalid volume root");
-  if (surface->link == emission) {
+  if (!surface->link || boundary->link)
+    return;
+  auto *top = surface->link->parent;
+  if (volume_closure_tree(top)) {
+    auto *source = surface->link;
     g.disconnect(surface);
-  } else {
-    auto *sum = surface->link->parent;
-    require(sum->type == AddClosureNode::get_node_type() &&
-                sum->input("Closure2")->link == emission && sum->input("Closure1")->link,
-            "invalid surface/volume pair");
-    auto *source = sum->input("Closure1")->link;
-    g.disconnect(surface);
-    g.disconnect(sum->input("Closure1"));
-    g.disconnect(sum->input("Closure2"));
-    g.connect(source, surface);
+    g.connect(source, boundary);
+    return;
   }
-  g.connect(node->output("Volume"), boundary);
-  return true;
+  if (top->type == AddClosureNode::get_node_type() &&
+      volume_closure_input(top->input("Closure2")) && top->input("Closure1")->link) {
+    auto *source = top->input("Closure1")->link;
+    auto *volume = top->input("Closure2")->link;
+    g.disconnect(surface);
+    g.disconnect(top->input("Closure1"));
+    g.disconnect(top->input("Closure2"));
+    g.connect(source, surface);
+    g.connect(volume, boundary);
+  }
 }
 
 // The auxiliary texture links only to Mix.B. Mix.A and Factor retain

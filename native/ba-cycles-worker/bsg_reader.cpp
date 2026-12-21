@@ -132,7 +132,7 @@ Store::Store(Bytes descriptor, Bytes arena)
   // The compact v1 producer fingerprints its layout + reduced socket vocabulary.
   // Require the corresponding graph fingerprint as well; never infer a dialect
   // from a socket that failed to resolve.
-  extended_registry = hex(schema) == "13505b81a9dacc0fb6c5aa8ba2f2480b111f99ff02afe3b054bc61d61ee837a8";
+  extended_registry = hex(schema) == "823921b5000f1769b12ffae58d5a73d750d1b559eacd210cecb812aaff563cd5";
   compact_registry = extended_registry ||
       hex(schema) == "ad6a2330d40d50ae7cc03d1aed12ea804522791d3bf0f8983d04660e2a270e1f";
   require(compact_registry || schema == hash_parts("BSG1/3B/1", {registry}),

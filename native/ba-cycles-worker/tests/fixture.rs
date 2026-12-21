@@ -549,7 +549,7 @@ pub(super) struct Extended {
 #[allow(dead_code)]
 pub(super) fn extended(dir: &Path, scene: Extended) {
     let registry =
-        *blake3::Hash::from_hex("48b687296218cec2c29d3feadd7148124a2d439c710e73d31186fdc1f872add9")
+        *blake3::Hash::from_hex("7e1385b501c254aa6b35576c85d2a01c224ec2925d7a94ad035ca44ea414af9c")
             .unwrap()
             .as_bytes();
     let kind = if scene.volume_padding == 0 {
@@ -816,7 +816,7 @@ fn build(
     let mut padding = 0;
     if let Some(ext) = &live.extended {
         store.schema = *blake3::Hash::from_hex(
-            "13505b81a9dacc0fb6c5aa8ba2f2480b111f99ff02afe3b054bc61d61ee837a8",
+            "823921b5000f1769b12ffae58d5a73d750d1b559eacd210cecb812aaff563cd5",
         )
         .unwrap()
         .as_bytes();

@@ -362,8 +362,9 @@ fn describe_with_sources(
         "ShaderNodeTexImage" | "ShaderNodeTexEnvironment" => {
             let old = n.image().map_or(n.id, |i| i.image_old);
             let (source, base, old) = libraries.image(file, old).unwrap_or((file, dir, old));
-            let Ok(hash) = super::image::texture(source, base, old, &mut scene.assets) else {
-                return Ok(None);
+            let hash = match super::image::texture(source, base, old, &mut scene.assets) {
+                Ok(hash) => hash,
+                Err(_) => super::image::missing(&mut scene.assets)?,
             };
             let image = source.get(old);
             let storage = file.get(n.old).and_then(|v| v.follow("storage"));
@@ -587,16 +588,17 @@ fn apply_legacy_principled(node: &BlenderNode, record: &mut Node) {
 fn emit_numeric(graph: &mut MaterialGraph) -> Option<()> {
     for i in 0..graph.links.len() {
         let link = &graph.links[i];
-        if link.dst != 0 && graph.nodes[&link.dst].input_kind(link.inlet) != Some(LinkKind::Closure)
-        {
+        let closure_input = if link.dst == 0 {
+            link.inlet == "surface"
+        } else {
+            graph.nodes[&link.dst].input_kind(link.inlet) == Some(LinkKind::Closure)
+        };
+        if !closure_input {
             continue;
         }
         let kind = graph.nodes[&link.src].output_kind(link.out)?;
         if kind == LinkKind::Closure {
             continue;
-        }
-        if graph.nodes.len() >= 64 || graph.links.len() >= 128 {
-            return None;
         }
         let id = graph.nodes.len() as u32 + 1;
         let mut params =
@@ -649,6 +651,17 @@ pub(super) fn graph(
     dir: &Path,
     output_type: &str,
 ) -> Result<Option<MaterialGraph>> {
+    graph_method(file, tree, scene, dir, output_type, "bump")
+}
+
+pub(super) fn graph_method(
+    file: &Blend<'_>,
+    tree: &NodeTree,
+    scene: &mut Scene,
+    dir: &Path,
+    output_type: &str,
+    displacement_method: &'static str,
+) -> Result<Option<MaterialGraph>> {
     if output_type == "ShaderNodeOutputWorld" {
         settings(file, scene, dir)?;
     }
@@ -663,9 +676,6 @@ pub(super) fn graph(
     let tree = flat.as_ref().map_or(tree, |f| &f.tree);
     let mut staged = Vec::new();
     let definition = |node: &BlenderNode, scene: &mut Scene| {
-        if node.idname == "ShaderNodeTexSky" && output_type != "ShaderNodeOutputWorld" {
-            return Ok(None);
-        }
         let original;
         let mut owner = (file, dir, &libraries);
         let node = if let Some(&old) = flat.as_ref().and_then(|f| f.original.get(&node.old)) {
@@ -684,6 +694,12 @@ pub(super) fn graph(
             && let Some(uv) = shader_attributes::named_uv(owner.0, node)
         {
             return Ok(Some(uv));
+        }
+        if node.idname == "ShaderNodeTexSky" {
+            if output_type == "ShaderNodeOutputWorld" {
+                return Ok(sky::environment(owner.0, node, scene));
+            }
+            return Ok(sky::material(owner.0, node));
         }
         describe_with_sources(owner.0, node, scene, owner.1, owner.2)
     };
@@ -706,8 +722,41 @@ pub(super) fn graph(
             "ShaderNodeVolumePrincipled" | "ShaderNodeVolumeAbsorption" | "ShaderNodeVolumeScatter"
         )
     };
-    let volume = root("Volume").filter(|(node, _)| is_volume(node));
-    let mut lower = |root: Option<(&BlenderNode, &Socket)>| -> Result<Option<MaterialGraph>> {
+    let volume_tree = |node: &BlenderNode| -> bool {
+        let mut stack = vec![node];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(node) = stack.pop() {
+            if !seen.insert(node.old) {
+                continue;
+            }
+            if is_volume(node) {
+                continue;
+            }
+            if !matches!(
+                node.idname.as_str(),
+                "ShaderNodeAddShader" | "ShaderNodeMixShader"
+            ) {
+                return false;
+            }
+            let mut linked = false;
+            for socket in node.inputs.iter().filter(|s| s.type_code == 3) {
+                if let Some((source, _)) = sources.upstream(node, socket) {
+                    linked = true;
+                    stack.push(source);
+                }
+            }
+            if !linked {
+                return false;
+            }
+        }
+        true
+    };
+    let volume = root("Volume").filter(|(node, _)| volume_tree(node));
+    let mut lower = |root: Option<(&BlenderNode, &Socket)>,
+                     inlet: &'static str,
+                     method: &'static str,
+                     volume_context: bool|
+     -> Result<Option<MaterialGraph>> {
         let Some((root, socket)) = root else {
             return Ok(None);
         };
@@ -729,7 +778,7 @@ pub(super) fn graph(
                 src: 1,
                 out,
                 dst: 0,
-                inlet: "surface",
+                inlet,
             }],
         };
         // Keep definitions, not just node IDs: one node can feed several
@@ -758,7 +807,7 @@ pub(super) fn graph(
                 let Some((source, socket)) = sources.upstream(node, input) else {
                     continue;
                 };
-                if is_volume(source) {
+                if is_volume(source) && !volume_context {
                     // A volume closure is not a surface or a numeric value.
                     continue;
                 }
@@ -806,17 +855,11 @@ pub(super) fn graph(
                     let Some(out) = def.outlet(source, socket) else {
                         continue;
                     };
-                    if pending.len() == 64 {
-                        return Ok(None);
-                    }
                     pending.push((source, def));
                     let src = pending.len() as u32;
                     ids.insert((source.old, pointiness), src);
                     (src, out)
                 };
-                if graph.links.len() == 128 {
-                    return Ok(None);
-                }
                 record.params.remove(inlet);
                 graph.links.push(Link {
                     src,
@@ -830,6 +873,50 @@ pub(super) fn graph(
             }
             graph.nodes.insert(index as u32 + 1, record);
             index += 1;
+        }
+        if inlet == "displacement" && method != "bump" {
+            let root_ty = graph.nodes.get(&1).map(|n| n.ty).unwrap_or("");
+            if matches!(root_ty, "displacement" | "vector_displacement") {
+                graph
+                    .nodes
+                    .get_mut(&1)
+                    .unwrap()
+                    .params
+                    .insert("displacement_method", Value::Enum(method.to_owned()));
+            } else {
+                let id = graph.nodes.len() as u32 + 1;
+                graph.nodes.insert(
+                    id,
+                    Node {
+                        ty: "vector_displacement",
+                        params: BTreeMap::from([
+                            ("displacement_method", Value::Enum(method.to_owned())),
+                            ("midlevel", Value::F32(0.)),
+                            ("scale", Value::F32(1.)),
+                            ("space", Value::Enum("world".into())),
+                        ]),
+                    },
+                );
+                let out = graph
+                    .links
+                    .iter()
+                    .find(|l| l.dst == 0 && l.inlet == "displacement")
+                    .context("missing displacement output link")?
+                    .out;
+                graph.links.push(Link {
+                    src: 1,
+                    out,
+                    dst: id,
+                    inlet: "vector",
+                });
+                let link = graph
+                    .links
+                    .iter_mut()
+                    .find(|l| l.dst == 0 && l.inlet == "displacement")
+                    .context("missing displacement output link")?;
+                link.src = id;
+                link.out = "displacement";
+            }
         }
         for (index, (_, def)) in pending.iter_mut().enumerate() {
             if let Some(bytes) = def.curve.take() {
@@ -872,8 +959,24 @@ pub(super) fn graph(
         // worker's bounded bump-refinement budget before publication.
         Ok((emit_numeric(&mut graph).is_some() && graph.encode().is_ok()).then_some(graph))
     };
-    let surface = lower(root("Surface").filter(|(node, _)| !is_volume(node)))?;
-    let result = match (surface, lower(volume)?) {
+    let surface = lower(
+        root("Surface").filter(|(node, _)| !is_volume(node)),
+        "surface",
+        "bump",
+        false,
+    )?;
+    let volume = lower(volume, "surface", "bump", true)?;
+    let displacement = if output_type == "ShaderNodeOutputMaterial" {
+        lower(
+            root("Displacement"),
+            "displacement",
+            displacement_method,
+            false,
+        )?
+    } else {
+        None
+    };
+    let mut result = match (surface, volume) {
         (Some(surface), Some(volume)) => {
             let mut combined = surface.clone();
             shader_closure::combine(&mut combined, volume);
@@ -916,6 +1019,12 @@ pub(super) fn graph(
         }
         _ => return Ok(None),
     };
+    if let Some(displacement) = displacement {
+        let mut candidate = result.clone();
+        if shader_closure::displacement(&mut candidate, displacement).is_some() {
+            result = candidate;
+        }
+    }
     // Only commit procedural assets reachable from the final validated DAG.
     for (hash, bytes) in staged {
         if result
@@ -967,6 +1076,40 @@ pub(super) fn lower(
     material_graph(blend, m, scene, base)
 }
 
+fn displacement_method(blend: &Blend<'_>, m: &Material) -> &'static str {
+    let value = || -> Option<i64> {
+        let id = blend.get(m.old)?;
+        if let Some(field) = id.field("displacement_method") {
+            return Some(field.int(""));
+        }
+        for key in ["id.system_properties", "id.properties"] {
+            let Some(root) = id
+                .follow(key)
+                .filter(|v| v.ty() == "IDProperty" && v.int("type") == 6)
+            else {
+                continue;
+            };
+            let Some(group) = root.list("data.group").find(|p| {
+                p.ty() == "IDProperty" && p.int("type") == 6 && p.string("name") == "cycles"
+            }) else {
+                continue;
+            };
+            if let Some(prop) = group
+                .list("data.group")
+                .find(|p| p.ty() == "IDProperty" && p.string("name") == "displacement_method")
+            {
+                return Some(prop.int("data.val"));
+            }
+        }
+        Some(0)
+    };
+    match value().unwrap_or(0) {
+        1 => "true",
+        2 => "both",
+        _ => "bump",
+    }
+}
+
 fn material_graph(
     blend: &Blend<'_>,
     m: &Material,
@@ -981,7 +1124,14 @@ fn material_graph(
             blend.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
         ) >= (500, 81);
     if let Some(tree) = m.node_tree()
-        && let Some(mut graph) = graph(blend, tree, scene, base, "ShaderNodeOutputMaterial")?
+        && let Some(mut graph) = graph_method(
+            blend,
+            tree,
+            scene,
+            base,
+            "ShaderNodeOutputMaterial",
+            displacement_method(blend, m),
+        )?
         && (versioned || graph != unlit())
     {
         shader_attributes::stage(blend, m, &mut graph, scene);

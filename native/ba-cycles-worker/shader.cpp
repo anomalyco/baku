@@ -183,7 +183,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   auto r = store.get(graph, 6);
   const auto fingerprint = r.hash();
   if (store.extended_registry)
-    require(hex(fingerprint) == "48b687296218cec2c29d3feadd7148124a2d439c710e73d31186fdc1f872add9",
+    require(hex(fingerprint) == "7e1385b501c254aa6b35576c85d2a01c224ec2925d7a94ad035ca44ea414af9c",
             "extended compact shader registry mismatch");
   else if (store.compact_registry)
     require(hex(fingerprint) == "d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8",
@@ -219,7 +219,8 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     auto &v = nodes.emplace(id, Vertex{g->create_node(type), {}, {}}).first->second;
     const TextureAsset *asset = nullptr;
     const auto params = r.u32();
-    require(params <= type->inputs.size() + (name == "displacement"), "too many shader parameters");
+    const bool displacement = name == "displacement" || name == "vector_displacement";
+    require(params <= type->inputs.size() + displacement, "too many shader parameters");
     uint32_t last = 0;
     for (uint32_t j = 0; j < params; ++j) {
       const auto sid = r.u32();
@@ -231,7 +232,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
       Reader value{r.take(r.u32())};
       // The material owns this setting in Cycles. Carry it as an optional
       // enum on one displacement node in the compact graph.
-      if (store.extended_registry && name == "displacement" && socket == "displacement_method") {
+      if (store.extended_registry && displacement && socket == "displacement_method") {
         require(!has_method && tag == 7, "invalid displacement method");
         const auto &mode = strings.at(value.u32());
         value.end();
@@ -366,6 +367,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
       volume_marker = asset->volume_binding == Hash{} ? graph : asset->volume_binding;
     }
   }
+  finalize_volume(*g);
   const bool displaced = method != DISPLACE_BUMP && g->output()->input("Displacement")->link;
   auto *result = existing ? existing : scene.create_node<Shader>();
   result->set_displacement_method(method);

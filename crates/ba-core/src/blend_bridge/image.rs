@@ -7,13 +7,143 @@ mod texture_exr;
 use anyhow::{Context, Result, ensure};
 use ba_blend::Blend;
 use ba_scene_graph::{AssetIndex, H};
-#[cfg(test)]
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use std::{
     borrow::Cow,
     io::{Cursor, Read},
-    path::{Component, Path},
+    path::Path,
 };
+
+fn encode_png(pixels: &[u8], width: u32, height: u32, color: ExtendedColorType) -> Result<Vec<u8>> {
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png).write_image(pixels, width, height, color)?;
+    Ok(png)
+}
+
+fn tga_to_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(bytes.len() >= 18, "short TGA header");
+    let id_len = usize::from(bytes[0]);
+    let cmap_type = bytes[1];
+    let image_type = bytes[2];
+    let cmap_len = usize::from(u16::from_le_bytes([bytes[5], bytes[6]]));
+    let cmap_depth = usize::from(bytes[7]);
+    let width = usize::from(u16::from_le_bytes([bytes[12], bytes[13]]));
+    let height = usize::from(u16::from_le_bytes([bytes[14], bytes[15]]));
+    let depth = usize::from(bytes[16]);
+    let descriptor = bytes[17];
+    ensure!(
+        width > 0 && height > 0 && matches!(depth, 8 | 16 | 24 | 32),
+        "invalid TGA geometry"
+    );
+    ensure!(cmap_type <= 1, "invalid TGA palette");
+    let cmap_entry = cmap_depth.div_ceil(8);
+    let cmap_bytes = cmap_len
+        .checked_mul(cmap_entry)
+        .context("TGA palette overflow")?;
+    let header = 18usize
+        .checked_add(id_len)
+        .and_then(|n| n.checked_add(cmap_bytes))
+        .context("TGA header overflow")?;
+    ensure!(header <= bytes.len(), "truncated TGA header");
+    let mut data = &bytes[header..];
+    let pixel_bytes = depth / 8;
+    let count = width.checked_mul(height).context("TGA size overflow")?;
+    let rle = matches!(image_type, 9..=11);
+    let color = matches!(image_type, 1 | 2 | 9 | 10);
+    let gray = matches!(image_type, 3 | 11);
+    ensure!(
+        (color && matches!(image_type, 1 | 9) && cmap_type == 1
+            || color && matches!(image_type, 2 | 10) && cmap_type == 0 && depth >= 16
+            || gray && matches!(image_type, 3 | 11) && cmap_type == 0 && depth == 8),
+        "unsupported TGA type"
+    );
+    let mut raw = Vec::with_capacity(count.checked_mul(4).context("TGA size overflow")?);
+    let decode_pixel = |p: &[u8]| -> Result<[u8; 4]> {
+        if gray {
+            return Ok([p[0], p[0], p[0], 255]);
+        }
+        if matches!(image_type, 1 | 9) {
+            let index = usize::from(p[0]);
+            ensure!(index < cmap_len, "TGA palette index");
+            let start = 18 + id_len + index * cmap_entry;
+            let c = &bytes[start..start + cmap_entry];
+            return Ok(match cmap_entry {
+                3 => [c[2], c[1], c[0], 255],
+                4 => [c[2], c[1], c[0], c[3]],
+                _ => return Err(anyhow::anyhow!("unsupported TGA palette depth")),
+            });
+        }
+        Ok(match depth {
+            16 => {
+                let v = u16::from_le_bytes([p[0], p[1]]);
+                let r = (v >> 10) & 31;
+                let g = (v >> 5) & 31;
+                let b = v & 31;
+                [
+                    ((r * 255 + 15) / 31) as u8,
+                    ((g * 255 + 15) / 31) as u8,
+                    ((b * 255 + 15) / 31) as u8,
+                    255,
+                ]
+            }
+            24 => [p[2], p[1], p[0], 255],
+            _ => [p[2], p[1], p[0], p[3]],
+        })
+    };
+    if rle {
+        while raw.len() / 4 < count {
+            let packet = *data.first().context("truncated TGA RLE")?;
+            data = &data[1..];
+            let n = usize::from(packet & 0x7f) + 1;
+            ensure!(raw.len() / 4 + n <= count, "TGA RLE overflow");
+            if packet & 0x80 != 0 {
+                ensure!(data.len() >= pixel_bytes, "truncated TGA pixel");
+                let px = decode_pixel(&data[..pixel_bytes])?;
+                data = &data[pixel_bytes..];
+                for _ in 0..n {
+                    raw.extend_from_slice(&px);
+                }
+            } else {
+                let need = n.checked_mul(pixel_bytes).context("TGA size overflow")?;
+                ensure!(data.len() >= need, "truncated TGA pixels");
+                for chunk in data[..need].chunks_exact(pixel_bytes) {
+                    raw.extend_from_slice(&decode_pixel(chunk)?);
+                }
+                data = &data[need..];
+            }
+        }
+    } else {
+        let need = count
+            .checked_mul(pixel_bytes)
+            .context("TGA size overflow")?;
+        ensure!(data.len() >= need, "truncated TGA pixels");
+        for chunk in data[..need].chunks_exact(pixel_bytes) {
+            raw.extend_from_slice(&decode_pixel(chunk)?);
+        }
+    }
+    let top = descriptor & 0x20 != 0;
+    let right = descriptor & 0x10 != 0;
+    let row = width * 4;
+    let mut pixels = vec![0u8; raw.len()];
+    for y in 0..height {
+        let src_y = if top { y } else { height - 1 - y };
+        let src = &raw[src_y * row..(src_y + 1) * row];
+        let dst = &mut pixels[y * row..(y + 1) * row];
+        if right {
+            for x in 0..width {
+                dst[x * 4..x * 4 + 4].copy_from_slice(&src[(width - 1 - x) * 4..(width - x) * 4]);
+            }
+        } else {
+            dst.copy_from_slice(src);
+        }
+    }
+    encode_png(
+        &pixels,
+        u32::try_from(width)?,
+        u32::try_from(height)?,
+        ExtendedColorType::Rgba8,
+    )
+}
 
 /// Preserve the encoded bytes. Transcoding a JPEG to PNG on every
 /// import duplicated the worker's decode and inflated large leases.
@@ -31,35 +161,95 @@ fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
         );
         return Ok(bytes);
     }
-    ensure!(
-        bytes.len() >= 3 && bytes.starts_with(&[0xff, 0xd8, 0xff]),
-        "expected packed or relative PNG, Radiance, EXR or JPEG image"
-    );
-    let mut reader =
-        image::ImageReader::with_format(Cursor::new(bytes.as_ref()), image::ImageFormat::Jpeg);
-    reader.limits(image::Limits::no_limits());
-    let (width, height) = reader.into_dimensions()?;
-    ensure!(width > 0 && height > 0, "unsupported image dimensions");
-    Ok(bytes)
+    if bytes.len() >= 3 && bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        let mut reader =
+            image::ImageReader::with_format(Cursor::new(bytes.as_ref()), image::ImageFormat::Jpeg);
+        reader.limits(image::Limits::no_limits());
+        let (width, height) = reader.into_dimensions()?;
+        ensure!(width > 0 && height > 0, "unsupported image dimensions");
+        return Ok(bytes);
+    }
+    if let Ok(png) = tga_to_png(bytes.as_ref()) {
+        return Ok(Cow::Owned(png));
+    }
+    Err(anyhow::anyhow!(
+        "expected packed or relative PNG, Radiance, EXR, JPEG or TGA image"
+    ))
 }
 
 fn relative(base: &Path, name: &str) -> Result<Vec<u8>> {
-    let relative = Path::new(name.strip_prefix("//").unwrap_or(name));
-    ensure!(
-        relative
-            .components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
-        "expected a document-relative image path"
-    );
-    let root = base.canonicalize()?;
-    let path = root.join(relative).canonicalize()?;
-    ensure!(
-        path.starts_with(root) && path.is_file(),
-        "image outside document"
-    );
+    let name = name.replace('\\', "/");
+    let relative = name.strip_prefix("//").unwrap_or(&name);
+    let relative = Path::new(relative);
+    let path = if relative.is_absolute() {
+        relative.to_path_buf()
+    } else {
+        base.join(relative)
+    };
+    let path = path.canonicalize()?;
+    ensure!(path.is_file(), "missing image file");
     let mut bytes = Vec::new();
     std::fs::File::open(path)?.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+fn hsv_to_rgb(h: f32) -> [u8; 3] {
+    let (s, v) = (0.9f32, 0.9f32);
+    let clamp = |x: f32| x.clamp(0., 1.);
+    let nr = clamp((h * 6. - 3.).abs() - 1.);
+    let ng = clamp(2. - (h * 6. - 2.).abs());
+    let nb = clamp(2. - (h * 6. - 4.).abs());
+    let r = ((nr - 1.) * s + 1.) * v;
+    let g = ((ng - 1.) * s + 1.) * v;
+    let b = ((nb - 1.) * s + 1.) * v;
+    [(r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8]
+}
+
+fn generated_grid(width: usize, height: usize) -> Vec<u8> {
+    let mut pixels = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let hoffs = 0.125 * (y as f32 / 32.).floor();
+        for x in 0..width {
+            let light = ((x / 32) + (y / 32)) % 2 == 0;
+            let c = if light { 150 } else { 64 };
+            let at = (y * width + x) * 4;
+            pixels[at..at + 4].copy_from_slice(&[c, c, c, 255]);
+            let test_x = ((x % 32) as i32 - 16).abs();
+            let test_y = ((y % 32) as i32 - 16).abs();
+            if test_x < 4 && test_y < 4 && (test_x < 1 || test_y < 1) {
+                let h = (0.125 * (x as f32 / 32.).floor() - hoffs).abs() % 1.;
+                let [r, g, b] = hsv_to_rgb(h);
+                pixels[at..at + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+    }
+    pixels
+}
+
+fn generated(blend: &Blend<'_>, image: &ba_blend::library::Image) -> Result<Vec<u8>> {
+    let raw = blend.get(image.old).context("missing generated image")?;
+    let width = raw.field("gen_x").map_or(0, |v| v.int(""));
+    let height = raw.field("gen_y").map_or(0, |v| v.int(""));
+    ensure!(width > 0 && height > 0, "invalid generated image size");
+    let width = usize::try_from(width)?;
+    let height = usize::try_from(height)?;
+    match raw.field("gen_type").map_or(0, |v| v.int("")) {
+        1 => {
+            let pixels = generated_grid(width, height);
+            encode_png(
+                &pixels,
+                u32::try_from(width)?,
+                u32::try_from(height)?,
+                ExtendedColorType::Rgba8,
+            )
+        }
+        _ => Err(anyhow::anyhow!("unsupported generated image type")),
+    }
+}
+
+pub fn missing(assets: &mut AssetIndex) -> Result<H> {
+    let png = encode_png(&[255, 0, 255], 1, 1, ExtendedColorType::Rgb8)?;
+    Ok(assets.intern_encoded(vec![Cow::Owned(png)])?)
 }
 
 /// A single content-addressed asset carries the tile list and encoded pixels.
@@ -186,6 +376,8 @@ pub fn texture(blend: &Blend<'_>, base: &Path, old: u64, assets: &mut AssetIndex
         .context("missing image ID")?;
     let mut parts = if image.source == 6 {
         tiled(blend, base, &image)?
+    } else if image.source == 4 {
+        vec![Cow::Owned(generated(blend, &image)?)]
     } else if let Some(packed) = image.packed_bytes(blend) {
         vec![normalized(Cow::Borrowed(packed))?]
     } else {
