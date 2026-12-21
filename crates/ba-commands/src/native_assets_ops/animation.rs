@@ -217,7 +217,7 @@ pub fn write(
         let rotates = series
             .iter()
             .any(|(_, rotation, _)| rotation.dot(rest_rotation).abs() < 1. - 1e-9);
-        let tracks = [
+        let outputs = [
             (
                 "translation",
                 "VEC3",
@@ -227,7 +227,7 @@ pub fn write(
             ("rotation", "VEC4", rotates, rotations),
             ("scale", "VEC3", moves(&scales, &rest_trs.2), scales),
         ];
-        for (path, kind, moving, values) in tracks {
+        for (path, kind, moving, values) in outputs {
             if !moving {
                 continue;
             }

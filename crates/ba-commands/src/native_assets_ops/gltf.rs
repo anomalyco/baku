@@ -870,7 +870,7 @@ pub fn split(glb: &[u8], bin_name: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
 }
 
 /// One animated property of a node.
-struct Track {
+struct Curve {
     node: usize,
     property: gltf::animation::Property,
     interpolation: gltf::animation::Interpolation,
@@ -880,7 +880,7 @@ struct Track {
     values: Vec<[f32; 4]>,
 }
 
-impl Track {
+impl Curve {
     fn sample(&self, time: f32) -> [f32; 4] {
         use gltf::animation::{Interpolation, Property};
         let cubic = self.interpolation == Interpolation::CubicSpline;
@@ -943,7 +943,7 @@ fn bake(
         .name()
         .map(str::to_owned)
         .unwrap_or_else(|| format!("animation {}", animation.index()));
-    let mut tracks = Vec::new();
+    let mut curves = Vec::new();
     let mut morphs = 0usize;
     for channel in animation.channels() {
         let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
@@ -975,7 +975,7 @@ fn bake(
         {
             return Err(bad());
         }
-        tracks.push(Track {
+        curves.push(Curve {
             node: channel.target().node().index(),
             property: channel.target().property(),
             interpolation,
@@ -988,7 +988,7 @@ fn bake(
             "{label}: {morphs} morph target channel(s) not imported"
         ));
     }
-    if tracks.is_empty() {
+    if curves.is_empty() {
         return Ok(());
     }
     // Parents before children, from the scene's roots.
@@ -1004,17 +1004,17 @@ fn bake(
         );
     }
     let mut moving = vec![false; nodes.len()];
-    for track in &tracks {
-        moving[track.node] = true;
+    for curve in &curves {
+        moving[curve.node] = true;
     }
     for &(node, parent) in &order {
         moving[node] |= parent.is_some_and(|parent| moving[parent]);
     }
-    let start = tracks
+    let start = curves
         .iter()
         .map(|t| t.times[0])
         .fold(f32::INFINITY, f32::min);
-    let end = tracks
+    let end = curves
         .iter()
         .map(|t| t.times[t.times.len() - 1])
         .fold(f32::NEG_INFINITY, f32::max);
@@ -1041,10 +1041,10 @@ fn bake(
     for frame in first..=last {
         let time = (frame as f64 / f64::from(fps)) as f32;
         let mut local = rest.clone();
-        for track in &tracks {
-            let value = track.sample(time);
-            let (translation, rotation, scale) = &mut local[track.node];
-            match track.property {
+        for curve in &curves {
+            let value = curve.sample(time);
+            let (translation, rotation, scale) = &mut local[curve.node];
+            match curve.property {
                 Property::Translation => translation.copy_from_slice(&value[..3]),
                 Property::Rotation => *rotation = value,
                 Property::Scale => scale.copy_from_slice(&value[..3]),

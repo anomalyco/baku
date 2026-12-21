@@ -2583,3 +2583,51 @@ fn gltf_animation_is_baked_onto_the_objects_it_moves() {
     assert!(near(bulb[12], [reach, reach, 4.]), "{:?}", bulb[12]);
     assert!(near(bulb[24], [0., 2., 4.]), "{:?}", bulb[24]);
 }
+
+#[test]
+fn fbx_embeds_textures_and_reads_them_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("hull.gltf");
+    std::fs::write(&source, pbr_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    run(&mut engine, "asset.import", json!({"path": text(&source)})).unwrap();
+    let path = dir.path().join("hull.fbx");
+    let exported = run(
+        &mut engine,
+        "asset.export",
+        json!({"path": text(&path), "objects": ["Tri"]}),
+    )
+    .unwrap();
+    let warnings = exported["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].as_str().unwrap().contains("metallic-roughness"));
+    let read = fbx::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    let hull = &read.materials[0];
+    let image = |index: Option<usize>| {
+        let texture = &read.textures[index.unwrap()];
+        let pixel = ::image::load_from_memory(&texture.bytes)
+            .unwrap()
+            .into_rgba8();
+        (texture.name.as_str(), pixel.get_pixel(0, 0).0)
+    };
+    assert_eq!(image(hull.texture), ("albedo.png", [200, 100, 50, 128]));
+    assert_eq!(
+        image(hull.normal_texture),
+        ("normal.png", [128, 128, 255, 255])
+    );
+    assert_eq!(image(hull.emissive_texture), ("glow.png", [255, 0, 0, 255]));
+    // The images come back wired on import.
+    let mut target = NativeEngine::new().unwrap();
+    let imported = run(&mut target, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert_eq!(
+        imported["datablocks"]["images"].as_array().unwrap().len(),
+        3
+    );
+    let material = target.find(Kind::Material, "Hull").unwrap();
+    let tree = target.node_tree(material).unwrap().unwrap();
+    let principled = target.find_node(tree, "Principled BSDF").unwrap();
+    for input in ["Base Color", "Normal", "Emission Color"] {
+        assert!(feeds(&target, tree, principled, input).is_some(), "{input}");
+    }
+}

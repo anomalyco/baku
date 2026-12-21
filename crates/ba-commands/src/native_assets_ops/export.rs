@@ -2,8 +2,9 @@
 //!
 //! GLB and .gltf come from the evaluated frame through `ba_core::glb`, with
 //! the document's material names and PBR images, then have their textures
-//! resized and their geometry compressed as asked; OBJ, STL and FBX come from
-//! the polygon model. USD and Alembic have no native writer and are refused
+//! resized and their geometry compressed as asked, and with the objects'
+//! motion over a frame range as an animation; OBJ, STL and FBX come from the
+//! polygon model, FBX with its images embedded. USD and Alembic have no native writer and are refused
 //! by name, as is anything else this writer would silently drop.
 use super::{
     NativeContext, animation, draco, elapsed_ms, failed, fbx,
@@ -704,8 +705,15 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                     path: path.clone(),
                     data: Payload::Staged(staged),
                 });
-                if !model.textures.is_empty() {
-                    warnings.push("textures are not embedded in the FBX file".into());
+                if model
+                    .materials
+                    .iter()
+                    .any(|material| material.metallic_roughness_texture.is_some())
+                {
+                    warnings.push(
+                        "metallic-roughness textures are not written: an FBX Phong material has no slot for them"
+                            .into(),
+                    );
                 }
             }
         }

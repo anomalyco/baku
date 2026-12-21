@@ -1,7 +1,7 @@
 //! FBX through the vendored writer and the `ufbx` reader. Geometry is written
 //! in world space, Y up, in centimetres as FBX tools expect, and read back
 //! into Z-up metres whatever the file's own axes and units are.
-use super::model::{Material, Mesh, Model, z_up_to_y_up};
+use super::model::{Material, Mesh, Model, Texture, z_up_to_y_up};
 use glam::Mat4;
 use std::collections::HashMap;
 use std::path::Path;
@@ -55,9 +55,46 @@ pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
     });
     fbx.set_unit_scale_factor(1.0);
     fbx.set_save_info("", "Baku", "Baku", "5.3.0")?;
+    // Each image is embedded once, under a file name its bytes can be saved as.
+    let mut videos = Vec::with_capacity(model.textures.len());
+    for texture in &model.textures {
+        let extension = match image::guess_format(&texture.bytes) {
+            Ok(format) => format.extensions_str().first().copied().unwrap_or("png"),
+            Err(_) => "png",
+        };
+        let file = if texture
+            .name
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{extension}"))
+        {
+            texture.name.clone()
+        } else {
+            format!("{}.{extension}", texture.name)
+        };
+        let video = fbx.create_video(&texture.name);
+        fbx.video_set_filename(video, &file);
+        fbx.video_set_relative_filename(video, &file);
+        fbx.video_set_content(video, &texture.bytes);
+        videos.push((video, file));
+    }
     let mut materials = Vec::with_capacity(model.materials.len());
     for material in &model.materials {
-        materials.push(phong(&mut fbx, material)?);
+        let handle = phong(&mut fbx, material)?;
+        for (property, image) in [
+            ("DiffuseColor", material.texture),
+            ("NormalMap", material.normal_texture),
+            ("EmissiveColor", material.emissive_texture),
+        ] {
+            let Some((video, file)) = image.and_then(|index| videos.get(index)) else {
+                continue;
+            };
+            let texture = fbx.create_texture(&format!("{}_{property}", material.name));
+            fbx.texture_set_video(texture, *video);
+            fbx.texture_set_filename(texture, file);
+            fbx.texture_set_relative_filename(texture, file);
+            fbx.material_set_texture(handle, property, texture);
+        }
+        materials.push(handle);
     }
     // Faces without a material share one neutral material where others have one.
     let mut neutral = None;
@@ -155,7 +192,40 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
     let scene = ufbx::load_memory(bytes, options)
         .map_err(|e| format!("cannot read FBX: {}", e.description.as_ref() as &str))?;
     let mut model = Model::default();
-    let mut textured = 0usize;
+    // An embedded image is imported once, whichever materials sample it.
+    let mut embedded: Vec<(u32, usize)> = Vec::new();
+    let mut external = 0usize;
+    let mut image_of = |map: &ufbx::MaterialMap, model: &mut Model| -> Option<usize> {
+        let texture = map.texture.as_ref()?;
+        // A layered texture reads through to the file it holds.
+        let texture = texture.file_textures.iter().next().unwrap_or(texture);
+        let id = texture.element.element_id;
+        if let Some((_, index)) = embedded.iter().find(|(known, _)| *known == id) {
+            return Some(*index);
+        }
+        let bytes: &[u8] = texture.content.as_ref();
+        let readable = matches!(
+            image::guess_format(bytes),
+            Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+        );
+        if !readable {
+            external += 1;
+            return None;
+        }
+        let file: &str = texture.relative_filename.as_ref();
+        let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+        let name = if name.is_empty() {
+            texture.element.name.as_ref()
+        } else {
+            name
+        };
+        model.textures.push(Texture {
+            name: name.to_owned(),
+            bytes: bytes.to_vec(),
+        });
+        embedded.push((id, model.textures.len() - 1));
+        Some(model.textures.len() - 1)
+    };
     for source in scene.materials.iter() {
         let mut material = Material::named(source.element.name.as_ref() as &str);
         let pbr = &source.pbr;
@@ -188,13 +258,18 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
             let c = &pbr.emission_color.value_vec4;
             material.emissive = [c.x, c.y, c.z].map(|v| (v * factor) as f32);
         }
-        textured += usize::from(pbr.base_color.texture.is_some());
+        material.texture = image_of(&pbr.base_color, &mut model);
+        material.normal_texture = image_of(&pbr.normal_map, &mut model);
+        material.emissive_texture = image_of(&pbr.emission_color, &mut model);
+        if material.emissive_texture.is_some() && material.emissive == [0.; 3] {
+            material.emissive = [1.; 3];
+        }
         model.materials.push(material);
     }
-    if textured > 0 {
-        model
-            .warnings
-            .push(format!("{textured} FBX texture(s) not imported"));
+    if external > 0 {
+        model.warnings.push(format!(
+            "{external} FBX texture(s) not imported: the file names them without embedding a PNG, JPEG or WebP image"
+        ));
     }
     let material_index = |material: &ufbx::Material| {
         scene
