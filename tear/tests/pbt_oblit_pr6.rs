@@ -646,6 +646,8 @@ return {
                 let operator_seen = match (confined, scene_operator) {
                     (_, true) => "ran",
                     (true, false) => "denied",
+                    // A file operator the session serves reaches its writer, which wants a path.
+                    (false, false) if operator == "export_scene.gltf" => "VALIDATION_ERROR",
                     (false, false) => "RNA_ERROR",
                 };
                 assert_eq!(seen["operator"], operator_seen, "{operator}");
