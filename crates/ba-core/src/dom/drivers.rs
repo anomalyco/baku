@@ -575,6 +575,24 @@ fn pointer_bytes(header: Header, address: u64) -> Result<Vec<u8>> {
     }
 }
 
+fn int32_bytes(header: Header, value: i32) -> Vec<u8> {
+    match header.endian {
+        ba_blend::Endian::Little => value.to_le_bytes().to_vec(),
+        ba_blend::Endian::Big => value.to_be_bytes().to_vec(),
+    }
+}
+
+fn escape_rna_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn target_field_span(dna: &Dna, field: &str) -> Result<(usize, usize, usize)> {
     let sdna = dna
         .find("DriverTarget")
@@ -618,31 +636,38 @@ fn write_target_bytes(
     Ok(())
 }
 
-fn ensure_anim_data(e: &mut Edit<'_>, id_old: u64) -> Result<Key> {
-    let id_key = Key::id(id_old);
-    let value = e.value(id_key)?;
+fn ensure_anim_data(e: &mut Edit<'_>, target_key: Key) -> Result<Key> {
+    let value = e.value(target_key)?;
     if value.field("adt").is_none() {
         return Err(ShimError::unsupported(format!(
             "{} has no animation data",
             value.ty()
         )));
     }
+    let owner = target_key.owner;
     let adt_old = value.ptr("adt");
     if adt_old != 0 {
-        let key = Key::data(id_old, adt_old);
+        let key = Key::data(owner, adt_old);
         if e.value(key)?.ty() != "AnimData" {
             return Err(ShimError::invalid("invalid animation data"));
         }
         return Ok(key);
     }
-    let adt = e.add(id_old, "AnimData", 1)?;
-    e.ptr(id_key, "adt", adt.old)?;
+    let adt = e.add(owner, "AnimData", 1)?;
+    e.ptr(target_key, "adt", adt.old)?;
+    if e.file
+        .dna()
+        .find("AnimData")
+        .and_then(|sdna| e.file.dna().field(sdna, "act_influence"))
+        .is_some()
+    {
+        e.floats(adt, "act_influence", &[1.0])?;
+    }
     Ok(adt)
 }
 
-fn existing_anim_data(e: &mut Edit<'_>, id_old: u64) -> Result<Option<Key>> {
-    let id_key = Key::id(id_old);
-    let value = e.value(id_key)?;
+fn existing_anim_data(e: &mut Edit<'_>, target_key: Key) -> Result<Option<Key>> {
+    let value = e.value(target_key)?;
     if value.field("adt").is_none() {
         return Ok(None);
     }
@@ -650,7 +675,7 @@ fn existing_anim_data(e: &mut Edit<'_>, id_old: u64) -> Result<Option<Key>> {
     if adt_old == 0 {
         return Ok(None);
     }
-    let key = Key::data(id_old, adt_old);
+    let key = Key::data(target_key.owner, adt_old);
     if e.value(key)?.ty() != "AnimData" {
         return Err(ShimError::invalid("invalid animation data"));
     }
@@ -686,16 +711,205 @@ fn collect_variable_children(id_old: u64, channel: Value<'_>) -> Vec<Key> {
     keys
 }
 
+struct DriverTargetInfo {
+    namespace_owner: u64,
+    target_key: Key,
+    full_path: String,
+}
+
 impl NativeEngine {
-    /// Resolve the owning ID for a driver operation and the RNA path prefix
-    /// from that ID to `h` (empty when `h` is the ID itself).
-    fn driver_owner(&self, h: Handle) -> Result<(u64, Handle, String)> {
+    fn node_tree_path(&self, h: Handle) -> Result<Option<(Key, String)>> {
         let value = self.value(h)?;
-        let id_old = h.owner();
-        if h.old() == id_old {
-            return Ok((id_old, h, String::new()));
+        let ty = value.ty();
+        if !matches!(ty, "bNode" | "bNodeSocket") {
+            return Ok(None);
         }
-        let id_handle = self.handle(Key::id(id_old))?;
+        let owner_old = h.owner();
+        let owner_value = self
+            .document()
+            .get(owner_old)
+            .ok_or_else(|| ShimError::removed("missing owning ID"))?;
+        for tree in self.document().node_trees() {
+            let is_top = tree.old == owner_old
+                && self
+                    .document()
+                    .block(tree.old)
+                    .is_some_and(|block| block.code != *b"DATA");
+            let is_embedded = !is_top && owner_value.block(tree.old).is_some();
+            if !is_top && !is_embedded {
+                continue;
+            }
+            let target_key = if is_top {
+                Key::id(tree.old)
+            } else {
+                Key::data(owner_old, tree.old)
+            };
+            for node in &tree.nodes {
+                let node_name = if node.name.is_empty() {
+                    &node.label
+                } else {
+                    &node.name
+                };
+                let node_prefix = format!("nodes[\"{}\"]", escape_rna_name(node_name));
+                if ty == "bNode" && node.old == h.old() {
+                    return Ok(Some((target_key, node_prefix)));
+                }
+                if ty != "bNodeSocket" {
+                    continue;
+                }
+                if let Some(socket) = node.inputs.iter().find(|socket| socket.old == h.old()) {
+                    let name = if socket.identifier.is_empty() {
+                        &socket.name
+                    } else {
+                        &socket.identifier
+                    };
+                    return Ok(Some((
+                        target_key,
+                        format!("{node_prefix}.inputs[\"{}\"]", escape_rna_name(name)),
+                    )));
+                }
+                if let Some(socket) = node.outputs.iter().find(|socket| socket.old == h.old()) {
+                    let name = if socket.identifier.is_empty() {
+                        &socket.name
+                    } else {
+                        &socket.identifier
+                    };
+                    return Ok(Some((
+                        target_key,
+                        format!("{node_prefix}.outputs[\"{}\"]", escape_rna_name(name)),
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve the block that holds animation data for `h`, its namespace
+    /// owner, and the full RNA path for `path` relative to that block.
+    fn driver_full_path(&self, h: Handle, path: &str) -> Result<DriverTargetInfo> {
+        validate_data_path(path)?;
+        let value = self.value(h)?;
+        let ty = value.ty();
+        if h.old() == h.owner() || ty == "bNodeTree" || value.field("adt").is_some() {
+            return Ok(DriverTargetInfo {
+                namespace_owner: h.key.owner,
+                target_key: h.key,
+                full_path: path.to_owned(),
+            });
+        }
+        let join = |prefix: &str| {
+            if prefix.is_empty() {
+                path.to_owned()
+            } else {
+                join_rna_path(prefix, path)
+            }
+        };
+        if ty == "Bone" {
+            let armature_old = h.owner();
+            let object = self
+                .document()
+                .ids("OB")
+                .find(|object| object.ptr("data") == armature_old)
+                .ok_or_else(|| ShimError::missing("no object using this armature"))?;
+            let object_old = object.old();
+            let prefix = format!("pose.bones[\"{}\"]", escape_rna_name(value.string("name")));
+            return Ok(DriverTargetInfo {
+                namespace_owner: object_old,
+                target_key: Key::id(object_old),
+                full_path: join(&prefix),
+            });
+        }
+        if ty == "bPoseChannel" {
+            let owner_old = h.owner();
+            let object_old = if self
+                .document()
+                .get(owner_old)
+                .is_some_and(|object| object.ty() == "Object")
+            {
+                owner_old
+            } else {
+                self.document()
+                    .ids("OB")
+                    .find(|object| {
+                        object
+                            .follow("pose")
+                            .is_some_and(|pose| pose.list("chanbase").any(|p| p.old() == h.old()))
+                    })
+                    .ok_or_else(|| ShimError::removed("missing owning ID"))?
+                    .old()
+            };
+            let prefix = format!("pose.bones[\"{}\"]", escape_rna_name(value.string("name")));
+            return Ok(DriverTargetInfo {
+                namespace_owner: object_old,
+                target_key: Key::id(object_old),
+                full_path: join(&prefix),
+            });
+        }
+        if ty.ends_with("ModifierData") {
+            let owner_old = h.owner();
+            let owner = self
+                .document()
+                .get(owner_old)
+                .ok_or_else(|| ShimError::removed("missing owning ID"))?;
+            let item = owner
+                .list("modifiers")
+                .find(|item| item.old() == h.old())
+                .ok_or_else(|| ShimError::missing("modifier is not on its object"))?;
+            let name = if item.field("modifier.name").is_some() {
+                item.string("modifier.name")
+            } else {
+                item.string("name")
+            };
+            let prefix = format!("modifiers[\"{}\"]", escape_rna_name(name));
+            return Ok(DriverTargetInfo {
+                namespace_owner: owner_old,
+                target_key: Key::id(owner_old),
+                full_path: join(&prefix),
+            });
+        }
+        if ty == "bConstraint" {
+            let owner_old = h.owner();
+            let owner = self
+                .document()
+                .get(owner_old)
+                .ok_or_else(|| ShimError::removed("missing owning ID"))?;
+            let name = value.string("name");
+            if owner.list("constraints").any(|item| item.old() == h.old()) {
+                let prefix = format!("constraints[\"{}\"]", escape_rna_name(name));
+                return Ok(DriverTargetInfo {
+                    namespace_owner: owner_old,
+                    target_key: Key::id(owner_old),
+                    full_path: join(&prefix),
+                });
+            }
+            if let Some(pose) = owner.follow("pose") {
+                for channel in pose.list("chanbase") {
+                    if channel
+                        .list("constraints")
+                        .any(|item| item.old() == h.old())
+                    {
+                        let prefix = format!(
+                            "pose.bones[\"{}\"].constraints[\"{}\"]",
+                            escape_rna_name(channel.string("name")),
+                            escape_rna_name(name)
+                        );
+                        return Ok(DriverTargetInfo {
+                            namespace_owner: owner_old,
+                            target_key: Key::id(owner_old),
+                            full_path: join(&prefix),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some((target_key, prefix)) = self.node_tree_path(h)? {
+            return Ok(DriverTargetInfo {
+                namespace_owner: target_key.owner,
+                target_key,
+                full_path: join(&prefix),
+            });
+        }
+        let id_old = h.owner();
         let owner = self
             .document()
             .get(id_old)
@@ -704,7 +918,7 @@ impl NativeEngine {
         let sdna = dna
             .find(owner.ty())
             .ok_or_else(|| ShimError::unsupported("missing owner SDNA"))?;
-        let target_ty = value.ty();
+        let target_ty = ty;
         if let Some(structure) = dna.structure(sdna) {
             for field in &structure.fields {
                 if !field.pointer {
@@ -718,30 +932,19 @@ impl NativeEngine {
                     && owner.ptr(name) == h.old()
                     && !rna_field_name(name).is_empty()
                 {
-                    return Ok((id_old, id_handle, rna_field_name(name).to_owned()));
+                    let prefix = rna_field_name(name);
+                    return Ok(DriverTargetInfo {
+                        namespace_owner: id_old,
+                        target_key: Key::id(id_old),
+                        full_path: join(prefix),
+                    });
                 }
             }
-        }
-        // Embedded node trees can be reached as Material.node_tree.
-        if target_ty == "bNodeTree" && owner.ty() == "Material" && owner.ptr("nodetree") == h.old()
-        {
-            return Ok((id_old, id_handle, "node_tree".to_owned()));
         }
         Err(ShimError::unsupported(format!(
             "{} has no path from its owning ID",
             target_ty
         )))
-    }
-
-    fn driver_full_path(&self, h: Handle, path: &str) -> Result<(u64, Handle, String)> {
-        validate_data_path(path)?;
-        let (id_old, id_handle, prefix) = self.driver_owner(h)?;
-        let full = if prefix.is_empty() {
-            path.to_owned()
-        } else {
-            join_rna_path(&prefix, path)
-        };
-        Ok((id_old, id_handle, full))
     }
 
     fn driver_channel_key(&self, h: Handle) -> Result<Key> {
@@ -792,7 +995,10 @@ impl NativeEngine {
     pub fn driver_add(&mut self, h: Handle, path: &str, index: i32) -> Result<Vec<Handle>> {
         validate_data_path(path)?;
         self.writable(h)?;
-        let (id_old, id_handle, full_path) = self.driver_full_path(h, path)?;
+        let target = self.driver_full_path(h, path)?;
+        let namespace_owner = target.namespace_owner;
+        let target_key = target.target_key;
+        let full_path = target.full_path;
         let shape = match self.get_json(h, path) {
             Ok(shape) => shape,
             Err(error) => {
@@ -855,17 +1061,16 @@ impl NativeEngine {
                 }
             }
         };
-        debug_assert_eq!(id_handle.old(), id_old);
         let path_owned = full_path.clone();
         let created: Vec<u64> = self.edit(move |e| {
             let existing: Vec<(String, i32)> = e
-                .value(Key::id(id_old))?
+                .value(target_key)?
                 .follow("adt")
                 .into_iter()
                 .flat_map(|adt| adt.list("drivers"))
                 .map(|curve| (driver_curve_path(curve), curve.int("array_index") as i32))
                 .collect();
-            let adt_key = ensure_anim_data(e, id_old)?;
+            let adt_key = ensure_anim_data(e, target_key)?;
             for &want in &indices {
                 if existing.iter().any(|(existing_path, existing_index)| {
                     existing_path == &path_owned && *existing_index == want
@@ -883,12 +1088,12 @@ impl NativeEngine {
             for &array_index in &indices {
                 let mut raw = path_owned.as_bytes().to_vec();
                 raw.push(0);
-                let path_key = e.raw(id_old, &raw)?;
-                let channel = e.add(id_old, "ChannelDriver", 1)?;
+                let path_key = e.raw(namespace_owner, &raw)?;
+                let channel = e.add(namespace_owner, "ChannelDriver", 1)?;
                 e.int(channel, "type", DRIVER_TYPE_SCRIPTED)?;
                 e.floats(channel, "influence", &[1.0])?;
                 e.int(channel, "flag", 0)?;
-                let curve = e.add(id_old, "FCurve", 1)?;
+                let curve = e.add(namespace_owner, "FCurve", 1)?;
                 e.ptr(curve, "driver", channel.old)?;
                 e.ptr(curve, "rna_path", path_key.old)?;
                 e.int(curve, "array_index", i64::from(array_index))?;
@@ -901,7 +1106,7 @@ impl NativeEngine {
         })?;
         created
             .into_iter()
-            .map(|old| self.handle(Key::data(id_old, old)))
+            .map(|old| self.handle(Key::data(namespace_owner, old)))
             .collect()
     }
 
@@ -917,9 +1122,12 @@ impl NativeEngine {
             ));
         }
         self.writable(h)?;
-        let (id_old, _id_handle, full_path) = self.driver_full_path(h, path)?;
+        let target = self.driver_full_path(h, path)?;
+        let namespace_owner = target.namespace_owner;
+        let target_key = target.target_key;
+        let full_path = target.full_path;
         self.edit(move |e| {
-            let Some(adt_key) = existing_anim_data(e, id_old)? else {
+            let Some(adt_key) = existing_anim_data(e, target_key)? else {
                 return Ok(false);
             };
             let mut matches = Vec::new();
@@ -932,17 +1140,28 @@ impl NativeEngine {
                 let curve_old = curve.old();
                 let path_old = curve.ptr("rna_path");
                 let driver_old = curve.ptr("driver");
-                let mut keys = vec![Key::data(id_old, curve_old)];
+                let mut keys = vec![Key::data(namespace_owner, curve_old)];
                 if path_old != 0 {
-                    keys.push(Key::data(id_old, path_old));
+                    keys.push(Key::data(namespace_owner, path_old));
                 }
                 if driver_old != 0 {
-                    let channel_key = Key::data(id_old, driver_old);
+                    let channel_key = Key::data(namespace_owner, driver_old);
                     keys.push(channel_key);
                     if let Ok(channel) = e.value(channel_key)
                         && channel.ty() == "ChannelDriver"
                     {
-                        keys.extend(collect_variable_children(id_old, channel));
+                        keys.extend(collect_variable_children(namespace_owner, channel));
+                    }
+                }
+                let fpt_old = curve.ptr("fpt");
+                if fpt_old != 0 {
+                    keys.push(Key::data(namespace_owner, fpt_old));
+                }
+                for modifier in curve.list("modifiers") {
+                    keys.push(Key::data(namespace_owner, modifier.old()));
+                    let data_old = modifier.ptr("data");
+                    if data_old != 0 {
+                        keys.push(Key::data(namespace_owner, data_old));
                     }
                 }
                 matches.push((curve_old, keys));
@@ -951,7 +1170,7 @@ impl NativeEngine {
                 return Ok(false);
             }
             for (curve_old, _) in &matches {
-                e.unlink(adt_key, "drivers", Key::data(id_old, *curve_old))?;
+                e.unlink(adt_key, "drivers", Key::data(namespace_owner, *curve_old))?;
             }
             let mut keys = Vec::new();
             for (_, child_keys) in matches {
@@ -991,6 +1210,9 @@ impl NativeEngine {
             e.int(variable, "num_targets", 1)?;
             e.int(variable, "type", DRIVER_VAR_SINGLE_PROP)?;
             e.int(variable, "flag", 0)?;
+            let default_idtype = i32::from(u16::from_le_bytes(*b"OB"));
+            let idtype = int32_bytes(e.file.header(), default_idtype);
+            write_target_bytes(e, variable, 0, "idtype", &idtype)?;
             e.push(channel_key, "variables", variable)?;
             Ok(variable.old)
         })?;
@@ -1115,6 +1337,7 @@ impl NativeEngine {
         }
         self.writable(variable)?;
         let var_key = self.driver_variable_key(variable)?;
+        let mut target_idtype = None;
         if let Some(id) = id
             && let Some(id_handle) = id
         {
@@ -1125,6 +1348,14 @@ impl NativeEngine {
                     value.ty()
                 )));
             }
+            let block = self
+                .document()
+                .block(id_handle.old())
+                .ok_or_else(|| ShimError::removed("missing driver target ID"))?;
+            target_idtype = Some(i32::from(u16::from_le_bytes([
+                block.code[0],
+                block.code[1],
+            ])));
         }
         if let Some(path) = data_path
             && (path.contains('\0') || path.len() > MAX_DRIVER_PATH_BYTES)
@@ -1138,6 +1369,10 @@ impl NativeEngine {
                 let address = id.map_or(0, Handle::old);
                 let bytes = pointer_bytes(header, address)?;
                 write_target_bytes(e, var_key, target_index, "id", &bytes)?;
+                if let Some(idtype) = target_idtype {
+                    let bytes = int32_bytes(header, idtype);
+                    write_target_bytes(e, var_key, target_index, "idtype", &bytes)?;
+                }
             }
             if let Some(path) = data_path {
                 let old_path = {
@@ -1179,45 +1414,74 @@ impl NativeEngine {
     fn variable_parent(&self, variable: Handle) -> Result<Option<VariableParent>> {
         let var_old = variable.old();
         let owner_old = variable.owner();
-        let owner = self
-            .document()
+        let file = self.document();
+        let owner = file
             .get(owner_old)
             .ok_or_else(|| ShimError::removed("missing owning ID"))?;
-        let adt_old = owner.ptr("adt");
-        if adt_old == 0 {
-            return Ok(None);
+        let mut targets = Vec::new();
+        if owner.field("adt").is_some() {
+            targets.push(Key::id(owner_old));
         }
-        let Some(adt) = owner.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
-            return Ok(None);
-        };
-        for curve in adt.list("drivers") {
-            let Some(channel) = curve.follow("driver").filter(|d| d.ty() == "ChannelDriver") else {
+        let mut current = 0u64;
+        for block in file.blocks() {
+            if block.code != *b"DATA" {
+                current = block.old;
+                continue;
+            }
+            if current != owner_old {
+                continue;
+            }
+            if owner
+                .get(block.old)
+                .is_some_and(|value| value.field("adt").is_some())
+            {
+                let key = Key::data(owner_old, block.old);
+                if !targets.contains(&key) {
+                    targets.push(key);
+                }
+            }
+        }
+        for key in targets {
+            let target = if key == Key::id(owner_old) {
+                owner
+            } else if let Some(target) = owner.get(key.old()) {
+                target
+            } else {
                 continue;
             };
-            let mut found = false;
-            let mut names = Vec::new();
-            for var in channel.list("variables") {
-                if var.old() == var_old {
-                    found = true;
+            let Some(adt) = target.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
+                continue;
+            };
+            for curve in adt.list("drivers") {
+                let Some(channel) = curve.follow("driver").filter(|d| d.ty() == "ChannelDriver")
+                else {
+                    continue;
+                };
+                let mut found = false;
+                let mut names = Vec::new();
+                for var in channel.list("variables") {
+                    if var.old() == var_old {
+                        found = true;
+                    }
+                    names.push(var.string("name").to_owned());
                 }
-                names.push(var.string("name").to_owned());
-            }
-            if found {
-                return Ok(Some((
-                    owner_old,
-                    Key::data(owner_old, channel.old()),
-                    names,
-                    channel.string("expression").to_owned(),
-                )));
+                if found {
+                    return Ok(Some((
+                        owner_old,
+                        Key::data(owner_old, channel.old()),
+                        names,
+                        channel.string("expression").to_owned(),
+                    )));
+                }
             }
         }
         Ok(None)
     }
 
-    fn active_action_name(&self, id_old: u64, data_path: &str, index: i32) -> Option<String> {
+    fn active_action_name(&self, target_key: Key, data_path: &str, index: i32) -> Option<String> {
         let file = self.document();
-        let id = file.get(id_old)?;
-        let data = ba_blend::rig::anim_data(id)?;
+        let target = target_key.value(file).ok()?;
+        let data = ba_blend::rig::anim_data(target)?;
         let action_old = data.action;
         if action_old == 0 {
             return None;
@@ -1257,22 +1521,25 @@ impl NativeEngine {
     /// animates. Non-animated writes are ignored. The report's entries are
     /// emitted by `animated_writes`.
     pub fn note_animated_write(&mut self, h: Handle, data_path: &str, index: i32) {
-        let id_old = h.owner();
-        let full_path = match self.driver_owner(h) {
-            Ok((_, _, prefix)) if !prefix.is_empty() => join_rna_path(&prefix, data_path),
-            _ => data_path.to_owned(),
+        let (owner_id, target_key, full_path) = match self.driver_full_path(h, data_path) {
+            Ok(target) => (target.target_key.owner, target.target_key, target.full_path),
+            Err(_) => (h.owner(), Key::id(h.owner()), data_path.to_owned()),
         };
-        if self.active_action_name(id_old, &full_path, index).is_none() {
+        if self
+            .active_action_name(target_key, &full_path, index)
+            .is_none()
+        {
             return;
         }
         let guard = &mut self.doc.pending_writes;
         if guard.iter().any(|entry| {
-            entry.owner_id == id_old && entry.index == index && entry.data_path == full_path
+            entry.target_key == target_key && entry.index == index && entry.data_path == full_path
         }) {
             return;
         }
         guard.push(PendingAnimWrite {
-            owner_id: id_old,
+            owner_id,
+            target_key,
             index,
             data_path: full_path,
         });
@@ -1285,7 +1552,7 @@ impl NativeEngine {
         let mut out = Vec::new();
         for entry in &self.doc.pending_writes {
             let Some(action) =
-                self.active_action_name(entry.owner_id, &entry.data_path, entry.index)
+                self.active_action_name(entry.target_key, &entry.data_path, entry.index)
             else {
                 continue;
             };
@@ -1372,6 +1639,7 @@ fn action_animates(
 #[derive(Clone, Debug)]
 pub(super) struct PendingAnimWrite {
     owner_id: u64,
+    target_key: Key,
     data_path: String,
     index: i32,
 }
@@ -1629,5 +1897,178 @@ mod tests {
         );
         assert_eq!(engine.take_animated_writes().len(), 1);
         assert!(engine.animated_writes().is_empty());
+    }
+
+    #[test]
+    fn embedded_node_tree_driver_targets_tree_animdata() {
+        let mut engine = factory_engine();
+        let mat = engine.create(Kind::Material, "Mat").unwrap();
+        let tree = engine.create_node_tree(mat, "MatTree").unwrap();
+        let node = engine
+            .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
+            .unwrap();
+        let socket = engine
+            .create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")
+            .unwrap();
+        let curve = engine.driver_add(socket, "default_value", 0).unwrap()[0];
+        engine.driver_set_expression(curve, "frame * 2").unwrap();
+        {
+            let old = engine.document().get(mat.old()).unwrap();
+            assert_eq!(old.ptr("adt"), 0, "Material.adt must stay empty");
+            let tree_value = old.follow("nodetree").unwrap();
+            assert_ne!(tree_value.ptr("adt"), 0, "bNodeTree.adt holds the driver");
+            let adt = tree_value.follow("adt").unwrap();
+            let stored = adt.list("drivers").next().unwrap();
+            assert_eq!(
+                driver_curve_path(stored),
+                "nodes[\"Principled BSDF\"].inputs[\"Roughness\"].default_value"
+            );
+        }
+        assert!(engine.driver_remove(socket, "default_value", 0).unwrap());
+        let old = engine.document().get(mat.old()).unwrap();
+        assert_eq!(old.ptr("adt"), 0);
+        assert_eq!(
+            old.follow("nodetree")
+                .unwrap()
+                .follow("adt")
+                .unwrap()
+                .list("drivers")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn subrecord_drivers_resolve_id_relative_paths() {
+        let mut engine = factory_engine();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let subsurf = engine.create_modifier(cube, "SUBSURF", "Subsurf").unwrap();
+        let curve = engine.driver_add(subsurf, "levels", 0).unwrap()[0];
+        engine.driver_set_expression(curve, "2").unwrap();
+        {
+            let object = engine.document().get(cube.old()).unwrap();
+            let adt = object.follow("adt").unwrap();
+            let stored = adt.list("drivers").next().unwrap();
+            assert_eq!(driver_curve_path(stored), "modifiers[\"Subsurf\"].levels");
+        }
+
+        let constraint = engine
+            .create_constraint(cube, "COPY_ROTATION", "Copy")
+            .unwrap();
+        let curve = engine.driver_add(constraint, "influence", 0).unwrap()[0];
+        engine.driver_set_expression(curve, "0.5").unwrap();
+        {
+            let object = engine.document().get(cube.old()).unwrap();
+            let adt = object.follow("adt").unwrap();
+            let stored = adt
+                .list("drivers")
+                .find(|curve| driver_curve_path(*curve) == "constraints[\"Copy\"].influence")
+                .expect("constraint driver path");
+            assert_ne!(stored.ptr("rna_path"), 0);
+        }
+
+        let arm = engine.create(Kind::Armature, "Arm").unwrap();
+        let bone = engine
+            .create_bone(arm, "B", [0., 0., 0.], [0., 0., 1.], None)
+            .unwrap();
+        let rig = engine.create_object("Rig", Some(arm)).unwrap();
+        let curve = engine.driver_add(bone, "roll", 0).unwrap()[0];
+        engine.driver_set_expression(curve, "0").unwrap();
+        let rig_value = engine.document().get(rig.old()).unwrap();
+        let rig_adt = rig_value.follow("adt").unwrap();
+        let stored = rig_adt.list("drivers").next().unwrap();
+        assert_eq!(driver_curve_path(stored), "pose.bones[\"B\"].roll");
+    }
+
+    #[test]
+    fn driver_target_idtype_matches_id_code() {
+        let mut engine = factory_engine();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let camera = engine.items(Kind::Camera).into_iter().next().unwrap();
+        let curve = engine.driver_add(cube, "location", 0).unwrap()[0];
+        let channel = engine.ptr(curve, "driver").unwrap().unwrap();
+        let variable = engine.driver_variable_add(channel, "v").unwrap();
+        let target = engine
+            .value(variable)
+            .unwrap()
+            .field("targets")
+            .unwrap()
+            .at(0)
+            .unwrap();
+        assert_eq!(target.int("idtype"), i64::from(u16::from_le_bytes(*b"OB")));
+        engine
+            .driver_set_target(variable, 0, Some(camera), "location")
+            .unwrap();
+        let target = engine
+            .value(variable)
+            .unwrap()
+            .field("targets")
+            .unwrap()
+            .at(0)
+            .unwrap();
+        assert_eq!(target.int("idtype"), i64::from(u16::from_le_bytes(*b"CA")));
+        engine
+            .driver_set_target(variable, 0, Some(cube), "location")
+            .unwrap();
+        let target = engine
+            .value(variable)
+            .unwrap()
+            .field("targets")
+            .unwrap()
+            .at(0)
+            .unwrap();
+        assert_eq!(target.int("idtype"), i64::from(u16::from_le_bytes(*b"OB")));
+    }
+
+    #[test]
+    fn new_animdata_and_removal_freeing_roundtrip() {
+        let mut engine = factory_engine();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let curve = engine.driver_add(cube, "location", 0).unwrap()[0];
+        let object = engine.document().get(cube.old()).unwrap();
+        let adt = object.follow("adt").unwrap();
+        assert_eq!(adt.float("act_influence"), 1.0);
+
+        let curve_key = curve.key;
+        let owner = curve.owner();
+        let (fpt_old, modifier_old, data_old) = engine
+            .edit(|e| {
+                let fpt = e.raw(owner, &[0u8; 16])?;
+                e.ptr(curve_key, "fpt", fpt.old)?;
+                let modifier = e.add(owner, "FModifier", 1)?;
+                let data = e.raw(owner, &[0u8; 16])?;
+                e.ptr(modifier, "data", data.old)?;
+                e.push(curve_key, "modifiers", modifier)?;
+                Ok((fpt.old, modifier.old, data.old))
+            })
+            .unwrap();
+        assert!(engine.driver_remove(cube, "location", 0).unwrap());
+        let file = engine.document();
+        assert!(file.block(fpt_old).is_none(), "fpt block freed");
+        assert!(file.block(modifier_old).is_none(), "FModifier block freed");
+        assert!(file.block(data_old).is_none(), "FModifier data block freed");
+    }
+
+    #[test]
+    fn animated_write_tracks_embedded_tree_socket() {
+        let mut engine = factory_engine();
+        let mat = engine.create(Kind::Material, "Mat").unwrap();
+        let tree = engine.create_node_tree(mat, "MatTree").unwrap();
+        let node = engine
+            .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
+            .unwrap();
+        let socket = engine
+            .create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")
+            .unwrap();
+        engine
+            .keyframe_insert(socket, "default_value", -1, Some(1.0))
+            .unwrap();
+        engine.note_animated_write(socket, "default_value", -1);
+        let report = engine.animated_writes();
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert_eq!(
+            report[0]["data_path"],
+            json!("nodes[\"Principled BSDF\"].inputs[\"Roughness\"].default_value")
+        );
     }
 }

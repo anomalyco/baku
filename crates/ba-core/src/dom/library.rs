@@ -34,9 +34,10 @@ const LINKABLE: &[(&str, &str)] = &[
     ("GR", "collections"),
     ("SN", "screens"),
     ("WS", "workspaces"),
-    ("HA", "palettes"),
+    ("PL", "palettes"),
     ("PA", "particles"),
     ("PC", "particle_settings"),
+    ("PT", "pointclouds"),
     ("CF", "cache_files"),
     ("TX", "texts"),
     ("SO", "sounds"),
@@ -46,7 +47,7 @@ const LINKABLE: &[(&str, &str)] = &[
     ("LS", "linestyles"),
     ("VF", "fonts"),
     ("GP", "grease_pencils"),
-    ("VS", "volumes"),
+    ("VO", "volumes"),
 ];
 
 fn plural_for_code(code: &str) -> Option<&'static str> {
@@ -338,6 +339,26 @@ fn load_library(engine: &mut NativeEngine, payload: &Map<String, Json>) -> Resul
     let raw_path = payload.get("path").and_then(Json::as_str).unwrap_or("");
     let document_path = engine.file_path();
     let path = absolute_path(&document_path, raw_path);
+    if !document_path.is_empty() {
+        let own = absolute_path("", &document_path);
+        let candidate = if Path::new(&path).is_absolute() {
+            path.clone()
+        } else {
+            absolute_path("", &path)
+        };
+        let canonical = matches!(
+            (
+                std::fs::canonicalize(&document_path),
+                std::fs::canonicalize(&path)
+            ),
+            (Ok(own), Ok(candidate)) if own == candidate
+        );
+        if own == candidate || canonical {
+            return Err(ShimError::invalid(format!(
+                "'{path}': cannot use current file as library"
+            )));
+        }
+    }
     let link = payload.get("link").and_then(Json::as_bool).unwrap_or(false);
     let make_override = payload
         .get("override")
@@ -393,22 +414,25 @@ fn load_library(engine: &mut NativeEngine, payload: &Map<String, Json>) -> Resul
 
     let bytes = read_library(&path)?;
     let source = parse_library(&bytes, &path)?;
-    let mut index: HashMap<(&'static str, String), (u64, bool)> = HashMap::new();
+    let mut index: HashMap<(&'static str, String), (u64, bool, bool)> = HashMap::new();
     for entry in linker::inspect(&source, false) {
         let raw_code = entry.code.trim_end_matches('\0');
         let Some(&(code, _)) = LINKABLE.iter().find(|&&(c, _)| c == raw_code) else {
             continue;
         };
-        let has_asset = entry.asset;
-        index
+        let local = entry.library == 0;
+        let slot = index
             .entry((code, entry.name))
-            .or_insert((entry.old, has_asset));
+            .or_insert((entry.old, entry.asset, local));
+        if local && !slot.2 {
+            *slot = (entry.old, entry.asset, local);
+        }
     }
 
     let mut roots: Vec<Root> = Vec::new();
     let mut root_index: HashMap<u64, usize> = HashMap::new();
     for request in &mut requests {
-        let Some(&(old, has_asset)) = index.get(&(request.code, request.name.clone())) else {
+        let Some(&(old, has_asset, _)) = index.get(&(request.code, request.name.clone())) else {
             continue;
         };
         if assets_only && !has_asset {
@@ -574,7 +598,7 @@ fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<S
     let document_path = engine.file_path();
     let mut out = Map::new();
 
-    type OverrideEntry = (u64, i64, String, String);
+    type OverrideEntry = (u64, i64, String, String, i64);
     let mut override_groups: HashMap<(u64, u64), Vec<OverrideEntry>> = HashMap::new();
     for code in LINKABLE.iter().map(|&(code, _)| code) {
         for value in file.ids(code) {
@@ -592,21 +616,29 @@ fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<S
             let plural = plural_for_code(code).unwrap_or("other");
             let name = value.id_name().to_string();
             let uid = value.int("id.session_uid");
+            let users = value.int("id.us");
             override_groups.entry((root, reference)).or_default().push((
                 value.old(),
                 uid,
                 name,
                 plural.to_string(),
+                users,
             ));
         }
     }
     let mut copies: Vec<(String, String, String)> = Vec::new();
     for group in override_groups.values() {
-        if group.len() < 2 {
+        let used = group.iter().any(|entry| entry.4 > 0);
+        let active: Vec<&OverrideEntry> = if used {
+            group.iter().filter(|entry| entry.4 > 0).collect()
+        } else {
+            group.iter().collect()
+        };
+        if active.len() < 2 {
             continue;
         }
-        let kept = group.iter().min_by_key(|entry| entry.1).unwrap();
-        for entry in group {
+        let kept = active.iter().min_by_key(|entry| entry.1).unwrap();
+        for entry in &active {
             if entry.0 != kept.0 {
                 copies.push((entry.3.clone(), entry.2.clone(), kept.2.clone()));
             }
@@ -633,10 +665,27 @@ fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<S
     }
 
     let mut used_libraries: HashSet<u64> = HashSet::new();
-    for code in LINKABLE.iter().map(|&(code, _)| code) {
-        for value in file.ids(code) {
-            if value.ptr("id.lib") != 0 && value.int("id.us") > 0 {
-                used_libraries.insert(value.ptr("id.lib"));
+    let mut codes: Vec<String> = Vec::new();
+    for block in file.blocks() {
+        if block.code == *b"DATA" || block.code[2..] != [0, 0] {
+            continue;
+        }
+        let code = String::from_utf8_lossy(&block.code[..2]).into_owned();
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    for code in codes {
+        for value in file.ids(&code) {
+            let (lib, users) = if value.ty() == "ID" {
+                (value.ptr("lib"), value.int("us"))
+            } else if let Some(id) = value.field("id").filter(|id| id.ty() == "ID") {
+                (id.ptr("lib"), id.int("us"))
+            } else {
+                continue;
+            };
+            if lib != 0 && (value.ty() == "ID" || users > 0) {
+                used_libraries.insert(lib);
             }
         }
     }
@@ -725,24 +774,47 @@ impl NativeEngine {
     }
 
     pub fn library_read_action_names(&self, filepath: &str) -> Result<Json> {
-        let bytes = read_library(filepath)?;
-        let source = parse_library(&bytes, filepath)?;
-        Ok(json!(
-            source.ids("AC").map(|v| v.id_name()).collect::<Vec<_>>()
-        ))
+        let path = absolute_path(&self.file_path(), filepath);
+        let bytes = read_library(&path)?;
+        let source = parse_library(&bytes, &path)?;
+        let names: Vec<Json> = linker::inspect(&source, false)
+            .into_iter()
+            .filter(|entry| entry.code == "AC")
+            .map(|entry| json!({"name": entry.name, "is_asset": entry.asset}))
+            .collect();
+        Ok(Json::Array(names))
     }
     pub fn library_append_single_action(&mut self, filepath: &str, name: &str) -> Result<String> {
-        let bytes = read_library(filepath)?;
-        let source = parse_library(&bytes, filepath)?;
+        let path = absolute_path(&self.file_path(), filepath);
+        let bytes = read_library(&path)?;
+        let source = parse_library(&bytes, &path)?;
         let old = source
             .ids("AC")
-            .find(|v| v.id_name() == name)
+            .filter(|v| v.id_name() == name)
+            .min_by_key(|v| v.ptr("id.lib") != 0)
             .ok_or_else(|| ShimError::missing(name))?
             .old();
-        let imported = self.load_ids(&source, filepath, &[old], Mode::Append)?;
-        Ok(self.value(imported[0])?.id_name().to_owned())
+        let merged = linker::merge_with(
+            self.document(),
+            &source,
+            &path,
+            &path,
+            &[old],
+            Mode::Append,
+            |path| Ok(std::fs::read(path)?),
+        )?;
+        let root = *merged
+            .roots
+            .first()
+            .ok_or_else(|| ShimError::unsupported("library merge omitted the action root"))?;
+        let imported = self.transaction(move |engine| {
+            engine.replace_bytes(merged.bytes)?;
+            engine.handle(Key::id(root))
+        })?;
+        Ok(self.value(imported)?.id_name().to_owned())
     }
     pub fn library_write_action(&self, name: &str, filepath: &str) -> Result<()> {
+        let path = absolute_path(&self.file_path(), filepath);
         let action = self.find(super::Kind::Action, name)?;
         let source = self.document();
         let h = source.header();
@@ -762,7 +834,7 @@ impl NativeEngine {
             &[action.old()],
             Mode::Append,
         )?;
-        super::write_file(Path::new(filepath), &merged.bytes)?;
+        super::write_file(Path::new(&path), &merged.bytes)?;
         Ok(())
     }
 }
@@ -780,7 +852,10 @@ mod tests {
         let action = engine.items(Kind::Action)[0];
         let name = engine.value(action)?.id_name().to_owned();
         engine.library_write_action(&name, path)?;
-        assert_eq!(engine.library_read_action_names(path)?, json!([name]));
+        assert_eq!(
+            engine.library_read_action_names(path)?,
+            json!([{"name": name, "is_asset": false}])
+        );
         let imported = engine.library_append_single_action(path, &name)?;
         assert_ne!(imported, name);
         assert_eq!(engine.items(Kind::Object), vec![actor]);
@@ -804,6 +879,326 @@ mod tests {
         let bytes = writer::Scene::default().encode(Compression::Raw)?;
         std::fs::write(&path, bytes)?;
         Ok(path.to_string_lossy().into_owned())
+    }
+
+    struct IdBlockSpec<'a> {
+        code: &'a str,
+        ty: &'a str,
+        name: &'a str,
+        lib: u64,
+        us: i32,
+        path: Option<&'a str>,
+    }
+
+    fn encode_id_blocks(specs: &[IdBlockSpec<'_>]) -> Result<Vec<u8>> {
+        let base_bytes = writer::Scene::default().encode(Compression::Raw)?;
+        let base = Blend::parse(&base_bytes)?;
+        let header = base.header();
+        let dna = base.dna();
+        let endian = header.endian;
+        let put_u32 = |value: u32| match endian {
+            ba_blend::Endian::Little => value.to_le_bytes(),
+            ba_blend::Endian::Big => value.to_be_bytes(),
+        };
+        let put_u64 = |value: u64| match endian {
+            ba_blend::Endian::Little => value.to_le_bytes(),
+            ba_blend::Endian::Big => value.to_be_bytes(),
+        };
+        let id_sdna = dna
+            .find("ID")
+            .ok_or_else(|| ShimError::missing("ID SDNA"))?;
+        let id_name = dna
+            .field(id_sdna, "name")
+            .ok_or_else(|| ShimError::missing("ID.name"))?;
+        let id_us = dna
+            .field(id_sdna, "us")
+            .ok_or_else(|| ShimError::missing("ID.us"))?;
+        let id_lib = dna
+            .field(id_sdna, "lib")
+            .ok_or_else(|| ShimError::missing("ID.lib"))?;
+        let mut bytes = header.encode()?;
+        for (index, spec) in specs.iter().enumerate() {
+            let sdna = dna
+                .find(spec.ty)
+                .ok_or_else(|| ShimError::missing(format!("SDNA type {}", spec.ty)))?;
+            let len = dna
+                .structure(sdna)
+                .ok_or_else(|| ShimError::missing(format!("SDNA structure {}", spec.ty)))?
+                .size;
+            let mut data = vec![0u8; len];
+            let id_base = if sdna == id_sdna {
+                0
+            } else {
+                dna.field(sdna, "id").map_or(0, |field| field.offset)
+            };
+            let name_offset = id_base + id_name.offset;
+            data[name_offset..name_offset + spec.name.len()].copy_from_slice(spec.name.as_bytes());
+            let us_offset = id_base + id_us.offset;
+            data[us_offset..us_offset + 4].copy_from_slice(&put_u32(spec.us as u32));
+            let lib_offset = id_base + id_lib.offset;
+            if header.pointer_size == 8 {
+                data[lib_offset..lib_offset + 8].copy_from_slice(&put_u64(spec.lib));
+            } else {
+                data[lib_offset..lib_offset + 4].copy_from_slice(&put_u32(spec.lib as u32));
+            }
+            if let Some(path) = spec.path {
+                let field = dna
+                    .field(sdna, "filepath")
+                    .or_else(|| dna.field(sdna, "name"))
+                    .ok_or_else(|| ShimError::missing("Library.filepath"))?;
+                data[field.offset..field.offset + path.len()].copy_from_slice(path.as_bytes());
+            }
+            let mut code = [0u8; 4];
+            code[..spec.code.len()].copy_from_slice(spec.code.as_bytes());
+            let old = 0x1000 + (index as u64 + 1) * 0x100;
+            let block = ba_blend::Block {
+                code,
+                old,
+                sdna,
+                count: 1,
+                len,
+                start: 0,
+            };
+            bytes.extend(block.encode(header)?);
+            bytes.extend(data);
+        }
+        for block in base
+            .blocks()
+            .iter()
+            .filter(|block| matches!(&block.code, b"DNA1" | b"ENDB"))
+        {
+            bytes.extend(block.encode(header)?);
+            bytes.extend(base.payload(block));
+        }
+        Ok(bytes)
+    }
+
+    #[test]
+    fn action_library_resolves_relative_paths_and_reports_assets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scene_path = dir.path().join("scene.blend");
+        let scene_path = scene_path.to_string_lossy().into_owned();
+        let actions_path = dir.path().join("actions.blend");
+        let mut engine = NativeEngine::new()?;
+        let actor = engine.create_object("Actor", None)?;
+        engine.set_vec(actor, "location", &[2., 0., 0.])?;
+        engine.keyframe_insert(actor, "location", 0, Some(4.))?;
+        let action = engine.items(Kind::Action)[0];
+        let action_old = action.old();
+        let name = engine.value(action)?.id_name().to_owned();
+        engine.edit(|e| -> Result<()> {
+            let meta = e.add(action_old, "AssetMetaData", 1)?;
+            e.ptr(Key::id(action_old), "id.asset_data", meta.old)?;
+            Ok(())
+        })?;
+        engine.file_save_exact(&scene_path)?;
+        engine.file_set_filepath(Some(&scene_path))?;
+        engine.library_write_action(&name, "//actions.blend")?;
+        assert!(actions_path.is_file());
+        assert_eq!(
+            engine.library_read_action_names("//actions.blend")?,
+            json!([{"name": name, "is_asset": true}])
+        );
+        let imported = engine.library_append_single_action("//actions.blend", &name)?;
+        assert_ne!(imported, name);
+        Ok(())
+    }
+
+    #[test]
+    fn list_includes_palette_volume_and_pointcloud_ids() -> Result<()> {
+        let bytes = encode_id_blocks(&[
+            IdBlockSpec {
+                code: "VO",
+                ty: "Volume",
+                name: "VOFluid",
+                lib: 0,
+                us: 1,
+                path: None,
+            },
+            IdBlockSpec {
+                code: "PL",
+                ty: "Palette",
+                name: "PLInk",
+                lib: 0,
+                us: 1,
+                path: None,
+            },
+            IdBlockSpec {
+                code: "PT",
+                ty: "PointCloud",
+                name: "PTPoints",
+                lib: 0,
+                us: 1,
+                path: None,
+            },
+        ])?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ids.blend");
+        std::fs::write(&path, bytes)?;
+        let mut engine = NativeEngine::new()?;
+        let listed: Json = serde_json::from_str(
+            &engine.library_json("list", &json!({"path": path.to_string_lossy()}).to_string())?,
+        )?;
+        assert_eq!(listed["datablocks"]["volumes"], json!(["Fluid"]));
+        assert_eq!(listed["datablocks"]["palettes"], json!(["Ink"]));
+        assert_eq!(listed["datablocks"]["pointclouds"], json!(["Points"]));
+        let filtered: Json = serde_json::from_str(
+            &engine.library_json(
+                "list",
+                &json!({
+                    "path": path.to_string_lossy(),
+                    "types": ["volumes", "palettes", "pointclouds"],
+                })
+                .to_string(),
+            )?,
+        )?;
+        assert_eq!(filtered["datablocks"]["volumes"], json!(["Fluid"]));
+        assert_eq!(filtered["datablocks"]["palettes"], json!(["Ink"]));
+        assert_eq!(filtered["datablocks"]["pointclouds"], json!(["Points"]));
+        Ok(())
+    }
+
+    #[test]
+    fn library_load_refuses_the_current_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let own = dir.path().join("own.blend");
+        let mut engine =
+            NativeEngine::from_bytes(&writer::Scene::default().encode(Compression::Raw)?)?;
+        engine.save(&own)?;
+        let own_str = own.to_string_lossy().into_owned();
+        for flags in [
+            json!({"link": true}),
+            json!({"link": true, "override": true}),
+            json!({}),
+        ] {
+            let mut request = json!({
+                "path": "//own.blend",
+                "datablocks": {"objects": ["Camera"]},
+            });
+            if let (Some(request), Some(flags)) = (request.as_object_mut(), flags.as_object()) {
+                request.extend(flags.clone());
+            }
+            let err = engine
+                .library_json("load", &request.to_string())
+                .unwrap_err();
+            assert!(
+                err.message.contains("cannot use current file as library"),
+                "{err:?}"
+            );
+            let request = json!({
+                "path": own_str,
+                "datablocks": {"objects": ["Camera"]},
+            });
+            let err = engine
+                .library_json("load", &request.to_string())
+                .unwrap_err();
+            assert!(
+                err.message.contains("cannot use current file as library"),
+                "{err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_losses_reports_missing_library_from_id_placeholders() -> Result<()> {
+        let bytes = encode_id_blocks(&[
+            IdBlockSpec {
+                code: "LI",
+                ty: "Library",
+                name: "LIGone",
+                lib: 0,
+                us: 1,
+                path: Some("//gone.blend"),
+            },
+            IdBlockSpec {
+                code: "ID",
+                ty: "ID",
+                name: "OBCube",
+                lib: 0x1100,
+                us: 1,
+                path: None,
+            },
+        ])?;
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let dir = tempfile::tempdir()?;
+        let scene = dir.path().join("scene.blend");
+        let scene = scene.to_string_lossy().into_owned();
+        engine.file_set_filepath(Some(&scene))?;
+        let losses: Json = serde_json::from_str(&engine.library_json("reopen_losses", "{}")?)?;
+        assert_eq!(losses["missing_libraries"]["total"], json!(1), "{losses}");
+        assert_eq!(
+            losses["missing_libraries"]["items"][0]["name"],
+            json!("gone.blend"),
+            "{losses}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_losses_skips_zero_user_override_copies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = dir.path().join("props.blend");
+        let mut source = writer::Scene::default();
+        source.meshes.push(writer::MeshObject {
+            name: "Prop".into(),
+            geometry: writer::Geometry {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                face_offsets: vec![0, 3],
+                corner_verts: vec![0, 1, 2],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        std::fs::write(&library, source.encode(Compression::Raw)?)?;
+        let mut engine = NativeEngine::new()?;
+        let _: Json = serde_json::from_str(
+            &engine.library_json(
+                "load",
+                &json!({
+                    "path": library.to_string_lossy(),
+                    "link": true,
+                    "override": true,
+                    "datablocks": {"objects": ["Prop"]},
+                })
+                .to_string(),
+            )?,
+        )?;
+        let local = engine
+            .document()
+            .ids("OB")
+            .find(|value| {
+                value.id_name() == "Prop"
+                    && value.ptr("id.lib") == 0
+                    && value.ptr("id.override_library") != 0
+            })
+            .map(|value| value.old())
+            .expect("local override");
+        engine.edit(|e| -> Result<()> {
+            let (reference, root, uid) = {
+                let value = e.value(Key::id(local))?;
+                let over = value
+                    .follow("id.override_library")
+                    .ok_or_else(|| ShimError::missing("override library"))?;
+                (
+                    over.ptr("reference"),
+                    over.ptr("hierarchy_root"),
+                    value.int("id.session_uid"),
+                )
+            };
+            e.int(Key::id(local), "id.us", 1)?;
+            let copy = e.add_id(Kind::Object, "PropCopy")?;
+            let copy_over = e.add(copy.old, "IDOverrideLibrary", 1)?;
+            e.ptr(copy_over, "reference", reference)?;
+            e.ptr(copy_over, "hierarchy_root", root)?;
+            e.ptr(copy, "id.override_library", copy_over.old)?;
+            e.int(copy, "id.session_uid", uid + 1)?;
+            e.int(copy, "id.us", 0)?;
+            Ok(())
+        })?;
+        let losses: Json = serde_json::from_str(&engine.library_json("reopen_losses", "{}")?)?;
+        assert!(losses.get("override_copies").is_none(), "{losses}");
+        Ok(())
     }
 
     #[test]

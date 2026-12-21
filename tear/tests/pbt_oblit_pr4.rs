@@ -175,11 +175,46 @@ mod native {
             Ok(())
         });
     }
-    // The writer fixtures use unique addresses. Walk every pointer field of
-    // every new typed block, including arrays and inline structs. Raw material
-    // pointer tables are checked separately against their expected ID type.
-    fn check_references(doc: &Blend<'_>, source: &Blend<'_>) {
-        fn walk(doc: &Blend<'_>, ty: usize, data: &[u8]) {
+    // Walk every pointer field of every newly copied typed block. A pointer
+    // must stay inside the merged closure (or reference an existing linked
+    // target), never fall back to an original source or unrelated target block.
+    fn check_references(doc: &Blend<'_>, target: &Blend<'_>) {
+        use std::collections::HashSet;
+        let target_olds: HashSet<u64> = target.blocks().iter().map(|b| b.old).collect();
+        let new_olds: HashSet<u64> = doc
+            .blocks()
+            .iter()
+            .map(|b| b.old)
+            .filter(|old| !target_olds.contains(old))
+            .collect();
+        assert!(!new_olds.is_empty());
+        let linked_target = |ptr: u64| -> bool {
+            if !target_olds.contains(&ptr) {
+                return false;
+            }
+            let Some(block) = doc.block(ptr) else {
+                return false;
+            };
+            if block.code == *b"LI\0\0" {
+                return true;
+            }
+            let Some(value) = doc.get(ptr) else {
+                return false;
+            };
+            let id = if value.ty() == "ID" {
+                Some(value)
+            } else {
+                value.field("id")
+            };
+            id.is_some_and(|id| id.ty() == "ID" && id.ptr("lib") != 0)
+        };
+        fn walk(
+            doc: &Blend<'_>,
+            new_olds: &std::collections::HashSet<u64>,
+            linked_target: &dyn Fn(u64) -> bool,
+            ty: usize,
+            data: &[u8],
+        ) {
             let dna = doc.dna();
             for field in &dna.structure(ty).unwrap().fields {
                 let payload = &data[field.offset..field.offset + field.size];
@@ -187,14 +222,14 @@ mod native {
                     for bytes in payload.chunks_exact(dna.pointer_size()) {
                         let ptr = dna.endian().u64(bytes.try_into().unwrap());
                         assert!(
-                            ptr == 0 || doc.block(ptr).is_some(),
-                            "dangling {} at {ptr:x}",
+                            ptr == 0 || new_olds.contains(&ptr) || linked_target(ptr),
+                            "stale {} at {ptr:x}",
                             dna.field_name(field)
                         );
                     }
                 } else if let Some(inner) = dna.find(dna.type_name(field.ty)) {
                     for child in payload.chunks_exact(dna.type_size(field.ty)) {
-                        walk(doc, inner, child);
+                        walk(doc, new_olds, linked_target, inner, child);
                     }
                 }
             }
@@ -202,11 +237,11 @@ mod native {
         for b in doc
             .blocks()
             .iter()
-            .filter(|b| b.sdna != 0 && source.block(b.old).is_none())
+            .filter(|b| b.sdna != 0 && !target_olds.contains(&b.old))
         {
             let width = doc.dna().structure(b.sdna).unwrap().size;
             for row in doc.payload(b).chunks_exact(width) {
-                walk(doc, b.sdna, row);
+                walk(doc, &new_olds, &linked_target, b.sdna, row);
             }
         }
     }
@@ -236,26 +271,32 @@ mod native {
             .find(|v| v.id_name() == "Triangle")
             .unwrap()
             .old();
+        let target = Blend::parse(include_bytes!(
+            "../../crates/ba-core/tests/fixtures/eval/eval.blend"
+        ))
+        .unwrap();
+        assert!(target.ids("OB").all(|v| v.id_name() != "Triangle"));
+        assert!(target.ids("ME").all(|v| v.id_name() != "Triangle"));
+        assert!(target.block(root).is_none());
+        let base_ob = target.ids("OB").count();
+        let base_me = target.ids("ME").count();
+        let base_ma = target.ids("MA").count();
+        let base_ca = target.ids("CA").count();
+        let base_la = target.ids("LA").count();
+        let base_libraries = target.libraries().count();
         cases(|i, r| {
             let mut variant = Blend::parse(&bytes)?;
             let xyz = [i as f32, (r as i32) as f32 / 1024., 3.];
             variant.set_location(root, xyz)?;
             let mode = [Mode::Append, Mode::Link, Mode::Override][i % 3];
             let path = format!("//kit-{r}.blend");
-            let merged = linker::merge(&source, &variant, &path, &[root, root], mode)?;
+            let merged = linker::merge(&target, &variant, &path, &[root, root], mode)?;
             assert_eq!(merged.roots[0], merged.roots[1]);
             let doc = Blend::parse(&merged.bytes)?;
-            check_references(&doc, &source);
+            check_references(&doc, &target);
             let ob = doc.get(merged.roots[0]).unwrap();
             assert_eq!(ob.floats::<3>("loc"), xyz);
-            assert_eq!(
-                ob.id_name(),
-                if mode == Mode::Link {
-                    "Triangle"
-                } else {
-                    "Triangle.001"
-                }
-            );
+            assert_eq!(ob.id_name(), "Triangle");
             let mesh = ob.follow("data").unwrap();
             assert_ne!(mesh.old(), source.get(root).unwrap().ptr("data"));
             assert_eq!(doc.mesh(mesh.old())?.positions.len(), 3);
@@ -281,17 +322,32 @@ mod native {
                 }
             }
             let copies = if mode == Mode::Override { 2 } else { 1 };
-            assert_eq!(doc.ids("OB").count(), 3 + copies);
-            assert_eq!(doc.ids("ME").count(), 1 + copies);
-            assert_eq!(doc.ids("MA").count(), 1 + copies);
+            assert_eq!(doc.ids("OB").count(), base_ob + copies);
+            assert_eq!(doc.ids("ME").count(), base_me + copies);
+            assert_eq!(doc.ids("MA").count(), base_ma + copies);
             match mode {
-                Mode::Append => assert_eq!(doc.libraries().count(), 0),
+                Mode::Append => assert_eq!(doc.libraries().count(), base_libraries),
                 Mode::Link | Mode::Override => {
+                    assert_eq!(doc.libraries().count(), base_libraries + 1);
                     assert_eq!(doc.libraries().filter(|lib| lib.path == path).count(), 1)
                 }
             }
-            assert_eq!(doc.ids("CA").count(), 1);
-            assert_eq!(doc.ids("LA").count(), 1);
+            assert_eq!(doc.ids("CA").count(), base_ca);
+            assert_eq!(doc.ids("LA").count(), base_la);
+            if mode == Mode::Append {
+                // A second copy collides with the first and gets a suffix.
+                let again = linker::merge(&doc, &variant, &path, &[root], mode)?;
+                let twice = Blend::parse(&again.bytes)?;
+                check_references(&twice, &doc);
+                assert_eq!(twice.get(again.roots[0]).unwrap().id_name(), "Triangle.001");
+                for code in ["OB", "ME", "MA"] {
+                    let mut names: Vec<_> = twice.ids(code).map(|v| v.id_name()).collect();
+                    let total = names.len();
+                    names.sort_unstable();
+                    names.dedup();
+                    assert_eq!(names.len(), total, "{code}");
+                }
+            }
             Ok(())
         });
     }

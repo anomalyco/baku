@@ -11,6 +11,169 @@ const SOCK_COLLAPSED: i64 = 1 << 6;
 const SOCK_IS_LINKED: i64 = 1 << 2;
 const NODE_FLAG_DEFAULT: i64 = 65539;
 const NODE_FLAG_OUTPUT: i64 = 65619;
+const IDENTITY4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+fn has_field(e: &Edit<'_>, ty: &str, path: &str) -> bool {
+    let dna = e.file.dna();
+    let Some(mut sdna) = dna.find(ty) else {
+        return false;
+    };
+    let mut parts = path.split('.').peekable();
+    while let Some(name) = parts.next() {
+        let Some(field) = dna.field(sdna, name) else {
+            return false;
+        };
+        if parts.peek().is_none() {
+            return true;
+        }
+        if field.pointer {
+            return false;
+        }
+        let Some(next) = dna.find(dna.type_name(field.ty)) else {
+            return false;
+        };
+        sdna = next;
+    }
+    false
+}
+
+fn field_size(e: &Edit<'_>, ty: &str, path: &str) -> Option<usize> {
+    let dna = e.file.dna();
+    let mut sdna = dna.find(ty)?;
+    let mut parts = path.split('.').peekable();
+    while let Some(name) = parts.next() {
+        let field = dna.field(sdna, name)?;
+        if parts.peek().is_none() {
+            return Some(field.size);
+        }
+        if field.pointer {
+            return None;
+        }
+        sdna = dna.find(dna.type_name(field.ty))?;
+    }
+    None
+}
+
+fn int_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, value: i64) -> Result<()> {
+    if has_field(e, ty, field) {
+        e.int(key, field, value)?;
+    }
+    Ok(())
+}
+
+fn floats_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, values: &[f32]) -> Result<()> {
+    if has_field(e, ty, field) {
+        e.floats(key, field, values)?;
+    }
+    Ok(())
+}
+
+fn ptr_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, value: u64) -> Result<()> {
+    if has_field(e, ty, field) {
+        e.ptr(key, field, value)?;
+    }
+    Ok(())
+}
+
+fn mat3_mul(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
+    let mut out = [0.0_f32; 9];
+    for col in 0..3 {
+        for row in 0..3 {
+            out[col * 3 + row] =
+                a[row] * b[col * 3] + a[3 + row] * b[col * 3 + 1] + a[6 + row] * b[col * 3 + 2];
+        }
+    }
+    out
+}
+
+fn mat3_transpose(m: &[f32; 9]) -> [f32; 9] {
+    let mut out = [0.0_f32; 9];
+    for col in 0..3 {
+        for row in 0..3 {
+            out[col * 3 + row] = m[row * 3 + col];
+        }
+    }
+    out
+}
+
+fn mat3_apply(m: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|row| m[row] * v[0] + m[3 + row] * v[1] + m[6 + row] * v[2])
+}
+
+fn axis_angle_to_mat3(axis: [f32; 3], angle: f32) -> [f32; 9] {
+    let [x, y, z] = axis;
+    let c = angle.cos();
+    let s = angle.sin();
+    let t = 1.0 - c;
+    [
+        t * x * x + c,
+        t * x * y + s * z,
+        t * x * z - s * y,
+        t * x * y - s * z,
+        t * y * y + c,
+        t * y * z + s * x,
+        t * x * z + s * y,
+        t * y * z - s * x,
+        t * z * z + c,
+    ]
+}
+
+/// Blender's `vec_roll_to_mat3` for a normalized bone direction.
+fn vec_roll_to_mat3(vec: [f32; 3], roll: f32) -> [f32; 9] {
+    let len = (vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]).sqrt();
+    if len <= 0.0 || !len.is_finite() {
+        return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    }
+    let x = vec[0] / len;
+    let y = vec[1] / len;
+    let z = vec[2] / len;
+    const SAFE_THRESHOLD: f32 = 6.1e-3;
+    const CRITICAL_THRESHOLD: f32 = 2.5e-4;
+    const THRESHOLD_SQUARED: f32 = CRITICAL_THRESHOLD * CRITICAL_THRESHOLD;
+    let mut theta = 1.0 + y;
+    let theta_alt = x * x + z * z;
+    let mut b = [0.0_f32; 9];
+    if theta > SAFE_THRESHOLD || theta_alt > THRESHOLD_SQUARED {
+        b[1] = -x;
+        b[3] = x;
+        b[4] = y;
+        b[5] = z;
+        b[7] = -z;
+        if theta <= SAFE_THRESHOLD {
+            theta = theta_alt * 0.5 + theta_alt * theta_alt * 0.125;
+        }
+        b[0] = 1.0 - x * x / theta;
+        b[8] = 1.0 - z * z / theta;
+        b[6] = -x * z / theta;
+        b[2] = b[6];
+    } else {
+        b = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        b[0] = -1.0;
+        b[4] = -1.0;
+    }
+    let r = axis_angle_to_mat3([x, y, z], roll);
+    mat3_mul(&r, &b)
+}
+
+fn arm_mat_from(orientation: &[f32; 9], head: [f32; 3]) -> [f32; 16] {
+    let mut out = [0.0_f32; 16];
+    for col in 0..3 {
+        for row in 0..3 {
+            out[col * 4 + row] = orientation[col * 3 + row];
+        }
+    }
+    out[12] = head[0];
+    out[13] = head[1];
+    out[14] = head[2];
+    out[15] = 1.0;
+    out
+}
+
+fn mat3_from_arm_mat(m: &[f32; 16]) -> [f32; 9] {
+    [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]]
+}
 
 /// Socket type codes stored in `bNodeSocket.type`.
 pub const SOCKET_FLOAT: i16 = 0;
@@ -733,10 +896,14 @@ fn init_socket_value(e: &mut Edit<'_>, key: Key, socket_type: i16) -> Result<()>
         }
         SOCKET_VECTOR => {
             e.int(key, "subtype", 0)?;
-            e.floats(key, "value", &[0.0_f32; 4])?;
-            e.floats(key, "min", &[f32::MIN])?;
-            e.floats(key, "max", &[f32::MAX])?;
-            e.int(key, "dimensions", 3)?;
+            if field_size(e, "bNodeSocketValueVector", "value") == Some(12) {
+                e.floats(key, "value", &[0.0_f32; 3])?;
+            } else {
+                e.floats(key, "value", &[0.0_f32; 4])?;
+            }
+            floats_if(e, key, "bNodeSocketValueVector", "min", &[f32::MIN])?;
+            floats_if(e, key, "bNodeSocketValueVector", "max", &[f32::MAX])?;
+            int_if(e, key, "bNodeSocketValueVector", "dimensions", 3)?;
         }
         SOCKET_RGBA => {
             e.floats(key, "value", &[0.0_f32, 0.0, 0.0, 1.0])?;
@@ -758,6 +925,10 @@ fn init_socket_value(e: &mut Edit<'_>, key: Key, socket_type: i16) -> Result<()>
 }
 
 fn init_modifier_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()> {
+    let ty = MODIFIER_SPECS
+        .iter()
+        .find(|spec| spec.id == kind_id)
+        .map_or("", |spec| spec.ty);
     match kind_id {
         1 => {
             e.int(key, "subdivType", 0)?;
@@ -768,13 +939,30 @@ fn init_modifier_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()
         5 => {
             e.int(key, "axis", 1)?;
             e.int(key, "flag", 1 << 3)?;
+            floats_if(e, key, ty, "tolerance", &[0.001_f32])?;
+        }
+        8 => {
+            int_if(e, key, ty, "deformflag", 1)?;
         }
         12 => {
             e.int(key, "count", 2)?;
+            int_if(e, key, ty, "offset_type", 2)?;
+            floats_if(e, key, ty, "scale", &[1.0_f32, 0.0, 0.0])?;
+            floats_if(e, key, ty, "length", &[1.0_f32])?;
+            floats_if(e, key, ty, "merge_dist", &[0.01_f32])?;
         }
         24 => {
             e.floats(key, "value", &[0.1_f32])?;
             e.int(key, "res", 1)?;
+            int_if(e, key, ty, "mat", -1)?;
+            int_if(e, key, ty, "affect_type", 1)?;
+            floats_if(e, key, ty, "profile", &[0.5_f32])?;
+            floats_if(e, key, ty, "bevel_angle", &[std::f32::consts::FRAC_PI_6])?;
+        }
+        33 => {
+            floats_if(e, key, ty, "offset", &[0.01_f32])?;
+            floats_if(e, key, ty, "offset_fac", &[-1.0_f32])?;
+            int_if(e, key, ty, "flag", 1)?;
         }
         _ => {}
     }
@@ -782,9 +970,14 @@ fn init_modifier_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()
 }
 
 fn init_constraint_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()> {
+    let ty = CONSTRAINT_SPECS
+        .iter()
+        .find(|spec| spec.id == kind_id)
+        .map_or("", |spec| spec.ty);
     match kind_id {
         1 => {
             e.int(key, "flag", 511)?;
+            floats_if(e, key, ty, "invmat", &IDENTITY4)?;
         }
         2 => {
             e.int(key, "reserved1", 4)?;
@@ -792,6 +985,9 @@ fn init_constraint_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<
         }
         8..=10 => {
             e.int(key, "flag", 7)?;
+            if kind_id == 10 {
+                floats_if(e, key, ty, "power", &[1.0_f32])?;
+            }
         }
         21 => {
             e.int(key, "trackflag", 1)?;
@@ -1210,9 +1406,9 @@ impl NativeEngine {
             e.int(tree, "id.us", 1)?;
             e.string(tree, "idname", "ShaderNodeTree")?;
             e.int(tree, "type", 0)?;
-            e.int(tree, "next_node_identifier_seed", 1)?;
-            e.int(tree, "default_group_node_width", 140)?;
-            e.ptr(tree, "owner_id", owner_old)?;
+            int_if(e, tree, "bNodeTree", "next_node_identifier_seed", 1)?;
+            int_if(e, tree, "bNodeTree", "default_group_node_width", 140)?;
+            ptr_if(e, tree, "bNodeTree", "owner_id", owner_old)?;
             e.ptr(owner_key, "nodetree", tree.old)?;
             e.int(owner_key, "use_nodes", 1)?;
             Ok(tree)
@@ -1339,19 +1535,19 @@ impl NativeEngine {
             e.string(node, "name", &unique)?;
             e.string(node, "idname", &idname)?;
             e.int(node, "type", i64::from(legacy_node_type(&idname)))?;
-            e.int(node, "identifier", identifier)?;
+            int_if(e, node, "bNode", "identifier", identifier)?;
             let flag = if idname.starts_with("ShaderNodeOutput") {
                 NODE_FLAG_OUTPUT
             } else {
                 NODE_FLAG_DEFAULT
             };
             e.int(node, "flag", flag)?;
-            e.int(node, "ui_order", count)?;
+            int_if(e, node, "bNode", "ui_order", count)?;
             e.int(node, "custom1", 0)?;
             e.int(node, "custom2", 0)?;
-            e.floats(node, "location", &location)?;
-            e.floats(node, "locx", &[location[0]])?;
-            e.floats(node, "locy", &[location[1]])?;
+            floats_if(e, node, "bNode", "location", &location)?;
+            floats_if(e, node, "bNode", "locx", &[location[0]])?;
+            floats_if(e, node, "bNode", "locy", &[location[1]])?;
             e.floats(node, "width", &[160.0_f32])?;
             e.floats(node, "height", &[100.0_f32])?;
             e.floats(node, "color", &[0.608_f32, 0.608, 0.608])?;
@@ -1510,7 +1706,21 @@ impl NativeEngine {
         }
         let key = self.socket_value_key(socket, "bNodeSocketValueVector")?;
         self.writable(socket)?;
-        self.edit(move |e| e.floats(key, "value", &value))
+        self.edit(move |e| {
+            let width = e
+                .value(key)?
+                .field("value")
+                .map(|field| field.bytes().len())
+                .unwrap_or(0);
+            match width {
+                16 => {
+                    let w = e.value(key)?.floats::<4>("value")[3];
+                    e.floats(key, "value", &[value[0], value[1], value[2], w])
+                }
+                12 => e.floats(key, "value", &value),
+                _ => Err(ShimError::value("invalid vector socket value width")),
+            }
+        })
     }
 
     pub fn set_socket_color(&mut self, socket: Handle, value: [f32; 4]) -> Result<()> {
@@ -1879,32 +2089,60 @@ impl NativeEngine {
         let armature_key = armature.key;
         let parent_key = parent.map(|handle| handle.key);
         let name = name.to_owned();
-        let length = ((tail[0] - head[0]).powi(2)
-            + (tail[1] - head[1]).powi(2)
-            + (tail[2] - head[2]).powi(2))
-        .sqrt();
-        let arm_mat = [
-            1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, head[0], head[1],
-            head[2], 1.0,
+        let arm_vec = [tail[0] - head[0], tail[1] - head[1], tail[2] - head[2]];
+        let length =
+            (arm_vec[0] * arm_vec[0] + arm_vec[1] * arm_vec[1] + arm_vec[2] * arm_vec[2]).sqrt();
+        if length <= 1e-8 {
+            return Err(ShimError::value("zero-length bone"));
+        }
+        let arm_orientation = vec_roll_to_mat3(arm_vec, 0.0);
+        let (local_head, local_tail, local_orientation) = if let Some(parent_handle) = parent {
+            let parent_value = self.value(parent_handle)?;
+            let parent_tail = parent_value.floats::<3>("arm_tail");
+            let parent_rot = mat3_from_arm_mat(&parent_value.floats::<16>("arm_mat"));
+            let parent_rot_inv = mat3_transpose(&parent_rot);
+            let to_local = |point: [f32; 3]| {
+                mat3_apply(
+                    &parent_rot_inv,
+                    [
+                        point[0] - parent_tail[0],
+                        point[1] - parent_tail[1],
+                        point[2] - parent_tail[2],
+                    ],
+                )
+            };
+            (
+                to_local(head),
+                to_local(tail),
+                mat3_mul(&parent_rot_inv, &arm_orientation),
+            )
+        } else {
+            (head, tail, arm_orientation)
+        };
+        let local_vec = [
+            local_tail[0] - local_head[0],
+            local_tail[1] - local_head[1],
+            local_tail[2] - local_head[2],
         ];
+        let local_zero = vec_roll_to_mat3(local_vec, 0.0);
+        let relative = mat3_mul(&mat3_transpose(&local_zero), &local_orientation);
+        let local_roll = relative[6].atan2(relative[8]);
+        let bone_mat = vec_roll_to_mat3(local_vec, local_roll);
+        let arm_mat = arm_mat_from(&arm_orientation, head);
         let key = self.edit(move |e| {
             let unique = unique_child_name(&name, MAX_TEXT, &existing_names);
             let bone = e.add(owner, "Bone", 1)?;
             e.string(bone, "name", &unique)?;
             e.ptr(bone, "parent", parent_key.map_or(0, |key| key.old))?;
-            e.floats(bone, "head", &head)?;
-            e.floats(bone, "tail", &tail)?;
-            e.floats(bone, "roll", &[0.0_f32])?;
+            e.floats(bone, "head", &local_head)?;
+            e.floats(bone, "tail", &local_tail)?;
+            e.floats(bone, "roll", &[local_roll])?;
             e.floats(bone, "arm_head", &head)?;
             e.floats(bone, "arm_tail", &tail)?;
             e.floats(bone, "arm_roll", &[0.0_f32])?;
             e.floats(bone, "length", &[length])?;
             e.floats(bone, "arm_mat", &arm_mat)?;
-            e.floats(
-                bone,
-                "bone_mat",
-                &[1.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-            )?;
+            e.floats(bone, "bone_mat", &bone_mat)?;
             e.int(bone, "segments", 1)?;
             e.int(bone, "inherit_scale_mode", 0)?;
             e.int(bone, "flag", 0)?;
@@ -2315,6 +2553,264 @@ mod tests {
         assert!(engine.value(root).is_err());
         assert!(engine.value(child).is_err());
         assert!(engine.value(grandchild).is_err());
+    }
+
+    #[test]
+    fn vector_socket_writes_match_sdna_field_width() {
+        let mut engine = NativeEngine::new().unwrap();
+        let material = engine.create(Kind::Material, "Mat").unwrap();
+        let tree = engine.create_node_tree(material, "Tree").unwrap();
+        let node = engine.create_node(tree, "ShaderNodeBump", "Bump").unwrap();
+        let sock = engine
+            .create_input_socket(node, "NodeSocketVector", "Normal", "Normal")
+            .unwrap();
+        let default_old = engine.value(sock).unwrap().ptr("default_value");
+        let default = engine
+            .handle(Key::data(material.key.owner, default_old))
+            .unwrap();
+        assert_eq!(
+            engine
+                .value(default)
+                .unwrap()
+                .field("value")
+                .unwrap()
+                .bytes()
+                .len(),
+            16
+        );
+        {
+            let key = default.key;
+            engine
+                .edit(move |e| e.floats(key, "value", &[0.0, 0.0, 0.0, 0.5]))
+                .unwrap();
+        }
+        engine.set_socket_vector(sock, [1.0, 2.0, 3.0]).unwrap();
+        let value = engine.value(default).unwrap();
+        assert_eq!(value.floats::<4>("value"), [1.0, 2.0, 3.0, 0.5]);
+    }
+
+    #[test]
+    fn vector_socket_initialization_matches_older_sdna_width() {
+        let mut engine =
+            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/cube293.blend"))
+                .unwrap();
+        let material = engine.create(Kind::Material, "Mat").unwrap();
+        let tree = engine.create_node_tree(material, "Tree").unwrap();
+        let node = engine.create_node(tree, "ShaderNodeBump", "Bump").unwrap();
+        let sock = engine
+            .create_input_socket(node, "NodeSocketVector", "Normal", "Normal")
+            .unwrap();
+        let default_old = engine.value(sock).unwrap().ptr("default_value");
+        let default = engine
+            .handle(Key::data(material.key.owner, default_old))
+            .unwrap();
+        {
+            let value = engine.value(default).unwrap();
+            assert_eq!(value.field("value").unwrap().bytes().len(), 12);
+            assert!(value.field("dimensions").is_none());
+        }
+        engine.set_socket_vector(sock, [0.0, 1.0, 0.0]).unwrap();
+        let value = engine.value(default).unwrap();
+        assert_eq!(value.floats::<3>("value"), [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn create_bone_rest_matrices_follow_blender_bone_space() {
+        fn close(actual: &[f32], expected: &[f32]) {
+            assert_eq!(actual.len(), expected.len());
+            for (a, e) in actual.iter().zip(expected) {
+                assert!((a - e).abs() < 1e-5, "{actual:?} != {expected:?}");
+            }
+        }
+
+        let mut engine = NativeEngine::new().unwrap();
+        let armature = engine.create(Kind::Armature, "Rig").unwrap();
+        let root = engine
+            .create_bone(armature, "Root", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)
+            .unwrap();
+        let spine = engine
+            .create_bone(
+                armature,
+                "Spine",
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 2.0],
+                Some(root),
+            )
+            .unwrap();
+        let side = engine
+            .create_bone(
+                armature,
+                "Side",
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                Some(root),
+            )
+            .unwrap();
+        assert!(
+            engine
+                .create_bone(armature, "Zero", [1.0, 2.0, 3.0], [1.0, 2.0, 3.0], None)
+                .is_err()
+        );
+
+        {
+            let value = engine.value(root).unwrap();
+            close(&value.floats::<3>("head"), &[0.0, 0.0, 0.0]);
+            close(&value.floats::<3>("tail"), &[0.0, 0.0, 1.0]);
+            close(&value.floats::<3>("arm_head"), &[0.0, 0.0, 0.0]);
+            close(&value.floats::<3>("arm_tail"), &[0.0, 0.0, 1.0]);
+            close(
+                &value.floats::<9>("bone_mat"),
+                &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0],
+            );
+            close(
+                &value.floats::<16>("arm_mat"),
+                &[
+                    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ],
+            );
+        }
+        {
+            let value = engine.value(spine).unwrap();
+            close(&value.floats::<3>("head"), &[0.0, 0.0, 0.0]);
+            close(&value.floats::<3>("tail"), &[0.0, 1.0, 0.0]);
+            assert!(value.float("roll").abs() < 1e-5);
+            close(&value.floats::<3>("arm_head"), &[0.0, 0.0, 1.0]);
+            close(&value.floats::<3>("arm_tail"), &[0.0, 0.0, 2.0]);
+            close(&value.floats::<1>("length"), &[1.0]);
+            close(
+                &value.floats::<9>("bone_mat"),
+                &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            );
+            close(
+                &value.floats::<16>("arm_mat"),
+                &[
+                    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+                ],
+            );
+        }
+        {
+            let value = engine.value(side).unwrap();
+            close(&value.floats::<3>("head"), &[0.0, 0.0, 0.0]);
+            close(&value.floats::<3>("tail"), &[1.0, 0.0, 0.0]);
+            close(&value.floats::<1>("roll"), &[-std::f32::consts::FRAC_PI_2]);
+            close(&value.floats::<3>("arm_head"), &[0.0, 0.0, 1.0]);
+            close(&value.floats::<3>("arm_tail"), &[1.0, 0.0, 1.0]);
+            close(&value.floats::<1>("length"), &[1.0]);
+            close(
+                &value.floats::<9>("bone_mat"),
+                &[0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            );
+            close(
+                &value.floats::<16>("arm_mat"),
+                &[
+                    0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn create_modifier_defaults_match_blender_sdna() {
+        let mut engine = NativeEngine::from_bytes(
+            &crate::dom::ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        engine.create_modifier(cube, "SUBSURF", "Sub").unwrap();
+        engine.create_modifier(cube, "BEVEL", "Bev").unwrap();
+        let mesh = engine.evaluated_mesh_named("Cube").unwrap();
+        assert!(
+            mesh.positions.len() > 8,
+            "BEVEL defaults must not abort the stack"
+        );
+
+        let mirror = engine.create_modifier(cube, "MIRROR", "Mirror").unwrap();
+        assert!((engine.value(mirror).unwrap().float("tolerance") - 0.001).abs() < 1e-9);
+        let armature = engine
+            .create_modifier(cube, "ARMATURE", "Armature")
+            .unwrap();
+        assert_eq!(engine.value(armature).unwrap().int("deformflag"), 1);
+        let array = engine.create_modifier(cube, "ARRAY", "Array").unwrap();
+        {
+            let value = engine.value(array).unwrap();
+            assert_eq!(value.int("offset_type"), 2);
+            assert_eq!(value.floats::<3>("scale"), [1.0, 0.0, 0.0]);
+            assert!((value.float("length") - 1.0).abs() < 1e-6);
+            assert!((value.float("merge_dist") - 0.01).abs() < 1e-6);
+        }
+        let bevel = engine.find_modifier(cube, "Bev").unwrap();
+        {
+            let value = engine.value(bevel).unwrap();
+            assert_eq!(value.int("mat"), -1);
+            assert_eq!(value.int("affect_type"), 1);
+            assert!((value.float("profile") - 0.5).abs() < 1e-6);
+            assert!((value.float("bevel_angle") - std::f32::consts::FRAC_PI_6).abs() < 1e-6);
+        }
+        let solidify = engine
+            .create_modifier(cube, "SOLIDIFY", "Solidify")
+            .unwrap();
+        {
+            let value = engine.value(solidify).unwrap();
+            assert!((value.float("offset") - 0.01).abs() < 1e-6);
+            assert!((value.float("offset_fac") + 1.0).abs() < 1e-6);
+            assert_eq!(value.int("flag"), 1);
+        }
+    }
+
+    #[test]
+    fn create_constraint_defaults_match_blender_sdna() {
+        let mut engine = NativeEngine::new().unwrap();
+        let object = engine.create(Kind::Object, "Cube").unwrap();
+        let child = engine
+            .create_constraint(object, "CHILD_OF", "Child Of")
+            .unwrap();
+        let data_old = engine.value(child).unwrap().ptr("data");
+        let data = engine
+            .handle(Key::data(object.key.owner, data_old))
+            .unwrap();
+        {
+            let value = engine.value(data).unwrap();
+            assert_eq!(value.ty(), "bChildOfConstraint");
+            assert_eq!(
+                value.floats::<16>("invmat"),
+                [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ]
+            );
+        }
+        let scale = engine
+            .create_constraint(object, "COPY_SCALE", "Copy Scale")
+            .unwrap();
+        let data_old = engine.value(scale).unwrap().ptr("data");
+        let data = engine
+            .handle(Key::data(object.key.owner, data_old))
+            .unwrap();
+        {
+            let value = engine.value(data).unwrap();
+            assert_eq!(value.ty(), "bSizeLikeConstraint");
+            assert_eq!(value.float("power"), 1.0);
+        }
+    }
+
+    #[test]
+    fn nested_creation_guards_version_specific_sdna_fields() {
+        let mut engine =
+            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/cube293.blend"))
+                .unwrap();
+        let material = engine.create(Kind::Material, "Mat").unwrap();
+        let tree = engine.create_node_tree(material, "Tree").unwrap();
+        let node = engine
+            .create_node_at(tree, "ShaderNodeMath", "Math", [12.0, 34.0])
+            .unwrap();
+        let value = engine.value(node).unwrap();
+        assert!((value.float("locx") - 12.0).abs() < 1e-6);
+        assert!((value.float("locy") - 34.0).abs() < 1e-6);
+        assert!(value.field("location").is_none());
     }
 
     #[test]

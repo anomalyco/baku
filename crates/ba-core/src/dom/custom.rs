@@ -31,6 +31,7 @@ const MAX_STRING_BYTES: usize = 16 << 20;
 
 #[derive(Clone, Copy)]
 struct Layout {
+    elem_size: usize,
     type_off: usize,
     subtype_off: usize,
     name_off: usize,
@@ -58,6 +59,11 @@ struct Meta {
 impl Layout {
     fn load(dna: &Dna) -> Result<Self> {
         let span = |path: &str| field_span(dna, "IDProperty", path);
+        let elem_size = dna
+            .find("IDProperty")
+            .and_then(|sdna| dna.structure(sdna))
+            .map(|structure| structure.size)
+            .ok_or_else(|| ShimError::unsupported("SDNA has no IDProperty structure"))?;
         let (type_off, _) = span("type")?;
         let (subtype_off, _) = span("subtype")?;
         let (name_off, name_size) = span("name")?;
@@ -69,6 +75,7 @@ impl Layout {
         let (len_off, _) = span("len")?;
         let ui_off = span("ui_data").ok().map(|(off, _)| off);
         Ok(Self {
+            elem_size,
             type_off,
             subtype_off,
             name_off,
@@ -116,13 +123,9 @@ fn field_span(dna: &Dna, root_ty: &str, path: &str) -> Result<(usize, usize)> {
 }
 
 fn id_properties_path(dna: &Dna, ty: &str) -> Option<&'static str> {
-    if field_span(dna, ty, "id.properties").is_ok() {
-        Some("id.properties")
-    } else if field_span(dna, ty, "properties").is_ok() {
-        Some("properties")
-    } else {
-        None
-    }
+    ["id.properties", "id_properties", "properties", "prop"]
+        .into_iter()
+        .find(|path| field_span(dna, ty, path).is_ok())
 }
 
 fn validate_key(key: &str) -> Result<()> {
@@ -242,18 +245,28 @@ fn zero_at(e: &mut Edit<'_>, key: Key, offset: usize, len: usize) -> Result<()> 
     Ok(())
 }
 
-fn read_meta(e: &Edit<'_>, layout: &Layout, header: ba_blend::Header, key: Key) -> Result<Meta> {
-    let bytes = e.bytes(key)?;
-    let ty = *bytes
+fn read_meta_at(
+    bytes: &[u8],
+    layout: &Layout,
+    header: ba_blend::Header,
+    offset: usize,
+) -> Result<Meta> {
+    let end = offset
+        .checked_add(layout.elem_size)
+        .ok_or_else(|| ShimError::invalid("IDProperty element offset overflow"))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| ShimError::invalid("truncated IDProperty"))?;
+    let ty = *slice
         .get(layout.type_off)
         .ok_or_else(|| ShimError::invalid("truncated IDProperty"))?;
-    let subtype = *bytes
+    let subtype = *slice
         .get(layout.subtype_off)
         .ok_or_else(|| ShimError::invalid("truncated IDProperty"))?;
-    let ptr = read_ptr_at(bytes, layout.pointer_off, header)?;
-    let first = read_ptr_at(bytes, layout.group_first_off, header)?;
-    let next = read_ptr_at(bytes, layout.next_off, header)?;
-    let len = read_i32_at(bytes, layout.len_off, header.endian)?;
+    let ptr = read_ptr_at(slice, layout.pointer_off, header)?;
+    let first = read_ptr_at(slice, layout.group_first_off, header)?;
+    let next = read_ptr_at(slice, layout.next_off, header)?;
+    let len = read_i32_at(slice, layout.len_off, header.endian)?;
     Ok(Meta {
         ty,
         subtype,
@@ -262,6 +275,11 @@ fn read_meta(e: &Edit<'_>, layout: &Layout, header: ba_blend::Header, key: Key) 
         len,
         next,
     })
+}
+
+fn read_meta(e: &Edit<'_>, layout: &Layout, header: ba_blend::Header, key: Key) -> Result<Meta> {
+    let bytes = e.bytes(key)?;
+    read_meta_at(bytes, layout, header, 0)
 }
 
 fn read_name(e: &Edit<'_>, layout: &Layout, key: Key) -> Result<String> {
@@ -319,14 +337,131 @@ fn find_child_edit(
     Ok(None)
 }
 
-fn clear_property(
+fn delete_block_if_present(e: &mut Edit<'_>, key: Key) {
+    if e.bytes(key).is_ok() {
+        let _ = e.delete(key);
+    }
+}
+
+fn read_block_ptr(e: &Edit<'_>, key: Key, ty: &str, path: &str, header: ba_blend::Header) -> u64 {
+    let Ok((off, _)) = field_span(e.file.dna(), ty, path) else {
+        return 0;
+    };
+    let Ok(bytes) = e.bytes(key) else {
+        return 0;
+    };
+    read_ptr_at(bytes, off, header).unwrap_or(0)
+}
+
+fn read_block_i32(e: &Edit<'_>, key: Key, ty: &str, path: &str, header: ba_blend::Header) -> i32 {
+    let Ok((off, _)) = field_span(e.file.dna(), ty, path) else {
+        return 0;
+    };
+    let Ok(bytes) = e.bytes(key) else {
+        return 0;
+    };
+    read_i32_at(bytes, off, header.endian).unwrap_or(0)
+}
+
+fn free_ui_data(e: &mut Edit<'_>, header: ba_blend::Header, owner: u64, ui_old: u64) -> Result<()> {
+    if ui_old == 0 {
+        return Ok(());
+    }
+    let key = Key::data(owner, ui_old);
+    let Ok(value) = e.value(key) else {
+        return Ok(());
+    };
+    let ty = value.ty().to_owned();
+    let desc_path = if ty == "IDPropertyUIData" {
+        "description"
+    } else {
+        "base.description"
+    };
+    let desc = read_block_ptr(e, key, &ty, desc_path, header);
+    if desc != 0 {
+        delete_block_if_present(e, Key::data(owner, desc));
+    }
+    match ty.as_str() {
+        "IDPropertyUIDataFloat" | "IDPropertyUIDataBool" => {
+            let ptr = read_block_ptr(e, key, &ty, "default_array", header);
+            if ptr != 0 {
+                delete_block_if_present(e, Key::data(owner, ptr));
+            }
+        }
+        "IDPropertyUIDataString" => {
+            let ptr = read_block_ptr(e, key, &ty, "default_value", header);
+            if ptr != 0 {
+                delete_block_if_present(e, Key::data(owner, ptr));
+            }
+        }
+        "IDPropertyUIDataInt" => {
+            let ptr = read_block_ptr(e, key, &ty, "default_array", header);
+            if ptr != 0 {
+                delete_block_if_present(e, Key::data(owner, ptr));
+            }
+            let enum_ptr = read_block_ptr(e, key, &ty, "enum_items", header);
+            if enum_ptr != 0 {
+                let enum_key = Key::data(owner, enum_ptr);
+                let enum_num =
+                    read_block_i32(e, key, &ty, "enum_items_num", header).max(0) as usize;
+                let (item_size, offsets) = {
+                    let dna = e.file.dna();
+                    let size = dna
+                        .find("IDPropertyUIDataEnumItem")
+                        .and_then(|sdna| dna.structure(sdna))
+                        .map_or(0, |structure| structure.size);
+                    let offsets: Vec<usize> = ["identifier", "name", "description"]
+                        .iter()
+                        .filter_map(|path| {
+                            field_span(dna, "IDPropertyUIDataEnumItem", path)
+                                .ok()
+                                .map(|(off, _)| off)
+                        })
+                        .collect();
+                    (size, offsets)
+                };
+                let mut strings = Vec::new();
+                if let Ok(bytes) = e.bytes(enum_key) {
+                    let data = bytes.to_vec();
+                    for index in 0..enum_num {
+                        let base = index.saturating_mul(item_size);
+                        for &off in &offsets {
+                            let at = base.saturating_add(off);
+                            if at + header.pointer_size <= data.len()
+                                && let Ok(ptr) = read_ptr_at(&data, at, header)
+                                && ptr != 0
+                            {
+                                strings.push(ptr);
+                            }
+                        }
+                    }
+                }
+                for ptr in strings {
+                    delete_block_if_present(e, Key::data(owner, ptr));
+                }
+                delete_block_if_present(e, enum_key);
+            }
+        }
+        _ => {}
+    }
+    delete_block_if_present(e, key);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn free_meta(
     e: &mut Edit<'_>,
     layout: &Layout,
     header: ba_blend::Header,
     owner: u64,
-    key: Key,
+    element: &[u8],
+    meta: &Meta,
+    free_ui: bool,
+    depth: usize,
 ) -> Result<()> {
-    let meta = read_meta(e, layout, header, key)?;
+    if depth > MAX_NESTING {
+        return Err(depth_error());
+    }
     match meta.ty {
         IDP_GROUP => {
             let children = list_children(e, layout, header, owner, meta.first)?;
@@ -334,16 +469,82 @@ fn clear_property(
                 delete_property(e, layout, header, owner, child)?;
             }
         }
-        IDP_STRING | IDP_ARRAY | IDP_IDPARRAY if meta.ptr != 0 => {
-            e.delete(Key::data(owner, meta.ptr))?;
+        IDP_STRING | IDP_ARRAY if meta.ptr != 0 => {
+            delete_block_if_present(e, Key::data(owner, meta.ptr));
+        }
+        IDP_IDPARRAY if meta.ptr != 0 => {
+            let arr_key = Key::data(owner, meta.ptr);
+            let count = if meta.len > 0 { meta.len as usize } else { 0 };
+            let data = e.bytes(arr_key)?.to_vec();
+            for index in 0..count {
+                let off = index
+                    .checked_mul(layout.elem_size)
+                    .ok_or_else(|| ShimError::invalid("IDProperty array offset overflow"))?;
+                let end = off
+                    .checked_add(layout.elem_size)
+                    .ok_or_else(|| ShimError::invalid("IDProperty array offset overflow"))?;
+                let slice = data
+                    .get(off..end)
+                    .ok_or_else(|| ShimError::invalid("truncated IDProperty array"))?;
+                let elem_meta = read_meta_at(&data, layout, header, off)?;
+                free_meta(e, layout, header, owner, slice, &elem_meta, true, depth + 1)?;
+            }
+            delete_block_if_present(e, arr_key);
         }
         _ => {}
     }
+    if free_ui
+        && let Some(off) = layout.ui_off
+        && off + header.pointer_size <= element.len()
+    {
+        let ui_old = read_ptr_at(element, off, header)?;
+        free_ui_data(e, header, owner, ui_old)?;
+    }
+    Ok(())
+}
+
+fn free_property(
+    e: &mut Edit<'_>,
+    layout: &Layout,
+    header: ba_blend::Header,
+    owner: u64,
+    key: Key,
+    free_ui: bool,
+) -> Result<()> {
+    let bytes = e.bytes(key)?.to_vec();
+    let meta = read_meta_at(&bytes, layout, header, 0)?;
+    free_meta(e, layout, header, owner, &bytes, &meta, free_ui, 0)
+}
+
+fn clear_property(
+    e: &mut Edit<'_>,
+    layout: &Layout,
+    header: ba_blend::Header,
+    owner: u64,
+    key: Key,
+) -> Result<()> {
+    free_property(e, layout, header, owner, key, true)?;
     zero_at(e, key, layout.data_off, layout.data_size)?;
     if let Some(off) = layout.ui_off {
         zero_at(e, key, off, header.pointer_size)?;
     }
     e.int(key, "flag", 0)?;
+    e.int(key, "subtype", 0)?;
+    e.int(key, "type", 0)?;
+    e.int(key, "len", 0)?;
+    e.int(key, "totallen", 0)?;
+    Ok(())
+}
+
+fn clear_property_payload(
+    e: &mut Edit<'_>,
+    layout: &Layout,
+    header: ba_blend::Header,
+    owner: u64,
+    key: Key,
+) -> Result<()> {
+    free_property(e, layout, header, owner, key, false)?;
+    zero_at(e, key, layout.data_off, layout.data_size)?;
     e.int(key, "subtype", 0)?;
     e.int(key, "type", 0)?;
     e.int(key, "len", 0)?;
@@ -392,6 +593,88 @@ fn json_float(value: f64) -> Result<JsonValue> {
     Number::from_f64(value)
         .map(JsonValue::Number)
         .ok_or_else(|| ShimError::invalid("ID property number is not finite"))
+}
+
+fn predicted_array_subtype(values: &[JsonValue], existing_subtype: Option<u8>) -> Result<u8> {
+    if values.is_empty() {
+        return Ok(existing_subtype
+            .filter(|&kind| matches!(kind, IDP_INT | IDP_FLOAT | IDP_DOUBLE | IDP_BOOLEAN))
+            .unwrap_or(IDP_DOUBLE));
+    }
+    let mut all_bool = true;
+    let mut all_number = true;
+    for value in values {
+        match value {
+            JsonValue::Bool(_) => all_number = false,
+            JsonValue::Number(number) => {
+                all_bool = false;
+                number_to_f64(number)?;
+            }
+            _ => {
+                return Err(ShimError::invalid(
+                    "ID property arrays support only numbers or booleans",
+                ));
+            }
+        }
+    }
+    if all_bool {
+        return Ok(IDP_BOOLEAN);
+    }
+    if !all_number {
+        return Err(ShimError::invalid(
+            "ID property array has mixed booleans and numbers",
+        ));
+    }
+    let all_json_integer = values.iter().all(|value| {
+        value
+            .as_number()
+            .is_some_and(|number| number.is_i64() || number.is_u64())
+    });
+    let all_fit_i32 = values
+        .iter()
+        .all(|value| value.as_number().and_then(number_as_i32).is_some());
+    Ok(match existing_subtype {
+        Some(IDP_FLOAT) => IDP_FLOAT,
+        Some(IDP_DOUBLE) => IDP_DOUBLE,
+        Some(IDP_INT) if all_fit_i32 => IDP_INT,
+        _ if all_json_integer && all_fit_i32 => IDP_INT,
+        _ => IDP_DOUBLE,
+    })
+}
+
+fn update_compatible(old_ty: u8, old_subtype: u8, value: &JsonValue) -> Result<bool> {
+    let new_ty = match value {
+        JsonValue::Null => IDP_ID,
+        JsonValue::Bool(_) => IDP_BOOLEAN,
+        JsonValue::Number(number) => {
+            number_to_f64(number)?;
+            match old_ty {
+                IDP_FLOAT => IDP_FLOAT,
+                IDP_DOUBLE => IDP_DOUBLE,
+                IDP_INT if number_as_i32(number).is_some() => IDP_INT,
+                _ if (number.is_i64() || number.is_u64()) && number_as_i32(number).is_some() => {
+                    IDP_INT
+                }
+                _ => IDP_DOUBLE,
+            }
+        }
+        JsonValue::String(_) => IDP_STRING,
+        JsonValue::Array(_) => IDP_ARRAY,
+        JsonValue::Object(_) => IDP_GROUP,
+    };
+    if new_ty != old_ty {
+        return Ok(false);
+    }
+    if old_ty == IDP_ARRAY {
+        let JsonValue::Array(values) = value else {
+            return Ok(false);
+        };
+        let subtype = predicted_array_subtype(values, Some(old_subtype))?;
+        if subtype != old_subtype {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn write_array_property(
@@ -498,12 +781,14 @@ fn write_array_property(
     if bytes.is_empty() {
         e.ptr(key, "data.pointer", 0)?;
         e.int(key, "len", 0)?;
+        e.int(key, "totallen", 0)?;
     } else {
         let raw = e.raw(owner, &bytes)?;
         e.ptr(key, "data.pointer", raw.old)?;
         let len = i32::try_from(values.len())
             .map_err(|_| ShimError::invalid("ID property array length overflow"))?;
         e.int(key, "len", i64::from(len))?;
+        e.int(key, "totallen", i64::from(len))?;
     }
     e.int(key, "subtype", i64::from(subtype))?;
     e.int(key, "type", i64::from(IDP_ARRAY))?;
@@ -591,6 +876,7 @@ fn populate_property(
             let raw = e.raw(owner, &bytes)?;
             e.ptr(key, "data.pointer", raw.old)?;
             e.int(key, "len", i64::from(len))?;
+            e.int(key, "totallen", i64::from(len))?;
             e.int(key, "subtype", i64::from(IDP_STRING_SUB_UTF8))?;
             e.int(key, "type", i64::from(IDP_STRING))?;
         }
@@ -637,10 +923,10 @@ fn populate_property(
 }
 
 fn read_only_root<'a>(value: BlendValue<'a>) -> Result<Option<BlendValue<'a>>> {
-    let root = value
-        .follow("id.properties")
-        .or_else(|| value.follow("properties"));
-    match root {
+    let Some(path) = id_properties_path(value.file().dna(), value.ty()) else {
+        return Ok(None);
+    };
+    match value.follow(path) {
         Some(root) => {
             if root.ty() != "IDProperty" {
                 return Err(ShimError::invalid(
@@ -808,6 +1094,24 @@ fn prop_to_json(prop: BlendValue<'_>, depth: usize) -> Result<JsonValue> {
                 Ok(JsonValue::Null)
             }
         }
+        IDP_IDPARRAY => {
+            let raw_len = prop.int("len");
+            let len = usize::try_from(raw_len)
+                .map_err(|_| ShimError::invalid("negative IDProperty array length"))?;
+            if len > MAX_ARRAY_ELEMENTS {
+                return Err(ShimError::invalid("IDProperty array is too large"));
+            }
+            let mut out = Vec::with_capacity(len);
+            for element in prop.array("data.pointer").take(len) {
+                if element.ty() != "IDProperty" {
+                    return Err(ShimError::invalid(
+                        "ID property array element is not an IDProperty",
+                    ));
+                }
+                out.push(prop_to_json(element, depth + 1)?);
+            }
+            Ok(JsonValue::Array(out))
+        }
         _ => Err(ShimError::unsupported(format!(
             "ID property type {kind} is not supported"
         ))),
@@ -930,48 +1234,58 @@ impl NativeEngine {
                 .ok_or_else(|| ShimError::invalid("ID type has no properties field"))?;
             (path, info.ptr(path))
         };
-        let id_old = h.old();
+        let owner_old = h.owner();
+        let target_key = h.key;
         self.check_driven(h, &data_path(key))?;
         let key_owned = key.to_owned();
         self.edit(move |e| {
             let layout = Layout::load(e.file.dna())?;
             let header = e.file.header();
-            let id_key = Key::id(id_old);
             let root_key = if root_old == 0 {
-                let root = e.add(id_old, "IDProperty", 1)?;
+                let root = e.add(owner_old, "IDProperty", 1)?;
                 e.string(root, "name", "__root__")?;
                 e.int(root, "type", i64::from(IDP_GROUP))?;
                 e.int(root, "subtype", 0)?;
                 e.int(root, "len", 0)?;
                 e.int(root, "totallen", 0)?;
-                e.ptr(id_key, props_path, root.old)?;
+                e.ptr(target_key, props_path, root.old)?;
                 root
             } else {
-                Key::data(id_old, root_old)
+                Key::data(owner_old, root_old)
             };
             let root_meta = read_meta(e, &layout, header, root_key)?;
             if root_meta.ty != IDP_GROUP {
                 return Err(ShimError::invalid("ID properties root is not a group"));
             }
-            if let Some(child) = find_child_edit(e, &layout, header, id_old, root_key, &key_owned)?
+            if let Some(child) =
+                find_child_edit(e, &layout, header, owner_old, root_key, &key_owned)?
             {
                 let old_meta = read_meta(e, &layout, header, child)?;
-                clear_property(e, &layout, header, id_old, child)?;
+                let old_flag = e.value(child)?.int("flag");
+                let compatible = update_compatible(old_meta.ty, old_meta.subtype, &value)?;
+                if compatible {
+                    clear_property_payload(e, &layout, header, owner_old, child)?;
+                } else {
+                    clear_property(e, &layout, header, owner_old, child)?;
+                }
                 populate_property(
                     e,
                     &layout,
                     header,
-                    id_old,
+                    owner_old,
                     child,
                     &key_owned,
                     &value,
                     Some((old_meta.ty, old_meta.subtype)),
                     0,
                 )?;
+                if compatible {
+                    e.int(child, "flag", old_flag)?;
+                }
             } else {
-                let child = e.add(id_old, "IDProperty", 1)?;
+                let child = e.add(owner_old, "IDProperty", 1)?;
                 populate_property(
-                    e, &layout, header, id_old, child, &key_owned, &value, None, 0,
+                    e, &layout, header, owner_old, child, &key_owned, &value, None, 0,
                 )?;
                 e.push(root_key, "data.group", child)?;
                 let len = root_meta.len.saturating_add(1);
@@ -992,7 +1306,7 @@ impl NativeEngine {
                 .ok_or_else(|| ShimError::invalid("ID type has no properties field"))?;
             info.ptr(path)
         };
-        let id_old = h.old();
+        let owner_old = h.owner();
         let root = self
             .read_prop_root(h)?
             .ok_or_else(|| ShimError::missing(format!("ID property '{key}' not found")))?;
@@ -1008,16 +1322,16 @@ impl NativeEngine {
                     "ID property '{key_owned}' not found"
                 )));
             }
-            let root_key = Key::data(id_old, root_old);
+            let root_key = Key::data(owner_old, root_old);
             let root_meta = read_meta(e, &layout, header, root_key)?;
-            let child = find_child_edit(e, &layout, header, id_old, root_key, &key_owned)?
+            let child = find_child_edit(e, &layout, header, owner_old, root_key, &key_owned)?
                 .ok_or_else(|| {
                     ShimError::missing(format!("ID property '{key_owned}' not found"))
                 })?;
             e.unlink(root_key, "data.group", child)?;
             let len = root_meta.len.saturating_sub(1).max(0);
             e.int(root_key, "len", i64::from(len))?;
-            delete_property(e, &layout, header, id_old, child)?;
+            delete_property(e, &layout, header, owner_old, child)?;
             Ok(())
         })?;
         Ok(())
@@ -1274,5 +1588,166 @@ mod tests {
         let deleted: JsonValue = serde_json::from_str(&deleted).unwrap();
         assert_eq!(deleted["deleted"], json!(["fresh"]));
         assert!(engine.idprop_get(h, "fresh").is_err());
+    }
+
+    #[test]
+    fn embedded_ids_and_prop_roots_roundtrip() {
+        let mut engine = NativeEngine::new().unwrap();
+        let scene = engine.active_scene().unwrap();
+        let master = engine.ptr(scene, "master_collection").unwrap().unwrap();
+        engine.idprop_set(master, "tag", json!(1)).unwrap();
+        assert_eq!(engine.idprop_get(master, "tag").unwrap(), json!(1));
+        engine.idprop_set(master, "tag", json!(2)).unwrap();
+        assert_eq!(engine.idprop_get(master, "tag").unwrap(), json!(2));
+
+        let arm = engine.create(Kind::Armature, "Arm").unwrap();
+        let bone = engine
+            .create_bone(arm, "B", [0., 0., 0.], [0., 0., 1.], None)
+            .unwrap();
+        engine.idprop_set(bone, "ctrl", json!(1.5)).unwrap();
+        assert_eq!(engine.idprop_get(bone, "ctrl").unwrap(), json!(1.5));
+        engine.idprop_remove(bone, "ctrl").unwrap();
+        assert!(engine.idprop_get(bone, "ctrl").is_err());
+
+        let layer = engine.view_layer().unwrap();
+        engine.idprop_set(layer, "tag", json!(true)).unwrap();
+        assert_eq!(engine.idprop_get(layer, "tag").unwrap(), json!(true));
+    }
+
+    #[test]
+    fn string_and_array_totallen_match_length() {
+        let mut engine = NativeEngine::new().unwrap();
+        let h = engine.create(Kind::Object, "Cube").unwrap();
+        engine.idprop_set(h, "label", json!("hello")).unwrap();
+        engine.idprop_set(h, "ints", json!([1, 2, 3])).unwrap();
+        let value = engine.value(h).unwrap();
+        let root = value.follow("id.properties").unwrap();
+        let child = |name: &str| {
+            root.list("data.group")
+                .find(|child| child.string("name") == name)
+                .unwrap()
+        };
+        let label = child("label");
+        assert_eq!(label.int("len"), 6);
+        assert_eq!(label.int("totallen"), 6);
+        let ints = child("ints");
+        assert_eq!(ints.int("len"), 3);
+        assert_eq!(ints.int("totallen"), 3);
+    }
+
+    fn find_child_key(e: &Edit<'_>, owner: u64, root_old: u64, name: &str) -> (Key, Meta) {
+        let layout = Layout::load(e.file.dna()).unwrap();
+        let header = e.file.header();
+        let root = Key::data(owner, root_old);
+        let child = find_child_edit(e, &layout, header, owner, root, name)
+            .unwrap()
+            .unwrap();
+        let meta = read_meta(e, &layout, header, child).unwrap();
+        (child, meta)
+    }
+
+    #[test]
+    fn compatible_update_preserves_ui_data_and_flag() {
+        let mut engine = NativeEngine::new().unwrap();
+        let h = engine.create(Kind::Object, "Cube").unwrap();
+        let owner = h.owner();
+        engine.idprop_set(h, "jaw", json!(0.1)).unwrap();
+        let root_old = engine.value(h).unwrap().ptr("id.properties");
+        let (ui_old, desc_old, arr_old) = engine
+            .edit(|e| {
+                let (child, _) = find_child_key(e, owner, root_old, "jaw");
+                let ui = e.add(owner, "IDPropertyUIDataFloat", 1)?;
+                let desc = e.raw(owner, b"Jaw\0")?;
+                let default_array = e.raw(owner, &[0u8; 16])?;
+                e.ptr(ui, "base.description", desc.old)?;
+                e.ptr(ui, "default_array", default_array.old)?;
+                e.int(ui, "default_array_len", 2)?;
+                e.ptr(child, "ui_data", ui.old)?;
+                e.int(child, "flag", 4096)?;
+                Ok((ui.old, desc.old, default_array.old))
+            })
+            .unwrap();
+        let blocks = engine.document().blocks().len();
+        engine.idprop_set(h, "jaw", json!(0.5)).unwrap();
+        assert_eq!(engine.idprop_get(h, "jaw").unwrap(), json!(0.5));
+        assert_eq!(engine.document().blocks().len(), blocks);
+        {
+            let value = engine.value(h).unwrap();
+            let root = value.follow("id.properties").unwrap();
+            let jaw = root
+                .list("data.group")
+                .find(|child| child.string("name") == "jaw")
+                .unwrap();
+            assert_eq!(jaw.int("flag"), 4096);
+            assert_eq!(jaw.ptr("ui_data"), ui_old);
+            let ui = value.get(ui_old).unwrap();
+            assert_eq!(ui.ptr("base.description"), desc_old);
+            assert_eq!(ui.ptr("default_array"), arr_old);
+        }
+        // An incompatible update frees the old UI metadata tree.
+        engine.idprop_set(h, "jaw", json!("text")).unwrap();
+        let file = engine.document();
+        assert!(file.block(ui_old).is_none());
+        assert!(file.block(desc_old).is_none());
+        assert!(file.block(arr_old).is_none());
+    }
+
+    #[test]
+    fn idparray_reads_and_frees_element_children() {
+        let mut engine = NativeEngine::new().unwrap();
+        let h = engine.create(Kind::Object, "Cube").unwrap();
+        let owner = h.owner();
+        engine.idprop_set(h, "items", json!([1, 2])).unwrap();
+        let root_old = engine.value(h).unwrap().ptr("id.properties");
+        let (arr_old, child_old) = engine
+            .edit(|e| {
+                let (items, _) = find_child_key(e, owner, root_old, "items");
+                let header = e.file.header();
+                let layout = Layout::load(e.file.dna()).unwrap();
+                let sdna = e.file.dna().find("IDProperty").unwrap();
+                let elem = e.file.dna().structure(sdna).unwrap().size;
+                let arr = e.add(owner, "IDProperty", 2)?;
+                let inner = e.add(owner, "IDProperty", 1)?;
+                e.string(inner, "name", "inner")?;
+                e.int(inner, "type", i64::from(IDP_INT))?;
+                e.int(inner, "data.val", 42)?;
+                let payload = e.bytes_mut(arr)?;
+                let write_i32 = |dst: &mut [u8], off: usize, value: i32| {
+                    dst[off..off + 4].copy_from_slice(&endian_i32(value, header.endian));
+                };
+                let write_ptr = |dst: &mut [u8], off: usize, value: u64| match header.pointer_size {
+                    8 => dst[off..off + 8].copy_from_slice(&match header.endian {
+                        Endian::Little => value.to_le_bytes(),
+                        Endian::Big => value.to_be_bytes(),
+                    }),
+                    4 => dst[off..off + 4].copy_from_slice(&match header.endian {
+                        Endian::Little => (value as u32).to_le_bytes(),
+                        Endian::Big => (value as u32).to_be_bytes(),
+                    }),
+                    _ => unreachable!(),
+                };
+                write_i32(payload, layout.type_off, i64::from(IDP_GROUP) as i32);
+                write_i32(payload, layout.len_off, 1);
+                payload[layout.name_off] = b'g';
+                write_ptr(payload, layout.group_first_off, inner.old);
+                let second = elem;
+                write_i32(payload, second + layout.type_off, i64::from(IDP_INT) as i32);
+                payload[second + layout.name_off] = b'i';
+                write_i32(payload, second + layout.val_off, 7);
+                e.ptr(items, "data.pointer", arr.old)?;
+                e.int(items, "type", i64::from(IDP_IDPARRAY))?;
+                e.int(items, "len", 2)?;
+                e.int(items, "totallen", 2)?;
+                Ok((arr.old, inner.old))
+            })
+            .unwrap();
+        assert_eq!(
+            engine.idprop_get(h, "items").unwrap(),
+            json!([{"inner": 42}, 7])
+        );
+        engine.idprop_remove(h, "items").unwrap();
+        let file = engine.document();
+        assert!(file.block(arr_old).is_none());
+        assert!(file.block(child_old).is_none());
     }
 }

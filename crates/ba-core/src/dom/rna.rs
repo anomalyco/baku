@@ -44,18 +44,21 @@ impl RnaRef {
             .ok_or_else(|| ShimError::range("collection index out of bounds"))
     }
     pub fn named(&self, engine: &NativeEngine, name: &str) -> Result<Option<Handle>> {
+        let mut linked = None;
         for h in self.items(engine)? {
             let v = engine.value(h)?;
-            let label = if v.field("id.name").is_some() {
-                v.id_name()
-            } else {
-                v.string("name")
-            };
+            let is_id = v.field("id.name").is_some();
+            let label = if is_id { v.id_name() } else { v.string("name") };
             if label == name {
-                return Ok(Some(h));
+                if !is_id || v.ptr("id.lib") == 0 {
+                    return Ok(Some(h));
+                }
+                if linked.is_none() {
+                    linked = Some(h);
+                }
             }
         }
-        Ok(None)
+        Ok(linked)
     }
     pub fn get(&self, engine: &NativeEngine, key: &str) -> Result<RnaValue> {
         use RnaValue::{Ref, Value as Json};

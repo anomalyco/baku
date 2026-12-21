@@ -4,6 +4,51 @@ use std::collections::HashSet;
 const BASE_FLAG: i64 = 727;
 const BASE_FLAG_FROM_COLLECTION: i64 = 214;
 
+fn has_field(e: &Edit<'_>, ty: &str, path: &str) -> bool {
+    let dna = e.file.dna();
+    let Some(mut sdna) = dna.find(ty) else {
+        return false;
+    };
+    let mut parts = path.split('.').peekable();
+    while let Some(name) = parts.next() {
+        let Some(field) = dna.field(sdna, name) else {
+            return false;
+        };
+        if parts.peek().is_none() {
+            return true;
+        }
+        if field.pointer {
+            return false;
+        }
+        let Some(next) = dna.find(dna.type_name(field.ty)) else {
+            return false;
+        };
+        sdna = next;
+    }
+    false
+}
+
+fn int_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, value: i64) -> Result<()> {
+    if has_field(e, ty, field) {
+        e.int(key, field, value)?;
+    }
+    Ok(())
+}
+
+fn floats_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, values: &[f32]) -> Result<()> {
+    if has_field(e, ty, field) {
+        e.floats(key, field, values)?;
+    }
+    Ok(())
+}
+
+fn ptr_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, value: u64) -> Result<()> {
+    if has_field(e, ty, field) {
+        e.ptr(key, field, value)?;
+    }
+    Ok(())
+}
+
 fn fail(message: impl Into<String>) -> ShimError {
     ShimError::invalid(message.into())
 }
@@ -572,9 +617,13 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
     const IDENT4: [f32; 16] = [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
-    e.floats(key, "size", &[1.0, 1.0, 1.0])?;
-    e.floats(key, "dsize", &[1.0, 1.0, 1.0])?;
-    e.floats(key, "dscale", &[1.0, 1.0, 1.0])?;
+    if has_field(e, "Object", "scale") {
+        e.floats(key, "scale", &[1.0, 1.0, 1.0])?;
+    } else if has_field(e, "Object", "size") {
+        e.floats(key, "size", &[1.0, 1.0, 1.0])?;
+    }
+    floats_if(e, key, "Object", "dsize", &[1.0, 1.0, 1.0])?;
+    floats_if(e, key, "Object", "dscale", &[1.0, 1.0, 1.0])?;
     e.floats(key, "quat", &[1.0, 0.0, 0.0, 0.0])?;
     e.floats(key, "dquat", &[1.0, 0.0, 0.0, 0.0])?;
     e.floats(key, "rotAxis", &[0.0, 1.0, 0.0])?;
@@ -596,7 +645,7 @@ fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
     let master = e.add(owner, "Collection", 1)?;
     e.string(master, "id.name", "GRScene Collection")?;
     e.int(master, "id.us", 1)?;
-    e.ptr(master, "owner_id", scene.old())?;
+    ptr_if(e, master, "Collection", "owner_id", scene.old())?;
     e.int(master, "flag", 32)?;
     e.int(master, "color_tag", -1)?;
     e.ptr(scene, "master_collection", master.old())?;
@@ -655,8 +704,8 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
         }
         Kind::ShaderNodeTree => {
             e.string(key, "idname", "ShaderNodeTree")?;
-            e.int(key, "next_node_identifier_seed", 1)?;
-            e.int(key, "default_group_node_width", 140)?;
+            int_if(e, key, "bNodeTree", "next_node_identifier_seed", 1)?;
+            int_if(e, key, "bNodeTree", "default_group_node_width", 140)?;
         }
         Kind::Camera => {
             e.int(key, "flag", 4)?;
@@ -693,11 +742,11 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.floats(key, "r", &[1.0])?;
             e.floats(key, "g", &[1.0])?;
             e.floats(key, "b", &[1.0])?;
-            e.floats(key, "temperature", &[6500.0])?;
-            e.floats(key, "energy_new", &[1000.0])?;
+            floats_if(e, key, "Lamp", "temperature", &[6500.0])?;
+            floats_if(e, key, "Lamp", "energy_new", &[1000.0])?;
             e.floats(key, "energy", &[1000.0])?;
             e.int(key, "mode", 2_097_153)?;
-            e.floats(key, "radius", &[0.1])?;
+            floats_if(e, key, "Lamp", "radius", &[0.1])?;
             e.floats(key, "spotsize", &[1.308_996_9])?;
             e.floats(key, "spotblend", &[0.15])?;
             e.int(key, "area_shape", 1)?;
@@ -709,8 +758,8 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.floats(key, "clipsta", &[0.05])?;
             e.floats(key, "clipend", &[30.002])?;
             e.floats(key, "att_dist", &[40.0])?;
-            e.floats(key, "shadow_filter_radius", &[1.0])?;
-            e.floats(key, "shadow_maximum_resolution", &[0.001])?;
+            floats_if(e, key, "Lamp", "shadow_filter_radius", &[1.0])?;
+            floats_if(e, key, "Lamp", "shadow_maximum_resolution", &[0.001])?;
         }
         Kind::Collection => {
             e.int(key, "flag", 32)?;
@@ -721,7 +770,7 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
         }
         Kind::Action => {}
         Kind::Image => {
-            e.int(key, "source", 3)?;
+            e.int(key, "source", 4)?;
             e.int(key, "gen_x", 1024)?;
             e.int(key, "gen_y", 1024)?;
             e.int(key, "gen_depth", 32)?;
@@ -742,11 +791,11 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.floats(key, "mistdist", &[25.0])?;
             e.floats(key, "aodist", &[10.0])?;
             e.floats(key, "aoenergy", &[1.0])?;
-            e.int(key, "probe_resolution", 10)?;
-            e.floats(key, "sun_threshold", &[10.0])?;
-            e.floats(key, "sun_angle", &[0.009_180_433])?;
-            e.floats(key, "sun_shadow_maximum_resolution", &[0.001])?;
-            e.floats(key, "sun_shadow_filter_radius", &[1.0])?;
+            int_if(e, key, "World", "probe_resolution", 10)?;
+            floats_if(e, key, "World", "sun_threshold", &[10.0])?;
+            floats_if(e, key, "World", "sun_angle", &[0.009_180_433])?;
+            floats_if(e, key, "World", "sun_shadow_maximum_resolution", &[0.001])?;
+            floats_if(e, key, "World", "sun_shadow_filter_radius", &[1.0])?;
         }
         Kind::Text => {}
         Kind::Library => {
@@ -765,8 +814,8 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.floats(key, "r.frs_sec_base", &[1.0])?;
             e.floats(key, "r.xasp", &[1.0])?;
             e.floats(key, "r.yasp", &[1.0])?;
-            e.int(key, "simulation_frame_start", 1)?;
-            e.int(key, "simulation_frame_end", 250)?;
+            int_if(e, key, "Scene", "simulation_frame_start", 1)?;
+            int_if(e, key, "Scene", "simulation_frame_end", 250)?;
             e.int(key, "lay", 1)?;
             e.floats(key, "unit.scale_length", &[1.0])?;
             init_scene(e, key)?;
@@ -860,8 +909,8 @@ impl NativeEngine {
             }
             let link = e.add(master_key.owner, "CollectionObject", 1)?;
             e.ptr(link, "ob", object.old())?;
-            e.int(link, "sort_index", -1)?;
-            e.int(link, "parented_sort_index", -1)?;
+            int_if(e, link, "CollectionObject", "sort_index", -1)?;
+            int_if(e, link, "CollectionObject", "parented_sort_index", -1)?;
             e.push(master_key, "gobject", link)?;
             add_bases_to_views(
                 e,
@@ -886,8 +935,8 @@ impl NativeEngine {
             }
             let link = e.add(collection_key.owner, "CollectionObject", 1)?;
             e.ptr(link, "ob", object_old)?;
-            e.int(link, "sort_index", -1)?;
-            e.int(link, "parented_sort_index", -1)?;
+            int_if(e, link, "CollectionObject", "sort_index", -1)?;
+            int_if(e, link, "CollectionObject", "parented_sort_index", -1)?;
             e.push(collection_key, "gobject", link)?;
 
             let empty_links: HashSet<Key> = HashSet::new();
@@ -1486,6 +1535,48 @@ mod tests {
 
         engine.remove(collection).unwrap();
         engine.remove(object).unwrap();
+    }
+
+    #[test]
+    fn version_specific_id_defaults_guard_older_sdna() {
+        let mut engine =
+            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/cube293.blend"))
+                .unwrap();
+        let light = engine.create(Kind::Light, "Key").unwrap();
+        let value = engine.value(light).unwrap();
+        assert_eq!(value.ty(), "Lamp");
+        assert!((value.float("energy") - 1000.0).abs() < 1e-6);
+
+        let world = engine.create(Kind::World, "Backdrop").unwrap();
+        let value = engine.value(world).unwrap();
+        assert_eq!(value.ty(), "World");
+        assert!((value.float("horr") - 0.050_876_09).abs() < 1e-6);
+
+        let scene = engine.create(Kind::Scene, "Second").unwrap();
+        let value = engine.value(scene).unwrap();
+        assert_eq!(value.ty(), "Scene");
+        assert_eq!(value.field("r.cfra").unwrap().int(""), 1);
+        assert_eq!(value.list("view_layers").count(), 1);
+
+        let object = engine.create_object("Empty", None).unwrap();
+        let collection = engine.create(Kind::Collection, "Props").unwrap();
+        engine.link_object(collection, object).unwrap();
+        assert!(
+            engine
+                .value(collection)
+                .unwrap()
+                .list("gobject")
+                .any(|link| link.ptr("ob") == object.old())
+        );
+    }
+
+    #[test]
+    fn image_creation_uses_generated_source_enum() {
+        let mut engine = NativeEngine::new().unwrap();
+        let image = engine.create(Kind::Image, "Texture").unwrap();
+        let value = engine.value(image).unwrap();
+        assert_eq!(value.ty(), "Image");
+        assert_eq!(value.int("source"), 4);
     }
 
     #[test]

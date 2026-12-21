@@ -353,13 +353,23 @@ fn sync_mesh_users(
     new_count: usize,
     removed: Option<usize>,
 ) -> Result<()> {
-    let users: Vec<u64> = edit
+    let users: Vec<(u64, bool)> = edit
         .file
         .ids("OB")
         .filter(|object| object.ptr("data") == mesh_id)
-        .map(Value::old)
+        .map(|object| {
+            (
+                object.old(),
+                object.ty() == "ID" || object.ptr("id.lib") != 0,
+            )
+        })
         .collect();
-    for object_id in users {
+    for (object_id, linked) in users {
+        if linked {
+            return Err(ShimError::linked(
+                "linked object uses mesh: create a local override first",
+            ));
+        }
         let state = object_slots_edit(edit, object_id)?;
         let mut materials = state.object;
         let mut bits = state.bits;
@@ -698,9 +708,10 @@ fn check_material(engine: &NativeEngine, material: Handle) -> Result<()> {
 
 #[derive(Clone, Copy)]
 enum SocketValueSpec {
+    Bool(bool),
     Color([f32; 4]),
     Float { factor: bool, value: f32 },
-    Vector,
+    Vector([f32; 3]),
 }
 
 struct SocketSpec {
@@ -777,10 +788,15 @@ fn add_socket(
                 edit.floats(key, "max", &[if factor { 1.0 } else { f32::MAX }])?;
                 key
             }
-            SocketValueSpec::Vector => {
+            SocketValueSpec::Bool(value) => {
+                let key = edit.add(material_id, "bNodeSocketValueBoolean", 1)?;
+                edit.int(key, "value", i64::from(value))?;
+                key
+            }
+            SocketValueSpec::Vector(value) => {
                 let key = edit.add(material_id, "bNodeSocketValueVector", 1)?;
                 edit.int(key, "subtype", 0)?;
-                edit.floats(key, "value", &[0.0; 4])?;
+                edit.floats(key, "value", &[value[0], value[1], value[2], 0.0])?;
                 edit.floats(key, "min", &[f32::MIN])?;
                 edit.floats(key, "max", &[f32::MAX])?;
                 edit.int(key, "dimensions", 3)?;
@@ -825,6 +841,19 @@ fn write_shader_tree(
 
     let surface_spec = SocketSpec::input("Surface", "Surface", 3, "NodeSocketShader").linked();
     let surface = add_socket(edit, material_id, output, "inputs", &surface_spec)?;
+    for spec in [
+        SocketSpec::input("Volume", "Volume", 3, "NodeSocketShader"),
+        SocketSpec::input("Displacement", "Displacement", 1, "NodeSocketVector")
+            .value(SocketValueSpec::Vector([0.0; 3])),
+        SocketSpec::input("Thickness", "Thickness", 0, "NodeSocketFloat").value(
+            SocketValueSpec::Float {
+                factor: false,
+                value: 0.0,
+            },
+        ),
+    ] {
+        add_socket(edit, material_id, output, "inputs", &spec)?;
+    }
 
     let principled = edit.add(material_id, "bNode", 1)?;
     edit.string(principled, "name", "Principled BSDF")?;
@@ -851,16 +880,63 @@ fn write_shader_tree(
         factor: false,
         value,
     };
+    let color = |value: [f32; 4]| SocketValueSpec::Color(value);
+    let vector = |value: [f32; 3]| SocketValueSpec::Vector(value);
+    let boolv = |value: bool| SocketValueSpec::Bool(value);
     let inputs = [
         SocketSpec::input("Base Color", "Base Color", 2, "NodeSocketColor")
-            .value(SocketValueSpec::Color(base_color)),
+            .value(color(base_color)),
         SocketSpec::input("Metallic", "Metallic", 0, "NodeSocketFloatFactor")
             .value(factor(metallic)),
         SocketSpec::input("Roughness", "Roughness", 0, "NodeSocketFloatFactor")
             .value(factor(roughness)),
-        SocketSpec::input("Normal", "Normal", 1, "NodeSocketVector").value(SocketValueSpec::Vector),
         SocketSpec::input("IOR", "IOR", 0, "NodeSocketFloat").value(scalar(1.5)),
         SocketSpec::input("Alpha", "Alpha", 0, "NodeSocketFloatFactor").value(factor(1.0)),
+        SocketSpec::input("Thin Wall", "Thin Wall", 4, "NodeSocketBool").value(boolv(false)),
+        SocketSpec::input("Normal", "Normal", 1, "NodeSocketVector").value(vector([0.0; 3])),
+        SocketSpec::input("Weight", "Weight", 0, "NodeSocketFloat").value(scalar(0.0)),
+        SocketSpec::input(
+            "Diffuse Roughness",
+            "Diffuse Roughness",
+            0,
+            "NodeSocketFloatFactor",
+        )
+        .value(factor(0.0)),
+        SocketSpec::input(
+            "Subsurface Weight",
+            "Subsurface Weight",
+            0,
+            "NodeSocketFloatFactor",
+        )
+        .value(factor(0.0)),
+        SocketSpec::input(
+            "Subsurface Radius",
+            "Subsurface Radius",
+            1,
+            "NodeSocketVector",
+        )
+        .value(vector([1.0, 0.2, 0.1])),
+        SocketSpec::input(
+            "Subsurface Scale",
+            "Subsurface Scale",
+            0,
+            "NodeSocketFloatDistance",
+        )
+        .value(scalar(0.005)),
+        SocketSpec::input(
+            "Subsurface IOR",
+            "Subsurface IOR",
+            0,
+            "NodeSocketFloatFactor",
+        )
+        .value(factor(1.4)),
+        SocketSpec::input(
+            "Subsurface Anisotropy",
+            "Subsurface Anisotropy",
+            0,
+            "NodeSocketFloatFactor",
+        )
+        .value(factor(0.0)),
         SocketSpec::input(
             "Specular IOR Level",
             "Specular IOR Level",
@@ -868,10 +944,32 @@ fn write_shader_tree(
             "NodeSocketFloatFactor",
         )
         .value(factor(0.5)),
-        SocketSpec::input("Subsurface Scale", "Subsurface Scale", 0, "NodeSocketFloat")
-            .value(scalar(0.005)),
-        SocketSpec::input("Subsurface IOR", "Subsurface IOR", 0, "NodeSocketFloat")
-            .value(scalar(1.4)),
+        SocketSpec::input("Specular Tint", "Specular Tint", 2, "NodeSocketColor")
+            .value(color([1.0; 4])),
+        SocketSpec::input("Anisotropic", "Anisotropic", 0, "NodeSocketFloatFactor")
+            .value(factor(0.0)),
+        SocketSpec::input(
+            "Anisotropic Rotation",
+            "Anisotropic Rotation",
+            0,
+            "NodeSocketFloatFactor",
+        )
+        .value(factor(0.0)),
+        SocketSpec::input("Tangent", "Tangent", 1, "NodeSocketVector").value(vector([0.0; 3])),
+        SocketSpec::input(
+            "Transmission Weight",
+            "Transmission Weight",
+            0,
+            "NodeSocketFloatFactor",
+        )
+        .value(factor(0.0)),
+        SocketSpec::input(
+            "Transmission Dispersion Scale",
+            "Transmission Dispersion Scale",
+            0,
+            "NodeSocketFloatFactor",
+        )
+        .value(factor(0.0)),
         SocketSpec::input(
             "Transmission Dispersion Abbe Number",
             "Transmission Dispersion Abbe Number",
@@ -879,6 +977,8 @@ fn write_shader_tree(
             "NodeSocketFloat",
         )
         .value(scalar(20.0)),
+        SocketSpec::input("Coat Weight", "Coat Weight", 0, "NodeSocketFloatFactor")
+            .value(factor(0.0)),
         SocketSpec::input(
             "Coat Roughness",
             "Coat Roughness",
@@ -887,6 +987,11 @@ fn write_shader_tree(
         )
         .value(factor(0.03)),
         SocketSpec::input("Coat IOR", "Coat IOR", 0, "NodeSocketFloat").value(scalar(1.5)),
+        SocketSpec::input("Coat Tint", "Coat Tint", 2, "NodeSocketColor").value(color([1.0; 4])),
+        SocketSpec::input("Coat Normal", "Coat Normal", 1, "NodeSocketVector")
+            .value(vector([0.0; 3])),
+        SocketSpec::input("Sheen Weight", "Sheen Weight", 0, "NodeSocketFloatFactor")
+            .value(factor(0.0)),
         SocketSpec::input(
             "Sheen Roughness",
             "Sheen Roughness",
@@ -894,9 +999,25 @@ fn write_shader_tree(
             "NodeSocketFloatFactor",
         )
         .value(factor(0.5)),
+        SocketSpec::input("Sheen Tint", "Sheen Tint", 2, "NodeSocketColor").value(color([1.0; 4])),
+        SocketSpec::input("Emission Color", "Emission Color", 2, "NodeSocketColor")
+            .value(color([1.0; 4])),
+        SocketSpec::input(
+            "Emission Strength",
+            "Emission Strength",
+            0,
+            "NodeSocketFloat",
+        )
+        .value(scalar(0.0)),
+        SocketSpec::input(
+            "Thin Film Thickness",
+            "Thin Film Thickness",
+            0,
+            "NodeSocketFloatWavelength",
+        )
+        .value(scalar(0.0)),
         SocketSpec::input("Thin Film IOR", "Thin Film IOR", 0, "NodeSocketFloat")
             .value(scalar(1.33)),
-        SocketSpec::input("Weight", "Weight", 0, "NodeSocketFloatFactor").value(factor(0.0)),
     ];
     for spec in &inputs {
         add_socket(edit, material_id, principled, "inputs", spec)?;
@@ -944,15 +1065,32 @@ impl NativeEngine {
             .collect())
     }
 
+    fn object_mesh_handle(&self, object: Handle) -> Result<Option<Handle>> {
+        let value = self.value(object)?;
+        let mesh_old = value
+            .follow("data")
+            .filter(|data| data.ty() == "Mesh")
+            .map(Value::old);
+        match mesh_old {
+            Some(old) => Ok(Some(self.handle(Key::id(old))?)),
+            None => Ok(None),
+        }
+    }
+
     /// Append a material to a mesh's (or object's) material slot table.
     pub fn append_material(&mut self, handle: Handle, material: Handle) -> Result<()> {
         check_material(self, material)?;
-        if !matches!(self.kind(handle)?, Kind::Mesh | Kind::Object) {
+        let kind = self.kind(handle)?;
+        if !matches!(kind, Kind::Mesh | Kind::Object) {
             return Err(ShimError::value("expected a mesh or object"));
         }
         self.writable(handle)?;
+        if kind == Kind::Object
+            && let Some(mesh) = self.object_mesh_handle(handle)?
+        {
+            self.writable(mesh)?;
+        }
         self.check_driven(handle, "material_slots")?;
-        let kind = self.kind(handle)?;
         let object_id = handle.old();
         let material_id = material.old();
         self.edit(|edit| match kind {
@@ -964,12 +1102,20 @@ impl NativeEngine {
 
     /// Remove a material slot and clear/remap every face material index.
     pub fn remove_material_slot(&mut self, handle: Handle, index: usize) -> Result<()> {
-        if !matches!(self.kind(handle)?, Kind::Mesh | Kind::Object) {
+        let kind = self.kind(handle)?;
+        if !matches!(kind, Kind::Mesh | Kind::Object) {
             return Err(ShimError::value("expected a mesh or object"));
         }
         self.writable(handle)?;
+        if kind == Kind::Object
+            && let Some(mesh) = self.object_mesh_handle(handle)?
+        {
+            let mesh_count = mesh_slots_edit_from_blend(self.document(), mesh.old()).len();
+            if index < mesh_count {
+                self.writable(mesh)?;
+            }
+        }
         self.check_driven(handle, &format!("material_slots[{index}]"))?;
-        let kind = self.kind(handle)?;
         let id = handle.old();
         self.edit(|edit| match kind {
             Kind::Mesh => remove_mesh_slot_edit(edit, id, index),
@@ -989,12 +1135,28 @@ impl NativeEngine {
         if let Some(material) = material {
             check_material(self, material)?;
         }
-        if !matches!(self.kind(handle)?, Kind::Mesh | Kind::Object) {
+        let kind = self.kind(handle)?;
+        if !matches!(kind, Kind::Mesh | Kind::Object) {
             return Err(ShimError::value("expected a mesh or object"));
         }
         self.writable(handle)?;
+        if kind == Kind::Object
+            && let Some(mesh) = self.object_mesh_handle(handle)?
+        {
+            let linked_slot = {
+                let value = self.value(handle)?;
+                value
+                    .data("matbits")
+                    .and_then(|bits| bits.get(index))
+                    .copied()
+                    .unwrap_or(0)
+                    != 0
+            };
+            if !linked_slot {
+                self.writable(mesh)?;
+            }
+        }
         self.check_driven(handle, &format!("material_slots[{index}].material"))?;
-        let kind = self.kind(handle)?;
         let id = handle.old();
         let material_id = material.map_or(0, Handle::old);
         self.edit(|edit| match kind {
@@ -1239,6 +1401,189 @@ mod tests {
         assert!(typed.use_nodes);
         assert!(typed.node_tree().is_some());
         assert!(typed.bsdf().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn enable_nodes_emits_full_principled_and_output_sockets() -> Result<()> {
+        let mut engine = factory()?;
+        let material = engine.create(Kind::Material, "Glow")?;
+        engine.enable_nodes(material)?;
+        let tree = engine
+            .node_tree(material)?
+            .ok_or_else(|| ShimError::missing("missing node tree"))?;
+        let output = engine.find_node(tree, "Material Output")?;
+        let bsdf = engine.find_node(tree, "Principled BSDF")?;
+
+        let expected_output = ["Surface", "Volume", "Displacement", "Thickness"];
+        let output_inputs = engine.inputs(output)?;
+        let output_names: Vec<String> = output_inputs
+            .iter()
+            .map(|&socket| Ok(engine.value(socket)?.string("identifier").to_owned()))
+            .collect::<Result<_>>()?;
+        assert_eq!(output_names, expected_output);
+
+        let expected_bsdf = [
+            "Base Color",
+            "Metallic",
+            "Roughness",
+            "IOR",
+            "Alpha",
+            "Thin Wall",
+            "Normal",
+            "Weight",
+            "Diffuse Roughness",
+            "Subsurface Weight",
+            "Subsurface Radius",
+            "Subsurface Scale",
+            "Subsurface IOR",
+            "Subsurface Anisotropy",
+            "Specular IOR Level",
+            "Specular Tint",
+            "Anisotropic",
+            "Anisotropic Rotation",
+            "Tangent",
+            "Transmission Weight",
+            "Transmission Dispersion Scale",
+            "Transmission Dispersion Abbe Number",
+            "Coat Weight",
+            "Coat Roughness",
+            "Coat IOR",
+            "Coat Tint",
+            "Coat Normal",
+            "Sheen Weight",
+            "Sheen Roughness",
+            "Sheen Tint",
+            "Emission Color",
+            "Emission Strength",
+            "Thin Film Thickness",
+            "Thin Film IOR",
+        ];
+        let bsdf_inputs = engine.inputs(bsdf)?;
+        let bsdf_names: Vec<String> = bsdf_inputs
+            .iter()
+            .map(|&socket| Ok(engine.value(socket)?.string("identifier").to_owned()))
+            .collect::<Result<_>>()?;
+        assert_eq!(bsdf_names, expected_bsdf);
+
+        let emission = engine.find_socket(bsdf, "Emission Color")?;
+        let default = engine.value(emission)?.follow("default_value").unwrap();
+        assert_eq!(default.floats::<4>("value"), [1.0, 1.0, 1.0, 1.0]);
+        let strength = engine.find_socket(bsdf, "Emission Strength")?;
+        assert_eq!(
+            engine
+                .value(strength)?
+                .follow("default_value")
+                .unwrap()
+                .floats::<1>("value"),
+            [0.0]
+        );
+        let thin = engine.find_socket(bsdf, "Thin Wall")?;
+        assert_eq!(
+            engine
+                .value(thin)?
+                .follow("default_value")
+                .unwrap()
+                .int("value"),
+            0
+        );
+        let radius = engine.find_socket(bsdf, "Subsurface Radius")?;
+        let radius_value = engine
+            .value(radius)?
+            .follow("default_value")
+            .unwrap()
+            .floats::<4>("value");
+        assert_eq!(&radius_value[..3], &[1.0, 0.2, 0.1]);
+        assert!(engine.find_socket(output, "Volume").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn material_slot_edits_respect_linked_mesh_and_users() -> Result<()> {
+        use ba_blend::{Compression, writer};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir()?;
+        let library = dir.path().join("props.blend");
+        let mut source = writer::Scene::default();
+        source.materials.push(writer::Shader {
+            name: "Wood".into(),
+            ..Default::default()
+        });
+        source.meshes.push(writer::MeshObject {
+            name: "Prop".into(),
+            geometry: writer::Geometry {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                face_offsets: vec![0, 3],
+                corner_verts: vec![0, 1, 2],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        std::fs::write(&library, source.encode(Compression::Raw)?)?;
+        let path = library.to_string_lossy().into_owned();
+
+        let mut engine = NativeEngine::new()?;
+        let _: serde_json::Value = serde_json::from_str(
+            &engine.library_json(
+                "load",
+                &json!({
+                    "path": path,
+                    "link": true,
+                    "datablocks": {"objects": ["Prop"]},
+                })
+                .to_string(),
+            )?,
+        )?;
+        let mesh = engine.find(Kind::Mesh, "Prop")?;
+        assert_ne!(engine.value(mesh)?.ptr("id.lib"), 0);
+        let object = engine.create_object("Local", None)?;
+        engine.edit(|e| {
+            let key = super::super::edit::Key::id(object.old());
+            e.ptr(key, "data", mesh.old())?;
+            e.int(key, "type", 1)?;
+            Ok(())
+        })?;
+        assert_eq!(engine.value(object)?.ptr("id.lib"), 0);
+        let material = engine.create(Kind::Material, "New")?;
+        let before = engine.checkpoint();
+        assert_eq!(
+            engine.append_material(object, material).unwrap_err().kind,
+            super::super::RNA_LINKED
+        );
+        assert_eq!(
+            engine
+                .set_material_slot(object, 0, Some(material))
+                .unwrap_err()
+                .kind,
+            super::super::RNA_LINKED
+        );
+        assert_eq!(
+            engine.remove_material_slot(object, 0).unwrap_err().kind,
+            super::super::RNA_LINKED
+        );
+        assert!(!engine.diff(&before).authored_changed);
+        assert_eq!(engine.value(mesh)?.int("totcol"), 1);
+
+        let mut engine = NativeEngine::new()?;
+        let local_mesh = engine.create(Kind::Mesh, "LocalMesh")?;
+        let _local = engine.create_object("LocalUser", Some(local_mesh))?;
+        let linked = engine.create_object("LinkedUser", Some(local_mesh))?;
+        let library_id = engine.create(Kind::Library, "lib")?;
+        engine.edit(|e| {
+            e.ptr(
+                super::super::edit::Key::id(linked.old()),
+                "id.lib",
+                library_id.old(),
+            )?;
+            Ok(())
+        })?;
+        let material = engine.create(Kind::Material, "Paint")?;
+        let before = engine.checkpoint();
+        let err = engine.append_material(local_mesh, material).unwrap_err();
+        assert_eq!(err.kind, super::super::RNA_LINKED);
+        assert!(!engine.diff(&before).authored_changed);
+        assert_eq!(engine.value(linked)?.int("totcol"), 0);
         Ok(())
     }
 }

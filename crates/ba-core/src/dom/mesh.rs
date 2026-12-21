@@ -12,6 +12,7 @@ use glam::{Vec2, Vec3};
 use serde_json::{Value as Json, json};
 use std::collections::{HashMap, HashSet};
 
+const CD_MDEFORMVERT: i64 = 2;
 const DT_BOOL: i16 = 0;
 const DT_INT32: i16 = 3;
 const DT_INT32_2D: i16 = 4;
@@ -447,6 +448,18 @@ impl OldAttr {
     }
 }
 
+fn is_transient_selection(attr: &OldAttr) -> bool {
+    matches!(
+        (attr.name.as_str(), attr.domain, attr.data_type),
+        (".select_vert", DOMAIN_POINT, DT_BOOL)
+            | (".select_edge", DOMAIN_EDGE, DT_BOOL)
+            | (".select_poly", DOMAIN_FACE, DT_BOOL)
+            | (".uv_select_vert", DOMAIN_CORNER, DT_BOOL)
+            | (".uv_select_edge", DOMAIN_CORNER, DT_BOOL)
+            | (".uv_select_face", DOMAIN_FACE, DT_BOOL)
+    )
+}
+
 struct UvPointers {
     active: u64,
     default: u64,
@@ -587,16 +600,70 @@ fn require_modern_mesh(doc: &Blend<'_>, me: Value<'_>) -> Result<AttrSchema> {
     attr_schema(doc)
 }
 
+fn vdata_only_holds_weights(me: Value<'_>) -> Result<bool> {
+    let Some(custom) = me.field("vdata") else {
+        return Ok(true);
+    };
+    let raw_count = custom.int("totlayer");
+    let layers = custom.ptr("layers");
+    if raw_count <= 0 {
+        return Ok(layers == 0);
+    }
+    let count =
+        usize::try_from(raw_count).map_err(|_| ShimError::invalid("negative layer count"))?;
+    if layers == 0 {
+        return Ok(false);
+    }
+    let block = me
+        .block(layers)
+        .ok_or_else(|| ShimError::removed("missing custom data layers"))?;
+    if block.sdna != 0 {
+        for layer in custom.array("layers").take(count) {
+            if layer.int("type") != CD_MDEFORMVERT {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    let dna = me.file().dna();
+    let layer_sdna = dna
+        .find("CustomDataLayer")
+        .ok_or_else(|| ShimError::unsupported("missing SDNA type CustomDataLayer"))?;
+    let layer_size = dna
+        .structure(layer_sdna)
+        .ok_or_else(|| ShimError::unsupported("missing SDNA structure CustomDataLayer"))?
+        .size;
+    let type_offset = dna
+        .field(layer_sdna, "type")
+        .map(|field| field.offset)
+        .ok_or_else(|| ShimError::unsupported("missing SDNA field CustomDataLayer.type"))?;
+    let bytes = me.file().payload(block);
+    let header = me.header();
+    for index in 0..count {
+        let base = index
+            .checked_mul(layer_size)
+            .ok_or_else(|| ShimError::range("layer offset overflow"))?;
+        let raw = bytes
+            .get(base + type_offset..base + type_offset + 4)
+            .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
+            .ok_or_else(|| ShimError::invalid("truncated custom data layer"))?;
+        if i64::from(header.endian.u32(raw) as i32) != CD_MDEFORMVERT {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn require_rewritable_mesh(me: Value<'_>, new_counts: [usize; 4]) -> Result<()> {
     if me.ptr("key") != 0 {
         return Err(ShimError::unsupported(
             "mesh rewrite does not support shape keys",
         ));
     }
-    if ["mpoly", "mloop", "mvert", "medge", "dvert"]
+    if ["mpoly", "mloop", "mvert", "medge"]
         .iter()
         .any(|field| me.ptr(field) != 0)
-        || ["vdata", "edata", "pdata", "ldata"].iter().any(|field| {
+        || ["edata", "pdata", "ldata"].iter().any(|field| {
             me.field(field)
                 .is_some_and(|custom| custom.int("totlayer") > 0 || custom.ptr("layers") != 0)
         })
@@ -606,6 +673,19 @@ fn require_rewritable_mesh(me: Value<'_>, new_counts: [usize; 4]) -> Result<()> 
         ));
     }
     let old_verts = me.int("totvert").max(0) as usize;
+    let has_vdata = me
+        .field("vdata")
+        .is_some_and(|custom| custom.int("totlayer") > 0 || custom.ptr("layers") != 0);
+    if has_vdata && !vdata_only_holds_weights(me)? {
+        return Err(ShimError::unsupported(
+            "mesh rewrite does not support legacy CustomData layers",
+        ));
+    }
+    if (has_vdata || me.ptr("dvert") != 0) && new_counts[0] != old_verts {
+        return Err(ShimError::unsupported(
+            "mesh rewrite would not preserve vertex groups",
+        ));
+    }
     if me.list("vertex_group_names").next().is_some() && new_counts[0] != old_verts {
         return Err(ShimError::unsupported(
             "mesh rewrite would not preserve vertex groups",
@@ -626,8 +706,14 @@ struct OutAttr {
 enum UvPlan {
     Unchanged,
     Clear,
-    Keep { active: u64, default: u64 },
-    Allocate { name: String },
+    Keep {
+        active: u64,
+        default: u64,
+        default_name: Option<String>,
+    },
+    Allocate {
+        name: String,
+    },
 }
 
 struct RewritePlan {
@@ -977,6 +1063,15 @@ impl NativeEngine {
         } else {
             String::new()
         };
+        let default_layer_survives = inspect.uv.default != 0
+            && me.block(inspect.uv.default).is_some()
+            && !inspect.uv.default_name.is_empty()
+            && inspect.uv.default_name != uv_name
+            && inspect.attrs.iter().any(|attr| {
+                attr.domain == DOMAIN_CORNER
+                    && attr.data_type == DT_FLOAT2
+                    && attr.name == inspect.uv.default_name
+            });
 
         let endian = schema.header.endian;
         let mut attrs = vec![
@@ -1068,6 +1163,7 @@ impl NativeEngine {
                 && attr.data_type == DT_BOOL;
             let is_uv = attr.domain == DOMAIN_CORNER && attr.data_type == DT_FLOAT2;
             let replaced = attr.is_core()
+                || is_transient_selection(attr)
                 || is_material
                 || is_sharp_face
                 || (is_sharp_edge && !built.sharp_edge.is_empty())
@@ -1141,22 +1237,28 @@ impl NativeEngine {
             UvPlan::Clear
         } else if active_ok {
             let active = inspect.uv.active;
-            let default = if default_name_ok {
-                inspect.uv.default
+            let default_kept = (default_name_ok || default_layer_survives)
+                && inspect.uv.default != 0
+                && inspect.uv.default != active;
+            let default_name = if default_kept {
+                None
             } else {
-                active
+                Some(inspect.uv.active_name.clone())
             };
-            keep.extend([active, default]);
+            keep.insert(active);
+            if default_kept {
+                keep.insert(inspect.uv.default);
+            }
             for address in [inspect.uv.stencil, inspect.uv.clone, inspect.uv.default] {
-                if address != 0
-                    && address != active
-                    && address != default
-                    && me.block(address).is_some()
-                {
+                if address != 0 && !keep.contains(&address) && me.block(address).is_some() {
                     superseded.push(address);
                 }
             }
-            UvPlan::Keep { active, default }
+            UvPlan::Keep {
+                active,
+                default: inspect.uv.default,
+                default_name,
+            }
         } else {
             for address in [
                 inspect.uv.active,
@@ -1312,7 +1414,11 @@ impl NativeEngine {
                     set_optional_ptr(e, key, "stencil_uv_map_attribute", plan.uv_fields[2], 0)?;
                     set_optional_ptr(e, key, "clone_uv_map_attribute", plan.uv_fields[3], 0)?;
                 }
-                UvPlan::Keep { active, default } => {
+                UvPlan::Keep {
+                    active,
+                    default,
+                    default_name,
+                } => {
                     set_optional_ptr(
                         e,
                         key,
@@ -1320,12 +1426,23 @@ impl NativeEngine {
                         plan.uv_fields[0],
                         *active,
                     )?;
+                    let default_addr = if let Some(name) = default_name {
+                        if plan.uv_fields[1] {
+                            let mut bytes = name.as_bytes().to_vec();
+                            bytes.push(0);
+                            e.raw(owner, &bytes)?.old
+                        } else {
+                            0
+                        }
+                    } else {
+                        *default
+                    };
                     set_optional_ptr(
                         e,
                         key,
                         "default_uv_map_attribute",
                         plan.uv_fields[1],
-                        *default,
+                        default_addr,
                     )?;
                     set_optional_ptr(e, key, "stencil_uv_map_attribute", plan.uv_fields[2], 0)?;
                     set_optional_ptr(e, key, "clone_uv_map_attribute", plan.uv_fields[3], 0)?;
@@ -1333,20 +1450,29 @@ impl NativeEngine {
                 UvPlan::Allocate { name } => {
                     let mut bytes = name.as_bytes().to_vec();
                     bytes.push(0);
-                    let name_key = e.raw(owner, &bytes)?;
+                    let active_name = if plan.uv_fields[0] {
+                        e.raw(owner, &bytes)?.old
+                    } else {
+                        0
+                    };
+                    let default_name = if plan.uv_fields[1] {
+                        e.raw(owner, &bytes)?.old
+                    } else {
+                        0
+                    };
                     set_optional_ptr(
                         e,
                         key,
                         "active_uv_map_attribute",
                         plan.uv_fields[0],
-                        name_key.old,
+                        active_name,
                     )?;
                     set_optional_ptr(
                         e,
                         key,
                         "default_uv_map_attribute",
                         plan.uv_fields[1],
-                        name_key.old,
+                        default_name,
                     )?;
                     set_optional_ptr(e, key, "stencil_uv_map_attribute", plan.uv_fields[2], 0)?;
                     set_optional_ptr(e, key, "clone_uv_map_attribute", plan.uv_fields[3], 0)?;
@@ -1746,6 +1872,162 @@ mod tests {
         let value = engine.value(mesh)?;
         assert_eq!(value.ptr("mat"), mat_ptr);
         assert_eq!(value.int("totcol"), totcol);
+        Ok(())
+    }
+
+    #[test]
+    fn uv_map_name_blocks_are_independent() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = triangle_upload(&mut engine)?;
+        let mesh = engine.ptr(object, "data")?.expect("Tri mesh");
+        let mut geometry = engine.mesh_geometry(object)?;
+        geometry.uvs = vec![[0., 0.], [1., 0.], [0., 1.]];
+        engine.mesh_replace(object, &geometry)?;
+        let check = |engine: &NativeEngine| -> Result<()> {
+            let value = engine.value(mesh)?;
+            let active = value.ptr("active_uv_map_attribute");
+            let default = value.ptr("default_uv_map_attribute");
+            assert_ne!(active, 0);
+            assert_ne!(default, 0);
+            assert_ne!(active, default);
+            assert!(value.block(active).is_some());
+            assert!(value.block(default).is_some());
+            assert_eq!(value.string("active_uv_map_attribute"), "UVMap");
+            assert_eq!(value.string("default_uv_map_attribute"), "UVMap");
+            let schema = require_modern_mesh(engine.document(), value)?;
+            let inspect = inspect_attrs(engine.document(), value, &schema)?;
+            let uv = inspect
+                .attrs
+                .iter()
+                .find(|attr| {
+                    attr.name == "UVMap"
+                        && attr.domain == DOMAIN_CORNER
+                        && attr.data_type == DT_FLOAT2
+                })
+                .expect("UVMap attribute");
+            assert_ne!(uv.name_ptr, active);
+            assert_ne!(uv.name_ptr, default);
+            Ok(())
+        };
+        check(&engine)?;
+        engine.edit(|e| {
+            e.ptr(mesh.key, "default_uv_map_attribute", 0)?;
+            Ok(())
+        })?;
+        engine.mesh_replace(object, &geometry)?;
+        check(&engine)
+    }
+
+    #[test]
+    fn weighted_meshes_rewrite_when_vertex_count_is_unchanged() -> Result<()> {
+        let mut engine =
+            NativeEngine::from_bytes(include_bytes!("../../tests/fixtures/eval/eval.blend"))?;
+        let skin = engine.find(Kind::Object, "Skin")?;
+        let mesh = engine.ptr(skin, "data")?.expect("Skin mesh");
+        {
+            let value = engine.value(mesh)?;
+            let vdata = value.field("vdata").expect("vdata");
+            assert_eq!(vdata.int("totlayer"), 1);
+            let layer = vdata.array("layers").next().expect("weight layer");
+            assert_eq!(layer.int("type"), CD_MDEFORMVERT);
+        }
+        engine.edit(|e| {
+            e.ptr(mesh.key, "key", 0)?;
+            Ok(())
+        })?;
+        engine.bmesh_ops_json("Skin", r#"[{"op":"transform","translate":[1.0,0.0,0.0]}]"#)?;
+        assert_eq!(
+            engine.mesh_read(skin)?.positions,
+            vec![[1., 0., 0.], [2., 0., 0.], [1., 1., 0.]]
+        );
+        assert_eq!(
+            engine.vertex_group_weights(skin, "Bone", 3)?,
+            vec![1.0, 1.0, 1.0]
+        );
+
+        let mut legacy = NativeEngine::new()?;
+        let tri = triangle_upload(&mut legacy)?;
+        legacy.vertex_group_assign(tri, "Bone", &[], &[1.0, 0.5, 0.25], 0)?;
+        legacy.bmesh_ops_json("Tri", r#"[{"op":"transform","translate":[1.0,0.0,0.0]}]"#)?;
+        assert_eq!(legacy.mesh_read(tri)?.positions[0], [1., 0., 0.]);
+        assert_eq!(
+            legacy.vertex_group_weights(tri, "Bone", 3)?,
+            vec![1.0, 0.5, 0.25]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn topology_rewrites_drop_transient_selection_attributes() -> Result<()> {
+        let mut engine =
+            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/instances.blend"))?;
+        engine.bmesh_ops_json("Local", r#"[{"op":"triangulate"}]"#)?;
+        let local = engine.find(Kind::Object, "Local")?;
+        let local_mesh = engine.ptr(local, "data")?.expect("Local mesh");
+        let value = engine.value(local_mesh)?;
+        let schema = require_modern_mesh(engine.document(), value)?;
+        assert!(
+            inspect_attrs(engine.document(), value, &schema)?
+                .attrs
+                .iter()
+                .all(|attr| !attr.name.starts_with(".select_")
+                    && !attr.name.starts_with(".uv_select_"))
+        );
+        assert_eq!(engine.mesh_read(local)?.positions.len(), 4);
+
+        let mut engine =
+            NativeEngine::from_bytes(include_bytes!("../../tests/fixtures/eval/eval.blend"))?;
+        engine.mesh_upload(
+            "Copies",
+            &[0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0.],
+            &[0, 1, 2, 3],
+            &[4],
+            false,
+        )?;
+        let copies = engine.find(Kind::Object, "Copies")?;
+        let copies_mesh = engine.ptr(copies, "data")?.expect("Copies mesh");
+        let value = engine.value(copies_mesh)?;
+        let schema = require_modern_mesh(engine.document(), value)?;
+        assert!(
+            inspect_attrs(engine.document(), value, &schema)?
+                .attrs
+                .iter()
+                .all(|attr| !attr.name.starts_with(".select_")
+                    && !attr.name.starts_with(".uv_select_"))
+        );
+        assert_eq!(engine.mesh_read(copies)?.positions.len(), 4);
+
+        let mut engine =
+            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/geometry.blend"))?;
+        engine.bmesh_ops_json("Subdivided grid", r#"[{"op":"triangulate"}]"#)?;
+        let sculpt = engine.find(Kind::Object, "Subdivided grid")?;
+        let sculpt_mesh = engine.ptr(sculpt, "data")?.expect("Subdivided grid mesh");
+        let value = engine.value(sculpt_mesh)?;
+        let schema = require_modern_mesh(engine.document(), value)?;
+        assert!(
+            inspect_attrs(engine.document(), value, &schema)?
+                .attrs
+                .iter()
+                .all(|attr| !attr.name.starts_with(".select_")
+                    && !attr.name.starts_with(".uv_select_"))
+        );
+        engine.mesh_upload(
+            "Subdivided grid",
+            &[0., 0., 0., 1., 0., 0., 0., 1., 0.],
+            &[0, 1, 2],
+            &[3],
+            true,
+        )?;
+        let value = engine.value(sculpt_mesh)?;
+        let schema = require_modern_mesh(engine.document(), value)?;
+        assert!(
+            inspect_attrs(engine.document(), value, &schema)?
+                .attrs
+                .iter()
+                .all(|attr| !attr.name.starts_with(".select_")
+                    && !attr.name.starts_with(".uv_select_"))
+        );
+        assert!(engine.mesh_read(sculpt)?.uvs.is_empty());
         Ok(())
     }
 

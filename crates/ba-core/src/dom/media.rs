@@ -4,7 +4,11 @@
 
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, Value};
-use std::{collections::BTreeSet, io::Cursor, path::Path};
+use std::{
+    collections::BTreeSet,
+    io::Cursor,
+    path::{Component, Path, PathBuf},
+};
 
 const MAX_IMAGE_SIDE: u32 = 16_384;
 const MAX_IMAGE_PIXELS: u64 = 16_777_216;
@@ -449,9 +453,36 @@ fn set_image_packed_bytes_in(e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &st
         ));
     }
     if has_field(e.file, "Image", "source") {
-        e.int(key, "source", 0)?;
+        e.int(key, "source", 1)?;
     }
     Ok(())
+}
+
+fn resolve_document_image(doc_path: &Path, name: &str) -> Result<Option<PathBuf>> {
+    if doc_path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let relative = Path::new(name.strip_prefix("//").unwrap_or(name));
+    if !relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(ShimError::invalid(
+            "expected a document-relative image path",
+        ));
+    }
+    let base = doc_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let root = base.canonicalize()?;
+    let Ok(target) = root.join(relative).canonicalize() else {
+        return Ok(None);
+    };
+    if !target.starts_with(&root) || !target.is_file() {
+        return Err(ShimError::invalid("image outside document"));
+    }
+    Ok(Some(target))
 }
 
 impl NativeEngine {
@@ -570,9 +601,11 @@ impl NativeEngine {
     }
 
     pub fn create_text(&mut self, name: &str, body: &str) -> Result<Handle> {
-        let handle = self.create(Kind::Text, name)?;
-        self.set_text_string(handle, body)?;
-        Ok(handle)
+        self.transaction(|engine| {
+            let handle = engine.create(Kind::Text, name)?;
+            engine.set_text_string(handle, body)?;
+            Ok(handle)
+        })
     }
 
     pub fn image_filepath(&self, image: Handle) -> Result<String> {
@@ -597,9 +630,18 @@ impl NativeEngine {
             )));
         }
         self.writable(image)?;
+        // A generated image that is given a file becomes a file image;
+        // otherwise its path would never be read.
+        let generated = value.int("source") == 4;
         let key = image.key;
         let path = path.to_string();
-        self.edit(move |e| write_path_in_edit(e, key, key.old, "Image", &path))
+        self.edit(move |e| {
+            write_path_in_edit(e, key, key.old, "Image", &path)?;
+            if generated && !path.is_empty() {
+                e.int(key, "source", 1)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn image_packed_bytes(&self, image: Handle) -> Result<Option<Vec<u8>>> {
@@ -675,7 +717,7 @@ impl NativeEngine {
         if let Some(bytes) = self.image_packed_bytes(image)? {
             return decode_image_pixels(&bytes);
         }
-        if source == 3 && gen_x > 0 && gen_y > 0 {
+        if source == 4 && gen_x > 0 && gen_y > 0 {
             let width = u32::try_from(gen_x)
                 .map_err(|_| ShimError::range("generated image width out of range"))?;
             let height = u32::try_from(gen_y)
@@ -689,12 +731,11 @@ impl NativeEngine {
             }
             return ImagePixels::new(width, height, rgba);
         }
-        if !path.is_empty() && !path.starts_with("//") {
-            let file = Path::new(&path);
-            if file.is_file() {
-                let bytes = std::fs::read(file)?;
-                return decode_image_pixels(&bytes);
-            }
+        if !path.is_empty()
+            && let Some(file) = resolve_document_image(&self.doc.path, &path)?
+        {
+            let bytes = std::fs::read(file)?;
+            return decode_image_pixels(&bytes);
         }
         Err(ShimError::missing(format!(
             "Image '{name}' has no packed or readable pixels"
@@ -721,12 +762,14 @@ impl NativeEngine {
         filepath: &str,
         bytes: &[u8],
     ) -> Result<Handle> {
-        let handle = self.create(Kind::Image, name)?;
-        if !filepath.is_empty() {
-            self.set_image_filepath(handle, filepath)?;
-        }
-        self.set_image_packed_bytes(handle, bytes)?;
-        Ok(handle)
+        self.transaction(|engine| {
+            let handle = engine.create(Kind::Image, name)?;
+            if !filepath.is_empty() {
+                engine.set_image_filepath(handle, filepath)?;
+            }
+            engine.set_image_packed_bytes(handle, bytes)?;
+            Ok(handle)
+        })
     }
 
     /// Native image.save adapter: find the Image by name, decode its pixels and
@@ -763,6 +806,7 @@ impl NativeEngine {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ResetSpec;
     use super::*;
     use image::{ImageFormat, Rgba, RgbaImage};
 
@@ -908,6 +952,98 @@ mod tests {
         assert_pixels_close(&saved, &decoded, 1e-6);
         assert_eq!(image_save_format_from_path(&out), Some("PNG"));
         assert!(engine.image_save("Missing", &out, "PNG").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn packed_image_sets_file_source_and_generated_source_is_four() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let rgb = RgbaImage::from_pixel(2, 2, Rgba([10, 20, 30, 255]));
+        let image = engine.create_packed_image("Tex", "//tex.png", &png_bytes(&rgb))?;
+        assert_eq!(engine.value(image)?.int("source"), 1);
+
+        let generated = engine.create(Kind::Image, "Gen")?;
+        let key = generated.key;
+        engine.edit(|e| {
+            e.int(key, "source", 4)?;
+            e.int(key, "gen_x", 2)?;
+            e.int(key, "gen_y", 2)?;
+            e.floats(key, "gen_color", &[1.0, 0.0, 0.0, 1.0])?;
+            Ok(())
+        })?;
+        let pixels = engine.image_pixels(generated)?;
+        assert_eq!((pixels.width, pixels.height), (2, 2));
+        assert_eq!(&pixels.rgba[..4], &[1.0, 0.0, 0.0, 1.0]);
+
+        let movie = engine.create(Kind::Image, "Movie")?;
+        engine.set_image_filepath(movie, "//movie.mov")?;
+        assert!(engine.image_pixels(movie).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn image_pixels_resolves_document_relative_paths_and_confines_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tex = dir.path().join("tex");
+        std::fs::create_dir_all(&tex)?;
+        let rgb = RgbaImage::from_pixel(2, 3, Rgba([7, 8, 9, 255]));
+        let png = png_bytes(&rgb);
+        std::fs::write(tex.join("albedo.png"), &png)?;
+
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let relative = engine.create(Kind::Image, "Albedo")?;
+        engine.set_image_filepath(relative, "//tex/albedo.png")?;
+        let blend = dir.path().join("scene.blend");
+        engine.file_save(&blend, false, false)?;
+
+        let opened = NativeEngine::open(&blend)?;
+        let relative = opened.find(Kind::Image, "Albedo")?;
+        let pixels = opened.image_pixels(relative)?;
+        assert_eq!((pixels.width, pixels.height), (2, 3));
+
+        let outside_dir = tempfile::tempdir()?;
+        let outside_png = outside_dir.path().join("albedo.png");
+        std::fs::write(&outside_png, &png)?;
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let outside = engine.create(Kind::Image, "Outside")?;
+        engine.set_image_filepath(outside, outside_png.to_str().unwrap())?;
+        let blend = dir.path().join("outside.blend");
+        engine.file_save(&blend, false, false)?;
+        let opened = NativeEngine::open(&blend)?;
+        let outside = opened.find(Kind::Image, "Outside")?;
+        assert!(opened.image_pixels(outside).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn create_text_and_packed_image_roll_back_on_error() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let before = engine.checkpoint();
+        assert!(engine.create_text("BadText", "a\0b").is_err());
+        assert!(!engine.diff(&before).authored_changed);
+        assert!(engine.find(Kind::Text, "BadText").is_err());
+
+        let before = engine.checkpoint();
+        let rgb = RgbaImage::from_pixel(1, 1, Rgba([1, 2, 3, 255]));
+        assert!(
+            engine
+                .create_packed_image("BadImage", "a\0b", &png_bytes(&rgb))
+                .is_err()
+        );
+        assert!(!engine.diff(&before).authored_changed);
+        assert!(engine.find(Kind::Image, "BadImage").is_err());
         Ok(())
     }
 }

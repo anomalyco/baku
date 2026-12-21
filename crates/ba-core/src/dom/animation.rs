@@ -17,6 +17,8 @@ const DEFAULT_FRAME_END: f32 = 1_048_574.0;
 struct KeyData {
     frame: f32,
     value: f32,
+    handle_left: [f32; 2],
+    handle_right: [f32; 2],
     interpolation: u8,
     handle_left_type: u8,
     handle_right_type: u8,
@@ -34,6 +36,8 @@ impl KeyData {
         Self {
             frame,
             value,
+            handle_left: [frame - 1.0 / 3.0, value],
+            handle_right: [frame + 1.0 / 3.0, value],
             interpolation: 2,
             handle_left_type: 4,
             handle_right_type: 4,
@@ -51,6 +55,8 @@ impl KeyData {
         Self {
             frame: key.frame,
             value: key.value,
+            handle_left: key.handle_left,
+            handle_right: key.handle_right,
             interpolation: key.interpolation,
             handle_left_type: key.handle_left_type,
             handle_right_type: key.handle_right_type,
@@ -387,6 +393,114 @@ fn put_optional_uint(
     Ok(())
 }
 
+fn is_auto_handle(ty: u8) -> bool {
+    matches!(ty, 1 | 4)
+}
+
+fn compute_key_handles(keys: &[KeyData], index: usize) -> Result<([f32; 2], [f32; 2])> {
+    let key = &keys[index];
+    let current = [key.frame, key.value];
+    let mut left = key.handle_left;
+    let mut right = key.handle_right;
+    let prev = index.checked_sub(1).and_then(|j| keys.get(j));
+    let next = keys.get(index + 1);
+    if prev.is_none() && next.is_none() {
+        return Ok((left, right));
+    }
+    let p1 = prev.map_or_else(
+        || {
+            let n = next.expect("neighbor");
+            [2.0 * current[0] - n.frame, 2.0 * current[1] - n.value]
+        },
+        |p| [p.frame, p.value],
+    );
+    let p3 = next.map_or_else(
+        || {
+            let p = prev.expect("neighbor");
+            [2.0 * current[0] - p.frame, 2.0 * current[1] - p.value]
+        },
+        |n| [n.frame, n.value],
+    );
+    let dvec_a = [current[0] - p1[0], current[1] - p1[1]];
+    let dvec_b = [p3[0] - current[0], p3[1] - current[1]];
+    let len_a = if dvec_a[0] == 0.0 { 1.0 } else { dvec_a[0] };
+    let len_b = if dvec_b[0] == 0.0 { 1.0 } else { dvec_b[0] };
+    let tvec = [
+        dvec_b[0] / len_b + dvec_a[0] / len_a,
+        dvec_b[1] / len_b + dvec_a[1] / len_a,
+    ];
+    if is_auto_handle(key.handle_left_type) || is_auto_handle(key.handle_right_type) {
+        let factor_left = len_a / 6.0;
+        let factor_right = len_b / 6.0;
+        if is_auto_handle(key.handle_left_type) {
+            left = [
+                current[0] - factor_left * tvec[0],
+                current[1] - factor_left * tvec[1],
+            ];
+        }
+        if is_auto_handle(key.handle_right_type) {
+            right = [
+                current[0] + factor_right * tvec[0],
+                current[1] + factor_right * tvec[1],
+            ];
+        }
+        if let (Some(prev), Some(next)) = (prev, next) {
+            let ydiff1 = prev.value - current[1];
+            let ydiff2 = next.value - current[1];
+            let mut left_violate = false;
+            let mut right_violate = false;
+            if key.handle_left_type == 4 {
+                if (ydiff1 <= 0.0 && ydiff2 <= 0.0) || (ydiff1 >= 0.0 && ydiff2 >= 0.0) {
+                    left[1] = current[1];
+                } else if ydiff1 <= 0.0 {
+                    if prev.value > left[1] {
+                        left[1] = prev.value;
+                        left_violate = true;
+                    }
+                } else if prev.value < left[1] {
+                    left[1] = prev.value;
+                    left_violate = true;
+                }
+            }
+            if key.handle_right_type == 4 {
+                if (ydiff1 <= 0.0 && ydiff2 <= 0.0) || (ydiff1 >= 0.0 && ydiff2 >= 0.0) {
+                    right[1] = current[1];
+                } else if ydiff1 <= 0.0 {
+                    if next.value < right[1] {
+                        right[1] = next.value;
+                        right_violate = true;
+                    }
+                } else if next.value > right[1] {
+                    right[1] = next.value;
+                    right_violate = true;
+                }
+            }
+            if left_violate || right_violate {
+                let h1_x = left[0] - current[0];
+                let h2_x = current[0] - right[0];
+                if left_violate && h1_x != 0.0 {
+                    right[1] = current[1] + ((current[1] - left[1]) / h1_x) * h2_x;
+                } else if right_violate && h2_x != 0.0 {
+                    left[1] = current[1] + ((current[1] - right[1]) / h2_x) * h1_x;
+                }
+            }
+        }
+    }
+    if key.handle_left_type == 2 {
+        left = [current[0] - dvec_a[0] / 3.0, current[1] - dvec_a[1] / 3.0];
+    }
+    if key.handle_right_type == 2 {
+        right = [current[0] + dvec_b[0] / 3.0, current[1] + dvec_b[1] / 3.0];
+    }
+    if (is_auto_handle(key.handle_left_type) || is_auto_handle(key.handle_right_type))
+        && (prev.is_none() || next.is_none())
+    {
+        left[1] = current[1];
+        right[1] = current[1];
+    }
+    Ok((left, right))
+}
+
 fn create_bezts(e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData]) -> Result<Key> {
     if keys.is_empty() || keys.len() > 1_000_000 {
         return Err(ShimError::range("invalid keyframe count"));
@@ -418,28 +532,9 @@ fn create_bezts(e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData]) -> Res
         if dx0 <= 0.0 || dx1 <= 0.0 {
             return Err(ShimError::range("unordered keyframes"));
         }
-        let slope = match (prev, next) {
-            (Some(a), Some(b)) => {
-                let left = (key.value - a.value) / (key.frame - a.frame);
-                let right = (b.value - key.value) / (b.frame - key.frame);
-                if left * right > 0.0 {
-                    (left + right) * 0.5
-                } else {
-                    0.0
-                }
-            }
-            _ => 0.0,
-        };
+        let (left, right) = compute_key_handles(keys, i)?;
         let coords = [
-            key.frame - dx0 / 3.0,
-            key.value - slope * dx0 / 3.0,
-            0.0,
-            key.frame,
-            key.value,
-            0.0,
-            key.frame + dx1 / 3.0,
-            key.value + slope * dx1 / 3.0,
-            0.0,
+            left[0], left[1], 0.0, key.frame, key.value, 0.0, right[0], right[1], 0.0,
         ];
         for (j, value) in coords.into_iter().enumerate() {
             put_f32(bytes, base + layout.vec.offset + j * 4, value, endian)?;
@@ -569,6 +664,111 @@ fn upsert_curve(
     Ok(())
 }
 
+fn read_edit_int(e: &mut Edit<'_>, key: Key, field: &str) -> Result<i64> {
+    let endian = e.file.header().endian;
+    let bytes = e.field(key, field)?;
+    let len = bytes.len();
+    if len > 8 {
+        return Err(ShimError::invalid("integer field too wide"));
+    }
+    let mut buf = [0u8; 8];
+    buf[..len].copy_from_slice(bytes);
+    Ok(match (endian, len) {
+        (Endian::Little, 1) => i64::from(buf[0] as i8),
+        (Endian::Little, 2) => i64::from(i16::from_le_bytes([buf[0], buf[1]])),
+        (Endian::Little, 4) => i64::from(i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])),
+        (Endian::Little, 8) => i64::from_le_bytes(buf),
+        (Endian::Big, 1) => i64::from(buf[0] as i8),
+        (Endian::Big, 2) => i64::from(i16::from_be_bytes([buf[0], buf[1]])),
+        (Endian::Big, 4) => i64::from(i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]])),
+        (Endian::Big, 8) => i64::from_be_bytes(buf),
+        _ => return Err(ShimError::invalid("invalid integer field width")),
+    })
+}
+
+fn read_edit_ptr(e: &mut Edit<'_>, key: Key, field: &str) -> Result<u64> {
+    let endian = e.file.header().endian;
+    let width = e.file.header().pointer_size;
+    let bytes = e.field(key, field)?;
+    decode_ptr(bytes, endian, width)
+        .ok_or_else(|| ShimError::invalid(format!("invalid pointer field {field}")))
+}
+
+fn update_channel_bag_groups(
+    e: &mut Edit<'_>,
+    bag_key: Key,
+    namespace_owner: u64,
+    removed_idx: usize,
+) -> Result<()> {
+    let group_addrs = {
+        let bag = e.value(bag_key)?;
+        value_addr_array(e.file, bag, "group_array", "group_array_num")
+    };
+    let removed = removed_idx as i64;
+    for group_old in group_addrs {
+        let group_key = Key::data(namespace_owner, group_old);
+        let start = read_edit_int(e, group_key, "fcurve_range_start")?;
+        let length = read_edit_int(e, group_key, "fcurve_range_length")?;
+        if start <= removed && removed < start + length {
+            e.int(group_key, "fcurve_range_length", length - 1)?;
+        } else if start > removed {
+            e.int(group_key, "fcurve_range_start", start - 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn update_legacy_groups_on_unlink(
+    e: &mut Edit<'_>,
+    namespace_owner: u64,
+    curve_old: u64,
+) -> Result<()> {
+    let action = e.value(Key::id(namespace_owner))?;
+    if action.ty() != "bAction" {
+        return Ok(());
+    }
+    let group_addrs: Vec<u64> = action.list("groups").map(|group| group.old()).collect();
+    if group_addrs.is_empty() {
+        return Ok(());
+    }
+    let curve_key = Key::data(namespace_owner, curve_old);
+    let prev = read_edit_ptr(e, curve_key, "prev")?;
+    let next = read_edit_ptr(e, curve_key, "next")?;
+    for group_old in group_addrs {
+        let group_key = Key::data(namespace_owner, group_old);
+        let first = read_edit_ptr(e, group_key, "channels.first")?;
+        let last = read_edit_ptr(e, group_key, "channels.last")?;
+        if first == curve_old && last == curve_old {
+            e.ptr(group_key, "channels.first", 0)?;
+            e.ptr(group_key, "channels.last", 0)?;
+        } else if first == curve_old {
+            e.ptr(group_key, "channels.first", next)?;
+        } else if last == curve_old {
+            e.ptr(group_key, "channels.last", prev)?;
+        }
+    }
+    Ok(())
+}
+
+fn delete_curve_children(e: &mut Edit<'_>, namespace_owner: u64, key: Key) -> Result<()> {
+    let value = e.value(key)?;
+    let fpt = value.ptr("fpt");
+    if fpt != 0 {
+        let _ = e.delete(Key::data(namespace_owner, fpt));
+    }
+    let modifiers: Vec<(u64, u64)> = value
+        .list("modifiers")
+        .map(|modifier| (modifier.old(), modifier.ptr("data")))
+        .collect();
+    for (modifier_old, data_old) in modifiers {
+        if data_old != 0 {
+            let _ = e.delete(Key::data(namespace_owner, data_old));
+        }
+        let _ = e.delete(Key::data(namespace_owner, modifier_old));
+    }
+    Ok(())
+}
+
 fn delete_curve_blocks(
     e: &mut Edit<'_>,
     namespace_owner: u64,
@@ -579,13 +779,11 @@ fn delete_curve_blocks(
     path_old: u64,
 ) -> Result<()> {
     let key = Key::data(namespace_owner, addr);
-    if layered {
-        if aliased {
-            e.unlink(Key::id(namespace_owner), "curves", key)?;
-        }
-    } else {
+    if !layered || aliased {
+        update_legacy_groups_on_unlink(e, namespace_owner, addr)?;
         e.unlink(Key::id(namespace_owner), "curves", key)?;
     }
+    delete_curve_children(e, namespace_owner, key)?;
     if bezt_old != 0 {
         let _ = e.delete(Key::data(namespace_owner, bezt_old));
     }
@@ -623,6 +821,14 @@ fn delete_keys(
         removed = true;
         if container.curves[index].keys.is_empty() {
             let curve = container.curves.remove(index);
+            if container.layered {
+                update_channel_bag_groups(
+                    e,
+                    container.owner_key,
+                    container.namespace_owner,
+                    index,
+                )?;
+            }
             delete_curve_blocks(
                 e,
                 container.namespace_owner,
@@ -869,17 +1075,41 @@ impl NativeEngine {
                 let bone = value.string("name");
                 action_path = format!("pose.bones[\"{}\"].{}", escape_rna_name(bone), action_path);
             }
+        } else if ty == "bPoseChannel" {
+            let object = file
+                .get(h.key.owner)
+                .filter(|owner| owner.ty() == "Object")
+                .or_else(|| {
+                    file.ids("OB").find(|object| {
+                        object.follow("pose").is_some_and(|pose| {
+                            pose.list("chanbase")
+                                .any(|channel| channel.old() == value.old())
+                        })
+                    })
+                })
+                .ok_or_else(|| ShimError::missing("no object owning this pose channel"))?;
+            target = object;
+            namespace_owner = object.old();
+            if !action_path.starts_with("pose.bones") {
+                let name = value.string("name");
+                action_path = format!("pose.bones[\"{}\"].{}", escape_rna_name(name), action_path);
+            }
         } else if !matches!(ty, "bNodeTree") && target.field("adt").is_none() {
             // Animating a shader node or socket targets the containing node
-            // tree (the embedded tree lives in the material's DATA namespace).
+            // tree (the embedded tree lives in its owner's DATA namespace).
             let owner = file
                 .get(h.key.owner)
                 .ok_or_else(|| ShimError::removed("missing owning ID"))?;
-            let (tree, tree_namespace) = if owner.ty() == "Material" {
+            let (tree, tree_namespace) = if matches!(
+                owner.ty(),
+                "Material" | "World" | "Lamp" | "Light" | "Scene"
+            ) {
                 let tree = owner
                     .follow("nodetree")
                     .filter(|tree| tree.ty() == "bNodeTree")
-                    .ok_or_else(|| ShimError::missing("material has no node tree"))?;
+                    .ok_or_else(|| {
+                        ShimError::missing(format!("{} has no node tree", owner.ty()))
+                    })?;
                 (tree, owner.old())
             } else if owner.ty() == "bNodeTree" {
                 (owner, owner.old())
@@ -890,36 +1120,57 @@ impl NativeEngine {
             };
             target = tree;
             namespace_owner = tree_namespace;
-            if path == "default_value" {
-                if let Some(tree) = file.node_trees().find(|tree| {
-                    tree.nodes
-                        .iter()
-                        .any(|node| node.inputs.iter().any(|socket| socket.old == value.old()))
-                }) && let Some((node, socket_index)) = tree.nodes.iter().find_map(|node| {
-                    node.inputs
-                        .iter()
-                        .position(|socket| socket.old == value.old())
-                        .map(|index| (node, index))
-                }) {
-                    let socket = &node.inputs[socket_index];
+            if !action_path.starts_with("nodes[") {
+                let parsed = ba_blend::material::NodeTree::from_value(tree);
+                if ty == "bNodeSocket" {
+                    let found = parsed.nodes.iter().find_map(|node| {
+                        if let Some(index) = node
+                            .inputs
+                            .iter()
+                            .position(|socket| socket.old == value.old())
+                        {
+                            Some((node, "inputs", index))
+                        } else {
+                            node.outputs
+                                .iter()
+                                .position(|socket| socket.old == value.old())
+                                .map(|index| (node, "outputs", index))
+                        }
+                    });
+                    if let Some((node, section, index)) = found {
+                        let node_name = if node.name.is_empty() {
+                            &node.label
+                        } else {
+                            &node.name
+                        };
+                        let socket = if section == "inputs" {
+                            &node.inputs[index]
+                        } else {
+                            &node.outputs[index]
+                        };
+                        let socket_name = if socket.identifier.is_empty() {
+                            &socket.name
+                        } else {
+                            &socket.identifier
+                        };
+                        action_path = format!(
+                            "nodes[\"{}\"].{}[\"{}\"].{}",
+                            escape_rna_name(node_name),
+                            section,
+                            escape_rna_name(socket_name),
+                            path
+                        );
+                    }
+                } else if ty == "bNode"
+                    && let Some(node) = parsed.nodes.iter().find(|node| node.old == value.old())
+                {
                     let node_name = if node.name.is_empty() {
                         &node.label
                     } else {
                         &node.name
                     };
-                    let socket_name = if socket.identifier.is_empty() {
-                        &socket.name
-                    } else {
-                        &socket.identifier
-                    };
-                    action_path = format!(
-                        "nodes[\"{}\"].inputs[\"{}\"].default_value",
-                        escape_rna_name(node_name),
-                        escape_rna_name(socket_name)
-                    );
+                    action_path = format!("nodes[\"{}\"].{}", escape_rna_name(node_name), path);
                 }
-            } else if !action_path.starts_with("nodes[") {
-                action_path = path.to_owned();
             }
         }
         if target.field("adt").is_none() {
@@ -1014,16 +1265,223 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::range(format!("array index {index} out of range")))
     }
 
+    fn pose_property_values(&self, h: Handle, value: Value<'_>, path: &str) -> Option<Vec<f32>> {
+        match value.ty() {
+            "bPoseChannel" if pose_property_name(path) => {
+                simple_property_values(self.document(), value, path)
+            }
+            "Bone" if pose_property_name(path) => {
+                let armature = h.key.owner;
+                if let Some(object) = self
+                    .document()
+                    .ids("OB")
+                    .find(|object| object.ptr("data") == armature)
+                {
+                    let name = value.string("name");
+                    if let Some(channel) = find_pose_channel(object, name)
+                        && let Some(values) = simple_property_values(self.document(), channel, path)
+                    {
+                        return Some(values);
+                    }
+                }
+                pose_rest_values(path)
+            }
+            "Object" => {
+                let steps = parse_rna_steps(path).ok()?;
+                if let [
+                    RnaStep::Field(pose),
+                    RnaStep::Field(bones),
+                    RnaStep::Key(name),
+                    RnaStep::Field(prop),
+                ] = steps.as_slice()
+                    && pose == "pose"
+                    && bones == "bones"
+                    && pose_property_name(prop)
+                {
+                    if let Some(channel) = find_pose_channel(value, name)
+                        && let Some(values) = simple_property_values(self.document(), channel, prop)
+                    {
+                        return Some(values);
+                    }
+                    return pose_rest_values(prop);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn relative_property_json(&self, h: Handle, path: &str) -> Result<serde_json::Value> {
+        let steps = parse_rna_steps(path)?;
+        let (handle, rest) = self.relative_resolve_base(h, &steps)?;
+        self.relative_read_property(handle, &rest)
+    }
+
+    fn relative_resolve_base(
+        &self,
+        mut handle: Handle,
+        steps: &[RnaStep],
+    ) -> Result<(Handle, Vec<RnaStep>)> {
+        let mut pos = 0;
+        while pos < steps.len() {
+            match &steps[pos] {
+                RnaStep::Field(key) => {
+                    if matches!(
+                        steps.get(pos + 1),
+                        Some(RnaStep::Index(_) | RnaStep::Key(_))
+                    ) && let Some(items) = self.relative_collection_items(handle, key)?
+                    {
+                        handle = self.relative_select_item(&items, &steps[pos + 1], key)?;
+                        pos += 2;
+                        continue;
+                    }
+                    match self.ptr(handle, key) {
+                        Ok(Some(target)) => {
+                            handle = target;
+                            pos += 1;
+                            continue;
+                        }
+                        Ok(None) => {
+                            return Err(ShimError::missing(format!(
+                                "null pointer '{key}' in RNA path"
+                            )));
+                        }
+                        Err(_) => {}
+                    }
+                    break;
+                }
+                RnaStep::Key(_) | RnaStep::Index(_) => break,
+            }
+        }
+        Ok((handle, steps[pos..].to_vec()))
+    }
+
+    fn relative_collection_items(&self, handle: Handle, key: &str) -> Result<Option<Vec<Handle>>> {
+        let value = self.value(handle)?;
+        if value.ty() == "bPose" && matches!(key, "bones" | "chanbase") {
+            let owner = handle.owner();
+            let mut items = Vec::new();
+            for item in value.list("chanbase") {
+                if item.ty() == "bPoseChannel"
+                    && item.old() != 0
+                    && let Ok(item_handle) = self.handle(Key::data(owner, item.old()))
+                {
+                    items.push(item_handle);
+                }
+            }
+            return Ok(Some(items));
+        }
+        match self.collection_items(handle, key) {
+            Ok(items) => Ok(Some(items)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn relative_select_item(&self, items: &[Handle], step: &RnaStep, what: &str) -> Result<Handle> {
+        match step {
+            RnaStep::Index(index) => {
+                let resolved = resolve_relative_index(*index, items.len())?;
+                Ok(items[resolved])
+            }
+            RnaStep::Key(wanted) => {
+                for &handle in items {
+                    if self.relative_item_matches_name(handle, wanted)? {
+                        return Ok(handle);
+                    }
+                }
+                Err(ShimError::missing(format!(
+                    "{what} has no item named {wanted:?}"
+                )))
+            }
+            RnaStep::Field(_) => Err(ShimError::invalid(format!("{what} needs an index or key"))),
+        }
+    }
+
+    fn relative_item_matches_name(&self, h: Handle, wanted: &str) -> Result<bool> {
+        let value = self.value(h)?;
+        let document = self.document();
+        let is_id = document
+            .block(h.old())
+            .is_some_and(|block| block.code != *b"DATA");
+        if is_id && value.id_name() == wanted {
+            return Ok(true);
+        }
+        for field in ["name", "identifier", "idname", "modifier.name", "id.name"] {
+            if value.field(field).is_some() && value.string(field) == wanted {
+                return Ok(true);
+            }
+        }
+        Ok(value.ty() == "bNode" && value.string("label") == wanted)
+    }
+
+    fn relative_read_property(
+        &self,
+        handle: Handle,
+        steps: &[RnaStep],
+    ) -> Result<serde_json::Value> {
+        let Some(first) = steps.first() else {
+            return Err(ShimError::missing("property path names a handle"));
+        };
+        match first {
+            RnaStep::Key(key) => {
+                let base = self.idprop_get(handle, key)?;
+                fold_rna_get(base, &steps[1..])
+            }
+            RnaStep::Field(_) => {
+                let mut count = 0;
+                while matches!(steps.get(count), Some(RnaStep::Field(_))) {
+                    count += 1;
+                }
+                let base_name = steps[..count]
+                    .iter()
+                    .filter_map(|step| match step {
+                        RnaStep::Field(name) => Some(name.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let base = match self.get_json(handle, &base_name) {
+                    Ok(value) => value,
+                    Err(error) => match simple_property_values(
+                        self.document(),
+                        self.value(handle)?,
+                        &base_name,
+                    ) {
+                        Some(values) => {
+                            if values.len() == 1 {
+                                serde_json::json!(values[0])
+                            } else {
+                                serde_json::json!(values)
+                            }
+                        }
+                        None => return Err(error),
+                    },
+                };
+                fold_rna_get(base, &steps[count..])
+            }
+            RnaStep::Index(_) => Err(ShimError::invalid("cannot index a struct handle directly")),
+        }
+    }
+
     fn property_values(&self, h: Handle, path: &str) -> Result<Vec<f32>> {
+        let value = self.value(h)?;
+        if let Some(values) = self.pose_property_values(h, value, path) {
+            return Ok(values);
+        }
         if let Some(key) = custom_property_key(path) {
-            let json = self.idprop_get(h, key)?;
+            let json = self.idprop_get(h, &key)?;
             return json_components(&json);
         }
         match self.get_json(h, path) {
             Ok(json) => json_components(&json),
             Err(error) => {
-                let value = self.value(h)?;
-                simple_property_values(self.document(), value, path).ok_or(error)
+                if let Some(values) = simple_property_values(self.document(), value, path) {
+                    return Ok(values);
+                }
+                match self.relative_property_json(h, path) {
+                    Ok(json) => json_components(&json),
+                    Err(_) => Err(error),
+                }
             }
         }
     }
@@ -1187,7 +1645,7 @@ fn read_field_floats(file: &Blend<'_>, value: Value<'_>, field: &str) -> Option<
 }
 
 fn simple_property_values(file: &Blend<'_>, value: Value<'_>, path: &str) -> Option<Vec<f32>> {
-    if path.is_empty() || path.contains('.') || path.contains('[') {
+    if path.is_empty() || path.contains('[') {
         return None;
     }
     let ty = value.ty();
@@ -1218,6 +1676,29 @@ fn simple_property_values(file: &Blend<'_>, value: Value<'_>, path: &str) -> Opt
             _ => {}
         }
     }
+    if ty == "bPoseChannel" {
+        match path {
+            "location" => return read_field_floats(file, value, "loc"),
+            "rotation_euler" => return read_field_floats(file, value, "eul"),
+            "rotation_quaternion" => return read_field_floats(file, value, "quat"),
+            "rotation_axis_angle" => {
+                let angle = read_field_floats(file, value, "rotAngle")?
+                    .first()
+                    .copied()?;
+                let axis = read_field_floats(file, value, "rotAxis")?;
+                if axis.len() < 3 {
+                    return None;
+                }
+                return Some(vec![angle, axis[0], axis[1], axis[2]]);
+            }
+            "scale" => return read_field_floats(file, value, "size"),
+            "rotation_mode" => return read_field_floats(file, value, "rotmode"),
+            _ => {}
+        }
+    }
+    if ty == "KeyBlock" && path == "value" {
+        return read_field_floats(file, value, "curval");
+    }
     if ty == "bNodeSocket"
         && path == "default_value"
         && let Some(default) = value.follow("default_value")
@@ -1247,6 +1728,7 @@ fn attach_adt(
     action_old: u64,
     slot_handle: i32,
 ) -> Result<()> {
+    let new_adt = owner.adt_old == 0;
     let adt_key = if owner.adt_old != 0 {
         Key::data(owner.namespace_owner, owner.adt_old)
     } else {
@@ -1263,7 +1745,7 @@ fn attach_adt(
         return Err(ShimError::unsupported("AnimData has no slot handle"));
     };
     e.int(adt_key, slot_field, i64::from(slot_handle))?;
-    if has_field(e.file, "AnimData", "act_influence") {
+    if new_adt && has_field(e.file, "AnimData", "act_influence") {
         e.floats(adt_key, "act_influence", &[1.0])?;
     }
     if has_field(e.file, "AnimData", "slot_name") {
@@ -1540,11 +2022,216 @@ fn existing_container(file: &Blend<'_>, owner: &AnimOwner) -> Result<Option<Cont
     }))
 }
 
-fn custom_property_key(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("[\"")?;
-    let end = rest.find("\"")?;
-    let after = &rest[end + 1..];
-    (after == "]").then_some(&rest[..end])
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RnaStep {
+    Field(String),
+    Key(String),
+    Index(i64),
+}
+
+fn parse_rna_steps(path: &str) -> Result<Vec<RnaStep>> {
+    let bytes = path.as_bytes();
+    let mut steps = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(ShimError::invalid(format!(
+                    "unterminated subscript in RNA path '{path}'"
+                )));
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                i += 1;
+                let mut out = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b == quote {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if b == b'\\' {
+                        i += 1;
+                        if i >= bytes.len() {
+                            return Err(ShimError::invalid(format!(
+                                "unterminated escape in RNA path '{path}'"
+                            )));
+                        }
+                        match bytes[i] {
+                            b'"' => out.push('"'),
+                            b'\'' => out.push('\''),
+                            b'\\' => out.push('\\'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            _ => {
+                                let ch = path[i..].chars().next().ok_or_else(|| {
+                                    ShimError::invalid(format!(
+                                        "invalid escape in RNA path '{path}'"
+                                    ))
+                                })?;
+                                out.push(ch);
+                                i += ch.len_utf8();
+                                continue;
+                            }
+                        }
+                        i += 1;
+                    } else {
+                        let ch = path[i..].chars().next().ok_or_else(|| {
+                            ShimError::invalid(format!("invalid UTF-8 in RNA path '{path}'"))
+                        })?;
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    return Err(ShimError::invalid(format!(
+                        "unterminated quoted key in RNA path '{path}'"
+                    )));
+                }
+                steps.push(RnaStep::Key(out));
+            } else {
+                let start = i;
+                if bytes[i] == b'+' || bytes[i] == b'-' {
+                    i += 1;
+                }
+                let digits = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if digits == i {
+                    return Err(ShimError::invalid(format!(
+                        "invalid subscript in RNA path '{path}'"
+                    )));
+                }
+                let number = path[start..i].parse::<i64>().map_err(|_| {
+                    ShimError::invalid(format!("subscript out of range in RNA path '{path}'"))
+                })?;
+                steps.push(RnaStep::Index(number));
+            }
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b']' {
+                return Err(ShimError::invalid(format!(
+                    "expected ']' in RNA path '{path}'"
+                )));
+            }
+            i += 1;
+        } else if bytes[i] == b'.' {
+            return Err(ShimError::invalid(format!(
+                "unexpected '.' in RNA path '{path}'"
+            )));
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
+                i += 1;
+            }
+            if start == i {
+                return Err(ShimError::invalid(format!(
+                    "empty property name in RNA path '{path}'"
+                )));
+            }
+            let name = path[start..i].trim().to_owned();
+            if name.is_empty() {
+                return Err(ShimError::invalid(format!(
+                    "invalid property name in RNA path '{path}'"
+                )));
+            }
+            steps.push(RnaStep::Field(name));
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            if i == bytes.len() {
+                return Err(ShimError::invalid(format!(
+                    "trailing '.' in RNA path '{path}'"
+                )));
+            }
+        }
+    }
+    if steps.is_empty() {
+        return Err(ShimError::invalid("empty RNA path"));
+    }
+    Ok(steps)
+}
+
+fn resolve_relative_index(index: i64, len: usize) -> Result<usize> {
+    let len_i =
+        i64::try_from(len).map_err(|_| ShimError::range("collection is too large to index"))?;
+    let adjusted = if index < 0 { len_i + index } else { index };
+    if adjusted < 0 || adjusted >= len_i {
+        return Err(ShimError::range(format!(
+            "index {index} is out of range for {len} items"
+        )));
+    }
+    usize::try_from(adjusted).map_err(|_| ShimError::range("invalid collection index"))
+}
+
+fn fold_rna_get(mut value: serde_json::Value, steps: &[RnaStep]) -> Result<serde_json::Value> {
+    for step in steps {
+        value = match step {
+            RnaStep::Field(key) | RnaStep::Key(key) => {
+                let object = value.as_object().ok_or_else(|| {
+                    ShimError::invalid(format!("expected an object for property '{key}'"))
+                })?;
+                object
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| ShimError::missing(format!("missing property '{key}'")))?
+            }
+            RnaStep::Index(index) => {
+                let array = value.as_array().ok_or_else(|| {
+                    ShimError::invalid(format!("expected an array for index {index}"))
+                })?;
+                let resolved = resolve_relative_index(*index, array.len())?;
+                array[resolved].clone()
+            }
+        };
+    }
+    Ok(value)
+}
+
+fn custom_property_key(path: &str) -> Option<String> {
+    let steps = parse_rna_steps(path).ok()?;
+    match steps.as_slice() {
+        [RnaStep::Key(key)] => Some(key.clone()),
+        _ => None,
+    }
+}
+
+fn pose_property_name(path: &str) -> bool {
+    matches!(
+        path,
+        "location"
+            | "rotation_euler"
+            | "rotation_quaternion"
+            | "rotation_axis_angle"
+            | "scale"
+            | "rotation_mode"
+    )
+}
+
+fn pose_rest_values(path: &str) -> Option<Vec<f32>> {
+    Some(match path {
+        "location" | "rotation_euler" => vec![0.0; 3],
+        "rotation_quaternion" => vec![1.0, 0.0, 0.0, 0.0],
+        "rotation_axis_angle" => vec![0.0, 0.0, 0.0, 1.0],
+        "scale" => vec![1.0; 3],
+        "rotation_mode" => vec![0.0],
+        _ => return None,
+    })
+}
+
+fn find_pose_channel<'a>(object: Value<'a>, name: &str) -> Option<Value<'a>> {
+    let pose = object.follow("pose")?;
+    pose.list("chanbase")
+        .find(|channel| channel.ty() == "bPoseChannel" && channel.string("name") == name)
 }
 
 #[cfg(test)]
@@ -1721,6 +2408,328 @@ mod tests {
             .keyframe_insert(object, "location", 0, Some(1.0))
             .unwrap_err();
         assert_eq!(err.kind, super::super::RNA_REMOVED);
+        Ok(())
+    }
+
+    #[test]
+    fn layered_group_ranges_follow_fcurve_removal() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = engine.create_object("Cube", None)?;
+        engine.keyframe_insert(object, "location", -1, Some(1.0))?;
+        let action = engine.document().actions().next().expect("action");
+        let action_old = action.old;
+        let bag_old = action.channelbags().next().expect("bag").old;
+        engine.edit(move |e| {
+            let first = e.add(action_old, "bActionGroup", 1)?;
+            e.string(first, "name", "A")?;
+            e.int(first, "fcurve_range_start", 0)?;
+            e.int(first, "fcurve_range_length", 1)?;
+            e.ptr(first, "channel_bag", bag_old)?;
+            let second = e.add(action_old, "bActionGroup", 1)?;
+            e.string(second, "name", "B")?;
+            e.int(second, "fcurve_range_start", 1)?;
+            e.int(second, "fcurve_range_length", 2)?;
+            e.ptr(second, "channel_bag", bag_old)?;
+            write_ptr_array(
+                e,
+                action_old,
+                Key::data(action_old, bag_old),
+                "group_array",
+                "group_array_num",
+                &[first.old, second.old],
+            )?;
+            Ok(())
+        })?;
+        assert!(engine.keyframe_delete(object, "location", 0, Some(1.0))?);
+        let action = engine.document().actions().next().expect("action");
+        let bag = action.channelbags().next().expect("bag");
+        assert_eq!(bag.fcurves.len(), 2);
+        assert_eq!(bag.groups.len(), 2);
+        assert_eq!(bag.groups[0].fcurve_range_start, 0);
+        assert_eq!(bag.groups[0].fcurve_range_length, 0);
+        assert_eq!(bag.groups[1].fcurve_range_start, 0);
+        assert_eq!(bag.groups[1].fcurve_range_length, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_group_channels_and_fcurve_children_are_deleted() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = engine.create_object("Cube", None)?;
+        let object_old = object.old();
+        let (action_old, curve_old, fpt_old, modifier_old, data_old) = engine.edit(move |e| {
+            let action = e.add_id(Kind::Action, "Legacy")?;
+            let keys = [KeyData::new(1.0, 0.0)];
+            let curve = create_fcurve(e, action.old, "location", 0, &keys)?;
+            e.push(action, "curves", curve.key)?;
+            let fpt = e.raw(action.old, &[1, 2, 3, 4])?;
+            e.ptr(curve.key, "fpt", fpt.old)?;
+            let modifier = e.add(action.old, "FModifier", 1)?;
+            e.int(modifier, "type", 5)?;
+            let data = e.raw(action.old, &[9, 8, 7, 6])?;
+            e.ptr(modifier, "data", data.old)?;
+            e.push(curve.key, "modifiers", modifier)?;
+            let group = e.add(action.old, "bActionGroup", 1)?;
+            e.string(group, "name", "Grp")?;
+            e.ptr(group, "channels.first", curve.key.old)?;
+            e.ptr(group, "channels.last", curve.key.old)?;
+            e.ptr(curve.key, "grp", group.old)?;
+            e.push(action, "groups", group)?;
+            let adt = e.add(object_old, "AnimData", 1)?;
+            e.ptr(Key::id(object_old), "adt", adt.old)?;
+            e.ptr(adt, "action", action.old)?;
+            e.int(adt, "slot_handle", 0)?;
+            e.floats(adt, "act_influence", &[1.0])?;
+            Ok((action.old, curve.key.old, fpt.old, modifier.old, data.old))
+        })?;
+        assert!(engine.keyframe_delete(object, "location", 0, Some(1.0))?);
+        let document = engine.document();
+        let action = document.get(action_old).expect("action");
+        assert!(action.list("curves").next().is_none());
+        let group = action.list("groups").next().expect("group");
+        assert_eq!(group.ptr("channels.first"), 0);
+        assert_eq!(group.ptr("channels.last"), 0);
+        for removed in [curve_old, fpt_old, modifier_old, data_old] {
+            assert!(
+                document.blocks().iter().all(|block| block.old != removed),
+                "block {removed:#x} was not deleted"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_clamped_handles_do_not_overshoot() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = engine.create_object("Cube", None)?;
+        engine.set_json(object, "location", json!([0.0, 0.0, 0.0]))?;
+        engine.keyframe_insert(object, "location", 0, Some(1.0))?;
+        engine.set_json(object, "location", json!([9.0, 0.0, 0.0]))?;
+        engine.keyframe_insert(object, "location", 0, Some(2.0))?;
+        engine.set_json(object, "location", json!([10.0, 0.0, 0.0]))?;
+        engine.keyframe_insert(object, "location", 0, Some(11.0))?;
+        let curves = action_curves(&engine, 1);
+        let curve = curves
+            .iter()
+            .find(|curve| curve.rna_path == "location" && curve.array_index == 0)
+            .expect("location x curve");
+        assert_eq!(curve.keyframes.len(), 3);
+        assert!(
+            curve.keyframes[1].handle_right[1] <= 10.0 + 1e-4,
+            "auto-clamped right handle overshoots: {}",
+            curve.keyframes[1].handle_right[1]
+        );
+        engine.frame_set(6)?;
+        let x = translation(&engine)[0];
+        assert!(
+            (9.0 - 1e-4..=10.0 + 1e-4).contains(&x),
+            "frame 6 value {x} is not monotonic between 9 and 10"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn authored_free_handles_survive_keyframe_insert() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = engine.create_object("Cube", None)?;
+        let object_old = object.old();
+        engine.set_json(object, "location", json!([0.0, 0.0, 0.0]))?;
+        engine.edit(move |e| {
+            let action = e.add_id(Kind::Action, "Legacy")?;
+            let keys = [KeyData::new(1.0, 0.0), KeyData::new(8.0, 5.0)];
+            let curve = create_fcurve(e, action.old, "location", 0, &keys)?;
+            e.push(action, "curves", curve.key)?;
+            let layout = bez_layout(e.file)?;
+            let endian = e.file.header().endian;
+            let bytes = e.bytes_mut(Key::data(action.old, curve.bezt_old))?;
+            put_optional_uint(bytes, 0, layout.h1, 0, endian)?;
+            put_optional_uint(bytes, 0, layout.h2, 0, endian)?;
+            put_f32(bytes, layout.vec.offset, 0.25, endian)?;
+            put_f32(bytes, layout.vec.offset + 4, -1.5, endian)?;
+            put_f32(bytes, layout.vec.offset + 24, 1.75, endian)?;
+            put_f32(bytes, layout.vec.offset + 28, 2.5, endian)?;
+            let adt = e.add(object_old, "AnimData", 1)?;
+            e.ptr(Key::id(object_old), "adt", adt.old)?;
+            e.ptr(adt, "action", action.old)?;
+            e.int(adt, "slot_handle", 0)?;
+            Ok(())
+        })?;
+        let initial = engine.document().actions().next().expect("action");
+        let first = &initial.fcurves[0].keyframes[0];
+        assert_eq!(first.handle_left, [0.25, -1.5]);
+        assert_eq!(first.handle_right, [1.75, 2.5]);
+        engine.set_json(object, "location", json!([7.0, 0.0, 0.0]))?;
+        engine.keyframe_insert(object, "location", 0, Some(20.0))?;
+        let action = engine.document().actions().next().expect("action");
+        let first = &action.fcurves[0].keyframes[0];
+        assert_eq!(first.handle_left_type, 0);
+        assert_eq!(first.handle_right_type, 0);
+        assert_eq!(first.handle_left, [0.25, -1.5]);
+        assert_eq!(first.handle_right, [1.75, 2.5]);
+        Ok(())
+    }
+
+    #[test]
+    fn anim_data_influence_preserved_for_existing_data() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = engine.create_object("Cube", None)?;
+        let object_old = object.old();
+        engine.keyframe_insert(object, "location", -1, Some(1.0))?;
+        engine.edit(move |e| {
+            let value = e.value(Key::id(object_old))?;
+            let adt = value.ptr("adt");
+            e.floats(Key::data(object_old, adt), "act_influence", &[0.25])?;
+            Ok(())
+        })?;
+        engine.set_json(object, "location", json!([2.0, 0.0, 0.0]))?;
+        engine.keyframe_insert(object, "location", 0, Some(4.0))?;
+        let value = engine.document().get(object_old).expect("object");
+        let adt = value.follow("adt").expect("adt");
+        assert_eq!(adt.float("act_influence"), 0.25);
+        let other = engine.create_object("Other", None)?;
+        engine.keyframe_insert(other, "location", 0, Some(1.0))?;
+        let value = engine.document().get(other.old()).expect("other");
+        assert_eq!(
+            value.follow("adt").expect("adt").float("act_influence"),
+            1.0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pose_bones_keyframe_from_bone_object_and_channel() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let armature = engine.create(Kind::Armature, "Arm")?;
+        let bone = engine.create_bone(armature, "B", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)?;
+        let rig = engine.create_object("Rig", Some(armature))?;
+        let rig_old = rig.old();
+        engine.keyframe_insert(bone, "location", -1, Some(1.0))?;
+        engine.keyframe_insert(rig, "pose.bones[\"B\"].location", 0, Some(2.0))?;
+        let (pose_old, channel_old) = engine.edit(move |e| {
+            let pose = e.add(rig_old, "bPose", 1)?;
+            let channel = e.add(rig_old, "bPoseChannel", 1)?;
+            e.string(channel, "name", "B")?;
+            e.floats(channel, "loc", &[0.5, 0.0, 0.0])?;
+            e.ptr(Key::id(rig_old), "pose", pose.old)?;
+            e.push(Key::data(rig_old, pose.old), "chanbase", channel)?;
+            Ok((pose.old, channel.old))
+        })?;
+        let _ = pose_old;
+        let channel = engine.handle(Key::data(rig_old, channel_old))?;
+        engine.keyframe_insert(channel, "location", 0, Some(3.0))?;
+        let action = engine.document().actions().next().expect("action");
+        let curves: Vec<_> = action.slot_fcurves(1).collect();
+        let path = "pose.bones[\"B\"].location";
+        let x = curves
+            .iter()
+            .find(|curve| curve.rna_path == path && curve.array_index == 0)
+            .expect("pose bone location x curve");
+        let frames: Vec<(f32, f32)> = x
+            .keyframes
+            .iter()
+            .map(|key| (key.frame, key.value))
+            .collect();
+        assert_eq!(frames, vec![(1.0, 0.0), (2.0, 0.0), (3.0, 0.5)]);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_step_and_escaped_properties_keyframe() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = engine.create_object("Cube", None)?;
+        let modifier = engine.create_modifier(object, "SUBSURF", "Subsurf")?;
+        engine.set_json(modifier, "levels", json!(2))?;
+        engine.keyframe_insert(object, "modifiers[\"Subsurf\"].levels", -1, Some(1.0))?;
+        let constraint = engine.create_constraint(object, "COPY_LOCATION", "Copy")?;
+        engine.set_json(constraint, "influence", json!(0.5))?;
+        engine.keyframe_insert(object, "constraints[\"Copy\"].influence", -1, Some(1.0))?;
+        engine.idprop_set(object, "grp", json!({"x": 3.0}))?;
+        engine.keyframe_insert(object, "[\"grp\"][\"x\"]", -1, Some(1.0))?;
+        engine.idprop_set(object, "a\"b", json!(4.0))?;
+        engine.keyframe_insert(object, "[\"a\\\"b\"]", -1, Some(1.0))?;
+        engine.idprop_set(object, "c\\d", json!(5.0))?;
+        engine.keyframe_insert(object, "[\"c\\\\d\"]", -1, Some(1.0))?;
+        let camera = engine.create(Kind::Camera, "Cam")?;
+        engine.keyframe_insert(camera, "dof.focus_distance", -1, Some(1.0))?;
+        let material = engine.create(Kind::Material, "Mat")?;
+        let tree = engine.create_node_tree(material, "Tree")?;
+        let node = engine.create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")?;
+        let _socket =
+            engine.create_input_socket(node, "NodeSocketFloat", "Base Color", "Base Color")?;
+        engine.keyframe_insert(
+            tree,
+            "nodes[\"Principled BSDF\"].inputs[0].default_value",
+            0,
+            Some(1.0),
+        )?;
+        let actions: Vec<_> = engine.document().actions().collect();
+        let paths: Vec<String> = actions
+            .iter()
+            .flat_map(|action| action.all_fcurves())
+            .map(|curve| curve.rna_path.clone())
+            .collect();
+        for expected in [
+            "modifiers[\"Subsurf\"].levels",
+            "constraints[\"Copy\"].influence",
+            "[\"grp\"][\"x\"]",
+            "[\"a\\\"b\"]",
+            "[\"c\\\\d\"]",
+            "dof.focus_distance",
+            "nodes[\"Principled BSDF\"].inputs[0].default_value",
+        ] {
+            assert!(
+                paths.iter().any(|path| path == expected),
+                "missing {expected}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn node_tree_sockets_on_world_lamp_and_outputs_keyframe() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let world = engine.create(Kind::World, "World")?;
+        let tree = engine.create_node_tree(world, "Tree")?;
+        let node = engine.create_node(tree, "ShaderNodeValue", "Value")?;
+        let output = engine.create_output_socket(node, "NodeSocketFloat", "Value", "Value")?;
+        engine.set_socket_float(output, 2.5)?;
+        engine.keyframe_insert(output, "default_value", -1, Some(1.0))?;
+        let action = engine.document().actions().next().expect("action");
+        let curve = action.slot_fcurves(1).next().expect("curve");
+        assert_eq!(
+            curve.rna_path,
+            "nodes[\"Value\"].outputs[\"Value\"].default_value"
+        );
+        assert_eq!(curve.keyframes[0].value, 2.5);
+
+        let lamp = engine.create(Kind::Light, "Lamp")?;
+        let lamp_old = lamp.old();
+        let tree_key = engine.edit(move |e| {
+            let tree = e.add(lamp_old, "bNodeTree", 1)?;
+            e.string(tree, "id.name", "NTLampTree")?;
+            e.int(tree, "id.us", 1)?;
+            e.string(tree, "idname", "ShaderNodeTree")?;
+            e.int(tree, "type", 0)?;
+            e.int(tree, "next_node_identifier_seed", 1)?;
+            e.ptr(Key::id(lamp_old), "nodetree", tree.old)?;
+            Ok(tree)
+        })?;
+        let lamp_tree = engine.handle(tree_key)?;
+        let lamp_node = engine.create_node(lamp_tree, "ShaderNodeValue", "Value")?;
+        let lamp_output =
+            engine.create_output_socket(lamp_node, "NodeSocketFloat", "Value", "Value")?;
+        engine.set_socket_float(lamp_output, 1.5)?;
+        engine.keyframe_insert(lamp_output, "default_value", -1, Some(1.0))?;
+        let actions: Vec<_> = engine.document().actions().collect();
+        let curve = actions
+            .iter()
+            .flat_map(|action| action.all_fcurves())
+            .find(|curve| curve.keyframes[0].value == 1.5)
+            .expect("lamp curve");
+        assert_eq!(
+            curve.rna_path,
+            "nodes[\"Value\"].outputs[\"Value\"].default_value"
+        );
         Ok(())
     }
 }

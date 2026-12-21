@@ -368,8 +368,53 @@ fn object_custom_props_ui(raw: Option<Value<'_>>) -> Map<String, Json> {
 // Snapshot queries
 // ---------------------------------------------------------------------------
 
-fn snapshot_entities_map(snapshot: &Snapshot) -> HashMap<String, ba_scene_graph::Entity> {
-    let mut out = HashMap::new();
+fn scene_members(file: &Blend<'_>, scene: Value<'_>) -> Option<HashSet<u64>> {
+    let mut out = HashSet::new();
+    if scene.field("master_collection").is_none() {
+        scene.field("base")?;
+        for base in scene.list("base").take(MAX_LIST) {
+            let old = base.ptr("object");
+            if old != 0 {
+                out.insert(old);
+            }
+        }
+        return Some(out);
+    }
+    let mut pending = vec![scene.follow("master_collection")?];
+    let mut visited = HashSet::new();
+    let mut budget = file.blocks().len().saturating_mul(2).max(64);
+    while let Some(collection) = pending.pop() {
+        if budget == 0 || !visited.insert(collection.old()) {
+            continue;
+        }
+        budget -= 1;
+        if collection.ty() != "Collection" {
+            return None;
+        }
+        for link in collection.list("gobject").take(MAX_LIST) {
+            let old = link.ptr("ob");
+            if old != 0 {
+                out.insert(old);
+            }
+        }
+        for child in collection.list("children").take(MAX_LIST) {
+            if let Some(child) = child
+                .follow("collection")
+                .or_else(|| file.get(child.ptr("collection")))
+            {
+                pending.push(child);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn snapshot_entities_map(
+    file: &Blend<'_>,
+    scene: Option<Value<'_>>,
+    snapshot: &Snapshot,
+) -> HashMap<u64, ba_scene_graph::Entity> {
+    let mut by_name = HashMap::new();
     for entity in crate::scene::entities(snapshot) {
         let Some(bytes) = snapshot.bytes(entity.name) else {
             continue;
@@ -378,7 +423,20 @@ fn snapshot_entities_map(snapshot: &Snapshot) -> HashMap<String, ba_scene_graph:
             continue;
         };
         if !name.is_empty() {
-            out.entry(name).or_insert(entity);
+            by_name.entry(name).or_insert(entity);
+        }
+    }
+    let members = scene.and_then(|scene| scene_members(file, scene));
+    let mut out = HashMap::new();
+    for object in file.objects() {
+        if members
+            .as_ref()
+            .is_some_and(|members| !members.contains(&object.old))
+        {
+            continue;
+        }
+        if let Some(entity) = by_name.get(&object.name) {
+            out.insert(object.old, entity.clone());
         }
     }
     out
@@ -466,11 +524,11 @@ fn dom_mesh_bbox(file: &Blend<'_>, object: &Object) -> Option<([f32; 3], [f32; 3
 fn world_bbox_json(
     file: &Blend<'_>,
     snapshot: &Snapshot,
-    snap_map: &HashMap<String, ba_scene_graph::Entity>,
+    snap_map: &HashMap<u64, ba_scene_graph::Entity>,
     object: &Object,
 ) -> Option<Json> {
     let bbox = snap_map
-        .get(&object.name)
+        .get(&object.old)
         .and_then(|entity| snapshot_bbox(snapshot, entity))
         .or_else(|| dom_mesh_bbox(file, object))?;
     Some(json!({"min": arr3(bbox.0), "max": arr3(bbox.1)}))
@@ -478,10 +536,10 @@ fn world_bbox_json(
 
 fn world_matrix_json(
     _snapshot: &Snapshot,
-    snap_map: &HashMap<String, ba_scene_graph::Entity>,
+    snap_map: &HashMap<u64, ba_scene_graph::Entity>,
     object: &Object,
 ) -> Json {
-    if let Some(entity) = snap_map.get(&object.name) {
+    if let Some(entity) = snap_map.get(&object.old) {
         return affine_json(&entity.transform);
     }
     affine_json(&affine_from_object(object))
@@ -551,7 +609,7 @@ fn id_collection_name(code: &str) -> &'static str {
         "AR" => "armatures",
         "AC" => "actions",
         "IM" => "images",
-        "CO" => "collections",
+        "GR" => "collections",
         "KE" => "shape_keys",
         "NT" => "node_groups",
         _ => "datablocks",
@@ -662,8 +720,9 @@ fn drivers_json(_file: &Blend<'_>, id: Option<Value<'_>>, source: &str) -> Vec<J
     let Some(adt) = id.follow("adt").filter(|a| a.ty() == "AnimData") else {
         return Vec::new();
     };
-    let id_name = id.id_name();
-    let code = id.string("name").get(..2).unwrap_or("");
+    let full_name = id.string(if id.ty() == "ID" { "name" } else { "id.name" });
+    let id_name = full_name.get(2..).unwrap_or("");
+    let code = full_name.get(..2).unwrap_or("");
     let collection = id_collection_name(code);
     let mut out = Vec::new();
     for (index, curve) in adt.list("drivers").take(MAX_LIST).enumerate() {
@@ -952,7 +1011,7 @@ fn basic_scene_rows(file: &Blend<'_>, _scene: Value<'_>) -> Json {
 fn full_object_row(
     file: &Blend<'_>,
     snapshot: &Snapshot,
-    snap_map: &HashMap<String, ba_scene_graph::Entity>,
+    snap_map: &HashMap<u64, ba_scene_graph::Entity>,
     object: &Object,
     include_bounds: bool,
 ) -> Json {
@@ -1026,7 +1085,7 @@ fn full_object_row(
 }
 
 fn full_object_rows(file: &Blend<'_>, snapshot: &Snapshot, include_bounds: bool) -> Vec<Json> {
-    let snap_map = snapshot_entities_map(snapshot);
+    let snap_map = snapshot_entities_map(file, super::scene(file), snapshot);
     file.objects()
         .map(|object| full_object_row(file, snapshot, &snap_map, &object, include_bounds))
         .collect()
@@ -1232,6 +1291,40 @@ fn mesh_detail_json(file: &Blend<'_>, object: &Object) -> Option<Map<String, Jso
     Some(out)
 }
 
+fn sample_object_transform(file: &Blend<'_>, object: &mut Object, frame: f32) {
+    let Some(raw) = file.get(object.old) else {
+        return;
+    };
+    let Some(data) = ba_blend::rig::anim_data(raw) else {
+        return;
+    };
+    if data.action == 0 && data.tracks.is_empty() {
+        return;
+    }
+    let actions: Vec<_> = file.actions().collect();
+    let Ok(values) =
+        ba_anim::action::evaluate(&data, &actions, frame, &ba_anim::action::Values::new())
+    else {
+        return;
+    };
+    for ((path, index), value) in values {
+        if !value.is_finite() {
+            continue;
+        }
+        let channel = match path.as_str() {
+            "location" => &mut object.loc,
+            "rotation_euler" => &mut object.rot,
+            "scale" => &mut object.scale,
+            _ => continue,
+        };
+        if let Ok(index) = usize::try_from(index)
+            && index < channel.len()
+        {
+            channel[index] = value;
+        }
+    }
+}
+
 fn object_detail_value(
     engine: &NativeEngine,
     name: &str,
@@ -1242,11 +1335,55 @@ fn object_detail_value(
     let file = engine.document();
     let object = file
         .objects()
-        .find(|o| o.name == name)
+        .filter(|o| o.name == name)
+        .min_by_key(|o| !file.get(o.old).is_some_and(|v| v.ptr("id.lib") == 0))
         .ok_or_else(|| ShimError::missing(format!("Object not found: {name}")))?;
     let raw = file.get(object.old);
-    let snapshot = engine.snapshot();
-    let snap_map = snapshot_entities_map(&snapshot);
+    let evaluate = evaluate || frame.is_some();
+    let scene_cfra = scene.int("r.cfra") as i32;
+    let scene_subframe = scene.float("r.subframe");
+    let target_frame = frame.unwrap_or(scene_cfra);
+    let sample_frame = if frame.is_some() {
+        target_frame as f32
+    } else {
+        scene_cfra as f32 + scene_subframe
+    };
+    let transient =
+        if evaluate && frame.is_some() && (target_frame != scene_cfra || scene_subframe != 0.0) {
+            let mut edit = super::Edit::new(file);
+            let scene_key = super::Key::id(scene.old());
+            edit.int(scene_key, "r.cfra", i64::from(target_frame))?;
+            if edit.value(scene_key)?.field("r.subframe").is_some() {
+                edit.floats(scene_key, "r.subframe", &[0.0])?;
+            }
+            let bytes = edit.finish()?;
+            Some(super::Document::parse(
+                &bytes,
+                engine.doc.path.clone(),
+                Some(&engine.doc),
+            )?)
+        } else {
+            None
+        };
+    let snapshot = match &transient {
+        Some(doc) => doc.graph.clone(),
+        None => engine.snapshot(),
+    };
+    let snap_map = snapshot_entities_map(file, Some(scene), &snapshot);
+    let mut transform = if evaluate {
+        let eval_file = transient.as_ref().map_or_else(
+            || engine.doc.evaluated().blend(),
+            |doc| doc.evaluated().blend(),
+        );
+        let mut evaluated = eval_file
+            .object(object.old)
+            .unwrap_or_else(|| object.clone());
+        sample_object_transform(eval_file, &mut evaluated, sample_frame);
+        evaluated
+    } else {
+        object.clone()
+    };
+    transform.old = object.old;
     let parent = object
         .parent
         .and_then(|old| name_of_old(file, old))
@@ -1255,10 +1392,7 @@ fn object_detail_value(
     let mut out = Map::new();
     out.insert("name".into(), Json::String(object.name.clone()));
     out.insert("type".into(), Json::String(object.kind.clone()));
-    out.insert(
-        "frame".into(),
-        json!(frame.unwrap_or(scene.int("r.cfra") as i32)),
-    );
+    out.insert("frame".into(), json!(target_frame));
     if !evaluate {
         out.insert("evaluated".into(), Json::Bool(false));
     }
@@ -1268,10 +1402,10 @@ fn object_detail_value(
     out.insert(
         "transform".into(),
         json!({
-            "rotation_mode": rotation_mode_name(object.rotmode),
-            "location": arr3(object.loc),
-            "rotation_euler": arr3(object.rot),
-            "scale": arr3(object.scale),
+            "rotation_mode": rotation_mode_name(transform.rotmode),
+            "location": arr3(transform.loc),
+            "rotation_euler": arr3(transform.rot),
+            "scale": arr3(transform.scale),
         }),
     );
     if evaluate {
@@ -1374,7 +1508,7 @@ fn validate_facts_value(engine: &NativeEngine) -> Result<Json> {
     let scene = scene_value(engine)?;
     let file = engine.document();
     let snapshot = engine.snapshot();
-    let snap_map = snapshot_entities_map(&snapshot);
+    let snap_map = snapshot_entities_map(file, Some(scene), &snapshot);
     let camera_old = scene.ptr("camera");
     let camera_ok = camera_old != 0 && file.object(camera_old).is_some_and(|o| o.kind == "CAMERA");
     let mut zero_lights = Vec::new();
@@ -1403,7 +1537,7 @@ fn validate_facts_value(engine: &NativeEngine) -> Result<Json> {
                 .any(|m| m.kind == "NODES" && (m.show_viewport || m.show_render));
             let mut has_eval = false;
             if has_nodes
-                && let Some(entity) = snap_map.get(&object.name)
+                && let Some(entity) = snap_map.get(&object.old)
                 && let Some(view) = snapshot.mesh_view(entity.geometry)
             {
                 has_eval = !view.positions.is_empty();
@@ -1433,7 +1567,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
     let scene = scene_value(engine)?;
     let file = engine.document();
     let snapshot = engine.snapshot();
-    let snap_map = snapshot_entities_map(&snapshot);
+    let snap_map = snapshot_entities_map(file, Some(scene), &snapshot);
     let objects: Vec<Object> = file.objects().collect();
     let object_cache: HashMap<u64, (String, String)> = objects
         .iter()
@@ -2121,6 +2255,151 @@ mod tests {
         assert_eq!(detail_op["mesh"]["polygons"], 6);
 
         assert!(engine.object_inspect("Missing").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn object_inspect_at_evaluates_requested_frame_and_transform() -> Result<()> {
+        use crate::dom::{Kind, ResetSpec};
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let curve = engine.driver_add(cube, "location", 0)?[0];
+        engine.driver_set_expression(curve, "frame * 2")?;
+        let detail = engine.object_inspect_at("Cube", Some(10), true)?;
+        assert_eq!(detail["frame"], json!(10));
+        assert!(
+            (detail["world_matrix"][0][3].as_f64().unwrap() - 20.0).abs() < 1e-4,
+            "{detail}"
+        );
+        assert!(
+            (detail["transform"]["location"][0].as_f64().unwrap() - 20.0).abs() < 1e-4,
+            "{detail}"
+        );
+        assert_eq!(
+            detail["drivers"][0]["rna_path"],
+            json!("objects[\"Cube\"].animation_data.drivers[0]")
+        );
+        let forced = engine.object_inspect_at("Cube", Some(10), false)?;
+        assert!(
+            (forced["world_matrix"][0][3].as_f64().unwrap() - 20.0).abs() < 1e-4,
+            "{forced}"
+        );
+        assert_eq!(engine.frame(), 1);
+        let at1 = engine.object_inspect_at("Cube", None, true)?;
+        assert!(
+            (at1["world_matrix"][0][3].as_f64().unwrap() - 2.0).abs() < 1e-4,
+            "{at1}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn object_detail_transform_samples_active_action() -> Result<()> {
+        use crate::dom::{Kind, ResetSpec};
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        engine.set_vec(cube, "location", &[0.0, 0.0, 0.0])?;
+        engine.keyframe_insert(cube, "location", 0, Some(1.0))?;
+        engine.set_vec(cube, "location", &[20.0, 0.0, 0.0])?;
+        engine.keyframe_insert(cube, "location", 0, Some(10.0))?;
+        engine.set_vec(cube, "location", &[7.0, 0.0, 0.0])?;
+
+        let detail = engine.object_inspect_at("Cube", Some(10), true)?;
+        assert!(
+            (detail["transform"]["location"][0].as_f64().unwrap() - 20.0).abs() < 1e-4,
+            "{detail}"
+        );
+        assert!(
+            (detail["world_matrix"][0][3].as_f64().unwrap() - 20.0).abs() < 1e-4,
+            "{detail}"
+        );
+        let at1 = engine.object_inspect_at("Cube", None, true)?;
+        assert!(
+            (at1["transform"]["location"][0].as_f64().unwrap()).abs() < 1e-4,
+            "{at1}"
+        );
+        assert!(
+            (at1["world_matrix"][0][3].as_f64().unwrap()).abs() < 1e-4,
+            "{at1}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn driver_collection_codes_match_blender_ids() {
+        assert_eq!(id_collection_name("GR"), "collections");
+        assert_eq!(id_collection_name("CO"), "datablocks");
+    }
+
+    #[test]
+    fn override_inspect_prefers_local_and_keeps_reference_unshadowed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = dir.path().join("props.blend");
+        let mut source = writer::Scene::default();
+        source.meshes.push(writer::MeshObject {
+            name: "Prop".into(),
+            geometry: writer::Geometry {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                face_offsets: vec![0, 3],
+                corner_verts: vec![0, 1, 2],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        std::fs::write(&library, source.encode(Compression::Raw)?)?;
+        let mut engine = NativeEngine::new()?;
+        let _: Json = serde_json::from_str(
+            &engine.library_json(
+                "load",
+                &json!({
+                    "path": library.to_string_lossy(),
+                    "link": true,
+                    "override": true,
+                    "datablocks": {"objects": ["Prop"]},
+                })
+                .to_string(),
+            )?,
+        )?;
+        let handle = engine.find(crate::dom::Kind::Object, "Prop")?;
+        engine.set_vec(handle, "location", &[5.0, 0.0, 0.0])?;
+
+        let detail = engine.object_inspect("Prop")?;
+        assert_eq!(
+            detail["collections"],
+            json!(["Scene Collection"]),
+            "{detail}"
+        );
+        assert!(
+            (detail["transform"]["location"][0].as_f64().unwrap() - 5.0).abs() < 1e-5,
+            "{detail}"
+        );
+        assert!(
+            (detail["world_matrix"][0][3].as_f64().unwrap() - 5.0).abs() < 1e-4,
+            "{detail}"
+        );
+
+        let rows = engine.inspect_objects(true)?;
+        let mut mins: Vec<f64> = rows
+            .iter()
+            .filter(|row| row["name"] == "Prop")
+            .filter_map(|row| row["world_bbox"]["min"][0].as_f64())
+            .collect();
+        mins.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(mins.len(), 2, "{rows:?}");
+        assert!((mins[0]).abs() < 1e-4, "{rows:?}");
+        assert!((mins[1] - 5.0).abs() < 1e-4, "{rows:?}");
         Ok(())
     }
 

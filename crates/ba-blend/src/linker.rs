@@ -240,24 +240,32 @@ fn plural_for_code(code: &str) -> &'static str {
         "CA" => "cameras",
         "CF" => "cache_files",
         "CU" => "curves",
+        "CV" => "hair_curves",
+        "GP" => "grease_pencils",
         "GR" => "collections",
-        "HA" => "palettes",
         "IM" => "images",
         "LA" => "lights",
         "LS" => "linestyles",
+        "LT" => "lattices",
         "MA" => "materials",
         "MB" => "metaballs",
         "MC" => "movieclips",
         "ME" => "meshes",
+        "MS" => "masks",
         "NT" => "node_groups",
         "OB" => "objects",
         "PA" => "particles",
         "PC" => "particle_settings",
-        "SO" => "sounds",
+        "PL" => "palettes",
+        "PT" => "pointclouds",
         "SC" => "scenes",
+        "SN" | "SR" => "screens",
+        "SO" => "sounds",
+        "SP" => "speakers",
         "TE" => "textures",
         "TX" => "texts",
         "VF" => "fonts",
+        "VO" => "volumes",
         "WO" => "worlds",
         "WS" => "workspaces",
         _ => "",
@@ -390,10 +398,18 @@ impl Context<'_> {
             let targets = missing
                 .iter()
                 .map(|(_, name)| {
-                    nested
-                        .ids(&name[..2])
+                    let code = &name[..2];
+                    let local = nested
+                        .ids(code)
                         .find(|v| v.id_name() == &name[2..] && v.ptr("id.lib") == 0)
-                        .map(|v| v.old())
+                        .map(|v| v.old());
+                    local
+                        .or_else(|| {
+                            nested
+                                .linked_ids()
+                                .find(|l| l.code == code && l.name == name[2..])
+                                .map(|l| l.old)
+                        })
                         .ok_or(Error::Invalid("missing nested library dependency"))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -416,8 +432,8 @@ impl Context<'_> {
             if path.trim().is_empty() || path.contains('\0') {
                 return Err(Error::Invalid("invalid library path"));
             }
-            let address = if let Some(lib) = target.libraries().find(|l| l.path == path) {
-                lib.old
+            let address = if let Some(&lib) = out.libraries.get(path) {
+                lib
             } else {
                 let addr = out.alloc()?;
                 let sdna = out.ty("Library")?;
@@ -443,28 +459,31 @@ impl Context<'_> {
                     target.header().endian,
                 )?;
                 out.emit(*b"LI\0\0", addr, sdna, 1, &payload)?;
+                out.libraries.insert(path.to_owned(), addr);
                 addr
             };
-            let existing: HashMap<_, _> = target
-                .linked_ids_from(address)
-                .map(|l| ((l.code, l.name), l.old))
-                .collect();
             for &i in plan.owners.keys() {
                 if linked.contains_key(&i) {
                     continue;
                 }
                 let id = plan.name(i)?;
-                if let Some(old) = existing.get(&(id[..2].to_owned(), id[2..].to_owned())) {
-                    linked.insert(i, *old);
+                if let Some(&old) =
+                    out.linked_ids
+                        .get(&(address, id[..2].to_owned(), id[2..].to_owned()))
+                {
+                    linked.insert(i, old);
                 }
             }
             address
         };
-        let mapped = plan.copy(out, library, linked, None)?;
         let mapped = if mode == Mode::Override {
-            plan.copy(out, 0, external_ids, Some(&mapped))?
+            let (linked_map, linked_copied) = plan.allocate(out, linked)?;
+            let (local_map, local_copied) = plan.allocate(out, external_ids)?;
+            plan.emit(out, 0, &local_map, &local_copied, Some(&linked_map))?;
+            plan.emit(out, library, &linked_map, &linked_copied, None)?;
+            local_map
         } else {
-            mapped
+            plan.copy(out, library, linked, None)?
         };
         let roots = roots.into_iter().map(|i| mapped[&i]).collect();
         self.visiting.remove(source_path);
@@ -476,6 +495,8 @@ struct Output<'a> {
     file: &'a Blend<'a>,
     used: HashSet<u64>,
     names: HashSet<String>,
+    libraries: HashMap<String, u64>,
+    linked_ids: HashMap<(u64, String, String), u64>,
     next: u64,
     bytes: Vec<u8>,
     insertion: usize,
@@ -498,10 +519,22 @@ impl<'a> Output<'a> {
             .filter(|id| id.ptr("lib") == 0)
             .map(|id| id.string("name").to_owned())
             .collect();
+        let mut libraries = HashMap::new();
+        for library in file.libraries() {
+            libraries.entry(library.path).or_insert(library.old);
+        }
+        let mut linked_ids = HashMap::new();
+        for linked in file.linked_ids() {
+            linked_ids
+                .entry((linked.library, linked.code, linked.name))
+                .or_insert(linked.old);
+        }
         Self {
             file,
             used: file.blocks().iter().map(|b| b.old).collect(),
             names,
+            libraries,
+            linked_ids,
             next: 0x10000,
             bytes: file.as_bytes()[..insertion].to_vec(),
             insertion,
@@ -633,6 +666,8 @@ fn pointers(
     }
     Ok(())
 }
+
+type CopyList = Vec<(usize, usize)>;
 
 struct Plan<'a> {
     file: &'a Blend<'a>,
@@ -786,15 +821,11 @@ impl<'a> Plan<'a> {
         }
         Ok(())
     }
-    fn copy(
+    fn allocate(
         &self,
         out: &mut Output<'_>,
-        library: u64,
         mut map: HashMap<usize, u64>,
-        overrides: Option<&HashMap<usize, u64>>,
-    ) -> Result<HashMap<usize, u64>> {
-        let h = out.file.header();
-        let dna = out.file.dna();
+    ) -> Result<(HashMap<usize, u64>, CopyList)> {
         let mut copied = Vec::new();
         for (&owner, &root) in &self.owners {
             if map.contains_key(&owner) {
@@ -805,9 +836,27 @@ impl<'a> Plan<'a> {
                 map.insert(i, out.alloc()?);
             }
         }
+        Ok((map, copied))
+    }
+    fn emit(
+        &self,
+        out: &mut Output<'_>,
+        library: u64,
+        map: &HashMap<usize, u64>,
+        copied: &CopyList,
+        overrides: Option<&HashMap<usize, u64>>,
+    ) -> Result<()> {
+        let h = out.file.header();
+        let dna = out.file.dna();
         let mut checked = HashSet::new();
-        for (owner, root) in copied {
-            let override_addr = if overrides.is_some() { out.alloc()? } else { 0 };
+        let mut override_addrs = HashMap::new();
+        if overrides.is_some() {
+            for &(owner, _) in copied {
+                override_addrs.insert(owner, out.alloc()?);
+            }
+        }
+        for &(owner, root) in copied {
+            let override_addr = override_addrs.get(&owner).copied().unwrap_or(0);
             for i in self.group(owner) {
                 let b = &self.file.blocks()[i];
                 let mut payload = self.file.payload(b).to_vec();
@@ -851,6 +900,11 @@ impl<'a> Plan<'a> {
                             h,
                         )?;
                     }
+                    if library != 0 {
+                        out.linked_ids
+                            .entry((library, source[..2].to_owned(), source[2..].to_owned()))
+                            .or_insert(map[&i]);
+                    }
                 }
                 out.emit(b.code, map[&i], sdna, b.count, &payload)?;
             }
@@ -865,6 +919,17 @@ impl<'a> Plan<'a> {
                 )?;
             }
         }
+        Ok(())
+    }
+    fn copy(
+        &self,
+        out: &mut Output<'_>,
+        library: u64,
+        map: HashMap<usize, u64>,
+        overrides: Option<&HashMap<usize, u64>>,
+    ) -> Result<HashMap<usize, u64>> {
+        let (map, copied) = self.allocate(out, map)?;
+        self.emit(out, library, &map, &copied, overrides)?;
         Ok(map)
     }
 }
@@ -1048,6 +1113,240 @@ mod merge_checks {
         let entries = catalogs(&dir.path().join("sample.blend"))?;
         assert_eq!(entries[0].path, "Materials/Stone");
         assert_eq!(entries[0].simple_name, "Tiles");
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod review5_checks {
+    use super::*;
+    use crate::{Compression, writer};
+
+    fn triangle() -> writer::Geometry {
+        writer::Geometry {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            edges: vec![[0, 1], [1, 2], [2, 0]],
+            face_offsets: vec![0, 3],
+            corner_verts: vec![0, 1, 2],
+            material_indices: vec![0],
+            ..Default::default()
+        }
+    }
+
+    fn material_scene() -> writer::Scene {
+        writer::Scene {
+            materials: vec![writer::Shader::default()],
+            ..Default::default()
+        }
+    }
+
+    fn mesh_scene(name: &str) -> writer::Scene {
+        writer::Scene {
+            materials: vec![writer::Shader::default()],
+            meshes: vec![writer::MeshObject {
+                name: name.into(),
+                geometry: triangle(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn default_bytes() -> Result<Vec<u8>> {
+        writer::Scene::default().encode(Compression::Raw)
+    }
+
+    #[test]
+    fn override_emits_local_overrides_before_linked_references() -> Result<()> {
+        let target_bytes = default_bytes()?;
+        let target = Blend::parse(&target_bytes)?;
+        let source_bytes = mesh_scene("Prop").encode(Compression::Raw)?;
+        let source = Blend::parse(&source_bytes)?;
+        let object = source
+            .ids("OB")
+            .find(|v| v.id_name() == "Prop")
+            .unwrap()
+            .old();
+        let merged = merge(
+            &target,
+            &source,
+            "/libs/props.blend",
+            &[object],
+            Mode::Override,
+        )?;
+        let doc = Blend::parse(&merged.bytes)?;
+        let local = doc
+            .ids("OB")
+            .find(|v| v.id_name() == "Prop" && v.ptr("id.lib") == 0)
+            .unwrap();
+        let linked = doc
+            .ids("OB")
+            .find(|v| v.id_name() == "Prop" && v.ptr("id.lib") != 0)
+            .unwrap();
+        let local_pos = doc
+            .blocks()
+            .iter()
+            .position(|b| b.old == local.old())
+            .unwrap();
+        let linked_pos = doc
+            .blocks()
+            .iter()
+            .position(|b| b.old == linked.old())
+            .unwrap();
+        assert!(
+            local_pos < linked_pos,
+            "local override emitted after linked reference"
+        );
+        let ov = local.follow("id.override_library").unwrap();
+        assert_eq!(ov.ptr("reference"), linked.old());
+        assert_eq!(ov.ptr("hierarchy_root"), local.old());
+        Ok(())
+    }
+
+    #[test]
+    fn id_codes_map_to_blender_collection_plurals() {
+        for (code, plural) in [
+            ("PL", "palettes"),
+            ("VO", "volumes"),
+            ("PT", "pointclouds"),
+            ("CV", "hair_curves"),
+            ("LT", "lattices"),
+            ("SP", "speakers"),
+            ("MS", "masks"),
+            ("GP", "grease_pencils"),
+            ("SN", "screens"),
+            ("SR", "screens"),
+        ] {
+            assert_eq!(plural_for_code(code), plural, "{code}");
+        }
+        assert_eq!(plural_for_code("HA"), "");
+        assert_eq!(plural_for_code("VS"), "");
+    }
+
+    #[test]
+    fn nested_link_resolves_two_hop_linked_ids() -> Result<()> {
+        let c_bytes = material_scene().encode(Compression::Raw)?;
+        let c = Blend::parse(&c_bytes)?;
+        let c_mat = c.ids("MA").next().unwrap().old();
+        let base_bytes = default_bytes()?;
+        let base = Blend::parse(&base_bytes)?;
+        let b_bytes = merge(&base, &c, "/libs/C.blend", &[c_mat], Mode::Link)?.bytes;
+        let b = Blend::parse(&b_bytes)?;
+        assert!(b.ids("MA").any(|v| v.ptr("id.lib") != 0));
+        let a_bytes = merge(&base, &c, "/libs/B.blend", &[c_mat], Mode::Link)?.bytes;
+        let a = Blend::parse(&a_bytes)?;
+        let a_mat = a.ids("MA").find(|v| v.ptr("id.lib") != 0).unwrap().old();
+        let merged = merge_with(
+            &base,
+            &a,
+            "/libs/A.blend",
+            "/libs/A.blend",
+            &[a_mat],
+            Mode::Link,
+            |path| match path {
+                "/libs/B.blend" => Ok(b_bytes.clone()),
+                "/libs/C.blend" => Ok(c_bytes.clone()),
+                _ => Err(Error::Invalid("unexpected library path")),
+            },
+        )?;
+        let doc = Blend::parse(&merged.bytes)?;
+        let mat = doc.get(merged.roots[0]).unwrap();
+        assert_eq!(mat.id_name(), "Material");
+        let lib = doc
+            .libraries()
+            .find(|l| l.old == mat.ptr("id.lib"))
+            .unwrap();
+        assert_eq!(lib.path, "/libs/C.blend");
+        Ok(())
+    }
+
+    #[test]
+    fn diamond_import_reuses_library_and_linked_ids() -> Result<()> {
+        let c_bytes = mesh_scene("SourceMesh").encode(Compression::Raw)?;
+        let c = Blend::parse(&c_bytes)?;
+        let c_mat = c.ids("MA").find(|v| v.ptr("id.lib") == 0).unwrap().old();
+        let c_object = c
+            .ids("OB")
+            .find(|v| v.id_name() == "SourceMesh")
+            .unwrap()
+            .old();
+
+        let base_bytes = default_bytes()?;
+        let base = Blend::parse(&base_bytes)?;
+        let b0_bytes = mesh_scene("BridgeMesh").encode(Compression::Raw)?;
+        let b0 = Blend::parse(&b0_bytes)?;
+        let b1_bytes = merge(&b0, &c, "/libs/C.blend", &[c_mat], Mode::Link)?.bytes;
+        let mut b1 = Blend::parse(&b1_bytes)?;
+        let linked_mat = b1.ids("MA").find(|v| v.ptr("id.lib") != 0).unwrap().old();
+        let bridge = b1.ids("OB").find(|v| v.id_name() == "BridgeMesh").unwrap();
+        let bridge_mesh = bridge.follow("data").unwrap();
+        let mat_array = bridge_mesh.ptr("mat");
+        let slot = &mut b1.data_mut_in(bridge_mesh.old(), mat_array)?[..8];
+        slot.copy_from_slice(&linked_mat.to_le_bytes());
+        let b_bytes = b1.as_bytes().to_vec();
+        let b = Blend::parse(&b_bytes)?;
+        let bridge_old = b
+            .ids("OB")
+            .find(|v| v.id_name() == "BridgeMesh")
+            .unwrap()
+            .old();
+
+        let a1_bytes = merge_with(
+            &base,
+            &b,
+            "/libs/B.blend",
+            "/libs/B.blend",
+            &[bridge_old],
+            Mode::Link,
+            |path| match path {
+                "/libs/C.blend" => Ok(c_bytes.clone()),
+                _ => Err(Error::Invalid("unexpected library path")),
+            },
+        )?
+        .bytes;
+        let a1 = Blend::parse(&a1_bytes)?;
+        let a_bytes = merge_with(
+            &a1,
+            &c,
+            "/libs/C.blend",
+            "/libs/C.blend",
+            &[c_object],
+            Mode::Link,
+            |_| Err(Error::Invalid("unexpected library path")),
+        )?
+        .bytes;
+        let a = Blend::parse(&a_bytes)?;
+        let roots: Vec<u64> = a
+            .ids("OB")
+            .filter(|v| v.ptr("id.lib") != 0 && matches!(v.id_name(), "BridgeMesh" | "SourceMesh"))
+            .map(|v| v.old())
+            .collect();
+        assert_eq!(roots.len(), 2);
+
+        let merged = merge_with(
+            &base,
+            &a,
+            "/libs/A.blend",
+            "/libs/A.blend",
+            &roots,
+            Mode::Link,
+            |path| match path {
+                "/libs/B.blend" => Ok(b_bytes.clone()),
+                "/libs/C.blend" => Ok(c_bytes.clone()),
+                _ => Err(Error::Invalid("unexpected library path")),
+            },
+        )?;
+        let doc = Blend::parse(&merged.bytes)?;
+        let c_libs: Vec<_> = doc
+            .libraries()
+            .filter(|l| l.path == "/libs/C.blend")
+            .collect();
+        assert_eq!(c_libs.len(), 1);
+        let mats: Vec<_> = doc
+            .linked_ids_from(c_libs[0].old)
+            .filter(|l| l.code == "MA")
+            .collect();
+        assert_eq!(mats.len(), 1);
+        assert_eq!(doc.ids("MA").count(), 1);
         Ok(())
     }
 }

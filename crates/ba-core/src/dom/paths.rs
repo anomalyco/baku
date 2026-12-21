@@ -352,6 +352,25 @@ fn pointer_field_name(v: Value<'_>, key: &str) -> Option<String> {
     if v.ty() == "bNodeSocket" && key == "default_value" {
         return None;
     }
+    if v.ty() == "bConstraint" && key == "target" {
+        let data_old = v.ptr("data");
+        if data_old != 0
+            && let Some(data) = v.get(data_old)
+            && data
+                .field("tar")
+                .is_some_and(|field| field.ty() == "Object")
+        {
+            return Some("target".to_owned());
+        }
+        return None;
+    }
+    if v.ty() == "Object"
+        && matches!(key, "receiver_collection" | "blocker_collection")
+        && v.field(key).is_none()
+        && v.field("light_linking").is_some()
+    {
+        return Some(key.to_owned());
+    }
     let pointer_size = v.header().pointer_size;
     for candidate in pointer_candidates(v, key) {
         let Some(field) = v.field(&candidate) else {
@@ -440,6 +459,10 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
         _ if ty == "bConstraint" => match key {
             "space_object" => kinds(OBJECT_KINDS),
             "target" => kinds(OBJECT_KINDS),
+            _ => None,
+        },
+        "LightLinking" => match key {
+            "receiver_collection" | "blocker_collection" => kinds(COLLECTION_KINDS),
             _ => None,
         },
         _ => None,
@@ -809,6 +832,41 @@ impl NativeEngine {
     /// Follow a pointer property from a handle; a null pointer is None.
     pub fn ptr(&self, h: Handle, key: &str) -> Result<Option<Handle>> {
         let value = self.value(h)?;
+        if value.ty() == "bConstraint" && key == "target" {
+            let data_old = value.ptr("data");
+            if data_old == 0 {
+                return Ok(None);
+            }
+            let data = self.value(self.handle(Key::data(h.owner(), data_old))?)?;
+            if data.field("tar").is_none() {
+                return Ok(None);
+            }
+            let address = data.ptr("tar");
+            if address == 0 {
+                return Ok(None);
+            }
+            return self
+                .paths_pointer_target_handle(h.owner(), address)
+                .map(Some);
+        }
+        if value.ty() == "Object"
+            && matches!(key, "receiver_collection" | "blocker_collection")
+            && value.field(key).is_none()
+            && value.field("light_linking").is_some()
+        {
+            let light_linking = value.ptr("light_linking");
+            if light_linking == 0 {
+                return Ok(None);
+            }
+            let link = self.value(self.handle(Key::data(h.owner(), light_linking))?)?;
+            let address = link.ptr(key);
+            if address == 0 {
+                return Ok(None);
+            }
+            return self
+                .paths_pointer_target_handle(h.owner(), address)
+                .map(Some);
+        }
         let Some(field) = pointer_field_name(value, key) else {
             return Err(ShimError::missing(format!(
                 "{} has no pointer property '{key}'",
@@ -846,9 +904,49 @@ impl NativeEngine {
                 return Err(ShimError::value("pointer would create a parent cycle"));
             }
         }
+        let value_ty = self.value(h)?.ty().to_owned();
+        if target.is_none()
+            && matches!(spec.check, TargetCheck::ObjectData)
+            && self.value(h)?.int("type") != 0
+        {
+            return Err(ShimError::value("only Empty objects may clear Object.data"));
+        }
+        let direct_collection = value_ty == "Object"
+            && matches!(key, "receiver_collection" | "blocker_collection")
+            && self.value(h)?.field(key).is_none();
+        let constraint_data = if value_ty == "bConstraint" && key == "target" {
+            let data_old = self.value(h)?.ptr("data");
+            if data_old == 0 {
+                return Err(ShimError::missing("constraint has no typed data"));
+            }
+            Some(Key::data(h.owner(), data_old))
+        } else {
+            None
+        };
         let key_owner = h.key;
-        let field = spec.field;
         let address = target.map_or(0, Handle::old);
+        if let Some(data_key) = constraint_data {
+            return self.edit(move |e| e.ptr(data_key, "tar", address));
+        }
+        if direct_collection {
+            let owner = h.owner();
+            let field = key.to_owned();
+            return self.edit(move |e| {
+                let light_linking = e.value(key_owner)?.ptr("light_linking");
+                let link_key = if light_linking == 0 {
+                    if address == 0 {
+                        return Ok(());
+                    }
+                    let link = e.add(owner, "LightLinking", 1)?;
+                    e.ptr(key_owner, "light_linking", link.old)?;
+                    link
+                } else {
+                    Key::data(owner, light_linking)
+                };
+                e.ptr(link_key, &field, address)
+            });
+        }
+        let field = spec.field;
         self.edit(move |e| {
             e.ptr(key_owner, &field, address)?;
             Ok(())
@@ -1099,16 +1197,9 @@ impl NativeEngine {
                 let resolved = resolve_index(*index, handles.len())?;
                 Ok(handles[resolved])
             }
-            Step::Key(wanted) => {
-                let value = self
-                    .document()
-                    .ids(code)
-                    .find(|v| v.id_name() == wanted)
-                    .ok_or_else(|| {
-                        ShimError::missing(format!("{name} has no item named {wanted:?}"))
-                    })?;
-                self.handle(Key::id(value.old()))
-            }
+            Step::Key(wanted) => self
+                .paths_find_code_by_name(code, wanted)
+                .map_err(|_| ShimError::missing(format!("{name} has no item named {wanted:?}"))),
             Step::Field(_) => Err(ShimError::invalid(format!("{name} needs an index or key"))),
         }
     }
@@ -1184,13 +1275,16 @@ impl NativeEngine {
             .document()
             .block(target.old())
             .is_some_and(|block| block.code != *b"DATA");
-        if is_id {
+        if is_id || target_value.field("id.name").is_some() {
             let name = target_value.id_name();
             return Ok(if name.is_empty() {
                 Json::Null
             } else {
                 Json::String(name.to_owned())
             });
+        }
+        if let Json::String(name) = self.paths_handle_name_json(target)? {
+            return Ok(Json::String(name));
         }
         if let Ok(owner_handle) = self.handle(Key::id(target.owner())) {
             let owner_value = self.value(owner_handle)?;
@@ -1341,8 +1435,16 @@ impl NativeEngine {
             self.set_json(handle, &base, value)
         } else {
             let mut current = self.get_json(handle, &base)?;
+            let index = current
+                .as_array()
+                .and_then(|array| match &steps[field_count..] {
+                    [Step::Index(index)] => resolve_index(*index, array.len())
+                        .ok()
+                        .and_then(|index| i32::try_from(index).ok()),
+                    _ => None,
+                });
             fold_set(&mut current, &steps[field_count..], value)?;
-            self.set_json(handle, &base, current)
+            self.set_json_indexed(handle, &base, current, index)
         }
     }
 
@@ -1727,18 +1829,18 @@ impl NativeEngine {
         if master == 0 {
             return Ok(self.items(Kind::Object));
         }
-        let document = self.document();
+        let Some(master_value) = value.get(master) else {
+            return Ok(Vec::new());
+        };
         let mut seen_collections = HashSet::new();
         let mut seen_objects = HashSet::new();
         let mut out = Vec::new();
-        let mut stack = vec![master];
-        while let Some(collection_old) = stack.pop() {
+        let mut stack = vec![master_value];
+        while let Some(collection) = stack.pop() {
+            let collection_old = collection.old();
             if !seen_collections.insert(collection_old) || seen_collections.len() > MAX_ITEMS {
                 continue;
             }
-            let Some(collection) = document.get(collection_old) else {
-                continue;
-            };
             for link in collection.list("gobject").take(MAX_ITEMS) {
                 let object = link.ptr("ob");
                 if object != 0 && seen_objects.insert(object) {
@@ -1748,8 +1850,10 @@ impl NativeEngine {
             let mut children = Vec::new();
             for link in collection.list("children").take(MAX_ITEMS) {
                 let child = link.ptr("collection");
-                if child != 0 {
-                    children.push(child);
+                if child != 0
+                    && let Some(child_value) = collection.get(child)
+                {
+                    children.push(child_value);
                 }
             }
             for child in children.into_iter().rev() {
@@ -2035,6 +2139,231 @@ mod tests {
         assert!(engine.ptr(scene, "camera")?.is_none());
         engine.set_ptr(scene, "camera", None)?;
         assert!(engine.set_ptr(scene, "not_a_pointer", None).is_err());
+        Ok(())
+    }
+
+    use crate::dom::{ResetSpec, RnaRef, RnaValue};
+    use ba_blend::Compression;
+    use ba_blend::writer;
+
+    #[test]
+    fn set_ptr_rejects_null_object_data_on_non_empty_objects() -> Result<()> {
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        assert_eq!(engine.value(cube)?.int("type"), 1);
+        assert_eq!(
+            engine.set_ptr(cube, "data", None).unwrap_err().kind,
+            super::super::RNA_VALUE
+        );
+        assert_eq!(
+            engine
+                .rna_set_any_json("D.objects[\"Cube\"].data", "null")
+                .unwrap_err()
+                .kind,
+            super::super::RNA_VALUE
+        );
+        assert_ne!(engine.value(cube)?.ptr("data"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn collection_instance_offset_maps_to_dupli_ofs() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let dna = engine.document().dna();
+        let collection = dna.find("Collection").unwrap();
+        assert!(dna.field(collection, "dupli_ofs").is_some());
+        assert!(dna.field(collection, "instance_offset").is_none());
+        let c = engine.create(Kind::Collection, "C")?;
+        assert_eq!(
+            engine.get_json(c, "instance_offset")?,
+            json!([0.0, 0.0, 0.0])
+        );
+        engine.set_json(c, "instance_offset", json!([1.0, 2.0, 3.0]))?;
+        assert_eq!(engine.value(c)?.floats::<3>("dupli_ofs"), [1.0, 2.0, 3.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn constraint_target_uses_typed_data_tar_pointer() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let dna = engine.document().dna();
+        assert!(
+            dna.field(dna.find("bConstraint").unwrap(), "target")
+                .is_none()
+        );
+        let tar = dna
+            .field(dna.find("bLocateLikeConstraint").unwrap(), "tar")
+            .unwrap();
+        assert!(tar.pointer);
+        let a = engine.create(Kind::Object, "A")?;
+        let b = engine.create(Kind::Object, "B")?;
+        let c = engine.create(Kind::Object, "C")?;
+        let con = engine.create_constraint(a, "COPY_LOCATION", "CL")?;
+        assert_eq!(engine.ptr(con, "target")?, None);
+        engine.set_ptr(con, "target", Some(b))?;
+        assert_eq!(engine.ptr(con, "target")?, Some(b));
+        let data = engine.value(con)?.ptr("data");
+        assert_eq!(engine.value(con)?.get(data).unwrap().ptr("tar"), b.old());
+        assert_eq!(
+            engine.rna_get_json("D.objects[\"A\"].constraints[\"CL\"].target")?,
+            "\"B\""
+        );
+        engine.rna_set_any_json("D.objects[\"A\"].constraints[\"CL\"].target", "\"C\"")?;
+        assert_eq!(engine.ptr(con, "target")?, Some(c));
+        engine.set_ptr(con, "target", None)?;
+        assert_eq!(engine.ptr(con, "target")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn light_linking_collections_allocate_and_validate() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let obj = engine.create(Kind::Object, "LightOwner")?;
+        let c = engine.create(Kind::Collection, "Receivers")?;
+        assert_eq!(engine.ptr(obj, "receiver_collection")?, None);
+        engine.set_ptr(obj, "receiver_collection", Some(c))?;
+        assert_eq!(engine.ptr(obj, "receiver_collection")?, Some(c));
+        assert_ne!(engine.value(obj)?.ptr("light_linking"), 0);
+        assert_eq!(
+            engine.rna_get_json("D.objects[\"LightOwner\"].receiver_collection")?,
+            "\"Receivers\""
+        );
+        engine.set_ptr(obj, "receiver_collection", None)?;
+        assert_eq!(engine.ptr(obj, "receiver_collection")?, None);
+        engine.rna_set_any_json(
+            "D.objects[\"LightOwner\"].light_linking.blocker_collection",
+            "\"Receivers\"",
+        )?;
+        assert_eq!(engine.ptr(obj, "blocker_collection")?, Some(c));
+        let other = engine.create(Kind::Object, "Other")?;
+        assert!(
+            engine
+                .set_ptr(obj, "receiver_collection", Some(other))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_prefers_local_override_over_linked_reference() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = dir.path().join("props.blend");
+        let mut source = writer::Scene::default();
+        source.meshes.push(writer::MeshObject {
+            name: "Prop".into(),
+            geometry: writer::Geometry {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                face_offsets: vec![0, 3],
+                corner_verts: vec![0, 1, 2],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        std::fs::write(&library, source.encode(Compression::Raw)?)?;
+        let path = library.to_string_lossy().into_owned();
+        let mut engine = NativeEngine::new()?;
+        let req = json!({
+            "path": path,
+            "link": true,
+            "override": true,
+            "datablocks": {"objects": ["Prop"]},
+        })
+        .to_string();
+        let _: Json = serde_json::from_str(&engine.library_json("load", &req)?)?;
+        let local = engine
+            .document()
+            .ids("OB")
+            .find(|v| v.id_name() == "Prop" && v.ptr("id.lib") == 0)
+            .unwrap()
+            .old();
+        let linked = engine
+            .document()
+            .ids("OB")
+            .find(|v| v.id_name() == "Prop" && v.ptr("id.lib") != 0)
+            .unwrap()
+            .old();
+        assert_ne!(local, linked);
+        assert_eq!(engine.resolve("D.objects[\"Prop\"]")?.old(), local);
+        let RnaValue::Ref(objects) = RnaRef::root(0)?.get(&engine, "objects")? else {
+            unreachable!()
+        };
+        let named = objects.named(&engine, "Prop")?.unwrap();
+        assert_eq!(named.old(), local);
+        engine.rna_set_any_json("D.objects[\"Prop\"].location", "[1, 2, 3]")?;
+        assert_eq!(engine.get_json(named, "location")?, json!([1.0, 2.0, 3.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn pointer_name_reports_data_target_names() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let arm = engine.create(Kind::Armature, "Rig")?;
+        let root = engine.create_bone(arm, "Root", [0., 0., 0.], [0., 1., 0.], None)?;
+        let _spine = engine.create_bone(arm, "Spine", [0., 1., 0.], [0., 2., 0.], Some(root))?;
+        assert_eq!(
+            engine.rna_get_json("D.armatures[\"Rig\"].bones[\"Spine\"].parent")?,
+            "\"Root\""
+        );
+        let bytes = ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()?;
+        let engine = NativeEngine::from_bytes(&bytes)?;
+        assert_eq!(
+            engine.rna_get_json("scene.collection")?,
+            "\"Scene Collection\""
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scene_objects_use_scene_scoped_master_collection() -> Result<()> {
+        let raw = ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()?;
+        let mut built = NativeEngine::from_bytes(&raw)?;
+        let first_scene = built.active_scene()?;
+        let first_master = built.value(first_scene)?.ptr("master_collection");
+        let second = built.create(Kind::Scene, "Second")?;
+        let second_master = built.value(second)?.ptr("master_collection");
+        assert_ne!(first_master, 0);
+        assert_ne!(second_master, 0);
+        assert_ne!(first_master, second_master);
+        let mut bytes = built.document().as_bytes().to_vec();
+        let header = built.document().header();
+        let block = built
+            .document()
+            .blocks()
+            .iter()
+            .find(|b| b.code == *b"DATA" && b.old == second_master)
+            .unwrap();
+        let off = block.start - header.block_size() + 8;
+        let width = header.pointer_size;
+        let encoded = match header.endian {
+            ba_blend::Endian::Little => first_master.to_le_bytes(),
+            ba_blend::Endian::Big => first_master.to_be_bytes(),
+        };
+        bytes[off..off + width].copy_from_slice(&encoded[..width]);
+        let engine = NativeEngine::from_bytes(&bytes)?;
+        let scene = engine.active_scene()?;
+        let objects = engine.collection_items(scene, "objects")?;
+        assert_eq!(objects.len(), 3);
+        let names: Vec<String> = objects
+            .iter()
+            .map(|h| engine.value(*h).map(|v| v.id_name().to_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(names.iter().any(|name| name == "Cube"));
+        let cube = engine.resolve("scene.objects[\"Cube\"]")?;
+        assert_eq!(engine.value(cube)?.id_name(), "Cube");
         Ok(())
     }
 }

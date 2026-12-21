@@ -1,8 +1,87 @@
 //! Writable RNA properties map to explicit SDNA fields. Never expose raw
 //! pointers, length fields, internal flags or cache state as numeric setters.
 use super::{Handle, Key, Kind, NativeEngine, Result, ShimError, unique_name};
-use ba_blend::Value as Record;
+use ba_blend::{Blend, Value as Record};
 use serde_json::{Value, json};
+
+const MAX_CHILD_NAME: usize = 63;
+
+fn escape_rna_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn join_rna_path(prefix: &str, path: &str) -> String {
+    if path.starts_with('[') {
+        format!("{prefix}{path}")
+    } else {
+        format!("{prefix}.{path}")
+    }
+}
+
+fn curve_rna_path(curve: Record<'_>) -> String {
+    if let Some(bytes) = curve.data("rna_path") {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        return String::from_utf8_lossy(&bytes[..end]).into_owned();
+    }
+    curve.string("rna_path").to_owned()
+}
+
+fn unique_child_name(base: &str, existing: &[String]) -> String {
+    if !existing.iter().any(|name| name == base) {
+        return base.to_owned();
+    }
+    let mut index = 1usize;
+    loop {
+        let suffix = format!(".{index:03}");
+        let mut end = base.len().min(MAX_CHILD_NAME.saturating_sub(suffix.len()));
+        while end > 0 && !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        let candidate = format!("{}{suffix}", &base[..end]);
+        if !existing.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn unique_name_for_code(file: &Blend<'_>, code: &str, name: &str) -> Result<String> {
+    if name.is_empty() || name.contains('\0') || code.is_empty() {
+        return Err(ShimError::value("expected a named ID"));
+    }
+    let used: std::collections::HashSet<_> = file.ids(code).map(|v| v.id_name()).collect();
+    let max = file
+        .dna()
+        .find("ID")
+        .and_then(|i| file.dna().field(i, "name"))
+        .map_or(63, |f| f.size.saturating_sub(3));
+    if name.len() > max {
+        return Err(ShimError::range("datablock name too long"));
+    }
+    if !used.contains(name) {
+        return Ok(name.into());
+    }
+    let stem = name
+        .rsplit_once('.')
+        .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        .map_or(name, |(s, _)| s);
+    for i in 1..=used.len() + 1 {
+        let suffix = format!(".{i:03}");
+        let end = stem.floor_char_boundary(max.saturating_sub(suffix.len()).min(stem.len()));
+        let candidate = format!("{}{suffix}", &stem[..end]);
+        if !used.contains(candidate.as_str()) {
+            return Ok(candidate);
+        }
+    }
+    Err(ShimError::range("no free datablock name"))
+}
 
 #[derive(Clone, Copy)]
 enum Field {
@@ -43,7 +122,14 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "view_settings.gamma") => Number("view_settings.gamma", 0., 5.),
         ("Scene", "view_settings.view_transform") => Text("view_settings.view_transform"),
         ("Object", "location") => Vector("loc", 3),
-        ("Object", "scale") => Vector("size", 3),
+        ("Object", "scale") => Vector(
+            if record.field("scale").is_some() {
+                "scale"
+            } else {
+                "size"
+            },
+            3,
+        ),
         ("Object", "rotation_euler") => Vector("rot", 3),
         ("Object", "rotation_quaternion") => Vector("quat", 4),
         ("Object", "delta_location") => Vector("dloc", 3),
@@ -108,7 +194,14 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Material", "alpha") => Number("alpha", 0., 1.),
         ("Collection", "hide_viewport") => Bit("flag", 1),
         ("Collection", "hide_render") => Bit("flag", 8),
-        ("Collection", "instance_offset") => Vector("instance_offset", 3),
+        ("Collection", "instance_offset") => Vector(
+            if record.field("instance_offset").is_some() {
+                "instance_offset"
+            } else {
+                "dupli_ofs"
+            },
+            3,
+        ),
         ("Text", "use_module") => Bit("flags", 16),
         ("Image", "colorspace_settings.name") => Text("colorspace_settings.name"),
         ("bNode", "label") => Text("label"),
@@ -190,19 +283,256 @@ fn name_path(v: Record<'_>) -> &'static str {
     }
 }
 impl NativeEngine {
-    pub fn check_driven(&self, h: Handle, path: &str) -> Result<()> {
-        self.value(h)?;
-        let owner = self.value(self.handle(Key::id(h.owner()))?)?;
-        if let Some(adt) = owner.follow("adt") {
-            for curve in adt.list("drivers") {
-                if curve.int("flag") & ((1 << 4) | (1 << 10)) == 0
-                    && curve.string("rna_path") == path
-                {
-                    return Err(ShimError::driven(format!(
-                        "{path} is controlled by a driver"
-                    )));
+    fn driven_adt_and_path(&self, h: Handle, path: &str) -> Result<Option<(Record<'_>, String)>> {
+        let value = self.value(h)?;
+        let ty = value.ty();
+        if matches!(ty, "bNode" | "bNodeSocket") {
+            let Some(owner) = self.document().get(h.key.owner) else {
+                return Ok(None);
+            };
+            let tree = if owner.ty() == "bNodeTree" {
+                Some(owner)
+            } else {
+                owner
+                    .follow("nodetree")
+                    .filter(|tree| tree.ty() == "bNodeTree")
+            };
+            let Some(tree) = tree else {
+                return Ok(None);
+            };
+            let prefix = if ty == "bNode" {
+                tree.list("nodes")
+                    .find(|node| node.old() == h.old())
+                    .map(|node| {
+                        let name = if node.string("name").is_empty() {
+                            node.string("label")
+                        } else {
+                            node.string("name")
+                        };
+                        format!("nodes[\"{}\"]", escape_rna_name(name))
+                    })
+            } else {
+                let mut found = None;
+                for node in tree.list("nodes") {
+                    for list in ["inputs", "outputs"] {
+                        if let Some(socket) = node.list(list).find(|socket| socket.old() == h.old())
+                        {
+                            let node_name = if node.string("name").is_empty() {
+                                node.string("label")
+                            } else {
+                                node.string("name")
+                            };
+                            let identifier = socket.string("identifier");
+                            let socket_name = if identifier.is_empty() {
+                                socket.string("name")
+                            } else {
+                                identifier
+                            };
+                            found = Some(format!(
+                                "nodes[\"{}\"].{list}[\"{}\"]",
+                                escape_rna_name(node_name),
+                                escape_rna_name(socket_name)
+                            ));
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                found
+            };
+            let Some(prefix) = prefix else {
+                return Ok(None);
+            };
+            let Some(adt) = tree.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
+                return Ok(None);
+            };
+            return Ok(Some((adt, join_rna_path(&prefix, path))));
+        }
+        if ty == "bNodeTree" {
+            let Some(adt) = value.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
+                return Ok(None);
+            };
+            return Ok(Some((adt, path.to_owned())));
+        }
+        let owner_handle = self.handle(Key::id(h.key.owner))?;
+        let owner = self.value(owner_handle)?;
+        let prefix = if h.key.old == h.key.owner {
+            String::new()
+        } else if ty.ends_with("ModifierData") {
+            let Some(item) = owner.list("modifiers").find(|item| item.old() == h.old()) else {
+                return Ok(None);
+            };
+            format!(
+                "modifiers[\"{}\"]",
+                escape_rna_name(item.string("modifier.name"))
+            )
+        } else if ty == "bConstraint" {
+            let mut found = None;
+            if let Some(item) = owner.list("constraints").find(|item| item.old() == h.old()) {
+                found = Some(format!(
+                    "constraints[\"{}\"]",
+                    escape_rna_name(item.string("name"))
+                ));
+            } else if owner.ty() == "Object"
+                && let Some(pose) = owner.follow("pose").filter(|pose| pose.ty() == "bPose")
+            {
+                for channel in pose.list("chanbase") {
+                    if let Some(item) = channel
+                        .list("constraints")
+                        .find(|item| item.old() == h.old())
+                    {
+                        found = Some(format!(
+                            "pose.bones[\"{}\"].constraints[\"{}\"]",
+                            escape_rna_name(channel.string("name")),
+                            escape_rna_name(item.string("name"))
+                        ));
+                        break;
+                    }
                 }
             }
+            let Some(prefix) = found else {
+                return Ok(None);
+            };
+            prefix
+        } else {
+            String::new()
+        };
+        let Some(adt) = owner.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
+            return Ok(None);
+        };
+        let full = if prefix.is_empty() {
+            path.to_owned()
+        } else {
+            join_rna_path(&prefix, path)
+        };
+        Ok(Some((adt, full)))
+    }
+
+    fn child_sibling_names(&self, h: Handle, v: Record<'_>) -> Result<Option<Vec<String>>> {
+        let ty = v.ty();
+        let owner_handle = self.handle(Key::id(h.key.owner))?;
+        match ty {
+            "bNode" | "bNodeSocket" => {
+                let owner = self.value(owner_handle)?;
+                let tree = if owner.ty() == "bNodeTree" {
+                    Some(owner)
+                } else {
+                    owner
+                        .follow("nodetree")
+                        .filter(|tree| tree.ty() == "bNodeTree")
+                };
+                let Some(tree) = tree else {
+                    return Ok(None);
+                };
+                if ty == "bNode" {
+                    let names = tree
+                        .list("nodes")
+                        .filter(|node| node.old() != h.old())
+                        .map(|node| node.string("name").to_owned())
+                        .collect();
+                    return Ok(Some(names));
+                }
+                for node in tree.list("nodes") {
+                    if !node
+                        .list("inputs")
+                        .chain(node.list("outputs"))
+                        .any(|socket| socket.old() == h.old())
+                    {
+                        continue;
+                    }
+                    let names = node
+                        .list("inputs")
+                        .chain(node.list("outputs"))
+                        .filter(|socket| socket.old() != h.old())
+                        .map(|socket| socket.string("name").to_owned())
+                        .collect();
+                    return Ok(Some(names));
+                }
+                Ok(None)
+            }
+            "Bone" => {
+                let mut names = Vec::new();
+                for bone in self.collection_items(owner_handle, "bones")? {
+                    if bone.key != h.key {
+                        names.push(self.value(bone)?.string("name").to_owned());
+                    }
+                }
+                Ok(Some(names))
+            }
+            _ if ty.ends_with("ModifierData") => {
+                let owner = self.value(owner_handle)?;
+                let names = owner
+                    .list("modifiers")
+                    .filter(|item| item.old() != h.old())
+                    .map(|item| item.string("modifier.name").to_owned())
+                    .collect();
+                Ok(Some(names))
+            }
+            "bConstraint" => {
+                let owner = self.value(owner_handle)?;
+                let constraints: Vec<_> = owner.list("constraints").collect();
+                if constraints.iter().any(|item| item.old() == h.old()) {
+                    return Ok(Some(
+                        constraints
+                            .iter()
+                            .filter(|item| item.old() != h.old())
+                            .map(|item| item.string("name").to_owned())
+                            .collect(),
+                    ));
+                }
+                if owner.ty() == "Object"
+                    && let Some(pose) = owner.follow("pose").filter(|pose| pose.ty() == "bPose")
+                {
+                    for channel in pose.list("chanbase") {
+                        let constraints: Vec<_> = channel.list("constraints").collect();
+                        if constraints.iter().any(|item| item.old() == h.old()) {
+                            return Ok(Some(
+                                constraints
+                                    .iter()
+                                    .filter(|item| item.old() != h.old())
+                                    .map(|item| item.string("name").to_owned())
+                                    .collect(),
+                            ));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn check_driven(&self, h: Handle, path: &str) -> Result<()> {
+        self.check_driven_indexed(h, path, None)
+    }
+
+    pub(super) fn check_driven_indexed(
+        &self,
+        h: Handle,
+        path: &str,
+        index: Option<i32>,
+    ) -> Result<()> {
+        self.value(h)?;
+        let Some((adt, full_path)) = self.driven_adt_and_path(h, path)? else {
+            return Ok(());
+        };
+        for curve in adt.list("drivers") {
+            if curve.int("flag") & ((1 << 4) | (1 << 10)) != 0 {
+                continue;
+            }
+            if curve_rna_path(curve) != full_path {
+                continue;
+            }
+            if let Some(index) = index
+                && curve.int("array_index") as i32 != index
+            {
+                continue;
+            }
+            return Err(ShimError::driven(format!(
+                "{path} is controlled by a driver"
+            )));
         }
         Ok(())
     }
@@ -242,7 +572,8 @@ impl NativeEngine {
             (Kind::Image, "filepath") => return Ok(json!(self.image_filepath(h)?)),
             (Kind::Text, "filepath") => return Ok(json!(self.text_filepath(h)?)),
             (Kind::Material | Kind::World, "use_nodes") => {
-                return Ok(json!(v.ptr("nodetree") != 0));
+                let use_nodes = v.field("use_nodes").is_none() || v.int("use_nodes") != 0;
+                return Ok(json!(use_nodes && v.ptr("nodetree") != 0));
             }
             _ => {}
         }
@@ -276,11 +607,22 @@ impl NativeEngine {
         })
     }
     pub fn set_json(&mut self, h: Handle, path: &str, value: Value) -> Result<()> {
+        self.set_json_indexed(h, path, value, None)
+    }
+
+    pub(super) fn set_json_indexed(
+        &mut self,
+        h: Handle,
+        path: &str,
+        value: Value,
+        index: Option<i32>,
+    ) -> Result<()> {
         use Field::*;
         self.writable(h)?;
-        self.check_driven(h, path)?;
+        self.check_driven_indexed(h, path, index)?;
         let v = self.value(h)?;
         let kind = Kind::from_type(v.ty());
+        let has_use_nodes = v.field("use_nodes").is_some();
         let key = h.key;
         let string = || {
             value
@@ -296,6 +638,7 @@ impl NativeEngine {
             return self.idprop_set(h, &serde_json::from_str::<[String; 1]>(path)?[0], value);
         }
         match (kind, path) {
+            (Kind::Bone, "head" | "tail" | "roll") => return Err(ShimError::read_only(path)),
             (Kind::Socket, "default_value") => {
                 let data = v
                     .follow("default_value")
@@ -330,11 +673,21 @@ impl NativeEngine {
                     if name == v.id_name() {
                         return Ok(());
                     }
-                    format!(
-                        "{}{}",
-                        kind.code(),
+                    let code = if kind.code().is_empty() {
+                        v.string("id.name")
+                            .get(..2)
+                            .filter(|code| code.len() == 2)
+                            .map(str::to_owned)
+                            .ok_or_else(|| ShimError::value("expected a named ID"))?
+                    } else {
+                        kind.code().to_owned()
+                    };
+                    let unique = if kind.code().is_empty() {
+                        unique_name_for_code(self.document(), &code, name)?
+                    } else {
                         unique_name(self.document(), kind, name)?
-                    )
+                    };
+                    format!("{code}{unique}")
                 } else if v.field(k).is_some()
                     && v.ptr(k) == 0
                     && matches!(
@@ -342,7 +695,11 @@ impl NativeEngine {
                         Kind::Node | Kind::Bone | Kind::Modifier | Kind::Constraint | Kind::Socket
                     )
                 {
-                    name.to_owned()
+                    let mut unique = name.to_owned();
+                    if let Some(existing) = self.child_sibling_names(h, v)? {
+                        unique = unique_child_name(&unique, &existing);
+                    }
+                    unique
                 } else {
                     return Err(ShimError::read_only(path));
                 };
@@ -350,7 +707,20 @@ impl NativeEngine {
             }
             (Kind::Image, "filepath") => return self.set_image_filepath(h, string()?),
             (Kind::Text, "filepath") => return self.set_text_filepath(h, string()?),
-            (Kind::Material, "use_nodes") if boolean()? => return self.enable_nodes(h),
+            (Kind::Material | Kind::World, "use_nodes") => {
+                let enabled = boolean()?;
+                if enabled && kind == Kind::Material {
+                    return self.enable_nodes(h);
+                }
+                if enabled && kind == Kind::World {
+                    self.ensure_node_tree(h, "Shader Nodetree")?;
+                }
+                if has_use_nodes {
+                    let flag = if enabled { 1 } else { 0 };
+                    self.edit(move |e| e.int(key, "use_nodes", flag))?;
+                }
+                return Ok(());
+            }
             (Kind::Scene, "frame_current") if h == self.active_scene()? => {
                 return self.frame_set(
                     value
@@ -442,5 +812,281 @@ impl NativeEngine {
             return Err(ShimError::value("non-finite vector"));
         }
         self.set_json(h, key, json!(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::{RNA_DRIVEN, RNA_READ_ONLY, ResetSpec};
+
+    fn factory() -> Result<NativeEngine> {
+        NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )
+    }
+
+    fn set_curve_path(
+        engine: &mut NativeEngine,
+        owner: u64,
+        curve: Handle,
+        path: &str,
+        array_index: i32,
+    ) -> Result<()> {
+        let mut raw = path.as_bytes().to_vec();
+        raw.push(0);
+        let curve_old = curve.old();
+        engine.edit(move |e| {
+            let curve_key = Key::data(owner, curve_old);
+            let old_path = e.value(curve_key)?.ptr("rna_path");
+            let key = e.raw(owner, &raw)?;
+            e.ptr(curve_key, "rna_path", key.old)?;
+            e.int(curve_key, "array_index", i64::from(array_index))?;
+            if old_path != 0 && old_path != key.old {
+                let _ = e.delete(Key::data(owner, old_path));
+            }
+            Ok(())
+        })
+    }
+
+    fn attach_tree_driver(
+        engine: &mut NativeEngine,
+        material: Handle,
+        tree: Handle,
+        path: &str,
+    ) -> Result<()> {
+        let owner = material.old();
+        let mut raw = path.as_bytes().to_vec();
+        raw.push(0);
+        let tree_old = tree.old();
+        engine.edit(move |e| {
+            let tree_key = Key::data(owner, tree_old);
+            let adt = e.add(owner, "AnimData", 1)?;
+            e.ptr(tree_key, "adt", adt.old)?;
+            let curve = e.add(owner, "FCurve", 1)?;
+            let path_key = e.raw(owner, &raw)?;
+            e.ptr(curve, "rna_path", path_key.old)?;
+            e.int(curve, "array_index", 0)?;
+            e.int(curve, "flag", 0)?;
+            e.push(adt, "drivers", curve)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn bone_rest_fields_reject_writes_as_read_only() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let arm = engine.create(Kind::Armature, "Rig")?;
+        let bone = engine.create_bone(arm, "Root", [0., 0., 0.], [0., 0., 1.], None)?;
+        let head = engine.get_json(bone, "head")?;
+        assert_eq!(
+            engine
+                .set_json(bone, "head", json!([1.0, 0.0, 0.0]))
+                .unwrap_err()
+                .kind,
+            RNA_READ_ONLY
+        );
+        assert_eq!(
+            engine
+                .set_json(bone, "tail", json!([0.0, 0.0, 2.0]))
+                .unwrap_err()
+                .kind,
+            RNA_READ_ONLY
+        );
+        assert_eq!(
+            engine.set_json(bone, "roll", json!(0.5)).unwrap_err().kind,
+            RNA_READ_ONLY
+        );
+        assert_eq!(
+            engine
+                .set_vec(bone, "head", &[1., 0., 0.])
+                .unwrap_err()
+                .kind,
+            RNA_READ_ONLY
+        );
+        assert_eq!(engine.get_json(bone, "head")?, head);
+        Ok(())
+    }
+
+    #[test]
+    fn check_driven_honours_array_index_for_element_writes() -> Result<()> {
+        let mut engine = factory()?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let curve = engine.driver_add(cube, "location", 0)?[0];
+        set_curve_path(&mut engine, cube.old(), curve, "location", 0)?;
+        engine.rna_set_f64("D.objects[\"Cube\"].location[1]", 3.0)?;
+        assert_eq!(engine.get_json(cube, "location")?, json!([0.0, 3.0, 0.0]));
+        assert_eq!(
+            engine
+                .rna_set_f64("D.objects[\"Cube\"].location[0]", 4.0)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        assert_eq!(
+            engine
+                .set_vec(cube, "location", &[1., 2., 3.])
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        let mut engine = factory()?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let curve = engine.driver_add(cube, "location", 1)?[0];
+        set_curve_path(&mut engine, cube.old(), curve, "location", 1)?;
+        assert_eq!(
+            engine
+                .rna_set_f64("D.objects[\"Cube\"].location[1]", 5.0)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        engine.rna_set_f64("D.objects[\"Cube\"].location[0]", 2.0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn check_driven_resolves_nested_records_and_pointer_paths() -> Result<()> {
+        let mut engine = factory()?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let _modifier = engine.create_modifier(cube, "SUBSURF", "Sub")?;
+        let cube_curve = engine.driver_add(cube, "location", 0)?[0];
+        set_curve_path(
+            &mut engine,
+            cube.old(),
+            cube_curve,
+            "modifiers[\"Sub\"].levels",
+            0,
+        )?;
+        assert_eq!(
+            engine
+                .rna_set_i32("D.objects[\"Cube\"].modifiers[\"Sub\"].levels", 3)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        let a = engine.create(Kind::Object, "A")?;
+        let _b = engine.create(Kind::Object, "B")?;
+        let _constraint = engine.create_constraint(a, "COPY_LOCATION", "CL")?;
+        let a_curve = engine.driver_add(a, "location", 0)?[0];
+        set_curve_path(
+            &mut engine,
+            a.old(),
+            a_curve,
+            "constraints[\"CL\"].influence",
+            0,
+        )?;
+        assert_eq!(
+            engine
+                .rna_set_f64("D.objects[\"A\"].constraints[\"CL\"].influence", 0.5)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        let long = format!("[\"{}\"]", "q".repeat(1100));
+        set_curve_path(&mut engine, cube.old(), cube_curve, &long, 0)?;
+        assert_eq!(
+            engine.check_driven(cube, &long).unwrap_err().kind,
+            RNA_DRIVEN
+        );
+        let mat = engine.create(Kind::Material, "Mat")?;
+        engine.enable_nodes(mat)?;
+        let tree = engine.node_tree(mat)?.unwrap();
+        let bsdf = engine.find_node(tree, "Principled BSDF")?;
+        let rough = engine.find_socket(bsdf, "Roughness")?;
+        attach_tree_driver(
+            &mut engine,
+            mat,
+            tree,
+            "nodes[\"Principled BSDF\"].inputs[\"Roughness\"].default_value",
+        )?;
+        assert_eq!(
+            engine
+                .set_f64(rough, "default_value", 0.25)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        let mat = engine.create(Kind::Material, "Mat2")?;
+        engine.enable_nodes(mat)?;
+        let tree = engine.node_tree(mat)?.unwrap();
+        let node = engine.find_node(tree, "Principled BSDF")?;
+        attach_tree_driver(&mut engine, mat, tree, "nodes[\"Principled BSDF\"].label")?;
+        assert_eq!(
+            engine.set_str(node, "label", "Renamed").unwrap_err().kind,
+            RNA_DRIVEN
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn use_nodes_toggles_material_and_world() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let mat = engine.create(Kind::Material, "Mat")?;
+        assert_eq!(engine.get_json(mat, "use_nodes")?, json!(false));
+        engine.set_bool(mat, "use_nodes", true)?;
+        assert_eq!(engine.get_json(mat, "use_nodes")?, json!(true));
+        assert_eq!(engine.value(mat)?.int("use_nodes"), 1);
+        engine.set_bool(mat, "use_nodes", false)?;
+        assert_eq!(engine.get_json(mat, "use_nodes")?, json!(false));
+        assert_eq!(engine.value(mat)?.int("use_nodes"), 0);
+        let world = engine.create(Kind::World, "W")?;
+        assert_eq!(engine.get_json(world, "use_nodes")?, json!(false));
+        engine.set_bool(world, "use_nodes", true)?;
+        assert_eq!(engine.get_json(world, "use_nodes")?, json!(true));
+        assert!(engine.node_tree(world)?.is_some());
+        engine.set_bool(world, "use_nodes", false)?;
+        assert_eq!(engine.get_json(world, "use_nodes")?, json!(false));
+        Ok(())
+    }
+
+    #[test]
+    fn name_writes_deduplicate_siblings_and_rename_other_ids() -> Result<()> {
+        let mut engine = factory()?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let first = engine.create_modifier(cube, "SUBSURF", "Sub")?;
+        let second = engine.create_modifier(cube, "SUBSURF", "Sub")?;
+        assert_eq!(engine.value(first)?.string("modifier.name"), "Sub");
+        assert_eq!(engine.value(second)?.string("modifier.name"), "Sub.001");
+        engine.set_str(second, "name", "Sub")?;
+        assert_eq!(engine.value(second)?.string("modifier.name"), "Sub.001");
+
+        let a = engine.create(Kind::Object, "A")?;
+        let _c1 = engine.create_constraint(a, "COPY_LOCATION", "CL")?;
+        let c2 = engine.create_constraint(a, "COPY_LOCATION", "CL")?;
+        assert_eq!(engine.value(c2)?.string("name"), "CL.001");
+        engine.set_str(c2, "name", "CL")?;
+        assert_eq!(engine.value(c2)?.string("name"), "CL.001");
+
+        let mat = engine.create(Kind::Material, "Mat")?;
+        let tree = engine.create_node_tree(mat, "Tree")?;
+        let _n1 = engine.create_node(tree, "ShaderNodeBump", "N")?;
+        let n2 = engine.create_node(tree, "ShaderNodeBump", "N")?;
+        assert_eq!(engine.value(n2)?.string("name"), "N.001");
+        engine.set_str(n2, "name", "N")?;
+        assert_eq!(engine.value(n2)?.string("name"), "N.001");
+
+        let arm = engine.create(Kind::Armature, "Rig")?;
+        let b1 = engine.create_bone(arm, "B", [0., 0., 0.], [0., 0., 1.], None)?;
+        let b2 = engine.create_bone(arm, "B", [0., 0., 1.], [0., 0., 2.], Some(b1))?;
+        assert_eq!(engine.value(b2)?.string("name"), "B.001");
+        engine.set_str(b2, "name", "B")?;
+        assert_eq!(engine.value(b2)?.string("name"), "B.001");
+
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ba-blend/tests/surfaces.blend"
+        );
+        let bytes = std::fs::read(path)?;
+        let mut fixture = NativeEngine::from_bytes(&bytes)?;
+        let curve = fixture.resolve("D.curves[0]")?;
+        fixture.set_str(curve, "name", "RenamedCurve")?;
+        assert_eq!(fixture.value(curve)?.id_name(), "RenamedCurve");
+        assert!(fixture.value(curve)?.string("id.name").starts_with("CU"));
+        Ok(())
     }
 }
