@@ -99,6 +99,10 @@ pub struct PosePlan {
     settled: Option<Vec<bool>>,
     /// Actions of the Action constraints.
     actions: Vec<ba_blend::rig::Action>,
+    /// The file carries a saved pose matrix for every channel.
+    has_saved: bool,
+    /// Evaluate by returning the saved pose matrices directly.
+    saved_only: bool,
 }
 
 impl PosePlan {
@@ -355,6 +359,7 @@ impl PosePlan {
                 Err(_) => settled = None,
             }
         }
+        let has_saved = saved.is_some();
         let saved = match saved {
             Some(saved) => {
                 let mut matrices = vec![Mat4::IDENTITY; n];
@@ -377,7 +382,72 @@ impl PosePlan {
             cyclic,
             settled,
             actions,
+            has_saved,
+            saved_only: false,
         })
+    }
+
+    /// Plan whose pose is the pose saved in the file. Constraint data is not
+    /// needed: Blender keeps those matrices for the channels it cannot
+    /// re-evaluate before their writer runs, and at the frame the file was
+    /// saved they are the pose itself.
+    pub(crate) fn from_saved(
+        armature: Armature,
+        pose: &Pose,
+        saved: &crate::pose_order::Saved,
+    ) -> Result<Self> {
+        let n = armature.bones.len();
+        let mut names = HashMap::new();
+        for (i, bone) in armature.bones.iter().enumerate() {
+            ensure!(bone.parent.is_none_or(|p| p < i), "invalid bone parent");
+            ensure!(
+                names.insert(bone.name.clone(), i).is_none(),
+                "duplicate bone"
+            );
+            inverse(Mat4::from_cols_array_2d(&bone.rest))?;
+            ensure!(
+                bone.length.is_finite() && bone.length >= 0.0,
+                "invalid bone length"
+            );
+        }
+        ensure!(
+            pose.channels.len() == saved.matrices.len(),
+            "pose channel list mismatch"
+        );
+        let mut local = vec![Transform::default(); n];
+        let mut matrices = vec![Mat4::IDENTITY; n];
+        let mut seen = vec![false; n];
+        for (channel, &m) in pose.channels.iter().zip(&saved.matrices) {
+            let &i = names.get(&channel.name).context("missing bone")?;
+            ensure!(!seen[i], "duplicate pose channel");
+            seen[i] = true;
+            local[i] = Transform::from_channel(channel);
+            ensure!(m.is_finite(), "non-finite saved pose channel");
+            matrices[i] = m;
+        }
+        Ok(Self {
+            armature,
+            names,
+            local,
+            ops: (0..n).map(|_| Vec::new()).collect(),
+            chains: Vec::new(),
+            schedule: Vec::new(),
+            saved: matrices,
+            racy: Vec::new(),
+            cyclic: false,
+            settled: None,
+            actions: Vec::new(),
+            has_saved: true,
+            saved_only: true,
+        })
+    }
+
+    pub(crate) fn saved_only(&self) -> bool {
+        self.saved_only
+    }
+
+    pub(crate) fn saved_matrices(&self) -> Option<&[Mat4]> {
+        self.has_saved.then_some(&self.saved)
     }
     pub fn armature(&self) -> &Armature {
         &self.armature

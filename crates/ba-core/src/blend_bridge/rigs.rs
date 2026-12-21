@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use ba_anim::rig::Rig;
 use ba_blend::{
-    Blend, Value,
+    Blend,
     library::resolve_file_libraries,
     mesh::Mesh,
     scene::{Object, ObjectType},
@@ -243,24 +243,6 @@ pub(super) fn generated_skin_cost(file: &Blend<'_>, object: &Object) -> Result<u
     Ok(corners.max(verts.saturating_mul(keys.saturating_add(1))))
 }
 
-/// Whether an enabled driver of `object` can change where the rig puts it.
-/// Only visibility flags and material slots are known not to; the pose
-/// drivers of the armature itself (`posed`) are the ones the rig runs.
-fn driven(object: Value<'_>, posed: bool) -> bool {
-    const FCURVE_MUTED: i64 = 1 << 4;
-    const FCURVE_DISABLED: i64 = 1 << 10;
-    object.follow("adt").is_some_and(|adt| {
-        adt.list("drivers").any(|curve| {
-            let path = curve.string("rna_path");
-            curve.int("flag") & (FCURVE_MUTED | FCURVE_DISABLED) == 0
-                && !["hide_", "material_slots", "active_material"]
-                    .iter()
-                    .any(|harmless| path.starts_with(harmless))
-                && !(posed && path.starts_with("pose.bones["))
-        })
-    })
-}
-
 /// Deform a mesh generated earlier in the object's stack with its armature
 /// modifier at the saved frame. The base mesh skin of `evaluate` cannot be
 /// reused: the generated vertices carry their own weights.
@@ -343,8 +325,7 @@ pub(super) fn skin_generated(
                 })
                 && !value
                     .list("constraints")
-                    .any(super::eval::lattice_geometry::constrains)
-                && !driven(value, old == arm.old),
+                    .any(super::eval::lattice_geometry::constrains),
             "unsupported generated skin space"
         );
         pending.push(value.ptr("parent"));
@@ -360,6 +341,10 @@ pub(super) fn skin_generated(
         }
     }
     let rig = Rig::read(file, &arm.name, &[&object.name])?;
+    ensure!(
+        !rig.drivers_unsupported(),
+        "unsupported generated skin driver"
+    );
     let skin = rig.skins().first().context("missing skin")?;
     ensure!(skin.mask.is_none(), "unsupported generated skin mask");
     let positions: Vec<Vec3> = mesh.positions.iter().map(|&p| Vec3::from(p)).collect();
