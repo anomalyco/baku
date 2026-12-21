@@ -1,0 +1,1148 @@
+//! `D` and `C`: the document as the program sees it. Each host function below is one step on the
+//! engine (read a property, follow a pointer, list a collection, write a value); the JavaScript
+//! in `bpy.js` builds bpy's objects over them. A write is checked by the engine and fails with
+//! the code a program branches on (`RNA_LINKED`, `RNA_DRIVEN`, `RNA_RANGE`, `RNA_VALUE`,
+//! `RNA_READ_ONLY`, `RNA_REMOVED`) before any byte of the document changes.
+
+use super::scope::{Run, with_run};
+use ba_core::dom::{
+    BA_ERR_NOT_FOUND, Handle, Kind, RnaRef, RnaValue, ShimError, mesh::MeshGeometry,
+};
+use ba_protocol::{CommandError, ErrorCode};
+use psychoscript::{Args, HostCtx, HostError, HostFunction, HostValue, TypedArray, Val};
+use serde_json::{Value, json};
+
+type Host = Result<HostValue, HostValue>;
+type Rna<T> = Result<T, ShimError>;
+
+/// A failed engine call as the Error the program catches, with the failure's code.
+pub(super) fn thrown(error: &ShimError) -> HostValue {
+    let message = if error.kind == ba_core::dom::RNA_REMOVED {
+        format!(
+            "StructRNA has been removed ({}): the data-block was removed or its file replaced",
+            error.message
+        )
+    } else {
+        error.message.clone()
+    };
+    HostValue::Error(Box::new(
+        HostError::new(message).with_field("code", error.kind),
+    ))
+}
+
+pub(super) fn not_serving(name: &str) -> HostValue {
+    HostValue::Error(Box::new(HostError::new(format!(
+        "{name}: the session is no longer serving this script"
+    ))))
+}
+
+/// A failed command as the Error the program catches: the command's code, hint and details.
+pub(super) fn command_thrown(cmd: &str, error: &CommandError) -> HostValue {
+    let mut thrown = HostError::new(format!("{cmd}: {}", error.message))
+        .with_field("code", error.code.as_str())
+        .with_field("retryable", error.code.is_retryable())
+        .with_field("command", cmd);
+    if let Some(hint) = &error.fix_hint {
+        thrown = thrown.with_field("fix_hint", hint.as_str());
+    }
+    if let Some(details) = &error.details {
+        thrown = thrown.with_field("details", HostValue::from_json(details));
+    }
+    HostValue::Error(Box::new(thrown))
+}
+
+/// A refusal of the run's policy, thrown where the program asked.
+pub(super) fn refused(run: &mut Run<'_>, error: CommandError) -> HostValue {
+    let mut thrown = HostError::new(error.message.clone()).with_field("code", error.code.as_str());
+    if let Some(hint) = &error.fix_hint {
+        thrown = thrown.with_field("fix_hint", hint.as_str());
+    }
+    if let Some(details) = &error.details {
+        thrown = thrown.with_field("details", HostValue::from_json(details));
+    }
+    run.stats.last_error = Some((error.message.clone(), error));
+    HostValue::Error(Box::new(thrown))
+}
+
+/// Run one engine step for the program.
+fn step<T>(name: &str, f: impl FnOnce(&mut Run<'_>) -> Rna<T>) -> Result<T, HostValue> {
+    match with_run(|run| {
+        if run.cancelled() {
+            return Err(HostValue::Interrupt);
+        }
+        f(run).map_err(|error| thrown(&error))
+    }) {
+        Some(result) => result,
+        None => Err(not_serving(name)),
+    }
+}
+
+fn number(args: &[HostValue], index: usize) -> Rna<f64> {
+    match args.get(index) {
+        Some(HostValue::Number(n)) => Ok(*n),
+        _ => Err(ShimError::invalid(format!(
+            "expected a number as argument {}",
+            index + 1
+        ))),
+    }
+}
+
+fn text(args: &[HostValue], index: usize) -> Rna<String> {
+    match args.get(index) {
+        Some(HostValue::String(s)) => Ok(s.to_string_lossy().into_owned()),
+        _ => Err(ShimError::invalid(format!(
+            "expected a string as argument {}",
+            index + 1
+        ))),
+    }
+}
+
+fn optional_text(args: &[HostValue], index: usize) -> Option<String> {
+    match args.get(index) {
+        Some(HostValue::String(s)) => Some(s.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+/// The reference a wrapper argument stands for: `{__r: n}`.
+fn reference_of(run: &Run<'_>, value: Option<&HostValue>) -> Rna<Option<RnaRef>> {
+    match value {
+        None | Some(HostValue::Undefined | HostValue::Null) => Ok(None),
+        Some(value) => match value.get("__r") {
+            Some(HostValue::Number(id)) => run.refs.get(*id).map(Some),
+            _ => Err(ShimError::value("expected a data-block")),
+        },
+    }
+}
+
+fn record_of(run: &Run<'_>, value: Option<&HostValue>) -> Rna<Handle> {
+    match reference_of(run, value)? {
+        Some(RnaRef::Record(handle)) => Ok(handle),
+        _ => Err(ShimError::value("expected a data-block")),
+    }
+}
+
+fn number_json(n: f64) -> Value {
+    if n.fract() == 0. && n.abs() < 9.0e15 {
+        json!(n as i64)
+    } else {
+        json!(n)
+    }
+}
+
+/// A program value as JSON for the engine. A non-finite number is refused here: it has no JSON
+/// and would otherwise reach the document as null.
+pub(super) fn to_json(value: &HostValue) -> Rna<Value> {
+    Ok(match value {
+        HostValue::Undefined | HostValue::Null => Value::Null,
+        HostValue::Bool(b) => json!(b),
+        HostValue::Number(n) => {
+            if !n.is_finite() {
+                return Err(ShimError::value("non-finite number"));
+            }
+            number_json(*n)
+        }
+        HostValue::String(s) => json!(s.to_string_lossy()),
+        HostValue::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| item.as_ref().map_or(Ok(Value::Null), to_json))
+                .collect::<Rna<_>>()?,
+        ),
+        HostValue::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| Ok((key.to_string_lossy().into_owned(), to_json(value)?)))
+                .collect::<Rna<_>>()?,
+        ),
+        HostValue::TypedArray(array) => Value::Array(
+            array
+                .values()
+                .into_iter()
+                .map(|n| {
+                    if n.is_finite() {
+                        Ok(number_json(n))
+                    } else {
+                        Err(ShimError::value("non-finite number"))
+                    }
+                })
+                .collect::<Rna<_>>()?,
+        ),
+        _ => {
+            return Err(ShimError::value(
+                "expected a number, string, boolean or array",
+            ));
+        }
+    })
+}
+
+fn wrap(run: &mut Run<'_>, reference: RnaRef) -> HostValue {
+    let collection = !matches!(
+        reference,
+        RnaRef::Record(_) | RnaRef::Data | RnaRef::Context
+    );
+    let id = run.refs.intern(reference);
+    HostValue::object([
+        ("__r", HostValue::Number(id)),
+        ("c", HostValue::Bool(collection)),
+    ])
+}
+
+fn wrap_record(run: &mut Run<'_>, handle: Handle) -> HostValue {
+    HostValue::Number(run.refs.intern(RnaRef::Record(handle)))
+}
+
+/// The name bpy gives a record's type.
+fn type_name(sdna: &str) -> String {
+    match sdna {
+        "Lamp" => "Light".into(),
+        "bArmature" => "Armature".into(),
+        "bAction" => "Action".into(),
+        "bNodeTree" => "NodeTree".into(),
+        "bNode" => "Node".into(),
+        "bNodeSocket" => "NodeSocket".into(),
+        "bNodeLink" => "NodeLink".into(),
+        "bConstraint" => "Constraint".into(),
+        "bPoseChannel" => "PoseBone".into(),
+        "bDeformGroup" => "VertexGroup".into(),
+        other if other.ends_with("ModifierData") => "Modifier".into(),
+        other => other.into(),
+    }
+}
+
+fn typed_name(run: &Run<'_>, reference: &RnaRef) -> String {
+    match reference {
+        RnaRef::Data => "BlendData".into(),
+        RnaRef::Context => "Context".into(),
+        RnaRef::Record(handle) => run
+            .engine
+            .value(*handle)
+            .map_or_else(|_| "Struct".into(), |value| type_name(value.ty())),
+        RnaRef::Ids(kind) => format!("BlendData{kind:?}s"),
+        RnaRef::Children(_, key) => format!("{key} collection"),
+        RnaRef::Selected => "selected_objects collection".into(),
+    }
+}
+
+/// `Type.key: message`, the form bpy's own property errors take.
+fn at(run: &Run<'_>, reference: &RnaRef, key: &str, mut error: ShimError) -> ShimError {
+    // The engine names the property alone for these: say what was wrong with the write.
+    let reason = if error.message == key || error.message.ends_with(&format!(".{key}")) {
+        match error.kind {
+            ba_core::dom::RNA_RANGE => "the value is outside the property's range".to_owned(),
+            ba_core::dom::RNA_READ_ONLY => "the property is read-only".to_owned(),
+            ba_core::dom::RNA_VALUE => "the value is not one the property takes".to_owned(),
+            _ => error.message,
+        }
+    } else {
+        error.message
+    };
+    error.message = format!("{}.{key}: {reason}", typed_name(run, reference));
+    error
+}
+
+fn root(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = RnaRef::root(number(&args, 0)? as i32)?;
+        Ok(HostValue::Number(run.refs.intern(reference)))
+    })
+}
+
+/// What a reference is: `{k: "data" | "context" | "coll" | "rec", t: type, of: kind}`.
+fn info(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let (kind, of) = match &reference {
+            RnaRef::Data => ("data", String::new()),
+            RnaRef::Context => ("context", String::new()),
+            RnaRef::Record(handle) => {
+                // A stale handle says so here, at the first use.
+                run.engine.value(*handle)?;
+                ("rec", String::new())
+            }
+            RnaRef::Ids(kind) => ("coll", format!("{kind:?}")),
+            RnaRef::Children(_, key) => ("coll", key.clone()),
+            RnaRef::Selected => ("coll", "selected_objects".into()),
+        };
+        Ok(HostValue::object([
+            ("k", HostValue::from(kind)),
+            ("t", HostValue::from(typed_name(run, &reference))),
+            ("of", HostValue::from(of)),
+        ]))
+    })
+}
+
+/// A property: a value, a pointer (`{__r, c}`), null, or undefined when the type has none.
+fn get(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let key = text(&args, 1)?;
+        // The library a linked data-block comes from; null for a local one.
+        if key == "library"
+            && let RnaRef::Record(handle) = &reference
+        {
+            let value = run.engine.value(*handle)?;
+            if value.field("id.name").is_some() {
+                let address = value.ptr("id.lib");
+                let library = run
+                    .engine
+                    .items(Kind::Library)
+                    .into_iter()
+                    .find(|library| address != 0 && library.old() == address);
+                return Ok(match library {
+                    Some(library) => wrap(run, RnaRef::Record(library)),
+                    None => HostValue::Null,
+                });
+            }
+        }
+        match reference.get(run.engine, &key) {
+            Ok(RnaValue::Ref(target)) => Ok(wrap(run, target)),
+            Ok(RnaValue::Value(value)) => Ok(HostValue::from_json(&value)),
+            Err(error) if error.code == BA_ERR_NOT_FOUND => Ok(HostValue::Undefined),
+            Err(error) => Err(at(run, &reference, &key, error)),
+        }
+    })
+}
+
+/// Whether the type has the property, so a write to it is a property write.
+fn has(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let key = text(&args, 1)?;
+        match reference.get(run.engine, &key) {
+            Ok(_) => Ok(HostValue::Bool(true)),
+            Err(error) if error.code == BA_ERR_NOT_FOUND => Ok(HostValue::Bool(false)),
+            Err(error) => Err(at(run, &reference, &key, error)),
+        }
+    })
+}
+
+fn set(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let key = text(&args, 1)?;
+        let value = match args.get(2) {
+            Some(value) if value.get("__r").is_some() => match reference_of(run, Some(value))? {
+                Some(target) => RnaValue::Ref(target),
+                None => RnaValue::Value(Value::Null),
+            },
+            Some(HostValue::Undefined) | None => {
+                return Err(at(
+                    run,
+                    &reference,
+                    &key,
+                    ShimError::value("cannot assign undefined"),
+                ));
+            }
+            Some(value) => {
+                RnaValue::Value(to_json(value).map_err(|error| at(run, &reference, &key, error))?)
+            }
+        };
+        run.touched = true;
+        reference
+            .set(run.engine, &key, value)
+            .map_err(|error| at(run, &reference, &key, error))?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn len(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        Ok(HostValue::Number(reference.items(run.engine)?.len() as f64))
+    })
+}
+
+/// The item at an index (negative from the end), or -1.
+fn item_at(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let index = number(&args, 1)?;
+        let items = reference.items(run.engine)?;
+        let index = if index < 0. {
+            index + items.len() as f64
+        } else {
+            index
+        };
+        if index < 0. || index.fract() != 0. || index >= items.len() as f64 {
+            return Ok(HostValue::Number(-1.));
+        }
+        Ok(wrap_record(run, items[index as usize]))
+    })
+}
+
+/// The item of a name, or -1.
+fn item_named(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let name = text(&args, 1)?;
+        Ok(match reference.named(run.engine, &name)? {
+            Some(handle) => wrap_record(run, handle),
+            None => HostValue::Number(-1.),
+        })
+    })
+}
+
+fn items(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let handles = reference.items(run.engine)?;
+        Ok(HostValue::array(
+            handles.into_iter().map(|handle| wrap_record(run, handle)),
+        ))
+    })
+}
+
+/// The node of a tree that owns a socket, and whether the socket is one of its outputs.
+fn socket_node(run: &Run<'_>, tree: Handle, socket: Handle) -> Rna<(Handle, bool)> {
+    for node in run.engine.nodes(tree)? {
+        if run.engine.outputs(node)?.contains(&socket) {
+            return Ok((node, true));
+        }
+        if run.engine.inputs(node)?.contains(&socket) {
+            return Ok((node, false));
+        }
+    }
+    Err(ShimError::value("the socket is not in this node tree"))
+}
+
+/// `collection.new(...)`: a data-block, or a record under its owner.
+fn create(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        run.touched = true;
+        let made = match &reference {
+            RnaRef::Ids(Kind::Object) => {
+                let data = match reference_of(run, args.get(2))? {
+                    Some(RnaRef::Record(handle)) => Some(handle),
+                    Some(_) => return Err(ShimError::value("expected object data or null")),
+                    None => None,
+                };
+                run.engine.create_object(&text(&args, 1)?, data)?
+            }
+            RnaRef::Ids(Kind::Text) => run.engine.create_text(&text(&args, 1)?, "")?,
+            RnaRef::Ids(Kind::Library) => {
+                return Err(ShimError::unsupported(
+                    "libraries are made by D.libraries.load(path, {...})",
+                ));
+            }
+            RnaRef::Ids(Kind::Light) => {
+                let light = run.engine.create(Kind::Light, &text(&args, 1)?)?;
+                if let Some(kind) = optional_text(&args, 2) {
+                    run.engine.set_json(light, "type", json!(kind))?;
+                }
+                light
+            }
+            RnaRef::Ids(kind) => run.engine.create(*kind, &text(&args, 1)?)?,
+            RnaRef::Children(owner, key) => match key.as_str() {
+                "modifiers" => {
+                    run.engine
+                        .create_modifier(*owner, &text(&args, 2)?, &text(&args, 1)?)?
+                }
+                "constraints" => {
+                    let kind = text(&args, 1)?;
+                    let name = optional_text(&args, 2).unwrap_or_else(|| kind.clone());
+                    run.engine.create_constraint(*owner, &kind, &name)?
+                }
+                "nodes" => {
+                    let idname = text(&args, 1)?;
+                    let name = optional_text(&args, 2).unwrap_or_else(|| idname.clone());
+                    run.engine.create_node(*owner, &idname, &name)?
+                }
+                "links" => {
+                    let a = record_of(run, args.get(1))?;
+                    let b = record_of(run, args.get(2))?;
+                    let (a_node, a_out) = socket_node(run, *owner, a)?;
+                    let (b_node, b_out) = socket_node(run, *owner, b)?;
+                    // bpy takes the two sockets in either order.
+                    let (from, to) = match (a_out, b_out) {
+                        (true, false) => ((a_node, a), (b_node, b)),
+                        (false, true) => ((b_node, b), (a_node, a)),
+                        _ => {
+                            return Err(ShimError::value(
+                                "a link joins one output socket to one input socket",
+                            ));
+                        }
+                    };
+                    run.engine.create_link(*owner, from.0, from.1, to.0, to.1)?
+                }
+                other => {
+                    return Err(ShimError::unsupported(format!(
+                        "{other}.new() is not available on this engine"
+                    )));
+                }
+            },
+            _ => return Err(ShimError::invalid("expected a collection")),
+        };
+        Ok(wrap_record(run, made))
+    })
+}
+
+fn remove(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let item = record_of(run, args.get(1))?;
+        run.touched = true;
+        match &reference {
+            RnaRef::Ids(kind) => {
+                if run.engine.kind(item)? != *kind {
+                    return Err(ShimError::value(format!(
+                        "expected a data-block of this collection ({kind:?})"
+                    )));
+                }
+                run.engine.remove(item)?
+            }
+            RnaRef::Children(owner, key) => match key.as_str() {
+                "modifiers" => run.engine.remove_modifier(*owner, item)?,
+                "constraints" => run.engine.remove_constraint(*owner, item)?,
+                "nodes" => run.engine.remove_node(*owner, item)?,
+                "links" => run.engine.remove_link(*owner, item)?,
+                "objects" | "children" => reference.unlink(run.engine, item)?,
+                other => {
+                    return Err(ShimError::unsupported(format!(
+                        "{other}.remove() is not available on this engine"
+                    )));
+                }
+            },
+            _ => return Err(ShimError::invalid("expected a collection")),
+        }
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn link(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let item = record_of(run, args.get(1))?;
+        run.touched = true;
+        // bpy raises when the object is already in the collection; the result is the same.
+        if matches!(&reference, RnaRef::Children(_, key) if key == "objects" || key == "children")
+            && reference.items(run.engine)?.contains(&item)
+        {
+            return Err(ShimError::value(format!(
+                "'{}' is already in the collection",
+                run.engine.value(item)?.id_name()
+            )));
+        }
+        reference.link(run.engine, item)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn unlink(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let item = record_of(run, args.get(1))?;
+        run.touched = true;
+        reference.unlink(run.engine, item)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+/// `ob['key']`: the custom property, or undefined when there is none.
+fn idprop_get(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        match run.engine.idprop_get(handle, &text(&args, 1)?) {
+            Ok(value) => Ok(HostValue::from_json(&value)),
+            Err(error) if error.code == BA_ERR_NOT_FOUND => Ok(HostValue::Undefined),
+            Err(error) => Err(error),
+        }
+    })
+}
+
+fn idprop_set(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let key = text(&args, 1)?;
+        let value = match args.get(2) {
+            None | Some(HostValue::Undefined) => {
+                return Err(ShimError::value(
+                    "cannot assign undefined to an ID property; pop(key) removes it",
+                ));
+            }
+            Some(value) => to_json(value)?,
+        };
+        run.touched = true;
+        run.engine.idprop_set(handle, &key, value)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn idprop_remove(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        run.touched = true;
+        run.engine.idprop_remove(handle, &text(&args, 1)?)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn idprop_keys(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        Ok(HostValue::from_json(&json!(
+            run.engine.idprop_keys(handle)?
+        )))
+    })
+}
+
+fn frame_of(value: Option<&HostValue>) -> Rna<Option<f64>> {
+    match value {
+        None | Some(HostValue::Undefined | HostValue::Null) => Ok(None),
+        Some(HostValue::Number(frame)) => Ok(Some(*frame)),
+        _ => Err(ShimError::value("frame is a number")),
+    }
+}
+
+fn keyframe_insert(args: Vec<HostValue>) -> Host {
+    step("keyframe_insert", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let path = text(&args, 1)?;
+        let index = number(&args, 2)? as i32;
+        run.touched = true;
+        run.engine
+            .keyframe_insert(handle, &path, index, frame_of(args.get(3))?)?;
+        Ok(HostValue::Bool(true))
+    })
+}
+
+fn keyframe_delete(args: Vec<HostValue>) -> Host {
+    step("keyframe_delete", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let path = text(&args, 1)?;
+        let index = number(&args, 2)? as i32;
+        run.touched = true;
+        Ok(HostValue::Bool(run.engine.keyframe_delete(
+            handle,
+            &path,
+            index,
+            frame_of(args.get(3))?,
+        )?))
+    })
+}
+
+fn driver_add(args: Vec<HostValue>) -> Host {
+    step("driver_add", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        run.touched = true;
+        let curves = run
+            .engine
+            .driver_add(handle, &text(&args, 1)?, number(&args, 2)? as i32)?;
+        Ok(HostValue::array(
+            curves.into_iter().map(|curve| wrap_record(run, curve)),
+        ))
+    })
+}
+
+fn driver_remove(args: Vec<HostValue>) -> Host {
+    step("driver_remove", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        run.touched = true;
+        Ok(HostValue::Bool(run.engine.driver_remove(
+            handle,
+            &text(&args, 1)?,
+            number(&args, 2)? as i32,
+        )?))
+    })
+}
+
+fn select_set(args: Vec<HostValue>) -> Host {
+    step("select_set", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let on = matches!(args.get(1), Some(HostValue::Bool(true)));
+        let mut selected = run.engine.selected_objects()?;
+        selected.retain(|other| *other != handle);
+        if on {
+            selected.push(handle);
+        }
+        run.touched = true;
+        run.engine.select(&selected, run.engine.active_object())?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn select_get(args: Vec<HostValue>) -> Host {
+    step("select_get", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        Ok(HostValue::Bool(
+            run.engine.selected_objects()?.contains(&handle),
+        ))
+    })
+}
+
+fn active(_: Vec<HostValue>) -> Host {
+    step("active", |run| {
+        Ok(match run.engine.active_object() {
+            Some(handle) => wrap_record(run, handle),
+            None => HostValue::Number(-1.),
+        })
+    })
+}
+
+fn set_active(args: Vec<HostValue>) -> Host {
+    step("active", |run| {
+        let target = match reference_of(run, args.first())? {
+            Some(RnaRef::Record(handle)) => Some(handle),
+            Some(_) => return Err(ShimError::value("expected an object or null")),
+            None => None,
+        };
+        let selected = run.engine.selected_objects()?;
+        run.touched = true;
+        run.engine.select(&selected, target)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn frame_set(args: Vec<HostValue>) -> Host {
+    step("frame_set", |run| {
+        let frame = number(&args, 0)?;
+        if !frame.is_finite() || frame.fract() != 0. || frame.abs() > f64::from(i32::MAX) {
+            return Err(ShimError::value(
+                "frame_set(frame): frame is a whole number",
+            ));
+        }
+        let subframe = match args.get(1) {
+            Some(HostValue::Number(n)) => *n as f32,
+            _ => 0.,
+        };
+        run.touched = true;
+        run.engine.frame_set_subframe(frame as i32, subframe)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn view_layer_update(_: Vec<HostValue>) -> Host {
+    step("view_layer.update", |run| {
+        run.engine.depsgraph_update()?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+/// `D.libraries.load`: list a library or import from it, through the engine's linker.
+fn library(args: Vec<HostValue>) -> Host {
+    let outcome = with_run(|run| {
+        let op = text(&args, 0).map_err(|e| thrown(&e))?;
+        let payload = text(&args, 1).map_err(|e| thrown(&e))?;
+        if let Some(error) = run.policy.function_refusal("BlendDataLibraries", "load") {
+            return Err(refused(run, error));
+        }
+        if op == "load" {
+            run.touched = true;
+        }
+        run.engine
+            .library_json(&op, &payload)
+            .map(HostValue::from)
+            .map_err(|error| {
+                HostValue::Error(Box::new(
+                    HostError::new(format!("D.libraries: {}", error.message))
+                        .with_field("code", error.kind),
+                ))
+            })
+    });
+    outcome.unwrap_or_else(|| Err(not_serving("D.libraries")))
+}
+
+fn text_get(args: Vec<HostValue>) -> Host {
+    step("Text", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        Ok(HostValue::from(run.engine.text_string(handle)?))
+    })
+}
+
+fn text_set(args: Vec<HostValue>) -> Host {
+    step("Text", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        run.touched = true;
+        run.engine.set_text_string(handle, &text(&args, 1)?)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+/// The elements of a mesh collection: vertices, edges, polygons or loops.
+fn mesh_count(run: &Run<'_>, handle: Handle, collection: &str) -> Rna<usize> {
+    let mesh = run.engine.mesh_read(handle)?;
+    Ok(match collection {
+        "vertices" => mesh.positions.len(),
+        "edges" => mesh.edges.len(),
+        "polygons" => mesh.face_count(),
+        "loops" => mesh.corner_verts.len(),
+        other => {
+            return Err(ShimError::unsupported(format!(
+                "unsupported mesh collection '{other}'"
+            )));
+        }
+    })
+}
+
+fn mesh_len(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        Ok(HostValue::Number(
+            mesh_count(run, handle, &text(&args, 1)?)? as f64,
+        ))
+    })
+}
+
+fn typed(value: Option<&HostValue>) -> Rna<&TypedArray> {
+    match value {
+        Some(HostValue::TypedArray(array)) => Ok(array),
+        _ => Err(ShimError::value(
+            "expected a typed array (e.g. new Float32Array([...]))",
+        )),
+    }
+}
+
+fn floats(array: &TypedArray) -> Vec<f32> {
+    array.with_bytes(float_column)
+}
+
+fn ints(array: &TypedArray) -> Vec<i32> {
+    array.with_bytes(int_column)
+}
+
+fn float_column(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect()
+}
+
+fn int_column(bytes: &[u8]) -> Vec<i32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| i32::from_le_bytes(*b))
+        .collect()
+}
+
+/// How a column's elements are laid out in the program's array.
+#[derive(Clone, Copy, PartialEq)]
+enum Column {
+    Float,
+    Int,
+    Byte,
+}
+
+/// One column of a mesh collection, read from or written into `bytes`: the program's own array,
+/// borrowed for the call.
+fn column(
+    run: &mut Run<'_>,
+    handle: Handle,
+    collection: &str,
+    attribute: &str,
+    layout: Column,
+    write: bool,
+    bytes: &mut [u8],
+) -> Rna<()> {
+    let items = match layout {
+        Column::Byte => bytes.len(),
+        _ => bytes.len() / 4,
+    };
+    if write {
+        run.touched = true;
+        return match layout {
+            Column::Float => {
+                let values = float_column(bytes);
+                if values.iter().any(|v| !v.is_finite()) {
+                    return Err(ShimError::value("non-finite number"));
+                }
+                run.engine
+                    .foreach_set_floats(handle, collection, attribute, &values)
+            }
+            Column::Int => {
+                run.engine
+                    .foreach_set_ints(handle, collection, attribute, &int_column(bytes))
+            }
+            Column::Byte => {
+                let values: Vec<i32> = bytes.iter().map(|v| i32::from(*v)).collect();
+                run.engine
+                    .foreach_set_ints(handle, collection, attribute, &values)
+            }
+        };
+    }
+    let base = collection.split(['.', '[', ':']).next().unwrap_or("");
+    let count = match base {
+        "uv_layers" | "uv_layer" => mesh_count(run, handle, "loops")?,
+        "vertices" | "edges" | "polygons" | "loops" => mesh_count(run, handle, base)?,
+        _ => 0,
+    };
+    let width = if count == 0 {
+        1
+    } else if !items.is_multiple_of(count) {
+        return Err(ShimError::value(format!(
+            "foreach_get('{attribute}'): the array holds {items} items, not a multiple of the collection's {count}"
+        )));
+    } else {
+        (items / count).max(1)
+    };
+    let short = |expected: usize| {
+        ShimError::value(format!(
+            "foreach_get('{attribute}'): expected an array of {expected} items, got {items}"
+        ))
+    };
+    if layout == Column::Float {
+        let values = run
+            .engine
+            .foreach_get_floats(handle, collection, attribute, width)?;
+        if values.len() != items {
+            return Err(short(values.len()));
+        }
+        for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&values) {
+            *slot = value.to_le_bytes();
+        }
+        return Ok(());
+    }
+    let values = run
+        .engine
+        .foreach_get_ints(handle, collection, attribute, width)?;
+    if values.len() != items {
+        return Err(short(values.len()));
+    }
+    if layout == Column::Byte {
+        for (slot, value) in bytes.iter_mut().zip(&values) {
+            *slot = *value as u8;
+        }
+    } else {
+        for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&values) {
+            *slot = value.to_le_bytes();
+        }
+    }
+    Ok(())
+}
+
+/// `mesh.<collection>.foreach_get/foreach_set(attribute, array)`: one typed column, in the
+/// program's own array. A direct call: the ordinary argument conversion would copy the array.
+fn mesh_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let fail = |cx: &mut HostCtx<'a>, error: &ShimError| {
+        let thrown = cx.error(&error.message);
+        let code = cx.string(error.kind);
+        let _ = cx.set(thrown, "code", code);
+        thrown
+    };
+    let name = |cx: &HostCtx<'a>, index: usize| cx.text(args.get(index)).map(|t| t.into_owned());
+    let (Some(id), Some(collection), Some(attribute), Some(kind)) =
+        (args.get(0).as_f64(), name(cx, 1), name(cx, 2), name(cx, 5))
+    else {
+        return Err(cx.error("foreach: expected (mesh, collection, attribute, array, write, kind)"));
+    };
+    let layout = match kind.as_str() {
+        "Float32Array" => Column::Float,
+        "Int32Array" | "Uint32Array" => Column::Int,
+        "Uint8Array" | "Uint8ClampedArray" => Column::Byte,
+        _ => {
+            return Err(fail(
+                cx,
+                &ShimError::value(
+                    "foreach: use a Float32Array, Int32Array, Uint32Array or Uint8Array",
+                ),
+            ));
+        }
+    };
+    let write = args.get(4).as_bool() == Some(true);
+    let Some(bytes) = cx.bytes_mut(args.get(3)) else {
+        return Err(fail(
+            cx,
+            &ShimError::value("foreach: expected a typed array"),
+        ));
+    };
+    let outcome = with_run(|run| {
+        if run.cancelled() {
+            return Err(ShimError::invalid("script.run cancelled"));
+        }
+        let handle = run.refs.record(id)?;
+        column(run, handle, &collection, &attribute, layout, write, bytes)
+    });
+    match outcome {
+        Some(Ok(())) => Ok(Val::undefined()),
+        Some(Err(error)) => Err(fail(cx, &error)),
+        None => Err(cx.error("foreach: the session is no longer serving this script")),
+    }
+}
+
+/// `mesh.from_pydata(vertices, edges, faces)`, as flat columns.
+fn mesh_from_pydata(args: Vec<HostValue>) -> Host {
+    step("from_pydata", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let positions = floats(typed(args.get(1))?);
+        let corners = ints(typed(args.get(2))?);
+        let sizes = ints(typed(args.get(3))?);
+        let edges = ints(typed(args.get(4))?);
+        if positions.iter().any(|v| !v.is_finite()) {
+            return Err(ShimError::value(
+                "from_pydata(): non-finite vertex position",
+            ));
+        }
+        let vertices = positions.len() / 3;
+        let inside = |index: &i32| *index >= 0 && (*index as usize) < vertices;
+        if !corners.iter().all(inside) || !edges.iter().all(inside) {
+            return Err(ShimError::value(
+                "from_pydata(): a face or edge names a vertex outside vertices",
+            ));
+        }
+        let mut face_offsets = Vec::with_capacity(sizes.len() + 1);
+        if !sizes.is_empty() {
+            let mut offset = 0i32;
+            face_offsets.push(offset);
+            for size in &sizes {
+                offset += size;
+                face_offsets.push(offset);
+            }
+        }
+        let geometry = MeshGeometry {
+            positions: positions.as_chunks::<3>().0.to_vec(),
+            edges: edges.as_chunks::<2>().0.to_vec(),
+            face_offsets,
+            corner_verts: corners,
+            sharp_face: vec![true; sizes.len()],
+            ..MeshGeometry::default()
+        };
+        run.touched = true;
+        run.engine.mesh_replace(handle, &geometry)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+/// A report-list warning of an operator, kept for the run's result.
+fn warn(args: Vec<HostValue>) -> Host {
+    step("bpy.ops", |run| {
+        let op = text(&args, 0)?;
+        let lines: Vec<String> = serde_json::from_str(&text(&args, 1)?).unwrap_or_default();
+        for line in lines {
+            if run.warnings.len() < 20 {
+                run.warnings.push(format!("bpy.ops.{op}: {line}"));
+            }
+        }
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn cwd(_: Vec<HostValue>) -> Host {
+    Ok(HostValue::from(
+        std::env::current_dir()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    ))
+}
+
+type Direct = for<'a> fn(&mut HostCtx<'a>, Args<'a>) -> Result<Val<'a>, Val<'a>>;
+type Plain = fn(Vec<HostValue>) -> Host;
+
+fn name_arg<'a>(cx: &mut HostCtx<'a>, args: &Args<'a>) -> Result<String, Val<'a>> {
+    match cx.text(args.get(0)) {
+        Some(name) => Ok(name.into_owned()),
+        None => Err(cx.error("expected a name")),
+    }
+}
+
+fn host_items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    cx.host_items_with_delete(args.get(0), args.get(1), args.get(2), args.get(3))
+}
+
+fn global_get<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let name = name_arg(cx, &args)?;
+    cx.get_global(&name)
+}
+
+fn global_set<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let name = name_arg(cx, &args)?;
+    cx.set_global(&name, args.get(1))?;
+    Ok(Val::undefined())
+}
+
+/// mathutils' Vector constructor without a copy of its arguments.
+fn vector<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let rna = cx.get_global("__rna")?;
+    let make = cx.get(rna, "makeVector")?;
+    let values: Vec<_> = (0..args.len()).map(|i| args.get(i)).collect();
+    cx.call(make, Val::undefined(), &values)
+}
+
+/// The `__rna` global: the engine steps `bpy.js` is written over.
+pub(super) fn functions() -> HostValue {
+    let direct: [(&str, Direct); 6] = [
+        ("foreach", mesh_foreach),
+        ("hi", host_items),
+        ("global", global_set),
+        ("gget", global_get),
+        ("gset", global_set),
+        ("Vector", vector),
+    ];
+    let plain: [(&str, Plain); 31] = [
+        ("root", root),
+        ("info", info),
+        ("get", get),
+        ("has", has),
+        ("set", set),
+        ("len", len),
+        ("at", item_at),
+        ("key", item_named),
+        ("items", items),
+        ("make", create),
+        ("remove", remove),
+        ("link", link),
+        ("unlink", unlink),
+        ("pg", idprop_get),
+        ("ps", idprop_set),
+        ("pdel", idprop_remove),
+        ("pk", idprop_keys),
+        ("kf", keyframe_insert),
+        ("kfd", keyframe_delete),
+        ("drvadd", driver_add),
+        ("drvrem", driver_remove),
+        ("sel", select_set),
+        ("selget", select_get),
+        ("active", active),
+        ("setactive", set_active),
+        ("frame", frame_set),
+        ("vlupdate", view_layer_update),
+        ("lib", library),
+        ("text", text_get),
+        ("settext", text_set),
+        ("cwd", cwd),
+    ];
+    let mut entries: Vec<(psychoscript::HostString, HostValue)> = direct
+        .into_iter()
+        .map(|(name, f)| (name.into(), HostValue::Function(HostFunction::direct(f))))
+        .collect();
+    entries.extend(plain.into_iter().map(|(name, f)| {
+        (
+            name.into(),
+            HostValue::Function(HostFunction::new(move |args, _| f(args))),
+        )
+    }));
+    for (name, f) in [
+        ("mlen", mesh_len as Plain),
+        ("pydata", mesh_from_pydata),
+        ("warn", warn),
+    ] {
+        entries.push((
+            name.into(),
+            HostValue::Function(HostFunction::new(move |args, _| f(args))),
+        ));
+    }
+    entries.push((
+        "op".into(),
+        HostValue::Function(HostFunction::new(|args, _| super::ops::call(args))),
+    ));
+    entries.push((
+        "hasop".into(),
+        HostValue::Function(HostFunction::new(|args, _| super::ops::has(args))),
+    ));
+    entries.push(("windows".into(), HostValue::Bool(cfg!(windows))));
+    HostValue::Object(entries)
+}
+
+/// A command error from an engine failure, for a host function that reports like a command.
+pub(super) fn shim_command_error(error: ShimError) -> CommandError {
+    let code = error.protocol_code();
+    CommandError::new(code, error.message)
+}
+
+#[allow(dead_code)]
+pub(super) fn invalid(message: impl Into<String>) -> CommandError {
+    CommandError::new(ErrorCode::ValidationError, message)
+}

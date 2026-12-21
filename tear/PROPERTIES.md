@@ -1338,6 +1338,14 @@ Run `cargo test --locked -p ba-core --test pbt_oblit_pr4`. Each property runs 1,
 | P-OB-5 | Create and resolve named objects, reject non-finite, out-of-range and read-only writes without changing bytes, seek and update the graph, then remove the object. Check frame, evaluated coordinates, membership and stale-handle rejection. |
 | P-OB-6 | Import the same root twice in one request, varying transforms, path and append/link/override mode. Check name collisions, deduplicated closure counts, zero dangling pointers and each object → mesh → material → node tree → link endpoint, library identity and override reference. Unrelated lights are excluded. |
 
+### script.run on the native document engine (`pbt_oblit_pr6.rs`)
+
+Run `cargo test --locked -p ba-commands --features script --test pbt_oblit_pr6`. Each property runs 1,024 deterministic cases, each on its own engine. Failures identify the case and seed.
+
+| Property | Invariant |
+|---|---|
+| P-OB-13 | One program moves the cube through `D`, sets a custom property, uploads a seeded quad grid with `bulk.mesh_upload` and reads it back, takes a `mathutils` cross and dot product, appends or links a light with `D.libraries.load`, and seeks a frame through `C`. A third of the cases return, a third throw on the last line, a third run with `rollback: true`. What the program reads back equals an independent model. A committed run leaves exactly that in the document and in a reopen of its bytes, and reports the grid and the cube as changed. A thrown run and a probe leave every byte of the document and its evaluated graph root as they were. |
+| P-OB-14 | Four invariants per case. (1) The same program runs as the caller's, as a named Text block and as a registered block: a command outside the closed profile is absent from `ba` and never dispatched, a file or render operator and `D.libraries.load` report `PERMISSION_DENIED`, and `Policy` agrees with an independent list of open roots. (2) Seven seeded paths (`..`, `.`, nested folders, a link out of the root, absolute paths inside and outside) are written with `fs.write`: each lands where a lexical model says or is refused, and the folder above the root holds what it held. (3) Three seeded bad writes fail with their code (`RNA_VALUE`, `RNA_RANGE`, `RNA_READ_ONLY`, `RNA_TYPE`, `RNA_DRIVEN`, `RNA_REMOVED`, `RNA_LINKED`) where they are made; uncaught, the run fails and the document's bytes are unchanged. (4) Seeded location keys go into one action with one slot, layer, strip and channel bag, the evaluated position at each keyed frame is the keyed value, and a run that throws leaves no action. |
 ### Blender native geometry, normals and motion parity (Track 9A)
 
 Run `cargo test --locked --release -p ba-core --lib pbt_parity_track9a`. Each property checks 1,024 generated inputs against an independent model of the Blender 5.3 rule.

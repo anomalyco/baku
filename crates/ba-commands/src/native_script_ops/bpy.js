@@ -1,0 +1,413 @@
+/* bpy on the document engine: D (bpy.data), C (bpy.context), bpy.ops and bpy.path over the
+ * __rna host functions. A data-block or record is one object for the run (ob === D.objects.get(ob.name));
+ * its properties are read from the document at each read and written through the engine, which
+ * refuses a bad write with a code (RNA_LINKED, RNA_DRIVEN, RNA_RANGE, RNA_VALUE, RNA_READ_ONLY,
+ * RNA_REMOVED) before the document changes. */
+import { Vector as __Vector, Matrix as __Matrix, Euler as __Euler, Quaternion as __Quaternion, Color as __Color } from "mathutils";
+import { bind as __blops_bind, has as __blops_has, poll as __blops_poll, call as __blops_call, warnings as __blops_take_warnings, report_warning as __blops_report_warning } from "bl_ops";
+
+function __err(Type, message, code) { const e = new Type(message); e.code = code; return e; }
+function __fixed(name) { return function () { throw new TypeError("cannot overwrite member '" + name + "'"); }; }
+function __method(p, name, fn) { Object.defineProperty(p, name, { configurable: true, get() { return fn; }, set: __fixed(name) }); }
+function __member(p, name, get, set) { Object.defineProperty(p, name, { configurable: true, get, set: set === undefined ? __fixed(name) : set }); }
+function __hidden(o, name, value) { Object.defineProperty(o, name, { value }); return o; }
+
+/* What the engine takes for a value: a data-block as its handle, a mathutils value or a live
+   vector as its numbers. */
+function __unwrap(v) {
+  if (v !== null && typeof v === "object") {
+    if (v.__h !== undefined) return { __r: v.__h };
+    if (typeof v.toFlat === "function") return v.toFlat();
+    if (typeof v.toArray === "function") return v.toArray();
+    if (ArrayBuffer.isView(v)) return Array.from(v);
+  }
+  return v;
+}
+function __plain(v) {
+  if (v !== null && typeof v === "object" && v.__h !== undefined) { throw __err(TypeError, "a custom property holds numbers, strings, booleans, arrays and objects of them, not a data-block", "RNA_TYPE"); }
+  return __unwrap(v);
+}
+
+/* ---- live vectors: ob.location.x = 1 writes the document ---- */
+const __KINDS = { location: "v", scale: "v", delta_location: "v", delta_scale: "v", head: "v", tail: "v", instance_offset: "v", rotation_euler: "u", delta_rotation_euler: "u", rotation_quaternion: "q", color: "k", diffuse_color: "k" };
+function __leaf(key) { const i = key.lastIndexOf("."); return i < 0 ? key : key.slice(i + 1); }
+function __seti(self, n, value) { const a = __rna.get(self.__o, self.__k); a[n] = value; __rna.set(self.__o, self.__k, a); }
+const __VB = {
+  toArray() { return __rna.get(this.__o, this.__k); },
+  [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); },
+  toJSON() { return this.toArray(); },
+  toString() { return "[" + this.toArray().join(", ") + "]"; },
+  slice(a, b) { return this.toArray().slice(a, b); },
+  map(f) { return this.toArray().map(f); },
+  forEach(f) { this.toArray().forEach(f); },
+  join(s) { return this.toArray().join(s); },
+  indexOf(v) { return this.toArray().indexOf(v); },
+};
+const __EORDERS = ["XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"];
+function __vmath(p, len, sub) {
+  const def = (name, fn) => Object.defineProperty(p, name, { configurable: true, value: fn });
+  const write = function (self, v, count) { const a = []; for (let i = 0; i < count; i++) { a.push(v[i]); } __rna.set(self.__o, self.__k, a); };
+  const M = { v: __Vector, u: __Euler, q: __Quaternion, k: __Color }[sub];
+  Object.defineProperty(p, "__mu", { value: M.prototype.__mu });
+  def(Symbol.toPrimitive, M.prototype[Symbol.toPrimitive]);
+  def("toString", function () { return (sub === "u" ? M(this.toArray(), this.order) : M(this.toArray())).toString(); });
+  if (sub === "v") {
+    const V = function (self) { return __Vector(self.toArray()); };
+    def("copy", function () { return V(this); });
+    for (const name of ["add", "sub", "mul", "div", "dot", "cross", "project", "reflect", "rotation_difference"]) { def(name, function (o) { return V(this)[name](o); }); }
+    def("neg", function () { return V(this).neg(); });
+    def("normalized", function () { return V(this).normalized(); });
+    def("normalize", function () { write(this, V(this).normalized(), len); return this; });
+    def("lerp", function (o, t) { return V(this).lerp(o, t); });
+    def("slerp", function (o, t) { return V(this).slerp(o, t); });
+    def("angle", function (o, fallback) { return V(this).angle(o, fallback); });
+    def("to_track_quat", function (t, u) { return V(this).to_track_quat(t, u); });
+    const magnitude = { configurable: true, get() { const a = this.toArray(); let s = 0; for (let i = 0; i < a.length; i++) { s += a[i] * a[i]; } return Math.fround(Math.sqrt(s)); } };
+    Object.defineProperty(p, "magnitude", magnitude);
+    Object.defineProperty(p, "length", magnitude);
+    Object.defineProperty(p, "length_squared", { configurable: true, get() { const a = this.toArray(); let s = 0; for (let i = 0; i < a.length; i++) { s += a[i] * a[i]; } return Math.fround(s); } });
+  }
+  if (sub === "u") {
+    const mode = function (self) { const m = __rna.get(self.__o, "rotation_mode"); return __EORDERS.indexOf(m) >= 0 ? m : undefined; };
+    Object.defineProperty(p, "order", { configurable: true, get() { return mode(this) || "XYZ"; }, set(o) { if (__EORDERS.indexOf(o) < 0) { throw new Error("euler.order: invalid euler order '" + o + "'"); } __rna.set(this.__o, "rotation_mode", o); } });
+    def("copy", function () { return __Euler(this.toArray(), this.order); });
+    def("to_matrix", function () { return __Euler(this.toArray(), this.order).to_matrix(); });
+    def("to_quaternion", function () { return __Euler(this.toArray(), this.order).to_quaternion(); });
+    def("rotate", function (o) { const e = __Euler(this.toArray(), this.order); e.rotate(o); write(this, e, 3); return this; });
+    def("rotate_axis", function (a, g) { const e = __Euler(this.toArray(), this.order); e.rotate_axis(a, g); write(this, e, 3); return this; });
+  }
+  if (sub === "q") {
+    const Q = function (self) { return __Quaternion(self.toArray()); };
+    [["w", 0], ["x", 1], ["y", 2], ["z", 3]].forEach(([k, n]) => Object.defineProperty(p, k, { configurable: true, get() { return this.toArray()[n]; }, set(v) { __seti(this, n, v); } }));
+    def("copy", function () { return Q(this); });
+    for (const name of ["normalized", "conjugated", "inverted", "to_matrix", "to_axis_angle"]) { def(name, function () { return Q(this)[name](); }); }
+    for (const name of ["mul", "matmul", "dot", "to_euler"]) { def(name, function (o) { return Q(this)[name](o); }); }
+    def("normalize", function () { write(this, Q(this).normalized(), 4); return this; });
+    def("slerp", function (o, t) { return Q(this).slerp(o, t); });
+    Object.defineProperty(p, "magnitude", { configurable: true, get() { const a = this.toArray(); return Math.fround(Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3])); } });
+  }
+  if (sub === "k") {
+    def("copy", function () { return __Color(this.toArray()); });
+    for (const c of ["h", "s", "v"]) { Object.defineProperty(p, c, { configurable: true, get() { return __Color(this.toArray())[c]; }, set(x) { const col = __Color(this.toArray()); col[c] = x; write(this, col, 3); } }); }
+  }
+}
+const __VP = new Map();
+function __vec_proto(len, sub) {
+  const id = len + ":" + sub; let p = __VP.get(id); if (p !== undefined) return p;
+  p = Object.create(__VB);
+  for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return this.toArray()[n]; }, set(v) { __seti(this, n, v); } }); }
+  if (sub !== "q") { [["x", 0], ["y", 1], ["z", 2], ["w", 3], ["r", 0], ["g", 1], ["b", 2], ["a", 3]].forEach(([k, n]) => { if (n < len) Object.defineProperty(p, k, { configurable: true, get() { return this.toArray()[n]; }, set(v) { __seti(this, n, v); } }); }); }
+  if (sub !== "v") { Object.defineProperty(p, "length", { value: len }); }
+  if (sub !== undefined) { __vmath(p, len, sub); }
+  __VP.set(id, p); return p;
+}
+function __live(h, key, len) {
+  const v = Object.create(__vec_proto(len, __KINDS[__leaf(key)]));
+  __hidden(v, "__o", h); __hidden(v, "__k", key);
+  return Object.preventExtensions(v);
+}
+function __out(h, key, r) {
+  if (r === null || r === undefined || typeof r !== "object") return r;
+  if (r.__r !== undefined) return __wrap(r.__r);
+  if (Array.isArray(r) && r.length > 0 && typeof r[0] === "number") {
+    if (r.length === 16 && __leaf(key).startsWith("matrix")) { return __Matrix.__owned(() => __Matrix(__rna.get(h, key)).m, (a) => __rna.set(h, key, Array.from(a))); }
+    return __live(h, key, r.length);
+  }
+  return r;
+}
+
+/* ---- records: a data-block, or a record it owns ---- */
+const __SUBS = { Scene: ["render", "eevee", "view_settings", "cycles", "display_settings"], Image: ["colorspace_settings"] };
+const __SC = new Map();
+function __sub(h, prefix, type) {
+  const id = h + ":" + prefix; let o = __SC.get(id); if (o !== undefined) return o;
+  o = __rna.hi(Object.prototype, function (k) {
+    if (k === "then" || k === "toJSON") return undefined;
+    const r = __rna.get(h, prefix + "." + k);
+    return r === undefined ? undefined : __out(h, prefix + "." + k, r);
+  }, function (k, v) {
+    const path = prefix + "." + k;
+    if (!__rna.has(h, path)) { throw __err(TypeError, "'" + type + "." + path + "' is not a property this engine writes", "RNA_TYPE"); }
+    __rna.set(h, path, __unwrap(v));
+  });
+  __SC.set(id, o); return o;
+}
+const __RG = function (k) {
+  if (k === "then" || k === "toJSON") return undefined;
+  const subs = this.__subs;
+  if (subs !== undefined && subs.includes(k)) return __sub(this.__h, k, this.__type);
+  const r = __rna.get(this.__h, k);
+  if (r !== undefined) return __out(this.__h, k, r);
+  return __rna.pg(this.__h, k);
+};
+/* ob.name = v writes the property; ob['key'] = v, for a name the type has no property of, sets
+   the custom property. A plain ob.typo = v is refused: it would silently become a custom
+   property, or stand for a Blender property this engine does not write. */
+const __RS = function (k, v, computed) {
+  if (__rna.has(this.__h, k)) { __rna.set(this.__h, k, __unwrap(v)); return; }
+  if (computed) { __rna.ps(this.__h, k, __plain(v)); return; }
+  throw __err(TypeError, "'" + this.__type + "' object has no property '" + k + "' this engine writes; ob['" + k + "'] = value sets a custom property", "RNA_TYPE");
+};
+const __RD = function (k) { if (__rna.pg(this.__h, k) === undefined) { throw __err(Error, "KeyError: '" + k + "'", "RNA_TYPE"); } __rna.pdel(this.__h, k); return true; };
+const __SB = {};
+/* Read inside the property hook: a missing one would be the hook's own key. */
+__hidden(__SB, "__subs", undefined);
+__hidden(__SB, "__type", "Struct");
+__method(__SB, "get", function (k, d) { const v = __rna.pg(this.__h, String(k)); return v === undefined ? (d === undefined ? null : d) : v; });
+__method(__SB, "keys", function () { return __rna.pk(this.__h); });
+__method(__SB, "values", function () { return this.keys().map((k) => __rna.pg(this.__h, k)); });
+__method(__SB, "items", function () { return this.keys().map((k) => [k, __rna.pg(this.__h, k)]); });
+__method(__SB, "pop", function (k, d) { const v = __rna.pg(this.__h, String(k)); if (v === undefined) { if (d === undefined) { throw __err(Error, "KeyError: '" + k + "'", "RNA_TYPE"); } return d; } __rna.pdel(this.__h, String(k)); return v; });
+__method(__SB, "keyframe_insert", function (data_path, index, frame) { if (index !== null && typeof index === "object") { frame = index.frame; index = index.index; } return __rna.kf(this.__h, data_path, index === undefined || index === null ? -1 : index, frame === undefined ? null : frame); });
+__method(__SB, "keyframe_delete", function (data_path, opts, frame) { let index = -1; if (opts !== undefined && opts !== null && typeof opts === "object") { index = opts.index === undefined ? -1 : opts.index; frame = opts.frame; } else if (typeof opts === "number") { index = opts; } return __rna.kfd(this.__h, data_path, index, frame === undefined ? null : frame); });
+__method(__SB, "driver_add", function (data_path, index) { const r = __rna.drvadd(this.__h, data_path, index === undefined ? -1 : index).map(__wrap); return index === undefined || index < 0 ? (r.length === 1 ? r[0] : r) : r[0]; });
+__method(__SB, "driver_remove", function (data_path, index) { return __rna.drvrem(this.__h, data_path, index === undefined ? -1 : index); });
+__method(__SB, "toString", function () { return "<" + this.__type + ">"; });
+__member(__SB, "is_editable", function () { const library = this.library; return library === null || library === undefined; });
+
+/* A mesh's element collections: their length, and whole columns by foreach_get/foreach_set. */
+const __RAW = ["Float32Array", "Int32Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray"];
+function __column(name, arr) { const n = arr && arr.constructor ? arr.constructor.name : ""; if (!__RAW.includes(n)) { throw new TypeError(name + " takes a Float32Array, Int32Array, Uint32Array or Uint8Array, got " + (n || typeof arr)); } return n; }
+function __elements(mesh, name) {
+  const o = {};
+  __member(o, "length", function () { return __rna.mlen(mesh.__h, name); });
+  __method(o, "foreach_get", function (attr, arr) { __rna.foreach(mesh.__h, name, attr, arr, false, __column("foreach_get", arr)); });
+  __method(o, "foreach_set", function (attr, arr) { __rna.foreach(mesh.__h, name, attr, arr, true, __column("foreach_set", arr)); });
+  __method(o, "toString", function () { return "<Mesh " + name + ">"; });
+  return o;
+}
+function __pydata(message) { return __err(TypeError, "from_pydata(): " + message, "RNA_VALUE"); }
+function __mesh_members(p) {
+  for (const name of ["vertices", "edges", "polygons", "loops"]) { __member(p, name, function () { return __elements(this, name); }); }
+  __member(p, "uv_layers", function () { const mesh = this; return { get(name) { const o = {}; __method(o, "foreach_get", function (attr, arr) { __rna.foreach(mesh.__h, "uv_layers." + name, attr, arr, false, __column("foreach_get", arr)); }); __method(o, "foreach_set", function (attr, arr) { __rna.foreach(mesh.__h, "uv_layers." + name, attr, arr, true, __column("foreach_set", arr)); }); return { name, uv: o, data: o }; } }; });
+  __method(p, "from_pydata", function (vertices, edges, faces) {
+    const verts = vertices === undefined || vertices === null ? [] : vertices;
+    const edge_list = edges === undefined || edges === null ? [] : edges;
+    const face_list = faces === undefined || faces === null ? [] : faces;
+    const co = new Float32Array(verts.length * 3);
+    for (let i = 0; i < verts.length; i++) { const v = __unwrap(verts[i]); if (!v || v.length !== 3) { throw __pydata("vertices[" + i + "] must be [x, y, z]"); } co[i * 3] = v[0]; co[i * 3 + 1] = v[1]; co[i * 3 + 2] = v[2]; }
+    const pairs = new Int32Array(edge_list.length * 2);
+    for (let i = 0; i < edge_list.length; i++) { const e = edge_list[i]; if (!e || e.length !== 2) { throw __pydata("edges[" + i + "] must be [v0, v1]"); } pairs[i * 2] = e[0]; pairs[i * 2 + 1] = e[1]; }
+    const sizes = new Int32Array(face_list.length); let total = 0;
+    for (let i = 0; i < face_list.length; i++) { const f = face_list[i]; if (!f || f.length < 3) { throw __pydata("faces[" + i + "] needs at least three vertices"); } sizes[i] = f.length; total += f.length; }
+    const corners = new Int32Array(total); let at = 0;
+    for (let i = 0; i < face_list.length; i++) { const f = face_list[i]; for (let j = 0; j < f.length; j++) { corners[at++] = f[j]; } }
+    __rna.pydata(this.__h, co, corners, sizes, pairs);
+  });
+  __method(p, "update", function () {});
+  __method(p, "validate", function () { return false; });
+  __method(p, "shade_flat", function () { const n = this.polygons.length; if (n > 0) { this.polygons.foreach_set("use_smooth", new Uint8Array(n)); } });
+  __method(p, "shade_smooth", function () { const n = this.polygons.length; if (n > 0) { this.polygons.foreach_set("use_smooth", new Uint8Array(n).fill(1)); } });
+}
+function __object_members(p) {
+  __method(p, "select_set", function (state) { __rna.sel(this.__h, !!state); });
+  __method(p, "select_get", function () { return __rna.selget(this.__h); });
+  __method(p, "visible_get", function () { return !this.hide_viewport; });
+  __member(p, "mode", function () { return "OBJECT"; });
+  __member(p, "users_collection", function () { const out = []; for (const c of __D.collections) { if (c.objects.get(this.name) !== null) { out.push(c); } } for (const s of __D.scenes) { const c = s.collection; if (c !== null && c.objects.get(this.name) !== null) { out.push(c); } } return out; });
+  __member(p, "children_recursive", function () { const out = []; const walk = (parent) => { for (const child of parent.children) { out.push(child); walk(child); } }; walk(this); return out; });
+  __member(p, "active_material", function () { const slots = this.material_slots; return slots.length > 0 ? slots.get(0) : null; });
+}
+function __scene_members(p) {
+  __method(p, "frame_set", function (frame, opts) { const sub = opts !== null && typeof opts === "object" ? opts.subframe : opts; __rna.frame(frame, sub === undefined ? 0 : sub); });
+}
+function __view_layer_members(p) {
+  __method(p, "update", function () { __rna.vlupdate(); });
+  __member(p, "objects", function () {
+    const all = __C.scene.objects; const o = Object.create(all);
+    __member(o, "active", function () { return __wrap(__rna.active()); }, function (ob) { __rna.setactive(ob === null || ob === undefined ? null : __unwrap(ob)); });
+    __member(o, "selected", function () { return all.filter((ob) => ob.select_get()); });
+    return o;
+  });
+}
+function __text_members(p) {
+  __method(p, "as_string", function () { return __rna.text(this.__h); });
+  __method(p, "from_string", function (body) { __rna.settext(this.__h, String(body)); });
+  __method(p, "write", function (body) { __rna.settext(this.__h, __rna.text(this.__h) + String(body)); });
+  __method(p, "clear", function () { __rna.settext(this.__h, ""); });
+}
+const __PROTOS = new Map();
+function __proto(type) {
+  let p = __PROTOS.get(type); if (p !== undefined) return p;
+  p = Object.create(__SB);
+  __hidden(p, "__type", type);
+  if (__SUBS[type] !== undefined) __hidden(p, "__subs", __SUBS[type]);
+  if (type === "Mesh") __mesh_members(p);
+  else if (type === "Object") __object_members(p);
+  else if (type === "Scene") __scene_members(p);
+  else if (type === "ViewLayer") __view_layer_members(p);
+  else if (type === "Text") __text_members(p);
+  __PROTOS.set(type, p); return p;
+}
+
+/* ---- collections ---- */
+const __CG = function (k) { if (k === "then" || k === "toJSON") return undefined; const n = +k; const e = Number.isInteger(n) && String(n) === k ? __rna.at(this.__h, n) : __rna.key(this.__h, k); return e < 0 ? undefined : __wrap(e); };
+const __CS = function (k) { throw __err(TypeError, this.__type + "['" + k + "'] = ...: collections are changed through their functions (new, link, remove, ...)", "RNA_TYPE"); };
+const __CD = function (k) { throw __err(TypeError, this.__type + "['" + k + "']: collections are changed through their functions (remove, unlink, ...)", "RNA_TYPE"); };
+const __CB = {};
+__member(__CB, "length", function () { return __rna.len(this.__h); });
+__method(__CB, "get", function (k, d) { const e = typeof k === "number" ? __rna.at(this.__h, k) : __rna.key(this.__h, String(k)); return e < 0 ? (d === undefined ? null : d) : __wrap(e); });
+__method(__CB, "at", function (i) { return this.get(i); });
+__method(__CB, "values", function () { return __rna.items(this.__h).map(__wrap); });
+__method(__CB, "keys", function () { const out = []; for (const o of this.values()) { const k = o.name; if (k !== undefined && k !== null) { out.push(k); } } return out; });
+__method(__CB, "items", function () { return this.values().map((o, i) => { const k = o.name; return [k === undefined || k === null ? i : k, o]; }); });
+__method(__CB, Symbol.iterator, function () { return this.values()[Symbol.iterator](); });
+__method(__CB, "forEach", function (f) { this.values().forEach(f); });
+__method(__CB, "map", function (f) { return this.values().map(f); });
+__method(__CB, "filter", function (f) { return this.values().filter(f); });
+__method(__CB, "find", function (f) { if (typeof f === "function") { return this.values().find(f); } return this.values().findIndex((o) => o.name === f); });
+__method(__CB, "new", function (...args) { return __wrap(__rna.make(this.__h, ...args.map(__unwrap))); });
+__method(__CB, "remove", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".remove(item): item is a member of the collection", "RNA_TYPE"); } __rna.remove(this.__h, __unwrap(item)); });
+__method(__CB, "link", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".link(item): item is a data-block", "RNA_TYPE"); } __rna.link(this.__h, __unwrap(item)); });
+__method(__CB, "append", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".append(item): item is a data-block", "RNA_TYPE"); } __rna.link(this.__h, __unwrap(item)); });
+__method(__CB, "unlink", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".unlink(item): item is a data-block", "RNA_TYPE"); } __rna.unlink(this.__h, __unwrap(item)); });
+__method(__CB, "toString", function () { return "<" + this.__type + ">"; });
+
+/* ---- wrappers ---- */
+const __WC = new Map();
+function __wrap(h) {
+  if (h === null || h === undefined || h < 0) return null;
+  const known = __WC.get(h); if (known !== undefined) return known;
+  const info = __rna.info(h);
+  let o;
+  if (info.k === "coll") { const p = Object.create(__CB); __hidden(p, "__type", info.t); o = __rna.hi(p, __CG, __CS, __CD); if (info.of === "Library") { __lib_install(o); } }
+  else if (info.k === "rec") { o = __rna.hi(__proto(info.t), __RG, __RS, __RD); }
+  else { throw new TypeError("not a data-block handle"); }
+  __hidden(o, "__h", h); __WC.set(h, o); return o;
+}
+__rna.global("__wrap", __wrap);
+
+/* ---- D and C ---- */
+const __DH = __rna.root(0);
+const __CH = __rna.root(1);
+const __D = __rna.hi(Object.prototype, function (k) {
+  if (k === "then" || k === "toJSON") return undefined;
+  const r = __rna.get(__DH, k);
+  return r === undefined ? undefined : __out(__DH, k, r);
+}, function (k) { throw __err(TypeError, "bpy.data." + k + " is read-only; change data through its collections (D.objects.new, D.objects.remove, ...)", "RNA_READ_ONLY"); });
+const __depsgraph = { update() { __rna.vlupdate(); } };
+const __C = __rna.hi(Object.prototype, function (k) {
+  if (k === "then" || k === "toJSON") return undefined;
+  if (k === "blend_data") return __D;
+  if (k === "mode") return "OBJECT";
+  if (k === "evaluated_depsgraph_get") return function () { __rna.vlupdate(); return __depsgraph; };
+  if (k === "selected_objects") { const r = __rna.get(__CH, k); return __wrap(r.__r).values(); }
+  if (k === "selected_editable_objects") { const r = __rna.get(__CH, "selected_objects"); return __wrap(r.__r).values().filter((ob) => ob.library === null); }
+  if (k === "visible_objects" || k === "selectable_objects" || k === "editable_objects") { return __C.scene.objects.filter((ob) => !ob.hide_viewport && (k !== "editable_objects" || ob.library === null)); }
+  const r = __rna.get(__CH, k);
+  return r === undefined ? undefined : __out(__CH, k, r);
+}, function (k) { throw __err(TypeError, "bpy.context." + k + " is read-only; make an object active with C.view_layer.objects.active = ob", "RNA_READ_ONLY"); });
+
+/* ---- D.libraries.load ---- */
+const __LIBFLAGS = ["link", "override", "relative", "assets_only", "reuse_local"];
+const __LIBLIST = ["assets_only", "types"];
+function __libcall(op, params) { return JSON.parse(__rna.lib(op, JSON.stringify(params))); }
+function __libnothing(given) { return __err(TypeError, "D.libraries.load(path, {" + Object.keys(given).join(", ") + "}): nothing to load. Name data-blocks per bpy.data collection, e.g. {collections: ['Hero'], objects: ['Prop'], materials: ['Skin']}, or call D.libraries.load(path) without options to list the library", "RNA_TYPE"); }
+function __libload(path, options) {
+  if (typeof path !== "string") { throw __err(TypeError, "D.libraries.load(path, options): path is a string", "RNA_TYPE"); }
+  const bare = options === undefined || options === null;
+  const given = bare ? {} : options;
+  const flags = {}; const datablocks = {}; let listingTypes = [];
+  for (const key of Object.keys(given)) {
+    if (key === "types") { listingTypes = Array.isArray(given[key]) ? given[key] : []; }
+    else if (__LIBFLAGS.includes(key)) { flags[key] = given[key]; }
+    else { datablocks[key] = given[key]; }
+  }
+  const types = Object.keys(datablocks);
+  const keys = Object.keys(given);
+  if (types.length === 0) {
+    if (!bare && !(keys.length > 0 && keys.every((key) => __LIBLIST.includes(key)))) { throw __libnothing(given); }
+    const listed = __libcall("list", { path: path, assets_only: flags.assets_only === true, types: listingTypes });
+    const out = { path: listed.path, version: listed.version, assets: listed.assets };
+    for (const type of Object.keys(listed.datablocks)) { out[type] = listed.datablocks[type]; }
+    return out;
+  }
+  if (types.every((type) => Array.isArray(datablocks[type]) && datablocks[type].length === 0)) { throw __libnothing(given); }
+  const got = __libcall("load", Object.assign({ path: path, datablocks: datablocks }, flags));
+  if (got.missing_count > 0) { const first = got.missing[0]; throw __err(Error, "D.libraries.load: '" + path + "' has no " + first.type + " named '" + first.name + "'", "RNA_TYPE"); }
+  const out = { path: got.path, link: got.link, override: got.override, shadowed: got.shadowed, libraries: got.libraries };
+  if (got.not_in_scene !== undefined && got.not_in_scene.length > 0) { out.not_in_scene = got.not_in_scene; }
+  /* A linked data-block keeps its name beside a local one of that name: pick by library. */
+  const linked = got.link === true && got.override !== true;
+  for (const type of Object.keys(got.datablocks)) {
+    const list = __D[type];
+    out[type] = got.datablocks[type].map((name) => {
+      if (list === undefined) return name;
+      const found = list.values().find((id) => id.name === name && (id.library !== null) === linked);
+      return found === undefined ? list.get(name) : found;
+    });
+  }
+  return out;
+}
+function __lib_install(libraries) { __method(libraries, "load", __libload); }
+
+/* ---- bpy.ops ---- */
+const __OM = new Map();
+function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? v.name : Array.isArray(v) ? v.map(__nm) : __unwrap(v); }
+function __names(o) { if (o === undefined || o === null) return "{}"; const r = {}; for (const k of Object.keys(o)) { r[k] = __nm(o[k]); } return JSON.stringify(r); }
+function __opwarn(id) { try { const w = __blops_take_warnings(); if (w.length) { __rna.warn(id, JSON.stringify(w)); for (let i = 0; i < w.length; i++) { __blops_report_warning(w[i]); } } } catch (e) {} }
+function __opfn(id) {
+  const f = function (kw, override) {
+    if (!__rna.hasop(id) && __blops_has(id)) { try { return __blops_call(id, __C, __D, kw === undefined ? {} : kw, override); } finally { __opwarn(id); } }
+    return __rna.op(id, __names(kw));
+  };
+  f.poll = function () { if (!__rna.hasop(id) && __blops_has(id)) { return __blops_poll(id, __C, __D, null); } return __rna.op(id, null); };
+  return f;
+}
+function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __rna.hi(Object.prototype, function (n) { if (n === "then" || n === "toJSON") return undefined; let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }
+const __ops = __rna.hi(Object.prototype, function (m) { return m === "then" || m === "toJSON" ? undefined : __opmod(m); }, undefined);
+
+/* ---- bpy.path ---- */
+function __path_error(message) { return __err(TypeError, message, "RNA_TYPE"); }
+function __path_str(fn, name, value) { if (typeof value !== "string") { throw __path_error("bpy.path." + fn + "(): " + name + " must be a string"); } return value; }
+function __slashes(p) { return __rna.windows ? p.replace(/\\/g, "/") : p; }
+function __native(p) { return __rna.windows ? p.replace(/\//g, "\\") : p; }
+function __path_split(p) { p = __slashes(p); const i = p.lastIndexOf("/") + 1; const head = p.slice(0, i); return [head !== "" && !/^\/+$/.test(head) ? head.replace(/\/+$/, "") : head, p.slice(i)]; }
+function __path_join(a, b) { if (b.startsWith("/")) { return b; } return a === "" || a.endsWith("/") ? a + b : a + "/" + b; }
+function __path_norm(p) { p = __slashes(p); if (p === "") { return "."; } const root = p.startsWith("///") ? "/" : p.startsWith("//") ? "//" : p.startsWith("/") ? "/" : ""; const comps = []; for (const comp of p.slice(root.length).split("/")) { if (comp === "" || comp === ".") { continue; } if (comp !== ".." || (root === "" && comps.length === 0) || (comps.length > 0 && comps[comps.length - 1] === "..")) { comps.push(comp); } else if (comps.length > 0) { comps.pop(); } } return root + comps.join("/") || "."; }
+function __path_splitext(p) { const sep = p.lastIndexOf("/"); const dot = p.lastIndexOf("."); if (dot > sep) { for (let i = sep + 1; i < dot; i++) { if (p.charAt(i) !== ".") { return [p.slice(0, dot), p.slice(dot)]; } } } return [p, ""]; }
+function __path_abs(p) { p = __slashes(p); return __path_norm(p.startsWith("/") || /^[a-zA-Z]:\//.test(p) ? p : __path_join(__slashes(__rna.cwd()), p)); }
+function __path_relative(path, start) {
+  if (path === "") { throw __path_error("bpy.path.relpath(): no path specified"); }
+  const from = __path_abs(start).split("/").filter((c) => c !== "");
+  const to = __path_abs(path).split("/").filter((c) => c !== "");
+  let i = 0;
+  while (i < from.length && i < to.length && from[i] === to[i]) { i++; }
+  const parts = [];
+  for (let n = i; n < from.length; n++) { parts.push(".."); }
+  for (let n = i; n < to.length; n++) { parts.push(to[n]); }
+  return parts.length === 0 ? "." : __native(parts.join("/"));
+}
+const __PATH_DIRTY = /[\u0000-\u002c\u002e\u002f\u003a-\u0040\u005b-\u005e\u0060\u007b-\u00fe]/g;
+const __path = {
+  abspath(path, opts) {
+    const o = opts === undefined || opts === null ? {} : opts;
+    path = __path_str("abspath", "path", path);
+    if (path.slice(0, 2) !== "//") { return path; }
+    const start = o.start === undefined || o.start === null ? __path_split(__D.filepath)[0] : __path_str("abspath", "start", o.start);
+    const tail = __slashes(path.slice(2)).replace(/^\/+/, "");
+    return start === "" ? tail : __native(__path_join(__slashes(start), tail));
+  },
+  relpath(path, opts) {
+    const o = opts === undefined || opts === null ? {} : opts;
+    path = __path_str("relpath", "path", path);
+    if (path.slice(0, 2) === "//") { return path; }
+    const start = o.start === undefined || o.start === null ? __path_split(__D.filepath)[0] : __path_str("relpath", "start", o.start);
+    return "//" + __path_relative(path, start);
+  },
+  basename(path) { path = __path_str("basename", "path", path); return __path_split(path.slice(0, 2) === "//" ? path.slice(2) : path)[1]; },
+  clean_name(name, opts) { const o = opts === undefined || opts === null ? {} : opts; name = __path_str("clean_name", "name", name); const replace = o.replace === undefined ? "_" : o.replace; return name.replace(__PATH_DIRTY, () => replace); },
+  display_name_from_filepath(name) { name = __path_str("display_name_from_filepath", "name", name); return __path_splitext(__path_split(name)[1])[0]; },
+  ensure_ext(filepath, ext, opts) { const o = opts === undefined || opts === null ? {} : opts; filepath = __path_str("ensure_ext", "filepath", filepath); ext = __path_str("ensure_ext", "ext", ext); const tail = filepath.slice(-ext.length); return (o.case_sensitive ? tail.endsWith(ext) : tail.toLowerCase().endsWith(ext.toLowerCase())) ? filepath : filepath + ext; },
+  is_subdir(path, directory) { path = __path_norm(__path_str("is_subdir", "path", path)); directory = __path_norm(__path_str("is_subdir", "directory", directory)); return path.length > directory.length && path.startsWith(directory.replace(/\/+$/, "") + "/"); },
+  native_pathsep(path) { path = __path_str("native_pathsep", "path", path); if (!__rna.windows) { return path.replace(/\\/g, "/"); } return path.startsWith("//") ? "//" + __native(path.slice(2)) : __native(path); },
+};
+
+/* The native operators' bodies reach bpy through this one handle. */
+__blops_bind({ data: __D, context: __C, ops: __ops, get path() { return __path; } });
+const __app = Object.freeze({ version: Object.freeze([5, 3, 0]), version_string: "5.3.0", background: true });
+export { __D as data, __C as context, __ops as ops, __path as path };
+export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path, app: __app });
+
+/* fs: reading a member it does not have throws a TypeError naming its methods, at the read. */
+{ const __ba_fs = __rna.hi(Object.prototype, function (k) { if (k === "then" || k === "toJSON") return undefined; throw new TypeError("fs has no member '" + k + "': its methods are " + Object.keys(this).map((m) => "fs." + m).join(", ") + (/append/i.test(String(k)) ? "; append: fs.write(p, (fs.exists(p) ? fs.read(p) : '') + text)" : "")); }); for (const k of Object.keys(fs)) Object.defineProperty(__ba_fs, k, { value: fs[k], enumerable: true }); __rna.global("fs", __ba_fs); }

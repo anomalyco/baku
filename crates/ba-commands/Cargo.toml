@@ -9,6 +9,11 @@ autotests = false
 name = "integration"
 path = "tests/integration.rs"
 
+[[test]]
+name = "pbt_oblit_pr6"
+path = "../../tear/tests/pbt_oblit_pr6.rs"
+required-features = ["script"]
+
 [dependencies]
 ba-edit = { path = "../ba-edit" }
 exr.workspace = true
@@ -30,6 +35,9 @@ ba-ext = { path = "../ba-ext" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-bl-ops = { path = "../ba-bl-ops" }
+# The native script host (native_script_ops) runs on the SDNA document engine and its linker.
+ba-core = { path = "../ba-core", default-features = false }
+ba-blend = { path = "../ba-blend" }
 ba-imaging = { path = "../ba-imaging" }
 ba-supervisor = { path = "../ba-supervisor" }
 blake3 = "1"
