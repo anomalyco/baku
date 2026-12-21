@@ -21,6 +21,8 @@
 # (only the SPDX Python-2.0.txt license text is exempt). BAKU_SCAN_ONLY=1 runs that gate alone,
 # read-only, against the existing install.
 #
+# BAKU_BUNDLE_CYCLES=1 also builds and installs the standalone Cycles worker as cycles\ (below).
+#
 # For Cargo tests, prepend BAKU_LIB_DIR to PATH in the invoking shell.
 [CmdletBinding()]
 param(
@@ -276,6 +278,7 @@ if (Test-Path "$src\source\creator\ba_shim.h") {
 # ship that, so build the Python-free OpenUSD overlay with tools/build-usd-nopy.ps1 and link against
 # it. The probe is fail-closed: a missing, empty or non-PE USD is an error, never "it doesn't need
 # replacing" (which would silently link the build against whatever nameless file was found).
+$stockLibs = $libs
 $usdLibrary = Join-Path $libs 'usd\lib\usd_ms.dll'
 if (-not (Test-Path -LiteralPath $usdLibrary -PathType Leaf)) { throw "no usd_ms.dll in $libs (set BLENDER_LIBDIR to Blender's lib\windows_x64)" }
 if ((Get-Item -LiteralPath $usdLibrary).Length -eq 0) { throw "$usdLibrary is empty (0 bytes)" }
@@ -427,6 +430,68 @@ $exported = foreach ($line in $symbols) {
 if (!$expected -or !$exported) { throw 'Missing Baku ABI' }
 $diff = Compare-Object $expected $exported
 if ($diff) { throw "DLL/header ABI mismatch: $($diff | Out-String)" }
+
+# BAKU_BUNDLE_CYCLES=1 (the release): the standalone Cycles worker, built from the same Blender
+# source and stock library tree with tools/build-cycles-sdk.ps1 and tools/build-cycles-worker.ps1
+# and installed as $prefix\cycles, which tools/release-build.ps1 and tools/release-build-lib.ps1
+# ship as lib\cycles. The shim patch and the worker's Cycles patch edit the same files, so the
+# tree goes back to stock Blender for that build and gets the shim patch again afterwards.
+if ($env:BAKU_BUNDLE_CYCLES -eq '1') {
+    $cyclesPatch = "$PSScriptRoot\..\patches\cycles-5.3-worker.patch"
+    $worker = "$root\worker"
+    if (Test-Path -LiteralPath "$prefix\cycles") { Remove-Item -LiteralPath "$prefix\cycles" -Recurse -Force }
+
+    # The worker compiles the BLAKE3 C sources of the crate Cargo.lock pins. The release builds the
+    # lib before it installs a Rust toolchain, so fetch that one crate, by the lock's checksum.
+    $lock = Get-Content -Raw -LiteralPath "$PSScriptRoot\..\Cargo.lock"
+    if ($lock -notmatch '(?m)^name = "blake3"\r?\nversion = "([0-9.]+)"\r?\nsource = "[^"\r\n]+"\r?\nchecksum = "([0-9a-f]{64})"') {
+        throw 'Cargo.lock pins no blake3 crate'
+    }
+    $blake3 = $Matches[1]
+    Get-Archive "$root\blake3.crate" $Matches[2] "https://static.crates.io/crates/blake3/blake3-$blake3.crate"
+    $registry = "$root\cargo\registry\src\crates.io"
+    if (Test-Path -LiteralPath "$registry\blake3-$blake3") { Remove-Item -LiteralPath "$registry\blake3-$blake3" -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $registry | Out-Null
+    Invoke-Checked tar.exe @('-xf', "$root\blake3.crate", '-C', $registry)
+
+    $names = 'BLENDER_SRC_ROOT', 'BLENDER_DIR', 'BLENDER_LIBDIR', 'BLENDER_BUILD_DIR', 'OPTIX_ROOT_DIR',
+        'PORTABLE_BLENDER_DIR', 'CARGO_HOME'
+    $saved = @{}
+    foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+    # build-cycles-sdk.ps1 marks an archive's library tree as a populated submodule.
+    $marker = "$stockLibs\.git"
+    $marked = Test-Path -LiteralPath $marker
+    Invoke-Checked git @('-C', $src, 'apply', '--reverse', $patch)
+    try {
+        $env:BLENDER_SRC_ROOT = $root
+        $env:BLENDER_DIR = $src
+        $env:BLENDER_LIBDIR = $stockLibs
+        $env:BLENDER_BUILD_DIR = "$root\build-cycles"
+        $env:OPTIX_ROOT_DIR = $optix
+        $env:PORTABLE_BLENDER_DIR = $portable
+        $env:CARGO_HOME = "$root\cargo"
+        & "$PSScriptRoot\build-cycles-sdk.ps1" -Jobs $Jobs
+        & "$PSScriptRoot\build-cycles-worker.ps1" -Jobs $Jobs -Out $worker | Out-Host
+        Copy-Item -LiteralPath "$worker\package" -Destination "$prefix\cycles" -Recurse
+    } finally {
+        foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+        if (Test-Path -LiteralPath "$src\intern\cycles\device\ba_external.h") {
+            Invoke-Checked git @('-C', $src, 'apply', '--reverse', $cyclesPatch)
+        }
+        Invoke-Checked git @('-C', $src, 'apply', $patch)
+        if (!$marked -and (Test-Path -LiteralPath $marker)) { [IO.Directory]::Delete($marker) }
+    }
+    # build-cycles-worker.ps1 verified the package's import closure and ran it with only the
+    # system directories on PATH. This is the copy the release ships.
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+        & "$prefix\cycles\ba-cycles-worker.exe" --version --features
+        if ($LASTEXITCODE) { throw 'The installed Cycles worker does not start' }
+    } finally {
+        $env:PATH = $savedPath
+    }
+}
 
 # The package must carry no CPython: interpreter DLL, boost::python export, or Python source file.
 Test-NoPythonInstall $prefix

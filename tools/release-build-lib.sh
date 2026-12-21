@@ -1,5 +1,16 @@
 #!/usr/bin/env bash
 # Build the standalone SDK in the unprivileged build job. No CLI or Blender prefix.
+#
+# When BAKU_LIB_DIR holds cycles/ (tools/ci-build-lib.sh with BAKU_BUNDLE_CYCLES=1, or
+# <prefix>/lib from tools/ci-build-native.sh), the SDK ships it as lib/cycles/: the
+# standalone ba-cycles-worker with its libraries, kernels and colour management, which
+# libba_ffi finds beside itself. BAKU_BUNDLE_CYCLES=1 makes a lib without it an error.
+# Every ELF/Mach-O file in the archive then passes the same portability and
+# Python-free gates as libba_ffi, and the smoke program renders with the bundled worker
+# from an empty environment.
+#
+# BLOOD=<blood executable> also checks, lints, builds and runs the shipped Blood
+# bindings against the extracted archive.
 set -euo pipefail
 die() { echo "release-build-lib: $*" >&2; exit 1; }
 
@@ -13,10 +24,17 @@ esac
 mkdir -p "${1:?usage: release-build-lib.sh <out>}"
 out=$(cd "$1" && pwd)
 cd "$(dirname "$0")/.."
+root=$PWD
 name=baku-lib-$version-$PLATFORM
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pkg=$work/$name
+cycles=
+if [ -n "${BAKU_LIB_DIR:-}" ] && [ -d "$BAKU_LIB_DIR/cycles" ]; then
+  cycles=$(cd "$BAKU_LIB_DIR/cycles" && pwd)
+elif [ "${BAKU_BUNDLE_CYCLES:-}" = 1 ]; then
+  die "BAKU_BUNDLE_CYCLES=1 needs cycles/ in BAKU_LIB_DIR"
+fi
 
 CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin \
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_STRIP=symbols \
@@ -26,6 +44,7 @@ cp "${CARGO_TARGET_DIR:-target}/release/$lib" "$pkg/lib/"
 cp crates/ba-ffi/include/baku.h "$pkg/include/"
 cp crates/ba-ffi/bindings/blood/{baku,package,smoke}.blood "$pkg/bindings/blood/"
 cp LICENSE "$pkg/"
+if [ -n "$cycles" ]; then cp -R "$cycles" "$pkg/lib/cycles"; fi
 cat > "$pkg/lib/pkgconfig/baku.pc" <<EOF
 prefix=\${pcfiledir}/../..
 libdir=\${prefix}/lib
@@ -53,38 +72,108 @@ cd "$work/check"
 sdk=$PWD/$name
 file=$sdk/lib/$lib
 [ -z "$(find "$sdk" \( -iname '*.py*' -o -iname '*python*' \) -print)" ] || die "Python payload"
+[ -z "$(find "$sdk" ! -type f ! -type d -print)" ] || die "Links or special files"
 
-# Keep each inspector's exit status: a failed inspection must fail the build.
-if [ "$PLATFORM" = linux-x64 ]; then
-  syms=$(nm -D "$file")
-  deps=$(readelf -d "$file")
-  if grep -Eq 'NEEDED.*\[[^]]*/|NEEDED.*\[(libX11|libGLX|libGL\.|libOpenGL)' <<< "$deps"; then
-    die "Non-portable dependency: $deps"
+# One ELF or Mach-O file. Keep each inspector's exit status: a failed inspection must fail
+# the build. Leaves its dynamic symbols in $syms and its dependencies in $deps.
+check_binary() {
+  local binary=$1 rel=${1#"$sdk"/} paths path dep linked versions loads
+  if [ "$PLATFORM" = linux-x64 ]; then
+    syms=$(nm -D "$binary")
+    deps=$(readelf -d "$binary")
+    if grep -Eq 'NEEDED.*\[[^]]*/|NEEDED.*\[(libX11|libGLX|libGL\.|libOpenGL)' <<< "$deps"; then
+      die "Non-portable dependency of $rel: $deps"
+    fi
+    paths=$(sed -nE 's/.*\((RUNPATH|RPATH)\).*\[(.*)\]/\2/p' <<< "$deps" | tr ':' '\n')
+    while IFS= read -r path; do
+      case "$path" in "" | \$ORIGIN | \$ORIGIN/*) ;; *) die "Unexpected search path $path in $rel" ;; esac
+    done <<< "$paths"
+    linked=$(env -u LD_LIBRARY_PATH ldd "$binary")
+    [[ "$linked" != *"not found"* ]] || die "$rel: $linked"
+    versions=$(readelf --version-info "$binary")
+    check_floor() {
+      local newest
+      newest=$(sed -nE "s/.*Name: $1_([0-9.]+).*/\1/p" <<< "$versions" | sort -V | tail -1)
+      [ "$(printf '%s\n%s\n' "$newest" "$2" | sort -V | tail -1)" = "$2" ] || die "$rel needs $1_$newest (floor $2)"
+    }
+    check_floor GLIBC 2.28
+    check_floor GLIBCXX 3.4.25
+  else
+    [ "$(lipo -archs "$binary")" = arm64 ] || die "Expected thin arm64: $rel"
+    syms=$(nm -g "$binary")
+    deps=$(otool -L "$binary")
+    loads=$(otool -l "$binary")
+    paths=$(awk '/cmd LC_RPATH/ { r=1 } r && /path / { print $2; r=0 }' <<< "$loads")
+    while IFS= read -r path; do
+      case "$path" in "" | @loader_path | @loader_path/* | @executable_path | @executable_path/*) ;; *) die "Unexpected search path $path in $rel" ;; esac
+    done <<< "$paths"
+    while IFS= read -r dep; do
+      case "$dep" in /usr/lib/* | /System/* | @rpath/* | @loader_path/*) ;; *) die "Unexpected dependency $dep of $rel" ;; esac
+    done <<< "$(awk 'NR > 1 {print $1}' <<< "$deps")"
   fi
-  paths=$(sed -nE 's/.*\((RUNPATH|RPATH)\).*\[(.*)\]/\2/p' <<< "$deps" | tr ':' '\n')
-  while IFS= read -r path; do
-    case "$path" in "" | \$ORIGIN | \$ORIGIN/*) ;; *) die "Unexpected search path $path" ;; esac
-  done <<< "$paths"
-  linked=$(env -u LD_LIBRARY_PATH ldd "$file")
-  [[ "$linked" != *"not found"* ]] || die "$linked"
-  versions=$(readelf --version-info "$file")
-  check_floor() {
-    local newest
-    newest=$(sed -nE "s/.*Name: $1_([0-9.]+).*/\1/p" <<< "$versions" | sort -V | tail -1)
-    [ "$(printf '%s\n%s\n' "$newest" "$2" | sort -V | tail -1)" = "$2" ] || die "Needs $1_$newest (floor $2)"
-  }
-  check_floor GLIBC 2.28
-  check_floor GLIBCXX 3.4.25
-else
-  [ "$(lipo -archs "$file")" = arm64 ] || die "Expected thin arm64"
+  if grep -Eq '(^|[[:space:]])_?(Py[A-Z_]|BPY_|boost.*python)' <<< "$syms" ||
+     grep -Ei 'libpython|Python\.framework' <<< "$deps"; then
+    die "Python symbols or dependencies in $rel"
+  fi
+}
+
+# The worker's closure is its own: every library a file under lib/cycles loads is the
+# system's or ships in lib/cycles/lib, and none of it is Blender, libbaku or Python.
+is_binary() {
+  case "$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')" in
+    7f454c46 | cffaedfe | cefaedfe | cafebabe | feedface | feedfacf) return 0 ;;
+  esac
+  return 1
+}
+
+check_cycles() {
+  local dir=$sdk/lib/cycles binary dep plugin count=0
+  [ -f "$dir/ba-cycles-worker" ] && [ -x "$dir/ba-cycles-worker" ] && is_binary "$dir/ba-cycles-worker" ||
+    die "No lib/cycles/ba-cycles-worker executable"
+  [ -s "$dir/colormanagement/config.ocio" ] || die "No lib/cycles/colormanagement/config.ocio"
+  # The denoiser loads its CPU device at run time: no import names it, so the file itself
+  # has to be a library.
+  compgen -G "$dir/lib/*OpenImageDenoise_device_cpu*" > /dev/null || die "No OIDN CPU plugin in lib/cycles/lib"
+  for plugin in "$dir"/lib/*OpenImageDenoise_device_cpu*; do
+    [ -f "$plugin" ] && is_binary "$plugin" || die "${plugin#"$sdk"/} is not a library"
+  done
+  if [ "$PLATFORM" = linux-x64 ]; then
+    [ -s "$dir/lib/kernel_optix.ptx.zst" ] || die "No Cycles GPU kernels in lib/cycles/lib"
+  else
+    [ -d "$dir/source/kernel/device/metal" ] || die "No Metal kernel sources in lib/cycles/source"
+  fi
+  [ -z "$(find "$dir" \( -iname 'baku*' -o -iname 'libbaku*' -o -iname 'bf_*' -o -iname 'libbf_*' \
+    -o -iname 'blender*' -o -iname 'libblender*' \) -print)" ] || die "libbaku or Blender in lib/cycles"
+  while IFS= read -r binary; do
+    is_binary "$binary" || continue
+    check_binary "$binary"
+    count=$((count + 1))
+    if [ "$PLATFORM" = linux-x64 ]; then
+      deps=$(sed -nE 's/.*\(NEEDED\).*\[(.*)\]/\1/p' <<< "$deps")
+    else
+      deps=$(awk 'NR > 1 {print $1}' <<< "$deps" | grep -Ev '^(/usr/lib/|/System/)' || true)
+    fi
+    while IFS= read -r dep; do
+      # What every glibc system has, with GCC's runtime as Blender itself requires it.
+      case "$dep" in
+        "" | ld-linux-x86-64.so.2 | libc.so.6 | libm.so.6 | libdl.so.2 | libpthread.so.0 | librt.so.1 | \
+        libgcc_s.so.1 | libstdc++.so.6) continue ;;
+      esac
+      # A plain name on Linux, one name below the loader's own directory on macOS.
+      dep=${dep#@rpath/}
+      dep=${dep#@loader_path/}
+      case "$dep" in */* | "" | . | ..) die "${binary#"$sdk"/} imports $dep from outside lib/cycles/lib" ;; esac
+      [ -f "$dir/lib/$dep" ] && is_binary "$dir/lib/$dep" ||
+        die "${binary#"$sdk"/} needs $dep, which is not a library in lib/cycles/lib"
+    done <<< "$deps"
+  done < <(find "$dir" -type f)
+  [ "$count" -ge 2 ] || die "Only $count binaries inspected in lib/cycles"
+  echo "lib/cycles: $count binaries portable and Python-free; $(du -sh "$dir" | cut -f1) unpacked"
+}
+
+check_binary "$file"
+if [ "$PLATFORM" = darwin-arm64 ]; then
   [ "$(otool -D "$file" | tail -1)" = "@rpath/$lib" ] || die "Wrong install name"
-  syms=$(nm -g "$file")
-  deps=$(otool -L "$file")
-  loads=$(otool -l "$file")
-  paths=$(awk '/cmd LC_RPATH/ { r=1 } r && /path / { print $2; r=0 }' <<< "$loads")
-  while IFS= read -r path; do
-    case "$path" in "" | @loader_path | @loader_path/* | @executable_path | @executable_path/*) ;; *) die "Unexpected search path $path" ;; esac
-  done <<< "$paths"
   while IFS= read -r dep; do
     case "$dep" in /usr/lib/* | /System/* | "@rpath/$lib") ;; *) die "Unexpected dependency $dep" ;; esac
   done <<< "$(awk 'NR > 1 {print $1}' <<< "$deps")"
@@ -92,26 +181,30 @@ fi
 for symbol in ba_last_error ba_scene_new ba_fluid_step_ns ba_render_bsg1_with_options; do
   grep -Eq " T _?$symbol$" <<< "$syms" || die "Missing export $symbol"
 done
-if grep -Eq '(^|[[:space:]])_?(Py[A-Z_]|BPY_|boost.*python)' <<< "$syms" ||
-   grep -Ei 'libpython|Python\.framework' <<< "$deps"; then
-  die "Python symbols or dependencies"
-fi
+if [ -n "$cycles" ]; then check_cycles; fi
 
 if command -v pkg-config >/dev/null; then
   PKG_CONFIG_PATH="$sdk/lib/pkgconfig" pkg-config --validate baku
 fi
-# A real scene round trip without requiring a GPU on the build runner.
-cat > smoke.c <<'EOF'
-#include <baku.h>
-int main(void) {
-  BaScene scene;
-  return ba_scene_new(&scene) || ba_scene_save_blend(scene, "sdk.blend") ||
-         ba_scene_free(scene) || ba_scene_open_blend("sdk.blend", &scene) ||
-         ba_scene_free(scene);
-}
-EOF
-cc -std=c11 -I"$sdk/include" smoke.c -L"$sdk/lib" -lba_ffi \
-  -Wl,-rpath,"$sdk/lib" -o smoke
-env -i PATH=/usr/bin:/bin HOME="$PWD" ./smoke
+# A real scene round trip without requiring a GPU on the build runner. With the worker in
+# the archive, also a CPU render: nothing names the worker, so the library has to find the
+# one beside it, and the program checks every pixel it gets back.
+cc -std=c11 -I"$sdk/include" "$root/crates/ba-ffi/tests/sdk_smoke.c" -L"$sdk/lib" -lba_ffi \
+  -Wl,-rpath,"$sdk/lib" -lm -o smoke
+env -i PATH=/usr/bin:/bin HOME="$PWD" ./smoke ${cycles:+render}
+if [ -n "${BLOOD:-}" ]; then
+  mkdir blood
+  cp "$sdk"/bindings/blood/*.blood blood/
+  (
+    cd blood
+    "$BLOOD" load .
+    "$BLOOD" check
+    "$BLOOD" lint
+    LIBRARY_PATH="$sdk/lib" "$BLOOD" build baku.main -o smoke
+    env -i PATH=/usr/bin:/bin HOME="$PWD" LD_LIBRARY_PATH="$sdk/lib" DYLD_LIBRARY_PATH="$sdk/lib" ./smoke
+  )
+  [ -z "$cycles" ] || [ -s blood/beauty.exr ] || die "The Blood smoke did not render with the bundled worker"
+  echo "Blood bindings: checked, linted, built and run with $("$BLOOD" --version)"
+fi
 mv "$archive" "$out/"
 ls -l "$out/$name.$ext"

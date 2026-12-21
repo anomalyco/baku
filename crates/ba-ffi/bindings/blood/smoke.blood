@@ -94,6 +94,15 @@ fn run() -> u8 needs { Baku } fails { BaError } {
         BaError { status } => status
     }
     if bad_render != BA_INVALID_ARGUMENT { return 11u8 }
+    // The SDK ships its worker: c"" finds it. A source build without one
+    // reports BA_IO.
+    let rendered: i32 = try {
+        render_bsg1(c"", c"smoke.bsg", c"smoke.bin", c"beauty.exr", c"CPU", Option.None)?
+        BA_OK
+    } catch {
+        BaError { status } => status
+    }
+    if rendered != BA_OK && rendered != BA_IO { return 12u8 }
     0u8
 }
 

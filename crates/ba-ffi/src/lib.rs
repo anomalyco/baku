@@ -6,6 +6,7 @@
 mod eval;
 mod fluid;
 mod scene;
+mod worker;
 pub use fluid::*;
 
 use ba_blend::writer::{Geometry, MeshObject, Scene, Transform};
@@ -457,7 +458,7 @@ pub unsafe extern "C" fn ba_render_bsg1_with_options(
         let options = unsafe { pointer(options.cast_mut())?.read() };
         let (worker, descriptor, arena, out, device) = unsafe {
             (
-                text(worker)?,
+                worker::requested(worker)?,
                 text(descriptor)?,
                 text(arena)?,
                 text(out_exr)?,
@@ -470,24 +471,23 @@ pub unsafe extern "C" fn ba_render_bsg1_with_options(
         {
             return Err(invalid("invalid render arguments"));
         }
-        let mut cmd = Command::new(worker);
-        cmd.args([
-            "--scene",
-            &descriptor,
-            "--arena",
-            &arena,
-            "--out-exr",
-            &out,
-            "--device",
-            &device,
-        ]);
+        let mut args = vec![
+            "--scene".to_owned(),
+            descriptor,
+            "--arena".to_owned(),
+            arena,
+            "--out-exr".to_owned(),
+            out,
+            "--device".to_owned(),
+            device,
+        ];
         let passes = if !aovs.is_null() && unsafe { *aovs } != 0 {
             unsafe { text(aovs) }?
         } else {
             String::new()
         };
         if !passes.is_empty() {
-            cmd.arg("--aovs").arg(&passes);
+            args.extend(["--aovs".to_owned(), passes.clone()]);
         }
         if options.transparent_film > 1
             || (options.transparent_film == 1
@@ -496,7 +496,7 @@ pub unsafe extern "C" fn ba_render_bsg1_with_options(
             return Err(invalid("transparent_film requires AOVs and no holdout"));
         }
         if options.transparent_film == 1 {
-            cmd.arg("--transparent-film");
+            args.push("--transparent-film".to_owned());
         }
         if let Some(index) = options.holdout_object_id.checked_sub(1) {
             if index >= 4096 || !passes.split(',').any(|p| p == "holdout") {
@@ -504,9 +504,12 @@ pub unsafe extern "C" fn ba_render_bsg1_with_options(
             }
             let entity = scene::id(3, index as usize);
             let hex: String = entity.iter().map(|b| format!("{b:02x}")).collect();
-            cmd.arg("--holdout-object").arg(hex);
+            args.extend(["--holdout-object".to_owned(), hex]);
         }
-        let result = cmd.output().map_err(io)?;
+        // Arguments are judged before the search: a missing worker never
+        // hides an invalid call.
+        let worker = worker::resolve(worker)?;
+        let result = Command::new(worker).args(args).output().map_err(io)?;
         if !result.status.success() {
             return Err(engine(format!(
                 "worker {}: {}",

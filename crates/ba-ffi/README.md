@@ -1,9 +1,11 @@
 # Baku standalone ABI
 
 `include/baku.h` is the public contract. This library uses the Rust scene, blend, geometry, animation
-and fluid engines directly. Rendering invokes a separately installed
-`ba-cycles-worker`; pass the executable path explicitly. A renderer is not
-required for scene, deformation or mask calls.
+and fluid engines directly. Rendering invokes `ba-cycles-worker`. The
+prebuilt SDK ships it in `lib/cycles`: pass `NULL` or `""` as the worker and
+the library finds it beside itself, with no environment to set. An explicit
+path, `BA_CORE_CYCLES_WORKER` or `BA_CYCLES_WORKER` selects another one. A
+renderer is not required for scene, deformation or mask calls.
 
 ## Prebuilt SDK
 
@@ -19,8 +21,9 @@ cc -std=c11 main.c $(pkg-config --cflags --libs baku) -Wl,-rpath,"$sdk/lib" -o a
 ```
 
 On Windows extract `windows-x64.zip` into its own directory. Use `include`
-for headers, link `lib\ba_ffi.dll.lib` with MSVC and put `bin\ba_ffi.dll`
-beside your executable.
+for headers, link `lib\ba_ffi.dll.lib` with MSVC and put the SDK's `bin` on
+`PATH`. To copy `bin\ba_ffi.dll` beside your executable instead, copy
+`lib\cycles` there too, as `cycles`.
 
 ## From source
 
@@ -40,7 +43,8 @@ cc -std=c11 -Wall -Wextra -Werror -Icrates/ba-ffi/include \
 ```
 
 Run `test_ffi /absolute/path/to/ba-cycles-worker` for beauty and multi-pass
-renders. Append `rig.blend Armature` to exercise rig evaluation. The example
+renders (`test_ffi ""` against the SDK, which ships its worker). Append
+`rig.blend Armature` to exercise rig evaluation. The example
 writes in the current directory. Windows builds produce `ba_ffi.dll`.
 
 ## Ownership and evaluation
@@ -76,7 +80,7 @@ writes in the current directory. Windows builds produce `ba_ffi.dll`.
 
 Copy `bindings/blood/baku.blood` into your host and include the C symbols
 from the example manifest in its FFI policy. The checked wrappers use `Baku`
-as an explicit service. With Blood 0.0.14, run in a scratch directory
+as an explicit service. With Blood 0.0.17, run in a scratch directory
 from the repo root (or set `sdk` as above to use the prebuilt SDK):
 
 ```sh
@@ -90,4 +94,5 @@ cp "${sdk:-crates/ba-ffi}"/bindings/blood/*.blood "$out/"
 ```
 
 The smoke program exercises mesh creation, transforms, geometry nodes,
-file round trips, export, failure statuses and all five mask reads.
+file round trips, export, failure statuses and all five mask reads. Against
+the SDK it also renders `beauty.exr` with the bundled worker.

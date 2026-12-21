@@ -1,4 +1,5 @@
-/* Run in an empty scratch directory. Optional argv[1] is the worker path. */
+/* Run in an empty scratch directory. Optional argv[1] is the worker path;
+ * "" renders with the worker shipped beside the library. */
 #include "baku.h"
 #include <assert.h>
 #include <math.h>
