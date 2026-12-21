@@ -486,6 +486,7 @@ fn child_env(device: Device, lib: &Path, jobs: &Path) -> Result<Vec<(&'static st
             "OCIO",
             lib.join("colormanagement").join("config.ocio").into(),
         ),
+        ("BA_CYCLES_PRIVATE_SLOTS", "1".into()),
         ("LD_LIBRARY_PATH", std::env::join_paths(libraries)?),
         ("HIP_VISIBLE_DEVICES", OsString::new()),
         ("ROCR_VISIBLE_DEVICES", OsString::new()),
@@ -987,20 +988,20 @@ fn seccomp_program(direct: bool) -> Vec<libc::sock_filter> {
         SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
     ));
     if direct {
-        // No namespace reaper or private network here. Permit renderer
-        // threads, never subprocesses, peer connections or cross-process signals.
+        // No namespace reaper or private network here. Permit spawning the
+        // Landlock-confined Cycles worker (non-namespace clone/fork/vfork;
+        // NAMESPACE_FLAGS are denied below) and keep the child pinned in the
+        // session created in pre_exec so process-group teardown reaps both.
+        // Deny peer sockets, cross-process signals and leaving the group.
         for number in [
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_fork,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_vfork,
             libc::SYS_connect,
             libc::SYS_accept,
             libc::SYS_accept4,
             libc::SYS_sendto,
             libc::SYS_sendmsg,
             libc::SYS_sendmmsg,
-            libc::SYS_kill,
+            libc::SYS_setsid,
+            libc::SYS_setpgid,
             libc::SYS_tkill,
             libc::SYS_tgkill,
             libc::SYS_rt_sigqueueinfo,
@@ -1013,21 +1014,20 @@ fn seccomp_program(direct: bool) -> Vec<libc::sock_filter> {
             program.push(branch(BPF_JMP | BPF_JEQ | BPF_K, number as u32, 0, 1));
             program.push(deny());
         }
+        // Allow kill(0, sig) (caller's own process group) only; deny every
+        // other PID (broker, -1, other groups, or nonzero high word).
         program.push(branch(
             BPF_JMP | BPF_JEQ | BPF_K,
-            libc::SYS_clone as u32,
+            libc::SYS_kill as u32,
             0,
-            3,
+            6,
         ));
         program.push(statement(BPF_LD | BPF_W | BPF_ABS, 16));
-        program.push(branch(
-            BPF_JMP | BPF_JSET | BPF_K,
-            libc::CLONE_THREAD as u32,
-            1,
-            0,
-        ));
+        program.push(branch(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2));
+        program.push(statement(BPF_LD | BPF_W | BPF_ABS, 20));
+        program.push(branch(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
         program.push(deny());
-        program.push(statement(BPF_LD | BPF_W | BPF_ABS, 0));
+        program.push(statement(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     }
     for number in denied_syscalls() {
         program.push(branch(BPF_JMP | BPF_JEQ | BPF_K, number, 0, 1));
@@ -1267,6 +1267,118 @@ mod tests {
         ] {
             assert!(denied.contains(&(number as u32)), "missing {number}");
         }
+    }
+
+    fn eval_bpf(program: &[libc::sock_filter], nr: u32, arg0: u64, arg1: u64) -> u32 {
+        const BPF_ALU_AND_K: u16 = 0x04 | 0x50;
+        let mut pc = 0usize;
+        let mut acc = 0u32;
+        loop {
+            let insn = program[pc];
+            pc += 1;
+            match insn.code {
+                c if c == BPF_LD | BPF_W | BPF_ABS => {
+                    acc = match insn.k {
+                        0 => nr,
+                        4 => AUDIT_ARCH,
+                        16 => arg0 as u32,
+                        20 => (arg0 >> 32) as u32,
+                        24 => arg1 as u32,
+                        other => panic!("unexpected BPF load offset {other}"),
+                    };
+                }
+                BPF_ALU_AND_K => acc &= insn.k,
+                c if c == BPF_JMP | BPF_JEQ | BPF_K => {
+                    pc += usize::from(if acc == insn.k { insn.jt } else { insn.jf });
+                }
+                c if c == BPF_JMP | BPF_JSET | BPF_K => {
+                    pc += usize::from(if acc & insn.k != 0 { insn.jt } else { insn.jf });
+                }
+                c if c == BPF_RET | BPF_K => return insn.k,
+                other => panic!("unexpected BPF opcode {other:#x}"),
+            }
+        }
+    }
+
+    #[test]
+    fn seccomp_direct_program_allows_worker_spawn_and_scopes_kill() {
+        let program = seccomp_program(true);
+        let eperm = SECCOMP_RET_ERRNO | libc::EPERM as u32;
+        let enosys = SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+        for (index, instruction) in program.iter().enumerate() {
+            if instruction.code & 0x07 != BPF_JMP {
+                continue;
+            }
+            let next = index as u32 + 1;
+            assert!(next + instruction.jt as u32 <= program.len() as u32);
+            assert!(next + instruction.jf as u32 <= program.len() as u32);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                eval_bpf(&program, libc::SYS_fork as u32, 0, 0),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                eval_bpf(&program, libc::SYS_vfork as u32, 0, 0),
+                SECCOMP_RET_ALLOW
+            );
+        }
+        assert_eq!(eval_bpf(&program, libc::SYS_clone3 as u32, 0, 0), enosys);
+        assert_eq!(
+            eval_bpf(&program, libc::SYS_clone as u32, libc::SIGCHLD as u64, 0),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_bpf(
+                &program,
+                libc::SYS_clone as u32,
+                (libc::CLONE_NEWUSER | libc::SIGCHLD) as u64,
+                0
+            ),
+            eperm
+        );
+        assert_eq!(
+            eval_bpf(&program, libc::SYS_kill as u32, 0, 0),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(eval_bpf(&program, libc::SYS_kill as u32, 1, 0), eperm);
+        assert_eq!(
+            eval_bpf(&program, libc::SYS_kill as u32, u64::MAX, 0),
+            eperm
+        );
+        assert_eq!(
+            eval_bpf(&program, libc::SYS_kill as u32, 1u64 << 32, 0),
+            eperm
+        );
+        for blocked in [
+            libc::SYS_setsid,
+            libc::SYS_setpgid,
+            libc::SYS_connect,
+            libc::SYS_sendto,
+            libc::SYS_tkill,
+            libc::SYS_tgkill,
+        ] {
+            assert_eq!(eval_bpf(&program, blocked as u32, 0, 0), eperm);
+        }
+        assert_eq!(
+            eval_bpf(
+                &program,
+                libc::SYS_socket as u32,
+                libc::AF_UNIX as u64,
+                libc::SOCK_SEQPACKET as u64
+            ),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_bpf(
+                &program,
+                libc::SYS_socket as u32,
+                libc::AF_INET as u64,
+                libc::SOCK_STREAM as u64
+            ),
+            eperm
+        );
     }
 
     #[test]
@@ -1771,6 +1883,7 @@ mod tests {
             "TZ",
             "BA_CYCLES_WORKER",
             "OCIO",
+            "BA_CYCLES_PRIVATE_SLOTS",
             "LD_LIBRARY_PATH",
             "CUDA_VISIBLE_DEVICES",
             "HIP_VISIBLE_DEVICES",
@@ -1985,6 +2098,11 @@ mod tests {
         assert!(env_strings.windows(3).any(|w| {
             w[0] == "--setenv" && w[1] == "OCIO" && w[2] == "/app/lib/colormanagement/config.ocio"
         }));
+        assert!(
+            env_strings.windows(3).any(|w| {
+                w[0] == "--setenv" && w[1] == "BA_CYCLES_PRIVATE_SLOTS" && w[2] == "1"
+            })
+        );
         assert!(env_strings.windows(3).any(|w| {
             w[0] == "--setenv" && w[1] == "LD_LIBRARY_PATH" && w[2] == "/app/lib:/app/lib/lib"
         }));

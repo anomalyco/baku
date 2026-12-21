@@ -267,10 +267,13 @@ pub fn prove_container(lib: &Path) -> Result<PathBuf> {
     Ok(job)
 }
 
-// Landlock applies to the renderer and its future threads, not the broker.
-// In particular /proc/<broker>, credentials, other jobs, and control paths
-// are never in the read set. No executable or special-file creation rights.
+// Landlock applies to the renderer and its future threads and worker child,
+// not the broker. /proc/<broker>, credentials, other jobs, container /dev/shm
+// and control paths stay closed (BA_CYCLES_PRIVATE_SLOTS=1 keeps worker frame
+// slots inside the private jobs scratch tree). Only ba-cycles-worker and the
+// system loader/library directories receive EXECUTE.
 fn restrict_files(job: &Path, lib: &Path, device: Device) -> Result<()> {
+    const EXEC: u64 = 1 << 0;
     const WRITE: u64 = 1 << 1;
     const READ: u64 = 1 << 2;
     const LIST: u64 = 1 << 3;
@@ -319,6 +322,7 @@ fn restrict_files(job: &Path, lib: &Path, device: Device) -> Result<()> {
         Ok(())
     };
     allow(lib, READ | LIST)?;
+    allow(&lib.join("ba-cycles-worker"), EXEC | READ)?;
     allow(&job.join("scene.blend"), READ)?;
     allow(&job.join("jobs"), SCRATCH | truncate)?;
     allow(&job.join("out/frame.png"), WRITE)?;
@@ -333,6 +337,13 @@ fn restrict_files(job: &Path, lib: &Path, device: Device) -> Result<()> {
         "/lib64",
         "/usr/local/nvidia/lib",
         "/usr/local/nvidia/lib64",
+    ] {
+        let path = Path::new(path);
+        if path.is_dir() {
+            allow(path, EXEC | READ | LIST)?;
+        }
+    }
+    for path in [
         "/usr/share/fonts",
         "/usr/share/vulkan",
         "/usr/share/glvnd",
@@ -450,7 +461,16 @@ mod tests {
         let job = tempfile::tempdir()?;
         let job = job.path();
         fs::create_dir(job.join("out"))?;
-        fs::create_dir(job.join("lib"))?;
+        fs::create_dir_all(job.join("lib/colormanagement"))?;
+        let true_bin = if Path::new("/usr/bin/true").is_file() {
+            "/usr/bin/true"
+        } else {
+            "/bin/true"
+        };
+        let worker = job.join("lib/ba-cycles-worker");
+        fs::copy(true_bin, &worker)?;
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755))?;
+        fs::write(job.join("lib/colormanagement/config.ocio"), "ocio")?;
         fs::write(job.join("scene.blend"), "scene")?;
         fs::write(job.join("broker-secret"), "private")?;
         let entry = Entry {
@@ -518,7 +538,37 @@ mod tests {
             assert_eq!(unsafe { libc::getrlimit(resource, &mut limit) }, 0);
             assert_eq!(limit.rlim_cur, cap);
         }
+        assert_eq!(std::env::var("BA_CYCLES_PRIVATE_SLOTS").as_deref(), Ok("1"));
+        // SAFETY: signal 0 tests permission only; setpgid/setsid are denied by seccomp.
+        unsafe {
+            assert_eq!(libc::kill(0, 0), 0);
+            assert_eq!(libc::kill(libc::getppid(), 0), -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            assert_eq!(libc::kill(-1, 0), -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            assert_eq!(libc::setpgid(0, 0), -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            assert_eq!(libc::setsid(), -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+        }
         restrict_files(&job, &lib, Device::Cpu)?;
+        assert!(
+            Command::new(lib.join("ba-cycles-worker"))
+                .status()?
+                .success()
+        );
+        assert!(
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg("true")
+                .status()
+                .is_err()
+        );
+        let untrusted = job.join("jobs/tmp/untrusted");
+        fs::copy(lib.join("ba-cycles-worker"), &untrusted)?;
+        fs::set_permissions(&untrusted, fs::Permissions::from_mode(0o755))?;
+        assert!(Command::new(&untrusted).status().is_err());
+        assert!(fs::write("/dev/shm/ba-direct-probe", "x").is_err());
         assert!(fs::read(job.join("broker-secret")).is_err());
         assert!(fs::read(format!("/proc/{}/environ", unsafe { libc::getppid() })).is_err());
         assert_eq!(fs::read(job.join("scene.blend"))?, b"scene");
