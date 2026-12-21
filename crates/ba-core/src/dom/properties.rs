@@ -560,7 +560,8 @@ impl NativeEngine {
             if curve.int("flag") & ((1 << 4) | (1 << 10)) != 0 {
                 continue;
             }
-            if curve_rna_path(curve) != full_path {
+            let stored = curve_rna_path(curve);
+            if stored != full_path && !self.driver_names(h, path, &stored) {
                 continue;
             }
             if let Some(index) = index

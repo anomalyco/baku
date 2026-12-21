@@ -786,8 +786,87 @@ impl NativeEngine {
 
     /// Resolve the block that holds animation data for `h`, its namespace
     /// owner, and the full RNA path for `path` relative to that block.
+    /// A material or world addresses its nodes through the embedded tree,
+    /// which owns their animation data.
+    fn driver_base(&self, h: Handle, path: &str) -> Handle {
+        if path.starts_with("nodes[")
+            && let Ok(Some(tree)) = self.node_tree(h)
+        {
+            return tree;
+        }
+        h
+    }
+
+    /// The record and property that `path` names from `h`, and where its
+    /// driver is stored. A driver animates one property of its owner: a path
+    /// into another ID or an element subscript is refused.
+    fn driver_property(&self, h: Handle, path: &str) -> Result<(Handle, String, DriverTargetInfo)> {
+        let h = self.driver_base(h, path);
+        let target = self.driver_full_path(h, path)?;
+        let (record, leaf) = match self.resolve_record(h, path) {
+            Ok((record, leaf)) if record.key != h.key => (record, leaf),
+            _ => (h, path.to_owned()),
+        };
+        if record.key != h.key
+            && self.driver_full_path(record, &leaf)?.target_key != target.target_key
+        {
+            return Err(ShimError::new(
+                BA_ERR_BLENDER,
+                RNA_TYPE,
+                "driver_add(): path spans ID blocks".to_owned(),
+            ));
+        }
+        if leaf.ends_with(']') && !leaf.ends_with("\"]") {
+            return Err(ShimError::new(
+                BA_ERR_BLENDER,
+                RNA_TYPE,
+                "driver_add(): path includes an index; pass it as the index argument".to_owned(),
+            ));
+        }
+        Ok((record, leaf, target))
+    }
+
+    /// Stored driver paths on the owner of `target` that name `leaf` on
+    /// `record`. Blender addresses a socket by index where a record handle
+    /// yields its name, so one channel has more than one spelling.
+    fn driver_aliases(&self, target: &DriverTargetInfo, record: Handle, leaf: &str) -> Vec<String> {
+        let Ok(owner) = self.handle(target.target_key) else {
+            return Vec::new();
+        };
+        let Ok(value) = self.value(owner) else {
+            return Vec::new();
+        };
+        value
+            .follow("adt")
+            .into_iter()
+            .flat_map(|adt| adt.list("drivers"))
+            .map(driver_curve_path)
+            .filter(|stored| {
+                *stored == target.full_path
+                    || self
+                        .resolve_record(owner, stored)
+                        .is_ok_and(|(found, rest)| found.key == record.key && rest == leaf)
+            })
+            .collect()
+    }
+
+    /// Whether the stored driver path `stored` names `path` on `h`.
+    pub(super) fn driver_names(&self, h: Handle, path: &str, stored: &str) -> bool {
+        let Ok(target) = self.driver_full_path(h, path) else {
+            return false;
+        };
+        let Ok(owner) = self.handle(target.target_key) else {
+            return false;
+        };
+        stored == target.full_path
+            || self
+                .resolve_record(owner, stored)
+                .is_ok_and(|(found, rest)| found.key == h.key && rest == path)
+    }
+
     fn driver_full_path(&self, h: Handle, path: &str) -> Result<DriverTargetInfo> {
         validate_data_path(path)?;
+        let h = self.driver_base(h, path);
         let value = self.value(h)?;
         let ty = value.ty();
         if h.old() == h.owner() || ty == "bNodeTree" || value.field("adt").is_some() {
@@ -995,31 +1074,21 @@ impl NativeEngine {
     pub fn driver_add(&mut self, h: Handle, path: &str, index: i32) -> Result<Vec<Handle>> {
         validate_data_path(path)?;
         self.writable(h)?;
-        let h = if path.starts_with("nodes[") && matches!(self.value(h)?.ty(), "Material" | "World")
-        {
-            self.node_tree(h)?.unwrap_or(h)
-        } else {
-            h
-        };
-        let target = self.driver_full_path(h, path)?;
+        let (record, leaf, target) = self.driver_property(h, path)?;
+        let taken = self.driver_aliases(&target, record, &leaf);
         let namespace_owner = target.namespace_owner;
         let target_key = target.target_key;
         let full_path = target.full_path;
-        let shape = match self.get_json(h, path) {
+        let shape = match self.get_json(record, &leaf) {
             Ok(shape) => shape,
             Err(error) => {
-                if let Some(key) = simple_custom_property_path(path)
-                    && h.old() == h.owner()
-                {
-                    self.idprop_get(h, &key)?
+                if let Some(key) = simple_custom_property_path(&leaf) {
+                    self.idprop_get(record, &key)?
                 } else {
-                    match self.property_values(h, path) {
-                        Ok(values) => match values.len() {
-                            0 => json!([]),
-                            1 => json!(values[0]),
-                            _ => json!(values),
-                        },
-                        Err(_) => return Err(error),
+                    match self.pose_property_values(record, self.value(record)?, &leaf) {
+                        Some(values) if values.len() == 1 => json!(values[0]),
+                        Some(values) => json!(values),
+                        None => return Err(error),
                     }
                 }
             }
@@ -1086,7 +1155,8 @@ impl NativeEngine {
             let adt_key = ensure_anim_data(e, target_key)?;
             for &want in &indices {
                 if existing.iter().any(|(existing_path, existing_index)| {
-                    existing_path == &path_owned && *existing_index == want
+                    (existing_path == &path_owned || taken.contains(existing_path))
+                        && *existing_index == want
                 }) {
                     return Err(ShimError::new(
                         BA_ERR_BLENDER,
@@ -1135,7 +1205,10 @@ impl NativeEngine {
             ));
         }
         self.writable(h)?;
+        let h = self.driver_base(h, path);
         let target = self.driver_full_path(h, path)?;
+        let (record, leaf) = self.resolve_record(h, path).unwrap_or((h, path.to_owned()));
+        let aliases = self.driver_aliases(&target, record, &leaf);
         let namespace_owner = target.namespace_owner;
         let target_key = target.target_key;
         let full_path = target.full_path;
@@ -1147,7 +1220,9 @@ impl NativeEngine {
             for curve in e.value(adt_key)?.list("drivers") {
                 let curve_path = driver_curve_path(curve);
                 let curve_index = curve.int("array_index") as i32;
-                if curve_path != full_path || (index >= 0 && curve_index != index) {
+                if (curve_path != full_path && !aliases.contains(&curve_path))
+                    || (index >= 0 && curve_index != index)
+                {
                     continue;
                 }
                 let curve_old = curve.old();
@@ -2176,5 +2251,72 @@ mod tests {
             assert!(adt.list("drivers").any(|curve| driver_curve_path(curve)
                 == "nodes[\"Principled BSDF\"].outputs[\"Roughness\"].default_value"));
         }
+    }
+
+    #[test]
+    fn node_drivers_alias_indexed_and_named_socket_paths() {
+        let mut engine = factory_engine();
+        let material = engine.create(Kind::Material, "Mat").unwrap();
+        let tree = engine.create_node_tree(material, "Tree").unwrap();
+        let node = engine
+            .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
+            .unwrap();
+        let socket = engine
+            .create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")
+            .unwrap();
+        let indexed = "nodes[\"Principled BSDF\"].inputs[0].default_value";
+        let curve = engine.driver_add(material, indexed, 0).unwrap()[0];
+        engine.driver_set_expression(curve, "1.0").unwrap();
+        assert_eq!(
+            engine
+                .set_f64(socket, "default_value", 0.5)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        assert!(engine.driver_add(socket, "default_value", 0).is_err());
+        assert!(engine.driver_add(tree, indexed, 0).is_err());
+        assert!(engine.driver_remove(socket, "default_value", 0).unwrap());
+        engine.set_f64(socket, "default_value", 0.5).unwrap();
+        engine.driver_add(socket, "default_value", 0).unwrap();
+        assert!(engine.driver_remove(material, indexed, 0).unwrap());
+        assert!(!engine.driver_remove(material, indexed, 0).unwrap());
+    }
+
+    #[test]
+    fn driver_add_rejects_paths_that_are_not_one_property_of_the_owner() {
+        let mut engine = factory_engine();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let camera = engine.find(Kind::Object, "Camera").unwrap();
+        let before = engine.exact_save().to_vec();
+        for (handle, path, index) in [
+            (camera, "data.lens", 0),
+            (cube, "location[1]", 0),
+            (cube, "id.name", 0),
+            (cube, "loc", -1),
+        ] {
+            assert!(
+                engine.driver_add(handle, path, index).is_err(),
+                "{path} was accepted"
+            );
+        }
+        assert_eq!(engine.exact_save(), before);
+        let material = engine.create(Kind::Material, "Mat").unwrap();
+        let tree = engine.create_node_tree(material, "Tree").unwrap();
+        let node = engine
+            .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
+            .unwrap();
+        engine
+            .create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")
+            .unwrap();
+        assert!(
+            engine
+                .driver_add(
+                    material,
+                    "node_tree.nodes[\"Principled BSDF\"].inputs[0].default_value",
+                    0
+                )
+                .is_err()
+        );
     }
 }

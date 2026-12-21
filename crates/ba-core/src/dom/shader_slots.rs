@@ -408,8 +408,18 @@ fn sync_mesh_users(
 
 pub(super) fn sync_object_to_mesh(edit: &mut Edit, object_id: u64, mesh_id: u64) -> Result<()> {
     let count = mesh_slots_edit(edit, mesh_id)?.len();
+    let state = object_slots_edit(edit, object_id)?;
+    let mut materials = state.object;
+    let mut bits = state.bits;
+    materials.resize(count, 0);
+    bits.resize(count, 0);
+    for (material, bit) in materials.iter_mut().zip(&bits) {
+        if *bit == 0 {
+            *material = 0;
+        }
+    }
     let actcol = clamp_actcol(edit, object_id, count)?;
-    write_object_table(edit, object_id, &vec![0; count], &vec![0; count], actcol)
+    write_object_table(edit, object_id, &materials, &bits, actcol)
 }
 
 fn append_mesh_slot_edit(edit: &mut Edit, mesh_id: u64, material: u64) -> Result<()> {
@@ -1590,6 +1600,24 @@ mod tests {
         assert_eq!(err.kind, super::super::RNA_LINKED);
         assert!(!engine.diff(&before).authored_changed);
         assert_eq!(engine.value(linked)?.int("totcol"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn assigning_a_mesh_keeps_object_linked_slots() -> Result<()> {
+        let mut engine = factory()?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let base = engine.create(Kind::Material, "Base")?;
+        let over = engine.create(Kind::Material, "Over")?;
+        engine.append_material(cube, base)?;
+        engine.edit(|e| super::write_object_table(e, cube.old(), &[over.old()], &[1], 1))?;
+        assert_eq!(engine.material_slots(cube)?, vec![Some(over)]);
+        let other = engine.create(Kind::Mesh, "Other")?;
+        engine.append_material(other, base)?;
+        engine.append_material(other, base)?;
+        engine.set_ptr(cube, "data", Some(other))?;
+        assert_eq!(engine.material_slots(cube)?, vec![Some(over), Some(base)]);
+        assert_eq!(engine.value(cube)?.data("matbits").unwrap()[..2], [1, 0]);
         Ok(())
     }
 }

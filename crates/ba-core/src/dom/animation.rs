@@ -1282,7 +1282,12 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::range(format!("array index {index} out of range")))
     }
 
-    fn pose_property_values(&self, h: Handle, value: Value<'_>, path: &str) -> Option<Vec<f32>> {
+    pub(super) fn pose_property_values(
+        &self,
+        h: Handle,
+        value: Value<'_>,
+        path: &str,
+    ) -> Option<Vec<f32>> {
         match value.ty() {
             "bPoseChannel" if pose_property_name(path) => {
                 simple_property_values(self.document(), value, path)
@@ -1338,6 +1343,31 @@ impl NativeEngine {
         let steps = parse_rna_steps(path)?;
         let (handle, rest) = self.relative_resolve_base(h, &steps)?;
         self.relative_read_property(handle, &rest)
+    }
+
+    /// Split a path relative to `h` into the record it addresses and the
+    /// property path on that record.
+    pub(super) fn resolve_record(&self, h: Handle, path: &str) -> Result<(Handle, String)> {
+        let steps = parse_rna_steps(path)?;
+        let (record, rest) = self.relative_resolve_base(h, &steps)?;
+        let mut leaf = String::new();
+        for step in &rest {
+            match step {
+                RnaStep::Field(name) => {
+                    if !leaf.is_empty() {
+                        leaf.push('.');
+                    }
+                    leaf.push_str(name);
+                }
+                RnaStep::Key(key) => {
+                    leaf.push_str("[\"");
+                    leaf.push_str(&escape_rna_name(key));
+                    leaf.push_str("\"]");
+                }
+                RnaStep::Index(index) => leaf.push_str(&format!("[{index}]")),
+            }
+        }
+        Ok((record, leaf))
     }
 
     fn relative_resolve_base(
