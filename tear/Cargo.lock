@@ -240,19 +240,23 @@ name = "ba-commands"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-anim",
  "ba-bake-gpu",
  "ba-bl-ops",
+ "ba-blend",
  "ba-cloth-gpu",
+ "ba-core",
  "ba-edit",
  "ba-eval-gpu",
  "ba-ext",
  "ba-fluid-gpu",
  "ba-frames",
- "ba-freestyle",
+ "ba-hair-gpu",
  "ba-imaging",
  "ba-protocol",
  "ba-remesh-gpu",
  "ba-rigid-gpu",
+ "ba-scene-graph",
  "ba-spec",
  "ba-supervisor",
  "base64 0.22.1",
@@ -275,10 +279,12 @@ dependencies = [
  "psychoscript-std",
  "quick-xml",
  "rayon",
+ "ruzstd 0.9.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "ufbx",
  "ufbx-write",
  "windows-sys 0.61.2",
 ]
@@ -432,15 +438,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ba-fluid"
-version = "0.7.5"
-dependencies = [
- "libc",
- "psychoscript",
- "serde_json",
-]
-
-[[package]]
 name = "ba-fluid-gpu"
 version = "0.7.5"
 dependencies = [
@@ -480,16 +477,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
-]
-
-[[package]]
-name = "ba-freestyle"
-version = "0.7.5"
-dependencies = [
- "blender-sys",
- "libc",
- "psychoscript",
- "psychoscript-std",
 ]
 
 [[package]]
@@ -854,7 +841,6 @@ dependencies = [
 name = "blender-sys"
 version = "0.7.5"
 dependencies = [
- "ba-fluid",
  "libc",
  "serde_json",
  "windows-sys 0.61.2",

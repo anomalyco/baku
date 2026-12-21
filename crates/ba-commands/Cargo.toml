@@ -10,6 +10,15 @@ name = "integration"
 path = "tests/integration.rs"
 
 [[test]]
+name = "pbt_oblit_pr5b"
+path = "../../tear/tests/pbt_oblit_pr5b.rs"
+
+[[test]]
+name = "pbt_oblit_pr5c"
+path = "../../tear/tests/pbt_oblit_pr5c.rs"
+required-features = ["test-hooks", "script"]
+
+[[test]]
 name = "pbt_oblit_pr6"
 path = "../../tear/tests/pbt_oblit_pr6.rs"
 required-features = ["script"]
@@ -28,6 +37,11 @@ manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 ba-remesh-gpu = { path = "../ba-remesh-gpu" }
 ba-bake-gpu = { path = "../ba-bake-gpu" }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }
+ba-hair-gpu = { path = "../ba-hair-gpu" }
+ba-core = { path = "../ba-core", default-features = false }
+ba-blend = { path = "../ba-blend" }
+ba-anim = { path = "../ba-anim" }
+ba-scene-graph = { path = "../ba-scene-graph" }
 sha2.workspace = true
 anyhow.workspace = true
 blender-sys = { path = "../blender-sys" }
@@ -35,9 +49,6 @@ ba-ext = { path = "../ba-ext" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-bl-ops = { path = "../ba-bl-ops" }
-# The native script host (native_script_ops) runs on the SDNA document engine and its linker.
-ba-core = { path = "../ba-core", default-features = false }
-ba-blend = { path = "../ba-blend" }
 ba-imaging = { path = "../ba-imaging" }
 ba-supervisor = { path = "../ba-supervisor" }
 blake3 = "1"
@@ -53,6 +64,8 @@ tempfile = "3"
 glam = "0.30"
 gltf = { version = "1.4", default-features = false, features = ["utils", "KHR_lights_punctual", "KHR_texture_transform", "allow_empty_texture", "extras"] }
 ufbx-write = { path = "../ufbx-write" }
+ufbx = "0.11.7"
+ruzstd = "0.9.1"
 meshopt-pure = "1.3.0"
 quick-xml = "0.42"
 draco-gltf = { version = "=0.11.1", default-features = false, features = ["draco-encode"] }
@@ -81,7 +94,6 @@ ba-commands = { path = ".", features = ["test-hooks"] }
 flate2 = "1"
 ba-mcp = { path = "../ba-mcp" }
 image = { workspace = true }
-ufbx = "0.11.7"
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
