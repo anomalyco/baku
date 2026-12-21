@@ -92,9 +92,7 @@ pub(super) fn last(
         let name = last_name(base, layer);
         let user = material::user_material(engine, &name);
         upload(engine, &name, &surface)?;
-        materials
-            .bind(engine, &name, layer, user.as_deref())
-            .map_err(error)?;
+        materials.bind(engine, &name, layer, user).map_err(error)?;
         names.push(name);
     }
     Ok(names)
@@ -135,8 +133,11 @@ fn visibility(
 
 fn owned(engine: &NativeEngine, id: Handle, base: &str) -> bool {
     engine
-        .idprop_get(id, OWNER)
-        .is_ok_and(|value| value.as_str() == Some(base))
+        .value(id)
+        .is_ok_and(|value| value.ptr("id.lib") == 0 && value.int("id.flag") & 512 == 0)
+        && engine
+            .idprop_get(id, OWNER)
+            .is_ok_and(|value| value.as_str() == Some(base))
 }
 
 fn set_owner(engine: &mut NativeEngine, kind: Kind, name: &str, base: &str) -> Result<(), String> {
@@ -196,14 +197,12 @@ fn replaceable(engine: &NativeEngine, group: Handle, base: &str) -> Result<bool,
 }
 
 /// Remove a keyed object, and its mesh and visibility action when nothing else uses them.
-fn remove_mesh(engine: &mut NativeEngine, name: &str) -> Result<(), String> {
-    let object = engine.find(Kind::Object, name).map_err(text)?;
+fn remove_mesh(engine: &mut NativeEngine, object: Handle) -> Result<(), String> {
     let value = engine.value(object).map_err(text)?;
-    let mesh = value.follow("data").map(|data| data.id_name().to_owned());
-    let action = value
-        .follow("adt")
-        .and_then(|adt| adt.follow("action"))
-        .map(|action| action.id_name().to_owned());
+    // The addresses are the references we have actually checked. Names can be shared
+    // between local IDs and a linked library.
+    let mesh = value.ptr("data");
+    let action = value.follow("adt").map_or(0, |adt| adt.ptr("action"));
     engine.remove(object).map_err(text)?;
     let in_use = |engine: &NativeEngine, kind: Kind, id: Handle| {
         engine.items(Kind::Object).into_iter().any(|other| {
@@ -216,8 +215,11 @@ fn remove_mesh(engine: &mut NativeEngine, name: &str) -> Result<(), String> {
         })
     };
     for (kind, id) in [(Kind::Mesh, mesh), (Kind::Action, action)] {
-        if let Some(id) = id
-            && let Ok(handle) = engine.find(kind, &id)
+        if id != 0
+            && let Some(handle) = engine.items(kind).into_iter().find(|h| h.old() == id)
+            && engine
+                .value(handle)
+                .is_ok_and(|v| v.ptr("id.lib") == 0 && v.int("id.flag") & 512 == 0)
             && !in_use(engine, kind, handle)
         {
             // The engine refuses to remove a datablock something else still points at
@@ -233,7 +235,7 @@ fn remove_mesh(engine: &mut NativeEngine, name: &str) -> Result<(), String> {
 fn take_previous(
     engine: &mut NativeEngine,
     base: &str,
-) -> Result<BTreeMap<String, String>, CommandError> {
+) -> Result<BTreeMap<String, Handle>, CommandError> {
     let Ok(group) = engine.find(Kind::Collection, base) else {
         return Ok(BTreeMap::new());
     };
@@ -242,25 +244,19 @@ fn take_previous(
             "collection '{base}' is in use; choose a new output_object"
         )));
     }
-    let mut names = Vec::new();
-    for object in engine
+    let objects = engine
         .collection_items(group, "objects")
-        .map_err(|e| error(text(e)))?
-    {
-        names.push(scene::name(engine, object)?);
-    }
+        .map_err(|e| error(text(e)))?;
     let mut looks = BTreeMap::new();
-    for name in &names {
-        if let Some(look) = material::user_material(engine, name) {
-            looks.insert(name.clone(), look);
+    for &object in &objects {
+        let name = scene::name(engine, object)?;
+        if let Some(look) = material::user_material(engine, &name) {
+            looks.insert(name, look);
         }
     }
-    for name in &names {
-        remove_mesh(engine, name).map_err(error)?;
+    for object in objects {
+        remove_mesh(engine, object).map_err(error)?;
     }
-    let group = engine
-        .find(Kind::Collection, base)
-        .map_err(|e| error(text(e)))?;
     engine.remove(group).map_err(|e| error(text(e)))?;
     Ok(looks)
 }
@@ -377,7 +373,7 @@ pub(super) fn keyed(
         scene::move_to_collection(engine, name, base)?;
         set_owner(engine, Kind::Object, name, base).map_err(error)?;
         materials
-            .bind(engine, name, *layer, looks.get(name).map(String::as_str))
+            .bind(engine, name, *layer, looks.get(name).copied())
             .map_err(error)?;
         let after = frame
             .saturating_add(seq.output.stride)
@@ -420,9 +416,7 @@ fn seek(
     let user = material::user_material(engine, object);
     let materials = Materials::resolve(engine, seq, materials).map_err(error)?;
     upload(engine, object, surface)?;
-    materials
-        .bind(engine, object, layer, user.as_deref())
-        .map_err(error)
+    materials.bind(engine, object, layer, user).map_err(error)
 }
 
 /// Names of the attributes stored on the mesh of `object`.
@@ -1230,6 +1224,46 @@ mod tests {
         let used = engine.value(light).unwrap().follow("adt").unwrap();
         assert_eq!(used.follow("action").unwrap().id_name(), shared.as_str());
         synthetic::assert_keyed(engine, "Take", &take);
+    }
+
+    #[test]
+    fn a_retake_keeps_fake_user_meshes_and_actions() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let take = written(root.path(), "take", 7);
+        let import = json!({"sequence_dir":"take","output_object":"Take"});
+        session
+            .run("fluid.import_sequence", import.clone())
+            .unwrap();
+        let frame = take
+            .liquid
+            .iter()
+            .find(|f| !f.positions.is_empty())
+            .unwrap()
+            .frame;
+        let object = session
+            .engine
+            .find(Kind::Object, &format!("Take.liquid.{frame:04}"))
+            .unwrap();
+        let mesh = session.engine.ptr(object, "data").unwrap().unwrap();
+        let adt = session
+            .engine
+            .ptr(object, "animation_data")
+            .unwrap()
+            .unwrap();
+        let action = session.engine.ptr(adt, "action").unwrap().unwrap();
+        for id in [mesh, action] {
+            session.engine.set_bool(id, "use_fake_user", true).unwrap();
+        }
+        session.run("fluid.import_sequence", import).unwrap();
+        for id in [mesh, action] {
+            let kept = session
+                .engine
+                .document()
+                .get(id.old())
+                .expect("protected datablock");
+            assert_ne!(kept.int("id.flag") & 512, 0);
+        }
     }
 
     /// A sequence with one empty thin-film sample and the look `look`, without files.

@@ -36,7 +36,7 @@ fn id_name(engine: &NativeEngine, handle: Handle) -> Result<String> {
 
 /// The material in the object's first filled slot, unless it is a managed graph. A look
 /// the user assigned stays on the object when its geometry is replaced.
-pub(super) fn user_material(engine: &NativeEngine, object: &str) -> Option<String> {
+pub(super) fn user_material(engine: &NativeEngine, object: &str) -> Option<Handle> {
     let object = engine.find(Kind::Object, object).ok()?;
     let material = engine
         .material_slots(object)
@@ -44,13 +44,14 @@ pub(super) fn user_material(engine: &NativeEngine, object: &str) -> Option<Strin
         .into_iter()
         .flatten()
         .next()?;
-    if engine
-        .idprop_get(material, GRAPH)
-        .is_ok_and(|value| value.is_string())
+    if engine.value(material).ok()?.ptr("id.lib") == 0
+        && engine
+            .idprop_get(material, GRAPH)
+            .is_ok_and(|value| value.is_string())
     {
         return None;
     }
-    id_name(engine, material).ok()
+    Some(material)
 }
 
 pub(super) fn resolved_look(seq: &Sequence) -> Result<BeerLambertLiquidShader> {
@@ -252,10 +253,9 @@ fn unit_scale(engine: &NativeEngine) -> f32 {
 fn managed<'a>(engine: &'a mut NativeEngine, name: &str) -> Result<(Graph<'a>, bool)> {
     // A material of this name that this module does not own stays as it is. The managed
     // one then has a suffixed name, so it is found by its tag.
-    let earlier = engine
-        .items(Kind::Material)
-        .into_iter()
-        .find(|&material| tagged(engine, material, name));
+    let earlier = engine.items(Kind::Material).into_iter().find(|&material| {
+        engine.value(material).is_ok_and(|v| v.ptr("id.lib") == 0) && tagged(engine, material, name)
+    });
     if let Some(earlier) = earlier {
         let material = id_name(engine, earlier)?;
         return Ok((Graph { engine, material }, false));
@@ -478,7 +478,7 @@ impl Materials {
         engine: &mut NativeEngine,
         object: &str,
         layer: Layer,
-        user: Option<&str>,
+        user: Option<Handle>,
     ) -> Result<()> {
         let automatic = match layer {
             Layer::Liquid => self.liquid.as_ref().or(self.default.as_ref()),
@@ -486,18 +486,17 @@ impl Materials {
             Layer::ThinFilm => self.thin_film.as_ref().or(self.default.as_ref()),
             _ => self.default.as_ref(),
         };
-        let Some(name) = self
-            .custom
-            .get(&layer)
-            .map(String::as_str)
-            .or(user)
-            .or(automatic.map(String::as_str))
-        else {
-            return Ok(());
+        let named = |name: &String| {
+            engine
+                .find(Kind::Material, name)
+                .map_err(|_| format!("material '{name}' not found"))
         };
-        let material = engine
-            .find(Kind::Material, name)
-            .map_err(|_| format!("material '{name}' not found"))?;
+        let material = match (self.custom.get(&layer), user, automatic) {
+            (Some(name), _, _) => named(name)?,
+            (_, Some(handle), _) => handle,
+            (_, _, Some(name)) => named(name)?,
+            _ => return Ok(()),
+        };
         let handle = engine.find(Kind::Object, object).map_err(text)?;
         match engine.material_slots(handle).map_err(text)?.first() {
             None => engine.append_material(handle, material),

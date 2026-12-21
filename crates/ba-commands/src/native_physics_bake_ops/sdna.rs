@@ -166,7 +166,7 @@ impl Patches {
                 engine.note_animated_write(id, path, index as i32);
             }
         }
-        hooks.reinstall(engine)
+        hooks.clone().reinstall(engine)
     }
 }
 

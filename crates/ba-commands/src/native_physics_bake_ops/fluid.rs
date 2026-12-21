@@ -582,29 +582,17 @@ fn mirrors(world: &M4) -> bool {
     determinant < 0.0
 }
 
-/// Whether the object or one of its parents has a zero scale component. The evaluated
-/// graph places such an object at the identity, so its world matrix does not describe it.
+/// The bridge marks collapsed entities invisible and substitutes an identity basis.
 fn collapsed(engine: &NativeEngine, object: ba_core::dom::Handle) -> bool {
-    let mut at = Some(object);
-    for _ in 0..64 {
-        let Some(handle) = at else {
-            break;
-        };
-        for path in ["scale", "delta_scale"] {
-            let zero = engine.get_json(handle, path).ok().is_some_and(|value| {
-                value.as_array().is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|item| item.as_f64().is_some_and(|component| component == 0.0))
-                })
-            });
-            if zero {
-                return true;
-            }
-        }
-        at = scene::parent(engine, handle).ok().flatten();
+    if let Ok(name) = scene::name(engine, object)
+        && let Ok(mesh) = engine.evaluated_mesh_named(&name)
+    {
+        return mesh.visibility == 0 && mesh.flags & ba_scene_graph::Entity::AUTHORED_HIDDEN == 0;
     }
-    false
+    scene::world_matrix(engine, object).map_or(true, |m| {
+        let det = super::xform::to_glam(m).determinant();
+        !det.is_finite() || det == 0.
+    })
 }
 
 /// Triangles of an authored mesh as face-corner indices, in face order.
@@ -5923,6 +5911,17 @@ mod tests {
         assert_eq!(names(&engine), ["Cube"]);
         let (mesh, corners) = extract_scene_uv_mesh(&engine, "Cube").unwrap();
         assert_eq!((mesh.triangles.len(), corners.len()), (12, 12));
+        let checkpoint = engine.checkpoint();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        engine.keyframe_insert(cube, "scale", -1, Some(1.)).unwrap();
+        engine.set_vec(cube, "scale", &[0., 1., 1.]).unwrap();
+        engine.keyframe_insert(cube, "scale", -1, Some(2.)).unwrap();
+        engine.frame_set(1).unwrap();
+        assert_eq!(names(&engine), ["Cube"]);
+        engine.set_vec(cube, "scale", &[1.; 3]).unwrap();
+        engine.frame_set(2).unwrap();
+        assert!(names(&engine).is_empty());
+        engine.restore(&checkpoint).unwrap();
         // A parent with a zero scale collapses the cube as well.
         engine.create_object("Parent", None).unwrap();
         let cube = engine.find(Kind::Object, "Cube").unwrap();

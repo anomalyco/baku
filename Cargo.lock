@@ -274,6 +274,7 @@ name = "ba-commands"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-anim",
  "ba-bake-gpu",
  "ba-bl-ops",
  "ba-blend",

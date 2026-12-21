@@ -124,7 +124,15 @@ pub(crate) fn bake(
     options: &Value,
 ) -> Result<Value, CommandError> {
     let mut batch = Vec::new();
-    let result = bake_staged(ctx, request, options, &mut batch);
+    let result = bake_staged(ctx, request, options, &mut batch).and_then(|value| {
+        if ctx.host.cancelled() {
+            return Err(CommandError::new(
+                ErrorCode::JobCancelled,
+                "The bake was cancelled",
+            ));
+        }
+        Ok(value)
+    });
     for swap in batch.into_iter().rev() {
         swap.settle(ctx.host, result.is_ok());
     }

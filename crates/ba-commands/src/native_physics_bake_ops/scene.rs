@@ -582,49 +582,7 @@ pub(crate) fn write_transform_keys(
     for track in &tracks {
         let rotation_path = rotation_path(&track.mode);
         remove_intermediate_keys(engine, &track.name, rotation_path, frames)?;
-        let current = i64::from(engine.frame());
-        let outside = current < frames[0] || current > frames[frames.len() - 1];
-        let prior = if outside {
-            let raw = engine.value(object(engine, &track.name)?)?;
-            let axis = raw.floats::<3>("rotAxis");
-            let rotation = match track.mode.as_str() {
-                "AXIS_ANGLE" => vec![raw.float("rotAngle"), axis[0], axis[1], axis[2]],
-                "QUATERNION" => raw.floats::<4>("quat").to_vec(),
-                _ => raw.floats::<3>("rot").to_vec(),
-            };
-            let mut location = raw.floats::<3>("loc");
-            let mut rotation = rotation;
-            let mut existing = false;
-            if let Some(anim) = ba_blend::rig::anim_data(raw)
-                && let Some(action) = raw
-                    .follow("adt")
-                    .and_then(|adt| adt.follow("action"))
-                    .and_then(ba_blend::rig::action)
-            {
-                for curve in action
-                    .fcurves
-                    .iter()
-                    .chain(action.slot_fcurves(anim.slot_handle))
-                {
-                    let property = if curve.path() == "location" {
-                        &mut location[..]
-                    } else if curve.path() == rotation_path {
-                        &mut rotation[..]
-                    } else {
-                        continue;
-                    };
-                    if let Some(key) = curve.keys().iter().find(|key| key.frame == current as f32)
-                        && let Some(component) = property.get_mut(curve.array_index as usize)
-                    {
-                        *component = key.value;
-                        existing = true;
-                    }
-                }
-            }
-            existing.then_some((location, rotation))
-        } else {
-            None
-        };
+        let mut previous_axis: Option<(glam::DVec3, f64)> = None;
         let mut previous_euler: Option<[f64; 3]> = None;
         let mut previous_quat: Option<[f64; 4]> = None;
         let mut poses: Vec<([f32; 3], Vec<f32>)> = Vec::with_capacity(frames.len());
@@ -670,7 +628,26 @@ pub(crate) fn write_transform_keys(
             let quat = xform::quat_mul(track.undo_delta_rotation, quat);
             let rotation: Vec<f32> = if track.mode == "AXIS_ANGLE" {
                 let q = glam::DQuat::from_xyzw(quat[1], quat[2], quat[3], quat[0]).normalize();
-                let (axis, angle) = q.to_axis_angle();
+                let (mut axis, mut angle) = q.to_axis_angle();
+                if let Some((old_axis, old_angle)) = previous_axis {
+                    if angle.sin().abs() < 1e-10 && angle.cos() > 0. {
+                        axis = old_axis;
+                    } else if old_axis.dot(axis) < 0. {
+                        axis = -axis;
+                        angle = -angle;
+                    }
+                    angle += ((old_angle - angle) / std::f64::consts::TAU).round()
+                        * std::f64::consts::TAU;
+                } else if angle.abs() > 1e-10 {
+                    // Identity keys have no intrinsic axis. Match the first nonzero key
+                    // so a linear transition out of rest keeps a fixed axis.
+                    for (_, rotation) in &mut poses {
+                        rotation[1..].copy_from_slice(&axis.as_vec3().to_array());
+                    }
+                }
+                if angle.abs() > 1e-10 || previous_axis.is_some() {
+                    previous_axis = Some((axis, angle));
+                }
                 vec![angle as f32, axis.x as f32, axis.y as f32, axis.z as f32]
             } else if track.mode == "QUATERNION" {
                 let flip = previous_quat
@@ -683,7 +660,9 @@ pub(crate) fn write_transform_keys(
                 previous_euler = Some(euler);
                 euler.iter().map(|&value| value as f32).collect()
             };
-            let location = location.map(|value| value as f32);
+            poses.push((location.map(|value| value as f32), rotation));
+        }
+        for (&frame, (location, rotation)) in frames.iter().zip(&poses) {
             for (path, values) in [("location", &location[..]), (rotation_path, &rotation[..])] {
                 set_pose(engine, hooks, &track.name, path, values)?;
                 engine.keyframe_insert(
@@ -693,32 +672,46 @@ pub(crate) fn write_transform_keys(
                     Some(frame as f64),
                 )?;
             }
-            poses.push((location, rotation));
         }
-        // Leave the authored transform on the sample the scene's frame plays, as a seek does.
-        let current = i64::from(engine.frame());
-        let at = frames
-            .partition_point(|&frame| frame <= current)
-            .saturating_sub(1);
-        if let Some((location, rotation)) = prior {
-            set_pose(engine, hooks, &track.name, "location", &location)?;
-            set_pose(engine, hooks, &track.name, rotation_path, &rotation)?;
-        } else if at + 1 != frames.len()
-            && let Some((mut location, mut rotation)) = poses.get(at).cloned()
-        {
-            if current > frames[at] {
-                let t = (current - frames[at]) as f32 / (frames[at + 1] - frames[at]) as f32;
-                for (value, next) in location
-                    .iter_mut()
-                    .chain(&mut rotation)
-                    .zip(poses[at + 1].0.iter().chain(&poses[at + 1].1))
-                {
-                    *value += t * (next - *value);
+        // Evaluate every channel separately, including pre-existing keys outside the
+        // sampled interval. Linear shaping is published together with body removal.
+        let raw = engine.value(object(engine, &track.name)?)?;
+        let slot = ba_blend::rig::anim_data(raw)
+            .ok_or_else(|| internal("Missing animation data"))?
+            .slot_handle;
+        let action = raw
+            .follow("adt")
+            .and_then(|adt| adt.follow("action"))
+            .and_then(ba_blend::rig::action)
+            .ok_or_else(|| internal("Missing action"))?;
+        let mut pose = poses
+            .last()
+            .cloned()
+            .ok_or_else(|| internal("Missing samples"))?;
+        let time =
+            engine.frame() as f32 + engine.value(engine.active_scene()?)?.float("r.subframe");
+        for curve in action.fcurves.iter().chain(action.slot_fcurves(slot)) {
+            let property = if curve.path() == "location" {
+                &mut pose.0[..]
+            } else if curve.path() == rotation_path {
+                &mut pose.1[..]
+            } else {
+                continue;
+            };
+            let Some(component) = property.get_mut(curve.array_index as usize) else {
+                continue;
+            };
+            let mut sampled = curve.clone();
+            for key in &mut sampled.keyframes {
+                if key.frame.fract() == 0. && frames.binary_search(&(key.frame as i64)).is_ok() {
+                    key.interpolation = 1;
                 }
             }
-            set_pose(engine, hooks, &track.name, "location", &location)?;
-            set_pose(engine, hooks, &track.name, rotation_path, &rotation)?;
+            *component = ba_anim::fcurve::evaluate(&sampled, time)
+                .map_err(|err| internal(format!("Evaluating baked pose: {err}")))?;
         }
+        set_pose(engine, hooks, &track.name, "location", &pose.0)?;
+        set_pose(engine, hooks, &track.name, rotation_path, &pose.1)?;
         let channels = 3 + rotation_channels(&track.mode);
         keys_inserted += channels * frames.len();
         keyed.push(json!({

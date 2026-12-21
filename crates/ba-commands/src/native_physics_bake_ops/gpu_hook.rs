@@ -96,6 +96,7 @@ impl GpuHooks {
         stack: StackFn,
         budget: u64,
     ) -> Result<()> {
+        self.refresh(engine);
         scene::evaluated_mesh(engine, object)?;
         let handle = scene::object(engine, object)?;
         engine
@@ -114,6 +115,7 @@ impl GpuHooks {
 
     /// Detach the stack of `object`. Returns whether it had one.
     pub fn uninstall(&mut self, engine: &mut NativeEngine, object: &str) -> Result<bool> {
+        self.refresh(engine);
         if !self.installed.contains_key(object) {
             return Ok(false);
         }
@@ -127,10 +129,17 @@ impl GpuHooks {
         Ok(true)
     }
 
-    /// Attach every recorded stack again after the document was reloaded. A stack whose object
-    /// no longer exists is skipped and stays recorded for a later reload. When one stack fails,
-    /// none stays attached.
-    pub fn reinstall(&self, engine: &mut NativeEngine) -> Result<()> {
+    /// Rebind after reopening this document. Never transfer a stack to an unrelated
+    /// namesake when the object it belonged to has gone.
+    pub fn reinstall(&mut self, engine: &mut NativeEngine) -> Result<()> {
+        let mut next = self.clone();
+        next.rebind(engine);
+        next.attach(engine)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn attach(&self, engine: &mut NativeEngine) -> Result<()> {
         let checkpoint = engine.checkpoint();
         for (object, installed) in &self.installed {
             let Ok(handle) = engine.find(Kind::Object, object) else {

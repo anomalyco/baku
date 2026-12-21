@@ -31,6 +31,7 @@ ba-cloth-gpu = { path = "../ba-cloth-gpu" }
 ba-hair-gpu = { path = "../ba-hair-gpu" }
 ba-core = { path = "../ba-core", default-features = false }
 ba-blend = { path = "../ba-blend" }
+ba-anim = { path = "../ba-anim" }
 ba-scene-graph = { path = "../ba-scene-graph" }
 sha2.workspace = true
 anyhow.workspace = true
