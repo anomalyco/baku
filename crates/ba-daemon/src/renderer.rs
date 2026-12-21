@@ -904,6 +904,174 @@ fn reload_mismatch(field: &str, expected: Value, actual: Value) -> CommandError 
         .with_hint("Inspect details.first_difference and run scene.validate. Check the field after save/reopen.")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerProbe {
+    device: String,
+    version: String,
+    renderer: Option<String>,
+    vendor: Option<String>,
+}
+
+fn gpu_unavailable(message: impl Into<String>) -> CommandError {
+    CommandError::new(ErrorCode::InvalidState, message)
+        .with_hint("Use a host with a supported GPU and Cycles worker, or render on CPU.")
+}
+
+fn infer_vendor(renderer: &str) -> Option<&'static str> {
+    if renderer.contains("Apple") {
+        Some("Apple")
+    } else if renderer.contains("NVIDIA") {
+        Some("NVIDIA")
+    } else if renderer.contains("AMD") || renderer.contains("Radeon") {
+        Some("AMD")
+    } else if renderer.contains("Intel") {
+        Some("Intel")
+    } else {
+        None
+    }
+}
+
+fn parse_device_line(output: &str) -> Option<String> {
+    output.lines().rev().find_map(|line| {
+        let rest = line.trim().strip_prefix("device=")?;
+        let desc = rest.split_once(" id=").map_or(rest, |(d, _)| d).trim();
+        (!desc.is_empty()).then(|| desc.to_owned())
+    })
+}
+
+fn probe_candidates(requested: &str) -> Vec<&'static str> {
+    match requested.trim().to_ascii_uppercase().as_str() {
+        "AUTO" | "" => ba_protocol::CYCLES_AUTO_ORDER
+            .iter()
+            .copied()
+            .filter(|&d| match d {
+                "METAL" => cfg!(target_os = "macos"),
+                "OPTIX" | "CUDA" | "HIP" | "ONEAPI" => cfg!(not(target_os = "macos")),
+                _ => false,
+            })
+            .collect(),
+        "METAL" => vec!["METAL"],
+        "OPTIX" => vec!["OPTIX"],
+        "CUDA" => vec!["CUDA"],
+        "HIP" => vec!["HIP"],
+        "ONEAPI" => vec!["ONEAPI"],
+        "CPU" => vec!["CPU"],
+        _ => Vec::new(),
+    }
+}
+
+fn probe_worker_for_device(
+    worker: &std::path::Path,
+    requested: &str,
+) -> Result<WorkerProbe, CommandError> {
+    let version_out = Command::new(worker)
+        .args(["--version", "--features"])
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            gpu_unavailable(format!(
+                "Cycles worker '{}' failed to start: {e}",
+                worker.display()
+            ))
+        })?;
+    if !version_out.status.success() {
+        let stderr = String::from_utf8_lossy(&version_out.stderr);
+        return Err(gpu_unavailable(format!(
+            "Cycles worker '{}' exited with {}: {}",
+            worker.display(),
+            version_out.status,
+            stderr.trim()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&version_out.stdout);
+    let version = stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("features="))
+        .unwrap_or("")
+        .to_owned();
+    let has_serve = stdout.lines().any(|line| {
+        line.trim()
+            .strip_prefix("features=")
+            .is_some_and(|list| list.split(',').any(|f| f.trim() == "serve"))
+    });
+    if version.is_empty() || !has_serve {
+        return Err(gpu_unavailable(format!(
+            "Cycles worker '{}' does not report a valid version with 'serve' feature",
+            worker.display()
+        )));
+    }
+    let candidates = probe_candidates(requested);
+    if candidates.is_empty() {
+        return Err(gpu_unavailable(format!(
+            "Unsupported Cycles compute device '{requested}'"
+        )));
+    }
+    let mut errors = Vec::new();
+    for device in candidates {
+        let out = Command::new(worker)
+            .args(["--serve", "stdio", "--device", device])
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("DYLD_LIBRARY_PATH")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| {
+                gpu_unavailable(format!(
+                    "Cycles worker '{}' failed during {device} probe: {e}",
+                    worker.display()
+                ))
+            })?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if out.status.success() {
+            let renderer = parse_device_line(&stderr).or_else(|| parse_device_line(&stdout));
+            let vendor = renderer
+                .as_deref()
+                .and_then(infer_vendor)
+                .map(str::to_owned);
+            return Ok(WorkerProbe {
+                device: device.to_owned(),
+                version,
+                renderer,
+                vendor,
+            });
+        }
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        errors.push(if detail.is_empty() {
+            format!("{device}: exited with {}", out.status)
+        } else {
+            format!("{device}: {detail}")
+        });
+    }
+    Err(gpu_unavailable(format!(
+        "No usable GPU backend for Cycles device '{requested}': {}",
+        errors.join("; ")
+    )))
+}
+
+fn build_gpu_info(engine: &NativeEngine, probe: &WorkerProbe) -> Result<Value, CommandError> {
+    let mut info: Value =
+        serde_json::from_str(&engine.gpu_info_json().map_err(failure)?).map_err(failure)?;
+    if let Some(map) = info.as_object_mut() {
+        map.insert("backend".into(), json!(probe.device));
+        map.insert("device".into(), json!(probe.device));
+        map.insert("version".into(), json!(probe.version));
+        if let Some(renderer) = &probe.renderer {
+            map.insert("renderer".into(), json!(renderer));
+        }
+        if let Some(vendor) = &probe.vendor {
+            map.insert("vendor".into(), json!(vendor));
+        }
+    }
+    Ok(info)
+}
+
 fn admission_error(message: String) -> CommandError {
     if let Some(reason) = message.strip_prefix("SESSION_CAPACITY:") {
         CommandError::new(ErrorCode::SessionCapacity, reason.trim())
@@ -954,28 +1122,18 @@ pub fn serve() -> Result<(), String> {
         if watcher.lost() {
             return Err(failure("author exited during admission"));
         }
+        let runtime = crate::cycles_runtime_dir().map_err(gpu_unavailable)?;
+        let worker = runtime.join(crate::CYCLES_WORKER_EXE);
+        let probe = probe_worker_for_device(&worker, &cfg.cycles_device)?;
         let mut engine = NativeEngine::init_default(true).map_err(failure)?;
-        if !engine.gpu_enabled() {
-            return Err(CommandError::new(
-                ErrorCode::InvalidState,
-                "No GPU backend could be initialised; the scene is still available on CPU",
-            ));
-        }
-        if !matches!(cfg.cycles_device.as_str(), "AUTO" | "CPU") {
-            render::activate_cycles_device(&mut engine, &cfg.cycles_device).map_err(|err| {
-                CommandError::new(
-                    ErrorCode::BlenderError,
-                    format!("Cycles device '{}' was rejected: {err}", cfg.cycles_device),
-                )
-                .with_hint(
-                    "Set cycles_device to AUTO or CPU, or choose a backend supported on this machine.",
-                )
-            })?;
-        } else {
-            render::init_cycles_device(&mut engine, &cfg);
-        }
-        let info = engine.gpu_info_json().map_err(failure)?;
-        gpu::remember_info(&serde_json::from_str(&info).map_err(failure)?);
+        render::activate_cycles_device(&mut engine, &probe.device).map_err(|err| {
+            gpu_unavailable(format!(
+                "Cycles device '{}' was rejected: {err}",
+                probe.device
+            ))
+        })?;
+        let info = build_gpu_info(&engine, &probe)?;
+        gpu::remember_info(&info);
         Ok((permit, engine))
     })();
     let (permit, engine) = match startup {
@@ -1054,8 +1212,7 @@ pub fn serve() -> Result<(), String> {
             }
             continue;
         }
-        let Some(request) = read_frame::<_, Request>(&mut input).map_err(|e| e.to_string())?
-        else {
+        let Some(request) = read_frame::<_, Request>(&mut input).map_err(|e| e.to_string())? else {
             break;
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
