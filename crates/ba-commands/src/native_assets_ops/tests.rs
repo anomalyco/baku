@@ -3199,3 +3199,72 @@ fn an_unset_view_gamma_does_not_blacken_a_save() {
     set_scene(&mut engine, "view_settings.gamma", json!(0.0));
     assert_eq!(save(&mut engine, "zero.png"), expected);
 }
+
+#[test]
+fn a_mode_without_alpha_writes_opaque_colour_over_black() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    set_view(&mut engine, "Standard");
+    let half = ::image::RgbaImage::from_pixel(8, 8, ::image::Rgba([200, 100, 50, 128]));
+    let mut png = Vec::new();
+    half.write_to(
+        &mut std::io::Cursor::new(&mut png),
+        ::image::ImageFormat::Png,
+    )
+    .unwrap();
+    engine.create_packed_image("Glass", "", &png).unwrap();
+    let save = |engine: &mut NativeEngine, file: &str| {
+        let path = dir.path().join(file);
+        run(
+            engine,
+            "image.save",
+            json!({"image": "Glass", "path": text(&path)}),
+        )
+        .unwrap();
+        ::image::open(path).unwrap()
+    };
+    // With alpha the colour is straight, as stored.
+    for file in ["a.png", "a.tif", "a.webp"] {
+        let kept = save(&mut engine, file);
+        assert!(kept.color().has_alpha(), "{file}");
+        assert_eq!(
+            kept.to_rgba8().get_pixel(3, 3).0,
+            [200, 100, 50, 128],
+            "{file}"
+        );
+    }
+    // Without it the colour is the image over black, once, and nothing is transparent.
+    set_scene(
+        &mut engine,
+        "render.image_settings.color_mode",
+        json!("RGB"),
+    );
+    let over_black = [100, 50, 25];
+    for (file, alpha, slack) in [
+        ("o.png", false, 0),
+        ("o.tif", false, 0),
+        ("o.webp", true, 0),
+        ("o.jpg", false, 3),
+    ] {
+        let opaque = save(&mut engine, file);
+        assert_eq!(opaque.color().has_alpha(), alpha, "{file}");
+        let pixel = opaque.to_rgba8().get_pixel(3, 3).0;
+        assert_eq!(pixel[3], 255, "{file}");
+        for channel in 0..3 {
+            assert!(
+                pixel[channel].abs_diff(over_black[channel]) <= slack,
+                "{file}: {pixel:?}"
+            );
+        }
+    }
+    // A three-channel TIFF names no extra sample.
+    let tiff = std::fs::read(dir.path().join("o.tif")).unwrap();
+    let entries = u16::from_le_bytes([tiff[8], tiff[9]]) as usize;
+    let tags: Vec<u16> = tiff[10..10 + entries * 12]
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .map(|entry| u16::from_le_bytes([entry[0], entry[1]]))
+        .collect();
+    assert!(!tags.contains(&338) && tags.contains(&277), "{tags:?}");
+}
