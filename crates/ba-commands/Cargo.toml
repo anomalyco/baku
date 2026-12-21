@@ -23,6 +23,10 @@ manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 ba-remesh-gpu = { path = "../ba-remesh-gpu" }
 ba-bake-gpu = { path = "../ba-bake-gpu" }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }
+ba-hair-gpu = { path = "../ba-hair-gpu" }
+ba-core = { path = "../ba-core", default-features = false }
+ba-blend = { path = "../ba-blend" }
+ba-scene-graph = { path = "../ba-scene-graph" }
 sha2.workspace = true
 anyhow.workspace = true
 blender-sys = { path = "../blender-sys" }
