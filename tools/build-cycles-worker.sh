@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Build the standalone Cycles worker and stage its relocatable package.
-# Run after tools/build-blender.sh and cargo fetch --locked.
+# Run after tools/build-cycles-sdk.sh and cargo fetch --locked.
 #
 # usage: tools/build-cycles-worker.sh [--slim|--full]
 #   --slim  configure with -DBA_CYCLES_SLIM=ON (smaller CPU/OptiX package)
 #   --full  configure with -DBA_CYCLES_SLIM=OFF (default full build)
 #
 # Environment overrides: BLENDER_SRC_ROOT, BLENDER_DIR, BLENDER_BUILD_DIR,
-# BLENDER_LIBDIR, BAKU_LIB_DIR, BA_CYCLES_WORKER_OUT, JOBS (default 4),
+# BLENDER_LIBDIR, PORTABLE_BLENDER_DIR, BA_CYCLES_WORKER_OUT, JOBS (default 4),
 # BA_CYCLES_SLIM (1/ON or 0/OFF when no flag is given).
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,10 +29,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 out="${BA_CYCLES_WORKER_OUT:-$repo/build/ba-cycles-worker}"
-src="${BLENDER_SRC_ROOT:-$HOME/src}"
+src="${BLENDER_SRC_ROOT:-$HOME/src/cycles-sdk}"
 export BLENDER_DIR="${BLENDER_DIR:-$src/blender}"
-export BLENDER_BUILD_DIR="${BLENDER_BUILD_DIR:-$src/build-baku}"
-export BAKU_LIB_DIR="${BAKU_LIB_DIR:-$HOME/opt/baku/lib}"
+export BLENDER_BUILD_DIR="${BLENDER_BUILD_DIR:-$src/build-cycles}"
+export PORTABLE_BLENDER_DIR="${PORTABLE_BLENDER_DIR:-$src/blender-official}"
 if [[ $(uname -s) == Darwin ]]; then
   platform=macos_arm64
   export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.3}"
@@ -44,7 +44,7 @@ jobs="${JOBS:-4}"
 
 cmake -S "$repo/native/ba-cycles-worker" -B "$out" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DBLENDER_DIR="$BLENDER_DIR" -DBLENDER_BUILD_DIR="$BLENDER_BUILD_DIR" \
-  -DBLENDER_LIBDIR="$BLENDER_LIBDIR" -DBAKU_LIB_DIR="$BAKU_LIB_DIR" \
+  -DBLENDER_LIBDIR="$BLENDER_LIBDIR" -DPORTABLE_BLENDER_DIR="$PORTABLE_BLENDER_DIR" \
   -DBA_CYCLES_SLIM="$slim"
 cmake --build "$out" --parallel "$jobs"
 
@@ -55,6 +55,14 @@ if [[ ! -x "$bin" ]]; then
 fi
 # Verify the staged closure (recursive readelf/otool), forbidden deps and a
 # clean-environment smoke test before returning the package.
+# A minimal Rocky build host may only have the SDK's versioned interpreter.
+# Keep it build-only and outside the package.
+if ! command -v python3 >/dev/null 2>&1; then
+  pybin=$(mktemp -d "$out/.verify.XXXXXXXX")
+  trap 'rm -rf "$pybin"' EXIT
+  ln -s "$BLENDER_LIBDIR/python/bin/python3.13" "$pybin/python3"
+  export PATH="$pybin:$PATH"
+fi
 bash "$repo/tools/pack-cycles-worker.sh" --verify "$out/package"
 (
   unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH

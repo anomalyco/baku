@@ -1,12 +1,51 @@
 cmake_minimum_required(VERSION 3.24)
+# CMAKE_PROJECT_Blender_INCLUDE for the pinned standalone SDK. 5.3's root
+# project incorrectly disables Cycles (and hence OSL/OpenPGL discovery) with
+# Python off, even for the standalone targets. Undo just that dependency;
+# leave all other feature checks and the upstream checkout intact.
+if(CMAKE_PROJECT_NAME STREQUAL "Blender")
+  if(NOT TARGET cycles_util)
+    macro(keep_standalone_cycles name access value)
+      if("${access}" STREQUAL "MODIFIED_ACCESS" AND "${_dependency}" STREQUAL "WITH_PYTHON")
+        set(WITH_CYCLES ON PARENT_SCOPE)
+      endif()
+    endmacro()
+    variable_watch(WITH_CYCLES keep_standalone_cycles)
+    add_compile_definitions(WITH_BAKU_CYCLES)
+    set(POSTCONFIGURE_SCRIPT "${CMAKE_CURRENT_LIST_FILE}")
+  else()
+    # The standalone branch declares guardedalloc but omits its header-only
+    # profile dependency. Resolve the graph without building guardedalloc.
+    add_subdirectory(intern/profile)
+    if(MSVC)
+      # MikkTSpace uses the non-standard global uint alias. MSVC has no
+      # sys/types.h typedef and the standalone allocator no longer supplies it.
+      file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/mikk_uint.h" CONTENT "using uint = unsigned int;\n")
+      set_property(SOURCE "${CMAKE_SOURCE_DIR}/intern/cycles/scene/mesh.cpp"
+        TARGET_DIRECTORY cycles_scene APPEND PROPERTY COMPILE_OPTIONS
+        "/FI${CMAKE_BINARY_DIR}/mikk_uint.h")
+    endif()
+    set(sdk cycles_graph cycles_bvh cycles_device cycles_scene cycles_session
+        cycles_subd cycles_kernel_cpu cycles_integrator cycles_kernel_osl cycles_util bf_intern_sky)
+    if(NOT APPLE)
+      list(APPEND sdk extern_cuew)
+      if(UNIX)
+        list(APPEND sdk extern_hipew bf_intern_libc_compat)
+      endif()
+    endif()
+    add_custom_target(ba-cycles-sdk)
+    add_dependencies(ba-cycles-sdk ${sdk})
+  endif()
+  return()
+endif()
+
 project(ba_cycles_worker LANGUAGES C CXX)
 
 option(BA_CYCLES_SLIM
   "Stage a slim worker package; omit OSL/OpenVDB when the pinned archives allow it" OFF)
 
-# Consume the Release archives produced by tools/build-blender, never its
-# executable, adapter, or umbrella link interface.
-foreach(input BLENDER_DIR BLENDER_BUILD_DIR BLENDER_LIBDIR BAKU_LIB_DIR)
+# Consume only the standalone Release SDK archives.
+foreach(input BLENDER_DIR BLENDER_BUILD_DIR BLENDER_LIBDIR)
   set(${input} "$ENV{${input}}" CACHE PATH "${input}")
   if(NOT IS_DIRECTORY "${${input}}")
     message(FATAL_ERROR "Set ${input} to a directory from the pinned Blender build")
@@ -21,6 +60,9 @@ endif()
 set(deps "${BLENDER_LIBDIR}")
 set(pkg "${CMAKE_BINARY_DIR}/package")
 file(READ "${BLENDER_BUILD_DIR}/CMakeCache.txt" cache)
+if(NOT cache MATCHES "WITH_BLENDER:BOOL=OFF" OR NOT cache MATCHES "WITH_CYCLES_STANDALONE:BOOL=ON")
+  message(FATAL_ERROR "Run tools/build-cycles-sdk for standalone archives")
+endif()
 set(features EMBREE OPENIMAGEDENOISE CYCLES_PATH_GUIDING OPENSUBDIV)
 if(APPLE)
   list(APPEND features CYCLES_DEVICE_METAL)
@@ -98,7 +140,7 @@ target_include_directories(ba-cycles-worker PRIVATE
   "${BLENDER_DIR}/extern/cuew/include" "${BLENDER_DIR}/extern/hipew/include")
 target_compile_definitions(ba-cycles-worker PRIVATE
   "CCL_NAMESPACE_BEGIN=namespace ccl {" "CCL_NAMESPACE_END=}"
-  EMBREE_MAJOR_VERSION=4 PATH_GUIDING_LEVEL=5 WITH_BAKU_LIB WITH_BLENDER_GUARDEDALLOC
+  EMBREE_MAJOR_VERSION=4 PATH_GUIDING_LEVEL=5 WITH_BAKU_CYCLES
   WITH_EMBREE WITH_OCIO WITH_OPENIMAGEDENOISE WITH_OPENSUBDIV
   WITH_PATH_GUIDING WITH_PUGIXML WITH_SYSTEM_PUGIXML WITH_TBB __LITTLE_ENDIAN__)
 if(NOT BA_CYCLES_SLIM OR cache MATCHES "WITH_NANOVDB:BOOL=ON")
@@ -115,7 +157,7 @@ set(archives cycles_graph cycles_bvh cycles_device cycles_scene cycles_session
 if(with_osl)
   list(APPEND archives cycles_kernel_osl)
 endif()
-list(APPEND archives cycles_util bf_intern_guardedalloc bf_intern_sky)
+list(APPEND archives cycles_util bf_intern_sky)
 if(APPLE)
   target_compile_definitions(ba-cycles-worker PRIVATE WITH_METAL WITH_SSE2NEON WITH_METAL_BACKEND)
   target_include_directories(ba-cycles-worker SYSTEM PRIVATE "${deps}/sse2neon")
@@ -128,7 +170,7 @@ else()
   list(APPEND archives extern_cuew)
   if(WIN32)
     target_compile_definitions(ba-cycles-worker PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _USE_MATH_DEFINES)
-    target_compile_options(ba-cycles-worker PRIVATE /EHsc /bigobj)
+    target_compile_options(ba-cycles-worker PRIVATE /EHsc /bigobj /utf-8)
     target_link_options(ba-cycles-worker PRIVATE "/MAP:${CMAKE_BINARY_DIR}/worker.map")
     set(platform ws2_32 winmm version advapi32 shell32 ole32 oleaut32 uuid psapi dbghelp shlwapi)
   else()
@@ -140,8 +182,10 @@ else()
     set(rpath "$ORIGIN/lib")
     set(platform dl pthread m atomic)
     target_compile_options(ba-cycles-worker PRIVATE -march=x86-64-v2)
+    file(GLOB vendor_dirs "${deps}/*/lib")
+    list(JOIN vendor_dirs ":" rpath_link)
     target_link_options(ba-cycles-worker PRIVATE "-Wl,-Map=${CMAKE_BINARY_DIR}/worker.map"
-      "-Wl,-rpath-link,${BAKU_LIB_DIR}/lib")
+      "-Wl,-rpath-link,${rpath_link}")
   endif()
 endif()
 if(UNIX)
@@ -199,7 +243,8 @@ else()
 endif()
 
 add_custom_target(stage-runtime ALL
-  COMMAND "${CMAKE_COMMAND}" "-DROOT=${BAKU_LIB_DIR}" "-DDEST=${pkg}"
+  COMMAND "${CMAKE_COMMAND}" "-DROOT=${BLENDER_DIR}" "-DDEPS=${deps}"
+          "-DKERNEL_DIR=${PORTABLE_BLENDER_DIR}/5.3/scripts/addons_core/cycles/lib" "-DDEST=${pkg}"
           "-DWORKER=$<TARGET_FILE:ba-cycles-worker>" "-DSLIM=${BA_CYCLES_SLIM}"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/stage.cmake"
   DEPENDS ba-cycles-worker VERBATIM)
@@ -219,6 +264,6 @@ if(with_openvdb)
     unset(fixture_dep)
   endforeach()
   if(UNIX AND NOT APPLE)
-    target_link_options(smoke PRIVATE "-Wl,-rpath-link,${BAKU_LIB_DIR}/lib")
+    target_link_options(smoke PRIVATE "-Wl,-rpath-link,${rpath_link}")
   endif()
 endif()
