@@ -21,6 +21,16 @@ mod curve_geometry;
 mod deform;
 #[path = "even_shell.rs"]
 mod even_shell;
+#[path = "gn_blur.rs"]
+pub(super) mod gn_blur;
+#[path = "gn_distribute.rs"]
+pub(super) mod gn_distribute;
+#[path = "gn_drivers.rs"]
+pub(super) mod gn_drivers;
+#[path = "gn_instances.rs"]
+pub(super) mod gn_instances;
+#[path = "gn_merge.rs"]
+pub(super) mod gn_merge;
 #[path = "grid_bevel.rs"]
 mod grid_bevel;
 #[path = "lattice_geometry.rs"]
@@ -35,6 +45,8 @@ mod mesh_subdiv;
 mod multires_geometry;
 #[path = "node_curve.rs"]
 mod node_curve;
+#[path = "node_noise.rs"]
+pub(super) mod node_noise;
 #[path = "nodes_geometry.rs"]
 pub(super) mod nodes_geometry;
 #[path = "nodes_mesh.rs"]
@@ -979,6 +991,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         material_indices: cage.materials.cpu()?.iter().map(|&i| i as i32).collect(),
         sharp_face: cage.smooth.cpu()?.iter().map(|&s| s == 0).collect(),
         uvs: uv.into(),
+        old: mesh.old,
         ..Mesh::default()
     };
     extra.attach(&mut result);
@@ -1371,6 +1384,7 @@ fn run_stack<'a>(
     // True while `current` is what the general bevel just returned for the
     // authored mesh itself.
     let mut beveled = false;
+    let mut masked_current = false;
     let mut stack = Vec::new();
     // The node interpreter keeps materials and selection in `carry`, which
     // no bevel kernel reads. A node modifier with a bevel anywhere below it
@@ -1390,6 +1404,7 @@ fn run_stack<'a>(
         }
         let carried = carry.take();
         let after_bevel = std::mem::take(&mut beveled);
+        let after_mask = std::mem::take(&mut masked_current);
         // The general bevel depends on Blender's own edge order: it takes
         // the authored mesh, or pending steps replayed from it in order,
         // never a mesh another kernel has left in `current`. MOD_bevel
@@ -1519,6 +1534,11 @@ fn run_stack<'a>(
                 )?);
                 stack.clear();
             }
+            if m.kind == "MASK"
+                && let Some(cur) = current.as_mut()
+            {
+                stack_geometry::edges(cur)?;
+            }
             if matches!(m.kind.as_str(), "EDGE_SPLIT" | "WEIGHTED_NORMAL")
                 && let Some(generated) = current.as_mut()
             {
@@ -1559,9 +1579,11 @@ fn run_stack<'a>(
                         let masked =
                             mask_geometry::apply(file.get(m.old).context("missing mask")?, mesh)
                                 .context("unsupported mask")?;
+                        let next_nodes =
+                            active.peek().is_some_and(|(_, next)| next.kind == "NODES");
                         // A later polygon-only planner cannot carry loose
                         // domains. Check now, before any buffered step.
-                        if active.peek().is_some() {
+                        if active.peek().is_some() && !next_nodes {
                             let mut vertices = vec![false; masked.positions.len()];
                             let mut edges = vec![false; masked.edges.len()];
                             for &v in &masked.corner_verts {
@@ -1577,6 +1599,7 @@ fn run_stack<'a>(
                                 "unsupported loose mask topology"
                             );
                         }
+                        masked_current = true;
                         Some(masked)
                     }
                     "CURVE" => curve_geometry::apply(file, object, m.old, mesh),
@@ -1700,7 +1723,9 @@ fn run_stack<'a>(
             // authored one, or the general bevel's result with every layer
             // the authored mesh had.
             let ordered = stack.is_empty()
-                && (current.is_none() || (after_bevel && source.custom_normals.is_none()));
+                && (current.is_none()
+                    || (after_bevel && source.custom_normals.is_none())
+                    || after_mask);
             if !stack.is_empty() {
                 current = Some(evaluate(
                     current.as_ref().unwrap_or(source),

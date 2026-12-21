@@ -8,7 +8,9 @@ use ba_blend::{
     Blend,
     mesh::{AttributeValues, Mesh as BlendMesh, MeshDomain},
 };
+use glam::Mat4;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(super) enum Domain {
@@ -381,6 +383,16 @@ impl Groups {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Instances {
+    /// Each reference is the full geometry a handle instances; `None` is empty.
+    pub references: Vec<Option<Rc<Geo>>>,
+    pub handles: Vec<i32>,
+    pub transforms: Vec<Mat4>,
+    /// Attributes of the instance domain; their `domain` field is a placeholder.
+    pub attrs: Vec<Attr>,
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub(super) struct Geo {
     pub positions: Vec<[f32; 3]>,
@@ -408,6 +420,10 @@ pub(super) struct Geo {
     /// The input has a custom normal layer (of zeros), which makes the
     /// Normal field follow corner fans; that is not modelled.
     pub custom_normals: bool,
+    /// A point cloud component: only the point domain exists.
+    pub cloud: bool,
+    /// An instances component without mesh data.
+    pub instances: Option<Instances>,
 }
 
 impl Geo {
@@ -417,6 +433,11 @@ impl Geo {
             .len()
             .max(self.edges.len())
             .max(self.corner_verts.len())
+            .max(
+                self.instances
+                    .as_ref()
+                    .map_or(0, |instances| instances.handles.len()),
+            )
     }
 
     pub(super) fn face_count(&self) -> usize {
@@ -500,6 +521,35 @@ impl Geo {
             self.weights.is_empty() || self.weights.len() == self.positions.len(),
             "invalid vertex weights"
         );
+        if self.cloud {
+            ensure!(
+                self.edges.is_empty()
+                    && self.corner_verts.is_empty()
+                    && self.corner_edges.is_empty()
+                    && self.face_offsets.is_empty(),
+                "point cloud with mesh topology"
+            );
+        }
+        if let Some(instances) = &self.instances {
+            ensure!(
+                self.positions.is_empty()
+                    && self.edges.is_empty()
+                    && self.corner_verts.is_empty()
+                    && self.face_offsets.is_empty(),
+                "instances mixed with mesh data"
+            );
+            ensure!(
+                instances.handles.len() == instances.transforms.len()
+                    && instances
+                        .attrs
+                        .iter()
+                        .all(|a| a.data.len() == instances.handles.len())
+                    && instances.handles.iter().all(|&h| {
+                        usize::try_from(h).is_ok_and(|h| h < instances.references.len())
+                    }),
+                "invalid instances"
+            );
+        }
         for attr in &self.attrs {
             ensure!(
                 attr.data.len() == self.domain_size(attr.domain),
@@ -670,6 +720,8 @@ impl Geo {
     /// evaluated slots show and `slots` the object's material slot IDs;
     /// every material used by a face must be bound to one.
     pub(super) fn to_mesh(&self, materials: &[u64], slots: &[u64]) -> Result<BlendMesh> {
+        ensure!(!self.cloud, "point cloud lowered to mesh");
+        ensure!(self.instances.is_none(), "instances lowered to mesh");
         self.check()?;
         let faces = self.face_count();
         let material_indices = match self.attr("material_index") {
@@ -1083,6 +1135,7 @@ impl Geo {
             complete: self.complete,
             unmodeled: self.unmodeled.clone(),
             custom_normals: self.custom_normals,
+            cloud: self.cloud,
             ..Geo::default()
         };
         let mut corners = Vec::new();
@@ -1832,4 +1885,148 @@ fn interp_weights_tri(v1: [f32; 3], v2: [f32; 3], v3: [f32; 3], co: [f32; 3]) ->
         }
     }
     [1.0 / 3.0; 3]
+}
+
+/// `create_uv_sphere_mesh`: vertex, edge, face and corner order of
+/// `geometry/intern/mesh_primitive_uv_sphere.cc`.
+pub(super) fn uv_sphere(radius: f32, segments: usize, rings: usize) -> Geo {
+    let verts_num = segments * (rings - 1) + 2;
+    let delta_theta = (std::f64::consts::PI / rings as f64) as f32;
+    let delta_phi = (2.0 * std::f64::consts::PI / segments as f64) as f32;
+    let mut cosines = vec![0.0f32; segments + 1];
+    let mut sines = vec![0.0f32; segments + 1];
+    for segment in 1..=segments {
+        let phi = segment as f32 * delta_phi;
+        cosines[segment] = phi.cos();
+        sines[segment] = phi.sin();
+    }
+    let mut positions = vec![[0.0f32; 3]; verts_num];
+    positions[0] = [0.0, 0.0, radius];
+    let mut vert_index = 1usize;
+    for ring in 1..rings {
+        let theta = ring as f32 * delta_theta;
+        let sin_theta = theta.sin();
+        let z = theta.cos();
+        for segment in 1..=segments {
+            let x = sin_theta * cosines[segment];
+            let y = sin_theta * sines[segment];
+            positions[vert_index] = [x * radius, y * radius, z * radius];
+            vert_index += 1;
+        }
+    }
+    positions[verts_num - 1] = [0.0, 0.0, -radius];
+    let mut edges = Vec::with_capacity(segments * (rings * 2 - 1));
+    for segment in 0..segments {
+        edges.push([0, 1 + segment as i32]);
+    }
+    let mut ring_vert_start = 1usize;
+    for ring in 0..rings - 1 {
+        let next_ring_start = ring_vert_start + segments;
+        for segment in 0..segments {
+            edges.push([
+                (ring_vert_start + segment) as i32,
+                (ring_vert_start + (segment + 1) % segments) as i32,
+            ]);
+        }
+        if ring < rings - 2 {
+            for segment in 0..segments {
+                edges.push([
+                    (ring_vert_start + segment) as i32,
+                    (next_ring_start + segment) as i32,
+                ]);
+            }
+        }
+        ring_vert_start += segments;
+    }
+    let last_vert = verts_num - 1;
+    let last_ring_start = last_vert - segments;
+    for segment in 0..segments {
+        edges.push([last_vert as i32, (last_ring_start + segment) as i32]);
+    }
+    let mut face_sizes = Vec::with_capacity(segments * rings);
+    face_sizes.extend(std::iter::repeat_n(3usize, segments));
+    face_sizes.extend(std::iter::repeat_n(4usize, segments * (rings - 2)));
+    face_sizes.extend(std::iter::repeat_n(3usize, segments));
+    let mut face_offsets = Vec::with_capacity(face_sizes.len() + 1);
+    face_offsets.push(0);
+    let mut acc = 0i32;
+    for size in face_sizes {
+        acc += size as i32;
+        face_offsets.push(acc);
+    }
+    let corner_total = acc as usize;
+    let mut corner_verts = vec![0i32; corner_total];
+    let mut corner_edges = vec![0i32; corner_total];
+    let seg_next = |segment: usize| {
+        if segment + 1 == segments {
+            0
+        } else {
+            segment + 1
+        }
+    };
+    let first_ring = 1usize;
+    for segment in 0..segments {
+        let loop_start = segment * 3;
+        let sn = seg_next(segment);
+        corner_verts[loop_start] = 0;
+        corner_edges[loop_start] = segment as i32;
+        corner_verts[loop_start + 1] = (first_ring + segment) as i32;
+        corner_edges[loop_start + 1] = (segments + segment) as i32;
+        corner_verts[loop_start + 2] = (first_ring + sn) as i32;
+        corner_edges[loop_start + 2] = sn as i32;
+    }
+    let rings_vert_start = 1usize;
+    let rings_edge_start = segments;
+    let rings_loop_start = segments * 3;
+    for ring in 1..=rings - 2 {
+        let ring_vert_start = rings_vert_start + (ring - 1) * segments;
+        let ring_edge_start = rings_edge_start + (ring - 1) * segments * 2;
+        let ring_loop_start = rings_loop_start + (ring - 1) * segments * 4;
+        let next_ring_vert_start = ring_vert_start + segments;
+        let next_ring_edge_start = ring_edge_start + segments * 2;
+        let ring_vertical_edge_start = ring_edge_start + segments;
+        for segment in 0..segments {
+            let loop_start = ring_loop_start + segment * 4;
+            let sn = seg_next(segment);
+            corner_verts[loop_start] = (ring_vert_start + segment) as i32;
+            corner_edges[loop_start] = (ring_vertical_edge_start + segment) as i32;
+            corner_verts[loop_start + 1] = (next_ring_vert_start + segment) as i32;
+            corner_edges[loop_start + 1] = (next_ring_edge_start + segment) as i32;
+            corner_verts[loop_start + 2] = (next_ring_vert_start + sn) as i32;
+            corner_edges[loop_start + 2] = (ring_vertical_edge_start + sn) as i32;
+            corner_verts[loop_start + 3] = (ring_vert_start + sn) as i32;
+            corner_edges[loop_start + 3] = (ring_edge_start + segment) as i32;
+        }
+    }
+    let bottom_loop_start = rings_loop_start + segments * (rings - 2) * 4;
+    let last_edge_ring_start = segments * (rings - 2) * 2 + segments;
+    let bottom_edge_fan_start = last_edge_ring_start + segments;
+    let last_index = verts_num - 1;
+    let last_ring_start = last_index - segments;
+    for segment in 0..segments {
+        let loop_start = bottom_loop_start + segment * 3;
+        let sn = seg_next(segment);
+        corner_verts[loop_start] = last_index as i32;
+        corner_edges[loop_start] = (bottom_edge_fan_start + sn) as i32;
+        corner_verts[loop_start + 1] = (last_ring_start + sn) as i32;
+        corner_edges[loop_start + 1] = (last_edge_ring_start + segment) as i32;
+        corner_verts[loop_start + 2] = (last_ring_start + segment) as i32;
+        corner_edges[loop_start + 2] = (bottom_edge_fan_start + segment) as i32;
+    }
+    let faces = face_offsets.len() - 1;
+    let mut geo = Geo {
+        positions,
+        edges,
+        corner_verts,
+        corner_edges,
+        face_offsets,
+        ..Geo::default()
+    };
+    geo.set_attr(
+        "sharp_face",
+        Domain::Face,
+        Data::Bool(vec![true; faces]),
+        Storage::Single,
+    );
+    geo
 }
