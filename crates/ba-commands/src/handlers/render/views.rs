@@ -20,7 +20,6 @@ pub(super) struct View {
     far: f32,
     origin: DVec3,
     instance_sources: std::collections::HashSet<String>,
-    shared_instancer: Option<String>,
 }
 
 #[derive(Debug)]
@@ -192,7 +191,6 @@ impl View {
             vertical,
             origin: DVec3::ZERO,
             instance_sources: Default::default(),
-            shared_instancer: None,
 
             lens,
             near,
@@ -467,14 +465,6 @@ impl ViewCamera {
                 .map_err(|e| failed(e.to_string()))?;
             eng.set_str(object, "rotation_mode", "QUATERNION")
                 .map_err(|e| failed(e.to_string()))?;
-            let scene = eng.active_scene().map_err(|e| failed(e.to_string()))?;
-            if let Some(col) = eng
-                .ptr(scene, "master_collection")
-                .map_err(|e| failed(e.to_string()))?
-            {
-                eng.link_object(col, object)
-                    .map_err(|e| failed(e.to_string()))?;
-            }
             let name = eng
                 .value(object)
                 .map_err(|e| failed(e.to_string()))?
@@ -552,6 +542,7 @@ impl ViewCamera {
 
 /// Reuse the renderer's pose validation and vertical FOV convention without
 /// allocating a Blender camera. Square rasters use sensor width for AUTO fit.
+#[allow(dead_code)]
 pub(in crate::handlers) fn software_view(
     v: &Value,
 ) -> Result<(DMat4, f64, f64, f64), CommandError> {

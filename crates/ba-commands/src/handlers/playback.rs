@@ -235,9 +235,9 @@ mod tests {
         .unwrap();
         eng.scene_set_frame(7).unwrap();
         let range = Range {
-            start: Some(1),
-            end: Some(4),
-            skin: false,
+            frame_start: Some(1),
+            frame_end: Some(4),
+            include_skin: Some(false),
         };
         let (header, bytes) = capture(&mut eng, range, 3).unwrap();
         assert_eq!(eng.frame(), 7);

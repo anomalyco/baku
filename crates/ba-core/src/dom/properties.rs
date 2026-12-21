@@ -964,7 +964,10 @@ impl NativeEngine {
                 Some(v) if int_or(v) == Some(1) => "GPU",
                 _ => "CPU",
             })),
-            "samples" => Ok(json!(raw.and_then(int_or).unwrap_or(4096))),
+            "samples" => raw
+                .and_then(int_or)
+                .map(|n| json!(n))
+                .ok_or_else(|| ShimError::missing("Scene.cycles.samples")),
             "use_denoising" => Ok(json!(raw.and_then(bool_or).unwrap_or(true))),
             "denoiser" => Ok(json!(match raw {
                 Some(Value::String(s)) if s.eq_ignore_ascii_case("OPTIX") => "OPTIX",
