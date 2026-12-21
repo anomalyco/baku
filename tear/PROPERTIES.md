@@ -1280,3 +1280,16 @@ Run `cargo test --locked --release -p ba-core --lib pbt_parity_track8a`. Each pr
 | P-PC-43 | Mutate individual legacy 2.93 MVert positions using the file's own SDNA stride. A uniform tangent-space normal displacement moves every shared Multires vertex out by its magnitude without changing connectivity. |
 | P-PC-44 | Child Of inverse and influence plus Damped Track preserve the expected location and tracking direction; render visibility and particle modifier overrides select the intended geometry. |
 | P-PC-45 | Reopen GLB JSON and BIN for multiple transformed instances, including reflections. Verify drawn counts, accessor bounds and indexed triangle winding against independent world-space expectations. |
+
+### Native schema, polygon editing and workbench previews
+
+Run `cargo test --locked --release -p ba-core --test pbt_oblit_pr3`. The
+Tear entry point also dispatches typed describes against a fresh 5.3 session
+and passes them to the same standalone runner. No live engine is needed for
+the captured differential or any geometry or pixel property.
+
+| ID | Property |
+|---|---|
+| P-OB-1 | dev-83 (56e5abe), GPU off, script enabled: 4,111 structs, 7,124 kind-qualified describes including native operators, and 1,781 warmed searches. Check the complete capture digest, every typed lookup, and a separately recorded transcript of ranked responses (including category, limit, socket previews and headless filter). |
+| P-OB-2 | Each of the 13 operations from the closed spec on 1,024 seeded prisms of varying valence and dimensions. Require finite positions and loop UVs, valid bounds, noncollapsed faces, paired opposite half-edges, positive signed volume, Euler characteristic two and the operation-specific change. Start weld and orientation repair with a split seam and a reversed face respectively. |
+| P-OB-3 | 1,024 seeded camera/mesh pairs, both projections and presets, flat/smooth/clay/matcap and 1x/4x sampling. Require byte-repeatable frames, known nearest depth, nonblank bounded coverage, independent analytic projection and identical visibility with or without ink. |

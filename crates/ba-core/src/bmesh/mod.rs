@@ -1,0 +1,476 @@
+//! Indexed polygon editing for `mesh.bmesh_ops`. The caller admits operations
+//! against ba-spec. Edges retain input order; newly created edges follow
+//! first loop use. Seams live on corners, not on shared positions.
+use anyhow::{Context, Result, bail, ensure};
+use glam::{Vec2, Vec3};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+mod bevel;
+mod deform;
+mod region;
+mod subdivide;
+mod topology;
+
+pub type Edge = [usize; 2];
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Corner {
+    pub vertex: usize,
+    pub uv: Vec2,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Face {
+    pub corners: Vec<Corner>,
+    pub material: u32,
+    pub smooth: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mesh {
+    pub positions: Vec<Vec3>,
+    /// Includes loose edges. Omitted polygon edges are inferred at entry.
+    pub edges: Vec<Edge>,
+    pub faces: Vec<Face>,
+}
+
+fn key(a: usize, b: usize) -> Edge {
+    [a.min(b), a.max(b)]
+}
+impl Face {
+    pub fn new(vertices: impl IntoIterator<Item = usize>) -> Self {
+        Self {
+            corners: vertices
+                .into_iter()
+                .map(|vertex| Corner {
+                    vertex,
+                    uv: Vec2::ZERO,
+                })
+                .collect(),
+            material: 0,
+            smooth: false,
+        }
+    }
+    fn child(&self, corners: impl Into<Vec<Corner>>) -> Self {
+        Self {
+            corners: corners.into(),
+            material: self.material,
+            smooth: self.smooth,
+        }
+    }
+    pub fn pairs(&self) -> impl Iterator<Item = (Corner, Corner)> + '_ {
+        self.corners
+            .iter()
+            .copied()
+            .zip(self.corners.iter().copied().cycle().skip(1))
+    }
+    pub(crate) fn area(&self, p: &[Vec3]) -> Vec3 {
+        let origin = p[self.corners[0].vertex];
+        self.pairs()
+            .map(|(a, b)| (p[a.vertex] - origin).cross(p[b.vertex] - origin))
+            .sum()
+    }
+}
+
+fn number(op: &Value, name: &str, default: f32) -> f32 {
+    op[name].as_f64().map_or(default, |x| x as f32)
+}
+fn vector(op: &Value, name: &str, default: Vec3) -> Result<Vec3> {
+    let Some(v) = op.get(name) else {
+        return Ok(default);
+    };
+    if name == "scale"
+        && let Some(x) = v.as_f64()
+    {
+        return Ok(Vec3::splat(x as f32));
+    }
+    Ok(Vec3::from_array(serde_json::from_value(v.clone())?))
+}
+fn count(op: &Value, name: &str, default: usize, max: usize) -> Result<usize> {
+    let n = op[name].as_u64().unwrap_or(default as u64);
+    ensure!((1..=max as u64).contains(&n), "invalid {name}");
+    Ok(n as usize)
+}
+fn flag(op: &Value, name: &str, default: bool) -> bool {
+    op[name].as_bool().unwrap_or(default)
+}
+
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Domain {
+    Vert,
+    Edge,
+    Face,
+}
+struct Selection {
+    domain: Domain,
+    ids: BTreeSet<usize>,
+}
+
+const LIMIT: usize = 8_000_000;
+
+impl Mesh {
+    /// Transactional: a bad step (including a selection invalidated by an
+    /// earlier edit) never writes a partial mesh back to the caller.
+    pub fn apply(&self, ops: &[Value]) -> Result<Self> {
+        ensure!(
+            (1..=128).contains(&ops.len()),
+            "expected 1..128 mesh operations"
+        );
+        let mut mesh = self.clone();
+        mesh.validate()?;
+        mesh.rebuild(&BTreeSet::new());
+        for (i, op) in ops.iter().enumerate() {
+            mesh.step(op)
+                .and_then(|_| mesh.validate())
+                .with_context(|| format!("ops[{i}] {}", op["op"]))?;
+        }
+        Ok(mesh)
+    }
+    pub fn validate(&self) -> Result<()> {
+        let n = self.positions.len();
+        ensure!(
+            n <= LIMIT && self.faces.len() <= LIMIT && self.edges.len() <= LIMIT * 3,
+            "mesh budget exceeded"
+        );
+        ensure!(
+            self.positions.iter().all(|p| p.is_finite()),
+            "nonfinite position"
+        );
+        let mut edges = BTreeSet::new();
+        for &[a, b] in &self.edges {
+            ensure!(
+                a < n && b < n && a != b && edges.insert(key(a, b)),
+                "invalid or duplicate edge"
+            );
+        }
+        for f in &self.faces {
+            let mut used = BTreeSet::new();
+            ensure!(
+                f.corners.len() >= 3
+                    && f.corners
+                        .iter()
+                        .all(|c| c.vertex < n && used.insert(c.vertex) && c.uv.is_finite()),
+                "invalid face"
+            );
+        }
+        Ok(())
+    }
+    fn face_edges(&self) -> BTreeSet<Edge> {
+        self.faces
+            .iter()
+            .flat_map(|f| f.pairs().map(|(a, b)| key(a.vertex, b.vertex)))
+            .collect()
+    }
+    fn rebuild(&mut self, old: &BTreeSet<Edge>) {
+        let now = self.face_edges();
+        let mut seen = BTreeSet::new();
+        self.edges.retain(|&[a, b]| {
+            let k = key(a, b);
+            (!old.contains(&k) || now.contains(&k)) && seen.insert(k)
+        });
+        for f in &self.faces {
+            for (a, b) in f.pairs() {
+                if seen.insert(key(a.vertex, b.vertex)) {
+                    self.edges.push([a.vertex, b.vertex]);
+                }
+            }
+        }
+    }
+    fn add(&mut self, p: Vec3) -> usize {
+        self.positions.push(p);
+        self.positions.len() - 1
+    }
+    fn select(&self, op: &Value, want: Domain) -> Result<Selection> {
+        let mut domain = want;
+        let selection = op.get("selection");
+        let list = match selection {
+            None => None,
+            Some(s) if s == "all" => None,
+            Some(s) => {
+                let map = s.as_object().context("invalid selection")?;
+                ensure!(map.len() == 1, "one selection domain required");
+                let (kind, values) = map.iter().next().unwrap();
+                domain = match kind.as_str() {
+                    "verts" => Domain::Vert,
+                    "edges" => Domain::Edge,
+                    "faces" => Domain::Face,
+                    "indices" => want,
+                    _ => bail!("invalid domain"),
+                };
+                Some(values.as_array().context("selection indices")?)
+            }
+        };
+        let n = match domain {
+            Domain::Vert => self.positions.len(),
+            Domain::Edge => self.edges.len(),
+            Domain::Face => self.faces.len(),
+        };
+        let mut ids = BTreeSet::new();
+        if let Some(items) = list {
+            for id in items {
+                let i = id.as_u64().context("invalid selection index")?;
+                ensure!(i < n as u64, "index {i} outside 0..{n}");
+                ids.insert(i as usize);
+            }
+        } else {
+            ids.extend(0..n);
+        }
+        if op["op"] == "extrude" {
+            return Ok(Selection { domain, ids });
+        }
+        ensure!(domain >= want, "selection cannot map upward");
+        if domain == Domain::Face && want != domain {
+            let edges = self.face_edges_for(&ids);
+            ids = self
+                .edges
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &[a, b])| edges.contains(&key(a, b)).then_some(i))
+                .collect();
+            domain = Domain::Edge;
+        }
+        if domain == Domain::Edge && want == Domain::Vert {
+            ids = ids.into_iter().flat_map(|i| self.edges[i]).collect();
+        }
+        Ok(Selection { domain: want, ids })
+    }
+    fn face_edges_for(&self, ids: &BTreeSet<usize>) -> BTreeSet<Edge> {
+        ids.iter()
+            .flat_map(|&i| self.faces[i].pairs().map(|(a, b)| key(a.vertex, b.vertex)))
+            .collect()
+    }
+    fn check_growth(&self, name: &str, op: &Value, sel: &Selection) -> Result<()> {
+        let mut faces = self.faces.len();
+        let mut verts = self.positions.len();
+        match name {
+            "subdivide" => {
+                let n = count(op, "cuts", 1, 64)? + 1;
+                verts += sel.ids.len() * (n - 1);
+                let edges: BTreeSet<_> = sel
+                    .ids
+                    .iter()
+                    .map(|&i| {
+                        let [a, b] = self.edges[i];
+                        key(a, b)
+                    })
+                    .collect();
+                for f in &self.faces {
+                    let len = f.corners.len();
+                    let cuts = f
+                        .pairs()
+                        .filter(|(a, b)| edges.contains(&key(a.vertex, b.vertex)))
+                        .count();
+                    if cuts == 0 {
+                        continue;
+                    }
+                    if cuts == len && len <= 4 && flag(op, "use_grid_fill", true) {
+                        faces += n * n - 1;
+                        verts += if len == 4 {
+                            (n - 1) * (n - 1)
+                        } else {
+                            (n - 1) * (n - 2) / 2
+                        };
+                    } else {
+                        faces += len + cuts * (n - 1) - 1;
+                        verts += 1;
+                    }
+                }
+            }
+            "bevel" => {
+                let n = count(op, "segments", 2, 32)?;
+                if sel.domain == Domain::Edge {
+                    faces += sel.ids.len() * (n + 2);
+                    verts += sel.ids.len() * (n + 1) * 2;
+                } else {
+                    let degree = self
+                        .faces
+                        .iter()
+                        .flat_map(|f| &f.corners)
+                        .filter(|c| sel.ids.contains(&c.vertex))
+                        .count();
+                    verts += degree * (n + 1);
+                    faces += sel.ids.len();
+                }
+            }
+            "triangulate" => {
+                faces += sel
+                    .ids
+                    .iter()
+                    .map(|&i| self.faces[i].corners.len() - 3)
+                    .sum::<usize>()
+            }
+            _ if sel.domain == Domain::Face => {
+                let loops = sel
+                    .ids
+                    .iter()
+                    .map(|&i| self.faces[i].corners.len())
+                    .sum::<usize>();
+                faces += loops + sel.ids.len();
+                verts += loops;
+            }
+            _ => {
+                faces += sel.ids.len();
+                verts += 2 * sel.ids.len();
+            }
+        }
+        ensure!(
+            faces <= LIMIT && verts <= LIMIT,
+            "{name} exceeds mesh budget"
+        );
+        Ok(())
+    }
+    fn step(&mut self, op: &Value) -> Result<()> {
+        let name = op["op"].as_str().context("missing op")?;
+        let domain = match name {
+            "extrude" | "inset" | "set_smooth_shading" | "triangulate" | "recalc_normals" => {
+                Domain::Face
+            }
+            "bevel" if op["affect"] == "VERTICES" => Domain::Vert,
+            "subdivide" | "bevel" => Domain::Edge,
+            "merge_by_distance" | "smooth" | "noise_displace" | "scale_verts" | "transform"
+            | "gaussian_deform" => Domain::Vert,
+            _ => bail!("unknown bmesh op {name}"),
+        };
+        let sel = self.select(op, domain)?;
+        if sel.ids.is_empty() {
+            return Ok(());
+        }
+        // Bound topology amplification before allocating chains or panels,
+        // particularly a second high-cut subdivision in the same pipeline.
+        if matches!(
+            name,
+            "subdivide" | "bevel" | "inset" | "extrude" | "triangulate"
+        ) {
+            self.check_growth(name, op, &sel)?;
+        }
+        match name {
+            "set_smooth_shading" => {
+                for i in sel.ids {
+                    self.faces[i].smooth = flag(op, "smooth", true);
+                }
+            }
+            "recalc_normals" => self.orient(&sel.ids)?,
+            "merge_by_distance" => self.weld(&sel.ids, number(op, "distance", 0.001))?,
+            "extrude" | "inset" | "subdivide" | "triangulate" | "bevel" => {
+                let old = self.face_edges();
+                let loose = self.loose();
+                match name {
+                    "subdivide" => self.subdivide(op, &sel.ids)?,
+                    "triangulate" => self.triangulate(op, &sel.ids)?,
+                    "bevel" => self.bevel(op, &sel)?,
+                    _ => self.region(op, &sel)?,
+                }
+                self.rebuild(&old);
+                self.remove_unused(loose);
+            }
+            _ => self.deform(name, op, &sel.ids)?,
+        }
+        Ok(())
+    }
+    pub(crate) fn normals(&self) -> Vec<Vec3> {
+        let mut normals = vec![Vec3::ZERO; self.positions.len()];
+        for face in &self.faces {
+            let area = face.area(&self.positions);
+            for c in &face.corners {
+                normals[c.vertex] += area;
+            }
+        }
+        normals.iter_mut().for_each(|v| *v = v.normalize_or_zero());
+        normals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn plane() -> Mesh {
+        Mesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y],
+            edges: vec![],
+            faces: vec![Face::new([0, 1, 2, 3])],
+        }
+    }
+    #[test]
+    fn selection_tracks_new_indices_and_rolls_back() {
+        let input = plane();
+        let extrude = json!({"op":"extrude","selection":{"verts":[2]},"offset":[0,0,1]});
+        let translate = json!({"op":"transform","selection":{"indices":[4]},"translate":[1,0,0]});
+        let out = input.apply(&[extrude.clone(), translate]).unwrap();
+        assert_eq!(out.positions[4], Vec3::new(2., 1., 1.));
+        assert!(out.edges.contains(&[2, 4]));
+        assert!(
+            input
+                .apply(&[extrude, json!({"op":"inset","selection":{"faces":[1]}})])
+                .is_err()
+        );
+        assert_eq!(input, plane());
+        assert!(
+            input
+                .apply(&[json!({"op":"triangulate","selection":{"edges":[0]}})])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn subdivision_keeps_loop_seams_materials_and_shading() {
+        let mut mesh = plane();
+        mesh.faces = vec![Face::new([0, 1, 2]), Face::new([0, 2, 3])];
+        mesh.faces[1].material = 7;
+        mesh.faces[1].smooth = true;
+        for f in &mut mesh.faces {
+            for c in &mut f.corners {
+                c.uv = mesh.positions[c.vertex].truncate() + Vec2::splat(f.material as f32);
+            }
+        }
+        let out = mesh.apply(&[json!({"op":"subdivide","cuts":3})]).unwrap();
+        assert_eq!(out.positions.len(), 25);
+        assert_eq!(out.faces.len(), 32);
+        for f in out.faces {
+            assert_eq!(f.smooth, f.material == 7);
+            for c in f.corners {
+                assert_eq!(
+                    c.uv,
+                    out.positions[c.vertex].truncate() + Vec2::splat(f.material as f32)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn region_has_one_interior_and_four_side_walls() {
+        let mut mesh = plane();
+        mesh.faces = vec![Face::new([0, 1, 2]), Face::new([0, 2, 3])];
+        let inset = mesh
+            .apply(&[json!({"op":"inset","thickness":0.25})])
+            .unwrap();
+        assert_eq!(inset.faces.len(), 6);
+        assert_eq!(inset.positions[4], Vec3::new(0.25, 0.25, 0.));
+        let raised = mesh
+            .apply(&[json!({"op":"extrude","offset":[0,0,1]})])
+            .unwrap();
+        assert_eq!(raised.faces.len(), 8);
+        assert_eq!(raised.edges.len(), 14);
+        let strip = mesh
+            .apply(&[json!({"op":"extrude","selection":{"edges":[0]}})])
+            .unwrap();
+        assert_eq!(strip.faces.len(), 3);
+    }
+    #[test]
+    fn inset_interpolates_uv_and_selected_winding_uses_neighbors() {
+        let mut mesh = plane();
+        for c in &mut mesh.faces[0].corners {
+            c.uv = mesh.positions[c.vertex].truncate();
+        }
+        let inset = mesh
+            .apply(&[json!({"op":"inset","thickness":0.125})])
+            .unwrap();
+        for f in inset.faces {
+            for c in f.corners {
+                assert_eq!(c.uv, inset.positions[c.vertex].truncate());
+            }
+        }
+        mesh.faces = vec![Face::new([0, 1, 2]), Face::new([3, 2, 0])];
+        let fixed = mesh
+            .apply(&[json!({"op":"recalc_normals","selection":{"indices":[1]}})])
+            .unwrap();
+        assert_eq!(fixed.faces[1], Face::new([0, 2, 3]));
+    }
+}

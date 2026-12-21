@@ -20,7 +20,7 @@ glam = "0.30"
 memmap2 = "0.9"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 subtle = "2.6"
 tempfile.workspace = true
 thiserror.workspace = true
@@ -65,4 +65,9 @@ required-features = ["standalone-mbt"]
 [[test]]
 name = "pbt_parity_track4"
 path = "../../tear/tests/pbt_parity_track4.rs"
+required-features = ["standalone-mbt"]
+
+[[test]]
+name = "pbt_oblit_pr3"
+path = "../../tear/tests/pbt_oblit_pr3.rs"
 required-features = ["standalone-mbt"]

@@ -2,6 +2,7 @@
 //! compiler backend belong to the host, never to a remote request.
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod blend_bridge;
+pub mod bmesh;
 pub mod broker;
 pub mod compiler;
 pub mod cycles_live;
@@ -10,9 +11,11 @@ pub mod glb;
 pub mod ipc;
 pub mod lightmap;
 pub mod lint;
+pub mod preview_raster;
 pub mod projection;
 pub mod route;
 pub mod scene;
+pub mod schema_oracle;
 pub mod session;
 mod store;
 pub mod studio;
