@@ -34,13 +34,15 @@ fn slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// A session's commands, recorded: `scene.touch` moves the cube, `render.frame` fails,
-/// `image.save` writes a tracked file under the program's root, `test.panic` panics, the rest
-/// echo their parameters.
+/// A session's commands, recorded: `scene.touch` moves the cube, `render.frame` fails unless
+/// it is given a path to write, `image.save` writes a tracked file under the program's root,
+/// `test.panic` panics, the rest echo their parameters.
 struct Recorder {
     calls: Vec<(String, Value)>,
     files: RunFiles,
     cancel: std::sync::Arc<AtomicBool>,
+    scratch: PathBuf,
+    review: Option<PathBuf>,
 }
 
 impl CommandHost for Recorder {
@@ -96,10 +98,22 @@ impl CommandHost for Recorder {
                 engine.set_vec(cube, "location", &[9., 9., 9.])?;
                 Ok(json!({"ok": true}))
             }
-            "render.frame" => {
-                Err(CommandError::new(ErrorCode::InvalidState, "no renderer")
-                    .with_hint("Start one."))
-            }
+            "render.frame" => match params["path"].as_str() {
+                Some(path) if params.get("samples").is_none() => {
+                    std::fs::write(path, b"an image").unwrap();
+                    let review = self
+                        .scratch
+                        .join(format!("preview-{}.png", self.calls.len()));
+                    std::fs::write(&review, b"a small image").unwrap();
+                    Ok(json!({
+                        "path": path, "bytes": 8, "camera": "Camera", "is_new": true,
+                        "preview": {"path": review},
+                        "stats": {"width": 4, "height": 4, "mean_luma": 0.123456789, "is_blank": false, "histogram": [1, 2]},
+                    }))
+                }
+                _ => Err(CommandError::new(ErrorCode::InvalidState, "no renderer")
+                    .with_hint("Start one.")),
+            },
             "scene.inspect" => Ok(json!({
                 "nested": in_script(),
                 "rooted": active_jail().is_some_and(|jail| jail.root.is_some()),
@@ -133,6 +147,11 @@ impl CommandHost for Recorder {
                 Err(CommandError::new(ErrorCode::InvalidState, "no room"))
             }
             "snapshot.save" => Ok(json!({})),
+            "session.save" if params["copy"] == true => {
+                let path = params["path"].as_str().unwrap_or_default();
+                std::fs::write(path, b"a copy of the scene").unwrap();
+                Ok(json!({"path": path, "bytes": 19}))
+            }
             "session.save" => Ok(json!({"path": params["path"]})),
             // A handler that tries to run a program of its own.
             "test.nested" => {
@@ -165,6 +184,23 @@ impl CommandHost for Recorder {
     fn files(&mut self) -> &mut dyn FileTracking {
         &mut self.files
     }
+
+    fn save_copy(
+        &mut self,
+        engine: &mut NativeEngine,
+        params: Value,
+        published: &Path,
+        publish: &mut dyn FnMut(Value) -> Result<Value, CommandError>,
+    ) -> Result<Value, CommandError> {
+        self.calls
+            .push(("save_copy".to_string(), json!({"path": published})));
+        let value = self.dispatch(engine, "session.save", params)?;
+        publish(value)
+    }
+
+    fn review_slot(&mut self) -> Option<&mut Option<PathBuf>> {
+        Some(&mut self.review)
+    }
 }
 
 struct Bench {
@@ -187,6 +223,8 @@ impl Bench {
                 calls: Vec::new(),
                 files: RunFiles::new(scratch.path(), config.file_rollback_max_bytes),
                 cancel: flag,
+                scratch: scratch.path().to_path_buf(),
+                review: None,
             },
             config,
             scratch,
@@ -1156,21 +1194,17 @@ fn post_steps_run_after_the_commit() {
     assert!(error["gpu_wait_ms"].is_number() && error["elapsed_ms"].is_number());
     assert!(out["post"]["inspect"].is_object());
     assert_eq!(bench.cube_location(), json!([3.0, 3.0, 3.0]));
-    // A step that cannot be admitted stops the request before the program's first write; a
-    // step that publishes a file is not run by this host.
+    // A step that cannot be admitted stops the request before the program's first write.
     bench.host.calls.clear();
     for (post, needle) in [
+        (json!({"save": {}}), "post.save: expected a new .blend path"),
         (
-            json!({"save": "/takes/a.blend"}),
-            "post.save: this host publishes no file",
-        ),
-        (
-            json!({"inspect": {}, "preview": {}}),
-            "post.preview: this host publishes no file",
+            json!({"inspect": {}, "preview": 3}),
+            "post.preview: expected render.frame's parameters",
         ),
         (
             json!({"log": "takes.jsonl"}),
-            "post.log: this host publishes no file",
+            "post.log: requires script.run root",
         ),
         (json!({}), "at least one step"),
         (json!(3), "at least one step"),
@@ -1201,6 +1235,206 @@ fn post_steps_run_after_the_commit() {
     );
 }
 
+#[test]
+fn post_publishes_a_copy_its_image_and_a_log_row() {
+    let mut bench = Bench::new();
+    let dir = tempfile::tempdir().unwrap();
+    let root = real(dir.path());
+    let shown = |path: &Path| json!(ba_supervisor::paths::display_path(path));
+    let take = root.join("takes/take01.blend");
+    let image = take.with_extension("png");
+    let log = root.join("rounds.jsonl");
+    let out = bench
+        .request(json!({
+            "root": root,
+            "code": "D.objects.get('Cube').location = [2, 2, 2]; return 7;",
+            "post": {
+                "save": take, "preview": {}, "checkpoint": "after",
+                "log": {"path": "rounds.jsonl", "entry": {"round": 1}},
+            },
+        }))
+        .unwrap();
+    let post = &out["post"];
+    assert!(post.get("error").is_none(), "{out}");
+    assert_eq!(out["result"], 7);
+    assert_eq!(post["save"]["path"], shown(&take));
+    assert_eq!(out["files"], json!([shown(&take), shown(&image)]));
+    assert_eq!(std::fs::read(&take).unwrap(), b"a copy of the scene");
+    assert_eq!(std::fs::read(&image).unwrap(), b"an image");
+    // A take's preview keeps what evaluates the edit, rounded, and the run lists its image.
+    assert_eq!(
+        post["preview"],
+        json!({"bytes": 8, "camera": "Camera", "stats": {"width": 4, "height": 4, "mean_luma": 0.12346}})
+    );
+    let review = out["previews"][0].as_str().unwrap().to_owned();
+    assert!(Path::new(&review).is_file());
+    assert_eq!(post["log"]["path"], shown(&log));
+    let row = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(post["log"]["bytes"], row.len());
+    assert_eq!(
+        serde_json::from_str::<Value>(&row).unwrap(),
+        json!({"round": 1, "blend": shown(&take), "png": shown(&image)})
+    );
+    // The commands wrote private names beside the files, which are gone; the save was the
+    // session's to record at the public path.
+    let staged: Vec<(String, String)> = bench
+        .host
+        .calls
+        .iter()
+        .map(|(cmd, params)| {
+            let path = params["path"].as_str().unwrap_or_default();
+            let name = Path::new(path).file_name().unwrap_or_default();
+            (cmd.clone(), name.to_string_lossy().into_owned())
+        })
+        .collect();
+    assert_eq!(
+        staged
+            .iter()
+            .map(|(cmd, _)| cmd.as_str())
+            .collect::<Vec<_>>(),
+        ["save_copy", "session.save", "render.frame", "snapshot.save"]
+    );
+    assert_eq!(staged[0].1, "take01.blend");
+    assert!(staged[1].1.starts_with(".ba-") && staged[1].1.ends_with(".blend"));
+    assert!(staged[2].1.starts_with(".ba-") && staged[2].1.ends_with(".png"));
+    assert_eq!(bench.host.calls[2].1["file_format"], "PNG");
+    assert_eq!(bench.host.calls[2].1["attach"], "small");
+    let private = |dir: &Path| {
+        std::fs::read_dir(dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ba-")
+        })
+    };
+    assert!(!private(&root) && !private(&root.join("takes")));
+
+    // The next take appends its row and retires the review image of the one before.
+    let second = root.join("takes/take02.blend");
+    let out = bench
+        .request(json!({
+            "root": root, "code": "return 8;",
+            "post": {"save": second, "preview": {"path": root.join("other")}, "log": {"path": log, "entry": {"round": 2}}},
+        }))
+        .unwrap();
+    assert!(out["post"].get("error").is_none(), "{out}");
+    assert!(root.join("other.png").is_file());
+    assert!(!Path::new(&review).exists());
+    let rows = std::fs::read_to_string(&log).unwrap();
+    assert!(rows.starts_with(&row) && rows.lines().count() == 2);
+
+    // A destination that cannot be published stops the request before the program's first
+    // write, and before any command.
+    bench.host.calls.clear();
+    let fresh = root.join("takes/take03.blend");
+    std::fs::write(root.join("pending.jsonl"), "{\"cut\":").unwrap();
+    for (post, needle) in [
+        (json!({"save": take}), "already exists"),
+        (json!({"save": 3}), "expected a new .blend path"),
+        (
+            json!({"save": root.join("take.png")}),
+            "expected a new .blend path",
+        ),
+        (
+            json!({"save": fresh, "preview": {"path": take}}),
+            "expected a .png, .jpg or .exr",
+        ),
+        (
+            json!({"save": fresh, "preview": {"path": image}}),
+            "already exists",
+        ),
+        (
+            json!({"save": fresh, "preview": {"path": root.join("frame_##.jpg")}}),
+            "cannot contain '#'",
+        ),
+        (
+            json!({"save": fresh, "preview": {"path": root.join("a.jpg")}, "log": {"path": "rounds.jsonl", "entry": {}}}),
+            "a logged preview needs a .png path",
+        ),
+        (
+            json!({"preview": {}, "log": {"path": "rounds.jsonl", "entry": {}}}),
+            "provide a preview path or save",
+        ),
+        (
+            json!({"save": fresh, "log": {"path": "../escape.jsonl", "entry": {}}}),
+            "post.log",
+        ),
+        (
+            json!({"save": fresh, "log": {"path": "takes/take03.blend", "entry": {}}}),
+            "Conflicting post paths",
+        ),
+        (
+            json!({"save": fresh, "log": {"path": "rounds.jsonl", "entry": {"png": "fake.png"}}}),
+            "entry.png is set by the step",
+        ),
+        (
+            json!({"save": fresh, "log": {"path": "rounds.jsonl", "entry": []}}),
+            "entry: expected an object",
+        ),
+        (
+            json!({"save": fresh, "log": {"path": "rounds.jsonl"}}),
+            "entry: expected an object",
+        ),
+        (
+            json!({"save": fresh, "log": {"path": "pending.jsonl", "entry": {}}}),
+            "newline-terminated JSONL",
+        ),
+        (
+            json!({"save": bench.scratch.path().join("snap-0001.blend")}),
+            "private scratch files",
+        ),
+    ] {
+        let error = bench
+            .request(json!({"root": root, "code": "fs.write('ran', 'yes'); D.objects.get('Cube').location = [8, 8, 8];", "post": post}))
+            .unwrap_err();
+        assert!(error.message.contains(needle), "{}", error.message);
+        assert!(!root.join("ran").exists() && !fresh.exists());
+        assert_eq!(bench.cube_location(), json!([2.0, 2.0, 2.0]));
+    }
+    // A log needs the root it is confined to.
+    let error = bench
+        .request(json!({"code": "return 1;", "post": {"log": {"path": log, "entry": {}}}}))
+        .unwrap_err();
+    assert!(error.message.contains("post.log: requires script.run root"));
+    assert!(bench.host.calls.is_empty());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing", root.join("link.blend")).unwrap();
+        std::os::unix::fs::symlink(&log, root.join("link.jsonl")).unwrap();
+        for post in [
+            json!({"save": root.join("link.blend")}),
+            json!({"save": fresh, "log": {"path": "link.jsonl", "entry": {}}}),
+        ] {
+            bench
+                .request(json!({"root": root, "code": "fs.write('ran', 'yes');", "post": post}))
+                .unwrap_err();
+            assert!(!root.join("ran").exists() && !root.join("missing").exists());
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), rows);
+    }
+
+    // A step that fails after the save: the copy and the edit stand, the row is not written.
+    let out = bench
+        .request(json!({
+            "root": root, "code": "D.objects.get('Cube').location = [4, 4, 4];",
+            "post": {"save": fresh, "preview": {"samples": -1}, "log": {"path": "rounds.jsonl", "entry": {"round": 3}}},
+        }))
+        .unwrap();
+    let error = &out["post"]["error"];
+    assert_eq!(error["failed"], "preview");
+    assert_eq!(error["details"]["completed"], json!(["save"]));
+    assert!(
+        error["fix_hint"]
+            .as_str()
+            .unwrap()
+            .ends_with("use a new name for another save.")
+    );
+    assert!(fresh.is_file() && !fresh.with_extension("png").exists());
+    assert!(!private(&root.join("takes")));
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), rows);
+    assert_eq!(bench.cube_location(), json!([4.0, 4.0, 4.0]));
+}
 #[test]
 fn a_cancel_or_a_timeout_puts_files_back_too() {
     let dir = tempfile::tempdir().unwrap();

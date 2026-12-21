@@ -56,6 +56,8 @@ mod ops;
 #[cfg(feature = "script")]
 mod post;
 #[cfg(feature = "script")]
+mod post_files;
+#[cfg(feature = "script")]
 mod rna;
 #[cfg(feature = "script")]
 mod scope;
@@ -78,7 +80,7 @@ pub use scope::{active_jail, in_script};
 use ba_core::dom::NativeEngine;
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Whether the run should stop: its job was cancelled, its client left or the daemon is going
@@ -121,6 +123,31 @@ pub trait CommandHost {
     /// The session's file journal. The program's `fs.write` goes through it, and so do the
     /// tracked writes of the commands it calls.
     fn files(&mut self) -> &mut dyn FileTracking;
+
+    /// `post.save`: a `session.save` of a copy, after the run committed. `params.path` is a
+    /// private name beside `published`, and `publish` checks the file the save wrote, links it
+    /// to `published` and gives the save's result naming it. A session that records where its
+    /// files come from reserves `published` before the save, as it does for a save to that
+    /// path, and records the copy once `publish` returned; the save itself must not move the
+    /// session to the private name.
+    fn save_copy(
+        &mut self,
+        engine: &mut NativeEngine,
+        params: Value,
+        published: &Path,
+        publish: &mut dyn FnMut(Value) -> Result<Value, CommandError>,
+    ) -> Result<Value, CommandError> {
+        let _ = published;
+        let value = self.dispatch(engine, "session.save", params)?;
+        publish(value)
+    }
+
+    /// Where the session keeps the path of the one review image a posted take left in its
+    /// scratch directory: `post.preview` puts the new one there and removes the one before it.
+    /// None keeps every such image.
+    fn review_slot(&mut self) -> Option<&mut Option<PathBuf>> {
+        None
+    }
 }
 
 /// A session that serves no command: `D`, `C`, `bulk` and `fs` alone.

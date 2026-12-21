@@ -31,7 +31,7 @@ const FILE_SCRIPT_MAX_STEPS: u64 = 100_000_000;
 const WATCH_SLICE: Duration = Duration::from_millis(5);
 const WATCH_FLOOR: Duration = Duration::from_millis(1);
 /// The most files and previews a run's result lists.
-const MAX_FILES: usize = 20;
+pub(super) const MAX_FILES: usize = 20;
 
 /// A position the VM reports in the stub-prefixed source, as the program's own.
 pub(super) fn program_location((line, column): (u32, u32)) -> (u32, u32) {
