@@ -6,6 +6,7 @@
 //! all map files as one pack.
 
 use super::{Host, NativeContext, bake_geometry, invalid, scene, state};
+use crate::file_rollback;
 use ba_bake_gpu::{Bake, Settings};
 use ba_core::dom::NativeEngine;
 use ba_protocol::{CommandError, ErrorCode};
@@ -53,9 +54,14 @@ fn parse_settings(params: &Value) -> Result<Settings, CommandError> {
     let Some(object) = params.as_object() else {
         return Err(invalid("'bake.maps' expects an object", settings_hint()));
     };
-    let mut values = serde_json::Map::new();
+    // Everything but the command's own parameters is a setting; a name the settings do not
+    // have is refused instead of ignored.
+    let mut values = object.clone();
+    for key in ["low", "high", "cage", "directory", "pack"] {
+        values.remove(key);
+    }
     for key in ["resolution", "aa", "ao_samples", "margin_px"] {
-        if let Some(raw) = object.get(key) {
+        if let Some(raw) = values.get_mut(key) {
             // The command validator admits integral JSON floats.
             let n = raw
                 .as_f64()
@@ -63,19 +69,7 @@ fn parse_settings(params: &Value) -> Result<Settings, CommandError> {
                 .ok_or_else(|| {
                     invalid(format!("Expected an integer for {key}"), settings_hint())
                 })?;
-            values.insert(key.into(), json!(n as u32));
-        }
-    }
-    for key in [
-        "maps",
-        "format",
-        "directx",
-        "ao_distance",
-        "cage_extrusion",
-        "max_ray_distance",
-    ] {
-        if let Some(v) = object.get(key) {
-            values.insert(key.into(), v.clone());
+            *raw = json!(n as u32);
         }
     }
     let settings_value = Value::Object(values);
@@ -103,57 +97,45 @@ fn output_paths(directory: &Path, settings: &Settings) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `path` with its existing part spelled as the filesystem stores it, so two spellings of one
-/// file compare equal.
-fn file_key(path: &Path) -> PathBuf {
-    let mut missing = Vec::new();
-    let mut at = path;
-    loop {
-        if let Ok(canonical) = std::fs::canonicalize(at) {
-            return missing
-                .iter()
-                .rev()
-                .fold(canonical, |key, part| key.join(part));
-        }
-        match (at.parent(), at.file_name()) {
-            (Some(parent), Some(name)) => {
-                missing.push(name.to_owned());
-                at = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
-}
+const DESTINATION_HINT: &str =
+    "In a script, pass root and keep outputs inside it. Module paths are read-only.";
 
-#[cfg(unix)]
-fn hard_links(path: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(path)
-        .ok()
-        .filter(std::fs::Metadata::is_file)
-        .map_or(0, |meta| meta.nlink())
-}
-
-#[cfg(not(unix))]
-fn hard_links(_path: &Path) -> u64 {
-    0
-}
-
-/// The file a command may create or replace at `path`: inside the host's write area, and
-/// either absent or a regular file with a single name.
+/// The file a command may create or replace at `path`: the file the path leads to through
+/// any symbolic link, inside the host's write area, and either absent or a regular file
+/// with a single name.
 pub(super) fn destination(host: &dyn Host, path: &Path) -> Result<PathBuf, CommandError> {
-    let hint = "In a script, pass root and keep outputs inside it. Module paths are read-only.";
+    let refused = |message: String| invalid(message, DESTINATION_HINT);
     let dest = host.resolve(path, true)?;
-    if dest.exists() && !dest.is_file() {
-        return Err(invalid(
-            format!("{} is not a regular file", dest.display()),
-            hint,
-        ));
+    // A host may leave a link in the last place alone; a write goes to what it points at,
+    // which the host has to allow as well.
+    let target = file_rollback::resolve_link(&dest).map_err(refused)?;
+    let dest = if target == dest {
+        dest
+    } else {
+        host.resolve(&target, true)?
+    };
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(refused(format!("{} is not a regular file", dest.display())));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(refused(format!("{}: {error}", dest.display()))),
     }
-    if hard_links(&dest) > 1 {
-        return Err(invalid("destination has multiple hard links", hint));
+    // The folders on the way may be links too: the host decides on the file they lead to.
+    host.resolve(&file_rollback::file_key(&dest).map_err(refused)?, true)?;
+    if file_rollback::file_identity(&dest).is_some_and(|(_, _, names)| names > 1) {
+        return Err(refused("destination has multiple hard links".into()));
     }
     Ok(dest)
+}
+
+/// Whether `resolved` is another file than the `requested` one: another name, or another
+/// folder once the links on the way are followed.
+fn redirected(requested: &Path, resolved: &Path) -> bool {
+    let folder = |path: &Path| file_rollback::file_key(path.parent().unwrap_or(Path::new("")));
+    requested.file_name() != resolved.file_name()
+        || !matches!((folder(requested), folder(resolved)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn validate_destinations(
@@ -163,17 +145,19 @@ fn validate_destinations(
     let mut seen = HashSet::new();
     let mut resolved = Vec::with_capacity(destinations.len());
     for requested in destinations {
+        let link =
+            std::fs::symlink_metadata(requested).is_ok_and(|meta| meta.file_type().is_symlink());
         let resolved_path = destination(host, requested)?;
-        let link = std::fs::symlink_metadata(&resolved_path)
-            .is_ok_and(|meta| meta.file_type().is_symlink());
-        if link || resolved_path != *requested {
+        if link || redirected(requested, &resolved_path) {
             return Err(invalid(
                 "Map destinations must not redirect individual files",
                 "Use a directory of regular files.",
             ));
         }
+        let key = file_rollback::file_key(&resolved_path)
+            .map_err(|error| invalid(error, "Use a writable destination path."))?;
         // Conservative case folding also catches absent aliases on case-insensitive filesystems.
-        if !seen.insert(file_key(&resolved_path).to_string_lossy().to_lowercase()) {
+        if !seen.insert(key.to_string_lossy().to_lowercase()) {
             return Err(invalid(
                 "Two requested maps resolve to the same output file",
                 "Choose distinct maps and formats.",
@@ -184,6 +168,24 @@ fn validate_destinations(
     Ok(resolved)
 }
 
+/// Refuse an output directory that cannot be one: its nearest existing ancestor, links
+/// followed, has to be a directory.
+fn check_directory(directory: &Path) -> Result<(), CommandError> {
+    let existing = directory.ancestors().find(|ancestor| {
+        !ancestor.as_os_str().is_empty()
+            && !matches!(
+                std::fs::symlink_metadata(ancestor),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+    });
+    if existing.is_some_and(|ancestor| !ancestor.is_dir()) {
+        return Err(invalid(
+            format!("'{}' is not a directory", directory.display()),
+            "Pass an output directory path.",
+        ));
+    }
+    Ok(())
+}
 /// Whether `path` is a plain file (true) or absent (false); an error for anything else.
 fn plain_or_absent(path: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
@@ -207,8 +209,16 @@ pub(super) struct Staging {
 }
 
 impl Staging {
-    /// Create `directory` when it is missing, and a staging directory inside it.
-    pub(super) fn new(directory: &Path) -> std::io::Result<Self> {
+    /// Create `directory` when it is missing, and a staging directory inside it. The host
+    /// is asked about the folder the path really leads to, before anything is created and
+    /// again afterwards: a link put in its place meanwhile must not take the files elsewhere.
+    pub(super) fn new(host: &dyn Host, directory: &Path) -> Result<Self, String> {
+        let confined = |path: &Path| -> Result<PathBuf, String> {
+            let real = file_rollback::file_key(path)?;
+            host.resolve(&real, true).map_err(|error| error.message)?;
+            Ok(real)
+        };
+        let expected = confined(directory)?;
         let mut staging = Self {
             dir: None,
             created: Vec::new(),
@@ -224,23 +234,27 @@ impl Staging {
                 Ok(()) => staging.created.push(dir.to_path_buf()),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.to_string()),
             }
         }
         if !directory.is_dir() {
-            return Err(std::io::Error::other(format!(
-                "{} is not a directory",
-                directory.display()
-            )));
+            return Err(format!("{} is not a directory", directory.display()));
         }
-        staging.dir = Some(
-            tempfile::Builder::new()
-                .prefix(".ba-staging-")
-                .tempdir_in(directory)?,
-        );
+        let moved = || format!("{} changed while the command ran", directory.display());
+        if confined(directory)? != expected {
+            return Err(moved());
+        }
+        let dir = tempfile::Builder::new()
+            .prefix(".ba-staging-")
+            .tempdir_in(directory)
+            .map_err(|error| error.to_string())?;
+        let inside = file_rollback::file_key(dir.path())?;
+        staging.dir = Some(dir);
+        if inside.parent() != Some(expected.as_path()) {
+            return Err(moved());
+        }
         Ok(staging)
     }
-
     /// Where the new contents of `destination` are staged: under its own file name.
     pub(super) fn file(&self, destination: &Path) -> PathBuf {
         let dir = self.dir.as_ref().map_or(Path::new(""), |dir| dir.path());
@@ -377,7 +391,8 @@ fn write_io_error(destination: &Path, error: impl std::fmt::Display) -> CommandE
 /// Write every map to a staging file in the output directory first, then replace all
 /// destinations together. A failure before publication leaves every destination untouched,
 /// removes the staging files and the directories created for them, and takes packed images
-/// out of the document again.
+/// out of the document again. The host hears the end of every write it was told about,
+/// whether or not the write happened.
 fn publish_maps(
     ctx: &mut NativeContext<'_>,
     directory: &Path,
@@ -385,11 +400,31 @@ fn publish_maps(
     bake: &Bake,
     pack: bool,
 ) -> Result<(), CommandError> {
+    let mut announced = 0;
+    let result = write_maps(ctx, directory, destinations, bake, pack, &mut announced);
+    for destination in &destinations[..announced] {
+        ctx.host.after_write(destination);
+    }
+    result
+}
+
+/// The writes of [`publish_maps`]; `announced` counts the destinations the host was told
+/// about.
+fn write_maps(
+    ctx: &mut NativeContext<'_>,
+    directory: &Path,
+    destinations: &[PathBuf],
+    bake: &Bake,
+    pack: bool,
+    announced: &mut usize,
+) -> Result<(), CommandError> {
     // The host sees each destination before any directory is created for it.
     for destination in destinations {
         ctx.host.before_write(destination)?;
+        *announced += 1;
     }
-    let staging = Staging::new(directory).map_err(|error| write_io_error(directory, error))?;
+    let staging =
+        Staging::new(&*ctx.host, directory).map_err(|error| write_io_error(directory, error))?;
     let temps: Vec<PathBuf> = destinations
         .iter()
         .map(|destination| staging.file(destination))
@@ -409,12 +444,8 @@ fn publish_maps(
         }
         return Err(write_io_error(directory, error));
     }
-    for destination in destinations {
-        ctx.host.after_write(destination);
-    }
     Ok(())
 }
-
 /// bake.maps: bake UV-space maps of a low mesh (against an optional high mesh and cage).
 pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let low = required_string(params, "low")?;
@@ -425,12 +456,7 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
     let settings = parse_settings(params)?;
 
     let directory = ctx.host.resolve(Path::new(&directory), true)?;
-    if directory.exists() && !directory.is_dir() {
-        return Err(invalid(
-            format!("'{}' is not a directory", directory.display()),
-            "Pass an output directory path.",
-        ));
-    }
+    check_directory(&directory)?;
     let requested = output_paths(&directory, &settings);
     let destinations = validate_destinations(&*ctx.host, &requested)?;
 
@@ -964,6 +990,14 @@ mod tests {
                 json!({"low": "Low", "directory": "d", "directx": "no"}),
                 "Invalid bake.maps settings: invalid type: string \"no\"",
             ),
+            (
+                json!({"low": "Low", "directory": "d", "margin": 8}),
+                "Invalid bake.maps settings: unknown field `margin`",
+            ),
+            (
+                json!({"low": "Low", "directory": "d", "samples": 32, "ao_samples": 8}),
+                "Invalid bake.maps settings: unknown field `samples`",
+            ),
         ] {
             let error = session.run("bake.maps", params.clone()).unwrap_err();
             assert_eq!(error.code, ErrorCode::ValidationError, "{params}");
@@ -1122,9 +1156,48 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.message, "destination has multiple hard links");
             assert_eq!(std::fs::read(base.join("target.png")).unwrap(), b"x");
+            // A link to nothing in a map's place would be written through.
+            std::fs::remove_file(base.join("linked/normal.png")).unwrap();
+            std::os::unix::fs::symlink(base.join("absent.png"), base.join("linked/normal.png"))
+                .unwrap();
+            let error = session
+                .run("bake.maps", json!({"low": "Low", "directory": "linked"}))
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError);
+            assert_eq!(
+                error.message,
+                "Map destinations must not redirect individual files"
+            );
+            assert!(!base.join("absent.png").exists());
             std::fs::remove_dir_all(base.join("linked")).unwrap();
             std::fs::remove_file(base.join("target.png")).unwrap();
+
+            // An output directory that is a link out of the root is not followed.
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(elsewhere.path(), base.join("out")).unwrap();
+            for directory in ["out", "out/maps"] {
+                let error = session
+                    .run("bake.maps", json!({"low": "Low", "directory": directory}))
+                    .unwrap_err();
+                assert_eq!(error.code, ErrorCode::ValidationError, "{directory}");
+                assert!(
+                    error.message.contains("is outside the root"),
+                    "{}",
+                    error.message
+                );
+            }
+            assert!(listing(elsewhere.path()).is_empty());
+            std::fs::remove_file(base.join("out")).unwrap();
         }
+        // A file where a folder of the output directory would be.
+        let error = session
+            .run("bake.maps", json!({"low": "Low", "directory": "file/maps"}))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert_eq!(
+            error.message,
+            format!("'{}' is not a directory", base.join("file/maps").display())
+        );
         assert_eq!(listing(&base), before);
 
         let host = DirectHost::rooted(&base);
@@ -1153,17 +1226,18 @@ mod tests {
     fn staged_files_replace_their_destinations_together_or_not_at_all() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
+        let host = DirectHost::rooted(base);
         let directory = base.join("a/b");
         let destinations = [directory.join("one.png"), directory.join("two.png")];
 
         // Dropped before publication: the files and the directories made for them go.
-        let staging = Staging::new(&directory).unwrap();
+        let staging = Staging::new(&host, &directory).unwrap();
         std::fs::write(staging.file(&destinations[0]), b"1").unwrap();
         assert!(directory.is_dir());
         drop(staging);
         assert!(listing(base).is_empty());
 
-        let staging = Staging::new(&directory).unwrap();
+        let staging = Staging::new(&host, &directory).unwrap();
         for (destination, bytes) in destinations.iter().zip([b"1", b"2"]) {
             std::fs::write(staging.file(destination), bytes).unwrap();
         }
@@ -1171,7 +1245,7 @@ mod tests {
         assert_eq!(listing(base), ["a", "a/b", "a/b/one.png", "a/b/two.png"]);
 
         // The second staged file is missing: the first destination gets its old bytes back.
-        let staging = Staging::new(&directory).unwrap();
+        let staging = Staging::new(&host, &directory).unwrap();
         std::fs::write(staging.file(&destinations[0]), b"new").unwrap();
         let error = staging.publish(&destinations).unwrap_err();
         assert!(
@@ -1185,7 +1259,7 @@ mod tests {
         // Something that is not a file sits where a map goes: nothing moves.
         let blocked = [directory.join("one.png"), directory.join("dir.png")];
         std::fs::create_dir(&blocked[1]).unwrap();
-        let staging = Staging::new(&directory).unwrap();
+        let staging = Staging::new(&host, &directory).unwrap();
         for destination in &blocked {
             std::fs::write(staging.file(destination), b"new").unwrap();
         }
@@ -1198,8 +1272,122 @@ mod tests {
         );
 
         std::fs::write(base.join("file"), b"x").unwrap();
-        assert!(Staging::new(&base.join("file/maps")).is_err());
-        assert!(Staging::new(&base.join("file")).is_err());
+        assert!(Staging::new(&host, &base.join("file/maps")).is_err());
+        assert!(Staging::new(&host, &base.join("file")).is_err());
+    }
+
+    /// A host that lets a path through as it is spelled, as one without a root does, and
+    /// runs `swap` after its first answer.
+    #[cfg(unix)]
+    struct Swapping<'a> {
+        inner: DirectHost,
+        asked: std::cell::Cell<usize>,
+        swap: &'a dyn Fn(),
+    }
+
+    #[cfg(unix)]
+    impl Host for Swapping<'_> {
+        fn resolve(&self, path: &Path, write: bool) -> Result<PathBuf, CommandError> {
+            let answer = self.inner.resolve(path, write);
+            if self.asked.replace(self.asked.get() + 1) == 0 {
+                (self.swap)();
+            }
+            answer
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_never_take_files_out_of_the_host_area() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(root.path()).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = std::fs::canonicalize(elsewhere.path()).unwrap();
+        let host = DirectHost::rooted(&base);
+        symlink(&outside, base.join("out")).unwrap();
+        for directory in ["out", "out/sub/deeper"] {
+            let error = Staging::new(&host, &base.join(directory)).err().unwrap();
+            assert!(error.contains("is outside the root"), "{error}");
+        }
+        assert!(listing(&outside).is_empty());
+
+        // A link that stays inside is followed.
+        std::fs::create_dir(base.join("real")).unwrap();
+        symlink(base.join("real"), base.join("alias")).unwrap();
+        let staging = Staging::new(&host, &base.join("alias/maps")).unwrap();
+        assert!(base.join("real/maps").is_dir());
+        drop(staging);
+        assert_eq!(listing(&base.join("real")), [] as [&str; 0]);
+
+        // The directory is replaced by a link while the command runs.
+        for (target, message) in [
+            (outside.clone(), "is outside the root"),
+            (base.join("real"), "changed while the command ran"),
+        ] {
+            let late = base.join("late");
+            let swap = || symlink(&target, &late).unwrap();
+            let swapping = Swapping {
+                inner: DirectHost::rooted(&base),
+                asked: std::cell::Cell::new(0),
+                swap: &swap,
+            };
+            let error = Staging::new(&swapping, &late).err().unwrap();
+            assert!(error.contains(message), "{error}");
+            assert!(listing(&outside).is_empty());
+            assert!(listing(&base.join("real")).is_empty());
+            std::fs::remove_file(&late).unwrap();
+        }
+
+        // What a link in a file's place points at is the file that is written, and the
+        // host has a say about it.
+        std::fs::write(base.join("real/kept.png"), b"x").unwrap();
+        symlink(base.join("real/kept.png"), base.join("link.png")).unwrap();
+        symlink(base.join("real/new.png"), base.join("dangling.png")).unwrap();
+        symlink(outside.join("stolen.png"), base.join("escape.png")).unwrap();
+        symlink(base.join("real"), base.join("folder.png")).unwrap();
+        let plain = DirectHost::default();
+        assert_eq!(
+            destination(&plain, &base.join("link.png")).unwrap(),
+            base.join("real/kept.png")
+        );
+        assert_eq!(
+            destination(&plain, &base.join("dangling.png")).unwrap(),
+            base.join("real/new.png")
+        );
+        assert_eq!(
+            destination(&host, &base.join("link.png")).unwrap(),
+            base.join("real/kept.png")
+        );
+        let error = destination(&host, &base.join("escape.png")).unwrap_err();
+        assert!(error.message.contains("is outside the root"), "{error:?}");
+        for target in [&host, &plain] {
+            let error = destination(target, &base.join("folder.png")).unwrap_err();
+            assert_eq!(
+                error.message,
+                format!("{} is not a regular file", base.join("real").display())
+            );
+            for link in ["link.png", "dangling.png"] {
+                let error = validate_destinations(target, &[base.join(link)]).unwrap_err();
+                assert_eq!(
+                    error.message,
+                    "Map destinations must not redirect individual files"
+                );
+            }
+        }
+        // A file reached through a linked folder is the same file under either name.
+        assert!(!redirected(
+            &base.join("alias/kept.png"),
+            &base.join("real/kept.png")
+        ));
+        assert!(redirected(
+            &base.join("alias/kept.png"),
+            &base.join("real/other.png")
+        ));
+        assert!(redirected(
+            &base.join("alias/kept.png"),
+            &base.join("kept.png")
+        ));
     }
 
     #[test]
@@ -1234,6 +1422,10 @@ mod tests {
         gpu: bool,
         slots: usize,
         events: Vec<(&'static str, PathBuf, bool)>,
+        /// The file name whose announcement is refused.
+        refuse: Option<&'static str>,
+        /// The file name in whose place a directory appears once it was announced.
+        obstruct: Option<&'static str>,
     }
 
     impl Host for Recording {
@@ -1241,8 +1433,15 @@ mod tests {
             self.inner.resolve(path, write)
         }
         fn before_write(&mut self, path: &Path) -> Result<(), CommandError> {
+            let name = path.file_name().and_then(|name| name.to_str());
+            if name.is_some() && name == self.refuse {
+                return Err(state("the journal is full", "Free some space."));
+            }
             self.events
                 .push(("before", path.to_path_buf(), path.exists()));
+            if name.is_some() && name == self.obstruct {
+                std::fs::create_dir_all(path).unwrap();
+            }
             Ok(())
         }
         fn after_write(&mut self, path: &Path) {
@@ -1269,6 +1468,8 @@ mod tests {
             gpu: false,
             slots: 0,
             events: Vec::new(),
+            refuse: None,
+            obstruct: None,
         };
         let params = json!({
             "low": "Low", "directory": "maps", "resolution": 8, "maps": ["normal", "ao"],
@@ -1308,5 +1509,82 @@ mod tests {
                 ("after", ao, true),
             ]
         );
+    }
+
+    #[test]
+    fn the_host_hears_the_end_of_every_write_it_was_told_about() {
+        if !testing::gpu() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(root.path()).unwrap();
+        let mut engine = low_scene();
+        let before = engine.exact_save().to_vec();
+        let mut hooks = GpuHooks::default();
+        let params = json!({
+            "low": "Low", "directory": "maps", "resolution": 8, "maps": ["normal", "ao"],
+            "pack": true,
+        });
+        let normal = base.join("maps/normal.png");
+        let ao = base.join("maps/ao.png");
+
+        // The second announcement is refused: the first one still ends.
+        let mut host = Recording {
+            inner: DirectHost::rooted(&base),
+            gpu: true,
+            slots: 0,
+            events: Vec::new(),
+            refuse: Some("ao.png"),
+            obstruct: None,
+        };
+        let mut ctx = NativeContext {
+            engine: &mut engine,
+            host: &mut host,
+            hooks: &mut hooks,
+        };
+        let error = dispatch(&mut ctx, "bake.maps", &params).unwrap_err();
+        assert_eq!(error.message, "the journal is full");
+        assert_eq!(
+            host.events,
+            [
+                ("before", normal.clone(), false),
+                ("after", normal.clone(), false)
+            ]
+        );
+        assert!(listing(&base).is_empty());
+
+        // Publishing fails after both were announced: both end, nothing was written.
+        let mut host = Recording {
+            inner: DirectHost::rooted(&base),
+            gpu: true,
+            slots: 0,
+            events: Vec::new(),
+            refuse: None,
+            obstruct: Some("ao.png"),
+        };
+        let mut ctx = NativeContext {
+            engine: &mut engine,
+            host: &mut host,
+            hooks: &mut hooks,
+        };
+        let error = dispatch(&mut ctx, "bake.maps", &params).unwrap_err();
+        assert_eq!(error.code, ErrorCode::BlenderError);
+        assert!(
+            error.message.ends_with("nothing was changed"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            host.events,
+            [
+                ("before", normal.clone(), false),
+                ("before", ao.clone(), false),
+                ("after", normal, false),
+                ("after", ao, true),
+            ]
+        );
+        assert_eq!(listing(&base), ["maps", "maps/ao.png"]);
+        assert_eq!(images(&engine), 0);
+        assert_eq!(engine.exact_save(), before);
     }
 }

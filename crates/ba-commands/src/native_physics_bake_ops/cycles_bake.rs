@@ -16,7 +16,8 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const PASSES: &[&str] = &["COMBINED", "DIFFUSE", "EMIT", "AO", "NORMAL"];
 const DEVICES: &[&str] = &["CPU", "METAL", "OPTIX"];
@@ -27,6 +28,15 @@ const MAX_ARENA: u64 = 1 << 30;
 
 /// How often a running worker is checked for its exit and for cancellation.
 const POLL: Duration = Duration::from_millis(10);
+
+/// How much of the end of each output stream of the worker is kept.
+const KEPT_OUTPUT: usize = 64 << 10;
+
+/// How long the output streams are read after the worker has exited.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// The largest UV coordinate the worker's scene reader takes.
+const UV_LIMIT: f32 = 1e10;
 
 /// The parameters `bake` accepts.
 pub fn params_schema() -> Value {
@@ -46,7 +56,7 @@ pub fn params_schema() -> Value {
                 "type": "array",
                 "items": {
                     "type": "array", "minItems": 2, "maxItems": 2,
-                    "items": {"type": "number"}
+                    "items": {"type": "number", "minimum": -UV_LIMIT, "maximum": UV_LIMIT}
                 }
             },
             "unwrap": {"type": "boolean"}
@@ -147,12 +157,28 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
     }
     let uv = match params.get("uv") {
         None | Some(Value::Null) => None,
-        Some(uv) => Some(serde_json::from_value(uv.clone()).map_err(|error| {
-            invalid(
-                format!("Invalid bake parameters: params.uv: {error}"),
-                params_hint(),
-            )
-        })?),
+        Some(uv) => {
+            let pairs: Vec<[f32; 2]> = serde_json::from_value(uv.clone()).map_err(|error| {
+                invalid(
+                    format!("Invalid bake parameters: params.uv: {error}"),
+                    params_hint(),
+                )
+            })?;
+            // A number the schema lets through can still leave the range as a float.
+            if pairs
+                .iter()
+                .flatten()
+                .any(|value| !value.is_finite() || value.abs() > UV_LIMIT)
+            {
+                return Err(invalid(
+                    format!(
+                        "Invalid bake parameters: params.uv: coordinates must be within -{UV_LIMIT:e}..{UV_LIMIT:e}"
+                    ),
+                    params_hint(),
+                ));
+            }
+            Some(pairs)
+        }
     };
     Ok(Request {
         object: text("object", ""),
@@ -248,6 +274,13 @@ fn project(scene: &mut Scene, target: Id) {
         entity.parent = [0; 16];
         actors.contains(id) || used.contains_key(&entity.geometry)
     });
+    // An asset that is tied to a mesh by its positions (named attributes, hair strands) or
+    // that stands in for a library material would lose its mesh to a change of units.
+    let bound = scene.assets.0.values().any(|asset| {
+        [b"BAATTR01", b"BAHAIR01", b"BALINK01"]
+            .iter()
+            .any(|magic| asset.starts_with(*magic))
+    });
     for entity in scene.entities.values_mut() {
         let Some(&scale) = used.get(&entity.geometry) else {
             continue;
@@ -258,15 +291,16 @@ fn project(scene: &mut Scene, target: Id) {
         let Some(mesh) = scene.meshes.get_mut(&entity.geometry) else {
             continue;
         };
-        let textured = mesh.slots.iter().any(|slot| {
+        // Textures and attributes are read in the mesh's own units.
+        let reads_position = mesh.slots.iter().any(|slot| {
             materials.get(slot).is_some_and(|graph| {
-                graph
-                    .nodes
-                    .values()
-                    .any(|node| node.ty.ends_with("_texture") || node.ty == "texture_coordinate")
+                graph.nodes.values().any(|node| {
+                    node.ty.ends_with("_texture")
+                        || matches!(node.ty, "texture_coordinate" | "attribute")
+                })
             })
         });
-        if mesh.deform != NULL || textured {
+        if mesh.deform != NULL || reads_position || bound {
             continue;
         }
         for value in mesh.positions.iter_mut().flatten() {
@@ -289,6 +323,93 @@ struct Export {
     generated: bool,
 }
 
+/// Give the bake target of `scene` the UVs the request asks for and return the geometry
+/// that then carries its atlas, and whether the atlas was generated. `has_uv_map` is what
+/// the authored mesh says: the evaluated stream alone does not tell, because a textured
+/// material on a mesh without a UV map gets one made up.
+fn place_uvs(
+    scene: &mut Scene,
+    entity: Id,
+    geometry: Id,
+    has_uv_map: bool,
+    request: &Request,
+) -> Result<(Id, bool), CommandError> {
+    let object = &request.object;
+    let mesh = scene
+        .meshes
+        .get(&geometry)
+        .ok_or_else(|| state("bake target is not a mesh", "Pass a mesh object."))?;
+    if mesh.indices.is_empty() {
+        return Err(state(
+            "bake wrote 0 texels: empty mesh",
+            "Give the bake target at least one face.",
+        ));
+    }
+    let triangles = mesh.indices.len();
+    let (uv, generated) = match &request.uv {
+        Some(uv) => {
+            if request.unwrap || has_uv_map {
+                return Err(invalid(
+                    "cannot replace authored UVs or combine --uv and --unwrap",
+                    "Pass uv only for a mesh without a UV map, and not together with unwrap.",
+                ));
+            }
+            if uv.len() != triangles * 3 {
+                return Err(invalid(
+                    "expected one UV pair per triangle corner",
+                    format!(
+                        "'{object}' has {triangles} triangles: pass {} pairs.",
+                        triangles * 3
+                    ),
+                ));
+            }
+            (uv.clone(), false)
+        }
+        None if has_uv_map => {
+            if mesh.uv.len() != triangles * 3 {
+                return Err(state(
+                    format!("the UV map of object {object:?} does not reach its evaluated mesh"),
+                    "Apply the modifiers that drop the UV map, then bake again.",
+                ));
+            }
+            return Ok((geometry, false));
+        }
+        None => {
+            if !request.unwrap {
+                return Err(state(
+                    format!(
+                        "object {object:?} has no UV map; pass --unwrap true to generate an atlas"
+                    ),
+                    "Unwrap the mesh, or pass unwrap: true or one uv pair per triangle corner.",
+                ));
+            }
+            (atlas_uvs(triangles), true)
+        }
+    };
+    // Another object that shows the same mesh keeps the UVs it renders with: the target
+    // gets a copy of its own.
+    let shared = scene
+        .entities
+        .values()
+        .any(|other| other.id != entity && other.geometry == geometry);
+    if !shared {
+        if let Some(mesh) = scene.meshes.get_mut(&geometry) {
+            mesh.uv = uv;
+        }
+        return Ok((geometry, generated));
+    }
+    let mut copy = mesh.clone();
+    copy.uv = uv;
+    let hash = blake3::hash(&[&b"bake target"[..], &geometry, &entity].concat());
+    let mut private: Id = [0; 16];
+    private.copy_from_slice(&hash.as_bytes()[..16]);
+    scene.meshes.insert(private, copy);
+    if let Some(target) = scene.entities.get_mut(&entity) {
+        target.geometry = private;
+    }
+    Ok((private, generated))
+}
+
 fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandError> {
     let object = &request.object;
     let handle = scene::object(engine, object).map_err(|_| {
@@ -301,6 +422,11 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
     if scene::object_type(engine, handle)? != "MESH" {
         return Err(state("bake target is not a mesh", "Pass a mesh object."));
     }
+    let has_uv_map = !engine
+        .mesh_read(handle)
+        .map_err(|error| scene::shim(&format!("reading bake target '{object}'"), error))?
+        .uv_maps
+        .is_empty();
     let evaluated = engine
         .evaluated_mesh_named(object)
         .map_err(|error| scene::shim(&format!("evaluating bake target '{object}'"), error))?;
@@ -309,50 +435,18 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
     };
     let mut scene = ba_core::scene::rebuild(&engine.snapshot())
         .map_err(|error| failed("Reading the evaluated scene", &format!("{error:#}")))?;
-    let mesh = scene
-        .meshes
-        .get_mut(&evaluated.geometry)
-        .ok_or_else(|| state("bake target is not a mesh", "Pass a mesh object."))?;
-    if mesh.indices.is_empty() {
-        return Err(state(
-            "bake wrote 0 texels: empty mesh",
-            "Give the bake target at least one face.",
-        ));
-    }
-    if let Some(uv) = &request.uv {
-        if request.unwrap || !mesh.uv.is_empty() {
-            return Err(invalid(
-                "cannot replace authored UVs or combine --uv and --unwrap",
-                "Pass uv only for a mesh without a UV map, and not together with unwrap.",
-            ));
-        }
-        if uv.len() != mesh.indices.len() * 3 {
-            return Err(invalid(
-                "expected one UV pair per triangle corner",
-                format!(
-                    "'{object}' has {} triangles: pass {} pairs.",
-                    mesh.indices.len(),
-                    mesh.indices.len() * 3
-                ),
-            ));
-        }
-        mesh.uv = uv.clone();
-    }
-    let generated = mesh.uv.is_empty();
-    if generated {
-        if !request.unwrap {
-            return Err(state(
-                format!("object {object:?} has no UV map; pass --unwrap true to generate an atlas"),
-                "Unwrap the mesh, or pass unwrap: true or one uv pair per triangle corner.",
-            ));
-        }
-        mesh.uv = atlas_uvs(mesh.indices.len());
-    }
+    let (geometry, generated) = place_uvs(
+        &mut scene,
+        evaluated.entity,
+        evaluated.geometry,
+        has_uv_map,
+        request,
+    )?;
     scene.render.width = request.resolution;
     scene.render.height = request.resolution;
     scene.render.samples = request.samples;
     scene.render.shutter = [0.; 2];
-    project(&mut scene, evaluated.geometry);
+    project(&mut scene, geometry);
     let snapshot = scene
         .build()
         .map_err(|error| failed("Encoding the scene for the worker", &error))?;
@@ -362,7 +456,6 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
         generated,
     })
 }
-
 /// Write `snapshot` as the worker reads it: the descriptor to `bsg`, and every slab, padded
 /// to 64 bytes, to `arena`.
 fn write_scene(snapshot: &Snapshot, bsg: &Path, arena: &Path) -> Result<(), String> {
@@ -447,41 +540,53 @@ fn missing_worker(message: String) -> CommandError {
     )
 }
 
-/// The worker the environment names, else one on PATH, else one in a build or install
-/// directory above this executable or the working directory.
-fn discover_worker() -> Option<PathBuf> {
-    for key in ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"] {
-        if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
-            return Some(PathBuf::from(value));
-        }
-    }
+/// Environment variables that name the worker executable, in order of precedence.
+const WORKER_VARIABLES: [&str; 3] = ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"];
+
+/// Where a worker is looked for, in order: the executables the environment names, the one
+/// next to the running executable `exe`, the one installed under `home`, and the absolute
+/// directories of `path`. The working directory, relative search path entries and build
+/// folders are never searched: what is found there is not trusted to be the worker.
+fn worker_candidates(
+    named: impl IntoIterator<Item = OsString>,
+    exe: Option<PathBuf>,
+    home: Option<PathBuf>,
+    path: Option<OsString>,
+) -> Vec<PathBuf> {
     let name = executable_name();
-    let on_path = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join(name))
-            .find(|candidate| candidate.is_file())
-    });
-    if on_path.is_some() {
-        return on_path;
+    let mut candidates: Vec<PathBuf> = named.into_iter().map(PathBuf::from).collect();
+    candidates.extend(exe.map(|exe| exe.with_file_name(name)));
+    candidates.extend(home.map(|home| home.join(".local/share/baku/current/bin").join(name)));
+    candidates.extend(
+        std::env::split_paths(&path.unwrap_or_default())
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name)),
+    );
+    candidates
+}
+
+/// Whether `path` is a file this process may execute.
+fn runnable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     }
-    let mut roots: Vec<PathBuf> = std::env::current_exe()
-        .ok()
+    #[cfg(not(unix))]
+    path.is_file()
+}
+
+/// The first runnable worker of [`worker_candidates`] for this process.
+fn discover_worker() -> Option<PathBuf> {
+    let named = WORKER_VARIABLES
         .iter()
-        .flat_map(|exe| exe.ancestors().skip(1).take(6))
-        .map(Path::to_path_buf)
-        .collect();
-    roots.extend(std::env::current_dir().ok());
-    roots.iter().find_map(|root| {
-        [
-            "",
-            "build/ba-cycles-worker/package",
-            "target/release",
-            "target/debug",
-        ]
-        .iter()
-        .map(|suffix| root.join(suffix).join(name))
-        .find(|candidate| candidate.is_file())
-    })
+        .filter_map(|key| std::env::var_os(key).filter(|value| !value.is_empty()));
+    let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    worker_candidates(named, exe, std::env::home_dir(), std::env::var_os("PATH"))
+        .into_iter()
+        .find(|candidate| runnable(candidate))
+        .and_then(|found| std::fs::canonicalize(found).ok())
 }
 
 /// The worker executable: the one the host names, else a discovered one.
@@ -518,33 +623,91 @@ fn tail(output: &[u8]) -> String {
     tail
 }
 
-fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        bytes
-    })
+/// Append `chunk` to `kept` and drop all but the last `limit` bytes.
+fn keep_last(kept: &mut Vec<u8>, chunk: &[u8], limit: usize) {
+    kept.extend_from_slice(chunk);
+    if kept.len() > limit {
+        kept.drain(..kept.len() - limit);
+    }
 }
 
-/// Run the worker to its end and return what it printed. The child is killed when the host
-/// cancels the command.
-fn run_worker(host: &dyn Host, binary: &Path, args: &[OsString]) -> Result<Vec<u8>, CommandError> {
-    let mut child = Command::new(binary)
+/// The end of one output stream of the worker, read on a thread of its own.
+struct Stream {
+    kept: Arc<Mutex<Vec<u8>>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl Stream {
+    fn read(pipe: Option<impl Read + Send + 'static>) -> Self {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::clone(&kept);
+        let reader = std::thread::spawn(move || {
+            let Some(mut pipe) = pipe else {
+                return;
+            };
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if let Ok(mut kept) = shared.lock() {
+                            keep_last(&mut kept, &chunk[..count], KEPT_OUTPUT);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { kept, reader }
+    }
+
+    /// What was read. The stream normally ends with the worker; a process the worker left
+    /// behind may hold it open, and is not waited for past `deadline`.
+    fn finish(self, deadline: Instant) -> Vec<u8> {
+        while !self.reader.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(POLL);
+        }
+        self.kept
+            .lock()
+            .map(|kept| kept.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// The worker process for one bake. It loads the libraries shipped next to it, so the
+/// library search path of this process is kept from it, and its temporary files go to
+/// `scratch`, which outlives a worker that is killed.
+fn worker_command(binary: &Path, args: &[OsString], scratch: &Path) -> Command {
+    let mut command = Command::new(binary);
+    command
         .args(args)
+        .env("TMPDIR", scratch)
+        .env("TEMP", scratch)
+        .env("TMP", scratch)
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            missing_worker(format!(
-                "Could not start ba-cycles-worker at '{}': {error}",
-                binary.display()
-            ))
-        })?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+        .stderr(Stdio::piped());
+    command
+}
+
+fn cancelled() -> CommandError {
+    CommandError::new(ErrorCode::JobCancelled, "The bake was cancelled")
+}
+
+/// Run the worker to its end and return the end of what it printed. The child is killed
+/// when the host cancels the command.
+fn run_worker(host: &dyn Host, mut command: Command) -> Result<Vec<u8>, CommandError> {
+    let mut child = command.spawn().map_err(|error| {
+        missing_worker(format!(
+            "Could not start ba-cycles-worker at '{}': {error}",
+            Path::new(command.get_program()).display()
+        ))
+    })?;
+    let stdout = Stream::read(child.stdout.take());
+    let stderr = Stream::read(child.stderr.take());
     let failed = |message: String| {
         CommandError::new(ErrorCode::BlenderError, message)
             .with_hint("Check the worker's message; a GPU device needs a worker built for it.")
@@ -555,10 +718,7 @@ fn run_worker(host: &dyn Host, binary: &Path, args: &[OsString]) -> Result<Vec<u
             Ok(None) if host.cancelled() => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(CommandError::new(
-                    ErrorCode::JobCancelled,
-                    "The bake was cancelled",
-                ));
+                return Err(cancelled());
             }
             Ok(None) => std::thread::sleep(POLL),
             Err(error) => {
@@ -568,8 +728,9 @@ fn run_worker(host: &dyn Host, binary: &Path, args: &[OsString]) -> Result<Vec<u
             }
         }
     };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    let deadline = Instant::now() + DRAIN;
+    let stdout = stdout.finish(deadline);
+    let stderr = stderr.finish(deadline);
     if !status.success() {
         let ended = match status.code() {
             Some(code) => format!("exited with status {code}"),
@@ -582,7 +743,6 @@ fn run_worker(host: &dyn Host, binary: &Path, args: &[OsString]) -> Result<Vec<u
     }
     Ok(stdout)
 }
-
 /// Covered texels, from the last line of worker output that reports them.
 fn texels(stdout: &[u8]) -> Option<u64> {
     String::from_utf8_lossy(stdout)
@@ -612,6 +772,14 @@ fn check_image(path: &Path, request: &Request) -> Result<(), String> {
     Ok(())
 }
 
+/// Put the checked image `image` in place of `path` through a staging folder beside it.
+fn publish(host: &dyn Host, image: &Path, path: &Path) -> Result<(), String> {
+    let staging = Staging::new(host, path.parent().unwrap_or(Path::new("")))?;
+    // The scratch folder may be on another volume: copy, then rename within the folder.
+    std::fs::copy(image, staging.file(path)).map_err(|error| error.to_string())?;
+    staging.publish(std::slice::from_ref(&path.to_path_buf()))
+}
+
 /// bake: bake one map of a mesh object's material into an image, in its UV space.
 pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let request = parse(&*ctx.host, params)?;
@@ -627,17 +795,9 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
             "Pass device: CPU, or run the command in a session that has GPU access.",
         ));
     }
-    let failed = |error: &dyn std::fmt::Display| {
-        CommandError::new(
-            ErrorCode::BlenderError,
-            format!("Could not write bake '{}': {error}", request.path.display()),
-        )
-        .with_hint("Check that the output directory is writable and has free space.")
-    };
 
-    ctx.host.before_write(&request.path)?;
-    let parent = request.path.parent().unwrap_or(Path::new(""));
-    let staging = Staging::new(parent).map_err(|error| failed(&error))?;
+    // The worker reads the scene from, and bakes into, a scratch folder of this command:
+    // the output directory is not touched before there is a checked image to put there.
     let unstaged = |error: &dyn std::fmt::Display| {
         CommandError::new(
             ErrorCode::BlenderError,
@@ -654,19 +814,23 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
         lease.path().join("scene.bin"),
     );
     write_scene(&exported.snapshot, &bsg, &arena).map_err(|error| unstaged(&error))?;
+    let scratch = lease.path().join("tmp");
+    std::fs::create_dir(&scratch).map_err(|error| unstaged(&error))?;
     // The worker tells the format from a lower-case extension.
-    let output = staging.file(Path::new(if request.exr { "bake.exr" } else { "bake.png" }));
+    let output = lease
+        .path()
+        .join(if request.exr { "bake.exr" } else { "bake.png" });
+    if ctx.host.cancelled() {
+        return Err(cancelled());
+    }
     let stdout = {
         let _slot = if on_gpu {
             Some(ctx.host.gpu_slot()?)
         } else {
             None
         };
-        run_worker(
-            &*ctx.host,
-            &binary,
-            &arguments(&request, exported.entity, &bsg, &arena, &output),
-        )?
+        let args = arguments(&request, exported.entity, &bsg, &arena, &output);
+        run_worker(&*ctx.host, worker_command(&binary, &args, &scratch))?
     };
     let worker_error = |message: &str| {
         CommandError::new(
@@ -681,13 +845,20 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
     }
     check_image(&output, &request).map_err(|error| worker_error(&error))?;
     let bytes = std::fs::metadata(&output)
-        .map_err(|error| failed(&error))?
+        .map_err(|error| worker_error(&error.to_string()))?
         .len();
-    std::fs::rename(&output, staging.file(&request.path)).map_err(|error| failed(&error))?;
-    staging
-        .publish(std::slice::from_ref(&request.path))
-        .map_err(|error| failed(&error))?;
+
+    ctx.host.before_write(&request.path)?;
+    let published = publish(&*ctx.host, &output, &request.path);
+    // The host hears the end of the write whether or not it happened.
     ctx.host.after_write(&request.path);
+    published.map_err(|error| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Could not write bake '{}': {error}", request.path.display()),
+        )
+        .with_hint("Check that the output directory is writable and has free space.")
+    })?;
     Ok(json!({
         "path": request.path.to_string_lossy(),
         "object": request.object,
@@ -703,12 +874,12 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
         "uv": if exported.generated { "generated" } else { "mesh" },
     }))
 }
-
 #[cfg(test)]
 mod tests {
     use super::super::{DirectHost, GpuHooks, dispatch, testing};
     use super::*;
     use ba_core::dom::Kind;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const HINT: &str = "Check ba bake --help for the parameters and their ranges.";
 
@@ -716,9 +887,11 @@ mod tests {
     struct TestHost {
         inner: DirectHost,
         gpu: bool,
-        cancelled: bool,
+        cancelled: Arc<AtomicBool>,
         slots: usize,
         events: Vec<(&'static str, PathBuf, bool)>,
+        /// Whether a directory appears in the place of a file once it was announced.
+        obstruct: bool,
     }
 
     impl TestHost {
@@ -729,9 +902,10 @@ mod tests {
                     cycles_worker: worker,
                 },
                 gpu: true,
-                cancelled: false,
+                cancelled: Arc::default(),
                 slots: 0,
                 events: Vec::new(),
+                obstruct: false,
             }
         }
     }
@@ -743,6 +917,9 @@ mod tests {
         fn before_write(&mut self, path: &Path) -> Result<(), CommandError> {
             self.events
                 .push(("before", path.to_path_buf(), path.exists()));
+            if self.obstruct {
+                std::fs::create_dir_all(path).unwrap();
+            }
             Ok(())
         }
         fn after_write(&mut self, path: &Path) {
@@ -760,7 +937,7 @@ mod tests {
             self.inner.cycles_worker()
         }
         fn cancelled(&self) -> bool {
-            self.cancelled
+            self.cancelled.load(Ordering::SeqCst)
         }
     }
 
@@ -855,6 +1032,8 @@ mod tests {
             ("uv", json!([[0.5]])),
             ("uv", json!([[0.5, 0.5, 0.5]])),
             ("uv", json!("auto")),
+            ("uv", json!([[0.5, 1e11]])),
+            ("uv", json!([[-1e39, 0.5]])),
             ("frame", json!(3)),
         ] {
             let mut params = json!({"object": "Cube", "path": "a.png"});
@@ -1105,6 +1284,251 @@ mod tests {
         );
         assert_eq!(mesh.uv, cube.uvs);
         assert_eq!(unit_scale(&ba_scene_graph::IDENTITY), 1.);
+
+        // A second miniature object on the same mesh: neither can have the units changed.
+        let cube = scene::object(&engine, "Cube").unwrap();
+        let data = engine.ptr(cube, "data").unwrap().unwrap();
+        engine.create_object("Twin", Some(data)).unwrap();
+        let twin = scene::object(&engine, "Twin").unwrap();
+        engine.set_vec(twin, "scale", &[1e-5, 1e-5, 1e-5]).unwrap();
+        let twin = scene::object(&engine, "Twin").unwrap();
+        engine.set_vec(twin, "location", &[3., 0., 0.]).unwrap();
+        let cube = engine.evaluated_mesh_named("Cube").unwrap();
+        let twin = engine.evaluated_mesh_named("Twin").unwrap();
+        assert_eq!(twin.geometry, cube.geometry);
+        let params = json!({"object": "Cube", "path": "cube.png"});
+        let exported = export(&engine, &request(root.path(), params)).unwrap();
+        let baked = ba_core::scene::rebuild(&exported.snapshot).unwrap();
+        assert_eq!(baked.meshes[&cube.geometry].positions, cube.positions);
+        assert_eq!(baked.entities[&cube.entity].transform, cube.transform);
+        assert_eq!(baked.entities[&twin.entity].transform, twin.transform);
+        assert_eq!(baked.entities[&twin.entity].geometry, cube.geometry);
+    }
+
+    #[test]
+    fn meshes_that_shaders_or_assets_find_by_position_keep_their_units() {
+        use ba_scene_graph::{Entity, MaterialGraph, Mesh, shader::Node};
+        let first_x = |node: Option<&'static str>, asset: Option<&[u8]>| -> f32 {
+            let (entity, geometry, material) = ([1; 16], [2; 16], [3; 16]);
+            let mut scene = Scene::default();
+            let mut graph = MaterialGraph::principled([0.8; 3]);
+            if let Some(ty) = node {
+                let id = graph.nodes.keys().next_back().unwrap() + 1;
+                graph.nodes.insert(
+                    id,
+                    Node {
+                        ty,
+                        params: Default::default(),
+                    },
+                );
+            }
+            scene.materials.insert(material, graph);
+            scene.meshes.insert(
+                geometry,
+                Mesh {
+                    positions: vec![[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+                    indices: vec![[0, 1, 2]],
+                    tri_material: vec![0],
+                    slots: vec![material],
+                    author_topology: NULL,
+                    deform: NULL,
+                    ..Default::default()
+                },
+            );
+            let mut miniature = Entity::new(entity);
+            miniature.geometry = geometry;
+            miniature.transform = [1e-5, 0., 0., 0., 0., 1e-5, 0., 0., 0., 0., 1e-5, 0.];
+            scene.entities.insert(entity, miniature);
+            if let Some(asset) = asset {
+                scene.assets.0.insert([9; 16], asset.to_vec());
+            }
+            project(&mut scene, geometry);
+            let x = scene.meshes[&geometry].positions[0][0];
+            // Units move between the mesh and its transform, never away.
+            assert_eq!(x * scene.entities[&entity].transform[0], 1e-5);
+            x
+        };
+        assert_eq!(first_x(None, None), 1. / 16.);
+        assert_eq!(first_x(None, Some(b"\x89PNG and so on")), 1. / 16.);
+        for node in ["attribute", "texture_coordinate", "noise_texture"] {
+            assert_eq!(first_x(Some(node), None), 1., "{node}");
+        }
+        for asset in [&b"BAATTR01"[..], b"BAHAIR01 strands", b"BALINK01"] {
+            assert_eq!(first_x(None, Some(asset)), 1.);
+        }
+    }
+
+    #[test]
+    fn only_the_authored_mesh_says_whether_there_is_a_uv_map() {
+        let root = tempfile::tempdir().unwrap();
+        let mut engine = testing::factory();
+        bare_quad(&mut engine, "Bare");
+        let bare = scene::object(&engine, "Bare").unwrap();
+        let data = engine.ptr(bare, "data").unwrap().unwrap();
+        engine.create_object("Twin", Some(data)).unwrap();
+        let bare = engine.evaluated_mesh_named("Bare").unwrap();
+        let twin = engine.evaluated_mesh_named("Twin").unwrap();
+        // What a textured material leaves on a mesh without a UV map.
+        let made_up = vec![[0.; 2]; 6];
+        let scene = |shared: bool| {
+            let mut scene = ba_core::scene::rebuild(&engine.snapshot()).unwrap();
+            scene.meshes.get_mut(&bare.geometry).unwrap().uv = made_up.clone();
+            let other = scene.entities.get_mut(&twin.entity).unwrap();
+            other.geometry = if shared { bare.geometry } else { [0; 16] };
+            scene
+        };
+        let pairs = [
+            [0., 0.],
+            [0.5, 0.],
+            [0.5, 0.5],
+            [0., 0.],
+            [0.5, 0.5],
+            [0., 0.5],
+        ];
+        let place = |scene: &mut Scene, has_uv_map: bool, params: Value| {
+            let mut params = params;
+            params["object"] = json!("Bare");
+            params["path"] = json!("bare.png");
+            place_uvs(
+                scene,
+                bare.entity,
+                bare.geometry,
+                has_uv_map,
+                &request(root.path(), params),
+            )
+        };
+
+        let mut alone = scene(false);
+        assert_eq!(
+            place(&mut alone, false, json!({"unwrap": true})).unwrap(),
+            (bare.geometry, true)
+        );
+        assert_eq!(alone.meshes[&bare.geometry].uv, atlas_uvs(2));
+        let mut alone = scene(false);
+        assert_eq!(
+            place(&mut alone, false, json!({"uv": pairs})).unwrap(),
+            (bare.geometry, false)
+        );
+        assert_eq!(alone.meshes[&bare.geometry].uv, pairs);
+        let error = place(&mut scene(false), false, json!({})).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert_eq!(
+            error.message,
+            "object \"Bare\" has no UV map; pass --unwrap true to generate an atlas"
+        );
+
+        // A mesh with a UV map keeps the evaluated stream, and has to have one.
+        let mut mapped = scene(false);
+        mapped.meshes.get_mut(&bare.geometry).unwrap().uv = pairs.to_vec();
+        assert_eq!(
+            place(&mut mapped, true, json!({})).unwrap(),
+            (bare.geometry, false)
+        );
+        assert_eq!(mapped.meshes[&bare.geometry].uv, pairs);
+        let error = place(&mut mapped, true, json!({"uv": pairs})).unwrap_err();
+        assert_eq!(
+            error.message,
+            "cannot replace authored UVs or combine --uv and --unwrap"
+        );
+        mapped.meshes.get_mut(&bare.geometry).unwrap().uv.clear();
+        let error = place(&mut mapped, true, json!({})).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert_eq!(
+            error.message,
+            "the UV map of object \"Bare\" does not reach its evaluated mesh"
+        );
+
+        // Another object on the same mesh keeps what it renders with.
+        let mut shared = scene(true);
+        let (private, generated) = place(&mut shared, false, json!({"unwrap": true})).unwrap();
+        assert!(generated);
+        assert_ne!(private, bare.geometry);
+        assert_eq!(shared.meshes[&private].uv, atlas_uvs(2));
+        assert_eq!(shared.meshes[&private].positions, bare.positions);
+        assert_eq!(shared.meshes[&bare.geometry].uv, made_up);
+        assert_eq!(shared.entities[&bare.entity].geometry, private);
+        assert_eq!(shared.entities[&twin.entity].geometry, bare.geometry);
+        // The same private mesh every time.
+        let mut again = scene(true);
+        assert_eq!(
+            place(&mut again, false, json!({"unwrap": true})).unwrap().0,
+            private
+        );
+    }
+
+    #[test]
+    fn a_worker_is_only_looked_for_where_one_is_installed() {
+        let name = executable_name();
+        let absolute = |folder: &str| {
+            PathBuf::from(if cfg!(windows) {
+                format!("C:\\{folder}")
+            } else {
+                format!("/{folder}")
+            })
+        };
+        let search = std::env::join_paths([
+            absolute("opt"),
+            PathBuf::new(),
+            PathBuf::from("."),
+            PathBuf::from("relative/bin"),
+            absolute("usr"),
+        ])
+        .unwrap();
+        let candidates = worker_candidates(
+            [OsString::from("named/worker")],
+            Some(absolute("app").join("ba")),
+            Some(absolute("home")),
+            Some(search),
+        );
+        assert_eq!(
+            candidates,
+            [
+                PathBuf::from("named/worker"),
+                absolute("app").join(name),
+                absolute("home")
+                    .join(".local/share/baku/current/bin")
+                    .join(name),
+                absolute("opt").join(name),
+                absolute("usr").join(name),
+            ]
+        );
+        assert!(worker_candidates(Vec::new(), None, None, None).is_empty());
+        // Nothing but an explicit name is taken from the working directory.
+        let here = worker_candidates(Vec::new(), None, None, Some(OsString::from(".")));
+        assert!(here.is_empty(), "{here:?}");
+
+        let command = worker_command(
+            Path::new("worker"),
+            &[OsString::from("--scene")],
+            Path::new("scratch"),
+        );
+        let environment: Vec<(&str, Option<&str>)> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_str().unwrap(),
+                    value.map(|value| value.to_str().unwrap()),
+                )
+            })
+            .collect();
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            assert!(
+                environment.contains(&(key, Some("scratch"))),
+                "{environment:?}"
+            );
+        }
+        for key in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"] {
+            assert!(environment.contains(&(key, None)), "{environment:?}");
+        }
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--scene"]);
+
+        let mut kept = Vec::new();
+        keep_last(&mut kept, b"abcdef", 4);
+        assert_eq!(kept, b"cdef");
+        keep_last(&mut kept, b"gh", 4);
+        assert_eq!(kept, b"efgh");
+        keep_last(&mut kept, b"", 4);
+        assert_eq!(kept, b"efgh");
     }
 
     #[test]
@@ -1149,6 +1573,7 @@ mod tests {
         let mut id = [0u8; 16];
         id[0] = 0xab;
         id[15] = 0x07;
+        assert_eq!(hex(id), "ab000000000000000000000000000007");
         let params = json!({
             "object": "Cube", "path": "ao.png", "type": "AO", "margin": 3, "device": "METAL",
         });
@@ -1283,6 +1708,7 @@ mod tests {
                 dir,
                 &format!(
                     "printf '%s\\n' \"$@\" > '{dir_text}/argv'\n\
+                     printf '%s\\n' \"$TMPDIR\" > '{dir_text}/tmpdir'\n\
                      cp \"$2\" '{dir_text}/scene.bsg'\n\
                      cp \"$4\" '{dir_text}/scene.bin'\n\
                      for last; do :; done\n\
@@ -1370,9 +1796,19 @@ mod tests {
                     "--out-png",
                 ]
             );
-            let staged = Path::new(argv[13]);
-            assert_eq!(staged.file_name().unwrap(), "bake.png");
-            assert_eq!(staged.parent().unwrap().parent().unwrap(), out);
+            // The worker bakes into the scratch folder of the command, beside the scene, and
+            // keeps its temporary files there.
+            let baked = Path::new(argv[13]);
+            let scratch = Path::new(argv[1]).parent().unwrap();
+            assert_eq!(baked.file_name().unwrap(), "bake.png");
+            assert_eq!(baked.parent().unwrap(), scratch);
+            assert!(!scratch.starts_with(&base));
+            assert_eq!(
+                std::fs::read_to_string(tools.join("tmpdir"))
+                    .unwrap()
+                    .trim(),
+                scratch.join("tmp").to_str().unwrap()
+            );
             // The scene lease is gone with the command.
             assert!(!Path::new(argv[1]).exists() && !Path::new(argv[3]).exists());
             assert_eq!(
@@ -1514,7 +1950,7 @@ mod tests {
                 }
                 assert_eq!(listing(&out), ["kept.png"]);
                 assert_eq!(std::fs::read(out.join("kept.png")).unwrap(), b"previous");
-                assert!(host.events.iter().all(|(event, _, _)| *event == "before"));
+                assert!(host.events.is_empty());
                 assert_eq!(engine.exact_save(), before);
             }
         }
@@ -1533,16 +1969,144 @@ mod tests {
                     tools.display()
                 ),
             );
+            let marker = tools.join("started");
             let mut engine = testing::factory();
-            let mut host = TestHost::new(&out, Some(worker));
-            host.cancelled = true;
-            let started = std::time::Instant::now();
-            let params = json!({"object": "Cube", "path": "map.png", "resolution": 16});
+            let params = json!({
+                "object": "Cube", "path": "map.png", "resolution": 16, "device": "METAL",
+            });
+
+            // Cancelled before the worker would start: it never does.
+            let mut host = TestHost::new(&out, Some(worker.clone()));
+            host.cancelled.store(true, Ordering::SeqCst);
             let error = run(&mut engine, &mut host, &params).unwrap_err();
             assert_eq!(error.code, ErrorCode::JobCancelled);
             assert_eq!(error.message, "The bake was cancelled");
-            assert!(started.elapsed() < Duration::from_secs(20));
+            assert!(!marker.exists());
+            assert_eq!(host.slots, 0);
+
+            // Cancelled once the worker runs: it is stopped long before it would end.
+            let mut host = TestHost::new(&out, Some(worker));
+            let cancel = Arc::clone(&host.cancelled);
+            let watched = marker.clone();
+            let watcher = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !watched.is_file() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                cancel.store(true, Ordering::SeqCst);
+            });
+            let started = Instant::now();
+            let error = run(&mut engine, &mut host, &params).unwrap_err();
+            watcher.join().unwrap();
+            assert_eq!(error.code, ErrorCode::JobCancelled);
+            assert_eq!(error.message, "The bake was cancelled");
+            assert!(marker.is_file());
+            assert!(started.elapsed() < Duration::from_secs(40));
+            assert_eq!(host.slots, 1);
+            assert!(host.events.is_empty());
             assert!(!out.exists());
+        }
+
+        #[test]
+        fn a_process_the_worker_leaves_behind_is_not_waited_for() {
+            let root = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(root.path()).unwrap();
+            let tools = base.join("tools");
+            let out = base.join("out");
+            std::fs::create_dir_all(&tools).unwrap();
+            png16(&tools.join("answer.png"), 16);
+            // The background process keeps both output streams open after the worker ends.
+            let worker = answering(
+                &tools,
+                &tools.join("answer.png"),
+                "sleep 30 &\necho '{\"texels\":5}'",
+            );
+            let mut engine = testing::factory();
+            let mut host = TestHost::new(&out, Some(worker));
+            let started = Instant::now();
+            let params = json!({"object": "Cube", "path": "map.png", "resolution": 16});
+            let result = run(&mut engine, &mut host, &params).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(20));
+            assert_eq!(result["texels"], 5);
+            assert_eq!(listing(&out), ["map.png"]);
+        }
+
+        #[test]
+        fn a_link_in_the_place_of_the_image_is_written_through_or_refused() {
+            use std::os::unix::fs::symlink;
+            let root = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(root.path()).unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let tools = base.join("tools");
+            let out = base.join("out");
+            std::fs::create_dir_all(&tools).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
+            png16(&tools.join("answer.png"), 16);
+            let worker = answering(&tools, &tools.join("answer.png"), "echo '{\"texels\":5}'");
+            std::fs::write(out.join("real.png"), b"previous").unwrap();
+            std::fs::write(out.join("file"), b"x").unwrap();
+            symlink(out.join("real.png"), out.join("alias.png")).unwrap();
+            symlink(elsewhere.path().join("stolen.png"), out.join("escape.png")).unwrap();
+            symlink(elsewhere.path(), out.join("away")).unwrap();
+            let mut engine = testing::factory();
+            let mut host = TestHost::new(&out, Some(worker));
+
+            // Nothing runs for a path that leads out of the root or cannot be a file.
+            for path in ["escape.png", "away/map.png", "file/map.png"] {
+                let params = json!({"object": "Cube", "path": path, "resolution": 16});
+                let error = run(&mut engine, &mut host, &params).unwrap_err();
+                assert_eq!(error.code, ErrorCode::ValidationError, "{path}");
+            }
+            assert!(!tools.join("argv").exists());
+            assert!(host.events.is_empty());
+            assert!(listing(elsewhere.path()).is_empty());
+
+            let params = json!({"object": "Cube", "path": "alias.png", "resolution": 16});
+            let result = run(&mut engine, &mut host, &params).unwrap();
+            let real = out.join("real.png");
+            assert_eq!(result["path"], json!(real.to_string_lossy()));
+            assert_eq!(
+                std::fs::read(&real).unwrap(),
+                std::fs::read(tools.join("answer.png")).unwrap()
+            );
+            assert!(
+                std::fs::symlink_metadata(out.join("alias.png"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                host.events,
+                [("before", real.clone(), true), ("after", real, true)]
+            );
+        }
+
+        #[test]
+        fn the_host_hears_the_end_of_a_write_that_failed() {
+            let root = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(root.path()).unwrap();
+            let tools = base.join("tools");
+            let out = base.join("out");
+            std::fs::create_dir_all(&tools).unwrap();
+            png16(&tools.join("answer.png"), 16);
+            let worker = answering(&tools, &tools.join("answer.png"), "echo '{\"texels\":5}'");
+            let mut engine = testing::factory();
+            let mut host = TestHost::new(&out, Some(worker));
+            host.obstruct = true;
+            let params = json!({"object": "Cube", "path": "maps/map.png", "resolution": 16});
+            let error = run(&mut engine, &mut host, &params).unwrap_err();
+            assert_eq!(error.code, ErrorCode::BlenderError);
+            assert!(
+                error.message.starts_with("Could not write bake '")
+                    && error.message.ends_with("nothing was changed"),
+                "{}",
+                error.message
+            );
+            let path = out.join("maps/map.png");
+            assert_eq!(
+                host.events,
+                [("before", path.clone(), false), ("after", path, true)]
+            );
         }
     }
 
@@ -1582,6 +2146,15 @@ mod tests {
                 .any(|pixel| pixel.0[..3] != [0.; 3]);
             assert!(lit, "{pass} bake is black");
         }
-        assert_eq!(listing(&base), ["ao.exr", "combined.png"]);
+        // A mesh without a UV map bakes into a generated atlas.
+        bare_quad(&mut engine, "Bare");
+        let params = json!({
+            "object": "Bare", "path": "bare.png", "type": "AO", "resolution": 32, "samples": 1,
+            "unwrap": true,
+        });
+        let result = run(&mut engine, &mut host, &params).unwrap();
+        assert_eq!(result["uv"], "generated");
+        assert!(result["texels"].as_u64().unwrap() > 0);
+        assert_eq!(listing(&base), ["ao.exr", "bare.png", "combined.png"]);
     }
 }

@@ -6,12 +6,18 @@
 //! inverse transpose). An explicit cage must have the same triangle corners as the low mesh;
 //! cage triangles and corners are matched to the low triangle order so the baker can pair
 //! them index for index.
+//!
+//! The evaluated graph is built for rendering: it carries one UV stream, which it fills in
+//! or replaces for some materials, and it leaves the modifiers of a fully hidden object
+//! out. UVs and colours are therefore taken from the authored mesh wherever the evaluated
+//! mesh still has its faces, and hidden objects are shown while their geometry is read.
 
 use super::{scene, xform};
 use ba_bake_gpu::{Corner, Triangle};
 use ba_blend::mesh::{Mesh, MeshDomain};
-use ba_core::dom::{Handle, NativeEngine, eval::EvaluatedMesh};
+use ba_core::dom::{Handle, Kind, NativeEngine, eval::EvaluatedMesh};
 use ba_protocol::{CommandError, ErrorCode};
+use ba_scene_graph::Entity;
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 
@@ -46,16 +52,27 @@ struct Extracted {
 }
 
 /// What the authored mesh adds to an evaluated one: attributes the evaluated graph does not
-/// carry, addressed through the authored face corner of each evaluated triangle corner.
+/// carry faithfully, addressed through the authored face corner of each evaluated triangle
+/// corner.
 #[derive(Default)]
 struct Authored {
     /// The authored face corner of each evaluated triangle corner, when the evaluated mesh
     /// still has the authored vertices and faces.
     corners: Option<Vec<[usize; 3]>>,
-    /// The UV map renders use, when it is not the one the evaluated mesh carries.
-    render_uvs: Option<std::sync::Arc<[[f32; 2]]>>,
+    /// Face corners of the authored mesh.
+    loops: usize,
+    /// The UV map a bake uses; none when the mesh has no UV map.
+    uv: Option<UvLayer>,
     color: Option<ColorLayer>,
-    has_uv_map: bool,
+}
+
+/// The UV map renders use, else the active one, else "UVMap", else the first.
+struct UvLayer {
+    name: String,
+    /// One value per authored face corner.
+    values: std::sync::Arc<[[f32; 2]]>,
+    /// Whether this is the map the evaluated mesh carries through its modifiers.
+    carried: bool,
 }
 
 /// The active colour attribute: one value per vertex (`point`) or per face corner.
@@ -69,35 +86,6 @@ fn failed(role: Role, name: &str, error: impl std::fmt::Display) -> CommandError
         ErrorCode::BlenderError,
         format!("Reading {} mesh '{name}': {error}", role.lower),
     )
-}
-
-/// The evaluated graph places an object it cannot decompose at the identity. A zero scale on
-/// the object or on one of its parents is such a transform, and is singular.
-fn collapsed(engine: &NativeEngine, object: Handle) -> Result<bool> {
-    let mut at = Some(object);
-    for _ in 0..64 {
-        let Some(handle) = at else {
-            break;
-        };
-        for path in ["scale", "delta_scale"] {
-            let zero = engine
-                .get_json(handle, path)
-                .ok()
-                .and_then(|value| {
-                    value.as_array().map(|items| {
-                        items
-                            .iter()
-                            .any(|item| item.as_f64().is_some_and(|component| component == 0.0))
-                    })
-                })
-                .unwrap_or(false);
-            if zero {
-                return Ok(true);
-            }
-        }
-        at = scene::parent(engine, handle)?;
-    }
-    Ok(false)
 }
 
 /// The scene object `name`, its evaluated mesh and its evaluated world matrix.
@@ -127,7 +115,11 @@ fn source(engine: &NativeEngine, role: Role, name: &str) -> Result<(Handle, Eval
     let mesh = engine
         .evaluated_mesh_named(name)
         .map_err(|error| failed(role, name, error))?;
-    let world = if collapsed(engine, object)? {
+    // The evaluated graph cannot place an object whose world matrix is singular at this
+    // frame: it puts it at the identity and takes it out of every ray, which an object the
+    // user hid for rendering is marked apart from.
+    let singular = mesh.visibility == 0 && mesh.flags & Entity::AUTHORED_HIDDEN == 0;
+    let world = if singular {
         Mat4::ZERO
     } else {
         xform::to_glam(scene::world_matrix(engine, object)?).as_mat4()
@@ -203,10 +195,14 @@ fn authored_corners(authored: &Mesh, evaluated: &EvaluatedMesh) -> Option<Vec<[u
 }
 
 /// The attributes of `object`'s authored mesh that apply to its evaluated mesh.
-fn authored(engine: &NativeEngine, object: Handle, evaluated: &EvaluatedMesh) -> Authored {
-    let Ok(mesh) = engine.mesh_read(object) else {
-        return Authored::default();
-    };
+fn authored(
+    engine: &NativeEngine,
+    object: Handle,
+    evaluated: &EvaluatedMesh,
+) -> std::result::Result<Authored, String> {
+    let mesh = engine
+        .mesh_read(object)
+        .map_err(|error| error.to_string())?;
     let names = engine
         .value(object)
         .ok()
@@ -219,27 +215,27 @@ fn authored(engine: &NativeEngine, object: Handle, evaluated: &EvaluatedMesh) ->
             ]
         })
         .unwrap_or_default();
-    attributes(&mesh, &names, evaluated)
+    Ok(attributes(&mesh, &names, evaluated))
 }
 
 /// What `mesh` adds to `evaluated`, given the names of its active UV map, the UV map renders
 /// use and its active colour attribute.
 fn attributes(mesh: &Mesh, names: &[String; 3], evaluated: &EvaluatedMesh) -> Authored {
     let [active_uv, render_uv, active_color] = names;
-    let corners = authored_corners(mesh, evaluated);
+    let named = |name: &str| {
+        mesh.uv_maps
+            .iter()
+            .find(|layer| !name.is_empty() && layer.name == name)
+    };
     // The evaluated mesh carries the active map, else "UVMap", else the first one.
-    let carried = mesh
-        .uv_maps
-        .iter()
-        .find(|layer| !active_uv.is_empty() && layer.name == *active_uv)
-        .or_else(|| mesh.uv_maps.iter().find(|layer| layer.name == "UVMap"))
-        .or_else(|| mesh.uv_maps.first())
-        .map(|layer| layer.name.as_str());
-    let render_uvs = mesh
-        .uv_map(render_uv)
-        .filter(|layer| Some(layer.name.as_str()) != carried)
-        .filter(|layer| layer.values.len() == mesh.corner_verts.len())
-        .map(|layer| layer.values.clone());
+    let carried = named(active_uv)
+        .or_else(|| named("UVMap"))
+        .or_else(|| mesh.uv_maps.first());
+    let uv = named(render_uv).or(carried).map(|layer| UvLayer {
+        name: layer.name.clone(),
+        values: layer.values.clone(),
+        carried: carried.is_some_and(|carried| carried.name == layer.name),
+    });
     let mut colors = mesh
         .colors
         .iter()
@@ -261,11 +257,38 @@ fn attributes(mesh: &Mesh, names: &[String; 3], evaluated: &EvaluatedMesh) -> Au
                 }
         });
     Authored {
-        has_uv_map: !mesh.uv_maps.is_empty(),
-        corners,
-        render_uvs,
+        corners: authored_corners(mesh, evaluated),
+        loops: mesh.corner_verts.len(),
+        uv,
         color,
     }
+}
+
+/// Where the UVs of a mesh come from.
+#[derive(Clone, Copy)]
+enum Uvs<'a> {
+    Unused,
+    /// The authored map, by authored face corner.
+    Authored(&'a [[f32; 2]], &'a [[usize; 3]]),
+    /// The stream of the evaluated mesh, by triangle corner.
+    Evaluated,
+}
+
+/// Whether the evaluated graph put something else in place of a material slot's UVs: zeros
+/// where no map reached it, or a ramp along v = 0.5 for a material that reads a generated
+/// coordinate. Neither has any area to bake into.
+fn replaced_uvs(mesh: &EvaluatedMesh) -> Option<u32> {
+    let mut slots: HashMap<u32, [bool; 2]> = HashMap::new();
+    for (uvs, &slot) in mesh.uvs.as_chunks::<3>().0.iter().zip(&mesh.tri_material) {
+        let kept = slots.entry(slot).or_insert([true; 2]);
+        kept[0] &= uvs.iter().all(|uv| *uv == [0., 0.]);
+        kept[1] &= uvs.iter().all(|uv| uv[1] == 0.5);
+    }
+    slots
+        .into_iter()
+        .filter(|(_, kept)| kept[0] || kept[1])
+        .map(|(slot, _)| slot)
+        .min()
 }
 
 fn read_mesh(
@@ -302,21 +325,50 @@ fn read_mesh(
         ));
     }
 
-    let render_uvs = authored
-        .render_uvs
-        .as_deref()
-        .zip(authored.corners.as_ref());
-    if want_uv && render_uvs.is_none() {
-        if mesh.uvs.is_empty() && (corner_count != 0 || !authored.has_uv_map) {
+    let uvs = if !want_uv {
+        Uvs::Unused
+    } else {
+        // Only the authored mesh says whether there is a UV map: the evaluated stream is
+        // filled with zeros for a textured material on a mesh without one.
+        let Some(layer) = &authored.uv else {
             return Err("the mesh has no UV map".into());
+        };
+        match &authored.corners {
+            Some(corners) => {
+                if layer.values.len() != authored.loops {
+                    return Err(format!(
+                        "UV layer '{}' has {} values for {} loops",
+                        layer.name,
+                        layer.values.len(),
+                        authored.loops
+                    ));
+                }
+                Uvs::Authored(&layer.values, corners)
+            }
+            None => {
+                if !layer.carried {
+                    return Err(format!(
+                        "UV map '{}' is the one renders use, but the modifiers change the faces and only the active UV map follows them; make '{}' the active UV map or apply the modifiers",
+                        layer.name, layer.name
+                    ));
+                }
+                if mesh.uvs.len() != corner_count {
+                    return Err(format!(
+                        "UV layer '{}' has {} values for {corner_count} triangle corners after the modifiers",
+                        layer.name,
+                        mesh.uvs.len()
+                    ));
+                }
+                if let Some(slot) = replaced_uvs(mesh) {
+                    return Err(format!(
+                        "UV layer '{}' does not reach the faces of material slot {slot} through the modifiers; apply the modifiers",
+                        layer.name
+                    ));
+                }
+                Uvs::Evaluated
+            }
         }
-        if mesh.uvs.len() != corner_count {
-            return Err(format!(
-                "the UV map has {} values for {corner_count} triangle corners",
-                mesh.uvs.len()
-            ));
-        }
-    }
+    };
 
     let colors = authored.color.as_ref().zip(authored.corners.as_ref());
 
@@ -347,10 +399,10 @@ fn read_mesh(
                 ),
                 None => (position.to_array(), unit(normal)),
             };
-            let uv = match render_uvs {
-                _ if !want_uv => [0., 0.],
-                Some((uvs, corners)) => uvs[corners[triangle_index][offset]],
-                None => mesh.uvs[base + offset],
+            let uv = match uvs {
+                Uvs::Unused => [0., 0.],
+                Uvs::Authored(values, corners) => values[corners[triangle_index][offset]],
+                Uvs::Evaluated => mesh.uvs[base + offset],
             };
             let color = match colors {
                 Some((layer, corners)) => {
@@ -460,21 +512,70 @@ fn match_cage(
     Ok(matched)
 }
 
+/// Show every one of `names` that is hidden in the viewport, so that its modifiers are
+/// evaluated. Returns whether the document was changed.
+fn show(engine: &mut NativeEngine, names: &[(Role, &str)]) -> Result<bool> {
+    let mut changed = false;
+    for &(role, name) in names {
+        let Ok(object) = engine.find(Kind::Object, name) else {
+            continue;
+        };
+        let hidden = engine
+            .get_json(object, "hide_viewport")
+            .is_ok_and(|value| value == serde_json::Value::Bool(true));
+        if hidden {
+            engine
+                .set_bool(object, "hide_viewport", false)
+                .map_err(|error| {
+                    failed(
+                        role,
+                        name,
+                        format!("the hidden object cannot be shown to evaluate it: {error}"),
+                    )
+                })?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// The low mesh, and the high and cage meshes in low object space, as the baker takes them.
+/// Objects hidden in the viewport are shown while they are read; the document is the same
+/// afterwards.
 pub(super) fn geometry(
+    engine: &mut NativeEngine,
+    low: &str,
+    high: Option<&str>,
+    cage: Option<&str>,
+) -> Result<Geometry> {
+    let names: Vec<(Role, &str)> = [(LOW, Some(low)), (HIGH, high), (CAGE, cage)]
+        .into_iter()
+        .filter_map(|(role, name)| Some((role, name?)))
+        .collect();
+    let checkpoint = engine.checkpoint();
+    let shown = show(engine, &names);
+    let result = match &shown {
+        Ok(_) => read_evaluated(engine, low, high, cage),
+        Err(error) => Err(error.clone()),
+    };
+    if !matches!(shown, Ok(false)) {
+        engine
+            .restore(&checkpoint)
+            .map_err(|error| scene::shim("hiding the bake meshes again", error))?;
+    }
+    result
+}
+
+fn read_evaluated(
     engine: &NativeEngine,
     low: &str,
     high: Option<&str>,
     cage: Option<&str>,
 ) -> Result<Geometry> {
     let (low_object, low_mesh, low_world) = source(engine, LOW, low)?;
-    let low_geometry = read_mesh(
-        &low_mesh,
-        &authored(engine, low_object, &low_mesh),
-        None,
-        true,
-    )
-    .map_err(|error| failed(LOW, low, error))?;
+    let low_geometry = authored(engine, low_object, &low_mesh)
+        .and_then(|authored| read_mesh(&low_mesh, &authored, None, true))
+        .map_err(|error| failed(LOW, low, error))?;
     if low_geometry.triangles.is_empty() {
         return Err(CommandError::new(
             ErrorCode::ValidationError,
@@ -489,7 +590,7 @@ pub(super) fn geometry(
             let transform = to_low_space(low_world, world, HIGH.lower, name, low)?;
             let extracted = read_mesh(
                 &mesh,
-                &authored(engine, object, &mesh),
+                &authored(engine, object, &mesh).unwrap_or_default(),
                 Some(transform),
                 false,
             )
@@ -512,7 +613,7 @@ pub(super) fn geometry(
             let transform = to_low_space(low_world, world, CAGE.lower, name, low)?;
             let extracted = read_mesh(
                 &mesh,
-                &authored(engine, object, &mesh),
+                &authored(engine, object, &mesh).unwrap_or_default(),
                 Some(transform),
                 false,
             )
@@ -602,7 +703,7 @@ pub(super) mod tests {
         let mut engine = testing::factory();
         quad(&mut engine, "Low", flat(1., 0.), true);
         set(&mut engine, "Low", "location", [3., 4., 5.]);
-        let (low, high, cage) = geometry(&engine, "Low", None, None).unwrap();
+        let (low, high, cage) = geometry(&mut engine, "Low", None, None).unwrap();
         assert!(high.is_none() && cage.is_none());
         assert_eq!(low.len(), 2);
         let positions: Vec<[f32; 3]> = low
@@ -647,7 +748,7 @@ pub(super) mod tests {
         quad(&mut engine, "Cage", flat(1., 0.25), false);
         set(&mut engine, "Cage", "location", [0., 0., 1.]);
         set(&mut engine, "Cage", "scale", [2., 2., 2.]);
-        let (low, high, cage) = geometry(&engine, "Low", Some("High"), Some("Cage")).unwrap();
+        let (low, high, cage) = geometry(&mut engine, "Low", Some("High"), Some("Cage")).unwrap();
         let high = high.unwrap();
         assert_eq!(high.len(), 2);
         // World (-4, -4, 1.1 - 6) in a frame at z = 1 scaled by 2.
@@ -677,19 +778,19 @@ pub(super) mod tests {
             .mesh_upload("Points", &[0., 0., 0., 1., 0., 0.], &[], &[], false)
             .unwrap();
 
-        let error = geometry(&engine, "Nope", None, None).unwrap_err();
+        let error = geometry(&mut engine, "Nope", None, None).unwrap_err();
         assert_eq!(error.code, ErrorCode::NotFound);
         assert_eq!(error.message, "Low object 'Nope' not found");
         assert_eq!(
             error.fix_hint.as_deref(),
             Some("Run scene.inspect to list object names.")
         );
-        let error = geometry(&engine, "Low", Some("Nope"), None).unwrap_err();
+        let error = geometry(&mut engine, "Low", Some("Nope"), None).unwrap_err();
         assert_eq!(error.message, "High object 'Nope' not found");
-        let error = geometry(&engine, "Low", None, Some("Nope")).unwrap_err();
+        let error = geometry(&mut engine, "Low", None, Some("Nope")).unwrap_err();
         assert_eq!(error.message, "Cage object 'Nope' not found");
 
-        let error = geometry(&engine, "Camera", None, None).unwrap_err();
+        let error = geometry(&mut engine, "Camera", None, None).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidState);
         assert_eq!(
             error.message,
@@ -699,21 +800,21 @@ pub(super) mod tests {
             error.fix_hint.as_deref(),
             Some("Pass a mesh object name for low, high and cage.")
         );
-        let error = geometry(&engine, "Low", Some("Light"), None).unwrap_err();
+        let error = geometry(&mut engine, "Low", Some("Light"), None).unwrap_err();
         assert_eq!(
             error.message,
             "High object 'Light' is a LIGHT object, not a mesh"
         );
 
         for name in ["Bare", "Points"] {
-            let error = geometry(&engine, name, None, None).unwrap_err();
+            let error = geometry(&mut engine, name, None, None).unwrap_err();
             assert_eq!(error.code, ErrorCode::BlenderError);
             assert_eq!(
                 error.message,
                 format!("Reading low mesh '{name}': the mesh has no UV map")
             );
         }
-        let error = geometry(&engine, "Low", Some("Points"), None).unwrap_err();
+        let error = geometry(&mut engine, "Low", Some("Points"), None).unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
         assert_eq!(
             error.message,
@@ -733,7 +834,12 @@ pub(super) mod tests {
             .unwrap();
         let mesh = scene::evaluated_mesh(&engine, "Points").unwrap();
         let with_map = Authored {
-            has_uv_map: true,
+            corners: Some(Vec::new()),
+            uv: Some(UvLayer {
+                name: "UVMap".into(),
+                values: Vec::new().into(),
+                carried: true,
+            }),
             ..Default::default()
         };
         assert!(
@@ -754,7 +860,7 @@ pub(super) mod tests {
         quad(&mut engine, "Low", flat(1., 0.), true);
         quad(&mut engine, "High", flat(2., 0.05), false);
         set(&mut engine, "High", "scale", [1., 0., 1.]);
-        let error = geometry(&engine, "Low", Some("High"), None).unwrap_err();
+        let error = geometry(&mut engine, "Low", Some("High"), None).unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
         assert_eq!(
             error.message,
@@ -766,7 +872,7 @@ pub(super) mod tests {
         );
         set(&mut engine, "High", "scale", [1., 1., 1.]);
         set(&mut engine, "Low", "scale", [0., 0., 0.]);
-        let error = geometry(&engine, "Low", None, Some("High")).unwrap_err();
+        let error = geometry(&mut engine, "Low", None, Some("High")).unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
         assert_eq!(
             error.message,
@@ -777,7 +883,7 @@ pub(super) mod tests {
             Some("Give the low mesh a non-zero, invertible object transform.")
         );
         // A zero scale only matters when another mesh has to be placed in low space.
-        assert!(geometry(&engine, "Low", None, None).is_ok());
+        assert!(geometry(&mut engine, "Low", None, None).is_ok());
 
         let skew = Mat4::from_cols_array(&[
             1., 0., 0., 0., 2., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
@@ -848,7 +954,7 @@ pub(super) mod tests {
     fn a_cage_with_other_triangles_is_refused_through_the_scene() {
         let mut engine = testing::factory();
         quad(&mut engine, "Low", flat(1., 0.), true);
-        let error = geometry(&engine, "Low", None, Some("Cube")).unwrap_err();
+        let error = geometry(&mut engine, "Low", None, Some("Cube")).unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
         assert_eq!(
             error.message,
@@ -863,7 +969,7 @@ pub(super) mod tests {
             true,
         )
         .unwrap();
-        let error = geometry(&engine, "Low", None, Some("Flipped")).unwrap_err();
+        let error = geometry(&mut engine, "Low", None, Some("Flipped")).unwrap_err();
         assert!(
             error
                 .message
@@ -926,7 +1032,12 @@ pub(super) mod tests {
         assert_eq!(colors(&first), [0, 1, 2, 0, 2, 3].map(rgb));
         let points = attributes(&mesh, &names("Points", "UVMap"), &evaluated);
         assert_eq!(colors(&points), [3, 2, 1, 3, 1, 0].map(rgb));
-        assert!(first.render_uvs.is_none());
+        assert!(
+            first
+                .uv
+                .as_ref()
+                .is_some_and(|layer| layer.carried && layer.name == "UVMap")
+        );
 
         mesh.uv_maps.push(Float2Attribute {
             name: "Lightmap".into(),
@@ -955,7 +1066,7 @@ pub(super) mod tests {
         // An evaluated mesh with other vertices or faces keeps its own UVs and bakes white.
         let cube = scene::evaluated_mesh(&engine, "Cube").unwrap();
         assert_eq!(authored_corners(&mesh, &cube), None);
-        let other = attributes(&mesh, &names("Paint", "Lightmap"), &cube);
+        let other = attributes(&mesh, &names("Paint", "UVMap"), &cube);
         let read = read_mesh(&cube, &other, None, true).unwrap();
         assert!(
             read.triangles
@@ -964,6 +1075,178 @@ pub(super) mod tests {
                 .all(|corner| corner.color == [1., 1., 1.])
         );
         assert_eq!(read.triangles[0].corners[1].uv, cube.uvs[1]);
+        // Only the active map follows the modifiers: another render map is not baked into
+        // the wrong one.
+        let other = attributes(&mesh, &names("Paint", "Lightmap"), &cube);
+        let error = read_mesh(&cube, &other, None, true).unwrap_err();
+        assert!(
+            error.starts_with("UV map 'Lightmap' is the one renders use"),
+            "{error}"
+        );
+        assert!(read_mesh(&cube, &other, None, false).is_ok());
         assert!(engine.find(Kind::Object, "Low").is_ok());
+    }
+
+    #[test]
+    fn the_uv_map_is_chosen_as_a_render_chooses_it() {
+        let mut engine = testing::factory();
+        quad(&mut engine, "Low", flat(1., 0.), true);
+        let object = scene::object(&engine, "Low").unwrap();
+        let evaluated = scene::evaluated_mesh(&engine, "Low").unwrap();
+        let mut mesh = engine.mesh_read(object).unwrap();
+        mesh.uv_maps.insert(
+            0,
+            Float2Attribute {
+                name: "First".into(),
+                domain: MeshDomain::Corner,
+                values: vec![[0.; 2]; 4].into(),
+            },
+        );
+        mesh.uv_maps.push(Float2Attribute {
+            name: "Last".into(),
+            domain: MeshDomain::Corner,
+            values: vec![[1.; 2]; 4].into(),
+        });
+        let chosen = |mesh: &Mesh, active: &str, render: &str| {
+            let names = [active.to_string(), render.to_string(), String::new()];
+            let layer = attributes(mesh, &names, &evaluated).uv.unwrap();
+            (layer.name, layer.carried)
+        };
+        assert_eq!(chosen(&mesh, "First", "Last"), ("Last".into(), false));
+        assert_eq!(chosen(&mesh, "Last", "Last"), ("Last".into(), true));
+        assert_eq!(chosen(&mesh, "Last", ""), ("Last".into(), true));
+        assert_eq!(chosen(&mesh, "Last", "Gone"), ("Last".into(), true));
+        assert_eq!(chosen(&mesh, "", ""), ("UVMap".into(), true));
+        assert_eq!(chosen(&mesh, "Gone", "First"), ("First".into(), false));
+        mesh.uv_maps.remove(1);
+        assert_eq!(chosen(&mesh, "", ""), ("First".into(), true));
+        mesh.uv_maps.clear();
+        let names = ["UVMap".to_string(), "UVMap".to_string(), String::new()];
+        assert!(attributes(&mesh, &names, &evaluated).uv.is_none());
+    }
+
+    #[test]
+    fn uvs_the_evaluated_graph_made_up_are_never_baked() {
+        let mut engine = testing::factory();
+        quad(&mut engine, "Low", flat(1., 0.), true);
+        quad(&mut engine, "Bare", flat(1., 0.), false);
+        let names = ["UVMap".to_string(), "UVMap".to_string(), String::new()];
+
+        // A textured material on a mesh without a UV map gets a stream of zeros.
+        let bare = scene::object(&engine, "Bare").unwrap();
+        let mut evaluated = scene::evaluated_mesh(&engine, "Bare").unwrap();
+        assert!(evaluated.uvs.is_empty());
+        evaluated.uvs = vec![[0.; 2]; 6];
+        let authored = attributes(&engine.mesh_read(bare).unwrap(), &names, &evaluated);
+        assert_eq!(
+            read_mesh(&evaluated, &authored, None, true).unwrap_err(),
+            "the mesh has no UV map"
+        );
+
+        // A material that reads a generated coordinate gets a ramp along v = 0.5; the
+        // authored map is baked all the same.
+        let low = scene::object(&engine, "Low").unwrap();
+        let mesh = engine.mesh_read(low).unwrap();
+        let mut evaluated = scene::evaluated_mesh(&engine, "Low").unwrap();
+        let kept = evaluated.uvs.clone();
+        for (index, uv) in evaluated.uvs.iter_mut().enumerate() {
+            *uv = [index as f32 / 6., 0.5];
+        }
+        let authored = attributes(&mesh, &names, &evaluated);
+        let uvs: Vec<[f32; 2]> = read_mesh(&evaluated, &authored, None, true)
+            .unwrap()
+            .triangles
+            .iter()
+            .flat_map(|triangle| triangle.corners.map(|corner| corner.uv))
+            .collect();
+        assert_eq!(uvs, kept);
+
+        // Behind modifiers that change the faces there is no authored corner to go back to.
+        let behind = Authored {
+            corners: None,
+            ..attributes(&mesh, &names, &evaluated)
+        };
+        assert_eq!(replaced_uvs(&evaluated), Some(0));
+        let error = read_mesh(&evaluated, &behind, None, true).unwrap_err();
+        assert_eq!(
+            error,
+            "UV layer 'UVMap' does not reach the faces of material slot 0 through the modifiers; apply the modifiers"
+        );
+        evaluated.uvs = vec![[0.; 2]; 6];
+        assert_eq!(replaced_uvs(&evaluated), Some(0));
+        assert!(read_mesh(&evaluated, &behind, None, true).is_err());
+        // One slot with real UVs does not excuse another without.
+        evaluated.uvs[..3].copy_from_slice(&kept[..3]);
+        evaluated.tri_material = vec![0, 1];
+        assert_eq!(replaced_uvs(&evaluated), Some(1));
+        evaluated.uvs = kept;
+        assert_eq!(replaced_uvs(&evaluated), None);
+        assert!(read_mesh(&evaluated, &behind, None, true).is_ok());
+    }
+
+    #[test]
+    fn a_transform_is_singular_by_its_value_at_the_current_frame() {
+        let mut engine = testing::factory();
+        quad(&mut engine, "Low", flat(1., 0.), true);
+        quad(&mut engine, "High", flat(2., 0.05), false);
+        for (frame, scale) in [(1, [1., 1., 0.]), (10, [1., 1., 1.])] {
+            set(&mut engine, "High", "scale", scale);
+            let high = scene::object(&engine, "High").unwrap();
+            engine
+                .keyframe_insert(high, "scale", -1, Some(f64::from(frame)))
+                .unwrap();
+        }
+        engine.frame_set(1).unwrap();
+        let error = geometry(&mut engine, "Low", Some("High"), None).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert_eq!(
+            error.message,
+            "high object 'High' has a singular transform relative to the low object; cannot transform its normals"
+        );
+        // The stored scale is not what the frame evaluates to.
+        engine.frame_set(10).unwrap();
+        let high = scene::object(&engine, "High").unwrap();
+        let _ = engine.set_vec(high, "scale", &[0., 0., 0.]);
+        let (_, high, _) = geometry(&mut engine, "Low", Some("High"), None).unwrap();
+        assert_eq!(high.unwrap()[0].corners[0].position, [-2., -2., 0.05]);
+    }
+
+    #[test]
+    fn hidden_objects_bake_their_evaluated_geometry() {
+        let mut engine = testing::factory();
+        quad(&mut engine, "Low", flat(1., 0.), true);
+        quad(&mut engine, "High", flat(2., 0.05), false);
+        let high = scene::object(&engine, "High").unwrap();
+        engine
+            .create_modifier(high, "SUBSURF", "Subdivision")
+            .unwrap();
+        let (_, shown, _) = geometry(&mut engine, "Low", Some("High"), None).unwrap();
+        let shown = shown.unwrap();
+        assert!(shown.len() > 2, "{} triangles", shown.len());
+        for name in ["Low", "High"] {
+            for path in ["hide_viewport", "hide_render"] {
+                let object = scene::object(&engine, name).unwrap();
+                engine.set_bool(object, path, true).unwrap();
+            }
+        }
+        let before = engine.exact_save().to_vec();
+        let (low, hidden, _) = geometry(&mut engine, "Low", Some("High"), None).unwrap();
+        let hidden = hidden.unwrap();
+        assert_eq!(low.len(), 2);
+        assert_eq!(hidden.len(), shown.len());
+        for (hidden, shown) in hidden.iter().zip(&shown) {
+            for (hidden, shown) in hidden.corners.iter().zip(shown.corners) {
+                assert_eq!(hidden.position, shown.position);
+            }
+        }
+        assert_eq!(engine.exact_save(), before);
+        let high = scene::object(&engine, "High").unwrap();
+        assert_eq!(
+            engine.get_json(high, "hide_viewport").unwrap(),
+            serde_json::json!(true)
+        );
+        // A failed read hides them again too.
+        assert!(geometry(&mut engine, "Low", Some("High"), Some("Cube")).is_err());
+        assert_eq!(engine.exact_save(), before);
     }
 }
