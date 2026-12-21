@@ -5,25 +5,27 @@
 #[cfg(not(feature = "standalone-mbt"))]
 #[test]
 fn parity_track11() {
-    assert!(std::process::Command::new(env!("CARGO"))
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
-        .args([
-            "test",
-            "--locked",
-            "--release",
-            "-p",
-            "ba-core",
-            "--lib",
-            "pbt_parity_track11"
-        ])
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        std::process::Command::new(env!("CARGO"))
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+            .args([
+                "test",
+                "--locked",
+                "--release",
+                "-p",
+                "ba-core",
+                "--lib",
+                "pbt_parity_track11"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 #[cfg(feature = "standalone-mbt")]
 mod cases {
-    // P-PC-61: inputs formerly declined by invented count, depth and work
+// P-PC-61: inputs formerly declined by invented count, depth and work
     // ceilings follow the general Blender behaviour instead.
     mod p_pc_61_no_caps {
         use super::super::super::*;
@@ -361,7 +363,7 @@ mod cases {
         }
     }
 
-    // P-PC-63: Geometry Nodes surface queries, object transforms and vector
+// P-PC-63: Geometry Nodes surface queries, object transforms and vector
     // operations follow the Blender 5.3 rules on generated inputs.
     mod p_pc_63_geometry_nodes {
         use super::super::super::*;
@@ -372,40 +374,6 @@ mod cases {
         use std::rc::Rc;
 
         const TRIALS: usize = 1024;
-    // P-PC-59: topology modifiers on generated cages follow the general
-    // Blender rules: exact boolean box cuts, the closed-form cube bevel and
-    // nearest-point triangle projection.
-    mod p_pc_59_topology_modifiers {
-        use super::super::super::*;
-        use std::collections::HashMap;
-
-        const TRIALS: usize = 1024;
-        const BOX: [[u32; 4]; 6] = [
-            [0, 3, 2, 1],
-            [4, 5, 6, 7],
-            [0, 1, 5, 4],
-            [1, 2, 6, 5],
-            [2, 3, 7, 6],
-            [3, 0, 4, 7],
-        ];
-    // P-PC-62: particle instances use Blender's dupli matrix and member
-    // pick rules, and particle-system modifiers pass the emitter mesh
-    // through unchanged.
-    mod p_pc_62_particle_instances {
-        use super::super::super::*;
-        use crate::blend_bridge::eval::particle_geometry;
-        use ba_blend::mesh::Mesh as Cage;
-        use ba_blend::scene::ModifierSummary;
-        use glam::{Mat4, Quat, Vec3, Vec4};
-
-        const TRIALS: usize = 1024;
-        const ROTATE_OB: i64 = 1 << 7;
-        const NO_SCALE_OB: i64 = 1 << 16;
-        const GLOBAL_OB: i64 = 1 << 1;
-        const WHOLE_GR: i64 = 1 << 14;
-        const RAND_GR: i64 = 1 << 10;
-        const TRAND: i64 = 1 << 7;
-        const EDISTR: i64 = 1 << 8;
 
         fn rng(seed: usize) -> impl FnMut() -> u32 {
             let mut s = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -518,6 +486,1940 @@ mod cases {
                 if d < best_d {
                     best_d = d;
                     best = q;
+                }
+            }
+            best
+        }
+
+        fn triangle_geo(next: &mut impl FnMut() -> u32) -> (Geo, Vec<[u32; 3]>) {
+            // A non-overlapping fan around one center vertex with varying
+            // vertex normals, so surface sampling mixes distinct values.
+            let center = [
+                unit(next) * 2.0 - 1.0,
+                unit(next) * 2.0 - 1.0,
+                unit(next) * 2.0 - 1.0,
+            ];
+            let normal = norm([
+                unit(next) * 2.0 - 1.0,
+                unit(next) * 2.0 - 1.0,
+                unit(next) * 2.0 - 1.0,
+            ]);
+            let tangent = norm(if normal[0].abs() < 0.9 {
+                cross(normal, [1.0, 0.0, 0.0])
+            } else {
+                cross(normal, [0.0, 1.0, 0.0])
+            });
+            let bitangent = cross(normal, tangent);
+            let k = 3 + (next() % 3) as usize;
+            let mut positions = vec![center];
+            for i in 0..k {
+                let theta = (i as f32 / k as f32) * std::f32::consts::TAU + unit(next) * 0.2;
+                let radius = 0.4 + unit(next) * 1.2;
+                let lift = (unit(next) - 0.5) * 0.4;
+                positions.push(add(
+                    center,
+                    add(
+                        scale(tangent, theta.cos() * radius),
+                        add(scale(bitangent, theta.sin() * radius), scale(normal, lift)),
+                    ),
+                ));
+            }
+            let mut tris = Vec::new();
+            for i in 0..k {
+                let a = 1 + i;
+                let b = 1 + (i + 1) % k;
+                let n = cross(
+                    sub(positions[a], positions[0]),
+                    sub(positions[b], positions[0]),
+                );
+                if dot(n, normal) < 0.0 {
+                    tris.push([0, b as u32, a as u32]);
+                } else {
+                    tris.push([0, a as u32, b as u32]);
+                }
+            }
+            let face_offsets: Vec<i32> = (0..=tris.len()).map(|i| (i * 3) as i32).collect();
+            let corner_verts: Vec<i32> = tris.iter().flatten().map(|&v| v as i32).collect();
+            let geo = Geo {
+                positions,
+                corner_verts,
+                face_offsets,
+                complete: true,
+                ..Geo::default()
+            };
+            (geo, tris)
+        }
+
+        #[test]
+        fn p_pc_63_proximity_nearest_point_matches_triangle_model() -> Result<()> {
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                let (target, tris) = triangle_geo(&mut next);
+                let queries: Vec<[f32; 3]> = (0..4)
+                    .map(|_| {
+                        [
+                            unit(&mut next) * 6.0 - 3.0,
+                            unit(&mut next) * 6.0 - 3.0,
+                            unit(&mut next) * 6.0 - 3.0,
+                        ]
+                    })
+                    .collect();
+                let query_geo = Geo {
+                    positions: queries.clone(),
+                    ..Geo::default()
+                };
+                let tree = Rc::new(
+                    SurfaceTree::from_triangles(target.positions.clone(), tris.clone())
+                        .context("surface tree")?,
+                );
+                let position = Rc::new(Field::Proximity {
+                    tree: Some(tree.clone()),
+                    position: Rc::new(Field::Position),
+                    distance: false,
+                });
+                let distance = Rc::new(Field::Proximity {
+                    tree: Some(tree),
+                    position: Rc::new(Field::Position),
+                    distance: true,
+                });
+                let got_pos =
+                    nodes_mesh::evaluate_field(&query_geo, Domain::Point, &position, &mut {
+                        usize::MAX
+                    })?;
+                let got_dist =
+                    nodes_mesh::evaluate_field(&query_geo, Domain::Point, &distance, &mut {
+                        usize::MAX
+                    })?;
+                let (Data::Vector(got_pos), Data::Float(got_dist)) = (&*got_pos, &*got_dist) else {
+                    panic!("proximity output kinds");
+                };
+                ensure!(got_pos.len() == queries.len() && got_dist.len() == queries.len());
+                for (i, &q) in queries.iter().enumerate() {
+                    let q64 = q.map(f64::from);
+                    let mut best64 = [0.0f64; 3];
+                    let mut best_d = f64::INFINITY;
+                    for t in &tris {
+                        let p = dtri_closest(
+                            q64,
+                            target.positions[t[0] as usize].map(f64::from),
+                            target.positions[t[1] as usize].map(f64::from),
+                            target.positions[t[2] as usize].map(f64::from),
+                        );
+                        let d = ddot(dsub(q64, p), dsub(q64, p));
+                        if d < best_d {
+                            best_d = d;
+                            best64 = p;
+                        }
+                    }
+                    let best = best64.map(|x| x as f32);
+                    ensure!(
+                        close(got_pos[i], best, 1e-4),
+                        "seed {seed} query {i}: {:?} vs {:?}",
+                        got_pos[i],
+                        best
+                    );
+                    ensure!(
+                        (f64::from(got_dist[i]) - best_d.sqrt()).abs() <= 1e-4,
+                        "seed {seed} query {i} distance {} vs {}",
+                        got_dist[i],
+                        best_d.sqrt()
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        fn vertex_normals_model(geo: &Geo) -> Vec<[f32; 3]> {
+            let face_normals: Vec<[f32; 3]> = (0..geo.face_count())
+                .map(|f| {
+                    let range = geo.face(f);
+                    let verts = &geo.corner_verts[range];
+                    let mut sum = [0.0f32; 3];
+                    let mut prev = geo.positions[verts[verts.len() - 1] as usize];
+                    for &v in verts {
+                        let curr = geo.positions[v as usize];
+                        sum[0] += (prev[1] - curr[1]) * (prev[2] + curr[2]);
+                        sum[1] += (prev[2] - curr[2]) * (prev[0] + curr[0]);
+                        sum[2] += (prev[0] - curr[0]) * (prev[1] + curr[1]);
+                        prev = curr;
+                    }
+                    norm(sum)
+                })
+                .collect();
+            (0..geo.positions.len())
+                .map(|v| {
+                    let p = geo.positions[v];
+                    let mut sum = [0.0f32; 3];
+                    let mut used = false;
+                    for (f, face_normal) in face_normals.iter().enumerate() {
+                        let range = geo.face(f);
+                        let verts = &geo.corner_verts[range];
+                        let Some(i) = verts.iter().position(|&x| x as usize == v) else {
+                            continue;
+                        };
+                        let n = verts.len();
+                        let a = norm(sub(geo.positions[verts[(i + n - 1) % n] as usize], p));
+                        let b = norm(sub(geo.positions[verts[(i + 1) % n] as usize], p));
+                        let angle = dot(a, b).clamp(-1.0, 1.0).acos();
+                        sum = add(sum, scale(*face_normal, angle));
+                        used = true;
+                    }
+                    if used {
+                        norm(sum)
+                    } else {
+                        norm(p)
+                    }
+                })
+                .collect()
+        }
+
+        #[test]
+        fn p_pc_63_sample_nearest_surface_interpolates_normals() -> Result<()> {
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                let (target, tris) = triangle_geo(&mut next);
+                let queries: Vec<[f32; 3]> = (0..4)
+                    .map(|_| {
+                        [
+                            unit(&mut next) * 5.0 - 2.5,
+                            unit(&mut next) * 5.0 - 2.5,
+                            unit(&mut next) * 5.0 - 2.5,
+                        ]
+                    })
+                    .collect();
+                let query_geo = Geo {
+                    positions: queries.clone(),
+                    ..Geo::default()
+                };
+                let tree = Rc::new(
+                    SurfaceTree::from_triangles(target.positions.clone(), tris.clone())
+                        .context("surface tree")?,
+                );
+                let field = Rc::new(Field::SampleNearestSurface {
+                    tree,
+                    target: Rc::new(target.clone()),
+                    value: Rc::new(Field::Normal),
+                    domain: Domain::Point,
+                    position: Rc::new(Field::Position),
+                });
+                let got = nodes_mesh::evaluate_field(&query_geo, Domain::Point, &field, &mut {
+                    usize::MAX
+                })?;
+                let Data::Vector(got) = &*got else {
+                    panic!("sample output kind");
+                };
+                ensure!(got.len() == queries.len());
+                let normals = vertex_normals_model(&target);
+                for (i, &q) in queries.iter().enumerate() {
+                    let mut best_tri = 0usize;
+                    let mut best_p = [0.0f32; 3];
+                    let q64 = q.map(f64::from);
+                    let mut best_d64 = f64::INFINITY;
+                    for (ti, t) in tris.iter().enumerate() {
+                        let p64 = dtri_closest(
+                            q64,
+                            target.positions[t[0] as usize].map(f64::from),
+                            target.positions[t[1] as usize].map(f64::from),
+                            target.positions[t[2] as usize].map(f64::from),
+                        );
+                        let d = ddot(dsub(q64, p64), dsub(q64, p64));
+                        if d < best_d64 {
+                            best_d64 = d;
+                            best_p = p64.map(|x| x as f32);
+                            best_tri = ti;
+                        }
+                    }
+                    let t = tris[best_tri];
+                    let (a, b, c) = (
+                        target.positions[t[0] as usize],
+                        target.positions[t[1] as usize],
+                        target.positions[t[2] as usize],
+                    );
+                    // Independent barycentric weights from signed sub-triangle areas.
+                    let area = |u: [f32; 3], v: [f32; 3], w: [f32; 3]| {
+                        dot(cross(sub(v, u), sub(w, u)), cross(sub(b, a), sub(c, a)))
+                    };
+                    let total = area(a, b, c);
+                    let (w0, w1, w2) = if total.abs() > 1e-20 {
+                        (
+                            area(best_p, b, c) / total,
+                            area(a, best_p, c) / total,
+                            area(a, b, best_p) / total,
+                        )
+                    } else {
+                        (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+                    };
+                    let expected = add(
+                        add(
+                            scale(normals[t[0] as usize], w0),
+                            scale(normals[t[1] as usize], w1),
+                        ),
+                        scale(normals[t[2] as usize], w2),
+                    );
+                    ensure!(
+                        close(got[i], expected, 2e-4),
+                        "seed {seed} query {i}: {:?} vs {:?}",
+                        got[i],
+                        expected
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        fn quat_rotate_model(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+            // Rotation matrix built from the quaternion, independent of the
+            // two-step quaternion product in the implementation.
+            let [x, y, z, w] = q;
+            let m = [
+                [
+                    1.0 - 2.0 * (y * y + z * z),
+                    2.0 * (x * y - z * w),
+                    2.0 * (x * z + y * w),
+                ],
+                [
+                    2.0 * (x * y + z * w),
+                    1.0 - 2.0 * (x * x + z * z),
+                    2.0 * (y * z - x * w),
+                ],
+                [
+                    2.0 * (x * z - y * w),
+                    2.0 * (y * z + x * w),
+                    1.0 - 2.0 * (x * x + y * y),
+                ],
+            ];
+            [
+                m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+                m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+                m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+            ]
+        }
+
+        #[test]
+        fn p_pc_63_rotate_vector_uses_quaternion_rotation() -> Result<()> {
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                let axis = norm([
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                ]);
+                let angle = unit(&mut next) * std::f32::consts::TAU - std::f32::consts::PI;
+                let s = (angle * 0.5).sin();
+                let q = [axis[0] * s, axis[1] * s, axis[2] * s, (angle * 0.5).cos()];
+                let v = [
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                ];
+                let geo = Geo {
+                    positions: vec![v],
+                    ..Geo::default()
+                };
+                let field = Rc::new(Field::RotateVector(
+                    glam::Quat::from_xyzw(q[0], q[1], q[2], q[3]),
+                    Rc::new(Field::Position),
+                ));
+                let got =
+                    nodes_mesh::evaluate_field(&geo, Domain::Point, &field, &mut { usize::MAX })?;
+                let Data::Vector(got) = &*got else {
+                    panic!("rotate output kind");
+                };
+                let expected = quat_rotate_model(q, v);
+                ensure!(
+                    close(got[0], expected, 1e-5),
+                    "seed {seed}: {:?} vs {:?}",
+                    got[0],
+                    expected
+                );
+            }
+            Ok(())
+        }
+
+        fn socket(old: u64, id: &str, code: i32, default: SocketValue, input: bool) -> Socket {
+            Socket {
+                old,
+                identifier: id.into(),
+                name: id.into(),
+                idname: String::new(),
+                type_code: code,
+                flag: 0,
+                in_out: if input { 1 } else { 2 },
+                is_input: input,
+                is_output: !input,
+                linked: false,
+                default,
+            }
+        }
+
+        #[derive(Default)]
+        struct Graph {
+            next: u64,
+            nodes: Vec<Node>,
+            links: Vec<Link>,
+        }
+
+        impl Graph {
+            fn id(&mut self) -> u64 {
+                self.next += 1;
+                self.next
+            }
+
+            fn node(
+                &mut self,
+                idname: &str,
+                inputs: &[(&str, i32, SocketValue)],
+                outputs: &[(&str, i32)],
+            ) -> (usize, u64) {
+                let old = self.id();
+                let inputs = inputs
+                    .iter()
+                    .map(|(id, code, default)| socket(self.id(), id, *code, default.clone(), true))
+                    .collect();
+                let outputs = outputs
+                    .iter()
+                    .map(|(id, code)| socket(self.id(), id, *code, SocketValue::None, false))
+                    .collect();
+                self.nodes.push(Node {
+                    old,
+                    name: format!("node_{old}"),
+                    idname: idname.into(),
+                    label: String::new(),
+                    node_type: 0,
+                    identifier: old as i32,
+                    flag: 0,
+                    location: [0.0; 2],
+                    width: 0.0,
+                    height: 0.0,
+                    custom1: 0,
+                    custom2: 0,
+                    custom3: 0.0,
+                    custom4: 0.0,
+                    id: 0,
+                    inputs,
+                    outputs,
+                    principled: None,
+                    noise: None,
+                    wave: None,
+                    image: None,
+                    color_ramp: None,
+                    bump: None,
+                    mix: None,
+                    mapping: None,
+                    tex_coord: None,
+                });
+                (self.nodes.len() - 1, old)
+            }
+
+            fn link(&mut self, from: (usize, &str), to: (usize, &str)) {
+                let find = |sockets: &[Socket], id: &str| {
+                    sockets.iter().find(|s| s.identifier == id).unwrap().old
+                };
+                let old = self.id();
+                self.links.push(Link {
+                    old,
+                    from_node: self.nodes[from.0].old,
+                    to_node: self.nodes[to.0].old,
+                    from_socket: find(&self.nodes[from.0].outputs, from.1),
+                    to_socket: find(&self.nodes[to.0].inputs, to.1),
+                    from_node_name: String::new(),
+                    to_node_name: String::new(),
+                    from_socket_name: String::new(),
+                    to_socket_name: String::new(),
+                    from_socket_identifier: String::new(),
+                    to_socket_identifier: String::new(),
+                    flag: 0,
+                    multi_input_index: self.links.len() as i32,
+                    muted: false,
+                });
+            }
+
+            fn tree(self, old: u64) -> NodeTree {
+                NodeTree {
+                    old,
+                    name: format!("tree_{old}"),
+                    idname: "GeometryNodeTree".into(),
+                    description: String::new(),
+                    tree_type: 3,
+                    owner_id: 0,
+                    nodes: self.nodes,
+                    links: self.links,
+                }
+            }
+        }
+
+        #[test]
+        fn p_pc_63_object_info_transform_and_mix_nodes() -> Result<()> {
+            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let file = Blend::parse(&bytes)?;
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                let self_l = [
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                ];
+                let target_l = [
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 4.0 - 2.0,
+                ];
+                let axis = norm([
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                ]);
+                let angle = unit(&mut next) * 2.0 - 1.0;
+                let q = glam::Quat::from_axis_angle(glam::Vec3::from_array(axis), angle);
+                let self_w = glam::Mat4::from_rotation_translation(
+                    glam::Quat::IDENTITY,
+                    glam::Vec3::from_array(self_l),
+                );
+                let target_w =
+                    glam::Mat4::from_rotation_translation(q, glam::Vec3::from_array(target_l));
+                let relative = self_w.inverse() * target_w;
+                let expected_loc = relative.w_axis.truncate().to_array();
+                let expected_rot = quat_rotate_model(q.to_array(), [0.0, 0.0, 0.0]);
+                let _ = expected_rot;
+                let input_vertex = [
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                ];
+                let v = glam::Vec3::from_array(input_vertex);
+                let expected_rotated = (q * v).to_array();
+                // Transform output through ObjectInfo Location -> SetPosition.
+                let mut g = Graph::default();
+                let (gi, _) = g.node("NodeGroupInput", &[], &[("Geometry", 10)]);
+                let (set, _) = g.node(
+                    "GeometryNodeSetPosition",
+                    &[
+                        ("Geometry", 10, SocketValue::None),
+                        ("Selection", 4, SocketValue::Bool(true)),
+                        ("Position", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
+                        ("Offset", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
+                    ],
+                    &[("Geometry", 10)],
+                );
+                let (info, info_old) = g.node(
+                    "GeometryNodeObjectInfo",
+                    &[
+                        ("Object", 8, SocketValue::Object(77)),
+                        ("As Instance", 4, SocketValue::Bool(false)),
+                    ],
+                    &[
+                        ("Transform", 16),
+                        ("Location", 1),
+                        ("Rotation", 14),
+                        ("Scale", 1),
+                        ("Geometry", 10),
+                    ],
+                );
+                let (out, _) = g.node(
+                    "NodeGroupOutput",
+                    &[("Geometry", 10, SocketValue::None)],
+                    &[],
+                );
+                g.link((gi, "Geometry"), (set, "Geometry"));
+                g.link((info, "Location"), (set, "Position"));
+                g.link((set, "Geometry"), (out, "Geometry"));
+                let mut synthetic = nodes_mesh::Synthetic::default();
+                synthetic.trees.insert(10, g.tree(10));
+                synthetic.storage.insert((info_old, "transform_space"), 1);
+                let mut worlds = HashMap::new();
+                worlds.insert(1, self_w);
+                worlds.insert(77, target_w);
+                let objects = [];
+                let skins = HashMap::new();
+                let ctx = NodesContext {
+                    objects: &objects,
+                    skins: &skins,
+                    worlds: &worlds,
+                    active: std::cell::RefCell::new(Vec::new()),
+                };
+                let geo = Geo {
+                    positions: vec![input_vertex],
+                    ..Geo::default()
+                };
+                let out_geo = nodes_mesh::evaluate_group_in(
+                    &file,
+                    Some(&synthetic),
+                    10,
+                    geo,
+                    &mut { usize::MAX },
+                    Some(&ctx),
+                    1,
+                )?;
+                ensure!(
+                    close(out_geo.positions[0], expected_loc, 1e-5),
+                    "seed {seed} location {:?} vs {:?}",
+                    out_geo.positions[0],
+                    expected_loc
+                );
+                // Rotation output through Rotate Vector -> SetPosition.
+                let mut g = Graph::default();
+                let (gi, _) = g.node("NodeGroupInput", &[], &[("Geometry", 10)]);
+                let (pos, _) = g.node("GeometryNodeInputPosition", &[], &[("Position", 1)]);
+                let (rot, rot_old) = g.node(
+                    "GeometryNodeObjectInfo",
+                    &[
+                        ("Object", 8, SocketValue::Object(77)),
+                        ("As Instance", 4, SocketValue::Bool(false)),
+                    ],
+                    &[("Rotation", 14)],
+                );
+                let (rv, _) = g.node(
+                    "FunctionNodeRotateVector",
+                    &[
+                        ("Vector", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
+                        ("Rotation", 14, SocketValue::None),
+                    ],
+                    &[("Vector", 1)],
+                );
+                let (set, _) = g.node(
+                    "GeometryNodeSetPosition",
+                    &[
+                        ("Geometry", 10, SocketValue::None),
+                        ("Selection", 4, SocketValue::Bool(true)),
+                        ("Position", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
+                        ("Offset", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
+                    ],
+                    &[("Geometry", 10)],
+                );
+                let (out, _) = g.node(
+                    "NodeGroupOutput",
+                    &[("Geometry", 10, SocketValue::None)],
+                    &[],
+                );
+                g.link((gi, "Geometry"), (set, "Geometry"));
+                g.link((pos, "Position"), (rv, "Vector"));
+                g.link((rot, "Rotation"), (rv, "Rotation"));
+                g.link((rv, "Vector"), (set, "Position"));
+                g.link((set, "Geometry"), (out, "Geometry"));
+                let mut synthetic = nodes_mesh::Synthetic::default();
+                synthetic.trees.insert(10, g.tree(10));
+                synthetic.storage.insert((rot_old, "transform_space"), 1);
+                let geo = Geo {
+                    positions: vec![input_vertex],
+                    ..Geo::default()
+                };
+                let out_geo = nodes_mesh::evaluate_group_in(
+                    &file,
+                    Some(&synthetic),
+                    10,
+                    geo,
+                    &mut { usize::MAX },
+                    Some(&ctx),
+                    1,
+                )?;
+                ensure!(
+                    close(out_geo.positions[0], expected_rotated, 1e-5),
+                    "seed {seed} rotation {:?} vs {:?}",
+                    out_geo.positions[0],
+                    expected_rotated
+                );
+                // Mix node with the vector branch.
+                let mut g = Graph::default();
+                let (gi, _) = g.node("NodeGroupInput", &[], &[("Geometry", 10)]);
+                let (pos, _) = g.node("GeometryNodeInputPosition", &[], &[("Position", 1)]);
+                let factor = unit(&mut next);
+                let b = [
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                    unit(&mut next) * 2.0 - 1.0,
+                ];
+                let (mix, mix_old) = g.node(
+                    "ShaderNodeMix",
+                    &[
+                        ("Factor_Float", 0, SocketValue::Float(factor)),
+                        (
+                            "Factor_Vector",
+                            1,
+                            SocketValue::Vector([0.5, 0.5, 0.5, 0.0]),
+                        ),
+                        ("A_Float", 0, SocketValue::Float(0.0)),
+                        ("B_Float", 0, SocketValue::Float(0.0)),
+                        ("A_Vector", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
+                        ("B_Vector", 1, SocketValue::Vector([b[0], b[1], b[2], 0.0])),
+                        ("A_Color", 2, SocketValue::Color([0.5, 0.5, 0.5, 1.0])),
+                        ("B_Color", 2, SocketValue::Color([0.5, 0.5, 0.5, 1.0])),
+                    ],
+                    &[
+                        ("Result_Float", 0),
+                        ("Result_Vector", 1),
+                        ("Result_Color", 2),
+                    ],
+                );
+                let (set, _) = g.node(
+                    "GeometryNodeSetPosition",
+                    &[
+                        ("Geometry", 10, SocketValue::None),
+                        ("Selection", 4, SocketValue::Bool(true)),
+                        ("Position", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
+                        ("Offset", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
+                    ],
+                    &[("Geometry", 10)],
+                );
+                let (out, _) = g.node(
+                    "NodeGroupOutput",
+                    &[("Geometry", 10, SocketValue::None)],
+                    &[],
+                );
+                g.link((gi, "Geometry"), (set, "Geometry"));
+                g.link((pos, "Position"), (mix, "A_Vector"));
+                g.link((mix, "Result_Vector"), (set, "Position"));
+                g.link((set, "Geometry"), (out, "Geometry"));
+                let mut synthetic = nodes_mesh::Synthetic::default();
+                synthetic.trees.insert(10, g.tree(10));
+                synthetic.storage.insert((mix_old, "data_type"), 1);
+                let geo = Geo {
+                    positions: vec![input_vertex],
+                    ..Geo::default()
+                };
+                let out_geo = nodes_mesh::evaluate_group_in(
+                    &file,
+                    Some(&synthetic),
+                    10,
+                    geo,
+                    &mut { usize::MAX },
+                    Some(&ctx),
+                    1,
+                )?;
+                let expected_mix =
+                    std::array::from_fn(|i| (1.0 - factor) * input_vertex[i] + factor * b[i]);
+                ensure!(
+                    close(out_geo.positions[0], expected_mix, 1e-5),
+                    "seed {seed} mix {:?} vs {:?}",
+                    out_geo.positions[0],
+                    expected_mix
+                );
+                let _ = Scalar::Float(0.0);
+            }
+            Ok(())
+        }
+    }
+
+// P-PC-57: Cycles light and integrator settings follow Blender's sync
+    // rules, including legacy file versioning and light node tree lowering.
+    mod p_pc_57_lights_integrator {
+        use super::super::super::*;
+        use crate::blend_bridge::surface::{self, light_settings, world_settings};
+        use ba_blend::material::{
+            Link as NodeLink, Node as ShaderNode, NodeTree, Socket, SocketValue,
+        };
+        use ba_blend::{Compression, writer};
+        use ba_scene_graph::shader::Value as GraphValue;
+        use ba_scene_graph::{MaterialGraph, Scene};
+        use std::collections::HashMap;
+        use std::path::Path;
+
+        const TRIALS: usize = 1024;
+
+        struct Rng(u64);
+        impl Rng {
+            fn new(seed: usize) -> Self {
+                Self((seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+            }
+            fn next(&mut self) -> u32 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 32) as u32
+            }
+            fn unit(&mut self) -> f32 {
+                (self.next() >> 8) as f32 / 16_777_216.
+            }
+        }
+
+        fn header_version(bytes: &[u8]) -> Result<u16> {
+            Ok(Blend::parse(bytes)?.header().version)
+        }
+
+        fn abs_field(file: &Blend<'_>, old: u64, key: &str) -> Result<(usize, usize)> {
+            let field = file.get(old).context("id")?.field(key).context("field")?;
+            let start = field.bytes().as_ptr() as usize - file.as_bytes().as_ptr() as usize;
+            Ok((start, field.bytes().len()))
+        }
+
+        fn random_value(rng: &mut Rng, kind: usize) -> f32 {
+            match kind % 10 {
+                0 => 0.,
+                1 => 1.,
+                2 => -1.,
+                3 => 2.,
+                4 => rng.unit() * 4.,
+                5 => rng.unit() * 2048.,
+                6 => 1024.,
+                7 => rng.unit() * 1e7,
+                8 => 10. + rng.unit() * 100.,
+                _ => rng.unit(),
+            }
+        }
+
+        fn random_version(rng: &mut Rng) -> (u16, i64) {
+            let versions = [
+                200u16, 270, 271, 276, 278, 279, 280, 293, 300, 305, 306, 402, 403, 500, 503,
+            ];
+            let v = versions[(rng.next() as usize) % versions.len()];
+            let sub = match rng.next() % 6 {
+                0 => 0,
+                1 => 2,
+                2 => 8,
+                3 => 16,
+                4 => 39,
+                _ => (rng.next() % 60) as i64,
+            };
+            (v, sub)
+        }
+
+        fn model_integrator(
+            version: (u16, i64),
+            simplify: bool,
+            scene: &HashMap<&'static str, f32>,
+            world: &HashMap<&'static str, f32>,
+            world_ao: Option<(Option<f32>, Option<f32>)>,
+            alphamode: i64,
+        ) -> Vec<f32> {
+            let get = |map: &HashMap<&'static str, f32>, key: &str| {
+                map.get(key).copied().filter(|v| v.is_finite())
+            };
+            let bounded = |map: &HashMap<&'static str, f32>, key: &str, max: f32| {
+                get(map, key).filter(|v| (0.0..=max).contains(v))
+            };
+            let bounce =
+                |key: &str, default: f32| bounded(scene, key, 1024.).unwrap_or(default) as u32;
+            let mut clamp_direct = get(scene, "sample_clamp_direct");
+            let mut clamp_indirect = get(scene, "sample_clamp_indirect");
+            if version <= (270, 0)
+                && clamp_direct.is_none()
+                && clamp_indirect.is_none()
+                && let Some(v) = get(scene, "sample_clamp").filter(|v| *v != 0.)
+            {
+                clamp_direct = Some(v);
+                clamp_indirect = Some(v);
+            }
+            let clamp = |v: Option<f32>, default: f32| {
+                v.filter(|v| (0.0..=1e8).contains(v)).unwrap_or(default)
+            };
+            let direct = clamp(clamp_direct, 0.);
+            let indirect = clamp(clamp_indirect, if version <= (279, 0) { 0. } else { 10. });
+            let blur = bounded(scene, "blur_glossy", 100.).unwrap_or(if version <= (279, 0) {
+                0.
+            } else {
+                1.
+            });
+            let volume = bounce("volume_bounces", if version <= (271, 0) { 1. } else { 0. });
+            let sampling = match get(world, "sampling_method") {
+                Some(v) if (0.0..=2.0).contains(&v) => v,
+                _ if version <= (279, 4) || ((280, 0)..=(280, 18)).contains(&version) => {
+                    if get(world, "sample_as_light") != Some(0.) {
+                        2.
+                    } else {
+                        0.
+                    }
+                }
+                _ => 1.,
+            };
+            let map_resolution = if sampling == 2. {
+                bounded(world, "sample_map_resolution", 8192.)
+                    .filter(|v| *v >= 4.)
+                    .unwrap_or(if version <= (276, 9) { 256. } else { 1024. })
+                    as u32
+            } else {
+                0
+            };
+            let light_tree = bounded(scene, "use_light_tree", 1.)
+                .unwrap_or(if version <= (305, 3) { 0. } else { 1. })
+                as u32;
+            let mut fast_gi = get(scene, "use_fast_gi").is_some_and(|v| v != 0.);
+            let ao_bounces_raw = bounded(scene, "ao_bounces", 1024.).map_or(0, |v| v as u32);
+            let ao_render_raw = bounded(scene, "ao_bounces_render", 1024.).map_or(0, |v| v as u32);
+            let ao_bounces = if version <= (293, 16) {
+                if simplify && (ao_bounces_raw != 0 || ao_render_raw != 0) {
+                    fast_gi = true;
+                    ao_render_raw
+                } else {
+                    1
+                }
+            } else {
+                bounded(scene, "ao_bounces_render", 1024.).map_or(1, |v| v as u32)
+            };
+            let fast_gi_method = bounded(scene, "fast_gi_method", 1.).unwrap_or(0.) as u32;
+            let (mut ao_energy, mut ao_distance) = match world_ao {
+                Some((energy, distance)) => (
+                    energy
+                        .filter(|v| v.is_finite() && (0.0..=2_147_483_647.).contains(v))
+                        .unwrap_or(1.),
+                    distance
+                        .filter(|v| v.is_finite() && *v >= 0.)
+                        .unwrap_or(10.),
+                ),
+                None => (0., 10.),
+            };
+            if world_ao.is_some() && version.0 <= 232 {
+                if ao_distance == 0. {
+                    ao_distance = 10.;
+                }
+                if ao_energy == 0. {
+                    ao_energy = 1.;
+                }
+            }
+            vec![
+                bounce("max_bounces", 12.) as f32,
+                bounce("diffuse_bounces", 4.) as f32,
+                bounce("glossy_bounces", 4.) as f32,
+                bounce("transmission_bounces", 12.) as f32,
+                bounce("transparent_max_bounces", 8.) as f32,
+                volume as f32,
+                direct,
+                indirect,
+                blur,
+                bounded(scene, "film_exposure", 1e6).unwrap_or(1.),
+                light_tree as f32,
+                (alphamode & 1) as f32,
+                f32::from(sampling != 0.),
+                map_resolution as f32,
+                f32::from(fast_gi),
+                ao_bounces as f32,
+                fast_gi_method as f32,
+                ao_energy,
+                ao_distance,
+            ]
+        }
+
+        #[test]
+        fn p_pc_57_integrator_profile_versioning() -> Result<()> {
+            let scene_keys = [
+                "max_bounces",
+                "diffuse_bounces",
+                "glossy_bounces",
+                "transmission_bounces",
+                "transparent_max_bounces",
+                "volume_bounces",
+                "sample_clamp_direct",
+                "sample_clamp_indirect",
+                "sample_clamp",
+                "blur_glossy",
+                "film_exposure",
+                "use_light_tree",
+                "use_fast_gi",
+                "ao_bounces",
+                "ao_bounces_render",
+                "fast_gi_method",
+            ];
+            let world_keys = [
+                "sampling_method",
+                "sample_as_light",
+                "sample_map_resolution",
+            ];
+            let mut rng = Rng::new(0x57_1001);
+            for trial in 0..TRIALS {
+                let version = random_version(&mut rng);
+                let simplify = rng.next().is_multiple_of(2);
+                let mut scene = HashMap::new();
+                for key in scene_keys {
+                    if rng.next() % 10 < 7 {
+                        let kind = if matches!(key, "fast_gi_method" | "use_light_tree") {
+                            rng.next() as usize % 3
+                        } else {
+                            rng.next() as usize
+                        };
+                        scene.insert(key, random_value(&mut rng, kind));
+                    }
+                }
+                let mut world = HashMap::new();
+                for key in world_keys {
+                    if rng.next() % 10 < 6 {
+                        let kind = if key == "sampling_method" {
+                            rng.next() as usize % 4
+                        } else {
+                            rng.next() as usize
+                        };
+                        world.insert(key, random_value(&mut rng, kind));
+                    }
+                }
+                let world_ao = if rng.next().is_multiple_of(10) {
+                    None
+                } else {
+                    Some((
+                        if rng.next().is_multiple_of(2) {
+                            let kind = rng.next() as usize;
+                            Some(random_value(&mut rng, kind))
+                        } else {
+                            None
+                        },
+                        if rng.next().is_multiple_of(2) {
+                            let kind = rng.next() as usize;
+                            Some(random_value(&mut rng, kind))
+                        } else {
+                            None
+                        },
+                    ))
+                };
+                let alphamode = (rng.next() % 4) as i64 - 1;
+                let profile = world_settings::integrator_profile(
+                    version,
+                    simplify,
+                    &|name| scene.get(name).copied(),
+                    &|name| world.get(name).copied(),
+                    world_ao,
+                    alphamode,
+                );
+                let got = vec![
+                    profile.total as f32,
+                    profile.diffuse as f32,
+                    profile.glossy as f32,
+                    profile.transmission as f32,
+                    profile.transparent as f32,
+                    profile.volume as f32,
+                    profile.direct,
+                    profile.indirect,
+                    profile.blur,
+                    profile.exposure,
+                    profile.light_tree as f32,
+                    profile.alphamode as f32,
+                    profile.world_mis as f32,
+                    profile.map_resolution as f32,
+                    profile.fast_gi as f32,
+                    profile.ao_bounces as f32,
+                    profile.fast_gi_method as f32,
+                    profile.ao_energy,
+                    profile.ao_distance,
+                ];
+                let expected =
+                    model_integrator(version, simplify, &scene, &world, world_ao, alphamode);
+                assert_eq!(got, expected, "integrator seed {trial} version {version:?}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn p_pc_57_integrator_entry_profile() -> Result<()> {
+            const SOURCE: &[u8] =
+                include_bytes!("../../crates/ba-core/tests/fixtures/eval/eval.blend");
+            let source = Blend::parse(SOURCE)?;
+            let template = source.as_bytes().to_vec();
+            assert!(template.starts_with(b"BLENDER17-01v"));
+            let base = Blend::parse(&template)?;
+            let glob_old = base.ids("GLOB").next().context("glob")?.old();
+            let (sub_at, sub_len) =
+                abs_field(&base, glob_old, "subversion").context("glob subversion")?;
+            assert!(sub_len == 2 || sub_len == 4);
+            let sc = base.ids("SC").next().context("scene")?;
+            let root = sc.follow("id.system_properties").context("props")?;
+            let cycles = root
+                .list("data.group")
+                .find(|g| g.string("name") == "cycles")
+                .context("cycles group")?;
+            let prop = cycles.list("data.group").next().context("prop")?;
+            let prop_old = prop.old();
+            let (name_at, name_len) = abs_field(&base, prop_old, "name").context("prop name")?;
+            let (type_at, type_len) = abs_field(&base, prop_old, "type").context("prop type")?;
+            let (val_at, val_len) = abs_field(&base, prop_old, "data.val").context("prop val")?;
+            assert!(matches!(type_len, 1 | 2 | 4) && matches!(val_len, 4 | 8));
+            let scene_keys = [
+                "max_bounces",
+                "diffuse_bounces",
+                "glossy_bounces",
+                "transmission_bounces",
+                "transparent_max_bounces",
+                "volume_bounces",
+                "sample_clamp_direct",
+                "sample_clamp_indirect",
+                "sample_clamp",
+                "blur_glossy",
+                "film_exposure",
+                "use_light_tree",
+                "use_fast_gi",
+                "ao_bounces",
+                "ao_bounces_render",
+                "fast_gi_method",
+                "sampling_pattern",
+            ];
+            let empty_world = HashMap::new();
+            let mut rng = Rng::new(0x57_1002);
+            for trial in 0..TRIALS {
+                let version = if rng.next().is_multiple_of(4) {
+                    random_version(&mut rng)
+                } else {
+                    (503, 31)
+                };
+                let sub = rng.next() % 60;
+                let mut patched = template.clone();
+                patched[13..17].copy_from_slice(format!("{:04}", version.0).as_bytes());
+                let sub_bytes = sub.to_le_bytes();
+                patched[sub_at..sub_at + sub_len].copy_from_slice(&sub_bytes[..sub_len]);
+                let key = scene_keys[(rng.next() as usize) % scene_keys.len()];
+                let present = rng.next() % 10 < 7;
+                let mut scene_props = HashMap::new();
+                if present {
+                    let name = key.as_bytes();
+                    patched[name_at..name_at + name_len].fill(0);
+                    patched[name_at..name_at + name.len()].copy_from_slice(name);
+                    let as_int = rng.next().is_multiple_of(2);
+                    let kind = rng.next() as usize;
+                    let value = random_value(&mut rng, kind);
+                    let ty = if as_int { 1u32 } else { 2u32 };
+                    patched[type_at..type_at + type_len]
+                        .copy_from_slice(&ty.to_le_bytes()[..type_len]);
+                    if as_int {
+                        let iv = value as i32;
+                        patched[val_at..val_at + 4].copy_from_slice(&iv.to_le_bytes());
+                        scene_props.insert(key, iv as f32);
+                    } else {
+                        patched[val_at..val_at + 4].copy_from_slice(&value.to_le_bytes());
+                        scene_props.insert(key, value);
+                    }
+                } else {
+                    patched[name_at..name_at + name_len].fill(0);
+                }
+                let file = Blend::parse(&patched)?;
+                assert_eq!(header_version(&patched)?, version.0);
+                let mut scene = Scene::default();
+                world_settings::apply(&file, &mut scene)?;
+                let before = scene.provenance.clone();
+                world_settings::apply(&file, &mut scene)?;
+                assert_eq!(before, scene.provenance, "not idempotent {trial}");
+                let line = scene
+                    .provenance
+                    .lines()
+                    .find(|line| line.starts_with("cycles-v1 "))
+                    .context("cycles profile")?;
+                let got: Vec<f32> = line
+                    .split_whitespace()
+                    .skip(1)
+                    .map(|token| token.parse::<f32>().context("profile number"))
+                    .collect::<Result<_>>()?;
+                let expected = model_integrator(
+                    (version.0, i64::from(sub)),
+                    false,
+                    &scene_props,
+                    &empty_world,
+                    None,
+                    0,
+                );
+                assert_eq!(got, expected, "entry seed {trial} version {version:?}");
+            }
+            Ok(())
+        }
+
+        fn model_light_cycles(
+            version: (u16, i64),
+            legacy_shadow: bool,
+            mode: i64,
+            cycles: &HashMap<&'static str, f32>,
+        ) -> (bool, bool, bool, bool, u32) {
+            let get = |key: &str| cycles.get(key).copied().filter(|v| v.is_finite());
+            let cast_shadow = if legacy_shadow {
+                get("cast_shadow") != Some(0.)
+            } else {
+                mode & 1 != 0
+            };
+            let mis = match get("use_multiple_importance_sampling") {
+                Some(v) => v != 0.,
+                None => version > (276, 5),
+            };
+            let portal = get("is_portal") == Some(1.);
+            let caustics = get("is_caustics_light") == Some(1.);
+            let max_bounces = get("max_bounces")
+                .filter(|v| (0.0..=1024.).contains(v))
+                .unwrap_or(1024.) as u32;
+            (cast_shadow, mis, portal, caustics, max_bounces)
+        }
+
+        #[test]
+        fn p_pc_57_light_cycles_sync() -> Result<()> {
+            let light_keys = [
+                "cast_shadow",
+                "use_multiple_importance_sampling",
+                "is_portal",
+                "is_caustics_light",
+                "max_bounces",
+            ];
+            let caustic_keys = [
+                "caustics_reflective",
+                "caustics_refractive",
+                "no_caustics",
+                "volume_biased",
+            ];
+            let mut rng = Rng::new(0x57_2001);
+            for trial in 0..TRIALS {
+                let version = random_version(&mut rng);
+                let legacy_shadow = version < (402, 39);
+                let mode = (rng.next() as i64) & 0x7ff;
+                let mut props = HashMap::new();
+                for key in light_keys {
+                    if rng.next() % 10 < 7 {
+                        let kind = if key == "max_bounces" {
+                            rng.next() as usize
+                        } else {
+                            rng.next() as usize % 3
+                        };
+                        props.insert(key, random_value(&mut rng, kind));
+                    }
+                }
+                let got = light_settings::light_cycles(version, legacy_shadow, mode, &|name| {
+                    props.get(name).copied()
+                });
+                let expected = model_light_cycles(version, legacy_shadow, mode, &props);
+                assert_eq!(
+                    (
+                        got.cast_shadow,
+                        got.mis,
+                        got.portal,
+                        got.caustics,
+                        got.max_bounces
+                    ),
+                    expected,
+                    "light sync seed {trial} version {version:?}"
+                );
+                let mut cprops = HashMap::new();
+                for key in caustic_keys {
+                    if rng.next() % 10 < 7 {
+                        let kind = rng.next() as usize % 3;
+                        cprops.insert(key, random_value(&mut rng, kind));
+                    }
+                }
+                let (r, f, b) =
+                    light_settings::caustic_settings(version, &|name| cprops.get(name).copied());
+                let mut refl = cprops
+                    .get("caustics_reflective")
+                    .copied()
+                    .filter(|v| v.is_finite());
+                let mut refr = cprops
+                    .get("caustics_refractive")
+                    .copied()
+                    .filter(|v| v.is_finite());
+                if version <= (272, 0)
+                    && refl.is_none()
+                    && refr.is_none()
+                    && cprops.get("no_caustics").copied().is_some_and(|v| v != 0.)
+                {
+                    refl = Some(0.);
+                    refr = Some(0.);
+                }
+                let expected_caustic = (
+                    refl != Some(0.),
+                    refr != Some(0.),
+                    cprops.get("volume_biased").copied() == Some(1.),
+                );
+                assert_eq!((r, f, b), expected_caustic, "caustic seed {trial}");
+            }
+            Ok(())
+        }
+
+        fn parse_balit(data: &[u8], name: &str) -> Option<(u32, u32, f32, u32, u32)> {
+            if data.len() < 36 || !data.starts_with(b"BALIT001") {
+                return None;
+            }
+            let mut at = 36usize;
+            while at < data.len() {
+                let len = u32::from_le_bytes(data[at..at + 4].try_into().ok()?) as usize;
+                at += 4;
+                let this_name = std::str::from_utf8(data.get(at..at + len)?).ok()?;
+                at += len;
+                let flags = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
+                at += 4;
+                let pass = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
+                at += 4;
+                let spread = f32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
+                at += 4;
+                let receiver = *data.get(at)?;
+                at += 1;
+                let _lights = u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?);
+                at += 8;
+                let blocker = *data.get(at)?;
+                at += 1;
+                let _shadows = u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?);
+                at += 8;
+                let light_flags = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
+                at += 4;
+                let max_bounces = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
+                at += 4;
+                if this_name == name {
+                    return Some((
+                        flags,
+                        light_flags,
+                        spread,
+                        max_bounces,
+                        (u32::from(receiver) << 8) | u32::from(blocker) | pass,
+                    ));
+                }
+            }
+            None
+        }
+
+        #[test]
+        fn p_pc_57_light_entry_balit() -> Result<()> {
+            let template = writer::Scene::default().encode(Compression::Raw)?;
+            assert!(template.starts_with(b"BLENDER17-01v"));
+            let base = Blend::parse(&template)?;
+            let glob_old = base.ids("GLOB").next().context("glob")?.old();
+            let (sub_at, sub_len) =
+                abs_field(&base, glob_old, "subversion").context("glob subversion")?;
+            assert!(sub_len == 2 || sub_len == 4);
+            let obj = base
+                .objects()
+                .find(|o| o.object_type == 10)
+                .context("light object")?;
+            let obj_old = base
+                .ids("OB")
+                .find(|v| v.old() == obj.old)
+                .context("object block")?
+                .old();
+            let (vis_at, vis_len) = abs_field(&base, obj_old, "visibility_flag")
+                .or_else(|_| abs_field(&base, obj_old, "restrictflag"))
+                .context("visibility flag")?;
+            let light_old = base.lights().next().context("light")?.old;
+            let (mode_at, mode_len) = abs_field(&base, light_old, "mode").context("light mode")?;
+            assert!(vis_len == 2 || vis_len == 4);
+            assert!(mode_len > 0);
+            let mut rng = Rng::new(0x57_2002);
+            for trial in 0..TRIALS {
+                let version = random_version(&mut rng);
+                let sub = rng.next() % 60;
+                let visibility = rng.next() & 0x3ff;
+                let mode = rng.next() & 0xff;
+                let mut patched = template.clone();
+                patched[13..17].copy_from_slice(format!("{:04}", version.0).as_bytes());
+                let sub_bytes = sub.to_le_bytes();
+                patched[sub_at..sub_at + sub_len].copy_from_slice(&sub_bytes[..sub_len]);
+                patched[vis_at..vis_at + vis_len]
+                    .copy_from_slice(&visibility.to_le_bytes()[..vis_len]);
+                patched[mode_at..mode_at + mode_len]
+                    .copy_from_slice(&mode.to_le_bytes()[..mode_len]);
+                let file = Blend::parse(&patched)?;
+                let mut scene = Scene::default();
+                light_settings::apply(&file, &mut scene);
+                let got = scene
+                    .assets
+                    .0
+                    .values()
+                    .find(|b| b.starts_with(b"BALIT001"))
+                    .and_then(|data| parse_balit(data, "Light"));
+                let version = (version.0, i64::from(sub));
+                let legacy_shadow = version < (402, 39);
+                let (cast_shadow, mis, portal, caustics, max_bounces) =
+                    model_light_cycles(version, legacy_shadow, i64::from(mode), &HashMap::new());
+                let legacy_visibility = version < (300, 17);
+                let mut flags = if legacy_visibility {
+                    let mut f = 0u32;
+                    // The lamp is invisible to camera rays in old files.
+                    f |= 1 << 4 | 2;
+                    f
+                } else {
+                    (visibility >> 9) & 3
+                };
+                if !cast_shadow {
+                    flags |= 4;
+                }
+                if !mis {
+                    flags |= 8;
+                }
+                let light_flags = u32::from(portal) | (u32::from(caustics) << 1);
+                let include = !(flags == 0 && light_flags == 0 && max_bounces == 1024);
+                if include {
+                    let (f, lf, spread, mb, tail) = got.context("light record")?;
+                    assert_eq!(f, flags, "flags seed {trial} version {version:?}");
+                    assert_eq!(lf, light_flags, "light flags seed {trial}");
+                    assert_eq!(spread, std::f32::consts::PI, "spread seed {trial}");
+                    assert_eq!(mb, max_bounces, "max bounces seed {trial}");
+                    assert_eq!(tail, 0, "pass/receiver seed {trial}");
+                } else {
+                    assert!(got.is_none(), "unexpected light record seed {trial}");
+                }
+            }
+            Ok(())
+        }
+
+        fn sock(old: u64, name: &str, default: SocketValue, input: bool) -> Socket {
+            Socket {
+                old,
+                identifier: name.into(),
+                name: name.into(),
+                idname: "NodeSocketFloat".into(),
+                type_code: 0,
+                flag: 0,
+                in_out: if input { 1 } else { 2 },
+                is_input: input,
+                is_output: !input,
+                linked: false,
+                default,
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn add_node(
+            tree: &mut NodeTree,
+            next: &mut (u64, u64),
+            idname: &str,
+            ins: &[(&str, SocketValue)],
+            outs: &[&str],
+            custom1: i16,
+            custom2: i16,
+            flag: i32,
+        ) -> usize {
+            let id = next.0;
+            next.0 += 1;
+            let inputs = ins
+                .iter()
+                .map(|(name, value)| {
+                    let old = next.1;
+                    next.1 += 1;
+                    sock(old, name, value.clone(), true)
+                })
+                .collect();
+            let outputs = outs
+                .iter()
+                .map(|name| {
+                    let old = next.1;
+                    next.1 += 1;
+                    sock(old, name, SocketValue::None, false)
+                })
+                .collect();
+            let index = tree.nodes.len();
+            tree.nodes.push(ShaderNode {
+                old: id,
+                name: format!("{idname}.{index}"),
+                idname: idname.into(),
+                label: String::new(),
+                node_type: 0,
+                identifier: index as i32,
+                flag,
+                location: [0.; 2],
+                width: 0.,
+                height: 0.,
+                custom1,
+                custom2,
+                custom3: 0.,
+                custom4: 0.,
+                id: 0,
+                inputs,
+                outputs,
+                principled: None,
+                noise: None,
+                wave: None,
+                image: None,
+                color_ramp: None,
+                bump: None,
+                mix: None,
+                mapping: None,
+                tex_coord: None,
+            });
+            index
+        }
+
+        fn add_link(
+            tree: &mut NodeTree,
+            next: &mut (u64, u64),
+            from: usize,
+            out_idx: usize,
+            to: usize,
+            in_idx: usize,
+        ) {
+            let old = next.0;
+            next.0 += 1;
+            let from_node = &tree.nodes[from];
+            let to_node = &tree.nodes[to];
+            let from_socket = &from_node.outputs[out_idx];
+            let to_socket = &to_node.inputs[in_idx];
+            let link = NodeLink {
+                old,
+                from_node: from_node.old,
+                to_node: to_node.old,
+                from_socket: from_socket.old,
+                to_socket: to_socket.old,
+                from_node_name: from_node.name.clone(),
+                to_node_name: to_node.name.clone(),
+                from_socket_name: from_socket.name.clone(),
+                to_socket_name: to_socket.name.clone(),
+                from_socket_identifier: from_socket.identifier.clone(),
+                to_socket_identifier: to_socket.identifier.clone(),
+                flag: 0,
+                multi_input_index: 0,
+                muted: false,
+            };
+            tree.links.push(link);
+        }
+
+        fn mod_node(idname: &str, custom1: i16, custom2: i16) -> Option<String> {
+            Some(match idname {
+                "ShaderNodeEmission" => "emission".into(),
+                "ShaderNodeBlackbody" => "color".into(),
+                "ShaderNodeLightPath" => "light_path".into(),
+                "ShaderNodeMath" => {
+                    let ops = [
+                        "add",
+                        "subtract",
+                        "multiply",
+                        "divide",
+                        "sine",
+                        "cosine",
+                        "tangent",
+                        "arcsine",
+                        "arccosine",
+                        "arctangent",
+                        "power",
+                        "logarithm",
+                        "minimum",
+                        "maximum",
+                        "round",
+                        "less_than",
+                        "greater_than",
+                        "modulo",
+                        "absolute",
+                        "arctan2",
+                        "floor",
+                        "ceil",
+                        "fraction",
+                        "sqrt",
+                        "inversesqrt",
+                        "sign",
+                        "exponent",
+                        "radians",
+                        "degrees",
+                        "sinh",
+                        "cosh",
+                        "tanh",
+                        "trunc",
+                        "snap",
+                        "wrap",
+                        "compare",
+                        "multiply_add",
+                        "pingpong",
+                        "smoothmin",
+                        "smoothmax",
+                        "floored_modulo",
+                    ];
+                    format!("math:{}:{}", ops.get(custom1 as usize)?, custom2 != 0)
+                }
+                "ShaderNodeMapRange" => "map_range:linear:true".into(),
+                "ShaderNodeMixShader" => "mix_closure".into(),
+                "ShaderNodeLightFalloff" => "light_falloff".into(),
+                _ => return None,
+            })
+        }
+
+        fn mod_type(idname: &str) -> &'static str {
+            match idname {
+                "ShaderNodeBlackbody" => "color",
+                "ShaderNodeEmission" => "emission",
+                "ShaderNodeLightPath" => "light_path",
+                "ShaderNodeMath" => "math",
+                "ShaderNodeMapRange" => "map_range",
+                "ShaderNodeMixShader" => "mix_closure",
+                "ShaderNodeLightFalloff" => "light_falloff",
+                _ => "unknown",
+            }
+        }
+
+        fn mod_out(idname: &str, idx: usize) -> Option<&'static str> {
+            Some(match (idname, idx) {
+                ("ShaderNodeEmission", 0) => "emission",
+                ("ShaderNodeBlackbody", 0) => "color",
+                ("ShaderNodeLightPath", 0) => "ray_length",
+                ("ShaderNodeMath", 0) => "value",
+                ("ShaderNodeMapRange", 0) => "result",
+                ("ShaderNodeMixShader", 0) => "closure",
+                ("ShaderNodeLightFalloff", 0) => "quadratic",
+                ("ShaderNodeLightFalloff", 1) => "linear",
+                ("ShaderNodeLightFalloff", 2) => "constant",
+                _ => return None,
+            })
+        }
+
+        fn mod_in(idname: &str, idx: usize) -> Option<&'static str> {
+            Some(match (idname, idx) {
+                ("ShaderNodeOutputLight", 0) => "surface",
+                ("ShaderNodeEmission", 0) => "color",
+                ("ShaderNodeEmission", 1) => "strength",
+                ("ShaderNodeMath", 0) => "value1",
+                ("ShaderNodeMath", 1) => "value2",
+                ("ShaderNodeMath", 2) => "value3",
+                ("ShaderNodeMapRange", 0) => "value",
+                ("ShaderNodeMapRange", 1) => "from_min",
+                ("ShaderNodeMapRange", 2) => "from_max",
+                ("ShaderNodeMapRange", 3) => "to_min",
+                ("ShaderNodeMapRange", 4) => "to_max",
+                ("ShaderNodeMapRange", 5) => "steps",
+                ("ShaderNodeMixShader", 0) => "fac",
+                ("ShaderNodeMixShader", 1) => "closure1",
+                ("ShaderNodeMixShader", 2) => "closure2",
+                ("ShaderNodeLightFalloff", 0) => "strength",
+                ("ShaderNodeLightFalloff", 1) => "smooth",
+                _ => return None,
+            })
+        }
+
+        fn graph_sig(graph: &MaterialGraph) -> (Vec<String>, Vec<String>) {
+            let mut nodes = Vec::new();
+            for node in graph.nodes.values() {
+                let label = match node.ty {
+                    "math" => {
+                        let op = match node.params.get("math_type") {
+                            Some(GraphValue::Enum(v)) => v.as_str(),
+                            _ => "?",
+                        };
+                        let clamp =
+                            matches!(node.params.get("use_clamp"), Some(GraphValue::Bool(true)));
+                        format!("math:{op}:{clamp}")
+                    }
+                    "map_range" => {
+                        let range = match node.params.get("range_type") {
+                            Some(GraphValue::Enum(v)) => v.as_str(),
+                            _ => "?",
+                        };
+                        let clamp =
+                            matches!(node.params.get("clamp"), Some(GraphValue::Bool(true)));
+                        format!("map_range:{range}:{clamp}")
+                    }
+                    other => other.to_string(),
+                };
+                nodes.push(label);
+            }
+            nodes.sort();
+            let mut links = Vec::new();
+            let name = |id: u32| -> String {
+                if id == 0 {
+                    "output".into()
+                } else {
+                    graph.nodes[&id].ty.to_string()
+                }
+            };
+            for link in &graph.links {
+                links.push(format!(
+                    "{}:{}->{}:{}",
+                    name(link.src),
+                    link.out,
+                    name(link.dst),
+                    link.inlet
+                ));
+            }
+            links.sort();
+            (nodes, links)
+        }
+
+        struct Build {
+            tree: NodeTree,
+            next: (u64, u64),
+            nodes: Vec<String>,
+            links: Vec<String>,
+            unsupported: bool,
+        }
+        impl Build {
+            fn new() -> Self {
+                Self {
+                    tree: NodeTree {
+                        old: 0,
+                        name: "LightTree".into(),
+                        idname: "ShaderNodeTree".into(),
+                        description: String::new(),
+                        tree_type: 0,
+                        owner_id: 0,
+                        nodes: Vec::new(),
+                        links: Vec::new(),
+                    },
+                    next: (0x1000, 0x10000),
+                    nodes: Vec::new(),
+                    links: Vec::new(),
+                    unsupported: false,
+                }
+            }
+            fn node(
+                &mut self,
+                idname: &str,
+                ins: &[(&str, SocketValue)],
+                outs: &[&str],
+                custom1: i16,
+                custom2: i16,
+                flag: i32,
+            ) -> usize {
+                if idname != "ShaderNodeOutputLight" {
+                    match mod_node(idname, custom1, custom2) {
+                        Some(s) => self.nodes.push(s),
+                        None => self.unsupported = true,
+                    }
+                }
+                add_node(
+                    &mut self.tree,
+                    &mut self.next,
+                    idname,
+                    ins,
+                    outs,
+                    custom1,
+                    custom2,
+                    flag,
+                )
+            }
+            fn link(&mut self, from: usize, out_idx: usize, to: usize, in_idx: usize) {
+                let f = &self.tree.nodes[from];
+                let t = &self.tree.nodes[to];
+                if let (Some(out), Some(inlet)) =
+                    (mod_out(&f.idname, out_idx), mod_in(&t.idname, in_idx))
+                {
+                    let src = mod_type(&f.idname);
+                    let dst = if t.idname == "ShaderNodeOutputLight" {
+                        "output"
+                    } else {
+                        mod_type(&t.idname)
+                    };
+                    self.links.push(format!("{src}:{out}->{dst}:{inlet}"));
+                }
+                add_link(&mut self.tree, &mut self.next, from, out_idx, to, in_idx);
+            }
+            fn expected(&self) -> Option<(Vec<String>, Vec<String>)> {
+                if self.unsupported {
+                    return None;
+                }
+                let mut nodes = self.nodes.clone();
+                let mut links = self.links.clone();
+                nodes.sort();
+                links.sort();
+                Some((nodes, links))
+            }
+        }
+
+        #[test]
+        fn p_pc_57_light_node_graphs() -> Result<()> {
+            let template = writer::Scene::default().encode(Compression::Raw)?;
+            let file = Blend::parse(&template)?;
+            let mut rng = Rng::new(0x57_3001);
+            for trial in 0..TRIALS {
+                let mut b = Build::new();
+                let out = b.node(
+                    "ShaderNodeOutputLight",
+                    &[("Surface", SocketValue::None)],
+                    &[],
+                    0,
+                    0,
+                    64,
+                );
+                let pattern = rng.next() % 100;
+                if pattern < 8 {
+                    let unknown = b.node("ShaderNodeUnknown", &[], &["Surface"], 0, 0, 0);
+                    b.link(unknown, 0, out, 0);
+                } else if pattern < 38 {
+                    let emission = b.node(
+                        "ShaderNodeEmission",
+                        &[
+                            ("Color", SocketValue::Color([1.; 4])),
+                            ("Strength", SocketValue::Float(1.0)),
+                        ],
+                        &["Emission"],
+                        0,
+                        0,
+                        0,
+                    );
+                    if rng.next().is_multiple_of(2) {
+                        let temp = 800. + rng.unit() * 11_000.;
+                        let bb = b.node(
+                            "ShaderNodeBlackbody",
+                            &[("Temperature", SocketValue::Float(temp))],
+                            &["Color"],
+                            0,
+                            0,
+                            0,
+                        );
+                        b.link(bb, 0, emission, 0);
+                    }
+                    match rng.next() % 4 {
+                        0 => {}
+                        1 => {
+                            let math = b.node(
+                                "ShaderNodeMath",
+                                &[
+                                    ("Value", SocketValue::Float(1.)),
+                                    ("Value", SocketValue::Float(2.)),
+                                    ("Value", SocketValue::Float(0.)),
+                                ],
+                                &["Value"],
+                                [0, 2, 3, 10][(rng.next() % 4) as usize],
+                                (rng.next() % 2) as i16,
+                                0,
+                            );
+                            let lp = b.node("ShaderNodeLightPath", &[], &["Ray Length"], 0, 0, 0);
+                            b.link(lp, 0, math, 0);
+                            b.link(math, 0, emission, 1);
+                        }
+                        2 => {
+                            let mp = b.node(
+                                "ShaderNodeMapRange",
+                                &[
+                                    ("Value", SocketValue::Float(0.5)),
+                                    ("From Min", SocketValue::Float(0.)),
+                                    ("From Max", SocketValue::Float(1.)),
+                                    ("To Min", SocketValue::Float(0.)),
+                                    ("To Max", SocketValue::Float(1.)),
+                                    ("Steps", SocketValue::Float(4.)),
+                                ],
+                                &["Result"],
+                                0,
+                                0,
+                                0,
+                            );
+                            b.link(mp, 0, emission, 1);
+                        }
+                        _ => {
+                            let lf = b.node(
+                                "ShaderNodeLightFalloff",
+                                &[
+                                    ("Strength", SocketValue::Float(100.)),
+                                    ("Smooth", SocketValue::Float(0.5)),
+                                ],
+                                &["Quadratic", "Linear", "Constant"],
+                                0,
+                                0,
+                                0,
+                            );
+                            let idx = (rng.next() as usize) % 3;
+                            b.link(lf, idx, emission, 1);
+                        }
+                    }
+                    b.link(emission, 0, out, 0);
+                } else if pattern < 68 {
+                    let mix = b.node(
+                        "ShaderNodeMixShader",
+                        &[
+                            ("Fac", SocketValue::Float(0.5)),
+                            ("Shader", SocketValue::None),
+                            ("Shader", SocketValue::None),
+                        ],
+                        &["Shader"],
+                        0,
+                        0,
+                        0,
+                    );
+                    let emission = b.node(
+                        "ShaderNodeEmission",
+                        &[
+                            ("Color", SocketValue::Color([1.; 4])),
+                            ("Strength", SocketValue::Float(10.)),
+                        ],
+                        &["Emission"],
+                        0,
+                        0,
+                        0,
+                    );
+                    let bb = b.node(
+                        "ShaderNodeBlackbody",
+                        &[("Temperature", SocketValue::Float(4500.))],
+                        &["Color"],
+                        0,
+                        0,
+                        0,
+                    );
+                    b.link(bb, 0, emission, 0);
+                    let mp = b.node(
+                        "ShaderNodeMapRange",
+                        &[
+                            ("Value", SocketValue::Float(0.)),
+                            ("From Min", SocketValue::Float(0.)),
+                            ("From Max", SocketValue::Float(1.)),
+                            ("To Min", SocketValue::Float(0.)),
+                            ("To Max", SocketValue::Float(1.)),
+                            ("Steps", SocketValue::Float(4.)),
+                        ],
+                        &["Result"],
+                        0,
+                        0,
+                        0,
+                    );
+                    let math = b.node(
+                        "ShaderNodeMath",
+                        &[
+                            ("Value", SocketValue::Float(1.)),
+                            ("Value", SocketValue::Float(2.)),
+                            ("Value", SocketValue::Float(0.)),
+                        ],
+                        &["Value"],
+                        3,
+                        0,
+                        0,
+                    );
+                    let lp = b.node("ShaderNodeLightPath", &[], &["Ray Length"], 0, 0, 0);
+                    b.link(lp, 0, math, 0);
+                    b.link(math, 0, mp, 0);
+                    b.link(emission, 0, mix, 1);
+                    b.link(mp, 0, mix, 0);
+                    b.link(mix, 0, out, 0);
+                } else {
+                    let emission = b.node(
+                        "ShaderNodeEmission",
+                        &[
+                            ("Color", SocketValue::Color([1.; 4])),
+                            ("Strength", SocketValue::Float(1.5)),
+                        ],
+                        &["Emission"],
+                        0,
+                        0,
+                        0,
+                    );
+                    let lf = b.node(
+                        "ShaderNodeLightFalloff",
+                        &[
+                            ("Strength", SocketValue::Float(2.0)),
+                            ("Smooth", SocketValue::Float(0.)),
+                        ],
+                        &["Quadratic", "Linear", "Constant"],
+                        0,
+                        0,
+                        0,
+                    );
+                    let idx = (rng.next() as usize) % 3;
+                    b.link(lf, idx, emission, 1);
+                    b.link(emission, 0, out, 0);
+                }
+                let expected = b.expected();
+                let mut scene = Scene {
+                    provenance: "test\ncycles-v1 x".into(),
+                    ..Default::default()
+                };
+                let got = surface::light_graph(&file, &b.tree, &mut scene, Path::new("."))?;
+                match (expected, got) {
+                    (None, None) => {}
+                    (Some((nodes, links)), Some(graph)) => {
+                        let sig = graph_sig(&graph);
+                        assert_eq!(sig.0, nodes, "nodes seed {trial}");
+                        assert_eq!(sig.1, links, "links seed {trial}");
+                    }
+                    (expected, got) => panic!(
+                        "seed {trial}: expected {} got {}",
+                        expected.is_some(),
+                        got.is_some()
+                    ),
+                }
+            }
+            Ok(())
+        }
+    }
+
+// P-PC-59: topology modifiers on generated cages follow the general
+    // Blender rules: exact boolean box cuts, the closed-form cube bevel and
+    // nearest-point triangle projection.
+    mod p_pc_59_topology_modifiers {
+        use super::super::super::*;
+        use std::collections::HashMap;
+
+        const TRIALS: usize = 1024;
+        const BOX: [[u32; 4]; 6] = [
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ];
+
+        fn rng(seed: usize) -> impl FnMut() -> u32 {
+            let mut s = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            move || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 32) as u32
+            }
+        }
+
         fn unit(next: &mut impl FnMut() -> u32) -> f64 {
             f64::from(next() % 4096) / 4096.
         }
@@ -975,1877 +2877,6 @@ mod cases {
             best
         }
 
-        fn triangle_geo(next: &mut impl FnMut() -> u32) -> (Geo, Vec<[u32; 3]>) {
-            // A non-overlapping fan around one center vertex with varying
-            // vertex normals, so surface sampling mixes distinct values.
-            let center = [
-                unit(next) * 2.0 - 1.0,
-                unit(next) * 2.0 - 1.0,
-                unit(next) * 2.0 - 1.0,
-            ];
-            let normal = norm([
-                unit(next) * 2.0 - 1.0,
-                unit(next) * 2.0 - 1.0,
-                unit(next) * 2.0 - 1.0,
-            ]);
-            let tangent = norm(if normal[0].abs() < 0.9 {
-                cross(normal, [1.0, 0.0, 0.0])
-            } else {
-                cross(normal, [0.0, 1.0, 0.0])
-            });
-            let bitangent = cross(normal, tangent);
-            let k = 3 + (next() % 3) as usize;
-            let mut positions = vec![center];
-            for i in 0..k {
-                let theta = (i as f32 / k as f32) * std::f32::consts::TAU + unit(next) * 0.2;
-                let radius = 0.4 + unit(next) * 1.2;
-                let lift = (unit(next) - 0.5) * 0.4;
-                positions.push(add(
-                    center,
-                    add(
-                        scale(tangent, theta.cos() * radius),
-                        add(scale(bitangent, theta.sin() * radius), scale(normal, lift)),
-                    ),
-                ));
-            }
-            let mut tris = Vec::new();
-            for i in 0..k {
-                let a = 1 + i;
-                let b = 1 + (i + 1) % k;
-                let n = cross(
-                    sub(positions[a], positions[0]),
-                    sub(positions[b], positions[0]),
-                );
-                if dot(n, normal) < 0.0 {
-                    tris.push([0, b as u32, a as u32]);
-                } else {
-                    tris.push([0, a as u32, b as u32]);
-                }
-            }
-            let face_offsets: Vec<i32> = (0..=tris.len()).map(|i| (i * 3) as i32).collect();
-            let corner_verts: Vec<i32> = tris.iter().flatten().map(|&v| v as i32).collect();
-            let geo = Geo {
-                positions,
-                corner_verts,
-                face_offsets,
-                complete: true,
-                ..Geo::default()
-            };
-            (geo, tris)
-        }
-
-        #[test]
-        fn p_pc_63_proximity_nearest_point_matches_triangle_model() -> Result<()> {
-            for seed in 0..TRIALS {
-                let mut next = rng(seed);
-                let (target, tris) = triangle_geo(&mut next);
-                let queries: Vec<[f32; 3]> = (0..4)
-                    .map(|_| {
-                        [
-                            unit(&mut next) * 6.0 - 3.0,
-                            unit(&mut next) * 6.0 - 3.0,
-                            unit(&mut next) * 6.0 - 3.0,
-                        ]
-                    })
-                    .collect();
-                let query_geo = Geo {
-                    positions: queries.clone(),
-                    ..Geo::default()
-                };
-                let tree = Rc::new(
-                    SurfaceTree::from_triangles(target.positions.clone(), tris.clone())
-                        .context("surface tree")?,
-                );
-                let position = Rc::new(Field::Proximity {
-                    tree: Some(tree.clone()),
-                    position: Rc::new(Field::Position),
-                    distance: false,
-                });
-                let distance = Rc::new(Field::Proximity {
-                    tree: Some(tree),
-                    position: Rc::new(Field::Position),
-                    distance: true,
-                });
-                let got_pos =
-                    nodes_mesh::evaluate_field(&query_geo, Domain::Point, &position, &mut {
-                        usize::MAX
-                    })?;
-                let got_dist =
-                    nodes_mesh::evaluate_field(&query_geo, Domain::Point, &distance, &mut {
-                        usize::MAX
-                    })?;
-                let (Data::Vector(got_pos), Data::Float(got_dist)) = (&*got_pos, &*got_dist) else {
-                    panic!("proximity output kinds");
-                };
-                ensure!(got_pos.len() == queries.len() && got_dist.len() == queries.len());
-                for (i, &q) in queries.iter().enumerate() {
-                    let q64 = q.map(f64::from);
-                    let mut best64 = [0.0f64; 3];
-                    let mut best_d = f64::INFINITY;
-                    for t in &tris {
-                        let p = dtri_closest(
-                            q64,
-                            target.positions[t[0] as usize].map(f64::from),
-                            target.positions[t[1] as usize].map(f64::from),
-                            target.positions[t[2] as usize].map(f64::from),
-                        );
-                        let d = ddot(dsub(q64, p), dsub(q64, p));
-                        if d < best_d {
-                            best_d = d;
-                            best64 = p;
-                        }
-                    }
-                    let best = best64.map(|x| x as f32);
-                    ensure!(
-                        close(got_pos[i], best, 1e-4),
-                        "seed {seed} query {i}: {:?} vs {:?}",
-                        got_pos[i],
-                        best
-                    );
-                    ensure!(
-                        (f64::from(got_dist[i]) - best_d.sqrt()).abs() <= 1e-4,
-                        "seed {seed} query {i} distance {} vs {}",
-                        got_dist[i],
-                        best_d.sqrt()
-                    );
-                }
-            }
-            Ok(())
-        }
-
-        fn vertex_normals_model(geo: &Geo) -> Vec<[f32; 3]> {
-            let face_normals: Vec<[f32; 3]> = (0..geo.face_count())
-                .map(|f| {
-                    let range = geo.face(f);
-                    let verts = &geo.corner_verts[range];
-                    let mut sum = [0.0f32; 3];
-                    let mut prev = geo.positions[verts[verts.len() - 1] as usize];
-                    for &v in verts {
-                        let curr = geo.positions[v as usize];
-                        sum[0] += (prev[1] - curr[1]) * (prev[2] + curr[2]);
-                        sum[1] += (prev[2] - curr[2]) * (prev[0] + curr[0]);
-                        sum[2] += (prev[0] - curr[0]) * (prev[1] + curr[1]);
-                        prev = curr;
-                    }
-                    norm(sum)
-                })
-                .collect();
-            (0..geo.positions.len())
-                .map(|v| {
-                    let p = geo.positions[v];
-                    let mut sum = [0.0f32; 3];
-                    let mut used = false;
-                    for (f, face_normal) in face_normals.iter().enumerate() {
-                        let range = geo.face(f);
-                        let verts = &geo.corner_verts[range];
-                        let Some(i) = verts.iter().position(|&x| x as usize == v) else {
-                            continue;
-                        };
-                        let n = verts.len();
-                        let a = norm(sub(geo.positions[verts[(i + n - 1) % n] as usize], p));
-                        let b = norm(sub(geo.positions[verts[(i + 1) % n] as usize], p));
-                        let angle = dot(a, b).clamp(-1.0, 1.0).acos();
-                        sum = add(sum, scale(*face_normal, angle));
-                        used = true;
-                    }
-                    if used {
-                        norm(sum)
-                    } else {
-                        norm(p)
-                    }
-                })
-                .collect()
-        }
-
-        #[test]
-        fn p_pc_63_sample_nearest_surface_interpolates_normals() -> Result<()> {
-            for seed in 0..TRIALS {
-                let mut next = rng(seed);
-                let (target, tris) = triangle_geo(&mut next);
-                let queries: Vec<[f32; 3]> = (0..4)
-                    .map(|_| {
-                        [
-                            unit(&mut next) * 5.0 - 2.5,
-                            unit(&mut next) * 5.0 - 2.5,
-                            unit(&mut next) * 5.0 - 2.5,
-                        ]
-                    })
-                    .collect();
-                let query_geo = Geo {
-                    positions: queries.clone(),
-                    ..Geo::default()
-                };
-                let tree = Rc::new(
-                    SurfaceTree::from_triangles(target.positions.clone(), tris.clone())
-                        .context("surface tree")?,
-                );
-                let field = Rc::new(Field::SampleNearestSurface {
-                    tree,
-                    target: Rc::new(target.clone()),
-                    value: Rc::new(Field::Normal),
-                    domain: Domain::Point,
-                    position: Rc::new(Field::Position),
-                });
-                let got = nodes_mesh::evaluate_field(&query_geo, Domain::Point, &field, &mut {
-                    usize::MAX
-                })?;
-                let Data::Vector(got) = &*got else {
-                    panic!("sample output kind");
-                };
-                ensure!(got.len() == queries.len());
-                let normals = vertex_normals_model(&target);
-                for (i, &q) in queries.iter().enumerate() {
-                    let mut best_tri = 0usize;
-                    let mut best_p = [0.0f32; 3];
-                    let q64 = q.map(f64::from);
-                    let mut best_d64 = f64::INFINITY;
-                    for (ti, t) in tris.iter().enumerate() {
-                        let p64 = dtri_closest(
-                            q64,
-                            target.positions[t[0] as usize].map(f64::from),
-                            target.positions[t[1] as usize].map(f64::from),
-                            target.positions[t[2] as usize].map(f64::from),
-                        );
-                        let d = ddot(dsub(q64, p64), dsub(q64, p64));
-                        if d < best_d64 {
-                            best_d64 = d;
-                            best_p = p64.map(|x| x as f32);
-                            best_tri = ti;
-                        }
-                    }
-                    let t = tris[best_tri];
-                    let (a, b, c) = (
-                        target.positions[t[0] as usize],
-                        target.positions[t[1] as usize],
-                        target.positions[t[2] as usize],
-                    );
-                    // Independent barycentric weights from signed sub-triangle areas.
-                    let area = |u: [f32; 3], v: [f32; 3], w: [f32; 3]| {
-                        dot(cross(sub(v, u), sub(w, u)), cross(sub(b, a), sub(c, a)))
-                    };
-                    let total = area(a, b, c);
-                    let (w0, w1, w2) = if total.abs() > 1e-20 {
-                        (
-                            area(best_p, b, c) / total,
-                            area(a, best_p, c) / total,
-                            area(a, b, best_p) / total,
-                        )
-                    } else {
-                        (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
-                    };
-                    let expected = add(
-                        add(
-                            scale(normals[t[0] as usize], w0),
-                            scale(normals[t[1] as usize], w1),
-                        ),
-                        scale(normals[t[2] as usize], w2),
-                    );
-                    ensure!(
-                        close(got[i], expected, 2e-4),
-                        "seed {seed} query {i}: {:?} vs {:?}",
-                        got[i],
-                        expected
-                    );
-                }
-            }
-            Ok(())
-        }
-
-        fn quat_rotate_model(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
-            // Rotation matrix built from the quaternion, independent of the
-            // two-step quaternion product in the implementation.
-            let [x, y, z, w] = q;
-            let m = [
-                [
-                    1.0 - 2.0 * (y * y + z * z),
-                    2.0 * (x * y - z * w),
-                    2.0 * (x * z + y * w),
-                ],
-                [
-                    2.0 * (x * y + z * w),
-                    1.0 - 2.0 * (x * x + z * z),
-                    2.0 * (y * z - x * w),
-                ],
-                [
-                    2.0 * (x * z - y * w),
-                    2.0 * (y * z + x * w),
-                    1.0 - 2.0 * (x * x + y * y),
-                ],
-            ];
-            [
-                m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-                m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-                m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    // P-PC-57: Cycles light and integrator settings follow Blender's sync
-    // rules, including legacy file versioning and light node tree lowering.
-    mod p_pc_57_lights_integrator {
-        use super::super::super::*;
-        use crate::blend_bridge::surface::{self, light_settings, world_settings};
-        use ba_blend::material::{
-            Link as NodeLink, Node as ShaderNode, NodeTree, Socket, SocketValue,
-        };
-        use ba_blend::{Compression, writer};
-        use ba_scene_graph::shader::Value as GraphValue;
-        use ba_scene_graph::{MaterialGraph, Scene};
-        use std::collections::HashMap;
-        use std::path::Path;
-
-        const TRIALS: usize = 1024;
-
-        struct Rng(u64);
-        impl Rng {
-            fn new(seed: usize) -> Self {
-                Self((seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-            }
-            fn next(&mut self) -> u32 {
-                self.0 ^= self.0 << 13;
-                self.0 ^= self.0 >> 7;
-                self.0 ^= self.0 << 17;
-                (self.0 >> 32) as u32
-            }
-            fn unit(&mut self) -> f32 {
-                (self.next() >> 8) as f32 / 16_777_216.
-            }
-        }
-
-        fn header_version(bytes: &[u8]) -> Result<u16> {
-            Ok(Blend::parse(bytes)?.header().version)
-        }
-
-        fn abs_field(file: &Blend<'_>, old: u64, key: &str) -> Result<(usize, usize)> {
-            let field = file.get(old).context("id")?.field(key).context("field")?;
-            let start = field.bytes().as_ptr() as usize - file.as_bytes().as_ptr() as usize;
-            Ok((start, field.bytes().len()))
-        }
-
-        fn random_value(rng: &mut Rng, kind: usize) -> f32 {
-            match kind % 10 {
-                0 => 0.,
-                1 => 1.,
-                2 => -1.,
-                3 => 2.,
-                4 => rng.unit() * 4.,
-                5 => rng.unit() * 2048.,
-                6 => 1024.,
-                7 => rng.unit() * 1e7,
-                8 => 10. + rng.unit() * 100.,
-                _ => rng.unit(),
-            }
-        }
-
-        fn random_version(rng: &mut Rng) -> (u16, i64) {
-            let versions = [
-                200u16, 270, 271, 276, 278, 279, 280, 293, 300, 305, 306, 402, 403, 500, 503,
-            ];
-            let v = versions[(rng.next() as usize) % versions.len()];
-            let sub = match rng.next() % 6 {
-                0 => 0,
-                1 => 2,
-                2 => 8,
-                3 => 16,
-                4 => 39,
-                _ => (rng.next() % 60) as i64,
-            };
-            (v, sub)
-        }
-
-        fn model_integrator(
-            version: (u16, i64),
-            simplify: bool,
-            scene: &HashMap<&'static str, f32>,
-            world: &HashMap<&'static str, f32>,
-            world_ao: Option<(Option<f32>, Option<f32>)>,
-            alphamode: i64,
-        ) -> Vec<f32> {
-            let get = |map: &HashMap<&'static str, f32>, key: &str| {
-                map.get(key).copied().filter(|v| v.is_finite())
-            };
-            let bounded = |map: &HashMap<&'static str, f32>, key: &str, max: f32| {
-                get(map, key).filter(|v| (0.0..=max).contains(v))
-            };
-            let bounce =
-                |key: &str, default: f32| bounded(scene, key, 1024.).unwrap_or(default) as u32;
-            let mut clamp_direct = get(scene, "sample_clamp_direct");
-            let mut clamp_indirect = get(scene, "sample_clamp_indirect");
-            if version <= (270, 0)
-                && clamp_direct.is_none()
-                && clamp_indirect.is_none()
-                && let Some(v) = get(scene, "sample_clamp").filter(|v| *v != 0.)
-            {
-                clamp_direct = Some(v);
-                clamp_indirect = Some(v);
-            }
-            let clamp = |v: Option<f32>, default: f32| {
-                v.filter(|v| (0.0..=1e8).contains(v)).unwrap_or(default)
-            };
-            let direct = clamp(clamp_direct, 0.);
-            let indirect = clamp(clamp_indirect, if version <= (279, 0) { 0. } else { 10. });
-            let blur = bounded(scene, "blur_glossy", 100.).unwrap_or(if version <= (279, 0) {
-                0.
-            } else {
-                1.
-            });
-            let volume = bounce("volume_bounces", if version <= (271, 0) { 1. } else { 0. });
-            let sampling = match get(world, "sampling_method") {
-                Some(v) if (0.0..=2.0).contains(&v) => v,
-                _ if version <= (279, 4) || ((280, 0)..=(280, 18)).contains(&version) => {
-                    if get(world, "sample_as_light") != Some(0.) {
-                        2.
-                    } else {
-                        0.
-                    }
-                }
-                _ => 1.,
-            };
-            let map_resolution = if sampling == 2. {
-                bounded(world, "sample_map_resolution", 8192.)
-                    .filter(|v| *v >= 4.)
-                    .unwrap_or(if version <= (276, 9) { 256. } else { 1024. })
-                    as u32
-            } else {
-                0
-            };
-            let light_tree = bounded(scene, "use_light_tree", 1.)
-                .unwrap_or(if version <= (305, 3) { 0. } else { 1. })
-                as u32;
-            let mut fast_gi = get(scene, "use_fast_gi").is_some_and(|v| v != 0.);
-            let ao_bounces_raw = bounded(scene, "ao_bounces", 1024.).map_or(0, |v| v as u32);
-            let ao_render_raw = bounded(scene, "ao_bounces_render", 1024.).map_or(0, |v| v as u32);
-            let ao_bounces = if version <= (293, 16) {
-                if simplify && (ao_bounces_raw != 0 || ao_render_raw != 0) {
-                    fast_gi = true;
-                    ao_render_raw
-                } else {
-                    1
-                }
-            } else {
-                bounded(scene, "ao_bounces_render", 1024.).map_or(1, |v| v as u32)
-            };
-            let fast_gi_method = bounded(scene, "fast_gi_method", 1.).unwrap_or(0.) as u32;
-            let (mut ao_energy, mut ao_distance) = match world_ao {
-                Some((energy, distance)) => (
-                    energy
-                        .filter(|v| v.is_finite() && (0.0..=2_147_483_647.).contains(v))
-                        .unwrap_or(1.),
-                    distance
-                        .filter(|v| v.is_finite() && *v >= 0.)
-                        .unwrap_or(10.),
-                ),
-                None => (0., 10.),
-            };
-            if world_ao.is_some() && version.0 <= 232 {
-                if ao_distance == 0. {
-                    ao_distance = 10.;
-                }
-                if ao_energy == 0. {
-                    ao_energy = 1.;
-                }
-            }
-            vec![
-                bounce("max_bounces", 12.) as f32,
-                bounce("diffuse_bounces", 4.) as f32,
-                bounce("glossy_bounces", 4.) as f32,
-                bounce("transmission_bounces", 12.) as f32,
-                bounce("transparent_max_bounces", 8.) as f32,
-                volume as f32,
-                direct,
-                indirect,
-                blur,
-                bounded(scene, "film_exposure", 1e6).unwrap_or(1.),
-                light_tree as f32,
-                (alphamode & 1) as f32,
-                f32::from(sampling != 0.),
-                map_resolution as f32,
-                f32::from(fast_gi),
-                ao_bounces as f32,
-                fast_gi_method as f32,
-                ao_energy,
-                ao_distance,
-            ]
-        }
-
-        #[test]
-        fn p_pc_63_rotate_vector_uses_quaternion_rotation() -> Result<()> {
-            for seed in 0..TRIALS {
-                let mut next = rng(seed);
-                let axis = norm([
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                ]);
-                let angle = unit(&mut next) * std::f32::consts::TAU - std::f32::consts::PI;
-                let s = (angle * 0.5).sin();
-                let q = [axis[0] * s, axis[1] * s, axis[2] * s, (angle * 0.5).cos()];
-                let v = [
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                ];
-                let geo = Geo {
-                    positions: vec![v],
-                    ..Geo::default()
-                };
-                let field = Rc::new(Field::RotateVector(
-                    glam::Quat::from_xyzw(q[0], q[1], q[2], q[3]),
-                    Rc::new(Field::Position),
-                ));
-                let got =
-                    nodes_mesh::evaluate_field(&geo, Domain::Point, &field, &mut { usize::MAX })?;
-                let Data::Vector(got) = &*got else {
-                    panic!("rotate output kind");
-                };
-                let expected = quat_rotate_model(q, v);
-                ensure!(
-                    close(got[0], expected, 1e-5),
-                    "seed {seed}: {:?} vs {:?}",
-                    got[0],
-                    expected
-                );
-        fn p_pc_57_integrator_profile_versioning() -> Result<()> {
-            let scene_keys = [
-                "max_bounces",
-                "diffuse_bounces",
-                "glossy_bounces",
-                "transmission_bounces",
-                "transparent_max_bounces",
-                "volume_bounces",
-                "sample_clamp_direct",
-                "sample_clamp_indirect",
-                "sample_clamp",
-                "blur_glossy",
-                "film_exposure",
-                "use_light_tree",
-                "use_fast_gi",
-                "ao_bounces",
-                "ao_bounces_render",
-                "fast_gi_method",
-            ];
-            let world_keys = [
-                "sampling_method",
-                "sample_as_light",
-                "sample_map_resolution",
-            ];
-            let mut rng = Rng::new(0x57_1001);
-            for trial in 0..TRIALS {
-                let version = random_version(&mut rng);
-                let simplify = rng.next().is_multiple_of(2);
-                let mut scene = HashMap::new();
-                for key in scene_keys {
-                    if rng.next() % 10 < 7 {
-                        let kind = if matches!(key, "fast_gi_method" | "use_light_tree") {
-                            rng.next() as usize % 3
-                        } else {
-                            rng.next() as usize
-                        };
-                        scene.insert(key, random_value(&mut rng, kind));
-                    }
-                }
-                let mut world = HashMap::new();
-                for key in world_keys {
-                    if rng.next() % 10 < 6 {
-                        let kind = if key == "sampling_method" {
-                            rng.next() as usize % 4
-                        } else {
-                            rng.next() as usize
-                        };
-                        world.insert(key, random_value(&mut rng, kind));
-                    }
-                }
-                let world_ao = if rng.next().is_multiple_of(10) {
-                    None
-                } else {
-                    Some((
-                        if rng.next().is_multiple_of(2) {
-                            let kind = rng.next() as usize;
-                            Some(random_value(&mut rng, kind))
-                        } else {
-                            None
-                        },
-                        if rng.next().is_multiple_of(2) {
-                            let kind = rng.next() as usize;
-                            Some(random_value(&mut rng, kind))
-                        } else {
-                            None
-                        },
-                    ))
-                };
-                let alphamode = (rng.next() % 4) as i64 - 1;
-                let profile = world_settings::integrator_profile(
-                    version,
-                    simplify,
-                    &|name| scene.get(name).copied(),
-                    &|name| world.get(name).copied(),
-                    world_ao,
-                    alphamode,
-                );
-                let got = vec![
-                    profile.total as f32,
-                    profile.diffuse as f32,
-                    profile.glossy as f32,
-                    profile.transmission as f32,
-                    profile.transparent as f32,
-                    profile.volume as f32,
-                    profile.direct,
-                    profile.indirect,
-                    profile.blur,
-                    profile.exposure,
-                    profile.light_tree as f32,
-                    profile.alphamode as f32,
-                    profile.world_mis as f32,
-                    profile.map_resolution as f32,
-                    profile.fast_gi as f32,
-                    profile.ao_bounces as f32,
-                    profile.fast_gi_method as f32,
-                    profile.ao_energy,
-                    profile.ao_distance,
-                ];
-                let expected =
-                    model_integrator(version, simplify, &scene, &world, world_ao, alphamode);
-                assert_eq!(got, expected, "integrator seed {trial} version {version:?}");
-            }
-            Ok(())
-        }
-
-        fn socket(old: u64, id: &str, code: i32, default: SocketValue, input: bool) -> Socket {
-            Socket {
-                old,
-                identifier: id.into(),
-                name: id.into(),
-                idname: String::new(),
-                type_code: code,
-        #[test]
-        fn p_pc_57_integrator_entry_profile() -> Result<()> {
-            const SOURCE: &[u8] =
-                include_bytes!("../../crates/ba-core/tests/fixtures/eval/eval.blend");
-            let source = Blend::parse(SOURCE)?;
-            let template = source.as_bytes().to_vec();
-            assert!(template.starts_with(b"BLENDER17-01v"));
-            let base = Blend::parse(&template)?;
-            let glob_old = base.ids("GLOB").next().context("glob")?.old();
-            let (sub_at, sub_len) =
-                abs_field(&base, glob_old, "subversion").context("glob subversion")?;
-            assert!(sub_len == 2 || sub_len == 4);
-            let sc = base.ids("SC").next().context("scene")?;
-            let root = sc.follow("id.system_properties").context("props")?;
-            let cycles = root
-                .list("data.group")
-                .find(|g| g.string("name") == "cycles")
-                .context("cycles group")?;
-            let prop = cycles.list("data.group").next().context("prop")?;
-            let prop_old = prop.old();
-            let (name_at, name_len) = abs_field(&base, prop_old, "name").context("prop name")?;
-            let (type_at, type_len) = abs_field(&base, prop_old, "type").context("prop type")?;
-            let (val_at, val_len) = abs_field(&base, prop_old, "data.val").context("prop val")?;
-            assert!(matches!(type_len, 1 | 2 | 4) && matches!(val_len, 4 | 8));
-            let scene_keys = [
-                "max_bounces",
-                "diffuse_bounces",
-                "glossy_bounces",
-                "transmission_bounces",
-                "transparent_max_bounces",
-                "volume_bounces",
-                "sample_clamp_direct",
-                "sample_clamp_indirect",
-                "sample_clamp",
-                "blur_glossy",
-                "film_exposure",
-                "use_light_tree",
-                "use_fast_gi",
-                "ao_bounces",
-                "ao_bounces_render",
-                "fast_gi_method",
-                "sampling_pattern",
-            ];
-            let empty_world = HashMap::new();
-            let mut rng = Rng::new(0x57_1002);
-            for trial in 0..TRIALS {
-                let version = if rng.next().is_multiple_of(4) {
-                    random_version(&mut rng)
-                } else {
-                    (503, 31)
-                };
-                let sub = rng.next() % 60;
-                let mut patched = template.clone();
-                patched[13..17].copy_from_slice(format!("{:04}", version.0).as_bytes());
-                let sub_bytes = sub.to_le_bytes();
-                patched[sub_at..sub_at + sub_len].copy_from_slice(&sub_bytes[..sub_len]);
-                let key = scene_keys[(rng.next() as usize) % scene_keys.len()];
-                let present = rng.next() % 10 < 7;
-                let mut scene_props = HashMap::new();
-                if present {
-                    let name = key.as_bytes();
-                    patched[name_at..name_at + name_len].fill(0);
-                    patched[name_at..name_at + name.len()].copy_from_slice(name);
-                    let as_int = rng.next().is_multiple_of(2);
-                    let kind = rng.next() as usize;
-                    let value = random_value(&mut rng, kind);
-                    let ty = if as_int { 1u32 } else { 2u32 };
-                    patched[type_at..type_at + type_len]
-                        .copy_from_slice(&ty.to_le_bytes()[..type_len]);
-                    if as_int {
-                        let iv = value as i32;
-                        patched[val_at..val_at + 4].copy_from_slice(&iv.to_le_bytes());
-                        scene_props.insert(key, iv as f32);
-                    } else {
-                        patched[val_at..val_at + 4].copy_from_slice(&value.to_le_bytes());
-                        scene_props.insert(key, value);
-                    }
-                } else {
-                    patched[name_at..name_at + name_len].fill(0);
-                }
-                let file = Blend::parse(&patched)?;
-                assert_eq!(header_version(&patched)?, version.0);
-                let mut scene = Scene::default();
-                world_settings::apply(&file, &mut scene)?;
-                let before = scene.provenance.clone();
-                world_settings::apply(&file, &mut scene)?;
-                assert_eq!(before, scene.provenance, "not idempotent {trial}");
-                let line = scene
-                    .provenance
-                    .lines()
-                    .find(|line| line.starts_with("cycles-v1 "))
-                    .context("cycles profile")?;
-                let got: Vec<f32> = line
-                    .split_whitespace()
-                    .skip(1)
-                    .map(|token| token.parse::<f32>().context("profile number"))
-                    .collect::<Result<_>>()?;
-                let expected = model_integrator(
-                    (version.0, i64::from(sub)),
-                    false,
-                    &scene_props,
-                    &empty_world,
-                    None,
-                    0,
-                );
-                assert_eq!(got, expected, "entry seed {trial} version {version:?}");
-            }
-            Ok(())
-        }
-
-        fn model_light_cycles(
-            version: (u16, i64),
-            legacy_shadow: bool,
-            mode: i64,
-            cycles: &HashMap<&'static str, f32>,
-        ) -> (bool, bool, bool, bool, u32) {
-            let get = |key: &str| cycles.get(key).copied().filter(|v| v.is_finite());
-            let cast_shadow = if legacy_shadow {
-                get("cast_shadow") != Some(0.)
-            } else {
-                mode & 1 != 0
-            };
-            let mis = match get("use_multiple_importance_sampling") {
-                Some(v) => v != 0.,
-                None => version > (276, 5),
-            };
-            let portal = get("is_portal") == Some(1.);
-            let caustics = get("is_caustics_light") == Some(1.);
-            let max_bounces = get("max_bounces")
-                .filter(|v| (0.0..=1024.).contains(v))
-                .unwrap_or(1024.) as u32;
-            (cast_shadow, mis, portal, caustics, max_bounces)
-        }
-
-        #[test]
-        fn p_pc_57_light_cycles_sync() -> Result<()> {
-            let light_keys = [
-                "cast_shadow",
-                "use_multiple_importance_sampling",
-                "is_portal",
-                "is_caustics_light",
-                "max_bounces",
-            ];
-            let caustic_keys = [
-                "caustics_reflective",
-                "caustics_refractive",
-                "no_caustics",
-                "volume_biased",
-            ];
-            let mut rng = Rng::new(0x57_2001);
-            for trial in 0..TRIALS {
-                let version = random_version(&mut rng);
-                let legacy_shadow = version < (402, 39);
-                let mode = (rng.next() as i64) & 0x7ff;
-                let mut props = HashMap::new();
-                for key in light_keys {
-                    if rng.next() % 10 < 7 {
-                        let kind = if key == "max_bounces" {
-                            rng.next() as usize
-                        } else {
-                            rng.next() as usize % 3
-                        };
-                        props.insert(key, random_value(&mut rng, kind));
-                    }
-                }
-                let got = light_settings::light_cycles(version, legacy_shadow, mode, &|name| {
-                    props.get(name).copied()
-                });
-                let expected = model_light_cycles(version, legacy_shadow, mode, &props);
-                assert_eq!(
-                    (
-                        got.cast_shadow,
-                        got.mis,
-                        got.portal,
-                        got.caustics,
-                        got.max_bounces
-                    ),
-                    expected,
-                    "light sync seed {trial} version {version:?}"
-                );
-                let mut cprops = HashMap::new();
-                for key in caustic_keys {
-                    if rng.next() % 10 < 7 {
-                        let kind = rng.next() as usize % 3;
-                        cprops.insert(key, random_value(&mut rng, kind));
-                    }
-                }
-                let (r, f, b) =
-                    light_settings::caustic_settings(version, &|name| cprops.get(name).copied());
-                let mut refl = cprops
-                    .get("caustics_reflective")
-                    .copied()
-                    .filter(|v| v.is_finite());
-                let mut refr = cprops
-                    .get("caustics_refractive")
-                    .copied()
-                    .filter(|v| v.is_finite());
-                if version <= (272, 0)
-                    && refl.is_none()
-                    && refr.is_none()
-                    && cprops.get("no_caustics").copied().is_some_and(|v| v != 0.)
-                {
-                    refl = Some(0.);
-                    refr = Some(0.);
-                }
-                let expected_caustic = (
-                    refl != Some(0.),
-                    refr != Some(0.),
-                    cprops.get("volume_biased").copied() == Some(1.),
-                );
-                assert_eq!((r, f, b), expected_caustic, "caustic seed {trial}");
-            }
-            Ok(())
-        }
-
-        fn parse_balit(data: &[u8], name: &str) -> Option<(u32, u32, f32, u32, u32)> {
-            if data.len() < 36 || !data.starts_with(b"BALIT001") {
-                return None;
-            }
-            let mut at = 36usize;
-            while at < data.len() {
-                let len = u32::from_le_bytes(data[at..at + 4].try_into().ok()?) as usize;
-                at += 4;
-                let this_name = std::str::from_utf8(data.get(at..at + len)?).ok()?;
-                at += len;
-                let flags = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
-                at += 4;
-                let pass = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
-                at += 4;
-                let spread = f32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
-                at += 4;
-                let receiver = *data.get(at)?;
-                at += 1;
-                let _lights = u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?);
-                at += 8;
-                let blocker = *data.get(at)?;
-                at += 1;
-                let _shadows = u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?);
-                at += 8;
-                let light_flags = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
-                at += 4;
-                let max_bounces = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
-                at += 4;
-                if this_name == name {
-                    return Some((
-                        flags,
-                        light_flags,
-                        spread,
-                        max_bounces,
-                        (u32::from(receiver) << 8) | u32::from(blocker) | pass,
-                    ));
-                }
-            }
-            None
-        }
-
-        #[test]
-        fn p_pc_57_light_entry_balit() -> Result<()> {
-            let template = writer::Scene::default().encode(Compression::Raw)?;
-            assert!(template.starts_with(b"BLENDER17-01v"));
-            let base = Blend::parse(&template)?;
-            let glob_old = base.ids("GLOB").next().context("glob")?.old();
-            let (sub_at, sub_len) =
-                abs_field(&base, glob_old, "subversion").context("glob subversion")?;
-            assert!(sub_len == 2 || sub_len == 4);
-            let obj = base
-                .objects()
-                .find(|o| o.object_type == 10)
-                .context("light object")?;
-            let obj_old = base
-                .ids("OB")
-                .find(|v| v.old() == obj.old)
-                .context("object block")?
-                .old();
-            let (vis_at, vis_len) = abs_field(&base, obj_old, "visibility_flag")
-                .or_else(|_| abs_field(&base, obj_old, "restrictflag"))
-                .context("visibility flag")?;
-            let light_old = base.lights().next().context("light")?.old;
-            let (mode_at, mode_len) = abs_field(&base, light_old, "mode").context("light mode")?;
-            assert!(vis_len == 2 || vis_len == 4);
-            assert!(mode_len > 0);
-            let mut rng = Rng::new(0x57_2002);
-            for trial in 0..TRIALS {
-                let version = random_version(&mut rng);
-                let sub = rng.next() % 60;
-                let visibility = rng.next() & 0x3ff;
-                let mode = rng.next() & 0xff;
-                let mut patched = template.clone();
-                patched[13..17].copy_from_slice(format!("{:04}", version.0).as_bytes());
-                let sub_bytes = sub.to_le_bytes();
-                patched[sub_at..sub_at + sub_len].copy_from_slice(&sub_bytes[..sub_len]);
-                patched[vis_at..vis_at + vis_len]
-                    .copy_from_slice(&visibility.to_le_bytes()[..vis_len]);
-                patched[mode_at..mode_at + mode_len]
-                    .copy_from_slice(&mode.to_le_bytes()[..mode_len]);
-                let file = Blend::parse(&patched)?;
-                let mut scene = Scene::default();
-                light_settings::apply(&file, &mut scene);
-                let got = scene
-                    .assets
-                    .0
-                    .values()
-                    .find(|b| b.starts_with(b"BALIT001"))
-                    .and_then(|data| parse_balit(data, "Light"));
-                let version = (version.0, i64::from(sub));
-                let legacy_shadow = version < (402, 39);
-                let (cast_shadow, mis, portal, caustics, max_bounces) =
-                    model_light_cycles(version, legacy_shadow, i64::from(mode), &HashMap::new());
-                let legacy_visibility = version < (300, 17);
-                let mut flags = if legacy_visibility {
-                    let mut f = 0u32;
-                    // The lamp is invisible to camera rays in old files.
-                    f |= 1 << 4 | 2;
-                    f
-                } else {
-                    (visibility >> 9) & 3
-                };
-                if !cast_shadow {
-                    flags |= 4;
-                }
-                if !mis {
-                    flags |= 8;
-                }
-                let light_flags = u32::from(portal) | (u32::from(caustics) << 1);
-                let include = !(flags == 0 && light_flags == 0 && max_bounces == 1024);
-                if include {
-                    let (f, lf, spread, mb, tail) = got.context("light record")?;
-                    assert_eq!(f, flags, "flags seed {trial} version {version:?}");
-                    assert_eq!(lf, light_flags, "light flags seed {trial}");
-                    assert_eq!(spread, std::f32::consts::PI, "spread seed {trial}");
-                    assert_eq!(mb, max_bounces, "max bounces seed {trial}");
-                    assert_eq!(tail, 0, "pass/receiver seed {trial}");
-                } else {
-                    assert!(got.is_none(), "unexpected light record seed {trial}");
-                }
-            }
-            Ok(())
-        }
-
-        fn sock(old: u64, name: &str, default: SocketValue, input: bool) -> Socket {
-            Socket {
-                old,
-                identifier: name.into(),
-                name: name.into(),
-                idname: "NodeSocketFloat".into(),
-                type_code: 0,
-                flag: 0,
-                in_out: if input { 1 } else { 2 },
-                is_input: input,
-                is_output: !input,
-                linked: false,
-                default,
-            }
-        }
-
-        #[derive(Default)]
-        struct Graph {
-            next: u64,
-            nodes: Vec<Node>,
-            links: Vec<Link>,
-        }
-
-        impl Graph {
-            fn id(&mut self) -> u64 {
-                self.next += 1;
-                self.next
-            }
-
-            fn node(
-                &mut self,
-                idname: &str,
-                inputs: &[(&str, i32, SocketValue)],
-                outputs: &[(&str, i32)],
-            ) -> (usize, u64) {
-                let old = self.id();
-                let inputs = inputs
-                    .iter()
-                    .map(|(id, code, default)| socket(self.id(), id, *code, default.clone(), true))
-                    .collect();
-                let outputs = outputs
-                    .iter()
-                    .map(|(id, code)| socket(self.id(), id, *code, SocketValue::None, false))
-                    .collect();
-                self.nodes.push(Node {
-                    old,
-                    name: format!("node_{old}"),
-                    idname: idname.into(),
-                    label: String::new(),
-                    node_type: 0,
-                    identifier: old as i32,
-                    flag: 0,
-                    location: [0.0; 2],
-                    width: 0.0,
-                    height: 0.0,
-                    custom1: 0,
-                    custom2: 0,
-                    custom3: 0.0,
-                    custom4: 0.0,
-                    id: 0,
-                    inputs,
-                    outputs,
-                    principled: None,
-                    noise: None,
-                    wave: None,
-                    image: None,
-                    color_ramp: None,
-                    bump: None,
-                    mix: None,
-                    mapping: None,
-                    tex_coord: None,
-                });
-                (self.nodes.len() - 1, old)
-            }
-
-            fn link(&mut self, from: (usize, &str), to: (usize, &str)) {
-                let find = |sockets: &[Socket], id: &str| {
-                    sockets.iter().find(|s| s.identifier == id).unwrap().old
-                };
-                let old = self.id();
-                self.links.push(Link {
-                    old,
-                    from_node: self.nodes[from.0].old,
-                    to_node: self.nodes[to.0].old,
-                    from_socket: find(&self.nodes[from.0].outputs, from.1),
-                    to_socket: find(&self.nodes[to.0].inputs, to.1),
-                    from_node_name: String::new(),
-                    to_node_name: String::new(),
-                    from_socket_name: String::new(),
-                    to_socket_name: String::new(),
-                    from_socket_identifier: String::new(),
-                    to_socket_identifier: String::new(),
-                    flag: 0,
-                    multi_input_index: self.links.len() as i32,
-                    muted: false,
-                });
-            }
-
-            fn tree(self, old: u64) -> NodeTree {
-                NodeTree {
-                    old,
-                    name: format!("tree_{old}"),
-                    idname: "GeometryNodeTree".into(),
-                    description: String::new(),
-                    tree_type: 3,
-                    owner_id: 0,
-                    nodes: self.nodes,
-                    links: self.links,
-                }
-        #[allow(clippy::too_many_arguments)]
-        fn add_node(
-            tree: &mut NodeTree,
-            next: &mut (u64, u64),
-            idname: &str,
-            ins: &[(&str, SocketValue)],
-            outs: &[&str],
-            custom1: i16,
-            custom2: i16,
-            flag: i32,
-        ) -> usize {
-            let id = next.0;
-            next.0 += 1;
-            let inputs = ins
-                .iter()
-                .map(|(name, value)| {
-                    let old = next.1;
-                    next.1 += 1;
-                    sock(old, name, value.clone(), true)
-                })
-                .collect();
-            let outputs = outs
-                .iter()
-                .map(|name| {
-                    let old = next.1;
-                    next.1 += 1;
-                    sock(old, name, SocketValue::None, false)
-                })
-                .collect();
-            let index = tree.nodes.len();
-            tree.nodes.push(ShaderNode {
-                old: id,
-                name: format!("{idname}.{index}"),
-                idname: idname.into(),
-                label: String::new(),
-                node_type: 0,
-                identifier: index as i32,
-                flag,
-                location: [0.; 2],
-                width: 0.,
-                height: 0.,
-                custom1,
-                custom2,
-                custom3: 0.,
-                custom4: 0.,
-                id: 0,
-                inputs,
-                outputs,
-                principled: None,
-                noise: None,
-                wave: None,
-                image: None,
-                color_ramp: None,
-                bump: None,
-                mix: None,
-                mapping: None,
-                tex_coord: None,
-            });
-            index
-        }
-
-        fn add_link(
-            tree: &mut NodeTree,
-            next: &mut (u64, u64),
-            from: usize,
-            out_idx: usize,
-            to: usize,
-            in_idx: usize,
-        ) {
-            let old = next.0;
-            next.0 += 1;
-            let from_node = &tree.nodes[from];
-            let to_node = &tree.nodes[to];
-            let from_socket = &from_node.outputs[out_idx];
-            let to_socket = &to_node.inputs[in_idx];
-            let link = NodeLink {
-                old,
-                from_node: from_node.old,
-                to_node: to_node.old,
-                from_socket: from_socket.old,
-                to_socket: to_socket.old,
-                from_node_name: from_node.name.clone(),
-                to_node_name: to_node.name.clone(),
-                from_socket_name: from_socket.name.clone(),
-                to_socket_name: to_socket.name.clone(),
-                from_socket_identifier: from_socket.identifier.clone(),
-                to_socket_identifier: to_socket.identifier.clone(),
-                flag: 0,
-                multi_input_index: 0,
-                muted: false,
-            };
-            tree.links.push(link);
-        }
-
-        fn mod_node(idname: &str, custom1: i16, custom2: i16) -> Option<String> {
-            Some(match idname {
-                "ShaderNodeEmission" => "emission".into(),
-                "ShaderNodeBlackbody" => "color".into(),
-                "ShaderNodeLightPath" => "light_path".into(),
-                "ShaderNodeMath" => {
-                    let ops = [
-                        "add",
-                        "subtract",
-                        "multiply",
-                        "divide",
-                        "sine",
-                        "cosine",
-                        "tangent",
-                        "arcsine",
-                        "arccosine",
-                        "arctangent",
-                        "power",
-                        "logarithm",
-                        "minimum",
-                        "maximum",
-                        "round",
-                        "less_than",
-                        "greater_than",
-                        "modulo",
-                        "absolute",
-                        "arctan2",
-                        "floor",
-                        "ceil",
-                        "fraction",
-                        "sqrt",
-                        "inversesqrt",
-                        "sign",
-                        "exponent",
-                        "radians",
-                        "degrees",
-                        "sinh",
-                        "cosh",
-                        "tanh",
-                        "trunc",
-                        "snap",
-                        "wrap",
-                        "compare",
-                        "multiply_add",
-                        "pingpong",
-                        "smoothmin",
-                        "smoothmax",
-                        "floored_modulo",
-                    ];
-                    format!("math:{}:{}", ops.get(custom1 as usize)?, custom2 != 0)
-                }
-                "ShaderNodeMapRange" => "map_range:linear:true".into(),
-                "ShaderNodeMixShader" => "mix_closure".into(),
-                "ShaderNodeLightFalloff" => "light_falloff".into(),
-                _ => return None,
-            })
-        }
-
-        fn mod_type(idname: &str) -> &'static str {
-            match idname {
-                "ShaderNodeBlackbody" => "color",
-                "ShaderNodeEmission" => "emission",
-                "ShaderNodeLightPath" => "light_path",
-                "ShaderNodeMath" => "math",
-                "ShaderNodeMapRange" => "map_range",
-                "ShaderNodeMixShader" => "mix_closure",
-                "ShaderNodeLightFalloff" => "light_falloff",
-                _ => "unknown",
-            }
-        }
-
-        fn mod_out(idname: &str, idx: usize) -> Option<&'static str> {
-            Some(match (idname, idx) {
-                ("ShaderNodeEmission", 0) => "emission",
-                ("ShaderNodeBlackbody", 0) => "color",
-                ("ShaderNodeLightPath", 0) => "ray_length",
-                ("ShaderNodeMath", 0) => "value",
-                ("ShaderNodeMapRange", 0) => "result",
-                ("ShaderNodeMixShader", 0) => "closure",
-                ("ShaderNodeLightFalloff", 0) => "quadratic",
-                ("ShaderNodeLightFalloff", 1) => "linear",
-                ("ShaderNodeLightFalloff", 2) => "constant",
-                _ => return None,
-            })
-        }
-
-        fn mod_in(idname: &str, idx: usize) -> Option<&'static str> {
-            Some(match (idname, idx) {
-                ("ShaderNodeOutputLight", 0) => "surface",
-                ("ShaderNodeEmission", 0) => "color",
-                ("ShaderNodeEmission", 1) => "strength",
-                ("ShaderNodeMath", 0) => "value1",
-                ("ShaderNodeMath", 1) => "value2",
-                ("ShaderNodeMath", 2) => "value3",
-                ("ShaderNodeMapRange", 0) => "value",
-                ("ShaderNodeMapRange", 1) => "from_min",
-                ("ShaderNodeMapRange", 2) => "from_max",
-                ("ShaderNodeMapRange", 3) => "to_min",
-                ("ShaderNodeMapRange", 4) => "to_max",
-                ("ShaderNodeMapRange", 5) => "steps",
-                ("ShaderNodeMixShader", 0) => "fac",
-                ("ShaderNodeMixShader", 1) => "closure1",
-                ("ShaderNodeMixShader", 2) => "closure2",
-                ("ShaderNodeLightFalloff", 0) => "strength",
-                ("ShaderNodeLightFalloff", 1) => "smooth",
-                _ => return None,
-            })
-        }
-
-        fn graph_sig(graph: &MaterialGraph) -> (Vec<String>, Vec<String>) {
-            let mut nodes = Vec::new();
-            for node in graph.nodes.values() {
-                let label = match node.ty {
-                    "math" => {
-                        let op = match node.params.get("math_type") {
-                            Some(GraphValue::Enum(v)) => v.as_str(),
-                            _ => "?",
-                        };
-                        let clamp =
-                            matches!(node.params.get("use_clamp"), Some(GraphValue::Bool(true)));
-                        format!("math:{op}:{clamp}")
-                    }
-                    "map_range" => {
-                        let range = match node.params.get("range_type") {
-                            Some(GraphValue::Enum(v)) => v.as_str(),
-                            _ => "?",
-                        };
-                        let clamp =
-                            matches!(node.params.get("clamp"), Some(GraphValue::Bool(true)));
-                        format!("map_range:{range}:{clamp}")
-                    }
-                    other => other.to_string(),
-                };
-                nodes.push(label);
-            }
-            nodes.sort();
-            let mut links = Vec::new();
-            let name = |id: u32| -> String {
-                if id == 0 {
-                    "output".into()
-                } else {
-                    graph.nodes[&id].ty.to_string()
-                }
-            };
-            for link in &graph.links {
-                links.push(format!(
-                    "{}:{}->{}:{}",
-                    name(link.src),
-                    link.out,
-                    name(link.dst),
-                    link.inlet
-                ));
-            }
-            links.sort();
-            (nodes, links)
-        }
-
-        struct Build {
-            tree: NodeTree,
-            next: (u64, u64),
-            nodes: Vec<String>,
-            links: Vec<String>,
-            unsupported: bool,
-        }
-        impl Build {
-            fn new() -> Self {
-                Self {
-                    tree: NodeTree {
-                        old: 0,
-                        name: "LightTree".into(),
-                        idname: "ShaderNodeTree".into(),
-                        description: String::new(),
-                        tree_type: 0,
-                        owner_id: 0,
-                        nodes: Vec::new(),
-                        links: Vec::new(),
-                    },
-                    next: (0x1000, 0x10000),
-                    nodes: Vec::new(),
-                    links: Vec::new(),
-                    unsupported: false,
-                }
-            }
-            fn node(
-                &mut self,
-                idname: &str,
-                ins: &[(&str, SocketValue)],
-                outs: &[&str],
-                custom1: i16,
-                custom2: i16,
-                flag: i32,
-            ) -> usize {
-                if idname != "ShaderNodeOutputLight" {
-                    match mod_node(idname, custom1, custom2) {
-                        Some(s) => self.nodes.push(s),
-                        None => self.unsupported = true,
-                    }
-                }
-                add_node(
-                    &mut self.tree,
-                    &mut self.next,
-                    idname,
-                    ins,
-                    outs,
-                    custom1,
-                    custom2,
-                    flag,
-                )
-            }
-            fn link(&mut self, from: usize, out_idx: usize, to: usize, in_idx: usize) {
-                let f = &self.tree.nodes[from];
-                let t = &self.tree.nodes[to];
-                if let (Some(out), Some(inlet)) =
-                    (mod_out(&f.idname, out_idx), mod_in(&t.idname, in_idx))
-                {
-                    let src = mod_type(&f.idname);
-                    let dst = if t.idname == "ShaderNodeOutputLight" {
-                        "output"
-                    } else {
-                        mod_type(&t.idname)
-                    };
-                    self.links.push(format!("{src}:{out}->{dst}:{inlet}"));
-                }
-                add_link(&mut self.tree, &mut self.next, from, out_idx, to, in_idx);
-            }
-            fn expected(&self) -> Option<(Vec<String>, Vec<String>)> {
-                if self.unsupported {
-                    return None;
-                }
-                let mut nodes = self.nodes.clone();
-                let mut links = self.links.clone();
-                nodes.sort();
-                links.sort();
-                Some((nodes, links))
-            }
-        }
-
-        #[test]
-        fn p_pc_63_object_info_transform_and_mix_nodes() -> Result<()> {
-            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
-            let file = Blend::parse(&bytes)?;
-            for seed in 0..TRIALS {
-                let mut next = rng(seed);
-                let self_l = [
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                ];
-                let target_l = [
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 4.0 - 2.0,
-                ];
-                let axis = norm([
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                ]);
-                let angle = unit(&mut next) * 2.0 - 1.0;
-                let q = glam::Quat::from_axis_angle(glam::Vec3::from_array(axis), angle);
-                let self_w = glam::Mat4::from_rotation_translation(
-                    glam::Quat::IDENTITY,
-                    glam::Vec3::from_array(self_l),
-                );
-                let target_w =
-                    glam::Mat4::from_rotation_translation(q, glam::Vec3::from_array(target_l));
-                let relative = self_w.inverse() * target_w;
-                let expected_loc = relative.w_axis.truncate().to_array();
-                let expected_rot = quat_rotate_model(q.to_array(), [0.0, 0.0, 0.0]);
-                let _ = expected_rot;
-                let input_vertex = [
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                ];
-                let v = glam::Vec3::from_array(input_vertex);
-                let expected_rotated = (q * v).to_array();
-                // Transform output through ObjectInfo Location -> SetPosition.
-                let mut g = Graph::default();
-                let (gi, _) = g.node("NodeGroupInput", &[], &[("Geometry", 10)]);
-                let (set, _) = g.node(
-                    "GeometryNodeSetPosition",
-                    &[
-                        ("Geometry", 10, SocketValue::None),
-                        ("Selection", 4, SocketValue::Bool(true)),
-                        ("Position", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
-                        ("Offset", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
-                    ],
-                    &[("Geometry", 10)],
-                );
-                let (info, info_old) = g.node(
-                    "GeometryNodeObjectInfo",
-                    &[
-                        ("Object", 8, SocketValue::Object(77)),
-                        ("As Instance", 4, SocketValue::Bool(false)),
-                    ],
-                    &[
-                        ("Transform", 16),
-                        ("Location", 1),
-                        ("Rotation", 14),
-                        ("Scale", 1),
-                        ("Geometry", 10),
-                    ],
-                );
-                let (out, _) = g.node(
-                    "NodeGroupOutput",
-                    &[("Geometry", 10, SocketValue::None)],
-                    &[],
-                );
-                g.link((gi, "Geometry"), (set, "Geometry"));
-                g.link((info, "Location"), (set, "Position"));
-                g.link((set, "Geometry"), (out, "Geometry"));
-                let mut synthetic = nodes_mesh::Synthetic::default();
-                synthetic.trees.insert(10, g.tree(10));
-                synthetic.storage.insert((info_old, "transform_space"), 1);
-                let mut worlds = HashMap::new();
-                worlds.insert(1, self_w);
-                worlds.insert(77, target_w);
-                let objects = [];
-                let skins = HashMap::new();
-                let ctx = NodesContext {
-                    objects: &objects,
-                    skins: &skins,
-                    worlds: &worlds,
-                    active: std::cell::RefCell::new(Vec::new()),
-                };
-                let geo = Geo {
-                    positions: vec![input_vertex],
-                    ..Geo::default()
-                };
-                let out_geo = nodes_mesh::evaluate_group_in(
-                    &file,
-                    Some(&synthetic),
-                    10,
-                    geo,
-                    &mut { usize::MAX },
-                    Some(&ctx),
-                    1,
-                )?;
-                ensure!(
-                    close(out_geo.positions[0], expected_loc, 1e-5),
-                    "seed {seed} location {:?} vs {:?}",
-                    out_geo.positions[0],
-                    expected_loc
-                );
-                // Rotation output through Rotate Vector -> SetPosition.
-                let mut g = Graph::default();
-                let (gi, _) = g.node("NodeGroupInput", &[], &[("Geometry", 10)]);
-                let (pos, _) = g.node("GeometryNodeInputPosition", &[], &[("Position", 1)]);
-                let (rot, rot_old) = g.node(
-                    "GeometryNodeObjectInfo",
-                    &[
-                        ("Object", 8, SocketValue::Object(77)),
-                        ("As Instance", 4, SocketValue::Bool(false)),
-                    ],
-                    &[("Rotation", 14)],
-                );
-                let (rv, _) = g.node(
-                    "FunctionNodeRotateVector",
-                    &[
-                        ("Vector", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
-                        ("Rotation", 14, SocketValue::None),
-                    ],
-                    &[("Vector", 1)],
-                );
-                let (set, _) = g.node(
-                    "GeometryNodeSetPosition",
-                    &[
-                        ("Geometry", 10, SocketValue::None),
-                        ("Selection", 4, SocketValue::Bool(true)),
-                        ("Position", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
-                        ("Offset", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
-                    ],
-                    &[("Geometry", 10)],
-                );
-                let (out, _) = g.node(
-                    "NodeGroupOutput",
-                    &[("Geometry", 10, SocketValue::None)],
-                    &[],
-                );
-                g.link((gi, "Geometry"), (set, "Geometry"));
-                g.link((pos, "Position"), (rv, "Vector"));
-                g.link((rot, "Rotation"), (rv, "Rotation"));
-                g.link((rv, "Vector"), (set, "Position"));
-                g.link((set, "Geometry"), (out, "Geometry"));
-                let mut synthetic = nodes_mesh::Synthetic::default();
-                synthetic.trees.insert(10, g.tree(10));
-                synthetic.storage.insert((rot_old, "transform_space"), 1);
-                let geo = Geo {
-                    positions: vec![input_vertex],
-                    ..Geo::default()
-                };
-                let out_geo = nodes_mesh::evaluate_group_in(
-                    &file,
-                    Some(&synthetic),
-                    10,
-                    geo,
-                    &mut { usize::MAX },
-                    Some(&ctx),
-                    1,
-                )?;
-                ensure!(
-                    close(out_geo.positions[0], expected_rotated, 1e-5),
-                    "seed {seed} rotation {:?} vs {:?}",
-                    out_geo.positions[0],
-                    expected_rotated
-                );
-                // Mix node with the vector branch.
-                let mut g = Graph::default();
-                let (gi, _) = g.node("NodeGroupInput", &[], &[("Geometry", 10)]);
-                let (pos, _) = g.node("GeometryNodeInputPosition", &[], &[("Position", 1)]);
-                let factor = unit(&mut next);
-                let b = [
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                    unit(&mut next) * 2.0 - 1.0,
-                ];
-                let (mix, mix_old) = g.node(
-                    "ShaderNodeMix",
-                    &[
-                        ("Factor_Float", 0, SocketValue::Float(factor)),
-                        (
-                            "Factor_Vector",
-                            1,
-                            SocketValue::Vector([0.5, 0.5, 0.5, 0.0]),
-                        ),
-                        ("A_Float", 0, SocketValue::Float(0.0)),
-                        ("B_Float", 0, SocketValue::Float(0.0)),
-                        ("A_Vector", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
-                        ("B_Vector", 1, SocketValue::Vector([b[0], b[1], b[2], 0.0])),
-                        ("A_Color", 2, SocketValue::Color([0.5, 0.5, 0.5, 1.0])),
-                        ("B_Color", 2, SocketValue::Color([0.5, 0.5, 0.5, 1.0])),
-                    ],
-                    &[
-                        ("Result_Float", 0),
-                        ("Result_Vector", 1),
-                        ("Result_Color", 2),
-                    ],
-                );
-                let (set, _) = g.node(
-                    "GeometryNodeSetPosition",
-                    &[
-                        ("Geometry", 10, SocketValue::None),
-                        ("Selection", 4, SocketValue::Bool(true)),
-                        ("Position", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
-                        ("Offset", 1, SocketValue::Vector([0.0, 0.0, 0.0, 0.0])),
-                    ],
-                    &[("Geometry", 10)],
-                );
-                let (out, _) = g.node(
-                    "NodeGroupOutput",
-                    &[("Geometry", 10, SocketValue::None)],
-                    &[],
-                );
-                g.link((gi, "Geometry"), (set, "Geometry"));
-                g.link((pos, "Position"), (mix, "A_Vector"));
-                g.link((mix, "Result_Vector"), (set, "Position"));
-                g.link((set, "Geometry"), (out, "Geometry"));
-                let mut synthetic = nodes_mesh::Synthetic::default();
-                synthetic.trees.insert(10, g.tree(10));
-                synthetic.storage.insert((mix_old, "data_type"), 1);
-                let geo = Geo {
-                    positions: vec![input_vertex],
-                    ..Geo::default()
-                };
-                let out_geo = nodes_mesh::evaluate_group_in(
-                    &file,
-                    Some(&synthetic),
-                    10,
-                    geo,
-                    &mut { usize::MAX },
-                    Some(&ctx),
-                    1,
-                )?;
-                let expected_mix =
-                    std::array::from_fn(|i| (1.0 - factor) * input_vertex[i] + factor * b[i]);
-                ensure!(
-                    close(out_geo.positions[0], expected_mix, 1e-5),
-                    "seed {seed} mix {:?} vs {:?}",
-                    out_geo.positions[0],
-                    expected_mix
-                );
-                let _ = Scalar::Float(0.0);
-        fn p_pc_57_light_node_graphs() -> Result<()> {
-            let template = writer::Scene::default().encode(Compression::Raw)?;
-            let file = Blend::parse(&template)?;
-            let mut rng = Rng::new(0x57_3001);
-            for trial in 0..TRIALS {
-                let mut b = Build::new();
-                let out = b.node(
-                    "ShaderNodeOutputLight",
-                    &[("Surface", SocketValue::None)],
-                    &[],
-                    0,
-                    0,
-                    64,
-                );
-                let pattern = rng.next() % 100;
-                if pattern < 8 {
-                    let unknown = b.node("ShaderNodeUnknown", &[], &["Surface"], 0, 0, 0);
-                    b.link(unknown, 0, out, 0);
-                } else if pattern < 38 {
-                    let emission = b.node(
-                        "ShaderNodeEmission",
-                        &[
-                            ("Color", SocketValue::Color([1.; 4])),
-                            ("Strength", SocketValue::Float(1.0)),
-                        ],
-                        &["Emission"],
-                        0,
-                        0,
-                        0,
-                    );
-                    if rng.next().is_multiple_of(2) {
-                        let temp = 800. + rng.unit() * 11_000.;
-                        let bb = b.node(
-                            "ShaderNodeBlackbody",
-                            &[("Temperature", SocketValue::Float(temp))],
-                            &["Color"],
-                            0,
-                            0,
-                            0,
-                        );
-                        b.link(bb, 0, emission, 0);
-                    }
-                    match rng.next() % 4 {
-                        0 => {}
-                        1 => {
-                            let math = b.node(
-                                "ShaderNodeMath",
-                                &[
-                                    ("Value", SocketValue::Float(1.)),
-                                    ("Value", SocketValue::Float(2.)),
-                                    ("Value", SocketValue::Float(0.)),
-                                ],
-                                &["Value"],
-                                [0, 2, 3, 10][(rng.next() % 4) as usize],
-                                (rng.next() % 2) as i16,
-                                0,
-                            );
-                            let lp = b.node("ShaderNodeLightPath", &[], &["Ray Length"], 0, 0, 0);
-                            b.link(lp, 0, math, 0);
-                            b.link(math, 0, emission, 1);
-                        }
-                        2 => {
-                            let mp = b.node(
-                                "ShaderNodeMapRange",
-                                &[
-                                    ("Value", SocketValue::Float(0.5)),
-                                    ("From Min", SocketValue::Float(0.)),
-                                    ("From Max", SocketValue::Float(1.)),
-                                    ("To Min", SocketValue::Float(0.)),
-                                    ("To Max", SocketValue::Float(1.)),
-                                    ("Steps", SocketValue::Float(4.)),
-                                ],
-                                &["Result"],
-                                0,
-                                0,
-                                0,
-                            );
-                            b.link(mp, 0, emission, 1);
-                        }
-                        _ => {
-                            let lf = b.node(
-                                "ShaderNodeLightFalloff",
-                                &[
-                                    ("Strength", SocketValue::Float(100.)),
-                                    ("Smooth", SocketValue::Float(0.5)),
-                                ],
-                                &["Quadratic", "Linear", "Constant"],
-                                0,
-                                0,
-                                0,
-                            );
-                            let idx = (rng.next() as usize) % 3;
-                            b.link(lf, idx, emission, 1);
-                        }
-                    }
-                    b.link(emission, 0, out, 0);
-                } else if pattern < 68 {
-                    let mix = b.node(
-                        "ShaderNodeMixShader",
-                        &[
-                            ("Fac", SocketValue::Float(0.5)),
-                            ("Shader", SocketValue::None),
-                            ("Shader", SocketValue::None),
-                        ],
-                        &["Shader"],
-                        0,
-                        0,
-                        0,
-                    );
-                    let emission = b.node(
-                        "ShaderNodeEmission",
-                        &[
-                            ("Color", SocketValue::Color([1.; 4])),
-                            ("Strength", SocketValue::Float(10.)),
-                        ],
-                        &["Emission"],
-                        0,
-                        0,
-                        0,
-                    );
-                    let bb = b.node(
-                        "ShaderNodeBlackbody",
-                        &[("Temperature", SocketValue::Float(4500.))],
-                        &["Color"],
-                        0,
-                        0,
-                        0,
-                    );
-                    b.link(bb, 0, emission, 0);
-                    let mp = b.node(
-                        "ShaderNodeMapRange",
-                        &[
-                            ("Value", SocketValue::Float(0.)),
-                            ("From Min", SocketValue::Float(0.)),
-                            ("From Max", SocketValue::Float(1.)),
-                            ("To Min", SocketValue::Float(0.)),
-                            ("To Max", SocketValue::Float(1.)),
-                            ("Steps", SocketValue::Float(4.)),
-                        ],
-                        &["Result"],
-                        0,
-                        0,
-                        0,
-                    );
-                    let math = b.node(
-                        "ShaderNodeMath",
-                        &[
-                            ("Value", SocketValue::Float(1.)),
-                            ("Value", SocketValue::Float(2.)),
-                            ("Value", SocketValue::Float(0.)),
-                        ],
-                        &["Value"],
-                        3,
-                        0,
-                        0,
-                    );
-                    let lp = b.node("ShaderNodeLightPath", &[], &["Ray Length"], 0, 0, 0);
-                    b.link(lp, 0, math, 0);
-                    b.link(math, 0, mp, 0);
-                    b.link(emission, 0, mix, 1);
-                    b.link(mp, 0, mix, 0);
-                    b.link(mix, 0, out, 0);
-                } else {
-                    let emission = b.node(
-                        "ShaderNodeEmission",
-                        &[
-                            ("Color", SocketValue::Color([1.; 4])),
-                            ("Strength", SocketValue::Float(1.5)),
-                        ],
-                        &["Emission"],
-                        0,
-                        0,
-                        0,
-                    );
-                    let lf = b.node(
-                        "ShaderNodeLightFalloff",
-                        &[
-                            ("Strength", SocketValue::Float(2.0)),
-                            ("Smooth", SocketValue::Float(0.)),
-                        ],
-                        &["Quadratic", "Linear", "Constant"],
-                        0,
-                        0,
-                        0,
-                    );
-                    let idx = (rng.next() as usize) % 3;
-                    b.link(lf, idx, emission, 1);
-                    b.link(emission, 0, out, 0);
-                }
-                let expected = b.expected();
-                let mut scene = Scene {
-                    provenance: "test\ncycles-v1 x".into(),
-                    ..Default::default()
-                };
-                let got = surface::light_graph(&file, &b.tree, &mut scene, Path::new("."))?;
-                match (expected, got) {
-                    (None, None) => {}
-                    (Some((nodes, links)), Some(graph)) => {
-                        let sig = graph_sig(&graph);
-                        assert_eq!(sig.0, nodes, "nodes seed {trial}");
-                        assert_eq!(sig.1, links, "links seed {trial}");
-                    }
-                    (expected, got) => panic!(
-                        "seed {trial}: expected {} got {}",
-                        expected.is_some(),
-                        got.is_some()
-                    ),
-                }
         fn random_point(next: &mut impl FnMut() -> u32) -> Vec3 {
             Vec3::new(
                 rng_range(next, -4., 4.) as f32,
@@ -2882,6 +2913,41 @@ mod cases {
                     "trial {trial}"
                 );
                 assert!(bary.iter().all(|&w| w >= -1e-4), "trial {trial}");
+            }
+            Ok(())
+        }
+    }
+
+// P-PC-62: particle instances use Blender's dupli matrix and member
+    // pick rules, and particle-system modifiers pass the emitter mesh
+    // through unchanged.
+    mod p_pc_62_particle_instances {
+        use super::super::super::*;
+        use crate::blend_bridge::eval::particle_geometry;
+        use ba_blend::mesh::Mesh as Cage;
+        use ba_blend::scene::ModifierSummary;
+        use glam::{Mat4, Quat, Vec3, Vec4};
+
+        const TRIALS: usize = 1024;
+        const ROTATE_OB: i64 = 1 << 7;
+        const NO_SCALE_OB: i64 = 1 << 16;
+        const GLOBAL_OB: i64 = 1 << 1;
+        const WHOLE_GR: i64 = 1 << 14;
+        const RAND_GR: i64 = 1 << 10;
+        const TRAND: i64 = 1 << 7;
+        const EDISTR: i64 = 1 << 8;
+
+        fn rng(seed: usize) -> impl FnMut() -> u32 {
+            let mut s = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            move || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 32) as u32
+            }
+        }
+
+        fn unit(next: &mut impl FnMut() -> u32) -> f32 {
             (next() % 4096) as f32 / 4096.
         }
 
