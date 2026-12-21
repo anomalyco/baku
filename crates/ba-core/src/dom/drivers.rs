@@ -1115,7 +1115,12 @@ impl NativeEngine {
                     self.idprop_get(record, &key)?
                 } else {
                     let value = self.value(record)?;
-                    let values = match self.pose_property_values(record, value, &leaf) {
+                    // A bone handle stands for its pose channel; a bone
+                    // reached through its armature is the rest bone.
+                    let posed = (value.ty() != "Bone" || record.key == h.key)
+                        .then(|| self.pose_property_values(record, value, &leaf))
+                        .flatten();
+                    let values = match posed {
                         Some(values) => values,
                         None if untyped_channel(value.ty(), &leaf) => {
                             self.property_values(record, &leaf)?
@@ -2438,5 +2443,36 @@ mod tests {
             .map(driver_curve_path)
             .collect::<Vec<_>>();
         assert_eq!(stored, ["bones[\"B\"].roll"]);
+    }
+
+    #[test]
+    fn a_rest_bone_reached_through_its_armature_has_no_pose_channels() {
+        let mut engine = factory_engine();
+        let arm = engine.create(Kind::Armature, "Arm").unwrap();
+        let bone = engine
+            .create_bone(arm, "B", [0., 0., 0.], [0., 0., 1.], None)
+            .unwrap();
+        let rig = engine.create_object("Rig", Some(arm)).unwrap();
+        let before = engine.exact_save().to_vec();
+        for path in ["location", "rotation_quaternion", "scale"] {
+            assert!(
+                engine
+                    .driver_add(arm, &format!("bones[\"B\"].{path}"), -1)
+                    .is_err(),
+                "{path} was accepted"
+            );
+        }
+        assert_eq!(engine.exact_save(), before);
+        assert_eq!(engine.driver_add(bone, "location", -1).unwrap().len(), 3);
+        let stored = engine
+            .document()
+            .get(rig.old())
+            .unwrap()
+            .follow("adt")
+            .unwrap()
+            .list("drivers")
+            .map(driver_curve_path)
+            .collect::<Vec<_>>();
+        assert_eq!(stored, ["pose.bones[\"B\"].location"; 3]);
     }
 }
