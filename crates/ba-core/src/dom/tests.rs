@@ -79,3 +79,179 @@ fn rejected_open_and_save_do_not_change_session_identity() -> Result<()> {
     assert_eq!(engine.snapshot().root(), before.snapshot().root());
     Ok(())
 }
+
+fn factory() -> Result<NativeEngine> {
+    NativeEngine::from_bytes(
+        &ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()?,
+    )
+}
+
+#[test]
+fn exact_copy_of_a_compressed_document_is_a_raw_stream() -> Result<()> {
+    let raw = ResetSpec::default().encode()?;
+    let compressed = Blend::parse(&raw)?.to_bytes(Compression::Zstd)?;
+    let mut engine = NativeEngine::from_bytes(&compressed)?;
+    assert_eq!(engine.file_save_exact_bytes("copy.blend")?, raw);
+    assert_eq!(engine.file_save_exact_against("copy.blend", &[])?, raw);
+    let dir = tempfile::tempdir()?;
+    engine.file_save_exact(dir.path().join("copy.blend"))?;
+    assert_eq!(std::fs::read(dir.path().join("copy.blend"))?, raw);
+    engine.save(dir.path().join("same.blend"))?;
+    assert_eq!(std::fs::read(dir.path().join("same.blend"))?, compressed);
+    Ok(())
+}
+
+#[test]
+fn active_object_is_independent_of_selection() -> Result<()> {
+    let mut engine = factory()?;
+    let cube = engine.find(Kind::Object, "Cube")?;
+    let camera = engine.find(Kind::Object, "Camera")?;
+    engine.select(&[camera], Some(cube))?;
+    assert_eq!(engine.selected_objects()?, vec![camera]);
+    assert_eq!(engine.active_object(), Some(cube));
+    engine.select(&[], Some(cube))?;
+    assert!(engine.selected_objects()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn empty_reset_leaves_no_viewport_camera_pointer() -> Result<()> {
+    let bytes = ResetSpec::default().encode()?;
+    let file = Blend::parse(&bytes)?;
+    let mut views = 0;
+    for screen in file.ids("SN") {
+        for area in screen.list("areabase") {
+            for space in area.list("spacedata").filter(|s| s.ty() == "View3D") {
+                views += 1;
+                assert_eq!(space.ptr("camera"), 0);
+            }
+        }
+    }
+    assert_eq!(views, 1);
+    Ok(())
+}
+
+#[test]
+fn restore_copy_keeps_the_document_directory() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let scratch = tempfile::tempdir()?;
+    let mut engine = factory()?;
+    let path = home.path().join("scene.blend");
+    engine.save(&path)?;
+    let copy = scratch.path().join("rollback.blend");
+    engine.file_save_exact(&copy)?;
+    let cube = engine.find(Kind::Object, "Cube")?;
+    engine.set_vec(cube, "location", &[4., 0., 0.])?;
+    assert_eq!(engine.file_open_copy(&copy)?, 3);
+    assert_eq!(engine.file_path(), path.to_string_lossy());
+    assert_eq!(engine.exact_save(), std::fs::read(&copy)?);
+    // No evaluation temporaries may remain next to the copy.
+    assert_eq!(std::fs::read_dir(scratch.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_division_by_zero_driver_does_not_abort_a_seek() -> Result<()> {
+    let mut engine = factory()?;
+    let cube = engine.find(Kind::Object, "Cube")?;
+    engine.set_vec(cube, "location", &[3., 0., 0.])?;
+    let curve = engine.driver_add(cube, "location", 0)?[0];
+    engine.driver_set_expression(curve, "1 / frame")?;
+    // ba-anim evaluates a failed simple expression to zero, as Blender does.
+    engine.frame_set(0)?;
+    assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 0.);
+    engine.frame_set(4)?;
+    assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 0.25);
+    NativeEngine::from_bytes(engine.exact_save())?;
+    Ok(())
+}
+
+#[test]
+fn camera_and_light_actions_reach_the_graph() -> Result<()> {
+    let mut engine = factory()?;
+    let camera = engine.find(Kind::Camera, "Camera")?;
+    let light = engine.find(Kind::Light, "Light")?;
+    for (frame, lens, energy) in [(1., 35., 10.), (11., 85., 30.)] {
+        engine.set_f64(camera, "lens", lens)?;
+        engine.keyframe_insert(camera, "lens", 0, Some(frame))?;
+        engine.set_f64(light, "energy", energy)?;
+        engine.keyframe_insert(light, "energy", 0, Some(frame))?;
+    }
+    let sample = |engine: &NativeEngine| {
+        let graph = engine.snapshot();
+        let root = graph.root_record();
+        let camera = crate::scene::ids(&graph, root.cameras).next().unwrap();
+        let light = crate::scene::ids(&graph, root.lights).next().unwrap();
+        (
+            graph.camera(camera).unwrap().lens_mm,
+            graph.light(light).unwrap().energy,
+        )
+    };
+    engine.frame_set(1)?;
+    let first = sample(&engine);
+    engine.frame_set(11)?;
+    let last = sample(&engine);
+    assert_eq!(first.0, 35.);
+    assert_eq!(last.0, 85.);
+    assert!(last.1 > first.1 * 2.9 && last.1 < first.1 * 3.1);
+    // Sampling never bakes into the authored record.
+    assert_eq!(engine.value(camera)?.float("lens"), 85.);
+    Ok(())
+}
+
+#[test]
+fn a_resident_stack_does_not_block_scene_edits() -> Result<()> {
+    let mut engine = factory()?;
+    let cube = engine.find(Kind::Object, "Cube")?;
+    let hook = |mesh: &eval::GpuMesh, _: i32| -> Result<eval::GpuMeshOutput> {
+        Ok(eval::GpuMeshOutput {
+            positions: mesh
+                .positions
+                .iter()
+                .map(|p| [p[0] + 1., p[1], p[2]])
+                .collect(),
+            normals: vec![],
+            faces: mesh.faces.clone(),
+            adapter: "test".into(),
+        })
+    };
+    engine.set_gpu_stack(cube, Some(Arc::new(hook)))?;
+    let moved = engine.evaluated_mesh_named("Cube")?.positions[0][0];
+    engine.depsgraph_update()?;
+    assert_eq!(engine.evaluated_mesh_named("Cube")?.positions[0][0], moved);
+    let scene = engine.active_scene()?;
+    let master = engine.ptr(scene, "master_collection")?.unwrap();
+    engine.unlink_object(master, cube)?;
+    assert!(engine.evaluated_mesh_named("Cube").is_err());
+    engine.link_object(master, cube)?;
+    assert_eq!(engine.evaluated_mesh_named("Cube")?.positions[0][0], moved);
+    Ok(())
+}
+
+#[test]
+fn a_changed_topology_keeps_a_uv_stream_and_drops_degenerate_faces() -> Result<()> {
+    let source = ba_scene_graph::Mesh {
+        positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+        indices: vec![[0, 1, 2]],
+        uv: vec![[0.; 2]; 3],
+        tri_material: vec![0],
+        tri_flags: vec![0],
+        slots: vec![[7; 16]],
+        ..Default::default()
+    };
+    let output = eval::GpuMeshOutput {
+        positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.]],
+        normals: vec![],
+        faces: vec![vec![0, 1, 2], vec![1, 3, 2], vec![1, 1, 2]],
+        adapter: String::new(),
+    };
+    let mesh = output.to_bsg(&source)?;
+    assert_eq!(mesh.indices, vec![[0, 1, 2], [1, 3, 2]]);
+    assert_eq!(mesh.uv.len(), 6);
+    assert_eq!(mesh.tri_material.len(), 2);
+    Ok(())
+}

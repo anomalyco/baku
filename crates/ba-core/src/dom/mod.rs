@@ -93,7 +93,17 @@ fn scene<'a>(file: &'a Blend<'_>) -> Option<Value<'a>> {
 
 impl Document {
     fn parse(bytes: &[u8], path: PathBuf, previous: Option<&Self>) -> Result<Self> {
-        let (file, graph) = if previous.is_none() && !path.as_os_str().is_empty() {
+        Self::parse_from(bytes, path, previous, previous.is_none())
+    }
+    /// `on_disk` means `path` is the stream itself. A restore copy keeps the
+    /// document path for `//` references but is read from another file.
+    fn parse_from(
+        bytes: &[u8],
+        path: PathBuf,
+        previous: Option<&Self>,
+        on_disk: bool,
+    ) -> Result<Self> {
+        let (file, graph) = if on_disk && !path.as_os_str().is_empty() {
             let (file, graph) = eval::lower_path(&path)?;
             let same = if bytes.starts_with(b"BLENDER") {
                 file.blend().as_bytes() == bytes
@@ -300,9 +310,10 @@ impl NativeEngine {
         self.frame_set(frame)
     }
     pub fn depsgraph_update(&mut self) -> Result<()> {
-        let graph = self.evaluate_current()?;
-        if graph.root() != self.snapshot().root() {
-            self.publish(self.doc.clone(), graph)?;
+        let doc = self.doc.reevaluated()?;
+        if doc.graph.root() != self.snapshot().root() {
+            let graph = (*doc.graph).clone();
+            self.publish(doc, graph)?;
         }
         Ok(())
     }
@@ -391,8 +402,8 @@ impl NativeEngine {
             if self.kind(h)? != Kind::Object {
                 return Err(ShimError::value("expected an object"));
             }
-            wanted.insert(h.old());
         }
+        wanted.extend(selected.iter().map(|h| h.old()));
         self.edit(|e| {
             let mut current = 0;
             for base in e.value(layer.key)?.list("object_bases") {
@@ -403,7 +414,7 @@ impl NativeEngine {
                 let flag = base.int("flag") & !1 | i64::from(wanted.remove(&object));
                 e.int(Key::data(layer.key.owner, base.old()), "flag", flag)?;
             }
-            if !wanted.is_empty() {
+            if !wanted.is_empty() || (active.is_some() && current == 0) {
                 return Err(ShimError::missing("object outside view layer"));
             }
             e.ptr(layer.key, "basact", current)
@@ -430,9 +441,11 @@ impl NativeEngine {
         Ok(count)
     }
     pub fn file_open_copy(&mut self, path: impl AsRef<Path>) -> Result<i32> {
-        let original = self.doc.path.clone();
-        let count = self.file_open(path)?;
-        self.doc.path = original;
+        let bytes = std::fs::read(path)?;
+        let doc = Document::parse_from(&bytes, self.doc.path.clone(), None, false)?;
+        let count = doc.file.blend().ids("OB").count() as i32;
+        let graph = (*doc.graph).clone();
+        self.publish(doc, graph)?;
         Ok(count)
     }
     pub fn file_generation(&self) -> u64 {
@@ -445,17 +458,36 @@ impl NativeEngine {
         if path.is_some_and(|p| p.contains('\0')) {
             return Err(ShimError::value("NUL in file path"));
         }
-        self.doc.path = PathBuf::from(path.unwrap_or_default());
+        let path = PathBuf::from(path.unwrap_or_default());
+        let moved = path.parent() != self.doc.path.parent();
+        self.doc.path = path;
+        // Relative textures and libraries follow the document. A location
+        // that lacks them keeps the last evaluated graph, as a save-as does.
+        if moved
+            && let Ok(mut doc) = Document::parse_from(
+                self.document().as_bytes(),
+                self.doc.path.clone(),
+                Some(&self.doc),
+                false,
+            )
+            && doc.graph.root() != self.snapshot().root()
+        {
+            doc.original = self.doc.original.clone();
+            let graph = (*doc.graph).clone();
+            self.publish(doc, graph)?;
+        }
         Ok(())
     }
+    // The legacy exact copy is always an uncompressed stream: digests and
+    // restores parse its blocks. `exact_save` keeps the original encoding.
     pub fn file_save_exact_bytes(&self, _path: impl AsRef<Path>) -> Result<Vec<u8>> {
-        Ok(self.exact_save().to_vec())
+        Ok(self.document().as_bytes().to_vec())
     }
     pub fn file_save_exact_against(&self, _path: impl AsRef<Path>, _base: &[u8]) -> Result<&[u8]> {
-        Ok(self.exact_save())
+        Ok(self.document().as_bytes())
     }
     pub fn file_save_exact(&self, path: impl AsRef<Path>) -> Result<u64> {
-        write_file(path.as_ref(), self.exact_save())
+        write_file(path.as_ref(), self.document().as_bytes())
     }
     pub fn file_save(&mut self, path: impl AsRef<Path>, copy: bool, compress: bool) -> Result<u64> {
         let path = path.as_ref();
@@ -470,7 +502,7 @@ impl NativeEngine {
         Ok(len)
     }
     pub fn save(&mut self, path: impl AsRef<Path>) -> Result<u64> {
-        let len = self.file_save_exact(path.as_ref())?;
+        let len = write_file(path.as_ref(), self.exact_save())?;
         self.doc.path = path.as_ref().to_owned();
         Ok(len)
     }

@@ -314,7 +314,10 @@ impl GpuMeshOutput {
                     );
                 }
                 for pair in face[1..].windows(2) {
-                    indices.push([face[0], pair[0], pair[1]]);
+                    let tri = [face[0], pair[0], pair[1]];
+                    if tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
+                        indices.push(tri);
+                    }
                 }
             }
             let (normals, corner_normals) = if self.normals.is_empty() {
@@ -351,7 +354,16 @@ impl GpuMeshOutput {
             } else {
                 let triangles = indices.len();
                 (
-                    Vec::new(),
+                    // A textured slot requires a UV stream. The bridge has
+                    // already supplied one on the source where that applies.
+                    vec![
+                        [0.; 2];
+                        if source.uv.is_empty() {
+                            0
+                        } else {
+                            triangles * 3
+                        }
+                    ],
                     vec![0; triangles],
                     vec![0; triangles],
                     Vec::new(),
@@ -485,10 +497,7 @@ impl NativeEngine {
     /// Evaluate the current document at the current frame without publishing
     /// it into the engine's store.
     pub fn evaluate_current(&self) -> Result<Snapshot> {
-        let mut doc = self.doc.clone();
-        doc.graph = lower(self.document().as_bytes(), &doc.path)?.1;
-        doc.apply_stacks()?;
-        Ok((*doc.graph).clone())
+        Ok((*self.doc.reevaluated()?.graph).clone())
     }
 
     /// Evaluated mesh for one BSG1 entity in the current snapshot.
@@ -565,6 +574,44 @@ macro_rules! native_eval_gpu {
     }};
 }
 
+/// RNA channel to the scalar SDNA slot the bridge reads for this ID.
+fn channel_field(id: ba_blend::Value<'_>, path: &str, index: i32) -> Option<(&'static str, usize)> {
+    let at = usize::try_from(index.max(0)).ok()?;
+    let scalar = |field| (at == 0).then_some((field, 0));
+    match (id.ty(), path) {
+        ("Object", "location") => Some(("loc", at)),
+        ("Object", "rotation_euler") => Some(("rot", at)),
+        ("Object", "rotation_quaternion") => Some(("quat", at)),
+        ("Object", "scale") => Some(("size", at)),
+        ("Object", "delta_location") => Some(("dloc", at)),
+        ("Object", "delta_rotation_euler") => Some(("drot", at)),
+        ("Object", "delta_scale") => Some(("dscale", at)),
+        ("Camera", "lens") => scalar("lens"),
+        ("Camera", "ortho_scale") => scalar("ortho_scale"),
+        ("Camera", "clip_start") => scalar("clipsta"),
+        ("Camera", "clip_end") => scalar("clipend"),
+        ("Camera", "shift_x") => scalar("shiftx"),
+        ("Camera", "shift_y") => scalar("shifty"),
+        ("Camera", "sensor_width") => scalar("sensor_x"),
+        ("Camera", "sensor_height") => scalar("sensor_y"),
+        ("Camera", "dof.focus_distance") => scalar("dof.focus_distance"),
+        ("Camera", "dof.aperture_fstop") => scalar("dof.aperture_fstop"),
+        ("Lamp", "energy") => scalar(if id.field("energy_new").is_some() {
+            "energy_new"
+        } else {
+            "energy"
+        }),
+        ("Lamp", "color") => ["r", "g", "b"].get(at).map(|field| (*field, 0)),
+        ("Lamp", "shadow_soft_size") => scalar("radius"),
+        ("Lamp", "spot_size") => scalar("spotsize"),
+        ("Lamp", "spot_blend") => scalar("spotblend"),
+        ("Lamp", "size") => scalar("area_size"),
+        ("Lamp", "size_y") => scalar("area_sizey"),
+        ("Lamp", "angle") => scalar("sun_angle"),
+        _ => None,
+    }
+}
+
 /// Hooks are host-side evaluators, never executable data from the blend.
 pub type StackHook = Arc<dyn GpuStackEvaluator + Send + Sync>;
 
@@ -572,40 +619,53 @@ impl super::Document {
     /// Driver values are evaluated on a transient copy. In particular, a
     /// frame seek must never bake a sampled value into the author's base pose.
     /// Feed the copy to the regular bridge *before* parenting and constraints.
-    fn sample_drivers(&mut self) -> Result<()> {
+    fn sample_channels(&mut self) -> Result<()> {
         let file = self.file.blend();
         let frame = self.frame() as f32 + super::scene(file).map_or(0., |s| s.float("r.subframe"));
+        let mut actions = None;
         let mut patches = Vec::new();
-        for object in file.ids("OB") {
-            if !object
-                .follow("adt")
-                .is_some_and(|a| a.ptr("drivers.first") != 0)
-            {
-                continue;
-            }
-            // An existing file can contain non-simple drivers. They remain
-            // serialized and inert; there is no interpreter fallback.
-            let Ok(drivers) = ba_anim::driver::Drivers::read(object) else {
-                continue;
-            };
-            let mut values = ba_anim::action::Values::new();
-            drivers.evaluate(frame, &mut values)?;
-            for ((path, index), value) in values {
-                let field = match path.as_str() {
-                    "location" => "loc",
-                    "rotation_euler" => "rot",
-                    "rotation_quaternion" => "quat",
-                    "scale" => "size",
-                    "delta_location" => "dloc",
-                    "delta_rotation_euler" => "drot",
-                    "delta_scale" => "dscale",
-                    _ => continue,
-                };
-                let Some(slot) = object.field(field).and_then(|v| v.at(index as usize)) else {
+        for code in ["OB", "CA", "LA"] {
+            for id in file.ids(code) {
+                let Some(adt) = id.follow("adt") else {
                     continue;
                 };
-                if slot.bytes().len() == 4 && value.is_finite() {
-                    patches.push((object.old(), slot.offset(), value));
+                let mut values = ba_anim::action::Values::new();
+                // The bridge samples object actions itself, before parenting.
+                if code != "OB"
+                    && let Some(data) = ba_anim::action::anim_data(id)
+                    && (data.action != 0 || !data.tracks.is_empty())
+                {
+                    let actions: &Vec<_> = actions.get_or_insert_with(|| file.actions().collect());
+                    if let Ok(sampled) = ba_anim::action::evaluate(
+                        &data,
+                        actions,
+                        frame,
+                        &ba_anim::action::Values::new(),
+                    ) {
+                        values = sampled;
+                    }
+                }
+                // An existing file can contain non-simple drivers, and a
+                // simple one can divide by zero. Those channels keep their
+                // authored value; there is no interpreter fallback.
+                if adt.ptr("drivers.first") != 0
+                    && let Ok(drivers) = ba_anim::driver::Drivers::read(id)
+                {
+                    let mut driven = values.clone();
+                    if drivers.evaluate(frame, &mut driven).is_ok() {
+                        values = driven;
+                    }
+                }
+                for ((path, index), value) in values {
+                    let Some(field) = channel_field(id, &path, index) else {
+                        continue;
+                    };
+                    let Some(slot) = id.field(field.0).and_then(|v| v.at(field.1)) else {
+                        continue;
+                    };
+                    if slot.bytes().len() == 4 && slot.ty() == "float" && value.is_finite() {
+                        patches.push((id.old(), slot.offset(), value));
+                    }
                 }
             }
         }
@@ -626,20 +686,33 @@ impl super::Document {
         Ok(())
     }
 
+    /// Lower the authored bytes again and reapply sampled channels and stacks.
+    pub(super) fn reevaluated(&self) -> Result<Self> {
+        let mut doc = self.clone();
+        (doc.file, doc.graph) = lower(self.file.blend().as_bytes(), &self.path)?;
+        doc.apply_stacks()?;
+        Ok(doc)
+    }
+
     pub(super) fn evaluated(&self) -> &BlendSidecar {
         self.evaluated.as_deref().unwrap_or(&self.file)
     }
 
     pub(super) fn apply_stacks(&mut self) -> Result<()> {
-        self.sample_drivers()?;
+        self.sample_channels()?;
         self.stacks
             .retain(|key, _| self.lifetimes.contains_key(key));
         for (&key, hook) in &self.stacks {
             let name = key.value(self.file.blend())?.id_name();
-            let id = self
-                .evaluated()
-                .object_id(name)
-                .ok_or_else(|| ShimError::missing(format!("missing evaluated object {name}")))?;
+            // An object outside the scene, or one whose data was detached,
+            // has nothing to evaluate until it returns.
+            let Some(id) = self.evaluated().object_id(name).filter(|id| {
+                self.graph
+                    .entity(*id)
+                    .is_some_and(|entity| self.graph.mesh(entity.geometry).is_some())
+            }) else {
+                continue;
+            };
             self.graph = Arc::new(evaluate_mesh_with_hook(
                 &self.graph,
                 id,
@@ -667,8 +740,7 @@ impl NativeEngine {
                 doc.stacks.remove(&object.key);
             }
         }
-        doc.graph = lower(self.document().as_bytes(), &doc.path)?.1;
-        doc.apply_stacks()?;
+        let doc = doc.reevaluated()?;
         let graph = (*doc.graph).clone();
         self.publish(doc, graph)
     }

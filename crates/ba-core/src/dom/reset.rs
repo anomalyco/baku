@@ -86,7 +86,7 @@ impl ResetSpec {
                 }
             }
             e.ptr(sc, "camera", 0)?;
-            for screen in file.ids("SR") {
+            for screen in file.ids("SN").chain(file.ids("SR")) {
                 for area in screen.list("areabase") {
                     for space in area
                         .list("spacedata")
