@@ -9,8 +9,8 @@
 //! the scene time, so time remapping (frame_map_old/new) is applied as Blender does.
 
 use crate::blend_digest::{SceneDigest, digest_blend};
+use ba_core::dom::NativeEngine;
 use ba_protocol::{CommandError, ErrorCode};
-use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -66,7 +66,7 @@ pub struct Skipped {
     pub reason: &'static str,
 }
 
-pub fn rna_value(eng: &BlenderEngine, path: &str) -> Option<Value> {
+pub fn rna_value(eng: &NativeEngine, path: &str) -> Option<Value> {
     eng.rna_get_json(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -78,7 +78,7 @@ pub fn data_item(collection: &str, name: &str) -> String {
 }
 
 /// Every timeline marker of the scene, in scene.timeline_markers order.
-pub fn read_markers(eng: &BlenderEngine) -> Vec<Marker> {
+pub fn read_markers(eng: &NativeEngine) -> Vec<Marker> {
     let mut out = Vec::new();
     for index in 0.. {
         let base = format!("scene.timeline_markers[{index}]");
@@ -99,7 +99,7 @@ pub fn read_markers(eng: &BlenderEngine) -> Vec<Marker> {
 }
 
 /// Blender's scene-time factor (frame_map_new / frame_map_old, float as in RenderData).
-pub fn frame_len(eng: &BlenderEngine) -> f32 {
+pub fn frame_len(eng: &NativeEngine) -> f32 {
     let get = |p: &str| rna_value(eng, p).and_then(|v| v.as_f64());
     match (
         get("scene.render.frame_map_new"),
@@ -182,7 +182,7 @@ pub fn resolve_shots(
 }
 
 /// Shots of the live scene over `start..=end`.
-pub fn scene_shots(eng: &BlenderEngine, start: i32, end: i32) -> (Vec<Shot>, Vec<Skipped>) {
+pub fn scene_shots(eng: &NativeEngine, start: i32, end: i32) -> (Vec<Shot>, Vec<Skipped>) {
     let markers = read_markers(eng);
     let hidden = |cam: &str| {
         rna_value(eng, &format!("{}.hide_render", data_item("objects", cam)))
@@ -235,7 +235,7 @@ fn stamp_file(h: &mut DefaultHasher, path: &Path) {
 /// Hash of the size and modification time of every file the scene's images, libraries,
 /// volumes, cache files, fonts and movie clips point at. Paths with frame or UDIM tokens
 /// stamp every file in their directory.
-pub fn external_files_stamp(eng: &BlenderEngine) -> u64 {
+pub fn external_files_stamp(eng: &NativeEngine) -> u64 {
     let blend_dir = rna_value(eng, "data.filepath")
         .and_then(|v| v.as_str().map(PathBuf::from))
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -280,16 +280,9 @@ pub fn external_files_stamp(eng: &BlenderEngine) -> u64 {
     h.finish()
 }
 
-/// Digest an exact save of the scene, as placed in the session scratch dir, kept in memory.
-pub fn scene_digest(
-    eng: &BlenderEngine,
-    scratch: &Path,
-    cameras: &[String],
-) -> Result<SceneDigest, String> {
-    let bytes = eng
-        .file_save_exact_bytes(scratch.join("shot-cache-digest.blend"))
-        .map_err(|e| format!("could not save the scene for the digest: {}", e.message))?;
-    digest_blend(&bytes, cameras)
+/// Digest the scene's document as it is now.
+pub fn scene_digest(eng: &NativeEngine, cameras: &[String]) -> Result<SceneDigest, String> {
+    digest_blend(eng.exact_save(), cameras)
 }
 
 // --------------------------------------------------------------------------- //

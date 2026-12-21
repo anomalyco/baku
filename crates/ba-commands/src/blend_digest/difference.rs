@@ -1,7 +1,6 @@
 //! Explain an exact worker reload rejection using the same ordered blocks
 //! and scene routing as worker_digest (including frame and camera).
-use super::{Canon, Fast, Parsed, Sdna, id_category, parse_scene};
-use blender_sys::ExactSave;
+use super::{Canon, ExactSave, Fast, Parsed, Sdna, id_category, parse_scene};
 use std::hash::{DefaultHasher, Hasher};
 
 #[derive(Debug, serde::Serialize)]

@@ -314,7 +314,6 @@ pub fn restore(
     }
 
     // Everything the file cannot carry is the session's.
-    state.eval_pending = None;
     state.oracle_cache = None;
     state.shot_tiles = Default::default();
     state.shutdown_requested = false;

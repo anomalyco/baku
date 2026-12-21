@@ -502,6 +502,30 @@ impl Jail {
         Ok(full)
     }
 
+    /// The file a command the program calls may replace at `path`: confined as [`Self::write`]
+    /// confines its target, a symbolic link followed to the file it names, and never a file a
+    /// program's write may not stand in for.
+    pub fn destination(&self, op: &str, path: &str) -> Result<PathBuf, CommandError> {
+        let Some(root) = self.root.as_ref() else {
+            return Err(invalid(format!(
+                "fs.{op} '{path}': no root was given, so fs writes nowhere; pass script.run root (the directory fs writes under; a relative path resolves under it)"
+            )));
+        };
+        let leaves = || {
+            invalid(format!(
+                "fs.{op} '{path}' leaves {} through a symbolic link and is refused",
+                self.bases_text(true)
+            ))
+        };
+        let named = self.resolve(op, path, true).map_err(invalid)?;
+        let full = real_path(&named).ok_or_else(leaves)?;
+        if !full.starts_with(root) || full == *root {
+            return Err(leaves());
+        }
+        refuse_protected_write(op, path, &full, root)?;
+        Ok(full)
+    }
+
     /// Entries of a directory, sorted, directories ending in '/'.
     pub fn list(&self, path: &str) -> Result<Vec<String>, CommandError> {
         let full = self.resolve("list", path, false).map_err(invalid)?;

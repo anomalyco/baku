@@ -297,7 +297,6 @@ dependencies = [
  "ba-supervisor",
  "base64 0.22.1",
  "blake3",
- "blender-sys",
  "bytemuck",
  "draco-gltf",
  "exr",

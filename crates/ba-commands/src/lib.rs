@@ -1,35 +1,24 @@
 //! In-process Rust command handlers for Baku.
-//! Every handler executes on Blender main thread with direct FFI access to BlenderEngine.
+//! Every handler reads and edits the session's scene through `ba_core::dom::NativeEngine`.
 
 pub mod blend_digest;
-pub mod checkpoint;
 pub mod compact;
-pub mod eligibility;
-pub mod eval;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub mod external;
 pub mod file_rollback;
 pub mod handlers;
-pub mod mirror;
 pub mod native_assets_ops;
 pub mod native_core_ops;
 pub mod native_physics_bake_ops;
 pub mod native_script_ops;
 pub mod phases;
-pub mod render_bake;
-pub mod render_executor;
-#[cfg(feature = "farm")]
-pub mod render_export;
-pub mod render_flush;
 pub mod render_inputs;
-#[cfg(feature = "farm")]
-pub mod render_plan;
 pub mod shots;
 pub mod state;
 
+pub use ba_core::dom::NativeEngine;
+pub use native_core_ops::checkpoint;
+
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::{SpecRegistry, check, coerce_params};
-use blender_sys::BlenderEngine;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -41,7 +30,7 @@ pub static BUILD: std::sync::OnceLock<(&'static str, &'static str, &'static str)
     std::sync::OnceLock::new();
 
 pub struct CommandContext<'a> {
-    pub engine: &'a BlenderEngine,
+    pub engine: &'a mut NativeEngine,
     pub state: &'a mut SessionState,
     pub config: &'a mut BaConfig,
     pub registry: &'a SpecRegistry,
@@ -60,7 +49,8 @@ thread_local! {
 /// scene-write rule: for a handler whose partial outcome commits — `session.open run_scripts`
 /// rolls the whole open back and restores the flag it found, a plain `session.open` leaves the
 /// new file clean whatever the old session was — so the registry never reports a scene the
-/// handler did not leave.
+/// handler did not leave. A handler that fails after setting it keeps what it did to the scene:
+/// the registry puts the scene back only for a failure that set none.
 pub fn set_dirty_override(dirty: Option<bool>) {
     DIRTY_OVERRIDE.with(|cell| cell.set(dirty));
 }
@@ -111,6 +101,35 @@ impl Admitted {
     }
 }
 
+fn unknown_command(cmd: &str) -> CommandError {
+    CommandError::new(
+        ErrorCode::UnknownCommand,
+        format!("Unknown command '{}'", cmd),
+    )
+}
+
+fn not_registered(cmd: &str) -> CommandError {
+    CommandError::new(
+        ErrorCode::UnknownCommand,
+        format!("Handler not registered for '{}'", cmd),
+    )
+}
+
+/// `error` with why the rollback failed added to its details; what the handler put there
+/// stays.
+fn with_rollback_error(mut error: CommandError, rollback: String) -> CommandError {
+    let rollback = Value::String(rollback);
+    error.details = Some(match error.details.take() {
+        Some(Value::Object(mut details)) => {
+            details.insert("rollback_error".into(), rollback);
+            Value::Object(details)
+        }
+        Some(details) => serde_json::json!({"details": details, "rollback_error": rollback}),
+        None => serde_json::json!({"rollback_error": rollback}),
+    });
+    error
+}
+
 impl HandlerRegistry {
     pub fn new() -> Self {
         let mut reg = Self {
@@ -119,6 +138,13 @@ impl HandlerRegistry {
         };
         handlers::register_all(&mut reg);
         reg
+    }
+
+    /// The registry a command re-enters the session through (a program's `ba.<group>.<cmd>`,
+    /// the daemon's control plane): one for the process, with every command.
+    pub fn shared() -> &'static HandlerRegistry {
+        static SHARED: std::sync::OnceLock<HandlerRegistry> = std::sync::OnceLock::new();
+        SHARED.get_or_init(HandlerRegistry::new)
     }
 
     pub fn register(&mut self, name: &str, f: HandlerFn) {
@@ -130,12 +156,17 @@ impl HandlerRegistry {
         self.names.clone()
     }
 
+    /// The handler of `cmd`, for a caller that runs it without [`run`](Self::run).
+    pub fn handler(&self, cmd: &str) -> Option<HandlerFn> {
+        self.handlers.get(cmd).copied()
+    }
+
     /// [`admit`](Self::admit), then [`run`](Self::run).
     pub fn dispatch(
         &self,
         cmd: &str,
         params: &Value,
-        engine: &BlenderEngine,
+        engine: &mut NativeEngine,
         state: &mut SessionState,
         config: &mut BaConfig,
         specs: &SpecRegistry,
@@ -154,17 +185,11 @@ impl HandlerRegistry {
         specs: &SpecRegistry,
     ) -> Result<Admitted, CommandError> {
         let spec = specs.get(cmd).ok_or_else(|| {
-            CommandError::new(
-                ErrorCode::UnknownCommand,
-                format!("Unknown command '{}'", cmd),
-            )
-            .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")
+            unknown_command(cmd)
+                .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")
         })?;
         if !self.handlers.contains_key(cmd) {
-            return Err(CommandError::new(
-                ErrorCode::UnknownCommand,
-                format!("Handler not registered for '{}'", cmd),
-            ));
+            return Err(not_registered(cmd));
         }
 
         let mut clean_params = if params.is_null() {
@@ -194,21 +219,24 @@ impl HandlerRegistry {
         })
     }
 
-    /// Runs an admitted request on the engine: path expansion, the pending-evaluation flush
-    /// (every command but the ones that pass it), then the handler.
+    /// Runs an admitted request on the engine: path expansion, then the handler under the
+    /// command's GPU admission. A handler that fails leaves the scene, the document, its path
+    /// and the dirty flag as it found them, unless it reports the flag it left
+    /// ([`set_dirty_override`]). The commands of `ba_spec::specs::PHASE_COMMANDS` say in their
+    /// result where the time went (`crate::phases`).
     pub fn run(
         &self,
         admitted: &Admitted,
-        engine: &BlenderEngine,
+        engine: &mut NativeEngine,
         state: &mut SessionState,
         config: &mut BaConfig,
         specs: &SpecRegistry,
     ) -> Result<Value, CommandError> {
-        // A render's elapsed_ms is the whole call: the editor's sync and dispatch too.
+        // A render's elapsed_ms is the whole call: path expansion and dispatch too.
         let started = std::time::Instant::now();
         let cmd = admitted.cmd();
-        let spec = specs.get(cmd).expect("admitted commands have a spec");
-        let handler = self.handlers[cmd];
+        let spec = specs.get(cmd).ok_or_else(|| unknown_command(cmd))?;
+        let handler = *self.handlers.get(cmd).ok_or_else(|| not_registered(cmd))?;
         let mut clean_params = admitted.params.clone();
         // A leading `~` or `//` is resolved here, once, for every command that takes a path.
         let path = engine.file_path();
@@ -229,51 +257,22 @@ impl HandlerRegistry {
         }
         expand_path_params(cmd, &mut clean_params, &path)?;
 
-        if !eval::passes(cmd) {
-            eval::flush(engine, state)?;
-        }
         let gpu = handlers::gpu::settings(config, engine.gpu_enabled());
+        let writes = spec.writes_scene(&clean_params);
         let prev_dirty = state.dirty;
-        // script.run marks the session dirty itself when the program writes (prepare before the
-        // first change, rna::end for the binding's writes, bulk.mesh_upload and bulk.vertex_groups):
-        // a program that only reads leaves the flag as it found it.
-        // session.save, session.open and session.reset own their dirty flags too.
+        // script.run marks the session dirty itself when the program writes: a program that only
+        // reads leaves the flag as it found it. session.save, session.open and session.reset own
+        // their dirty flags too.
         let script = cmd == "script.run";
         let manages_dirty = matches!(
             cmd,
             "script.run" | "session.save" | "session.open" | "session.reset"
         );
-        if spec.writes_scene(&clean_params) && !manages_dirty {
+        if writes && !manages_dirty {
             state.dirty = true;
         }
-        let simple_fit = cmd == "camera.fit"
-            && !["points", "reference", "frames"]
-                .iter()
-                .any(|k| clean_params.get(k).is_some());
-        let fit_guard =
-            (simple_fit && state.mirror.active()).then(|| mirror::RenderState::capture(engine));
-        // A save that changes nothing a render reads keeps the acknowledged base: pending
-        // patches stay pending (mirror::save_keeps_base). Any other save fences.
-        let keeps_base = cmd == "session.save"
-            && state.mirror.active()
-            && mirror::save_keeps_base(engine, &clean_params);
-        let save_guard =
-            keeps_base.then(|| (mirror::RenderState::capture(engine), engine.file_path()));
-        if !simple_fit
-            && !keeps_base
-            && !matches!(cmd, "script.run" | "mesh.bmesh_ops" | "config.set")
-            && (spec.writes_scene(&clean_params)
-                || matches!(
-                    cmd,
-                    "session.save"
-                        | "session.open"
-                        | "session.reset"
-                        | "snapshot.restore"
-                        | "asset.load"
-                ))
-        {
-            state.mirror.invalidate();
-        }
+        let before = engine.checkpoint();
+        let pending_before = engine.animated_writes();
         let mut ctx = CommandContext {
             engine,
             state,
@@ -287,26 +286,13 @@ impl HandlerRegistry {
             .then(phases::Scope::begin);
         let result = handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params));
         let clock = timing.map(phases::Scope::finish);
-        if spec.writes_scene(&clean_params)
-            && (!script || !result.as_ref().is_ok_and(|v| v.get("changed").is_none()))
-        {
+        if writes && (!script || !result.as_ref().is_ok_and(|v| v.get("changed").is_none())) {
             ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
         }
         match result {
             Ok(mut val) => {
                 if let Some(dirty) = take_dirty_override() {
                     ctx.state.dirty = dirty;
-                }
-                if let Some(guard) = fit_guard
-                    && guard != mirror::RenderState::capture(engine)
-                {
-                    ctx.state.mirror.invalidate();
-                }
-                if let Some((render, file)) = save_guard
-                    && (render != mirror::RenderState::capture(engine)
-                        || file != engine.file_path())
-                {
-                    ctx.state.mirror.invalidate();
                 }
                 if let Some(clock) = clock {
                     let now = std::time::Instant::now();
@@ -319,25 +305,6 @@ impl HandlerRegistry {
                         started.saturating_duration_since(admitted.queued_at.unwrap_or(started));
                     clock.report(&mut val, queued, total, now);
                 }
-                // CPU Cycles also exports farm inputs and can hold a stale
-                // master in memory. Record the same receipts at load time.
-                {
-                    let sources = &mut ctx.state.inputs;
-                    let inspection = match cmd {
-                        "session.open" | "session.reset" | "snapshot.restore" => {
-                            sources.rebase(engine)
-                        }
-                        "asset.load" | "asset.import" => sources.imported(engine),
-                        "session.save" if render_executor::enabled() => sources.refresh(engine),
-                        _ => Ok(()),
-                    };
-                    // Unavailable disk inputs block the next GPU call, never authoring.
-                    if let Err(err) = inspection
-                        && render_executor::enabled()
-                    {
-                        val["render_input_error"] = Value::String(err.message);
-                    }
-                }
                 ctx.state.command_count += 1;
                 if ba_spec::accepts_detail(spec) && !compact::wants_detail(&clean_params) {
                     compact::compact(cmd, &clean_params, &mut val);
@@ -345,19 +312,32 @@ impl HandlerRegistry {
                 Ok(val)
             }
             Err(e) => {
-                if simple_fit || keeps_base || cmd == "mesh.bmesh_ops" {
-                    ctx.state.mirror.invalidate();
-                }
                 // A handler that committed a partial outcome says what the flag is now: restoring
                 // the pre-command one would report a scene it did not leave (a failed open's new
                 // file marked clean, or an unrelated file marked dirty).
-                ctx.state.dirty = take_dirty_override().unwrap_or(prev_dirty);
+                let dirty = take_dirty_override();
+                // The revision first: it tells every published change, also one that left
+                // the bytes as they were (an evaluator attached, an edit made and undone),
+                // without comparing the document.
+                let changed = |engine: &NativeEngine| {
+                    engine.snapshot().revision() != before.snapshot().revision()
+                        || engine.file_path() != path
+                        || !(std::ptr::eq(engine.exact_save(), before.exact_save())
+                            || engine.exact_save() == before.exact_save())
+                        || engine.animated_writes() != pending_before
+                };
+                if dirty.is_none()
+                    && changed(ctx.engine)
+                    && let Err(restore) = ctx.engine.restore(&before)
+                {
+                    return Err(with_rollback_error(e, restore.to_string()));
+                }
+                ctx.state.dirty = dirty.unwrap_or(prev_dirty);
                 Err(e)
             }
         }
     }
 }
-
 impl Default for HandlerRegistry {
     fn default() -> Self {
         Self::new()

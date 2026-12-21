@@ -1,87 +1,35 @@
-pub mod anim;
-pub mod asset;
-pub mod asset_gltf;
-pub mod asset_library;
-pub mod bake;
-mod bake_geometry;
-pub mod bake_maps;
-#[cfg(feature = "script")]
-mod bulk;
-mod cloth_gpu;
-mod command_files;
+//! What the session supplies around the native command modules: the configuration file, job
+//! control, GPU admission, the idle clock, and the adapters that give `native_assets_ops`,
+//! `native_physics_bake_ops` and `native_script_ops` the session's files and commands.
+
+pub mod assets;
 pub mod config;
-pub mod fluid_gpu;
 pub mod gpu;
-pub(crate) mod health;
-pub mod image;
 pub mod jobs;
-pub mod mesh;
-mod mesh_buffers;
-pub mod mesh_remesh;
-mod mesh_sculpt;
-pub mod playback;
-pub mod render;
-pub mod render_console;
-pub mod rigid_gpu;
+pub mod physics;
+mod render_pending;
 pub mod scene;
-mod scene_targets;
-pub mod schema;
 pub mod script;
-#[cfg(feature = "script")]
-pub mod script_fs;
 #[cfg(feature = "script")]
 pub mod script_modules;
 pub mod session;
-pub mod snapshot;
-mod source;
-pub mod spatial;
-#[cfg(test)]
-mod spec_defaults;
-#[cfg(feature = "script")]
-pub(crate) mod texts;
-pub mod texture;
-pub mod watch;
-pub(crate) mod wireframe;
 
-use crate::HandlerRegistry;
-use serde_json::Value;
-
-/// Rename the mesh counts a shim op reports (verts, faces/polys, vertex_count/face_count) to
-/// the canonical result keys vertices, edges and polygons.
-pub(crate) fn canonical_mesh_counts(value: &mut Value) {
-    let Some(object) = value.as_object_mut() else {
-        return;
+/// What the render handlers export to the rest of the crate.
+pub mod render {
+    pub use super::render_pending::{
+        GPU_OPT_IN_HINT, cycles_device_reason, cycles_kernels_state, last_cycles_device,
     };
-    for (old, canonical) in [
-        ("verts", "vertices"),
-        ("faces", "polygons"),
-        ("polys", "polygons"),
-        ("vertex_count", "vertices"),
-        ("face_count", "polygons"),
-    ] {
-        if let Some(count) = object.remove(old) {
-            object.insert(canonical.to_string(), count);
-        }
-    }
 }
 
+use crate::HandlerRegistry;
+
 pub fn register_all(reg: &mut HandlerRegistry) {
-    session::register(reg);
-    snapshot::register(reg);
-    scene::register(reg);
-    mesh::register(reg);
-    mesh_remesh::register(reg);
-    render::register(reg);
-    bake::register(reg);
-    rigid_gpu::register(reg);
-    bake_maps::register(reg);
-    asset::register(reg);
-    asset_library::register(reg);
-    image::register(reg);
-    schema::register(reg);
+    for (name, handler) in crate::native_core_ops::NativeRegistry::new().handlers() {
+        reg.register(name, handler);
+    }
+    assets::register(reg);
+    physics::register(reg);
     script::register(reg);
-    config::register(reg);
     jobs::register(reg);
-    spatial::register(reg);
-    texture::register(reg);
+    render_pending::register(reg);
 }

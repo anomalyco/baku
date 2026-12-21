@@ -29,15 +29,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-pub struct NativeCommandContext<'a> {
-    pub engine: &'a mut NativeEngine,
-    pub state: &'a mut SessionState,
-    pub config: &'a mut BaConfig,
-    pub registry: &'a SpecRegistry,
-    pub registered_commands: &'a [String],
-}
+pub type NativeCommandContext<'a> = crate::CommandContext<'a>;
 
-pub type NativeHandlerFn = fn(&mut NativeCommandContext<'_>, &Value) -> Result<Value, CommandError>;
+pub type NativeHandlerFn = crate::HandlerFn;
 
 /// The commands this module answers, grouped by the module that registers them.
 /// [`NativeRegistry::names`] lists them sorted.
@@ -137,6 +131,13 @@ impl NativeRegistry {
 
     pub fn handles(&self, cmd: &str) -> bool {
         self.handlers.contains_key(cmd)
+    }
+
+    /// Every command with its handler, sorted by name.
+    pub fn handlers(&self) -> impl Iterator<Item = (&str, NativeHandlerFn)> + '_ {
+        self.handlers
+            .iter()
+            .map(|(name, handler)| (name.as_str(), *handler))
     }
 
     /// Everything that decides whether a request can run without the engine: the command is

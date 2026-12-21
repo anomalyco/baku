@@ -18,7 +18,7 @@
 //! machine's settings. The file is replaced atomically with mode 0600. Environment
 //! overrides (`BAKU_*`) win over the file and are listed by `config.get`.
 
-use crate::{CommandContext, HandlerRegistry};
+use crate::CommandContext;
 use ba_protocol::platform::OwnerOnly;
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::{Value, json};
@@ -713,7 +713,7 @@ pub fn live_config() -> Option<(u64, BaConfig)> {
 }
 
 /// config.set's keys in live config: session-only without persist, the file's once persisted.
-fn live_set(updates: &BTreeMap<String, Value>, persisted: bool, config: &BaConfig) {
+pub fn live_set(updates: &BTreeMap<String, Value>, persisted: bool, config: &BaConfig) {
     let mut guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(live) = guard.as_mut() else {
         return;
@@ -776,10 +776,6 @@ pub fn restore_session_overrides(mut overrides: BTreeMap<String, Value>) -> Resu
     Ok(())
 }
 
-fn handle_get(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
-    Ok(get_result(ctx.config))
-}
-
 // The host-only activation bit travels between the editor and its trusted
 // local replica. It isn't a session setting or part of the command schemas.
 fn public_config(config: &BaConfig) -> Value {
@@ -815,84 +811,6 @@ pub fn get_result(config: &BaConfig) -> Value {
     })
 }
 
-fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let updates = parse_updates(params)?;
-    if updates.is_empty() {
-        return Err(
-            CommandError::new(ErrorCode::ValidationError, "config.set received no keys").with_hint(
-                format!(
-                    "Pass each key as a parameter, e.g. {{\"gpu_slots\": 4}}; keys: {}",
-                    KEYS.join(", ")
-                ),
-            ),
-        );
-    }
-    let persist = params.get("persist").and_then(Value::as_bool) == Some(true);
-    let apply_engine = params
-        .get("apply_engine")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-
-    let mut next = ctx.config.clone();
-    for (key, value) in &updates {
-        apply_update(&mut next, key, value)?;
-    }
-    // A GPU-free session stays on the CPU: a GPU device is only stored as the preference for
-    // GPU sessions (querying CUDA/OptiX devices would already open the GPU).
-    let gpu_device_in_gpu_free = !ctx.engine.gpu_enabled() && next.cycles_device != "CPU";
-    // A machine-wide backend must be verified on the device before
-    // publication, even when it was already stored as a session preference.
-    let publish_backend = persist
-        && updates.contains_key("cycles_device")
-        && !matches!(next.cycles_device.as_str(), "AUTO" | "CPU");
-    if publish_backend
-        && (!apply_engine || (gpu_device_in_gpu_free && !crate::render_executor::enabled()))
-    {
-        return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            "Cannot persist an unverified Cycles backend",
-        )
-        .with_hint(
-            "Use an initialized GPU renderer with apply_engine:true, or persist AUTO or CPU.",
-        ));
-    }
-    if apply_engine
-        && (publish_backend || next.cycles_device != ctx.config.cycles_device)
-        && crate::render_executor::enabled()
-    {
-        crate::render_executor::configure(&next)?;
-    } else if apply_engine
-        && !gpu_device_in_gpu_free
-        && next.cycles_device != ctx.config.cycles_device
-    {
-        super::render::activate_cycles_device(ctx.engine, &next.cycles_device).map_err(|e| {
-            CommandError::new(
-                ErrorCode::BlenderError,
-                format!(
-                    "Cycles device '{}' was rejected: {}",
-                    next.cycles_device, e.message
-                ),
-            )
-            .with_hint("Use AUTO or CPU when this machine has no GPU for that backend, or pass apply_engine: false to store the preference without touching this session.")
-        })?;
-    }
-    if *ctx.config != next {
-        ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
-    }
-    *ctx.config = next;
-    let set: Vec<&str> = updates.keys().map(String::as_str).collect();
-    let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist, &set, &[]);
-    live_set(&updates, persisted, ctx.config);
-    Ok(json!({
-        "config": public_config(ctx.config),
-        "updated": updates.keys().collect::<Vec<_>>(),
-        "persisted": persisted,
-        "path": path,
-        "bytes": bytes,
-        "persist_error": persist_error,
-    }))
-}
-
 /// True for the commands this module owns.
 pub fn is_control(cmd: &str) -> bool {
     matches!(cmd, "config.get" | "config.set")
@@ -913,16 +831,8 @@ pub fn control(
     let mut params = admitted.params().clone();
     crate::expand_path_params(cmd, &mut params, "")
         .expect("config paths never resolve against a .blend");
-    Some(match cmd {
-        "config.get" => handle_get(ctx, &params),
-        "config.set" => handle_set(ctx, &params),
-        _ => unreachable!(),
-    })
-}
-
-pub fn register(reg: &mut HandlerRegistry) {
-    reg.register("config.get", handle_get);
-    reg.register("config.set", handle_set);
+    let handler = crate::HandlerRegistry::shared().handler(cmd)?;
+    Some(handler(ctx, &params))
 }
 
 #[cfg(test)]

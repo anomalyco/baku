@@ -1,8 +1,7 @@
 //! Job control plane shared by the daemon and in-process callers (RS-15).
 //!
-//! Long-running Blender work (animation renders, bakes, agent scripts) is executed
-//! by the `ba-daemon` main-thread actor, which owns the only Blender context in the
-//! process. This module is the process-wide bridge to that actor:
+//! Long-running work (animation renders, bakes, agent scripts) is executed by the
+//! `ba-daemon` actor, which owns the session's scene engine. This module is the process-wide bridge to that actor:
 //!
 //! * the daemon installs a [`JobBackend`] implementation (backed by its FIFO
 //!   queue) at startup via [`install_backend`];
@@ -15,18 +14,15 @@
 //!   ([`with_request_cancel`]), and everything running when the daemon shuts down
 //!   ([`stop_all`]).
 //!
-//! Command handlers that do long work should call [`render_progress_cb`] (pass it
-//! straight to `BlenderEngine::render_anim`) and poll [`is_cancelled`] at natural
-//! checkpoints. Jobs that emit no progress events still report queued / running /
+//! Command handlers that do long work should report each rendered frame with
+//! [`render_frame_done`] and poll [`is_cancelled`] at natural checkpoints. Jobs that emit no progress events still report queued / running /
 //! succeeded|failed|cancelled transitions.
 
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode, KEEPALIVE_INTERVAL, ProgressEvent};
 use ba_spec::job_options;
-use blender_sys::BaProgressCb;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, RwLock};
@@ -500,8 +496,8 @@ pub fn stage(name: &str) {
 
 static ENGINE_READY: AtomicBool = AtomicBool::new(false);
 
-/// The daemon flips this on after `ba_init` and off just before `ba_shutdown`, so
-/// cancel requests that arrive after shutdown never poke Blender globals.
+/// The daemon flips this on once its engine is up and off just before it goes down, so a
+/// cancel request that arrives after shutdown reaches no renderer.
 pub fn set_engine_ready(ready: bool) {
     ENGINE_READY.store(ready, Ordering::SeqCst);
 }
@@ -510,34 +506,39 @@ pub fn engine_ready() -> bool {
     ENGINE_READY.load(Ordering::SeqCst)
 }
 
-/// Ask Blender's render loop to stop at its next break check (safe to call from a
-/// cancelling client thread; every render resets the flag when it starts).
+type RenderCancel = Arc<dyn Fn() + Send + Sync>;
+
+static RENDER_CANCEL: RwLock<Option<RenderCancel>> = RwLock::new(None);
+
+/// Install what stops the render in flight: the owner of the render worker's connection sets
+/// it once. It is called from a cancelling client thread, so it must not block.
+pub fn install_render_cancel(cancel: impl Fn() + Send + Sync + 'static) {
+    *RENDER_CANCEL.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cancel));
+}
+
+/// Ask the render in flight to stop at its next break check (safe to call from a
+/// cancelling client thread). Nothing happens before the engine is ready or without a
+/// renderer.
 pub fn render_cancel_if_ready() {
-    if engine_ready() {
-        blender_sys::BlenderEngine::render_cancel();
+    if !engine_ready() {
+        return;
+    }
+    let cancel = RENDER_CANCEL
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(cancel) = cancel {
+        cancel();
     }
 }
 
-/// Progress callback for `BlenderEngine::render_anim`: forwards each written frame
-/// to the active job, and re-arms cancellation from the render thread.
-///
-/// Returns `None` outside a background job or a daemon request, so Blender installs no
-/// callback at all.
-pub fn render_progress_cb() -> BaProgressCb {
-    if cancellable() {
-        Some(on_render_frame)
-    } else {
-        None
+/// One frame of a render was written: forwards it to the active job, and re-arms
+/// cancellation from the thread that reports it. Nothing happens outside a background job
+/// or a daemon request.
+pub fn render_frame_done(frame: i32, frames_done: i32, total_frames: i32, progress: f32) {
+    if !cancellable() {
+        return;
     }
-}
-
-unsafe extern "C" fn on_render_frame(
-    frame: i32,
-    frames_done: i32,
-    total_frames: i32,
-    progress: f32,
-    _user_data: *mut c_void,
-) {
     let scope = current_scope();
     if let Some(scope) = &scope {
         scope.record_frame(frame, frames_done, total_frames, progress);
@@ -549,7 +550,6 @@ unsafe extern "C" fn on_render_frame(
         }
     }
 }
-
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -613,15 +613,14 @@ mod tests {
         ));
         with_job_scope(Arc::clone(&scope), || {
             assert_eq!(current_job_id().as_deref(), Some("job-000001"));
-            let cb = render_progress_cb().expect("callback inside a job");
-            unsafe { cb(7, 3, 8, 3.0 / 8.0, std::ptr::null_mut()) };
+            render_frame_done(7, 3, 8, 3.0 / 8.0);
             assert!(!is_cancelled());
             scope.cancel.store(true, Ordering::Relaxed);
-            unsafe { cb(8, 4, 8, 0.5, std::ptr::null_mut()) };
+            render_frame_done(8, 4, 8, 0.5);
             assert!(is_cancelled());
         });
         assert!(current_scope().is_none());
-        assert!(render_progress_cb().is_none());
+        assert!(!cancellable());
 
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 3, "one render event per frame + cancelling");

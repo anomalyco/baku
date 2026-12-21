@@ -1108,53 +1108,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Reload the images in bpy.data.images that show one of `paths` (Image.reload), so their pixels
-/// are the restored file's (or the missing file's, for one that was removed). A dirty image keeps
-/// its pixels: they are edits of the session's, not the file's. Returns the reloaded names.
-pub fn reload_images(paths: &[PathBuf]) -> Vec<String> {
-    use blender_sys::rna;
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let reload = || -> Option<Vec<String>> {
-        let data = rna::root(0).ok()?;
-        let coll = rna::get(data, crate::mirror::prop(data, "images")?).ok()?;
-        if coll.tag != rna::HANDLE {
-            return None;
-        }
-        let images = rna::coll_items(coll.num, |items| items.to_vec()).ok()?;
-        let mut reloaded = Vec::new();
-        for image in images {
-            let ty = crate::mirror::descriptor(image)?;
-            let (Some(dirty), Some(name), Some(file), Some(reload)) = (
-                crate::mirror::index(&ty, "props", "is_dirty"),
-                crate::mirror::index(&ty, "props", "name_full"),
-                crate::mirror::index(&ty, "funcs", "filepath_from_user"),
-                crate::mirror::index(&ty, "funcs", "reload"),
-            ) else {
-                continue;
-            };
-            if rna::get(image, dirty).is_ok_and(|v| v.num != 0.0) {
-                continue;
-            }
-            let Ok(shown) = rna::call(image, file, &[]) else {
-                continue;
-            };
-            let shown = PathBuf::from(shown.text().into_owned());
-            if shown.as_os_str().is_empty() || !paths.iter().any(|p| same_file(p, &shown)) {
-                continue;
-            }
-            if rna::call(image, reload, &[]).is_ok()
-                && let Ok(name) = rna::get(image, name)
-            {
-                reloaded.push(name.text().into_owned());
-            }
-        }
-        Some(reloaded)
-    };
-    crate::mirror::with_scope(|| Ok(reload().unwrap_or_default())).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -222,7 +222,6 @@ fn rollback_open(
     match ctx.engine.restore(&prior.checkpoint) {
         Ok(()) => {
             ctx.state.dirty = prior.dirty;
-            ctx.state.eval_pending = None;
             crate::set_dirty_override(Some(prior.dirty));
             details["rolled_back"] = json!(true);
             details["scene"] = json!({
