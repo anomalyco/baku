@@ -1338,6 +1338,15 @@ Run `cargo test --locked -p ba-core --test pbt_oblit_pr4`. Each property runs 1,
 | P-OB-5 | Create and resolve named objects, reject non-finite, out-of-range and read-only writes without changing bytes, seek and update the graph, then remove the object. Check frame, evaluated coordinates, membership and stale-handle rejection. |
 | P-OB-6 | Import the same root twice in one request, varying transforms, path and append/link/override mode. Check name collisions, deduplicated closure counts, zero dangling pointers and each object → mesh → material → node tree → link endpoint, library identity and override reference. Unrelated lights are excluded. |
 
+### Native session, scene, mesh, spatial and camera commands (`pbt_oblit_pr5a.rs`)
+
+Run `cargo test --locked -p ba-commands --test pbt_oblit_pr5a`. Each property runs 1,024 deterministic cases through `ba_commands::native_core_ops` and never calls the old engine library. Every successful result is checked against its command's result schema. Failures identify the case and seed.
+
+| Property | Invariant |
+|---|---|
+| P-OB-7 | Reset to random render settings, author one to three rotated boxes from buffers, and read them back: scene counts, object bounds, watertight topology and signed volume. Save a snapshot, then subdivide, translate, sculpt, add an object or subtract a primitive box, and check the edit's own invariant (Euler characteristic, volume, displacement, clipped volume) and the snapshot diff. A refused command, including a pipeline that fails after its first step, leaves the bytes, path, frame, dirty flag and command count unchanged. Restoring the snapshot recovers its bytes. Save, reset and reopen keep the content digest. Schema describes repeat exactly and searches respect their limit. |
+| P-OB-8 | Two rotated boxes, apart or crossing by a margin. The clearance equals an independent vertex-triangle and edge-edge minimum over all triangle pairs to a nanometre, with both witness points on their surfaces. Exact overlap follows a fifteen-axis separation test and box overlap follows the world bounds and their shared volume. A random plane through a box cuts one closed loop whose area and perimeter match a per-triangle section. Projected bounds, depth, pixels and coverage match an independent pinhole. All of these leave the bytes and frame unchanged. A camera fit reports the same solution dry and applied, and the applied camera frames the box to the requested fill, centred, without turning. |
+
 ### Native asset exchange, images and textures (`pbt_oblit_pr5b.rs`)
 
 Run `cargo test --locked -p ba-commands --test pbt_oblit_pr5b`. Each property runs 1,024 seeded cases through `ba_commands::native_assets_ops`, with parameters and results held to the `ba-spec` schemas. Failures identify the case and seed.

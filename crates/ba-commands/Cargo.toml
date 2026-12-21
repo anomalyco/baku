@@ -10,6 +10,10 @@ name = "integration"
 path = "tests/integration.rs"
 
 [[test]]
+name = "pbt_oblit_pr5a"
+path = "../../tear/tests/pbt_oblit_pr5a.rs"
+
+[[test]]
 name = "pbt_oblit_pr5b"
 path = "../../tear/tests/pbt_oblit_pr5b.rs"
 
