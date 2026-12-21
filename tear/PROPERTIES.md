@@ -1418,4 +1418,5 @@ Run `cargo test --locked --release -p ba-core --lib pbt_parity_track11`. Each te
 
 | ID | Invariant |
 |---|---|
+| P-PC-56 | Generated nested collection-instancing trees with random offsets, render-hidden collections and objects, ray visibility flags, modified and unmodified mesh members, lights and non-white Empty colours match an independent model of Blender's dupli expansion: every copy has the collection-cache order index, transform, visibility mask, Object Info random id and colour attribute, members share one evaluated prototype mesh, a render modifier member is evaluated, and instanced lights keep their records. |
 | P-PC-61 | Invented size, count and depth ceilings are removed: modifier preflight accepts subdivision levels 0..=11, faces beyond 256 corners and array weld work beyond the old budget; deep and wide geometry-node fields and color ramps beyond 16 stops evaluate to their independent piecewise values; and max-sized mesh header counts return errors instead of allocating. |
