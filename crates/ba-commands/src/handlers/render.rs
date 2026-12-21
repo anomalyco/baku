@@ -2561,6 +2561,32 @@ pub fn check_still_path(out: &Path, format: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Every file `render.frame` can write for these parameters: what its `path` names at the
+/// call's frame, in the format the call names or, while that is the scene's to say, in each
+/// format. Empty without a `path`: the render is then named in the session's scratch
+/// directory.
+#[cfg(feature = "script")]
+pub(crate) fn frame_outputs(
+    engine: &NativeEngine,
+    params: &Value,
+    default_dir: &Path,
+) -> Result<Vec<PathBuf>, CommandError> {
+    let Some(path) = get_out_param(params)?.filter(|path| !path.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(engine));
+    let formats = match get_str(params, "file_format")? {
+        Some(format) => vec![format],
+        None => ALLOWED_FORMATS.to_vec(),
+    };
+    let mut outputs: Vec<PathBuf> = formats
+        .into_iter()
+        .map(|format| resolve_output(Some(path), "frame", frame, format, default_dir))
+        .collect();
+    outputs.dedup();
+    Ok(outputs)
+}
+
 /// Resolve the actual name, including directory and extension defaults.
 /// Check before leasing a renderer and again at the point of use. A file
 /// identity check handles symlinks, hard links and case-insensitive paths.

@@ -225,6 +225,37 @@ pub(super) fn unprotected(
     }
 }
 
+/// A preview that is not staged is rendered straight to the file its `path` names. Every
+/// file that render can write is checked as the filesystem resolves it, a link followed and
+/// its directories taken where they lead: none may be a file a program's write may not stand
+/// in for, and one addressed inside the script root must not lead out of it.
+pub(super) fn rendered_in_place(
+    engine: &ba_core::dom::NativeEngine,
+    args: &Value,
+    root: Option<&str>,
+    scratch: &Path,
+) -> Result<(), CommandError> {
+    for output in crate::handlers::render::frame_outputs(engine, args, scratch)? {
+        let named = lexical(&output);
+        let real = super::fs::real_path(&named)
+            .ok_or_else(|| io_error(&named, "the path does not resolve"))?;
+        if let Some(root) = root {
+            let base = Jail::root_param(root).map_err(invalid)?;
+            if (path_key(&named).starts_with(path_key(Path::new(root)))
+                || path_key(&named).starts_with(path_key(&base)))
+                && !path_key(&real).starts_with(path_key(&base))
+            {
+                return Err(io_error(
+                    &named,
+                    "post path resolves outside the script root",
+                ));
+            }
+        }
+        unprotected(&real, root, true)?;
+    }
+    Ok(())
+}
+
 impl Output {
     /// Check the destination of `key` ("save" or "preview") and put the private name in the
     /// command's `args`. The paths in `args` are already expanded.

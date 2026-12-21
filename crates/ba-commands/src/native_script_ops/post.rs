@@ -45,6 +45,8 @@ struct Admitted {
     blend: Option<PathBuf>,
     /// The run publishes new files (a save or a log row), so its preview is one of them.
     new_outputs: bool,
+    /// script.run's root, expanded.
+    root: Option<String>,
 }
 
 /// The steps `post` names, as the calls they make, each admitted before the program's first
@@ -132,12 +134,14 @@ fn admit(session: &Session<'_>, params: &Value, post: &Value) -> Result<Admitted
             Some(output)
         } else {
             // A preview that is not staged is rendered straight to the path it names.
-            if key == "preview"
-                && let Some(path) = args["path"].as_str()
-            {
-                let path = std::path::absolute(path)
-                    .map_err(|error| at_step(invalid(format!("{path}: {error}"))))?;
-                super::post_files::unprotected(&path, root.as_deref(), true).map_err(at_step)?;
+            if key == "preview" {
+                super::post_files::rendered_in_place(
+                    session.engine,
+                    &args,
+                    root.as_deref(),
+                    session.scratch_dir,
+                )
+                .map_err(at_step)?;
             }
             None
         };
@@ -171,6 +175,7 @@ fn admit(session: &Session<'_>, params: &Value, post: &Value) -> Result<Admitted
         log,
         blend,
         new_outputs,
+        root,
     })
 }
 
@@ -313,6 +318,7 @@ pub(super) fn handle_run(session: &mut Session<'_>, params: &Value) -> Result<Va
         log,
         blend,
         new_outputs,
+        root,
     } = admit(session, params, post)?;
     let (budget_ms, budget_from) = super::budget(params, session.config);
     // The process's one-time work, as it is for the program: not the steps' time.
@@ -383,6 +389,16 @@ pub(super) fn handle_run(session: &mut Session<'_>, params: &Value) -> Result<Va
         let result = before_step(&budget).and_then(|()| {
             with_budget(Arc::clone(&budget), || {
                 let Some(output) = output else {
+                    // The program may have changed the frame, the format or what the path
+                    // leads to: the file is checked again where it is written.
+                    if key == "preview" {
+                        super::post_files::rendered_in_place(
+                            session.engine,
+                            &args,
+                            root.as_deref(),
+                            session.scratch_dir,
+                        )?;
+                    }
                     return session.commands.dispatch(session.engine, command, args);
                 };
                 let published = output.begin().and_then(|()| {

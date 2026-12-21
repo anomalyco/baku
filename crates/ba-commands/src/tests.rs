@@ -507,4 +507,149 @@ mod script {
         assert!(out["post"].get("error").is_none(), "{out}");
         assert!(root.join("takes.jsonl").is_file());
     }
+    /// The post steps of a request, each with a destination that leads to the extension
+    /// lockfile or store by `how`.
+    #[cfg(unix)]
+    fn redirected_posts(root: &std::path::Path) -> Vec<(&'static str, &'static str, Value)> {
+        let entry = json!({"round": 1});
+        let take = root.join("take.blend");
+        let mut posts = Vec::new();
+        for (how, image, blend, log) in [
+            // A link to the lockfile, where a file is expected.
+            ("file link", "to-lock.png", "to-lock.blend", "to-lock.jsonl"),
+            // A link to the store, where a directory is expected.
+            (
+                "directory link",
+                "to-store/take.png",
+                "to-store/take.blend",
+                "to-store/log.jsonl",
+            ),
+            // A name without an extension, whose suffixed file is the lockfile under another
+            // name; a save and a log take their names as given.
+            ("hard link", "linked", "linked.blend", "linked.jsonl"),
+        ] {
+            posts.push((
+                "preview",
+                how,
+                json!({"preview": {"path": root.join(image)}}),
+            ));
+            posts.push((
+                "preview",
+                how,
+                json!({"save": take, "preview": {"path": root.join(image)}}),
+            ));
+            posts.push(("save", how, json!({"save": root.join(blend)})));
+            posts.push(("log", how, json!({"log": {"path": log, "entry": entry}})));
+        }
+        posts
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_post_step_follows_a_link_to_the_extension_lockfile_or_store() {
+        use std::os::unix::fs::symlink;
+        let mut s = Session::factory();
+        let root = s.root();
+        let lock = root.join(ba_ext::LOCKFILE_NAME);
+        let pinned = "{\"pinned\": true}\n";
+        std::fs::write(&lock, pinned).unwrap();
+        let store = root.join(".baku/extensions");
+        std::fs::create_dir_all(&store).unwrap();
+        for name in ["to-lock.png", "to-lock.blend", "to-lock.jsonl"] {
+            symlink(&lock, root.join(name)).unwrap();
+        }
+        symlink(&store, root.join("to-store")).unwrap();
+        for name in [
+            "linked.png",
+            "linked.jpg",
+            "linked.exr",
+            "linked.blend",
+            "linked.jsonl",
+        ] {
+            std::fs::hard_link(&lock, root.join(name)).unwrap();
+        }
+        let edit = "D.objects.get('Cube').location = [8, 0, 0];";
+        for (step, how, post) in redirected_posts(&root) {
+            let error = run(&mut s, json!({"root": root, "code": edit, "post": post}))
+                .expect_err(&format!("{step} through a {how}"));
+            assert!(
+                error.message.starts_with(&format!("post.{step}")),
+                "{step} through a {how}: {}",
+                error.message
+            );
+            // Refused before the program ran: the edit was not made.
+            assert_eq!(s.cube_x(), 0.0, "{step} through a {how}");
+            assert_eq!(
+                std::fs::read_to_string(&lock).unwrap(),
+                pinned,
+                "{step} {how}"
+            );
+            assert_eq!(
+                std::fs::read_dir(&store).unwrap().count(),
+                0,
+                "{step} {how}"
+            );
+        }
+        assert!(!root.join("take.blend").exists());
+    }
+
+    #[test]
+    fn a_preview_on_its_own_is_rendered_to_the_path_it_names() {
+        let mut s = Session::factory();
+        let root = s.root();
+        let out = run(
+            &mut s,
+            json!({"root": root, "code": "D.objects.get('Cube').location = [1, 0, 0];", "post": {"preview": {"path": root.join("views/take"), "preset": "workbench"}}}),
+        )
+        .unwrap();
+        assert_eq!(s.cube_x(), 1.0);
+        // The step was admitted and reached the renderer: where this machine has one the
+        // image is there under the name render.frame gives it, and where it has none the
+        // failure is the renderer's.
+        match out["post"].get("error") {
+            None => assert!(root.join("views/take.png").is_file(), "{out}"),
+            Some(error) => {
+                assert_eq!(error["failed"], "preview", "{out}");
+                assert_ne!(error["code"], "VALIDATION_ERROR", "{out}");
+            }
+        }
+    }
+    #[test]
+    fn a_name_inside_a_confined_folder_cannot_climb_out_of_it() {
+        let mut s = Session::factory();
+        let root = s.root();
+        let lock = root.join(ba_ext::LOCKFILE_NAME);
+        std::fs::write(&lock, "pinned").unwrap();
+        let out = run(
+            &mut s,
+            json!({"root": root, "code": "const got = {}; for (const [name, video] of [['outside', '../../outside/escape.mp4'], ['lockfile', '../baku.extensions.lock'], ['inside', 'clip.mp4']]) { try { await ba.render.sequence({out_dir: 'frames', encode_mp4: video, frame_start: 1, frame_end: 1}); got[name] = 'ran'; } catch (e) { got[name] = [e.code, e.message.includes('outside'), e.message.includes('extension lockfile'), e.message.includes('encode_mp4')]; } } return got;"}),
+        )
+        .unwrap();
+        let got = &out["result"];
+        assert_eq!(
+            got["outside"],
+            json!(["VALIDATION_ERROR", true, false, false]),
+            "{out}"
+        );
+        assert_eq!(
+            got["lockfile"],
+            json!(["VALIDATION_ERROR", false, true, false]),
+            "{out}"
+        );
+        // A plain name is a file in the folder: the frames are rendered there, and the video
+        // beside them where this machine has the movie codecs (the encoder says so if not).
+        assert!(root.join("frames/frame_0001.png").is_file(), "{out}");
+        let inside = &got["inside"];
+        if inside == "ran" {
+            assert!(root.join("frames/clip.mp4").is_file(), "{out}");
+        } else {
+            assert_eq!(
+                json!([inside[1], inside[2], inside[3]]),
+                json!([false, false, true]),
+                "{out}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "pinned");
+        assert!(!root.parent().unwrap().join("outside").exists());
+    }
 }
