@@ -1012,6 +1012,9 @@ pub fn build(
             lights.push(name_of(engine, data)?);
         }
         let before: HashSet<Handle> = engine.items(Kind::Action).into_iter().collect();
+        // Each animation is an action of its own per object it moves. The
+        // first stays bound; the rest are kept for the user to assign.
+        let mut playing: HashMap<Handle, Option<ba_core::dom::BoundAction>> = HashMap::new();
         for motion in &model.motions {
             let object = match motion.target {
                 Target::Mesh(index) => mesh_objects.get(index),
@@ -1047,9 +1050,35 @@ pub fn build(
                 rotations.push((frame(index), rotation.to_vec()));
                 scales.push((frame(index), scale.to_vec()));
             }
+            if !playing.contains_key(&object) {
+                playing.insert(object, engine.bound_action(object)?);
+            }
+            if engine.bound_action(object)?.is_some() {
+                engine.bind_action(object, None)?;
+            }
             engine.keyframes_insert(object, "location", &locations)?;
             engine.keyframes_insert(object, "rotation_euler", &rotations)?;
             engine.keyframes_insert(object, "scale", &scales)?;
+            let Some((action, slot)) = engine.bound_action(object)? else {
+                continue;
+            };
+            let label = model
+                .animations
+                .get(motion.animation)
+                .map_or("Animation", String::as_str);
+            let title = id_name(engine, &format!("{label}_{name}"), "Action");
+            engine.set_json(action, "name", json!(title))?;
+            if motion.animation == 0 {
+                playing.insert(object, Some((action, slot)));
+            } else {
+                // Nothing plays it: it is kept through a save by its fake user.
+                engine.set_json(action, "use_fake_user", json!(true))?;
+            }
+        }
+        for (object, action) in playing {
+            if engine.bound_action(object)? != action {
+                engine.bind_action(object, action)?;
+            }
         }
         let mut actions = Vec::new();
         for action in engine.items(Kind::Action) {

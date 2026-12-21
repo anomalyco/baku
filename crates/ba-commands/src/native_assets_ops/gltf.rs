@@ -673,20 +673,13 @@ fn decode(
         placed.push((node.index(), Target::Mesh(model.meshes.len())));
         model.meshes.push(mesh);
     }
-    let mut animations = document.animations();
-    if let Some(animation) = animations.next() {
+    for animation in document.animations() {
         if !(fps.is_finite() && fps > 0.) {
             return Err("the frame rate to bake the animation at is not positive".into());
         }
         bake(
             &document, &animation, &buffers, &placed, &roots, fps, &mut model,
         )?;
-        let others = animations.count();
-        if others > 0 {
-            model.warnings.push(format!(
-                "{others} more animation(s) not imported: only the file's first is"
-            ));
-        }
     }
     for (count, what) in [
         (skins, "skinned mesh(es) imported in their rest pose"),
@@ -941,8 +934,11 @@ fn bake(
     use gltf::animation::{Property, util::ReadOutputs};
     let label = animation
         .name()
+        .filter(|name| !name.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("animation {}", animation.index()));
+        .unwrap_or_else(|| format!("Animation_{}", animation.index()));
+    let index = model.animations.len();
+    model.animations.push(label.clone());
     let mut curves = Vec::new();
     let mut morphs = 0usize;
     for channel in animation.channels() {
@@ -1032,6 +1028,7 @@ fn bake(
         .iter()
         .filter(|(node, _)| moving[*node])
         .map(|(_, target)| Motion {
+            animation: index,
             target: *target,
             first_frame,
             transforms: Vec::new(),

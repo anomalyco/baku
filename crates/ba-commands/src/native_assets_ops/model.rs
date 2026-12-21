@@ -361,6 +361,8 @@ pub enum Target {
 /// An object's world transform at each whole frame from `first_frame` on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Motion {
+    /// Index into [`Model::animations`].
+    pub animation: usize,
     pub target: Target,
     pub first_frame: i32,
     /// Object to world, three rows of four, one per frame.
@@ -387,6 +389,9 @@ pub struct Model {
     pub meshes: Vec<Mesh>,
     pub cameras: Vec<Camera>,
     pub lights: Vec<Light>,
+    /// The name of each animation the motions belong to; the first is the
+    /// one the objects play.
+    pub animations: Vec<String>,
     pub motions: Vec<Motion>,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,

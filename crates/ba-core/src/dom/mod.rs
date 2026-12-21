@@ -4,6 +4,8 @@
 //! either half. Handles name a block *and* its lifetime, never a byte offset.
 //! A checkpoint pins the original bytes and the evaluated graph together.
 #![forbid(unsafe_code)]
+mod actions;
+pub use actions::BoundAction;
 mod animation;
 mod bulk;
 mod custom;

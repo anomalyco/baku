@@ -2631,3 +2631,82 @@ fn fbx_embeds_textures_and_reads_them_back() {
         assert!(feeds(&target, tree, principled, input).is_some(), "{input}");
     }
 }
+
+#[test]
+fn gltf_imports_every_animation_as_its_own_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut document: Value = serde_json::from_slice(&animated_gltf()).unwrap();
+    // A second animation slides both cameras with the first one's keys.
+    let animations = document["animations"].as_array_mut().unwrap();
+    let sampler = animations[0]["samplers"][1].clone();
+    animations.push(json!({
+        "name": "Slide",
+        "samplers": [sampler],
+        "channels": [
+            {"sampler": 0, "target": {"node": 1, "path": "translation"}},
+            {"sampler": 0, "target": {"node": 2, "path": "translation"}}
+        ]
+    }));
+    animations.push(json!({"samplers": [], "channels": []}));
+    let path = dir.path().join("two.gltf");
+    std::fs::write(&path, document.to_string()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    let mut actions: Vec<String> =
+        serde_json::from_value(imported["datablocks"]["actions"].clone()).unwrap();
+    actions.sort();
+    assert_eq!(
+        actions,
+        [
+            "Slide_Hero",
+            "Slide_Plan",
+            "Turn_Bulb",
+            "Turn_Hero",
+            "Turn_Key"
+        ]
+    );
+    let playing = |engine: &NativeEngine, name: &str| {
+        let object = engine.find(Kind::Object, name).unwrap();
+        engine
+            .bound_action(object)
+            .unwrap()
+            .map(|(action, _)| engine.value(action).unwrap().id_name().to_owned())
+    };
+    // The first animation plays; an object only a later one moves plays none.
+    assert_eq!(playing(&engine, "Hero").as_deref(), Some("Turn_Hero"));
+    assert_eq!(playing(&engine, "Bulb").as_deref(), Some("Turn_Bulb"));
+    assert_eq!(playing(&engine, "Plan"), None);
+    for (name, kept) in [
+        ("Slide_Hero", true),
+        ("Slide_Plan", true),
+        ("Turn_Hero", false),
+    ] {
+        let action = engine.find(Kind::Action, name).unwrap();
+        assert_eq!(
+            engine.get_json(action, "use_fake_user").unwrap(),
+            kept,
+            "{name}"
+        );
+    }
+    // What plays is the first animation's motion: the camera rises, it does not slide.
+    let out = dir.path().join("out.glb");
+    let params = json!({"path": text(&out), "frame_start": 0, "frame_end": 24});
+    run(&mut engine, "asset.export", params).unwrap();
+    let again = gltf::read(&std::fs::read(&out).unwrap(), &|_| Err("no files".into())).unwrap();
+    let hero = again.cameras.iter().position(|c| c.name == "Hero").unwrap();
+    let motion = again
+        .motions
+        .iter()
+        .find(|motion| motion.target == model::Target::Camera(hero))
+        .unwrap();
+    let (first, last) = (motion.transforms[0], motion.transforms[24]);
+    assert!((last[11] - first[11] - 2.).abs() < 1e-3 && (last[3] - first[3]).abs() < 1e-3);
+    assert_eq!(again.animations, ["Animation"]);
+    // Binding the second action makes it the motion.
+    let object = engine.find(Kind::Object, "Plan").unwrap();
+    let slide = engine.find(Kind::Action, "Slide_Plan").unwrap();
+    let hero_object = engine.find(Kind::Object, "Hero").unwrap();
+    let slot = engine.bound_action(hero_object).unwrap().unwrap().1;
+    engine.bind_action(object, Some((slide, slot))).unwrap();
+    assert_eq!(playing(&engine, "Plan").as_deref(), Some("Slide_Plan"));
+}
