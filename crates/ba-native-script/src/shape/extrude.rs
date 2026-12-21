@@ -31,6 +31,56 @@ fn intersects(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
     };
     straddles(a, b, c, d) && straddles(c, d, a, b)
 }
+fn check_segments(segments: &mut [(usize, usize, DVec2, DVec2)]) -> Result<()> {
+    segments.sort_unstable_by(|a, b| a.2.x.min(a.3.x).total_cmp(&b.2.x.min(b.3.x)));
+    for (i, &(u, v, a, b)) in segments.iter().enumerate() {
+        for &(x, y, c, d) in &segments[i + 1..] {
+            if c.x.min(d.x) > a.x.max(b.x) {
+                break;
+            }
+            if u != y && v != x {
+                ensure!(
+                    !intersects(a, b, c, d),
+                    "use simple contours without touching or crossing edges"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// Test every loop together. Disjoint cap triangulations alone cannot
+// detect a hole wall cutting into, or completely engulfing, another part.
+fn nesting(rings: &[Vec<[f32; 2]>]) -> Result<Vec<Option<usize>>> {
+    let areas: Vec<_> = rings.iter().map(|ring| area(ring)).collect();
+    let mut segments = Vec::new();
+    for ring in rings {
+        ensure!(
+            ring.len() >= 3,
+            "reduce width to keep each contour nondegenerate"
+        );
+        let start = segments.len();
+        for (i, (a, b)) in edges(ring).enumerate() {
+            segments.push((start + i, start + (i + 1) % ring.len(), a, b));
+        }
+    }
+    check_segments(&mut segments).context("reduce width to avoid intersecting contours")?;
+    let mut parents = Vec::with_capacity(rings.len());
+    for (i, ring) in rings.iter().enumerate() {
+        let parent = (0..rings.len())
+            .filter(|&j| i != j && contains(&rings[j], ring[0]))
+            .min_by(|&a, &b| areas[a].abs().total_cmp(&areas[b].abs()));
+        ensure!(
+            areas[i].is_finite()
+                && areas[i] != 0.
+                && (areas[i] > 0.) == parent.is_none_or(|j| areas[j] < 0.),
+            "reduce width to prevent overlapping islands or holes"
+        );
+        parents.push(parent);
+    }
+    Ok(parents)
+}
+
 fn caps(rings: &[&[[f32; 2]]]) -> Result<Vec<[u32; 3]>> {
     let mut contours = Vec::new();
     let mut segments = Vec::new();
@@ -76,20 +126,7 @@ fn caps(rings: &[&[[f32; 2]]]) -> Result<Vec<[u32; 3]>> {
         contours.push(poly);
         base += p.len();
     }
-    segments.sort_unstable_by(|a, b| a.2.x.min(a.3.x).total_cmp(&b.2.x.min(b.3.x)));
-    for (i, &(u, v, a, b)) in segments.iter().enumerate() {
-        for &(x, y, c, d) in &segments[i + 1..] {
-            if c.x.min(d.x) > a.x.max(b.x) {
-                break;
-            }
-            if u != y && v != x {
-                ensure!(
-                    !intersects(a, b, c, d),
-                    "use simple contours without touching or crossing edges"
-                );
-            }
-        }
-    }
+    check_segments(&mut segments)?;
     let tris = triangulate_idx(&contours, 0., false);
     ensure!(
         tris.len() == base + 2 * rings.len() - 4,
@@ -218,6 +255,7 @@ pub(super) fn vertical(g: &Geometry, width: f32, segs: usize) -> Result<Geometry
         "use a simple prism and reduce segments to at most 4096 contour points"
     );
     let mut rings = Vec::new();
+    let mut original = Vec::new();
     let mut changed = false;
     while let Some((&first, _)) = boundary.first_key_value() {
         let mut contour = Vec::new();
@@ -271,25 +309,30 @@ pub(super) fn vertical(g: &Geometry, width: f32, segs: usize) -> Result<Geometry
                 ring.push(q.as_vec2().to_array());
             }
         }
+        original.push(contour.iter().map(|v| v.as_vec2().to_array()).collect());
         rings.push(ring);
     }
     ensure!(changed, "choose vertical edges with a real corner");
-    // A top boundary walks counter-clockwise around each island and
-    // clockwise around holes. A post inside a hole is another island.
-    let (outer, holes): (Vec<_>, Vec<_>) = rings.into_iter().partition(|r| area(r) > 0.);
-    ensure!(!outer.is_empty(), hint);
-    let mut islands: Vec<_> = outer.into_iter().map(|ring| vec![ring]).collect();
-    for hole in holes {
-        let sample = *hole.first().context(hint)?;
-        let owner = islands
-            .iter_mut()
-            .filter(|rings| contains(&rings[0], sample))
-            .min_by(|a, b| area(&a[0]).total_cmp(&area(&b[0])))
-            .context(hint)?;
-        owner.push(hole);
+    // Preserve the containment tree, including nested posts and holes.
+    let parents = nesting(&rings)?;
+    ensure!(
+        parents == nesting(&original)?,
+        "reduce width to preserve island and hole clearance"
+    );
+    let mut islands = std::collections::BTreeMap::new();
+    let mut holes = Vec::new();
+    for (i, ring) in rings.into_iter().enumerate() {
+        if area(&ring) > 0. {
+            islands.insert(i, vec![ring]);
+        } else {
+            holes.push((parents[i].context(hint)?, ring));
+        }
+    }
+    for (parent, ring) in holes {
+        islands.get_mut(&parent).context(hint)?.push(ring);
     }
     let mut solids = Vec::with_capacity(islands.len());
-    for island in islands {
+    for island in islands.into_values() {
         solids.push(prism(island, lo.z, hi.z)?);
     }
     super::placement::join(&solids.iter().collect::<Vec<_>>())

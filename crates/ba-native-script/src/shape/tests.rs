@@ -297,6 +297,17 @@ fn vertical_rounds_preserve_islands_holes_and_open_boundaries() -> Result<()> {
         const frame=s.extrude2d([[-2,-2],[2,-2],[2,2],[-2,2]],-.5,.5,
             {holes:[[[-1,-1],[1,-1],[1,1],[-1,1]]]});
         const post=frame.add(s.box(1)).bevel("vertical",.1);
+        const corner=s.extrude2d([[-2,-2],[2,-2],[2,0],[0,0],[0,2],[-2,2]],-.5,.5);
+        for(const [part,x] of [[frame,.85],[corner,.15]]){
+            const pin=s.tube([[x,x,-.5],[x,x,.5]],.1,{segs:16});
+            const pair=part.add(pin);
+            if(!pair.bevel("vertical",.02).stats().watertight)throw new Error("valid clearance rejected");
+            for(const n of [1,4]){
+                let diagnostic="";
+                try{pair.bevel("vertical",.45,n);}catch(e){diagnostic=e.message;}
+                if(!diagnostic.includes("reduce width"))throw new Error("expected clearance error: "+diagnostic);
+            }
+        }
         let error="";
         try {s.tube([[0,0,0],[0,0,1]],.5,{segs:4,caps:false}).bevel("vertical",.05);}
         catch(e){error=e.message;}
