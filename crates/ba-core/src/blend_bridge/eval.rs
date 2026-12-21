@@ -931,13 +931,11 @@ fn run_stack<'a>(
                 Some(None)
             };
             // The bevel does not carry custom corner normals. It may run
-            // on them only ahead of a modifier that discards every one:
-            // Subsurf above level 0, or Weighted Normal without Keep Sharp
-            // (which falls back on them).
+            // on them only ahead of a modifier that writes a fresh corner
+            // normal layer: Subsurf above level 0, or Weighted Normal.
             let replaced = active.peek().is_some_and(|(_, next)| {
                 (next.kind == "SUBSURF" && next.render_levels.is_some_and(|l| l > 0))
-                    || (next.kind == "WEIGHTED_NORMAL"
-                        && file.get(next.old).is_some_and(|v| v.int("flag") & 1 == 0))
+                    || next.kind == "WEIGHTED_NORMAL"
             });
             if let Some(weights) = weights
                 && let Some(selected) = selected
@@ -1534,8 +1532,22 @@ fn evaluate_ordered(
             }
             Step::Geometry(Modifier::Subsurf(s), _)
             | Step::Subdivision(Modifier::Subsurf(s), _) => {
-                ensure!(selected.is_none(), "unordered face selection");
                 subdiv_order::restore(input, s.levels, &mut output).context("unordered subsurf")?;
+                if let Some(flags) = selected.as_deref_mut() {
+                    let cells = 1usize
+                        .checked_shl(s.levels)
+                        .context("subdivision too deep")?;
+                    let per_face = cells.checked_mul(cells).context("subdivision too deep")?;
+                    ensure!(
+                        flags.len().checked_mul(per_face) == Some(output.face_count()),
+                        "unordered face selection"
+                    );
+                    let mut expanded = Vec::with_capacity(output.face_count());
+                    for flag in flags.iter() {
+                        expanded.extend(std::iter::repeat_n(*flag, per_face));
+                    }
+                    *flags = expanded;
+                }
             }
             // The cage evaluator replays the edge list through a mirror or
             // an array. Where it cannot, it numbers the edges of a mesh

@@ -1327,6 +1327,99 @@ pub(super) fn apply(
 }
 
 #[cfg(test)]
+pub(super) struct TestBoxResult {
+    pub positions: Vec<[f32; 3]>,
+    pub faces: Vec<Vec<u32>>,
+}
+
+#[cfg(test)]
+pub(super) fn test_box_boolean(
+    operation: u8,
+    base_center: [f32; 3],
+    base_half: [f32; 3],
+    cutter_center: [f32; 3],
+    cutter_half: [f32; 3],
+) -> Result<TestBoxResult> {
+    const BOX: [[u32; 4]; 6] = [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 0, 4, 7],
+    ];
+    let box_points = |center: [f32; 3], half: [f32; 3]| -> Vec<[f32; 3]> {
+        let mut out = Vec::with_capacity(8);
+        for z in [-1., 1.] {
+            for y in [-1., 1.] {
+                for x in [-1., 1.] {
+                    out.push([
+                        center[0] + x * half[0],
+                        center[1] + y * half[1],
+                        center[2] + z * half[2],
+                    ]);
+                }
+            }
+        }
+        // Reorder the corner scan into the shared BOX corner indexing.
+        let order = [0usize, 1, 3, 2, 4, 5, 7, 6];
+        order.into_iter().map(|i| out[i]).collect()
+    };
+    let make_mesh = |half: [f32; 3]| BlendMesh {
+        positions: box_points([0.; 3], half),
+        corner_verts: BOX.iter().flatten().map(|&v| v as i32).collect(),
+        face_offsets: (0..=6).map(|i| i * 4).collect(),
+        material_indices: vec![0; 6],
+        sharp_face: vec![false; 6],
+        ..Default::default()
+    };
+    let engine = Engine::cpu();
+    let positions = box_points(base_center, base_half);
+    let mut topology = Topology::default();
+    for face in BOX {
+        topology.push(&face);
+    }
+    let cage = Cage::from_parts(
+        &engine,
+        engine.upload(
+            &positions
+                .iter()
+                .map(|&p| Vec4::new(p[0], p[1], p[2], 1.))
+                .collect::<Vec<_>>(),
+        )?,
+        engine.upload::<Vec2>(&[])?,
+        topology,
+        engine.upload(&[0u32; 6])?,
+        engine.upload(&[1u32; 6])?,
+    )?;
+    let operation = match operation % 3 {
+        0 => Operation::Intersect,
+        1 => Operation::Union,
+        _ => Operation::Difference,
+    };
+    let operand = Operand {
+        operation,
+        meshes: vec![OperandMesh {
+            mesh: make_mesh(cutter_half),
+            matrix: Mat4::from_translation(Vec3::from_array(cutter_center)),
+            reflected: false,
+            material_remap: vec![0],
+        }],
+    };
+    let mut uv = Vec::new();
+    let mut remaining = usize::MAX;
+    let cage = apply(&engine, &cage, &mut uv, &operand, &mut remaining)?;
+    let positions = cage
+        .positions
+        .cpu()?
+        .iter()
+        .map(|p| p.truncate().to_array())
+        .collect();
+    let faces = cage.topology.faces().map(|face| face.to_vec()).collect();
+    Ok(TestBoxResult { positions, faces })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
