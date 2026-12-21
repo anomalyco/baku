@@ -833,6 +833,33 @@ pub(in crate::blend_bridge::eval) fn apply(
             }
         }
     }
+    // A face with a nonzero normal whose boundary folds back along one of
+    // its edges (a zero corner angle) is declined; zero-normal faces and
+    // tiny positive angles follow the offset_meet epsilon rules directly.
+    for f in 0..bm.faces.len() as u32 {
+        let verts: Vec<u32> = bm
+            .loops_of_face(f)
+            .into_iter()
+            .map(|l| bm.loops.items[l as usize].v)
+            .collect();
+        if !verts.iter().any(|&v| bm.verts.items[v as usize].tag)
+            || bm.faces.items[f as usize].no == [0.; 3]
+        {
+            continue;
+        }
+        let co: Vec<V3> = verts
+            .iter()
+            .map(|&v| bm.verts.items[v as usize].co)
+            .collect();
+        let folded = co
+            .iter()
+            .zip(co.iter().cycle().skip(1))
+            .zip(co.iter().cycle().skip(2))
+            .any(|((&p, &v), &q)| angle(sub(p, v), sub(q, v)) < f32::EPSILON);
+        if folded {
+            return None;
+        }
+    }
     let uv_layers = bm.uv.len();
     let mut bevel = Bevel {
         bm,
