@@ -362,4 +362,423 @@ mod cases {
             Ok(())
         }
     }
+
+    // P-PC-60: generated skinning in the armature/mesh bind space, bone
+    // chains with constraints and driven influences, and saved pose matrices
+    // only where every evaluated stage keeps the saved value.
+    mod p_pc_60_rig_stacks {
+        use super::super::super::*;
+        use ba_anim::action::Values;
+        use ba_anim::pose::PosePlan;
+        use ba_anim::pose_order::{Link, Saved};
+        use ba_blend::pose::{COPY_LOCATION, Constraint, Pose, PoseChannel};
+        use ba_blend::rig::{Armature as Skeleton, Bone};
+        use ba_geonodes_gpu::{Armature, Engine, Topology};
+        use glam::{DMat4, EulerRot, Mat4, Quat, Vec3};
+        const TRIALS: usize = 1024;
+        const OBJECT: u64 = 11;
+
+        fn rng(seed: usize) -> impl FnMut() -> u32 {
+            let mut s = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            move || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 32) as u32
+            }
+        }
+
+        fn unit(next: &mut impl FnMut() -> u32) -> f64 {
+            f64::from(next() % 4096) / 4096.
+        }
+
+        fn range(next: &mut impl FnMut() -> u32, lo: f64, hi: f64) -> f64 {
+            lo + (hi - lo) * unit(next)
+        }
+
+        fn transform(next: &mut impl FnMut() -> u32) -> Mat4 {
+            let rotation = Quat::from_euler(
+                EulerRot::ZYX,
+                range(next, -3., 3.) as f32,
+                range(next, -1.4, 1.4) as f32,
+                range(next, -3., 3.) as f32,
+            );
+            let scale = Vec3::new(
+                range(next, 0.4, 2.0) as f32,
+                range(next, 0.4, 2.0) as f32,
+                range(next, 0.4, 2.0) as f32,
+            );
+            let location = Vec3::new(
+                range(next, -2., 2.) as f32,
+                range(next, -2., 2.) as f32,
+                range(next, -2., 2.) as f32,
+            );
+            Mat4::from_scale_rotation_translation(scale, rotation, location)
+        }
+
+        fn point(m: DMat4, p: [f64; 3]) -> [f64; 3] {
+            let x = m.x_axis.truncate();
+            let y = m.y_axis.truncate();
+            let z = m.z_axis.truncate();
+            let t = m.w_axis.truncate();
+            [
+                p[0] * x.x + p[1] * y.x + p[2] * z.x + t.x,
+                p[0] * x.y + p[1] * y.y + p[2] * z.y + t.y,
+                p[0] * x.z + p[1] * y.z + p[2] * z.z + t.z,
+            ]
+        }
+
+        fn as_d(m: Mat4) -> DMat4 {
+            DMat4::from_cols_array(&m.to_cols_array().map(f64::from))
+        }
+
+        // Linear blend skinning: every vertex travels through the bind
+        // space, sums weighted bone offsets and is divided by its summed
+        // weight; zero summed weight leaves it at the bind point.
+        #[test]
+        fn p_pc_60_generated_skin_lbs() -> Result<()> {
+            let engine = Engine::cpu();
+            let mut moved = 0usize;
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                let bones = 1 + (next() % 5) as usize;
+                let vertices = 1 + (next() % 7) as usize;
+                let palette: Vec<Mat4> = (0..bones).map(|_| transform(&mut next)).collect();
+                let pre = transform(&mut next);
+                let post = transform(&mut next);
+                let positions: Vec<Vec3> = (0..vertices)
+                    .map(|_| {
+                        Vec3::new(
+                            range(&mut next, -2., 2.) as f32,
+                            range(&mut next, -2., 2.) as f32,
+                            range(&mut next, -2., 2.) as f32,
+                        )
+                    })
+                    .collect();
+                let mut weights = Vec::with_capacity(vertices);
+                for vertex in 0..vertices {
+                    let mut row = Vec::new();
+                    let drop_vertex = next();
+                    if !drop_vertex.is_multiple_of(6) {
+                        for bone in 0..bones {
+                            if vertex == 0 || next().is_multiple_of(2) {
+                                let weight = range(&mut next, 0.05, 2.0) as f32;
+                                row.push((bone as u32, weight));
+                            }
+                        }
+                    }
+                    weights.push(row);
+                }
+                let cage =
+                    ba_geonodes_gpu::Mesh::new(&engine, &positions, Topology::default(), &[])?;
+                let armature = Armature {
+                    bones: vec![Mat4::IDENTITY; bones],
+                    weights: weights.clone(),
+                    dual_quaternion: false,
+                };
+                let mut program = armature.prepare_deform(&engine, &cage, &[])?;
+                let deformed = program.run_in_space(&engine, &palette, &[], pre, post)?;
+                let got = engine.download(&deformed.positions)?;
+                let pre64 = as_d(pre);
+                let post64 = as_d(post);
+                let bones64: Vec<DMat4> = palette.iter().copied().map(as_d).collect();
+                for (i, position) in positions.iter().enumerate() {
+                    let co = point(pre64, position.to_array().map(f64::from));
+                    let co32 = co.map(|v| v as f32);
+                    let mut delta = [0.0f64; 3];
+                    let mut sum = 0.0f64;
+                    for &(bone, weight) in &weights[i] {
+                        let after = point(bones64[bone as usize], co32.map(f64::from));
+                        let w = f64::from(weight);
+                        for k in 0..3 {
+                            delta[k] += w * (after[k] - co[k]);
+                        }
+                        sum += w;
+                    }
+                    let blended = if sum > 1e-4 {
+                        std::array::from_fn(|k| co[k] + delta[k] / sum)
+                    } else {
+                        co
+                    };
+                    let expected = point(post64, blended);
+                    let actual = got[i].to_array().map(f64::from);
+                    for k in 0..3 {
+                        assert!(
+                            (actual[k] - expected[k]).abs() <= 2e-4 * expected[k].abs().max(1.),
+                            "seed {seed} vertex {i} axis {k}: {actual:?} vs {expected:?}"
+                        );
+                    }
+                    if sum > 1e-4 && !weights[i].is_empty() {
+                        moved += 1;
+                    }
+                }
+            }
+            assert!(moved > 0);
+            Ok(())
+        }
+
+        fn close(a: Mat4, b: DMat4, tolerance: f64) -> bool {
+            a.to_cols_array()
+                .iter()
+                .zip(b.to_cols_array())
+                .all(|(x, y)| (f64::from(*x) - y).abs() <= tolerance * y.abs().max(1.))
+        }
+
+        fn make_bone(
+            index: usize,
+            parent: Option<usize>,
+            rest: Mat4,
+            offset: Mat4,
+            head: Vec3,
+        ) -> Bone {
+            Bone {
+                old: 0,
+                name: format!("b{index}"),
+                parent,
+                parent_old: 0,
+                children: Vec::new(),
+                head: head.to_array(),
+                tail: (head + Vec3::Y).to_array(),
+                roll: 0.0,
+                arm_head: rest.w_axis.truncate().to_array(),
+                arm_tail: (rest.w_axis + rest.y_axis).truncate().to_array(),
+                arm_roll: 0.0,
+                rest: rest.to_cols_array_2d(),
+                bone_mat: glam::Mat3::from_mat4(offset).to_cols_array_2d(),
+                length: 1.0,
+                flag: 0,
+                segments: 1,
+                inherit_scale_mode: 0,
+            }
+        }
+
+        // Pose channels, Copy Location constraints and the influence values
+        // a driver writes follow the same base-then-constraint rule as an
+        // independent double-precision sweep in hierarchy order. Saved pose
+        // matrices are used only on a settled cycle and never on an acyclic
+        // pose.
+        #[test]
+        fn p_pc_60_chain_constraints_drivers_and_saved() -> Result<()> {
+            let (mut constrained_count, mut driven_off, mut declined, mut settled) = (0, 0, 0, 0);
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                let count = 2 + (next() % 5) as usize;
+                let cyclic_case = seed % 4 == 0;
+                let fixed = cyclic_case && (seed / 4) % 2 == 0;
+                let mut parents = vec![None; count];
+                let mut targets = vec![None; count];
+                if cyclic_case {
+                    for (bone, parent) in parents.iter_mut().enumerate().skip(2) {
+                        *parent = Some((bone - 1).min(1));
+                    }
+                    targets[0] = Some(1);
+                    targets[1] = Some(0);
+                } else {
+                    for (bone, parent) in parents.iter_mut().enumerate().skip(1) {
+                        if next().is_multiple_of(2) {
+                            *parent = Some(bone - 1);
+                        }
+                    }
+                    for (bone, target) in targets.iter_mut().enumerate() {
+                        if next().is_multiple_of(2) {
+                            let earlier = next() as usize % bone.max(1);
+                            if earlier < bone {
+                                *target = Some(earlier);
+                            }
+                        }
+                    }
+                }
+                let mut bones: Vec<Bone> = Vec::new();
+                let mut channels = Vec::new();
+                let mut offsets = Vec::new();
+                let mut locations = Vec::new();
+                let mut share = Vec3::new(
+                    range(&mut next, -2., 2.) as f32,
+                    range(&mut next, -2., 2.) as f32,
+                    range(&mut next, -2., 2.) as f32,
+                );
+                for (bone, parent) in parents.iter().copied().enumerate() {
+                    let mut offset = transform(&mut next);
+                    if cyclic_case && parent.is_none() {
+                        offset.w_axis = share.extend(1.0);
+                    }
+                    let mut head = offset.w_axis.truncate();
+                    let rest = match parent {
+                        Some(parent) => {
+                            head.y -= 1.0;
+                            Mat4::from_cols_array_2d(&bones[parent].rest) * offset
+                        }
+                        None => offset,
+                    };
+                    let mut effective = offset;
+                    if parent.is_some() {
+                        effective.w_axis.y = head.y + 1.0;
+                    }
+                    let location = if parent.is_some() || cyclic_case {
+                        Vec3::ZERO
+                    } else {
+                        Vec3::new(
+                            range(&mut next, -1., 1.) as f32,
+                            range(&mut next, -1., 1.) as f32,
+                            range(&mut next, -1., 1.) as f32,
+                        )
+                    };
+                    if cyclic_case && parent.is_none() {
+                        share = offset.w_axis.truncate();
+                    }
+                    locations.push(location);
+                    offsets.push(effective.as_dmat4());
+                    channels.push(PoseChannel {
+                        name: format!("b{bone}"),
+                        location: location.to_array(),
+                        ..PoseChannel::default()
+                    });
+                    bones.push(make_bone(bone, parent, rest, offset, head));
+                }
+                let mut extras = Vec::new();
+                let mut driven = Values::new();
+                let mut constraint_on = vec![false; count];
+                for (bone, target) in targets.iter().copied().enumerate() {
+                    if let Some(target) = target {
+                        let drive = next() % 3;
+                        let value = if drive == 0 { 0.0 } else { 1.0 };
+                        let original = 0.0;
+                        if value == 1.0 {
+                            constrained_count += 1;
+                        } else {
+                            driven_off += 1;
+                        }
+                        channels[bone].constraints.push(Constraint {
+                            kind: COPY_LOCATION,
+                            name: "C".into(),
+                            flags: 0,
+                            influence: original,
+                            owner_space: 2,
+                            target_space: 2,
+                            target: OBJECT,
+                            subtarget: format!("b{target}"),
+                            data_flags: 7,
+                            ..Constraint::default()
+                        });
+                        if drive != 0 {
+                            driven.insert(
+                                (
+                                    format!(
+                                        "pose.bones[{:?}].constraints[{:?}].influence",
+                                        channels[bone].name, "C"
+                                    ),
+                                    0,
+                                ),
+                                value,
+                            );
+                        }
+                        constraint_on[bone] = value == 1.0;
+                    }
+                    extras.push(Vec::new());
+                }
+                let armature = Skeleton {
+                    old: 0,
+                    name: "rig".into(),
+                    roots: (0..count).filter(|&b| parents[b].is_none()).collect(),
+                    bones,
+                };
+                let pose_data = Pose { channels };
+                // Independent hierarchy sweep in double precision.
+                let mut model = vec![DMat4::IDENTITY; count];
+                if !cyclic_case {
+                    for bone in 0..count {
+                        let base = match parents[bone] {
+                            Some(parent) => model[parent] * offsets[bone],
+                            None => offsets[bone],
+                        };
+                        let mut m = base * DMat4::from_translation(locations[bone].as_dvec3());
+                        if constraint_on[bone]
+                            && let Some(target) = targets[bone]
+                        {
+                            m.w_axis = model[target].w_axis;
+                        }
+                        model[bone] = m;
+                    }
+                }
+                let mut saved = Saved::default();
+                for (bone, channel) in pose_data.channels.iter().enumerate() {
+                    let mut matrix = if cyclic_case {
+                        let current = channel_base(channel);
+                        Mat4::from_cols_array_2d(&armature.bones[bone].rest)
+                            * Mat4::from_cols_array_2d(&current)
+                    } else {
+                        transform(&mut next)
+                    };
+                    if cyclic_case && !fixed && bone == 1 {
+                        matrix.w_axis.x += 0.3;
+                    }
+                    saved.matrices.push(matrix);
+                    let link = |c: &Constraint| Link {
+                        bone: (!c.subtarget.is_empty()).then(|| c.subtarget.clone()),
+                    };
+                    saved
+                        .links
+                        .push(channel.constraints.iter().map(link).collect());
+                }
+                let evaluate = |plan: PosePlan| {
+                    plan.evaluate(
+                        plan.channels(),
+                        Mat4::IDENTITY,
+                        &Default::default(),
+                        &driven,
+                    )
+                };
+                let result = PosePlan::new_with_saved(
+                    armature.clone(),
+                    OBJECT,
+                    &pose_data,
+                    (extras, Vec::new()),
+                    &saved,
+                )
+                .and_then(evaluate);
+                match (cyclic_case, fixed) {
+                    (false, _) => {
+                        let got = result?;
+                        for (bone, (a, b)) in got.iter().zip(&model).enumerate() {
+                            assert!(
+                                close(*a, *b, 1e-4),
+                                "seed {seed} bone {bone}: saved matrix changed an acyclic pose"
+                            );
+                        }
+                    }
+                    (true, true) => {
+                        let got = result?;
+                        for (bone, m) in got.iter().enumerate() {
+                            assert!(
+                                close(*m, saved.matrices[bone].as_dmat4(), 1e-4),
+                                "seed {seed} bone {bone}"
+                            );
+                        }
+                        settled += 1;
+                    }
+                    (true, false) => match result {
+                        Ok(_) => panic!("seed {seed}: unsettled cycle accepted saved matrices"),
+                        Err(error) => {
+                            let error = format!("{error:#}");
+                            assert!(
+                                error.contains("cyclic pose constraints")
+                                    || error.contains("unsupported pose relations"),
+                                "seed {seed}: {error}"
+                            );
+                            declined += 1;
+                        }
+                    },
+                }
+            }
+            assert!(constrained_count > 0 && driven_off > 0 && declined > 0 && settled > 0);
+            Ok(())
+        }
+
+        fn channel_base(channel: &PoseChannel) -> [[f32; 4]; 4] {
+            ba_anim::armature::Transform::from_channel(channel)
+                .matrix()
+                .map(|m| m.to_cols_array_2d())
+                .unwrap_or([[0.0; 4]; 4])
+        }
+    }
 }
