@@ -644,7 +644,7 @@ fn operators_run_natively_or_in_bl_ops() {
         ("bpy.ops.wm.save_mainfile();", "is not available"),
         (
             "bpy.ops.import_anim.bvh({filepath: '/a.bvh'});",
-            "its body (native_assets_ops::bvh::import) is not bound to this host yet",
+            "its body (native_assets_ops::bvh::import) is not bound to this host yet. Build",
         ),
         (
             "bpy.ops.object.select_all({action: 'ALL'});",

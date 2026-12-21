@@ -719,9 +719,12 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
         }
         // An operator whose body is the session's file reader or writer.
         if let Some(binding) = host_io {
+            let Some(entry) = binding.bound else {
+                return Err(thrown(&ShimError::unsupported(binding.unavailable())));
+            };
             let started = Instant::now();
             let jail = std::sync::Arc::clone(&run.jail);
-            let result = binding.run(&mut super::host_io::HostIoCall {
+            let result = entry(&mut super::host_io::HostIoCall {
                 engine: &mut *run.engine,
                 jail: &jail,
                 files: run.commands.files(),

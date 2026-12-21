@@ -5,7 +5,7 @@
 
 use super::fs::{FileTracking, Jail};
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_protocol::CommandError;
 use serde_json::{Map, Value};
 
 /// What a bound entry point is given: the document, the run's file roots and journal, and
@@ -104,18 +104,11 @@ pub(super) fn binding(op: &str) -> Option<&'static Binding> {
 }
 
 impl Binding {
-    /// Run the operator, or say that nothing serves it yet.
-    pub(super) fn run(&self, call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
-        match self.bound {
-            Some(entry) => entry(call),
-            None => Err(CommandError::new(
-                ErrorCode::InvalidState,
-                format!(
-                    "bpy.ops.{} is not available: its body ({}) is not bound to this host yet",
-                    self.op, self.entry
-                ),
-            )
-            .with_hint(self.meanwhile)),
-        }
+    /// Why the operator cannot run while nothing is bound to it, and what to call instead.
+    pub(super) fn unavailable(&self) -> String {
+        format!(
+            "bpy.ops.{} is not available: its body ({}) is not bound to this host yet. {}",
+            self.op, self.entry, self.meanwhile
+        )
     }
 }
