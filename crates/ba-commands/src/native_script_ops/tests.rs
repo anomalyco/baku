@@ -643,6 +643,10 @@ fn operators_run_natively_or_in_bl_ops() {
         ),
         ("bpy.ops.wm.save_mainfile();", "is not available"),
         (
+            "bpy.ops.import_anim.bvh({filepath: '/a.bvh'});",
+            "its body (native_assets_ops::bvh::import) is not bound to this host yet",
+        ),
+        (
             "bpy.ops.object.select_all({action: 'ALL'});",
             "not an enum item",
         ),
@@ -2531,5 +2535,31 @@ fn an_argument_that_is_not_there_is_not_a_default() {
     assert_eq!(
         bench.result(&format!("const m = D.materials.new('M'); const out = []; const linked = D.libraries.load('{lib}', {{objects: ['Cube'], link: true}}).objects[0]; for (const f of [() => {{ D.objects.get('Camera').active_material = m; }}, () => {{ D.objects.new('E', null).active_material = m; }}, () => {{ linked.active_material = null; }}, () => {{ D.objects.get('Cube').active_material = null; }}]) {{ try {{ f(); out.push('ran'); }} catch (e) {{ out.push(e.code); }} }} return [out, D.objects.get('Camera').material_slots.length, D.objects.get('Cube').material_slots.length];")),
         json!([["RNA_READ_ONLY", "RNA_READ_ONLY", "RNA_LINKED", "ran"], 0, 0])
+    );
+}
+
+/// Operators with a script body, on the factory scene. The values are what Blender gives
+/// for the same program.
+#[test]
+fn script_operators_do_what_blender_s_do() {
+    let mut bench = Bench::new();
+    let out = bench.result(include_str!("test_operators.js"));
+    assert_eq!(
+        out,
+        json!({
+            "to_deltas": [["FINISHED"], [0, 0, 0], [1, 2, 3], [0.1, 0.2, 0.3], [1, 1, 1], [2, 2, 2]],
+            // Not served yet, and said so: the curves are reached through the action's slot.
+            "anim_to_deltas": "RNA_ERROR",
+            "swap": [["FINISHED"], 1080, 1920],
+            "select_camera": [["FINISHED"], ["Camera"], "Camera"],
+            "pattern": [["FINISHED"], ["Light"], ["FINISHED"], ["Camera", "Cube", "Light"]],
+            "hierarchy": [["FINISHED"], ["Light"], "Light", ["FINISHED"], ["Cube", "Light"], ["FINISHED"]],
+            "hide_clear": [["FINISHED"], false, false],
+            "isolate": [["FINISHED"], [["Camera", false], ["Cube", false], ["Light", false]]],
+            "subsurf": [["FINISHED"], [["SUBSURF", 2]], ["FINISHED"], [["SUBSURF", 3]]],
+            "props": [["FINISHED"], ["height"]],
+            "rename": [["FINISHED"], ["Camera", "LIGHT", "TUBE"]],
+            "randomize": [["FINISHED"], 3],
+        })
     );
 }

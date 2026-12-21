@@ -837,8 +837,7 @@ fn execute(
     limits: Limits,
     commands: &[String],
     extensions: Option<(ba_ext::Registry, Option<PathBuf>)>,
-    cancel: Option<CancelCheck>,
-    budget: Arc<Budget>,
+    (cancel, budget): (Option<CancelCheck>, Arc<Budget>),
 ) -> Result<Option<Outcome>, CommandError> {
     let ext = match extensions {
         Some((registry, unbound)) => super::extensions::object(registry, unbound),
@@ -1416,8 +1415,7 @@ pub(super) fn run(
                         &commands,
                         // A program the .blend carries has no ba.extensions.
                         (!origin.is_file_carried()).then_some((extensions, unbound_lockfile)),
-                        cancel,
-                        Arc::clone(&budget),
+                        (cancel, Arc::clone(&budget)),
                     )
                 })
             })

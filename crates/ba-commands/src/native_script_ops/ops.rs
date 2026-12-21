@@ -708,12 +708,34 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
         }
         let refusal = run.policy.operator_arguments_refusal(&op, &kwargs);
         let keys = spec(&op);
+        let host_io = super::host_io::binding(&op);
         // A poll answers; it does not throw for an operator this run cannot call.
         if poll {
-            return Ok(HostValue::Bool(refusal.is_none() && keys.is_some()));
+            let served = keys.is_some() || host_io.is_some_and(|binding| binding.bound.is_some());
+            return Ok(HostValue::Bool(refusal.is_none() && served));
         }
         if let Some(error) = refusal {
             return Err(refused(run, error));
+        }
+        // An operator whose body is the session's file reader or writer.
+        if let Some(binding) = host_io {
+            let started = Instant::now();
+            let jail = std::sync::Arc::clone(&run.jail);
+            let result = binding.run(&mut super::host_io::HostIoCall {
+                engine: &mut *run.engine,
+                jail: &jail,
+                files: run.commands.files(),
+                kwargs: &kwargs,
+            });
+            run.stats.record(&name, &result, None, started);
+            return match result {
+                Ok(value) => {
+                    run.touched = true;
+                    let status = value["status"].as_str().unwrap_or("FINISHED").to_owned();
+                    Ok(HostValue::array([HostValue::from(status)]))
+                }
+                Err(error) => Err(super::rna::command_thrown(&name, &error)),
+            };
         }
         let Some(keys) = keys else {
             let error = ShimError::unsupported(format!(

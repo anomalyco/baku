@@ -15,26 +15,46 @@
 //! program has the session's authority, while a program a .blend carries gets a closed profile
 //! of in-memory scene editing, enforced at the host boundary below JavaScript.
 //!
+//! `post` runs the session's commands once the program committed: `inspect`, `checkpoint`,
+//! and the steps that publish a file for the caller, `save` (a fresh copy of the scene),
+//! `preview` (its image) and `log` (one row of a JSONL file under the root). Every step is
+//! admitted and every destination checked before the program's first write; a step that fails
+//! afterwards is reported in the receipt, and the edit and what was published before it stand.
+//!
+//! Extensions are the session's ([`CommandHost::extensions_project`]): `ext:` imports and
+//! `ba.extensions` load code verified against that project's lockfile, never against a
+//! lockfile under the program's root, and a program a .blend carries has none. The operator
+//! table is also a module, `import "bl_ops"`, whose `call` and `poll` go through the same
+//! checks as `bpy.ops`. `ba.mesh.from_buffers` hands its typed arrays to the command typed,
+//! beside its JSON.
+//!
+//! Deleting an object (`bpy.ops.object.delete`, `D.objects.remove`) unlinks its users as
+//! Blender does: a child's parent, a constraint's target, a modifier's object, a camera slot
+//! and a driver's variable let go of it. A property an F-curve or a driver the engine
+//! evaluates animates reads as the scene's frame has it, as `matrix_world` does; what the
+//! program wrote reads as written until the frame changes, and a key inserted after a frame
+//! change stores the animated value.
+//!
 //! What this host does not do yet is refused where it is asked for, never done by halves:
 //!
-//! - `post.save`, `post.preview` and `post.log` (publishing files after a run), extensions
-//!   (`ext:` imports), `ba.mesh.from_buffers`, and `import "bl_ops"` (operators go through
-//!   `bpy.ops`).
-//! - `fs.write` through a hard link; `bulk.vertex_groups` `remove` and `clear`;
-//!   `bulk.mesh_upload` `colors` into an attribute the mesh does not have;
-//!   `Mesh.uv_layers.new`; node groups other than shader trees; a driver's variables; options
-//!   of `D.images.new` past its size; data
-//!   functions that read or write a file (`D.images.load`, `Image.save`, ...).
-//! - `bpy.ops.object.delete` of an object something else still points at (a constraint's
-//!   target, a modifier's object): the scene's camera and children's parents let go, the rest
-//!   is refused and nothing is deleted.
+//! - `fs.write` through a hard link; removing a mesh attribute (`attributes.remove`); node
+//!   groups other than shader trees; a driver's variables; options of `D.images.new` past
+//!   its size; data functions that read or write a file (`D.images.load`, `Image.save`, ...).
+//! - The operators whose body is a file reader or writer of the session (BVH, SVG, UV
+//!   layout, FBX, glTF, the Cycles file tools): each is named in `host_io`'s table, where
+//!   its entry point is bound, and refused until it is.
+//! - Operators of the `bl_ops` table whose body needs what the document engine does not
+//!   hold yet: edit mode and its selection, pose mode and bone data, the sequencer, rigid
+//!   bodies, particle and fluid systems, grease pencil, Freestyle, geometry node groups, the
+//!   3D cursor, the clipboard, a custom property's UI data and an action's slots. Such an
+//!   operator's poll is false or its body throws at the first thing it cannot reach, and the
+//!   document is as it was.
 //!
-//! And four things it does more coarsely than Blender: `changed` counts a data-block whose
+//! And three things it does more coarsely than Blender: `changed` counts a data-block whose
 //! stored records differ, a value-preserving rewrite included; a write to one element of a
 //! vector on a record a data-block owns (a node socket, a modifier) is checked against drivers
-//! and keys as a write of the whole vector; a transform read back after `frame_set` is the
-//! authored one, where `matrix_world` is the animated one; and `Mesh.materials` lists the
-//! materials in use, where `Object.material_slots` keeps an empty slot's place.
+//! and keys as a write of the whole vector; and `Mesh.materials` lists the materials in use,
+//! where `Object.material_slots` keeps an empty slot's place.
 //!
 //! An operator whose body is JavaScript (the `bl_ops` table) is checked against the run's
 //! policy before it runs, as a courtesy with a clear error: its body reaches the document only
@@ -53,6 +73,8 @@ mod bulk;
 mod columns;
 #[cfg(feature = "script")]
 mod extensions;
+#[cfg(feature = "script")]
+mod host_io;
 #[cfg(feature = "script")]
 mod modules;
 #[cfg(feature = "script")]
@@ -78,6 +100,8 @@ pub use origin::{
 #[cfg(feature = "script")]
 pub use budget::{budget_expired, outside_budget};
 pub use fs::{FileTracking, RunFiles};
+#[cfg(feature = "script")]
+pub use host_io::{HostIo, HostIoCall};
 #[cfg(feature = "script")]
 pub use scope::{active_jail, in_script};
 

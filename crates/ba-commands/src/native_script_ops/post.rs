@@ -239,9 +239,9 @@ fn round_floats(value: &mut Value) {
                 .as_f64()
                 .filter(|f| f.is_finite())
                 .map(|f| (f * 100_000.0).round() / 100_000.0);
+            // A negative zero is zero.
             *value = match rounded {
-                Some(f) if f == 0.0 => json!(0.0),
-                Some(f) => json!(f),
+                Some(f) => json!(if f == 0.0 { 0.0 } else { f }),
                 None => Value::Null,
             };
         }

@@ -853,6 +853,87 @@ fn idprop_set(args: Vec<HostValue>) -> Host {
     })
 }
 
+/// `record.id_data`: the data-block a record belongs to, itself for a data-block.
+fn id_data(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let owner = handle.owner();
+        if run.engine.value(handle)?.field("id.name").is_some() {
+            return Ok(wrap_record(run, handle));
+        }
+        let found = [
+            Kind::Object,
+            Kind::Mesh,
+            Kind::Material,
+            Kind::Scene,
+            Kind::Collection,
+            Kind::Camera,
+            Kind::Light,
+            Kind::Armature,
+            Kind::Action,
+            Kind::World,
+            Kind::Image,
+            Kind::ShaderNodeTree,
+            Kind::Text,
+            Kind::Library,
+        ]
+        .into_iter()
+        .flat_map(|kind| run.engine.items(kind))
+        .find(|id| id.old() == owner);
+        Ok(match found {
+            Some(id) => wrap_record(run, id),
+            None => HostValue::Null,
+        })
+    })
+}
+
+/// `id.session_uid`: a number that names the data-block for as long as the file is open.
+fn session_uid(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        run.engine.value(handle)?;
+        Ok(HostValue::Number(handle.old() as f64))
+    })
+}
+
+/// `__rna.idpropSetTyped(record, name, type, json)`: a custom property written as a double or
+/// an array of doubles whatever the number looks like, which is how an operator's script body
+/// sets a float property to a whole number.
+fn idprop_set_typed(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let key = text(&args, 1)?;
+        let tag = text(&args, 2)?;
+        let parsed: Value = match args.get(3) {
+            Some(HostValue::String(text)) => serde_json::from_str(&text.to_string_lossy())
+                .map_err(|_| ShimError::value("idpropSetTyped: the value is not JSON"))?,
+            Some(value) => to_json(value)?,
+            None => Value::Null,
+        };
+        let double = |value: &Value| {
+            value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .map(|number| json!(number))
+                .ok_or_else(|| ShimError::value("idpropSetTyped: expected a finite number"))
+        };
+        let value = match (tag.as_str(), &parsed) {
+            ("double", value) => double(value)?,
+            ("double_array", Value::Array(items)) => {
+                Value::Array(items.iter().map(double).collect::<Rna<_>>()?)
+            }
+            _ => {
+                return Err(ShimError::value(format!(
+                    "idpropSetTyped: '{tag}' is not double or double_array with a matching value"
+                )));
+            }
+        };
+        run.touched = true;
+        run.engine.idprop_set(handle, &key, value)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
 fn idprop_remove(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
@@ -1197,7 +1278,7 @@ fn unique_attribute_name(taken: &[String], name: &str) -> String {
     loop {
         number += 1;
         let candidate = format!("{base}.{number:03}");
-        if !taken.iter().any(|other| *other == candidate) {
+        if !taken.contains(&candidate) {
             return candidate;
         }
     }
@@ -1862,6 +1943,9 @@ pub(super) fn functions() -> HostValue {
     }));
     for (name, f) in [
         ("mlen", mesh_len as Plain),
+        ("idpropSetTyped", idprop_set_typed),
+        ("iddata", id_data),
+        ("uid", session_uid),
         ("attrs", mesh_attributes),
         ("attrnew", mesh_attribute_new),
         ("pydata", mesh_from_pydata),

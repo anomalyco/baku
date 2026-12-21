@@ -171,6 +171,10 @@ __method(__SB, "keyframe_delete", function (data_path, opts, frame) { let index 
 __method(__SB, "driver_add", function (data_path, index) { const r = __host.drvadd(this.__h, data_path, index === undefined ? -1 : index).map(__wrap); return index === undefined || index < 0 ? (r.length === 1 ? r[0] : r) : r[0]; });
 __method(__SB, "driver_remove", function (data_path, index) { return __host.drvrem(this.__h, data_path, index === undefined ? -1 : index); });
 __method(__SB, "toString", function () { return "<" + this.__type + ">"; });
+__member(__SB, "id_data", function () { return __wrap(__host.iddata(this.__h)); });
+__member(__SB, "session_uid", function () { return __host.uid(this.__h); });
+const __ID_TYPES = { Object: "OBJECT", Mesh: "MESH", Material: "MATERIAL", Scene: "SCENE", Collection: "COLLECTION", Camera: "CAMERA", Light: "LIGHT", Armature: "ARMATURE", Action: "ACTION", World: "WORLD", Image: "IMAGE", Text: "TEXT", Library: "LIBRARY", NodeTree: "NODETREE", ShaderNodeTree: "NODETREE" };
+__member(__SB, "id_type", function () { return __ID_TYPES[this.__type]; });
 __member(__SB, "is_editable", function () { const library = this.library; return library === null || library === undefined; });
 
 /* A mesh's element collections: their length, and whole columns by foreach_get/foreach_set. */
@@ -392,6 +396,8 @@ function __proto(type) {
   else if (type === "Text") __text_members(p);
   else if (type === "Camera") __camera_members(p);
   else if (type === "FCurve") __fcurve_members(p);
+  /* Asked for by operators that would otherwise find no slot and do nothing. */
+  else if (type === "AnimData") __member(p, "action_slot", function () { throw __err(Error, "AnimData.action_slot: this engine does not reach an action's slot through its user yet", "RNA_ERROR"); });
   else if (type === "Image") __refused_members(p, type, ["pack", "reload", "save", "save_render", "unpack"]);
   else if (type === "Library") __refused_members(p, type, ["reload", "unpack"]);
   __PROTOS.set(type, p); return p;
