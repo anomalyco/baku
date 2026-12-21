@@ -480,29 +480,11 @@ fn scene_objects(engine: &NativeEngine) -> Rna<Vec<Handle>> {
     engine.collection_items(scene, "objects")
 }
 
-/// Remove objects as Blender's delete does: what pointed at one (the scene's camera, a child's
-/// parent) lets go first.
+/// Remove objects as Blender's delete does: what pointed at one (a scene's camera, a child's
+/// parent, a constraint's target, a modifier's object, a driver's variable) lets go of it.
 fn delete(engine: &mut NativeEngine, doomed: &[Handle]) -> Rna<()> {
-    let scenes = engine.items(Kind::Scene);
-    for scene in scenes {
-        if engine
-            .ptr(scene, "camera")?
-            .is_some_and(|camera| doomed.contains(&camera))
-        {
-            engine.set_ptr(scene, "camera", None)?;
-        }
-    }
-    for object in engine.items(Kind::Object) {
-        // A doomed child lets go too, so its doomed parent can go before it.
-        if engine
-            .ptr(object, "parent")?
-            .is_some_and(|parent| doomed.contains(&parent))
-        {
-            engine.set_ptr(object, "parent", None)?;
-        }
-    }
     for object in doomed {
-        engine.remove(*object)?;
+        engine.remove_object_unlinking(*object)?;
     }
     Ok(())
 }
@@ -726,12 +708,37 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
         }
         let refusal = run.policy.operator_arguments_refusal(&op, &kwargs);
         let keys = spec(&op);
+        let host_io = super::host_io::binding(&op);
         // A poll answers; it does not throw for an operator this run cannot call.
         if poll {
-            return Ok(HostValue::Bool(refusal.is_none() && keys.is_some()));
+            let served = keys.is_some() || host_io.is_some_and(|binding| binding.bound.is_some());
+            return Ok(HostValue::Bool(refusal.is_none() && served));
         }
         if let Some(error) = refusal {
             return Err(refused(run, error));
+        }
+        // An operator whose body is the session's file reader or writer.
+        if let Some(binding) = host_io {
+            let Some(entry) = binding.bound else {
+                return Err(thrown(&ShimError::unsupported(binding.unavailable())));
+            };
+            let started = Instant::now();
+            let jail = std::sync::Arc::clone(&run.jail);
+            let result = entry(&mut super::host_io::HostIoCall {
+                engine: &mut *run.engine,
+                jail: &jail,
+                files: run.commands.files(),
+                kwargs: &kwargs,
+            });
+            run.stats.record(&name, &result, None, started);
+            return match result {
+                Ok(value) => {
+                    run.touched = true;
+                    let status = value["status"].as_str().unwrap_or("FINISHED").to_owned();
+                    Ok(HostValue::array([HostValue::from(status)]))
+                }
+                Err(error) => Err(super::rna::command_thrown(&name, &error)),
+            };
         }
         let Some(keys) = keys else {
             let error = ShimError::unsupported(format!(

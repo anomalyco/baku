@@ -9,6 +9,7 @@ use super::rna::{command_thrown, not_serving};
 use super::scope::{Refs, Run, Stats, enter, with_run};
 use super::{CancelCheck, MAX_RESULT_BYTES, Session};
 use crate::handlers::script_modules::{Roots, SourceLimits, Stats as ImportStats};
+use crate::native_core_ops::mesh::buffers::with_columns;
 use ba_blend::Blend;
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{
@@ -31,7 +32,7 @@ const FILE_SCRIPT_MAX_STEPS: u64 = 100_000_000;
 const WATCH_SLICE: Duration = Duration::from_millis(5);
 const WATCH_FLOOR: Duration = Duration::from_millis(1);
 /// The most files and previews a run's result lists.
-const MAX_FILES: usize = 20;
+pub(super) const MAX_FILES: usize = 20;
 
 /// A position the VM reports in the stub-prefixed source, as the program's own.
 pub(super) fn program_location((line, column): (u32, u32)) -> (u32, u32) {
@@ -441,15 +442,6 @@ fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, Comman
             "Run 'ba {cmd} --background true' at the top level (or the MCP tool with background: true), then job.wait for the result; a call inside script.run always runs synchronously, so drop background here."
         )));
     }
-    // Its columns are typed arrays handed to the command beside its JSON, which this host does
-    // not carry yet: refused rather than uploaded as lists of numbers.
-    if cmd == "mesh.from_buffers" {
-        return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            "mesh.from_buffers is not available to a program on this host yet",
-        )
-        .with_hint("Upload the columns with bulk.mesh_upload."));
-    }
     if run.commands.writes_scene(cmd, &params) {
         run.touched = true;
         run.wrote = true;
@@ -537,13 +529,6 @@ fn rolled_back_to(run: &Run<'_>) -> Option<(Value, String)> {
 /// a promise of its result.
 fn command_fn(cmd: String) -> HostFunction {
     HostFunction::new(move |args, call| {
-        let params = match args.first() {
-            None | Some(HostValue::Undefined | HostValue::Null) => Ok(json!({})),
-            // A typed array reaches the command as an array of its numbers.
-            Some(value) => super::rna::to_json(value).map_err(|error| {
-                invalid(format!("Invalid parameters for '{cmd}': {}", error.message))
-            }),
-        };
         let location = call.location().map(program_location);
         let result = with_run(|run| {
             if run.cancelled() {
@@ -553,7 +538,20 @@ fn command_fn(cmd: String) -> HostFunction {
                 ));
             }
             let started = Instant::now();
-            let result = params.and_then(|params| dispatch(run, &cmd, params));
+            let params = match args.first() {
+                None | Some(HostValue::Undefined | HostValue::Null) => Ok((json!({}), None)),
+                // The vertex columns go to the command typed, beside its JSON.
+                Some(value) if cmd == "mesh.from_buffers" => {
+                    super::columns::split(value).map(|(params, columns)| (params, Some(columns)))
+                }
+                // A typed array reaches any other command as an array of its numbers.
+                Some(value) => super::rna::to_json(value).map(|params| (params, None)),
+            }
+            .map_err(|error| invalid(format!("Invalid parameters for '{cmd}': {}", error.message)));
+            let result = params.and_then(|(params, columns)| match columns {
+                Some(columns) => with_columns(columns, || dispatch(run, &cmd, params)),
+                None => dispatch(run, &cmd, params),
+            });
             run.stats.record(&cmd, &result, location, started);
             if let Ok(value) = &result {
                 collect(run, &cmd, value);
@@ -838,9 +836,13 @@ fn execute(
     data: Value,
     limits: Limits,
     commands: &[String],
-    cancel: Option<CancelCheck>,
-    budget: Arc<Budget>,
+    extensions: Option<(ba_ext::Registry, Option<PathBuf>)>,
+    (cancel, budget): (Option<CancelCheck>, Arc<Budget>),
 ) -> Result<Option<Outcome>, CommandError> {
+    let ext = match extensions {
+        Some((registry, unbound)) => super::extensions::object(registry, unbound),
+        None => HostValue::Undefined,
+    };
     let bulk = super::bulk::object();
     let mut ba = namespace("", commands);
     // Also ba.bulk: programs look for everything under ba.
@@ -858,6 +860,7 @@ fn execute(
                 ("params", HostValue::from_json(&data)),
                 ("__rna", rna.clone()),
                 ("fs", fs.clone()),
+                ("__ext", ext.clone()),
             ]
         })
         .extension(modules.clone())
@@ -1264,6 +1267,13 @@ pub(super) fn run(
     {
         roots.0.push(dir.to_path_buf());
     }
+    // Extensions are the session's: a lockfile under the program's root (a cloned repository,
+    // a downloaded folder) binds nothing.
+    let ext_project = session.commands.extensions_project();
+    let unbound_lockfile =
+        super::extensions::unbound_lockfile(ext_project.as_deref(), root.as_deref());
+    let extensions = ba_ext::Registry::new(ext_project.clone(), params)
+        .map_err(|error| super::extensions::command_error(&error))?;
     let source = format!("{STUB}\n{code}");
     let stub_bytes = source.len() - code.len();
     let (module_system, imports) = modules::system(
@@ -1273,6 +1283,9 @@ pub(super) fn run(
             entry: max_source + stub_bytes,
             module: max_source,
         },
+        &extensions,
+        unbound_lockfile.as_deref(),
+        origin,
     );
     // Every command the session serves, except those that would recurse or need the socket, and
     // except what this origin may not run.
@@ -1352,7 +1365,9 @@ pub(super) fn run(
             .and_then(Value::as_bool)
             .unwrap_or(true);
     let rollback = params["rollback"] == true;
-    let jail = Arc::new(Jail::new(root.clone(), fs_modules, max_source as u64));
+    let jail = Arc::new(
+        Jail::new(root.clone(), fs_modules, max_source as u64).with_extensions(ext_project),
+    );
     // What an earlier command left pending is not this run's to report or to bring back.
     session.engine.clear_animated_writes();
     // An atomic run is a restore point: the document as it is now, and the journal's position
@@ -1382,25 +1397,32 @@ pub(super) fn run(
         replaced: None,
         max_array_length: limits.max_array_length.unwrap_or(usize::MAX) as u64,
         max_heap_bytes: limits.max_heap_bytes.unwrap_or(u64::MAX),
+        asset_pins: Default::default(),
+        held: Default::default(),
+        flushed: Default::default(),
     };
     let cancel = run.cancel.clone();
     let active_jail = Arc::clone(&run.jail);
     let outcome = enter(&mut run, || {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             super::scope::with_jail(active_jail, || {
-                execute(
-                    &compiled,
-                    &module_system,
-                    data,
-                    limits,
-                    &commands,
-                    cancel,
-                    Arc::clone(&budget),
-                )
+                ba_ext::assets::with_offline(params["offline_assets"] == true, || {
+                    execute(
+                        &compiled,
+                        &module_system,
+                        data,
+                        limits,
+                        &commands,
+                        // A program the .blend carries has no ba.extensions.
+                        (!origin.is_file_carried()).then_some((extensions, unbound_lockfile)),
+                        (cancel, Arc::clone(&budget)),
+                    )
+                })
             })
         }))
     });
-    let animated = run.engine.take_animated_writes();
+    let mut animated = run.engine.take_animated_writes();
+    animated.retain(|entry| !run.flushed.values().flatten().any(|own| own == entry));
     run.warnings.extend(animated_write_warnings(&animated));
     let stats = std::mem::take(&mut run.stats);
     let (calls, errors) = (

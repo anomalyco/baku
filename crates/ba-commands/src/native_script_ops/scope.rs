@@ -9,7 +9,7 @@ use ba_core::dom::{Handle, Kind, NativeEngine, RnaRef, ShimError};
 use ba_protocol::CommandError;
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -134,6 +134,15 @@ pub(super) struct Run<'a> {
     pub(super) replaced: Option<serde_json::Value>,
     pub(super) max_array_length: u64,
     pub(super) max_heap_bytes: u64,
+    /// The assets of each extension operation the run resolved, by its selector: an asset is
+    /// read as it was pinned then.
+    pub(super) asset_pins: HashMap<String, BTreeMap<String, ba_ext::AssetSpec>>,
+    /// The properties (and elements, -1 for all of one) the program wrote since the frame last
+    /// changed: each reads back as written, not as animated.
+    pub(super) held: HashSet<(Handle, String, i32)>,
+    /// What the engine noted as a write over an F-curve when it was the host that settled a
+    /// property on its animated value: not a write to warn the program about.
+    pub(super) flushed: HashMap<(Handle, String), Vec<Value>>,
 }
 
 impl Run<'_> {

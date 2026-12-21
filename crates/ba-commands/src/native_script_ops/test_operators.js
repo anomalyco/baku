@@ -1,0 +1,27 @@
+const out = {}; const r = (a) => Array.from(a).map((v) => Math.round(v * 1000) / 1000);
+const cube = D.objects.get('Cube'), cam = D.objects.get('Camera'), light = D.objects.get('Light');
+const pick = (...obs) => { for (const o of Array.from(D.objects)) { o.select_set(obs.includes(o)); } C.view_layer.objects.active = obs[0]; };
+pick(cube);
+cube.location = [1, 2, 3]; cube.rotation_euler = [0.1, 0.2, 0.3]; cube.scale = [2, 2, 2];
+out.to_deltas = [bpy.ops.object.transforms_to_deltas({mode: 'ALL'}), r(cube.location), r(cube.delta_location), r(cube.delta_rotation_euler), r(cube.scale), r(cube.delta_scale)];
+cube.location = [0, 0, 0]; cube.keyframe_insert('location', -1, 1); cube.location = [4, 0, 0]; cube.keyframe_insert('location', -1, 10);
+try { out.anim_to_deltas = bpy.ops.object.anim_transforms_to_deltas(); } catch (e) { out.anim_to_deltas = e.code; }
+out.swap = [bpy.ops.render.swap_dimensions(), C.scene.render.resolution_x, C.scene.render.resolution_y];
+bpy.ops.object.select_all({action: 'DESELECT'});
+out.select_camera = [bpy.ops.object.select_camera(), C.selected_objects.map((o) => o.name), C.view_layer.objects.active.name];
+out.pattern = [bpy.ops.object.select_pattern({pattern: 'L*', extend: false}), C.selected_objects.map((o) => o.name), bpy.ops.object.select_pattern({pattern: 'c*', case_sensitive: false, extend: true}), C.selected_objects.map((o) => o.name).sort()];
+light.parent = cube; pick(cube);
+out.hierarchy = [bpy.ops.object.select_hierarchy({direction: 'CHILD', extend: false}), C.selected_objects.map((o) => o.name), C.view_layer.objects.active.name, bpy.ops.object.select_hierarchy({direction: 'PARENT', extend: true}), C.selected_objects.map((o) => o.name).sort(), bpy.ops.object.select_hierarchy({direction: 'PARENT'})];
+cube.hide_render = true; light.hide_render = true;
+out.hide_clear = [bpy.ops.object.hide_render_clear_all(), cube.hide_render, light.hide_render];
+pick(cube);
+out.isolate = [bpy.ops.object.isolate_type_render(), Array.from(D.objects).map((o) => [o.name, o.hide_render]).sort()];
+bpy.ops.object.hide_render_clear_all();
+pick(cube);
+out.subsurf = [bpy.ops.object.subdivision_set({level: 2}), Array.from(cube.modifiers).map((m) => [m.type, m.levels]), bpy.ops.object.subdivision_set({level: 1, relative: true}), Array.from(cube.modifiers).map((m) => [m.type, m.levels])];
+cube['height'] = 2.5; cube['prop'] = 1.0;
+out.props = [bpy.ops.wm.properties_remove({data_path: 'object', property_name: 'prop'}), cube.keys().sort()];
+pick(cube, light);
+out.rename = [bpy.ops.wm.batch_rename({data_type: 'OBJECT', data_source: 'SELECT', actions: [{type: 'REPLACE', replace_src: 'Cu', replace_dst: 'Tu'}, {type: 'CASE', case_method: 'UPPER'}]}), D.objects.keys().sort()];
+out.randomize = [bpy.ops.object.randomize_transform({random_seed: 3, use_loc: true, loc: [1, 1, 1], use_rot: false, use_scale: false}), r(D.objects.get('LIGHT').location).length];
+return out;

@@ -323,7 +323,10 @@ fn get(args: Vec<HostValue>) -> Host {
         }
         match reference.get(run.engine, &key) {
             Ok(RnaValue::Ref(target)) => Ok(wrap(run, target)),
-            Ok(RnaValue::Value(value)) => Ok(HostValue::from_json(&value)),
+            Ok(RnaValue::Value(value)) => Ok(HostValue::from_json(&match &reference {
+                RnaRef::Record(handle) => animated(run, *handle, &key, value),
+                _ => value,
+            })),
             Err(error) if error.code == BA_ERR_NOT_FOUND => Ok(match &reference {
                 RnaRef::Record(handle) => match described(run.engine, *handle, &key)? {
                     Some(value) => HostValue::from_json(&value),
@@ -336,6 +339,99 @@ fn get(args: Vec<HostValue>) -> Host {
     })
 }
 
+/// Whether animation may reach the record: its data-block has animation data, or it is part
+/// of a node tree, which holds its own.
+fn may_be_animated(run: &Run<'_>, handle: Handle) -> bool {
+    let Ok(value) = run.engine.value(handle) else {
+        return false;
+    };
+    if matches!(value.ty(), "bNode" | "bNodeSocket" | "bNodeTree") {
+        return true;
+    }
+    let owner = if value.field("id.name").is_some() {
+        Some(value)
+    } else {
+        value.get(handle.owner())
+    };
+    owner.is_some_and(|owner| owner.field("adt").is_some() && owner.ptr("adt") != 0)
+}
+
+/// A property as the scene's frame has it: where an F-curve or a driver animates an element,
+/// its value at the current frame, as Blender's last evaluation left it in the data-block.
+/// What the program wrote since the frame last changed is still what it wrote.
+fn animated(run: &Run<'_>, handle: Handle, key: &str, authored: Value) -> Value {
+    let scalar = |value: &Value| matches!(value, Value::Number(_) | Value::Bool(_));
+    let len = match &authored {
+        Value::Array(items) if !items.is_empty() && items.iter().all(scalar) => items.len(),
+        value if scalar(value) => 1,
+        _ => return authored,
+    };
+    if !may_be_animated(run, handle) || run.held.contains(&(handle, key.to_owned(), -1)) {
+        return authored;
+    }
+    let Ok(Some(sampled)) = run.engine.animated_values(handle, key, len) else {
+        return authored;
+    };
+    // An integer or a flag takes the whole part of the curve's value, as RNA is written.
+    let coerce = |authored: &Value, value: f32| match authored {
+        Value::Bool(_) => json!(value as i64 != 0),
+        Value::Number(n) if n.is_f64() => json!(value),
+        _ => json!(value as i64),
+    };
+    let element = |index: usize, authored: &Value| match sampled.get(index).copied().flatten() {
+        Some(value) if !run.held.contains(&(handle, key.to_owned(), index as i32)) => {
+            coerce(authored, value)
+        }
+        _ => authored.clone(),
+    };
+    match &authored {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| element(index, item))
+                .collect(),
+        ),
+        value => element(0, value),
+    }
+}
+
+/// The program wrote the property: it reads back what it wrote until the frame changes.
+fn hold(run: &mut Run<'_>, handle: Handle, key: &str, index: i32) {
+    if may_be_animated(run, handle) {
+        run.held.insert((handle, key.to_owned(), index));
+        run.flushed.remove(&(handle, key.to_owned()));
+    }
+}
+
+/// Before a key is inserted, the property holds what the scene's frame has for it, so a key
+/// inserted after a frame change stores the animated value, as Blender's does. The engine
+/// takes this for a write over an F-curve; it is remembered as the host's own.
+fn settle(run: &mut Run<'_>, handle: Handle, path: &str) -> Rna<()> {
+    if !may_be_animated(run, handle) {
+        return Ok(());
+    }
+    let Ok(authored) = run.engine.get_json(handle, path) else {
+        return Ok(());
+    };
+    let now = animated(run, handle, path, authored.clone());
+    if now == authored {
+        return Ok(());
+    }
+    let before = run.engine.animated_writes();
+    run.engine.set_json(handle, path, now)?;
+    let noted: Vec<Value> = run
+        .engine
+        .animated_writes()
+        .into_iter()
+        .filter(|entry| !before.contains(entry))
+        .collect();
+    run.flushed
+        .entry((handle, path.to_owned()))
+        .or_default()
+        .extend(noted);
+    Ok(())
+}
 /// What a record says of itself that the engine's property table does not carry: a modifier's
 /// and a constraint's type, a node's type name, an F-curve's path, a library's file.
 fn described(engine: &ba_core::dom::NativeEngine, handle: Handle, key: &str) -> Rna<Option<Value>> {
@@ -409,6 +505,9 @@ fn set(args: Vec<HostValue>) -> Host {
             .set(run.engine, &key, value)
             .map_err(|error| at(run, &reference, &key, error))?;
         run.touched = true;
+        if let RnaRef::Record(handle) = &reference {
+            hold(run, *handle, &key, -1);
+        }
         Ok(HostValue::Undefined)
     })
 }
@@ -668,7 +767,12 @@ fn remove(args: Vec<HostValue>) -> Host {
                         "expected a data-block of this collection ({kind:?})"
                     )));
                 }
-                run.engine.remove(item)?
+                // An object goes with its users unlinked, as `do_unlink` has it by default.
+                if *kind == Kind::Object {
+                    run.engine.remove_object_unlinking(item)?;
+                } else {
+                    run.engine.remove(item)?
+                }
             }
             RnaRef::Children(owner, key) => match key.as_str() {
                 "modifiers" => run.engine.remove_modifier(*owner, item)?,
@@ -749,6 +853,87 @@ fn idprop_set(args: Vec<HostValue>) -> Host {
     })
 }
 
+/// `record.id_data`: the data-block a record belongs to, itself for a data-block.
+fn id_data(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let owner = handle.owner();
+        if run.engine.value(handle)?.field("id.name").is_some() {
+            return Ok(wrap_record(run, handle));
+        }
+        let found = [
+            Kind::Object,
+            Kind::Mesh,
+            Kind::Material,
+            Kind::Scene,
+            Kind::Collection,
+            Kind::Camera,
+            Kind::Light,
+            Kind::Armature,
+            Kind::Action,
+            Kind::World,
+            Kind::Image,
+            Kind::ShaderNodeTree,
+            Kind::Text,
+            Kind::Library,
+        ]
+        .into_iter()
+        .flat_map(|kind| run.engine.items(kind))
+        .find(|id| id.old() == owner);
+        Ok(match found {
+            Some(id) => wrap_record(run, id),
+            None => HostValue::Null,
+        })
+    })
+}
+
+/// `id.session_uid`: a number that names the data-block for as long as the file is open.
+fn session_uid(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        run.engine.value(handle)?;
+        Ok(HostValue::Number(handle.old() as f64))
+    })
+}
+
+/// `__rna.idpropSetTyped(record, name, type, json)`: a custom property written as a double or
+/// an array of doubles whatever the number looks like, which is how an operator's script body
+/// sets a float property to a whole number.
+fn idprop_set_typed(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let key = text(&args, 1)?;
+        let tag = text(&args, 2)?;
+        let parsed: Value = match args.get(3) {
+            Some(HostValue::String(text)) => serde_json::from_str(&text.to_string_lossy())
+                .map_err(|_| ShimError::value("idpropSetTyped: the value is not JSON"))?,
+            Some(value) => to_json(value)?,
+            None => Value::Null,
+        };
+        let double = |value: &Value| {
+            value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .map(|number| json!(number))
+                .ok_or_else(|| ShimError::value("idpropSetTyped: expected a finite number"))
+        };
+        let value = match (tag.as_str(), &parsed) {
+            ("double", value) => double(value)?,
+            ("double_array", Value::Array(items)) => {
+                Value::Array(items.iter().map(double).collect::<Rna<_>>()?)
+            }
+            _ => {
+                return Err(ShimError::value(format!(
+                    "idpropSetTyped: '{tag}' is not double or double_array with a matching value"
+                )));
+            }
+        };
+        run.touched = true;
+        run.engine.idprop_set(handle, &key, value)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
 fn idprop_remove(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
@@ -782,9 +967,10 @@ fn keyframe_insert(args: Vec<HostValue>) -> Host {
         let handle = run.refs.record(number(&args, 0)?)?;
         let path = text(&args, 1)?;
         let index = number(&args, 2)? as i32;
+        let frame = frame_of(args.get(3))?;
         run.touched = true;
-        run.engine
-            .keyframe_insert(handle, &path, index, frame_of(args.get(3))?)?;
+        settle(run, handle, &path)?;
+        run.engine.keyframe_insert(handle, &path, index, frame)?;
         Ok(HostValue::Bool(true))
     })
 }
@@ -893,6 +1079,8 @@ fn frame_set(args: Vec<HostValue>) -> Host {
         };
         run.touched = true;
         run.engine.frame_set_subframe(frame as i32, subframe)?;
+        // The frame's evaluation writes every animated property over what was written.
+        run.held.clear();
         Ok(HostValue::Undefined)
     })
 }
@@ -1035,6 +1223,7 @@ fn set_element(args: Vec<HostValue>) -> Host {
             }
         }
         run.touched = true;
+        hold(run, *handle, &key, index as i32);
         Ok(HostValue::Undefined)
     })
 }
@@ -1052,6 +1241,139 @@ fn uv_names(args: Vec<HostValue>) -> Host {
     })
 }
 
+/// A mesh's attributes as `[name, domain, type, elements]`, in stored order.
+fn mesh_attributes(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        Ok(HostValue::array(
+            run.engine
+                .mesh_attributes(handle)?
+                .into_iter()
+                .map(|attribute| {
+                    HostValue::array([
+                        HostValue::from(attribute.name),
+                        HostValue::from(attribute.domain),
+                        HostValue::from(attribute.data_type),
+                        HostValue::Number(attribute.len as f64),
+                    ])
+                }),
+        ))
+    })
+}
+
+/// `name`, or the first `name.NNN` no attribute of the mesh has, as Blender names a new one.
+fn unique_attribute_name(taken: &[String], name: &str) -> String {
+    if !taken.iter().any(|other| other == name) {
+        return name.to_string();
+    }
+    let (base, start) = match name.rsplit_once('.') {
+        Some((base, digits))
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (base, digits.parse::<u64>().unwrap_or(0))
+        }
+        _ => (name, 0),
+    };
+    let mut number = start;
+    loop {
+        number += 1;
+        let candidate = format!("{base}.{number:03}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+    }
+}
+
+/// `Mesh.attributes.new(name, type, domain)`, and the UV map and colour attribute forms of it:
+/// a new attribute under a name no other has, holding Blender's default for its type (a
+/// colour white, a rotation none, anything else zero) or, for a UV map made with `do_init`,
+/// the active UV map's coordinates. Returns the name it got.
+fn mesh_attribute_new(args: Vec<HostValue>) -> Host {
+    use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let name = text(&args, 1)?;
+        let type_name = text(&args, 2)?;
+        let domain_name = text(&args, 3)?;
+        let copy_active_uv = matches!(args.get(4), Some(HostValue::Bool(true)));
+        if name.is_empty() {
+            return Err(ShimError::value("an attribute needs a name"));
+        }
+        let ty = MeshAttributeType::from_name(&type_name).ok_or_else(|| {
+            ShimError::value(format!(
+                "attribute type '{type_name}' is not one this engine creates: BOOLEAN, INT, FLOAT, FLOAT2, FLOAT_VECTOR, FLOAT_COLOR, BYTE_COLOR or QUATERNION"
+            ))
+        })?;
+        let domain = MeshAttributeDomain::from_name(&domain_name).ok_or_else(|| {
+            ShimError::value(format!(
+                "attribute domain '{domain_name}' is not POINT, EDGE, FACE or CORNER"
+            ))
+        })?;
+        let existing = run.engine.mesh_attributes(handle)?;
+        if type_name == "FLOAT2"
+            && domain_name == "CORNER"
+            && existing
+                .iter()
+                .filter(|a| a.data_type == "FLOAT2" && a.domain == "CORNER")
+                .count()
+                >= 8
+        {
+            return Err(ShimError::value("a mesh holds at most 8 UV maps"));
+        }
+        let taken: Vec<String> = existing.into_iter().map(|a| a.name).collect();
+        let name = unique_attribute_name(&taken, &name);
+        let mesh = run.engine.mesh_read(handle)?;
+        let elements = match domain {
+            MeshAttributeDomain::Point => mesh.positions.len(),
+            MeshAttributeDomain::Edge => mesh.edges.len(),
+            MeshAttributeDomain::Face => mesh.face_count(),
+            MeshAttributeDomain::Corner => mesh.corner_verts.len(),
+        };
+        let count = elements
+            .checked_mul(ty.width())
+            .ok_or_else(|| ShimError::range("attribute too large"))?;
+        run.touched = true;
+        match ty {
+            MeshAttributeType::Bool | MeshAttributeType::Int => run.engine.mesh_attribute_set(
+                handle,
+                &name,
+                domain,
+                ty,
+                MeshAttributeValues::Ints(&vec![0; count]),
+            )?,
+            MeshAttributeType::ByteColor => run.engine.mesh_attribute_set(
+                handle,
+                &name,
+                domain,
+                ty,
+                MeshAttributeValues::Bytes(&vec![255; count]),
+            )?,
+            _ => {
+                let values: Vec<f32> = match ty {
+                    MeshAttributeType::FloatColor => vec![1.; count],
+                    MeshAttributeType::Quaternion => [1., 0., 0., 0.]
+                        .iter()
+                        .copied()
+                        .cycle()
+                        .take(count)
+                        .collect(),
+                    MeshAttributeType::Float2 if copy_active_uv && mesh.uvs.len() == elements => {
+                        mesh.uvs.iter().flatten().copied().collect()
+                    }
+                    _ => vec![0.; count],
+                };
+                run.engine.mesh_attribute_set(
+                    handle,
+                    &name,
+                    domain,
+                    ty,
+                    MeshAttributeValues::Floats(&values),
+                )?
+            }
+        }
+        Ok(HostValue::from(name))
+    })
+}
 /// A driver's expression by its F-curve: read, or written when a second argument is given.
 /// Null for a curve that is not a driver's.
 fn driver_expression(args: Vec<HostValue>) -> Host {
@@ -1334,6 +1656,15 @@ fn column(
     let count = match base {
         "uv_layers" | "uv_layer" => mesh_count(run, handle, "loops")?,
         "vertices" | "edges" | "polygons" | "loops" => mesh_count(run, handle, base)?,
+        // An attribute holds one value for each element of its own domain.
+        "attributes" | "color_attributes" => {
+            let name = collection.split_once('.').map_or("", |(_, name)| name);
+            run.engine
+                .mesh_attributes(handle)?
+                .into_iter()
+                .find(|attribute| attribute.name == name)
+                .map_or(0, |attribute| attribute.len)
+        }
         _ => 0,
     };
     if count == 0 && items == 0 && matches!(base, "vertices" | "edges" | "polygons" | "loops") {
@@ -1612,6 +1943,11 @@ pub(super) fn functions() -> HostValue {
     }));
     for (name, f) in [
         ("mlen", mesh_len as Plain),
+        ("idpropSetTyped", idprop_set_typed),
+        ("iddata", id_data),
+        ("uid", session_uid),
+        ("attrs", mesh_attributes),
+        ("attrnew", mesh_attribute_new),
         ("pydata", mesh_from_pydata),
         ("warn", warn),
     ] {
