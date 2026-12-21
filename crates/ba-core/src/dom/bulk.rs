@@ -2612,6 +2612,417 @@ fn rebuild_weights(
     Ok(())
 }
 
+/// The mesh element an attribute holds one value for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshAttributeDomain {
+    Point,
+    Edge,
+    Face,
+    Corner,
+}
+
+impl MeshAttributeDomain {
+    /// From Blender's name: `POINT`, `EDGE`, `FACE` or `CORNER`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "POINT" => Self::Point,
+            "EDGE" => Self::Edge,
+            "FACE" => Self::Face,
+            "CORNER" => Self::Corner,
+            _ => return None,
+        })
+    }
+
+    fn code(self) -> i64 {
+        match self {
+            Self::Point => DOMAIN_POINT,
+            Self::Edge => DOMAIN_EDGE,
+            Self::Face => DOMAIN_FACE,
+            Self::Corner => DOMAIN_CORNER,
+        }
+    }
+
+    fn count(self, counts: &MeshCounts) -> usize {
+        match self {
+            Self::Point => counts.verts,
+            Self::Edge => counts.edges,
+            Self::Face => counts.faces,
+            Self::Corner => counts.corners,
+        }
+    }
+}
+
+/// The value type of a mesh attribute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshAttributeType {
+    Bool,
+    Int,
+    Float,
+    Float2,
+    FloatVector,
+    FloatColor,
+    ByteColor,
+    Quaternion,
+}
+
+impl MeshAttributeType {
+    /// From Blender's name: `BOOLEAN`, `INT`, `FLOAT`, `FLOAT2`, `FLOAT_VECTOR`,
+    /// `FLOAT_COLOR`, `BYTE_COLOR` or `QUATERNION`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "BOOLEAN" => Self::Bool,
+            "INT" => Self::Int,
+            "FLOAT" => Self::Float,
+            "FLOAT2" => Self::Float2,
+            "FLOAT_VECTOR" => Self::FloatVector,
+            "FLOAT_COLOR" => Self::FloatColor,
+            "BYTE_COLOR" => Self::ByteColor,
+            "QUATERNION" => Self::Quaternion,
+            _ => return None,
+        })
+    }
+
+    /// Values per element in a buffer of this type.
+    pub fn width(self) -> usize {
+        match self {
+            Self::Bool | Self::Int | Self::Float => 1,
+            Self::Float2 => 2,
+            Self::FloatVector => 3,
+            Self::FloatColor | Self::ByteColor | Self::Quaternion => 4,
+        }
+    }
+
+    fn code(self) -> i64 {
+        match self {
+            Self::Bool => DT_BOOL,
+            Self::Int => DT_INT32,
+            Self::Float => DT_FLOAT,
+            Self::Float2 => DT_FLOAT2,
+            Self::FloatVector => DT_FLOAT3,
+            Self::FloatColor => DT_FLOAT_COLOR,
+            Self::ByteColor => DT_BYTE_COLOR,
+            Self::Quaternion => DT_QUATERNION,
+        }
+    }
+}
+
+/// The values of one attribute, `width` per element in element order.
+#[derive(Clone, Copy, Debug)]
+pub enum MeshAttributeValues<'a> {
+    /// For the float types, and for a byte colour given as linear RGBA.
+    Floats(&'a [f32]),
+    /// For `Int` and `Bool` (nonzero is true).
+    Ints(&'a [i32]),
+    /// For `ByteColor`: sRGB RGBA bytes, stored as they are.
+    Bytes(&'a [u8]),
+}
+
+fn unit_to_byte(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+fn linear_to_srgb(value: f32) -> f32 {
+    if value <= 0.003_130_8 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn encode_attribute(
+    ty: MeshAttributeType,
+    values: MeshAttributeValues<'_>,
+    count: usize,
+    endian: Endian,
+) -> Result<Vec<u8>> {
+    let expected = count
+        .checked_mul(ty.width())
+        .ok_or_else(|| ShimError::range("buffer too large"))?;
+    let sized = |got: usize| {
+        if got == expected {
+            Ok(())
+        } else {
+            Err(ShimError::value(format!(
+                "expected {expected} values, got {got}"
+            )))
+        }
+    };
+    let finite = |values: &[f32]| {
+        if values.iter().all(|value| value.is_finite()) {
+            Ok(())
+        } else {
+            Err(ShimError::value("non-finite float in buffer"))
+        }
+    };
+    match (ty, values) {
+        (MeshAttributeType::Bool, MeshAttributeValues::Ints(values)) => {
+            sized(values.len())?;
+            Ok(values.iter().map(|&value| u8::from(value != 0)).collect())
+        }
+        (MeshAttributeType::Int, MeshAttributeValues::Ints(values)) => {
+            sized(values.len())?;
+            let mut bytes = vec![0u8; values.len() * 4];
+            for (dst, &value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                put_i32(endian, dst, value);
+            }
+            Ok(bytes)
+        }
+        (MeshAttributeType::ByteColor, MeshAttributeValues::Bytes(values)) => {
+            sized(values.len())?;
+            Ok(values.to_vec())
+        }
+        (MeshAttributeType::ByteColor, MeshAttributeValues::Floats(values)) => {
+            sized(values.len())?;
+            finite(values)?;
+            Ok(values
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|rgba| {
+                    [
+                        unit_to_byte(linear_to_srgb(rgba[0])),
+                        unit_to_byte(linear_to_srgb(rgba[1])),
+                        unit_to_byte(linear_to_srgb(rgba[2])),
+                        unit_to_byte(rgba[3]),
+                    ]
+                })
+                .collect())
+        }
+        (
+            MeshAttributeType::Float
+            | MeshAttributeType::Float2
+            | MeshAttributeType::FloatVector
+            | MeshAttributeType::FloatColor
+            | MeshAttributeType::Quaternion,
+            MeshAttributeValues::Floats(values),
+        ) => {
+            sized(values.len())?;
+            finite(values)?;
+            let mut bytes = vec![0u8; values.len() * 4];
+            for (dst, &value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                put_f32(endian, dst, value);
+            }
+            Ok(bytes)
+        }
+        (ty, _) => Err(ShimError::value(format!(
+            "buffer kind does not match attribute type {ty:?}"
+        ))),
+    }
+}
+
+/// The domain and type Blender fixes for the name, or an error for a name that belongs to
+/// the mesh's topology.
+fn builtin_attribute(name: &str) -> Result<Option<(MeshAttributeDomain, MeshAttributeType)>> {
+    match name {
+        "position" | ".edge_verts" | ".corner_vert" | ".corner_edge" => Err(ShimError::value(
+            format!("attribute '{name}' is mesh topology: replace the geometry instead"),
+        )),
+        "material_index" => Ok(Some((MeshAttributeDomain::Face, MeshAttributeType::Int))),
+        "sharp_face" => Ok(Some((MeshAttributeDomain::Face, MeshAttributeType::Bool))),
+        "sharp_edge" => Ok(Some((MeshAttributeDomain::Edge, MeshAttributeType::Bool))),
+        _ => Ok(None),
+    }
+}
+
+/// Where an attribute being set already sits in the mesh's table, and the blocks only it
+/// uses.
+struct AttrSlot {
+    index: usize,
+    superseded: Vec<u64>,
+}
+
+/// The first of the mesh's name pointers `fields` that is unset gets its own copy of `name`.
+fn name_unset_pointers(e: &mut Edit, mesh_old: u64, fields: &[&str], name: &[u8]) -> Result<()> {
+    let mesh_key = Key::id(mesh_old);
+    for field in fields {
+        let unset = {
+            let mesh = e.value(mesh_key)?;
+            mesh.field(field).is_some() && mesh.ptr(field) == 0
+        };
+        if unset {
+            let key = e.raw(mesh_old, name)?;
+            e.ptr(mesh_key, field, key.old)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_attribute(
+    e: &mut Edit,
+    mesh_old: u64,
+    slot: Option<&AttrSlot>,
+    name: &str,
+    domain: MeshAttributeDomain,
+    ty: MeshAttributeType,
+    count: usize,
+    payload: &[u8],
+) -> Result<()> {
+    let mesh_key = Key::id(mesh_old);
+    let (attrs_old, attrs_num) = {
+        let mesh = e.value(mesh_key)?;
+        let count = mesh.int("attribute_storage.dna_attributes_num");
+        (
+            mesh.ptr("attribute_storage.dna_attributes"),
+            usize::try_from(count).map_err(|_| ShimError::invalid("negative attribute count"))?,
+        )
+    };
+    let file = e.file;
+    let header = file.header();
+    let dna = file.dna();
+    let (attr_size, name_off) = struct_layout_of(dna, "Attribute", "name")?;
+    let data_type_off = field_offset(dna, "Attribute", "data_type")?;
+    let domain_off = field_offset(dna, "Attribute", "domain")?;
+    let storage_off = field_offset(dna, "Attribute", "storage_type")?;
+    let data_off = field_offset(dna, "Attribute", "data")?;
+    let (arr_size, arr_data_off) = struct_layout_of(dna, "AttributeArray", "data")?;
+    let arr_size_off = field_offset(dna, "AttributeArray", "size")?;
+    let arr_single_off = field_offset(dna, "AttributeArray", "is_single")?;
+
+    let values_old = if payload.is_empty() {
+        0
+    } else {
+        e.raw(mesh_old, payload)?.old
+    };
+    let arr_key = e.add(mesh_old, "AttributeArray", 1)?;
+    {
+        let bytes = e.bytes_mut(arr_key)?;
+        if bytes.len() < arr_size {
+            return Err(ShimError::value("truncated AttributeArray"));
+        }
+        put_ptr(
+            header.endian,
+            header.pointer_size,
+            &mut bytes[arr_data_off..],
+            values_old,
+        )?;
+        put_i64(
+            header.endian,
+            &mut bytes[arr_size_off..],
+            i64::try_from(count).map_err(|_| ShimError::range("attribute too large"))?,
+        );
+        bytes[arr_single_off] = 0;
+    }
+    let mut name_bytes = name.as_bytes().to_vec();
+    name_bytes.push(0);
+    let (table, base) = match slot {
+        Some(slot) => (
+            Key::data(mesh_old, attrs_old),
+            slot.index
+                .checked_mul(attr_size)
+                .ok_or_else(|| ShimError::range("attribute table too large"))?,
+        ),
+        None => {
+            let base = attrs_num
+                .checked_mul(attr_size)
+                .ok_or_else(|| ShimError::range("attribute table too large"))?;
+            let old_table = if attrs_old != 0 && attrs_num > 0 {
+                let bytes = e.bytes(Key::data(mesh_old, attrs_old))?.to_vec();
+                if bytes.len() < base {
+                    return Err(ShimError::value("truncated attribute table"));
+                }
+                bytes
+            } else {
+                Vec::new()
+            };
+            let name_key = e.raw(mesh_old, &name_bytes)?;
+            let table = e.add(mesh_old, "Attribute", attrs_num + 1)?;
+            {
+                let bytes = e.bytes_mut(table)?;
+                if bytes.len() < base + attr_size {
+                    return Err(ShimError::value("truncated Attribute table"));
+                }
+                bytes[..base].copy_from_slice(&old_table[..base]);
+                bytes[base..base + attr_size].fill(0);
+                put_ptr(
+                    header.endian,
+                    header.pointer_size,
+                    &mut bytes[base + name_off..],
+                    name_key.old,
+                )?;
+            }
+            e.ptr(mesh_key, "attribute_storage.dna_attributes", table.old)?;
+            e.int(
+                mesh_key,
+                "attribute_storage.dna_attributes_num",
+                i64::try_from(attrs_num + 1)
+                    .map_err(|_| ShimError::range("too many attributes"))?,
+            )?;
+            if attrs_old != 0 {
+                let old_key = Key::data(mesh_old, attrs_old);
+                if e.bytes(old_key).is_ok() {
+                    e.delete(old_key)?;
+                }
+            }
+            (table, base)
+        }
+    };
+    {
+        let bytes = e.bytes_mut(table)?;
+        if bytes.len() < base + attr_size {
+            return Err(ShimError::value("truncated Attribute table"));
+        }
+        let record = &mut bytes[base..base + attr_size];
+        put_i16(
+            header.endian,
+            &mut record[data_type_off..],
+            i16::try_from(ty.code())
+                .map_err(|_| ShimError::range("attribute data type out of range"))?,
+        );
+        record[domain_off] = domain.code() as u8;
+        record[storage_off] = 0;
+        put_ptr(
+            header.endian,
+            header.pointer_size,
+            &mut record[data_off..],
+            arr_key.old,
+        )?;
+    }
+    for &old in slot.iter().flat_map(|slot| &slot.superseded) {
+        let key = Key::data(mesh_old, old);
+        if e.bytes(key).is_ok() {
+            e.delete(key)?;
+        }
+    }
+    let on_surface = matches!(
+        domain,
+        MeshAttributeDomain::Point | MeshAttributeDomain::Corner
+    );
+    if on_surface
+        && matches!(
+            ty,
+            MeshAttributeType::FloatColor | MeshAttributeType::ByteColor
+        )
+    {
+        name_unset_pointers(
+            e,
+            mesh_old,
+            &["active_color_attribute", "default_color_attribute"],
+            &name_bytes,
+        )?;
+    }
+    if domain == MeshAttributeDomain::Corner && ty == MeshAttributeType::Float2 {
+        name_unset_pointers(
+            e,
+            mesh_old,
+            &["active_uv_map_attribute", "default_uv_map_attribute"],
+            &name_bytes,
+        )?;
+    }
+    Ok(())
+}
+
+/// The size of SDNA struct `ty` and the offset of its `field`.
+fn struct_layout_of(dna: &ba_blend::Dna, ty: &str, field: &str) -> Result<(usize, usize)> {
+    let index = dna
+        .find(ty)
+        .ok_or_else(|| ShimError::unsupported(format!("missing SDNA type {ty}")))?;
+    let size = dna.structure(index).map_or(0, |s| s.size);
+    if size == 0 {
+        return Err(ShimError::unsupported(format!("invalid SDNA type {ty}")));
+    }
+    Ok((size, field_offset(dna, ty, field)?))
+}
 impl NativeEngine {
     /// `collection.foreach_get(attr, buffer)` for float mesh collections.
     ///
@@ -2700,6 +3111,92 @@ impl NativeEngine {
         apply_plan(self, mesh_old, plan, payload)
     }
 
+    /// Creates the attribute `name` on a mesh with one value per element of `domain`, or
+    /// replaces the attribute of that name, whatever its domain and type were.
+    ///
+    /// The first colour attribute on points or corners becomes the mesh's active and default
+    /// colour, and the first FLOAT2 corner attribute its active and default UV map, as when
+    /// Blender creates them. Topology attributes are refused, and `material_index`,
+    /// `sharp_face` and `sharp_edge` keep the domain and type Blender reads them with.
+    pub fn mesh_attribute_set(
+        &mut self,
+        h: Handle,
+        name: &str,
+        domain: MeshAttributeDomain,
+        ty: MeshAttributeType,
+        values: MeshAttributeValues<'_>,
+    ) -> Result<()> {
+        if name.is_empty() || name.contains('\0') {
+            return Err(ShimError::value("expected an attribute name"));
+        }
+        if let Some(fixed) = builtin_attribute(name)?
+            && fixed != (domain, ty)
+        {
+            return Err(ShimError::value(format!(
+                "attribute '{name}' is {:?} on {:?}",
+                fixed.1, fixed.0
+            )));
+        }
+        let (mesh_old, count, endian, slot) = {
+            let (mesh, _) = self.mesh_and_object(h)?;
+            if mesh.field("attribute_storage").is_none() {
+                return Err(ShimError::unsupported(
+                    "mesh predates attribute storage: save it with a current Blender first",
+                ));
+            }
+            let counts = mesh_counts(mesh)?;
+            let known = collect_attrs(mesh, &counts)?;
+            let listed = usize::try_from(mesh.int("attribute_storage.dna_attributes_num"))
+                .map_err(|_| ShimError::invalid("negative attribute count"))?;
+            let mut slot = None;
+            let mut kept = HashSet::new();
+            for (index, attr) in mesh
+                .array("attribute_storage.dna_attributes")
+                .take(listed)
+                .enumerate()
+            {
+                let values_old = known
+                    .iter()
+                    .find(|info| info.index == index)
+                    .map_or(0, |info| info.values_old);
+                let refs = [attr.ptr("data"), values_old];
+                if slot.is_none() && attr.string("name") == name {
+                    slot = Some((index, refs));
+                } else {
+                    kept.extend(refs);
+                }
+            }
+            let slot = slot.map(|(index, refs)| AttrSlot {
+                index,
+                superseded: refs
+                    .into_iter()
+                    .filter(|old| *old != 0 && !kept.contains(old) && mesh.block(*old).is_some())
+                    .collect(),
+            });
+            (
+                mesh.old(),
+                domain.count(&counts),
+                mesh.header().endian,
+                slot,
+            )
+        };
+        let payload = encode_attribute(ty, values, count, endian)?;
+        let mesh_handle = self.handle(Key::id(mesh_old))?;
+        self.writable(h)?;
+        self.writable(mesh_handle)?;
+        self.edit(|e| {
+            store_attribute(
+                e,
+                mesh_old,
+                slot.as_ref(),
+                name,
+                domain,
+                ty,
+                count,
+                &payload,
+            )
+        })
+    }
     /// Vertex group names on a mesh/object, in group-index order.
     pub fn mesh_vertex_group_names(&self, h: Handle) -> Result<Vec<String>> {
         let (mesh, object) = self.mesh_and_object(h)?;
@@ -3201,6 +3698,373 @@ mod tests {
         assert_eq!(
             reopened.foreach_get_ints(reopened_mesh, "polygons", "use_smooth", 1)?,
             values
+        );
+        Ok(())
+    }
+
+    fn triangle() -> Result<(NativeEngine, Handle)> {
+        let mut engine = NativeEngine::new()?;
+        engine.mesh_upload(
+            "Tri",
+            &[0., 0., 0., 1., 0., 0., 0., 1., 0.],
+            &[0, 1, 2],
+            &[3],
+            true,
+        )?;
+        let mesh = engine.find(Kind::Mesh, "Tri")?;
+        Ok((engine, mesh))
+    }
+
+    fn attribute_names(engine: &NativeEngine, mesh: Handle) -> Result<Vec<String>> {
+        let value = engine.value(mesh)?;
+        let count = value.int("attribute_storage.dna_attributes_num") as usize;
+        Ok(value
+            .array("attribute_storage.dna_attributes")
+            .take(count)
+            .map(|attr| attr.string("name").to_string())
+            .collect())
+    }
+
+    #[test]
+    fn a_color_attribute_is_created_and_becomes_active() -> Result<()> {
+        let (mut engine, mesh) = triangle()?;
+        let before = attribute_names(&engine, mesh)?;
+        let red = [1., 0., 0., 1., 0., 1., 0., 0.5, 0., 0., 1., 0.25];
+        engine.mesh_attribute_set(
+            mesh,
+            "Color",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::FloatColor,
+            MeshAttributeValues::Floats(&red),
+        )?;
+        let corner = [0.25_f32; 12];
+        engine.mesh_attribute_set(
+            mesh,
+            "Paint",
+            MeshAttributeDomain::Corner,
+            MeshAttributeType::FloatColor,
+            MeshAttributeValues::Floats(&corner),
+        )?;
+        let names = attribute_names(&engine, mesh)?;
+        assert_eq!(names.len(), before.len() + 2);
+        assert_eq!(names[..before.len()], before[..]);
+        assert_eq!(names[before.len()..], ["Color", "Paint"]);
+        for engine in [&engine, &NativeEngine::from_bytes(engine.exact_save())?] {
+            let mesh = engine.find(Kind::Mesh, "Tri")?;
+            assert_eq!(
+                engine.foreach_get_floats(mesh, "color_attributes", "Color", 4)?,
+                red
+            );
+            assert_eq!(
+                engine.foreach_get_floats(mesh, "attributes", "Paint.color", 4)?,
+                corner
+            );
+            let value = engine.value(mesh)?;
+            assert_eq!(value.string("active_color_attribute"), "Color");
+            assert_eq!(value.string("default_color_attribute"), "Color");
+            let active = value.ptr("active_color_attribute");
+            let default = value.ptr("default_color_attribute");
+            let name = value
+                .array("attribute_storage.dna_attributes")
+                .find(|attr| attr.string("name") == "Color")
+                .map(|attr| attr.ptr("name"));
+            assert_ne!(active, default);
+            assert_ne!(Some(active), name);
+            assert_ne!(Some(default), name);
+            // The geometry reads as before.
+            assert_eq!(engine.mesh_read(mesh)?.positions.len(), 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generic_attributes_store_each_domain_and_type() -> Result<()> {
+        let (mut engine, mesh) = triangle()?;
+        use MeshAttributeDomain::{Corner, Edge, Face, Point};
+        use MeshAttributeType as Type;
+        let floats: [f32; 12] = [0.5, 1., 1.5, 2., 2.5, 3., 3.5, 4., 4.5, 5., 5.5, 6.];
+        for (name, domain, ty, count) in [
+            ("weight", Point, Type::Float, 3),
+            ("flow", Point, Type::Float2, 3),
+            ("dir", Corner, Type::FloatVector, 3),
+            ("tint", Face, Type::FloatColor, 1),
+            ("spin", Point, Type::Quaternion, 3),
+            ("crease", Edge, Type::Float, 3),
+        ] {
+            let values = &floats[..count * ty.width()];
+            engine.mesh_attribute_set(
+                mesh,
+                name,
+                domain,
+                ty,
+                MeshAttributeValues::Floats(values),
+            )?;
+            assert_eq!(
+                engine.foreach_get_floats(mesh, "attributes", name, ty.width())?,
+                values,
+                "{name}"
+            );
+        }
+        for (name, domain, ty, values, stored) in [
+            ("region", Point, Type::Int, [7, -2, 9], [7, -2, 9]),
+            ("corner_id", Corner, Type::Int, [1, 2, 3], [1, 2, 3]),
+            ("picked", Point, Type::Bool, [0, 5, -1], [0, 1, 1]),
+        ] {
+            engine.mesh_attribute_set(
+                mesh,
+                name,
+                domain,
+                ty,
+                MeshAttributeValues::Ints(&values),
+            )?;
+            assert_eq!(
+                engine.foreach_get_ints(mesh, "attributes", name, 1)?,
+                stored,
+                "{name}"
+            );
+        }
+        engine.mesh_attribute_set(
+            mesh,
+            "face_id",
+            Face,
+            Type::Int,
+            MeshAttributeValues::Ints(&[42]),
+        )?;
+        assert_eq!(
+            engine.foreach_get_ints(mesh, "attributes", "face_id", 1)?,
+            [42]
+        );
+        // A face colour is no colour attribute, and a FLOAT2 on points is no UV map.
+        let value = engine.value(mesh)?;
+        assert_eq!(value.ptr("active_color_attribute"), 0);
+        assert_eq!(value.ptr("default_color_attribute"), 0);
+        assert_eq!(value.ptr("active_uv_map_attribute"), 0);
+        engine.mesh_attribute_set(
+            mesh,
+            "Atlas",
+            Corner,
+            Type::Float2,
+            MeshAttributeValues::Floats(&floats[..6]),
+        )?;
+        let value = engine.value(mesh)?;
+        assert_eq!(value.string("active_uv_map_attribute"), "Atlas");
+        assert_eq!(value.string("default_uv_map_attribute"), "Atlas");
+        assert_eq!(
+            engine.foreach_get_floats(mesh, "uv_layers", "Atlas.uv", 2)?,
+            floats[..6]
+        );
+        let reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        let mesh = reopened.find(Kind::Mesh, "Tri")?;
+        assert_eq!(
+            reopened.foreach_get_floats(mesh, "attributes", "spin", 4)?,
+            floats
+        );
+        assert_eq!(
+            reopened.foreach_get_ints(mesh, "attributes", "region", 1)?,
+            [7, -2, 9]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn byte_colors_store_srgb_bytes() -> Result<()> {
+        let (mut engine, mesh) = triangle()?;
+        let bytes = [255, 0, 128, 255, 0, 255, 0, 128, 10, 20, 30, 0];
+        engine.mesh_attribute_set(
+            mesh,
+            "Col",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::ByteColor,
+            MeshAttributeValues::Bytes(&bytes),
+        )?;
+        let stored = |engine: &NativeEngine| -> Result<Vec<u8>> {
+            let value = engine.value(mesh)?;
+            let attr = value
+                .array("attribute_storage.dna_attributes")
+                .find(|attr| attr.string("name") == "Col")
+                .ok_or_else(|| ShimError::missing("Col"))?;
+            assert_eq!(attr.int("data_type"), DT_BYTE_COLOR);
+            let info = collect_attrs(value, &mesh_counts(value)?)?
+                .into_iter()
+                .find(|info| info.name == "Col")
+                .ok_or_else(|| ShimError::missing("Col"))?;
+            Ok(local_payload(value, info.values_old)?[..12].to_vec())
+        };
+        assert_eq!(stored(&engine)?, bytes);
+        assert_eq!(engine.value(mesh)?.string("active_color_attribute"), "Col");
+        let linear = engine.foreach_get_floats(mesh, "attributes", "Col", 4)?;
+        assert_eq!(linear[..2], [1.0, 0.0]);
+        assert!((linear[2] - 0.2158605).abs() < 1e-5, "{}", linear[2]);
+        assert!((linear[7] - 128.0 / 255.0).abs() < 1e-6);
+        // Linear floats land on the same bytes.
+        engine.mesh_attribute_set(
+            mesh,
+            "Col",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::ByteColor,
+            MeshAttributeValues::Floats(&linear),
+        )?;
+        assert_eq!(stored(&engine)?, bytes);
+        engine.mesh_attribute_set(
+            mesh,
+            "Col",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::ByteColor,
+            MeshAttributeValues::Floats(&[2., -1., 0.5, 0.5, 0., 0., 0., 0., 0., 0., 0., 0.]),
+        )?;
+        assert_eq!(stored(&engine)?[..4], [255, 0, 188, 128]);
+        Ok(())
+    }
+
+    #[test]
+    fn setting_an_attribute_again_replaces_it() -> Result<()> {
+        let (mut engine, mesh) = triangle()?;
+        engine.mesh_attribute_set(
+            mesh,
+            "data",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::Float,
+            MeshAttributeValues::Floats(&[1., 2., 3.]),
+        )?;
+        engine.mesh_attribute_set(
+            mesh,
+            "other",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::Float,
+            MeshAttributeValues::Floats(&[4., 5., 6.]),
+        )?;
+        let names = attribute_names(&engine, mesh)?;
+        let old = {
+            let value = engine.value(mesh)?;
+            let info = collect_attrs(value, &mesh_counts(value)?)?
+                .into_iter()
+                .find(|info| info.name == "data")
+                .ok_or_else(|| ShimError::missing("data"))?;
+            [info.data_ptr, info.values_old]
+        };
+        // Same shape, then another domain and type under the same name.
+        engine.mesh_attribute_set(
+            mesh,
+            "data",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::Float,
+            MeshAttributeValues::Floats(&[7., 8., 9.]),
+        )?;
+        assert_eq!(
+            engine.foreach_get_floats(mesh, "attributes", "data", 1)?,
+            [7., 8., 9.]
+        );
+        let value = engine.value(mesh)?;
+        assert!(old.iter().all(|&block| value.block(block).is_none()));
+        engine.mesh_attribute_set(
+            mesh,
+            "data",
+            MeshAttributeDomain::Face,
+            MeshAttributeType::Int,
+            MeshAttributeValues::Ints(&[11]),
+        )?;
+        assert_eq!(attribute_names(&engine, mesh)?, names);
+        assert_eq!(
+            engine.foreach_get_ints(mesh, "attributes", "data", 1)?,
+            [11]
+        );
+        assert_eq!(
+            engine.foreach_get_floats(mesh, "attributes", "other", 1)?,
+            [4., 5., 6.]
+        );
+        // A built-in keeps its meaning: flat shading through the attribute.
+        engine.mesh_attribute_set(
+            mesh,
+            "sharp_face",
+            MeshAttributeDomain::Face,
+            MeshAttributeType::Bool,
+            MeshAttributeValues::Ints(&[1]),
+        )?;
+        assert_eq!(engine.mesh_read(mesh)?.sharp_face, [true]);
+        let reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        let mesh = reopened.find(Kind::Mesh, "Tri")?;
+        assert_eq!(attribute_names(&reopened, mesh)?, names);
+        assert_eq!(
+            reopened.foreach_get_ints(mesh, "attributes", "data", 1)?,
+            [11]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refused_attributes_leave_the_document_unchanged() -> Result<()> {
+        let (mut engine, mesh) = triangle()?;
+        let before = engine.document().as_bytes().to_vec();
+        use MeshAttributeDomain::{Corner, Edge, Face, Point};
+        use MeshAttributeType as Type;
+        use MeshAttributeValues::{Bytes, Floats, Ints};
+        for (name, domain, ty, values) in [
+            ("w", Point, Type::Float, Floats(&[1., 2.])),
+            ("w", Point, Type::Float, Floats(&[1., 2., f32::NAN])),
+            ("w", Point, Type::Float, Ints(&[1, 2, 3])),
+            ("w", Point, Type::Int, Floats(&[1., 2., 3.])),
+            ("w", Point, Type::FloatColor, Bytes(&[0; 12])),
+            ("w", Point, Type::ByteColor, Bytes(&[0; 11])),
+            ("w", Face, Type::FloatVector, Floats(&[1., 2.])),
+            ("", Point, Type::Float, Floats(&[1., 2., 3.])),
+            ("a\0b", Point, Type::Float, Floats(&[1., 2., 3.])),
+            ("position", Point, Type::FloatVector, Floats(&[0.; 9])),
+            (".corner_vert", Corner, Type::Int, Ints(&[0, 1, 2])),
+            (".corner_edge", Corner, Type::Int, Ints(&[0, 1, 2])),
+            (".edge_verts", Edge, Type::Int, Ints(&[0, 1, 2])),
+            ("material_index", Point, Type::Int, Ints(&[0, 0, 0])),
+            ("sharp_face", Face, Type::Float, Floats(&[1.])),
+            ("sharp_edge", Edge, Type::Int, Ints(&[0, 1, 0])),
+        ] {
+            let error = engine.mesh_attribute_set(mesh, name, domain, ty, values);
+            assert!(error.is_err(), "{name:?} {domain:?} {ty:?} was stored");
+            assert_eq!(engine.document().as_bytes(), before);
+        }
+        let mut factory = cube()?;
+        let camera = factory.find(Kind::Object, "Camera")?;
+        assert!(
+            factory
+                .mesh_attribute_set(camera, "w", Point, Type::Float, Floats(&[]))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn attributes_survive_a_rewrite_of_the_same_topology() -> Result<()> {
+        let mut engine = cube()?;
+        let object = engine.find(Kind::Object, "Cube")?;
+        let mesh = engine.find(Kind::Mesh, "Cube")?;
+        let ids: Vec<i32> = (0..8).collect();
+        // Through the object, as through its mesh.
+        engine.mesh_attribute_set(
+            object,
+            "id",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::Int,
+            MeshAttributeValues::Ints(&ids),
+        )?;
+        let colors = vec![0.5_f32; 24 * 4];
+        engine.mesh_attribute_set(
+            mesh,
+            "Color",
+            MeshAttributeDomain::Corner,
+            MeshAttributeType::FloatColor,
+            MeshAttributeValues::Floats(&colors),
+        )?;
+        let mut geometry = engine.mesh_geometry(mesh)?;
+        for position in &mut geometry.positions {
+            position[2] += 1.0;
+        }
+        engine.mesh_replace(mesh, &geometry)?;
+        assert_eq!(engine.foreach_get_ints(mesh, "attributes", "id", 1)?, ids);
+        assert_eq!(
+            engine.foreach_get_floats(mesh, "attributes", "Color", 4)?,
+            colors
+        );
+        assert_eq!(
+            engine.value(mesh)?.string("active_color_attribute"),
+            "Color"
         );
         Ok(())
     }

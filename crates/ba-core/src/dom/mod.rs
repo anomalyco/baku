@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 mod animation;
 mod bulk;
+pub use bulk::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
 mod custom;
 pub mod drivers;
 mod edit;
