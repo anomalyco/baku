@@ -257,10 +257,21 @@ fn confine(
     let Some(map) = params.as_object_mut() else {
         return Ok(());
     };
-    // A relative encode_mp4 is a name inside out_dir, which is confined itself.
-    let in_out_dir = |key: &str, raw: &str| {
-        cmd == "render.sequence" && key == "encode_mp4" && !Path::new(raw).is_absolute()
-    };
+    // render.sequence takes a relative encode_mp4 under out_dir: it is confined as the file
+    // that join names, `..` and all, not as a name that stays in the folder.
+    if cmd == "render.sequence"
+        && let Some(video) = map.get("encode_mp4").and_then(Value::as_str)
+        && !video.is_empty()
+        && !Path::new(video).is_absolute()
+        && let Some(folder) = map.get("out_dir").and_then(Value::as_str)
+    {
+        let folder = super::assets::output_in(jail, Path::new(folder))?;
+        let video = folder.join(video);
+        map.insert(
+            "encode_mp4".into(),
+            Value::String(video.to_string_lossy().into_owned()),
+        );
+    }
     for &(name, key) in crate::PATH_PARAMS {
         if name != cmd {
             continue;
@@ -272,7 +283,7 @@ fn confine(
             Some(PathUse::Adapter | PathUse::Session) => continue,
         };
         let one = |value: &mut Value| -> Result<(), CommandError> {
-            let Some(raw) = value.as_str().filter(|raw| !in_out_dir(key, raw)) else {
+            let Some(raw) = value.as_str() else {
                 return Ok(());
             };
             let path = Path::new(raw);
