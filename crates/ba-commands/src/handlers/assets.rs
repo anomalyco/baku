@@ -91,6 +91,25 @@ impl Journal<'_> {
             Journal::Run(files) => files.after_write(key),
         }
     }
+
+    fn position(&self) -> u64 {
+        match self {
+            Journal::Session(state, _) => state.files.next_seq(),
+            #[cfg(feature = "script")]
+            Journal::Run(files) => files.position(),
+        }
+    }
+
+    fn abandon_since(&mut self, position: u64) {
+        match self {
+            Journal::Session(state, _) => {
+                let store = state.file_store();
+                state.files.abandon_since(&store, position);
+            }
+            #[cfg(feature = "script")]
+            Journal::Run(files) => files.abandon_since(position),
+        }
+    }
 }
 
 /// The session as a native command's file authority.
@@ -153,6 +172,7 @@ impl FileHost for SessionFiles<'_> {
     }
 
     fn publish(&mut self, outputs: Vec<Output>) -> Result<(), CommandError> {
+        let position = self.journal.position();
         let mut tracked = Vec::new();
         let mut kept = Ok(());
         for output in &outputs {
@@ -165,8 +185,14 @@ impl FileHost for SessionFiles<'_> {
             }
         }
         let result = kept.and_then(|()| self.direct.publish(outputs));
-        for key in &tracked {
-            self.journal.after_write(key);
+        // Only a publication that committed makes what the files hold the session's.
+        match &result {
+            Ok(()) => {
+                for key in &tracked {
+                    self.journal.after_write(key);
+                }
+            }
+            Err(_) => self.journal.abandon_since(position),
         }
         result
     }
@@ -238,5 +264,40 @@ mod tests {
         served.sort_unstable();
         native.sort_unstable();
         assert_eq!(served, native);
+    }
+    #[test]
+    fn a_failed_publication_leaves_the_users_edit_the_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut state = SessionState::new(format!("assets-test-{}", std::process::id()));
+        // A restore point: what the session writes from here on is put back by a restore.
+        let point = state.files.next_seq();
+        state.file_run = Some(point);
+        let file = root.join("out.bin");
+        let blocker = root.join("blocker");
+        std::fs::write(&blocker, "a file, not a folder").unwrap();
+        {
+            let mut files = SessionFiles::new(Journal::Session(&mut state, u64::MAX), None);
+            files
+                .publish(vec![Output::bytes(&file, b"the session's".to_vec())])
+                .unwrap();
+            // The user replaces what the session wrote; then a publication to the same file
+            // fails before it writes anything.
+            std::fs::write(&file, "the user's").unwrap();
+            files
+                .publish(vec![
+                    Output::bytes(&file, b"never written".to_vec()),
+                    Output::bytes(blocker.join("inside.bin"), b"x".to_vec()),
+                ])
+                .unwrap_err();
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "the user's");
+        // A restore reports the user's edit and leaves it: the failed publication did not
+        // make it the session's own write.
+        let plan = state.plan_files(point, u64::MAX, true, false).unwrap();
+        let restored = state.apply_files(plan);
+        assert_eq!(restored.changed_outside, [file.clone()]);
+        assert!(restored.removed.is_empty() && restored.restored.is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "the user's");
     }
 }

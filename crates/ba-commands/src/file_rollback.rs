@@ -690,6 +690,35 @@ impl FileJournal {
         }
     }
 
+    /// A publication that began at `point` (the journal's [`Self::next_seq`] then) failed.
+    /// What it journaled for a file that still holds what was kept for it is dropped: nothing
+    /// was written there, so what the file holds from now on is not Baku's. A file the failed
+    /// publication did change stays journaled, as a write of Baku's to put back.
+    pub fn abandon_since(&mut self, store: &Path, point: u64) {
+        let (attempted, earlier): (Vec<Event>, Vec<Event>) = std::mem::take(&mut self.events)
+            .into_iter()
+            .partition(|event| event.seq >= point);
+        self.events = earlier;
+        for event in attempted {
+            let untouched = match &event.before {
+                Before::Absent { .. } => matches!(
+                    std::fs::symlink_metadata(&event.path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                ),
+                Before::Blob { hash, size } => {
+                    std::fs::symlink_metadata(&event.path)
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == *size)
+                        && hash_file(&event.path).is_ok_and(|now| now == *hash)
+                }
+            };
+            if !untouched {
+                let path = event.path.clone();
+                self.events.push(event);
+                self.after_write(&path);
+            }
+        }
+        self.collect_unreferenced(store);
+    }
     /// The path's current state, stored.
     fn keep(&mut self, store: &Path, key: &Path, cap: u64) -> Result<Before, String> {
         let size = match std::fs::symlink_metadata(key) {
@@ -1224,5 +1253,37 @@ mod tests {
         assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
         j.forget_before(&store, None);
         assert!(j.is_empty() && !store.exists());
+    }
+    #[test]
+    fn a_failed_publication_adopts_nothing_it_did_not_write() {
+        let d = dir("abandon");
+        let store = d.join("store");
+        let (kept, made, changed) = (d.join("kept.txt"), d.join("made.txt"), d.join("half.txt"));
+        std::fs::write(&kept, "user v1").unwrap();
+        std::fs::write(&changed, "before").unwrap();
+        let mut j = FileJournal::default();
+        let point = j.next_seq();
+        write(&mut j, &store, &kept, "baku", point);
+
+        // The user edits the file Baku wrote, then a publication to it fails before writing.
+        std::fs::write(&kept, "user v2").unwrap();
+        let attempt = j.next_seq();
+        for path in [&kept, &made, &changed] {
+            let key = file_key(path).unwrap();
+            j.before_write(&store, &key, point, true, u64::MAX).unwrap();
+        }
+        // It left one file half done.
+        std::fs::write(&changed, "partial").unwrap();
+        j.abandon_since(&store, attempt);
+
+        // The edit is the user's: a restore reports it and leaves it. The file that was never
+        // made is not journaled, and the one left half done is put back.
+        let restored = restore(&mut j, &store, point, point);
+        assert_eq!(restored.changed_outside, [kept.clone()]);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "user v2");
+        assert_eq!(restored.restored, [changed.clone()]);
+        assert_eq!(std::fs::read_to_string(&changed).unwrap(), "before");
+        assert!(restored.removed.is_empty() && restored.not_restored.is_empty());
+        assert!(!made.exists());
     }
 }

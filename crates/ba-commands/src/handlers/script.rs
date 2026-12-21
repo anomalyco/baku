@@ -318,12 +318,25 @@ impl FileTracking for SessionCommands<'_> {
         self.state.after_file_write(key);
     }
 
+    fn position(&self) -> u64 {
+        self.state.files.next_seq()
+    }
+
+    fn abandon_since(&mut self, position: u64) {
+        let store = self.state.file_store();
+        self.state.files.abandon_since(&store, position);
+    }
+
     fn rollback(&mut self) -> Result<crate::file_rollback::Restored, CommandError> {
         let Some(point) = self.state.file_run else {
             return Ok(Default::default());
         };
         let plan = self.state.plan_files(point, self.cap, true, false)?;
-        Ok(self.state.apply_files(plan))
+        let restored = self.state.apply_files(plan);
+        // The files put back are what the session reads again: a render must not refuse
+        // them as inputs that changed behind it.
+        crate::file_rollback::rebase_inputs(&mut self.state.inputs, &restored.changed_paths());
+        Ok(restored)
     }
 
     fn end(&mut self) {

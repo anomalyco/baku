@@ -18,6 +18,8 @@ struct SessionHost<'a> {
     gpu: bool,
     /// The journal key of every write announced and not yet finished, by its path.
     tracked: Vec<(PathBuf, PathBuf)>,
+    /// The journal keys of the writes that finished.
+    finished: Vec<PathBuf>,
 }
 
 impl Host for SessionHost<'_> {
@@ -46,7 +48,7 @@ impl Host for SessionHost<'_> {
     fn after_write(&mut self, path: &Path) {
         if let Some(at) = self.tracked.iter().position(|(written, _)| written == path) {
             let (_, key) = self.tracked.swap_remove(at);
-            self.state.after_file_write(&key);
+            self.finished.push(key);
         }
     }
 
@@ -73,11 +75,13 @@ pub(super) fn run(
         && gpu::state(ctx.engine.gpu_enabled(), true)["enabled"] == true;
     // The stacks leave the session for the call, so the host can hold the rest of it.
     let mut hooks = std::mem::take(&mut ctx.state.gpu_hooks);
+    let position = ctx.state.files.next_seq();
     let mut host = SessionHost {
         state: &mut *ctx.state,
         config: &*ctx.config,
         gpu,
         tracked: Vec::new(),
+        finished: Vec::new(),
     };
     let result = native::dispatch(
         &mut NativeContext {
@@ -88,9 +92,22 @@ pub(super) fn run(
         name,
         params,
     );
-    // A write that was announced and never finished is over all the same.
-    for (_, key) in std::mem::take(&mut host.tracked) {
-        host.state.after_file_write(&key);
+    // What the files hold is the session's once the command stands: a write it announced and
+    // never finished is over all the same. A command that failed put its files back, and
+    // what it left changed is journaled as its write.
+    let SessionHost {
+        state,
+        tracked,
+        finished,
+        ..
+    } = host;
+    if result.is_ok() {
+        for key in finished.iter().chain(tracked.iter().map(|(_, key)| key)) {
+            state.after_file_write(key);
+        }
+    } else {
+        let store = state.file_store();
+        state.files.abandon_since(&store, position);
     }
     ctx.state.gpu_hooks = hooks;
     result

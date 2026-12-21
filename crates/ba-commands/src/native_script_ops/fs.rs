@@ -636,8 +636,13 @@ pub trait FileTracking {
     /// Before a tracked write of `path`: keep its state when a restore point needs it. Returns
     /// the journal key to hand to [`Self::after_write`], or None when nothing was kept.
     fn before_write(&mut self, path: &Path) -> Result<Option<PathBuf>, CommandError>;
-    /// After the write, or a failed attempt.
+    /// After the write was made: what the file holds now is the session's.
     fn after_write(&mut self, key: &Path);
+    /// Where the journal is now, for [`Self::abandon_since`].
+    fn position(&self) -> u64;
+    /// The writes announced since `position` failed: a file none of them changed is no
+    /// longer journaled for them, and what it holds is not taken for the session's.
+    fn abandon_since(&mut self, position: u64);
     /// Put back every file written since the run began: restore what it replaced, remove what
     /// it made. Nothing for a run that is not atomic.
     fn rollback(&mut self) -> Result<Restored, CommandError>;
@@ -695,6 +700,14 @@ impl FileTracking for RunFiles {
 
     fn after_write(&mut self, key: &Path) {
         self.journal.after_write(key);
+    }
+
+    fn position(&self) -> u64 {
+        self.journal.next_seq()
+    }
+
+    fn abandon_since(&mut self, position: u64) {
+        self.journal.abandon_since(&self.store, position);
     }
 
     fn rollback(&mut self) -> Result<Restored, CommandError> {

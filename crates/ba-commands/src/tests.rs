@@ -423,4 +423,26 @@ mod script {
             );
         }
     }
+    #[test]
+    fn a_rollback_restamps_the_render_inputs_it_put_back() {
+        let mut s = Session::factory();
+        let root = s.root();
+        let texture = root.join("wood.png");
+        std::fs::write(&texture, "as the session read it").unwrap();
+        s.state.inputs.loaded(&texture);
+        s.state.inputs.verify().unwrap();
+        // The run replaces the file and fails: the file is put back, with a new time.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        run(
+            &mut s,
+            json!({"root": root, "code": "fs.write('wood.png', 'changed by the run, longer'); throw new Error('boom');"}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            std::fs::read_to_string(&texture).unwrap(),
+            "as the session read it"
+        );
+        // What was put back is what the session read: a render does not refuse it as changed.
+        s.state.inputs.verify().unwrap();
+    }
 }
