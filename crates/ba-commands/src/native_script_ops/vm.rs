@@ -2,7 +2,7 @@
 //! thread against the document engine, then commit what it did or put everything back.
 
 use super::budget::{Budget, round3, with_budget};
-use super::fs::{Jail, Tracker};
+use super::fs::Jail;
 use super::modules::{self, STUB, STUB_LINES};
 use super::origin::{PERMISSION_DENIED, Policy, ScriptOrigin, denied};
 use super::rna::{command_thrown, not_serving};
@@ -423,6 +423,7 @@ fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, Comman
     }
     if run.commands.writes_scene(cmd, &params) {
         run.touched = true;
+        run.wrote = true;
     }
     run.commands.dispatch(run.engine, cmd, params)
 }
@@ -432,8 +433,11 @@ fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, Comman
 fn command_fn(cmd: String) -> HostFunction {
     HostFunction::new(move |args, call| {
         let params = match args.first() {
-            None | Some(HostValue::Undefined | HostValue::Null) => json!({}),
-            Some(value) => value.to_json().unwrap_or(Value::Null),
+            None | Some(HostValue::Undefined | HostValue::Null) => Ok(json!({})),
+            // A typed array reaches the command as an array of its numbers.
+            Some(value) => super::rna::to_json(value).map_err(|error| {
+                invalid(format!("Invalid parameters for '{cmd}': {}", error.message))
+            }),
         };
         let location = call.location().map(program_location);
         let result = with_run(|run| {
@@ -444,7 +448,7 @@ fn command_fn(cmd: String) -> HostFunction {
                 ));
             }
             let started = Instant::now();
-            let result = dispatch(run, &cmd, params);
+            let result = params.and_then(|params| dispatch(run, &cmd, params));
             run.stats.record(&cmd, &result, location, started);
             if let Ok(value) = &result {
                 collect(run, &cmd, value);
@@ -538,13 +542,13 @@ fn fs_write(
 ) -> Result<HostValue, CommandError> {
     let jail = Arc::clone(&run.jail);
     let mut tracked = None;
-    let tracker = &mut run.tracker;
+    let files = run.commands.files();
     let result = jail.write(op, path, data, &mut |full| {
-        tracked = tracker.before_write(full)?;
+        tracked = files.before_write(full)?;
         Ok(())
     });
     if let Some(key) = &tracked {
-        run.tracker.after_write(key);
+        files.after_write(key);
     }
     let full = result?.to_string_lossy().into_owned();
     if !run.files.contains(&full) {
@@ -994,6 +998,14 @@ pub(super) fn run(
     params: &Value,
     origin: ScriptOrigin,
 ) -> Result<Value, CommandError> {
+    // One program at a time on a thread: a second VM would take the first one's place.
+    if super::in_script() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "script.run cannot start inside a running program",
+        )
+        .with_hint("Call the commands the inner program would call from this one."));
+    }
     // The builtin modules are compiled once per process: host work that is no run's, done
     // before the clock starts.
     modules::compile_builtins();
@@ -1001,7 +1013,24 @@ pub(super) fn run(
     let config = session.config;
     let data = params.get("params").cloned().unwrap_or_else(|| json!({}));
     let max_source = config.script_max_source_bytes as usize;
-    let root = match params.get("root").and_then(Value::as_str) {
+    // A Text data-block is the file's program, whoever asked for it; a registered block gets
+    // nothing from the request at all.
+    let origin = match origin {
+        ScriptOrigin::Caller if params.get("text").and_then(Value::as_str).is_some() => {
+            ScriptOrigin::BlendText
+        }
+        origin => origin,
+    };
+    if params["rollback"] == true && params["atomic"] == false {
+        return Err(invalid(
+            "script.run rollback:true requires atomic:true (the default)",
+        ));
+    }
+    let root_param = match origin {
+        ScriptOrigin::BlendAutoRun => None,
+        _ => params.get("root").and_then(Value::as_str),
+    };
+    let root = match root_param {
         Some(path) => Some(Jail::root_param(path).map_err(|message| {
             invalid(format!("script.run: {message}"))
                 .with_hint("root is the existing directory fs reads and writes under.")
@@ -1009,7 +1038,7 @@ pub(super) fn run(
         None => None,
     };
     // A program the .blend carries never inherits the caller's module roots.
-    let mut roots = if origin == ScriptOrigin::BlendText {
+    let mut roots = if origin.is_file_carried() {
         Roots::default()
     } else {
         module_roots(params, config)?
@@ -1164,12 +1193,12 @@ pub(super) fn run(
         .prepare_entry(&source, "<program>", typescript)
         .map_err(|error| prepare_error(error, &shape))?;
     let limits = Limits {
-        max_heap_bytes: Some(super::max_heap_mb(params) << 20),
+        max_heap_bytes: Some(super::max_heap_mb(params).saturating_mul(1 << 20)),
         max_objects: Some(super::max_objects(params) as usize),
         max_strings: Some(super::max_strings(params) as usize),
         max_array_length: Some(super::max_array_length(params) as usize),
         max_output_bytes: Some(super::max_output_bytes(params) as usize),
-        max_result_bytes: Some((super::max_result_mb(params) << 20) as usize),
+        max_result_bytes: Some(super::max_result_mb(params).saturating_mul(1 << 20) as usize),
         max_value_depth: Some(MAX_VALUE_DEPTH),
         max_source_bytes: Some(max_source.max(prepared.code().len())),
         // A file's program gets a step ceiling as well as the wall clock.
@@ -1202,18 +1231,15 @@ pub(super) fn run(
         .unwrap_or(true);
     let rollback = params["rollback"] == true;
     let jail = Arc::new(Jail::new(root.clone(), fs_modules, max_source as u64));
+    // What an earlier command left pending is not this run's to report or to bring back.
+    session.engine.clear_animated_writes();
     // An atomic run is a restore point: the document as it is now, and the journal's position
     // for the files it writes.
     let checkpoint = session.engine.checkpoint();
+    session.commands.files().begin(atomic);
     let mut run = Run {
         engine: &mut *session.engine,
         commands: &mut *session.commands,
-        tracker: Tracker::new(
-            &mut *session.files,
-            session.scratch_dir,
-            atomic,
-            config.file_rollback_max_bytes,
-        ),
         cancel: session.cancel.clone(),
         budget: Arc::clone(&budget),
         policy: Policy {
@@ -1228,21 +1254,25 @@ pub(super) fn run(
         files: Vec::new(),
         previews: Vec::new(),
         touched: false,
+        wrote: false,
         max_array_length: limits.max_array_length.unwrap_or(usize::MAX) as u64,
         max_heap_bytes: limits.max_heap_bytes.unwrap_or(u64::MAX),
     };
     let cancel = run.cancel.clone();
+    let active_jail = Arc::clone(&run.jail);
     let outcome = enter(&mut run, || {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute(
-                &compiled,
-                &module_system,
-                data,
-                limits,
-                &commands,
-                cancel,
-                Arc::clone(&budget),
-            )
+            super::scope::with_jail(active_jail, || {
+                execute(
+                    &compiled,
+                    &module_system,
+                    data,
+                    limits,
+                    &commands,
+                    cancel,
+                    Arc::clone(&budget),
+                )
+            })
         }))
     });
     let animated = run.engine.take_animated_writes();
@@ -1261,6 +1291,8 @@ pub(super) fn run(
         // A program that returned but used more than its budget is a timeout: a synchronous
         // host call can overrun the deadline without the watcher seeing it.
         Ok(Ok(Some(_))) if budget.spent() => Err(timed_out()),
+        // Nor does a cancelled run commit because its program reached its end first.
+        Ok(Ok(Some(_))) if is_cancelled => Err(cancelled()),
         Ok(Ok(Some(outcome))) => finish(
             outcome,
             Finished {
@@ -1283,7 +1315,9 @@ pub(super) fn run(
             "the script VM panicked; the session is unaffected",
         )),
     };
-    after_run(&mut run, &checkpoint, result, atomic, rollback)
+    let result = after_run(&mut run, &checkpoint, result, atomic, rollback);
+    run.commands.files().end();
+    result
 }
 
 /// Commit a run that succeeded, or put back what one that did not changed: the files first (the
@@ -1303,7 +1337,9 @@ fn after_run(
     };
     let result = match result {
         Ok(mut value) if !rollback => {
-            if run.touched {
+            // What the document holds now says whether the run changed it: a write that was
+            // refused changed nothing.
+            if run.wrote || run.engine.diff(checkpoint).authored_changed {
                 value["changed"] = changed(run);
             }
             return Ok(value);
@@ -1311,11 +1347,15 @@ fn after_run(
         other => other,
     };
     let mut failures = Vec::new();
-    let files = run.tracker.rollback().unwrap_or_else(|error| {
+    let files = run.commands.files().rollback().unwrap_or_else(|error| {
         failures.push(error.message);
         Default::default()
     });
-    let restoring = atomic && (run.touched || run.engine.diff(checkpoint).authored_changed);
+    // A file put back can change what the document evaluates to without changing its bytes.
+    let restoring = atomic
+        && (run.touched
+            || run.engine.diff(checkpoint).authored_changed
+            || run.engine.snapshot().root() != checkpoint.snapshot().root());
     let mut rolled = restoring;
     if restoring && let Err(error) = run.engine.restore(checkpoint) {
         rolled = false;

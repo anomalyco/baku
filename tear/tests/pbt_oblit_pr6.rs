@@ -25,10 +25,9 @@ fn native_script_properties() {
 
 #[cfg(feature = "script")]
 mod native {
-    use ba_commands::file_rollback::FileJournal;
     use ba_commands::native_script_ops::{
-        CommandHost, FILE_SCRIPT_ALLOWED_ROOTS, PERMISSION_DENIED, Policy, ScriptOrigin, Session,
-        handle_run, run_text_scripts,
+        CommandHost, FILE_SCRIPT_ALLOWED_ROOTS, FileTracking, PERMISSION_DENIED, Policy, RunFiles,
+        ScriptOrigin, Session, handle_run, run_text_scripts,
     };
     use ba_core::dom::{Kind, NativeEngine, ResetSpec};
     use ba_protocol::{BaConfig, CommandError, ErrorCode};
@@ -60,13 +59,23 @@ mod native {
         })
     }
 
+    /// A folder's real path as a program writes it: without Windows' verbatim prefix, which does
+    /// not survive forward slashes.
+    fn real(path: &Path) -> PathBuf {
+        let path = path.canonicalize().unwrap();
+        match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+            Some(plain) if !plain.starts_with("UNC") => PathBuf::from(plain),
+            _ => path,
+        }
+    }
+
     /// A library holding the factory scene, shared by every case: nothing writes it.
     fn library() -> &'static str {
         static LIBRARY: OnceLock<(tempfile::TempDir, String)> = OnceLock::new();
         &LIBRARY
             .get_or_init(|| {
                 let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().canonicalize().unwrap().join("lib.blend");
+                let path = real(dir.path()).join("lib.blend");
                 NativeEngine::from_bytes(fixture())
                     .unwrap()
                     .save(&path)
@@ -102,20 +111,30 @@ mod native {
     }
 
     /// The session's commands as a program reaches them, recorded. `scene.touch` moves the cube.
-    #[derive(Default)]
     struct Recorder {
         calls: Vec<String>,
+        files: RunFiles,
     }
 
+    /// A command under every root the closed profile opens, and under roots it does not.
     const COMMANDS: &[&str] = &[
+        "animation.inspect",
         "asset.load",
         "bake.maps",
         "camera.project",
+        "collection.list",
         "config.set",
+        "inspect.scene",
         "job.list",
+        "light.inspect",
+        "material.inspect",
         "mesh.inspect",
+        "modifier.list",
+        "node.list",
+        "object.inspect",
         "preferences.get",
         "render.frame",
+        "rig.inspect",
         "scene.inspect",
         "scene.touch",
         "schema.search",
@@ -147,24 +166,31 @@ mod native {
             }
             Ok(json!({"cmd": cmd, "params": params}))
         }
+
+        fn files(&mut self) -> &mut dyn FileTracking {
+            &mut self.files
+        }
     }
 
     struct Bench {
         engine: NativeEngine,
         config: BaConfig,
-        files: FileJournal,
         scratch: tempfile::TempDir,
         host: Recorder,
     }
 
     impl Bench {
         fn new() -> Self {
+            let scratch = tempfile::tempdir().unwrap();
+            let config = BaConfig::default();
             Self {
                 engine: NativeEngine::from_bytes(fixture()).unwrap(),
-                config: BaConfig::default(),
-                files: FileJournal::default(),
-                scratch: tempfile::tempdir().unwrap(),
-                host: Recorder::default(),
+                host: Recorder {
+                    calls: Vec::new(),
+                    files: RunFiles::new(scratch.path(), config.file_rollback_max_bytes),
+                },
+                config,
+                scratch,
             }
         }
 
@@ -172,7 +198,6 @@ mod native {
             Session {
                 engine: &mut self.engine,
                 config: &self.config,
-                files: &mut self.files,
                 scratch_dir: self.scratch.path(),
                 command_count: 1,
                 commands: &mut self.host,
@@ -628,7 +653,7 @@ return {
 
             // fs stays under its root, whatever the path spells.
             let outside = tempfile::tempdir().unwrap();
-            let base = outside.path().canonicalize().unwrap();
+            let base = real(outside.path());
             let root = base.join("root");
             std::fs::create_dir(&root).unwrap();
             std::fs::write(base.join("sentinel.txt"), "outside").unwrap();

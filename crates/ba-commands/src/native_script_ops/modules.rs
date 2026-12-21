@@ -135,6 +135,18 @@ impl ModuleLoader for NativeLoader {
                 has_tla: *has_tla,
             }));
         }
+        // An extension's code runs with the session's extension host, which this one does not
+        // have yet: refused here, whatever the session's extension settings say.
+        let extension =
+            |id: &str| id.starts_with("ext:") || id.starts_with(ba_ext::EXT_FILE_PREFIX);
+        if extension(specifier)
+            || referrer.is_some_and(extension)
+            || ba_ext::Registry::is_default(specifier)
+        {
+            return Err(format!(
+                "import '{specifier}': extensions are not available to a program on this host"
+            ));
+        }
         self.files.load(referrer, specifier)
     }
 

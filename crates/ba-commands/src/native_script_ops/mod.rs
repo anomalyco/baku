@@ -46,10 +46,10 @@ pub use origin::{
 
 #[cfg(feature = "script")]
 pub use budget::{budget_expired, outside_budget};
+pub use fs::{FileTracking, RunFiles};
 #[cfg(feature = "script")]
-pub use scope::in_script;
+pub use scope::{active_jail, in_script};
 
-use crate::file_rollback::FileJournal;
 use ba_core::dom::NativeEngine;
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::Value;
@@ -83,19 +83,40 @@ pub trait CommandHost {
         Ok(())
     }
 
-    /// Run one command against the document.
+    /// Run one command against the document. A command that reads or writes files does so under
+    /// [`active_jail`] when the program has file roots, and journals its tracked writes in
+    /// [`Self::files`], so the run's rollback covers them.
     fn dispatch(
         &mut self,
         engine: &mut NativeEngine,
         cmd: &str,
         params: Value,
     ) -> Result<Value, CommandError>;
+
+    /// The session's file journal. The program's `fs.write` goes through it, and so do the
+    /// tracked writes of the commands it calls.
+    fn files(&mut self) -> &mut dyn FileTracking;
 }
 
 /// A session that serves no command: `D`, `C`, `bulk` and `fs` alone.
-pub struct NoCommands;
+pub struct NoCommands {
+    files: RunFiles,
+}
+
+impl NoCommands {
+    /// `scratch_dir` holds what the files a failed run wrote are put back from.
+    pub fn new(scratch_dir: &Path, config: &BaConfig) -> Self {
+        Self {
+            files: RunFiles::new(scratch_dir, config.file_rollback_max_bytes),
+        }
+    }
+}
 
 impl CommandHost for NoCommands {
+    fn files(&mut self) -> &mut dyn FileTracking {
+        &mut self.files
+    }
+
     fn commands(&self) -> Vec<String> {
         Vec::new()
     }
@@ -117,9 +138,7 @@ impl CommandHost for NoCommands {
 pub struct Session<'a> {
     pub engine: &'a mut NativeEngine,
     pub config: &'a BaConfig,
-    /// The session's journal of tracked file writes: an atomic run is a restore point in it.
-    pub files: &'a mut FileJournal,
-    /// Where a large result is written and the journal keeps what files held.
+    /// Where a large result is written.
     pub scratch_dir: &'a Path,
     /// The session's command counter, which names this run's result file.
     pub command_count: u64,

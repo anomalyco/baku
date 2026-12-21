@@ -6,7 +6,8 @@ use ba_blend::Blend;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
-type Digests = BTreeMap<(&'static str, String), blake3::Hash>;
+/// By ID code, name and library: two kinds, or two libraries, may share a name.
+type Digests = BTreeMap<(String, String, u64), blake3::Hash>;
 
 fn category(code: &str) -> Option<&'static str> {
     Some(match code {
@@ -22,7 +23,7 @@ fn category(code: &str) -> Option<&'static str> {
         "GR" => "collections",
         "AR" => "armatures",
         // Window, screen and workspace state is not the scene's.
-        "WM" | "WS" | "SR" | "SN" | "ID" => return None,
+        "WM" | "WS" | "SR" | "SN" => return None,
         _ => "other",
     })
 }
@@ -30,38 +31,40 @@ fn category(code: &str) -> Option<&'static str> {
 /// A hash per data-block: its own record and every record it owns.
 fn digests(file: &Blend<'_>) -> Digests {
     let mut out = Digests::new();
-    let mut current: Option<((&'static str, String), blake3::Hasher)> = None;
-    let close = |entry: Option<((&'static str, String), blake3::Hasher)>, out: &mut Digests| {
-        if let Some((key, hasher)) = entry {
-            out.insert(key, hasher.finalize());
-        }
-    };
+    let mut current: Option<((String, String, u64), blake3::Hasher)> = None;
     for block in file.blocks() {
         if block.code != *b"DATA" {
-            close(current.take(), &mut out);
-            let code = std::str::from_utf8(&block.code)
-                .unwrap_or("")
-                .trim_end_matches('\0');
+            if let Some((key, hasher)) = current.take() {
+                out.insert(key, hasher.finalize());
+            }
             let named = file
                 .get(block.old)
                 .filter(|value| value.field("id.name").is_some());
-            if let (Some(kind), Some(value)) = (category(code), named) {
-                // A linked data-block and a local one may share a name.
-                let name = if value.ptr("id.lib") == 0 {
-                    value.id_name().to_owned()
-                } else {
-                    format!("{} (linked)", value.id_name())
-                };
-                current = Some(((kind, name), blake3::Hasher::new()));
+            if let Some(value) = named {
+                // The kind is the name's own prefix: a linked placeholder's block code is not.
+                let code: String = value.string("id.name").chars().take(2).collect();
+                if category(&code).is_some() {
+                    let key = (code, value.id_name().to_owned(), value.ptr("id.lib"));
+                    current = Some((key, blake3::Hasher::new()));
+                }
             }
         }
         if let Some((_, hasher)) = &mut current {
-            hasher.update(&(block.old).to_le_bytes());
             hasher.update(file.payload(block));
         }
     }
-    close(current.take(), &mut out);
+    if let Some((key, hasher)) = current {
+        out.insert(key, hasher.finalize());
+    }
     out
+}
+
+fn shown(key: &(String, String, u64)) -> String {
+    if key.2 == 0 {
+        key.1.clone()
+    } else {
+        format!("{} (linked)", key.1)
+    }
 }
 
 fn section(added: &[String], removed: &[String], changed: &[String], cap: usize) -> Value {
@@ -89,17 +92,18 @@ pub fn describe(before: &Blend<'_>, after: &Blend<'_>, cap: usize) -> Option<Val
     }
     let (old, new) = (digests(before), digests(after));
     let mut kinds: BTreeMap<&'static str, [Vec<String>; 3]> = BTreeMap::new();
+    let kind = |key: &(String, String, u64)| category(&key.0).unwrap_or("other");
     for (key, hash) in &new {
         match old.get(key) {
-            None => kinds.entry(key.0).or_default()[0].push(key.1.clone()),
+            None => kinds.entry(kind(key)).or_default()[0].push(shown(key)),
             Some(previous) if previous != hash => {
-                kinds.entry(key.0).or_default()[2].push(key.1.clone())
+                kinds.entry(kind(key)).or_default()[2].push(shown(key))
             }
             Some(_) => {}
         }
     }
     for key in old.keys().filter(|key| !new.contains_key(*key)) {
-        kinds.entry(key.0).or_default()[1].push(key.1.clone());
+        kinds.entry(kind(key)).or_default()[1].push(shown(key));
     }
     if kinds.is_empty() {
         return None;

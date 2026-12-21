@@ -2,7 +2,7 @@
 //! VM calls back on the thread that runs it, so they reach the engine, the command hook and the
 //! run's state through this one slot rather than through anything they capture.
 
-use super::fs::{Jail, Tracker};
+use super::fs::Jail;
 use super::origin::Policy;
 use super::{CancelCheck, CommandHost};
 use ba_core::dom::{Handle, Kind, NativeEngine, RnaRef, ShimError};
@@ -111,7 +111,6 @@ impl Stats {
 pub(super) struct Run<'a> {
     pub(super) engine: &'a mut NativeEngine,
     pub(super) commands: &'a mut dyn CommandHost,
-    pub(super) tracker: Tracker<'a>,
     pub(super) cancel: Option<CancelCheck>,
     pub(super) budget: Arc<super::budget::Budget>,
     pub(super) policy: Policy,
@@ -121,8 +120,11 @@ pub(super) struct Run<'a> {
     pub(super) warnings: Vec<String>,
     pub(super) files: Vec<String>,
     pub(super) previews: Vec<String>,
-    /// The run wrote the document, or called something that may have.
+    /// The run wrote the document, or called something that may have: a failed run puts the
+    /// document back.
     pub(super) touched: bool,
+    /// A command that writes the scene ran: the result reports what changed, were it nothing.
+    pub(super) wrote: bool,
     pub(super) max_array_length: u64,
     pub(super) max_heap_bytes: u64,
 }
@@ -137,6 +139,27 @@ impl Run<'_> {
 thread_local! {
     static ACTIVE: Cell<*mut Run<'static>> = const { Cell::new(std::ptr::null_mut()) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+thread_local! {
+    static JAIL: std::cell::RefCell<Option<Arc<Jail>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn with_jail<T>(jail: Arc<Jail>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<Jail>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            JAIL.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(JAIL.with(|slot| slot.borrow_mut().replace(jail)));
+    f()
+}
+
+/// The file roots of the program running on this thread: a command the program calls reads and
+/// writes its files under them, as the program's own `fs` does. None outside a run.
+pub fn active_jail() -> Option<Arc<Jail>> {
+    JAIL.with(|slot| slot.borrow().clone())
 }
 
 /// Whether a program is running on this thread. A command that would start another VM here

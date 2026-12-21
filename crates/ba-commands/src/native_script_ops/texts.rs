@@ -1,7 +1,7 @@
 //! The open document's Text data-blocks, as programs: a named one for `script.run text`, and the
 //! registered ones (the Register flag) a file's `run_scripts` runs.
 
-use ba_core::dom::{Kind, NativeEngine};
+use ba_core::dom::{Handle, Kind, NativeEngine};
 use std::collections::BTreeSet;
 
 /// One Text data-block: its name, whether Blender would register it, and its source.
@@ -12,7 +12,8 @@ pub struct TextBlock {
     pub source: String,
 }
 
-fn read(engine: &NativeEngine, handle: ba_core::dom::Handle) -> Result<TextBlock, String> {
+/// A block's name and Register flag, without its source.
+fn meta(engine: &NativeEngine, handle: Handle) -> Result<(String, bool), String> {
     let name = engine
         .value(handle)
         .map_err(|e| e.message)?
@@ -23,12 +24,38 @@ fn read(engine: &NativeEngine, handle: ba_core::dom::Handle) -> Result<TextBlock
         .map_err(|e| e.message)?
         .as_bool()
         .unwrap_or(false);
+    Ok((name, use_module))
+}
+
+/// The bytes a block's source will hold, from its lines' recorded lengths: nothing is copied,
+/// so a block is refused for its size before any of it is read.
+fn source_bytes(engine: &NativeEngine, handle: Handle, cap: usize) -> Result<usize, String> {
+    let text = engine.value(handle).map_err(|e| e.message)?;
+    let mut total = 0usize;
+    for line in text.list("lines") {
+        let length = usize::try_from(line.int("len")).unwrap_or(usize::MAX);
+        total = total.saturating_add(length).saturating_add(1);
+        if total > cap.saturating_add(1) {
+            break;
+        }
+    }
+    Ok(total.saturating_sub(1))
+}
+
+fn too_long(name: &str, bytes: usize, cap: usize) -> String {
+    format!("Text '{name}' holds {bytes} or more bytes of source, over the {cap}-byte limit")
+}
+
+fn source(engine: &NativeEngine, handle: Handle, name: &str, cap: usize) -> Result<String, String> {
+    let bytes = source_bytes(engine, handle, cap)?;
+    if bytes > cap {
+        return Err(too_long(name, bytes, cap));
+    }
     let source = engine.text_string(handle).map_err(|e| e.message)?;
-    Ok(TextBlock {
-        name,
-        use_module,
-        source,
-    })
+    if source.len() > cap {
+        return Err(too_long(name, source.len(), cap));
+    }
+    Ok(source)
 }
 
 /// The Text data-block named `name`, or None. A block over `max_bytes` is an error whose message
@@ -41,60 +68,64 @@ pub fn get(
     let Ok(handle) = engine.find(Kind::Text, name) else {
         return Ok(None);
     };
-    let block = read(engine, handle)?;
-    if block.source.len() > max_bytes {
-        return Err(format!(
-            "Text '{name}' holds {} bytes of source, over the {max_bytes}-byte limit",
-            block.source.len()
-        ));
-    }
-    Ok(Some(block))
+    let (name, use_module) = meta(engine, handle)?;
+    let source = source(engine, handle, &name, max_bytes)?;
+    Ok(Some(TextBlock {
+        name,
+        use_module,
+        source,
+    }))
 }
 
 /// Every registered Text data-block in bpy.data.texts order, read before any of them runs, so a
-/// block that renames, replaces or removes a later one cannot change what runs.
+/// block that renames, replaces or removes a later one cannot change what runs. A block that is
+/// not registered is never read; two blocks of one name, registered or not, are refused, since
+/// a name would not say which one ran.
 pub fn registered(
     engine: &NativeEngine,
     max_blocks: usize,
     max_block_bytes: usize,
     max_total_bytes: usize,
 ) -> Result<Vec<TextBlock>, String> {
-    let mut blocks = Vec::new();
+    let mut listed = Vec::new();
     let mut names = BTreeSet::new();
-    let mut total = 0usize;
     for handle in engine.items(Kind::Text) {
-        let block = read(engine, handle)?;
-        if !block.use_module {
-            continue;
+        let (name, use_module) = meta(engine, handle)?;
+        if !names.insert(name.clone()) {
+            return Err(format!("two Text data-blocks are named '{name}'"));
         }
-        if blocks.len() == max_blocks {
-            return Err(format!(
-                "the file registers more than {max_blocks} Text data-blocks"
-            ));
+        if use_module {
+            if listed.len() == max_blocks {
+                return Err(format!(
+                    "the file registers more than {max_blocks} Text data-blocks"
+                ));
+            }
+            listed.push((handle, name));
         }
-        if block.source.len() > max_block_bytes {
-            return Err(format!(
-                "Text '{}' holds {} bytes of source, over the {max_block_bytes}-byte limit",
-                block.name,
-                block.source.len()
-            ));
-        }
-        total += block.source.len();
-        if total > max_total_bytes {
-            return Err(format!(
-                "the registered Text data-blocks hold over {max_total_bytes} bytes of source together"
-            ));
-        }
-        if !names.insert(block.name.clone()) {
-            return Err(format!(
-                "two registered Text data-blocks are named '{}'",
-                block.name
-            ));
-        }
-        blocks.push(block);
+    }
+    let mut blocks = Vec::new();
+    let mut total = 0usize;
+    for (handle, name) in listed {
+        let room = max_total_bytes.saturating_sub(total);
+        let source = source(engine, handle, &name, max_block_bytes.min(room)).map_err(|error| {
+            if room < max_block_bytes {
+                format!(
+                    "the registered Text data-blocks hold over {max_total_bytes} bytes of source together"
+                )
+            } else {
+                error
+            }
+        })?;
+        total += source.len();
+        blocks.push(TextBlock {
+            name,
+            use_module: true,
+            source,
+        });
     }
     Ok(blocks)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,7 +170,7 @@ mod tests {
         assert!(
             registered(&engine, 8, 1, 8)
                 .unwrap_err()
-                .contains("'b' holds 2 bytes")
+                .contains("'b' holds 2 or more bytes")
         );
         assert!(
             registered(&engine, 8, 8, 2)
@@ -150,5 +181,9 @@ mod tests {
             registered(&NativeEngine::new().unwrap(), 8, 8, 8),
             Ok(Vec::new())
         );
+        // A block that is not registered is not read, whatever it holds.
+        let huge = "x".repeat(64);
+        let mixed = self::engine(&[("a", "1", true), ("huge", &huge, false)]);
+        assert_eq!(registered(&mixed, 8, 8, 8).unwrap().len(), 1);
     }
 }

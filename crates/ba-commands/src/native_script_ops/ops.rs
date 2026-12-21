@@ -4,8 +4,8 @@
 
 use super::origin::canonical_operator;
 use super::rna::{not_serving, refused, thrown};
-use super::scope::{Run, with_run};
-use ba_core::dom::{Handle, Kind, ShimError, mesh::MeshGeometry};
+use super::scope::with_run;
+use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, mesh::MeshGeometry};
 use ba_protocol::CommandError;
 use psychoscript::HostValue;
 use serde_json::{Map, Value, json};
@@ -123,6 +123,18 @@ fn choice<'a>(
     Ok(value)
 }
 
+/// The most vertices one primitive may have: its keywords multiply.
+const MAX_PRIMITIVE_VERTICES: usize = 4_000_000;
+
+fn bounded(vertices: usize) -> Rna<()> {
+    if vertices > MAX_PRIMITIVE_VERTICES {
+        return Err(ShimError::range(format!(
+            "the primitive would have {vertices} vertices, over {MAX_PRIMITIVE_VERTICES}"
+        )));
+    }
+    Ok(())
+}
+
 struct Shape {
     positions: Vec<[f32; 3]>,
     faces: Vec<Vec<i32>>,
@@ -195,35 +207,75 @@ fn uv_sphere(segments: usize, rings: usize, radius: f32) -> Shape {
     }
 }
 
-/// A cylinder, or a cone when one radius is zero.
+/// Close a ring of `n` vertices starting at `first`: one n-gon, or a fan of triangles around a
+/// new centre vertex. `up` is whether the cap faces +Z.
+fn cap(shape: &mut Shape, first: i32, n: i32, z: f32, up: bool, fill: &str) {
+    let ring = |j: i32| first + j % n;
+    match fill {
+        "NGON" => {
+            let face: Vec<i32> = (0..n).map(ring).collect();
+            shape.faces.push(if up {
+                face
+            } else {
+                face.into_iter().rev().collect()
+            });
+        }
+        "TRIFAN" => {
+            let centre = shape.positions.len() as i32;
+            shape.positions.push([0., 0., z]);
+            for j in 0..n {
+                shape.faces.push(if up {
+                    vec![centre, ring(j), ring(j + 1)]
+                } else {
+                    vec![centre, ring(j + 1), ring(j)]
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A cylinder, or a cone when one radius is zero: a ring where a radius is not zero, a single
+/// apex where it is.
 fn frustum(vertices: usize, bottom: f32, top: f32, depth: f32, caps: &str) -> Shape {
     let n = vertices as i32;
     let h = depth / 2.;
-    let mut positions: Vec<[f32; 3]> = ring(vertices, bottom, -h).collect();
-    let mut faces = Vec::new();
     let next = |j: i32| (j + 1) % n;
-    if top == 0. {
-        positions.push([0., 0., h]);
-        for j in 0..n {
-            faces.push(vec![j, next(j), n]);
-        }
-    } else {
-        positions.extend(ring(vertices, top, h));
-        for j in 0..n {
-            faces.push(vec![j, next(j), n + next(j), n + j]);
-        }
-        if caps != "NOTHING" {
-            faces.push((n..2 * n).collect());
-        }
-    }
-    if caps != "NOTHING" && bottom != 0. {
-        faces.push((0..n).rev().collect());
-    }
-    Shape {
-        positions,
-        faces,
+    let mut shape = Shape {
+        positions: Vec::new(),
+        faces: Vec::new(),
         edges: Vec::new(),
+    };
+    match (bottom == 0., top == 0.) {
+        // An apex below, a ring above.
+        (true, _) => {
+            shape.positions.push([0., 0., -h]);
+            shape.positions.extend(ring(vertices, top, h));
+            for j in 0..n {
+                shape.faces.push(vec![0, 1 + next(j), 1 + j]);
+            }
+            cap(&mut shape, 1, n, h, true, caps);
+        }
+        // A ring below, an apex above.
+        (false, true) => {
+            shape.positions.extend(ring(vertices, bottom, -h));
+            shape.positions.push([0., 0., h]);
+            for j in 0..n {
+                shape.faces.push(vec![j, next(j), n]);
+            }
+            cap(&mut shape, 0, n, -h, false, caps);
+        }
+        (false, false) => {
+            shape.positions.extend(ring(vertices, bottom, -h));
+            shape.positions.extend(ring(vertices, top, h));
+            for j in 0..n {
+                shape.faces.push(vec![j, next(j), n + next(j), n + j]);
+            }
+            cap(&mut shape, 0, n, -h, false, caps);
+            cap(&mut shape, n, n, h, true, caps);
+        }
     }
+    shape
 }
 
 fn grid(xs: usize, ys: usize, size: f32) -> Shape {
@@ -253,19 +305,17 @@ fn grid(xs: usize, ys: usize, size: f32) -> Shape {
 
 fn circle(vertices: usize, radius: f32, fill: &str) -> Shape {
     let n = vertices as i32;
-    let positions = ring(vertices, radius, 0.).collect();
-    if fill == "NOTHING" {
-        return Shape {
-            positions,
-            faces: Vec::new(),
-            edges: (0..n).map(|j| [j, (j + 1) % n]).collect(),
-        };
-    }
-    Shape {
-        positions,
-        faces: vec![(0..n).collect()],
+    let mut shape = Shape {
+        positions: ring(vertices, radius, 0.).collect(),
+        faces: Vec::new(),
         edges: Vec::new(),
+    };
+    if fill == "NOTHING" {
+        shape.edges = (0..n).map(|j| [j, (j + 1) % n]).collect();
+    } else {
+        cap(&mut shape, 0, n, 0., true, fill);
     }
+    shape
 }
 
 fn vector3(kwargs: &Map<String, Value>, key: &str) -> Rna<Option<Value>> {
@@ -280,34 +330,58 @@ fn vector3(kwargs: &Map<String, Value>, key: &str) -> Rna<Option<Value>> {
     }
 }
 
-/// A new object of `data` placed as the operator's keywords say, selected and active alone.
+/// Where an operator that adds an object puts it, checked before anything is made.
+struct Placement {
+    location: Option<Value>,
+    rotation: Option<Value>,
+    scale: Option<Value>,
+}
+
+impl Placement {
+    fn of(kwargs: &Map<String, Value>) -> Rna<Self> {
+        if kwargs.get("enter_editmode") == Some(&Value::Bool(true)) {
+            return Err(ShimError::unsupported(
+                "enter_editmode: this engine has no edit mode; edit the mesh data directly",
+            ));
+        }
+        if let Some(align) = kwargs.get("align")
+            && align != "WORLD"
+        {
+            return Err(ShimError::unsupported(
+                "align: this engine places a new object in world space only",
+            ));
+        }
+        Ok(Self {
+            location: vector3(kwargs, "location")?,
+            rotation: vector3(kwargs, "rotation")?,
+            scale: vector3(kwargs, "scale")?,
+        })
+    }
+}
+
+/// A new object of `data`, placed, selected and active alone.
 fn add_object(
-    run: &mut Run<'_>,
+    engine: &mut NativeEngine,
     name: &str,
     data: Option<Handle>,
-    kwargs: &Map<String, Value>,
+    placement: &Placement,
 ) -> Rna<Handle> {
-    if kwargs.get("enter_editmode") == Some(&Value::Bool(true)) {
-        return Err(ShimError::unsupported(
-            "enter_editmode: this engine has no edit mode; edit the mesh data directly",
-        ));
-    }
-    let object = run.engine.create_object(name, data)?;
-    for (key, property) in [
-        ("location", "location"),
-        ("rotation", "rotation_euler"),
-        ("scale", "scale"),
+    let object = engine.create_object(name, data)?;
+    for (value, property) in [
+        (&placement.location, "location"),
+        (&placement.rotation, "rotation_euler"),
+        (&placement.scale, "scale"),
     ] {
-        if let Some(value) = vector3(kwargs, key)? {
-            run.engine.set_json(object, property, value)?;
+        if let Some(value) = value {
+            engine.set_json(object, property, value.clone())?;
         }
     }
-    run.engine.select(&[object], Some(object))?;
+    engine.select(&[object], Some(object))?;
     Ok(object)
 }
 
-fn add_mesh(run: &mut Run<'_>, name: &str, shape: Shape, kwargs: &Map<String, Value>) -> Rna<()> {
-    let mesh = run.engine.create(Kind::Mesh, name)?;
+fn add_mesh(engine: &mut NativeEngine, name: &str, shape: Shape, placement: &Placement) -> Rna<()> {
+    let mesh = engine.create(Kind::Mesh, name)?;
     let mut face_offsets = Vec::with_capacity(shape.faces.len() + 1);
     let mut corner_verts = Vec::new();
     if !shape.faces.is_empty() {
@@ -325,103 +399,216 @@ fn add_mesh(run: &mut Run<'_>, name: &str, shape: Shape, kwargs: &Map<String, Va
         corner_verts,
         ..MeshGeometry::default()
     };
-    run.engine.mesh_replace(mesh, &geometry)?;
-    add_object(run, name, Some(mesh), kwargs)?;
+    engine.mesh_replace(mesh, &geometry)?;
+    add_object(engine, name, Some(mesh), placement)?;
     Ok(())
 }
 
-fn scene_objects(run: &Run<'_>) -> Rna<Vec<Handle>> {
-    let scene = run.engine.active_scene()?;
-    run.engine.collection_items(scene, "objects")
+/// The objects an operator works on: the context override's when it names them, else the view
+/// layer's selection.
+struct Targets {
+    selected: Option<Vec<Handle>>,
 }
 
-fn execute(run: &mut Run<'_>, op: &str, kwargs: &Map<String, Value>) -> Rna<&'static str> {
+impl Targets {
+    /// The override an operator call may carry: `selected_objects`, `active_object` and
+    /// `object`, by name. Any other member is refused rather than ignored.
+    fn of(engine: &NativeEngine, overrides: &Map<String, Value>) -> Rna<Self> {
+        let named = |value: &Value| -> Rna<Handle> {
+            let name = value
+                .as_str()
+                .ok_or_else(|| ShimError::value("a context override names objects"))?;
+            engine.find(Kind::Object, name)
+        };
+        let mut selected = None;
+        let mut active = None;
+        for (key, value) in overrides {
+            match key.as_str() {
+                "selected_objects" | "selected_editable_objects" => {
+                    let list = value.as_array().ok_or_else(|| {
+                        ShimError::value("selected_objects: expected a list of objects")
+                    })?;
+                    selected = Some(list.iter().map(named).collect::<Rna<Vec<_>>>()?);
+                }
+                "active_object" | "object" => active = Some(named(value)?),
+                other => {
+                    return Err(ShimError::unsupported(format!(
+                        "context override '{other}': this operator takes selected_objects, active_object and object"
+                    )));
+                }
+            }
+        }
+        // An override of the active object alone is the object the operator works on.
+        if selected.is_none() {
+            selected = active.map(|object| vec![object]);
+        }
+        Ok(Self { selected })
+    }
+
+    fn selected(&self, engine: &NativeEngine) -> Rna<Vec<Handle>> {
+        match &self.selected {
+            Some(selected) => Ok(selected.clone()),
+            None => engine.selected_objects(),
+        }
+    }
+}
+
+fn scene_objects(engine: &NativeEngine) -> Rna<Vec<Handle>> {
+    let scene = engine.active_scene()?;
+    engine.collection_items(scene, "objects")
+}
+
+/// Remove objects as Blender's delete does: what pointed at one (the scene's camera, a child's
+/// parent) lets go first.
+fn delete(engine: &mut NativeEngine, doomed: &[Handle]) -> Rna<()> {
+    let scenes = engine.items(Kind::Scene);
+    for scene in scenes {
+        if engine
+            .ptr(scene, "camera")?
+            .is_some_and(|camera| doomed.contains(&camera))
+        {
+            engine.set_ptr(scene, "camera", None)?;
+        }
+    }
+    for object in engine.items(Kind::Object) {
+        if !doomed.contains(&object)
+            && engine
+                .ptr(object, "parent")?
+                .is_some_and(|parent| doomed.contains(&parent))
+        {
+            engine.set_ptr(object, "parent", None)?;
+        }
+    }
+    for object in doomed {
+        engine.remove(*object)?;
+    }
+    Ok(())
+}
+
+/// Run one operator on a staged document: an operator that fails leaves nothing of itself.
+fn execute(
+    engine: &mut NativeEngine,
+    op: &str,
+    kwargs: &Map<String, Value>,
+    targets: &Targets,
+    warnings: &mut Vec<String>,
+) -> Rna<&'static str> {
     const FILL: &[&str] = &["NOTHING", "NGON", "TRIFAN"];
+    if op.starts_with("mesh.primitive_") {
+        let placement = Placement::of(kwargs)?;
+        let (name, shape) = match op {
+            "mesh.primitive_plane_add" => ("Plane", plane(number(kwargs, "size", 2., 0., 1e6)?)),
+            "mesh.primitive_cube_add" => ("Cube", cube(number(kwargs, "size", 2., 0., 1e6)?)),
+            "mesh.primitive_uv_sphere_add" => {
+                let segments = count(kwargs, "segments", 32, 3, 100_000)?;
+                let rings = count(kwargs, "ring_count", 16, 3, 100_000)?;
+                bounded(segments.saturating_mul(rings))?;
+                (
+                    "Sphere",
+                    uv_sphere(segments, rings, number(kwargs, "radius", 1., 0., 1e6)?),
+                )
+            }
+            "mesh.primitive_cylinder_add" => {
+                let radius = number(kwargs, "radius", 1., 1e-6, 1e6)?;
+                (
+                    "Cylinder",
+                    frustum(
+                        count(kwargs, "vertices", 32, 3, 1_000_000)?,
+                        radius,
+                        radius,
+                        number(kwargs, "depth", 2., 0., 1e6)?,
+                        choice(kwargs, "end_fill_type", "NGON", FILL)?,
+                    ),
+                )
+            }
+            "mesh.primitive_cone_add" => {
+                let bottom = number(kwargs, "radius1", 1., 0., 1e6)?;
+                let top = number(kwargs, "radius2", 0., 0., 1e6)?;
+                if bottom == 0. && top == 0. {
+                    return Err(ShimError::value(
+                        "radius1 and radius2 are both 0: the cone has no surface",
+                    ));
+                }
+                (
+                    "Cone",
+                    frustum(
+                        count(kwargs, "vertices", 32, 3, 1_000_000)?,
+                        bottom,
+                        top,
+                        number(kwargs, "depth", 2., 0., 1e6)?,
+                        choice(kwargs, "end_fill_type", "NGON", FILL)?,
+                    ),
+                )
+            }
+            "mesh.primitive_grid_add" => {
+                let xs = count(kwargs, "x_subdivisions", 10, 1, 10_000)?;
+                let ys = count(kwargs, "y_subdivisions", 10, 1, 10_000)?;
+                bounded((xs + 1).saturating_mul(ys + 1))?;
+                ("Grid", grid(xs, ys, number(kwargs, "size", 2., 0., 1e6)?))
+            }
+            "mesh.primitive_circle_add" => (
+                "Circle",
+                circle(
+                    count(kwargs, "vertices", 32, 3, 1_000_000)?,
+                    number(kwargs, "radius", 1., 0., 1e6)?,
+                    choice(kwargs, "fill_type", "NOTHING", FILL)?,
+                ),
+            ),
+            other => {
+                return Err(ShimError::unsupported(format!(
+                    "bpy.ops.{other} has no native body"
+                )));
+            }
+        };
+        if kwargs.get("calc_uvs") != Some(&Value::Bool(false)) {
+            warnings.push(
+                "the new mesh has no UV map: this engine's primitives make none (calc_uvs)".into(),
+            );
+        }
+        add_mesh(engine, name, shape, &placement)?;
+        return Ok("FINISHED");
+    }
     match op {
-        "mesh.primitive_plane_add" => {
-            let shape = plane(number(kwargs, "size", 2., 0., 1e6)?);
-            add_mesh(run, "Plane", shape, kwargs)?;
-        }
-        "mesh.primitive_cube_add" => {
-            let shape = cube(number(kwargs, "size", 2., 0., 1e6)?);
-            add_mesh(run, "Cube", shape, kwargs)?;
-        }
-        "mesh.primitive_uv_sphere_add" => {
-            let shape = uv_sphere(
-                count(kwargs, "segments", 32, 3, 100_000)?,
-                count(kwargs, "ring_count", 16, 3, 100_000)?,
-                number(kwargs, "radius", 1., 0., 1e6)?,
-            );
-            add_mesh(run, "Sphere", shape, kwargs)?;
-        }
-        "mesh.primitive_cylinder_add" => {
-            let radius = number(kwargs, "radius", 1., 0., 1e6)?;
-            let shape = frustum(
-                count(kwargs, "vertices", 32, 3, 10_000_000)?,
-                radius,
-                radius,
-                number(kwargs, "depth", 2., 0., 1e6)?,
-                choice(kwargs, "end_fill_type", "NGON", FILL)?,
-            );
-            add_mesh(run, "Cylinder", shape, kwargs)?;
-        }
-        "mesh.primitive_cone_add" => {
-            let shape = frustum(
-                count(kwargs, "vertices", 32, 3, 10_000_000)?,
-                number(kwargs, "radius1", 1., 0., 1e6)?,
-                number(kwargs, "radius2", 0., 0., 1e6)?,
-                number(kwargs, "depth", 2., 0., 1e6)?,
-                choice(kwargs, "end_fill_type", "NGON", FILL)?,
-            );
-            add_mesh(run, "Cone", shape, kwargs)?;
-        }
-        "mesh.primitive_grid_add" => {
-            let shape = grid(
-                count(kwargs, "x_subdivisions", 10, 1, 10_000)?,
-                count(kwargs, "y_subdivisions", 10, 1, 10_000)?,
-                number(kwargs, "size", 2., 0., 1e6)?,
-            );
-            add_mesh(run, "Grid", shape, kwargs)?;
-        }
-        "mesh.primitive_circle_add" => {
-            let shape = circle(
-                count(kwargs, "vertices", 32, 3, 10_000_000)?,
-                number(kwargs, "radius", 1., 0., 1e6)?,
-                choice(kwargs, "fill_type", "NOTHING", FILL)?,
-            );
-            add_mesh(run, "Circle", shape, kwargs)?;
-        }
         "object.empty_add" => {
-            let object = add_object(run, "Empty", None, kwargs)?;
+            let placement = Placement::of(kwargs)?;
+            choice(kwargs, "type", "PLAIN_AXES", &["PLAIN_AXES"]).map_err(|_| {
+                ShimError::unsupported("type: this engine adds a PLAIN_AXES empty only")
+            })?;
             let size = number(kwargs, "radius", 1., 0.0001, 1000.)?;
-            run.engine
-                .set_json(object, "empty_display_size", json!(size))?;
+            let object = add_object(engine, "Empty", None, &placement)?;
+            engine.set_json(object, "empty_display_size", json!(size))?;
         }
         "object.camera_add" => {
-            let camera = run.engine.create(Kind::Camera, "Camera")?;
-            add_object(run, "Camera", Some(camera), kwargs)?;
+            let placement = Placement::of(kwargs)?;
+            let camera = engine.create(Kind::Camera, "Camera")?;
+            add_object(engine, "Camera", Some(camera), &placement)?;
         }
         "object.light_add" => {
+            let placement = Placement::of(kwargs)?;
             let kind = choice(kwargs, "type", "POINT", &["POINT", "SUN", "SPOT", "AREA"])?;
+            let radius = number(kwargs, "radius", 1., 0., 1e6)?;
             let name = match kind {
                 "SUN" => "Sun",
                 "SPOT" => "Spot",
                 "AREA" => "Area",
                 _ => "Point",
             };
-            let light = run.engine.create(Kind::Light, name)?;
-            run.engine.set_json(light, "type", json!(kind))?;
-            add_object(run, name, Some(light), kwargs)?;
+            let light = engine.create(Kind::Light, name)?;
+            engine.set_json(light, "type", json!(kind))?;
+            if kwargs.contains_key("radius") {
+                engine.set_json(light, "shadow_soft_size", json!(radius))?;
+            }
+            add_object(engine, name, Some(light), &placement)?;
         }
         "object.select_all" => {
-            let all = scene_objects(run)?;
-            let selected = run.engine.selected_objects()?;
             let action = choice(
                 kwargs,
                 "action",
                 "TOGGLE",
                 &["TOGGLE", "SELECT", "DESELECT", "INVERT"],
             )?;
+            let all = scene_objects(engine)?;
+            let selected = engine.selected_objects()?;
             let next: Vec<Handle> = match action {
                 "SELECT" => all,
                 "DESELECT" => Vec::new(),
@@ -432,30 +619,40 @@ fn execute(run: &mut Run<'_>, op: &str, kwargs: &Map<String, Value>) -> Rna<&'st
                 _ if selected.is_empty() => all,
                 _ => Vec::new(),
             };
-            let active = run.engine.active_object();
-            run.engine.select(&next, active)?;
+            let active = engine.active_object();
+            engine.select(&next, active)?;
         }
         "object.delete" => {
-            let selected = run.engine.selected_objects()?;
-            if selected.is_empty() {
+            let doomed = targets.selected(engine)?;
+            if doomed.is_empty() {
                 return Ok("CANCELLED");
             }
-            for object in selected {
-                run.engine.remove(object)?;
-            }
+            delete(engine, &doomed)?;
         }
         "object.shade_smooth" | "object.shade_flat" => {
             let smooth = op == "object.shade_smooth";
             let mut any = false;
-            for object in run.engine.selected_objects()? {
-                let (is_mesh, name) = {
-                    let value = run.engine.value(object)?;
-                    (value.int("type") == 1, value.id_name().to_owned())
+            for object in targets.selected(engine)? {
+                let (is_mesh, faces) = {
+                    let value = engine.value(object)?;
+                    let is_mesh = value.int("type") == 1;
+                    let faces = if is_mesh {
+                        engine.mesh_read(object)?.face_count()
+                    } else {
+                        0
+                    };
+                    (is_mesh, faces)
                 };
-                if is_mesh {
-                    run.engine.mesh_set_smooth(&name, smooth)?;
-                    any = true;
+                if is_mesh && faces > 0 {
+                    // By handle: a linked object may share the name.
+                    engine.foreach_set_ints(
+                        object,
+                        "polygons",
+                        "use_smooth",
+                        &vec![i32::from(smooth); faces],
+                    )?;
                 }
+                any |= is_mesh;
             }
             if !any {
                 return Ok("CANCELLED");
@@ -470,44 +667,52 @@ fn execute(run: &mut Run<'_>, op: &str, kwargs: &Map<String, Value>) -> Rna<&'st
     Ok("FINISHED")
 }
 
-/// `__rna.op(id, kwargs_json | null)`: poll (null) or run a native operator.
+fn object_of(name: &str, value: Option<&HostValue>) -> Result<Map<String, Value>, HostValue> {
+    match value {
+        Some(HostValue::String(text)) => serde_json::from_str::<Value>(&text.to_string_lossy())
+            .ok()
+            .and_then(|value| value.as_object().cloned())
+            .ok_or_else(|| {
+                thrown(&ShimError::invalid(format!(
+                    "{name}: its arguments are not a JSON object"
+                )))
+            }),
+        _ => Ok(Map::new()),
+    }
+}
+
+/// `__rna.op(id, kwargs_json | null, override_json | null)`: poll (null kwargs) or run a native
+/// operator.
 pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
     let Some(op) = name_of(&args) else {
         return Err(thrown(&ShimError::invalid(
             "bpy.ops: expected an operator id",
         )));
     };
-    let poll = !matches!(args.get(1), Some(HostValue::String(_)));
-    let kwargs: Value = match args.get(1) {
-        Some(HostValue::String(text)) => {
-            serde_json::from_str(&text.to_string_lossy()).map_err(|error| {
-                thrown(&ShimError::invalid(format!(
-                    "bpy.ops.{op}: args is not valid JSON: {error}"
-                )))
-            })?
-        }
-        _ => json!({}),
-    };
-    let empty = Map::new();
-    let kwargs = kwargs.as_object().unwrap_or(&empty);
     let name = format!("bpy.ops.{op}");
+    let poll = !matches!(args.get(1), Some(HostValue::String(_)));
+    let kwargs = object_of(&name, args.get(1))?;
+    let overrides = object_of(&name, args.get(2))?;
     let outcome = with_run(|run| {
         if run.cancelled() {
             return Err(HostValue::Interrupt);
         }
         let path = kwargs.get("filepath").and_then(Value::as_str);
-        if let Some(error) = run.policy.operator_refusal(&op, path) {
+        let refusal = run.policy.operator_refusal(&op, path);
+        let keys = spec(&op);
+        // A poll answers; it does not throw for an operator this run cannot call.
+        if poll {
+            return Ok(HostValue::Bool(refusal.is_none() && keys.is_some()));
+        }
+        if let Some(error) = refusal {
             return Err(refused(run, error));
         }
-        let Some(keys) = spec(&op) else {
+        let Some(keys) = keys else {
             let error = ShimError::unsupported(format!(
                 "{name} is not available: this engine runs the mesh primitives, object.select_all, object.delete, object.shade_smooth/shade_flat, object.empty_add, object.camera_add and object.light_add natively, and the operators of the bl_ops module; use D, C or a ba command for the rest"
             ));
             return Err(thrown(&error));
         };
-        if poll {
-            return Ok(HostValue::Bool(true));
-        }
         let adds = op.starts_with("mesh.primitive_") || op.ends_with("_add");
         if let Some(unknown) = kwargs.keys().find(|key| {
             !keys.contains(&key.as_str()) && !(adds && PLACEMENT.contains(&key.as_str()))
@@ -517,18 +722,33 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
             return Err(thrown(&error));
         }
         let started = Instant::now();
-        run.touched = true;
-        let result = execute(run, &op, kwargs).map_err(|mut error| {
-            error.message = format!("{name}: {}", error.message);
-            error
-        });
+        let mut warnings = Vec::new();
+        let result = run
+            .engine
+            .transaction(|engine| {
+                let targets = Targets::of(engine, &overrides)?;
+                execute(engine, &op, &kwargs, &targets, &mut warnings)
+            })
+            .map_err(|mut error| {
+                error.message = format!("{name}: {}", error.message);
+                error
+            });
         let recorded: Result<(), CommandError> = match &result {
             Ok(_) => Ok(()),
             Err(error) => Err(super::rna::shim_command_error(error.clone())),
         };
         run.stats.record(&name, &recorded, None, started);
         match result {
-            Ok(status) => Ok(HostValue::array([HostValue::from(status)])),
+            Ok(status) => {
+                run.touched = true;
+                for warning in warnings {
+                    let line = format!("{name}: {warning}");
+                    if run.warnings.len() < 20 && !run.warnings.contains(&line) {
+                        run.warnings.push(line);
+                    }
+                }
+                Ok(HostValue::array([HostValue::from(status)]))
+            }
             Err(error) => Err(thrown(&error)),
         }
     });

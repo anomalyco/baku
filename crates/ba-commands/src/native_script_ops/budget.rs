@@ -5,35 +5,81 @@ use ba_protocol::{CommandError, ErrorCode};
 use serde_json::json;
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
+/// The time left out of the run's own work: what finished waits took, and the wait in progress.
+#[derive(Default)]
+struct Waits {
+    done: Duration,
+    /// When the outermost wait in progress started, and how many are nested in it.
+    active: Option<(Instant, u32)>,
+}
+
 pub(super) struct Budget {
     pub(super) ms: u64,
     pub(super) from: &'static str,
     pub(super) started: Instant,
-    /// Nanoseconds excluded from the run's own work.
-    waited: AtomicU64,
+    waits: Mutex<Waits>,
     spent: AtomicBool,
 }
 
 impl Budget {
     pub(super) fn new(ms: u64, from: &'static str, started: Instant) -> Self {
+        Self::resumed(ms, from, started, Duration::ZERO)
+    }
+
+    /// A budget whose clock started at `started` and has `waited` left out of it already.
+    pub(super) fn resumed(ms: u64, from: &'static str, started: Instant, waited: Duration) -> Self {
         Self {
             ms,
             from,
             started,
-            waited: AtomicU64::new(0),
+            waits: Mutex::new(Waits {
+                done: waited,
+                active: None,
+            }),
             spent: AtomicBool::new(false),
         }
     }
 
+    fn waits(&self) -> std::sync::MutexGuard<'_, Waits> {
+        self.waits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The time left out so far, a wait still in progress included: the watcher never counts
+    /// a render under way as the program's work.
     pub(super) fn waited(&self) -> Duration {
-        Duration::from_nanos(self.waited.load(Ordering::SeqCst))
+        let waits = self.waits();
+        waits.done
+            + waits
+                .active
+                .map_or(Duration::ZERO, |(since, _)| since.elapsed())
+    }
+
+    fn enter_wait(&self) {
+        let mut waits = self.waits();
+        match &mut waits.active {
+            Some((_, depth)) => *depth += 1,
+            None => waits.active = Some((Instant::now(), 1)),
+        }
+    }
+
+    fn leave_wait(&self) {
+        let mut waits = self.waits();
+        if let Some((since, depth)) = waits.active {
+            if depth > 1 {
+                waits.active = Some((since, depth - 1));
+            } else {
+                waits.done += since.elapsed();
+                waits.active = None;
+            }
+        }
     }
 
     fn work(&self) -> Duration {
@@ -111,16 +157,51 @@ pub fn budget_expired() -> bool {
 }
 
 /// Run `f` without charging its wall time to the program running on this thread: a render, or a
-/// wait for a GPU slot, inside a command the program called.
+/// wait for a GPU slot, inside a command the program called. Nested calls count once.
 pub fn outside_budget<T>(f: impl FnOnce() -> T) -> T {
-    let started = Instant::now();
-    let out = f();
-    BUDGET.with(|slot| {
-        if let Some(budget) = slot.borrow().as_ref() {
-            budget
-                .waited
-                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::SeqCst);
+    struct Leave(Option<Arc<Budget>>);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            if let Some(budget) = &self.0 {
+                budget.leave_wait();
+            }
         }
-    });
-    out
+    }
+    let budget = BUDGET.with(|slot| slot.borrow().clone());
+    if let Some(budget) = &budget {
+        budget.enter_wait();
+    }
+    let _leave = Leave(budget);
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_in_progress_is_not_the_program_s_work() {
+        let budget = Arc::new(Budget::new(40, "timeout_ms", Instant::now()));
+        let watcher = Arc::clone(&budget);
+        with_budget(Arc::clone(&budget), || {
+            outside_budget(|| {
+                // Nested waits are one wait.
+                outside_budget(|| std::thread::sleep(Duration::from_millis(60)));
+                // Another thread asks while the wait is under way, as the run's watcher does.
+                let seen = std::thread::spawn(move || watcher.spent()).join().unwrap();
+                assert!(!seen && !budget_expired());
+                std::thread::sleep(Duration::from_millis(60));
+            });
+            assert!(!budget_expired());
+            assert!(budget.waited() >= Duration::from_millis(120));
+            // Counted once: a nested wait does not make the time left out exceed the time passed.
+            assert!(budget.waited() <= budget.started.elapsed());
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(budget_expired());
+        });
+        assert!(!budget_expired());
+        let error = budget.timed_out("<program>", 2, 1);
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert_eq!(error.details.unwrap()["timeout_from"], "timeout_ms");
+    }
 }

@@ -31,7 +31,7 @@ function __plain(v) {
 /* ---- live vectors: ob.location.x = 1 writes the document ---- */
 const __KINDS = { location: "v", scale: "v", delta_location: "v", delta_scale: "v", head: "v", tail: "v", instance_offset: "v", rotation_euler: "u", delta_rotation_euler: "u", rotation_quaternion: "q", color: "k", diffuse_color: "k" };
 function __leaf(key) { const i = key.lastIndexOf("."); return i < 0 ? key : key.slice(i + 1); }
-function __seti(self, n, value) { const a = __rna.get(self.__o, self.__k); a[n] = value; __rna.set(self.__o, self.__k, a); }
+function __seti(self, n, value) { __rna.seti(self.__o, self.__k, n, value); }
 const __VB = {
   toArray() { return __rna.get(this.__o, this.__k); },
   [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); },
@@ -102,7 +102,11 @@ function __vec_proto(len, sub) {
   __VP.set(id, p); return p;
 }
 function __live(h, key, len) {
-  const v = Object.create(__vec_proto(len, __KINDS[__leaf(key)]));
+  let sub = __KINDS[__leaf(key)];
+  /* mathutils' Color is three channels: an RGBA property is a plain live array. */
+  if ((sub === "k" || sub === "u") && len !== 3) sub = undefined;
+  if (sub === "q" && len !== 4) sub = undefined;
+  const v = Object.create(__vec_proto(len, sub));
   __hidden(v, "__o", h); __hidden(v, "__k", key);
   return Object.preventExtensions(v);
 }
@@ -179,7 +183,22 @@ function __elements(mesh, name) {
 function __pydata(message) { return __err(TypeError, "from_pydata(): " + message, "RNA_VALUE"); }
 function __mesh_members(p) {
   for (const name of ["vertices", "edges", "polygons", "loops"]) { __member(p, name, function () { return __elements(this, name); }); }
-  __member(p, "uv_layers", function () { const mesh = this; return { get(name) { const o = {}; __method(o, "foreach_get", function (attr, arr) { __rna.foreach(mesh.__h, "uv_layers." + name, attr, arr, false, __column("foreach_get", arr)); }); __method(o, "foreach_set", function (attr, arr) { __rna.foreach(mesh.__h, "uv_layers." + name, attr, arr, true, __column("foreach_set", arr)); }); return { name, uv: o, data: o }; } }; });
+  __member(p, "uv_layers", function () {
+    const mesh = this;
+    const layer = function (name) {
+      const o = {};
+      __member(o, "length", function () { return __rna.mlen(mesh.__h, "loops"); });
+      __method(o, "foreach_get", function (attr, arr) { __rna.foreach(mesh.__h, "uv_layers." + name, attr, arr, false, __column("foreach_get", arr)); });
+      __method(o, "foreach_set", function (attr, arr) { __rna.foreach(mesh.__h, "uv_layers." + name, attr, arr, true, __column("foreach_set", arr)); });
+      return { name, uv: o, data: o };
+    };
+    const layers = {};
+    __member(layers, "length", function () { return __rna.uvnames(mesh.__h).length; });
+    __method(layers, "keys", function () { return __rna.uvnames(mesh.__h); });
+    __method(layers, "get", function (k, d) { const names = __rna.uvnames(mesh.__h); const name = typeof k === "number" ? names[k < 0 ? names.length + k : k] : (names.includes(String(k)) ? String(k) : undefined); return name === undefined ? (d === undefined ? null : d) : layer(name); });
+    __method(layers, "values", function () { return __rna.uvnames(mesh.__h).map(layer); });
+    return layers;
+  });
   __method(p, "from_pydata", function (vertices, edges, faces) {
     const verts = vertices === undefined || vertices === null ? [] : vertices;
     const edge_list = edges === undefined || edges === null ? [] : edges;
@@ -211,12 +230,21 @@ function __object_members(p) {
 function __scene_members(p) {
   __method(p, "frame_set", function (frame, opts) { const sub = opts !== null && typeof opts === "object" ? opts.subframe : opts; __rna.frame(frame, sub === undefined ? 0 : sub); });
 }
+const __VL = new Map();
 function __view_layer_members(p) {
   __method(p, "update", function () { __rna.vlupdate(); });
   __member(p, "objects", function () {
-    const all = __C.scene.objects; const o = Object.create(all);
-    __member(o, "active", function () { return __wrap(__rna.active()); }, function (ob) { __rna.setactive(ob === null || ob === undefined ? null : __unwrap(ob)); });
-    __member(o, "selected", function () { return all.filter((ob) => ob.select_get()); });
+    /* The scene's objects, with the layer's own members. The keyed lookups are a host object's:
+       a plain object made over one would not have them. */
+    const all = __C.scene.objects;
+    let o = __VL.get(all.__h);
+    if (o === undefined) {
+      o = __rna.hi(Object.getPrototypeOf(all), __CG, __CS, __CD);
+      __hidden(o, "__h", all.__h);
+      __member(o, "active", function () { return __wrap(__rna.active()); }, function (ob) { __rna.setactive(ob === null || ob === undefined ? null : __unwrap(ob)); });
+      __member(o, "selected", function () { return this.filter((ob) => ob.select_get()); });
+      __VL.set(all.__h, o);
+    }
     return o;
   });
 }
@@ -286,17 +314,18 @@ const __D = __rna.hi(Object.prototype, function (k) {
   return r === undefined ? undefined : __out(__DH, k, r);
 }, function (k) { throw __err(TypeError, "bpy.data." + k + " is read-only; change data through its collections (D.objects.new, D.objects.remove, ...)", "RNA_READ_ONLY"); });
 const __depsgraph = { update() { __rna.vlupdate(); } };
-const __C = __rna.hi(Object.prototype, function (k) {
-  if (k === "then" || k === "toJSON") return undefined;
-  if (k === "blend_data") return __D;
-  if (k === "mode") return "OBJECT";
-  if (k === "evaluated_depsgraph_get") return function () { __rna.vlupdate(); return __depsgraph; };
-  if (k === "selected_objects") { const r = __rna.get(__CH, k); return __wrap(r.__r).values(); }
-  if (k === "selected_editable_objects") { const r = __rna.get(__CH, "selected_objects"); return __wrap(r.__r).values().filter((ob) => ob.library === null); }
-  if (k === "visible_objects" || k === "selectable_objects" || k === "editable_objects") { return __C.scene.objects.filter((ob) => !ob.hide_viewport && (k !== "editable_objects" || ob.library === null)); }
-  const r = __rna.get(__CH, k);
-  return r === undefined ? undefined : __out(__CH, k, r);
-}, function (k) { throw __err(TypeError, "bpy.context." + k + " is read-only; make an object active with C.view_layer.objects.active = ob", "RNA_READ_ONLY"); });
+/* C's members are getters on its prototype, so a context an operator makes over C (a context
+   override) reads them too. */
+const __CP = {};
+function __cmember(k, get) { __member(__CP, k, get, function () { throw __err(TypeError, "bpy.context." + k + " is read-only; make an object active with C.view_layer.objects.active = ob", "RNA_READ_ONLY"); }); }
+for (const k of ["scene", "view_layer", "object", "active_object", "collection"]) { __cmember(k, function () { const r = __rna.get(__CH, k); return r === undefined ? undefined : __out(__CH, k, r); }); }
+__cmember("blend_data", function () { return __D; });
+__cmember("mode", function () { return "OBJECT"; });
+__cmember("selected_objects", function () { return __wrap(__rna.get(__CH, "selected_objects").__r).values(); });
+__cmember("selected_editable_objects", function () { return __wrap(__rna.get(__CH, "selected_objects").__r).values().filter((ob) => ob.library === null); });
+for (const k of ["visible_objects", "selectable_objects", "editable_objects"]) { __cmember(k, function () { return __C.scene.objects.filter((ob) => !ob.hide_viewport && (k !== "editable_objects" || ob.library === null)); }); }
+__method(__CP, "evaluated_depsgraph_get", function () { __rna.vlupdate(); return __depsgraph; });
+const __C = __rna.hi(__CP, function (k) { return undefined; }, function (k) { throw __err(TypeError, "bpy.context." + k + " is read-only; make an object active with C.view_layer.objects.active = ob", "RNA_READ_ONLY"); });
 
 /* ---- D.libraries.load ---- */
 const __LIBFLAGS = ["link", "override", "relative", "assets_only", "reuse_local"];
@@ -324,7 +353,6 @@ function __libload(path, options) {
   }
   if (types.every((type) => Array.isArray(datablocks[type]) && datablocks[type].length === 0)) { throw __libnothing(given); }
   const got = __libcall("load", Object.assign({ path: path, datablocks: datablocks }, flags));
-  if (got.missing_count > 0) { const first = got.missing[0]; throw __err(Error, "D.libraries.load: '" + path + "' has no " + first.type + " named '" + first.name + "'", "RNA_TYPE"); }
   const out = { path: got.path, link: got.link, override: got.override, shadowed: got.shadowed, libraries: got.libraries };
   if (got.not_in_scene !== undefined && got.not_in_scene.length > 0) { out.not_in_scene = got.not_in_scene; }
   /* A linked data-block keeps its name beside a local one of that name: pick by library. */
@@ -333,8 +361,9 @@ function __libload(path, options) {
     const list = __D[type];
     out[type] = got.datablocks[type].map((name) => {
       if (list === undefined) return name;
-      const found = list.values().find((id) => id.name === name && (id.library !== null) === linked);
-      return found === undefined ? list.get(name) : found;
+      const found = list.values().filter((id) => id.name === name && (id.library !== null) === linked);
+      /* Two libraries may each hold the name: the one just loaded is the newest. */
+      return found.length === 0 ? list.get(name) : found[found.length - 1];
     });
   }
   return out;
@@ -346,12 +375,20 @@ const __OM = new Map();
 function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? v.name : Array.isArray(v) ? v.map(__nm) : __unwrap(v); }
 function __names(o) { if (o === undefined || o === null) return "{}"; const r = {}; for (const k of Object.keys(o)) { r[k] = __nm(o[k]); } return JSON.stringify(r); }
 function __opwarn(id) { try { const w = __blops_take_warnings(); if (w.length) { __rna.warn(id, JSON.stringify(w)); for (let i = 0; i < w.length; i++) { __blops_report_warning(w[i]); } } } catch (e) {} }
+function __opfile(kw) { return kw !== undefined && kw !== null && typeof kw.filepath === "string" ? kw.filepath : null; }
 function __opfn(id) {
   const f = function (kw, override) {
-    if (!__rna.hasop(id) && __blops_has(id)) { try { return __blops_call(id, __C, __D, kw === undefined ? {} : kw, override); } finally { __opwarn(id); } }
-    return __rna.op(id, __names(kw));
+    if (!__rna.hasop(id) && __blops_has(id)) {
+      /* The run's policy has its say before the body runs, as it has for a host operator. */
+      __rna.opcheck(id, __opfile(kw));
+      try { return __blops_call(id, __C, __D, kw === undefined ? {} : kw, override); } finally { __opwarn(id); }
+    }
+    return __rna.op(id, __names(kw), override === undefined || override === null ? null : __names(override));
   };
-  f.poll = function () { if (!__rna.hasop(id) && __blops_has(id)) { return __blops_poll(id, __C, __D, null); } return __rna.op(id, null); };
+  f.poll = function (override) {
+    if (!__rna.hasop(id) && __blops_has(id)) { try { __rna.opcheck(id, null, true); } catch (e) { return false; } return __blops_poll(id, __C, __D, override === undefined ? null : override); }
+    return __rna.op(id, null, null);
+  };
   return f;
 }
 function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __rna.hi(Object.prototype, function (n) { if (n === "then" || n === "toJSON") return undefined; let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }

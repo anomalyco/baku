@@ -155,6 +155,9 @@ pub(super) fn to_json(value: &HostValue) -> Rna<Value> {
                 .map(|(key, value)| Ok((key.to_string_lossy().into_owned(), to_json(value)?)))
                 .collect::<Rna<_>>()?,
         ),
+        HostValue::Bytes(bytes) | HostValue::Buffer(bytes) => {
+            Value::Array(bytes.iter().map(|byte| json!(byte)).collect())
+        }
         HostValue::TypedArray(array) => Value::Array(
             array
                 .values()
@@ -281,9 +284,15 @@ fn get(args: Vec<HostValue>) -> Host {
         if key == "library"
             && let RnaRef::Record(handle) = &reference
         {
+            // A record a data-block owns comes from where its data-block does.
             let value = run.engine.value(*handle)?;
-            if value.field("id.name").is_some() {
-                let address = value.ptr("id.lib");
+            let owner = if value.field("id.name").is_some() {
+                Some(value)
+            } else {
+                value.get(handle.owner())
+            };
+            if let Some(owner) = owner.filter(|owner| owner.field("id.name").is_some()) {
+                let address = owner.ptr("id.lib");
                 let library = run
                     .engine
                     .items(Kind::Library)
@@ -338,10 +347,10 @@ fn set(args: Vec<HostValue>) -> Host {
                 RnaValue::Value(to_json(value).map_err(|error| at(run, &reference, &key, error))?)
             }
         };
-        run.touched = true;
         reference
             .set(run.engine, &key, value)
             .map_err(|error| at(run, &reference, &key, error))?;
+        run.touched = true;
         Ok(HostValue::Undefined)
     })
 }
@@ -418,7 +427,17 @@ fn create(args: Vec<HostValue>) -> Host {
                     Some(_) => return Err(ShimError::value("expected object data or null")),
                     None => None,
                 };
-                run.engine.create_object(&text(&args, 1)?, data)?
+                // bpy's objects.new makes an object in no collection: the program links it
+                // where it belongs.
+                let name = text(&args, 1)?;
+                run.engine.transaction(|engine| {
+                    let object = engine.create_object(&name, data)?;
+                    let scene = engine.active_scene()?;
+                    if let Some(master) = engine.ptr(scene, "master_collection")? {
+                        engine.unlink_object(master, object)?;
+                    }
+                    Ok(object)
+                })?
             }
             RnaRef::Ids(Kind::Text) => run.engine.create_text(&text(&args, 1)?, "")?,
             RnaRef::Ids(Kind::Library) => {
@@ -546,6 +565,8 @@ fn idprop_get(args: Vec<HostValue>) -> Host {
         match run.engine.idprop_get(handle, &text(&args, 1)?) {
             Ok(value) => Ok(HostValue::from_json(&value)),
             Err(error) if error.code == BA_ERR_NOT_FOUND => Ok(HostValue::Undefined),
+            // A record of a type that keeps no custom properties has none.
+            Err(error) if error.kind == ba_core::dom::RNA_INVALID => Ok(HostValue::Undefined),
             Err(error) => Err(error),
         }
     })
@@ -581,9 +602,11 @@ fn idprop_remove(args: Vec<HostValue>) -> Host {
 fn idprop_keys(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
-        Ok(HostValue::from_json(&json!(
-            run.engine.idprop_keys(handle)?
-        )))
+        match run.engine.idprop_keys(handle) {
+            Ok(keys) => Ok(HostValue::from_json(&json!(keys))),
+            Err(error) if error.kind == ba_core::dom::RNA_INVALID => Ok(HostValue::array([])),
+            Err(error) => Err(error),
+        }
     })
 }
 
@@ -650,14 +673,16 @@ fn driver_remove(args: Vec<HostValue>) -> Host {
 fn select_set(args: Vec<HostValue>) -> Host {
     step("select_set", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
+        run.engine.value(handle)?;
         let on = matches!(args.get(1), Some(HostValue::Bool(true)));
         let mut selected = run.engine.selected_objects()?;
         selected.retain(|other| *other != handle);
         if on {
             selected.push(handle);
         }
+        let active = run.engine.active_object();
+        run.engine.select(&selected, active)?;
         run.touched = true;
-        run.engine.select(&selected, run.engine.active_object())?;
         Ok(HostValue::Undefined)
     })
 }
@@ -665,6 +690,7 @@ fn select_set(args: Vec<HostValue>) -> Host {
 fn select_get(args: Vec<HostValue>) -> Host {
     step("select_get", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
+        run.engine.value(handle)?;
         Ok(HostValue::Bool(
             run.engine.selected_objects()?.contains(&handle),
         ))
@@ -719,28 +745,172 @@ fn view_layer_update(_: Vec<HostValue>) -> Host {
     })
 }
 
-/// `D.libraries.load`: list a library or import from it, through the engine's linker.
+/// `D.libraries.load`: list a library or import from it, through the engine's linker. A load
+/// that cannot find every name it was given imports nothing.
 fn library(args: Vec<HostValue>) -> Host {
     let outcome = with_run(|run| {
+        if run.cancelled() {
+            return Err(HostValue::Interrupt);
+        }
         let op = text(&args, 0).map_err(|e| thrown(&e))?;
         let payload = text(&args, 1).map_err(|e| thrown(&e))?;
         if let Some(error) = run.policy.function_refusal("BlendDataLibraries", "load") {
             return Err(refused(run, error));
         }
-        if op == "load" {
+        let loaded = run.engine.transaction(|engine| {
+            let answer = engine.library_json(&op, &payload)?;
+            let parsed: Value = serde_json::from_str(&answer)?;
+            if let Some(first) = parsed["missing"]
+                .as_array()
+                .and_then(|missing| missing.first())
+            {
+                return Err(ShimError::missing(format!(
+                    "the library has no {} named '{}'; nothing was loaded",
+                    first["type"].as_str().unwrap_or("data-block"),
+                    first["name"].as_str().unwrap_or_default()
+                )));
+            }
+            Ok(answer)
+        });
+        if op == "load" && loaded.is_ok() {
             run.touched = true;
         }
-        run.engine
-            .library_json(&op, &payload)
-            .map(HostValue::from)
-            .map_err(|error| {
-                HostValue::Error(Box::new(
-                    HostError::new(format!("D.libraries: {}", error.message))
-                        .with_field("code", error.kind),
-                ))
-            })
+        loaded.map(HostValue::from).map_err(|error| {
+            HostValue::Error(Box::new(
+                HostError::new(format!("D.libraries: {}", error.message))
+                    .with_field("code", error.kind),
+            ))
+        })
     });
     outcome.unwrap_or_else(|| Err(not_serving("D.libraries")))
+}
+
+/// The plural bpy.data names its collection of a kind by.
+fn plural(kind: Kind) -> Option<&'static str> {
+    Some(match kind {
+        Kind::Scene => "scenes",
+        Kind::Object => "objects",
+        Kind::Mesh => "meshes",
+        Kind::Material => "materials",
+        Kind::Camera => "cameras",
+        Kind::Light => "lights",
+        Kind::Collection => "collections",
+        Kind::Armature => "armatures",
+        Kind::Action => "actions",
+        Kind::World => "worlds",
+        _ => return None,
+    })
+}
+
+/// `vector[n] = value` on a live property: one element, so a driver or a key on another
+/// element of the same property does not stand in its way.
+fn set_element(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let key = text(&args, 1)?;
+        let index = number(&args, 2)?;
+        let value = match args.get(3) {
+            Some(value) => to_json(value).map_err(|error| at(run, &reference, &key, error))?,
+            None => return Err(ShimError::value("cannot assign undefined")),
+        };
+        let RnaRef::Record(handle) = &reference else {
+            return Err(ShimError::read_only(key));
+        };
+        let current = run
+            .engine
+            .get_json(*handle, &key)
+            .map_err(|error| at(run, &reference, &key, error))?;
+        let Some(length) = current.as_array().map(Vec::len) else {
+            return Err(at(
+                run,
+                &reference,
+                &key,
+                ShimError::value("not an array property"),
+            ));
+        };
+        if index < 0. || index.fract() != 0. || index >= length as f64 {
+            return Err(at(
+                run,
+                &reference,
+                &key,
+                ShimError::range(format!("index {index} outside its {length} elements")),
+            ));
+        }
+        let index = index as usize;
+        // The engine checks one element when it is named by its path from bpy.data: a
+        // data-block that its name finds. Any other record is written whole.
+        let named = {
+            let record = run.engine.value(*handle)?;
+            let kind = run.engine.kind(*handle)?;
+            (record.field("id.name").is_some())
+                .then(|| plural(kind))
+                .flatten()
+                .map(|plural| {
+                    let name: String = record
+                        .id_name()
+                        .chars()
+                        .flat_map(|c| match c {
+                            '"' | '\\' => vec!['\\', c],
+                            c => vec![c],
+                        })
+                        .collect();
+                    format!("{plural}[\"{name}\"]")
+                })
+        };
+        let by_path = named.filter(|path| run.engine.resolve(path).ok() == Some(*handle));
+        match by_path {
+            Some(path) => {
+                run.engine
+                    .rna_set_any_json(&format!("{path}.{key}[{index}]"), &value.to_string())
+                    .map_err(|error| at(run, &reference, &key, error))?;
+            }
+            None => {
+                let mut whole = current;
+                whole[index] = value;
+                run.engine
+                    .set_json(*handle, &key, whole)
+                    .map_err(|error| at(run, &reference, &key, error))?;
+            }
+        }
+        run.touched = true;
+        Ok(HostValue::Undefined)
+    })
+}
+
+/// The names of a mesh's UV maps, in order.
+fn uv_names(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let mesh = run.engine.mesh_read(handle)?;
+        Ok(HostValue::array(
+            mesh.uv_maps
+                .iter()
+                .map(|layer| HostValue::from(layer.name.as_str())),
+        ))
+    })
+}
+
+/// The policy's word on an operator whose body runs in JavaScript, before it runs.
+fn operator_check(args: Vec<HostValue>) -> Host {
+    let outcome = with_run(|run| {
+        if run.cancelled() {
+            return Err(HostValue::Interrupt);
+        }
+        let op = text(&args, 0).map_err(|e| thrown(&e))?;
+        let op = super::origin::canonical_operator(&op);
+        let path = match args.get(1) {
+            Some(HostValue::String(path)) => Some(path.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        if let Some(error) = run.policy.operator_refusal(&op, path.as_deref()) {
+            return Err(refused(run, error));
+        }
+        if !matches!(args.get(2), Some(HostValue::Bool(true))) {
+            run.touched = true;
+        }
+        Ok(HostValue::Bool(true))
+    });
+    outcome.unwrap_or_else(|| Err(not_serving("bpy.ops")))
 }
 
 fn text_get(args: Vec<HostValue>) -> Host {
@@ -870,6 +1040,10 @@ fn column(
         "vertices" | "edges" | "polygons" | "loops" => mesh_count(run, handle, base)?,
         _ => 0,
     };
+    if count == 0 && items == 0 && matches!(base, "vertices" | "edges" | "polygons" | "loops") {
+        // Validate the handle; an empty collection has nothing to read.
+        return Ok(());
+    }
     let width = if count == 0 {
         1
     } else if !items.is_multiple_of(count) {
@@ -988,8 +1162,16 @@ fn mesh_from_pydata(args: Vec<HostValue>) -> Host {
             let mut offset = 0i32;
             face_offsets.push(offset);
             for size in &sizes {
-                offset += size;
+                offset = offset
+                    .checked_add(*size)
+                    .filter(|_| *size >= 3)
+                    .ok_or_else(|| ShimError::value("from_pydata(): invalid face sizes"))?;
                 face_offsets.push(offset);
+            }
+            if offset as usize != corners.len() {
+                return Err(ShimError::value(
+                    "from_pydata(): the faces do not account for their corners",
+                ));
             }
         }
         let geometry = MeshGeometry {
@@ -1071,7 +1253,10 @@ pub(super) fn functions() -> HostValue {
         ("gset", global_set),
         ("Vector", vector),
     ];
-    let plain: [(&str, Plain); 31] = [
+    let plain: [(&str, Plain); 34] = [
+        ("seti", set_element),
+        ("uvnames", uv_names),
+        ("opcheck", operator_check),
         ("root", root),
         ("info", info),
         ("get", get),

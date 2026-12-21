@@ -285,7 +285,14 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
     };
     // Without modifiers the evaluated mesh is the base mesh, polygons and all; with them it is
     // what the document's evaluation produced, as triangles.
-    let modified = evaluated && !run.engine.modifiers(handle).map_err(failed)?.is_empty();
+    let shaped = {
+        let value = run.engine.value(handle).map_err(failed)?;
+        value
+            .follow("data")
+            .is_some_and(|mesh| mesh.ptr("key") != 0)
+    };
+    let modified =
+        evaluated && (shaped || !run.engine.modifiers(handle).map_err(failed)?.is_empty());
     let mut fields: Vec<(psychoscript::HostString, HostValue)> = Vec::new();
     if modified {
         run.engine.depsgraph_update().map_err(failed)?;
@@ -302,17 +309,40 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
             .map(|i| mesh.tri_material.get(i).map_or(0, |m| *m as i32))
             .collect();
         fields.push(("material_indices".into(), i32_array(&materials)));
-        if normals && !mesh.corner_normals && mesh.normals.len() == mesh.positions.len() {
-            let flat: Vec<f32> = mesh.normals.iter().flatten().copied().collect();
-            fields.push(("normals".into(), f32_array(&flat)));
+        if normals {
+            let per_vertex: Vec<Vec3> = if mesh.corner_normals {
+                // Normals stored per corner: a vertex takes the mean of its corners'.
+                let mut sums = vec![[0f32; 3]; mesh.positions.len()];
+                for (corner, vertex) in mesh.triangles.iter().flatten().enumerate() {
+                    if let (Some(normal), Some(sum)) =
+                        (mesh.normals.get(corner), sums.get_mut(*vertex as usize))
+                    {
+                        for axis in 0..3 {
+                            sum[axis] += normal[axis];
+                        }
+                    }
+                }
+                sums.into_iter()
+                    .map(|sum| {
+                        let length = dot(sum, sum).sqrt();
+                        if length > 0. {
+                            sum.map(|v| v / length)
+                        } else {
+                            sum
+                        }
+                    })
+                    .collect()
+            } else {
+                mesh.normals.clone()
+            };
+            if per_vertex.len() == mesh.positions.len() {
+                let flat: Vec<f32> = per_vertex.iter().flatten().copied().collect();
+                fields.push(("normals".into(), f32_array(&flat)));
+            }
         }
-        if mesh.uvs.len() == mesh.positions.len() && !mesh.uvs.is_empty() {
-            let flat: Vec<f32> = mesh
-                .triangles
-                .iter()
-                .flatten()
-                .flat_map(|v| mesh.uvs[*v as usize])
-                .collect();
+        // The evaluated mesh keeps one UV per triangle corner, in corner order.
+        if !mesh.uvs.is_empty() && mesh.uvs.len() == 3 * mesh.triangles.len() {
+            let flat: Vec<f32> = mesh.uvs.iter().flatten().copied().collect();
             fields.push(("uvs".into(), f32_array(&flat)));
         }
         return Ok(HostValue::Object(fields));
@@ -343,12 +373,11 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
         fields.push(("uvs".into(), f32_array(&flat)));
     }
     if let Some(color) = mesh.colors.first() {
-        let domain = if color.values.len() == mesh.positions.len() {
-            Some("POINT")
-        } else if color.values.len() == mesh.corner_verts.len() {
-            Some("CORNER")
-        } else {
-            None
+        use ba_blend::mesh::MeshDomain;
+        let domain = match color.domain {
+            MeshDomain::Point if color.values.len() == mesh.positions.len() => Some("POINT"),
+            MeshDomain::Corner if color.values.len() == mesh.corner_verts.len() => Some("CORNER"),
+            _ => None,
         };
         if let Some(domain) = domain {
             fields.push(("color_name".into(), HostValue::from(color.name.as_str())));
@@ -368,14 +397,6 @@ fn sub(a: Vec3, b: Vec3) -> Vec3 {
 
 fn dot(a: Vec3, b: Vec3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: Vec3, b: Vec3) -> Vec3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
 }
 
 /// The squared distance from `p` to the triangle `abc` (Ericson, Real-Time Collision Detection).
@@ -427,51 +448,19 @@ fn triangle_distance_squared(p: Vec3, [a, b, c]: [Vec3; 3]) -> f32 {
     dot(d, d)
 }
 
-/// Whether a ray from `p` along a fixed skew direction crosses the triangle (Moller-Trumbore).
-fn ray_crosses(p: Vec3, [a, b, c]: [Vec3; 3]) -> bool {
-    const DIRECTION: Vec3 = [0.573, 0.211, 0.792];
-    let (e1, e2) = (sub(b, a), sub(c, a));
-    let h = cross(DIRECTION, e2);
-    let det = dot(e1, h);
-    if det.abs() < 1e-12 {
-        return false;
-    }
-    let inv = 1. / det;
-    let s = sub(p, a);
-    let u = inv * dot(s, h);
-    if !(0. ..=1.).contains(&u) {
-        return false;
-    }
-    let q = cross(s, e1);
-    let v = inv * dot(DIRECTION, q);
-    if v < 0. || u + v > 1. {
-        return false;
-    }
-    inv * dot(e2, q) > 0.
-}
-
-/// Whether every edge is shared by exactly two triangles that run it in opposite directions.
-fn closed_manifold(triangles: &[[u32; 3]]) -> bool {
-    let mut edges = std::collections::HashMap::<(u32, u32), i32>::new();
-    for triangle in triangles {
-        for i in 0..3 {
-            let (a, b) = (triangle[i], triangle[(i + 1) % 3]);
-            if a == b {
-                return false;
-            }
-            *edges.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
-        }
-    }
-    let mut seen = std::collections::HashMap::<(u32, u32), u32>::new();
-    for triangle in triangles {
-        for i in 0..3 {
-            let (a, b) = (triangle[i], triangle[(i + 1) % 3]);
-            *seen.entry((a.min(b), a.max(b))).or_default() += 1;
-        }
-    }
-    !triangles.is_empty()
-        && edges.values().all(|balance| *balance == 0)
-        && seen.values().all(|count| *count == 2)
+/// The solid angle the triangle `abc` subtends at `p`, signed by its winding (Van Oosterom and
+/// Strackee). Summed over a closed surface and divided by 4 pi it is the winding number of `p`:
+/// 1 inside, 0 outside, with no ray to graze an edge.
+fn solid_angle(p: Vec3, [a, b, c]: [Vec3; 3]) -> f64 {
+    let wide = |v: Vec3| v.map(f64::from);
+    let (a, b, c) = (wide(sub(a, p)), wide(sub(b, p)), wide(sub(c, p)));
+    let length = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let (la, lb, lc) = (length(a), length(b), length(c));
+    let triple = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0]);
+    let denominator = la * lb * lc + dot(a, b) * lc + dot(b, c) * la + dot(c, a) * lb;
+    2. * triple.atan2(denominator)
 }
 
 fn mesh_distance(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
@@ -515,41 +504,44 @@ fn mesh_distance(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
         })
         .collect();
     let corners = |triangle: &[u32; 3]| triangle.map(|v| world[v as usize]);
-    // Vertices split at seams share a position: weld them to test for a closed surface.
-    let mut welded = std::collections::HashMap::<[u32; 3], u32>::new();
-    let weld: Vec<[u32; 3]> = mesh
-        .triangles
-        .iter()
-        .map(|triangle| {
-            triangle.map(|v| {
-                let next = welded.len() as u32;
-                *welded
-                    .entry(world[v as usize].map(f32::to_bits))
-                    .or_insert(next)
-            })
-        })
-        .collect();
-    let closed = closed_manifold(&weld);
-    let distances: Vec<f32> = points
-        .par_iter()
-        .map(|point| {
-            let nearest = mesh
-                .triangles
-                .iter()
-                .map(|triangle| triangle_distance_squared(*point, corners(triangle)))
-                .fold(f32::INFINITY, f32::min)
-                .sqrt();
-            let inside = closed
-                && mesh
-                    .triangles
-                    .iter()
-                    .filter(|triangle| ray_crosses(*point, corners(triangle)))
-                    .count()
-                    % 2
-                    == 1;
-            if inside { -nearest } else { nearest }
-        })
-        .collect();
+    // Metres: the scene's unit scale times its own units.
+    let scale = run
+        .engine
+        .active_scene()
+        .and_then(|scene| run.engine.value(scene))
+        .ok()
+        .filter(|scene| scene.field("unit.scale_length").is_some())
+        .map(|scene| scene.float("unit.scale_length"))
+        .filter(|scale| scale.is_finite() && *scale > 0.)
+        .unwrap_or(1.);
+    let mut distances = Vec::with_capacity(points.len());
+    // In batches, so a cancel or a spent budget ends a long measurement between two of them.
+    for batch in points.chunks(1024) {
+        if run.cancelled() {
+            return Err(CommandError::new(
+                ErrorCode::JobCancelled,
+                "script.run cancelled",
+            ));
+        }
+        distances.par_extend(batch.par_iter().map(|point| {
+            let mut nearest = f32::INFINITY;
+            let mut angle = 0f64;
+            for triangle in &mesh.triangles {
+                let corners = corners(triangle);
+                nearest = nearest.min(triangle_distance_squared(*point, corners));
+                angle += solid_angle(*point, corners);
+            }
+            let nearest = nearest.sqrt() * scale;
+            // Inside a consistently wound closed surface the winding number is a whole
+            // number of turns; on an open one it is a fraction and the distance is unsigned.
+            let winding = angle / (4. * std::f64::consts::PI);
+            if winding > 0.5 && nearest > 0. {
+                -nearest
+            } else {
+                nearest
+            }
+        }));
+    }
     Ok(HostValue::object([("distances", f32_array(&distances))]))
 }
 
@@ -619,6 +611,20 @@ fn vertex_groups(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
     let mut writes = Vec::new();
     if let Some(HostValue::Array(items)) = arg.get("groups") {
         for (i, item) in items.iter().flatten().enumerate() {
+            let HostValue::Object(fields) = item else {
+                return Err(invalid(NAME, format!("groups[{i}]: expected an object")));
+            };
+            if let Some((key, _)) = fields.iter().find(|(key, _)| {
+                !["name", "weights", "indices", "mode"].contains(&key.to_string_lossy().as_ref())
+            }) {
+                return Err(invalid(
+                    NAME,
+                    format!(
+                        "groups[{i}]: unexpected argument '{}'; parameters: name, weights, indices, mode",
+                        key.to_string_lossy()
+                    ),
+                ));
+            }
             let name = match item.get("name") {
                 Some(HostValue::String(s)) if s != "" => s.to_string_lossy().into_owned(),
                 _ => return Err(invalid(NAME, "Every vertex group needs a name")),

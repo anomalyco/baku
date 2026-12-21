@@ -1,10 +1,10 @@
 //! Tests of the native script host against a real document engine.
 
 use super::*;
-use crate::file_rollback::FileJournal;
 use ba_core::dom::{Kind, NativeEngine, ResetSpec};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 fn factory() -> NativeEngine {
@@ -20,11 +20,26 @@ fn factory() -> NativeEngine {
     NativeEngine::from_bytes(bytes).unwrap()
 }
 
-/// A session's commands, recorded: `scene.touch` moves the cube, `render.frame` fails, the rest
+/// A folder's real path as a program writes it: without Windows' verbatim prefix, which does
+/// not survive forward slashes.
+fn real(path: &Path) -> PathBuf {
+    let path = path.canonicalize().unwrap();
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(plain) if !plain.starts_with("UNC") => PathBuf::from(plain),
+        _ => path,
+    }
+}
+
+fn slashes(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// A session's commands, recorded: `scene.touch` moves the cube, `render.frame` fails,
+/// `image.save` writes a tracked file under the program's root, `test.panic` panics, the rest
 /// echo their parameters.
-#[derive(Default)]
 struct Recorder {
     calls: Vec<(String, Value)>,
+    files: RunFiles,
 }
 
 impl CommandHost for Recorder {
@@ -32,6 +47,10 @@ impl CommandHost for Recorder {
         [
             "scene.inspect",
             "scene.touch",
+            "scene.lint",
+            "mesh.compare",
+            "camera.fit",
+            "image.save",
             "session.save",
             "session.info",
             "render.frame",
@@ -39,6 +58,8 @@ impl CommandHost for Recorder {
             "config.set",
             "script.run",
             "job.list",
+            "test.panic",
+            "test.nested",
         ]
         .map(String::from)
         .to_vec()
@@ -75,16 +96,67 @@ impl CommandHost for Recorder {
                 Err(CommandError::new(ErrorCode::InvalidState, "no renderer")
                     .with_hint("Start one."))
             }
-            "scene.inspect" => Ok(json!({"nested": in_script(), "params": params})),
+            "scene.inspect" => Ok(json!({
+                "nested": in_script(),
+                "rooted": active_jail().is_some_and(|jail| jail.root.is_some()),
+                "params": params,
+            })),
+            // A command's own tracked write: under the program's root, through the journal.
+            "image.save" => {
+                let jail = active_jail().expect("a program is running");
+                let mut key = None;
+                let files = &mut self.files;
+                let path = jail.write(
+                    "write",
+                    params["path"].as_str().unwrap_or_default(),
+                    b"pixels",
+                    &mut |full| {
+                        key = files.before_write(full)?;
+                        Ok(())
+                    },
+                )?;
+                if let Some(key) = key {
+                    self.files.after_write(&key);
+                }
+                Ok(json!({"path": path}))
+            }
+            "test.panic" => panic!("a handler panicked"),
+            // A handler that tries to run a program of its own.
+            "test.nested" => {
+                let scratch = tempfile::tempdir().unwrap();
+                let config = BaConfig::default();
+                let mut inner = NoCommands::new(scratch.path(), &config);
+                let mut session = Session {
+                    engine,
+                    config: &config,
+                    scratch_dir: scratch.path(),
+                    command_count: 2,
+                    commands: &mut inner,
+                    cancel: None,
+                };
+                let program = run(
+                    &mut session,
+                    &json!({"code": "return 1;"}),
+                    ScriptOrigin::Caller,
+                );
+                let blocks = run_text_scripts(&mut session, &json!({}));
+                Ok(json!([
+                    program.unwrap_err().message,
+                    blocks.unwrap_err().message
+                ]))
+            }
             _ => Ok(json!({"cmd": cmd, "params": params})),
         }
+    }
+
+    fn files(&mut self) -> &mut dyn FileTracking {
+        &mut self.files
     }
 }
 
 struct Bench {
     engine: NativeEngine,
     config: BaConfig,
-    files: FileJournal,
     scratch: tempfile::TempDir,
     host: Recorder,
     cancel: Option<CancelCheck>,
@@ -92,12 +164,16 @@ struct Bench {
 
 impl Bench {
     fn new() -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let config = BaConfig::default();
         Self {
             engine: factory(),
-            config: BaConfig::default(),
-            files: FileJournal::default(),
-            scratch: tempfile::tempdir().unwrap(),
-            host: Recorder::default(),
+            host: Recorder {
+                calls: Vec::new(),
+                files: RunFiles::new(scratch.path(), config.file_rollback_max_bytes),
+            },
+            config,
+            scratch,
             cancel: None,
         }
     }
@@ -106,14 +182,12 @@ impl Bench {
         Session {
             engine: &mut self.engine,
             config: &self.config,
-            files: &mut self.files,
             scratch_dir: self.scratch.path(),
             command_count: 1,
             commands: &mut self.host,
             cancel: self.cancel.clone(),
         }
     }
-
     fn request(&mut self, params: Value) -> Result<Value, CommandError> {
         handle_run(&mut self.session(), &params)
     }
@@ -150,10 +224,9 @@ impl Bench {
 /// A library file holding the factory scene, and its directory.
 fn library() -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().canonicalize().unwrap().join("lib.blend");
+    let path = real(dir.path()).join("lib.blend");
     factory().save(&path).unwrap();
-    let path = path.to_string_lossy().replace('\\', "/");
-    (dir, path)
+    (dir, slashes(&path))
 }
 
 #[test]
@@ -267,7 +340,7 @@ fn collections_make_link_and_remove() {
     let mut bench = Bench::new();
     assert_eq!(
         bench.result("const me = D.meshes.new('M'); me.from_pydata([[0,0,0],[1,0,0],[0,1,0],[1,1,0]], [], [[0,1,3,2]]); const ob = D.objects.new('O', me); const props = D.collections.new('Props'); C.scene.collection.children.link(props); props.objects.link(ob); const empty = D.objects.new('E', null); const cam = D.objects.new('C2', D.cameras.new('C2')); const sun = D.lights.new('S', 'SUN'); return [me.vertices.length, me.edges.length, me.polygons.length, me.loops.length, ob.type, empty.type, cam.type, sun.type, props.objects.keys(), ob.users_collection.map((c) => c.name).sort(), D.objects.new('O', null).name];"),
-        json!([4, 4, 1, 4, "MESH", "EMPTY", "CAMERA", "SUN", ["O"], ["Props", "Scene Collection"], "O.001"])
+        json!([4, 4, 1, 4, "MESH", "EMPTY", "CAMERA", "SUN", ["O"], ["Props"], "O.001"])
     );
     assert_eq!(
         bench.result("const ob = D.objects.get('O'); D.collections.get('Props').objects.unlink(ob); D.objects.remove(D.objects.get('E')); D.objects.remove(D.objects.get('Cube')); D.meshes.remove(D.meshes.get('Cube')); return [D.collections.get('Props').objects.length, D.objects.keys().includes('E'), D.meshes.keys()];"),
@@ -438,6 +511,14 @@ fn operators_run_natively_or_in_bl_ops() {
             "bpy.ops.mesh.primitive_cube_add({enter_editmode: true});",
             "no edit mode",
         ),
+        (
+            "bpy.ops.mesh.primitive_uv_sphere_add({segments: 100000, ring_count: 100000});",
+            "over 4000000",
+        ),
+        (
+            "bpy.ops.mesh.primitive_grid_add({x_subdivisions: 10000, y_subdivisions: 10000});",
+            "over 4000000",
+        ),
         ("bpy.ops.wm.save_mainfile();", "is not available"),
         (
             "bpy.ops.object.select_all({action: 'ALL'});",
@@ -561,7 +642,7 @@ fn mathutils_is_the_run_s_own() {
 #[test]
 fn a_throw_puts_the_document_and_the_files_back() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = real(dir.path());
     std::fs::write(root.join("kept.txt"), "before").unwrap();
     let mut bench = Bench::new();
     let before = bench.engine.exact_save().to_vec();
@@ -600,7 +681,7 @@ fn a_throw_puts_the_document_and_the_files_back() {
 #[test]
 fn a_probe_never_commits_and_a_non_atomic_run_keeps_what_it_did() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = real(dir.path());
     let mut bench = Bench::new();
     let before = bench.engine.exact_save().to_vec();
     let out = bench
@@ -658,7 +739,7 @@ fn a_probe_never_commits_and_a_non_atomic_run_keeps_what_it_did() {
 #[test]
 fn fs_stays_under_its_root() {
     let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
+    let base = real(dir.path());
     let root = base.join("root");
     let modules = base.join("modules");
     std::fs::create_dir_all(&root).unwrap();
@@ -743,11 +824,14 @@ fn fs_stays_under_its_root() {
 #[test]
 fn a_program_the_file_carries_runs_in_the_closed_profile() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = real(dir.path());
     let mut bench = Bench::new();
     bench.result("for (const [name, source] of [['edit', \"D.objects.get('Cube').location = [1, 1, 1]; return [Object.keys(ba).sort(), (await ba.scene.inspect({})).nested];\"], ['config', 'await ba.config.set({a: 1});'], ['smuggled', \"const call = ba.scene.inspect; return await call.call(null, {});\"], ['save', 'bpy.ops.wm.save_mainfile();'], ['library', \"D.libraries.load('/x.blend');\"], ['read', \"return fs.read('x.txt');\"], ['write', \"fs.write('x.txt', 'x');\"], ['render', 'bpy.ops.render.render();']]) { D.texts.new(name).from_string(source); }");
     let out = bench.request(json!({"text": "edit"})).unwrap();
-    assert_eq!(out["result"], json!([["bulk", "scene"], true]));
+    assert_eq!(
+        out["result"],
+        json!([["bulk", "camera", "mesh", "scene"], true])
+    );
     assert_eq!(bench.cube_location(), json!([1.0, 1.0, 1.0]));
     // The closed profile holds no ba.config at all: the name is not there to call.
     let error = bench.request(json!({"text": "config"})).unwrap_err();
@@ -849,7 +933,7 @@ fn a_file_s_registered_blocks_run_in_order_and_stop_at_the_first_failure() {
 #[test]
 fn typescript_is_erased_and_modules_load_from_their_paths() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = real(dir.path());
     std::fs::write(root.join("util.ts"), "export const twice = (x: number): number => x * 2;\nexport let count: number = 0;\nexport function bump(): void { count += 1; }\n").unwrap();
     std::fs::write(root.join("main.mts"), "import { twice, count, bump } from './util.ts';\ninterface Point { x: number }\nconst p: Point = { x: twice(4) };\nbump();\nconst lazy = await import('./util.ts');\nreturn [p.x as number, count, lazy.twice(1)];\n").unwrap();
     std::fs::write(root.join("bad.js"), "export const x = ;").unwrap();
@@ -943,7 +1027,7 @@ fn commands_go_through_the_session_s_hook() {
         .unwrap();
     assert_eq!(
         out["result"],
-        json!([{"nested": true, "params": {"n": 2}}, [9, 9, 9], ["INVALID_STATE", "render.frame", "Start one.", false, "render.frame: no renderer"], "undefined", "undefined", "function"])
+        json!([{"nested": true, "rooted": false, "params": {"n": 2}}, [9, 9, 9], ["INVALID_STATE", "render.frame", "Start one.", false, "render.frame: no renderer"], "undefined", "undefined", "function"])
     );
     assert_eq!(out["summary"]["calls"], 3);
     assert_eq!(out["summary"]["errors"], 1);
@@ -1028,15 +1112,18 @@ fn the_budget_and_a_cancel_stop_a_run_and_roll_it_back() {
 
 #[test]
 fn post_steps_run_after_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = real(dir.path());
+    let take = out_dir.join("take.blend");
     let mut bench = Bench::new();
     let out = bench
-        .request(json!({"code": "D.objects.get('Cube').location = [2, 2, 2]; return 1;", "post": {"checkpoint": "after", "save": "/tmp/take.blend", "inspect": {"limit": 1}}}))
+        .request(json!({"code": "D.objects.get('Cube').location = [2, 2, 2]; return 1;", "post": {"checkpoint": "after", "save": take, "inspect": {"limit": 1}}}))
         .unwrap();
     assert_eq!(out["result"], 1);
     assert_eq!(out["post"]["inspect"]["params"], json!({"limit": 1}));
     assert_eq!(
         out["post"]["save"]["params"],
-        json!({"path": "/tmp/take.blend", "copy": true})
+        json!({"path": take, "copy": true})
     );
     // The steps run in their fixed order, after the program committed.
     let order: Vec<&str> = bench
@@ -1052,9 +1139,11 @@ fn post_steps_run_after_the_commit() {
         out["changed"],
         json!({"objects": {"changed": 1, "changed_names": ["Cube"]}})
     );
-    // A failed step is reported in the receipt: the edit and the steps before it stand.
+    // A preview beside a save is one new image next to it. A failed step is reported in the
+    // receipt: the edit and the steps before it stand.
+    bench.host.calls.clear();
     let out = bench
-        .request(json!({"code": "D.objects.get('Cube').location = [3, 3, 3];", "post": {"save": "/tmp/take.blend", "preview": {}, "checkpoint": "never"}}))
+        .request(json!({"code": "D.objects.get('Cube').location = [3, 3, 3];", "post": {"save": take, "preview": {}, "checkpoint": "never"}}))
         .unwrap();
     let error = &out["post"]["error"];
     assert_eq!(
@@ -1064,9 +1153,41 @@ fn post_steps_run_after_the_commit() {
     assert_eq!(error["details"]["completed"], json!(["save"]));
     assert!(out["post"].get("checkpoint").is_none());
     assert_eq!(bench.cube_location(), json!([3.0, 3.0, 3.0]));
-    // A step that cannot be admitted stops the request before the program's first write.
-    for (post, needle) in [
-        (json!({"save": 3}), "post.save: path: expected a string"),
+    assert_eq!(
+        bench.host.calls[1].1,
+        json!({"path": out_dir.join("take.png"), "attach": "small"})
+    );
+    // A step that cannot be admitted stops the request before the program's first write: a
+    // take never replaces a file, goes through a link or lands among the session's own files.
+    std::fs::write(out_dir.join("taken.blend"), "mine").unwrap();
+    std::fs::write(out_dir.join("shot.png"), "mine").unwrap();
+    let scratch = real(bench.scratch.path());
+    let mut refused = vec![
+        (
+            json!({"save": 3}),
+            "post.save: expected the path of a new .blend",
+        ),
+        (
+            json!({"save": "relative.blend"}),
+            "expected an absolute path",
+        ),
+        (json!({"save": "//beside.blend"}), "no .blend file is open"),
+        (
+            json!({"save": out_dir.join("taken.blend")}),
+            "already exists; choose a new path",
+        ),
+        (
+            json!({"save": take, "preview": {"path": out_dir.join("shot.png")}}),
+            "already exists; choose a new path",
+        ),
+        (
+            json!({"save": take, "preview": {"path": take}}),
+            "Conflicting post paths",
+        ),
+        (
+            json!({"save": scratch.join("snap.blend")}),
+            "private scratch files",
+        ),
         (json!({"checkpoint": " "}), "non-blank snapshot name"),
         (
             json!({"inspect": {"background": true}}),
@@ -1074,27 +1195,414 @@ fn post_steps_run_after_the_commit() {
         ),
         (json!({"render": {}}), "unknown step"),
         (json!({"log": "takes.jsonl"}), "post.log"),
-    ] {
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(out_dir.join("elsewhere.blend"), out_dir.join("link.blend"))
+            .unwrap();
+        refused.push((
+            json!({"save": out_dir.join("link.blend")}),
+            "symlinks are refused",
+        ));
+    }
+    for (post, needle) in refused {
         let error = bench
             .request(json!({"code": "D.objects.get('Cube').location = [8, 8, 8];", "post": post}))
             .unwrap_err();
         assert!(error.message.contains(needle), "{}", error.message);
         assert_eq!(bench.cube_location(), json!([3.0, 3.0, 3.0]));
     }
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("taken.blend")).unwrap(),
+        "mine"
+    );
+    // A name taken while the program ran is not replaced either: the step fails, the edit stands.
+    let late = out_dir.join("late.blend");
+    let out = bench
+        .request(json!({"root": out_dir, "code": "fs.write('late.blend', 'theirs'); D.objects.get('Cube').location = [4, 4, 4];", "post": {"save": late}}))
+        .unwrap();
+    assert_eq!(out["post"]["error"]["failed"], "save");
+    assert!(
+        out["post"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("already exists")
+    );
+    assert_eq!(std::fs::read_to_string(&late).unwrap(), "theirs");
+    assert_eq!(bench.cube_location(), json!([4.0, 4.0, 4.0]));
 }
 
 #[test]
-fn the_builtin_sources_name_no_other_engine() {
-    let sources = js_sources();
+fn a_cancel_or_a_timeout_puts_files_back_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = real(dir.path());
+    std::fs::write(root.join("kept.txt"), "before").unwrap();
+    let writes = "fs.write('kept.txt', 'after'); fs.write_bytes('made.bin', new Uint8Array([1, 2])); await ba.image.save({path: 'render.png'}); D.objects.get('Cube').location = [1, 1, 1];";
+    let untouched = |root: &Path| {
+        assert_eq!(
+            std::fs::read_to_string(root.join("kept.txt")).unwrap(),
+            "before"
+        );
+        assert!(!root.join("made.bin").exists() && !root.join("render.png").exists());
+    };
+    let mut bench = Bench::new();
+    let before = bench.engine.exact_save().to_vec();
+    // The program's own writes and a command's tracked write share one journal.
+    let out = bench
+        .request(json!({"root": root, "rollback": true, "code": format!("{writes} return [fs.read('kept.txt'), fs.exists('render.png')];")}))
+        .unwrap();
+    assert_eq!(out["result"], json!(["after", true]));
+    untouched(&root);
+    let error = bench
+        .request(
+            json!({"root": root, "timeout_ms": 300, "code": format!("{writes} while (true) {{}}")}),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Timeout);
     assert_eq!(
-        sources.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        [
-            "bpy",
-            "mathutils",
-            "bpy_extras.object_utils",
-            "bl_ops",
-            "<program>"
-        ]
+        error.details.unwrap()["files"]["removed"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
     );
-    assert!(scripts_available());
+    untouched(&root);
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    let check = std::sync::Arc::clone(&flag);
+    bench.cancel = Some(std::sync::Arc::new(move || check.load(Ordering::SeqCst)));
+    // The program reaches its end, but the run was cancelled under it: nothing is committed.
+    bench.host.calls.clear();
+    let setter = std::sync::Arc::clone(&flag);
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        setter.store(true, Ordering::SeqCst);
+    });
+    let error = bench
+        .request(json!({"root": root, "code": format!("{writes} const until = Date.now() + 400; while (Date.now() < until) {{}} return 1;")}))
+        .unwrap_err();
+    canceller.join().unwrap();
+    assert_eq!(error.code, ErrorCode::JobCancelled);
+    untouched(&root);
+    assert_eq!(bench.engine.exact_save(), before);
+    // Committed, the same writes stand, and what the journal kept for them is dropped.
+    bench.cancel = None;
+    let out = bench
+        .request(json!({"root": root, "code": writes}))
+        .unwrap();
+    assert_eq!(out["files"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        std::fs::read_to_string(root.join("kept.txt")).unwrap(),
+        "after"
+    );
+    assert_eq!(std::fs::read(root.join("render.png")).unwrap(), b"pixels");
+    let kept = std::fs::read_dir(bench.scratch.path().join(crate::file_rollback::STORE_DIR))
+        .map_or(0, |entries| entries.count());
+    assert_eq!(kept, 0);
+}
+
+#[test]
+fn a_panic_in_a_command_rolls_the_run_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = real(dir.path());
+    let mut bench = Bench::new();
+    let before = bench.engine.exact_save().to_vec();
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let outcome = bench.request(json!({"root": root, "code": "fs.write('a.txt', 'x'); D.objects.get('Cube').location = [1, 1, 1]; await ba.test.panic({});"}));
+    std::panic::set_hook(hook);
+    let error = outcome.unwrap_err();
+    assert_eq!(error.code, ErrorCode::InternalError);
+    assert_eq!(error.details.unwrap()["rolled_back"], true);
+    assert_eq!(bench.engine.exact_save(), before);
+    assert!(!root.join("a.txt").exists());
+    // The thread is free for the next run.
+    assert!(!in_script() && active_jail().is_none());
+    assert_eq!(bench.result("return D.objects.length;"), 3);
+}
+
+#[test]
+fn a_run_does_not_start_inside_a_run() {
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result("return await ba.test.nested({});"),
+        json!([
+            "script.run cannot start inside a running program",
+            "session.open: run_scripts cannot start inside a running program"
+        ])
+    );
+}
+
+#[test]
+fn the_module_names_no_other_engine() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/native_script_ops");
+    let mut blocks = 0;
+    let mut files = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let source = std::fs::read_to_string(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        files += 1;
+        // Spelled apart, so this test does not name what it forbids.
+        for forbidden in [["blender", "_sys"], ["Blender", "Engine"], ["lib", "baku"]] {
+            assert!(
+                !source.contains(&forbidden.concat()),
+                "{name} names {forbidden:?}"
+            );
+        }
+        blocks += source.matches(&["unsafe", " {"].concat()).count();
+    }
+    assert!(files >= 14);
+    // The one borrow of the running program's state, in scope.rs.
+    assert_eq!(blocks, 1);
+    for (id, source) in js_sources() {
+        assert!(!source.is_empty(), "{id}");
+        if id == "bpy" {
+            assert!(source.contains("__rna.root(0)") && !source.contains("__rna.type("));
+        }
+    }
+}
+
+#[test]
+fn a_file_s_program_gets_no_module_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let modules = real(dir.path());
+    std::fs::write(modules.join("kit.js"), "export const secret = 42;").unwrap();
+    let mut bench = Bench::new();
+    bench.config.script_module_paths = vec![modules.clone()];
+    // The caller's own program has them.
+    assert_eq!(
+        bench.result(
+            "import { secret } from 'kit.js'; return [secret, fs.read('kit.js').length > 0];"
+        ),
+        json!([42, true])
+    );
+    bench.result("D.texts.new('imports').from_string(\"import { secret } from 'kit.js'; return secret;\"); D.texts.new('reads').from_string(\"return fs.read('kit.js');\"); const t = D.texts.new('auto'); t.from_string(\"D.objects.get('Cube')['read'] = fs.exists('kit.js') ? 1 : 0;\"); t.use_module = true;");
+    for (params, needle) in [
+        (json!({"text": "imports"}), "kit.js"),
+        (
+            json!({"text": "imports", "module_paths": [modules]}),
+            "kit.js",
+        ),
+        (json!({"text": "reads"}), "no root or module paths"),
+        (
+            json!({"text": "reads", "module_paths": [modules]}),
+            "no root or module paths",
+        ),
+    ] {
+        let error = bench.request(params).unwrap_err();
+        assert!(error.message.contains(needle), "{}", error.message);
+    }
+    // Called directly as the caller's, a Text block is still the file's program; called as a
+    // registered block, it gets neither the config's paths nor the request's root.
+    for (origin, params) in [
+        (ScriptOrigin::Caller, json!({"text": "reads"})),
+        (
+            ScriptOrigin::BlendAutoRun,
+            json!({"code": "return fs.read('kit.js');", "root": modules}),
+        ),
+        (
+            ScriptOrigin::BlendAutoRun,
+            json!({"code": "import 'kit.js';"}),
+        ),
+    ] {
+        let error = run(&mut bench.session(), &params, origin).unwrap_err();
+        assert!(
+            error.message.contains("no root or module paths") || error.message.contains("kit.js"),
+            "{}",
+            error.message
+        );
+    }
+    let error = run(
+        &mut bench.session(),
+        &json!({"code": "return 1;", "rollback": true, "atomic": false}),
+        ScriptOrigin::Caller,
+    )
+    .unwrap_err();
+    assert!(
+        error.message.contains("requires atomic:true"),
+        "{}",
+        error.message
+    );
+    let error = run_text_scripts(&mut bench.session(), &json!({})).unwrap_err();
+    assert!(
+        error.message.contains("no root or module paths"),
+        "{}",
+        error.message
+    );
+    // The entry's folder lets a program import its neighbours, not read them.
+    std::fs::write(modules.join("main.js"), "import { secret } from './kit.js'; try { fs.read('kit.js'); } catch (e) { return [secret, 'no read']; }").unwrap();
+    bench.config.script_module_paths.clear();
+    assert_eq!(
+        bench
+            .request(json!({"path": modules.join("main.js")}))
+            .unwrap()["result"],
+        json!([42, "no read"])
+    );
+}
+
+#[test]
+fn the_dispatch_refuses_what_a_parameter_would_reach() {
+    let mut bench = Bench::new();
+    bench.result("D.texts.new('probe').from_string(\"const out = []; for (const [group, name, args] of [['mesh', 'compare', {heatmap_out: 'h.png'}], ['scene', 'lint', {baseline: 'b.json'}], ['scene', 'lint', {crops: 'c'}], ['camera', 'fit', {image: 'i.png'}], ['mesh', 'compare', {a: 'Cube'}], ['scene', 'inspect', {background: true}]]) { try { await ba[group][name](args); out.push('ran'); } catch (e) { out.push(String(e.message).includes('PERMISSION_DENIED') ? 'denied' : e.code); } } return out;\");");
+    assert_eq!(
+        bench.request(json!({"text": "probe"})).unwrap()["result"],
+        json!([
+            "denied",
+            "denied",
+            "denied",
+            "denied",
+            "ran",
+            "VALIDATION_ERROR"
+        ])
+    );
+    let dispatched: Vec<&str> = bench
+        .host
+        .calls
+        .iter()
+        .map(|(cmd, _)| cmd.as_str())
+        .collect();
+    assert_eq!(dispatched, ["mesh.compare"]);
+    // The caller's own program may; a typed array reaches the command as its numbers.
+    assert_eq!(
+        bench.result("return (await ba.mesh.compare({heatmap_out: 'h.png', weights: new Float32Array([0.5, 1]), ids: new Uint8Array([7])})).params;"),
+        json!({"heatmap_out": "h.png", "weights": [0.5, 1], "ids": [7]})
+    );
+    let error = bench.fails("await ba.mesh.compare({weights: [NaN]});");
+    assert!(error.message.contains("non-finite"), "{}", error.message);
+    // A command sees the program's root while it runs.
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        bench.request(json!({"root": real(dir.path()), "code": "return (await ba.scene.inspect({})).rooted;"})).unwrap()["result"],
+        true
+    );
+    assert!(active_jail().is_none());
+}
+
+#[test]
+fn an_element_write_checks_its_own_element() {
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result("const ob = D.objects.get('Cube'); ob.driver_add('location', 0); ob.location.y = 3; ob.location[2] = 4; let driven; try { ob.location.x = 1; } catch (e) { driven = e.code; } let whole; try { ob.location = [1, 2, 3]; } catch (e) { whole = e.code; } let range; try { ob.location[3] = 1; } catch (e) { range = e.code; } const m = D.materials.new('M'); m.diffuse_color.a = 0.5; m.diffuse_color[0] = 0.25; return [ob.location.toArray(), driven, whole, range, m.diffuse_color.toArray(), typeof m.diffuse_color.h];"),
+        json!([[0, 3, 4], "RNA_DRIVEN", "RNA_DRIVEN", null, [0.25, 0.800000011920929, 0.800000011920929, 0.5], "undefined"])
+    );
+}
+
+#[test]
+fn a_caught_bad_write_leaves_a_committed_run_unchanged() {
+    for code in [
+        "D.objects.get('Cube').location = [1, 2];",
+        "D.objects.get('Cube').location.x = NaN;",
+        "C.scene.render.resolution_x = 1;",
+        "D.objects.get('Cube').type = 'EMPTY';",
+        "D.objects.get('Cube').typo = 3;",
+        "C.scene.frame_set(1.5);",
+        "D.objects.get('Cube').keyframe_insert('', {frame: 1});",
+        "bpy.ops.mesh.primitive_cube_add({location: [1, 2]});",
+        "bpy.ops.object.empty_add({radius: -1});",
+        "D.libraries.load('/no/such/file.blend', {objects: ['Cube']});",
+    ] {
+        let mut bench = Bench::new();
+        let before = bench.engine.exact_save().to_vec();
+        let out = bench
+            .run(&format!(
+                "try {{ {code} return 'wrote'; }} catch (e) {{ return 'refused'; }}"
+            ))
+            .unwrap();
+        assert_eq!(out["result"], "refused", "{code}");
+        assert_eq!(bench.engine.exact_save(), before, "{code}");
+        assert!(out.get("changed").is_none(), "{code}: {}", out["changed"]);
+    }
+    // A load that cannot find one of its names imports none of them.
+    let (_dir, lib) = library();
+    let mut bench = Bench::new();
+    let before = bench.engine.exact_save().to_vec();
+    assert_eq!(
+        bench.result(&format!("try {{ D.libraries.load('{lib}', {{objects: ['Light', 'Nope']}}); }} catch (e) {{ return [e.code, D.objects.length]; }}")),
+        json!(["RNA_TYPE", 3])
+    );
+    assert_eq!(bench.engine.exact_save(), before);
+}
+
+#[test]
+fn context_and_collections_keep_their_lookups() {
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result("const over = Object.create(C); const layer = C.view_layer.objects; let refused; try { layer['Cube'] = null; } catch (e) { refused = e.code; } const me = D.meshes.get('Cube'); const mod = D.objects.get('Cube').modifiers.new('S', 'SUBSURF'); const empty = D.meshes.new('Empty'); empty.vertices.foreach_get('co', new Float32Array(0)); return [over.scene.name, over.view_layer === C.view_layer, over.mode, layer['Cube'].name, layer[0].name, layer.get('Cube') === D.objects.get('Cube'), layer.length, refused, me.uv_layers.get('Nope'), me.uv_layers.length, me.uv_layers.keys(), mod.is_editable, mod.nope, mod.keys(), mod.get('x', 1), mod.library, C.nope, D.nope];"),
+        json!(["Scene", true, "OBJECT", "Cube", "Camera", true, 3, "RNA_TYPE", null, 1, ["UVMap"], true, null, [], 1, null, null, null])
+    );
+    assert_eq!(
+        bench.result("const ob = D.objects.get('Light'); D.objects.remove(ob); const out = []; for (const f of [() => ob.select_get(), () => ob.select_set(false), () => ob.name]) { try { f(); out.push('ran'); } catch (e) { out.push(e.code); } } return out;"),
+        json!(["RNA_REMOVED", "RNA_REMOVED", "RNA_REMOVED"])
+    );
+}
+
+#[test]
+fn an_operator_override_names_its_objects() {
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result("for (const name of ['KeepA', 'KeepB', 'DeleteMe']) { const ob = D.objects.new(name, null); C.scene.collection.objects.link(ob); } bpy.ops.object.select_all({action: 'DESELECT'}); D.objects.get('KeepA').select_set(true); D.objects.get('KeepB').select_set(true); const status = bpy.ops.object.delete({}, {selected_objects: [D.objects.get('DeleteMe')], active_object: D.objects.get('DeleteMe')}); let refused; try { bpy.ops.object.delete({}, {area: 'VIEW_3D'}); } catch (e) { refused = e.message; } return [status, D.objects.keys(), C.selected_objects.map((o) => o.name), refused];"),
+        json!([["FINISHED"], ["Camera", "Light", "Cube", "KeepA", "KeepB"], ["KeepA", "KeepB"], "bpy.ops.object.delete: context override 'area': this operator takes selected_objects, active_object and object"])
+    );
+    // A deleted parent lets its children go; an object a view still looks through stays, and
+    // the failed delete removes nothing.
+    assert_eq!(
+        bench.result("D.objects.get('KeepB').parent = D.objects.get('KeepA'); bpy.ops.object.select_all({action: 'DESELECT'}); D.objects.get('KeepA').select_set(true); D.objects.get('Light').select_set(true); const status = bpy.ops.object.delete(); bpy.ops.object.select_all({action: 'SELECT'}); let refused; try { bpy.ops.object.delete(); } catch (e) { refused = e.message; } return [status, D.objects.keys(), D.objects.get('KeepB').parent, refused];"),
+        json!([["FINISHED"], ["Camera", "Cube", "KeepB"], null, "bpy.ops.object.delete: cannot remove Object: still referenced by View3D.*camera"])
+    );
+    // An operator that fails leaves nothing of itself, and a poll answers.
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result("try { bpy.ops.mesh.primitive_cube_add({location: [1, 2]}); } catch (e) {} const fan = bpy.ops.mesh.primitive_cylinder_add({vertices: 5, end_fill_type: 'TRIFAN'}); const cyl = C.object.data; bpy.ops.mesh.primitive_cone_add({vertices: 5, radius1: 0, radius2: 1}); const cone = C.object.data; return [D.meshes.keys(), cyl.vertices.length, cyl.polygons.length, cone.vertices.length, cone.polygons.length, bpy.ops.wm.save_mainfile.poll(), bpy.ops.object.delete.poll(), bpy.ops.render.swap_dimensions.poll()];"),
+        json!([["Cube", "Cylinder", "Cone"], 12, 15, 6, 6, false, true, true])
+    );
+    let out = bench.run("bpy.ops.mesh.primitive_plane_add(); bpy.ops.mesh.primitive_plane_add({calc_uvs: false});").unwrap();
+    assert_eq!(out["warnings"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn the_policy_covers_operators_with_a_script_body() {
+    let mut bench = Bench::new();
+    let before = bench.engine.exact_save().to_vec();
+    bench.result("D.texts.new('swap').from_string('bpy.ops.render.swap_dimensions();'); D.texts.new('polls').from_string('return [bpy.ops.render.swap_dimensions.poll(), bpy.ops.object.select_all.poll()];');");
+    let prepared = bench.engine.exact_save().to_vec();
+    assert_ne!(prepared, before);
+    let error = bench.request(json!({"text": "swap"})).unwrap_err();
+    assert_eq!(
+        error.details.unwrap()["capability"],
+        "call bpy.ops.render.swap_dimensions"
+    );
+    assert_eq!(
+        bench.request(json!({"text": "polls"})).unwrap()["result"],
+        json!([false, true])
+    );
+    let error = bench
+        .request(json!({"rollback": true, "code": "bpy.ops.render.swap_dimensions();"}))
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("rollback:true does not support bpy.ops.render.swap_dimensions"),
+        "{}",
+        error.message
+    );
+    assert_eq!(bench.engine.exact_save(), prepared);
+    // The caller's own program runs it, and the change is reported.
+    let out = bench.run("bpy.ops.render.swap_dimensions();").unwrap();
+    assert_eq!(out["changed"]["datablocks"]["scenes"]["changed"], 1);
+}
+
+#[test]
+fn an_extension_is_not_imported() {
+    let mut bench = Bench::new();
+    for code in [
+        "import 'ext:0123456789abcdef0123456789abcdef';",
+        "await import('ext:0123456789abcdef0123456789abcdef');",
+    ] {
+        let error = bench.fails(code);
+        assert!(
+            error.message.contains("extensions are not available"),
+            "{}",
+            error.message
+        );
+    }
 }

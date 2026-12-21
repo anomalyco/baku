@@ -21,26 +21,152 @@ fn io_error(op: &str, path: &str, error: std::io::Error) -> CommandError {
     CommandError::new(code, format!("fs.{op} '{path}': {error}"))
 }
 
-/// `path` with its existing leading part canonicalised, so a path through a symlinked directory
-/// (/tmp -> /private/tmp) still matches a canonical base, and one through a link leading out of a
-/// base does not.
-fn resolved_prefix(path: &Path) -> PathBuf {
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    let mut current = path;
+/// The most symbolic links one path may pass through.
+const MAX_LINKS: u32 = 40;
+
+/// `path` as the filesystem resolves it, whether or not it exists yet: every symbolic link in it
+/// followed (a dangling one to where it points), every `..` applied to the directory it is
+/// reached in. The part that does not exist yet holds no link, so it is taken as written.
+pub(super) fn real_path(path: &Path) -> Option<PathBuf> {
+    fn walk(path: &Path, links: &mut u32) -> Option<PathBuf> {
+        let mut real = PathBuf::new();
+        // Whether `real` names something that does not exist: below it nothing can be a link.
+        let mut missing = false;
+        for component in path.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir => real.push(component),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !real.pop() {
+                        return None;
+                    }
+                    missing = missing && std::fs::symlink_metadata(&real).is_err();
+                }
+                Component::Normal(name) => {
+                    real.push(name);
+                    if missing {
+                        continue;
+                    }
+                    match std::fs::symlink_metadata(&real) {
+                        Err(_) => missing = true,
+                        Ok(meta) if meta.is_symlink() => {
+                            *links += 1;
+                            if *links > MAX_LINKS {
+                                return None;
+                            }
+                            let target = std::fs::read_link(&real).ok()?;
+                            real.pop();
+                            real = walk(&real.join(target), links)?;
+                            missing = std::fs::symlink_metadata(&real).is_err();
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+        Some(real)
+    }
+    // An existing path's canonical form also folds case and short names where the filesystem
+    // does; the walk is for what does not exist yet.
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(real);
+    }
+    let mut links = 0;
+    let walked = walk(path, &mut links)?;
+    // The existing part in its canonical spelling, the missing rest as written.
+    let mut existing = walked.as_path();
+    let mut rest = Vec::new();
     loop {
-        if let Ok(real) = std::fs::canonicalize(current) {
+        if let Ok(real) = std::fs::canonicalize(existing) {
             let mut out = real;
             out.extend(rest.iter().rev());
-            return out;
+            return Some(out);
         }
-        match (current.parent(), current.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                current = parent;
+        rest.push(existing.file_name()?.to_owned());
+        existing = existing.parent()?;
+    }
+}
+
+/// Whether a path names Baku's extension lockfile or lives in its extension store.
+fn is_extension_store_path(path: &Path) -> bool {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let lock = ba_ext::LOCKFILE_NAME.to_ascii_lowercase();
+    if let Some(last) = parts.last()
+        && (*last == lock || last.starts_with(&format!(".{lock}.")))
+    {
+        return true;
+    }
+    parts
+        .windows(2)
+        .any(|w| w[0] == ".baku" && w[1] == "extensions")
+}
+
+/// Whether a file of this identity is anywhere under `dir`.
+fn dir_holds(dir: &Path, device: u64, inode: u64) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => dir_holds(&path, device, inode),
+            Ok(meta) if meta.is_file() => file_rollback::file_identity(&path)
+                .is_some_and(|(d, i, _)| d == device && i == inode),
+            _ => false,
+        }
+    })
+}
+
+/// A program's write may not stand in for a save, a project commit or an extension install:
+/// managed scene files, the extension lockfile and the extension store are read-only to it,
+/// under any name (a hard link to one of them included).
+fn refuse_protected_write(
+    op: &str,
+    path: &str,
+    full: &Path,
+    root: &Path,
+) -> Result<(), CommandError> {
+    let managed =
+        ba_edit::lineage::managed(full).map_err(|e| invalid(format!("fs.{op} '{path}': {e}")))?;
+    if managed {
+        return Err(invalid(format!(
+            "fs.{op} '{path}': edit sources and project state are managed; use session.save or ba edit."
+        )));
+    }
+    let store = || {
+        invalid(format!(
+            "fs.{op} '{path}': refused write to Baku's extension lockfile or store (.baku/extensions is read-only to scripts)"
+        ))
+        .with_hint("Manage extensions only via `ba extension install|remove|verify`.")
+    };
+    if is_extension_store_path(full) {
+        return Err(store());
+    }
+    if let Some((device, inode, names)) = file_rollback::file_identity(full)
+        && names > 1
+    {
+        let mut dir = full.parent();
+        while let Some(base) = dir {
+            let lock = base.join(ba_ext::LOCKFILE_NAME);
+            let aliases_lock = file_rollback::file_identity(&lock)
+                .is_some_and(|(d, i, _)| d == device && i == inode);
+            let extensions = base.join(".baku").join("extensions");
+            if aliases_lock || (extensions.is_dir() && dir_holds(&extensions, device, inode)) {
+                return Err(store());
             }
-            _ => return path.to_owned(),
+            if base == root {
+                break;
+            }
+            dir = base.parent();
         }
     }
+    Ok(())
 }
 
 /// Windows opens a device (`CON`, `NUL`, `COM1`) wherever its name appears in a path, and a colon
@@ -129,7 +255,7 @@ impl Jail {
 
     /// Whether `full`, with every link in it followed, is still under `base`.
     fn inside(base: &Path, full: &Path) -> bool {
-        resolved_prefix(full).starts_with(base)
+        real_path(full).is_some_and(|real| real.starts_with(base))
     }
 
     /// The file a path names: under the root, else (reading) the first module path holding it.
@@ -153,7 +279,7 @@ impl Jail {
         }
         let raw = Path::new(path);
         let (bases, rel) = if raw.is_absolute() || path.starts_with('/') || path.starts_with('\\') {
-            let real = resolved_prefix(raw);
+            let real = real_path(raw).unwrap_or_else(|| raw.to_owned());
             match bases.iter().find_map(|base| {
                 real.strip_prefix(base)
                     .ok()
@@ -282,15 +408,10 @@ impl Jail {
                 self.max_bytes
             )));
         }
-        let full = self.resolve(op, path, true).map_err(invalid)?;
-        // Through a symbolic link the write goes to its target, which must be inside the root too.
-        let full = file_rollback::resolve_link(&full)
-            .map_err(|e| invalid(format!("fs.{op} '{path}': {e}")))?;
-        if full.is_dir() {
-            return Err(invalid(format!("fs.{op} '{path}' is a directory")));
-        }
         let Some(root) = self.root.as_ref() else {
-            return Err(invalid(format!("fs.{op} '{path}': no root was given")));
+            return Err(invalid(format!(
+                "fs.{op} '{path}': no root was given, so fs writes nowhere; pass script.run root (the directory fs writes under; a relative path resolves under it)"
+            )));
         };
         let leaves = || {
             invalid(format!(
@@ -298,18 +419,27 @@ impl Jail {
                 self.bases_text(true)
             ))
         };
-        if !Self::inside(root, &full) {
+        let named = self.resolve(op, path, true).map_err(invalid)?;
+        // Through a symbolic link the write goes to its target: the file the path really names,
+        // with no link and no `..` left in it, which must be inside the root too.
+        let full = real_path(&named).ok_or_else(leaves)?;
+        if !full.starts_with(root) || full == *root {
             return Err(leaves());
         }
+        if full.is_dir() {
+            return Err(invalid(format!("fs.{op} '{path}' is a directory")));
+        }
+        refuse_protected_write(op, path, &full, root)?;
         before(&full)?;
         let dir = full
             .parent()
             .ok_or_else(|| invalid(format!("fs.{op} '{path}': no file name")))?;
         std::fs::create_dir_all(dir).map_err(|e| io_error(op, path, e))?;
-        // A directory made through a link would have escaped: check again.
-        if !Self::inside(root, &full) {
+        // A link made meanwhile would lead the write elsewhere: check again.
+        if real_path(&full).as_deref() != Some(full.as_path()) {
             return Err(leaves());
         }
+        refuse_protected_write(op, path, &full, root)?;
         // A file with more than one name is written in place, so every name sees the data.
         if file_rollback::in_place(&full) {
             file_rollback::copy_in_place(&full, &mut data).map_err(|(e, staged)| {
@@ -383,30 +513,59 @@ impl Jail {
     }
 }
 
-/// The run's side of the session's file journal: an atomic run is a restore point, and every
-/// write it makes keeps what the file held so a failed run puts it back.
-pub struct Tracker<'a> {
-    journal: &'a mut FileJournal,
+/// The file journal a run writes through: the program's `fs.write` and the session's own
+/// tracked writes alike, so a run that fails puts every one of them back.
+///
+/// A session that keeps restore points of its own (snapshots) implements this over its journal,
+/// so a write of a run that is not atomic still keeps what a snapshot needs.
+pub trait FileTracking {
+    /// The run starts. An atomic run is a restore point.
+    fn begin(&mut self, atomic: bool);
+    /// Before a tracked write of `path`: keep its state when a restore point needs it. Returns
+    /// the journal key to hand to [`Self::after_write`], or None when nothing was kept.
+    fn before_write(&mut self, path: &Path) -> Result<Option<PathBuf>, CommandError>;
+    /// After the write, or a failed attempt.
+    fn after_write(&mut self, key: &Path);
+    /// Put back every file written since the run began: restore what it replaced, remove what
+    /// it made. Nothing for a run that is not atomic.
+    fn rollback(&mut self) -> Result<Restored, CommandError>;
+    /// The run is over: its restore point is gone, and what only it needed can be dropped.
+    fn end(&mut self);
+}
+
+/// A journal of its own, for a session with no other restore points.
+pub struct RunFiles {
+    journal: FileJournal,
     store: PathBuf,
-    /// The journal's position when the atomic run started; None for a run that is not atomic.
+    /// The journal's position when the atomic run started.
     point: Option<u64>,
     cap: u64,
 }
 
-impl<'a> Tracker<'a> {
-    pub fn new(journal: &'a mut FileJournal, scratch_dir: &Path, atomic: bool, cap: u64) -> Self {
-        let point = atomic.then(|| journal.next_seq());
+impl RunFiles {
+    /// A journal keeping file states under `scratch_dir`, at most `cap` bytes of them.
+    pub fn new(scratch_dir: &Path, cap: u64) -> Self {
         Self {
-            journal,
+            journal: FileJournal::default(),
             store: scratch_dir.join(file_rollback::STORE_DIR),
-            point,
+            point: None,
             cap,
         }
     }
 
-    /// Before the run writes `path`: keep its state. Returns the journal key to hand to
-    /// [`Self::after_write`], or None when the run is not atomic.
-    pub fn before_write(&mut self, path: &Path) -> Result<Option<PathBuf>, CommandError> {
+    /// Whether the running atomic run journaled a write.
+    pub fn touched(&self) -> bool {
+        self.point
+            .is_some_and(|point| self.journal.touched_since(point))
+    }
+}
+
+impl FileTracking for RunFiles {
+    fn begin(&mut self, atomic: bool) {
+        self.point = atomic.then(|| self.journal.next_seq());
+    }
+
+    fn before_write(&mut self, path: &Path) -> Result<Option<PathBuf>, CommandError> {
         let Some(point) = self.point else {
             return Ok(None);
         };
@@ -422,18 +581,11 @@ impl<'a> Tracker<'a> {
             .map(Some)
     }
 
-    pub fn after_write(&mut self, key: &Path) {
+    fn after_write(&mut self, key: &Path) {
         self.journal.after_write(key);
     }
 
-    /// Whether the run journaled a write.
-    pub fn touched(&self) -> bool {
-        self.point
-            .is_some_and(|point| self.journal.touched_since(point))
-    }
-
-    /// Put back every file the run wrote: restore what it replaced, remove what it made.
-    pub fn rollback(&mut self) -> Result<Restored, CommandError> {
+    fn rollback(&mut self) -> Result<Restored, CommandError> {
         let Some(point) = self.point else {
             return Ok(Restored::default());
         };
@@ -445,7 +597,15 @@ impl<'a> Tracker<'a> {
             .plan(&self.store, point, point, true, false, self.cap)?;
         Ok(self.journal.apply(&self.store, plan))
     }
+
+    fn end(&mut self) {
+        self.point = None;
+        if !self.journal.is_empty() {
+            self.journal.forget_before(&self.store, None);
+        }
+    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,34 +754,112 @@ mod tests {
         let base = dir.path().canonicalize().unwrap();
         let root = base.join("root");
         std::fs::write(root.join("kept.txt"), "before").unwrap();
-        let mut journal = FileJournal::default();
-        let mut tracker = Tracker::new(&mut journal, &base.join("scratch"), true, u64::MAX);
-        assert!(!tracker.touched());
+        let mut files = RunFiles::new(&base.join("scratch"), u64::MAX);
+        let write = |files: &mut RunFiles, path: &str, data: &str| {
+            let mut key = None;
+            jail.write("write", path, data.as_bytes(), &mut |full| {
+                key = files.before_write(full)?;
+                Ok(())
+            })
+            .unwrap();
+            if let Some(key) = key {
+                files.after_write(&key);
+            }
+        };
+        files.begin(true);
+        assert!(!files.touched());
         for (path, data) in [
             ("kept.txt", "after"),
             ("made/new.txt", "x"),
             ("kept.txt", "again"),
         ] {
-            let mut key = None;
-            jail.write("write", path, data.as_bytes(), &mut |full| {
-                key = tracker.before_write(full)?;
-                Ok(())
-            })
-            .unwrap();
-            tracker.after_write(&key.unwrap());
+            write(&mut files, path, data);
         }
-        assert!(tracker.touched());
-        let restored = tracker.rollback().unwrap();
+        assert!(files.touched());
+        let restored = files.rollback().unwrap();
+        files.end();
         assert_eq!((restored.restored.len(), restored.removed.len()), (1, 1));
         assert_eq!(
             std::fs::read_to_string(root.join("kept.txt")).unwrap(),
             "before"
         );
         assert!(!root.join("made").exists());
+        // What a finished run kept is dropped with it.
+        files.begin(true);
+        write(&mut files, "kept.txt", "committed");
+        files.end();
+        let kept = std::fs::read_dir(base.join("scratch").join(file_rollback::STORE_DIR))
+            .map_or(0, |entries| entries.count());
+        assert_eq!(kept, 0);
         // A run that is not atomic keeps nothing and puts nothing back.
-        let mut journal = FileJournal::default();
-        let mut tracker = Tracker::new(&mut journal, &base.join("scratch"), false, u64::MAX);
-        assert_eq!(tracker.before_write(&root.join("kept.txt")).unwrap(), None);
-        assert!(tracker.rollback().unwrap().is_empty());
+        files.begin(false);
+        assert_eq!(files.before_write(&root.join("kept.txt")).unwrap(), None);
+        assert!(files.rollback().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_cannot_make_a_folder_outside_the_root() {
+        let (dir, jail) = jail();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("root");
+        // A link whose target climbs out through a folder that does not exist yet.
+        std::os::unix::fs::symlink("missing/../../outside/sub/file.txt", root.join("link"))
+            .unwrap();
+        std::os::unix::fs::symlink("../secret.txt", root.join("relative")).unwrap();
+        std::os::unix::fs::symlink(root.join("loop"), root.join("loop")).unwrap();
+        for path in ["link", "relative", "loop", "loop/x.txt"] {
+            assert!(
+                jail.write("write", path, b"x", &mut |_| Ok(())).is_err(),
+                "{path}"
+            );
+            assert!(jail.resolve("read", path, false).is_err(), "{path}");
+            assert!(jail.exists(path).is_err(), "{path}");
+        }
+        assert!(!base.join("outside").exists() && !root.join("missing").exists());
+        assert_eq!(
+            std::fs::read_to_string(base.join("secret.txt")).unwrap(),
+            "secret"
+        );
+    }
+
+    #[test]
+    fn the_extension_store_is_read_only() {
+        let (dir, jail) = jail();
+        let root = dir.path().canonicalize().unwrap().join("root");
+        std::fs::create_dir_all(root.join(".baku").join("extensions")).unwrap();
+        std::fs::write(root.join(".baku").join("extensions").join("blob"), "pinned").unwrap();
+        std::fs::write(root.join(ba_ext::LOCKFILE_NAME), "lock").unwrap();
+        let mut refused = vec![
+            ba_ext::LOCKFILE_NAME.to_owned(),
+            ".baku/extensions/blob".to_owned(),
+            ".baku/extensions/new".to_owned(),
+        ];
+        if std::fs::hard_link(root.join(ba_ext::LOCKFILE_NAME), root.join("alias.lock")).is_ok() {
+            std::fs::hard_link(
+                root.join(".baku").join("extensions").join("blob"),
+                root.join("alias.blob"),
+            )
+            .unwrap();
+            refused.extend(["alias.lock".to_owned(), "alias.blob".to_owned()]);
+        }
+        for path in refused {
+            let error = jail
+                .write("write", &path, b"x", &mut |_| Ok(()))
+                .unwrap_err();
+            assert!(
+                error.message.contains("extension"),
+                "{path}: {}",
+                error.message
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join(ba_ext::LOCKFILE_NAME)).unwrap(),
+            "lock"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".baku").join("extensions").join("blob")).unwrap(),
+            "pinned"
+        );
     }
 }
