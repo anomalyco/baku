@@ -82,16 +82,30 @@ pub fn normalized(path: &Path) -> PathBuf {
 /// Follow a chain of links at the leaf, so the target is replaced and the link kept.
 fn resolve_leaf(path: PathBuf) -> Result<PathBuf, CommandError> {
     let mut current = path;
+    let mut followed = false;
     for _ in 0..32 {
         match std::fs::read_link(&current) {
             Ok(target) => {
                 // A link's target is the filesystem's to resolve, `..` included.
+                followed = true;
                 current = match current.parent() {
                     Some(parent) if target.is_relative() => parent.join(target),
                     _ => target,
                 };
             }
-            Err(_) => return Ok(current),
+            Err(_) => {
+                // Where a link led is named by its real directory, so the path
+                // means the same file however it is taken apart again.
+                if followed
+                    && let (Some(parent), Some(name)) = (current.parent(), current.file_name())
+                {
+                    current = match std::fs::canonicalize(parent) {
+                        Ok(real) => real.join(name),
+                        Err(_) => normalized(&current),
+                    };
+                }
+                return Ok(current);
+            }
         }
     }
     Err(invalid(
@@ -234,6 +248,11 @@ fn identity(path: &Path) -> PathBuf {
     } else {
         file
     }
+}
+
+/// Whether two destinations are one file, however each was spelled.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    identity(a) == identity(b)
 }
 
 /// A second name for `path`'s current file, so it can be put back.

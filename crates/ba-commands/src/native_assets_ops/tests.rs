@@ -1416,6 +1416,18 @@ fn links_cannot_reach_outside_or_alias_outputs() {
         b"glb"
     );
     assert!(!work.join("shared").exists());
+    // The path it resolved to is a real one: a sidecar lands beside the file.
+    let real = std::fs::canonicalize(work.join("releases/shared")).unwrap();
+    let resolved = files.destination(&work.join("current/hero.glb")).unwrap();
+    assert_eq!(resolved, real.join("hero.glb"));
+    assert_eq!(files.destination(&resolved).unwrap(), resolved);
+    symlink("../shared/cube.gltf", work.join("releases/v2/cube.gltf")).unwrap();
+    std::fs::write(real.join("cube.gltf"), "previous").unwrap();
+    let mut scene = factory();
+    let link = text(&work.join("current/cube.gltf"));
+    run(&mut scene, "asset.export", json!({"path": link})).unwrap();
+    assert!(real.join("cube.gltf").is_file() && real.join("cube.bin").is_file());
+    assert!(!work.join("shared").exists());
     // A device is not a file to read to its end.
     assert!(files.read(Path::new("/dev/zero")).is_err());
 }
@@ -1606,6 +1618,12 @@ fn third_review_regressions() {
             .unwrap_err()
             .contains("materials")
     );
+    // Any spelling of an attribute a reader accepts is checked.
+    let mut spelled: Value =
+        serde_json::from_slice(&textured_gltf(&ktx2_file(1, 1, &[0; 4], false))).unwrap();
+    spelled["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_00"] = json!(0);
+    let error = gltf::read(spelled.to_string().as_bytes(), &|_| Err(String::new())).unwrap_err();
+    assert!(error.contains("TEXCOORD_00"), "{error}");
     // A node index a reader would truncate into range is refused.
     let wrapped = json!({"asset": {"version": "2.0"}, "nodes": [{"mesh": 4294967296u64}],
         "meshes": [{"primitives": [{"attributes": {}}]}]});

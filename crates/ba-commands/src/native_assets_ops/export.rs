@@ -5,7 +5,7 @@
 //! are refused by name, as is anything else this writer would silently drop.
 use super::{
     NativeContext, elapsed_ms, failed, fbx,
-    files::{Output, Payload, stage_beside},
+    files::{Output, Payload, same_file, stage_beside},
     flag, gltf, invalid, names, obj, required_text,
     scene::{self, Selection},
     stl, text,
@@ -327,7 +327,7 @@ fn sidecar(
         .unwrap_or_default();
     dangling(ctx, &beside)?;
     let destination = ctx.files.destination(&beside)?;
-    if destination == path {
+    if same_file(&destination, path) {
         return Err(invalid(
             format!("'{}' is a link to the export's own file", beside.display()),
             "Remove the link, or export under another name.",

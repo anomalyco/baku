@@ -138,14 +138,17 @@ fn check_primitives(json: &Value) -> Result<(), String> {
                 &[5121, 5123, 5125],
                 "indices",
             )?;
-            shape(&attributes["POSITION"], &["VEC3"], &[5126], "POSITION")?;
-            shape(&attributes["NORMAL"], &["VEC3"], &[5126], "NORMAL")?;
-            shape(
-                &attributes["TEXCOORD_0"],
-                &["VEC2"],
-                &[5121, 5123, 5126],
-                "TEXCOORD_0",
-            )?;
+            // Every spelling a reader takes for an attribute: it parses the
+            // number after TEXCOORD_, so TEXCOORD_00 is set 0 too.
+            for (key, accessor) in attributes.as_object().into_iter().flatten() {
+                match key.as_str() {
+                    "POSITION" | "NORMAL" => shape(accessor, &["VEC3"], &[5126], key)?,
+                    key if key.starts_with("TEXCOORD_") => {
+                        shape(accessor, &["VEC2"], &[5121, 5123, 5126], key)?
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     Ok(())
@@ -323,6 +326,13 @@ fn image_name(image: &Value, index: usize) -> String {
 
 /// Read a glTF scene. `load` returns a resource by its path relative to the file.
 pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Model, String> {
+    // The accessor iterators assert on what the checks below are there to
+    // rule out; whatever they still find wrong is an error like any other.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(bytes, load)))
+        .unwrap_or_else(|_| Err("the glTF file is malformed".into()))
+}
+
+fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Model, String> {
     let Container { mut json, bin } = container(bytes)?;
     let mut model = Model::default();
     let required: Vec<String> = json["extensionsRequired"]
