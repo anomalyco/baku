@@ -22,6 +22,7 @@ pub mod stats;
 pub mod texture;
 pub mod texture_cap;
 mod thumbnail;
+pub mod view;
 
 pub use compare::{PixelDiff, PixelTolerance, diff_rgba8};
 pub use contact_sheet::{

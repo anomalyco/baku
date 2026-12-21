@@ -860,10 +860,6 @@ fn image_save_writes_raw_png_and_exr_depths() {
             ErrorCode::ValidationError,
         ),
         (
-            json!({"image": "Map", "path": text(&dir.path().join("x.tif"))}),
-            ErrorCode::InvalidState,
-        ),
-        (
             json!({"image": "Nope", "path": text(&dir.path().join("x.png"))}),
             ErrorCode::NotFound,
         ),
@@ -1113,15 +1109,96 @@ fn materials_survive_a_scene_round_trip() {
     assert_eq!(mesh.face_slots, [0, 1]);
 }
 
-fn set_view(engine: &mut NativeEngine, view: &str) {
+fn set_scene(engine: &mut NativeEngine, key: &str, value: Value) {
     let scene = engine.active_scene().unwrap();
-    engine
-        .set_json(scene, "view_settings.view_transform", json!(view))
-        .unwrap();
+    engine.set_json(scene, key, value).unwrap();
+}
+
+fn set_view(engine: &mut NativeEngine, view: &str) {
+    set_scene(engine, "view_settings.view_transform", json!(view));
+}
+
+/// What Blender 5.3's Image.save_render writes for a float image holding
+/// gradient(5, 3) on an sRGB display: RGB rows, top first.
+const AGX_GRADIENT: [[u8; 15]; 3] = [
+    [
+        125, 196, 144, 153, 195, 146, 172, 195, 148, 187, 194, 150, 198, 194, 151,
+    ],
+    [
+        76, 169, 136, 141, 168, 138, 170, 167, 139, 188, 167, 141, 201, 167, 144,
+    ],
+    [
+        0, 42, 131, 133, 38, 137, 178, 49, 135, 200, 67, 133, 214, 83, 133,
+    ],
+];
+/// The same with the Punchy look, exposure 0.5 and gamma 1.2.
+const PUNCHY_GRADIENT: [[u8; 15]; 3] = [
+    [
+        127, 199, 149, 157, 199, 150, 176, 198, 152, 190, 198, 153, 201, 197, 155,
+    ],
+    [
+        69, 173, 141, 145, 172, 142, 174, 172, 143, 191, 172, 145, 203, 172, 148,
+    ],
+    [
+        0, 48, 130, 137, 34, 140, 179, 50, 140, 200, 67, 138, 214, 84, 138,
+    ],
+];
+/// Filmic with the High Contrast look.
+const FILMIC_GRADIENT: [[u8; 15]; 3] = [
+    [
+        0, 220, 149, 149, 220, 149, 190, 220, 149, 209, 220, 149, 220, 220, 149,
+    ],
+    [
+        0, 190, 149, 149, 190, 149, 190, 190, 149, 209, 190, 149, 220, 190, 149,
+    ],
+    [
+        0, 0, 149, 149, 0, 149, 190, 0, 149, 209, 0, 149, 220, 0, 149,
+    ],
+];
+
+fn assert_rgb_rows(got: &::image::RgbaImage, want: &[[u8; 15]; 3], what: &str) {
+    assert_eq!((got.width(), got.height()), (5, 3), "{what}");
+    for (y, row) in want.iter().enumerate() {
+        for (x, rgb) in row.as_chunks::<3>().0.iter().enumerate() {
+            let pixel = got.get_pixel(x as u32, y as u32);
+            for channel in 0..3 {
+                assert!(
+                    pixel[channel].abs_diff(rgb[channel]) <= 1,
+                    "{what}: pixel {x},{y} is {pixel:?}, Blender wrote {rgb:?}"
+                );
+            }
+            assert_eq!(pixel[3], 255, "{what}");
+        }
+    }
+}
+
+/// The RGBA8 samples of a baseline TIFF written by image.save.
+fn tiff_rgba8(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    assert_eq!(&bytes[..8], b"II*\0\x08\0\0\0");
+    let entries = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let mut tags = std::collections::BTreeMap::new();
+    for entry in bytes[10..10 + entries * 12].as_chunks::<12>().0 {
+        let tag = u16::from_le_bytes([entry[0], entry[1]]);
+        let value = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
+        // A SHORT is left-justified in the value field.
+        let short = u16::from_le_bytes([entry[2], entry[3]]) == 3;
+        tags.insert(tag, if short { value & 0xffff } else { value });
+    }
+    let bits = tags[&258] as usize;
+    assert_eq!(&bytes[bits..bits + 8], [8, 0, 8, 0, 8, 0, 8, 0]);
+    assert_eq!(
+        (tags[&259], tags[&262], tags[&277], tags[&284], tags[&338]),
+        (1, 2, 4, 1, 2),
+        "uncompressed chunky RGB with straight alpha"
+    );
+    assert_eq!(tags[&278], tags[&257], "one strip");
+    let (at, len) = (tags[&273] as usize, tags[&279] as usize);
+    assert_eq!(at + len, bytes.len());
+    (tags[&256], tags[&257], bytes[at..].to_vec())
 }
 
 #[test]
-fn colour_managed_saves_apply_standard_and_refuse_other_views() {
+fn colour_managed_saves_apply_the_scene_view() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = NativeEngine::new().unwrap();
     let pixels = gradient(5, 3);
@@ -1136,14 +1213,85 @@ fn colour_managed_saves_apply_standard_and_refuse_other_views() {
         let params = json!({"image": name, "path": text(&path)});
         run(engine, "image.save", params).map(|_| ::image::open(path).unwrap().into_rgba8())
     };
-    // A view this writer has no transform for is refused, for either kind of image.
-    set_view(&mut engine, "AgX");
-    for name in ["Map", "Hdr"] {
-        let error = save(&mut engine, name, "agx.png").unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidState, "{name}");
-        assert!(error.message.contains("AgX"));
+    // The default scene's view is AgX: scene-linear pixels go through it.
+    let scene = engine.active_scene().unwrap();
+    assert_eq!(
+        engine
+            .get_json(scene, "view_settings.view_transform")
+            .unwrap(),
+        "AgX"
+    );
+    let agx = save(&mut engine, "Hdr", "agx.png").unwrap();
+    assert_rgb_rows(&agx, &AGX_GRADIENT, "AgX");
+    for file in ["agx.jpg", "agx.webp"] {
+        let lossy = save(&mut engine, "Hdr", file).unwrap();
+        let (got, want) = (lossy.get_pixel(2, 1), agx.get_pixel(2, 1));
+        for channel in 0..3 {
+            assert!(got[channel].abs_diff(want[channel]) <= 12, "{file}");
+        }
     }
-    assert!(!dir.path().join("agx.png").exists());
+    // A display-referred image is decoded to scene light first.
+    let shown = save(&mut engine, "Map", "agx_map.png").unwrap();
+    let stored = engine
+        .image_pixels(engine.find(Kind::Image, "Map").unwrap())
+        .unwrap()
+        .rgba8_top_down();
+    assert_ne!(shown.as_raw(), &stored);
+    set_scene(&mut engine, "view_settings.look", json!("AgX - Punchy"));
+    set_scene(&mut engine, "view_settings.exposure", json!(0.5));
+    set_scene(&mut engine, "view_settings.gamma", json!(1.2));
+    let punchy = save(&mut engine, "Hdr", "punchy.png").unwrap();
+    assert_rgb_rows(&punchy, &PUNCHY_GRADIENT, "AgX - Punchy");
+    // TIFF holds the same samples as the PNG.
+    let tiff = dir.path().join("punchy.tif");
+    let saved = run(
+        &mut engine,
+        "image.save",
+        json!({"image": "Hdr", "path": text(&tiff)}),
+    )
+    .unwrap();
+    assert_eq!(saved["format"], "TIFF");
+    let (width, height, samples) = tiff_rgba8(&std::fs::read(&tiff).unwrap());
+    assert_eq!((width, height), (5, 3));
+    assert_eq!(&samples, punchy.as_raw());
+    set_scene(&mut engine, "view_settings.exposure", json!(0.0));
+    set_scene(&mut engine, "view_settings.gamma", json!(1.0));
+    set_view(&mut engine, "Filmic");
+    set_scene(&mut engine, "view_settings.look", json!("High Contrast"));
+    let filmic = save(&mut engine, "Hdr", "filmic.png").unwrap();
+    assert_rgb_rows(&filmic, &FILMIC_GRADIENT, "Filmic");
+    set_scene(&mut engine, "view_settings.look", json!("None"));
+    // What the writer has no transform for is refused by name, for either kind of image.
+    for (key, value) in [
+        ("view_settings.view_transform", "Khronos PBR Neutral"),
+        ("view_settings.look", "Sepia"),
+        ("display_settings.display_device", "Display P3"),
+    ] {
+        let before = engine.get_json(scene, key).unwrap();
+        set_scene(&mut engine, key, json!(value));
+        for name in ["Map", "Hdr"] {
+            let error = save(&mut engine, name, "refused.png").unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidState, "{name} {value}");
+            assert!(error.message.contains(value), "{}", error.message);
+            assert!(
+                error
+                    .fix_hint
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("raw")
+            );
+        }
+        // The stored pixels can still be written.
+        let raw = dir.path().join("raw.png");
+        run(
+            &mut engine,
+            "image.save",
+            json!({"image": "Hdr", "path": text(&raw), "raw": true}),
+        )
+        .unwrap();
+        set_scene(&mut engine, key, before);
+    }
+    assert!(!dir.path().join("refused.png").exists());
     // Standard: display-referred pixels come back as they are; linear ones are encoded.
     set_view(&mut engine, "Standard");
     let stored = engine

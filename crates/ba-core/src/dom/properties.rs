@@ -122,6 +122,8 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "view_settings.exposure") => Number("view_settings.exposure", -32., 32.),
         ("Scene", "view_settings.gamma") => Number("view_settings.gamma", 0., 5.),
         ("Scene", "view_settings.view_transform") => Text("view_settings.view_transform"),
+        ("Scene", "view_settings.look") => Text("view_settings.look"),
+        ("Scene", "display_settings.display_device") => Text("display_settings.display_device"),
         ("Object", "location") => Vector("loc", 3),
         ("Object", "scale") => Vector(
             if record.field("scale").is_some() {
