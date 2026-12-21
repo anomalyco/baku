@@ -80,6 +80,13 @@ fn dispatch(argv: &[String]) -> i32 {
     };
     let globals = parsed.globals;
     globals.extensions.clone().set_process();
+    // Physics solved in this process queues for the machine's GPU like a daemon render.
+    let gate = globals.clone();
+    ba_core::dom::gpu_gate::install(move |workload| {
+        gpu_cmd::enter(&gate, workload)
+            .map(|slot| slot.map(|slot| Box::new(slot) as ba_core::dom::gpu_gate::Guard))
+            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))
+    });
     // An operation key belongs to one creation command, never to a local view or admin call.
     if globals.request_key.is_some() && !matches!(&parsed.invocation, Invocation::Run { .. }) {
         let error = CliError::validation(
