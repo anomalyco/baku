@@ -31,13 +31,17 @@ fn fallback(reason: impl Into<String>) -> anyhow::Error {
 fn worker() -> Result<Option<PathBuf>> {
     let exe = format!("ba-cycles-worker{}", std::env::consts::EXE_SUFFIX);
     let path = std::env::var_os("PATH").unwrap_or_default();
+    // An installed package keeps the worker in lib/cycles, next to its bin directory.
+    let beside = std::env::current_exe().and_then(fs::canonicalize).ok();
+    let installed = std::env::home_dir().map(|p| p.join(".local/share/baku/current"));
     let candidate = [
         std::env::var_os("BA_CYCLES_WORKER").map(PathBuf::from),
-        std::env::current_exe()
-            .and_then(fs::canonicalize)
-            .ok()
-            .map(|p| p.with_file_name(&exe)),
-        std::env::home_dir().map(|p| p.join(".local/share/baku/current/bin").join(&exe)),
+        beside.as_ref().map(|p| p.with_file_name(&exe)),
+        beside
+            .as_ref()
+            .and_then(|p| Some(p.parent()?.parent()?.join("lib/cycles").join(&exe))),
+        installed.as_ref().map(|p| p.join("bin").join(&exe)),
+        installed.as_ref().map(|p| p.join("lib/cycles").join(&exe)),
     ]
     .into_iter()
     .flatten()

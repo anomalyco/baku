@@ -85,24 +85,40 @@ fn extract(file: File, dest: &Path, release: &Verified) -> Result<PathBuf> {
     }
 }
 
+/// A package renders through its Cycles worker. One from before the worker carries the
+/// engine library and its data directory instead, and one in between may carry both.
 fn validate(root: &Path, version: &str) -> Result<()> {
     plain_dir(root)?;
-    for d in ["bin", "lib/5.3", "skills/baku"] {
+    for d in ["bin", "skills/baku"] {
         plain_dir(&root.join(d)).with_context(|| format!("Missing {d}"))?;
     }
     let cli = root.join("bin").join(binary("ba"));
-    for path in [
+    let worker = root.join("lib/cycles").join(binary("ba-cycles-worker"));
+    let mut files = vec![
         cli.clone(),
         root.join("bin").join(binary("ba-daemon")),
         root.join("LICENSE"),
         root.join("skills/baku/SKILL.md"),
-    ] {
+    ];
+    let library = root.join("lib/5.3");
+    if present(&library)? {
+        plain_dir(&library)?;
+        #[cfg(windows)]
+        ensure!(root.join("bin/baku.dll").is_file(), "Missing bin/baku.dll");
+    }
+    if present(&worker)? || !present(&library)? {
+        for d in ["lib", "lib/cycles"] {
+            plain_dir(&root.join(d)).with_context(|| format!("Missing {d}"))?;
+        }
+        files.push(worker.clone());
+    }
+    for path in files {
         let m = path
             .symlink_metadata()
             .with_context(|| format!("Missing {}", path.display()))?;
         ensure!(m.is_file() && m.len() > 0, "Invalid {}", path.display());
         #[cfg(unix)]
-        if path.parent() == cli.parent() {
+        if path.parent() == cli.parent() || path == worker {
             use std::os::unix::fs::PermissionsExt;
             ensure!(
                 m.permissions().mode() & 0o111 != 0,
@@ -111,8 +127,6 @@ fn validate(root: &Path, version: &str) -> Result<()> {
             );
         }
     }
-    #[cfg(windows)]
-    ensure!(root.join("bin/baku.dll").is_file(), "Missing bin/baku.dll");
     let probe = Command::new(&cli)
         .arg("--version")
         .output()

@@ -325,3 +325,54 @@ fn same_version_repair_keeps_live_generation_and_switches_current() -> Result<()
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn packages_validate_with_the_cycles_worker_the_engine_library_or_both() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let package = |library: bool, worker: Option<u32>| -> Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir_all(root.join("bin"))?;
+        fs::create_dir_all(root.join("skills/baku"))?;
+        fs::write(root.join("LICENSE"), "license")?;
+        fs::write(root.join("skills/baku/SKILL.md"), "skill")?;
+        fs::write(root.join("bin/ba"), "#!/bin/sh\necho 'ba 9.9.9 (0000000 2026-01-01)'\n")?;
+        fs::write(root.join("bin/ba-daemon"), "#!/bin/sh\n")?;
+        for name in ["ba", "ba-daemon"] {
+            fs::set_permissions(root.join("bin").join(name), fs::Permissions::from_mode(0o755))?;
+        }
+        if library {
+            fs::create_dir_all(root.join("lib/5.3/datafiles"))?;
+        }
+        if let Some(mode) = worker {
+            let path = root.join("lib/cycles/ba-cycles-worker");
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, "#!/bin/sh\n")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        }
+        Ok(dir)
+    };
+    for (library, worker) in [(false, Some(0o755)), (true, None), (true, Some(0o755))] {
+        let dir = package(library, worker)?;
+        validate(dir.path(), "9.9.9")
+            .with_context(|| format!("library {library}, worker {worker:?}"))?;
+    }
+    let bare = package(false, None)?;
+    let error = validate(bare.path(), "9.9.9").unwrap_err();
+    assert!(format!("{error:#}").contains("lib"), "{error:#}");
+    for library in [false, true] {
+        let inert = package(library, Some(0o644))?;
+        let error = validate(inert.path(), "9.9.9").unwrap_err();
+        assert!(
+            error.to_string().contains("Not executable") && error.to_string().contains("ba-cycles-worker"),
+            "{error:#}"
+        );
+    }
+    let linked = package(false, Some(0o755))?;
+    let elsewhere = tempfile::tempdir()?;
+    fs::rename(linked.path().join("lib/cycles"), elsewhere.path().join("cycles"))?;
+    std::os::unix::fs::symlink(elsewhere.path().join("cycles"), linked.path().join("lib/cycles"))?;
+    assert!(validate(linked.path(), "9.9.9").is_err());
+    Ok(())
+}

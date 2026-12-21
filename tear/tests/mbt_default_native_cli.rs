@@ -825,3 +825,43 @@ fn dot_notation_image_commands_are_measured_in_the_cli() {
     assert_eq!(body["error"]["code"], "VALIDATION_ERROR", "{body}");
     assert!(!dir.join("native").exists(), "no session was touched");
 }
+#[cfg(unix)]
+#[test]
+fn installed_package_worker_is_found_beside_the_bin_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let bin = dir.join("pkg/bin");
+    let cycles = dir.join("pkg/lib/cycles");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&cycles).unwrap();
+    let built = std::path::PathBuf::from(
+        std::env::var_os("BA_NATIVE_CLI")
+            .unwrap_or_else(|| option_env!("CARGO_BIN_EXE_ba").unwrap_or("ba").into()),
+    );
+    let cli = bin.join("ba");
+    if std::fs::hard_link(&built, &cli).is_err() {
+        std::fs::copy(&built, &cli).unwrap();
+    }
+    let worker = cycles.join("ba-cycles-worker");
+    std::fs::write(
+        &worker,
+        "#!/bin/sh\necho 'ba-cycles-worker 0.0.0'\necho 'features=aovs,bake,serve'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(&cli)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &dir)
+        .env("BAKU_RUNTIME_DIR", dir.join("rt"))
+        .env("BAKU_STATE_DIR", dir.join("state"))
+        .env("BAKU_SESSION", "proof")
+        .env("BAKU_DAEMON_BIN", dir.join("no-daemon"))
+        .arg("status")
+        .output()
+        .unwrap();
+    let status = ok(out);
+    assert_eq!(status["cycles_worker"]["available"], true, "{status}");
+    assert_eq!(status["cycles_worker"]["path"], json!(worker), "{status}");
+}
