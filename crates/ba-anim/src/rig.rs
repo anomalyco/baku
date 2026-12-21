@@ -13,6 +13,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ba_blend::{
     Blend, Value,
+    mesh::Mesh,
     rig::{Action, AnimData, anim_data},
     shape::{ShapeKeys, shape_keys},
 };
@@ -90,6 +91,8 @@ struct Object {
     base: Transform,
     delta: Transform,
     animation: Option<AnimData>,
+    drivers: Option<Drivers>,
+    drivers_failed: bool,
 }
 
 fn transform(v: Value<'_>, delta: bool) -> Transform {
@@ -155,6 +158,74 @@ fn indices(src: &[i32]) -> Result<Vec<u32>> {
         .collect()
 }
 
+/// Legacy files store the vertex group names on the Object (`Object.defbase`);
+/// Blender migrates them onto the Mesh when reading.
+fn group_names<'a>(object: Value<'a>, mesh: &Mesh) -> Vec<String> {
+    if !mesh.vertex_groups.is_empty() {
+        return mesh.vertex_groups.clone();
+    }
+    object
+        .list("defbase")
+        .map(|group| group.string("name").to_owned())
+        .collect()
+}
+
+fn scalar<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N]> {
+    let end = at.checked_add(N).context("mesh weight offset overflow")?;
+    bytes
+        .get(at..end)
+        .context("truncated vertex weights")?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("truncated vertex weights"))
+}
+
+/// Vertex weights of a legacy mesh whose dvert pointer sits in the Mesh
+/// block instead of a CustomData layer.
+fn legacy_weights(data: Value<'_>, count: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+    let Some(bytes) = data.data("dvert") else {
+        return Ok(vec![Vec::new(); count]);
+    };
+    let header = data.header();
+    let endian = header.endian;
+    let pointer = header.pointer_size;
+    let stride = pointer.checked_add(8).context("mesh weight stride")?;
+    let need = count.checked_mul(stride).context("mesh weight size")?;
+    ensure!(bytes.len() >= need, "truncated vertex weights");
+    let read_pointer = |at: usize| -> Result<u64> {
+        match pointer {
+            4 => Ok(u64::from(endian.u32(scalar::<4>(bytes, at)?))),
+            8 => Ok(endian.u64(scalar::<8>(bytes, at)?)),
+            _ => anyhow::bail!("invalid pointer size"),
+        }
+    };
+    let mut weights = Vec::with_capacity(count);
+    for vertex in 0..count {
+        let base = vertex.checked_mul(stride).context("mesh weight offset")?;
+        let dw = read_pointer(base)?;
+        let totweight = endian.u32(scalar::<4>(bytes, base + pointer)?) as i32;
+        ensure!(totweight >= 0, "negative vertex weight count");
+        let totweight = usize::try_from(totweight).context("vertex weight count")?;
+        if totweight == 0 {
+            weights.push(Vec::new());
+            continue;
+        }
+        ensure!(dw != 0, "missing vertex weights");
+        let block = data.block(dw).context("missing vertex weights block")?;
+        let payload = data.file().payload(block);
+        let need = totweight.checked_mul(8).context("vertex weight size")?;
+        ensure!(payload.len() >= need, "truncated vertex weights");
+        let mut entries = Vec::with_capacity(totweight);
+        for index in 0..totweight {
+            let at = index.checked_mul(8).context("vertex weight offset")?;
+            let group = endian.u32(scalar::<4>(payload, at)?);
+            let weight = endian.f32(scalar::<4>(payload, at + 4)?);
+            entries.push((group, weight));
+        }
+        weights.push(entries);
+    }
+    Ok(weights)
+}
+
 /// Resolve per-vertex group weights to the deforming bones of `pose`.
 fn bone_weights(
     pose: &PosePlan,
@@ -199,6 +270,16 @@ fn mapped_weight(map: &[Option<usize>], group: u32) -> Option<usize> {
     map.get(group as usize).copied().flatten()
 }
 
+fn same_channel(a: &Transform, b: &Transform) -> bool {
+    a.location == b.location
+        && a.rotation_euler == b.rotation_euler
+        && a.rotation_quaternion == b.rotation_quaternion
+        && a.axis == b.axis
+        && a.angle == b.angle
+        && a.rotation_mode == b.rotation_mode
+        && a.scale == b.scale
+}
+
 impl Skin {
     fn read<'a>(
         object: Value<'a>,
@@ -229,12 +310,15 @@ impl Skin {
             modifier.string("defgrp_name"),
             flags & i64::from(crate::armature::ARM_DEF_INVERT_VGROUP) != 0,
         )?;
-        let weights = bone_weights(
-            pose,
-            &mesh.vertex_groups,
-            &mesh.weights,
-            mesh.positions.len(),
-        )?;
+        let groups = group_names(object, &mesh);
+        let source = if mesh.weights.len() == mesh.positions.len() && !mesh.weights.is_empty() {
+            mesh.weights.clone()
+        } else if mesh.positions.is_empty() {
+            Vec::new()
+        } else {
+            legacy_weights(data, mesh.positions.len())?
+        };
+        let weights = bone_weights(pose, &groups, &source, mesh.positions.len())?;
         let (mut keys, animation) = if data.ptr("key") != 0 {
             let key = resolve(data.follow("key").context("missing linked shape key")?)?;
             (shape_keys(key)?, scope.animation(key, resolve)?)
@@ -302,12 +386,15 @@ pub struct Rig {
     id: u64,
     pose: PosePlan,
     objects: Vec<Object>,
-    drivers: Drivers,
+    drivers: Option<Drivers>,
     actions: Vec<Action>,
     stacks: crate::fmodifier::Stacks,
     dense: Option<crate::dense::DensePose>,
     segments: crate::bendy::Segments,
     skins: Vec<Skin>,
+    /// Scene frame the file was saved at, when the file has a scene.
+    saved_frame: Option<f32>,
+    drivers_failed: bool,
 }
 
 pub struct SkinFrame {
@@ -444,86 +531,7 @@ impl Rig {
             .armatures()
             .find(|a| a.old == data.old())
             .context("missing armature data")?;
-        let mut source = ba_blend::pose::pose(owner)?.context("missing pose")?;
-        let decoded = crate::constraints::transform_constraint::decode_pose(owner, &source)?;
-        let mut transforms = Vec::with_capacity(decoded.len());
-        for (channel, row) in source.channels.iter_mut().zip(decoded) {
-            let mut out_row = Vec::with_capacity(row.len());
-            for (c, item) in channel.constraints.iter_mut().zip(row) {
-                if let Some(item) = item {
-                    c.target = item.target;
-                    c.subtarget = item.subtarget;
-                    out_row.push(Some(item.transform));
-                } else {
-                    out_row.push(None);
-                }
-            }
-            transforms.push(out_row);
-        }
-        let decoded = crate::constraints::stretch_to::decode_pose(owner, &source)?;
-        let mut stretches = Vec::with_capacity(decoded.len());
-        for (channel, row) in source.channels.iter_mut().zip(decoded) {
-            let row = channel
-                .constraints
-                .iter_mut()
-                .zip(row)
-                .map(|(constraint, item)| {
-                    let item = item?;
-                    constraint.target = item.target;
-                    constraint.subtarget = item.subtarget;
-                    Some(item.stretch)
-                })
-                .collect();
-            stretches.push(row);
-        }
-        let mut constraint_actions = Vec::new();
-        let decoded = crate::constraints::rig_constraints::decode_pose(
-            owner,
-            &source,
-            resolve,
-            &mut constraint_actions,
-        )?;
-        let mut extras = Vec::with_capacity(decoded.len());
-        for (channel, row) in source.channels.iter_mut().zip(decoded) {
-            let row = channel
-                .constraints
-                .iter_mut()
-                .zip(row)
-                .map(|(constraint, item)| {
-                    let item = item?;
-                    constraint.target = item.target;
-                    constraint.subtarget = item.subtarget;
-                    Some(item.data)
-                })
-                .collect();
-            extras.push(row);
-        }
-        let mut required = vec![owner];
-        let mut external = external::Sources::default();
-        for channel in &mut source.channels {
-            for c in &mut channel.constraints {
-                if c.flags & ((1 << 2) | (1 << 9)) != 0 {
-                    continue;
-                }
-                if c.target != 0 && !c.subtarget.is_empty() && allow_external {
-                    let obj = resolve(owner.file().get(c.target).context("missing target ID")?)?;
-                    let target = scope.id(obj);
-                    if target != id {
-                        c.target = target;
-                        external.bind(obj, c, resolve)?;
-                        continue;
-                    }
-                }
-                for target in [&mut c.target, &mut c.pole_target] {
-                    if *target == 0 {
-                        continue;
-                    }
-                    let obj = resolve(owner.file().get(*target).context("missing target ID")?)?;
-                    *target = scope.id(obj);
-                    required.push(obj);
-                }
-            }
-        }
+        let source = ba_blend::pose::pose(owner)?.context("missing pose")?;
         let saved = crate::pose_order::Saved::read(owner, &source, |old| {
             owner
                 .file()
@@ -532,15 +540,111 @@ impl Rig {
                 .is_some_and(|v| std::ptr::eq(v.file(), owner.file()) && v.old() == owner.old())
         })
         .ok();
-        let pose = PosePlan::new_with_decoded(
-            armature,
-            id,
-            &source,
-            &transforms,
-            &stretches,
-            Some((extras, constraint_actions)),
-            saved.as_ref(),
-        )?;
+        let bound = (|| -> Result<(PosePlan, external::Sources, Vec<Value<'a>>)> {
+            let mut source = source.clone();
+            let decoded = crate::constraints::transform_constraint::decode_pose(owner, &source)?;
+            let mut transforms = Vec::with_capacity(decoded.len());
+            for (channel, row) in source.channels.iter_mut().zip(decoded) {
+                let mut out_row = Vec::with_capacity(row.len());
+                for (c, item) in channel.constraints.iter_mut().zip(row) {
+                    if let Some(item) = item {
+                        c.target = item.target;
+                        c.subtarget = item.subtarget;
+                        out_row.push(Some(item.transform));
+                    } else {
+                        out_row.push(None);
+                    }
+                }
+                transforms.push(out_row);
+            }
+            let decoded = crate::constraints::stretch_to::decode_pose(owner, &source)?;
+            let mut stretches = Vec::with_capacity(decoded.len());
+            for (channel, row) in source.channels.iter_mut().zip(decoded) {
+                let row = channel
+                    .constraints
+                    .iter_mut()
+                    .zip(row)
+                    .map(|(constraint, item)| {
+                        let item = item?;
+                        constraint.target = item.target;
+                        constraint.subtarget = item.subtarget;
+                        Some(item.stretch)
+                    })
+                    .collect();
+                stretches.push(row);
+            }
+            let mut constraint_actions = Vec::new();
+            let decoded = crate::constraints::rig_constraints::decode_pose(
+                owner,
+                &source,
+                resolve,
+                &mut constraint_actions,
+            )?;
+            let mut extras = Vec::with_capacity(decoded.len());
+            for (channel, row) in source.channels.iter_mut().zip(decoded) {
+                let row = channel
+                    .constraints
+                    .iter_mut()
+                    .zip(row)
+                    .map(|(constraint, item)| {
+                        let item = item?;
+                        constraint.target = item.target;
+                        constraint.subtarget = item.subtarget;
+                        Some(item.data)
+                    })
+                    .collect();
+                extras.push(row);
+            }
+            let mut required = vec![owner];
+            let mut external = external::Sources::default();
+            for channel in &mut source.channels {
+                for c in &mut channel.constraints {
+                    if c.flags & ((1 << 2) | (1 << 9)) != 0 {
+                        continue;
+                    }
+                    if c.target != 0 && !c.subtarget.is_empty() && allow_external {
+                        let obj =
+                            resolve(owner.file().get(c.target).context("missing target ID")?)?;
+                        let target = scope.id(obj);
+                        if target != id {
+                            c.target = target;
+                            external.bind(obj, c, resolve)?;
+                            continue;
+                        }
+                    }
+                    for target in [&mut c.target, &mut c.pole_target] {
+                        if *target == 0 {
+                            continue;
+                        }
+                        let obj = resolve(owner.file().get(*target).context("missing target ID")?)?;
+                        *target = scope.id(obj);
+                        required.push(obj);
+                    }
+                }
+            }
+            let pose = PosePlan::new_with_decoded(
+                armature.clone(),
+                id,
+                &source,
+                &transforms,
+                &stretches,
+                Some((extras, constraint_actions)),
+                saved.as_ref(),
+            )?;
+            Ok((pose, external, required))
+        })();
+        let (pose, external, mut required) = match bound {
+            Ok(bound) => bound,
+            Err(error) => {
+                let saved = saved.as_ref().ok_or_else(|| anyhow::anyhow!("{error:#}"))?;
+                (
+                    PosePlan::from_saved(armature, &source, saved)
+                        .with_context(|| format!("{error:#}"))?,
+                    external::Sources::default(),
+                    vec![owner],
+                )
+            }
+        };
         let mut skins = Vec::new();
         for &mesh in meshes {
             let obj = lookup(mesh)?;
@@ -570,6 +674,18 @@ impl Rig {
                 } else {
                     Some(resolve(v.follow("parent").context("missing parent")?)?)
                 };
+                let mut drivers_failed = false;
+                let drivers = if object_id == id {
+                    None
+                } else {
+                    match Drivers::read(v) {
+                        Ok(drivers) => Some(drivers),
+                        Err(_) => {
+                            drivers_failed = true;
+                            None
+                        }
+                    }
+                };
                 path.push(Object {
                     id: object_id,
                     parent: current.map_or(0, |parent| scope.id(parent)),
@@ -577,6 +693,8 @@ impl Rig {
                     base: transform(v, false),
                     delta: transform(v, true),
                     animation: scope.animation(v, resolve)?,
+                    drivers,
+                    drivers_failed,
                 });
             }
             for obj in path.into_iter().rev() {
@@ -586,14 +704,18 @@ impl Rig {
         }
         let actions = scope.actions;
         let stacks = scope.stacks;
-        let drivers = Drivers::read(owner)?;
+        let (drivers, owner_drivers_failed) = match Drivers::read(owner) {
+            Ok(drivers) => (Some(drivers), false),
+            Err(_) if pose.saved_only() => (None, true),
+            Err(error) => return Err(error),
+        };
         // Dense sampling reads keys directly: it knows no value modifiers
         // and skips the channels its drivers have to compare.
         let dense = objects
             .iter()
             .find(|o| o.id == id && stacks.is_empty())
             .and_then(|o| o.animation.as_ref())
-            .filter(|_| !drivers.reads_animation())
+            .filter(|_| drivers.as_ref().is_none_or(|d| !d.reads_animation()))
             .and_then(|data| crate::dense::DensePose::bind(data, &actions, &pose));
         let segments = crate::bendy::Segments::new(pose.armature(), data, owner)?;
         if segments.enabled() {
@@ -622,6 +744,15 @@ impl Rig {
                 segments.split(pose.armature(), skin.bind, &skin.basis, &mut skin.weights);
             }
         }
+        let saved_frame = file
+            .ids("GLOB")
+            .next()
+            .and_then(|v| v.follow("curscene"))
+            .filter(|v| v.ty() == "Scene")
+            .or_else(|| file.ids("SC").next())
+            .map(|scene| scene.int("r.cfra") as i32 as f32 + scene.float("r.subframe"));
+        let drivers_failed =
+            owner_drivers_failed || objects.iter().any(|object| object.drivers_failed);
         Ok(Self {
             external,
             id,
@@ -633,7 +764,14 @@ impl Rig {
             stacks,
             dense,
             drivers,
+            saved_frame,
+            drivers_failed,
         })
+    }
+    /// Whether a driver of the armature or an object it reaches could not
+    /// be read.
+    pub fn drivers_unsupported(&self) -> bool {
+        self.drivers_failed
     }
     pub fn pose(&self) -> &PosePlan {
         &self.pose
@@ -685,15 +823,19 @@ impl Rig {
             if obj.id == self.id {
                 // Dense actions have already sampled into channels. Sparse
                 // actions must be bound before reading any transform driver.
-                if self.drivers.needs_pose() {
+                if let Some(drivers) = &self.drivers {
+                    if drivers.needs_pose() {
+                        binding::apply_pose(&values, self.pose.names(), &mut channels)?;
+                    }
+                    drivers.evaluate_with_pose(
+                        frame,
+                        &mut values,
+                        Some((&self.pose, &channels)),
+                    )?;
                     binding::apply_pose(&values, self.pose.names(), &mut channels)?;
                 }
-                self.drivers.evaluate_with_pose(
-                    frame,
-                    &mut values,
-                    Some((&self.pose, &channels)),
-                )?;
-                binding::apply_pose(&values, self.pose.names(), &mut channels)?;
+            } else if let Some(drivers) = &obj.drivers {
+                drivers.evaluate(frame, &mut values)?;
             }
             let local = obj.local(&values)?;
             if obj.id == self.id {
@@ -726,9 +868,29 @@ impl Rig {
         }
         self.external.sample(frame, &mut objects)?;
         let world = objects.get(&self.id).context("missing rig")?.world;
-        let bones = self
-            .pose
-            .evaluate(&channels, world, &objects, &rig_values)?;
+        // A saved pose matrix is the pose at the saved frame as long as no
+        // channel moved away from the authored value since it was stored.
+        let saved_ready = self.saved_frame == Some(frame)
+            && self.pose.channels().len() == channels.len()
+            && channels
+                .iter()
+                .zip(self.pose.channels())
+                .all(|(now, stored)| same_channel(now, stored));
+        let bones = if self.pose.saved_only() {
+            ensure!(saved_ready, "saved pose is stale");
+            self.pose
+                .saved_matrices()
+                .context("missing saved pose")?
+                .to_vec()
+        } else {
+            match self.pose.evaluate(&channels, world, &objects, &rig_values) {
+                Ok(bones) => bones,
+                Err(error) => match self.pose.saved_matrices() {
+                    Some(saved) if saved_ready => saved.to_vec(),
+                    _ => return Err(error),
+                },
+            }
+        };
         let deform = self
             .segments
             .matrices(self.pose.armature(), &bones, &rig_values)?;
