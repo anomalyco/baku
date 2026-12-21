@@ -652,6 +652,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         }
     }
     ensure!(bindings.is_empty(), "unresolved mesh bindings");
+    eval::particle_hair::stage(blend, &mut scene, &objects, namespace)?;
     Ok(scene)
 }
 

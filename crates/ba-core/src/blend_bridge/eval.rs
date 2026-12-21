@@ -45,6 +45,8 @@ mod noise_geometry;
 pub(super) mod nonmesh;
 #[path = "particle_geometry.rs"]
 mod particle_geometry;
+#[path = "particle_hair.rs"]
+pub(super) mod particle_hair;
 #[path = "selective_bevel.rs"]
 mod selective_bevel;
 #[path = "shell_order.rs"]
@@ -746,13 +748,16 @@ pub(super) fn lower(
         && m.kind == "PARTICLE_SYSTEM"
         && active.clone().count() == 1
     {
-        return particle_geometry::lower(
-            file.get(m.old).context("missing particle modifier")?,
-            object,
-            mesh,
-            slots,
-            remaining,
-        );
+        let raw = file.get(m.old).context("missing particle modifier")?;
+        let instanced = raw
+            .follow("psys")
+            .and_then(|s| s.follow("part"))
+            .is_some_and(|p| {
+                !(p.int("type") == 2 && p.int("ren_as") == 6) && matches!(p.int("ren_as"), 7 | 8)
+            });
+        if instanced {
+            return particle_geometry::lower(raw, object, mesh, slots, remaining);
+        }
     }
     let armature = active.peek().is_some_and(|m| m.kind == "ARMATURE");
     let cached = active

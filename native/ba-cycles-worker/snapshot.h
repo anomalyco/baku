@@ -35,6 +35,13 @@ struct Settings {
   CyclesProfile profile;
 };
 
+struct ParticleHairAsset {
+  Id entity{}, material{};
+  Hash hash{};
+  uint8_t shape = 0;
+  uint32_t curves = 0, keys = 0;
+  Bytes body;
+};
 using Directory = std::map<Id, Hash>;
 static Directory directory(Store &store, Hash h, bool assets = false)
 {
@@ -307,6 +314,16 @@ struct Sync {
   std::map<Id, Graph> graphs;
   std::map<Id, Shape> shapes;
   std::map<Id, Actor> objects, lights;
+  struct ParticleHair {
+    Hash hash{};
+    Id entity{}, material{};
+    uint8_t shape = 0;
+    ccl::Hair *node = nullptr;
+    ccl::Object *object = nullptr;
+    Instance pose{};
+    bool has_object = false, active = false;
+  };
+  std::map<Id, ParticleHair> particle_hair;
   // Cycles doesn't support shader deletion. Reuse vacated slots.
   std::vector<ccl::Shader *> spare;
   Assets images;
@@ -650,6 +667,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   Matrix authored{}, evaluated{};
   std::map<Hash, Bytes> grids;
   std::map<std::pair<Hash,Hash>,StrandKeys> strands;
+  std::map<Id, ParticleHairAsset> particle_hair_assets;
   for (auto &[id, h] : images) {
     auto data = store.get(h, 13).bytes;
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAHAIR01")) {
@@ -665,6 +683,21 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAHAIR02")) {
       imported.read_curves({data.subspan(8)});
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAPHAR01")) {
+      Reader ph{data.subspan(8)};
+      const auto entity = ph.id(), material = ph.id();
+      const auto shape = ph.u8();
+      ph.take(3);
+      const auto curves = ph.u32(), keys = ph.u32();
+      require(shape < ccl::CURVE_NUM_SHAPE_TYPES && curves && keys <= INT32_MAX &&
+                  curves <= keys / 2 &&
+                  ph.bytes.size() >=
+                      uint64_t(keys) * 16 + (uint64_t(curves) + 1) * 4 + 4 + uint64_t(curves) * 12,
+              "invalid particle hair asset");
+      require(particle_hair_assets.emplace(id, ParticleHairAsset{entity, material, h, shape, curves, keys, ph.bytes}).second,
+              "duplicate particle hair asset");
       continue;
     }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BACAM001")) {
@@ -798,6 +831,10 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   for (auto &[id, h] : graphs)
     materials.emplace(id, sync.graph(scene, store, h, sync.graphs[id], assets, false, same_assets));
   require(shapes.size() == objects.meshes.size(), "unbound geometry");
+  if (imported.has_curves) {
+    scene.params.hair_shape = ccl::CurveShapeType(imported.shape);
+    scene.params.hair_subdivisions = imported.subdivisions;
+  }
   // Blender background renders bake single-user meshes into world space.
   // Reproduce that rounding and emitter sampling for imported jobs. Native
   // live jobs and external leases keep local-space, refittable BLASes.
@@ -929,6 +966,62 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       sync.spare.push_back(item.second.volume_shader);
     remove_geometry(scene, item.second.node);
     changes.structural = true;
+    return true;
+  });
+
+  for (auto &[asset_id, asset] : particle_hair_assets) {
+    auto &slot = sync.particle_hair[asset_id];
+    slot.active = true;
+    const bool rebuild = !slot.node || slot.hash != asset.hash || slot.shape != asset.shape ||
+                         slot.entity != asset.entity || slot.material != asset.material;
+    const bool shader_changed = !slot.node || changes.shaders || slot.material != asset.material;
+    if (rebuild || shader_changed) {
+      auto mat = materials.find(asset.material);
+      require(mat != materials.end(), "missing particle hair material");
+      Reader r{asset.body};
+      sync_particle_hair(scene, r, slot.node, mat->second.shader, rebuild, shader_changed,
+                         asset.shape, asset.curves, asset.keys);
+      slot.hash = asset.hash;
+      slot.shape = asset.shape;
+      slot.entity = asset.entity;
+      slot.material = asset.material;
+      ++changes.meshes;
+    }
+    bool found = false;
+    for (auto &[geometry_id, actors] : objects.meshes) {
+      auto it = actors.find(asset.entity);
+      if (it == actors.end())
+        continue;
+      found = true;
+      const Instance &pose = it->second;
+      if (!slot.has_object || !slot.object || slot.pose != pose) {
+        changes.structural |= !slot.has_object || slot.pose.visibility != pose.visibility ||
+                              slot.pose.rays != pose.rays;
+        slot.object = sync_instance(scene, slot.node, pose, slot.object);
+        apply_rays(scene, slot.object, pose.rays, false);
+        slot.pose = pose;
+        slot.has_object = true;
+        ++changes.objects;
+      }
+      break;
+    }
+    if (!found && slot.has_object) {
+      remove_object(scene, slot.object);
+      slot.object = nullptr;
+      slot.has_object = false;
+      changes.structural = true;
+      ++changes.objects;
+    }
+  }
+  std::erase_if(sync.particle_hair, [&](const auto &item) {
+    if (item.second.active)
+      return false;
+    if (item.second.object)
+      remove_object(scene, item.second.object);
+    if (item.second.node)
+      remove_geometry(scene, item.second.node);
+    changes.structural = true;
+    ++changes.objects;
     return true;
   });
 

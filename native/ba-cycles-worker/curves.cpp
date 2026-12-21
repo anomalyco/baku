@@ -78,4 +78,75 @@ Geometry *sync_curves(Scene &scene, Store &store, Reader &r,
   hair->tag_update(&scene, true);
   return hair;
 }
+
+void sync_particle_hair(Scene &scene, Reader &r, Hair *&hair, Shader *shader, bool rebuild,
+                        bool shader_changed, uint32_t shape, uint32_t curves, uint32_t keys)
+{
+  require(shape < CURVE_NUM_SHAPE_TYPES && curves && keys <= INT32_MAX && curves <= keys / 2,
+          "invalid particle hair counts");
+  if (!hair)
+    hair = scene.create_node<Hair>();
+  if (rebuild) {
+    hair->clear(true);
+    hair->curve_shape = CurveShapeType(shape);
+    hair->resize_curves(curves, keys);
+    auto *p = hair->get_position_for_write();
+    auto *rad = hair->get_radius_for_write();
+    for (uint32_t i = 0; i < keys; ++i) {
+      const float x = r.f32(), y = r.f32(), z = r.f32(), radius = r.f32();
+      require(std::max({std::abs(x), std::abs(y), std::abs(z)}) <= 1e10f && radius >= 0 &&
+                  radius <= 1e10f,
+              "invalid particle hair key");
+      p[i] = make_float3(x, y, z);
+      rad[i] = radius;
+    }
+    uint32_t prev = r.u32();
+    require(prev == 0, "first particle strand must start at zero");
+    auto *random = hair->attributes.add(ATTR_STD_CURVE_RANDOM)->data_for_write<float>();
+    for (uint32_t i = 0; i < curves; ++i) {
+      const auto next = r.u32();
+      require(next <= keys && next >= prev + 2, "invalid particle strand offset");
+      hair->get_curve_first_key()[i] = int(prev);
+      hair->get_curve_shader()[i] = 0;
+      random[i] = hash_uint2_to_float(i, 0);
+      prev = next;
+    }
+    require(prev == keys, "incomplete particle strand data");
+    const auto color_count = r.u32();
+    for (uint32_t a = 0; a < color_count; ++a) {
+      const auto name = r.text();
+      require(!name.empty(), "invalid hair color name");
+      auto *attr = hair->attributes.add(ustring(("ba:" + name).c_str()), TypeRGBA,
+                                        ATTR_ELEMENT_CURVE);
+      auto *data = attr->data_for_write<float4>();
+      for (uint32_t i = 0; i < curves; ++i) {
+        const float c0 = r.f32(), c1 = r.f32(), c2 = r.f32(), c3 = r.f32();
+        require(std::isfinite(c0) && std::isfinite(c1) && std::isfinite(c2) && std::isfinite(c3),
+                "invalid hair color");
+        data[i] = make_float4(c0, c1, c2, c3);
+      }
+    }
+    {
+      auto *attr = hair->attributes.add(ATTR_STD_GENERATED);
+      auto *data = attr->data_for_write<packed_float3>();
+      for (uint32_t i = 0; i < curves; ++i) {
+        const float x = r.f32(), y = r.f32(), z = r.f32();
+        require(std::max({std::abs(x), std::abs(y), std::abs(z)}) <= 1e10f,
+                "invalid hair generated coordinate");
+        data[i] = make_float3(x, y, z);
+      }
+    }
+    r.end();
+    sync_hair_info(hair);
+    hair->tag_update(&scene, true);
+  }
+  if (rebuild || shader_changed) {
+    shader->tag_used(&scene);
+    ccl::array<Node *> shaders;
+    shaders.push_back_slow(shader);
+    hair->set_used_shaders(shaders);
+    hair->tag_update(&scene, false);
+  }
+}
+
 } // namespace ba
