@@ -2870,17 +2870,25 @@ fn store_attribute(
             usize::try_from(count).map_err(|_| ShimError::invalid("negative attribute count"))?,
         )
     };
+    if attrs_num > 0 && attrs_old == 0 {
+        return Err(ShimError::value(format!(
+            "mesh counts {attrs_num} attributes and has no table of them"
+        )));
+    }
     let file = e.file;
     let header = file.header();
     let dna = file.dna();
-    let (attr_size, name_off) = struct_layout_of(dna, "Attribute", "name")?;
-    let data_type_off = field_offset(dna, "Attribute", "data_type")?;
-    let domain_off = field_offset(dna, "Attribute", "domain")?;
-    let storage_off = field_offset(dna, "Attribute", "storage_type")?;
-    let data_off = field_offset(dna, "Attribute", "data")?;
-    let (arr_size, arr_data_off) = struct_layout_of(dna, "AttributeArray", "data")?;
-    let arr_size_off = field_offset(dna, "AttributeArray", "size")?;
-    let arr_single_off = field_offset(dna, "AttributeArray", "is_single")?;
+    let pointer = header.pointer_size;
+    let (attr_size, _) = struct_layout_of(dna, "Attribute", "name")?;
+    let name_off = sized_field(dna, "Attribute", "name", pointer)?;
+    let data_type_off = sized_field(dna, "Attribute", "data_type", 2)?;
+    let domain_off = sized_field(dna, "Attribute", "domain", 1)?;
+    let storage_off = sized_field(dna, "Attribute", "storage_type", 1)?;
+    let data_off = sized_field(dna, "Attribute", "data", pointer)?;
+    let (arr_size, _) = struct_layout_of(dna, "AttributeArray", "data")?;
+    let arr_data_off = sized_field(dna, "AttributeArray", "data", pointer)?;
+    let arr_size_off = sized_field(dna, "AttributeArray", "size", 8)?;
+    let arr_single_off = sized_field(dna, "AttributeArray", "is_single", 1)?;
 
     let values_old = if payload.is_empty() {
         0
@@ -3013,6 +3021,24 @@ fn store_attribute(
         )?;
     }
     Ok(())
+}
+
+/// The offset of `field` in SDNA struct `ty`, when the field is `width` bytes that lie
+/// within the struct: a write of that width at the offset stays in one record.
+fn sized_field(dna: &ba_blend::Dna, ty: &str, field: &str, width: usize) -> Result<usize> {
+    let index = dna
+        .find(ty)
+        .ok_or_else(|| ShimError::unsupported(format!("missing SDNA type {ty}")))?;
+    let size = dna.structure(index).map_or(0, |s| s.size);
+    let found = dna
+        .field(index, field)
+        .ok_or_else(|| ShimError::unsupported(format!("missing SDNA field {ty}.{field}")))?;
+    if found.size != width || found.offset.checked_add(width).is_none_or(|end| end > size) {
+        return Err(ShimError::unsupported(format!(
+            "SDNA field {ty}.{field} is not {width} bytes within its struct"
+        )));
+    }
+    Ok(found.offset)
 }
 
 /// The size of SDNA struct `ty` and the offset of its `field`.
@@ -4033,6 +4059,71 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn an_attribute_count_without_a_table_is_refused() -> Result<()> {
+        let (engine, mesh) = triangle()?;
+        // A damaged file: the mesh still counts its attributes and names no table of them.
+        let mut raw = engine.exact_save().to_vec();
+        let (start, at, width) = {
+            let value = engine.value(mesh)?;
+            let block = engine
+                .document()
+                .block(mesh.old())
+                .ok_or_else(|| ShimError::missing("mesh block"))?;
+            let table = value
+                .field("attribute_storage.dna_attributes")
+                .ok_or_else(|| ShimError::missing("attribute table field"))?;
+            assert!(value.int("attribute_storage.dna_attributes_num") > 0);
+            (block.start, table.offset(), table.bytes().len())
+        };
+        raw[start + at..start + at + width].fill(0);
+        // The scene's evaluator does not open it, so the record is edited as parsed.
+        assert!(NativeEngine::from_bytes(&raw).is_err());
+        let file: Blend<'static> = Blend::parse(raw.leak())
+            .map_err(|error| ShimError::value(format!("crafted file: {error}")))?;
+        let mut edit = Edit::new(&file);
+        let error = store_attribute(
+            &mut edit,
+            mesh.old(),
+            None,
+            "weight",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::Float,
+            3,
+            &[0; 12],
+        )
+        .unwrap_err();
+        assert!(error.message.contains("no table"), "{}", error.message);
+        Ok(())
+    }
+    #[test]
+    fn raw_attribute_fields_are_checked_against_their_struct() -> Result<()> {
+        let (engine, _) = triangle()?;
+        let file = engine.document();
+        let (dna, pointer) = (file.dna(), file.header().pointer_size);
+        // The widths the attribute records are written with.
+        for (ty, field, width) in [
+            ("Attribute", "name", pointer),
+            ("Attribute", "data_type", 2),
+            ("Attribute", "domain", 1),
+            ("Attribute", "storage_type", 1),
+            ("Attribute", "data", pointer),
+            ("AttributeArray", "data", pointer),
+            ("AttributeArray", "size", 8),
+            ("AttributeArray", "is_single", 1),
+        ] {
+            let offset = sized_field(dna, ty, field, width)?;
+            let size = dna.structure(dna.find(ty).unwrap()).unwrap().size;
+            assert!(offset + width <= size, "{ty}.{field}");
+            // A schema that gives the field another width is not written through.
+            for other in [width - 1, width + 1, 2 * width] {
+                assert!(sized_field(dna, ty, field, other).is_err(), "{ty}.{field}");
+            }
+        }
+        assert!(sized_field(dna, "Attribute", "missing", 1).is_err());
+        assert!(sized_field(dna, "NoSuchStruct", "data", pointer).is_err());
+        Ok(())
+    }
     #[test]
     fn attributes_survive_a_rewrite_of_the_same_topology() -> Result<()> {
         let mut engine = cube()?;
