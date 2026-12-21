@@ -235,9 +235,10 @@ pub struct Jail {
 
 impl Jail {
     pub fn new(root: Option<PathBuf>, modules: Vec<PathBuf>, max_bytes: u64) -> Self {
+        // In the plain form every path this jail resolves is compared in.
         Self {
-            root,
-            modules,
+            root: root.map(plain),
+            modules: modules.into_iter().map(plain).collect(),
             max_bytes,
         }
     }
@@ -459,6 +460,16 @@ impl Jail {
             return Err(invalid(format!("fs.{op} '{path}' is a directory")));
         }
         refuse_protected_write(op, path, &full, root)?;
+        let linked = || {
+            invalid(format!(
+                "fs.{op} '{path}': the file has more than one name (a hard link); this host does not write through one"
+            ))
+        };
+        // A file with more than one name may have one outside the root, and writing it in
+        // place would change that one too: refused before anything is kept for a rollback.
+        if file_rollback::in_place(&full) {
+            return Err(linked());
+        }
         before(&full)?;
         let dir = full
             .parent()
@@ -469,12 +480,9 @@ impl Jail {
             return Err(leaves());
         }
         refuse_protected_write(op, path, &full, root)?;
-        // A file with more than one name may have one outside the root, and writing it in
-        // place would change that one too.
+        // A second name made meanwhile is refused as one that was there.
         if file_rollback::in_place(&full) {
-            return Err(invalid(format!(
-                "fs.{op} '{path}': the file has more than one name (a hard link); this host does not write through one"
-            )));
+            return Err(linked());
         }
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let name = full.file_name().and_then(|n| n.to_str()).unwrap_or("file");

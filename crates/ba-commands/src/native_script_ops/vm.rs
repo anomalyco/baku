@@ -136,14 +136,34 @@ fn read_source_file(path: &Path, max_source: usize) -> Result<String, CommandErr
     })
 }
 
-fn module_roots(params: &Value, config: &ba_protocol::BaConfig) -> Result<Roots, CommandError> {
-    let paths: Vec<PathBuf> = match params.get("module_paths").and_then(Value::as_array) {
-        Some(list) => list
+fn module_roots(
+    params: &Value,
+    config: &ba_protocol::BaConfig,
+    blend: &str,
+) -> Result<Roots, CommandError> {
+    // `//` and `~` are expanded as the root's are; `//` taken as written would be the
+    // filesystem's root.
+    let expand = |raw: &str| -> Result<PathBuf, CommandError> {
+        let path = crate::expand_path(raw, blend)?;
+        if path.starts_with("//") && !cfg!(windows) {
+            return Err(invalid(format!(
+                "script.run: module path '{raw}' is relative to the open .blend and was not expanded"
+            )));
+        }
+        Ok(PathBuf::from(path))
+    };
+    let not_paths = || invalid("script.run: module_paths: expected an array of directory paths");
+    let paths: Vec<PathBuf> = match params.get("module_paths") {
+        None | Some(Value::Null) => config
+            .script_module_paths
             .iter()
-            .filter_map(Value::as_str)
-            .map(PathBuf::from)
-            .collect(),
-        None => config.script_module_paths.clone(),
+            .map(|path| expand(&path.to_string_lossy()))
+            .collect::<Result<_, _>>()?,
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(|entry| expand(entry.as_str().ok_or_else(not_paths)?))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(not_paths()),
     };
     Roots::new(&paths).map_err(|message| {
         invalid(format!("script.run: {message}")).with_hint(
@@ -457,17 +477,52 @@ fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, Comman
     result
 }
 
-/// The scene a rollback put back, in brief.
-fn restored_scene(engine: &ba_core::dom::NativeEngine) -> Value {
+/// The scene a rollback put back and the sentence that says so, when the run replaced the open
+/// document or began with an empty one.
+fn rolled_back_to(run: &Run<'_>) -> Option<(Value, String)> {
+    let engine = &*run.engine;
     let scene = engine.active_scene().ok();
     let objects = scene
         .and_then(|scene| engine.collection_items(scene, "objects").ok())
         .map_or(0, |objects| objects.len());
+    if run.replaced.is_none() && objects != 0 {
+        return None;
+    }
     let camera = scene
         .and_then(|scene| engine.ptr(scene, "camera").ok().flatten())
         .and_then(|camera| engine.value(camera).ok())
         .map(|camera| camera.id_name().to_owned());
-    json!({"filepath": engine.file_path(), "objects": objects, "camera": camera})
+    let path = engine.file_path();
+    let shown = match &camera {
+        Some(name) => format!("camera '{name}'"),
+        None => "no camera".into(),
+    };
+    let counted = match objects {
+        1 => "1 object".to_string(),
+        n => format!("{n} objects"),
+    };
+    let held = if path.is_empty() {
+        format!("an unsaved scene ({counted}, {shown})")
+    } else {
+        format!("{path} ({counted}, {shown})")
+    };
+    let mut sentence = format!("The scene was rolled back to before the run: {held}.");
+    if let Some(replaced) = &run.replaced {
+        let command = replaced["command"].as_str().unwrap_or_default();
+        sentence.push_str(
+            &match (replaced["path"].as_str(), replaced["name"].as_str()) {
+                (Some(loaded), _) => format!(" The run's {command} of {loaded} was undone."),
+                (_, Some(name)) => format!(" The run's {command} of '{name}' was undone."),
+                _ => format!(" The run's {command} was undone."),
+            },
+        );
+    }
+    let scene = json!({
+        "filepath": (!path.is_empty()).then_some(path),
+        "objects": objects,
+        "camera": camera,
+    });
+    Some((scene, sentence))
 }
 
 /// A command as a function of the program: it runs at the call, in order, and the program gets
@@ -1088,7 +1143,7 @@ pub(super) fn run(
     let mut roots = if origin.is_file_carried() {
         Roots::default()
     } else {
-        module_roots(params, config)?
+        module_roots(params, config, &blend)?
     };
     let code_param = params.get("code").and_then(Value::as_str);
     let path_param = params.get("path").and_then(Value::as_str);
@@ -1451,20 +1506,25 @@ fn after_run(
     if restoring {
         details["rolled_back"] = json!(rolled);
         if rolled {
-            let sentence = "The scene was rolled back to before the run.";
+            // The run replaced the open document, or began with an empty one: say what is back.
+            let sentence = match rolled_back_to(run) {
+                Some((scene, sentence)) => {
+                    details["scene"] = scene;
+                    if let Some(replaced) = &run.replaced {
+                        details["undone"] = replaced.clone();
+                    }
+                    sentence
+                }
+                None => "The scene was rolled back to before the run.".to_string(),
+            };
             error.fix_hint = Some(match error.fix_hint.take() {
                 Some(hint) => format!("{hint} {sentence}"),
-                None => sentence.into(),
+                None => sentence,
             });
         }
     }
     if restoring && rolled {
         let details = error.details.get_or_insert_with(|| json!({}));
-        // The run replaced the open document: say which one is back.
-        if let Some(replaced) = &run.replaced {
-            details["undone"] = replaced.clone();
-            details["scene"] = restored_scene(run.engine);
-        }
         // Rolling back reverts the live scene, not what the run saved.
         if !run.saved.is_empty() {
             details["saved"] = json!(run.saved);

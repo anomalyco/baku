@@ -1317,7 +1317,7 @@ fn the_module_names_no_other_engine() {
     for (id, source) in js_sources() {
         assert!(!source.is_empty(), "{id}");
         if id == "bpy" {
-            assert!(source.contains("__rna.root(0)") && !source.contains("__rna.type("));
+            assert!(source.contains("__host.root(0)") && !source.contains("__rna.type("));
         }
     }
 }
@@ -1757,4 +1757,50 @@ fn a_file_s_operator_names_one_file_under_its_root() {
             "theirs"
         );
     }
+}
+
+#[test]
+fn owned_records_are_found_and_written() {
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result("const ob = D.objects.get('Cube'); const mod = ob.modifiers.new('Sub', 'SUBSURF'); const fc = ob.driver_add('location', 1); fc.driver.expression = 'frame * 2'; let vars; try { fc.driver.variables; } catch (e) { vars = e.code; } const m = D.materials.new('M'); const before = ob.material_slots.length; ob.active_material = m; const slots = ob.material_slots; const other = D.materials.new('N'); slots[0].material = other; return [ob.modifiers.get('Sub') === mod, ob.modifiers['Sub'] === mod, ob.modifiers.get(''), fc.driver.expression, vars, before <= slots.length, slots.length > 0, ob.active_material === other, ob.material_slots[0].name];"),
+        json!([true, true, null, "frame * 2", "RNA_ERROR", true, true, true, "N"])
+    );
+    // A link names its ends.
+    assert_eq!(
+        bench.result("const m = D.materials.new('Wired'); m.use_nodes = true; const link = m.node_tree.links.get(0); return [link.from_node.name, link.to_node.name, typeof link.from_socket.name, typeof link.to_socket.identifier, link.to_socket.identifier.length > 0];"),
+        json!(["Principled BSDF", "Material Output", "string", "string", true])
+    );
+    // What a mesh was given is what it gives back, slots or no slots; colors go into a color
+    // attribute and nothing else.
+    assert_eq!(
+        bench.result("await bulk.mesh_upload({object: 'Two', positions: new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), face_vertices: new Int32Array([0, 1, 2, 0, 2, 3]), face_sizes: new Int32Array([3, 3]), material_indices: new Int32Array([1, 2])}); const read = await bulk.mesh_read({object: 'Two', evaluated: false}); let code; try { await bulk.mesh_upload({object: 'One', positions: new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), face_vertices: new Int32Array([0, 1, 2]), face_sizes: new Int32Array([3]), colors: new Float32Array(12), color_name: 'position'}); } catch (e) { code = [e.code, String(e.message).includes('no color attribute')]; } return [Array.from(read.material_indices), code, D.objects.get('One')];"),
+        json!([[1, 2], ["VALIDATION_ERROR", true], null])
+    );
+    // A module path is a folder, expanded like the root.
+    for (paths, needle) in [
+        (json!(["//"]), ".blend"),
+        (json!("mods"), "expected an array of directory paths"),
+        (json!([3]), "expected an array of directory paths"),
+    ] {
+        let error = bench
+            .request(json!({"code": "return 1;", "module_paths": paths}))
+            .unwrap_err();
+        assert!(error.message.contains(needle), "{}", error.message);
+    }
+    // An empty scene that a failed run filled is reported as it is again.
+    let mut bench = Bench::new();
+    bench.engine = NativeEngine::new().unwrap();
+    let error = bench.fails("const ob = D.objects.new('X', null); C.scene.collection.objects.link(ob); throw new Error('no');");
+    let details = error.details.unwrap();
+    assert_eq!(
+        details["scene"],
+        json!({"filepath": null, "objects": 0, "camera": null})
+    );
+    assert!(
+        error
+            .fix_hint
+            .unwrap()
+            .contains("an unsaved scene (0 objects, no camera)")
+    );
 }

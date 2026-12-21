@@ -246,12 +246,18 @@ fn mesh_upload(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
             if let Some(colors) = &colors {
                 use ba_blend::mesh::MeshDomain;
                 let existing = engine.mesh_read(handle)?;
-                if let Some(attribute) = existing.colors.iter().find(|c| c.name == color_name)
-                    && !matches!(
-                        (&attribute.domain, color_domain.as_str()),
-                        (MeshDomain::Point, "POINT") | (MeshDomain::Corner, "CORNER")
-                    )
-                {
+                // Only a color attribute is written: the engine would take any float column
+                // of this size by the name.
+                let Some(attribute) = existing.colors.iter().find(|c| c.name == color_name)
+                else {
+                    return Err(ba_core::dom::ShimError::unsupported(format!(
+                        "colors: the mesh has no color attribute '{color_name}'; this engine writes colors into an existing color attribute and cannot add one yet"
+                    )));
+                };
+                if !matches!(
+                    (&attribute.domain, color_domain.as_str()),
+                    (MeshDomain::Point, "POINT") | (MeshDomain::Corner, "CORNER")
+                ) {
                     return Err(ba_core::dom::ShimError::value(format!(
                         "colors: the color attribute '{color_name}' is not on the {color_domain} domain"
                     )));
@@ -372,7 +378,14 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
     fields.push(("face_vertices".into(), i32_array(&mesh.corner_verts)));
     let sizes: Vec<i32> = mesh.face_offsets.windows(2).map(|w| w[1] - w[0]).collect();
     fields.push(("face_sizes".into(), i32_array(&sizes)));
-    let mut materials = mesh.material_indices.clone();
+    // As stored: the extracted mesh clamps an index to the slots the mesh has.
+    let mut materials = if sizes.is_empty() {
+        Vec::new()
+    } else {
+        run.engine
+            .foreach_get_ints(handle, "polygons", "material_index", 1)
+            .map_err(failed)?
+    };
     materials.resize(sizes.len(), 0);
     fields.push(("material_indices".into(), i32_array(&materials)));
     if normals && mesh.normals.len() == mesh.positions.len() {

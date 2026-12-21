@@ -116,6 +116,8 @@ pub(super) fn handle_run(session: &mut Session<'_>, params: &Value) -> Result<Va
     }
     let steps = admit(session, post)?;
     let (budget_ms, budget_from) = super::budget(params, session.config);
+    // The process's one-time work, as it is for the program: not the steps' time.
+    super::modules::compile_builtins();
     let start = Instant::now();
     // The program has committed and produced its result: a failed step can be retried without
     // repeating the edit.
@@ -217,6 +219,8 @@ pub(super) fn handle_run(session: &mut Session<'_>, params: &Value) -> Result<Va
                         "failed": error["failed"],
                         "code": error["code"],
                         "message": "See post.result_file for the full step error.",
+                        "elapsed_ms": error["elapsed_ms"],
+                        "gpu_wait_ms": error["gpu_wait_ms"],
                         "details": {"completed": completed},
                     });
                 }

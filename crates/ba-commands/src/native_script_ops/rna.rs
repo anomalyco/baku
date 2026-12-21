@@ -305,6 +305,22 @@ fn get(args: Vec<HostValue>) -> Host {
                 });
             }
         }
+        // A node link's ends, which its record keeps under other names.
+        if let RnaRef::Record(handle) = &reference
+            && let Some(field) = match key.as_str() {
+                "from_node" => Some("fromnode"),
+                "to_node" => Some("tonode"),
+                "from_socket" => Some("fromsock"),
+                "to_socket" => Some("tosock"),
+                _ => None,
+            }
+            && run.engine.value(*handle)?.ty() == "bNodeLink"
+        {
+            return Ok(match run.engine.ptr(*handle, field)? {
+                Some(end) => wrap(run, RnaRef::Record(end)),
+                None => HostValue::Null,
+            });
+        }
         match reference.get(run.engine, &key) {
             Ok(RnaValue::Ref(target)) => Ok(wrap(run, target)),
             Ok(RnaValue::Value(value)) => Ok(HostValue::from_json(&value)),
@@ -327,6 +343,7 @@ fn described(engine: &ba_core::dom::NativeEngine, handle: Handle, key: &str) -> 
         (Kind::Modifier, "type") => Some(json!(engine.modifier_kind(handle)?)),
         (Kind::Constraint, "type") => Some(json!(engine.constraint_kind(handle)?)),
         (Kind::Node, "bl_idname") => Some(json!(engine.value(handle)?.string("idname"))),
+        (Kind::Socket, "identifier") => Some(json!(engine.value(handle)?.string("identifier"))),
         (Kind::Library, "filepath") => {
             let library = engine.value(handle)?;
             Some(json!(if library.field("filepath").is_some() {
@@ -422,7 +439,21 @@ fn item_named(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let reference = run.refs.get(number(&args, 0)?)?;
         let name = text(&args, 1)?;
-        Ok(match reference.named(run.engine, &name)? {
+        let mut found = reference.named(run.engine, &name)?;
+        // A modifier keeps its name in the record all modifiers begin with, where the engine's
+        // lookup does not read: find it by the name it gives.
+        if let RnaRef::Children(_, key) = &reference
+            && key == "modifiers"
+        {
+            found = None;
+            for handle in reference.items(run.engine)? {
+                if run.engine.get_json(handle, "name")?.as_str() == Some(name.as_str()) {
+                    found = Some(handle);
+                    break;
+                }
+            }
+        }
+        Ok(match found {
             Some(handle) => wrap_record(run, handle),
             None => HostValue::Number(-1.),
         })
@@ -953,6 +984,64 @@ fn uv_names(args: Vec<HostValue>) -> Host {
     })
 }
 
+/// A driver's expression by its F-curve: read, or written when a second argument is given.
+/// Null for a curve that is not a driver's.
+fn driver_expression(args: Vec<HostValue>) -> Host {
+    step("driver", |run| {
+        let curve = run.refs.record(number(&args, 0)?)?;
+        match args.get(1) {
+            None | Some(HostValue::Undefined) => Ok(match run.engine.ptr(curve, "driver")? {
+                Some(driver) => HostValue::from(run.engine.value(driver)?.string("expression")),
+                None => HostValue::Null,
+            }),
+            Some(_) => {
+                run.engine.driver_set_expression(curve, &text(&args, 1)?)?;
+                run.touched = true;
+                Ok(HostValue::Undefined)
+            }
+        }
+    })
+}
+
+/// The material in each slot of an object or a mesh, null for an empty slot.
+fn material_slots(args: Vec<HostValue>) -> Host {
+    step("material_slots", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let slots = run.engine.material_slots(handle)?;
+        let slots: Vec<HostValue> = slots
+            .into_iter()
+            .map(|slot| match slot {
+                Some(material) => wrap_record(run, material),
+                None => HostValue::Null,
+            })
+            .collect();
+        Ok(HostValue::array(slots))
+    })
+}
+
+/// Put a material (or none) in a slot; with no slot index, in a new slot.
+fn material_slot_set(args: Vec<HostValue>) -> Host {
+    step("material_slots", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let material = match args.get(2) {
+            Some(HostValue::Number(id)) => Some(run.refs.record(*id)?),
+            _ => None,
+        };
+        match args.get(1) {
+            Some(HostValue::Number(index)) if *index >= 0. && index.fract() == 0. => {
+                run.engine
+                    .set_material_slot(handle, *index as usize, material)?;
+            }
+            _ => {
+                let material = material.ok_or_else(|| ShimError::value("expected a material"))?;
+                run.engine.append_material(handle, material)?;
+            }
+        }
+        run.touched = true;
+        Ok(HostValue::Undefined)
+    })
+}
+
 /// A data function this engine does not run: the policy's refusal when the run may not call
 /// it, else that it is not here.
 fn function_refuse(args: Vec<HostValue>) -> Host {
@@ -1338,7 +1427,10 @@ pub(super) fn functions() -> HostValue {
         ("gset", global_set),
         ("Vector", vector),
     ];
-    let plain: [(&str, Plain); 35] = [
+    let plain: [(&str, Plain); 38] = [
+        ("drvexpr", driver_expression),
+        ("mslots", material_slots),
+        ("msset", material_slot_set),
         ("fnrefuse", function_refuse),
         ("seti", set_element),
         ("uvnames", uv_names),

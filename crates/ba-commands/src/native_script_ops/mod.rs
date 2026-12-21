@@ -22,14 +22,22 @@
 //!   `bpy.ops`).
 //! - `fs.write` through a hard link; `bulk.vertex_groups` `remove` and `clear`;
 //!   `bulk.mesh_upload` `colors` into an attribute the mesh does not have;
-//!   `Mesh.uv_layers.new`; node groups other than shader trees; data functions that read or
-//!   write a file (`D.images.load`, `Image.save`, ...).
+//!   `Mesh.uv_layers.new`; node groups other than shader trees; a driver's variables; data
+//!   functions that read or write a file (`D.images.load`, `Image.save`, ...).
+//! - `bpy.ops.object.delete` of an object something else still points at (a constraint's
+//!   target, a modifier's object): the scene's camera and children's parents let go, the rest
+//!   is refused and nothing is deleted.
 //!
-//! And three things it does more coarsely than Blender: `changed` counts a data-block whose
+//! And four things it does more coarsely than Blender: `changed` counts a data-block whose
 //! stored records differ, a value-preserving rewrite included; a write to one element of a
 //! vector on a record a data-block owns (a node socket, a modifier) is checked against drivers
-//! and keys as a write of the whole vector; and a transform read back after `frame_set` is the
-//! authored one, where `matrix_world` is the animated one.
+//! and keys as a write of the whole vector; a transform read back after `frame_set` is the
+//! authored one, where `matrix_world` is the animated one; and `Mesh.materials` lists the
+//! materials in use, where `Object.material_slots` keeps an empty slot's place.
+//!
+//! An operator whose body is JavaScript (the `bl_ops` table) is checked against the run's
+//! policy before it runs, as a courtesy with a clear error: its body reaches the document only
+//! through `D` and `C`, and it is their host functions that hold the boundary.
 
 mod changes;
 pub mod fs;
