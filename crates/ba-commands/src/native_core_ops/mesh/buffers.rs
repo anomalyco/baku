@@ -1052,7 +1052,7 @@ mod tests {
         columns.insert(&["attributes", "id", "data"], Column::I32(vec![-1, 7]));
         columns.insert(
             &["attributes", "q", "data"],
-            Column::F32(vec![1., 0., 0., 0.].repeat(4)),
+            Column::F32([1., 0., 0., 0.].repeat(4)),
         );
         let params = json!({
             "name": "A",

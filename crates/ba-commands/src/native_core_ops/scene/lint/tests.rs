@@ -893,7 +893,7 @@ fn a_relative_image_path_of_an_unsaved_document_names_no_file() {
 }
 
 #[test]
-fn a_pose_the_stored_channels_do_not_hold_is_reported_unchecked() {
+fn an_animated_pose_is_checked_at_each_frame() {
     let mut h = Harness::empty();
     cube(&mut h, "Skin", 1., [0., 0., 0.]);
     let skin = bind(&mut h, "Skin", &["Root"]);
@@ -901,29 +901,35 @@ fn a_pose_the_stored_channels_do_not_hold_is_reported_unchecked() {
     e.vertex_group_assign(skin, "Root", &[0, 1, 2, 3, 4, 5, 6, 7], &[1.; 8], 0)
         .unwrap();
     assert!(kinds(&lint(&mut h, json!({"rig": true}))).is_empty());
-    // An action on a pose bone moves it without the document's channels saying so.
-    let rig = h.engine.find(Kind::Object, "Rig").unwrap();
-    h.engine
-        .keyframe_insert(rig, "pose.bones[\"Root\"].rotation_euler", 1, Some(1.))
-        .unwrap();
-    let result = lint(&mut h, json!({"rig": true, "frames": "1:3"}));
-    let row = only(&result, "rig_pose_unsolved");
-    assert_eq!(kinds(&result).len(), 1, "{result:#}");
+    // An action turns the bone 143 degrees about its length at frame 1 and back by
+    // frame 4. The channel the document stores is at rest: only the frames tell.
+    let key = |h: &mut Harness, turn: f32, frame: f64| {
+        let turned = Stored {
+            euler: [0., turn, 0.],
+            ..Stored::at_rest("Root")
+        };
+        h.engine = with_pose(&h.engine, "Rig", &[turned]);
+        let rig = h.engine.find(Kind::Object, "Rig").unwrap();
+        h.engine
+            .keyframe_insert(rig, "pose.bones[\"Root\"].rotation_euler", 1, Some(frame))
+            .unwrap();
+    };
+    key(&mut h, 2.5, 1.);
+    key(&mut h, 0., 4.);
+    let result = lint(&mut h, json!({"rig": true, "frames": "1:4"}));
+    assert_eq!(kinds(&result), ["rig_twist"], "{result:#}");
+    let row = only(&result, "rig_twist");
     assert_eq!(
-        (row["objects"].clone(), row["severity"].clone()),
-        (json!(["Rig"]), json!("warning"))
+        (row["objects"].clone(), row["bone"].clone()),
+        (json!(["Rig"]), json!("Root"))
     );
-    assert_eq!(
-        (row["animated"].clone(), row["constrained_bones"].clone()),
-        (json!(true), json!([]))
-    );
-    assert_eq!(row["skipped"], json!(["rig_twist"]));
-    assert_eq!(row["frames_affected"], 3);
-    assert!(row["fix_hint"].as_str().unwrap().contains("twist"));
-    assert_eq!(
-        (result["errors"].clone(), result["warnings"].clone()),
-        (json!(0), json!(1))
-    );
+    assert_eq!(row["first_frame"], 1);
+    assert!(row["frames_affected"].as_u64().unwrap() < 4, "{row:#}");
+    let worst = row["twist_deg"].as_f64().unwrap();
+    assert!((worst - 2.5f64.to_degrees()).abs() < 1e-3, "{row:#}");
+    // At the frame the action has brought the bone back, nothing is wrong.
+    let result = lint(&mut h, json!({"rig": true, "frames": [4]}));
+    assert!(kinds(&result).is_empty(), "{result:#}");
     // An object's own animation leaves its bones where the channels put them.
     let mut h = Harness::empty();
     cube(&mut h, "Skin", 1., [0., 0., 0.]);
@@ -934,7 +940,6 @@ fn a_pose_the_stored_channels_do_not_hold_is_reported_unchecked() {
         .unwrap();
     assert!(!kinds(&lint(&mut h, json!({"rig": true}))).contains(&"rig_pose_unsolved"));
 }
-
 /// A head with a slab of hair sunk `depth` into its crown, parented to it.
 fn head_with_hair(h: &mut Harness, depth: f32) {
     cube(h, "Head", 1., [0., 0., 0.]);
@@ -1191,7 +1196,7 @@ fn haze_around_the_scene_hides_nothing() {
     assert_eq!(result["errors"], 1);
 }
 #[test]
-fn a_bone_that_takes_scale_its_own_way_is_reported_unchecked() {
+fn a_bone_that_takes_scale_its_own_way_is_posed_by_the_scene() {
     let mut h = Harness::empty();
     cube(&mut h, "Skin", 1., [0., 0., 0.]);
     let skin = bind(&mut h, "Skin", &["Root"]);
@@ -1207,26 +1212,25 @@ fn a_bone_that_takes_scale_its_own_way_is_reported_unchecked() {
     e.vertex_group_assign(skin, "Child", &[4, 5, 6, 7], &[1.; 4], 0)
         .unwrap();
     assert!(kinds(&lint(&mut h, json!({"rig": true}))).is_empty());
-    // Not inheriting the parent's scale is a pose the stored channels are not composed for.
+    // Not inheriting the parent's scale is a pose the stored channels are not composed
+    // for: the scene's own evaluation of it is what gets checked.
     h.engine = patched(&h.engine, child, "Bone", "inherit_scale_mode", &[3]);
     let result = lint(&mut h, json!({"rig": true}));
-    let row = only(&result, "rig_pose_unsolved");
-    assert_eq!(kinds(&result).len(), 1, "{result:#}");
-    assert_eq!(row["objects"], json!(["Rig"]));
-    assert_eq!(
-        (
-            row["animated"].clone(),
-            row["scale_inheritance_bones"].clone()
-        ),
-        (json!(false), json!(["Child"]))
-    );
-    assert_eq!(row["skipped"], json!(["rig_twist"]));
-    // A hinge is composed, so nothing is left unchecked.
+    assert!(kinds(&result).is_empty(), "{result:#}");
+    let twisted = Stored {
+        euler: [0., 2.5, 0.],
+        ..Stored::at_rest("Child")
+    };
+    h.engine = with_pose(&h.engine, "Rig", &[twisted]);
+    let result = lint(&mut h, json!({"rig": true}));
+    assert_eq!(bones_of(&result, "rig_twist"), ["Child"], "{result:#}");
+    assert!(!kinds(&result).contains(&"rig_pose_unsolved"));
+    // A hinge is composed from the stored channels.
     h.engine = patched(&h.engine, child, "Bone", "inherit_scale_mode", &[0]);
     h.engine = patched(&h.engine, child, "Bone", "flag", &(1i32 << 9).to_le_bytes());
-    assert!(kinds(&lint(&mut h, json!({"rig": true}))).is_empty());
+    let result = lint(&mut h, json!({"rig": true}));
+    assert_eq!(bones_of(&result, "rig_twist"), ["Child"], "{result:#}");
 }
-
 /// Where field `path` of struct `ty` lies in a record, and how wide it is.
 fn field(dna: &ba_blend::Dna, ty: &str, path: &str) -> (usize, usize) {
     let mut index = dna.find(ty).unwrap();
@@ -1244,13 +1248,15 @@ fn field(dna: &ba_blend::Dna, ty: &str, path: &str) -> (usize, usize) {
 type Put<'a> = &'a mut dyn FnMut(&str, &[u8]);
 
 /// A pose channel to store for a bone: its location, its rotation (XYZ Euler angles, or a
-/// quaternion when given) and, when constrained, the owner space of its constraint.
+/// quaternion when given) and, when constrained, the owner space of a constraint without
+/// settings or the bone of the same rig whose rotation it copies.
 struct Stored<'a> {
     bone: &'a str,
     location: [f32; 3],
     euler: [f32; 3],
     quaternion: Option<[f32; 4]>,
     space: Option<u8>,
+    copies: Option<&'a str>,
 }
 
 impl<'a> Stored<'a> {
@@ -1261,6 +1267,7 @@ impl<'a> Stored<'a> {
             euler: [0.; 3],
             quaternion: None,
             space: None,
+            copies: None,
         }
     }
 }
@@ -1280,10 +1287,11 @@ fn with_pose(
     let owner = *base.block(object.old).unwrap();
     // Addresses past every block's.
     let free = base.blocks().iter().map(|b| b.old).max().unwrap_or(0) + 0x1000;
-    let (pose, channel, constraint) = (
+    let (pose, channel, constraint, settings) = (
         free,
         |i: usize| free + 0x100 * (i as u64 + 1),
         |i: usize| free + 0x100 * (channels.len() + i + 1) as u64,
+        |i: usize| free + 0x100 * (2 * channels.len() + i + 1) as u64,
     );
     let mut appended = Vec::new();
     let mut record = |ty: &str, old: u64, fill: &dyn Fn(Put<'_>)| {
@@ -1345,7 +1353,7 @@ fn with_pose(
             );
             put("rotmode", &[u8::from(stored.quaternion.is_none())]);
             put(scale, &floats(&[1.; 3]));
-            if stored.space.is_some() {
+            if stored.space.is_some() || stored.copies.is_some() {
                 put("constraints.first", &address(constraint(i)));
                 put("constraints.last", &address(constraint(i)));
             }
@@ -1357,6 +1365,20 @@ fn with_pose(
                 put("type", &[15]);
                 put("ownspace", &[space]);
                 put("enforce", &floats(&[1.]));
+            });
+        } else if let Some(copied) = stored.copies {
+            record("bConstraint", constraint(i), &|put| {
+                put("name", b"Copy");
+                // Copy Rotation, in world space.
+                put("type", &[8]);
+                put("data", &address(settings(i)));
+                put("enforce", &floats(&[1.]));
+            });
+            record("bRotateLikeConstraint", settings(i), &|put| {
+                put("tar", &address(object.old));
+                put("subtarget", copied.as_bytes());
+                // All three axes.
+                put("flag", &[7]);
             });
         }
     }
@@ -1438,7 +1460,7 @@ fn one_bad_channel_does_not_hide_the_pose_of_the_rig() {
 }
 
 #[test]
-fn a_constraint_in_any_space_leaves_the_pose_unsolved() {
+fn a_constraint_the_scene_cannot_solve_leaves_the_pose_unchecked() {
     for space in [0, 4] {
         let mut h = Harness::empty();
         rig_of(&mut h, &["Hand", "Twisted"]);
@@ -1457,12 +1479,63 @@ fn a_constraint_in_any_space_leaves_the_pose_unsolved() {
         let row = only(&result, "rig_pose_unsolved");
         assert_eq!(kinds(&result).len(), 1, "space {space}: {result:#}");
         assert_eq!(
+            (row["objects"].clone(), row["severity"].clone()),
+            (json!(["Rig"]), json!("warning"))
+        );
+        assert_eq!(
             (row["animated"].clone(), row["constrained_bones"].clone()),
             (json!(false), json!(["Hand"]))
+        );
+        assert_eq!(row["skipped"], json!(["rig_twist"]));
+        // Why the scene's evaluator gave up on the rig.
+        let reason = row["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("armature 'Rig' cannot be posed: "),
+            "{reason}"
+        );
+        assert!(row["fix_hint"].as_str().unwrap().contains("twist"));
+        assert_eq!(
+            (result["errors"].clone(), result["warnings"].clone()),
+            (json!(0), json!(1))
         );
     }
 }
 
+#[test]
+fn a_constrained_bone_is_checked_where_its_constraint_puts_it() {
+    let mut h = Harness::empty();
+    rig_of(&mut h, &["Driver", "Follower", "Still"]);
+    // The follower's own channel is at rest; it copies a bone turned about its length.
+    let channels = [
+        Stored {
+            euler: [0., 2.5, 0.],
+            ..Stored::at_rest("Driver")
+        },
+        Stored::at_rest("Follower"),
+    ];
+    h.engine = with_pose(&h.engine, "Rig", &channels);
+    let result = lint(&mut h, json!({"rig": true}));
+    assert_eq!(bones_of(&result, "rig_twist"), ["Driver"], "{result:#}");
+    let channels = [
+        Stored { ..channels[0] },
+        Stored {
+            copies: Some("Driver"),
+            ..Stored::at_rest("Follower")
+        },
+    ];
+    h.engine = with_pose(&h.engine, "Rig", &channels);
+    let result = lint(&mut h, json!({"rig": true}));
+    assert_eq!(kinds(&result), ["rig_twist", "rig_twist"], "{result:#}");
+    assert_eq!(
+        bones_of(&result, "rig_twist"),
+        ["Driver", "Follower"],
+        "{result:#}"
+    );
+    for row in result["findings"].as_array().unwrap() {
+        let twist = row["twist_deg"].as_f64().unwrap();
+        assert!((twist - 2.5f64.to_degrees()).abs() < 1e-3, "{row:#}");
+    }
+}
 /// Saves a scene holding one cube `Prop` and loads it into `h` as a library override: the
 /// document then has the override and the linked object it stands for, both named `Prop`.
 fn override_prop(h: &mut Harness) {

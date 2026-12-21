@@ -26,6 +26,8 @@ pub mod media;
 pub mod mesh;
 mod nested;
 mod paths;
+mod pose;
+pub use pose::{EvaluatedBone, EvaluatedPose};
 mod properties;
 pub mod render;
 pub use render::{RenderCancel, preview_mesh};
