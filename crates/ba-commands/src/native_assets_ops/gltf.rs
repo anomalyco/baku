@@ -3,7 +3,8 @@
 use super::{
     ktx2,
     model::{
-        Camera, Light, LightKind, Material, Mesh, Model, Projection, Texture, rows, y_up_to_z_up,
+        Camera, Light, LightKind, Material, Mesh, Model, Motion, Projection, Target, Texture, rows,
+        y_up_to_z_up,
     },
 };
 use ba_imaging::texture_cap::{TextureUse, cap_texture};
@@ -284,13 +285,26 @@ fn image_name(image: &Value, index: usize) -> String {
 
 /// Read a glTF scene. `load` returns a resource by its path relative to the file.
 pub fn read(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Model, String> {
+    read_at(bytes, load, 24.)
+}
+
+/// [`read`], with the frame rate the file's animation is baked at.
+pub fn read_at(
+    bytes: &[u8],
+    load: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    fps: f32,
+) -> Result<Model, String> {
     // The accessor iterators assert on what the checks below are there to
     // rule out; whatever they still find wrong is an error like any other.
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(bytes, load)))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(bytes, load, fps)))
         .unwrap_or_else(|_| Err("the glTF file is malformed".into()))
 }
 
-fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Model, String> {
+fn decode(
+    bytes: &[u8],
+    load: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    fps: f32,
+) -> Result<Model, String> {
     let Container { mut json, bin } = container(bytes)?;
     let mut model = Model::default();
     let required: Vec<String> = json["extensionsRequired"]
@@ -487,6 +501,9 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
                 .collect()
         }
     };
+    let roots: Vec<usize> = stack.iter().map(|(node, _)| node.index()).collect();
+    // The node each object came from, for the animation to find it by.
+    let mut placed: Vec<(usize, Target)> = Vec::new();
     let up = y_up_to_z_up();
     let mut visited = BTreeSet::new();
     let (mut skins, mut loose) = (0usize, 0usize);
@@ -523,6 +540,7 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
                     Some(o.zfar()),
                 ),
             };
+            placed.push((node.index(), Target::Camera(model.cameras.len())));
             model.cameras.push(Camera {
                 name: named(camera.name(), "Camera"),
                 transform: rows(up * world),
@@ -533,6 +551,7 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
         }
         if let Some(light) = node.light() {
             use gltf::khr_lights_punctual::Kind;
+            placed.push((node.index(), Target::Light(model.lights.len())));
             model.lights.push(Light {
                 name: named(light.name(), "Light"),
                 transform: rows(up * world),
@@ -651,7 +670,23 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
         }
         mesh.apply(up);
         mesh.set_matrix(up * world * up.transpose());
+        placed.push((node.index(), Target::Mesh(model.meshes.len())));
         model.meshes.push(mesh);
+    }
+    let mut animations = document.animations();
+    if let Some(animation) = animations.next() {
+        if !(fps.is_finite() && fps > 0.) {
+            return Err("the frame rate to bake the animation at is not positive".into());
+        }
+        bake(
+            &document, &animation, &buffers, &placed, &roots, fps, &mut model,
+        )?;
+        let others = animations.count();
+        if others > 0 {
+            model.warnings.push(format!(
+                "{others} more animation(s) not imported: only the file's first is"
+            ));
+        }
     }
     for (count, what) in [
         (skins, "skinned mesh(es) imported in their rest pose"),
@@ -659,7 +694,6 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
             loose,
             "point or line primitive(s) imported as loose vertices",
         ),
-        (document.animations().count(), "animation(s) not imported"),
     ] {
         if count > 0 {
             model.warnings.push(format!("{count} {what}"));
@@ -835,6 +869,216 @@ pub fn split(glb: &[u8], bin_name: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
     Ok((text, bin))
 }
 
+/// One animated property of a node.
+struct Track {
+    node: usize,
+    property: gltf::animation::Property,
+    interpolation: gltf::animation::Interpolation,
+    times: Vec<f32>,
+    /// Vectors are padded to four components; a cubic spline holds its
+    /// in-tangent, value and out-tangent per key.
+    values: Vec<[f32; 4]>,
+}
+
+impl Track {
+    fn sample(&self, time: f32) -> [f32; 4] {
+        use gltf::animation::{Interpolation, Property};
+        let cubic = self.interpolation == Interpolation::CubicSpline;
+        let value = |key: usize| self.values[if cubic { key * 3 + 1 } else { key }];
+        let last = self.times.len() - 1;
+        let rotation = self.property == Property::Rotation;
+        let unit = |v: [f32; 4]| {
+            if rotation {
+                glam::Quat::from_array(v).normalize().to_array()
+            } else {
+                v
+            }
+        };
+        if time <= self.times[0] {
+            return unit(value(0));
+        }
+        if time >= self.times[last] {
+            return unit(value(last));
+        }
+        let next = self.times.partition_point(|at| *at <= time).clamp(1, last);
+        let (t0, t1) = (self.times[next - 1], self.times[next]);
+        let span = t1 - t0;
+        let s = if span > 0. { (time - t0) / span } else { 0. };
+        let (a, b) = (value(next - 1), value(next));
+        match self.interpolation {
+            Interpolation::Step => unit(a),
+            Interpolation::Linear if rotation => glam::Quat::from_array(a)
+                .normalize()
+                .slerp(glam::Quat::from_array(b).normalize(), s)
+                .to_array(),
+            Interpolation::Linear => std::array::from_fn(|i| a[i] + (b[i] - a[i]) * s),
+            Interpolation::CubicSpline => {
+                let out = self.values[(next - 1) * 3 + 2];
+                let into = self.values[next * 3];
+                let (s2, s3) = (s * s, s * s * s);
+                unit(std::array::from_fn(|i| {
+                    (2. * s3 - 3. * s2 + 1.) * a[i]
+                        + (s3 - 2. * s2 + s) * span * out[i]
+                        + (-2. * s3 + 3. * s2) * b[i]
+                        + (s3 - s2) * span * into[i]
+                }))
+            }
+        }
+    }
+}
+
+/// Bake the animation into each placed object's world transform at whole
+/// frames. A frame is its number of frame times after time zero.
+fn bake(
+    document: &gltf::Document,
+    animation: &gltf::Animation<'_>,
+    buffers: &[Vec<u8>],
+    placed: &[(usize, Target)],
+    roots: &[usize],
+    fps: f32,
+    model: &mut Model,
+) -> Result<(), String> {
+    use gltf::animation::{Property, util::ReadOutputs};
+    let label = animation
+        .name()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("animation {}", animation.index()));
+    let mut tracks = Vec::new();
+    let mut morphs = 0usize;
+    for channel in animation.channels() {
+        let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+        let bad = || format!("{label}: channel {} has no readable keys", channel.index());
+        let times: Vec<f32> = reader.read_inputs().ok_or_else(bad)?.collect();
+        let pad = |v: [f32; 3]| [v[0], v[1], v[2], 0.];
+        let values: Vec<[f32; 4]> = match reader.read_outputs().ok_or_else(bad)? {
+            ReadOutputs::Translations(values) | ReadOutputs::Scales(values) => {
+                values.map(pad).collect()
+            }
+            ReadOutputs::Rotations(values) => values.into_f32().collect(),
+            ReadOutputs::MorphTargetWeights(_) => {
+                morphs += 1;
+                continue;
+            }
+        };
+        let interpolation = channel.sampler().interpolation();
+        let per_key = if interpolation == gltf::animation::Interpolation::CubicSpline {
+            3
+        } else {
+            1
+        };
+        let rising = times.windows(2).all(|pair| pair[0] <= pair[1]);
+        if times.is_empty()
+            || !rising
+            || values.len() != times.len() * per_key
+            || times.iter().any(|t| !t.is_finite())
+            || values.iter().flatten().any(|v| !v.is_finite())
+        {
+            return Err(bad());
+        }
+        tracks.push(Track {
+            node: channel.target().node().index(),
+            property: channel.target().property(),
+            interpolation,
+            times,
+            values,
+        });
+    }
+    if morphs > 0 {
+        model.warnings.push(format!(
+            "{label}: {morphs} morph target channel(s) not imported"
+        ));
+    }
+    if tracks.is_empty() {
+        return Ok(());
+    }
+    // Parents before children, from the scene's roots.
+    let nodes: Vec<gltf::Node<'_>> = document.nodes().collect();
+    let mut order = Vec::new();
+    let mut stack: Vec<(usize, Option<usize>)> = roots.iter().map(|&root| (root, None)).collect();
+    while let Some((node, parent)) = stack.pop() {
+        order.push((node, parent));
+        stack.extend(
+            nodes[node]
+                .children()
+                .map(|child| (child.index(), Some(node))),
+        );
+    }
+    let mut moving = vec![false; nodes.len()];
+    for track in &tracks {
+        moving[track.node] = true;
+    }
+    for &(node, parent) in &order {
+        moving[node] |= parent.is_some_and(|parent| moving[parent]);
+    }
+    let start = tracks
+        .iter()
+        .map(|t| t.times[0])
+        .fold(f32::INFINITY, f32::min);
+    let end = tracks
+        .iter()
+        .map(|t| t.times[t.times.len() - 1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let first = (f64::from(start) * f64::from(fps) + 1e-3).floor() as i64;
+    let last = ((f64::from(end) * f64::from(fps) - 1e-3).ceil() as i64).max(first);
+    let first_frame =
+        i32::try_from(first).map_err(|_| format!("{label}: it starts outside the frame range"))?;
+    i32::try_from(last).map_err(|_| format!("{label}: it ends outside the frame range"))?;
+    let rest: Vec<_> = nodes
+        .iter()
+        .map(|node| node.transform().decomposed())
+        .collect();
+    let up = y_up_to_z_up();
+    let mut motions: Vec<Motion> = placed
+        .iter()
+        .filter(|(node, _)| moving[*node])
+        .map(|(_, target)| Motion {
+            target: *target,
+            first_frame,
+            transforms: Vec::new(),
+        })
+        .collect();
+    let mut world = vec![Mat4::IDENTITY; nodes.len()];
+    for frame in first..=last {
+        let time = (frame as f64 / f64::from(fps)) as f32;
+        let mut local = rest.clone();
+        for track in &tracks {
+            let value = track.sample(time);
+            let (translation, rotation, scale) = &mut local[track.node];
+            match track.property {
+                Property::Translation => translation.copy_from_slice(&value[..3]),
+                Property::Rotation => *rotation = value,
+                Property::Scale => scale.copy_from_slice(&value[..3]),
+                Property::MorphTargetWeights => {}
+            }
+        }
+        for &(node, parent) in &order {
+            let (translation, rotation, scale) = local[node];
+            let matrix = Mat4::from_scale_rotation_translation(
+                scale.into(),
+                glam::Quat::from_array(rotation),
+                translation.into(),
+            );
+            world[node] = parent.map_or(matrix, |parent| world[parent] * matrix);
+        }
+        let mut motion = motions.iter_mut();
+        for (node, target) in placed.iter().filter(|(node, _)| moving[*node]) {
+            let world = world[*node];
+            if !world.is_finite() {
+                return Err(format!("{label}: node {node} has a non-finite transform"));
+            }
+            // A mesh's vertices were turned Z up; a camera or light keeps its axes.
+            let transform = match target {
+                Target::Mesh(_) => up * world * up.transpose(),
+                Target::Camera(_) | Target::Light(_) => up * world,
+            };
+            if let Some(motion) = motion.next() {
+                motion.transforms.push(rows(transform));
+            }
+        }
+    }
+    model.motions.extend(motions);
+    Ok(())
+}
 /// A GLB file of the document and its binary chunk.
 pub fn pack(json: &Value, bin: &[u8]) -> Result<Vec<u8>, String> {
     let mut text = serde_json::to_vec(json).map_err(|e| e.to_string())?;

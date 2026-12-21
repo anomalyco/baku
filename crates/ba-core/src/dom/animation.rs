@@ -664,6 +664,50 @@ fn upsert_curve(
     Ok(())
 }
 
+/// Add linear keys to the curve of one component, or start it with them.
+/// `keys` are (frame, value) in rising frame order, one per frame.
+fn upsert_curve_keys(
+    e: &mut Edit<'_>,
+    container: &mut Container,
+    path: &str,
+    array_index: i32,
+    keys: &[(f32, f32)],
+) -> Result<()> {
+    // BEZT_IPO_LIN: a sampled motion is not eased between its samples.
+    let linear = |&(frame, value): &(f32, f32)| KeyData {
+        interpolation: 1,
+        ..KeyData::new(frame, value)
+    };
+    if let Some(index) = container
+        .curves
+        .iter()
+        .position(|curve| curve.path == path && curve_matches(curve.array_index, array_index))
+    {
+        let mut curve = container.curves[index].clone();
+        curve
+            .keys
+            .retain(|old| !keys.iter().any(|(frame, _)| *frame == old.frame));
+        curve.keys.extend(keys.iter().map(linear));
+        curve.keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+        update_fcurve(e, container.namespace_owner, &mut curve)?;
+        container.curves[index] = curve;
+    } else {
+        let keys: Vec<KeyData> = keys.iter().map(linear).collect();
+        let curve = create_fcurve(e, container.namespace_owner, path, array_index, &keys)?;
+        if !container.layered {
+            e.push(container.owner_key, "curves", curve.key)?;
+        }
+        container.curves.push(CurveSpec {
+            addr: curve.key.old,
+            path_old: curve.path_old,
+            bezt_old: curve.bezt_old,
+            path: path.to_owned(),
+            array_index,
+            keys,
+        });
+    }
+    Ok(())
+}
 fn read_edit_int(e: &mut Edit<'_>, key: Key, field: &str) -> Result<i64> {
     let endian = e.file.header().endian;
     let bytes = e.field(key, field)?;
@@ -1577,6 +1621,64 @@ impl NativeEngine {
         })
     }
 
+    /// Key a property at many frames in one edit, with linear interpolation.
+    /// Each entry is a frame and every component of the property there;
+    /// frames rise strictly.
+    pub fn keyframes_insert(
+        &mut self,
+        h: Handle,
+        path: &str,
+        keys: &[(f64, Vec<f32>)],
+    ) -> Result<()> {
+        if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+            return Err(ShimError::value("invalid animation data path"));
+        }
+        self.writable(h)?;
+        self.check_driven(h, path)?;
+        let width = self.property_values(h, path)?.len();
+        if width == 0 {
+            return Err(ShimError::missing(format!("property {path:?}")));
+        }
+        let mut frames = Vec::with_capacity(keys.len());
+        for (frame, values) in keys {
+            if values.len() != width {
+                return Err(ShimError::value(format!(
+                    "property {path:?} has {width} component(s), a key has {}",
+                    values.len()
+                )));
+            }
+            if values.iter().any(|value| !value.is_finite()) {
+                return Err(ShimError::value(format!("non-finite key of {path:?}")));
+            }
+            let frame = self.frame_f32(Some(*frame))?;
+            if frames.last().is_some_and(|last| *last >= frame) {
+                return Err(ShimError::value("keyframes must rise strictly"));
+            }
+            frames.push(frame);
+        }
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let owner = self.animation_owner(h, path)?;
+        let action_path = owner.action_path.clone();
+        let components: Vec<Vec<(f32, f32)>> = (0..width)
+            .map(|component| {
+                frames
+                    .iter()
+                    .zip(keys)
+                    .map(|(frame, (_, values))| (*frame, values[component]))
+                    .collect()
+            })
+            .collect();
+        self.edit(move |e| {
+            let mut container = prepared_container(e, &owner)?;
+            for (array_index, keys) in components.iter().enumerate() {
+                upsert_curve_keys(e, &mut container, &action_path, array_index as i32, keys)?;
+            }
+            finalize_container(e, &container)?;
+            Ok(())
+        })
+    }
     pub fn keyframe_delete(
         &mut self,
         h: Handle,

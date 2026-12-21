@@ -238,8 +238,11 @@ pub fn write(
                 break;
             }
             let input = *input.get_or_insert_with(|| {
-                let times: Vec<f32> = (0..samples.len())
-                    .map(|i| (i as f64 / fps) as f32)
+                // A frame is its number of frame times in; a range that
+                // starts before frame 0 is slid to start at 0.
+                let origin = first.min(0);
+                let times: Vec<f32> = (first..=last)
+                    .map(|f| ((f - origin) as f64 / fps) as f32)
                     .collect();
                 writer.accessor(&times, "SCALAR", true)
             });

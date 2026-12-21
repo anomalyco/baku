@@ -2421,7 +2421,7 @@ fn gltf_export_samples_object_motion_over_the_frame_range() {
         let reader = channel.reader(|_| Some(blob.as_slice()));
         let times: Vec<f32> = reader.read_inputs().unwrap().collect();
         assert_eq!(times.len(), 5);
-        assert!((times[4] - 4. / fps).abs() < 1e-6);
+        assert!((times[0] - 1. / fps).abs() < 1e-6 && (times[4] - 5. / fps).abs() < 1e-6);
         let Some(::gltf::animation::util::ReadOutputs::Translations(values)) =
             reader.read_outputs()
         else {
@@ -2466,4 +2466,120 @@ fn gltf_export_samples_object_motion_over_the_frame_range() {
     );
     let document = ::gltf::Gltf::from_slice(&std::fs::read(&still).unwrap()).unwrap();
     assert_eq!(document.animations().count(), 0);
+}
+
+/// The staged scene with its rig turning a quarter about glTF's Y over one
+/// second and its first camera rising two units, keyed at 0 and 1 s.
+fn animated_gltf() -> Vec<u8> {
+    use base64::Engine;
+    let mut document: Value = serde_json::from_slice(&staged_gltf()).unwrap();
+    let mut data = Vec::new();
+    let mut push = |values: &[f32]| {
+        let offset = data.len();
+        for value in values {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        (offset, values.len() * 4)
+    };
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let views = [
+        push(&[0., 1.]),
+        push(&[0., 0., 0., 1., 0., half, 0., half]),
+        push(&[1., 2., 3., 1., 4., 3.]),
+    ];
+    let buffers = document["buffers"].as_array_mut().unwrap();
+    buffers.push(json!({
+        "byteLength": data.len(),
+        "uri": format!(
+            "data:application/octet-stream;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&data)
+        ),
+    }));
+    let first_view = document["bufferViews"].as_array().unwrap().len();
+    let first_accessor = document["accessors"].as_array().unwrap().len();
+    for (offset, length) in views {
+        document["bufferViews"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"buffer": 1, "byteOffset": offset, "byteLength": length}));
+    }
+    let accessors = document["accessors"].as_array_mut().unwrap();
+    accessors.push(
+        json!({"bufferView": first_view, "componentType": 5126, "count": 2,
+        "type": "SCALAR", "min": [0.0], "max": [1.0]}),
+    );
+    accessors.push(
+        json!({"bufferView": first_view + 1, "componentType": 5126, "count": 2,
+        "type": "VEC4"}),
+    );
+    accessors.push(
+        json!({"bufferView": first_view + 2, "componentType": 5126, "count": 2,
+        "type": "VEC3"}),
+    );
+    document["animations"] = json!([{
+        "name": "Turn",
+        "samplers": [
+            {"input": first_accessor, "output": first_accessor + 1, "interpolation": "LINEAR"},
+            {"input": first_accessor, "output": first_accessor + 2, "interpolation": "LINEAR"}
+        ],
+        "channels": [
+            {"sampler": 0, "target": {"node": 3, "path": "rotation"}},
+            {"sampler": 1, "target": {"node": 1, "path": "translation"}}
+        ]
+    }]);
+    document.to_string().into_bytes()
+}
+
+#[test]
+fn gltf_animation_is_baked_onto_the_objects_it_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turn.gltf");
+    std::fs::write(&path, animated_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    // The rig's two lights and the camera move; nothing else is keyed.
+    assert_eq!(
+        imported["datablocks"]["actions"].as_array().unwrap().len(),
+        3
+    );
+    // The keys are evaluated by exporting the motion over its range: one
+    // second is 24 frames.
+    let out = dir.path().join("out.glb");
+    let params = json!({"path": text(&out), "frame_start": 0, "frame_end": 24});
+    run(&mut engine, "asset.export", params).unwrap();
+    let again = gltf::read(&std::fs::read(&out).unwrap(), &|_| Err("no files".into())).unwrap();
+    let positions = |target: model::Target| -> Vec<[f32; 3]> {
+        let motion = again
+            .motions
+            .iter()
+            .find(|motion| motion.target == target)
+            .unwrap();
+        assert_eq!((motion.first_frame, motion.transforms.len()), (0, 25));
+        motion
+            .transforms
+            .iter()
+            .map(|t| [t[3], t[7], t[11]])
+            .collect()
+    };
+    let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+    let index = |names: Vec<&str>, name: &str| names.iter().position(|n| *n == name).unwrap();
+    let hero = index(
+        again.cameras.iter().map(|c| c.name.as_str()).collect(),
+        "Hero",
+    );
+    let hero = positions(model::Target::Camera(hero));
+    assert!(near(hero[0], [1., -3., 2.]), "{:?}", hero[0]);
+    assert!(near(hero[12], [1., -3., 3.]), "{:?}", hero[12]);
+    assert!(near(hero[24], [1., -3., 4.]), "{:?}", hero[24]);
+    // The bulb sits two along the rig's X, four up: a quarter turn about the
+    // vertical swings it from +X round to +Y.
+    let bulb = index(
+        again.lights.iter().map(|l| l.name.as_str()).collect(),
+        "Bulb",
+    );
+    let bulb = positions(model::Target::Light(bulb));
+    let reach = 2. * std::f32::consts::FRAC_1_SQRT_2;
+    assert!(near(bulb[0], [2., 0., 4.]), "{:?}", bulb[0]);
+    assert!(near(bulb[12], [reach, reach, 4.]), "{:?}", bulb[12]);
+    assert!(near(bulb[24], [0., 2., 4.]), "{:?}", bulb[24]);
 }

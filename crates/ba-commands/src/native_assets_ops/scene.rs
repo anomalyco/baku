@@ -1,5 +1,5 @@
 //! The document's objects as a [`Model`], and a [`Model`] as new objects.
-use super::model::{LightKind, Material, Mesh, Model, Projection, Texture, matrix};
+use super::model::{LightKind, Material, Mesh, Model, Projection, Target, Texture, matrix};
 use ba_core::dom::{
     Handle, Kind, NativeEngine, Result as DomResult, ShimError, StorageField, eval::EvaluatedMesh,
     mesh::MeshGeometry,
@@ -904,6 +904,7 @@ pub fn build(
             objects.push(object);
             meshes.push(name_of(engine, data)?);
         }
+        let mesh_objects = objects.clone();
         let place = |engine: &mut NativeEngine,
                      object: Handle,
                      transform: &[f32; 12],
@@ -925,6 +926,7 @@ pub fn build(
             engine.set_vec(object, "scale", &scale)
         };
         let mut cameras = Vec::new();
+        let (mut camera_objects, mut light_objects) = (Vec::new(), Vec::new());
         for camera in &model.cameras {
             let name = id_name(engine, &camera.name, "Camera");
             let data = engine.create(Kind::Camera, &name)?;
@@ -958,6 +960,7 @@ pub fn build(
             let object = engine.create_object(&name, Some(data))?;
             place(engine, object, &camera.transform, &mut built.warnings)?;
             objects.push(object);
+            camera_objects.push(object);
             cameras.push(name_of(engine, data)?);
         }
         let mut lights = Vec::new();
@@ -1005,7 +1008,54 @@ pub fn build(
             let object = engine.create_object(&name, Some(data))?;
             place(engine, object, &light.transform, &mut built.warnings)?;
             objects.push(object);
+            light_objects.push(object);
             lights.push(name_of(engine, data)?);
+        }
+        let before: HashSet<Handle> = engine.items(Kind::Action).into_iter().collect();
+        for motion in &model.motions {
+            let object = match motion.target {
+                Target::Mesh(index) => mesh_objects.get(index),
+                Target::Camera(index) => camera_objects.get(index),
+                Target::Light(index) => light_objects.get(index),
+            };
+            let Some(&object) = object else { continue };
+            let name = name_of(engine, object)?;
+            let Some(poses) = motion
+                .transforms
+                .iter()
+                .map(|transform| decompose(matrix(transform)))
+                .collect::<Option<Vec<_>>>()
+            else {
+                built.warnings.push(format!(
+                    "'{name}': its animation shears and is not imported"
+                ));
+                continue;
+            };
+            let frame = |index: usize| f64::from(motion.first_frame) + index as f64;
+            let (mut locations, mut rotations, mut scales) = (Vec::new(), Vec::new(), Vec::new());
+            let mut previous: Option<[f32; 3]> = None;
+            for (index, (location, mut rotation, scale)) in poses.into_iter().enumerate() {
+                // An angle stays within half a turn of the frame before it.
+                if let Some(previous) = previous {
+                    for (angle, before) in rotation.iter_mut().zip(previous) {
+                        let turns = ((*angle - before) / std::f32::consts::TAU).round();
+                        *angle -= turns * std::f32::consts::TAU;
+                    }
+                }
+                previous = Some(rotation);
+                locations.push((frame(index), location.to_vec()));
+                rotations.push((frame(index), rotation.to_vec()));
+                scales.push((frame(index), scale.to_vec()));
+            }
+            engine.keyframes_insert(object, "location", &locations)?;
+            engine.keyframes_insert(object, "rotation_euler", &rotations)?;
+            engine.keyframes_insert(object, "scale", &scales)?;
+        }
+        let mut actions = Vec::new();
+        for action in engine.items(Kind::Action) {
+            if !before.contains(&action) {
+                actions.push(name_of(engine, action)?);
+            }
         }
         if !objects.is_empty() {
             engine.select(&objects, objects.first().copied())?;
@@ -1024,6 +1074,7 @@ pub fn build(
             ("images", images),
             ("cameras", cameras),
             ("lights", lights),
+            ("actions", actions),
         ] {
             if !names.is_empty() {
                 built.datablocks.insert(plural.to_owned(), names);

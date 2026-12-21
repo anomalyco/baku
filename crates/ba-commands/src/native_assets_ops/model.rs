@@ -350,6 +350,23 @@ pub struct Light {
     pub range: Option<f32>,
 }
 
+/// The object a motion moves, by its index in the model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    Mesh(usize),
+    Camera(usize),
+    Light(usize),
+}
+
+/// An object's world transform at each whole frame from `first_frame` on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Motion {
+    pub target: Target,
+    pub first_frame: i32,
+    /// Object to world, three rows of four, one per frame.
+    pub transforms: Vec<[f32; 12]>,
+}
+
 /// Three rows of four from a column-major matrix.
 pub fn rows(m: Mat4) -> [f32; 12] {
     let c = m.to_cols_array();
@@ -370,6 +387,7 @@ pub struct Model {
     pub meshes: Vec<Mesh>,
     pub cameras: Vec<Camera>,
     pub lights: Vec<Light>,
+    pub motions: Vec<Motion>,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,
     pub warnings: Vec<String>,
