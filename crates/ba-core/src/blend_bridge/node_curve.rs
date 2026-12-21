@@ -66,6 +66,7 @@ struct Reader<'a> {
     nodes: HashMap<u64, &'a Node>,
     used_links: HashSet<u64>,
     used_nodes: HashSet<u64>,
+    active: HashSet<(u64, u64)>,
 }
 
 impl<'a> Reader<'a> {
@@ -93,9 +94,7 @@ impl<'a> Reader<'a> {
         if link.muted || link.to_node != dest.old || link.to_socket != socket.old {
             return None;
         }
-        if !self.used_links.insert(link.old) {
-            return None;
-        }
+        self.used_links.insert(link.old);
         let from_node = self.nodes.get(&link.from_node).copied()?;
         let from_socket = from_node
             .outputs
@@ -224,6 +223,21 @@ fn compile_vector<'a>(
     socket: &'a Socket,
     depth: usize,
 ) -> Option<VectorField> {
+    let key = (node.old, socket.old);
+    if !reader.active.insert(key) {
+        return None;
+    }
+    let field = compile_vector_inner(reader, node, socket, depth);
+    reader.active.remove(&key);
+    field
+}
+
+fn compile_vector_inner<'a>(
+    reader: &mut Reader<'a>,
+    node: &'a Node,
+    socket: &'a Socket,
+    depth: usize,
+) -> Option<VectorField> {
     let _ = depth;
     let field = match node.idname.as_str() {
         "GeometryNodeInputPosition" => {
@@ -250,6 +264,21 @@ fn compile_vector<'a>(
 }
 
 fn compile_scalar<'a>(
+    reader: &mut Reader<'a>,
+    node: &'a Node,
+    socket: &'a Socket,
+    depth: usize,
+) -> Option<ScalarField> {
+    let key = (node.old, socket.old);
+    if !reader.active.insert(key) {
+        return None;
+    }
+    let field = compile_scalar_inner(reader, node, socket, depth);
+    reader.active.remove(&key);
+    field
+}
+
+fn compile_scalar_inner<'a>(
     reader: &mut Reader<'a>,
     node: &'a Node,
     socket: &'a Socket,
@@ -475,6 +504,7 @@ pub(super) fn evaluate(
         nodes,
         used_links: HashSet::new(),
         used_nodes: HashSet::new(),
+        active: HashSet::new(),
     };
     reader.used_nodes.insert(group_output.old);
 
