@@ -2109,16 +2109,10 @@ impl Home {
                     let mut s = self.lock();
                     self.authorize(&s, o)?;
                     let plan = &mut s.runs.get_mut(&o.scope.run).unwrap().swarm;
-                    ensure!(
-                        plan.scope.members.contains(&source)
-                            && plan
-                                .scope
-                                .leaves
-                                .lock()
-                                .unwrap()
-                                .contains_key(&chunk.blake3),
-                        "ungranted seed"
-                    );
+                    let relayed = plan
+                        .scope
+                        .receipt(source, o.owner.peer, chunk.blake3)
+                        .context("ungranted seed")?;
                     plan.succeeded += 1;
                     // A seeder may already have left. Never add a new identity
                     // on the strength of a worker-supplied observation.
@@ -2128,7 +2122,7 @@ impl Home {
                         .keys()
                         .any(|p| p.peer == source)
                     {
-                        s.live.seed(source, o.owner.peer, len, rtt_us);
+                        s.live.seed(source, o.owner.peer, len, rtt_us, relayed);
                     }
                 }
                 Message::PeerBytes { offer, bytes }

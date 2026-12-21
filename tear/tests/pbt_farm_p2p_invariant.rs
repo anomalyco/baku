@@ -192,6 +192,7 @@ async fn live(kill: bool) -> Result<()> {
     if kill {
         while !home.telemetry().links.iter().any(|edge| {
             edge.kind == "p2p_seed"
+                && edge.path == if network().relay { "relay" } else { "direct" }
                 && edge.from_id == *first.as_bytes()
                 && edge.bytes_transferred > 0
         }) {

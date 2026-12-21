@@ -36,6 +36,7 @@ const ALPN: &[u8] = b"baku/seed/1";
 const DOMAIN: &[u8] = b"baku/swarm-grant/v1\0";
 const TTL: u64 = 180;
 const FETCH: Duration = Duration::from_secs(30);
+const PUNCH: Duration = Duration::from_secs(1);
 type Selection = (u32, u32, u32);
 
 fn now() -> Result<u64> {
@@ -164,6 +165,22 @@ pub(crate) struct RelayScope {
 }
 
 impl RelayScope {
+    fn recipient_bit(&self, recipient: Hash) -> Option<u32> {
+        const _: () = assert!(ba_protocol::farm::MAX_PEERS <= 32);
+        let index = self.members.iter().position(|id| *id == recipient)?;
+        1u32.checked_shl(index.try_into().ok()?)
+    }
+
+    pub fn receipt(&self, sender: Hash, recipient: Hash, leaf: Hash) -> Option<bool> {
+        if !self.members.contains(&sender) || sender == recipient {
+            return None;
+        }
+        let bit = self.recipient_bit(recipient)?;
+        let entries = self.leaves.lock().unwrap();
+        let (_, spent) = entries.get(&leaf)?;
+        Some(*spent & bit != 0)
+    }
+
     pub fn charge(
         &self,
         sender: Hash,
@@ -171,14 +188,12 @@ impl RelayScope {
         leaf: Hash,
         traffic: &crate::transfer::Traffic,
     ) -> bool {
-        const _: () = assert!(ba_protocol::farm::MAX_PEERS <= 32);
-        let Some(index) = self.members.iter().position(|id| *id == recipient) else {
+        let Some(bit) = self.recipient_bit(recipient) else {
             return false;
         };
         if sender == recipient || !self.members.contains(&sender) {
             return false;
         }
-        let bit = 1u32 << index;
         let mut entries = self.leaves.lock().unwrap();
         let Some((len, spent)) = entries.get_mut(&leaf) else {
             return false;
@@ -253,7 +268,12 @@ impl Plan {
     }
 
     pub fn join(&mut self, owner: Owner, addr: EndpointAddr) {
-        if self.signed.is_none() && !self.closed {
+        // Extra LAN workers can still stage from Home. Never sign a
+        // roster larger than a worker can verify or meter.
+        if self.signed.is_none()
+            && !self.closed
+            && self.participants.len() < ba_protocol::farm::MAX_PEERS
+        {
             self.participants.insert(owner, addr);
         }
     }
@@ -282,7 +302,7 @@ impl Plan {
         key: &SecretKey,
     ) -> Result<Option<Vec<u8>>> {
         if self.closed
-            || self.participants.len() < 2
+            || !(2..=ba_protocol::farm::MAX_PEERS).contains(&self.participants.len())
             || !self.participants.contains_key(&owner)
             || self.active.contains_key(&owner)
         {
@@ -435,13 +455,26 @@ impl Active {
         let mut parts = cache.export(chunk).into_byte_stream();
         while let Some(bytes) = parts.next().await {
             if !charged && crate::endpoint::path(conn).0 != "direct" {
-                self.fence
+                if self
+                    .fence
                     .reserve_relay(*conn.remote_id().as_bytes(), hash)
-                    .await?;
+                    .await
+                    .is_err()
+                {
+                    // Reset only this uncredited leaf. Other streams may
+                    // already have independent credits on this connection.
+                    let _ = tx.reset(1u32.into());
+                    return Ok(());
+                }
                 charged = true;
             }
             ensure!(self.live(), "revoked");
-            tx.write_all(&bytes?).await?;
+            match tx.write_all(&bytes?).await {
+                // The recipient abandoned a speculative backup. Preserve
+                // unrelated primary streams sharing this connection.
+                Err(iroh::endpoint::WriteError::Stopped(_)) => return Ok(()),
+                result => result?,
+            }
         }
         tx.finish()?;
         Ok(())
@@ -730,7 +763,7 @@ impl ProtocolHandler for Handler {
         // per leaf. Keep relay-only transports usable after this deadline.
         if crate::endpoint::path(&conn).0 != "direct" {
             let _ = timeout(
-                Duration::from_secs(1),
+                PUNCH,
                 conn.paths_stream()
                     .wait_any(|p| p.is_selected() && p.is_ip()),
             )
@@ -1177,6 +1210,10 @@ impl Session {
         let start = Instant::now();
         let budget = if primary {
             FETCH
+        } else if net.relay {
+            // A cold backup may need a dial, hole punching, a credit RTT
+            // and a full 4 MiB body. Still bounded by the shared wait budget.
+            crate::link::HELLO + PUNCH + Duration::from_secs(4)
         } else {
             Duration::from_secs(1)
         };
@@ -1209,6 +1246,12 @@ impl Session {
                         .wait_left
                         .saturating_sub(now.duration_since(effective_start));
                     state.deducted_until = Some(now);
+                }
+                // A speculative deadline is not evidence that this peer
+                // cannot serve its primary stripe. Keep the link and do
+                // not quarantine the peer or abort concurrent primaries.
+                if !primary && failure.is_err() {
+                    return Err(SeedFailure::Timeout);
                 }
                 // Quarantine a bad Bao proof or a stall immediately. A
                 // transient disconnect gets one new dial on a later leaf;
@@ -1266,6 +1309,44 @@ async fn receive(conn: &Connection, signature: [u8; 64], chunk: Chunk) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overfull_wave_retains_a_verifiable_roster_and_unique_credit_bits() -> Result<()> {
+        let mut plan = Plan::default();
+        let mut workers = Vec::new();
+        for _ in 0..=ba_protocol::farm::MAX_PEERS {
+            let id = SecretKey::generate().public();
+            let owner = Owner::new(*id.as_bytes(), 1);
+            plan.join(owner, id.into());
+            workers.push(owner);
+        }
+        assert_eq!(plan.participants.len(), 32);
+        let key = SecretKey::generate();
+        let leaves = [Chunk::new(b"seed")];
+        let manifest = || SeedManifest {
+            chunks: &leaves,
+            shared: None,
+            producer: None,
+        };
+        assert!(
+            plan.issue([1; 16], workers[32], manifest(), &key)?
+                .is_none()
+        );
+        let signed = plan.issue([1; 16], workers[0], manifest(), &key)?.unwrap();
+        let (_, bytes) = postcard::take_from_bytes::<Selection>(&signed)?;
+        SwarmGrant::verify(bytes, key.public(), [1; 16], workers[31], &leaves)?;
+        let scope = Arc::get_mut(&mut plan.scope).unwrap();
+        let from = scope.members[1];
+        let traffic = crate::transfer::Traffic::default();
+        scope.members.push(workers[32].peer);
+        for (index, allowed) in [(31, true), (32, false), (0, true), (31, false)] {
+            assert_eq!(
+                scope.charge(from, scope.members[index], leaves[0].blake3, &traffic),
+                allowed
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn signature_binds_run_generation_roster_expiry_and_exact_leaf_set() -> Result<()> {

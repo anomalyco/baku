@@ -261,6 +261,7 @@ pub struct Snapshot {
 }
 
 struct Counter {
+    relayed: bool,
     since: Instant,
     touched: Instant,
     flights: u32,
@@ -275,6 +276,7 @@ impl Counter {
     fn new(now: Instant) -> Self {
         Self {
             since: now,
+            relayed: false,
             touched: now,
             flights: 0,
             transferred: 0,
@@ -357,8 +359,9 @@ impl Live {
         }
         self.edges.entry(key).or_insert_with(|| Counter::new(now))
     }
-    pub(crate) fn seed(&mut self, from: Hash, to: Hash, bytes: u64, rtt: u32) {
+    pub(crate) fn seed(&mut self, from: Hash, to: Hash, bytes: u64, rtt: u32, relayed: bool) {
         let e = self.edge((from, to, "p2p_seed"));
+        e.relayed = relayed;
         e.rtt = rtt.into();
         e.baseline = baseline(e.baseline, e.rtt);
         e.total += bytes;
@@ -597,6 +600,7 @@ impl Home {
                 e.rtt,
                 e.baseline,
                 e.flights > 0,
+                e.relayed,
                 now.duration_since(e.touched),
             ));
         }
@@ -652,14 +656,16 @@ impl Home {
                 }
             }
         }
-        for ((from, to, kind), rate, total, done, rtt, base, busy, age) in edges {
+        for ((from, to, kind), rate, total, done, rtt, base, busy, relayed, age) in edges {
             let (Some(&a), Some(&b)) = (ids.get(&from), ids.get(&to)) else {
                 continue;
             };
             let peer = kind == "p2p_seed";
             let mesh = kind == "mesh_hop";
             let remote = a.max(b);
-            let path = if peer {
+            let path = if peer && relayed {
+                "relay"
+            } else if peer {
                 "direct"
             } else if mesh {
                 "mesh_hop"
