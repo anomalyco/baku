@@ -49,6 +49,7 @@ pub enum Product {
 }
 
 /// Shared by recipe admission, result frames and the PNG decoder.
+/// Blender render resolution RNA range is 4..65536 (rna_scene.cc).
 pub const MAX_SIDE: u32 = 65_536;
 /// Cross-platform per-file ceiling and Linux scratch volume.
 pub const WORKER_FILE_BYTES: u64 = 256 << 20;
@@ -68,8 +69,9 @@ pub struct Recipe {
 
 impl Recipe {
     pub fn dimensions(self) -> Option<[u32; 2]> {
-        if !(1..=1000).contains(&self.percentage)
-            || !(1..=65_536).contains(&self.samples)
+        // resolution_percentage RNA range 1..SHRT_MAX; Cycles samples max 1<<24.
+        if !(1..=i16::MAX as u32).contains(&self.percentage)
+            || !(1..=(1 << 24)).contains(&self.samples)
             || !(1..=MAX_SIDE).contains(&self.width)
             || !(1..=MAX_SIDE).contains(&self.height)
         {
@@ -77,10 +79,7 @@ impl Recipe {
         }
         let w = self.width.checked_mul(self.percentage)? / 100;
         let h = self.height.checked_mul(self.percentage)? / 100;
-        ((1..=MAX_SIDE).contains(&w)
-            && (1..=MAX_SIDE).contains(&h)
-            && w.checked_mul(h)? <= 64_000_000)
-            .then_some([w, h])
+        ((1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h)).then_some([w, h])
     }
 }
 
