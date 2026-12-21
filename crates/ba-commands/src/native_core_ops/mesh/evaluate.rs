@@ -2701,11 +2701,11 @@ mod tests {
         h.engine
             .create_modifier(cube, "SUBSURF", "Subdivision")
             .unwrap();
-        h.engine.create_modifier(cube, "WAVE", "Ripple").unwrap();
+        h.engine.create_modifier(cube, "SCREW", "Lathe").unwrap();
         let before = h.engine.exact_save().to_vec();
         let objects = capture::objects(&h.engine).unwrap().len();
         // The scene holds the authored cube for such a stack: that is not the evaluated mesh.
-        let stopped = "Cube: the modifier stack cannot be evaluated: the BLENDER solver stops at WAVE modifier 'Ripple'";
+        let stopped = "Cube: the modifier stack cannot be evaluated: the BLENDER solver stops at SCREW modifier 'Lathe'";
         for request in [
             json!({"objects": ["Cube"], "solver": "BLENDER"}),
             json!({"objects": ["Cube"], "solver": "BLENDER", "frames": [1, 2]}),
@@ -2718,8 +2718,8 @@ mod tests {
                 refused.details,
                 Some(json!({
                     "object": "Cube",
-                    "modifier": "Ripple",
-                    "kind": "WAVE",
+                    "modifier": "Lathe",
+                    "kind": "SCREW",
                     "index": 1,
                     "solver": "BLENDER",
                 }))
@@ -2729,21 +2729,21 @@ mod tests {
         // AUTO has tried the GPU first and says why that did not evaluate the stack either.
         let refused = h.err("mesh.evaluate", json!({"objects": ["Cube"]}));
         assert_eq!(refused.code, ErrorCode::InvalidState);
-        let gpu = "unsupported WAVE modifier: Ripple";
+        let gpu = "unsupported SCREW modifier: Lathe";
         assert_eq!(refused.message, format!("{stopped}; the GPU solver: {gpu}"));
         let details = refused.details.unwrap();
         assert_eq!(
             (&details["modifier"], &details["gpu"]),
-            (&json!("Ripple"), &json!(gpu))
+            (&json!("Lathe"), &json!(gpu))
         );
         assert_eq!(h.engine.exact_save(), before.as_slice());
         assert_eq!(capture::objects(&h.engine).unwrap().len(), objects);
         assert_eq!(h.engine.frame(), 1);
 
         // Hidden from viewports, the modifier is not part of the mesh that is asked for.
-        let ripple = h.engine.find_modifier(cube, "Ripple").unwrap();
+        let lathe = h.engine.find_modifier(cube, "Lathe").unwrap();
         h.engine
-            .set_json(ripple, "show_viewport", json!(false))
+            .set_json(lathe, "show_viewport", json!(false))
             .unwrap();
         let out = h.ok(
             "mesh.evaluate",

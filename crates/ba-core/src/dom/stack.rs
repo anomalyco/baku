@@ -12,6 +12,8 @@ use ba_scene_graph::{Id, Snapshot};
 
 /// `ModifierData.mode`: shown in renders, which is the stack the evaluator runs.
 const MODE_RENDER: i64 = 2;
+/// The object type of a mesh.
+const OBJECT_MESH: i64 = 1;
 
 /// Why a snapshot holds an object's authored mesh in place of its evaluated one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,8 +61,9 @@ impl NativeEngine {
     /// Naming the modifier evaluates the scene again with shorter stacks of the object, a
     /// few times: ask when a mesh is about to be taken for evaluated, not for every object.
     pub fn mesh_stack_decline(&self, object: Handle) -> Result<Option<StackDecline>> {
+        // By its type: the mesh data of a linked object is in another file.
         let value = self.value(object)?;
-        if value.ty() != "Object" || value.follow("data").is_none_or(|data| data.ty() != "Mesh") {
+        if value.ty() != "Object" || value.int("type") != OBJECT_MESH {
             return Err(ShimError::invalid("expected a mesh object"));
         }
         // A resident evaluator replaces the scene's own for this object.
@@ -180,7 +183,7 @@ mod tests {
         let mut engine = factory()?;
         let cube = engine.find(Kind::Object, "Cube")?;
         engine.create_modifier(cube, "SUBSURF", "Subdivision")?;
-        let wave = engine.create_modifier(cube, "WAVE", "Ripple")?;
+        let screw = engine.create_modifier(cube, "SCREW", "Lathe")?;
         engine.create_modifier(cube, "ARRAY", "Array")?;
         let before = engine.exact_save().to_vec();
         let revision = engine.snapshot().revision();
@@ -188,13 +191,13 @@ mod tests {
         assert_eq!(engine.evaluated_mesh_named("Cube")?.positions.len(), 8);
         assert_eq!(
             engine.mesh_stack_decline(cube)?,
-            stopped_at("Ripple", "WAVE", 1)
+            stopped_at("Lathe", "SCREW", 1)
         );
         assert_eq!(engine.exact_save(), before);
         assert_eq!(engine.snapshot().revision(), revision);
         // Last in the stack, first in the stack, and after one that renders skip.
         let cast = engine.create_modifier(cube, "CAST", "Cast")?;
-        engine.set_json(wave, "show_render", json!(false))?;
+        engine.set_json(screw, "show_render", json!(false))?;
         assert_eq!(
             engine.mesh_stack_decline(cube)?,
             stopped_at("Cast", "CAST", 3)
@@ -204,11 +207,11 @@ mod tests {
         assert!(engine.evaluated_mesh_named("Cube")?.positions.len() > 8);
         let mut engine = factory()?;
         let cube = engine.find(Kind::Object, "Cube")?;
-        engine.create_modifier(cube, "WAVE", "Ripple")?;
+        engine.create_modifier(cube, "SCREW", "Lathe")?;
         engine.create_modifier(cube, "SUBSURF", "Subdivision")?;
         assert_eq!(
             engine.mesh_stack_decline(cube)?,
-            stopped_at("Ripple", "WAVE", 0)
+            stopped_at("Lathe", "SCREW", 0)
         );
         Ok(())
     }
@@ -229,10 +232,10 @@ mod tests {
         assert!(slots[0].linked_to_object);
         engine.create_modifier(cube, "SUBSURF", "Subdivision")?;
         assert_eq!(engine.mesh_stack_decline(cube)?, None);
-        engine.create_modifier(cube, "WAVE", "Ripple")?;
+        engine.create_modifier(cube, "SCREW", "Lathe")?;
         assert_eq!(
             engine.mesh_stack_decline(cube)?,
-            stopped_at("Ripple", "WAVE", 1)
+            stopped_at("Lathe", "SCREW", 1)
         );
         Ok(())
     }
