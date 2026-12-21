@@ -982,7 +982,7 @@ fn check_curves_limit(
     (prev == points && total_corners > 0).then_some(())
 }
 
-fn read_curves(id: Value<'_>, max_work: usize) -> Option<Mesh> {
+fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> Option<Mesh> {
     let blend = id.file();
     let point_i = int_field(&id, &["geometry.point_num", "geometry.point_size"])?;
     let curve_i = int_field(&id, &["geometry.curve_num", "geometry.curve_size"])?;
@@ -1100,14 +1100,18 @@ fn read_curves(id: Value<'_>, max_work: usize) -> Option<Mesh> {
         .into_iter()
         .map(|t| if (0..=3).contains(&t) { t } else { 0 })
         .collect();
-    tessellate_strands(
-        &positions,
-        &radii,
-        &offsets,
-        &curve_types,
-        &resolutions,
-        &cyclic,
-    )
+    if proxy {
+        tessellate_ribbon(&positions, &radii, &offsets, &cyclic)
+    } else {
+        tessellate_strands(
+            &positions,
+            &radii,
+            &offsets,
+            &curve_types,
+            &resolutions,
+            &cyclic,
+        )
+    }
 }
 
 fn read_pointcloud(id: Value<'_>, max_work: usize) -> Option<Mesh> {
@@ -1189,6 +1193,95 @@ fn read_pointcloud(id: Value<'_>, max_work: usize) -> Option<Mesh> {
     tessellate_points(&positions, &radii)
 }
 
+fn tessellate_ribbon(
+    positions: &[[f32; 3]],
+    radii: &[f32],
+    offsets: &[i32],
+    cyclic: &[bool],
+) -> Option<Mesh> {
+    if positions.is_empty() || offsets.len() < 2 || positions.len() != radii.len() {
+        return None;
+    }
+    let curves = offsets.len() - 1;
+    if cyclic.len() != curves {
+        return None;
+    }
+    if offsets[0] != 0 || offsets[curves] as usize != positions.len() {
+        return None;
+    }
+    for pair in offsets.windows(2) {
+        if pair[1] <= pair[0] {
+            return None;
+        }
+    }
+    let mut builder = Builder::new();
+    for curve in 0..curves {
+        let start = usize::try_from(offsets[curve]).ok()?;
+        let end = usize::try_from(offsets[curve + 1]).ok()?;
+        let slice = positions.get(start..end)?;
+        let rslice = radii.get(start..end)?;
+        let count = slice.len();
+        if count < 2 || rslice.iter().all(|&r| r == 0.0) {
+            continue;
+        }
+        let is_cyclic = cyclic[curve];
+        let spans = if is_cyclic { count } else { count - 1 };
+        let base = i32::try_from(builder.positions.len()).ok()?;
+        let mut side = [0.; 3];
+        for i in 0..count {
+            let prev = if i == 0 {
+                slice[if is_cyclic { count - 1 } else { 0 }]
+            } else {
+                slice[i - 1]
+            };
+            let next = if i + 1 == count {
+                slice[if is_cyclic { 0 } else { count - 1 }]
+            } else {
+                slice[i + 1]
+            };
+            let mut tangent = normalize(sub(next, prev))
+                .or_else(|| normalize(sub(slice[i], prev)))
+                .or_else(|| normalize(sub(next, slice[i])))
+                .unwrap_or([1.0, 0.0, 0.0]);
+            if !tangent.iter().all(|v| v.is_finite()) {
+                tangent = [1.0, 0.0, 0.0];
+            }
+            if i == 0 {
+                side = perpendicular(tangent);
+            } else {
+                let projected = sub(side, mul(tangent, dot(side, tangent)));
+                side = normalize(projected).unwrap_or_else(|| perpendicular(tangent));
+            }
+            let offset = mul(side, rslice[i].max(0.0));
+            builder.add_vertex(add(slice[i], offset))?;
+            builder.add_vertex(sub(slice[i], offset))?;
+        }
+        for i in 0..spans {
+            let a0 = base.checked_add(i32::try_from(2 * i).ok()?)?;
+            let a1 = a0.checked_add(1)?;
+            let (b0, b1) = if i + 1 == count {
+                (base, base.checked_add(1)?)
+            } else {
+                (a0.checked_add(2)?, a1.checked_add(2)?)
+            };
+            builder.add_face(a0, a1, b0)?;
+            builder.add_face(a1, b1, b0)?;
+        }
+    }
+    builder.finish()
+}
+
+/// Compact triangle proxy for the native Curves (`CV`) ID at `old`, retaining
+/// the control points for binding while the renderer evaluates the strands.
+#[must_use]
+pub fn render_proxy(file: &crate::Blend<'_>, old: u64) -> Option<crate::mesh::Mesh> {
+    let id = file.get(old)?;
+    match id.ty() {
+        "Curves" => read_curves(id, usize::MAX, true),
+        _ => None,
+    }
+}
+
 /// Tessellate the native Curves (`CV`) or PointCloud (`PT`) ID at `old`
 /// without a caller-imposed work limit.
 ///
@@ -1213,7 +1306,7 @@ pub fn tessellate_with_limit(
 ) -> Option<crate::mesh::Mesh> {
     let id = file.get(old)?;
     match id.ty() {
-        "Curves" => read_curves(id, max_work),
+        "Curves" => read_curves(id, max_work, false),
         "PointCloud" => read_pointcloud(id, max_work),
         _ => None,
     }

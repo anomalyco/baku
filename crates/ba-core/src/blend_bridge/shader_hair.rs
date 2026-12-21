@@ -52,7 +52,7 @@ fn strands(file: &Blend<'_>, cv: Value<'_>) -> Option<Vec<u8>> {
     let p = attribute(cv, "position", 7, n)?.get(..n * 12)?;
     let radius = attribute(cv, "radius", 5, n)?.get(..n * 4)?;
     // A `BAHAIR01` record only binds to a proxy mesh emitted by `nonmesh::collect`.
-    let proxy = ba_blend::strands::tessellate(file, cv.old())?;
+    let proxy = ba_blend::strands::render_proxy(file, cv.old())?;
     let mesh = lower(&proxy, vec![[1; 16]]).ok()?;
     let mut data = b"BAHAIR01".to_vec();
     let pos: Vec<_> = mesh
