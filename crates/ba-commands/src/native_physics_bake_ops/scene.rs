@@ -582,34 +582,33 @@ pub(crate) fn write_transform_keys(
         let at = frames
             .partition_point(|&frame| frame <= current)
             .saturating_sub(1);
-        if at + 1 != frames.len() {
-            if let Some((mut location, mut rotation)) = poses.get(at).cloned() {
-                if current > frames[at] {
-                    let t = (current - frames[at]) as f32 / (frames[at + 1] - frames[at]) as f32;
-                    for (value, next) in location
-                        .iter_mut()
-                        .chain(&mut rotation)
-                        .zip(poses[at + 1].0.iter().chain(&poses[at + 1].1))
-                    {
-                        *value += t * (next - *value);
-                    }
+        if at + 1 != frames.len()
+            && let Some((mut location, mut rotation)) = poses.get(at).cloned()
+        {
+            if current > frames[at] {
+                let t = (current - frames[at]) as f32 / (frames[at + 1] - frames[at]) as f32;
+                for (value, next) in location
+                    .iter_mut()
+                    .chain(&mut rotation)
+                    .zip(poses[at + 1].0.iter().chain(&poses[at + 1].1))
+                {
+                    *value += t * (next - *value);
                 }
-                let write = |engine: &mut NativeEngine| -> std::result::Result<(), ShimError> {
-                    for (path, values) in
-                        [("location", &location[..]), (rotation_path, &rotation[..])]
-                    {
-                        let handle = engine.find(Kind::Object, &track.name)?;
-                        engine.set_vec(handle, path, values)?;
-                    }
-                    Ok(())
-                };
-                write(engine).map_err(|error| {
-                    shim(
-                        &format!("placing '{}' on the current frame", track.name),
-                        error,
-                    )
-                })?;
             }
+            let write = |engine: &mut NativeEngine| -> std::result::Result<(), ShimError> {
+                for (path, values) in [("location", &location[..]), (rotation_path, &rotation[..])]
+                {
+                    let handle = engine.find(Kind::Object, &track.name)?;
+                    engine.set_vec(handle, path, values)?;
+                }
+                Ok(())
+            };
+            write(engine).map_err(|error| {
+                shim(
+                    &format!("placing '{}' on the current frame", track.name),
+                    error,
+                )
+            })?;
         }
         let channels = 3 + rotation_channels(&track.mode);
         keys_inserted += channels * frames.len();
