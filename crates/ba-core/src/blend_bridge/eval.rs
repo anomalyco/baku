@@ -55,6 +55,8 @@ mod shrinkwrap_geometry;
 mod skin_geometry;
 #[path = "smooth_geometry.rs"]
 mod smooth_geometry;
+#[path = "smooth_modifier.rs"]
+mod smooth_modifier;
 #[path = "stack_geometry.rs"]
 mod stack_geometry;
 #[path = "subdiv_order.rs"]
@@ -939,6 +941,7 @@ fn run_stack<'a>(
                 | "SIMPLE_DEFORM"
                 | "CORRECTIVE_SMOOTH"
                 | "CURVE"
+                | "SMOOTH"
                 | "LATTICE"
                 | "MASK"
                 | "WEIGHTED_NORMAL"
@@ -1013,6 +1016,12 @@ fn run_stack<'a>(
                         Some(masked)
                     }
                     "CURVE" => curve_geometry::apply(file, object, m.old, mesh),
+                    "SMOOTH" => smooth_modifier::apply(
+                        file.get(m.old).context("missing smooth")?,
+                        object,
+                        file,
+                        mesh,
+                    ),
                     "LATTICE" => lattice_geometry::apply(file, object, m.old, mesh),
                     "SHRINKWRAP" => {
                         shrinkwrap_geometry::apply(file, object, m.old, mesh, remaining)
