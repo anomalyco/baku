@@ -1,6 +1,8 @@
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
 use std::collections::HashSet;
 
+mod unlink;
+
 const BASE_FLAG: i64 = 727;
 const BASE_FLAG_FROM_COLLECTION: i64 = 214;
 
