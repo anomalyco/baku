@@ -401,6 +401,35 @@ fn id_base(
     }
 }
 
+/// True when `id` is a non-placeholder linked data-block stored directly inside
+/// the inspected `.blend` rather than as a bare `ID` link placeholder.
+fn is_embedded_linked(id: Record<'_>) -> bool {
+    id.ptr("id.lib") != 0 && id.ty() != "ID"
+}
+
+/// Refuse a non-placeholder linked data-block that carries its own external
+/// path inside the inspected `.blend`. Legacy exports relied on linked IDs being
+/// saved only as bare `ID` placeholders so path rewrites targeted solely the
+/// owning library; embedded linked blocks would leave unrewritten paths in the
+/// containing `.blend` (and string-keyed rewrites cannot safely disambiguate
+/// them from local paths or differing library/scene slot depths). Run the path
+/// policy check first so denied or missing paths keep their specific reason.
+fn reject_embedded_linked_path(
+    embedded_linked: bool,
+    owner: &str,
+    raw: &str,
+    base: &Path,
+    mode: Mode<'_>,
+) -> Result<(), ExportError> {
+    if !embedded_linked {
+        return Ok(());
+    }
+    check_unsupported_path(owner, raw, base, mode)?;
+    Err(ExportError::reason(LOCAL_ONLY).with_detail(format!(
+        "{owner} is a linked data-block embedded with its own external path '{raw}'"
+    )))
+}
+
 fn check_file(
     file: &Blend<'_>,
     id: Record<'_>,
@@ -417,6 +446,7 @@ fn check_file(
         Packed::None => {
             let (base, owner_lib) =
                 id_base(file, id, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+            reject_embedded_linked_path(is_embedded_linked(id), owner, raw, &base, ctx.mode)?;
             if ctx.is_root && id.ptr("id.lib") != 0 {
                 record_root_alias(raw, ctx.root_blend, collected);
             }
@@ -749,6 +779,7 @@ fn inspect_blend(
         }
         let owner = format!("cache file '{}'", cache.id_name());
         let (base, owner_lib) = id_base(file, cache, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+        reject_embedded_linked_path(is_embedded_linked(cache), &owner, &raw, &base, ctx.mode)?;
         if ctx.is_root && cache.ptr("id.lib") != 0 {
             record_root_alias(&raw, ctx.root_blend, collected);
         }
@@ -781,6 +812,7 @@ fn inspect_blend(
                     let mod_name = md.string("modifier.name");
                     let owner =
                         format!("object '{ob_name}' modifier '{mod_name}' (mesh cache)");
+                    reject_embedded_linked_path(is_embedded_linked(ob), &owner, raw, &base, ctx.mode)?;
                     record_asset(&owner, raw, &base, owner_lib, ctx.mode, false, collected)?;
                     continue;
                 }
@@ -862,6 +894,7 @@ fn inspect_blend(
                 }
                 let (base, owner_lib) =
                     id_base(file, scene, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+                let scene_embedded = is_embedded_linked(scene);
                 let scene_owner = format!("scene '{}'", scene.id_name());
                 while let Some(tree) = pending.pop() {
                     if tree.ty() != "bNodeTree" || !seen_trees.insert(tree.old()) {
@@ -871,10 +904,18 @@ fn inspect_blend(
                     if !tname.is_empty() {
                         collected.active_compositor_trees.insert(tname.to_owned());
                     }
+                    let (tree_base, tree_owner_lib, tree_embedded) = if is_embedded_linked(tree) {
+                        let (tb, tol) =
+                            id_base(file, tree, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+                        (tb, tol, true)
+                    } else {
+                        (base.clone(), owner_lib.clone(), scene_embedded)
+                    };
                     check_tree(
                         tree,
-                        &base,
-                        owner_lib.as_deref(),
+                        &tree_base,
+                        tree_owner_lib.as_deref(),
+                        tree_embedded,
                         ctx.mode,
                         collected,
                         &scene_owner,
@@ -904,6 +945,7 @@ fn inspect_blend(
             group,
             &base,
             owner_lib.as_deref(),
+            is_embedded_linked(group),
             ctx.mode,
             collected,
             &format!("node group '{name}'"),
@@ -922,6 +964,7 @@ fn inspect_blend(
                 tree,
                 &base,
                 owner_lib.as_deref(),
+                is_embedded_linked(id),
                 ctx.mode,
                 collected,
                 &format!("{label} '{}'", id.id_name()),
@@ -978,6 +1021,7 @@ fn check_tree(
     tree: Record<'_>,
     base: &Path,
     owner_lib: Option<&Path>,
+    embedded_linked: bool,
     mode: Mode<'_>,
     collected: &mut Collected,
     owner: &str,
@@ -1012,6 +1056,7 @@ fn check_tree(
             let raw = storage.string("filepath");
             if !raw.is_empty() {
                 let ies_owner = format!("{owner} node '{node_name}' (IES profile)");
+                reject_embedded_linked_path(embedded_linked, &ies_owner, raw, base, mode)?;
                 if let Err(error) = record_asset(
                     &ies_owner,
                     raw,
@@ -1575,5 +1620,106 @@ mod tests {
         });
         let vdb_eng = NativeEngine::from_bytes(&raw).unwrap();
         assert_eq!(eligible(&vdb_eng), Err(CACHE));
+    }
+
+    #[test]
+    fn refuses_root_resident_linked_image_and_cache_before_sealing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shots = root.join("shots");
+        let lib_dir = root.join("assets");
+        let tex_dir = lib_dir.join("tex");
+        let outside = root.join("outside");
+        let scratch = root.join("scratch");
+        let fake_ssh = root.join(".ssh");
+        std::fs::create_dir_all(&shots).unwrap();
+        std::fs::create_dir_all(&tex_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&fake_ssh).unwrap();
+
+        let root_blend = shots.join("main.blend");
+        let lib_blend = lib_dir.join("rig.blend");
+        let abs_skin = outside.join("skin.png");
+        let rel_skin = tex_dir.join("skin.png");
+        let secret = fake_ssh.join("id_ed25519");
+        let cache_abc = outside.join("cloth.abc");
+        std::fs::write(&abs_skin, b"png").unwrap();
+        std::fs::write(&rel_skin, b"png").unwrap();
+        std::fs::write(&secret, b"key").unwrap();
+        std::fs::write(&cache_abc, b"abc").unwrap();
+
+        let lib_eng = cycles_engine();
+        std::fs::write(&lib_blend, lib_eng.exact_save()).unwrap();
+
+        let build_with_linked_image = |path: &str| {
+            let eng = cycles_engine();
+            let mut raw = eng.document().as_bytes().to_vec();
+            let lib_old = insert_block(&mut raw, [b'L', b'I', 0, 0], "Library", |dna, sdna, p| {
+                set_id_name(dna, p, "LIrig.blend");
+                set_id_path(dna, sdna, p, "//../assets/rig.blend");
+            });
+            let ptr_sz = Blend::parse(&raw).unwrap().header().pointer_size;
+            insert_block(&mut raw, [b'I', b'M', 0, 0], "Image", |dna, sdna, p| {
+                set_id_name(dna, p, "IMSkin");
+                set_id_path(dna, sdna, p, path);
+                let id_sdna = dna.find("ID").unwrap();
+                let lib_f = dna.field(id_sdna, "lib").unwrap();
+                p[lib_f.offset..lib_f.offset + ptr_sz]
+                    .copy_from_slice(&lib_old.to_le_bytes()[..ptr_sz]);
+                let src_f = dna.field(sdna, "source").unwrap();
+                p[src_f.offset..src_f.offset + src_f.size]
+                    .copy_from_slice(&1i16.to_le_bytes()[..src_f.size]);
+            });
+            let mut patched = NativeEngine::from_bytes(&raw).unwrap();
+            patched
+                .file_set_filepath(Some(root_blend.to_str().unwrap()))
+                .unwrap();
+            patched
+        };
+
+        // 1. Absolute path on a non-placeholder root-resident linked Image:
+        //    refused before sealing so no host path leaks, and rejected as
+        //    ASSET_OUTSIDE_ROOT in contained mode.
+        let abs_eng = build_with_linked_image(abs_skin.to_str().unwrap());
+        let err = seal_detailed(&abs_eng, &scratch).unwrap_err();
+        assert_eq!(err.reason, LOCAL_ONLY, "{err:?}");
+        assert_eq!(eligible_in_root(&abs_eng, &root), Err(ASSET_OUTSIDE_ROOT));
+
+        // 2. Relative path on a non-placeholder root-resident linked Image:
+        //    still refused with LOCAL_ONLY in both Home and Contained modes.
+        let rel_eng = build_with_linked_image("//tex/skin.png");
+        let err = seal_detailed(&rel_eng, &scratch).unwrap_err();
+        assert_eq!(err.reason, LOCAL_ONLY, "{err:?}");
+        assert_eq!(eligible_in_root(&rel_eng, &root), Err(LOCAL_ONLY));
+
+        // 3. Denied path on a non-placeholder linked Image keeps ASSET_OUTSIDE_ROOT.
+        let denied_eng = build_with_linked_image(secret.to_str().unwrap());
+        let err = seal_detailed(&denied_eng, &scratch).unwrap_err();
+        assert_eq!(err.reason, ASSET_OUTSIDE_ROOT, "{err:?}");
+
+        // 4. Non-placeholder root-resident linked CacheFile with absolute path:
+        //    also refused with LOCAL_ONLY before sealing.
+        let eng = cycles_engine();
+        let mut raw = eng.document().as_bytes().to_vec();
+        let lib_old = insert_block(&mut raw, [b'L', b'I', 0, 0], "Library", |dna, sdna, p| {
+            set_id_name(dna, p, "LIrig.blend");
+            set_id_path(dna, sdna, p, "//../assets/rig.blend");
+        });
+        let ptr_sz = Blend::parse(&raw).unwrap().header().pointer_size;
+        insert_block(&mut raw, [b'C', b'F', 0, 0], "CacheFile", |dna, sdna, p| {
+            set_id_name(dna, p, "CFCloth");
+            set_id_path(dna, sdna, p, cache_abc.to_str().unwrap());
+            let id_sdna = dna.find("ID").unwrap();
+            let lib_f = dna.field(id_sdna, "lib").unwrap();
+            p[lib_f.offset..lib_f.offset + ptr_sz]
+                .copy_from_slice(&lib_old.to_le_bytes()[..ptr_sz]);
+        });
+        let mut cf_eng = NativeEngine::from_bytes(&raw).unwrap();
+        cf_eng
+            .file_set_filepath(Some(root_blend.to_str().unwrap()))
+            .unwrap();
+        let err = seal_detailed(&cf_eng, &scratch).unwrap_err();
+        assert_eq!(err.reason, LOCAL_ONLY, "{err:?}");
     }
 }
