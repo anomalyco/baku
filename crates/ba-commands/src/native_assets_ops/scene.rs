@@ -534,10 +534,16 @@ fn shading(mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
     (sharp_face, sharp_edge)
 }
 
-/// A name an ID can carry: no NUL, at most 60 bytes, never empty.
-fn id_name(name: &str, fallback: &str) -> String {
+/// A name an ID of this document can carry: no NUL, never empty, and no
+/// longer than the file's own `ID.name` holds after its two-letter code.
+fn id_name(engine: &NativeEngine, name: &str, fallback: &str) -> String {
+    let dna = engine.document().dna();
+    let limit = dna
+        .find("ID")
+        .and_then(|id| dna.field(id, "name"))
+        .map_or(63, |field| field.size.saturating_sub(3));
     let mut out: String = name.chars().filter(|c| *c != '\0').collect();
-    while out.len() > 60 {
+    while out.len() > limit {
         out.pop();
     }
     if out.is_empty() {
@@ -547,7 +553,7 @@ fn id_name(name: &str, fallback: &str) -> String {
 }
 
 fn create_material(engine: &mut NativeEngine, material: &Material) -> DomResult<Handle> {
-    let handle = engine.create(Kind::Material, &id_name(&material.name, "Material"))?;
+    let handle = engine.create(Kind::Material, &id_name(engine, &material.name, "Material"))?;
     engine.enable_nodes(handle)?;
     let tree = engine
         .node_tree(handle)?
@@ -601,7 +607,7 @@ pub fn build(
         };
         let mut images = Vec::new();
         for texture in &model.textures {
-            let name = id_name(&texture.name, "Image");
+            let name = id_name(engine, &texture.name, "Image");
             let handle = engine.create_packed_image(&name, "", &texture.bytes)?;
             images.push(name_of(engine, handle)?);
         }
@@ -629,7 +635,7 @@ pub fn build(
                 // Welding can fold a face onto one vertex.
                 mesh.sanitize().map_err(ShimError::value)?;
             }
-            let name = id_name(&mesh.name, "Mesh");
+            let name = id_name(engine, &mesh.name, "Mesh");
             let data = engine.create(Kind::Mesh, &name)?;
             let object = engine.create_object(&name, Some(data))?;
             // A slot without a material stays empty; a mesh with no material

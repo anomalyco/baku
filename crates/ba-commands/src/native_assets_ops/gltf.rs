@@ -2,7 +2,7 @@
 //! split a GLB into .gltf + .bin.
 use super::{
     ktx2,
-    model::{MAX_ELEMENTS, Material, Mesh, Model, Texture, y_up_to_z_up},
+    model::{Material, Mesh, Model, Texture, y_up_to_z_up},
 };
 use base64::Engine;
 use glam::Mat4;
@@ -16,9 +16,6 @@ const OPTIONAL: &[&str] = &[
     "KHR_texture_transform",
     "KHR_lights_punctual",
 ];
-
-/// Bytes of buffers and images one file may bring in.
-const MAX_BYTES: usize = 1 << 30;
 
 pub struct Container {
     pub json: Value,
@@ -105,11 +102,6 @@ fn resource(uri: &str, load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result
     }
     load(&percent_decode(uri))
 }
-
-/// Elements one accessor may declare, and one without a buffer view (which
-/// costs the file nothing to declare) may expand to.
-const MAX_ACCESSOR: u64 = 1 << 28;
-const MAX_IMPLICIT: u64 = 1 << 24;
 
 /// The attribute accessors this reader decodes must have the types glTF gives
 /// them: the accessor iterators assume it.
@@ -210,14 +202,6 @@ fn check_ranges(json: &Value, buffers: &[&[u8]]) -> Result<(), String> {
         };
         let size = width * component(number(&accessor["componentType"]));
         let count = number(&accessor["count"]);
-        let limit = if accessor["bufferView"].is_null() {
-            MAX_IMPLICIT
-        } else {
-            MAX_ACCESSOR
-        };
-        if count > limit {
-            return Err(format!("accessor {index} declares {count} elements"));
-        }
         if !accessor["bufferView"].is_null() {
             fits(
                 &accessor["bufferView"],
@@ -258,9 +242,8 @@ fn check_ranges(json: &Value, buffers: &[&[u8]]) -> Result<(), String> {
 }
 
 /// The checks a reader needs before it iterates accessors: byte ranges
-/// against the binary chunk, attribute types, and at most `limit` vertices
-/// and indices over every primitive of every node.
-pub fn precheck(bytes: &[u8], limit: u64) -> Result<(), String> {
+/// against the binary chunk, attribute types, and mesh indices in range.
+pub fn precheck(bytes: &[u8]) -> Result<(), String> {
     let Container { json, bin } = container(bytes)?;
     // A loader hands the binary chunk to whatever the file calls a buffer.
     if let Some(bin) = &bin {
@@ -268,40 +251,12 @@ pub fn precheck(bytes: &[u8], limit: u64) -> Result<(), String> {
         check_ranges(&json, &vec![bin.as_slice(); buffers])?;
     }
     check_primitives(&json)?;
-    let count = |accessor: &Value| {
-        accessor
-            .as_u64()
-            .and_then(|index| json["accessors"][index as usize]["count"].as_u64())
-            .unwrap_or(0)
-    };
-    let per_mesh: Vec<u64> =
-        json["meshes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|mesh| {
-                let primitives = mesh["primitives"].as_array().into_iter().flatten();
-                total(&mut primitives.map(|p| {
-                    count(&p["attributes"]["POSITION"]).saturating_add(count(&p["indices"]))
-                }))
-            })
-            .collect();
     // An index a reader would truncate into range is no index.
-    let mut drawn = 0u64;
+    let meshes = json["meshes"].as_array().map_or(0, Vec::len) as u64;
     for node in json["nodes"].as_array().into_iter().flatten() {
-        let Some(mesh) = node["mesh"].as_u64() else {
-            continue;
-        };
-        let elements = usize::try_from(mesh)
-            .ok()
-            .and_then(|mesh| per_mesh.get(mesh))
-            .ok_or("a node names a missing mesh")?;
-        drawn = drawn.saturating_add(*elements);
-    }
-    if drawn > limit {
-        return Err(format!(
-            "the mesh has {drawn} vertices and indices, more than {limit}"
-        ));
+        if node["mesh"].as_u64().is_some_and(|mesh| mesh >= meshes) {
+            return Err("a node names a missing mesh".into());
+        }
     }
     Ok(())
 }
@@ -363,17 +318,6 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
         .map_err(|e| format!("invalid glTF: {e}"))?;
 
     let mut bin = bin;
-    let mut held = 0usize;
-    let mut charge = |bytes: usize| {
-        held = held.saturating_add(bytes);
-        if held > MAX_BYTES {
-            return Err(format!(
-                "the file's buffers and images exceed {} MiB",
-                MAX_BYTES >> 20
-            ));
-        }
-        Ok(())
-    };
     let mut buffers = Vec::new();
     for buffer in document.buffers() {
         let data = match buffer.source() {
@@ -386,7 +330,6 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
                 resource(uri, load).map_err(|e| format!("buffer {}: {e}", buffer.index()))?
             }
         };
-        charge(data.len())?;
         if data.len() < buffer.length() {
             return Err(format!(
                 "buffer {} is shorter than it declares",
@@ -420,10 +363,6 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
                 None => Err("image has neither a bufferView nor a uri".into()),
             },
         };
-        // Past the budget the import stops: it is not one image's warning.
-        if let Ok(data) = &data {
-            charge(data.len())?;
-        }
         let decoded = data.and_then(|data| {
             if ktx2::is_ktx2(&data) {
                 ktx2::to_png(&data).map_err(|e| format!("KTX2: {e}"))
@@ -438,8 +377,6 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
         });
         images.push(match decoded {
             Ok(bytes) => {
-                // What a KTX2 image decodes to is held as well.
-                charge(bytes.len())?;
                 model.textures.push(Texture { name, bytes });
                 Some(model.textures.len() - 1)
             }
@@ -505,7 +442,6 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
                 .collect()
         }
     };
-    let mut elements = 0usize;
     let up = y_up_to_z_up();
     let mut visited = BTreeSet::new();
     let (mut skins, mut loose, mut cameras, mut lights) = (0usize, 0usize, 0usize, 0usize);
@@ -536,14 +472,11 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
             let Some(positions) = reader.read_positions() else {
                 continue;
             };
-            // Each node expands its mesh again: the scene as a whole is bounded.
-            elements = elements.saturating_add(positions.len());
-            if elements > MAX_ELEMENTS {
-                return Err(format!("the scene has more than {MAX_ELEMENTS} vertices"));
-            }
-            let base = mesh.positions.len() as u32;
+            // A mesh indexes its vertices in 32 bits.
+            let too_many = || format!("mesh '{}' has more vertices than it can index", mesh.name);
+            let base = u32::try_from(mesh.positions.len()).map_err(|_| too_many())?;
             mesh.positions.extend(positions);
-            let count = mesh.positions.len() as u32 - base;
+            let count = u32::try_from(mesh.positions.len()).map_err(|_| too_many())? - base;
             let normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(Iterator::collect);
             let uvs: Option<Vec<[f32; 2]>> = reader
                 .read_tex_coords(0)
@@ -583,10 +516,6 @@ fn decode(bytes: &[u8], load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resul
             };
             let slot = mesh.slots.len() as u32;
             mesh.slots.push(primitive.material().index());
-            elements = elements.saturating_add(triangles.len() * 3);
-            if elements > MAX_ELEMENTS {
-                return Err(format!("the scene has more than {MAX_ELEMENTS} corners"));
-            }
             any_uvs |= uvs.is_some();
             for triangle in triangles {
                 if normals.is_none() {

@@ -175,12 +175,6 @@ fn authorize(
     if !seen.insert(path.to_owned()) {
         return Ok(());
     }
-    if seen.len() > 256 {
-        return Err(invalid(
-            "The library links through more than 256 files",
-            "Flatten the library's links.",
-        ));
-    }
     let source = files.source(Path::new(path))?;
     // What cannot be read, or is not a .blend, is the linker's to refuse.
     let nested = seen.len() > 1;

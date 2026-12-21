@@ -544,9 +544,6 @@ fn gltf_import_decodes_ktx2_and_falls_back_from_basis() {
     typed["meshes"][0]["primitives"][0]["indices"] = json!(0);
     let error = gltf::read(typed.to_string().as_bytes(), &|_| Err(String::new())).unwrap_err();
     assert!(error.contains("indices"), "{error}");
-    let mut huge: Value = serde_json::from_slice(&textured_gltf(&basis)).unwrap();
-    huge["accessors"][0] = json!({"componentType": 5126, "count": 1u64 << 30, "type": "VEC3"});
-    assert!(gltf::read(huge.to_string().as_bytes(), &|_| Err(String::new())).is_err());
     let before = engine.exact_save().to_vec();
     std::fs::write(&path, short.to_string()).unwrap();
     assert!(run(&mut engine, "asset.import", json!({"path": text(&path)})).is_err());
@@ -1248,17 +1245,12 @@ fn malformed_gltf_is_refused_before_it_is_read() {
     assert_eq!(mesh.uvs[3..], [[0., 0.]; 3]);
     // The same checks guard texture.project's mesh loader.
     assert!(
-        gltf::precheck(stride.to_string().as_bytes(), 1 << 24).is_ok(),
+        gltf::precheck(stride.to_string().as_bytes()).is_ok(),
         "no binary chunk to range-check"
     );
     let mut typed = base.clone();
     typed["meshes"][0]["primitives"][0]["indices"] = json!(0);
-    assert!(gltf::precheck(typed.to_string().as_bytes(), 1 << 24).is_err());
-    assert!(
-        gltf::precheck(base.to_string().as_bytes(), 2)
-            .unwrap_err()
-            .contains("more than 2")
-    );
+    assert!(gltf::precheck(typed.to_string().as_bytes()).is_err());
     // The validator is never reached with an accessor the file has not got.
     let dangling =
         br#"{"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
@@ -1530,11 +1522,7 @@ fn second_review_regressions() {
     glb.extend_from_slice(&16u32.to_le_bytes());
     glb.extend_from_slice(b"BIN\0");
     glb.extend_from_slice(&[0; 16]);
-    assert!(
-        gltf::precheck(&glb, 1 << 24)
-            .unwrap_err()
-            .contains("byteStride")
-    );
+    assert!(gltf::precheck(&glb).unwrap_err().contains("byteStride"));
     // `//` is the open document's directory; names are exact; a long ring is checked.
     let dir = tempfile::tempdir().unwrap();
     library_file(dir.path());
@@ -1563,11 +1551,6 @@ fn second_review_regressions() {
     ring.push_face(&corners);
     assert_eq!(ring.sanitize().unwrap(), 1);
     assert_eq!(ring.face_count(), 1);
-    let mut crowd = Model {
-        meshes: vec![Mesh::named("m"); model::MAX_DATABLOCKS + 1],
-        ..Default::default()
-    };
-    assert!(crowd.sanitize().unwrap_err().contains("meshes"));
     // An output's place is the host's to say, with `..` taken by the text.
     let files = DirectFiles;
     let missing = dir.path().join("missing/../out.png");
@@ -1625,16 +1608,15 @@ fn third_review_regressions() {
     let written = obj::write(&quad(), "a\nf 9 9 9.mtl");
     let text = String::from_utf8(written.obj).unwrap();
     assert!(text.contains("mtllib a_f 9 9 9.mtl\n"), "{text}");
-    // Many materials are found by name, not by scanning; too many are refused.
+    // Many materials are found by name, not by scanning.
     let mut many = String::from("v 0 0 0\nv 1 0 0\nv 0 1 0\n");
-    for i in 0..=model::MAX_DATABLOCKS {
-        many.push_str(&format!("usemtl m{i}\n"));
+    for i in 0..20_000 {
+        many.push_str(&format!("usemtl m{i}\nf 1 2 3\n"));
     }
-    many.push_str("f 1 2 3\n");
-    assert!(
-        obj::read(many.as_bytes(), "x", &|_| None)
-            .unwrap_err()
-            .contains("materials")
+    let read = obj::read(many.as_bytes(), "x", &|_| None).unwrap();
+    assert_eq!(
+        (read.materials.len(), read.meshes[0].face_count()),
+        (20_000, 20_000)
     );
     // Any spelling of an attribute a reader accepts is checked.
     let mut spelled: Value =
@@ -1646,7 +1628,7 @@ fn third_review_regressions() {
     let wrapped = json!({"asset": {"version": "2.0"}, "nodes": [{"mesh": 4294967296u64}],
         "meshes": [{"primitives": [{"attributes": {}}]}]});
     assert!(
-        gltf::precheck(wrapped.to_string().as_bytes(), 1 << 24)
+        gltf::precheck(wrapped.to_string().as_bytes())
             .unwrap_err()
             .contains("missing mesh")
     );

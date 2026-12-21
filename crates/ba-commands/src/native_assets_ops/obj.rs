@@ -1,7 +1,7 @@
 //! Wavefront OBJ and MTL. Polygons, corner normals, corner UVs and `usemtl`
 //! groups are kept as written; the file is Y up with -Z forward, as Blender's
 //! own OBJ operators read and write it by default.
-use super::model::{MAX_DATABLOCKS, Mesh, Model, Texture, y_up_to_z_up, z_up_to_y_up};
+use super::model::{Mesh, Model, Texture, y_up_to_z_up, z_up_to_y_up};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -221,9 +221,6 @@ fn parse_mtl(text: &str, model: &mut Model, load: &dyn Fn(&str) -> Option<Vec<u8
         let fields: Vec<&str> = rest.split_whitespace().collect();
         let scalar = || fields.first().and_then(|f| f.parse::<f32>().ok());
         if key == "newmtl" {
-            if model.materials.len() > MAX_DATABLOCKS {
-                return;
-            }
             current = Some(model.material(rest));
             continue;
         }
@@ -367,11 +364,6 @@ pub fn read(
             }
             "usemtl" => {
                 material = (!matches!(rest, "" | "None" | "(null)")).then(|| model.material(rest));
-                if model.materials.len() > MAX_DATABLOCKS {
-                    return Err(format!(
-                        "the OBJ file names more than {MAX_DATABLOCKS} materials"
-                    ));
-                }
             }
             "mtllib" => match load(rest) {
                 Some(data) => parse_mtl(&String::from_utf8_lossy(&data), &mut model, load),

@@ -6,9 +6,6 @@ use std::io::Read;
 
 pub const IDENTIFIER: &[u8; 12] = b"\xABKTX 20\xBB\r\n\x1A\n";
 
-/// Decoded pixels one image may expand to (256 MiB of RGBA8).
-const MAX_PIXELS: u64 = 64 << 20;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub vk_format: u32,
@@ -158,9 +155,14 @@ pub fn to_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
         return Err(reason);
     }
     let (width, height) = (header.width, header.height.max(1));
+    // Four bytes a texel must fit an address.
     let pixels = u64::from(width) * u64::from(height);
-    if pixels > MAX_PIXELS {
-        return Err(format!("{width}x{height} exceeds the decode budget"));
+    if usize::try_from(pixels)
+        .ok()
+        .and_then(|n| n.checked_mul(4))
+        .is_none()
+    {
+        return Err(format!("{width}x{height} texels cannot be addressed"));
     }
     let offset = le64(bytes, 80).ok_or("truncated KTX2 level index")?;
     let length = le64(bytes, 88).ok_or("truncated KTX2 level index")?;

@@ -151,9 +151,6 @@ pub fn stage_beside(destination: &Path) -> Result<tempfile::TempPath, CommandErr
         .map_err(|e| failed(format!("Cannot stage a file in '{}': {e}", dir.display())))
 }
 
-/// The largest file a command reads whole (4 GiB).
-const MAX_READ: u64 = 4 << 30;
-
 impl FileHost for DirectFiles {
     fn locate(&self, path: &Path) -> Result<PathBuf, CommandError> {
         absolute(path)
@@ -189,22 +186,9 @@ impl FileHost for DirectFiles {
                 "Pass the path of a file.",
             ));
         }
-        if metadata.len() > MAX_READ {
-            return Err(invalid(
-                format!("'{}' is larger than 4 GiB", path.display()),
-                "Split the asset or reduce its resources.",
-            ));
-        }
-        let mut data = Vec::with_capacity(metadata.len() as usize);
-        file.take(MAX_READ + 1)
-            .read_to_end(&mut data)
-            .map_err(error)?;
-        if data.len() as u64 > MAX_READ {
-            return Err(invalid(
-                format!("'{}' is larger than 4 GiB", path.display()),
-                "Split the asset or reduce its resources.",
-            ));
-        }
+        let mut file = file;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).map_err(error)?;
         Ok(data)
     }
 

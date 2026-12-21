@@ -1,7 +1,7 @@
 //! FBX through the vendored writer and the `ufbx` reader. Geometry is written
 //! in world space, Y up, in centimetres as FBX tools expect, and read back
 //! into Z-up metres whatever the file's own axes and units are.
-use super::model::{MAX_ELEMENTS, Material, Mesh, Model, z_up_to_y_up};
+use super::model::{Material, Mesh, Model, z_up_to_y_up};
 use glam::Mat4;
 use std::collections::HashMap;
 use std::path::Path;
@@ -9,9 +9,6 @@ use ufbx_write::{
     AttributeMapping, BLENDER_COMPAT_CREATOR, CoordinateAxes, CoordinateAxis, FBX_VERSION_7400,
     MaterialType, PropType, Scene, Vec2, Vec3,
 };
-
-/// Memory the reader may take for one file: its own arenas, twice.
-const MAX_MEMORY: usize = 1 << 30;
 
 fn phong(fbx: &mut Scene, material: &Material) -> Result<ufbx_write::Material, String> {
     let handle = fbx.create_material(MaterialType::FbxPhong, &material.name);
@@ -145,13 +142,7 @@ pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
 
 /// Read every mesh instance of a binary or ASCII FBX file.
 pub fn read(bytes: &[u8]) -> Result<Model, String> {
-    let limit = || ufbx::AllocatorOpts {
-        memory_limit: MAX_MEMORY,
-        ..Default::default()
-    };
     let options = ufbx::LoadOpts {
-        temp_allocator: limit(),
-        result_allocator: limit(),
         target_axes: ufbx::CoordinateAxes::right_handed_z_up(),
         target_unit_meters: 1.0,
         // Geometry is converted, so nodes carry only their own transforms.
@@ -211,20 +202,10 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
             .iter()
             .position(|other| other.element.element_id == material.element.element_id)
     };
-    let mut elements = 0usize;
     for node in scene.nodes.iter() {
         let Some(source) = node.mesh.as_ref() else {
             continue;
         };
-        // Each node copies the mesh it shares: the scene as a whole is bounded.
-        elements = elements
-            .saturating_add(source.vertices.len())
-            .saturating_add(source.vertex_indices.len());
-        if elements > MAX_ELEMENTS {
-            return Err(format!(
-                "the scene has more than {MAX_ELEMENTS} vertices and corners"
-            ));
-        }
         let name: &str = node.element.name.as_ref();
         let mut mesh = Mesh::named(if name.is_empty() { "Mesh" } else { name });
         let m = &node.geometry_to_world;

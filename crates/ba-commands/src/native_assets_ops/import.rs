@@ -11,9 +11,6 @@ use std::time::Instant;
 
 const EXTENSIONS: &str = ".glb, .gltf, .obj, .stl or .fbx";
 
-/// Bytes one import may read: the asset and every resource it names.
-const MAX_BYTES: u64 = 1 << 30;
-
 /// A resource a file names beside itself: a file in the asset's directory or
 /// below it, also after every link on the way is followed.
 fn beside(dir: &Path, relative: &str) -> Result<PathBuf, String> {
@@ -89,38 +86,10 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Mesh".into());
     let files = &*ctx.files;
-    // Every byte handed out is charged, so a resource named a thousand times
-    // costs a thousand reads' worth.
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(invalid(
-            format!(
-                "'{}' is larger than {} MiB",
-                path.display(),
-                MAX_BYTES >> 20
-            ),
-            "Split the asset into smaller files.",
-        ));
-    }
-    let spent = std::cell::Cell::new(bytes.len() as u64);
     let load = |relative: &str| -> Result<Vec<u8>, String> {
         let file = beside(&dir, relative)?;
         let file = files.source(&file).map_err(|e| e.message)?;
-        let size = std::fs::metadata(&file).map_or(0, |m| m.len());
-        if spent.get().saturating_add(size) > MAX_BYTES {
-            return Err(format!(
-                "'{relative}' takes the import past {} MiB of resources",
-                MAX_BYTES >> 20
-            ));
-        }
-        let data = files.read(&file).map_err(|e| e.message)?;
-        spent.set(spent.get().saturating_add(data.len() as u64));
-        if spent.get() > MAX_BYTES {
-            return Err(format!(
-                "'{relative}' takes the import past {} MiB of resources",
-                MAX_BYTES >> 20
-            ));
-        }
-        Ok(data)
+        files.read(&file).map_err(|e| e.message)
     };
     let mut model = match extension.as_str() {
         "glb" | "gltf" => gltf::read(&bytes, &load),

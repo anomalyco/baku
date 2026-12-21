@@ -164,9 +164,7 @@ fn run(files: &mut dyn FileHost, p: &Value, op: &str) -> Result<Value, CommandEr
                     ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")
                 });
             if gltf {
-                // Sixteen million vertices and indices: the loader keeps a
-                // material name per triangle.
-                super::gltf::precheck(&read(&input).map_err(invalid)?, 1 << 24).map_err(invalid)?;
+                super::gltf::precheck(&read(&input).map_err(invalid)?).map_err(invalid)?;
             }
             // The loaders it hands the file to assert on what they parse: a
             // malformed mesh is a refusal here, not the end of the process.
