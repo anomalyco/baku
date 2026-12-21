@@ -9,7 +9,6 @@ pub use cycles::cycles_denoiser_changes;
 mod exact;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod external;
-pub mod freestyle;
 mod rna_reg;
 pub use exact::ExactSave;
 
@@ -515,36 +514,10 @@ fn engine_life() -> std::sync::MutexGuard<'static, EngineLife> {
 /// is refused at startup rather than used with a layout this crate does not know.
 pub const ABI_VERSION: u32 = 1;
 
-/// Registers the Mantaflow driver for the lifetime of the engine and takes it back out if Blender
-/// does not come up: a failed init must not leave the process holding a half-installed driver.
-struct FluidDriverGuard {
-    registered: bool,
-}
-
-impl FluidDriverGuard {
-    fn register() -> Self {
-        ba_fluid::register();
-        Self { registered: true }
-    }
-
-    /// Keep the driver installed: the engine owns it from here on.
-    fn disarm(&mut self) {
-        self.registered = false;
-    }
-}
-
-impl Drop for FluidDriverGuard {
-    fn drop(&mut self) {
-        if self.registered {
-            ba_fluid::unregister();
-        }
-    }
-}
-
 /// The C layout this crate mirrors, struct by struct: the size and alignment `ba_shim.h` gives each
 /// one. Every entry is required from the library's manifest - a struct it does not report is one
 /// whose layout this crate cannot check, which is not the same thing as one that matches.
-fn expected_struct_layouts() -> [(&'static str, usize, usize); 6] {
+fn expected_struct_layouts() -> [(&'static str, usize, usize); 3] {
     use std::mem::{align_of, size_of};
     [
         (
@@ -561,21 +534,6 @@ fn expected_struct_layouts() -> [(&'static str, usize, usize); 6] {
             "BaRnaPtr",
             size_of::<cycles::ffi::BaRnaPtr>(),
             align_of::<cycles::ffi::BaRnaPtr>(),
-        ),
-        (
-            "BaMantaVal",
-            size_of::<ba_fluid::ffi::BaMantaVal>(),
-            align_of::<ba_fluid::ffi::BaMantaVal>(),
-        ),
-        (
-            "BaFluidPointers",
-            size_of::<ba_fluid::ffi::BaFluidPointers>(),
-            align_of::<ba_fluid::ffi::BaFluidPointers>(),
-        ),
-        (
-            "BaFrsLineSetPod",
-            size_of::<freestyle::BaFrsLineSetPod>(),
-            align_of::<freestyle::BaFrsLineSetPod>(),
         ),
     ]
 }
@@ -704,7 +662,7 @@ fn check_abi_manifest() -> Result<()> {
         }
     }
     /* The rest are required to be reported, so an incomplete feature table is visible. */
-    for feature in ["cycles", "fluid", "freestyle", "usd", "osl"] {
+    for feature in ["cycles", "usd", "osl"] {
         abi_bool(&manifest, &format!("features.{feature}"))?;
     }
     Ok(())
@@ -748,23 +706,16 @@ impl BlenderEngine {
             }
             EngineLife::Fresh => {}
         }
-        /* Validate the program path before anything is registered: a path that cannot be a C
-         * string has to fail without the Mantaflow driver or the hooks installed. */
         let program = program_path.to_string_lossy().into_owned();
         let c_prog = cstr(&program)?;
         /* What this crate expects of the loaded library's ABI: a library built from another header
          * revision must fail here, not corrupt memory later. */
         check_abi_manifest()?;
-        let mut fluid = FluidDriverGuard::register();
         cycles::install_hooks();
-        /* On failure the guard drops and takes the Mantaflow driver back out, and the hooks come
-         * back out here: a failed init must leave nothing of this crate installed, or the startup
-         * hook would register Cycles into a Blender that never came up. */
         if let Err(error) = check(unsafe { ba_init(c_prog.as_ptr(), mode) }) {
             cycles::uninstall_hooks();
             return Err(error);
         }
-        fluid.disarm();
         *life = EngineLife::Live;
         // Headless recovery uses explicit .blend snapshots, never the
         // interactive undo stack. Set the in-memory preferences only.
@@ -1668,26 +1619,12 @@ impl BlenderEngine {
         };
         ccl_result(rc, err)
     }
-
-    /* --- Freestyle script permission -------------------------------------------------- */
-
-    /// Allow or refuse style scripts that come from the file being rendered (Freestyle style
-    /// modules). Off by default: a file's styles are untrusted code.
-    pub fn freestyle_set_allow_scripts(&self, allow: bool) {
-        unsafe { freestyle::ba_freestyle_set_allow_scripts(i32::from(allow)) };
-    }
-
-    /// Whether file-provided Freestyle style scripts may run.
-    pub fn freestyle_get_allow_scripts(&self) -> bool {
-        unsafe { freestyle::ba_freestyle_get_allow_scripts() != 0 }
-    }
 }
 
 impl Drop for BlenderEngine {
     fn drop(&mut self) {
         let mut life = engine_life();
         unsafe { ba_shutdown() };
-        ba_fluid::unregister();
         *life = EngineLife::ShutDown;
     }
 }

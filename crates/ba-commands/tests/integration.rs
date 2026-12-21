@@ -149,27 +149,9 @@ mod fbx;
 #[cfg(feature = "script")]
 #[path = "file_rollback.rs"]
 mod file_rollback;
-#[cfg(feature = "script")]
-#[path = "fluid_psychoscript_parity.rs"]
-mod fluid_psychoscript_parity;
-#[cfg(feature = "script")]
-#[path = "fluid_tear_soak.rs"]
-mod fluid_tear_soak;
 #[cfg(all(unix, feature = "script"))]
 #[path = "frame_write_refused.rs"]
 mod frame_write_refused;
-#[cfg(feature = "script")]
-#[path = "freestyle_oracle_matrix.rs"]
-mod freestyle_oracle_matrix;
-#[cfg(feature = "script")]
-#[path = "freestyle_psychoscript.rs"]
-mod freestyle_psychoscript;
-#[cfg(feature = "script")]
-#[path = "freestyle_soak_and_perf.rs"]
-mod freestyle_soak_and_perf;
-#[cfg(feature = "script")]
-#[path = "freestyle_stock_adoption.rs"]
-mod freestyle_stock_adoption;
 #[cfg(feature = "script")]
 #[path = "gltf.rs"]
 mod gltf;
@@ -194,9 +176,6 @@ mod gpu_cycles_device_stock;
 #[cfg(feature = "script")]
 #[path = "gpu_cycles_native_parity.rs"]
 mod gpu_cycles_native_parity;
-#[cfg(feature = "script")]
-#[path = "gpu_freestyle_stock_adoption.rs"]
-mod gpu_freestyle_stock_adoption;
 #[cfg(feature = "script")]
 #[path = "gpu_light_accumulation.rs"]
 mod gpu_light_accumulation;

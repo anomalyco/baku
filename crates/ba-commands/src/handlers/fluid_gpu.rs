@@ -1,7 +1,7 @@
-//! GPU fluid bake handler: `bake.physics` with `solver: "GPU"`.
+//! GPU fluid bake handler for `bake.physics` with `kind: "FLUID"`.
 //!
-//! The bake itself runs in the pure-Rust + standalone-WGSL `ba-fluid-gpu` solver,
-//! never in Mantaflow. This module only translates the request: it builds a
+//! The bake runs in the pure-Rust + standalone-WGSL `ba-fluid-gpu` solver.
+//! This module translates the request: it builds a
 //! `DomainConfig` (mode, preset, grid, bounds, gravity, fps, particle budget),
 //! the emitters and the colliders from the flexible `gpu_fluid` JSON, steps a
 //! `FluidSession` once per frame and shares the CLI's layered sequence writer.
@@ -3553,9 +3553,7 @@ fn fluid_error(error: FluidError) -> CommandError {
         ),
         FluidError::GpuUnavailable(_) => (
             ErrorCode::InvalidState,
-            Some(
-                "Run it on a machine with a working Vulkan, Metal or DX12 adapter, or use solver: \"MANTAFLOW\".",
-            ),
+            Some("Run it on a machine with a working Vulkan, Metal or DX12 adapter."),
         ),
         FluidError::GpuExecution(_) => (ErrorCode::InternalError, None),
         FluidError::BufferOverflow { .. } => (

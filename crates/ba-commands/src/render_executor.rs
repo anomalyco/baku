@@ -71,10 +71,6 @@ pub struct Task {
     /// The first frame and stride when the operation renders a regular range, so a stalled
     /// render can name the frame it stopped on.
     pub frames: Option<(i32, i32)>,
-    /// Whether the scene's Freestyle style scripts may run, from the author's session state. The
-    /// trust belongs to the scene: the lane applies it for this task alone and drops it straight
-    /// after, so a warm worker never keeps one document's grant for the next.
-    pub freestyle_scripts_trusted: bool,
     /// Reactive macOS Metal Cycles tile-size cap applied only after an actual
     /// `ImpactingInteractivity` / `InnocentVictim` reset. `None` on normal renders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,7 +283,6 @@ fn dispatch_timed(
             scratch: scratch.clone(),
             config: ctx.config.clone(),
             frames,
-            freestyle_scripts_trusted: ctx.state.freestyle_scripts_trusted,
             metal_tile_cap,
         };
         let next_retry_cap = |err: &CommandError, retry_index: usize| -> Option<i32> {

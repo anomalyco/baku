@@ -26,12 +26,6 @@ pub struct SnapshotMeta {
     pub created_at: f64,
     pub bytes: u64,
     pub objects: usize,
-    /// Whether the scene's Freestyle style scripts were trusted when the snapshot was taken: the
-    /// file's own styles run only when the session opted in, and a restore puts the bit back
-    /// with the scene instead of inheriting the process's current one. A snapshot from an older
-    /// manifest that does not record it restores it as untrusted.
-    #[serde(default)]
-    pub freestyle_scripts_trusted: bool,
     /// Hash of every datablock in the snapshot's uncompressed .blend, keyed by ID code and
     /// name (crate::blend_digest::digest_blend_ids).
     pub id_digest: BTreeMap<(String, String), u64>,
@@ -82,12 +76,6 @@ pub struct SessionState {
     pub script_touch_epoch: u64,
     pub command_count: u64,
     pub dirty: bool,
-    /// Whether the Freestyle style scripts this scene carries may run. It belongs to the scene,
-    /// not the process: a fresh session's scene is the caller's own (trusted, as caller work is),
-    /// while a file's styles are trusted only when the session opted in (session.open
-    /// run_scripts), and a plain open, a snapshot restore or a parked session that did not opt in
-    /// must never inherit trust.
-    pub freestyle_scripts_trusted: bool,
     pub shutdown_requested: bool,
     pub snapshots: BTreeMap<String, SnapshotMeta>,
     pub snapshot_order: Vec<String>,
@@ -184,9 +172,6 @@ impl SessionState {
             inputs: Default::default(),
             mirror: Default::default(),
             dirty: false,
-            // A new session's empty scene is the caller's own, authored through D and C: its
-            // styles are caller work, trusted like any other. Only opening a file can change this.
-            freestyle_scripts_trusted: true,
             shutdown_requested: false,
             snapshots: BTreeMap::new(),
             snapshot_order: Vec::new(),
@@ -357,7 +342,6 @@ impl SessionState {
                 "created_at": snapshot.created_at,
                 "bytes": snapshot.bytes,
                 "objects": snapshot.objects,
-                "freestyle_scripts_trusted": snapshot.freestyle_scripts_trusted,
                 "loaded_source":snapshot.loaded_source,
                 "scene_access":snapshot.access,
                 "digest": digest_rows(&snapshot.id_digest),
@@ -466,12 +450,6 @@ impl SessionState {
                     .ok_or_else(|| format!("snapshot '{name}' has no created_at"))?,
                 bytes: row.get("bytes").and_then(Value::as_u64).unwrap_or(0),
                 objects: row.get("objects").and_then(Value::as_u64).unwrap_or(0) as usize,
-                // Conservative for an older manifest: a snapshot that does not record the bit
-                // restores its styles as untrusted.
-                freestyle_scripts_trusted: row
-                    .get("freestyle_scripts_trusted")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
                 id_digest: digest_from_rows(&name, row.get("digest"))?,
                 access: row
                     .get("scene_access")
@@ -920,7 +898,6 @@ mod tests {
             created_at: 1000.5,
             bytes: bytes.len() as u64,
             objects: 2,
-            freestyle_scripts_trusted: state.freestyle_scripts_trusted,
             loaded_source: state.loaded_source.clone(),
             access: state.access.clone(),
             id_digest,
@@ -1106,7 +1083,6 @@ mod tests {
                 created_at: 1.0,
                 bytes: 7,
                 objects: 0,
-                freestyle_scripts_trusted: false,
                 loaded_source: None,
                 access: SceneAccess::default(),
                 id_digest: BTreeMap::new(),

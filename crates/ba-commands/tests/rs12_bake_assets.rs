@@ -590,20 +590,6 @@ mod.node_group = ng;
     .expect("geonodes clear");
     assert_eq!(cleared["cleared_count"], 1, "geonodes clear: {}", cleared);
 
-    // kind=FLUID without a domain bakes nothing, so it fails instead of
-    // reporting an empty success.
-    let fluid = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        bake::handle_physics,
-        json!({"kind": "FLUID", "frame_start": 1, "frame_end": 2}),
-    )
-    .expect_err("fluid without a domain");
-    assert_eq!(fluid.code, ErrorCode::InvalidState, "{fluid:?}");
-
     // Bake validation errors.
     let bad_type = expect_err(
         call(

@@ -504,7 +504,6 @@ fn render(
             ..Default::default()
         },
         frames,
-        freestyle_scripts_trusted: false,
         metal_tile_cap: None,
     })
 }
@@ -787,7 +786,6 @@ fn cancelled_publisher_rolls_back_before_returning_to_author() {
                         ..Default::default()
                     },
                     frames: Some((1, 1)),
-                    freestyle_scripts_trusted: false,
                     metal_tile_cap: None,
                 })
             });

@@ -7,9 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Every function the shim headers in `include/` declare (BA_API ... ba_name(...)): `ba_shim.h`
-/// and the per-area headers beside it (`ba_shim_freestyle.h`, ...), which blender-sys links too,
-/// so a library missing one of their symbols fails the load as a library missing ba_rna_get does.
+/// Collect the shim entry points declared by the installed headers for the stub library.
 fn shim_functions(include: &Path) -> Vec<String> {
     let mut headers: Vec<PathBuf> = std::fs::read_dir(include)
         .expect("read include/")

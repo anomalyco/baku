@@ -2,7 +2,7 @@
 //! they have side effects: bake.physics and bake.clear.
 //!
 //! Each runs here in a way that is safe in-process: the bakes run on tiny
-//! cloth/rigid-body/fluid/geometry-nodes scenes for a few frames, built through
+//! cloth/rigid-body/geometry-nodes scenes for a few frames, built through
 //! script.run's bpy binding. Every result must validate against the command's
 //! published `result_schema`.
 //! scene.inspect's collection hierarchy (`parent`) is pinned here as well.
@@ -182,65 +182,22 @@ return true;"#,
     h.checked("bake.clear", json!({"all": true}));
 
     // ------------------------------------------------------------ FLUID bake
-    // Without a domain, kind=FLUID must fail instead of reporting an empty success.
-    let none = h.fails(
-        "bake.physics",
-        json!({"kind": "FLUID", "frame_start": 1, "frame_end": 3}),
-    );
-    assert_eq!(none.code, ErrorCode::InvalidState, "{none:?}");
-    h.script(
-        r#"await bpy.ops.mesh.primitive_cube_add({size: 2, location: [0, 10, 0]});
-const dom = C.view_layer.objects.active;
-dom.name = "FluidDomain";
-const m = dom.modifiers.new("Fluid", "FLUID");
-m.fluid_type = "DOMAIN";
-m.domain_settings.resolution_max = 8;
-await bpy.ops.mesh.primitive_uv_sphere_add({radius: 0.3, location: [0, 10, 0.5]});
-const flow = C.view_layer.objects.active;
-flow.name = "FluidFlow";
-flow.modifiers.new("Fluid", "FLUID").fluid_type = "FLOW";
-return true;"#,
-    );
-    let fluid_state = r#"const s = D.objects.get("FluidDomain").modifiers.get("Fluid").domain_settings;
-return [s.has_cache_baked_any, s.cache_frame_start, s.cache_frame_end, s.cache_frame_pause_data];"#;
-    // A flow object alone has nothing to bake: the domain owns the cache.
-    let flow_only = h.fails(
-        "bake.physics",
-        json!({"objects": ["FluidFlow"], "kind": "FLUID", "frame_start": 1, "frame_end": 3}),
-    );
-    assert_eq!(flow_only.code, ErrorCode::InvalidState, "{flow_only:?}");
-    let fluid = h.checked(
-        "bake.physics",
-        json!({"kind": "FLUID", "frame_start": 2, "frame_end": 4}),
-    );
-    assert_eq!(fluid["count"], 1, "{fluid}");
-    assert_eq!(fluid["baked"][0]["object"], "FluidDomain");
-    assert_eq!(fluid["baked"][0]["kind"], "FLUID");
-    assert_eq!(fluid["baked"][0]["frame_start"], 2);
-    assert_eq!(fluid["baked"][0]["frame_end"], 4);
-    assert_eq!(fluid["baked"][0]["frame_count"], 3);
-    assert_eq!(
-        h.script(fluid_state),
-        json!([true, 2, 4, 4]),
-        "domain after bake"
-    );
-    let fluid_kept = h.checked(
-        "bake.physics",
-        json!({"kind": "FLUID", "frame_start": 2, "frame_end": 4, "overwrite": false}),
-    );
-    assert_eq!(fluid_kept["count"], 0, "{fluid_kept}");
-    assert_eq!(fluid_kept["skipped"][0]["kind"], "FLUID", "{fluid_kept}");
-    let fluid_cleared = h.checked("bake.clear", json!({"kind": "FLUID"}));
-    assert_eq!(fluid_cleared["cleared_count"], 1, "{fluid_cleared}");
-    assert_eq!(
-        h.script(fluid_state)[0],
-        false,
-        "fluid cache after bake.clear"
-    );
-    h.script(
-        r#"for (const name of ["FluidDomain", "FluidFlow"]) D.objects.remove(D.objects.get(name));
-return true;"#,
-    );
+    // Exercise GPU configuration validation without opening a device. An omitted
+    // solver and AUTO must reach the same backend as an explicit GPU request.
+    for solver in [None, Some("AUTO"), Some("GPU")] {
+        let mut params = json!({"kind":"FLUID","gpu_fluid":{"mode":"invalid"}});
+        if let Some(solver) = solver {
+            params["solver"] = json!(solver);
+        }
+        let err = h.fails("bake.physics", params);
+        assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
+        assert!(err.message.contains("Unknown fluid mode"), "{err:?}");
+    }
+    let err = h.fails("bake.physics", json!({"kind":"FLUID","solver":"MANTAFLOW"}));
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+    assert!(err.message.contains("MANTAFLOW"), "{err:?}");
+    let err = h.fails("bake.clear", json!({"kind":"FLUID"}));
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
 
     // ------------------------------------------- geometry-nodes bake range
     // The requested range is baked, not the scene's, and the scene range survives.

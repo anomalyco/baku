@@ -281,10 +281,8 @@ dependencies = [
  "ba-edit",
  "ba-eval-gpu",
  "ba-ext",
- "ba-fluid",
  "ba-fluid-gpu",
  "ba-frames",
- "ba-freestyle",
  "ba-imaging",
  "ba-mcp",
  "ba-protocol",
@@ -515,15 +513,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ba-fluid"
-version = "0.7.5"
-dependencies = [
- "libc",
- "psychoscript",
- "serde_json",
-]
-
-[[package]]
 name = "ba-fluid-gpu"
 version = "0.7.5"
 dependencies = [
@@ -563,16 +552,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
-]
-
-[[package]]
-name = "ba-freestyle"
-version = "0.7.5"
-dependencies = [
- "blender-sys",
- "libc",
- "psychoscript",
- "psychoscript-std",
 ]
 
 [[package]]
@@ -660,16 +639,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "ba-proof"
-version = "0.7.5"
-dependencies = [
- "blender-sys",
- "image",
- "libc",
- "serde_json",
 ]
 
 [[package]]
@@ -911,7 +880,6 @@ dependencies = [
 name = "blender-sys"
 version = "0.7.5"
 dependencies = [
- "ba-fluid",
  "libc",
  "memchr",
  "serde_json",

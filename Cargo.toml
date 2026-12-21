@@ -6,7 +6,6 @@ members = [
     "crates/ba-farm",
     "crates/ba-bl-ops",
     "crates/ba-ffi",
-    "crates/ba-fluid",
     "crates/ba-fluid-gpu",
     "crates/ba-hair-gpu",
     "crates/ba-rigid-gpu",
@@ -16,7 +15,6 @@ members = [
     "crates/ba-bake-gpu",
     "crates/ba-cloth-gpu",
     "crates/blender-sys",
-    "crates/ba-freestyle",
     "crates/ufbx-write",
     "crates/ba-protocol",
     "crates/ba-ui-rpc",
@@ -37,7 +35,6 @@ members = [
     "crates/ba-cli",
     "crates/ba-bench",
     "crates/ba-chaos",
-    "crates/ba-proof",
     "crates/ba-test-support",
 ]
 exclude = ["third_party"]
@@ -45,7 +42,6 @@ exclude = ["third_party"]
 # The daemon pulls in the transport. Its standalone tests run in the farm suite.
 default-members = [
     "crates/ba-bl-ops",
-    "crates/ba-fluid",
     "crates/ba-fluid-gpu",
     "crates/ba-hair-gpu",
     "crates/ba-rigid-gpu",
@@ -55,7 +51,6 @@ default-members = [
     "crates/ba-bake-gpu",
     "crates/ba-cloth-gpu",
     "crates/blender-sys",
-    "crates/ba-freestyle",
     "crates/ufbx-write",
     "crates/ba-protocol",
     "crates/ba-ui-rpc",
@@ -76,7 +71,6 @@ default-members = [
     "crates/ba-cli",
     "crates/ba-bench",
     "crates/ba-chaos",
-    "crates/ba-proof",
     "crates/ba-test-support",
 ]
 

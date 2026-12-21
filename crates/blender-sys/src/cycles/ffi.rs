@@ -119,7 +119,6 @@ pub const RE_USE_PREVIEW: i32 = 1 << 1;
 pub const RE_USE_EEVEE_VIEWPORT: i32 = 1 << 3;
 pub const RE_USE_SHADING_NODES_CUSTOM: i32 = 1 << 4;
 pub const RE_USE_SPHERICAL_STEREO: i32 = 1 << 5;
-pub const RE_USE_CUSTOM_FREESTYLE: i32 = 1 << 8;
 
 /* eNodeSocketDatatype (DNA_node_types.h) */
 pub const SOCK_FLOAT: i32 = 0;

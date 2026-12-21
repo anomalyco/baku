@@ -1,6 +1,6 @@
 //! Independent regression suite for the RE-REVIEW-ASTRA remediations (round 2).
 //!
-//! One test per review item (M1-M8, S1-S3). Every test builds its own scene through script.run's
+//! Every test builds its own scene through script.run's
 //! bpy binding, uses a fresh session state and a per-process temporary directory, and asserts
 //! observable command/scene results only. Stock Blender is used for one optional fixture (an
 //! IDP_IDPARRAY, which only Python assigns); when it is absent the test falls back to patching a
@@ -9,7 +9,7 @@
 //! Cross-platform: std only (no libc, no /proc, no Unix-only imports); paths are built with
 //! PathBuf, and the FBX host-path check names every platform's absolute prefix.
 
-use ba_commands::{HandlerRegistry, SessionState, checkpoint};
+use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
 use blender_sys::{BlenderEngine, shared_engine};
@@ -96,13 +96,6 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn reset_clear(s: &mut Session<'_>) {
-    s.ok(
-        "session.reset",
-        json!({"width": 64, "height": 48, "fps": 24, "samples": 1, "clear_snapshots": true}),
-    );
-}
-
 fn save_blend(s: &mut Session<'_>, path: &Path) -> PathBuf {
     s.ok("session.save", json!({"path": path.to_string_lossy()}));
     path.to_path_buf()
@@ -128,10 +121,6 @@ fn write_blend(
     let made = s.run(&program);
     assert_eq!(made, json!(blocks.len()), "text blocks made: {made}");
     save_blend(s, &dir.join(name))
-}
-
-fn no_such_blend(dir: &Path) -> PathBuf {
-    dir.join("does-not-exist.blend")
 }
 
 // --------------------------------------------------------------------------- //
@@ -287,225 +276,6 @@ return {status: status, names: [...C.scene.objects].map((o) => o.name), selected
             "a created object must not become part of the restored selection: {created}"
         );
         assert_eq!(created["active"], json!("KeepB"), "{created}");
-    });
-}
-
-// --------------------------------------------------------------------------- //
-// M2a: Freestyle trust is per generation; native budget and status contracts
-// --------------------------------------------------------------------------- //
-
-#[test]
-fn m2a_freestyle_trust_is_per_generation_and_non_leaking() {
-    shared_engine(|eng| {
-        let mut s = Session::new(eng, "m2a-trust");
-        let dir = temp_dir("m2a-trust");
-        let plain = write_blend(&mut s, &dir, "plain.blend", &[]);
-        let throwing = write_blend(
-            &mut s,
-            &dir,
-            "throwing.blend",
-            &[("Boom", "throw new Error('boom');", true)],
-        );
-
-        // Fresh session: caller work, trusted.
-        reset(&mut s);
-        assert!(
-            s.state.freestyle_scripts_trusted,
-            "fresh session is trusted"
-        );
-        assert!(
-            eng.freestyle_get_allow_scripts(),
-            "engine bit follows state"
-        );
-
-        // A plain open replaces the caller's scene with the file's: untrusted.
-        s.ok("session.open", json!({"path": plain.to_string_lossy()}));
-        assert!(
-            !s.state.freestyle_scripts_trusted,
-            "plain open is untrusted"
-        );
-        assert!(
-            !eng.freestyle_get_allow_scripts(),
-            "the engine's bit must follow the plain open"
-        );
-
-        // A failed run_scripts open must not grant the old file anything, and must not leave the
-        // bit set after the failure.
-        let missing = no_such_blend(&dir);
-        let error = s.fail(
-            "session.open",
-            json!({"path": missing.to_string_lossy(), "run_scripts": true}),
-        );
-        assert!(
-            !s.state.freestyle_scripts_trusted,
-            "a failed open must not flip trust to true: {error:?}"
-        );
-        assert!(
-            !eng.freestyle_get_allow_scripts(),
-            "a failed open must not flip the engine bit: {error:?}"
-        );
-
-        // The open really succeeded, the block failed, and the rollback restored the prior scene's
-        // permission (untrusted), not an unconditional grant.
-        let error = s.fail(
-            "session.open",
-            json!({"path": throwing.to_string_lossy(), "run_scripts": true}),
-        );
-        let details = error.details.clone().unwrap_or_default();
-        assert_eq!(details["rolled_back"], json!(true), "{error:?}");
-        assert_eq!(
-            details["scene"]["freestyle_scripts_trusted"],
-            json!(false),
-            "the rolled-back scene's trust must be reported: {error:?}"
-        );
-        assert!(
-            !s.state.freestyle_scripts_trusted,
-            "a failed script must restore the prior scene's untrusted bit: {error:?}"
-        );
-        assert!(
-            !eng.freestyle_get_allow_scripts(),
-            "the engine bit must be restored with the scene: {error:?}"
-        );
-
-        // snapshot.save on an untrusted scene; reset (trusted); snapshot.restore puts it back.
-        s.ok("session.open", json!({"path": plain.to_string_lossy()}));
-        s.ok("snapshot.save", json!({"name": "untrusted"}));
-        reset(&mut s);
-        assert!(s.state.freestyle_scripts_trusted);
-        s.ok("snapshot.restore", json!({"name": "untrusted"}));
-        assert!(
-            !s.state.freestyle_scripts_trusted,
-            "snapshot.restore must restore the scene's untrusted bit"
-        );
-        assert!(
-            !eng.freestyle_get_allow_scripts(),
-            "snapshot.restore must set the engine bit from the snapshot"
-        );
-
-        // checkpoint.save / checkpoint.restore carries the bit too.
-        reset_clear(&mut s);
-        s.ok("session.open", json!({"path": plain.to_string_lossy()}));
-        let ckpt = dir.join("checkpoint");
-        std::fs::create_dir_all(&ckpt).unwrap();
-        let meta = checkpoint::save(&ckpt, eng, &mut s.state).expect("checkpoint save");
-        assert_eq!(meta["freestyle_scripts_trusted"], json!(false), "{meta}");
-        reset_clear(&mut s);
-        assert!(s.state.freestyle_scripts_trusted);
-        checkpoint::restore(&ckpt, &meta, eng, &mut s.state).expect("checkpoint restore");
-        assert!(
-            !s.state.freestyle_scripts_trusted,
-            "checkpoint.restore must resume untrusted"
-        );
-        assert!(
-            !eng.freestyle_get_allow_scripts(),
-            "checkpoint.restore must set the engine bit"
-        );
-
-        // Older records that do not carry the bit resume untrusted, never granted.
-        let mut old = meta.clone();
-        old.as_object_mut()
-            .unwrap()
-            .remove("freestyle_scripts_trusted");
-        reset_clear(&mut s);
-        checkpoint::restore(&ckpt, &old, eng, &mut s.state).expect("old checkpoint restore");
-        assert!(
-            !s.state.freestyle_scripts_trusted,
-            "a checkpoint without the trust field must resume untrusted"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    });
-}
-
-#[test]
-fn m2a_freestyle_budget_survives_reset_and_status_is_an_error() {
-    shared_engine(|eng| {
-        let mut s = Session::new(eng, "m2a-budget");
-        reset(&mut s);
-        s.run(
-            r#"
-const sc = C.scene;
-sc.render.engine = 'CYCLES';
-sc.cycles.samples = 2;
-sc.cycles.use_denoising = false;
-const cam = D.objects.new('Cam', D.cameras.new('Cam'));
-sc.collection.objects.link(cam);
-cam.location = [4.5, -4.5, 3.0];
-const d = Vector([0, 0, 0]).sub(cam.location);
-const back = d.mul(-1 / d.length);
-const right = Vector([0, 0, 1]).cross(back).normalized();
-const up = back.cross(right);
-cam.rotation_euler = Matrix([[right.x, up.x, back.x], [right.y, up.y, back.y], [right.z, up.z, back.z]]).to_euler('XYZ').toArray();
-sc.camera = cam;
-await bpy.ops.mesh.primitive_monkey_add();
-sc.render.use_freestyle = true;
-C.view_layer.use_freestyle = true;
-C.view_layer.freestyle_settings.mode = 'SCRIPT';
-return true;
-"#,
-        );
-        // One module exhausts the 2M per-module vertex budget while calling
-        // Operators.reset(true) between rounds. A native refusal is a negative status the shim
-        // turns into a thrown Error carrying the native diagnostic, never an integer the module
-        // could ignore; and reset(true) must not replenish the budget (otherwise no round is
-        // refused and the marker says caught=0).
-        s.run(
-            r#"
-const fs = C.view_layer.freestyle_settings;
-while (fs.modules.length > 0) fs.modules.remove(fs.modules[0]);
-const source = [
-  "import { Operators, TrueUP1D } from 'freestyle';",
-  "let caught = 0;",
-  "let native = 0;",
-  "for (let round = 0; round < 24; round++) {",
-  "  Operators.select(TrueUP1D());",
-  "  Operators.create(TrueUP1D(), [(stroke) => {",
-  "    try {",
-  "      const rc = stroke.resample(100000);",
-  "      if (typeof rc === 'number' && rc < 0) throw new Error('RETURNED_NEGATIVE: ' + rc);",
-  "    } catch (e) {",
-  "      const message = String(e.message);",
-  "      if (message.indexOf('RETURNED_NEGATIVE') >= 0) throw e;",
-  "      if (message.indexOf('budget') < 0) throw e;",
-  "      caught++;",
-  "      if (message.indexOf('native status') >= 0) native++;",
-  "      throw new Error('BUDGET caught=' + caught + ' native=' + native);",
-  "    }",
-  "  }]);",
-  "  Operators.reset(true);",
-  "}",
-  "throw new Error('BUDGET caught=' + caught + ' native=' + native);",
-].join('\n');
-const txt = D.texts.new('BudgetStyle.js');
-txt.from_string(source);
-const m = fs.modules.new();
-m.script = txt;
-m.use = true;
-return true;
-"#,
-        );
-        let dir = temp_dir("m2a-budget");
-        let out = dir.join("budget.png");
-        let error = s
-            .call(
-                "render.frame",
-                json!({"frame": 1, "path": out.to_string_lossy()}),
-            )
-            .expect_err("the budget style module must fail the render");
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("budget exceeded") && message.contains("native status -"),
-            "the budget must be refused as a native budget error, not escaped by reset: {message}"
-        );
-        assert!(
-            !message.contains("caught=0") && !message.contains("RETURNED_NEGATIVE"),
-            "Operators.reset() must not replenish the module's vertex budget: {message}"
-        );
-        assert!(
-            !message.contains("native=0") && !message.contains("RETURNED_NEGATIVE"),
-            "a negative native status must be a thrown Error carrying the diagnostic, not a number: {message}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -832,73 +602,6 @@ fn list_poselib_copies(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-// --------------------------------------------------------------------------- //
-// M5: a failed non-PNG Freestyle render leaves an existing file untouched
-// --------------------------------------------------------------------------- //
-
-#[test]
-fn m5_failed_exr_render_preserves_the_existing_file() {
-    shared_engine(|eng| {
-        let mut s = Session::new(eng, "m5-exr");
-        reset(&mut s);
-        let dir = temp_dir("m5-exr");
-        s.run(
-            r#"
-const sc = C.scene;
-sc.render.engine = 'CYCLES';
-sc.cycles.samples = 1;
-sc.cycles.use_denoising = false;
-sc.render.resolution_x = 32;
-sc.render.resolution_y = 24;
-sc.render.resolution_percentage = 100;
-const cam = D.objects.new('Cam', D.cameras.new('Cam'));
-sc.collection.objects.link(cam);
-cam.location = [4.5, -4.5, 3.0];
-const d = Vector([0, 0, 0]).sub(cam.location);
-const back = d.mul(-1 / d.length);
-const right = Vector([0, 0, 1]).cross(back).normalized();
-const up = back.cross(right);
-cam.rotation_euler = Matrix([[right.x, up.x, back.x], [right.y, up.y, back.y], [right.z, up.z, back.z]]).to_euler('XYZ').toArray();
-sc.camera = cam;
-await bpy.ops.mesh.primitive_monkey_add();
-sc.render.use_freestyle = true;
-C.view_layer.use_freestyle = true;
-const fs = C.view_layer.freestyle_settings;
-fs.mode = 'SCRIPT';
-while (fs.modules.length > 0) fs.modules.remove(fs.modules[0]);
-const txt = D.texts.new('BadStyle.js');
-txt.from_string("throw new Error('deliberate style failure');");
-const m = fs.modules.new();
-m.script = txt;
-m.use = true;
-return true;
-"#,
-        );
-
-        let sentinel = b"PRE-EXISTING EXR SENTINEL BYTES\n".repeat(8);
-        for name in ["out.exr", "out.jpg"] {
-            let out = dir.join(name);
-            std::fs::write(&out, &sentinel).unwrap();
-            let error = s
-                .call(
-                    "render.frame",
-                    json!({"frame": 1, "path": out.to_string_lossy()}),
-                )
-                .expect_err("a throwing style module must fail the render");
-            let message = format!("{error:?}");
-            assert!(
-                message.contains("style") || message.contains("deliberate style failure"),
-                "{name}: the render must fail on the style module: {message}"
-            );
-            assert_eq!(
-                std::fs::read(&out).unwrap(),
-                sentinel,
-                "{name}: a failed render must not touch the existing file"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    });
-}
 // --------------------------------------------------------------------------- //
 // glTF helpers: a GLB's JSON and binary chunk, and float accessors
 // --------------------------------------------------------------------------- //
@@ -2052,10 +1755,10 @@ fn s1_abi_manifest_is_complete() {
             .unwrap_or_else(|| panic!("no struct_sizes: {manifest}"));
         assert!(
             sizes
-                .get("BaFrsLineSetPod")
+                .get("BaRenderEngineDesc")
                 .and_then(Value::as_u64)
                 .is_some_and(|n| n > 0),
-            "BaFrsLineSetPod must be listed with its size: {manifest}"
+            "BaRenderEngineDesc must be listed with its size: {manifest}"
         );
         let aligns = manifest["struct_alignments"]
             .as_object()
@@ -2063,7 +1766,7 @@ fn s1_abi_manifest_is_complete() {
         assert!(
             !aligns.is_empty()
                 && aligns
-                    .get("BaFrsLineSetPod")
+                    .get("BaRenderEngineDesc")
                     .and_then(Value::as_u64)
                     .is_some_and(|n| n > 0),
             "struct_alignments must describe the shared structs: {manifest}"

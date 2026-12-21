@@ -66,14 +66,6 @@ fn take_dirty_override() -> Option<bool> {
     DIRTY_OVERRIDE.with(|cell| cell.replace(None))
 }
 
-/// The Freestyle style-module failure recorded for the render in progress, if any. The render
-/// handlers fail before publishing; a GPU render lane reads it here too, so a failure that happened
-/// inside the worker's engine is reported to the author instead of its last frame counting as a
-/// successful render.
-pub fn freestyle_script_error() -> Option<String> {
-    ba_freestyle::last_script_error()
-}
-
 pub struct HandlerRegistry {
     handlers: BTreeMap<String, HandlerFn>,
     names: Vec<String>,
@@ -117,7 +109,6 @@ impl Admitted {
 
 impl HandlerRegistry {
     pub fn new() -> Self {
-        ba_freestyle::register_hooks();
         let mut reg = Self {
             handlers: BTreeMap::new(),
             names: Vec::new(),
@@ -212,13 +203,6 @@ impl HandlerRegistry {
         // A render's elapsed_ms is the whole call: the editor's sync and dispatch too.
         let started = std::time::Instant::now();
         let cmd = admitted.cmd();
-        // The scene decides whether its Freestyle style scripts may run, and the session state
-        // carries that bit: a fresh session's scene is the caller's own (trusted), a file's styles
-        // are trusted only when session.open's run_scripts opted in, and a checkpoint resumes the
-        // bit it recorded. Deriving the engine's bit from the state before every command means no
-        // path — a plain open, a failed open, a rollback, a snapshot or a parked session — can
-        // leave a grant behind that the current scene never had.
-        engine.freestyle_set_allow_scripts(state.freestyle_scripts_trusted);
         let spec = specs.get(cmd).expect("admitted commands have a spec");
         let handler = self.handlers[cmd];
         let mut clean_params = admitted.params.clone();

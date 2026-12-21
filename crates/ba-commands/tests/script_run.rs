@@ -107,6 +107,20 @@ fn script_run_calls_commands_reports_calls_and_errors() {
 }
 
 #[test]
+fn legacy_fluid_operators_are_unavailable() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        for op in ["bake_all", "free_all"] {
+            let code = format!("return bpy.ops.fluid.{op}.poll();");
+            assert_eq!(s.script(&code).unwrap()["result"], false);
+            let code = format!("await bpy.ops.fluid.{op}({{}});");
+            let err = s.script(&code).unwrap_err();
+            assert!(err.message.contains("MANTAFLOW"), "{err:?}");
+        }
+    });
+}
+
+#[test]
 fn fluid_sequence_calls_resolve_the_effective_script_root_before_solving_or_loading() {
     shared_engine(|eng| {
         let mut s = Session::new(eng);

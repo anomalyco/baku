@@ -289,9 +289,6 @@ pub fn save(
             created_at,
             bytes,
             objects,
-            // The scene's trust travels with the scene: snapshot.restore puts it back through
-            // engine.freestyle_set_allow_scripts instead of inheriting the process's current bit.
-            freestyle_scripts_trusted: state.freestyle_scripts_trusted,
             loaded_source: state.loaded_source.clone(),
             // A snapshot retains policy, never ownership of an inactive shot.
             access: crate::state::SceneAccess {
@@ -370,12 +367,6 @@ fn restore_to(
                 "The scene was restored from the snapshot, but the session's own .blend path could not be put back; save the session before rendering or opening another file.",
             )
         })?;
-    // The scene's Freestyle trust comes back with the scene, never from what the process ran last.
-    let trusted = state
-        .snapshots
-        .get(name)
-        .is_some_and(|meta| meta.freestyle_scripts_trusted);
-    state.freestyle_scripts_trusted = trusted;
     state.loaded_source = state
         .snapshots
         .get(name)
@@ -384,7 +375,6 @@ fn restore_to(
         source.file = prev_fp.clone().into();
     }
     state.restore_access(state.snapshots[name].access.clone());
-    engine.freestyle_set_allow_scripts(trusted);
 
     state.metal_tile_cap = None;
     state.current_snapshot = Some(name.to_string());

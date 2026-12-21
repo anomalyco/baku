@@ -729,47 +729,7 @@ impl Replica {
         Ok(())
     }
 
-    /// Run one dispatched task. The author's scene trust is applied for the render it belongs to
-    /// and dropped immediately after: a warm lane is reused for another document, and a scene's
-    /// Freestyle style scripts must never inherit the previous one's permission.
     fn render(&mut self, task: Task) -> Result<Message, CommandError> {
-        let op = task.op;
-        let trusted = task.freestyle_scripts_trusted && !matches!(op, Operation::Preview);
-        let render_op = !matches!(op, Operation::Bake | Operation::BakeImage);
-        let result = if !render_op {
-            // A bake renders no Freestyle strokes and runs no style module.
-            self.render_lane(task)
-        } else {
-            self.state.freestyle_scripts_trusted = trusted;
-            self.engine.freestyle_set_allow_scripts(trusted);
-            let result = self.render_lane(task);
-            self.engine.freestyle_set_allow_scripts(false);
-            self.state.freestyle_scripts_trusted = false;
-            result
-        };
-        match result {
-            // A style module that failed inside the worker's engine fails the task even when the
-            // handler reported a result: the author never receives a value for a render whose
-            // styles did not run. Only a render that reached its handler is checked (a bake runs
-            // no style module, and a NeedBase reply rendered nothing).
-            Ok(Message::Done(value, status)) if render_op => {
-                match ba_commands::freestyle_script_error() {
-                    None => Ok(Message::Done(value, status)),
-                    Some(message) => {
-                        self.revision = None;
-                        Err(CommandError::new(ErrorCode::BlenderError, message)
-                            .with_hint(
-                                "Port custom Freestyle style modules to Psychoscript (JavaScript) using `import { Operators, ... } from \"freestyle\"`, or switch Freestyle control mode to EDITOR.",
-                            )
-                            .with_details(json!({"freestyle_script_error": true})))
-                    }
-                }
-            }
-            other => other,
-        }
-    }
-
-    fn render_lane(&mut self, task: Task) -> Result<Message, CommandError> {
         #[cfg(feature = "farm")]
         if task.config.farm
             && let Some(session) = gpu::owner_session()
@@ -1020,11 +980,8 @@ pub fn serve() -> Result<(), String> {
         commands: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
         state: {
-            // The lane's own scene is nobody's: each task carries its author's trust bit and it
-            // is applied for that render alone.
             let mut state = SessionState::new("render");
             state.render_replica = true;
-            state.freestyle_scripts_trusted = false;
             state
         },
         revision: None,
@@ -1212,7 +1169,6 @@ fn private_execution_carries_the_permit_only_for_its_sequence() {
                 ..Default::default()
             },
             frames: None,
-            freestyle_scripts_trusted: false,
             metal_tile_cap: None,
         });
         let mut wire = Vec::new();

@@ -1,12 +1,9 @@
-//! render.frame and render.contact_sheet with preset "wireframe": Workbench clay with every edge
-//! drawn by Freestyle. The render shows dark edge lines over the clay, and the scene comes back
-//! exactly as it was: the canonical digest (which covers the scene's shading, Freestyle settings,
-//! line sets and line styles) and direct reads of every field the preset writes, with no line
-//! style or line set left behind.
+//! Workbench wireframe previews draw dark outlines over clay. Check the pixels and
+//! verify both frame and contact sheet renders restore the original scene.
 //!
 //! GPU-backed, so #[ignore]d like the RS-11 suite. Run with:
 //!
-//! cargo test -p ba-commands --features script --test render_wireframe_gpu -- --ignored --test-threads=1
+//! cargo test -p ba-commands --features script --test integration -- render_wireframe_gpu --ignored --test-threads=1
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, GpuMode};
@@ -16,8 +13,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 /// A bright subdivided cube in front of a camera, flat object-colour shading (so a plain
-/// workbench render has no dark pixels), Freestyle off, and one line set of the scene's own with
-/// its own line style, which the preset must switch off and leave alone.
+/// workbench render has no dark pixels).
 const SCENE: &str = r#"
 const sc = C.scene;
 for (const o of [...D.objects]) D.objects.remove(o, {do_unlink: true});
@@ -42,17 +38,10 @@ s.show_object_outline = false;
 s.show_shadows = false;
 s.show_xray = false;
 sc.view_settings.view_transform = "Standard";
-sc.render.use_freestyle = false;
-const fs = C.view_layer.freestyle_settings;
-fs.crease_angle = 2.0;
-const own = fs.linesets.length ? fs.linesets[0] : fs.linesets.new("Own");
-own.linestyle = D.linestyles.new("UserStyle");
-own.show_render = true;
 return D.objects.length;
 "#;
 
-/// Every field the preset writes and every data-block it adds or removes, read as an author sees
-/// them.
+/// Every shading field the preset writes, as seen by the author.
 const READS: &str = r#"
 const sc = C.scene, s = sc.display.shading;
 return {
@@ -63,20 +52,6 @@ return {
     show_object_outline: s.show_object_outline,
     object_outline_color: Array.from(s.object_outline_color),
   },
-  use_freestyle: sc.render.use_freestyle,
-  layers: sc.view_layers.map(vl => {
-    const fs = vl.freestyle_settings;
-    return {
-      name: vl.name, use_freestyle: vl.use_freestyle, mode: fs.mode,
-      crease_angle: fs.crease_angle, use_culling: fs.use_culling,
-      as_render_pass: fs.as_render_pass, active_index: fs.linesets.active_index,
-      linesets: fs.linesets.map(l => ({
-        name: l.name, show_render: l.show_render,
-        linestyle: l.linestyle ? l.linestyle.name : null,
-      })),
-    };
-  }),
-  linestyles: D.linestyles.map(l => [l.name, l.users]),
 };
 "#;
 

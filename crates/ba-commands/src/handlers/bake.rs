@@ -1,14 +1,9 @@
 //! Physics/simulation bake handlers ("bake.physics", "bake.clear").
 //!
-//! Blender 5.3 exposes simulation caches only through operators. All parameter
-//! parsing, type/frame validation, object filtering and result assembly are pure
-//! Rust; the bakes themselves run in C through `ba_bake_op_json`, which walks
-//! BKE_ptcache_* / BKE_fluid_* / simulation caches directly
-//! (`bake_physics_via_blender`, `bake_clear_via_blender`).
-//! kind=FLUID with solver="GPU" skips Mantaflow and runs the pure-Rust ba-fluid-gpu
-//! solver instead (see `super::fluid_gpu`). kind=CLOTH and kind=SOFT_BODY with
-//! solver="AUTO" or "GPU" use the GPU XPBD/tetrahedral solvers when supported (see
-//! `super::cloth_gpu`), and fall back to Blender with solver="AUTO".
+//! FLUID runs directly on the Rust/WGSL solver (see `super::fluid_gpu`). AUTO
+//! selects Blender point caches and Geometry Nodes, not a GPU fluid simulation.
+//! CLOTH and SOFT_BODY use the GPU XPBD/tetrahedral solvers when supported
+//! (see `super::cloth_gpu`) and fall back to Blender with solver="AUTO".
 //!
 //! Parameter contract (ba-spec bake.physics / bake.clear):
 //!   bake.physics: {kind: AUTO|POINT_CACHE|RIGIDBODY|CLOTH|SOFT_BODY|FLUID|PARTICLE|GEONODES,
@@ -17,13 +12,11 @@
 //!   bake.clear:   {kind, objects: [string], all: bool}
 //! Older direct-handler aliases are still read: type/types (lowercase families) and
 //! frame_step.
-//! Point caches, fluid domains and Geometry Nodes simulation zones all honour
-//! objects and the requested frame range. A fluid domain bakes through Blender's
-//! FLUID_OT_bake_all (synchronous when executed), with the domain's cache range set
-//! to the request. Geometry Nodes simulation bakes use the scene range, so the
+//! Point caches and Geometry Nodes simulation zones honour the object filter
+//! and frame range. Geometry Nodes simulation bakes use the scene range, so the
 //! scene range is set to the request for the bake and restored afterwards.
 //! A bake that matched caches but baked none of them fails instead of reporting
-//! an empty success, and kind=FLUID without a fluid domain is INVALID_STATE.
+//! an empty success.
 //! One point cache can have several owners (the rigid-body world is a single scene-level
 //! cache every rigid body reports), so the shim bakes each distinct cache once and lists its
 //! owners; a baked row's `objects` carries them.
@@ -41,20 +34,19 @@ use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::time::Instant;
 
-const BAKE_TYPES: [&str; 7] = [
+const CACHE_TYPES: [&str; 6] = [
     "point_cache",
     "cloth",
     "softbody",
     "rigidbody",
-    "fluid",
     "particle",
     "geometry_nodes",
 ];
 
-/// Blender PTCACHE_TYPE_* ids each bake family selects; None = every point cache.
-fn pt_types(types: &[&str]) -> Option<Vec<i64>> {
+/// Blender PTCACHE_TYPE_* ids. Never include the legacy smoke caches (3 and 4).
+fn pt_types(types: &[&str]) -> Vec<i64> {
     if types.contains(&"point_cache") {
-        return None;
+        return vec![0, 1, 2, 5, 6, 7];
     }
     let mut ids = Vec::new();
     for ty in types {
@@ -66,7 +58,7 @@ fn pt_types(types: &[&str]) -> Option<Vec<i64>> {
             _ => &[],
         });
     }
-    Some(ids)
+    ids
 }
 
 /// The spec's kind (BAKE_KINDS) for a Blender PTCACHE_TYPE_* id.
@@ -75,7 +67,6 @@ fn kind_of_pt_type(pt_type: i64) -> &'static str {
         0 => "SOFT_BODY",
         1 | 7 => "PARTICLE",
         2 => "CLOTH",
-        3 | 4 => "FLUID",
         6 => "RIGIDBODY",
         _ => "POINT_CACHE",
     }
@@ -177,8 +168,8 @@ fn canonical_bake_type(raw: &str) -> Option<&'static str> {
 fn resolve_types(params: &Value) -> Result<Vec<&'static str>, CommandError> {
     let hint = || {
         format!(
-            "Use kind: \"AUTO\" or one of POINT_CACHE, RIGIDBODY, CLOTH, SOFT_BODY, FLUID, PARTICLE, GEONODES (older aliases {:?} are accepted).",
-            BAKE_TYPES
+            "Use kind: \"AUTO\", \"FLUID\" or one of the cache families {:?}.",
+            CACHE_TYPES
         )
     };
     let mut requested: Vec<String> = Vec::new();
@@ -225,7 +216,7 @@ fn resolve_types(params: &Value) -> Result<Vec<&'static str>, CommandError> {
             return Err(invalid(format!("Unknown bake type '{}'", raw), hint()));
         };
         if canonical == "all" {
-            for ty in BAKE_TYPES {
+            for ty in CACHE_TYPES {
                 if !out.contains(&ty) {
                     out.push(ty);
                 }
@@ -233,6 +224,12 @@ fn resolve_types(params: &Value) -> Result<Vec<&'static str>, CommandError> {
         } else if !out.contains(&canonical) {
             out.push(canonical);
         }
+    }
+    if out.contains(&"fluid") && out.len() != 1 {
+        return Err(invalid(
+            "FLUID cannot be combined with other cache types",
+            "Request kind: \"FLUID\" separately.",
+        ));
     }
     Ok(out)
 }
@@ -296,15 +293,9 @@ fn bake_physics_via_blender(
         "frame_step": request.frame_step,
         "overwrite": request.overwrite,
     });
-    if let Some(ids) = pt_types(request.types) {
-        payload["pt_types"] = json!(ids);
-    }
+    payload["pt_types"] = json!(pt_types(request.types));
     let want_gn = request.types.contains(&"geometry_nodes");
-    let want_fluid = request.types.contains(&"fluid");
-    let want_pt = request
-        .types
-        .iter()
-        .any(|t| *t != "geometry_nodes" && *t != "fluid");
+    let want_pt = request.types.iter().any(|t| *t != "geometry_nodes");
     let frames = (request.frame_end - request.frame_start) / request.frame_step + 1;
     let mut baked = Vec::new();
     let mut skipped = Vec::new();
@@ -347,10 +338,6 @@ fn bake_physics_via_blender(
                 "elapsed_ms": round_ms(c.get("ms").and_then(Value::as_f64).unwrap_or(0.0)),
             }));
         }
-    }
-
-    if want_fluid {
-        bake_fluid(engine, request, &mut baked, &mut skipped, &mut errors)?;
     }
 
     if want_gn {
@@ -757,140 +744,6 @@ fn op_failed_because(raw: &str) -> Option<String> {
         })
 }
 
-/// The frames a cache file's stem names, Blender's `BLI_path_frame` naming: one frame
-/// (`fluid_data_0007` → 7..=7), or a compressed cache's range (`fluid_data_0001_0007` → 1..=7).
-fn cache_frames_of(path: &std::path::Path) -> Option<(i64, i64)> {
-    let stem = path.file_stem()?.to_str()?;
-    let frame = |part: &str| {
-        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| part.parse::<i64>().ok())
-            .flatten()
-    };
-    let mut parts = stem.rsplit('_');
-    let last = frame(parts.next()?)?;
-    match parts.next().and_then(frame) {
-        Some(first) => Some((first, last)),
-        None => Some((last, last)),
-    }
-}
-
-/// Verify that a finished FLUID bake really wrote its payload: the domain's cache directory must
-/// hold a non-empty, freshly written data file for EVERY frame of the range. The operator finishing
-/// and the domain's flags (`has_cache_baked_data`, `cache_frame_pause_data`) say a bake ran, not
-/// that the bytes reached the disk: a directory left from an earlier bake, a failed write, a
-/// truncated close or a hole in the middle of the range would otherwise be reported as a
-/// successful bake (Blender writes `<cache_directory>/data/<name>_####.<ext>`, MANTA::getFile).
-fn fluid_cache_written(
-    engine: &BlenderEngine,
-    settings: &str,
-    frame_start: i64,
-    frame_end: i64,
-    since: std::time::SystemTime,
-) -> Result<(), String> {
-    let raw = rna_value(engine, &format!("{settings}.cache_directory"));
-    let raw = raw.as_str().unwrap_or("").trim();
-    if raw.is_empty() {
-        return Err(
-            "the domain has no cache_directory, so the bake had nowhere to write its cache"
-                .to_string(),
-        );
-    }
-    let dir = crate::expand_path(raw, &engine.file_path())
-        .map_err(|e| format!("cache_directory '{raw}': {}", e.message))?;
-    let data = std::path::Path::new(&dir).join("data");
-    if !data.is_dir() {
-        return Err(format!(
-            "the bake finished but wrote no cache: {} is not a directory",
-            data.display()
-        ));
-    }
-    // A little tolerance: a filesystem may round a modification time down, and a compressed
-    // cache's writer closes the file a moment after the operator returns.
-    let fresh = since
-        .checked_sub(std::time::Duration::from_secs(2))
-        .unwrap_or(since);
-    let mut found: Vec<(i64, i64, u64)> = Vec::new();
-    let mut stale: Vec<(i64, i64)> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&data) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some((first, last)) = cache_frames_of(&path) else {
-                continue;
-            };
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            if metadata.len() == 0 {
-                continue;
-            }
-            let modified = metadata.modified().ok();
-            if modified.is_some_and(|when| when < fresh) {
-                stale.push((first, last));
-                continue;
-            }
-            found.push((first, last, metadata.len()));
-        }
-    }
-    let covers = |frame: &i64| {
-        found
-            .iter()
-            .any(|(first, last, _)| *first <= *frame && *frame <= *last)
-    };
-    let mut missing: Vec<i64> = Vec::new();
-    let mut frame = frame_start;
-    while frame <= frame_end {
-        if !covers(&frame) {
-            if missing.len() < 32 {
-                missing.push(frame);
-            } else {
-                // Still a failure, but the report stays bounded on a huge range.
-                missing.push(frame_end);
-                break;
-            }
-        }
-        frame += 1;
-    }
-    if !missing.is_empty() {
-        // Bounded lists: a cache with thousands of frames must not turn its failure into a
-        // multi-megabyte message.
-        let range = |first: i64, last: i64| {
-            if first == last {
-                first.to_string()
-            } else {
-                format!("{first}..{last}")
-            }
-        };
-        let mut have: Vec<String> = found
-            .iter()
-            .take(32)
-            .map(|(first, last, _)| range(*first, *last))
-            .collect();
-        if found.len() > have.len() {
-            have.push(format!("... ({} in all)", found.len()));
-        }
-        let stale_total = stale.len();
-        let mut stale: Vec<String> = stale
-            .iter()
-            .take(32)
-            .map(|(first, last)| range(*first, *last))
-            .collect();
-        if stale_total > stale.len() {
-            stale.push(format!("... ({stale_total} in all)"));
-        }
-        return Err(format!(
-            "the bake finished but {} holds no non-empty fresh data file for frame(s) {:?} (fresh frames present: {:?}; older frames present: {:?})",
-            data.display(),
-            missing,
-            have,
-            stale
-        ));
-    }
-    Ok(())
-}
-
 /// Scene objects (honouring the filter) with their modifier names.
 fn scene_objects(engine: &BlenderEngine, filter: &[String]) -> Vec<(String, Vec<String>)> {
     let inspect: Value = engine
@@ -946,30 +799,6 @@ fn geonodes_objects(engine: &BlenderEngine, filter: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Fluid modifiers of the filtered objects: (object, RNA path of the modifier, fluid_type).
-fn fluid_modifiers(engine: &BlenderEngine, filter: &[String]) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    for (name, modifiers) in scene_objects(engine, filter) {
-        for modifier in modifiers {
-            let path = format!(
-                "objects[{}].modifiers[{}]",
-                rna_key(&name),
-                rna_key(&modifier)
-            );
-            if rna_value(engine, &format!("{path}.type")) != "FLUID" {
-                continue;
-            }
-            let fluid_type = rna_value(engine, &format!("{path}.fluid_type"));
-            out.push((
-                name.clone(),
-                path,
-                fluid_type.as_str().unwrap_or("NONE").to_string(),
-            ));
-        }
-    }
-    out
-}
-
 /// Run `f` with the scene frame range set to start..=end, then restore it.
 /// Setting start before end is always valid (RNA keeps start <= end).
 pub(crate) fn with_scene_range<T>(
@@ -990,120 +819,6 @@ pub(crate) fn with_scene_range<T>(
     let out = f();
     set(old_start, old_end)?;
     Ok(out)
-}
-
-/// Bake every fluid domain the request selects over the requested range.
-fn bake_fluid(
-    engine: &BlenderEngine,
-    request: &BakeRequest<'_>,
-    baked: &mut Vec<Value>,
-    skipped: &mut Vec<Value>,
-    errors: &mut Vec<String>,
-) -> Result<(), CommandError> {
-    let fluids = fluid_modifiers(engine, request.objects);
-    let domains: Vec<&(String, String, String)> = fluids
-        .iter()
-        .filter(|(_, _, fluid_type)| fluid_type == "DOMAIN")
-        .collect();
-    if domains.is_empty() {
-        // AUTO quietly skips scenes without fluid; an explicit FLUID bake must not
-        // report success for nothing.
-        if request.types == ["fluid"] {
-            let others: Vec<Value> = fluids
-                .iter()
-                .map(|(object, _, fluid_type)| json!({"object": object, "fluid_type": fluid_type}))
-                .collect();
-            return Err(CommandError::new(
-                ErrorCode::InvalidState,
-                "kind=FLUID found no fluid domain to bake",
-            )
-            .with_hint("Fluid simulations bake through their DOMAIN object: pass the domain in objects (or omit objects), and add a Fluid modifier with fluid_type DOMAIN if the scene has none.")
-            .with_details(json!({"requested_objects": request.objects, "fluid_objects": others})));
-        }
-        return Ok(());
-    }
-    for (object, path, _) in domains {
-        let settings = format!("{path}.domain_settings");
-        let active = json!({"active_object": object}).to_string();
-        if rna_value(engine, &format!("{settings}.has_cache_baked_any")) == true {
-            if !request.overwrite {
-                skipped.push(json!({"object": object, "kind": "FLUID", "reason": "already_baked"}));
-                continue;
-            }
-            if let Err(error) = engine.op_call_json("FLUID_OT_free_all", "{}", Some(&active)) {
-                errors.push(format!(
-                    "{object}: could not free the old FLUID cache: {error:?}"
-                ));
-                continue;
-            }
-        }
-        let start_path = format!("{settings}.cache_frame_start");
-        let end_path = format!("{settings}.cache_frame_end");
-        // Each setter clamps against the other bound; start, end, start converges.
-        for (p, v) in [
-            (&start_path, request.frame_start),
-            (&end_path, request.frame_end),
-            (&start_path, request.frame_start),
-        ] {
-            engine.rna_set_i32(p, v as i32).map_err(map_shim_err)?;
-        }
-        if rna_value(engine, &start_path) != request.frame_start
-            || rna_value(engine, &end_path) != request.frame_end
-        {
-            errors.push(format!(
-                "{object}: FLUID domain rejected the frame range {}..{}",
-                request.frame_start, request.frame_end
-            ));
-            continue;
-        }
-        let started = Instant::now();
-        // Every cache file this bake claims must have been written from here on: a frame left from
-        // an earlier bake is not this bake's payload.
-        let since = std::time::SystemTime::now();
-        let raw = match engine.op_call_json("FLUID_OT_bake_all", "{}", Some(&active)) {
-            Ok(raw) => raw,
-            Err(error) => {
-                errors.push(format!("{object}: FLUID bake failed: {error:?}"));
-                continue;
-            }
-        };
-        // The status and the reports, not just "the call returned".
-        if let Some(reason) = op_failed_because(&raw) {
-            errors.push(format!("{object}: FLUID bake did not run: {reason}"));
-            continue;
-        }
-        let reached = rna_value(engine, &format!("{settings}.cache_frame_pause_data"));
-        if rna_value(engine, &format!("{settings}.has_cache_baked_data")) != true
-            || reached != request.frame_end
-        {
-            errors.push(format!(
-                "{object}: FLUID bake stopped at frame {reached} of {}",
-                request.frame_end
-            ));
-            continue;
-        }
-        // The domain's flags say a bake ran; only the files say its payload was written.
-        if let Err(reason) = fluid_cache_written(
-            engine,
-            &settings,
-            request.frame_start,
-            request.frame_end,
-            since,
-        ) {
-            errors.push(format!("{object}: {reason}"));
-            continue;
-        }
-        baked.push(json!({
-            "object": object,
-            "objects": [object],
-            "kind": "FLUID",
-            "frame_start": request.frame_start,
-            "frame_end": request.frame_end,
-            "frame_count": request.frame_end - request.frame_start + 1,
-            "elapsed_ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
-        }));
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1472,11 +1187,8 @@ fn bake_clear_via_blender(
     request: &ClearRequest<'_>,
 ) -> Result<Value, CommandError> {
     let mut payload = json!({"types": request.types, "objects": request.objects});
-    if let Some(ids) = pt_types(request.types) {
-        payload["pt_types"] = json!(ids);
-    }
+    payload["pt_types"] = json!(pt_types(request.types));
     let want_gn = request.types.contains(&"geometry_nodes");
-    let want_fluid = request.types.contains(&"fluid");
     let raw = engine
         .bake_op_json("clear", &payload.to_string())
         .map_err(map_shim_err)?;
@@ -1503,30 +1215,6 @@ fn bake_clear_via_blender(
                 .collect()
         })
         .unwrap_or_default();
-    if want_fluid {
-        for (object, path, fluid_type) in fluid_modifiers(engine, request.objects) {
-            if fluid_type != "DOMAIN"
-                || rna_value(
-                    engine,
-                    &format!("{path}.domain_settings.has_cache_baked_any"),
-                ) != true
-            {
-                continue;
-            }
-            let active = json!({"active_object": object}).to_string();
-            match engine.op_call_json("FLUID_OT_free_all", "{}", Some(&active)) {
-                Ok(raw) => match op_failed_because(&raw) {
-                    None => cleared_count += 1,
-                    Some(reason) => {
-                        errors.push(format!("{object}: FLUID cache was not freed: {reason}"))
-                    }
-                },
-                Err(error) => {
-                    errors.push(format!("{object}: FLUID cache was not freed: {error:?}"))
-                }
-            }
-        }
-    }
     if want_gn {
         let inspect: Value = engine
             .scene_inspect_json()
@@ -1583,23 +1271,27 @@ fn bake_clear_via_blender(
 }
 
 /// Select the backend without opening a device.
-fn bake_solver(params: &Value, gpu_family: bool) -> Result<String, CommandError> {
+fn bake_solver(params: &Value) -> Result<String, CommandError> {
     match params.get("solver") {
-        None | Some(Value::Null) => Ok(if gpu_family { "AUTO" } else { "MANTAFLOW" }.to_string()),
+        None | Some(Value::Null) => Ok("AUTO".into()),
         Some(Value::String(raw)) => {
             let solver = raw.trim().to_ascii_uppercase();
             match solver.as_str() {
-                "MANTAFLOW" | "AUTO" | "BLENDER" | "GPU" => Ok(solver),
+                "AUTO" | "BLENDER" | "GPU" => Ok(solver),
+                "MANTAFLOW" => Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    "MANTAFLOW is no longer available",
+                ).with_hint("Use kind: \"FLUID\" with solver: \"GPU\" and gpu_fluid settings.")),
                 other => Err(invalid(
                     format!("Unknown bake solver '{other}'"),
-                    "Use AUTO or BLENDER for cloth and soft body, MANTAFLOW for fluid, or GPU for cloth, soft body, fluid and rigid bodies.",
+                    "Use AUTO, BLENDER for cloth and soft body, or GPU for cloth, soft body, fluid and rigid bodies.",
                 )
-                .with_details(json!({"fix": {"param": "solver", "accepted": ["MANTAFLOW", "AUTO", "BLENDER", "GPU"]}}))),
+                .with_details(json!({"fix": {"param": "solver", "accepted": ["AUTO", "BLENDER", "GPU"]}}))),
             }
         }
         Some(other) => Err(invalid(
             format!("'solver' must be a string, got {other}"),
-            "Use AUTO, BLENDER, MANTAFLOW or GPU.",
+            "Use AUTO, BLENDER or GPU.",
         )),
     }
 }
@@ -1765,6 +1457,12 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let cloth_only = types == ["cloth"];
     let softbody_only = types == ["softbody"];
     let preset = parse_rigid_preset(params)?;
+    if params.get("gpu_fluid").is_some() && types != ["fluid"] {
+        return Err(invalid(
+            "gpu_fluid requires kind: \"FLUID\"",
+            "Request the GPU fluid bake separately.",
+        ));
+    }
     if params.get("gpu_cloth").is_some() && !cloth_only {
         return Err(invalid(
             "gpu_cloth needs GPU cloth",
@@ -1782,13 +1480,7 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         Some(parse_rigid_solver(params)?)
     } else {
         // A GPU bake must select a single supported simulation family.
-        let solver = bake_solver(params, cloth_only || softbody_only)?;
-        if solver == "MANTAFLOW" && softbody_only {
-            return Err(invalid(
-                "MANTAFLOW bakes fluid only",
-                "Use solver: \"AUTO\", \"BLENDER\" or \"GPU\" for soft body.",
-            ));
-        }
+        let solver = bake_solver(params)?;
         if solver == "BLENDER" && !cloth_only && !softbody_only {
             return Err(invalid(
                 "BLENDER selects native cloth or soft body",
@@ -1796,12 +1488,6 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             ));
         }
         if matches!(solver.as_str(), "AUTO" | "GPU") && cloth_only {
-            if params.get("gpu_fluid").is_some() {
-                return Err(invalid(
-                    "gpu_fluid is incompatible with cloth",
-                    "Use gpu_cloth options.",
-                ));
-            }
             fallback = if frame_step != 1 {
                 Some("GPU cloth requires frame_step: 1".into())
             } else {
@@ -1820,12 +1506,6 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             }
         }
         if matches!(solver.as_str(), "AUTO" | "GPU") && softbody_only {
-            if params.get("gpu_fluid").is_some() {
-                return Err(invalid(
-                    "gpu_fluid is incompatible with soft body",
-                    "Use gpu_softbody options.",
-                ));
-            }
             fallback = if frame_step != 1 {
                 Some("GPU soft body requires frame_step: 1".into())
             } else {
@@ -1861,11 +1541,7 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
                 "Use kind: \"SOFT_BODY\", solver: \"GPU\".",
             ));
         }
-        if solver == "GPU" {
-            // The fluid path bakes liquid/smoke/fire only. AUTO (and `all`, or a mixed `types`
-            // list) also selects cloth, soft body, rigidbody, particle and geometry-nodes caches,
-            // which the GPU path would drop without a word — so a bake that asked for them is
-            // refused instead of reporting a success that baked less than the request named.
+        if types == ["fluid"] || solver == "GPU" {
             if types != ["fluid"] {
                 return Err(invalid(
                     format!(
@@ -2029,6 +1705,13 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
 pub fn handle_clear(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
     let types = resolve_types(params)?;
+    if types.contains(&"fluid") {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "bake.clear cannot clear GPU fluid sequences",
+        )
+        .with_hint("Rebake kind: \"FLUID\" with overwrite: true to replace a sequence."));
+    }
     let objects = if params.get("all").and_then(Value::as_bool) == Some(true) {
         Vec::new()
     } else {

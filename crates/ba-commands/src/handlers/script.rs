@@ -991,13 +991,13 @@ mod vm {
     ];
 
     /// The operator roots that render or bake for output: a program a .blend carries may not reach
-    /// them at all, whatever file root it was given. Rendering runs the scene's own Freestyle style
-    /// programs and writes frames; a bake frees and rewrites simulation caches. Both are the
+    /// them at all, whatever file root it was given. Rendering writes frames;
+    /// a bake frees and rewrites simulation caches. Both are the
     /// caller's authority, which the closed profile does not include.
     const FILE_DENIED_OP_ROOTS: &[&str] = &["bake", "render"];
 
     /// Why an operator is outside a file-carried program's profile, by name: the render/bake roots,
-    /// the object/fluid/point-cache bakes that spell the same authority under another root, and the
+    /// the object/point-cache bakes that spell the same authority under another root, and the
     /// two session-recovery readers that replace the open file.
     fn denied_operator(canonical: &str) -> Option<&'static str> {
         let root = canonical.split('.').next().unwrap_or("");
@@ -1006,8 +1006,6 @@ mod vm {
         }
         for prefix in [
             "object.bake",
-            "fluid.bake",
-            "fluid.free",
             "ptcache.bake",
             "ptcache.free",
             "particles.bake",
@@ -1956,9 +1954,6 @@ if (ba.mesh && ba.mesh.from_buffers) {
         prerun_access: crate::state::SceneAccess,
         prerun_dirty: Option<bool>,
         prerun_inputs: Option<crate::render_inputs::InputSnapshot>,
-        /// The scene's Freestyle trust before the run: a rollback restores the scene's own
-        /// permission, including when the run opened another file that changed it.
-        prerun_trust: Option<bool>,
         /// The pixels of the images the pre-run copy cannot bring back (see keep_unsaved_pixels).
         prerun_pixels: Vec<KeptPixels>,
         /// The run changed the scene (or was about to): report what changed.
@@ -2089,7 +2084,6 @@ if (ba.mesh && ba.mesh.from_buffers) {
             run.prerun_source = ctx.state.loaded_source.clone();
             run.prerun_access = ctx.state.access.clone();
             run.prerun_dirty = Some(ctx.state.dirty);
-            run.prerun_trust = Some(ctx.state.freestyle_scripts_trusted);
         }
         // An atomic run already has an exact preimage. Only compare it if the edit
         // commits; a rollback needs neither hash. A non-atomic run has no such copy.
@@ -2344,10 +2338,6 @@ if (ba.mesh && ba.mesh.from_buffers) {
                     lost_pixels = restore_unsaved_pixels(&run.prerun_pixels);
                     if let Some(dirty) = run.prerun_dirty {
                         ctx.state.dirty = dirty;
-                    }
-                    if let Some(trusted) = run.prerun_trust {
-                        ctx.state.freestyle_scripts_trusted = trusted;
-                        ctx.engine.freestyle_set_allow_scripts(trusted);
                     }
                 }
                 Err(err) => {
@@ -6601,13 +6591,6 @@ if (ba.mesh && ba.mesh.from_buffers) {
             if renders_on_gpu(&canonical) {
                 crate::handlers::gpu::acquire()?;
             }
-            // A stock render writes its output inside the call: one clear before it and one check
-            // after, so a Freestyle style module that failed during it fails the operator instead
-            // of leaving its frames as a finished render.
-            let style_render = canonical.split('.').next() == Some("render");
-            if style_render {
-                ba_freestyle::clear_script_error();
-            }
             let added = if canonical == "object.modifier_add" && args["type"] == "BOOLEAN" {
                 boolean_stacks(&override_value, args["use_selected_objects"] == true)
                     .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?
@@ -6633,13 +6616,6 @@ if (ba.mesh && ba.mesh.from_buffers) {
                         }
                     }
                 }
-            }
-            if style_render && let Some(message) = ba_freestyle::last_script_error() {
-                return Err(CommandError::new(ErrorCode::BlenderError, message)
-                    .with_hint(
-                        "Port custom Freestyle style modules to Psychoscript (JavaScript) using `import { Operators, ... } from \"freestyle\"`, or switch Freestyle control mode to EDITOR.",
-                    )
-                    .with_details(json!({"op": canonical, "freestyle_script_error": true})));
             }
             serde_json::from_str(&raw).map_err(|e| {
                 CommandError::new(
@@ -7375,6 +7351,17 @@ if (ba.mesh && ba.mesh.from_buffers) {
         // The canonical id names the poll and the execution alike, so a spelling that polls true
         // cannot run something else.
         let canonical = canonical_operator(&op);
+        // The shim can still list Blender's fluid operators. Never dispatch them:
+        // even freeing a cache would operate on a different solver's files.
+        if canonical.starts_with("fluid.") {
+            if args.get(1).is_null() {
+                return Ok(Val::bool(false));
+            }
+            let error =
+                CommandError::new(ErrorCode::InvalidState, "MANTAFLOW is no longer available")
+                    .with_hint("Use ba.fluid.solve to bake GPU fluid sequences.");
+            return Err(op_thrown(cx, shown, &error));
+        }
         // The native operators run in the bl_ops runtime (bpy.ops checks __bl_ops first), so a
         // call reaching here means that check was bypassed: refuse rather than fall back to the
         // stock operator, which a build without an interpreter does not have at all.

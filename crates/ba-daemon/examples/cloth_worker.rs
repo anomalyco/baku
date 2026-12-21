@@ -99,7 +99,6 @@ return true;
                 digest,
             },
             scratch: scratch.path().to_owned(),
-            freestyle_scripts_trusted: false,
             metal_tile_cap: None,
         }
     };

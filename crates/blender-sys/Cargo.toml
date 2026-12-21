@@ -6,7 +6,6 @@ license.workspace = true
 build = "build.rs"
 
 [dependencies]
-ba-fluid = { path = "../ba-fluid" }
 libc = { workspace = true }
 serde_json = { workspace = true }
 

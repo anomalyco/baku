@@ -1043,12 +1043,6 @@ fn check_scenes(
         if r.text(render, "engine").closed()? != "CYCLES" {
             return Err(ExportError::reason(ENGINE));
         }
-        if r.optional_flag(render, "use_freestyle")
-            .closed()?
-            .unwrap_or(false)
-        {
-            return Err(ExportError::reason(LOCAL_ONLY));
-        }
         if let Some(cycles) = r.optional_pointer(scene, "cycles").closed()?
             && r.optional_flag(cycles, "shading_system")
                 .closed()?

@@ -182,8 +182,7 @@ pub(super) fn register() {
         flag: ffi::RE_USE_SHADING_NODES_CUSTOM
             | ffi::RE_USE_EEVEE_VIEWPORT
             | ffi::RE_USE_PREVIEW
-            | ffi::RE_USE_SPHERICAL_STEREO
-            | ffi::RE_USE_CUSTOM_FREESTYLE,
+            | ffi::RE_USE_SPHERICAL_STEREO,
         update: Some(engine_update),
         render: Some(engine_render),
         render_frame_finish: Some(engine_render_frame_finish),

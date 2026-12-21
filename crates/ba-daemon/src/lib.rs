@@ -518,11 +518,6 @@ fn serve_in_runtime(
             .and_then(|()| queue.restore(&meta["job_history"]))
             .and_then(|()| state.inputs.rebase(&engine).map_err(|e| e.message))
             .map_err(retained)?;
-    } else {
-        // A fresh session serves the scene Blender started with, which is the caller's own: its
-        // Freestyle styles are caller work, trusted as such. (A restored session applied the bit
-        // it recorded, which is false for a file that was merely opened.)
-        engine.freestyle_set_allow_scripts(state.freestyle_scripts_trusted);
     }
     boot::enter(Stage::Socket);
     let (listener, identity) = bind_socket(&socket_path)?;

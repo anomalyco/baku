@@ -16,7 +16,6 @@ fn eligible(name: &str) -> Result<bool, String> {
         || scene.ptr("cycles")?.string("device")? != "GPU"
         || render.boolean("use_motion_blur")?
         || render.boolean("use_multiview")?
-        || render.boolean("use_freestyle")?
         || scene.opt("compositing_node_group")?.is_some()
         || scene
             .opt("sequence_editor")?

@@ -341,11 +341,6 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
     if reset.clear_snapshots {
         ctx.state.clear_snapshots();
     }
-    // A fresh session's styles are the caller's own, authored here with D and C: they are trusted
-    // like any other caller work. A file's are not, until session.open run_scripts says so. The
-    // state carries the bit, so the next command derives the engine's from it.
-    ctx.state.freestyle_scripts_trusted = true;
-    ctx.engine.freestyle_set_allow_scripts(true);
     ctx.state.dirty = false;
     // A reset is a complete outcome, not a partial one: the registry must not put back the dirty
     // flag of the scene it replaced.
@@ -360,9 +355,6 @@ struct PriorSession {
     copy: std::path::PathBuf,
     filepath: String,
     dirty: bool,
-    /// Whether the prior scene's Freestyle style scripts were trusted; a rollback restores the
-    /// scene's own permission, never an unconditional grant.
-    freestyle_scripts_trusted: bool,
     /// The unsaved pixel buffers of the prior scene's images, as the pre-run copy has them.
     pixels: Vec<crate::handlers::script::KeptPixels>,
 }
@@ -443,37 +435,23 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
             copy,
             filepath: ctx.engine.file_path(),
             dirty: ctx.state.dirty,
-            freestyle_scripts_trusted: ctx.state.freestyle_scripts_trusted,
             pixels,
         })
     } else {
         None
     };
-    // The file's Freestyle styles run only when the caller asked for its scripts: an untrusted
-    // file's styles are fail-closed, and the opt-in is what grants them. The bit is set only once
-    // the file really opened (below): a failed open must leave the current scene's permission as
-    // it was, not grant it to whatever the failed open left behind.
-    let prior_trust = ctx.state.freestyle_scripts_trusted;
     // Opening never executes anything Blender itself would run: its text scripts (any language)
     // run only through run_scripts, in Baku's confined Psychoscript VM below.
     let objects = match ctx.engine.file_open(Path::new(path)) {
         Ok(objects) => objects,
         Err(error) => {
-            // Nothing was opened: the prior copy is redundant, and the current scene keeps the
-            // permission it already had.
             if let Some(prior) = &prior {
                 let _ = std::fs::remove_file(&prior.copy);
             }
-            ctx.state.freestyle_scripts_trusted = prior_trust;
-            ctx.engine.freestyle_set_allow_scripts(prior_trust);
             return Err(map_shim_err(error));
         }
     };
     ctx.state.dirty = false;
-    // The open succeeded: the scene is now the file's, and its styles are trusted only when the
-    // caller opted in to its scripts.
-    ctx.state.freestyle_scripts_trusted = run_scripts;
-    ctx.engine.freestyle_set_allow_scripts(run_scripts);
     let mut result = json!({"path": path, "object_count": objects, "dirty": false});
     super::source::attach(&mut result, report);
     let old_access = std::mem::replace(&mut ctx.state.access, access);
@@ -543,11 +521,6 @@ fn rollback_open(
             .map(map_shim_err);
         ctx.state.dirty = prior.dirty;
         ctx.state.eval_pending = None;
-        // The prior scene is back, and its Freestyle styles are the ones it had — never an
-        // unconditional trust the plain-opened file before the open never held.
-        ctx.state.freestyle_scripts_trusted = prior.freestyle_scripts_trusted;
-        ctx.engine
-            .freestyle_set_allow_scripts(prior.freestyle_scripts_trusted);
         // The pixels the exact copy cannot carry: a dirty generated, packed or edited image comes
         // back as it was, and one whose buffer no longer fits is named rather than lost silently.
         let lost_pixels = crate::handlers::script::restore_unsaved_pixels(&prior.pixels);
@@ -556,7 +529,6 @@ fn rollback_open(
         details["scene"] = json!({
             "filepath": (!prior.filepath.is_empty()).then_some(prior.filepath.clone()),
             "dirty": prior.dirty,
-            "freestyle_scripts_trusted": prior.freestyle_scripts_trusted,
             "objects": live_object_count(ctx).ok(),
         });
         if !lost_pixels.is_empty() {
@@ -585,7 +557,6 @@ fn rollback_open(
         details["filepath"] = json!((!filepath.is_empty()).then_some(filepath));
         details["object_count"] = json!(live_object_count(ctx).ok());
         details["dirty"] = json!(ctx.state.dirty);
-        details["freestyle_scripts_trusted"] = json!(ctx.state.freestyle_scripts_trusted);
         details["recovery_file"] = json!(prior.copy.to_string_lossy());
         if let Some(failure) = &restore_failure {
             details["restore_error"] = json!(failure.message);

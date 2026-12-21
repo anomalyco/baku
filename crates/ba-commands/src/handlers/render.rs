@@ -1280,110 +1280,6 @@ fn last_shim_error(code: i32) -> ShimError {
     ShimError { code, message }
 }
 
-/// Start a top-level render with no Freestyle style-module error: one module's failure must not
-/// be cleared by a later module, camera, tile or chunk, and a previous command's failure must not
-/// be reported as this render's.
-fn clear_render_errors() {
-    ba_freestyle::clear_script_error();
-}
-
-/// The Freestyle style module that failed this render, if any: the command fails before it
-/// publishes an output file, on every render path (a still, a sequence chunk, a contact sheet's
-/// tiles).
-fn check_freestyle_script_error() -> Result<(), CommandError> {
-    if let Some(msg) = ba_freestyle::last_script_error() {
-        return Err(CommandError::new(ErrorCode::BlenderError, msg)
-            .with_hint(
-                "Port custom Freestyle style modules to Psychoscript (JavaScript) using `import { Operators, ... } from \"freestyle\"`, or switch Freestyle control mode to EDITOR.",
-            )
-            .with_details(json!({"freestyle_script_error": true})));
-    }
-    Ok(())
-}
-
-/// Before a render: the Freestyle styles of the scene must be runnable, and a failure of the
-/// `script` feature's VM must be reported even when this build has no Psychoscript at all.
-fn check_freestyle(eng: &BlenderEngine) -> Result<(), CommandError> {
-    check_freestyle_script_supported(eng)?;
-    check_freestyle_script_error()
-}
-
-/// A scene whose Freestyle control mode is SCRIPT runs Psychoscript style modules; a ba-daemon
-/// built without the `script` feature has no VM for them, so its renders must fail instead of
-/// publishing an image with no strokes.
-#[cfg(feature = "script")]
-fn check_freestyle_script_supported(_eng: &BlenderEngine) -> Result<(), CommandError> {
-    Ok(())
-}
-
-#[cfg(not(feature = "script"))]
-fn check_freestyle_script_supported(eng: &BlenderEngine) -> Result<(), CommandError> {
-    // Freestyle is per view layer, and a render draws every one of them: a scene whose second
-    // layer runs Psychoscript styles must fail exactly like its first. A settings read that fails
-    // is not "disabled": it fails closed, because the layer's control mode is then unknown.
-    let enabled = rna_bool(eng, "scene.render.use_freestyle").ok_or_else(|| {
-        CommandError::new(
-            ErrorCode::InvalidState,
-            "Cannot read scene.render.use_freestyle, so whether this scene renders Freestyle strokes is unknown; the render is refused instead of producing an image whose styles may not have run",
-        )
-        .with_hint("Check that the open .blend is readable and retry; save and reopen the scene if the shader or data-block state is corrupt.")
-    })?;
-    if !enabled {
-        return Ok(());
-    }
-    let layers = eng.rna_get_json("scene.view_layers").map_err(|e| {
-        CommandError::new(
-            ErrorCode::InvalidState,
-            format!(
-                "Cannot read the scene's view layers, so whether any renders Psychoscript Freestyle styles is unknown: {}",
-                e.message
-            ),
-        )
-    })?;
-    let layers: Value = serde_json::from_str(&layers).map_err(|e| {
-        CommandError::new(
-            ErrorCode::InvalidState,
-            format!("scene.view_layers returned invalid JSON ({e}); the render is refused"),
-        )
-    })?;
-    let names = layers.as_array().filter(|names| !names.is_empty()).ok_or_else(|| {
-        CommandError::new(
-            ErrorCode::InvalidState,
-            "The scene reports no view layer, so its Freestyle settings cannot be read; the render is refused",
-        )
-    })?;
-    for layer in names {
-        let name = layer.as_str().ok_or_else(|| {
-            CommandError::new(
-                ErrorCode::InvalidState,
-                "scene.view_layers names a non-string layer; its Freestyle settings cannot be read",
-            )
-        })?;
-        let path = format!(
-            "view_layers[{}].freestyle_settings.mode",
-            crate::handlers::scene::rna_key(name)
-        );
-        let mode = rna_str(eng, &path).ok_or_else(|| {
-            CommandError::new(
-                ErrorCode::InvalidState,
-                format!(
-                    "Cannot read the Freestyle control mode of view layer '{name}', so whether its styles are Psychoscript is unknown; the render is refused"
-                ),
-            )
-            .with_hint("Switch the layer's Freestyle control mode explicitly (EDITOR or SCRIPT), or rebuild ba-daemon with its default features.")
-        })?;
-        if mode == "SCRIPT" {
-            return Err(CommandError::new(
-                ErrorCode::InvalidState,
-                format!(
-                    "View layer '{name}' renders Freestyle strokes from Psychoscript style modules, and this ba-daemon was built without the script feature (--no-default-features): the styles cannot run, so the render is refused instead of producing an image with no strokes"
-                ),
-            )
-            .with_hint("Rebuild ba-daemon with its default features, or switch the layer's Freestyle control mode to EDITOR."));
-        }
-    }
-    Ok(())
-}
 #[allow(clippy::too_many_arguments)]
 fn render_frame_raw(
     eng: &BlenderEngine,
@@ -1424,7 +1320,6 @@ fn render_frame_raw(
         if rc != blender_sys::BA_OK {
             return Err(render_err(last_shim_error(rc)));
         }
-        check_freestyle_script_error()?;
         Ok(res)
     })
 }
@@ -1493,7 +1388,6 @@ fn render_sequence_run(
     if rc != blender_sys::BA_OK {
         return Err(render_err(last_shim_error(rc)));
     }
-    check_freestyle_script_error()?;
     Ok((res, frame_intervals(start, &marks)))
 }
 
@@ -2107,7 +2001,6 @@ fn render_frame_rgba(
                 .map_err(render_err)
         })
     });
-    check_freestyle_script_error()?;
     // The pixel path's failure falls back to a file render, unless the command was cancelled:
     // that would render the frame again.
     if pixels.as_ref().is_some_and(Result::is_err) && super::jobs::is_cancelled() {
@@ -2246,9 +2139,6 @@ fn render_tiles_cb(
     );
     let marks = FRAME_MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     rendered.map_err(render_err)?;
-    // A style module that failed in any frame fails the tiles, before the sheet is composed and
-    // written: render.contact_sheet goes through here.
-    check_freestyle_script_error()?;
     if images.len() != frames.len() {
         return Err(CommandError::new(
             ErrorCode::BlenderError,
@@ -2622,10 +2512,6 @@ fn frame_files(
 pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
     let eng = ctx.engine;
-    // One clear per command: a module failure anywhere in this render is kept and reported.
-    clear_render_errors();
-    // A build without the VM refuses a scene whose styles it cannot run, before rendering.
-    check_freestyle_script_supported(eng)?;
 
     let preset = get_str(params, "preset")?.unwrap_or("scene");
     let simplify_override = get_i32(params, "simplify_subdiv")?;
@@ -2844,9 +2730,6 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             eng, engine, frame, width, height, percentage, samples, simplify, -1, &temp.0,
         )
         .map_err(|error| rebase_path_in_error(error, &temp.0, &out))?;
-        // Checked before the rename: the private file is discarded with `temp`, and the caller's
-        // existing output is untouched.
-        check_freestyle_script_error()?;
         if format == "OPEN_EXR" {
             let canvas =
                 [width, height].map(|x| (i64::from(x) * i64::from(percentage) / 100).max(1) as u32);
@@ -3039,8 +2922,6 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             Value::Null
         };
     }
-    // A style module that failed anywhere in this frame's render fails the command.
-    check_freestyle(eng)?;
     if super::jobs::is_cancelled() {
         return Err(cancelled_render());
     }
@@ -3071,14 +2952,10 @@ pub fn handle_contact_sheet(
     params: &Value,
 ) -> Result<Value, CommandError> {
     let started = Instant::now();
-    // One clear per command: a failure in the first camera's or tile's style modules is not
-    // cleared by a later one, and the sheet is not written over it (render_tiles checks).
-    clear_render_errors();
     if params.get("images").is_some_and(|v| !v.is_null()) {
         return contact_sheet_from_images(ctx, params, started);
     }
     let eng = ctx.engine;
-    check_freestyle_script_supported(eng)?;
 
     let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
@@ -3396,9 +3273,6 @@ pub fn handle_contact_sheet(
     drop(_wireframe);
     drop(view_camera);
     render_result?;
-    // The tiles rendered; a style module that failed on any camera still fails the command
-    // before the sheet is written.
-    check_freestyle(eng)?;
     // Every tile is rendered: tiling, labelling and writing need no GPU.
     super::gpu::release_slot();
 
@@ -5097,7 +4971,6 @@ pub fn preflight_farm_sequence(
     require_gpu: bool,
 ) -> Result<Value, CommandError> {
     let eng = ctx.engine;
-    check_freestyle_script_supported(eng)?;
     if rna_str(eng, "scene.camera.name")
         .unwrap_or_default()
         .is_empty()
@@ -5331,9 +5204,6 @@ fn render_sequence(
     #[cfg(feature = "farm")]
     let _publication = crate::render_plan::PublicationScope::new();
     let eng = ctx.engine;
-    // One clear per command: a failure in one chunk's style modules stops the sequence.
-    clear_render_errors();
-    check_freestyle_script_supported(eng)?;
 
     let (frames, step) = sequence_frames(eng, params)?;
 
@@ -5693,7 +5563,6 @@ fn render_sequence(
             if let Some(bound) = bound {
                 bound.finish()?;
             }
-            check_freestyle_script_error()?;
             if is_replica && before == denoise::fallbacks() {
                 completed_in_stage.extend(sub_run.iter().copied());
             }
@@ -6185,7 +6054,7 @@ pub fn watch_preview_options(
             let _handles = super::asset::Handles::acquire()?;
             let scene = super::asset::rna::R::context()?.ptr("scene")?;
             let render = scene.ptr("render")?;
-            if render.boolean("use_freestyle")? || scene.opt("compositing_node_group")?.is_some() {
+            if scene.opt("compositing_node_group")?.is_some() {
                 return Ok(false);
             }
             if render.boolean("use_sequencer")?
@@ -6198,7 +6067,7 @@ pub fn watch_preview_options(
         if !(1..=16).contains(&samples) || !safe().unwrap_or(false) {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
-                "preview unavailable for Freestyle, sequencer or compositor scenes",
+                "preview unavailable for sequencer or compositor scenes",
             ));
         }
         let engine = rna_str(eng, "scene.render.engine")
