@@ -11,6 +11,7 @@ fn native_bake_and_physics_properties() {
             .args([
                 "test",
                 "--locked",
+                "--release",
                 "-p",
                 "ba-commands",
                 "--test",
@@ -270,9 +271,145 @@ mod native {
         )
     }
 
+    /// The mesh object `name`: one quad of half-width `half` at height `z`, tilted by
+    /// `tilt` along X, carrying the unit UV square when `uvs`.
+    fn quad(
+        engine: &mut NativeEngine,
+        name: &str,
+        half: f32,
+        z: f32,
+        tilt: f32,
+        uvs: bool,
+    ) -> Outcome {
+        let corners = [
+            -half, -half, z - tilt, half, -half, z + tilt, half, half, z + tilt, -half, half,
+            z - tilt,
+        ];
+        engine
+            .mesh_upload(name, &corners, &[0, 1, 2, 3], &[4], true)
+            .map_err(text)?;
+        let object = engine.find(Kind::Object, name).map_err(text)?;
+        let mut geometry = engine.mesh_geometry(object).map_err(text)?;
+        geometry.uvs = if uvs {
+            vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]]
+        } else {
+            Vec::new()
+        };
+        engine.mesh_replace(object, &geometry).map_err(text)
+    }
+
+    /// `bake.maps` writes one file per requested map in request order, every texel of a flat
+    /// low mesh holds the analytic value, a second bake gives the same bytes, and a refused
+    /// bake leaves neither files nor edits.
+    fn map_bake(i: usize, r: &mut u32) -> Outcome {
+        if !testing::gpu() {
+            return Ok(());
+        }
+        let root = tempfile::tempdir().map_err(text)?;
+        let mut engine = testing::factory();
+        let half = between(r, 0.5, 3.);
+        quad(&mut engine, "Low", half, 0., 0., true)?;
+        let low = engine.find(Kind::Object, "Low").map_err(text)?;
+        let place = [between(r, -5., 5.), between(r, -5., 5.), between(r, -5., 5.)];
+        engine.set_vec(low, "location", &place).map_err(text)?;
+        let size = between(r, 0.5, 2.);
+        let low = engine.find(Kind::Object, "Low").map_err(text)?;
+        engine.set_vec(low, "scale", &[size; 3]).map_err(text)?;
+        let with_high = i % 4 == 1;
+        if with_high {
+            // A high surface just above the low one, sharing its transform.
+            quad(&mut engine, "High", half * 1.5, 0.01, 0., false)?;
+            for (path, value) in [("location", place), ("scale", [size; 3])] {
+                let high = engine.find(Kind::Object, "High").map_err(text)?;
+                engine.set_vec(high, path, &value).map_err(text)?;
+            }
+        }
+        let mut session = Session::rooted(engine, root.path());
+        let resolution = 8 + (unit(r) * 17.) as u64;
+        let all = ["normal", "object_normal", "ao", "bent_normal", "curvature", "material_id"];
+        let first = (unit(r) * all.len() as f32) as usize % all.len();
+        let count = 1 + (unit(r) * 3.) as usize;
+        let maps: Vec<&str> = (0..count).map(|k| all[(first + k) % all.len()]).collect();
+        let directx = i % 8 == 3;
+        let mut params = json!({
+            "low": "Low",
+            "directory": "first",
+            "resolution": resolution,
+            "maps": maps,
+            "margin_px": (unit(r) * 4.) as u64,
+            "aa": pick(r, &[1, 2, 4]),
+            "directx": directx,
+        });
+        if with_high {
+            params["high"] = json!("High");
+        }
+        let document = session.engine.exact_save().to_vec();
+        let result = session.run("bake.maps", params.clone()).map_err(text)?;
+        testing::assert_contract("bake.maps", &params, &result);
+        check(session.engine.exact_save() == document, || {
+            "an unpacked bake edited the document".into()
+        })?;
+        let paths: Vec<&str> = result["paths"]
+            .as_array()
+            .map(|rows| rows.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        check(paths.len() == maps.len(), || format!("paths {paths:?} for {maps:?}"))?;
+        let covered = result["metrics"]["covered"].as_u64().unwrap_or(u64::MAX);
+        check(covered == resolution * resolution, || {
+            format!("{covered} texels covered of a full {resolution}² chart")
+        })?;
+        let mut bytes = Vec::new();
+        for (path, map) in paths.iter().zip(&maps) {
+            check(path.ends_with(&format!("first/{map}.png")), || {
+                format!("{path} is not first/{map}.png")
+            })?;
+            let image = image::open(path).map_err(text)?.to_rgb8();
+            check(
+                u64::from(image.width()) == resolution && u64::from(image.height()) == resolution,
+                || format!("{map} is {}x{}", image.width(), image.height()),
+            )?;
+            // A flat +Z surface: every normal points along the tangent-space and object-space
+            // Z axis, nothing occludes it and it has no curvature. The bent normal is the mean
+            // of a finite set of open directions, so it only leans towards Z.
+            let (expected, tolerance) = match *map {
+                "normal" | "object_normal" => ([128, 128, 255], 1),
+                "bent_normal" => ([128, 128, 255], 8),
+                "ao" => ([255, 255, 255], 1),
+                "curvature" => ([128, 128, 128], 1),
+                _ => ([0, 0, 0], 1),
+            };
+            for pixel in image.pixels() {
+                check(
+                    pixel.0.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= tolerance),
+                    || format!("{map} holds {:?}, expected {expected:?}", pixel.0),
+                )?;
+            }
+            bytes.push(std::fs::read(path).map_err(text)?);
+        }
+        params["directory"] = json!("second");
+        let again = session.run("bake.maps", params.clone()).map_err(text)?;
+        for (path, first) in again["paths"].as_array().into_iter().flatten().zip(&bytes) {
+            let second = std::fs::read(path.as_str().unwrap_or_default()).map_err(text)?;
+            check(&second == first, || format!("{path} differs on a second bake"))?;
+        }
+        // No UV map on the low mesh: the bake is refused before anything is written.
+        quad(&mut session.engine, "Bare", 1., 0., 0., false)?;
+        let before = session.engine.exact_save().to_vec();
+        params["low"] = json!("Bare");
+        params["directory"] = json!("third");
+        params.as_object_mut().map(|map| map.remove("high"));
+        let refused = session.run("bake.maps", params);
+        check(refused.is_err(), || "a low mesh without UVs was baked".into())?;
+        check(
+            !root.path().join("third").exists() && session.engine.exact_save() == before,
+            || "a refused bake left something behind".into(),
+        )
+    }
+
     #[test]
     fn p_ob_11_map_bakes_cache_clearing_and_resident_stacks() {
         cases(|i, mut r| {
+            map_bake(i, &mut r)?;
             resident_stack(i, &mut r)?;
             clear_caches(i, &mut r)
         });
@@ -400,8 +537,137 @@ mod native {
         Ok(())
     }
 
+    const CLOTH_PRESETS: [&str; 7] = [
+        "cotton_twill",
+        "denim",
+        "wool_coat",
+        "silk",
+        "leather",
+        "jersey",
+        "linen",
+    ];
+    const SOFT_PRESETS: [&str; 6] = [
+        "flesh",
+        "muscle",
+        "cushion_foam",
+        "silicone_rubber",
+        "jelly",
+        "firm_rubber",
+    ];
+
+    /// A cloth or soft-body solve writes a point cache that the engine plays back: the first
+    /// frame is the authored shape, pinned cloth stays put, nothing sinks through the floor,
+    /// a document saved and opened again plays the same frames, and `bake.clear` returns the
+    /// object to its rest shape.
+    fn deformable_playback(i: usize, r: &mut u32, cloth: bool) -> Outcome {
+        if !testing::gpu() {
+            return Ok(());
+        }
+        let (fixture, owner, command, kind, preset) = if cloth {
+            ("cloth", "Sheet", "cloth.solve", "CLOTH", pick(r, &CLOTH_PRESETS))
+        } else {
+            ("soft", "Blob", "softbody.solve", "SOFT_BODY", pick(r, &SOFT_PRESETS))
+        };
+        let dir = tempfile::tempdir().map_err(text)?;
+        let mut session = Session::rooted(testing::saved_fixture(fixture, dir.path()), dir.path());
+        let rest = positions(&session.engine, owner)?;
+        let frame_start = 1 + (unit(r) * 3.) as i64;
+        let frames = 2 + (unit(r) * 3.) as i64;
+        let frame_end = frame_start + frames - 1;
+        let params = if i % 2 == 0 {
+            json!({"objects": [owner], "frame_start": frame_start, "frames": frames, "preset": preset})
+        } else {
+            json!({"frame_start": frame_start, "frame_end": frame_end, "preset": preset})
+        };
+        let result = session.run(command, params.clone()).map_err(text)?;
+        testing::assert_contract(command, &params, &result);
+        check(
+            result["count"] == 1
+                && result["baked"][0]["object"] == owner
+                && result["baked"][0]["kind"] == kind
+                && result["baked"][0]["frame_count"] == frames
+                && result["frame_start"] == frame_start
+                && result["frame_end"] == frame_end
+                && result["solver_used"] == "GPU",
+            || format!("unexpected result {result}"),
+        )?;
+        check(
+            test_support::baked_caches(&session.engine, owner).map_err(text)? == [(if cloth { 2 } else { 0 }, true)],
+            || "the cache is not marked baked".into(),
+        )?;
+        let files: Vec<_> = test_support::cache_file_names(&session.engine, owner)
+            .map_err(text)?
+            .into_iter()
+            .filter(|file| file.is_file())
+            .collect();
+        check(files.len() == frames as usize, || {
+            format!("{} frame files for {frames} frames", files.len())
+        })?;
+
+        let saved = dir.path().join(format!("{fixture}.blend"));
+        session.engine.save(&saved).map_err(text)?;
+        let mut reopened = NativeEngine::open(&saved).map_err(text)?;
+        let mut played = Vec::new();
+        for frame in frame_start..=frame_end {
+            session.engine.frame_set(frame as i32).map_err(text)?;
+            let at = positions(&session.engine, owner)?;
+            check(
+                at.len() == rest.len() && at.iter().flatten().all(|v| v.is_finite()),
+                || format!("frame {frame} is not a finite copy of the mesh"),
+            )?;
+            reopened.frame_set(frame as i32).map_err(text)?;
+            check(positions(&reopened, owner)? == at, || {
+                format!("frame {frame} plays back differently from the saved document")
+            })?;
+            played.push(at);
+        }
+        for (first, authored) in played[0].iter().zip(&rest) {
+            check((0..3).all(|k| (first[k] - authored[k]).abs() < 1e-4), || {
+                format!("the first frame {first:?} is not the authored {authored:?}")
+            })?;
+        }
+        let last = &played[played.len() - 1];
+        check(last != &rest, || "the last frame did not move".into())?;
+        if cloth {
+            // The sheet's top row (local y = 1) is pinned.
+            for frame in &played {
+                for (at, authored) in frame.iter().zip(&rest) {
+                    if authored[1] > 0.99 {
+                        check((0..3).all(|k| (at[k] - authored[k]).abs() < 1e-3), || {
+                            format!("a pinned vertex moved from {authored:?} to {at:?}")
+                        })?;
+                    }
+                }
+            }
+        } else {
+            // The blob's object origin is 1.2 above the floor's top face.
+            for frame in &played {
+                check(frame.iter().all(|at| at[2] > -1.2 - 0.05), || {
+                    "the blob sank through the floor".into()
+                })?;
+            }
+            let mean = |frame: &[[f32; 3]]| frame.iter().map(|at| at[2]).sum::<f32>() / frame.len() as f32;
+            check(mean(last) < mean(&rest), || "the blob did not fall".into())?;
+        }
+
+        let cleared = session.run("bake.clear", json!({"objects": [owner]})).map_err(text)?;
+        check(
+            cleared["cleared_count"] == 1 && cleared["error_count"] == 0,
+            || format!("clear failed: {cleared}"),
+        )?;
+        check(files.iter().all(|file| !file.exists()), || "a frame file survived".into())?;
+        session.engine.frame_set(frame_end as i32).map_err(text)?;
+        check(positions(&session.engine, owner)? == rest, || {
+            "a cleared cache still plays back".into()
+        })
+    }
+
     #[test]
     fn p_ob_12_physics_solves_play_back_and_caches_round_trip() {
-        cases(|i, mut r| rigid_playback(i, &mut r));
+        cases(|i, mut r| match i % 3 {
+            0 => rigid_playback(i, &mut r),
+            1 => deformable_playback(i, &mut r, true),
+            _ => deformable_playback(i, &mut r, false),
+        });
     }
 }

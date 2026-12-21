@@ -1,5 +1,5 @@
 //! Fixed-size SDNA field writes for values the engine exposes no property for (a point
-//! cache's baked flag, a mesh-cache modifier's file path, a rigid-body pointer).
+//! cache's baked flag and folder, a rigid-body pointer).
 //!
 //! A write never changes a block's size or address: the edited stream differs from the
 //! document only in the patched bytes, and the engine reloads it as a copy that keeps the
@@ -27,10 +27,6 @@ impl Patches {
             len: bytes.len(),
             edits: Vec::new(),
         }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.edits.is_empty()
     }
 
     fn slot(&self, field: Value<'_>, width: usize) -> Result<usize> {
@@ -79,17 +75,6 @@ impl Patches {
             _ => return Err(scene::internal("Unsupported integer field width")),
         };
         self.edits.push((at, bytes));
-        Ok(())
-    }
-
-    /// Store one float.
-    pub(crate) fn float(&mut self, field: Value<'_>, value: f32) -> Result<()> {
-        let at = self.slot(field, 4)?;
-        let bytes = match field.header().endian {
-            Endian::Little => value.to_le_bytes(),
-            Endian::Big => value.to_be_bytes(),
-        };
-        self.edits.push((at, bytes.to_vec()));
         Ok(())
     }
 
@@ -169,9 +154,6 @@ mod tests {
             .text(value.field("filepath").unwrap(), "//cache/cube.pc2")
             .unwrap();
         patches.int(value.field("type").unwrap(), 2).unwrap();
-        patches
-            .float(value.field("frame_start").unwrap(), 7.0)
-            .unwrap();
         assert!(patches.int(value.field("type").unwrap(), 4096).is_err());
         assert!(
             patches
@@ -187,9 +169,8 @@ mod tests {
         let value = engine.value(modifier).unwrap();
         assert_eq!(value.string("filepath"), "//cache/cube.pc2");
         assert_eq!(value.int("type"), 2);
-        assert_eq!(value.float("frame_start"), 7.0);
         let changed = after.iter().zip(&grown).filter(|(a, b)| a != b).count();
-        assert!(changed > 0 && changed <= 16 + 1 + 4, "{changed}");
+        assert!(changed > 0 && changed <= 16 + 1, "{changed}");
     }
 
     #[test]

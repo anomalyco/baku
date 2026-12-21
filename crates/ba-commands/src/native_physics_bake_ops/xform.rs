@@ -6,13 +6,7 @@ use std::f64::consts::{PI, TAU};
 pub(crate) type V3 = [f64; 3];
 pub(crate) type M3 = [[f64; 3]; 3];
 pub(crate) type M4 = [[f64; 4]; 4];
-fn v_add(a: V3, b: V3) -> V3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-#[allow(dead_code)]
-fn v_sub(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
+
 fn v_scale(a: V3, s: f64) -> V3 {
     [a[0] * s, a[1] * s, a[2] * s]
 }
@@ -28,14 +22,6 @@ fn v_cross(a: V3, b: V3) -> V3 {
 }
 fn v_len(a: V3) -> f64 {
     v_dot(a, a).sqrt()
-}
-#[allow(dead_code)]
-fn v_norm(a: V3) -> Option<V3> {
-    let l = v_len(a);
-    if l < 1e-12 {
-        return None;
-    }
-    Some(v_scale(a, 1.0 / l))
 }
 
 pub(crate) fn mat3_from_quat(q: [f64; 4]) -> M3 {
@@ -109,22 +95,9 @@ fn quat_normalize(q: &mut [f64; 4]) {
     }
 }
 
-#[allow(dead_code)]
-fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
-        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
-        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
-    ]
-}
 
-#[allow(dead_code)]
-fn quat_conj(q: [f64; 4]) -> [f64; 4] {
-    [q[0], -q[1], -q[2], -q[3]]
-}
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn rot_axis(axis: char, angle: f64) -> M3 {
     let (s, c) = angle.sin_cos();
     match axis {
@@ -134,7 +107,7 @@ fn rot_axis(axis: char, angle: f64) -> M3 {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn mat3_mul(a: M3, b: M3) -> M3 {
     let mut out = [[0.0f64; 3]; 3];
     for r in 0..3 {
@@ -145,7 +118,7 @@ fn mat3_mul(a: M3, b: M3) -> M3 {
     out
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn euler_to_quat(e: V3, order: &str) -> [f64; 4] {
     let mut m = [[1.0f64, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     // Blender applies the axes in string order: "XYZ" = Rz * Ry * Rx.
@@ -227,16 +200,6 @@ fn mat3_from_cols(x: V3, y: V3, z: V3) -> M3 {
     [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]]
 }
 
-fn axis_angle_from_quat(q: [f64; 4]) -> [f64; 4] {
-    let w = clamp_unit(q[0]);
-    let angle = 2.0 * w.acos();
-    let s = (1.0 - w * w).sqrt();
-    if s < 1e-9 {
-        [0.0, 0.0, 0.0, 1.0]
-    } else {
-        [angle, q[1] / s, q[2] / s, q[3] / s]
-    }
-}
 
 pub(crate) fn decompose(m: [[f64; 4]; 4]) -> (V3, [f64; 4], V3) {
     let t = [m[0][3], m[1][3], m[2][3]];

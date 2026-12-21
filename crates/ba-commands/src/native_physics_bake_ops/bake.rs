@@ -65,17 +65,6 @@ fn pt_types(types: &[&str]) -> Vec<i64> {
     ids
 }
 
-/// The spec's kind (BAKE_KINDS) for a Blender PTCACHE_TYPE_* id.
-fn kind_of_pt_type(pt_type: i64) -> &'static str {
-    match pt_type {
-        0 => "SOFT_BODY",
-        1 | 7 => "PARTICLE",
-        2 => "CLOTH",
-        6 => "RIGIDBODY",
-        _ => "POINT_CACHE",
-    }
-}
-
 fn string_list(params: &Value, key: &str) -> Result<Vec<String>> {
     let Some(value) = params.get(key) else {
         return Ok(Vec::new());
@@ -269,8 +258,6 @@ fn parse_rigid_solver(params: &Value) -> Result<RigidSolver> {
         }))),
     }
 }
-
-/// Whether the daemon has a usable GPU for the pure-Rust rigid solver. The engine must have
 
 fn frame_range(engine: &NativeEngine, params: &Value) -> Result<(i64, i64, i64)> {
     let (scene_start, scene_end) = scene::frame_range(engine);
@@ -1080,7 +1067,6 @@ mod tests {
         assert!(resolve_types(&json!({"types": ["fluid", "cloth"]})).is_err());
         assert_eq!(pt_types(&["point_cache"]), [0, 1, 2, 5, 6, 7]);
         assert_eq!(pt_types(&["cloth", "rigidbody"]), [2, 6]);
-        assert_eq!(kind_of_pt_type(7), "PARTICLE");
         assert_eq!(bake_solver(&json!({})).unwrap(), "AUTO");
         assert_eq!(
             bake_solver(&json!({"solver": "MANTAFLOW"})).unwrap_err().code,
