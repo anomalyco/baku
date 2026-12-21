@@ -2,14 +2,21 @@
 //!
 //! Every column is checked before the scene is touched, and the object appears whole or not
 //! at all: the mesh, its layers, its material and its collection link are staged together.
+//!
+//! A program hands its typed arrays beside the JSON with [`with_columns`]; a column that is
+//! not among them is the JSON list at that parameter.
 
 use crate::native_core_ops::geom::author::{self, MeshGeometry};
-use crate::native_core_ops::support::{bool_param, elapsed_ms, invalid_state, shim, validation};
+use crate::native_core_ops::support::{bool_param, elapsed_ms, shim, validation};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
-use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
+use ba_core::dom::{
+    Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
+    ShimError,
+};
 use ba_protocol::CommandError;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 fn invalid(message: impl std::fmt::Display) -> CommandError {
@@ -17,77 +24,146 @@ fn invalid(message: impl std::fmt::Display) -> CommandError {
         .with_hint("Check ba describe mesh.from_buffers --full for column types and counts.")
 }
 
-/// A column the engine has no storage for yet: the request is refused rather than built
-/// without it.
-fn unserved(param: &str, what: &str) -> CommandError {
-    invalid_state(format!(
-        "mesh.from_buffers: '{param}' is not available on this engine yet: it cannot create {what}"
-    ))
-    .with_hint(format!(
-        "Omit '{param}'; positions, indices, normals, uvs and FLOAT2 CORNER attributes are stored."
-    ))
-    .with_details(json!({"parameter": param}))
+/// The contents of a typed array handed beside the request's JSON.
+#[derive(Clone, Debug)]
+pub enum Column {
+    F32(Vec<f32>),
+    I32(Vec<i32>),
+    U32(Vec<u32>),
+    U16(Vec<u16>),
+    U8(Vec<u8>),
 }
 
-fn floats(path: &str, value: &Value) -> Result<Vec<f32>, CommandError> {
-    let bad = || invalid(format!("invalid {path} buffer"));
-    value
-        .as_array()
-        .ok_or_else(bad)?
-        .iter()
-        .map(|x| {
-            x.as_f64()
-                .map(|x| x as f32)
-                .filter(|x| x.is_finite())
-                .ok_or_else(bad)
-        })
-        .collect()
+/// Typed columns by where they sit in the parameters: `["positions"]`, `["uvs", "Atlas"]`,
+/// `["attributes", "id", "data"]`. The JSON holds an empty list in each one's place.
+#[derive(Default)]
+pub struct Columns {
+    views: BTreeMap<Vec<String>, Column>,
 }
 
-fn ints(path: &str, value: &Value) -> Result<Vec<i32>, CommandError> {
-    let bad = || invalid(format!("invalid {path} buffer"));
-    value
-        .as_array()
-        .ok_or_else(bad)?
-        .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|&x| x.fract() == 0. && x >= i32::MIN as f64 && x <= i32::MAX as f64)
-                .map(|x| x as i32)
-                .ok_or_else(bad)
-        })
-        .collect()
-}
-
-/// XYZ triples of column `key`, turned from Y-up to Z-up when asked.
-fn triples(p: &Value, key: &str, y_up: bool) -> Result<Vec<[f32; 3]>, CommandError> {
-    let v = floats(key, &p[key])?;
-    if v.is_empty() || !v.len().is_multiple_of(3) || v.len() > i32::MAX as usize {
-        return Err(invalid(format!("{key} must contain XYZ triples")));
+impl Columns {
+    pub fn insert(&mut self, path: &[&str], column: Column) {
+        self.views
+            .insert(path.iter().map(|part| part.to_string()).collect(), column);
     }
-    Ok(v.as_chunks::<3>()
-        .0
-        .iter()
-        .map(|&[x, y, z]| if y_up { [x, -z, y] } else { [x, y, z] })
-        .collect())
 }
 
-/// Where the engine keeps a column.
-#[derive(Clone, Copy)]
-enum Store {
-    /// One custom normal per vertex.
-    Normal,
-    /// A named pair per face corner: a UV map.
-    CornerPair,
+thread_local! {
+    static ACTIVE: Cell<Columns> = Cell::default();
 }
 
-/// One named layer of the new mesh. `store` is None for a layer the engine cannot create;
-/// `param` is the request parameter it came from.
+/// Runs `run` with `columns` handed to the mesh.from_buffers call it makes on this thread.
+pub fn with_columns<T>(columns: Columns, run: impl FnOnce() -> T) -> T {
+    struct Reset(Columns);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE.set(std::mem::take(&mut self.0))
+        }
+    }
+    let _guard = Reset(ACTIVE.replace(columns));
+    run()
+}
+
+enum Data {
+    Floats(Vec<f32>),
+    Ints(Vec<i32>),
+}
+
+impl Data {
+    fn floats(self) -> Result<Vec<f32>, CommandError> {
+        match self {
+            Self::Floats(v) => Ok(v),
+            Self::Ints(_) => Err(invalid("expected Float32Array")),
+        }
+    }
+
+    fn ints(self) -> Result<Vec<i32>, CommandError> {
+        match self {
+            Self::Ints(v) => Ok(v),
+            Self::Floats(_) => Err(invalid("expected integer buffer")),
+        }
+    }
+}
+
+impl Columns {
+    /// The column at `path`: the typed array handed for it, else the JSON list `value`, read
+    /// as integers when `int`.
+    fn read(&mut self, path: &[&str], value: &Value, int: bool) -> Result<Data, CommandError> {
+        let bad = || invalid(format!("invalid {} buffer", path.join(".")));
+        let key: Vec<String> = path.iter().map(|part| part.to_string()).collect();
+        let Some(column) = self.views.remove(&key) else {
+            let values = value.as_array().ok_or_else(bad)?;
+            return if int {
+                values
+                    .iter()
+                    .map(|x| {
+                        x.as_f64()
+                            .filter(|&x| {
+                                x.fract() == 0. && x >= i32::MIN as f64 && x <= i32::MAX as f64
+                            })
+                            .map(|x| x as i32)
+                            .ok_or_else(bad)
+                    })
+                    .collect::<Result<_, _>>()
+                    .map(Data::Ints)
+            } else {
+                values
+                    .iter()
+                    .map(|x| {
+                        x.as_f64()
+                            .map(|x| x as f32)
+                            .filter(|x| x.is_finite())
+                            .ok_or_else(bad)
+                    })
+                    .collect::<Result<_, _>>()
+                    .map(Data::Floats)
+            };
+        };
+        let indices = path == ["indices"];
+        match column {
+            Column::F32(v) if !v.is_empty() && v.iter().all(|x| x.is_finite()) => {
+                Ok(Data::Floats(v))
+            }
+            // Indices are unsigned: a signed view of them is refused.
+            Column::I32(v) if !v.is_empty() && !indices => Ok(Data::Ints(v)),
+            Column::U32(v)
+                if !v.is_empty() && (indices || v.iter().all(|&x| x <= i32::MAX as u32)) =>
+            {
+                Ok(Data::Ints(v.into_iter().map(|x| x as i32).collect()))
+            }
+            Column::U16(v) if !v.is_empty() => {
+                Ok(Data::Ints(v.into_iter().map(i32::from).collect()))
+            }
+            Column::U8(v) if !v.is_empty() && path == ["colors"] => Ok(Data::Floats(
+                v.into_iter().map(|x| f32::from(x) / 255.).collect(),
+            )),
+            Column::U8(v) if !v.is_empty() && path[0] == "attributes" => {
+                Ok(Data::Ints(v.into_iter().map(i32::from).collect()))
+            }
+            _ => Err(bad()),
+        }
+    }
+
+    /// XYZ triples of column `key`, turned from Y-up to Z-up when asked.
+    fn triples(&mut self, p: &Value, key: &str, y_up: bool) -> Result<Vec<[f32; 3]>, CommandError> {
+        let v = self.read(&[key], &p[key], false)?.floats()?;
+        if v.is_empty() || !v.len().is_multiple_of(3) || v.len() > i32::MAX as usize {
+            return Err(invalid(format!("{key} must contain XYZ triples")));
+        }
+        Ok(v.as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[x, y, z]| if y_up { [x, -z, y] } else { [x, y, z] })
+            .collect())
+    }
+}
+
+/// One named layer of the new mesh.
 struct Field {
     name: String,
-    param: &'static str,
-    store: Option<Store>,
-    values: Vec<f32>,
+    domain: MeshAttributeDomain,
+    ty: MeshAttributeType,
+    data: Data,
 }
 
 fn check_name(s: &str) -> Result<(), CommandError> {
@@ -98,14 +174,17 @@ fn check_name(s: &str) -> Result<(), CommandError> {
     }
 }
 
-/// The `attributes` map as fields: each entry `{data, domain?, type?}` or a bare column.
+/// The `attributes` map as fields: each entry `{data, domain?, type?}` or a bare column. An
+/// untyped integer column of 2 to 4 values per element becomes that many INT layers.
 fn attribute_fields(
+    columns: &mut Columns,
     map: &serde_json::Map<String, Value>,
     points: usize,
     corners: usize,
 ) -> Result<Vec<Field>, CommandError> {
     let mut fields = Vec::with_capacity(map.len());
     for (key, v) in map {
+        let mut path = vec!["attributes", key.as_str()];
         let data = if let Some(entry) = v.as_object() {
             if entry
                 .keys()
@@ -113,6 +192,7 @@ fn attribute_fields(
             {
                 return Err(invalid(format!("unknown field for {key}")));
             }
+            path.push("data");
             &v["data"]
         } else {
             v
@@ -122,52 +202,56 @@ fn attribute_fields(
                 .map(|s| s.as_str().ok_or_else(|| invalid("expected a string")))
                 .transpose()
         };
-        let domain = text("domain")?.unwrap_or("POINT");
-        let count = match domain {
-            "POINT" => points,
-            "CORNER" => corners,
-            "FACE" => corners / 3,
+        let (domain, count) = match text("domain")?.unwrap_or("POINT") {
+            "POINT" => (MeshAttributeDomain::Point, points),
+            "CORNER" => (MeshAttributeDomain::Corner, corners),
+            "FACE" => (MeshAttributeDomain::Face, corners / 3),
             _ => return Err(invalid("unknown attribute domain")),
         };
         let kind = text("type")?;
-        let path = format!("attributes.{key}");
-        let int = kind == Some("INT");
-        let values = if int {
-            Vec::new()
-        } else {
-            floats(&path, data)?
-        };
-        let len = if int {
-            ints(&path, data)?.len()
-        } else {
-            values.len()
+        let data = columns.read(&path, data, kind == Some("INT"))?;
+        let (len, int) = match &data {
+            Data::Ints(v) => (v.len(), true),
+            Data::Floats(v) => (v.len(), false),
         };
         if !len.is_multiple_of(count) {
             return Err(invalid(format!("wrong {key} length")));
         }
         let width = len / count;
-        let kind = kind.unwrap_or(match width {
-            1 => "FLOAT",
-            2 => "FLOAT2",
-            3 => "FLOAT_VECTOR",
-            4 => "FLOAT_COLOR",
+        if int && kind.is_none() && (2..=4).contains(&width) {
+            let values = data.ints()?;
+            for i in 0..width {
+                fields.push(Field {
+                    name: format!("{key}_{i}"),
+                    domain,
+                    ty: MeshAttributeType::Int,
+                    data: Data::Ints(values.iter().copied().skip(i).step_by(width).collect()),
+                });
+            }
+            continue;
+        }
+        let kind = kind.unwrap_or(match (int, width) {
+            (true, 1) => "INT",
+            (false, 1) => "FLOAT",
+            (false, 2) => "FLOAT2",
+            (false, 3) => "FLOAT_VECTOR",
+            (false, 4) => "FLOAT_COLOR",
             _ => "",
         });
-        if !matches!(
-            (int, width, kind),
-            (true, 1, "INT")
-                | (false, 1, "FLOAT")
-                | (false, 2, "FLOAT2")
-                | (false, 3, "FLOAT_VECTOR")
-                | (false, 4, "FLOAT_COLOR" | "QUATERNION")
-        ) {
-            return Err(invalid(format!("invalid {key} type or stride")));
-        }
+        let ty = match (int, width, kind) {
+            (true, 1, "INT") => MeshAttributeType::Int,
+            (false, 1, "FLOAT") => MeshAttributeType::Float,
+            (false, 2, "FLOAT2") => MeshAttributeType::Float2,
+            (false, 3, "FLOAT_VECTOR") => MeshAttributeType::FloatVector,
+            (false, 4, "FLOAT_COLOR") => MeshAttributeType::FloatColor,
+            (false, 4, "QUATERNION") => MeshAttributeType::Quaternion,
+            _ => return Err(invalid(format!("invalid {key} type or stride"))),
+        };
         fields.push(Field {
             name: key.clone(),
-            param: "attributes",
-            store: (kind == "FLOAT2" && domain == "CORNER").then_some(Store::CornerPair),
-            values,
+            domain,
+            ty,
+            data,
         });
     }
     Ok(fields)
@@ -225,18 +309,11 @@ fn publish(
     let mesh = staged.create(Kind::Mesh, name)?;
     staged.mesh_replace(mesh, geometry)?;
     for field in fields {
-        match field.store {
-            Some(Store::Normal) => {
-                staged.foreach_set_floats(mesh, "vertices", "normal", &field.values)?
-            }
-            Some(Store::CornerPair) => staged.foreach_set_floats(
-                mesh,
-                "uv_layers",
-                &format!("{}.uv", field.name),
-                &field.values,
-            )?,
-            None => {}
-        }
+        let values = match &field.data {
+            Data::Floats(v) => MeshAttributeValues::Floats(v),
+            Data::Ints(v) => MeshAttributeValues::Ints(v),
+        };
+        staged.mesh_attribute_set(mesh, &field.name, field.domain, field.ty, values)?;
     }
     let object = match target.replaced {
         Some(object) => {
@@ -275,6 +352,7 @@ fn handle_from_buffers(
     p: &Value,
 ) -> Result<Value, CommandError> {
     let started = Instant::now();
+    let mut columns = ACTIVE.take();
     let name = p["name"].as_str().ok_or_else(|| invalid("missing name"))?;
     check_name(name)?;
     let axis = match p.get("up_axis") {
@@ -285,10 +363,10 @@ fn handle_from_buffers(
             .ok_or_else(|| invalid("up_axis must be Z or Y"))?,
     };
     let y_up = axis == "Y";
-    let positions = triples(p, "positions", y_up)?;
+    let positions = columns.triples(p, "positions", y_up)?;
     let n = positions.len();
     let indices = match p.get("indices") {
-        Some(v) => ints("indices", v)?,
+        Some(v) => columns.read(&["indices"], v, true)?.ints()?,
         None => (0..n as i32).collect(),
     };
     if indices.is_empty()
@@ -317,56 +395,64 @@ fn handle_from_buffers(
     let mut attrs = Vec::new();
     let has_normals = p.get("normals").is_some();
     if has_normals {
-        let normals = triples(p, "normals", y_up)?;
+        let normals = columns.triples(p, "normals", y_up)?;
         if normals.len() != n || normals.contains(&[0.; 3]) {
             return Err(invalid("expected one nonzero normal per vertex"));
         }
         fields.push(Field {
             name: "custom_normal".into(),
-            param: "normals",
-            store: Some(Store::Normal),
-            values: normals.into_flattened(),
+            domain: MeshAttributeDomain::Point,
+            ty: MeshAttributeType::FloatVector,
+            data: Data::Floats(normals.into_flattened()),
         });
     }
     if let Some(v) = p.get("uvs") {
-        let mut add = |key: &str, path: &str, v: &Value| -> Result<(), CommandError> {
-            let values = floats(path, v)?;
+        let mut add = |key: &str, path: &[&str], v: &Value| -> Result<(), CommandError> {
+            let values = columns.read(path, v, false)?.floats()?;
             if values.len() != n * 2 {
                 return Err(invalid("expected UV pairs per point"));
             }
             let pairs = values.as_chunks::<2>().0;
             fields.push(Field {
                 name: key.into(),
-                param: "uvs",
-                store: Some(Store::CornerPair),
-                values: indices.iter().flat_map(|&i| pairs[i as usize]).collect(),
+                domain: MeshAttributeDomain::Corner,
+                ty: MeshAttributeType::Float2,
+                data: Data::Floats(indices.iter().flat_map(|&i| pairs[i as usize]).collect()),
             });
             uvs.push(key.to_owned());
             Ok(())
         };
         if let Some(map) = v.as_object() {
             for (k, v) in map {
-                add(k, &format!("uvs.{k}"), v)?
+                add(k, &["uvs", k], v)?
             }
         } else {
-            add("UVMap", "uvs", v)?
+            add("UVMap", &["uvs"], v)?
         }
     }
     if let Some(v) = p.get("colors") {
-        let len = floats("colors", v)?.len();
-        if len != 3 * n && len != 4 * n {
+        let mut rgba = columns.read(&["colors"], v, false)?.floats()?;
+        if rgba.len() == 3 * n {
+            rgba = rgba
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|&[r, g, b]| [r, g, b, 1.])
+                .collect();
+        }
+        if rgba.len() != 4 * n {
             return Err(invalid("expected RGB or RGBA per point"));
         }
         fields.push(Field {
             name: "Color".into(),
-            param: "colors",
-            store: None,
-            values: Vec::new(),
+            domain: MeshAttributeDomain::Point,
+            ty: MeshAttributeType::FloatColor,
+            data: Data::Floats(rgba),
         });
         colors.push("Color");
     }
     if let Some(map) = p["attributes"].as_object() {
-        let extra = attribute_fields(map, n, indices.len())?;
+        let extra = attribute_fields(&mut columns, map, n, indices.len())?;
         attrs.extend(extra.iter().map(|field| field.name.clone()));
         fields.extend(extra);
     }
@@ -386,18 +472,6 @@ fn handle_from_buffers(
         }
     }
     let target = target(ctx.engine, p, name)?;
-    if let Some(field) = fields.iter().find(|field| field.store.is_none()) {
-        return Err(match field.param {
-            "colors" => unserved("colors", "a color attribute"),
-            param => unserved(
-                param,
-                &format!(
-                    "the attribute '{}' (only FLOAT2 columns on CORNER are stored)",
-                    field.name
-                ),
-            ),
-        });
-    }
     let geometry = MeshGeometry {
         positions,
         face_offsets: (0..=faces).map(|face| (3 * face) as i32).collect(),
@@ -428,7 +502,6 @@ fn handle_from_buffers(
 pub fn register(reg: &mut NativeRegistry) {
     reg.register("mesh.from_buffers", handle_from_buffers);
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,7 +823,19 @@ mod tests {
             ),
             (
                 json!({"attributes": {"w": {"data": [1.5, 2, 3], "type": "INT"}}}),
-                "invalid attributes.w buffer",
+                "invalid attributes.w.data buffer",
+            ),
+            (
+                json!({"attributes": {"w": {"data": [1, 2, 3, 4, 5, 6], "type": "INT"}}}),
+                "invalid w type or stride",
+            ),
+            (
+                json!({"attributes": {"w": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]}}),
+                "invalid w type or stride",
+            ),
+            (
+                json!({"colors": [1, 0, 0, 0, 1, 0, 0, 0, 1], "attributes": {"Color": [1, 2, 3]}}),
+                "duplicate or reserved attribute Color",
             ),
             (
                 json!({"attributes": {"position": [1, 2, 3]}}),
@@ -799,137 +884,308 @@ mod tests {
         assert!(author::object_handle(&h.engine, "Bad").is_err());
     }
 
+    fn floats(h: &Harness, object: &str, name: &str, width: usize) -> Vec<f32> {
+        h.engine
+            .foreach_get_floats(mesh_of(h, object), "attributes", name, width)
+            .unwrap()
+    }
+
+    fn ints(h: &Harness, object: &str, name: &str) -> Vec<i32> {
+        h.engine
+            .foreach_get_ints(mesh_of(h, object), "attributes", name, 1)
+            .unwrap()
+    }
+
+    /// The names of the mesh's active and default color attributes.
+    fn active_colors(h: &Harness, object: &str) -> [String; 2] {
+        let mesh = h.engine.value(mesh_of(h, object)).unwrap();
+        ["active_color_attribute", "default_color_attribute"]
+            .map(|field| mesh.string(field).to_string())
+    }
+
     #[test]
-    fn columns_without_storage_are_refused_by_name() {
+    fn colors_become_the_active_color_attribute() {
         let mut h = Harness::empty();
+        // RGB is opaque.
+        let out = h.ok(
+            "mesh.from_buffers",
+            json!({"name": "Rgb", "positions": TRIANGLE, "colors": [1, 0, 0, 0, 1, 0, 0, 0, 0.5]}),
+        );
+        assert_eq!(out["color_layers"], json!(["Color"]));
+        assert_eq!(out["attributes"], json!([]));
+        assert_eq!(
+            floats(&h, "Rgb", "Color", 4),
+            [1., 0., 0., 1., 0., 1., 0., 1., 0., 0., 0.5, 1.]
+        );
+        assert_eq!(active_colors(&h, "Rgb"), ["Color", "Color"]);
+
+        // One RGBA per point, whatever order the triangles use the points in.
+        let rgba = [
+            1., 0., 0., 1., 0., 1., 0., 0.5, 0., 0., 1., 0.25, 1., 1., 1., 0.,
+        ];
+        let out = h.ok(
+            "mesh.from_buffers",
+            json!({
+                "name": "Rgba",
+                "positions": [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0],
+                "indices": [2, 3, 0, 0, 1, 2],
+                "colors": rgba,
+                "uvs": [0, 0, 1, 0, 1, 1, 0, 1],
+            }),
+        );
+        assert_eq!(out["color_layers"], json!(["Color"]));
+        assert_eq!(out["uv_layers"], json!(["UVMap"]));
+        assert_eq!(floats(&h, "Rgba", "Color", 4), rgba);
+        assert_eq!(active_colors(&h, "Rgba"), ["Color", "Color"]);
+        assert_eq!(author::read_mesh(&h.engine, "Rgba").unwrap().uvs.len(), 6);
+        assert_eq!(corners(&h, "Rgba").len(), 6);
+
+        // The mesh that replaces another brings its own colors.
+        h.ok(
+            "mesh.from_buffers",
+            json!({"name": "Rgb", "positions": TRIANGLE, "colors": vec![0.5; 12], "replace": true}),
+        );
+        assert_eq!(floats(&h, "Rgb", "Color", 4), [0.5; 12]);
+    }
+
+    #[test]
+    fn attributes_are_stored_by_domain_and_type() {
+        let mut h = Harness::empty();
+        let spin = [
+            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+        ];
+        let out = h.ok(
+            "mesh.from_buffers",
+            json!({
+                "name": "Quad",
+                "positions": [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0],
+                "indices": [0, 1, 2, 0, 2, 3],
+                "attributes": {
+                    "weight": [0.5, 0.25, 0.75, 1],
+                    "regionId": {"data": [0, 0, 1, 1], "type": "INT"},
+                    "face": {"domain": "FACE", "data": [42, 10], "type": "INT"},
+                    "corner": {"domain": "CORNER", "type": "FLOAT", "data": [1, 2, 3, 4, 5, 6]},
+                    "flow": {"data": [1, 2, 3, 4, 5, 6, 7, 8], "type": "FLOAT2"},
+                    "dir": [1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1],
+                    "tint": {"data": [1, 0, 0, 1, 0, 1, 0, 1], "domain": "FACE"},
+                    "Color": {"data": [0, 0, 1, 1, 1, 1, 0, 1], "domain": "FACE"},
+                    "paint": {"data": vec![0.5; 24], "domain": "CORNER", "type": "FLOAT_COLOR"},
+                    "spin": {"data": spin, "type": "QUATERNION"},
+                },
+            }),
+        );
+        assert_eq!(
+            out["attributes"],
+            json!([
+                "Color", "corner", "dir", "face", "flow", "paint", "regionId", "spin", "tint",
+                "weight"
+            ])
+        );
+        assert_eq!(out["color_layers"], json!([]));
+        assert_eq!(out["uv_layers"], json!([]));
+        assert_eq!(floats(&h, "Quad", "weight", 1), [0.5, 0.25, 0.75, 1.]);
+        assert_eq!(ints(&h, "Quad", "regionId"), [0, 0, 1, 1]);
+        assert_eq!(ints(&h, "Quad", "face"), [42, 10]);
+        assert_eq!(floats(&h, "Quad", "corner", 1), [1., 2., 3., 4., 5., 6.]);
+        assert_eq!(
+            floats(&h, "Quad", "flow", 2),
+            [1., 2., 3., 4., 5., 6., 7., 8.]
+        );
+        assert_eq!(
+            floats(&h, "Quad", "dir", 3),
+            [1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 1., 1.]
+        );
+        assert_eq!(
+            floats(&h, "Quad", "tint", 4),
+            [1., 0., 0., 1., 0., 1., 0., 1.]
+        );
+        assert_eq!(floats(&h, "Quad", "paint", 4), [0.5; 24]);
+        assert_eq!(floats(&h, "Quad", "spin", 4), spin);
+        // A color on corners is one the mesh can show; one on faces is plain data.
+        assert_eq!(active_colors(&h, "Quad"), ["paint", "paint"]);
+        // The geometry is the two triangles asked for.
+        let mesh = author::read_mesh(&h.engine, "Quad").unwrap();
+        assert_eq!(author::polygons(&mesh), [[0, 1, 2], [0, 2, 3]]);
+        assert!(mesh.uvs.is_empty());
+
+        // Saved and opened again, the layers are still there.
+        let path = h.dir.path().join("quad.blend");
+        std::fs::write(&path, h.engine.exact_save()).unwrap();
+        let reopened = NativeEngine::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        let handle = author::mesh_handle(&reopened, "Quad").unwrap();
+        assert_eq!(
+            reopened
+                .foreach_get_ints(handle, "attributes", "face", 1)
+                .unwrap(),
+            [42, 10]
+        );
+        assert_eq!(
+            reopened
+                .foreach_get_floats(handle, "attributes", "paint", 4)
+                .unwrap(),
+            [0.5; 24]
+        );
+    }
+
+    #[test]
+    fn typed_columns_stand_in_for_json_lists() {
+        let mut h = Harness::empty();
+        let mut columns = Columns::default();
+        columns.insert(
+            &["positions"],
+            Column::F32(vec![0., 0., 0., 1., 0., 0., 1., 0., -1., 0., 0., -1.]),
+        );
+        columns.insert(&["indices"], Column::U32(vec![0, 1, 2, 0, 2, 3]));
+        columns.insert(
+            &["uvs", "UV1"],
+            Column::F32(vec![0., 0., 1., 0., 1., 1., 0., 1.]),
+        );
+        columns.insert(
+            &["colors"],
+            Column::U8(vec![255, 0, 51, 255, 0, 51, 255, 0, 51, 255, 0, 51]),
+        );
+        columns.insert(
+            &["attributes", "bones"],
+            Column::U16(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+        );
+        columns.insert(&["attributes", "mask"], Column::U8(vec![1, 0, 255, 0]));
+        columns.insert(&["attributes", "id", "data"], Column::I32(vec![-1, 7]));
+        columns.insert(
+            &["attributes", "q", "data"],
+            Column::F32(vec![1., 0., 0., 0.].repeat(4)),
+        );
+        let params = json!({
+            "name": "A",
+            "positions": [],
+            "indices": [],
+            "uvs": {"UV1": []},
+            "colors": [],
+            "up_axis": "Y",
+            "attributes": {
+                "bones": [],
+                "mask": [],
+                "id": {"data": [], "domain": "FACE"},
+                "q": {"type": "QUATERNION", "data": []},
+            },
+        });
+        let out = with_columns(columns, || h.ok("mesh.from_buffers", params.clone()));
+        assert_eq!(out["vertices"], 4);
+        assert_eq!(out["triangles"], 2);
+        assert_eq!(out["uv_layers"], json!(["UV1"]));
+        assert_eq!(out["color_layers"], json!(["Color"]));
+        // An integer column of four per point is four INT layers.
+        assert_eq!(
+            out["attributes"],
+            json!([
+                "bones_0", "bones_1", "bones_2", "bones_3", "id", "mask", "q"
+            ])
+        );
+        assert_eq!(out["bounds_max"], json!([1.0, 1.0, 0.0]));
+        assert_eq!(ints(&h, "A", "bones_0"), [1, 5, 9, 13]);
+        assert_eq!(ints(&h, "A", "bones_3"), [4, 8, 12, 16]);
+        assert_eq!(ints(&h, "A", "mask"), [1, 0, 255, 0]);
+        assert_eq!(ints(&h, "A", "id"), [-1, 7]);
+        assert_eq!(floats(&h, "A", "q", 4), [1., 0., 0., 0.].repeat(4));
+        // Bytes are colors over 255, RGB opaque.
+        assert_eq!(floats(&h, "A", "Color", 4), [1., 0., 0.2, 1.].repeat(4));
+        assert_eq!(
+            h.engine
+                .foreach_get_floats(mesh_of(&h, "A"), "uv_layers", "UV1.uv", 2)
+                .unwrap(),
+            [0., 0., 1., 0., 1., 1., 0., 0., 1., 1., 0., 1.]
+        );
+
+        // The columns went with that call: the same JSON alone has no positions.
+        let mut params = params;
+        params["name"] = json!("B");
+        let error = h.err("mesh.from_buffers", params);
+        assert_eq!(
+            error.message,
+            "mesh.from_buffers: positions must contain XYZ triples"
+        );
+    }
+
+    #[test]
+    fn typed_columns_of_the_wrong_kind_are_refused() {
+        let mut h = Harness::factory();
         let before = bytes(&h);
-        for (overrides, param, names) in [
+        let triangle = || Column::F32(TRIANGLE.to_vec());
+        let cases: [(&[&str], Column, Value, &str); 9] = [
             (
-                json!({"colors": [1, 0, 0, 0, 1, 0, 0, 0, 1]}),
-                "colors",
-                "'colors'",
+                &["positions"],
+                Column::U8(vec![0; 9]),
+                json!({}),
+                "invalid positions buffer",
             ),
             (
-                json!({"colors": [1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]}),
-                "colors",
-                "'colors'",
+                &["positions"],
+                Column::F32(vec![0., 0., 0., 1., 0., 0., 0., f32::NAN, 0.]),
+                json!({}),
+                "invalid positions buffer",
             ),
             (
-                json!({"attributes": {"weight": [0.1, 0.2, 0.3]}}),
-                "attributes",
-                "'weight'",
+                &["positions"],
+                Column::F32(Vec::new()),
+                json!({}),
+                "invalid positions buffer",
             ),
             (
-                json!({"attributes": {"id": {"data": [1, 2, 3], "type": "INT"}}}),
-                "attributes",
-                "'id'",
+                &["indices"],
+                Column::I32(vec![0, 1, 2]),
+                json!({"indices": []}),
+                "invalid indices buffer",
             ),
             (
-                json!({"attributes": {"flow": {"data": [1, 2, 3, 4, 5, 6], "type": "FLOAT2"}}}),
-                "attributes",
-                "'flow'",
+                &["indices"],
+                Column::U32(vec![0, 1, u32::MAX]),
+                json!({"indices": []}),
+                "expected nonempty distinct in-range triples of indices",
             ),
             (
-                json!({"attributes": {"tint": {"data": [1, 0, 0, 1], "domain": "FACE"}}}),
-                "attributes",
-                "'tint'",
+                &["uvs"],
+                Column::U8(vec![0; 6]),
+                json!({"uvs": []}),
+                "invalid uvs buffer",
             ),
-        ] {
-            let mut params = json!({"name": "T", "positions": TRIANGLE});
+            (
+                &["colors"],
+                Column::U16(vec![0; 9]),
+                json!({"colors": []}),
+                "expected Float32Array",
+            ),
+            (
+                &["attributes", "id"],
+                Column::U32(vec![0, 1, u32::MAX]),
+                json!({"attributes": {"id": []}}),
+                "invalid attributes.id buffer",
+            ),
+            (
+                &["attributes", "id", "data"],
+                Column::F32(vec![0., 1., 2.]),
+                json!({"attributes": {"id": {"data": [], "type": "INT"}}}),
+                "invalid id type or stride",
+            ),
+        ];
+        for (path, column, overrides, says) in cases {
+            let mut columns = Columns::default();
+            if path != ["positions"] {
+                columns.insert(&["positions"], triangle());
+            }
+            columns.insert(path, column);
+            let mut params = json!({"name": "Bad", "positions": []});
             for (key, value) in overrides.as_object().unwrap() {
                 params[key] = value.clone();
             }
-            let error = h.err("mesh.from_buffers", params);
-            assert_eq!(error.code, ErrorCode::InvalidState, "{overrides}");
-            assert_eq!(error.details.as_ref().unwrap()["parameter"], param);
-            assert!(error.message.contains(names), "{}", error.message);
-            assert!(error.fix_hint.as_deref().unwrap().contains(param));
-            assert_eq!(bytes(&h), before, "{overrides}");
-            assert!(author::object_handle(&h.engine, "T").is_err());
+            let error = with_columns(columns, || h.err("mesh.from_buffers", params));
+            assert_eq!(error.code, ErrorCode::ValidationError, "{path:?}");
+            assert_eq!(
+                error.message,
+                format!("mesh.from_buffers: {says}"),
+                "{path:?}"
+            );
+            assert_eq!(bytes(&h), before, "{path:?}");
         }
     }
-
-    /// What keeps `colors` and most `attributes` from being stored: no entry point of the
-    /// engine creates a color attribute or a generic one. When one of these writes starts
-    /// to succeed, the handler can store that column instead of refusing it.
-    #[test]
-    fn the_engine_creates_no_generic_attribute() {
-        let mut h = Harness::empty();
-        h.ok(
-            "mesh.from_buffers",
-            json!({"name": "T", "positions": TRIANGLE}),
-        );
-        let object = author::object_handle(&h.engine, "T").unwrap();
-        let mesh = mesh_of(&h, "T");
-        let before = bytes(&h);
-        let rgba = [1.0f32; 12];
-        for target in [object, mesh] {
-            for (collection, attribute, values) in [
-                ("attributes", "weight", &rgba[..3]),
-                ("attributes", "weight.value", &rgba[..3]),
-                ("attributes.weight", "value", &rgba[..3]),
-                ("attributes:weight", "value", &rgba[..3]),
-                ("attributes", "dir", &rgba[..9]),
-                ("attributes.dir", "vector", &rgba[..9]),
-                ("attributes", "Color", &rgba[..]),
-                ("attributes.Color", "color", &rgba[..]),
-                ("color_attributes", "Color", &rgba[..]),
-                ("color_attributes", "Color.color", &rgba[..]),
-                ("color_attributes.Color", "color", &rgba[..]),
-                ("color_attributes:Color", "color", &rgba[..]),
-                ("vertex_colors", "Color", &rgba[..]),
-                ("vertices", "weight", &rgba[..3]),
-                ("polygons", "tint", &rgba[..4]),
-            ] {
-                let made = h
-                    .engine
-                    .foreach_set_floats(target, collection, attribute, values);
-                assert!(made.is_err(), "{collection} {attribute} was written");
-            }
-            for (collection, attribute) in [
-                ("attributes", "regionId"),
-                ("attributes", "regionId.value"),
-                ("attributes.regionId", "value"),
-                ("attributes:regionId", "value"),
-                ("vertices", "regionId"),
-                ("loops", "regionId"),
-                ("polygons", "regionId"),
-            ] {
-                let made = h
-                    .engine
-                    .foreach_set_ints(target, collection, attribute, &[0, 0, 0]);
-                assert!(made.is_err(), "{collection} {attribute} was written");
-            }
-            for path in ["attributes", "color_attributes", "attributes.regionId"] {
-                assert!(h.engine.set_json(target, path, json!([0, 0, 0])).is_err());
-            }
-        }
-        for path in [
-            "objects[\"T\"].data.attributes[\"regionId\"]",
-            "objects[\"T\"].data.attributes[\"regionId\"].data",
-            "objects[\"T\"].data.color_attributes[\"Color\"]",
-            "objects[\"T\"].data.color_attributes[\"Color\"].data",
-        ] {
-            assert!(
-                h.engine.rna_set_any_json(path, "[0, 0, 0]").is_err(),
-                "{path}"
-            );
-        }
-        assert_eq!(bytes(&h), before);
-        for (collection, attribute) in [("attributes", "regionId"), ("attributes", "weight")] {
-            assert!(
-                h.engine
-                    .foreach_get_ints(mesh, collection, attribute, 1)
-                    .is_err()
-            );
-        }
-        assert!(
-            h.engine
-                .foreach_get_floats(mesh, "attributes", "Color", 4)
-                .is_err()
-        );
-    }
-
     #[test]
     fn an_unknown_up_axis_is_refused() {
         let mut h = Harness::empty();
