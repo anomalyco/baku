@@ -280,7 +280,7 @@ fn constraint_targets(object: Value<'_>) -> Option<Vec<u64>> {
     )
 }
 
-fn bone_parented_initial(
+pub(super) fn bone_parented_initial(
     armature_world: Mat4,
     bone_pose: Mat4,
     bone_length: f32,

@@ -1575,3 +1575,261 @@ impl Geo {
         Ok(out)
     }
 }
+
+/// Nearest-point query over the triangles of a geometry, using the
+/// closest-point and barycentric rules of `closest_on_tri_to_point_v3`
+/// and `interp_weights_tri_v3`.
+#[derive(Debug)]
+pub(super) struct SurfaceTree {
+    positions: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+    order: Vec<u32>,
+    nodes: Vec<SurfaceNode>,
+}
+
+#[derive(Debug)]
+struct SurfaceNode {
+    min: [f32; 3],
+    max: [f32; 3],
+    left: u32,
+    right: u32,
+    start: u32,
+    end: u32,
+}
+
+pub(super) struct ClosestPoint {
+    pub position: [f32; 3],
+    pub distance: f32,
+    pub tri: usize,
+    pub bary: [f32; 3],
+}
+
+fn box_distance_sq(min: [f32; 3], max: [f32; 3], p: [f32; 3]) -> f32 {
+    let mut sum = 0.0f32;
+    for axis in 0..3 {
+        let d = if p[axis] < min[axis] {
+            min[axis] - p[axis]
+        } else if p[axis] > max[axis] {
+            p[axis] - max[axis]
+        } else {
+            0.0
+        };
+        sum += d * d;
+    }
+    sum
+}
+
+impl SurfaceTree {
+    pub(super) fn from_triangles(positions: Vec<[f32; 3]>, tris: Vec<[u32; 3]>) -> Option<Self> {
+        if tris.is_empty() {
+            return None;
+        }
+        let mut order: Vec<u32> = (0..u32::try_from(tris.len()).ok()?).collect();
+        let mut nodes = Vec::new();
+        let mut stack = vec![(0usize, order.len(), u32::MAX, false)];
+        let mut built: Vec<(u32, usize, usize)> = Vec::new();
+        while let Some((start, end, parent, right)) = stack.pop() {
+            let mut min = [f32::INFINITY; 3];
+            let mut max = [f32::NEG_INFINITY; 3];
+            for &ti in &order[start..end] {
+                for &vi in &tris[ti as usize] {
+                    let p = positions[vi as usize];
+                    for axis in 0..3 {
+                        min[axis] = min[axis].min(p[axis]);
+                        max[axis] = max[axis].max(p[axis]);
+                    }
+                }
+            }
+            let index = nodes.len() as u32;
+            nodes.push(SurfaceNode {
+                min,
+                max,
+                left: u32::MAX,
+                right: u32::MAX,
+                start: start as u32,
+                end: end as u32,
+            });
+            if parent != u32::MAX {
+                if right {
+                    nodes[parent as usize].right = index;
+                } else {
+                    nodes[parent as usize].left = index;
+                }
+            }
+            built.push((index, start, end));
+            if end - start > 8 {
+                let mut extent = [0.0f32; 3];
+                for axis in 0..3 {
+                    extent[axis] = max[axis] - min[axis];
+                }
+                let axis = if extent[0] >= extent[1] && extent[0] >= extent[2] {
+                    0
+                } else if extent[1] >= extent[2] {
+                    1
+                } else {
+                    2
+                };
+                let centroid = |ti: u32| -> f32 {
+                    let t = tris[ti as usize];
+                    (positions[t[0] as usize][axis]
+                        + positions[t[1] as usize][axis]
+                        + positions[t[2] as usize][axis])
+                        / 3.0
+                };
+                order[start..end].sort_by(|&a, &b| centroid(a).total_cmp(&centroid(b)));
+                let mid = start + (end - start) / 2;
+                stack.push((mid, end, index, true));
+                stack.push((start, mid, index, false));
+            }
+        }
+        Some(Self {
+            positions,
+            tris,
+            order,
+            nodes,
+        })
+    }
+
+    pub(super) fn triangle(&self, tri: usize) -> [u32; 3] {
+        self.tris[tri]
+    }
+
+    pub(super) fn nearest(&self, p: [f32; 3]) -> Option<ClosestPoint> {
+        let mut best: Option<ClosestPoint> = None;
+        let mut best_sq = f32::INFINITY;
+        let mut stack = vec![0u32];
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            if box_distance_sq(node.min, node.max, p) > best_sq {
+                continue;
+            }
+            if node.left == u32::MAX {
+                for &ti in &self.order[node.start as usize..node.end as usize] {
+                    let tri = self.tris[ti as usize];
+                    let v1 = self.positions[tri[0] as usize];
+                    let v2 = self.positions[tri[1] as usize];
+                    let v3 = self.positions[tri[2] as usize];
+                    let (position, bary) = closest_on_tri(p, v1, v2, v3);
+                    let d = sub(p, position);
+                    let d2 = dot(d, d);
+                    if d2 < best_sq {
+                        best_sq = d2;
+                        let (position, bary) = if d2 == 0.0 {
+                            (position, interp_weights_tri(v1, v2, v3, position))
+                        } else {
+                            (position, bary)
+                        };
+                        best = Some(ClosestPoint {
+                            position,
+                            distance: d2.sqrt(),
+                            tri: ti as usize,
+                            bary,
+                        });
+                    }
+                }
+            } else {
+                let l = &self.nodes[node.left as usize];
+                let r = &self.nodes[node.right as usize];
+                let dl = box_distance_sq(l.min, l.max, p);
+                let dr = box_distance_sq(r.min, r.max, p);
+                if dl <= dr {
+                    stack.push(node.right);
+                    stack.push(node.left);
+                } else {
+                    stack.push(node.left);
+                    stack.push(node.right);
+                }
+            }
+        }
+        best
+    }
+}
+
+fn closest_on_tri(p: [f32; 3], v1: [f32; 3], v2: [f32; 3], v3: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let ab = sub(v2, v1);
+    let ac = sub(v3, v1);
+    let ap = sub(p, v1);
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (v1, [1.0, 0.0, 0.0]);
+    }
+    let bp = sub(p, v2);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (v2, [0.0, 1.0, 0.0]);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let ab_squared = d1 - d3;
+        if ab_squared == 0.0 {
+            return (v1, [1.0, 0.0, 0.0]);
+        }
+        let v = d1 / ab_squared;
+        return (add(v1, scale(ab, v)), [1.0 - v, v, 0.0]);
+    }
+    let cp = sub(p, v3);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (v3, [0.0, 0.0, 1.0]);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let ac_squared = d2 - d6;
+        if ac_squared == 0.0 {
+            return (v1, [1.0, 0.0, 0.0]);
+        }
+        let w = d2 / ac_squared;
+        return (add(v1, scale(ac, w)), [1.0 - w, 0.0, w]);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let bc_squared = (d4 - d3) + (d5 - d6);
+        if bc_squared == 0.0 {
+            return (v2, [0.0, 1.0, 0.0]);
+        }
+        let w = (d4 - d3) / bc_squared;
+        return (add(v2, scale(sub(v3, v2), w)), [0.0, 1.0 - w, w]);
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    (
+        add(add(v1, scale(ab, v)), scale(ac, w)),
+        [1.0 - v - w, v, w],
+    )
+}
+
+fn tri_signed_area(v1: [f32; 3], v2: [f32; 3], v3: [f32; 3], i: usize, j: usize) -> f32 {
+    0.5 * ((v1[i] - v2[i]) * (v2[j] - v3[j]) + (v1[j] - v2[j]) * (v3[i] - v2[i]))
+}
+
+fn interp_weights_tri(v1: [f32; 3], v2: [f32; 3], v3: [f32; 3], co: [f32; 3]) -> [f32; 3] {
+    let n = cross(sub(v2, v1), sub(v3, v1));
+    let (ax, ay, az) = (n[0].abs(), n[1].abs(), n[2].abs());
+    let (i, j) = if az >= ax && az >= ay {
+        (0, 1)
+    } else if ay >= ax && ay >= az {
+        (0, 2)
+    } else {
+        (1, 2)
+    };
+    let mut w = [
+        tri_signed_area(v2, v3, co, i, j),
+        tri_signed_area(v3, v1, co, i, j),
+        tri_signed_area(v1, v2, co, i, j),
+    ];
+    let wtot = w[0] + w[1] + w[2];
+    if wtot != 0.0 {
+        let inv = 1.0 / wtot;
+        for value in &mut w {
+            *value *= inv;
+        }
+        if w.iter().all(|x| x.is_finite()) {
+            return w;
+        }
+    }
+    [1.0 / 3.0; 3]
+}

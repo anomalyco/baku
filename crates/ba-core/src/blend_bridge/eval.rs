@@ -76,6 +76,7 @@ use ba_blend::{Blend, mesh::Mesh, scene::Object};
 use ba_geonodes_gpu::{Engine, Mesh as Cage, Modifier, Solidify, Topology};
 use ba_scene_graph::{Id, Mesh as RenderMesh};
 use glam::Vec3;
+pub(super) use nodes_mesh::NodesContext;
 use selective_bevel::{BevelLimit, bevel_geometry::BevelGeometryOptions};
 
 impl super::LoadedBlend {
@@ -729,6 +730,27 @@ pub(super) fn lower(
     skin: Option<Vec<[f32; 3]>>,
     remaining: &mut usize,
 ) -> Result<RenderMesh> {
+    let objects = [];
+    let skins = std::collections::HashMap::new();
+    let worlds = std::collections::HashMap::new();
+    let nodes = NodesContext {
+        objects: &objects,
+        skins: &skins,
+        worlds: &worlds,
+        active: std::cell::RefCell::new(Vec::new()),
+    };
+    lower_in(file, mesh, object, slots, skin, remaining, &nodes)
+}
+
+pub(super) fn lower_in(
+    file: &Blend<'_>,
+    mesh: &mut Mesh,
+    object: &Object,
+    slots: &[Id],
+    skin: Option<Vec<[f32; 3]>>,
+    remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
+) -> Result<RenderMesh> {
     // Fully disabled objects stay available as authored cages for
     // round-tripping. They have no active viewport or render stack.
     ensure!(
@@ -779,14 +801,52 @@ pub(super) fn lower(
         std::mem::swap(&mut mesh.positions, &mut positions);
         let normals = std::mem::take(&mut mesh.normals);
         let custom = mesh.custom_normals.take();
-        let result = run_stack(file, object, mesh, active, slots, remaining);
+        let result = run_stack(file, object, mesh, active, slots, remaining, nodes);
         mesh.custom_normals = custom;
         mesh.normals = normals;
         mesh.positions = positions;
         result
     } else {
-        run_stack(file, object, mesh, active, slots, remaining)
+        run_stack(file, object, mesh, active, slots, remaining, nodes)
     }
+}
+
+pub(super) fn target_geometry(
+    file: &Blend<'_>,
+    object_old: u64,
+    remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
+) -> Result<RenderMesh> {
+    ensure!(
+        !nodes.active.borrow().contains(&object_old),
+        "cyclic object info dependency"
+    );
+    ensure!(
+        file.libraries().next().is_none(),
+        "linked object info target"
+    );
+    let object = nodes
+        .objects
+        .iter()
+        .find(|o| o.old == object_old)
+        .context("missing object info target")?;
+    ensure!(
+        object.ty == ba_blend::scene::ObjectType::Mesh,
+        "unsupported object info target type"
+    );
+    let mut mesh = file.mesh(object.data)?;
+    super::legacy::restore(file, &mut mesh)?;
+    let skin = nodes.skins.get(&object_old).cloned();
+    if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
+        mesh.positions = super::shapes::positions(file, &mesh, nodes_mesh::saved_frame(file)?)?;
+        mesh.normals.clear();
+        mesh.custom_normals = None;
+    }
+    let slots: Vec<Id> = vec![[0u8; 16]; object.material_slots.len().max(1)];
+    nodes.active.borrow_mut().push(object_old);
+    let result = lower_in(file, &mut mesh, object, &slots, skin, remaining, nodes);
+    nodes.active.borrow_mut().pop();
+    result
 }
 
 // Flush polygon operations only when the next stage needs a full Mesh
@@ -799,6 +859,7 @@ fn run_stack<'a>(
     active: impl Iterator<Item = &'a ba_blend::scene::ModifierSummary>,
     slots: &[Id],
     remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
 ) -> Result<RenderMesh> {
     let mut current: Option<Mesh> = None;
     // Attributes of `current` while it is the result of a node graph.
@@ -1155,7 +1216,8 @@ fn run_stack<'a>(
             // order; graphs outside it fall to the constant-chain decoder.
             if !unweighted
                 && trusted
-                && let Some(Ok(geo)) = nodes_mesh::evaluate(file, m.old, input, remaining)
+                && let Some(Ok(geo)) =
+                    nodes_mesh::evaluate(file, m.old, input, remaining, Some(nodes), object.old)
                 && let Ok(generated) = nodes_mesh::lower(file, &geo, object, mesh)
             {
                 current = Some(generated);

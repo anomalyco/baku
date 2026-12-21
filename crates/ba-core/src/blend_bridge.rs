@@ -456,7 +456,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
     let lights: HashMap<_, _> = blend.lights().map(|l| (l.old, l)).collect();
     let mut camera_objects = Vec::new();
     let rigs::Sample {
-        mut skins,
+        skins,
         poses,
         linked,
     } = rigs::evaluate(blend, dir, &objects, frame);
@@ -575,6 +575,57 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         let pose = matrix(scene.entities[&id].transform);
         scene.cameras.insert(id, camera(id, c, pose, focus)?);
     }
+    let mut worlds: HashMap<u64, Mat4> = objects
+        .iter()
+        .filter_map(|o| {
+            scene
+                .entities
+                .get(&key(b"OB", o.old))
+                .map(|e| (o.old, matrix(e.transform)))
+        })
+        .collect();
+    for o in &objects {
+        let Some(raw) = blend.get(o.old) else {
+            continue;
+        };
+        if raw.int("partype") & 15 != 7 {
+            continue;
+        }
+        let bone_name = raw.string("parsubstr");
+        let parent = raw.ptr("parent");
+        let Some(rig) = poses.get(&parent) else {
+            continue;
+        };
+        let Some(&(bone, length)) = rig.bones.get(bone_name) else {
+            continue;
+        };
+        let initial = Mat4::from_cols_array_2d(&o.matrix_world);
+        let world = constraints::bone_parented_initial(
+            rig.world,
+            bone,
+            length,
+            rig.world.inverse(),
+            initial,
+        );
+        if o.name.contains("sock.L upper") || o.name.contains("ankle fit ankle.L") {
+            eprintln!(
+                "T11W8 {} initial={:?} rigw={:?} world={:?} bone={:?} len={}",
+                o.name,
+                initial.to_cols_array(),
+                rig.world.to_cols_array(),
+                world.to_cols_array(),
+                bone.to_cols_array(),
+                length
+            );
+        }
+        worlds.insert(o.old, world);
+    }
+    let nodes_context = eval::NodesContext {
+        objects: &objects,
+        skins: &skins,
+        worlds: &worlds,
+        active: std::cell::RefCell::new(Vec::new()),
+    };
     let mut remaining = usize::MAX;
     for mesh in blend.meshes().chain(linked.into_values().map(Ok)) {
         let mut mesh = mesh?;
@@ -596,13 +647,14 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         }
         for (mut id, slots) in users {
             let mut lowered = if let Some(owner) = evaluated.get(&id)
-                && let Ok(result) = eval::lower(
+                && let Ok(result) = eval::lower_in(
                     blend,
                     &mut mesh,
                     owner,
                     &slots,
-                    skins.remove(&owner.old),
+                    skins.get(&owner.old).cloned(),
                     &mut remaining,
+                    &nodes_context,
                 ) {
                 result
             } else {

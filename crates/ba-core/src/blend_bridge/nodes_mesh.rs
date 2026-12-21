@@ -7,7 +7,7 @@
 //! the ported set is an error, so the caller keeps its fallback.
 
 use super::charge;
-use super::mesh_nodes::{self, Data, Domain, Geo, Kind, Storage};
+use super::mesh_nodes::{self, Data, Domain, Geo, Kind, Storage, SurfaceTree};
 use super::mesh_subdiv;
 use anyhow::{Context, Result, bail, ensure};
 use ba_blend::{
@@ -16,7 +16,9 @@ use ba_blend::{
     mesh::{AttributeValues, Mesh as BlendMesh},
     scene::Object,
 };
+use glam::{Mat4, Quat};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     rc::Rc,
 };
@@ -62,6 +64,24 @@ pub(super) enum Field {
         index: Rc<Field>,
         clamp: bool,
     },
+    RotateVector(Quat, Rc<Field>),
+    MixVector {
+        factor: Rc<Field>,
+        a: Rc<Field>,
+        b: Rc<Field>,
+    },
+    Proximity {
+        tree: Option<Rc<SurfaceTree>>,
+        position: Rc<Field>,
+        distance: bool,
+    },
+    SampleNearestSurface {
+        tree: Rc<SurfaceTree>,
+        target: Rc<Geo>,
+        value: Rc<Field>,
+        domain: Domain,
+        position: Rc<Field>,
+    },
 }
 
 impl Field {
@@ -82,6 +102,15 @@ impl Field {
             | Field::Combine(_) => Kind::Vector,
             Field::Attribute(_, kind) | Field::Convert(kind, _) => *kind,
             Field::SampleIndex { values, .. } => values.kind(),
+            Field::RotateVector(_, _) | Field::MixVector { .. } => Kind::Vector,
+            Field::SampleNearestSurface { value, .. } => value.kind(),
+            Field::Proximity { distance, .. } => {
+                if *distance {
+                    Kind::Float
+                } else {
+                    Kind::Vector
+                }
+            }
             Field::VectorMath(op, _) => {
                 if matches!(op, 7..=9) {
                     Kind::Float
@@ -107,8 +136,28 @@ impl Field {
             Field::BoolMath(_, a, b) => vec![a, b],
             Field::MapRange { args, .. } => args.iter().collect(),
             Field::SampleIndex { index, .. } => vec![index],
+            Field::RotateVector(_, v) => vec![v],
+            Field::MixVector { factor, a, b } => vec![factor, a, b],
+            Field::Proximity { position, .. } => vec![position],
+            Field::SampleNearestSurface { position, .. } => vec![position],
         }
     }
+}
+
+fn rotate_vector(q: Quat, v: [f32; 3]) -> [f32; 3] {
+    let s_w = -q.x * v[0] - q.y * v[1] - q.z * v[2];
+    let s_x = q.w * v[0] + q.y * v[2] - q.z * v[1];
+    let s_y = q.w * v[1] + q.z * v[0] - q.x * v[2];
+    let s_z = q.w * v[2] + q.x * v[1] - q.y * v[0];
+    [
+        s_w * -q.x + s_x * q.w - s_y * q.z + s_z * q.y,
+        s_w * -q.y + s_y * q.w - s_z * q.x + s_x * q.z,
+        s_w * -q.z + s_z * q.w - s_x * q.y + s_y * q.x,
+    ]
+}
+
+fn tree_tri(tree: &SurfaceTree, tri: usize) -> [u32; 3] {
+    tree.triangle(tri)
 }
 
 fn safe_divide(a: f32, b: f32) -> f32 {
@@ -669,6 +718,121 @@ impl<'g> FieldEval<'g> {
                         .collect(),
                 )
             }
+            Field::RotateVector(rotation, inner) => {
+                let values = self.eval(inner)?;
+                let values = vectors(&values)?;
+                let q = rotation;
+                Data::Vector(values.iter().map(|v| rotate_vector(*q, *v)).collect())
+            }
+            Field::MixVector { factor, a, b } => {
+                let factor = self.eval(factor)?;
+                let a = self.eval(a)?;
+                let b = self.eval(b)?;
+                let f = floats(&factor)?;
+                let (a, b) = (vectors(&a)?, vectors(&b)?);
+                Data::Vector(
+                    (0..count)
+                        .map(|i| {
+                            let omf = 1.0f32 - f[i];
+                            let mix = |k: usize| omf * a[i][k] + f[i] * b[i][k];
+                            [mix(0), mix(1), mix(2)]
+                        })
+                        .collect(),
+                )
+            }
+            Field::Proximity {
+                tree,
+                position,
+                distance,
+            } => {
+                let values = self.eval(position)?;
+                let values = vectors(&values)?;
+                if *distance {
+                    Data::Float(
+                        values
+                            .iter()
+                            .map(|p| {
+                                tree.as_ref()
+                                    .and_then(|tree| tree.nearest(*p))
+                                    .map_or(0.0, |hit| hit.distance)
+                            })
+                            .collect(),
+                    )
+                } else {
+                    Data::Vector(
+                        values
+                            .iter()
+                            .map(|p| {
+                                tree.as_ref()
+                                    .and_then(|tree| tree.nearest(*p))
+                                    .map_or([0.0; 3], |hit| hit.position)
+                            })
+                            .collect(),
+                    )
+                }
+            }
+            Field::SampleNearestSurface {
+                tree,
+                target,
+                value,
+                domain,
+                position,
+            } => {
+                let positions = self.eval(position)?;
+                let positions = vectors(&positions)?;
+                let mut source = FieldEval::new(target, *domain, self.budget);
+                let data = source.eval(value)?;
+                drop(source);
+                let hits: Vec<Option<mesh_nodes::ClosestPoint>> =
+                    positions.iter().map(|p| tree.nearest(*p)).collect();
+                match (&*data, domain) {
+                    (Data::Vector(values), Domain::Point) => Data::Vector(
+                        hits.iter()
+                            .map(|hit| match hit.as_ref() {
+                                Some(hit) => {
+                                    let tri = tree_tri(tree, hit.tri);
+                                    let (a, b, c) = (
+                                        values[tri[0] as usize],
+                                        values[tri[1] as usize],
+                                        values[tri[2] as usize],
+                                    );
+                                    let bary = hit.bary;
+                                    [
+                                        bary[0] * a[0] + bary[1] * b[0] + bary[2] * c[0],
+                                        bary[0] * a[1] + bary[1] * b[1] + bary[2] * c[1],
+                                        bary[0] * a[2] + bary[1] * b[2] + bary[2] * c[2],
+                                    ]
+                                }
+                                None => [0.0; 3],
+                            })
+                            .collect(),
+                    ),
+                    (Data::Float(values), Domain::Point) => Data::Float(
+                        hits.iter()
+                            .map(|hit| match hit.as_ref() {
+                                Some(hit) => {
+                                    let tri = tree_tri(tree, hit.tri);
+                                    hit.bary[0] * values[tri[0] as usize]
+                                        + hit.bary[1] * values[tri[1] as usize]
+                                        + hit.bary[2] * values[tri[2] as usize]
+                                }
+                                None => 0.0,
+                            })
+                            .collect(),
+                    ),
+                    (Data::Vector(values), Domain::Face) => Data::Vector(
+                        hits.iter()
+                            .map(|hit| hit.as_ref().map_or([0.0; 3], |hit| values[hit.tri]))
+                            .collect(),
+                    ),
+                    (Data::Float(values), Domain::Face) => Data::Float(
+                        hits.iter()
+                            .map(|hit| hit.as_ref().map_or(0.0, |hit| values[hit.tri]))
+                            .collect(),
+                    ),
+                    _ => bail!("unsupported surface sample type"),
+                }
+            }
         })
     }
 }
@@ -711,6 +875,14 @@ enum Value {
     Material(u64),
     Object(u64),
     Text(String),
+    Rotation(Quat),
+}
+
+pub(crate) struct NodesContext<'a> {
+    pub objects: &'a [Object],
+    pub skins: &'a HashMap<u64, Vec<[f32; 3]>>,
+    pub worlds: &'a HashMap<u64, Mat4>,
+    pub active: RefCell<Vec<u64>>,
 }
 
 struct Tree {
@@ -801,6 +973,10 @@ const SUPPORTED: &[&str] = &[
     "GeometryNodeSetShadeSmooth",
     "GeometryNodeSetMaterial",
     "GeometryNodeJoinGeometry",
+    "GeometryNodeProximity",
+    "GeometryNodeSampleNearestSurface",
+    "FunctionNodeRotateVector",
+    "ShaderNodeMix",
 ];
 
 struct Interp<'f, 'a> {
@@ -821,6 +997,8 @@ struct Interp<'f, 'a> {
     /// Sockets a node asked for before they had a value.
     missing: Vec<Task>,
     synthetic: Option<&'f Synthetic>,
+    context: Option<&'f NodesContext<'f>>,
+    self_object: u64,
 }
 
 /// An output socket to evaluate: its frame, node index and socket address.
@@ -856,6 +1034,21 @@ impl Drop for Interp<'_, '_> {
 }
 
 impl<'f, 'a> Interp<'f, 'a> {
+    fn surface_tree(&mut self, geo: &Rc<Geo>) -> Result<Rc<SurfaceTree>> {
+        ensure!(!geo.positions.is_empty(), "empty surface target");
+        let mut tris = Vec::with_capacity(geo.face_count());
+        for face in 0..geo.face_count() {
+            let range = geo.face(face);
+            let verts = &geo.corner_verts[range];
+            ensure!(verts.len() == 3, "unsupported non-triangle surface target");
+            tris.push([verts[0] as u32, verts[1] as u32, verts[2] as u32]);
+        }
+        charge(self.remaining, tris.len())?;
+        let tree = SurfaceTree::from_triangles(geo.positions.clone(), tris)
+            .context("missing surface target")?;
+        Ok(Rc::new(tree))
+    }
+
     fn tree(&mut self, old: u64) -> Result<Rc<Tree>> {
         if let Some(tree) = self.trees.get(&old) {
             return Ok(tree.clone());
@@ -1067,6 +1260,7 @@ impl<'f, 'a> Interp<'f, 'a> {
                 SocketValue::String(text) => Value::Text(text.clone()),
                 SocketValue::None if is_geometry(socket) => Value::Geo(None),
                 SocketValue::None if socket.type_code == 13 => Value::Material(0),
+                SocketValue::None if socket.type_code == 14 => Value::Rotation(Quat::IDENTITY),
                 _ => bail!("unsupported socket default on {}", tree.nodes[node].idname),
             });
         };
@@ -1083,6 +1277,7 @@ impl<'f, 'a> Interp<'f, 'a> {
             (value @ Value::Material(_), None) if socket.type_code == 13 => value,
             (value @ Value::Text(_), None) if socket.type_code == 7 => value,
             (value @ Value::Object(_), None) if socket.type_code == 8 => value,
+            (value @ Value::Rotation(_), None) if socket.type_code == 14 => value,
             _ => bail!("unsupported link conversion"),
         })
     }
@@ -1443,6 +1638,28 @@ impl<'f, 'a> Interp<'f, 'a> {
                     second,
                 ))
             }
+            "FunctionNodeRotateVector" => {
+                let rotation_socket = find_input(node, &["Rotation"])?;
+                let rotation = match self.input(frame, index, rotation_socket)? {
+                    Value::Rotation(q) => q,
+                    _ => bail!("unsupported rotation input"),
+                };
+                field(Field::RotateVector(
+                    rotation,
+                    self.field(frame, index, &["Vector"])?,
+                ))
+            }
+            "ShaderNodeMix" => {
+                ensure!(
+                    self.storage_int(node, "NodeShaderMix", "data_type")? == 1
+                        && (named(out, "Result") || named(out, "Result_Vector")),
+                    "unsupported mix type"
+                );
+                let a = self.field(frame, index, &["A_Vector"])?;
+                let b = self.field(frame, index, &["B_Vector"])?;
+                let factor = self.field(frame, index, &["Factor_Float"])?;
+                field(Field::MixVector { factor, a, b })
+            }
             _ => self.geometry_node(frame, index, out),
         }
     }
@@ -1636,58 +1853,139 @@ impl<'f, 'a> Interp<'f, 'a> {
                 }
             }
             "GeometryNodeObjectInfo" => {
-                // Only the geometry of an object without modifiers, in its
-                // own space: its mesh at the saved frame's shape key mix.
                 let as_instance = self.field(frame, index, &["As Instance", "As_Instance"])?;
                 ensure!(
-                    is_geometry(out)
-                        && self.storage_int(node, "NodeGeometryObjectInfo", "transform_space")?
-                            == 0
-                        && self.constant(&as_instance)? == Scalar::Bool(false),
-                    "unsupported object info output"
+                    self.constant(&as_instance)? == Scalar::Bool(false),
+                    "unsupported object info instance"
                 );
+                let space = self.storage_int(node, "NodeGeometryObjectInfo", "transform_space")?;
+                ensure!(matches!(space, 0 | 1), "unsupported object info space");
                 let socket = find_input(node, &["Object"])?;
                 let Value::Object(object) = self.input(frame, index, socket)? else {
                     bail!("expected an object input");
                 };
-                if object == 0 {
-                    return Ok(Value::Geo(None));
-                }
-                let target = self
-                    .file
-                    .get(object)
-                    .filter(|value| value.ty() == "Object" && value.int("type") == 1)
-                    .context("unsupported object info target")?;
-                ensure!(
-                    target.ptr("modifiers.first") == 0,
-                    "unsupported object info target stack"
-                );
-                let mut mesh = self.file.mesh(target.ptr("data"))?;
-                // Materials and layers outside the attribute model would be
-                // dropped, or replaced by the modifier input's on lowering.
-                ensure!(
-                    target.int("totcol") == 0
-                        && self
+                if is_geometry(out) {
+                    if object == 0 {
+                        return Ok(Value::Geo(None));
+                    }
+                    let target_object = self
+                        .context
+                        .and_then(|ctx| ctx.objects.iter().find(|o| o.old == object));
+                    let target = self
+                        .file
+                        .get(object)
+                        .filter(|value| value.ty() == "Object" && value.int("type") == 1)
+                        .context("unsupported object info target")?;
+                    let has_modifiers =
+                        target_object.is_some_and(|o| o.modifiers.iter().any(|m| m.show_render));
+                    if space == 0 && !has_modifiers && target.ptr("modifiers.first") == 0 {
+                        let mut mesh = self.file.mesh(target.ptr("data"))?;
+                        ensure!(
+                            target.int("totcol") == 0
+                                && self
+                                    .file
+                                    .get(mesh.old)
+                                    .is_some_and(|data| data.int("totcol") == 0)
+                                && mesh.uvs.is_empty()
+                                && mesh.uv_maps.is_empty()
+                                && mesh.float2_attributes.is_empty()
+                                && mesh.colors.is_empty(),
+                            "unsupported object info target data"
+                        );
+                        if self
                             .file
                             .get(mesh.old)
-                            .is_some_and(|data| data.int("totcol") == 0)
-                        && mesh.uvs.is_empty()
-                        && mesh.uv_maps.is_empty()
-                        && mesh.float2_attributes.is_empty()
-                        && mesh.colors.is_empty(),
-                    "unsupported object info target data"
-                );
-                if self
-                    .file
-                    .get(mesh.old)
-                    .is_some_and(|data| data.ptr("key") != 0)
-                {
-                    mesh.positions =
-                        super::super::shapes::positions(self.file, &mesh, saved_frame(self.file)?)?;
+                            .is_some_and(|data| data.ptr("key") != 0)
+                        {
+                            mesh.positions = super::super::shapes::positions(
+                                self.file,
+                                &mesh,
+                                saved_frame(self.file)?,
+                            )?;
+                        }
+                        let geo = Geo::from_mesh(self.file, &mesh, &[], true)?;
+                        charge(&mut *self.remaining, geo.size())?;
+                        return done(geo);
+                    }
+                    let context = self.context.context("missing node context")?;
+                    let mesh = super::target_geometry(self.file, object, self.remaining, context)?;
+                    let transform = if space == 1 {
+                        let worlds = context.worlds;
+                        let self_world = worlds
+                            .get(&self.self_object)
+                            .context("missing modifier object transform")?;
+                        let target_world = worlds
+                            .get(&object)
+                            .context("missing object info transform")?;
+                        Some(self_world.inverse() * *target_world)
+                    } else {
+                        None
+                    };
+                    let geo = geo_from_render(&mesh, transform)?;
+                    charge(&mut *self.remaining, geo.size())?;
+                    return done(geo);
                 }
-                let geo = Geo::from_mesh(self.file, &mesh, &[], true)?;
-                charge(&mut *self.remaining, geo.size())?;
-                done(geo)
+                let transform = match object {
+                    0 => Mat4::IDENTITY,
+                    _ => {
+                        let target_world = self
+                            .context
+                            .and_then(|ctx| ctx.worlds.get(&object).copied())
+                            .or_else(|| {
+                                self.file.get(object).and_then(|_| {
+                                    self.file
+                                        .object_world(object)
+                                        .map(|m| Mat4::from_cols_array_2d(&m))
+                                })
+                            })
+                            .context("missing object info transform")?;
+                        if space == 1 {
+                            let self_world = self
+                                .context
+                                .and_then(|ctx| ctx.worlds.get(&self.self_object).copied())
+                                .context("missing modifier object transform")?;
+                            self_world.inverse() * target_world
+                        } else {
+                            target_world
+                        }
+                    }
+                };
+                let columns = [
+                    transform.x_axis.truncate(),
+                    transform.y_axis.truncate(),
+                    transform.z_axis.truncate(),
+                ];
+                let mut scale = [
+                    columns[0].length(),
+                    columns[1].length(),
+                    columns[2].length(),
+                ];
+                let normalized = Mat4::from_cols(
+                    columns[0].normalize_or_zero().extend(0.0),
+                    columns[1].normalize_or_zero().extend(0.0),
+                    columns[2].normalize_or_zero().extend(0.0),
+                    glam::Vec4::new(0.0, 0.0, 0.0, 1.0),
+                );
+                let rotation = if normalized.determinant() < 0.0 {
+                    for s in &mut scale {
+                        *s = -*s;
+                    }
+                    Quat::from_mat4(&-normalized)
+                } else {
+                    Quat::from_mat4(&normalized)
+                };
+                if named(out, "Rotation") {
+                    Ok(Value::Rotation(rotation))
+                } else if named(out, "Location") {
+                    let l = transform.w_axis.truncate();
+                    Ok(Value::Field(Rc::new(Field::Const(Scalar::Vector([
+                        l.x, l.y, l.z,
+                    ])))))
+                } else if named(out, "Scale") {
+                    Ok(Value::Field(Rc::new(Field::Const(Scalar::Vector(scale)))))
+                } else {
+                    bail!("unsupported object info output")
+                }
             }
             "GeometryNodeSampleIndex" => {
                 let ty = "NodeGeometrySampleIndex";
@@ -1722,6 +2020,75 @@ impl<'f, 'a> Interp<'f, 'a> {
                     clamp,
                 })))
             }
+            "GeometryNodeProximity" => {
+                ensure!(
+                    self.storage_int(node, "NodeGeometryProximity", "target_element")? == 2,
+                    "unsupported proximity target type"
+                );
+                for id in ["Group ID", "Sample Group ID"] {
+                    if let Ok(socket) = find_input(node, &[id]) {
+                        ensure!(
+                            tree.links_to.get(&socket.old).is_none_or(Vec::is_empty),
+                            "unsupported proximity group"
+                        );
+                    }
+                }
+                let target = self.geo(frame, index, &["Target", "Geometry"])?;
+                let tree = match target {
+                    Some(geo) => Some(self.surface_tree(&geo)?),
+                    None => None,
+                };
+                if tree.is_some() {
+                    charge(self.remaining, 1)?;
+                }
+                let position = self.field_or(frame, index, "Source Position", Field::Position)?;
+                let distance = if named(out, "Distance") {
+                    true
+                } else if named(out, "Position") {
+                    false
+                } else {
+                    bail!("unsupported proximity output");
+                };
+                Ok(Value::Field(Rc::new(Field::Proximity {
+                    tree,
+                    position,
+                    distance,
+                })))
+            }
+            "GeometryNodeSampleNearestSurface" => {
+                ensure!(named(out, "Value"), "unsupported sample output");
+                for id in ["Group ID", "Sample Group ID"] {
+                    if let Ok(socket) = find_input(node, &[id]) {
+                        ensure!(
+                            tree.links_to.get(&socket.old).is_none_or(Vec::is_empty),
+                            "unsupported surface sample group"
+                        );
+                    }
+                }
+                let target = self
+                    .geo(frame, index, &["Mesh"])?
+                    .context("missing sample surface")?;
+                let value = self.field(frame, index, &["Value"])?;
+                ensure!(
+                    matches!(&*value, Field::Normal),
+                    "unsupported sampled field"
+                );
+                ensure!(
+                    geo_normals_are_point(&target),
+                    "unsupported target normals domain"
+                );
+                let surface = self.surface_tree(&target)?;
+                let position = self.field_or(frame, index, "Sample Position", Field::Position)?;
+                charge(self.remaining, 1)?;
+                Ok(Value::Field(Rc::new(Field::SampleNearestSurface {
+                    tree: surface,
+                    target,
+                    value,
+                    domain: Domain::Point,
+                    position,
+                })))
+            }
+
             "GeometryNodeSubdivideMesh" => {
                 let geo = self.geo(frame, index, &["Mesh"])?;
                 let level = self.field(frame, index, &["Level"])?;
@@ -1925,6 +2292,63 @@ impl<'f, 'a> Interp<'f, 'a> {
     }
 }
 
+fn geo_normals_are_point(geo: &Geo) -> bool {
+    let sharp_faces = geo.attr("sharp_face").is_some_and(|attr| match &attr.data {
+        Data::Bool(v) => v.iter().any(|&b| b),
+        _ => true,
+    });
+    let sharp_edges = geo.attr("sharp_edge").is_some_and(|attr| match &attr.data {
+        Data::Bool(v) => v.iter().any(|&b| b),
+        _ => true,
+    });
+    !sharp_faces && !sharp_edges
+}
+
+fn geo_from_render(mesh: &super::RenderMesh, transform: Option<Mat4>) -> Result<Geo> {
+    ensure!(!mesh.corner_normals, "unsupported corner normals target");
+    let positions: Vec<[f32; 3]> = mesh
+        .positions
+        .iter()
+        .map(|p| match transform {
+            Some(m) => m.transform_point3(glam::Vec3::from_array(*p)).to_array(),
+            None => *p,
+        })
+        .collect();
+    let mut corner_verts = Vec::with_capacity(mesh.indices.len() * 3);
+    let mut corner_edges = Vec::with_capacity(mesh.indices.len() * 3);
+    let mut edges: Vec<[i32; 2]> = Vec::new();
+    let mut edge_map: HashMap<(i32, i32), i32> = HashMap::new();
+    let mut face_offsets = Vec::with_capacity(mesh.indices.len() + 1);
+    face_offsets.push(0);
+    for tri in &mesh.indices {
+        let tri = [tri[0] as i32, tri[1] as i32, tri[2] as i32];
+        corner_verts.extend_from_slice(&tri);
+        for i in 0..3 {
+            let (a, b) = (tri[i], tri[(i + 1) % 3]);
+            let key = if a < b { (a, b) } else { (b, a) };
+            let edge = match edge_map.get(&key) {
+                Some(&edge) => edge,
+                None => {
+                    let edge = edges.len() as i32;
+                    edges.push([key.0, key.1]);
+                    edge_map.insert(key, edge);
+                    edge
+                }
+            };
+            corner_edges.push(edge);
+        }
+        face_offsets.push(corner_verts.len() as i32);
+    }
+    Ok(Geo {
+        positions,
+        edges,
+        corner_verts,
+        corner_edges,
+        face_offsets,
+        ..Geo::default()
+    })
+}
+
 /// How `try_capture_fields_on_geometry` leaves the attribute `name` it
 /// writes. `constant` says the value does not depend on the geometry,
 /// `full` that the selection is a constant true, `evaluated` how the value
@@ -1982,7 +2406,7 @@ fn select(selection: &[bool], new: &Data, old: &Data) -> Data {
     }
 }
 
-fn saved_frame(file: &Blend<'_>) -> Result<f32> {
+pub(super) fn saved_frame(file: &Blend<'_>) -> Result<f32> {
     let scene = file
         .ids("GLOB")
         .next()
@@ -2037,11 +2461,13 @@ pub(super) enum Input<'m> {
 
 /// Evaluate the modifier's node group on `input`. `None` when the modifier
 /// has no node group; an error when the graph is outside the ported set.
-pub(super) fn evaluate(
+pub(super) fn evaluate<'a>(
     file: &Blend<'_>,
     modifier: u64,
     input: Input<'_>,
     remaining: &mut usize,
+    context: Option<&NodesContext<'a>>,
+    self_object: u64,
 ) -> Option<Result<Geo>> {
     let group = modifier_group(file, modifier)?;
     let run = || -> Result<Geo> {
@@ -2080,7 +2506,7 @@ pub(super) fn evaluate(
             }
             Input::Geo(geo) => *geo,
         };
-        evaluate_group(file, None, group, input, remaining)
+        evaluate_group_in(file, None, group, input, remaining, context, self_object)
     };
     Some(run())
 }
@@ -2088,12 +2514,25 @@ pub(super) fn evaluate(
 /// Evaluate node group `group` on `input`, charging the stack budget for
 /// every node run, group frame and geometry, and for field buffers and
 /// normals while they are kept.
+#[allow(dead_code)]
 pub(super) fn evaluate_group<'f>(
     file: &'f Blend<'_>,
     synthetic: Option<&'f Synthetic>,
     group: u64,
     input: Geo,
     remaining: &mut usize,
+) -> Result<Geo> {
+    evaluate_group_in(file, synthetic, group, input, remaining, None, 0)
+}
+
+pub(super) fn evaluate_group_in<'f, 'c>(
+    file: &'f Blend<'_>,
+    synthetic: Option<&'f Synthetic>,
+    group: u64,
+    input: Geo,
+    remaining: &mut usize,
+    context: Option<&'f NodesContext<'c>>,
+    self_object: u64,
 ) -> Result<Geo> {
     charge(remaining, input.size())?;
     let mut interp = Interp {
@@ -2109,6 +2548,8 @@ pub(super) fn evaluate_group<'f>(
         heights: HashMap::new(),
         missing: Vec::new(),
         synthetic,
+        context,
+        self_object,
     };
     let tree = interp.tree(group)?;
     let output = tree.output.context("group without output")?;

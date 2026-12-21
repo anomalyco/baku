@@ -1419,3 +1419,4 @@ Run `cargo test --locked --release -p ba-core --lib pbt_parity_track11`. Each te
 | ID | Invariant |
 |---|---|
 | P-PC-61 | Invented size, count and depth ceilings are removed: modifier preflight accepts subdivision levels 0..=11, faces beyond 256 corners and array weld work beyond the old budget; deep and wide geometry-node fields and color ramps beyond 16 stops evaluate to their independent piecewise values; and max-sized mesh header counts return errors instead of allocating. |
+| P-PC-63 | Geometry Proximity returns the nearest point and distance over generated triangle meshes, Sample Nearest Surface interpolates point-domain normals at the barycentric closest point, Rotate Vector matches quaternion rotation, Mix matches endpoint-preserving linear interpolation, and Object Info relative transforms produce the decomposed location and rotation through the native node interpreter. |
