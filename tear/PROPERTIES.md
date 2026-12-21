@@ -1395,3 +1395,7 @@ Run `cargo test --locked --release -p ba-native-script --test pbt_shape_interfac
 | P-SH-7 | 1,024 seeded relational `.z0()` and `.on(base, { gap })` placements. Require resulting `bbox.min[2]` to match `base.bbox.max[2] + gap` within 1 mm tolerance. |
 | P-SH-8 | 256 seeded `.cleave()`, `.recess()`, and `.mirror()` operations. Require watertight outputs, strictly reduced volume after recess cuts, and doubled volume for disjoint mirrored pairs. |
 | P-SH-9 | 256 seeded pairs of identical CW and CCW closed `revolve()` ring profiles. Require both outputs to be watertight, positively oriented, and match in signed volume. |
+
+### P-SH-10: Declarative shader graph & skeletal rig `.blend` round-trip
+- **Test:** `tear/tests/pbt_shape_interface.rs::pbt_shape_shader_graph_and_rig_roundtrip_32`
+- **Invariant:** Randomized `mat.graph(n => ...)` (with `blackbody`, `noise`, `lightPath`, `mixShader`) and hierarchical `rig()` chains (2–5 bones, auto capsule skinning, IK constraint, pose keyframes) serialize to valid Blender 5.3 SDNA `.blend` datablocks that parse via `ba_blend::Blend::parse` and load cleanly via `ba_core::blend_bridge::load_blend_to_store`.

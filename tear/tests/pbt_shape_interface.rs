@@ -124,3 +124,45 @@ fn pbt_shape_revolve_cw_ccw_256() {
     let res = eval_code(&dir, &batch);
     assert_eq!(res["result"]["ok"], 256, "bad: {}", res["result"]);
 }
+
+#[test]
+fn pbt_shape_shader_graph_and_rig_roundtrip_32() {
+    for seed in 0u64..32 {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = 1800 + (seed * 250) % 7000;
+        let chains = 2 + (seed % 4);
+        let rot = ((seed * 37) % 90) as i64 - 45;
+        let mut bones = String::from("b0: { head: [0,0,0], tail: [0,0,0.25] }");
+        for i in 1..chains {
+            let z = 0.25 * (i as f64 + 1.0);
+            bones.push_str(&format!(", b{i}: {{ parent: \"b{}\", tail: [0,0,{z:.3}] }}", i - 1));
+        }
+        let code = format!(r##"
+            const {{ box, mat, rig, key, frame, studio }} = ba.shape;
+            const g = mat.graph(n => {{
+                const ns = n.noise({{ scale: {sc}, vector: n.texCoord().object }}).fac;
+                const col = n.mix(n.blackbody({temp}), "#336655", n.clamp(ns, 0, 1));
+                return n.mixShader(n.principled({{ color: col, metallic: 0.5, roughness: 0.35 }}), n.transparent("#fff"), n.lightPath().isShadowRay);
+            }}, {{ name: "G_{seed}" }});
+            const m = box(0.2, 0.2, {h:.3}).z0(0).mat(g).put("Body");
+            const r = rig("R_{seed}", {{ {bones} }});
+            m.skin(r, "auto");
+            r.ik("b{last}", {{ target: [0.15, -0.1, {ty:.3}], chainLen: 2 }});
+            r.pose({{ b1: {{ rot: [{rot}, 0, 0] }} }});
+            key(r, 1, {{ b1: {{ rot: [0, 0, 0] }} }});
+            key(r, 4, {{ b1: {{ rot: [{rot}, 0, 0] }} }});
+            studio("product");
+            frame("all");
+        "##, sc = 4 + seed % 20, h = 0.25 * chains as f64, last = chains - 1, ty = 0.25 * chains as f64 - 0.1);
+        ba_native_script::execute(dir.path(), "script.run", &serde_json::json!({ "code": code })).expect("script.run");
+        let blend_path = dir.path().join("out.blend");
+        ba_native_script::execute(dir.path(), "session.save", &serde_json::json!({ "path": blend_path })).expect("session.save");
+        let bytes = std::fs::read(&blend_path).unwrap();
+        let parsed = ba_blend::Blend::parse(&bytes).expect("Blend::parse");
+        let arms: Vec<_> = parsed.armatures().collect();
+        assert_eq!(arms.len(), 1);
+        assert_eq!(arms[0].bones.len(), chains as usize);
+        let mut store = ba_core::SceneStore::new(ba_scene_graph::Scene::default().build().unwrap());
+        ba_core::blend_bridge::load_blend_to_store(&blend_path, &mut store).expect("load_blend_to_store");
+    }
+}

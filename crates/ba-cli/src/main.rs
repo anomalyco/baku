@@ -161,6 +161,7 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Run { cmd, args } if cmd == "gpu" => gpu_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "image" => image::run(&globals, &args),
+        Invocation::Run { cmd, args } if cmd == "image.stats" || cmd == "image.diff" => image::run_dot(&globals, &cmd, &args),
         Invocation::Run { cmd, args } if cmd == "texture" => texture::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "status" && args.is_empty() => {
             run_command(&globals, "status", &[])

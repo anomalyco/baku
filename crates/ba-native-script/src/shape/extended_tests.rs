@@ -1,5 +1,5 @@
 use crate::{Draft, vm};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 fn run(code: &str) -> Result<Value> {
@@ -324,7 +324,8 @@ fn cloth_and_rigid_physics_execute_natively() -> Result<()> {
         const beforeR = doc.bounds(["Drop"]).min[2];
         const rr = rigid([{ name: "Drop", mass: 1.0 }], { frames: 20, floorZ: 0.0 });
         const afterR = doc.bounds(["Drop"]).min[2];
-        return { cr, beforeC, afterC, rr, beforeR, afterR, presets: ba.cloth.presets().length };
+        const q = ba.shape.qa();
+        return { cr, beforeC, afterC, rr, beforeR, afterR, presets: ba.cloth.presets().length, open: q.open.length, nonWt: q.nonWatertight.length };
     "##);
     match res {
         Ok(val) => {
@@ -333,11 +334,151 @@ fn cloth_and_rigid_physics_execute_natively() -> Result<()> {
             assert!(val["result"]["afterC"].as_f64().unwrap() < val["result"]["beforeC"].as_f64().unwrap(), "cloth did not fall: {val}");
             assert!(val["result"]["afterR"].as_f64().unwrap() < val["result"]["beforeR"].as_f64().unwrap(), "rigid box did not fall: {val}");
             assert_eq!(val["result"]["presets"], 7);
+            assert_eq!(val["result"]["open"], 0, "isCloth must not be flagged in open: {val}");
+            assert_eq!(val["result"]["nonWt"], 0, "isCloth must not be flagged in nonWatertight: {val}");
         }
         Err(e) => {
             let msg = format!("{e:#}");
             assert!(msg.contains("BA403"), "unexpected physics error (not GPU-unavailable): {msg}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn mat_graph_roundtrips_blend_and_bsg1_with_full_cycles_nodes() -> Result<()> {
+    let mut draft = Draft::default();
+    let out = run_session(&mut draft, r##"
+        const { box, cyl, mat, world, frame } = ba.shape;
+        const bronze = mat.graph(n => {
+            const ao = n.ambientOcclusion({ distance: 0.04, samples: 8 }).ao;
+            const ns = n.noise({ scale: 12, detail: 5, vector: n.texCoord().object }).fac;
+            const br = n.brick({ scale: 4, color1: "#224433", color2: "#446655" }).color;
+            const col = n.mix(br, "#8c6239", n.mapRange(ao, { fromMin: 0.2, fromMax: 0.85 }));
+            const rough = n.clamp(n.math("multiply", ns, 0.8), 0.15, 0.75);
+            const bump = n.bump(ns, { strength: 0.1, distance: 0.002, normal: n.bevel(0.004) });
+            const sep = n.separateColor(col);
+            const rec = n.combineColor(sep.red, sep.green, sep.blue);
+            return {
+                surface: n.principled({ color: rec, metallic: 0.85, roughness: rough, normal: bump }),
+                displacement: n.displacement(ns, { scale: 0.002 }),
+            };
+        }, { name: "Bronze", displacement: "both" });
+        const glass = mat.graph(n => n.mixShader(
+            n.glass({ color: "#80e0ff", ior: 1.5 }),
+            n.transparent("#c0f4ff"),
+            n.lightPath().isShadowRay
+        ), { name: "ShadowGlass" });
+        const fil = mat.graph(n => n.addShader(n.emission(n.blackbody(2400), 12), n.diffuse({ color: "#222" })), { name: "Filament" });
+        const haze = mat.graph(n => ({ volume: n.volumePrincipled({ color: "#d8c8b0", density: 0.05 }) }), { name: "Haze" });
+        box(0.2).z0(0).mat(bronze).put("A");
+        cyl(0.08, 0.2).z0(0).move(0.3, 0, 0).mat(glass).put("B");
+        cyl(0.02, 0.1).z0(0.05).move(0.3, 0, 0).mat(fil).put("C");
+        box(0.8).z0(0).mat(haze).put("Fog");
+        world.graph(n => n.background(n.sky({ sunElevation: 8, sunRotation: 30 }), 0.35));
+        frame("all");
+        return { b: bronze.name, g: glass.name, f: fil.name, h: haze.name };
+    "##)?;
+    assert_eq!(out["result"]["b"], "Bronze");
+    let bsg_scene = crate::graph::model(&draft.doc)?;
+    let _ = bsg_scene.build()?;
+    let blend = crate::export::blend(&draft.doc)?;
+    let parsed = ba_blend::Blend::parse(&blend)?;
+    let ma = parsed.ids("MA").find(|m| m.id_name() == "Bronze").context("Bronze MA missing")?;
+    assert_eq!(ma.int("displacement_method"), 2, "expected displacement_method=BOTH(2)");
+    let tmp = tempfile::Builder::new().suffix(".blend").tempfile()?;
+    std::fs::write(tmp.path(), &blend)?;
+    let mut store = ba_core::SceneStore::new(ba_scene_graph::Scene::default().build()?);
+    let _ = ba_core::blend_bridge::load_blend_to_store(tmp.path(), &mut store)?;
+
+    // Unknown node/socket gives fuzzy BA104/BA103
+    let bad = run_session(&mut draft, r##"ba.shape.mat.graph(n => n.node("principledd", {}));"##).unwrap_err().to_string();
+    assert!(bad.contains("BA104") && bad.contains("principled"), "{bad}");
+    let bad_s = run_session(&mut draft, r##"ba.shape.mat.graph(n => n.principled({ baseColorr: "#fff" }));"##).unwrap_err().to_string();
+    assert!(bad_s.contains("BA103"), "{bad_s}");
+    Ok(())
+}
+
+#[test]
+fn rig_skin_ik_constraints_and_pose_roundtrip_blend() -> Result<()> {
+    let mut draft = Draft::default();
+    let out = run_session(&mut draft, r##"
+        const { rig, box, cyl, key, frame, studio } = ba.shape;
+        const r = rig("Bot", {
+            root:  { head: [0, 0, 0], tail: [0, 0, 0.3] },
+            spine: { parent: "root", tail: [0, 0, 0.7] },
+            arm:   { parent: "spine", head: [0.15, 0, 0.65], tail: [0.45, 0, 0.65], connect: false },
+            fore:  { parent: "arm", tail: [0.75, 0, 0.65] },
+        });
+        const torso = box(0.25, 0.15, 0.7).z0(0).mat("steel").put("Torso");
+        torso.skin(r, "auto");
+        const armMesh = cyl(0.05, 0.3).rot(0, 90, 0).move(0.3, 0, 0.65).mat("brass").put("ArmMesh");
+        armMesh.skin(r, "arm");
+        r.ik("fore", { target: [0.6, -0.2, 0.8], chainLen: 2, pole: [0.4, 0.3, 0.65] });
+        r.constrain("spine", "limit_rotation", { x: [-30, 30], z: [-45, 45] });
+        r.constrain("arm", "damped_track", { target: [0.6, -0.2, 0.8] });
+        r.pose({ spine: { rot: [10, 0, 5] } });
+        key(r, 1, { arm: { rot: [0, 0, 0] } });
+        key(r, 4, { arm: { rot: [30, 0, -20] }, fore: { rot: [40, 0, 0] } });
+        studio("product");
+        frame("all");
+        return { bones: r.bones.length };
+    "##)?;
+    assert_eq!(out["result"]["bones"], 4);
+    let ev2 = run_session(&mut draft, "return ba.shape._evalFrame(2);")?;
+    assert_eq!(ev2["result"], true, "pose F-curve should animate on frame 2");
+    let blend = crate::export::blend(&draft.doc)?;
+    let parsed = ba_blend::Blend::parse(&blend)?;
+    let arms: Vec<_> = parsed.armatures().collect();
+    assert_eq!(arms.len(), 1, "expected 1 bArmature datablock");
+    assert_eq!(arms[0].bones.len(), 4);
+    let bot_ob = parsed.objects().find(|o| o.name == "Bot").context("Bot OB missing")?;
+    assert_eq!(bot_ob.ty, ba_blend::scene::ObjectType::Armature);
+    let bot_val = parsed.get(bot_ob.old).unwrap();
+    let pose_ptr = bot_val.ptr("pose");
+    assert!(pose_ptr != 0, "expected Bot bPose");
+    let pose = ba_blend::pose::pose(bot_val)?.context("pose parse")?;
+    assert_eq!(pose.channels.len(), 4);
+    let fore_ch = pose.channels.iter().find(|c| c.name == "fore").unwrap();
+    assert!(fore_ch.constraints.iter().any(|c| c.kind == ba_blend::pose::IK), "expected IK constraint");
+    let spine_ch = pose.channels.iter().find(|c| c.name == "spine").unwrap();
+    assert!(spine_ch.constraints.iter().any(|c| c.kind == ba_blend::pose::LIMIT_ROTATION));
+    let actions: Vec<_> = parsed.actions().collect();
+    assert!(!actions.is_empty(), "expected bAction with pose F-curves");
+    // Verify ba-core load_blend_to_store parses cleanly!
+    let tmp = tempfile::Builder::new().suffix(".blend").tempfile()?;
+    std::fs::write(tmp.path(), &blend)?;
+    let mut store = ba_core::SceneStore::new(ba_scene_graph::Scene::default().build()?);
+    let _ = ba_core::blend_bridge::load_blend_to_store(tmp.path(), &mut store)?;
+    Ok(())
+}
+
+#[test]
+fn exact_bvh_clearance_and_cloth_qa() -> Result<()> {
+    let mut draft = Draft::default();
+    let out = run_session(&mut draft, r##"
+        const { box, _exactClearance, _exactOverlaps } = ba.shape;
+        // Hollow tub: 0.18 x 0.12 x 0.055 with 3 mm walls/floor
+        const outer = box(0.18, 0.12, 0.055).z0(0);
+        const cavity = box(0.174, 0.114, 0.06).z0(0.003);
+        outer.cut(cavity).put("Tub");
+        // PCB floating cleanly inside cavity with 5 mm radial gap & 5 mm floor gap
+        box(0.164, 0.104, 0.002).z0(0.008).put("PCB");
+        const clr = _exactClearance("Tub", "PCB");
+        const ov = _exactOverlaps(0);
+        // Add a box overlapping PCB
+        box(0.02, 0.02, 0.02).z0(0.004).put("Hit");
+        const ov2 = _exactOverlaps(0);
+        // Flush resting box (touching z=0.010, no penetration) must report contact, NOT intersecting
+        box(0.01, 0.01, 0.01).z0(0.010).move(0.04, 0, 0).put("Chip");
+        const flush = _exactClearance("PCB", "Chip");
+        return { clr, ov, ov2, flush };
+    "##)?;
+    assert_eq!(out["result"]["clr"]["mode"], "exact");
+    let gap_mm = out["result"]["clr"]["gap_mm"].as_f64().unwrap();
+    assert!((gap_mm - 5.0).abs() < 0.2, "expected ~5mm clearance inside hollow tub, got: {out}");
+    assert_eq!(out["result"]["ov"]["count"], 0, "PCB inside hollow tub must NOT overlap: {out}");
+    assert!(out["result"]["ov2"]["count"].as_u64().unwrap() >= 1, "Hit should overlap PCB: {out}");
+    assert_eq!(out["result"]["flush"]["status"], "contact", "flush resting Chip should be contact, not intersecting: {out}");
     Ok(())
 }

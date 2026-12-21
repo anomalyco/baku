@@ -23,7 +23,7 @@ pub const TOOL_GUIDE: &str = "ba_guide";
 pub const TOOL_STATUS: &str = "ba_status";
 pub const TOOL_NAMES: [&str; 4] = [TOOL_RUN, TOOL_CALL, TOOL_GUIDE, TOOL_STATUS];
 
-pub const COMPACT_INSTRUCTIONS: &str = "Baku 3D MCP (4 tools, native ba-core). Start with ba_guide({topic:'shape'}). Use ba_run({code,in,render,views:'four_angles'|'orbit'|'ortho3',device:'GPU'}) to import (.blend/.glb/.obj/.stl), build, run native GPU cloth/fluid/rigid, QA, and render (attaches PNG). Use ba_call({command,params,args}) for QA/diff/lint (render.contact_sheet, image.diff, image.stats, scene.lint, scene.overlaps, scene.validate, scene.inspect, spatial.clearance, spatial.section, mesh.compare, mesh.inspect, snapshot.save/diff/restore, camera.fit/project) plus asset/fluid/cloth/rigid/softbody/bake/texture/edit/farm/ext/session. Use ba_status for status/sessions/gpu/jobs/wait/cancel/image/ls/read.";
+pub const COMPACT_INSTRUCTIONS: &str = "Baku 3D MCP (4 tools, native ba-core). Start with ba_guide({topic:'shape'|'shaders'|'rig'|'scene'|'qa'}). Use ba_run({code,in,render,views:'four_angles'|'orbit'|'ortho3',device:'GPU'}) to import (.blend/.glb/.obj/.stl), build, run native GPU cloth/fluid/rigid, QA, and render (attaches PNG). Use ba_call({command,params,args}) for QA/diff/lint (render.contact_sheet, image.diff, image.stats, scene.lint, scene.overlaps, scene.validate, scene.inspect, spatial.clearance, spatial.section, mesh.compare, mesh.inspect, snapshot.save/diff/restore, camera.fit/project) plus asset/fluid/cloth/rigid/softbody/bake/texture/edit/farm/ext/session. Use ba_status for status/sessions/gpu/jobs/wait/cancel/image/ls/read.";
 
 #[derive(Debug, Clone)]
 pub struct CliOutput {

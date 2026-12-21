@@ -454,7 +454,7 @@ pub(crate) fn project(studio: &Value, scene: &mut bsg::Scene) -> anyhow::Result<
                     project_empty(record, empty_index, scene)?;
                     empty_index = empty_index.checked_add(1).context("too many empties")?;
                 }
-                "MESH" | "FONT" => {}
+                "MESH" | "FONT" | "ARMATURE" => {}
                 other => return Err(crate::fallback(format!("bpy.data.objects: {other}"))),
             }
         }

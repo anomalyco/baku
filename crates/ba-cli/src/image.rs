@@ -99,6 +99,83 @@ JSON lines: RGB8 (EXR linear → clipped sRGB8), alpha ignored; rounded Rec.709 
 0..255: strict luma bounds; changed if any RGB delta > N (default 0); identical is exact, infinite PSNR is null.
 ";
 
+pub fn run_dot(globals: &Globals, cmd: &str, args: &[String]) -> i32 {
+    let action = cmd.strip_prefix("image.").unwrap_or("stats");
+    let mut forwarded = vec![action.to_owned()];
+    let mut slot_a: Option<String> = None;
+    let mut slot_b: Option<String> = None;
+    let mut extra_paths: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    let e = CliError::validation("--json requires a JSON object");
+                    out::print_error(&e, globals.pretty);
+                    return e.exit;
+                };
+                let parsed: Value = match serde_json::from_str(raw) {
+                    Ok(v @ Value::Object(_)) => v,
+                    Ok(_) => {
+                        let e = CliError::validation("--json payload must be a JSON object");
+                        out::print_error(&e, globals.pretty);
+                        return e.exit;
+                    }
+                    Err(err) => {
+                        let e = CliError::validation(format!("invalid --json payload: {err}"));
+                        out::print_error(&e, globals.pretty);
+                        return e.exit;
+                    }
+                };
+                let map = parsed.as_object().unwrap();
+                if let Some(t) = map.get("threshold").and_then(Value::as_u64) {
+                    forwarded.push("--threshold".into());
+                    forwarded.push(t.to_string());
+                }
+                if let Some(seq) = map.get("sequence").and_then(Value::as_str) {
+                    forwarded.push("--sequence".into());
+                    forwarded.push(seq.to_owned());
+                }
+                if let Some(s) = map.get("a").or_else(|| map.get("reference")).and_then(Value::as_str) {
+                    slot_a = Some(s.to_owned());
+                }
+                if let Some(s) = map.get("b").or_else(|| map.get("candidate")).and_then(Value::as_str) {
+                    slot_b = Some(s.to_owned());
+                }
+                if let Some(s) = map.get("path").and_then(Value::as_str) {
+                    extra_paths.push(s.to_owned());
+                }
+                if let Some(arr) = map.get("paths").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            extra_paths.push(s.to_owned());
+                        }
+                    }
+                }
+            }
+            "--a" | "--reference" => {
+                i += 1;
+                if let Some(v) = args.get(i) { slot_a = Some(v.clone()); }
+            }
+            "--b" | "--candidate" => {
+                i += 1;
+                if let Some(v) = args.get(i) { slot_b = Some(v.clone()); }
+            }
+            "--path" => {
+                i += 1;
+                if let Some(v) = args.get(i) { extra_paths.push(v.clone()); }
+            }
+            other => forwarded.push(other.to_owned()),
+        }
+        i += 1;
+    }
+    if let Some(a) = slot_a { forwarded.push(a); }
+    if let Some(b) = slot_b { forwarded.push(b); }
+    forwarded.extend(extra_paths);
+    run(globals, &forwarded)
+}
+
 pub fn run(globals: &Globals, args: &[String]) -> i32 {
     if args.is_empty()
         || args
