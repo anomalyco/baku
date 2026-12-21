@@ -90,7 +90,6 @@ fn tessellate<const STRICT: bool>(
     }
     // A consistent local turn alone does not exclude double winding.
     // Reject proper crossings before clipping non-convex rings.
-    ensure!(count <= 8192, "non-convex polygon exceeds clipping budget");
     if STRICT {
         for a in 0..count {
             let b = (a + 1) % count;
@@ -104,7 +103,6 @@ fn tessellate<const STRICT: bool>(
         }
     }
     let mut ring: Vec<_> = (0..count).collect();
-    let mut budget = 32_000_000usize;
     let mut cursor = 0;
     while ring.len() > 3 {
         let n = ring.len();
@@ -122,11 +120,6 @@ fn tessellate<const STRICT: bool>(
                 }
                 continue;
             }
-            ensure!(
-                budget >= n,
-                "concave polygon triangulation budget exhausted"
-            );
-            budget -= n;
             if ring.iter().any(|&p| {
                 projected(p) != projected(a)
                     && projected(p) != projected(b)

@@ -15,14 +15,39 @@ pub(super) struct Flat {
     pub original: HashMap<u64, u64>,
 }
 
-fn has_group_cycle(file: &Blend<'_>, tree: &NodeTree) -> bool {
-    let mut state = HashMap::<u64, u8>::new();
-    let mut stack = Vec::new();
-    for node in &tree.nodes {
-        if node.idname == "ShaderNodeGroup" && node.id != 0 {
-            stack.push((node.id, false));
+fn reachable_groups(file: &Blend<'_>, tree: &NodeTree, roots: &[u64]) -> Vec<u64> {
+    let _ = file;
+    let mut inputs: HashMap<u64, Vec<u64>> = HashMap::new();
+    for link in tree.links.iter().filter(|l| !l.muted) {
+        inputs.entry(link.to_node).or_default().push(link.from_node);
+    }
+    let mut reachable = HashSet::new();
+    let mut pending = roots.to_vec();
+    while let Some(id) = pending.pop() {
+        if reachable.insert(id)
+            && let Some(sources) = inputs.get(&id)
+        {
+            pending.extend(sources);
         }
     }
+    tree.nodes
+        .iter()
+        .filter(|n| {
+            n.idname == "ShaderNodeGroup"
+                && n.flag & (1 << 9) == 0
+                && n.id != 0
+                && reachable.contains(&n.old)
+        })
+        .map(|n| n.id)
+        .collect()
+}
+
+fn has_group_cycle(file: &Blend<'_>, tree: &NodeTree, root: u64) -> bool {
+    let mut state = HashMap::<u64, u8>::new();
+    let mut stack: Vec<(u64, bool)> = reachable_groups(file, tree, &[root])
+        .into_iter()
+        .map(|id| (id, false))
+        .collect();
     while let Some((id, done)) = stack.pop() {
         if done {
             state.insert(id, 2);
@@ -36,11 +61,17 @@ fn has_group_cycle(file: &Blend<'_>, tree: &NodeTree) -> bool {
         state.insert(id, 1);
         stack.push((id, true));
         if let Some(group) = file.get(id).filter(|v| v.ty() == "bNodeTree") {
-            let tree = NodeTree::from_value(group);
-            for node in tree.nodes {
-                if node.idname == "ShaderNodeGroup" && node.id != 0 {
-                    stack.push((node.id, false));
-                }
+            let inner = NodeTree::from_value(group);
+            let Some(output) = inner
+                .nodes
+                .iter()
+                .filter(|n| n.idname == "NodeGroupOutput")
+                .max_by_key(|n| n.flag & 0x40)
+            else {
+                continue;
+            };
+            for group_id in reachable_groups(file, &inner, &[output.old]) {
+                stack.push((group_id, false));
             }
         }
     }
@@ -48,7 +79,9 @@ fn has_group_cycle(file: &Blend<'_>, tree: &NodeTree) -> bool {
 }
 
 pub(super) fn flatten(file: &Blend<'_>, tree: &NodeTree, root: u64) -> Option<Flat> {
-    if !tree.nodes.iter().any(|n| n.idname == "ShaderNodeGroup") || has_group_cycle(file, tree) {
+    if !tree.nodes.iter().any(|n| n.idname == "ShaderNodeGroup")
+        || has_group_cycle(file, tree, root)
+    {
         return None;
     }
     let mut flat = Flat {

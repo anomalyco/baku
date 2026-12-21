@@ -20,16 +20,27 @@ struct Membership {
 
 impl Membership {
     fn visit(&mut self, roots: Vec<Value<'_>>) -> Option<()> {
-        let mut pending: Vec<(Value<'_>, i64)> = Vec::new();
-        for root in roots.into_iter().rev() {
-            pending.push((root, 0));
+        enum Task<'a> {
+            Enter(Value<'a>, i64),
+            Exit(u64),
         }
-        let mut visited = HashSet::new();
-        while let Some((layer, inherited)) = pending.pop() {
-            if layer.ty() != "LayerCollection" || !visited.insert(layer.old()) {
-                if layer.ty() != "LayerCollection" {
-                    return None;
+        let mut pending: Vec<Task<'_>> = Vec::new();
+        for root in roots.into_iter().rev() {
+            pending.push(Task::Enter(root, 0));
+        }
+        let mut active = HashSet::new();
+        while let Some(task) = pending.pop() {
+            let (layer, inherited) = match task {
+                Task::Exit(old) => {
+                    active.remove(&old);
+                    continue;
                 }
+                Task::Enter(layer, inherited) => (layer, inherited),
+            };
+            if layer.ty() != "LayerCollection" {
+                return None;
+            }
+            if !active.insert(layer.old()) {
                 continue;
             }
             let collection = layer.follow("collection")?;
@@ -64,8 +75,9 @@ impl Membership {
                 }
             }
             let children: Vec<_> = layer.list("layer_collections").collect();
+            pending.push(Task::Exit(layer.old()));
             for child in children.into_iter().rev() {
-                pending.push((child, flags));
+                pending.push(Task::Enter(child, flags));
             }
         }
         Some(())
