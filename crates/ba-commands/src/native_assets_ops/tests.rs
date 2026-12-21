@@ -3174,3 +3174,28 @@ fn fbx_skin_is_imported_as_an_armature_with_weights() {
     assert_eq!(engine.modifier_kind(modifiers[0]).unwrap(), "ARMATURE");
     assert_eq!(engine.ptr(modifiers[0], "object").unwrap(), Some(rig));
 }
+
+#[test]
+fn an_unset_view_gamma_does_not_blacken_a_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let pixels = gradient(5, 3);
+    engine
+        .create_packed_image("Hdr", "", &image::encode_exr(&pixels, 32).unwrap())
+        .unwrap();
+    let save = |engine: &mut NativeEngine, file: &str| {
+        let path = dir.path().join(file);
+        run(
+            engine,
+            "image.save",
+            json!({"image": "Hdr", "path": text(&path)}),
+        )
+        .unwrap();
+        ::image::open(path).unwrap().into_rgba8()
+    };
+    let expected = save(&mut engine, "one.png");
+    assert!(expected.pixels().any(|pixel| pixel[1] > 100));
+    // A scene whose gamma was never written holds zero.
+    set_scene(&mut engine, "view_settings.gamma", json!(0.0));
+    assert_eq!(save(&mut engine, "zero.png"), expected);
+}

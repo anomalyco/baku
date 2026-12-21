@@ -455,6 +455,14 @@ impl DisplayView {
                 }
             }
         };
+        // A gamma that was never set (zero) or is not a number is no gamma;
+        // likewise an exposure that is not a number.
+        let gamma = if gamma.is_finite() && gamma > 0. {
+            gamma
+        } else {
+            1.
+        };
+        let exposure = if exposure.is_finite() { exposure } else { 0. };
         Ok(Self {
             view: kind,
             look,

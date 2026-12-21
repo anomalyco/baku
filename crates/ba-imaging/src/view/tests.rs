@@ -804,3 +804,33 @@ fn straight_colour_is_not_divided() {
     assert_eq!(straight[..3], standard.apply([0.2, 0.4, 0.6]));
     assert_eq!(associated[..3], standard.apply([0.4, 0.8, 1.2]));
 }
+
+#[test]
+fn an_unset_gamma_or_exposure_changes_nothing() {
+    let colour = [0.18, 0.4, 0.02];
+    for view in DisplayView::VIEWS {
+        let plain = DisplayView::new(view, "None", 0., 1.)
+            .unwrap()
+            .apply(colour);
+        for gamma in [0., -2., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let shown = DisplayView::new(view, "None", 0., gamma)
+                .unwrap()
+                .apply(colour);
+            assert_eq!(shown, plain, "{view} gamma {gamma}");
+        }
+        for exposure in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let shown = DisplayView::new(view, "None", exposure, 1.)
+                .unwrap()
+                .apply(colour);
+            assert_eq!(shown, plain, "{view} exposure {exposure}");
+        }
+    }
+    // A set gamma still bends the curve.
+    let bent = DisplayView::new("Standard", "None", 0., 2.)
+        .unwrap()
+        .apply(colour);
+    let plain = DisplayView::new("Standard", "None", 0., 1.)
+        .unwrap()
+        .apply(colour);
+    assert!(bent[0] > plain[0]);
+}
