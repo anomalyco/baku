@@ -507,10 +507,25 @@ pub(in crate::blend_bridge) fn render_instances(
             let ok = if defining == 0 && scene.entities.contains_key(&id(old)) {
                 posed(old)
             } else {
-                linked.blend(defining).is_some_and(|doc| {
-                    doc.get(old)
-                        .is_some_and(|v| v.ptr("parent") == 0 && v.ptr("constraints.first") == 0)
-                })
+                let parented = |doc: &Blend<'_>| {
+                    let mut current = old;
+                    let mut seen = HashSet::new();
+                    while seen.insert(current) {
+                        let Some(value) = doc.get(current).filter(|v| v.ty() == "Object") else {
+                            return false;
+                        };
+                        if value.ptr("constraints.first") != 0 {
+                            return false;
+                        }
+                        let parent = value.ptr("parent");
+                        if parent == 0 {
+                            return true;
+                        }
+                        current = parent;
+                    }
+                    false
+                };
+                linked.blend(defining).is_some_and(parented)
             };
             if !ok {
                 path_ok = false;
