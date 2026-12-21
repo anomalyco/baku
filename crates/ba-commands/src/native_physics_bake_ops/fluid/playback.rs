@@ -2,7 +2,7 @@
 //! variable topology, empty intervals and visibility survive a .blend round trip and need
 //! no frame callback.
 
-use super::super::{NativeContext, scene, sdna};
+use super::super::{NativeContext, scene};
 use super::material::{self, Materials};
 use super::{
     DEFAULT_OUTPUT_OBJECT, RAIN_MANIFEST, count, fluid_error, get, option, output_name, round_ms,
@@ -389,7 +389,7 @@ pub(super) fn keyed(
     }
     // A visibility key holds until the next one: without that, a sample that plays for
     // several frames would fade to hidden between its keys.
-    let mut patches = sdna::Patches::new(engine);
+    let mut patches = engine.field_edits();
     for (_, _, name) in &samples {
         scene::shape_keys(
             engine,
@@ -399,7 +399,7 @@ pub(super) fn keyed(
             scene::KeyShape::Constant,
         )?;
     }
-    patches.apply(engine, ctx.hooks)?;
+    engine.apply_fields(patches)?;
     Ok(samples.into_iter().map(|(_, _, name)| name).collect())
 }
 
@@ -1205,14 +1205,10 @@ mod tests {
         engine
             .keyframe_insert(light, "energy", -1, Some(1.0))
             .unwrap();
-        let address = engine.find(Kind::Action, &shared).unwrap().old();
         let light = engine.find(Kind::Light, "Light").unwrap();
-        let mut patches = sdna::Patches::new(engine);
-        let animation = engine.value(light).unwrap().follow("adt").unwrap();
-        patches
-            .int(animation.field("action").unwrap(), address as i64)
-            .unwrap();
-        patches.apply(engine, &session.hooks).unwrap();
+        let adt = engine.ptr(light, "animation_data").unwrap().unwrap();
+        let action = engine.find(Kind::Action, &shared).unwrap();
+        engine.set_ptr(adt, "action", Some(action)).unwrap();
         let light = engine.find(Kind::Light, "Light").unwrap();
         let used = engine.value(light).unwrap().follow("adt").unwrap();
         assert_eq!(used.follow("action").unwrap().id_name(), shared.as_str());

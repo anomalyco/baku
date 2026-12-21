@@ -6,7 +6,7 @@
 //! `bake.clear` frees point caches in the document: it clears the baked state, removes the
 //! cache's frame files and undoes what a native bake switched off.
 
-use super::{NativeContext, cloth, fluid, registry, rigid, scene, sdna, softbody};
+use super::{NativeContext, cloth, fluid, registry, rigid, scene, softbody};
 use ba_blend::Value as Sdna;
 use ba_core::dom::{Kind, NativeEngine};
 use ba_protocol::{CommandError, ErrorCode};
@@ -1208,7 +1208,7 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
 
     // The cache state itself has no engine property: patch the flags and drop embedded frames.
     let patched = stored.and_then(|()| {
-        let mut patches = sdna::Patches::new(ctx.engine);
+        let mut patches = ctx.engine.field_edits();
         for cache in point_caches(ctx.engine)? {
             let owner = cache.objects.first().cloned().unwrap_or_default();
             if !freed.contains(&(owner, cache.pt_type, cache.value.old())) {
@@ -1237,10 +1237,9 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
             patches.int(field("last_exact")?, rewind)?;
             patches.int(field("last_valid")?, rewind)?;
             patches.int(field("simframe")?, 0)?;
-            patches.null_pointer(field("mem_cache.first")?)?;
-            patches.null_pointer(field("mem_cache.last")?)?;
+            patches.detach(field("mem_cache")?)?;
         }
-        patches.apply(ctx.engine, ctx.hooks)
+        ctx.engine.apply_fields(patches).map_err(CommandError::from)
     });
 
     // Files last: the document edits above are only published when this command succeeds,
@@ -1296,14 +1295,8 @@ pub mod test_support {
 
     /// Mark the point cache of `object` as a baked disk cache over `start..=end`, as a bake in
     /// Blender leaves it.
-    pub fn mark_baked(
-        engine: &mut NativeEngine,
-        hooks: &super::super::GpuHooks,
-        object: &str,
-        start: i64,
-        end: i64,
-    ) -> Result<()> {
-        let mut patches = sdna::Patches::new(engine);
+    pub fn mark_baked(engine: &mut NativeEngine, object: &str, start: i64, end: i64) -> Result<()> {
+        let mut patches = engine.field_edits();
         for cache in point_caches(engine)? {
             if cache.objects.iter().any(|name| name == object) {
                 let field = |name: &str| {
@@ -1319,7 +1312,7 @@ pub mod test_support {
                 patches.int(field("endframe")?, end)?;
             }
         }
-        patches.apply(engine, hooks)
+        engine.apply_fields(patches).map_err(CommandError::from)
     }
 
     /// Whether each point cache owned by `object` is baked, with Blender's cache type id.
@@ -1499,7 +1492,7 @@ mod tests {
     }
 
     fn mark_baked(session: &mut Session, object: &str) {
-        test_support::mark_baked(&mut session.engine, &session.hooks, object, 1, 3).unwrap();
+        test_support::mark_baked(&mut session.engine, object, 1, 3).unwrap();
     }
 
     #[test]
@@ -1637,10 +1630,15 @@ mod tests {
             let rest = scene::evaluated_mesh(&session.engine, owner)
                 .unwrap()
                 .positions;
+            let generation = session.engine.file_generation();
+            let live = scene::object(&session.engine, owner).unwrap();
+            let modifier = session.engine.modifiers(live).unwrap()[0];
             // AUTO finds the one simulation the scene holds and bakes it on the GPU.
             let params = json!({"frame_start": 1, "frame_end": 4});
             let result = session.run("bake.physics", params.clone()).unwrap();
             testing::assert_contract("bake.physics", &params, &result);
+            assert_eq!(session.engine.file_generation(), generation);
+            assert_eq!(session.engine.modifier_kind(modifier).unwrap(), kind);
             assert_eq!(result["count"], 1, "{result}");
             assert_eq!(result["baked"][0]["object"], owner);
             assert_eq!(result["baked"][0]["kind"], kind);
@@ -1686,6 +1684,8 @@ mod tests {
             );
             assert!(files.iter().all(|file| !file.exists()));
             assert!(!folder.exists(), "the emptied cache folder is removed");
+            assert_eq!(session.engine.file_generation(), generation);
+            assert_eq!(session.engine.modifiers(live).unwrap(), [modifier]);
             assert!(registry::records(&session.engine).is_empty());
             let cache = point_caches(&session.engine).unwrap().remove(0).value;
             assert_eq!(
@@ -1707,7 +1707,7 @@ mod tests {
     /// A baked external cloth cache for "Sheet" whose folder the document names as `path`.
     fn external_cache(session: &mut Session, path: &str) {
         mark_baked(session, "Sheet");
-        let mut patches = sdna::Patches::new(&session.engine);
+        let mut patches = session.engine.field_edits();
         let cache = point_caches(&session.engine).unwrap().remove(0).value;
         patches
             .int(
@@ -1718,7 +1718,7 @@ mod tests {
         patches.text(cache.field("path").unwrap(), path).unwrap();
         patches.text(cache.field("name").unwrap(), "sheet").unwrap();
         patches.int(cache.field("index").unwrap(), 0).unwrap();
-        patches.apply(&mut session.engine, &session.hooks).unwrap();
+        session.engine.apply_fields(patches).unwrap();
     }
 
     #[test]

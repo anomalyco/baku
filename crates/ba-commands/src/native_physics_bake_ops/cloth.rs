@@ -399,7 +399,7 @@ fn solve(
 }
 #[cfg(test)]
 mod tests {
-    use super::super::{GpuHooks, registry, sdna::Patches, testing};
+    use super::super::{registry, testing};
     use super::sim::check;
     use super::*;
     use ba_blend::mesh::cache::parse_bphys;
@@ -414,14 +414,14 @@ mod tests {
     fn set_cloth_flags(engine: &mut NativeEngine, bits: i64) {
         let modifier = sim::modifier(engine, SHEET, "Cloth").unwrap();
         let settings = engine.value(modifier).unwrap().follow("sim_parms").unwrap();
-        let mut patches = Patches::new(engine);
+        let mut patches = engine.field_edits();
         patches
             .int(
                 settings.field("flags").unwrap(),
                 settings.int("flags") | bits,
             )
             .unwrap();
-        patches.apply(engine, &GpuHooks::default()).unwrap();
+        engine.apply_fields(patches).unwrap();
     }
 
     #[test]

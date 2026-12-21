@@ -74,8 +74,8 @@ impl GpuHooks {
             .collect();
     }
 
-    // A fixed-size SDNA edit preserves block addresses but reissues handles.
-    pub(crate) fn rebind(&mut self, engine: &NativeEngine) {
+    // Explicit reopen (not an in-document edit) reissues handles.
+    fn rebind(&mut self, engine: &NativeEngine) {
         let objects = engine.items(Kind::Object);
         self.installed.retain(|_, installed| {
             let Some(&handle) = objects.iter().find(|h| h.old() == installed.object.old()) else {

@@ -410,27 +410,21 @@ pub(crate) fn rotation_path(mode: &str) -> &'static str {
     }
 }
 
-fn set_pose(
-    engine: &mut NativeEngine,
-    hooks: &super::GpuHooks,
-    name: &str,
-    path: &str,
-    values: &[f32],
-) -> Result<()> {
+fn set_pose(engine: &mut NativeEngine, name: &str, path: &str, values: &[f32]) -> Result<()> {
     let handle = object(engine, name)?;
     if path != "rotation_axis_angle" {
         return engine.set_vec(handle, path, values).map_err(Into::into);
     }
     engine.check_driven(handle, path)?;
     let raw = engine.value(handle)?;
-    let mut patches = super::sdna::Patches::new(engine);
+    let mut patches = engine.field_edits();
     let missing = || internal("Missing axis-angle transform");
     patches.float(raw.field("rotAngle").ok_or_else(missing)?, values[0])?;
     let axis = raw.field("rotAxis").ok_or_else(missing)?;
     for (i, &v) in values[1..].iter().enumerate() {
         patches.float(axis.at(i).ok_or_else(missing)?, v)?;
     }
-    patches.apply(engine, hooks)
+    engine.apply_fields(patches).map_err(Into::into)
 }
 
 /// Remove stale keys between the samples, without touching keys outside this bake or
@@ -487,7 +481,6 @@ fn remove_intermediate_keys(
 /// (those are evaluated here). Returns `keys_inserted`, `keyed` and `keyed_frames`.
 pub(crate) fn write_transform_keys(
     engine: &mut NativeEngine,
-    hooks: &super::GpuHooks,
     objects: &[String],
     frames: &[i64],
     world: &BTreeMap<String, Vec<M4>>,
@@ -664,7 +657,7 @@ pub(crate) fn write_transform_keys(
         }
         for (&frame, (location, rotation)) in frames.iter().zip(&poses) {
             for (path, values) in [("location", &location[..]), (rotation_path, &rotation[..])] {
-                set_pose(engine, hooks, &track.name, path, values)?;
+                set_pose(engine, &track.name, path, values)?;
                 engine.keyframe_insert(
                     object(engine, &track.name)?,
                     path,
@@ -710,8 +703,8 @@ pub(crate) fn write_transform_keys(
             *component = ba_anim::fcurve::evaluate(&sampled, time)
                 .map_err(|err| internal(format!("Evaluating baked pose: {err}")))?;
         }
-        set_pose(engine, hooks, &track.name, "location", &pose.0)?;
-        set_pose(engine, hooks, &track.name, rotation_path, &pose.1)?;
+        set_pose(engine, &track.name, "location", &pose.0)?;
+        set_pose(engine, &track.name, rotation_path, &pose.1)?;
         let channels = 3 + rotation_channels(&track.mode);
         keys_inserted += channels * frames.len();
         keyed.push(json!({
@@ -741,7 +734,7 @@ pub(crate) enum KeyShape<'a> {
 /// Returns the number of curves found.
 pub(crate) fn shape_keys(
     engine: &NativeEngine,
-    patches: &mut super::sdna::Patches,
+    patches: &mut ba_core::dom::FieldEdits,
     object_name: &str,
     paths: &[&str],
     shape: KeyShape<'_>,
@@ -853,14 +846,7 @@ mod tests {
             })
             .collect();
         let world = BTreeMap::from([("Cube".to_string(), rows.clone())]);
-        let report = write_transform_keys(
-            &mut engine,
-            &super::super::GpuHooks::default(),
-            &["Cube".into()],
-            &frames,
-            &world,
-        )
-        .unwrap();
+        let report = write_transform_keys(&mut engine, &["Cube".into()], &frames, &world).unwrap();
         assert_eq!(report["keys_inserted"], 24);
         assert_eq!(report["keyed_frames"], 4);
         assert_eq!(report["keyed"][0]["channels"], 6);
@@ -922,18 +908,11 @@ mod tests {
             "Cube".to_string(),
             vec![place(1., 0., 0.), place(5., 0., 8.)],
         )]);
-        write_transform_keys(
-            &mut engine,
-            &super::super::GpuHooks::default(),
-            &["Cube".into()],
-            &[1, 5],
-            &world,
-        )
-        .unwrap();
+        write_transform_keys(&mut engine, &["Cube".into()], &[1, 5], &world).unwrap();
         // Between two keys an eased curve lags behind the straight line.
         let eased = world_matrices(&mut engine, &["Cube".into()], &[2]).unwrap()[0]["Cube"];
         assert!(eased[0][3] < 1.9, "{}", eased[0][3]);
-        let mut patches = super::super::sdna::Patches::new(&engine);
+        let mut patches = engine.field_edits();
         let curves = shape_keys(
             &engine,
             &mut patches,
@@ -943,9 +922,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(curves, 6);
-        patches
-            .apply(&mut engine, &super::super::GpuHooks::default())
-            .unwrap();
+        engine.apply_fields(patches).unwrap();
         let rows = world_matrices(&mut engine, &["Cube".into()], &[1, 2, 3, 4, 5]).unwrap();
         for (step, row) in rows.iter().enumerate() {
             assert!(
@@ -961,7 +938,7 @@ mod tests {
         engine
             .keyframe_insert(cube, "hide_render", -1, Some(3.0))
             .unwrap();
-        let mut patches = super::super::sdna::Patches::new(&engine);
+        let mut patches = engine.field_edits();
         assert_eq!(
             shape_keys(
                 &engine,
@@ -984,9 +961,7 @@ mod tests {
             .unwrap(),
             0
         );
-        patches
-            .apply(&mut engine, &super::super::GpuHooks::default())
-            .unwrap();
+        engine.apply_fields(patches).unwrap();
         let value = engine.value(object(&engine, "Cube").unwrap()).unwrap();
         let action = value.follow("adt").unwrap().follow("action").unwrap();
         let action = engine.find(Kind::Action, action.id_name()).unwrap();
@@ -1056,14 +1031,7 @@ mod tests {
                 })
                 .collect();
             let world = BTreeMap::from([("Cube".to_string(), rows.clone())]);
-            write_transform_keys(
-                &mut engine,
-                &super::super::GpuHooks::default(),
-                &["Cube".into()],
-                &[4, 5, 6],
-                &world,
-            )
-            .unwrap();
+            write_transform_keys(&mut engine, &["Cube".into()], &[4, 5, 6], &world).unwrap();
             let played = world_matrices(&mut engine, &["Cube".into()], &[4, 5, 6]).unwrap();
             for (row, played) in rows.iter().zip(&played) {
                 assert!(

@@ -1012,13 +1012,11 @@ pub(crate) mod check {
         let cache = point_cache::find(engine, family, handle, modifier)
             .unwrap()
             .unwrap();
-        let mut patches = super::super::super::sdna::Patches::new(engine);
+        let mut patches = engine.field_edits();
         patches
             .int(cache.field("flag").unwrap(), cache.int("flag") | bits)
             .unwrap();
-        patches
-            .apply(engine, &super::super::super::GpuHooks::default())
-            .unwrap();
+        engine.apply_fields(patches).unwrap();
     }
 
     /// The name of every entry of the cache folders under `dir`, hidden ones included.

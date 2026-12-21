@@ -2,7 +2,7 @@
 //! The GPU integrates in world space and the PC2 track stores carrier-local coordinates.
 //! A relative mesh-cache modifier lets both the document and a saved copy play the take.
 
-use super::{NativeContext, invalid, scene, sdna::Patches, state};
+use super::{NativeContext, invalid, scene, state};
 use ba_hair_gpu::{Guide, MAX_GUIDES, POINTS, PointCache, Pose, SEGMENTS, Settings, Solver};
 use ba_protocol::{CommandError, ErrorCode};
 use glam::Mat4;
@@ -170,7 +170,7 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         ));
     }
     let modifier = ctx.engine.create_modifier(object, "MESH_CACHE", MODIFIER)?;
-    let mut patches = Patches::new(ctx.engine);
+    let mut patches = ctx.engine.field_edits();
     let value = ctx.engine.value(modifier)?;
     let field = |key| {
         value
@@ -201,7 +201,7 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
             temp.write_all(&data).map_err(failed)?;
             let file = temp.persist_noclobber(&target).map_err(failed)?;
             drop(file);
-            let result = patches.apply(ctx.engine, ctx.hooks);
+            let result = ctx.engine.apply_fields(patches).map_err(CommandError::from);
             if result.is_err() {
                 let _ = std::fs::remove_file(&target);
             }
@@ -210,7 +210,7 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         ctx.host.after_write(&target);
         result?;
     } else {
-        patches.apply(ctx.engine, ctx.hooks)?;
+        ctx.engine.apply_fields(patches)?;
     }
     Ok(
         json!({"object": name, "path":target,"guides":guides.len(),"frames":request.frames,"frame_start":start,"frame_end":end}),

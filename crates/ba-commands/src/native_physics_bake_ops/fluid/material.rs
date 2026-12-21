@@ -66,8 +66,7 @@ pub(super) fn resolved_look(seq: &Sequence) -> Result<BeerLambertLiquidShader> {
         .ok_or_else(|| "a gas shader cannot shade a liquid".to_string())
 }
 
-/// One material's node tree, addressed by names: an engine edit reissues handles, so every
-/// step looks its node and socket up again.
+/// Resolve the current node and socket by name as the graph is built.
 struct Graph<'a> {
     engine: &'a mut NativeEngine,
     material: String,

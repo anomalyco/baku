@@ -9,7 +9,7 @@
 use super::{
     NativeContext,
     bake::{self, PhysicsRequest},
-    scene, sdna,
+    scene,
     xform::{self, M4},
 };
 use ba_core::dom::{Handle, Kind, NativeEngine};
@@ -493,7 +493,7 @@ fn release_bodies(ctx: &mut NativeContext<'_>, objects: &[String], frames: &[i64
             })?;
         }
     }
-    let mut patches = sdna::Patches::new(ctx.engine);
+    let mut patches = ctx.engine.field_edits();
     let scene = ctx.engine.value(ctx.engine.active_scene()?)?;
     if let Some(world) = scene.follow("rigidbody_world")
         && let Some(cache) = world
@@ -520,12 +520,12 @@ fn release_bodies(ctx: &mut NativeContext<'_>, objects: &[String], frames: &[i64
             .value(scene::object(ctx.engine, name)?)
             .map_err(|error| scene::shim("reading a rigid body", error))?;
         if let Some(pointer) = value.field("rigidbody_object") {
-            patches.null_pointer(pointer)?;
+            patches.detach(pointer)?;
         }
     }
-    patches
-        .apply(ctx.engine, ctx.hooks)
-        .map_err(|error| error.with_hint(hint))
+    ctx.engine
+        .apply_fields(patches)
+        .map_err(|error| error.command_error().with_hint(hint))
 }
 
 /// Solve the rigid-body world on the GPU and key `keyed_objects` from the result.
@@ -756,7 +756,7 @@ pub(crate) fn run(
     }
     let mutated =
         |error: CommandError| error.with_details(json!({"mutated": true, "gpu_rigid": true}));
-    let keys = scene::write_transform_keys(ctx.engine, ctx.hooks, keyed_objects, &frames, &solved)
+    let keys = scene::write_transform_keys(ctx.engine, keyed_objects, &frames, &solved)
         .map_err(mutated)?;
     release_bodies(ctx, keyed_objects, &frames).map_err(mutated)?;
 

@@ -218,8 +218,7 @@ mod native {
         let mut session = Session::rooted(testing::saved_fixture(fixture, dir.path()), dir.path());
         let start = 1 + (unit(r) * 5.) as i64;
         let end = start + (unit(r) * 6.) as i64;
-        test_support::mark_baked(&mut session.engine, &session.hooks, owner, start, end)
-            .map_err(text)?;
+        test_support::mark_baked(&mut session.engine, owner, start, end).map_err(text)?;
         let names = test_support::cache_file_names(&session.engine, owner).map_err(text)?;
         check(!names.is_empty(), || {
             "a disk cache has no frame files".into()

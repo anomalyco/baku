@@ -507,7 +507,7 @@ fn solve(
 #[cfg(test)]
 mod tests {
     use super::super::cloth::{point_cache, sim::check};
-    use super::super::{GpuHooks, registry, sdna::Patches, testing};
+    use super::super::{registry, testing};
     use super::*;
     use ba_blend::mesh::cache::{PointCacheKind, parse_bphys};
 
@@ -544,14 +544,14 @@ mod tests {
     fn set_soft_flags(engine: &mut NativeEngine, bits: i64) {
         let blob = scene::object(engine, BLOB).unwrap();
         let object = engine.value(blob).unwrap();
-        let mut patches = Patches::new(engine);
+        let mut patches = engine.field_edits();
         patches
             .int(
                 object.field("softflag").unwrap(),
                 object.int("softflag") | bits,
             )
             .unwrap();
-        patches.apply(engine, &GpuHooks::default()).unwrap();
+        engine.apply_fields(patches).unwrap();
     }
 
     #[test]
@@ -700,7 +700,7 @@ mod tests {
         let cage = check::played(&session.engine, BLOB);
         insert_upstream(&mut session.engine, "DISPLACE", "Push");
         let push = sim::modifier(&session.engine, BLOB, "Push").unwrap();
-        let mut patches = Patches::new(&session.engine);
+        let mut patches = session.engine.field_edits();
         let strength = session
             .engine
             .value(push)
@@ -708,9 +708,7 @@ mod tests {
             .field("strength")
             .unwrap();
         patches.float(strength, 0.3).unwrap();
-        patches
-            .apply(&mut session.engine, &GpuHooks::default())
-            .unwrap();
+        session.engine.apply_fields(patches).unwrap();
 
         let options = json!({"resolution": 3, "substeps": 8, "iterations": 2});
         let params = json!({

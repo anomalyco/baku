@@ -16,14 +16,12 @@
 use super::super::{
     Host, NativeContext,
     registry::{self, BakeRecord, Disabled},
-    scene,
-    sdna::Patches,
-    state,
+    scene, state,
 };
 use super::sim::{self, Family, Result, Subject, failed};
 use ba_blend::{Value, mesh::cache::PointCacheKind};
 use ba_cloth_gpu::Point;
-use ba_core::dom::{Handle, NativeEngine};
+use ba_core::dom::{FieldEdits, Handle, NativeEngine};
 use std::path::{Component, Path, PathBuf};
 
 const BAKED: i64 = 1 << 0;
@@ -198,7 +196,7 @@ struct Stamp<'a> {
 
 /// Queue the edits that turn `cache` into a baked external disk cache. Frames embedded in
 /// the document are dropped: the files replace them.
-fn stamp(patches: &mut Patches, owner: &str, cache: Value<'_>, stamp: &Stamp<'_>) -> Result<()> {
+fn stamp(patches: &mut FieldEdits, owner: &str, cache: Value<'_>, stamp: &Stamp<'_>) -> Result<()> {
     let field = |name: &str| {
         cache.field(name).ok_or_else(|| {
             failed(format!(
@@ -218,8 +216,8 @@ fn stamp(patches: &mut Patches, owner: &str, cache: Value<'_>, stamp: &Stamp<'_>
     patches.int(field("index")?, cache.int("index").max(0))?;
     patches.text(field("name")?, stamp.name)?;
     patches.text(field("path")?, stamp.path)?;
-    patches.null_pointer(field("mem_cache.first")?)?;
-    patches.null_pointer(field("mem_cache.last")?)?;
+    patches.detach(field("mem_cache")?)?;
+
     Ok(())
 }
 
@@ -233,7 +231,7 @@ pub(crate) fn check(
     frame_start: i32,
     frames: usize,
 ) -> Result<()> {
-    let mut patches = Patches::new(engine);
+    let mut patches = engine.field_edits();
     for subject in subjects {
         let cache = cache_of(engine, family, subject)?;
         let object = scene::object(engine, &subject.name)?;
@@ -589,7 +587,7 @@ fn mark(
             },
         )?;
     }
-    let mut patches = Patches::new(ctx.engine);
+    let mut patches = ctx.engine.field_edits();
     for take in takes {
         let cache = cache_of(ctx.engine, family, take.subject)?;
         stamp(
@@ -605,7 +603,13 @@ fn mark(
             },
         )?;
     }
-    patches.apply(ctx.engine, ctx.hooks)?;
+    // An identical range can carry different simulation data on disk. Re-evaluate
+    // even when the cache metadata did not change.
+    let revision = ctx.engine.snapshot().revision();
+    ctx.engine.apply_fields(patches)?;
+    if ctx.engine.snapshot().revision() == revision {
+        ctx.engine.depsgraph_update()?;
+    }
     Ok(stale)
 }
 

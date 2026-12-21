@@ -9,7 +9,8 @@ pub mod hair;
 pub(crate) mod registry;
 pub mod rigid;
 pub(crate) mod scene;
-pub(crate) mod sdna;
+#[cfg(test)]
+mod sdna;
 pub mod softbody;
 pub(crate) mod xform;
 
@@ -267,7 +268,7 @@ fn run(
         Some(Err(error)) => Err(error),
         Some(Ok(value)) => {
             committed.map_err(|error| scene::shim("publishing the command's changes", error))?;
-            installed.rebind(ctx.engine);
+            installed.refresh(ctx.engine);
             *ctx.hooks = installed;
             Ok(value)
         }
