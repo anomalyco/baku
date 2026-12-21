@@ -633,16 +633,17 @@ fn inner_starts(base: &BaseCage, max: u32, vcount: usize) -> Option<Vec<usize>> 
     (cursor == vcount).then_some(starts)
 }
 
-pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, output: &mut Mesh) {
+fn level_target(
+    authored: &Mesh,
+    cage: &Cage,
+    levels: u32,
+    output: &Mesh,
+) -> Option<(Vec<usize>, BaseCage)> {
     if !(1..=6).contains(&levels) {
-        return;
+        return None;
     }
-    let Some(base) = BaseCage::new(authored, cage) else {
-        return;
-    };
-    let Some(max) = 1u32.checked_shl(levels) else {
-        return;
-    };
+    let base = BaseCage::new(authored, cage)?;
+    let max = 1u32.checked_shl(levels)?;
     let nverts = cage.vertex_count();
     let vcount = output.positions.len();
     let per_corner = 4usize.pow(levels - 1);
@@ -656,30 +657,19 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
             .enumerate()
             .any(|(i, &v)| v as usize != 4 * i)
     {
-        return;
+        return None;
     }
     let nv = max as usize - 1;
     let edge_start = nverts;
-    let Some(inner_starts) = inner_starts(&base, max, vcount) else {
-        return;
-    };
-    // A patch coordinate determines its Blender index directly. Check
-    // consistency through the vertex permutation instead of materializing
-    // four hash entries per quad and then walking that table again.
+    let inner_starts = inner_starts(&base, max, vcount)?;
     let mut target = vec![usize::MAX; vcount];
     for (i, t) in target.iter_mut().take(edge_start).enumerate() {
         *t = i;
     }
-    // The planner emits children in parent-loop order. A quad's
-    // ordinal within a coarse corner is therefore a base-four address:
-    // each digit selects the next rotated child. Decode directly from
-    // the final stream instead of rebuilding every intermediate cage.
     let mut blocks = quads.chunks_exact(per_corner);
     for (fi, face) in base.faces.iter().enumerate() {
         for loop_index in 0..face.len() {
-            let Some(block) = blocks.next() else {
-                return;
-            };
+            let block = blocks.next()?;
             for (ordinal, quad) in block.iter().enumerate() {
                 let (patch, mut start, mut x, mut y) = if face.len() == 4 {
                     let corner = loop_index as u32;
@@ -698,15 +688,10 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
                 for (pos, &vid) in quad.iter().enumerate() {
                     let (dx, dy) = corner_offset((start + pos as u32) & 3);
                     let key = (fi as u32, patch, x + dx, y + dy);
-                    let Some(dest) = ptex_target(&base, key, max, nv, edge_start, &inner_starts)
-                    else {
-                        return;
-                    };
-                    let Some(slot) = target.get_mut(vid as usize) else {
-                        return;
-                    };
+                    let dest = ptex_target(&base, key, max, nv, edge_start, &inner_starts)?;
+                    let slot = target.get_mut(vid as usize)?;
                     if *slot != usize::MAX && *slot != dest {
-                        return;
+                        return None;
                     }
                     *slot = dest;
                 }
@@ -714,18 +699,31 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
         }
     }
     if target.contains(&usize::MAX) {
-        return;
+        return None;
     }
     let mut seen = vec![false; vcount];
     for &t in &target {
         if t >= vcount || seen[t] {
-            return;
+            return None;
         }
         seen[t] = true;
     }
+    Some((target, base))
+}
+
+pub(super) fn restore_level_order_with_weights(
+    authored: &Mesh,
+    cage: &Cage,
+    levels: u32,
+    output: &mut Mesh,
+    weights: &mut Vec<Vec<(u32, f32)>>,
+) {
+    let Some((target, base)) = level_target(authored, cage, levels, output) else {
+        return;
+    };
+    let vcount = output.positions.len();
     let map: Vec<u32> = target.iter().map(|&t| t as u32).collect();
     remap_limit_tangents(&map);
-    // Every corner index and permutation slot was validated above.
     for index in &mut output.corner_verts {
         *index = target[*index as usize] as i32;
     }
@@ -734,10 +732,97 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
         positions[dest] = point;
     }
     output.positions = positions;
-    // Multires reads its displacement grids in planner order first.
+    if !weights.is_empty() && weights.len() == vcount {
+        let mut dst = vec![Vec::new(); vcount];
+        for (&dest, weight) in target.iter().zip(weights.iter()) {
+            dst[dest] = weight.clone();
+        }
+        *weights = dst;
+    }
     if !CAPTURE_TANGENTS.with(Cell::get) {
         reorder_loops(&base, levels, output);
     }
+}
+
+fn mix_deform(src: &[Vec<(u32, f32)>], indices: &[usize], factors: &[f32]) -> Vec<(u32, f32)> {
+    if indices.len() == 1 {
+        return src[indices[0]].clone();
+    }
+    let mut out: Vec<(u32, f32)> = Vec::new();
+    for (k, &i) in indices.iter().enumerate() {
+        let factor = factors[k];
+        for &(def, w) in &src[i] {
+            if let Some(entry) = out.iter_mut().find(|e| e.0 == def) {
+                entry.1 += w * factor;
+            } else {
+                out.push((def, w * factor));
+            }
+        }
+    }
+    out.sort_by_key(|e| e.0);
+    out
+}
+
+pub(super) fn subdivide_weights(
+    cage: &Cage,
+    levels: u32,
+    weights: &[Vec<(u32, f32)>],
+) -> Option<Vec<Vec<(u32, f32)>>> {
+    if weights.len() != cage.vertex_count() {
+        return None;
+    }
+    let mut cur_w = weights.to_vec();
+    let mut faces: Vec<Vec<u32>> = cage.topology.faces().map(|f| f.to_vec()).collect();
+    for _ in 0..levels {
+        let cur_v = cur_w.len();
+        let mut edge_map: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        for face in &faces {
+            let n = face.len();
+            for i in 0..n {
+                let a = face[i];
+                let b = face[(i + 1) % n];
+                let key = if a < b { (a, b) } else { (b, a) };
+                if let std::collections::hash_map::Entry::Vacant(e) = edge_map.entry(key) {
+                    let idx = edges.len() as u32;
+                    e.insert(idx);
+                    edges.push((a, b));
+                }
+            }
+        }
+        let mut next_w: Vec<Vec<(u32, f32)>> =
+            Vec::with_capacity(cur_v + edges.len() + faces.len());
+        next_w.extend(cur_w.iter().cloned());
+        for &(a, b) in &edges {
+            next_w.push(mix_deform(&cur_w, &[a as usize, b as usize], &[0.5, 0.5]));
+        }
+        for face in &faces {
+            let idx: Vec<usize> = face.iter().map(|&v| v as usize).collect();
+            let n = face.len();
+            let factors = vec![1.0f32 / n as f32; n];
+            next_w.push(mix_deform(&cur_w, &idx, &factors));
+        }
+        let e_count = edges.len() as u32;
+        let cur_v_u = cur_v as u32;
+        let mut new_faces: Vec<Vec<u32>> = Vec::new();
+        for (fi, face) in faces.iter().enumerate() {
+            let fp = cur_v_u + e_count + fi as u32;
+            let n = face.len();
+            for i in 0..n {
+                let v = face[i];
+                let v_next = face[(i + 1) % n];
+                let v_prev = face[(i + n - 1) % n];
+                let ek1 = if v < v_next { (v, v_next) } else { (v_next, v) };
+                let ek2 = if v_prev < v { (v_prev, v) } else { (v, v_prev) };
+                let e_next = *edge_map.get(&ek1)?;
+                let e_prev = *edge_map.get(&ek2)?;
+                new_faces.push(vec![v, cur_v_u + e_next, fp, cur_v_u + e_prev]);
+            }
+        }
+        cur_w = next_w;
+        faces = new_faces;
+    }
+    Some(cur_w)
 }
 
 fn rotated(quad: [usize; 4], rotation: usize) -> [usize; 4] {

@@ -82,6 +82,45 @@ pub(super) enum Field {
         domain: Domain,
         position: Rc<Field>,
     },
+    IdOrIndex,
+    RandomValue {
+        kind: Kind,
+        min: Rc<Field>,
+        max: Rc<Field>,
+        id: Rc<Field>,
+        seed: Rc<Field>,
+    },
+    Noise {
+        dimensions: usize,
+        noise_type: i32,
+        normalize: bool,
+        vector: Rc<Field>,
+        w: Rc<Field>,
+        scale: Rc<Field>,
+        detail: Rc<Field>,
+        roughness: Rc<Field>,
+        lacunarity: Rc<Field>,
+        offset: Rc<Field>,
+        gain: Rc<Field>,
+        distortion: Rc<Field>,
+    },
+    Switch {
+        kind: Kind,
+        condition: Rc<Field>,
+        if_false: Rc<Field>,
+        if_true: Rc<Field>,
+    },
+    IndexSwitch {
+        kind: Kind,
+        index: Rc<Field>,
+        items: Vec<Rc<Field>>,
+    },
+    Blur {
+        kind: Kind,
+        value: Rc<Field>,
+        weight: Rc<Field>,
+        iterations: i32,
+    },
 }
 
 impl Field {
@@ -111,6 +150,12 @@ impl Field {
                     Kind::Vector
                 }
             }
+            Field::IdOrIndex => Kind::Int,
+            Field::RandomValue { kind, .. } => *kind,
+            Field::Noise { .. } => Kind::Float,
+            Field::Switch { kind, .. } => *kind,
+            Field::IndexSwitch { kind, .. } => *kind,
+            Field::Blur { kind, .. } => *kind,
             Field::VectorMath(op, _) => {
                 if matches!(op, 7..=9) {
                     Kind::Float
@@ -140,6 +185,36 @@ impl Field {
             Field::MixVector { factor, a, b } => vec![factor, a, b],
             Field::Proximity { position, .. } => vec![position],
             Field::SampleNearestSurface { position, .. } => vec![position],
+            Field::IdOrIndex => Vec::new(),
+            Field::RandomValue {
+                min, max, id, seed, ..
+            } => vec![min, max, id, seed],
+            Field::Noise {
+                vector,
+                w,
+                scale,
+                detail,
+                roughness,
+                lacunarity,
+                offset,
+                gain,
+                distortion,
+                ..
+            } => vec![
+                vector, w, scale, detail, roughness, lacunarity, offset, gain, distortion,
+            ],
+            Field::Switch {
+                condition,
+                if_false,
+                if_true,
+                ..
+            } => vec![condition, if_false, if_true],
+            Field::IndexSwitch { index, items, .. } => {
+                let mut out = vec![index];
+                out.extend(items.iter());
+                out
+            }
+            Field::Blur { value, weight, .. } => vec![value, weight],
         }
     }
 }
@@ -452,7 +527,7 @@ impl<'g> FieldEval<'g> {
         let data = self.values(field)?;
         let storage = match field {
             Field::Const(_) => Storage::Single,
-            Field::Index | Field::Normal => Storage::Array,
+            Field::Index | Field::Normal | Field::IdOrIndex | Field::Blur { .. } => Storage::Array,
             Field::Position => self.geo.position_storage(),
             // Set while the attribute was read.
             Field::Attribute(..) => self.storage_of(field),
@@ -833,6 +908,309 @@ impl<'g> FieldEval<'g> {
                     _ => bail!("unsupported surface sample type"),
                 }
             }
+            Field::IdOrIndex => {
+                if self.domain == Domain::Point
+                    && let Some(attr) = geo.attr("id")
+                {
+                    let (data, _) = geo.read_attr(attr, self.domain)?;
+                    data.convert(Kind::Int)
+                } else {
+                    Data::Int((0..count as i32).collect())
+                }
+            }
+            Field::RandomValue {
+                kind,
+                min,
+                max,
+                id,
+                seed,
+            } => {
+                let id = self.eval(id)?;
+                let seed = self.eval(seed)?;
+                let Data::Int(id) = &*id else {
+                    bail!("random id type");
+                };
+                let Data::Int(seed) = &*seed else {
+                    bail!("random seed type");
+                };
+                match kind {
+                    Kind::Float => {
+                        let min = self.eval(min)?;
+                        let max = self.eval(max)?;
+                        let (min, max) = (floats(&min)?, floats(&max)?);
+                        Data::Float(
+                            (0..count)
+                                .map(|i| {
+                                    let value = super::node_noise::hash_to_float2(
+                                        seed[i] as u32,
+                                        id[i] as u32,
+                                    );
+                                    value * (max[i] - min[i]) + min[i]
+                                })
+                                .collect(),
+                        )
+                    }
+                    Kind::Vector => {
+                        let min = self.eval(min)?;
+                        let max = self.eval(max)?;
+                        let (min, max) = (vectors(&min)?, vectors(&max)?);
+                        Data::Vector(
+                            (0..count)
+                                .map(|i| {
+                                    [0, 1, 2].map(|axis| {
+                                        let value = super::node_noise::hash_to_float3(
+                                            seed[i] as u32,
+                                            id[i] as u32,
+                                            axis as u32,
+                                        );
+                                        value * (max[i][axis] - min[i][axis]) + min[i][axis]
+                                    })
+                                })
+                                .collect(),
+                        )
+                    }
+                    Kind::Int => {
+                        let min = self.eval(min)?;
+                        let max = self.eval(max)?;
+                        let (Data::Int(min), Data::Int(max)) = (&*min, &*max) else {
+                            bail!("random int bounds");
+                        };
+                        Data::Int(
+                            (0..count)
+                                .map(|i| {
+                                    let (mut lo, mut hi) = (min[i], max[i]);
+                                    if lo > hi {
+                                        std::mem::swap(&mut lo, &mut hi);
+                                    }
+                                    let hash =
+                                        super::node_noise::hash2(id[i] as u32, seed[i] as u32);
+                                    let range = (hi as u32).wrapping_sub(lo as u32).wrapping_add(1);
+                                    let modulo = if range == 0 { hash } else { hash % range };
+                                    lo.wrapping_add(modulo as i32)
+                                })
+                                .collect(),
+                        )
+                    }
+                    Kind::Bool => {
+                        let prob = self.eval(min)?;
+                        let prob = floats(&prob)?;
+                        Data::Bool(
+                            (0..count)
+                                .map(|i| {
+                                    let value = super::node_noise::hash_to_float2(
+                                        id[i] as u32,
+                                        seed[i] as u32,
+                                    );
+                                    value <= prob[i]
+                                })
+                                .collect(),
+                        )
+                    }
+                }
+            }
+            Field::Noise {
+                dimensions,
+                noise_type,
+                normalize,
+                vector,
+                w,
+                scale,
+                detail,
+                roughness,
+                lacunarity,
+                offset,
+                gain,
+                distortion,
+            } => {
+                let vector_data = self.eval(vector)?;
+                let vector_data = vectors(&vector_data)?;
+                let w_data = self.eval(w)?;
+                let scale_data = self.eval(scale)?;
+                let detail_data = self.eval(detail)?;
+                let rough_data = self.eval(roughness)?;
+                let lac_data = self.eval(lacunarity)?;
+                let offset_data = self.eval(offset)?;
+                let gain_data = self.eval(gain)?;
+                let dist_data = self.eval(distortion)?;
+                let w_data = floats(&w_data)?;
+                let scale_data = floats(&scale_data)?;
+                let detail_data = floats(&detail_data)?;
+                let rough_data = floats(&rough_data)?;
+                let lac_data = floats(&lac_data)?;
+                let offset_data = floats(&offset_data)?;
+                let gain_data = floats(&gain_data)?;
+                let dist_data = floats(&dist_data)?;
+                Data::Float(
+                    (0..count)
+                        .map(|i| {
+                            let s = scale_data[i];
+                            let mut position = [0.0f32; 4];
+                            match dimensions {
+                                1 => position[0] = w_data[i] * s,
+                                2 => {
+                                    position[0] = vector_data[i][0] * s;
+                                    position[1] = vector_data[i][1] * s;
+                                }
+                                3 => {
+                                    position[0] = vector_data[i][0] * s;
+                                    position[1] = vector_data[i][1] * s;
+                                    position[2] = vector_data[i][2] * s;
+                                }
+                                4 => {
+                                    position[0] = vector_data[i][0] * s;
+                                    position[1] = vector_data[i][1] * s;
+                                    position[2] = vector_data[i][2] * s;
+                                    position[3] = w_data[i] * s;
+                                }
+                                _ => {}
+                            }
+                            super::node_noise::fractal_distorted(
+                                *dimensions,
+                                position,
+                                detail_data[i].clamp(0.0, 15.0),
+                                rough_data[i].max(0.0),
+                                lac_data[i],
+                                offset_data[i],
+                                gain_data[i],
+                                dist_data[i],
+                                *noise_type,
+                                *normalize,
+                            )
+                        })
+                        .collect(),
+                )
+            }
+            Field::Switch {
+                kind,
+                condition,
+                if_false,
+                if_true,
+            } => {
+                let cond = self.eval(condition)?;
+                let cond = bools(&cond)?;
+                let a = self.eval(if_false)?;
+                let b = self.eval(if_true)?;
+                match kind {
+                    Kind::Bool => {
+                        let (a, b) = (bools(&a)?, bools(&b)?);
+                        Data::Bool(
+                            (0..count)
+                                .map(|i| if cond[i] { b[i] } else { a[i] })
+                                .collect(),
+                        )
+                    }
+                    Kind::Int => {
+                        let (Data::Int(a), Data::Int(b)) = (&*a, &*b) else {
+                            bail!("switch type");
+                        };
+                        Data::Int(
+                            (0..count)
+                                .map(|i| if cond[i] { b[i] } else { a[i] })
+                                .collect(),
+                        )
+                    }
+                    Kind::Float => {
+                        let (a, b) = (floats(&a)?, floats(&b)?);
+                        Data::Float(
+                            (0..count)
+                                .map(|i| if cond[i] { b[i] } else { a[i] })
+                                .collect(),
+                        )
+                    }
+                    Kind::Vector => {
+                        let (a, b) = (vectors(&a)?, vectors(&b)?);
+                        Data::Vector(
+                            (0..count)
+                                .map(|i| if cond[i] { b[i] } else { a[i] })
+                                .collect(),
+                        )
+                    }
+                }
+            }
+            Field::IndexSwitch { kind, index, items } => {
+                let index_data = self.eval(index)?;
+                let Data::Int(indices) = &*index_data else {
+                    bail!("index switch index type");
+                };
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(self.eval(item)?);
+                }
+                match kind {
+                    Kind::Bool => Data::Bool(
+                        (0..count)
+                            .map(|i| {
+                                let idx = indices[i];
+                                usize::try_from(idx)
+                                    .ok()
+                                    .and_then(|idx| values.get(idx))
+                                    .and_then(|v| match &**v {
+                                        Data::Bool(v) => Some(v[i]),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .collect(),
+                    ),
+                    Kind::Int => Data::Int(
+                        (0..count)
+                            .map(|i| {
+                                let idx = indices[i];
+                                usize::try_from(idx)
+                                    .ok()
+                                    .and_then(|idx| values.get(idx))
+                                    .and_then(|v| match &**v {
+                                        Data::Int(v) => Some(v[i]),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(0)
+                            })
+                            .collect(),
+                    ),
+                    Kind::Float => Data::Float(
+                        (0..count)
+                            .map(|i| {
+                                let idx = indices[i];
+                                usize::try_from(idx)
+                                    .ok()
+                                    .and_then(|idx| values.get(idx))
+                                    .and_then(|v| match &**v {
+                                        Data::Float(v) => Some(v[i]),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(0.0)
+                            })
+                            .collect(),
+                    ),
+                    Kind::Vector => Data::Vector(
+                        (0..count)
+                            .map(|i| {
+                                let idx = indices[i];
+                                usize::try_from(idx)
+                                    .ok()
+                                    .and_then(|idx| values.get(idx))
+                                    .and_then(|v| match &**v {
+                                        Data::Vector(v) => Some(v[i]),
+                                        _ => None,
+                                    })
+                                    .unwrap_or([0.0; 3])
+                            })
+                            .collect(),
+                    ),
+                }
+            }
+            Field::Blur {
+                kind,
+                value,
+                weight,
+                iterations,
+            } => {
+                let values = self.eval(value)?;
+                let weight_data = self.eval(weight)?;
+                let weight_data = floats(&weight_data)?;
+                self.hold(count)?;
+                super::gn_blur::blur(geo, self.domain, *kind, &values, weight_data, *iterations)?
+            }
         })
     }
 }
@@ -977,6 +1355,17 @@ const SUPPORTED: &[&str] = &[
     "GeometryNodeSampleNearestSurface",
     "FunctionNodeRotateVector",
     "ShaderNodeMix",
+    "FunctionNodeRandomValue",
+    "ShaderNodeTexNoise",
+    "GeometryNodeSwitch",
+    "GeometryNodeIndexSwitch",
+    "GeometryNodeFlipFaces",
+    "GeometryNodeMeshUVSphere",
+    "GeometryNodeDistributePointsOnFaces",
+    "GeometryNodeInstanceOnPoints",
+    "GeometryNodeRealizeInstances",
+    "GeometryNodeBlurAttribute",
+    "GeometryNodeMergeByDistance",
 ];
 
 struct Interp<'f, 'a> {
@@ -1061,8 +1450,11 @@ impl<'f, 'a> Interp<'f, 'a> {
                     .get(old)
                     .filter(|value| value.ty() == "bNodeTree")
                     .context("missing node group")?;
-                ensure!(group.ptr("adt") == 0, "animated node group");
-                NodeTree::from_value(group)
+                let tree = NodeTree::from_value(group);
+                if group.ptr("adt") != 0 {
+                    super::gn_drivers::validate(self.file, group, &tree)?;
+                }
+                tree
             }
         };
         ensure!(tree.tree_type == 3, "unsupported node tree");
@@ -1157,7 +1549,11 @@ impl<'f, 'a> Interp<'f, 'a> {
     fn is_const(&self, field: &Field) -> bool {
         match field {
             Field::Const(_) => true,
-            Field::Position | Field::Normal | Field::Index | Field::Attribute(..) => false,
+            Field::Position
+            | Field::Normal
+            | Field::Index
+            | Field::Attribute(..)
+            | Field::IdOrIndex => false,
             _ => field
                 .children()
                 .iter()
@@ -1659,6 +2055,181 @@ impl<'f, 'a> Interp<'f, 'a> {
                 let b = self.field(frame, index, &["B_Vector"])?;
                 let factor = self.field(frame, index, &["Factor_Float"])?;
                 field(Field::MixVector { factor, a, b })
+            }
+            "FunctionNodeRandomValue" => {
+                let kind = match self.storage_int(node, "NodeRandomValue", "data_type")? {
+                    10 => Kind::Float,
+                    11 => Kind::Int,
+                    48 => Kind::Vector,
+                    50 => Kind::Bool,
+                    _ => bail!("unsupported random type"),
+                };
+                let id = self.field_or(frame, index, "ID", Field::IdOrIndex)?;
+                let seed = self.field(frame, index, &["Seed"])?;
+                let (min, max) = match kind {
+                    Kind::Bool => (
+                        self.field(frame, index, &["Probability"])?,
+                        Rc::new(Field::Const(Scalar::Bool(true))),
+                    ),
+                    _ => (
+                        self.field(frame, index, &["Min"])?,
+                        self.field(frame, index, &["Max"])?,
+                    ),
+                };
+                field(Field::RandomValue {
+                    kind,
+                    min,
+                    max,
+                    id,
+                    seed,
+                })
+            }
+            "ShaderNodeTexNoise" => {
+                ensure!(
+                    named(out, "Fac") || named(out, "Factor"),
+                    "unsupported noise output"
+                );
+                let dimensions = self.storage_int(node, "NodeTexNoise", "dimensions")?;
+                ensure!(
+                    (1..=4).contains(&dimensions),
+                    "unsupported noise dimensions"
+                );
+                let dimensions = dimensions as usize;
+                let noise_type = self.storage_int(node, "NodeTexNoise", "type")? as i32;
+                ensure!((0..=4).contains(&noise_type), "unsupported noise type");
+                let normalize = self.storage_int(node, "NodeTexNoise", "normalize")? != 0;
+                let input_or = |interp: &mut Self, id: &str, default: f32| -> Result<Rc<Field>> {
+                    match find_input(node, &[id]) {
+                        Ok(socket) if !tree.links_to.get(&socket.old).is_none_or(Vec::is_empty) => {
+                            let value = interp.field(frame, index, &[id])?;
+                            Ok(value)
+                        }
+                        Ok(socket) => match &socket.default {
+                            SocketValue::Float(v) => Ok(Rc::new(Field::Const(Scalar::Float(*v)))),
+                            _ => Ok(Rc::new(Field::Const(Scalar::Float(default)))),
+                        },
+                        Err(_) => Ok(Rc::new(Field::Const(Scalar::Float(default)))),
+                    }
+                };
+                let vector = if dimensions == 1 {
+                    Rc::new(Field::Const(Scalar::Vector([0.0; 3])))
+                } else if find_input(node, &["Vector"])
+                    .ok()
+                    .is_some_and(|socket| tree.links_to.get(&socket.old).is_none_or(Vec::is_empty))
+                {
+                    Rc::new(Field::Position)
+                } else {
+                    self.field(frame, index, &["Vector"])?
+                };
+                let w = input_or(self, "W", 0.0)?;
+                let scale = input_or(self, "Scale", 5.0)?;
+                let detail = input_or(self, "Detail", 2.0)?;
+                let roughness = input_or(self, "Roughness", 0.5)?;
+                let lacunarity = input_or(self, "Lacunarity", 2.0)?;
+                let offset = input_or(self, "Offset", 0.0)?;
+                let gain = input_or(self, "Gain", 1.0)?;
+                let distortion = input_or(self, "Distortion", 0.0)?;
+                field(Field::Noise {
+                    dimensions,
+                    noise_type,
+                    normalize,
+                    vector,
+                    w,
+                    scale,
+                    detail,
+                    roughness,
+                    lacunarity,
+                    offset,
+                    gain,
+                    distortion,
+                })
+            }
+            "GeometryNodeSwitch" => {
+                let input_type = self.storage_int(node, "NodeSwitch", "input_type")?;
+                let condition = self.field(frame, index, &["Switch"])?;
+                if is_geometry(out) {
+                    ensure!(input_type == 10, "switch type mismatch");
+                    let Scalar::Bool(condition) = self.constant(&condition)? else {
+                        bail!("expected a boolean switch");
+                    };
+                    let id = if condition { "True" } else { "False" };
+                    let socket = find_input(node, &[id])?;
+                    match self.input(frame, index, socket)? {
+                        value @ Value::Geo(_) => Ok(value),
+                        _ => bail!("expected a geometry switch"),
+                    }
+                } else {
+                    let kind = socket_kind(out).context("unsupported switch output")?;
+                    let if_false = self.field(frame, index, &["False"])?;
+                    let if_true = self.field(frame, index, &["True"])?;
+                    field(Field::Switch {
+                        kind,
+                        condition,
+                        if_false,
+                        if_true,
+                    })
+                }
+            }
+            "GeometryNodeIndexSwitch" => {
+                ensure!(named(out, "Output"), "unsupported index switch output");
+                let data_type = self.storage_int(node, "NodeIndexSwitch", "data_type")?;
+                let items: Vec<&str> = node
+                    .inputs
+                    .iter()
+                    .filter(|s| s.identifier.starts_with("Item_"))
+                    .map(|s| s.identifier.as_str())
+                    .collect();
+                ensure!(!items.is_empty(), "empty index switch");
+                let index_field = self.field(frame, index, &["Index"])?;
+                if data_type == 10 {
+                    let index_value = self.constant(&index_field)?;
+                    let Scalar::Int(switch_index) = index_value else {
+                        bail!("expected an integer switch index");
+                    };
+                    let Some(&item) = usize::try_from(switch_index)
+                        .ok()
+                        .and_then(|i| items.get(i))
+                    else {
+                        return Ok(Value::Geo(None));
+                    };
+                    let socket = find_input(node, &[item])?;
+                    match self.input(frame, index, socket)? {
+                        value @ Value::Geo(_) => Ok(value),
+                        _ => bail!("expected a geometry switch"),
+                    }
+                } else {
+                    let kind = socket_kind(out).context("unsupported index switch type")?;
+                    let mut fields = Vec::with_capacity(items.len());
+                    for item in &items {
+                        fields.push(self.field(frame, index, &[item])?);
+                    }
+                    field(Field::IndexSwitch {
+                        kind,
+                        index: index_field,
+                        items: fields,
+                    })
+                }
+            }
+            "GeometryNodeBlurAttribute" => {
+                ensure!(named(out, "Value"), "unsupported blur output");
+                let kind = match node.custom1 {
+                    10 => Kind::Float,
+                    11 => Kind::Int,
+                    48 => Kind::Vector,
+                    _ => bail!("unsupported blur data type"),
+                };
+                let iterations_field = self.field(frame, index, &["Iterations"])?;
+                let Scalar::Int(iterations) = self.constant(&iterations_field)? else {
+                    bail!("unsupported blur iterations");
+                };
+                let value = convert(self.field(frame, index, &["Value"])?, kind);
+                let weight = convert(self.field(frame, index, &["Weight"])?, Kind::Float);
+                field(Field::Blur {
+                    kind,
+                    value,
+                    weight,
+                    iterations,
+                })
             }
             _ => self.geometry_node(frame, index, out),
         }
@@ -2286,6 +2857,354 @@ impl<'f, 'a> Interp<'f, 'a> {
                         done(Geo::join(&refs, &mut *self.remaining)?)
                     }
                 }
+            }
+            "GeometryNodeFlipFaces" => {
+                let Some(geo) = self.geo(frame, index, &["Mesh"])? else {
+                    return Ok(Value::Geo(None));
+                };
+                let selection = self.field(frame, index, &["Selection"])?;
+                if geo.face_count() == 0 {
+                    return Ok(Value::Geo(Some(geo)));
+                }
+                let selected = if self.is_const(&selection) {
+                    match self.constant(&selection)? {
+                        Scalar::Bool(value) => vec![value; geo.face_count()],
+                        _ => bail!("expected a boolean selection"),
+                    }
+                } else {
+                    let data =
+                        FieldEval::shared(&geo, Domain::Face, self.remaining, &mut self.normals)
+                            .eval(&selection)?;
+                    bools(&data)?.to_vec()
+                };
+                if !selected.iter().any(|&value| value) {
+                    return Ok(Value::Geo(Some(geo)));
+                }
+                let ranges: Vec<std::ops::Range<usize>> = geo
+                    .face_offsets
+                    .windows(2)
+                    .map(|pair| pair[0] as usize..pair[1] as usize)
+                    .collect();
+                let mut geo = self.copy(&geo)?;
+                for (range, &flip) in ranges.iter().zip(&selected) {
+                    if !flip {
+                        continue;
+                    }
+                    let size = range.len();
+                    for j in 0..size / 2 {
+                        let a = range.start + j + 1;
+                        let b = range.end - 1 - j;
+                        geo.corner_verts.swap(a, b);
+                        geo.corner_edges.swap(a - 1, b);
+                    }
+                }
+                for attr in &mut geo.attrs {
+                    if attr.domain != Domain::Corner || attr.storage == Storage::Single {
+                        continue;
+                    }
+                    for (range, &flip) in ranges.iter().zip(&selected) {
+                        if !flip {
+                            continue;
+                        }
+                        let start = range.start + 1;
+                        let count = range.len().saturating_sub(1);
+                        match &mut attr.data {
+                            Data::Bool(values) => values[start..start + count].reverse(),
+                            Data::Int(values) => values[start..start + count].reverse(),
+                            Data::Float(values) => values[start..start + count].reverse(),
+                            Data::Vector(values) => values[start..start + count].reverse(),
+                        }
+                    }
+                }
+                geo.source = false;
+                geo.check()?;
+                done(geo)
+            }
+            "GeometryNodeMeshUVSphere" => {
+                ensure!(named(out, "Mesh"), "unsupported sphere output");
+                let segments = self.field(frame, index, &["Segments"])?;
+                let rings = self.field(frame, index, &["Rings"])?;
+                let radius = self.field(frame, index, &["Radius"])?;
+                let Scalar::Int(segments) = self.constant(&segments)? else {
+                    bail!("expected integer segments");
+                };
+                let Scalar::Int(rings) = self.constant(&rings)? else {
+                    bail!("expected integer rings");
+                };
+                let Scalar::Float(radius) = self.constant(&radius)? else {
+                    bail!("expected float radius");
+                };
+                ensure!(segments >= 3 && rings >= 2, "invalid sphere resolution");
+                let segments = segments as usize;
+                let rings = rings as usize;
+                let count = segments
+                    .checked_mul(rings)
+                    .and_then(|v| v.checked_mul(2))
+                    .context("sphere size")?;
+                charge(self.remaining, count)?;
+                done(mesh_nodes::uv_sphere(radius, segments, rings))
+            }
+            "GeometryNodeDistributePointsOnFaces" => {
+                let method = node.custom1;
+                ensure!(matches!(method, 0 | 1), "unsupported distribute method");
+                if !is_geometry(out) {
+                    if named(out, "Normal") {
+                        return Ok(Value::Field(Rc::new(Field::Attribute(
+                            anonymous("Normal"),
+                            Kind::Vector,
+                        ))));
+                    }
+                    bail!("unsupported distribute output");
+                }
+                let Some(mesh) = self.geo(frame, index, &["Mesh"])? else {
+                    return Ok(Value::Geo(None));
+                };
+                super::gn_distribute::ensure_mesh(&mesh)?;
+                let selection = self.field(frame, index, &["Selection"])?;
+                let seed_field = self.field(frame, index, &["Seed"])?;
+                let Scalar::Int(seed_raw) = self.constant(&seed_field)? else {
+                    bail!("expected a constant seed");
+                };
+                let seed = seed_raw.wrapping_mul(5_383_843);
+                let sample = if method == 0 {
+                    let density_field = self.field(frame, index, &["Density"])?;
+                    if self.is_const(&selection) && self.is_const(&density_field) {
+                        let Scalar::Bool(_) = self.constant(&selection)? else {
+                            bail!("expected a boolean selection");
+                        };
+                        let Scalar::Float(d) = self.constant(&density_field)? else {
+                            bail!("expected a float density");
+                        };
+                        super::gn_distribute::sample_points(
+                            &mesh,
+                            None,
+                            Some(d.max(0.0)),
+                            seed,
+                            None,
+                        )?
+                    } else {
+                        let corners = mesh.domain_size(Domain::Corner);
+                        let mut eval = FieldEval::shared(
+                            &mesh,
+                            Domain::Corner,
+                            self.remaining,
+                            &mut self.normals,
+                        );
+                        let sel = eval.bools(&selection)?;
+                        let density = eval.eval(&density_field)?;
+                        let density = floats(&density)?.to_vec();
+                        drop(eval);
+                        let mut factors = vec![0.0f32; corners];
+                        for i in 0..corners {
+                            if sel[i] {
+                                factors[i] = density[i].max(0.0);
+                            }
+                        }
+                        super::gn_distribute::sample_points(
+                            &mesh,
+                            Some(&factors),
+                            None,
+                            seed,
+                            None,
+                        )?
+                    }
+                } else {
+                    let min_field = self.field(frame, index, &["Distance Min"])?;
+                    let Scalar::Float(min_distance) = self.constant(&min_field)? else {
+                        bail!("unsupported poisson distance");
+                    };
+                    let max_field = self.field(frame, index, &["Density Max"])?;
+                    let Scalar::Float(density_max) = self.constant(&max_field)? else {
+                        bail!("unsupported poisson density max");
+                    };
+                    if density_max <= 0.0 {
+                        return Ok(Value::Geo(None));
+                    }
+                    let factor_field = self.field(frame, index, &["Density Factor"])?;
+                    let corners = mesh.domain_size(Domain::Corner);
+                    let mut eval =
+                        FieldEval::shared(&mesh, Domain::Corner, self.remaining, &mut self.normals);
+                    let sel = eval.bools(&selection)?;
+                    let factors_data = eval.eval(&factor_field)?;
+                    let factor_values = floats(&factors_data)?.to_vec();
+                    drop(eval);
+                    let mut factors = vec![0.0f32; corners];
+                    for i in 0..corners {
+                        if sel[i] {
+                            factors[i] = factor_values[i].max(0.0);
+                        }
+                    }
+                    super::gn_distribute::sample_points(
+                        &mesh,
+                        None,
+                        Some(density_max),
+                        seed,
+                        Some((min_distance, &factors)),
+                    )?
+                };
+                let Some(sample) = sample else {
+                    return Ok(Value::Geo(None));
+                };
+                let normal_name = anonymous("Normal");
+                let output =
+                    super::gn_distribute::build_cloud(&mesh, &sample, seed, Some(&normal_name))?;
+                done(output.geo)
+            }
+            "GeometryNodeInstanceOnPoints" => {
+                ensure!(named(out, "Instances"), "unsupported instance output");
+                let Some(points) = self.geo(frame, index, &["Points"])? else {
+                    return Ok(Value::Geo(None));
+                };
+                ensure!(
+                    points.instances.is_none(),
+                    "unsupported instance on instances"
+                );
+                let selection_field = self.field(frame, index, &["Selection"])?;
+                let pick_field = self.field(frame, index, &["Pick Instance"])?;
+                let index_field =
+                    self.field_or(frame, index, "Instance Index", Field::IdOrIndex)?;
+                let rotation = match self.input(frame, index, find_input(node, &["Rotation"])?)? {
+                    Value::Rotation(q) => q,
+                    _ => bail!("unsupported instance rotation field"),
+                };
+                let scale_field = self.field(frame, index, &["Scale"])?;
+                let count = points.domain_size(Domain::Point);
+                let selection_const = if self.is_const(&selection_field) {
+                    let Scalar::Bool(v) = self.constant(&selection_field)? else {
+                        bail!("expected a boolean selection");
+                    };
+                    Some(vec![v; count])
+                } else {
+                    None
+                };
+                let pick_const = if self.is_const(&pick_field) {
+                    let Scalar::Bool(v) = self.constant(&pick_field)? else {
+                        bail!("expected a boolean pick field");
+                    };
+                    Some(vec![v; count])
+                } else {
+                    None
+                };
+                let mut eval =
+                    FieldEval::shared(&points, Domain::Point, self.remaining, &mut self.normals);
+                let selection = match selection_const {
+                    Some(v) => v,
+                    None => eval.bools(&selection_field)?,
+                };
+                let pick = match pick_const {
+                    Some(v) => v,
+                    None => eval.bools(&pick_field)?,
+                };
+                let indices = if pick.iter().any(|&v| v) {
+                    let data = eval.eval(&convert(index_field, Kind::Int))?;
+                    match &*data {
+                        Data::Int(v) => v.clone(),
+                        _ => bail!("expected integer instance index"),
+                    }
+                } else {
+                    vec![0; count]
+                };
+                let scale_data = eval.eval(&convert(scale_field, Kind::Vector))?;
+                let scale = vectors(&scale_data)?.to_vec();
+                drop(eval);
+                let instance = self.geo(frame, index, &["Instance"])?;
+                let result = super::gn_instances::instance_on_points(
+                    &points,
+                    super::gn_instances::InstanceInput {
+                        selection: &selection,
+                        pick: &pick,
+                        indices: &indices,
+                        rotation,
+                        scale: &scale,
+                        instance,
+                    },
+                )?;
+                if result
+                    .instances
+                    .as_ref()
+                    .is_some_and(|instances| instances.handles.is_empty())
+                {
+                    return Ok(Value::Geo(None));
+                }
+                done(result)
+            }
+            "GeometryNodeRealizeInstances" => {
+                ensure!(named(out, "Geometry"), "unsupported realize output");
+                let Some(geo) = self.geo(frame, index, &["Geometry"])? else {
+                    return Ok(Value::Geo(None));
+                };
+                let Some(instances) = geo.instances.as_ref() else {
+                    return Ok(Value::Geo(Some(geo)));
+                };
+                let selection = self.field(frame, index, &["Selection"])?;
+                let Scalar::Bool(selection) = self.constant(&selection)? else {
+                    bail!("unsupported realize selection");
+                };
+                let realize_all = self.field(frame, index, &["Realize All"])?;
+                let Scalar::Bool(realize_all) = self.constant(&realize_all)? else {
+                    bail!("unsupported realize all field");
+                };
+                let depth = self.field(frame, index, &["Depth"])?;
+                let Scalar::Int(depth) = self.constant(&depth)? else {
+                    bail!("unsupported realize depth field");
+                };
+                let preserve = self.field(frame, index, &["Preserve Normals"])?;
+                let Scalar::Bool(preserve) = self.constant(&preserve)? else {
+                    bail!("unsupported preserve normals field");
+                };
+                ensure!(
+                    selection && (realize_all || depth > 0),
+                    "unsupported partial realization"
+                );
+                ensure!(!preserve, "unsupported preserve normals");
+                let result = super::gn_instances::realize_instances(instances)?;
+                if result.positions.is_empty() && result.attrs.is_empty() {
+                    return Ok(Value::Geo(None));
+                }
+                done(result)
+            }
+            "GeometryNodeMergeByDistance" => {
+                ensure!(named(out, "Geometry"), "unsupported merge output");
+                let Some(geo) = self.geo(frame, index, &["Geometry"])? else {
+                    return Ok(Value::Geo(None));
+                };
+                ensure!(geo.instances.is_none(), "unsupported merge input");
+                let mode_socket = find_input(node, &["Mode"])?;
+                ensure!(
+                    tree.links_to
+                        .get(&mode_socket.old)
+                        .is_none_or(Vec::is_empty),
+                    "linked merge mode"
+                );
+                let mode = match &mode_socket.default {
+                    SocketValue::Menu(v) => *v,
+                    _ => bail!("missing merge mode"),
+                };
+                ensure!(mode == 0, "unsupported merge mode");
+                let distance_field = self.field(frame, index, &["Distance"])?;
+                let Scalar::Float(distance) = self.constant(&distance_field)? else {
+                    bail!("unsupported merge distance");
+                };
+                let selection_field = self.field(frame, index, &["Selection"])?;
+                let count = geo.domain_size(Domain::Point);
+                let selection = if self.is_const(&selection_field) {
+                    let Scalar::Bool(v) = self.constant(&selection_field)? else {
+                        bail!("expected a boolean selection");
+                    };
+                    vec![v; count]
+                } else {
+                    let mut eval =
+                        FieldEval::shared(&geo, Domain::Point, self.remaining, &mut self.normals);
+                    let result = eval.bools(&selection_field);
+                    drop(eval);
+                    result?
+                };
+                let Some(result) =
+                    super::gn_merge::merge_by_distance_all(&geo, &selection, distance)?
+                else {
+                    return Ok(Value::Geo(Some(geo)));
+                };
+                done(result)
             }
             other => bail!("unsupported node {other}"),
         }

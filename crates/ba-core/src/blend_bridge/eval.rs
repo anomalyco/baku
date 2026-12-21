@@ -21,6 +21,16 @@ mod curve_geometry;
 mod deform;
 #[path = "even_shell.rs"]
 mod even_shell;
+#[path = "gn_blur.rs"]
+pub(super) mod gn_blur;
+#[path = "gn_distribute.rs"]
+pub(super) mod gn_distribute;
+#[path = "gn_drivers.rs"]
+pub(super) mod gn_drivers;
+#[path = "gn_instances.rs"]
+pub(super) mod gn_instances;
+#[path = "gn_merge.rs"]
+pub(super) mod gn_merge;
 #[path = "grid_bevel.rs"]
 mod grid_bevel;
 #[path = "lattice_geometry.rs"]
@@ -35,6 +45,8 @@ mod mesh_subdiv;
 mod multires_geometry;
 #[path = "node_curve.rs"]
 mod node_curve;
+#[path = "node_noise.rs"]
+pub(super) mod node_noise;
 #[path = "nodes_geometry.rs"]
 pub(super) mod nodes_geometry;
 #[path = "nodes_mesh.rs"]
@@ -451,6 +463,13 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         }
     }
     let mut coarse = None;
+    let mut vertex_weights = mesh.weights.clone();
+    if !vertex_weights.is_empty() {
+        ensure!(
+            vertex_weights.len() == mesh.positions.len(),
+            "invalid source vertex weights"
+        );
+    }
     for (index, step) in stack.iter().enumerate() {
         match step {
             Step::Reflection(matrix, tolerance, keep_source) => {
@@ -464,6 +483,9 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     *keep_source,
                     [&mut sharp, &mut ordered],
                 )?;
+                if !vertex_weights.is_empty() {
+                    vertex_weights.clear();
+                }
                 cage.validate()?;
             }
             Step::Triangulate { min, quad, ngon } => {
@@ -484,6 +506,9 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
             }
             Step::Boolean(operand) => {
                 cage = boolean::apply(&engine, &cage, &mut uv, operand, remaining)?;
+                if !vertex_weights.is_empty() {
+                    vertex_weights.clear();
+                }
                 cage.validate()?;
                 ensure!(
                     uv.is_empty() || uv.len() == cage.topology.indices.len(),
@@ -512,6 +537,13 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                         "UV topology mismatch"
                     );
                 }
+                if !vertex_weights.is_empty() {
+                    if next.vertex_count() == 2 * vertex_weights.len() {
+                        vertex_weights = [vertex_weights.clone(), vertex_weights.clone()].concat();
+                    } else {
+                        vertex_weights.clear();
+                    }
+                }
                 cage = next;
             }
             Step::VectorNoise(settings) => {
@@ -524,6 +556,9 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
             Step::Clouds(settings) => {
                 charge_factor(1 + settings.detail as usize, &cage, remaining)?;
                 let next = clouds::apply(&engine, &cage, settings)?;
+                if !vertex_weights.is_empty() && next.vertex_count() != vertex_weights.len() {
+                    vertex_weights.clear();
+                }
                 next.validate()?;
                 ensure!(
                     uv.is_empty() || uv.len() == next.topology.indices.len(),
@@ -551,6 +586,9 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 cage = selective_bevel::apply_with_options(
                     &engine, &cage, &mut uv, op, options, limit, remaining,
                 )?;
+                if !vertex_weights.is_empty() {
+                    vertex_weights.clear();
+                }
                 cage.validate()?;
             }
             Step::Geometry(op, _) | Step::Subdivision(op, _) => {
@@ -567,6 +605,9 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     };
                     cage =
                         selective_bevel::apply(&engine, &cage, &mut uv, bevel, *angle, remaining)?;
+                    if !vertex_weights.is_empty() {
+                        vertex_weights.clear();
+                    }
                     cage.validate()?;
                     ensure!(
                         uv.is_empty() || uv.len() == cage.topology.indices.len(),
@@ -595,6 +636,9 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                         index == 1,
                     )
                 {
+                    if !vertex_weights.is_empty() {
+                        vertex_weights.clear();
+                    }
                     next.validate()?;
                     cage = next;
                     continue;
@@ -625,7 +669,27 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                         }
                     }
                 }
+                let pre_subsurf_weights = match op {
+                    Modifier::Subsurf(s) if !vertex_weights.is_empty() => Some(
+                        subdivision::subdivide_weights(&cage, s.levels, &vertex_weights)
+                            .context("unsupported subdivision weights")?,
+                    ),
+                    _ => None,
+                };
+                let is_solidify = matches!(op, Modifier::Solidify(_));
                 let mut next = op.apply(&engine, &cage)?;
+                if let Some(updated) = pre_subsurf_weights {
+                    vertex_weights = updated;
+                } else if is_solidify && !vertex_weights.is_empty() {
+                    if next.vertex_count() == 2 * vertex_weights.len() {
+                        vertex_weights = [vertex_weights.clone(), vertex_weights.clone()].concat();
+                    } else {
+                        vertex_weights.clear();
+                    }
+                } else if !vertex_weights.is_empty() && next.vertex_count() != vertex_weights.len()
+                {
+                    vertex_weights.clear();
+                }
                 if let Modifier::Subsurf(s) = op
                     && s.levels > 0
                     && !s.simple
@@ -679,6 +743,9 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         material_indices: cage.materials.cpu()?.iter().map(|&i| i as i32).collect(),
         sharp_face: cage.smooth.cpu()?.iter().map(|&s| s == 0).collect(),
         uvs: uv.into(),
+        weights: vertex_weights.clone(),
+        vertex_groups: mesh.vertex_groups.clone(),
+        old: mesh.old,
         ..Mesh::default()
     };
     if !ordered.is_empty() {
@@ -717,7 +784,14 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
             .collect();
     }
     if let Some((base, levels)) = coarse {
-        subdivision::restore_level_order(mesh, &base, levels, &mut result);
+        subdivision::restore_level_order_with_weights(
+            mesh,
+            &base,
+            levels,
+            &mut result,
+            &mut vertex_weights,
+        );
+        result.weights = vertex_weights;
     }
     Ok(result)
 }
@@ -873,6 +947,7 @@ fn run_stack<'a>(
     // True while `current` is what the general bevel just returned for the
     // authored mesh itself.
     let mut beveled = false;
+    let mut masked_current = false;
     let mut stack = Vec::new();
     // The node interpreter keeps materials and selection in `carry`, which
     // no bevel kernel reads. A node modifier with a bevel anywhere below it
@@ -884,6 +959,7 @@ fn run_stack<'a>(
     while let Some((index, m)) = active.next() {
         let carried = carry.take();
         let after_bevel = std::mem::take(&mut beveled);
+        let after_mask = std::mem::take(&mut masked_current);
         // The general bevel depends on Blender's own edge order: it takes
         // the authored mesh, or pending steps replayed from it in order,
         // never a mesh another kernel has left in `current`. MOD_bevel
@@ -1032,6 +1108,11 @@ fn run_stack<'a>(
                     stack_geometry::edges(generated)?;
                 }
             }
+            if m.kind == "MASK"
+                && let Some(cur) = current.as_mut()
+            {
+                stack_geometry::edges(cur)?;
+            }
             let mesh = current.as_ref().unwrap_or(source);
             charge(remaining, mesh.corner_verts.len().max(mesh.positions.len()))?;
             current = Some(
@@ -1053,9 +1134,11 @@ fn run_stack<'a>(
                         let masked =
                             mask_geometry::apply(file.get(m.old).context("missing mask")?, mesh)
                                 .context("unsupported mask")?;
+                        let next_nodes =
+                            active.peek().is_some_and(|(_, next)| next.kind == "NODES");
                         // A later polygon-only planner cannot carry loose
                         // domains. Check now, before any buffered step.
-                        if active.peek().is_some() {
+                        if active.peek().is_some() && !next_nodes {
                             let mut vertices = vec![false; masked.positions.len()];
                             let mut edges = vec![false; masked.edges.len()];
                             for &v in &masked.corner_verts {
@@ -1071,6 +1154,7 @@ fn run_stack<'a>(
                                 "unsupported loose mask topology"
                             );
                         }
+                        masked_current = true;
                         Some(masked)
                     }
                     "CURVE" => curve_geometry::apply(file, object, m.old, mesh),
@@ -1184,7 +1268,9 @@ fn run_stack<'a>(
             // authored one, or the general bevel's result with every layer
             // the authored mesh had.
             let ordered = stack.is_empty()
-                && (current.is_none() || (after_bevel && source.custom_normals.is_none()));
+                && (current.is_none()
+                    || (after_bevel && source.custom_normals.is_none())
+                    || after_mask);
             if !stack.is_empty() {
                 current = Some(evaluate(
                     current.as_ref().unwrap_or(source),

@@ -420,7 +420,7 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// Fill `out` with the face's corner triangles as local corner indices.
 /// False, with `out` unspecified, for fewer than three corners or for
 /// more than `u32` ring links can address.
-pub(super) fn corner_tris(
+pub(crate) fn corner_tris(
     count: usize,
     point: impl Fn(usize) -> [f32; 3],
     out: &mut Vec<[usize; 3]>,
