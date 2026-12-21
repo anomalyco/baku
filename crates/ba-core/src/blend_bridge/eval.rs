@@ -737,14 +737,14 @@ pub(super) fn lower(
     );
     // Collision publishes a physics dependency; it never deforms the
     // polygon stream consumed by the next modifier.
-    let mut active = object
+    let mut single = object
         .modifiers
         .iter()
         .filter(|m| m.show_render && m.kind != "COLLISION")
         .peekable();
-    if let Some(&m) = active.peek()
+    if let Some(&m) = single.peek()
         && m.kind == "PARTICLE_SYSTEM"
-        && active.clone().count() == 1
+        && single.clone().count() == 1
     {
         return particle_geometry::lower(
             file.get(m.old).context("missing particle modifier")?,
@@ -754,6 +754,13 @@ pub(super) fn lower(
             remaining,
         );
     }
+    // A particle system modifier records the emitter at its stack position
+    // and leaves the mesh untouched (MOD_particlesystem.cc, deform_verts).
+    let mut active = object
+        .modifiers
+        .iter()
+        .filter(|m| m.show_render && !matches!(m.kind.as_str(), "COLLISION" | "PARTICLE_SYSTEM"))
+        .peekable();
     let armature = active.peek().is_some_and(|m| m.kind == "ARMATURE");
     let cached = active
         .peek()
