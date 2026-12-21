@@ -1050,10 +1050,9 @@ pub fn build(
                 rotations.push((frame(index), rotation.to_vec()));
                 scales.push((frame(index), scale.to_vec()));
             }
-            if !playing.contains_key(&object) {
-                playing.insert(object, engine.bound_action(object)?);
-            }
-            if engine.bound_action(object)?.is_some() {
+            let bound = engine.bound_action(object)?;
+            playing.entry(object).or_insert(bound);
+            if bound.is_some() {
                 engine.bind_action(object, None)?;
             }
             engine.keyframes_insert(object, "location", &locations)?;
