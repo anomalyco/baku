@@ -34,9 +34,9 @@ struct Options {
 
 /// `ClothSimSettings.flags` bits of features only Blender's solver has, by property name.
 const BLENDER_ONLY: [(&str, i64); 4] = [
-    ("use_pressure", 1 << 4),
+    ("use_pressure", 1 << 5),
     ("use_sewing_springs", 1 << 14),
-    ("use_internal_springs", 1 << 6),
+    ("use_internal_springs", 1 << 7),
     ("use_dynamic_mesh", 1 << 15),
 ];
 /// `ClothCollSettings.flags`: collide with collision objects, collide with itself.
@@ -57,6 +57,7 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         params,
         &["objects", "frames", "frame_start", "frame_end", "overwrite"],
     )?;
+    sim::check_range(CLOTH, &request)?;
     if let Some(reason) = unsupported(ctx, &request.objects)? {
         return Err(failed(reason).with_hint("Use solver: BLENDER for native cloth."));
     }
@@ -282,8 +283,10 @@ fn solve(
         true,
     )?;
     let mut layers = Vec::with_capacity(selection.subjects.len());
+    let mut replays = Vec::new();
     let mut bytes = bodies.bytes;
-    for (subject, &contact) in selection.subjects.iter().zip(&contacts) {
+    for (position, (subject, &contact)) in selection.subjects.iter().zip(&contacts).enumerate() {
+        selection.replay_before(engine, position, &mut positions, &mut faces, &mut replays)?;
         let mesh = Mesh::simulated(engine, &subject.name, CLOTH)?;
         let mut rest = Vec::with_capacity(mesh.n);
         let world = mesh.sample(engine, &mut rest)?;
@@ -343,7 +346,7 @@ fn solve(
         ));
     }
     let adapter = layers[0].solver.solver.adapter();
-    let timings = sim::advance(ctx, CLOTH, &mut layers, &mut bodies, start, end)?;
+    let timings = sim::advance(ctx, CLOTH, &mut layers, &replays, &mut bodies, start, end)?;
     Ok(Outcome {
         layers,
         bodies,
@@ -511,11 +514,10 @@ mod tests {
             ("CLOTH", SHEET)
         );
         assert_eq!((record.frame_start, record.frame_end), (1, 30));
-        assert!(record.disabled.is_empty() && record.modifiers.is_empty());
-        let folder = dir.path().join("blendcache_cloth");
+        assert!(record.disabled.is_empty());
         assert_eq!(
             std::path::Path::new(&record.files[4]),
-            folder.join("5368656574_cloth_000005_00.bphys")
+            std::path::Path::new("5368656574_cloth_000005_00.bphys")
         );
         let written = check::cache_files(dir.path());
         assert_eq!(written.len(), 30);
@@ -725,7 +727,12 @@ mod tests {
         });
         assert_eq!(reason.as_deref(), Some("GPU disabled for this daemon"));
 
-        for (property, bit) in BLENDER_ONLY {
+        for (property, bit) in [
+            ("use_pressure", 0x20),
+            ("use_internal_springs", 0x80),
+            ("use_sewing_springs", 0x4000),
+            ("use_dynamic_mesh", 0x8000),
+        ] {
             let mut session = self::session(dir.path());
             set_cloth_flags(&mut session.engine, bit);
             let reason = check::with_session(&mut session, |ctx| unsupported(ctx, &[])).unwrap();
@@ -840,5 +847,68 @@ mod tests {
         }
         assert_eq!(session.engine.exact_save(), bytes);
         assert!(check::cache_files(dir.path()).is_empty());
+    }
+    #[test]
+    fn a_failed_shorter_bake_restores_replaced_and_stale_frames() {
+        if !testing::gpu() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        sim::set_visibility(&mut session.engine, SHEET, "Cloth", true, false).unwrap();
+        session.run("cloth.solve", json!({"frames": 5})).unwrap();
+        let before = session.engine.exact_save().to_vec();
+        let previous = check::cache_files(dir.path());
+        let names = check::folder_entries(dir.path());
+        let handle = scene::object(&session.engine, SHEET).unwrap();
+        assert!(scene::modifiers(&session.engine, handle).unwrap()[0].show_render);
+        let mut journal = check::Journal::new(&session.host);
+        journal.refuse = Some("_000005_00.bphys");
+        let error = check::run_with_host(
+            &mut session,
+            &mut journal,
+            "cloth.solve",
+            json!({"frames": 3, "wind": [0., 2., 1.]}),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("locked"), "{error:?}");
+        let (before_writes, after_writes) = journal.names();
+        assert_eq!(before_writes.len(), 4);
+        assert_eq!(before_writes, after_writes);
+        assert_eq!(names, check::folder_entries(dir.path()));
+        assert!(previous == check::cache_files(dir.path()));
+        assert!(session.engine.exact_save() == before);
+        session.run("bake.clear", json!({"kind":"CLOTH"})).unwrap();
+        let handle = scene::object(&session.engine, SHEET).unwrap();
+        assert!(!scene::modifiers(&session.engine, handle).unwrap()[0].show_render);
+    }
+
+    #[test]
+    fn solving_an_outer_sheet_keeps_the_inner_cache() {
+        if !testing::gpu() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = check::saved_layers(dir.path());
+        session
+            .run("cloth.solve", json!({"objects":["Inner"], "frames":6}))
+            .unwrap();
+        let inner = check::recorded_frames(&session.engine, CLOTH, "Inner");
+        let result = session
+            .run(
+                "cloth.solve",
+                json!({"objects":["Inner","Outer"],"overwrite":false,"frames":6}),
+            )
+            .unwrap();
+        assert_eq!(result["skipped"][0]["object"], "Inner");
+        assert_eq!(result["baked"][0]["object"], "Outer");
+        assert_eq!(
+            check::recorded_frames(&session.engine, CLOTH, "Inner"),
+            inner
+        );
+        let outer = check::recorded_frames(&session.engine, CLOTH, "Outer");
+        assert_ne!(outer[0], outer[5]);
+        session.engine.frame_set(6).unwrap();
+        assert!(check::distance(&check::played(&session.engine, "Outer"), &outer[5]) < 1e-4);
     }
 }

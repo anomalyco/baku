@@ -5,11 +5,16 @@
 //! holding world-space positions and per-frame velocities (cloth also stores its goal
 //! positions). The cache is marked external so its folder and file name are explicit:
 //! `<name>_<frame:06>_<index:02>.bphys`. The engine plays a cache back only when the
-//! simulation modifier is the first one that runs, so the modifiers before it are switched
-//! off and listed, with the files, in the scene's bake record.
+//! simulation modifier renders and is the first modifier that does, so the bake switches the
+//! modifiers before it off and the simulation modifier on. The scene's bake record lists the
+//! visibility those modifiers had and the names of the files.
+//!
+//! The folder changes all at once: new frames are written under temporary names and take
+//! their places only when every frame is written, the files they replace wait beside them
+//! until the document is edited, and a failure puts everything back.
 
 use super::super::{
-    NativeContext,
+    Host, NativeContext,
     registry::{self, BakeRecord, Disabled},
     scene,
     sdna::Patches,
@@ -19,7 +24,7 @@ use super::sim::{self, Family, Result, Subject, failed};
 use ba_blend::{Value, mesh::cache::PointCacheKind};
 use ba_cloth_gpu::Point;
 use ba_core::dom::{Handle, NativeEngine};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const BAKED: i64 = 1 << 0;
 const OUTDATED: i64 = 1 << 1;
@@ -112,18 +117,42 @@ impl Folder {
     pub(crate) fn relative(&self) -> String {
         format!("//{}", self.name)
     }
+
+    /// The folder's path, before the host resolved it.
+    pub(crate) fn path(&self) -> PathBuf {
+        self.dir.join(&self.name)
+    }
 }
 
 /// The cache's file name stem: the object's name in hex, as Blender names a disk cache, or a
 /// digest of it when the hex form would not fit the 64-byte field.
 fn cache_name(object: &str, family: Family) -> String {
-    let hex: String = object.bytes().map(|byte| format!("{byte:02X}")).collect();
+    let hex = hex_name(object);
     let base = if hex.len() <= 40 {
         hex
     } else {
         blake3::hash(object.as_bytes()).to_hex()[..32].to_owned()
     };
     format!("{base}_{}", family.ty)
+}
+
+fn hex_name(name: &str) -> String {
+    name.bytes().map(|byte| format!("{byte:02X}")).collect()
+}
+
+fn frame_name(stem: &str, frame: i64, index: i64) -> String {
+    format!("{stem}_{frame:06}_{index:02}.bphys")
+}
+
+/// Whether `name` can be a frame file of a cache folder: one path component that ends in
+/// `.bphys`. A bake record is document data, so nothing else in it names a file.
+pub(crate) fn frame_file(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(part)), None) if part == name
+    ) && !name.contains(['/', '\\'])
+        && name.ends_with(".bphys")
 }
 
 /// One `.bphys` frame: the header, then location, velocity and (cloth) goal of every point.
@@ -157,6 +186,73 @@ pub(crate) fn encode(
     bytes
 }
 
+/// What a bake stores in a `PointCache`.
+struct Stamp<'a> {
+    name: &'a str,
+    /// The cache folder, relative to the document.
+    path: &'a str,
+    frame_start: i64,
+    frame_end: i64,
+    points: usize,
+}
+
+/// Queue the edits that turn `cache` into a baked external disk cache. Frames embedded in
+/// the document are dropped: the files replace them.
+fn stamp(patches: &mut Patches, owner: &str, cache: Value<'_>, stamp: &Stamp<'_>) -> Result<()> {
+    let field = |name: &str| {
+        cache.field(name).ok_or_else(|| {
+            failed(format!(
+                "{owner}: the point cache has no '{name}' field, so it cannot be marked baked"
+            ))
+        })
+    };
+    let flag = (cache.int("flag") | BAKED | SIMULATION_VALID | DISK_CACHE | EXTERNAL | INFO_DIRTY)
+        & !(OUTDATED | BAKING | FRAMES_SKIPPED | READ_INFO | REDO_NEEDED);
+    patches.int(field("flag")?, flag)?;
+    patches.int(field("startframe")?, stamp.frame_start)?;
+    patches.int(field("endframe")?, stamp.frame_end)?;
+    patches.int(field("step")?, 1)?;
+    patches.int(field("simframe")?, stamp.frame_end)?;
+    patches.int(field("last_exact")?, stamp.frame_end)?;
+    patches.int(field("totpoint")?, stamp.points as i64)?;
+    patches.int(field("index")?, cache.int("index").max(0))?;
+    patches.text(field("name")?, stamp.name)?;
+    patches.text(field("path")?, stamp.path)?;
+    patches.null_pointer(field("mem_cache.first")?)?;
+    patches.null_pointer(field("mem_cache.last")?)?;
+    Ok(())
+}
+
+/// Check that every subject has a point cache that can take a bake of `frames` frames from
+/// `frame_start`, so that nothing is solved or written for a bake that cannot be recorded.
+pub(crate) fn check(
+    engine: &NativeEngine,
+    family: Family,
+    folder: &Folder,
+    subjects: &[Subject],
+    frame_start: i32,
+    frames: usize,
+) -> Result<()> {
+    let mut patches = Patches::new(engine);
+    for subject in subjects {
+        let cache = cache_of(engine, family, subject)?;
+        let object = scene::object(engine, &subject.name)?;
+        stamp(
+            &mut patches,
+            &subject.name,
+            cache,
+            &Stamp {
+                name: &cache_name(&subject.name, family),
+                path: &folder.relative(),
+                frame_start: i64::from(frame_start),
+                frame_end: i64::from(frame_start) + frames as i64 - 1,
+                points: sim::cage_vertices(engine, object)?,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// The solved frames of one simulated object.
 pub(crate) struct Take<'a> {
     pub subject: &'a Subject,
@@ -167,15 +263,111 @@ pub(crate) struct Take<'a> {
     pub goals: &'a [Vec<Point>],
 }
 
-/// Files this call created, so a failed publication can take them away again.
+fn io(action: &str, path: &Path, error: std::io::Error) -> ba_protocol::CommandError {
+    state(
+        format!("{action} {}: {error}", path.display()),
+        "Check that the folder next to the document can be written.",
+    )
+}
+
+/// The file changes of one publication. Until it is settled as published, every change can
+/// be taken back.
 #[derive(Default)]
-struct Created {
-    files: Vec<PathBuf>,
+struct Swap {
+    /// The cache folder, when this publication created it.
     folder: Option<PathBuf>,
+    /// Paths the host was told about and has to hear the end of.
+    announced: Vec<PathBuf>,
+    /// New frames under temporary names, with the names they take.
+    staged: Vec<(PathBuf, PathBuf)>,
+    /// New frames in their places.
+    installed: Vec<PathBuf>,
+    /// Files moved out of the way: their own path and where they wait.
+    parked: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Swap {
+    fn announce(&mut self, host: &mut dyn Host, path: &Path) -> Result<()> {
+        host.before_write(path)?;
+        self.announced.push(path.to_owned());
+        Ok(())
+    }
+
+    /// A new, empty file beside `path` with a name no cache uses.
+    fn spare(path: &Path) -> std::io::Result<PathBuf> {
+        tempfile::Builder::new()
+            .prefix(".ba-bake-")
+            .tempfile_in(path.parent().unwrap_or(Path::new(".")))?
+            .into_temp_path()
+            .keep()
+            .map_err(|error| error.error)
+    }
+
+    /// Write `bytes` under a temporary name beside `target`.
+    fn stage(&mut self, target: &Path, bytes: &[u8]) -> Result<()> {
+        let staged = Self::spare(target).map_err(|error| io("Writing", target, error))?;
+        self.staged.push((staged.clone(), target.to_owned()));
+        std::fs::write(&staged, bytes).map_err(|error| io("Writing", target, error))
+    }
+
+    /// Move `path` out of the way.
+    fn park(&mut self, path: &Path) -> Result<()> {
+        let waiting = Self::spare(path).map_err(|error| io("Replacing", path, error))?;
+        match std::fs::rename(path, &waiting) {
+            Ok(()) => {
+                self.parked.push((path.to_owned(), waiting));
+                Ok(())
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&waiting);
+                Err(io("Replacing", path, error))
+            }
+        }
+    }
+
+    /// Give every staged frame its name, parking the file that has it now.
+    fn install(&mut self) -> Result<()> {
+        for position in 0..self.staged.len() {
+            let (staged, target) = self.staged[position].clone();
+            if std::fs::symlink_metadata(&target).is_ok() {
+                self.park(&target)?;
+            }
+            std::fs::rename(&staged, &target).map_err(|error| io("Writing", &target, error))?;
+            self.installed.push(target);
+        }
+        self.staged.clear();
+        Ok(())
+    }
+
+    /// End the publication: drop the parked files when it succeeded, otherwise remove the
+    /// new frames and put the parked files back. The host hears the end of every path.
+    fn settle(self, host: &mut dyn Host, published: bool) {
+        if published {
+            for (_, waiting) in &self.parked {
+                let _ = std::fs::remove_file(waiting);
+            }
+        } else {
+            for path in &self.installed {
+                let _ = std::fs::remove_file(path);
+            }
+            for (path, waiting) in self.parked.iter().rev() {
+                let _ = std::fs::rename(waiting, path);
+            }
+        }
+        for (staged, _) in &self.staged {
+            let _ = std::fs::remove_file(staged);
+        }
+        if !published && let Some(folder) = &self.folder {
+            let _ = std::fs::remove_dir(folder);
+        }
+        for path in &self.announced {
+            host.after_write(path);
+        }
+    }
 }
 
 /// Write every take's frames from `frame_start` on and make the document play them back.
-/// When anything fails the files and the folder this call created are removed; the caller's
+/// When anything fails the cache folder is as it was before the call; the caller's
 /// dispatcher restores the document.
 pub(crate) fn publish(
     ctx: &mut NativeContext<'_>,
@@ -184,116 +376,174 @@ pub(crate) fn publish(
     takes: &[Take<'_>],
     frame_start: i32,
 ) -> Result<()> {
-    let mut created = Created::default();
-    let outcome = write(ctx, family, folder, takes, frame_start, &mut created)
-        .and_then(|files| mark(ctx, family, folder, takes, frame_start, files));
-    if outcome.is_err() {
-        for file in &created.files {
-            let _ = std::fs::remove_file(file);
-        }
-        if let Some(folder) = &created.folder {
-            let _ = std::fs::remove_dir(folder);
-        }
-    }
+    let mut swap = Swap::default();
+    let outcome = replace(ctx, family, folder, takes, frame_start, &mut swap);
+    swap.settle(ctx.host, outcome.is_ok());
     outcome
 }
 
-fn io(action: &str, path: &Path, error: std::io::Error) -> ba_protocol::CommandError {
-    state(
-        format!("{action} {}: {error}", path.display()),
-        "Check that the folder next to the document can be written.",
-    )
-}
-
-/// Write the cache files; returns each take's files as absolute paths.
-fn write(
+fn replace(
     ctx: &mut NativeContext<'_>,
     family: Family,
     folder: &Folder,
     takes: &[Take<'_>],
     frame_start: i32,
-    created: &mut Created,
-) -> Result<Vec<Vec<String>>> {
-    let directory = ctx.host.resolve(&folder.dir.join(&folder.name), true)?;
-    if !directory.is_dir() {
-        std::fs::create_dir_all(&directory).map_err(|error| io("Creating", &directory, error))?;
-        created.folder = Some(directory.clone());
+    swap: &mut Swap,
+) -> Result<()> {
+    let directory = ctx.host.resolve(&folder.path(), true)?;
+    if directory.file_name() != Some(folder.name.as_ref())
+        || std::fs::symlink_metadata(folder.path()).is_ok_and(|m| !m.is_dir())
+    {
+        return Err(failed("The cache folder must be beside the document"));
     }
-    let mut files = Vec::with_capacity(takes.len());
+    // Every frame gets its name and the host's consent before anything is written.
+    let mut names = Vec::with_capacity(takes.len());
+    let mut targets = Vec::with_capacity(takes.len());
     for take in takes {
         let index = cache_of(ctx.engine, family, take.subject)?
             .int("index")
             .max(0);
-        let name = cache_name(&take.subject.name, family);
-        let mut paths = Vec::with_capacity(take.positions.len());
-        for (position, points) in take.positions.iter().enumerate() {
-            let frame = frame_start + position as i32;
-            let path = ctx.host.resolve(
-                &directory.join(format!("{name}_{frame:06}_{index:02}.bphys")),
-                true,
-            )?;
+        let stem = cache_name(&take.subject.name, family);
+        let frames: Vec<String> = (0..take.positions.len())
+            .map(|position| frame_name(&stem, i64::from(frame_start) + position as i64, index))
+            .collect();
+        targets.push(
+            frames
+                .iter()
+                .map(|name| {
+                    let file = directory.join(name);
+                    let path = ctx.host.resolve(&file, true)?;
+                    if path != file || std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file())
+                    {
+                        return Err(failed("A cache frame must be a regular file"));
+                    }
+                    Ok(path)
+                })
+                .collect::<Result<Vec<_>>>()?,
+        );
+        names.push(frames);
+    }
+    if !directory.is_dir() {
+        std::fs::create_dir_all(&directory).map_err(|error| io("Creating", &directory, error))?;
+        swap.folder = Some(directory.clone());
+    }
+    for target in targets.iter().flatten() {
+        swap.announce(ctx.host, target)?;
+    }
+    for (take, targets) in takes.iter().zip(&targets) {
+        for (position, target) in targets.iter().enumerate() {
             let bytes = encode(
                 family.cache,
-                points,
+                &take.positions[position],
                 position
                     .checked_sub(1)
                     .map(|before| &take.positions[before][..]),
                 take.goals.get(position).map(Vec::as_slice),
             );
-            let existed = path.exists();
-            ctx.host.before_write(&path)?;
-            std::fs::write(&path, bytes).map_err(|error| io("Writing", &path, error))?;
-            if !existed {
-                created.files.push(path.clone());
-            }
-            ctx.host.after_write(&path);
-            paths.push(path.to_string_lossy().into_owned());
+            swap.stage(target, &bytes)?;
         }
-        files.push(paths);
     }
-    Ok(files)
+    swap.install()?;
+    let stale = mark(ctx, family, folder, takes, frame_start, names, &directory)?;
+    for name in stale {
+        // A name the host refuses is not this bake's to delete.
+        let Ok(path) = ctx.host.resolve(&directory.join(&name), true) else {
+            continue;
+        };
+        if path == directory.join(&name)
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && !swap.installed.contains(&path)
+        {
+            swap.announce(ctx.host, &path)?;
+            swap.park(&path)?;
+        }
+    }
+    Ok(())
 }
 
-/// Point the document at the written files: switch off the modifiers before each simulation,
-/// record the bake and mark the caches baked, then drop an earlier bake's frames that were
-/// not replaced.
+/// The frame files in `directory` that belong to `cache` as the document describes it now,
+/// by Blender's naming: `<stem>_<frame>_<index>`, or `<stem>_<frame>` for an external cache
+/// without an index. Only a disk cache that lives in `folder` has any, and a cache without
+/// an index was never written there: a file that looks like its frame is another cache's.
+fn frames_on_disk(cache: Value<'_>, owner: &str, folder: &Folder, directory: &Path) -> Vec<String> {
+    let flag = cache.int("flag");
+    if flag & (DISK_CACHE | EXTERNAL) == 0 {
+        return Vec::new();
+    }
+    if flag & EXTERNAL != 0 && cache.string("path").trim_end_matches('/') != folder.relative() {
+        return Vec::new();
+    }
+    let stem = match cache.string("name") {
+        "" => hex_name(owner),
+        name => name.to_owned(),
+    };
+    let (start, end) = (cache.int("startframe"), cache.int("endframe"));
+    let index = cache.int("index");
+    let belongs = |name: &str| {
+        let Some(rest) = name
+            .strip_suffix(".bphys")
+            .and_then(|name| name.strip_prefix(stem.as_str()))
+            .and_then(|name| name.strip_prefix('_'))
+        else {
+            return false;
+        };
+        let (frame, suffix) = match rest.split_once('_') {
+            Some((frame, suffix)) => (frame, Some(suffix)),
+            None => (rest, None),
+        };
+        let numbered = frame
+            .parse::<i64>()
+            .is_ok_and(|number| (start..=end).contains(&number) && format!("{number:06}") == frame);
+        numbered
+            && match suffix {
+                Some(suffix) => index >= 0 && suffix == format!("{index:02}"),
+                None => index < 0 && flag & EXTERNAL != 0,
+            }
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| frame_file(name) && belongs(name))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Point the document at the written files: switch off the modifiers before each simulation
+/// and the simulation modifier on, record the bake and mark the caches baked. Returns the
+/// names of the frame files in `directory` that the caches had before and no longer use.
 fn mark(
     ctx: &mut NativeContext<'_>,
     family: Family,
     folder: &Folder,
     takes: &[Take<'_>],
     frame_start: i32,
-    files: Vec<Vec<String>>,
-) -> Result<()> {
-    let directory = ctx.host.resolve(&folder.dir.join(&folder.name), true)?;
-    let mut stale = Vec::new();
-    for (take, files) in takes.iter().zip(files) {
+    names: Vec<Vec<String>>,
+    directory: &Path,
+) -> Result<Vec<String>> {
+    let mut stale: Vec<String> = Vec::new();
+    for (take, files) in takes.iter().zip(&names) {
         let object = &take.subject.name;
         let earlier = registry::records(ctx.engine)
             .into_iter()
             .find(|record| record.kind == family.kind && &record.object == object);
-        // Only this document's cache folder is cleaned: a copy of the document elsewhere
-        // may still play the files its record lists.
-        stale.extend(
-            earlier
-                .iter()
-                .flat_map(|record| &record.files)
-                .filter(|file| !files.contains(file))
-                .map(PathBuf::from)
-                .filter(|path| path.parent() == Some(directory.as_path())),
-        );
-        // A modifier an earlier bake switched off keeps the visibility recorded then.
+        let cache = cache_of(ctx.engine, family, take.subject)?;
+        for name in frames_on_disk(cache, object, folder, directory) {
+            if !names.iter().flatten().any(|new| new == &name) && !stale.contains(&name) {
+                stale.push(name);
+            }
+        }
+        // A modifier an earlier bake changed keeps the visibility recorded then.
+        let stack = &take.subject.stack[..=take.subject.index];
         let mut disabled: Vec<Disabled> = earlier
             .map(|record| record.disabled)
             .unwrap_or_default()
             .into_iter()
             .filter(|entry| {
-                &entry.object == object
-                    && take
-                        .subject
-                        .upstream()
-                        .iter()
-                        .any(|slot| slot.name == entry.modifier)
+                &entry.object == object && stack.iter().any(|slot| slot.name == entry.modifier)
             })
             .collect();
         for slot in take.subject.upstream() {
@@ -309,6 +559,18 @@ fn mark(
             });
             sim::set_visibility(ctx.engine, object, &slot.name, false, false)?;
         }
+        let own = &take.subject.stack[take.subject.index];
+        if !(own.show_viewport && own.show_render) {
+            if !disabled.iter().any(|entry| entry.modifier == own.name) {
+                disabled.push(Disabled {
+                    object: object.clone(),
+                    modifier: own.name.clone(),
+                    show_viewport: own.show_viewport,
+                    show_render: own.show_render,
+                });
+            }
+            sim::set_visibility(ctx.engine, object, &own.name, true, true)?;
+        }
         registry::record(
             ctx.engine,
             BakeRecord {
@@ -316,8 +578,7 @@ fn mark(
                 object: object.clone(),
                 frame_start: i64::from(frame_start),
                 frame_end: i64::from(frame_start) + take.positions.len() as i64 - 1,
-                modifiers: Vec::new(),
-                files,
+                files: files.clone(),
                 disabled,
             },
         )?;
@@ -325,36 +586,21 @@ fn mark(
     let mut patches = Patches::new(ctx.engine);
     for take in takes {
         let cache = cache_of(ctx.engine, family, take.subject)?;
-        let field = |name: &str| {
-            cache
-                .field(name)
-                .ok_or_else(|| scene::internal(format!("PointCache has no '{name}' field")))
-        };
-        let end = i64::from(frame_start) + take.positions.len() as i64 - 1;
-        let flag =
-            (cache.int("flag") | BAKED | SIMULATION_VALID | DISK_CACHE | EXTERNAL | INFO_DIRTY)
-                & !(OUTDATED | BAKING | FRAMES_SKIPPED | READ_INFO | REDO_NEEDED);
-        patches.int(field("flag")?, flag)?;
-        patches.int(field("startframe")?, i64::from(frame_start))?;
-        patches.int(field("endframe")?, end)?;
-        patches.int(field("step")?, 1)?;
-        patches.int(field("simframe")?, end)?;
-        patches.int(field("last_exact")?, end)?;
-        patches.int(
-            field("totpoint")?,
-            take.positions.first().map_or(0, Vec::len) as i64,
+        stamp(
+            &mut patches,
+            &take.subject.name,
+            cache,
+            &Stamp {
+                name: &cache_name(&take.subject.name, family),
+                path: &folder.relative(),
+                frame_start: i64::from(frame_start),
+                frame_end: i64::from(frame_start) + take.positions.len() as i64 - 1,
+                points: take.positions.first().map_or(0, Vec::len),
+            },
         )?;
-        patches.int(field("index")?, cache.int("index").max(0))?;
-        patches.text(field("name")?, &cache_name(&take.subject.name, family))?;
-        patches.text(field("path")?, &folder.relative())?;
     }
     patches.apply(ctx.engine, ctx.hooks)?;
-    for path in stale.iter().filter(|path| path.is_file()) {
-        ctx.host.before_write(path)?;
-        std::fs::remove_file(path).map_err(|error| io("Removing", path, error))?;
-        ctx.host.after_write(path);
-    }
-    Ok(())
+    Ok(stale)
 }
 
 #[cfg(test)]
@@ -396,5 +642,30 @@ mod tests {
         let name = cache_name(&long, sim::SOFT_BODY);
         assert!(name.len() < 64 && name.ends_with("_softbody"), "{name}");
         assert_ne!(name, cache_name(&"y".repeat(63), sim::SOFT_BODY));
+        assert_eq!(
+            frame_name("43756265_cloth", 7, 0),
+            "43756265_cloth_000007_00.bphys"
+        );
+        assert_eq!(frame_name("s", -3, 12), "s_-00003_12.bphys");
+    }
+
+    #[test]
+    fn only_plain_bphys_names_are_frame_files() {
+        for name in ["a_000001_00.bphys", "x.bphys", ".bphys"] {
+            assert!(frame_file(name), "{name}");
+        }
+        for name in [
+            "",
+            "notes.txt",
+            "a.bphys.bak",
+            "/tmp/a.bphys",
+            "../a.bphys",
+            "sub/a.bphys",
+            "sub\\a.bphys",
+            "./a.bphys",
+            "..",
+        ] {
+            assert!(!frame_file(name), "{name}");
+        }
     }
 }

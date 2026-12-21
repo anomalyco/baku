@@ -1065,27 +1065,7 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         }
         let owner = cache.objects.first().cloned().unwrap_or_default();
         let has_frames = cache.value.ptr("mem_cache.first") != 0;
-        let mut on_disk = cache_files(ctx.engine, &cache);
-        // Frames a native bake wrote outside the range the cache has now, by file name only:
-        // a record cannot point outside the cache's own folders.
-        for record in &undone {
-            if family(record) != Some(cache.pt_type) || !cache.objects.contains(&record.object) {
-                continue;
-            }
-            for name in &record.files {
-                if !plain_name(name) || !name.ends_with(".bphys") {
-                    continue;
-                }
-                for folder in cache_folders(ctx.engine, &cache) {
-                    let file = folder.join(name);
-                    let regular = std::fs::symlink_metadata(&file)
-                        .is_ok_and(|meta| meta.file_type().is_file());
-                    if regular && !on_disk.contains(&file) {
-                        on_disk.push(file);
-                    }
-                }
-            }
-        }
+        let on_disk = cache_files(ctx.engine, &cache);
         let cleared = cache.baked() || has_frames || !on_disk.is_empty();
         rows.push(json!({
             "object": owner,
@@ -1105,13 +1085,17 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         .iter()
         .map(|file| ctx.host.resolve(file, true))
         .collect::<Result<Vec<_>>>()?;
-    for file in &files {
-        ctx.host.before_write(file)?;
-    }
 
     let mut errors: Vec<String> = Vec::new();
     for record in &undone {
-        for disabled in &record.disabled {
+        if !freed.iter().any(|(owner, _)| owner == &record.object) {
+            continue;
+        }
+        for disabled in record
+            .disabled
+            .iter()
+            .filter(|slot| slot.object == record.object)
+        {
             let restore = |engine: &mut NativeEngine| -> ba_core::dom::Result<()> {
                 let object = engine.find(Kind::Object, &disabled.object)?;
                 let modifier = engine.find_modifier(object, &disabled.modifier)?;
@@ -1124,19 +1108,6 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
                 errors.push(format!(
                     "{}: modifier '{}' was not restored: {error}",
                     disabled.object, disabled.modifier
-                ));
-            }
-        }
-        for modifier in &record.modifiers {
-            let remove = |engine: &mut NativeEngine| -> ba_core::dom::Result<()> {
-                let object = engine.find(Kind::Object, &record.object)?;
-                let modifier = engine.find_modifier(object, modifier)?;
-                engine.remove_modifier(object, modifier)
-            };
-            if let Err(error) = remove(ctx.engine) {
-                errors.push(format!(
-                    "{}: playback modifier '{modifier}' was not removed: {error}",
-                    record.object
                 ));
             }
         }
@@ -1195,20 +1166,31 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
     // and a file that cannot be set aside puts the earlier ones back.
     let removed = patched.and_then(|()| {
         let mut removal = Removal::default();
-        for file in files.iter().filter(|file| file.is_file()) {
-            removal.park(file).map_err(|error| {
-                CommandError::new(
-                    ErrorCode::BlenderError,
-                    format!("Could not delete cache file '{}': {error}", file.display()),
-                )
-                .with_hint("Check that the cache directory is writable.")
-            })?;
+        for (i, file) in files.iter().enumerate() {
+            if let Err(error) = ctx.host.before_write(file) {
+                for prior in &files[..i] {
+                    ctx.host.after_write(prior);
+                }
+                return Err(error);
+            }
         }
-        Ok(removal)
+        let result = (|| {
+            for file in files.iter().filter(|file| file.is_file()) {
+                removal.park(file).map_err(|error| {
+                    CommandError::new(
+                        ErrorCode::BlenderError,
+                        format!("Could not delete cache file '{}': {error}", file.display()),
+                    )
+                    .with_hint("Check that the cache directory is writable.")
+                })?;
+            }
+            Ok::<_, CommandError>(removal)
+        })();
+        for file in &files {
+            ctx.host.after_write(file);
+        }
+        result
     });
-    for file in &files {
-        ctx.host.after_write(file);
-    }
     let removal = removed?;
     let remaining = point_caches(ctx.engine)?
         .iter()
@@ -1685,7 +1667,7 @@ mod tests {
             assert_eq!(cache_flag(&session.engine, "Sheet") & PTCACHE_BAKED, 0);
         }
 
-        // What a record lists is looked for by name, in the cache's folder, and nowhere else.
+        // Even inside the cache folder, a record is not authority to delete files.
         let mut session = Session::rooted(testing::saved_fixture("cloth", &home), root.path());
         external_cache(&mut session, "//caches");
         std::fs::create_dir_all(home.join("caches")).unwrap();
@@ -1723,7 +1705,10 @@ mod tests {
         let result = session.run("bake.clear", json!({})).unwrap();
         assert_eq!(result["error_count"], 0, "{result}");
         assert!(!frame.exists(), "a frame of the cache's range is deleted");
-        assert!(!stray.exists(), "a frame file the record names is deleted");
+        assert!(
+            stray.exists(),
+            "a record cannot authorize deleting another cache"
+        );
         assert!(victim.is_file() && keep.is_file() && foreign.is_file());
         // A record of an unknown kind is nobody's to undo and stays.
         assert_eq!(registry::records(&session.engine).len(), 1);

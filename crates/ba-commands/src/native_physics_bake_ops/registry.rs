@@ -1,8 +1,7 @@
 //! The scene's record of native bakes, so `bake.clear` can undo them.
 //!
-//! A GPU cloth, soft-body or hair bake plays back through a mesh-cache modifier and a cache
-//! file instead of a Blender point cache. Each bake appends one record to a scene custom
-//! property; the record names what the bake added and what it switched off.
+//! Each cloth or soft-body bake records frame names and the modifier visibility to restore.
+//! Only the live point cache can identify files for deletion.
 
 use super::scene;
 use ba_core::dom::NativeEngine;
@@ -31,9 +30,6 @@ pub(crate) struct BakeRecord {
     pub object: String,
     pub frame_start: i64,
     pub frame_end: i64,
-    /// Playback modifiers the bake added to `object`, by name.
-    #[serde(default)]
-    pub modifiers: Vec<String>,
     /// Cache files the bake wrote, as file names inside the cache's folder. A name with a
     /// path in it is ignored when the record is read back.
     #[serde(default)]
@@ -101,7 +97,6 @@ mod tests {
             object: "Cube".into(),
             frame_start: 1,
             frame_end: 8,
-            modifiers: vec!["ClothCache".into()],
             files: vec!["/tmp/cube.pc2".into()],
             disabled: vec![Disabled {
                 object: "Cube".into(),

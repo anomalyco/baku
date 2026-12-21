@@ -104,6 +104,7 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
             "solver",
         ],
     )?;
+    sim::check_range(SOFT_BODY, &request)?;
     if solver == "BLENDER" {
         return Err(state(
             "Blender's soft body solver is not available on the native scene engine",
@@ -145,9 +146,9 @@ pub(crate) fn unsupported(
                 )));
             }
             // The cache addresses the mesh's own vertices, so only deformations may run
-            // before the simulation.
+            // before the simulation. A modifier runs when it renders.
             for upstream in &modifiers[..index] {
-                if upstream.show_viewport && !DEFORMERS.contains(&upstream.kind) {
+                if upstream.show_render && !DEFORMERS.contains(&upstream.kind) {
                     return Ok(Some(format!(
                         "{name}: {} before SOFT_BODY requires Blender",
                         upstream.kind
@@ -313,10 +314,7 @@ fn pins(engine: &NativeEngine, subject: &Subject, count: usize) -> sim::Result<V
         return Ok(vec![0.; count]);
     }
     let handle = scene::object(engine, &subject.name)?;
-    let mut group = sim::vertex_group(engine, handle, soft.int("vertgroup"))?;
-    if group.is_empty() {
-        group = soft.string("namedVG_Softgoal").to_owned();
-    }
+    let group = sim::vertex_group(engine, handle, soft.int("vertgroup"))?;
     if group.is_empty() {
         let goal = soft.float("defgoal").clamp(0., 1.);
         return Ok(vec![goal; count]);
@@ -435,8 +433,10 @@ fn solve(
     )?;
     let resolution = options.resolution.unwrap_or(6);
     let mut layers = Vec::with_capacity(selection.subjects.len());
+    let mut replays = Vec::new();
     let mut bytes = bodies.bytes;
-    for subject in &selection.subjects {
+    for (position, subject) in selection.subjects.iter().enumerate() {
+        selection.replay_before(engine, position, &mut positions, &mut faces, &mut replays)?;
         let mesh = Mesh::simulated(engine, &subject.name, SOFT_BODY)?;
         let mut rest = Vec::with_capacity(mesh.n);
         let world = mesh.sample(engine, &mut rest)?;
@@ -472,7 +472,15 @@ fn solve(
         ));
     }
     let adapter = layers[0].solver.solver.adapter();
-    let timings = sim::advance(ctx, SOFT_BODY, &mut layers, &mut bodies, start, end)?;
+    let timings = sim::advance(
+        ctx,
+        SOFT_BODY,
+        &mut layers,
+        &replays,
+        &mut bodies,
+        start,
+        end,
+    )?;
     Ok(Outcome {
         layers,
         bodies,
@@ -869,7 +877,7 @@ mod tests {
         let smooth = sim::modifier(&session.engine, BLOB, "Smooth").unwrap();
         session
             .engine
-            .set_bool(smooth, "show_viewport", false)
+            .set_bool(smooth, "show_render", false)
             .unwrap();
         assert!(
             reason(&mut session).is_none_or(|reason| reason == "No compatible compute adapter")

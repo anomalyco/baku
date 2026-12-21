@@ -131,6 +131,15 @@ impl Subject {
     }
 }
 
+/// A selected object whose baked cache is kept: it plays back while the others are solved
+/// and collides with the layers after it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Kept {
+    pub name: String,
+    /// How many of the solved layers come before it.
+    pub at: usize,
+}
+
 /// The objects one bake works on.
 #[derive(Debug, Default)]
 pub(crate) struct Selection {
@@ -140,6 +149,37 @@ pub(crate) struct Selection {
     pub colliders: Vec<String>,
     /// Selected objects left alone because their cache is baked and `overwrite` is off.
     pub skipped: Vec<String>,
+    /// The skipped objects that act as inner layers of a solved one.
+    pub kept: Vec<Kept>,
+}
+
+/// A kept layer while the others are solved.
+pub(crate) struct Replay {
+    mesh: Mesh,
+    at: usize,
+}
+
+impl Selection {
+    /// Add the kept layers that come right before the solved layer `position` to the body
+    /// the next solvers are built with: their triangles and their world positions at the
+    /// current frame.
+    pub(crate) fn replay_before(
+        &self,
+        engine: &NativeEngine,
+        position: usize,
+        positions: &mut Vec<Point>,
+        faces: &mut Vec<Face>,
+        replays: &mut Vec<Replay>,
+    ) -> Result<()> {
+        for kept in self.kept.iter().filter(|kept| kept.at == position) {
+            let mesh = Mesh::read(engine, &kept.name)?;
+            let first = positions.len();
+            let world = mesh.sample(engine, positions)?;
+            mesh.append(faces, first, world.determinant() < 0.);
+            replays.push(Replay { mesh, at: kept.at });
+        }
+        Ok(())
+    }
 }
 
 /// Find the family's simulated objects among `names` (every object when empty) and the
@@ -154,7 +194,9 @@ pub(crate) fn select(
     let mut selection = Selection::default();
     let mut found = Vec::new();
     let mut total = 0usize;
-    for (name, handle) in scene::scene_objects(engine)? {
+    // Layer order: the request's, or the scene's when the request names no object.
+    let mut ranks: Vec<(String, usize)> = Vec::new();
+    for (position, (name, handle)) in scene::scene_objects(engine)?.into_iter().enumerate() {
         if scene::object_type(engine, handle)? != "MESH" {
             continue;
         }
@@ -176,6 +218,11 @@ pub(crate) fn select(
                 body = true;
             }
         }
+        let rank = names
+            .iter()
+            .position(|other| other == &name)
+            .unwrap_or(position);
+        ranks.push((name.clone(), rank));
         let Some(index) = simulated else {
             if body {
                 selection.colliders.push(name);
@@ -197,6 +244,16 @@ pub(crate) fn select(
             && point_cache::find(engine, family, handle, stack[index].handle)?
                 .is_some_and(point_cache::is_baked)
         {
+            // What the kept cache plays back still collides: as a collision object when it
+            // is one, otherwise as an inner layer of the layers after it.
+            if body {
+                selection.colliders.push(name.clone());
+            } else {
+                selection.kept.push(Kept {
+                    name: name.clone(),
+                    at: 0,
+                });
+            }
             selection.skipped.push(name);
             continue;
         }
@@ -229,11 +286,26 @@ pub(crate) fn select(
             family.kind
         )));
     }
-    let order = |name: &String| names.iter().position(|other| other == name);
+    let order = |name: &str| {
+        ranks
+            .iter()
+            .find(|(other, _)| other == name)
+            .map(|(_, rank)| *rank)
+    };
     selection
         .subjects
         .sort_by_key(|subject| order(&subject.name));
-    selection.skipped.sort_by_key(order);
+    selection.skipped.sort_by_key(|name| order(name));
+    selection.kept.sort_by_key(|kept| order(&kept.name));
+    for kept in &mut selection.kept {
+        kept.at = selection
+            .subjects
+            .iter()
+            .filter(|subject| order(&subject.name) < order(&kept.name))
+            .count();
+    }
+    let layers = selection.subjects.len();
+    selection.kept.retain(|kept| kept.at < layers);
     Ok(selection)
 }
 
@@ -262,7 +334,9 @@ pub(crate) fn set_visibility(
 }
 
 /// Make each subject evaluate to the simulation's input: its simulation modifier and all later
-/// ones are switched off, and the earlier ones a previous bake switched off run again.
+/// ones are switched off, and the earlier ones a previous bake switched off get the visibility
+/// they had before it. The engine evaluates a modifier when it renders, so that is the stack
+/// the simulation follows.
 pub(crate) fn expose_inputs(
     engine: &mut NativeEngine,
     family: Family,
@@ -277,11 +351,11 @@ pub(crate) fn expose_inputs(
             .iter()
             .find(|record| record.kind == family.kind && record.object == subject.name);
         for disabled in earlier.iter().flat_map(|record| &record.disabled) {
+            // A modifier that is on again keeps the visibility it has now.
             if disabled.object == subject.name
-                && subject
-                    .upstream()
-                    .iter()
-                    .any(|slot| slot.name == disabled.modifier)
+                && subject.upstream().iter().any(|slot| {
+                    slot.name == disabled.modifier && !slot.show_viewport && !slot.show_render
+                })
             {
                 set_visibility(
                     engine,
@@ -487,12 +561,13 @@ pub(crate) struct Timings {
 }
 
 /// Step every layer from the frame after `start` to `end`. Each frame the scene is evaluated
-/// once, the colliders are sampled, and the layers are solved in order: a solved layer is a
-/// collider of the layers after it, so only the last layer may queue frames.
+/// once, the colliders are sampled, and the layers are solved in order: a solved or replayed
+/// layer is a collider of the layers after it, so only the last layer may queue frames.
 pub(crate) fn advance<S: Stepper>(
     ctx: &mut NativeContext<'_>,
     family: Family,
     layers: &mut [Layer<S>],
+    replays: &[Replay],
     bodies: &mut Colliders,
     start: i32,
     end: i32,
@@ -515,6 +590,9 @@ pub(crate) fn advance<S: Stepper>(
         positions.clear();
         bodies.sample(ctx.engine)?;
         for (index, layer) in layers.iter_mut().enumerate() {
+            for replay in replays.iter().filter(|replay| replay.at == index) {
+                replay.mesh.sample(ctx.engine, &mut positions)?;
+            }
             let mut targets = Vec::with_capacity(layer.mesh.n);
             layer.mesh.sample(ctx.engine, &mut targets)?;
             timings.inputs_ms += ms(input_start);
@@ -593,6 +671,14 @@ pub(crate) fn bake<S>(
     });
     if !selection.subjects.is_empty() {
         let folder = point_cache::Folder::beside(ctx.engine)?;
+        point_cache::check(
+            ctx.engine,
+            family,
+            &folder,
+            &selection.subjects,
+            start,
+            frames,
+        )?;
         let _slot = ctx.host.gpu_slot()?;
         let checkpoint = ctx.engine.checkpoint();
         let outcome = solve(ctx, &selection);
@@ -645,7 +731,7 @@ pub(crate) fn bake<S>(
 /// The frame range every GPU bake of these families accepts.
 pub(crate) fn check_range(family: Family, request: &PhysicsRequest) -> Result<()> {
     let (start, end) = (request.frame_start, request.frame_end);
-    if start < -1048574 || end > 1048574 || end - start >= 10000 || end < start {
+    if start < -1048574 || end > 1048574 || end < start || end - start >= 10000 {
         return Err(CommandError::new(
             ErrorCode::ValidationError,
             format!("Invalid GPU {} range (maximum 10,000 frames)", family.noun),
@@ -735,7 +821,8 @@ pub(crate) fn solve_request(
                 "Pass frames to bake that many frames from frame_start, or frame_end for an explicit last frame.",
             ));
         };
-        frame_end = Some(frame_start.unwrap_or(scene_start) + count - 1);
+        // A start no scene can be on is refused with the range; it must not overflow here.
+        frame_end = Some(frame_start.unwrap_or(scene_start).saturating_add(count - 1));
     }
     let frame_start = frame_start.unwrap_or(scene_start);
     let frame_end = frame_end.unwrap_or(scene_end);
@@ -817,11 +904,13 @@ pub(crate) mod check {
             .into_iter()
             .find(|record| record.kind == family.kind && record.object == object)
             .expect("the bake recorded itself");
+        let folder = point_cache::Folder::beside(engine).unwrap().path();
         record
             .files
             .iter()
             .map(|file| {
-                let bytes = std::fs::read(PathBuf::from(file)).unwrap();
+                assert!(point_cache::frame_file(file), "{file}");
+                let bytes = std::fs::read(folder.join(file)).unwrap();
                 ba_blend::mesh::cache::parse_bphys(&bytes, family.cache)
                     .expect("a readable cache frame")
             })
@@ -840,6 +929,123 @@ pub(crate) mod check {
         }
     }
 
+    /// A document authored in Blender with two garments over a collision table: `Inner`, a
+    /// sheet pinned along two edges, and the smaller, free `Outer` above it.
+    pub(crate) fn layers() -> NativeEngine {
+        NativeEngine::from_bytes(include_bytes!("fixtures/layers.blend")).unwrap()
+    }
+
+    /// [`layers`] saved as `<dir>/layers.blend`, in a session rooted at `dir`.
+    pub(crate) fn saved_layers(dir: &Path) -> testing::Session {
+        let mut engine = layers();
+        engine.save(dir.join("layers.blend")).unwrap();
+        testing::Session::rooted(engine, dir)
+    }
+
+    /// Set bits in the flag word of the point cache of `object`'s simulation modifier.
+    pub(crate) fn set_cache_flags(
+        engine: &mut NativeEngine,
+        family: Family,
+        object: &str,
+        bits: i64,
+    ) {
+        let handle = scene::object(engine, object).unwrap();
+        let stack = scene::modifiers(engine, handle).unwrap();
+        let modifier = stack.iter().find(|m| m.kind == family.kind).unwrap().handle;
+        let cache = point_cache::find(engine, family, handle, modifier)
+            .unwrap()
+            .unwrap();
+        let mut patches = super::super::super::sdna::Patches::new(engine);
+        patches
+            .int(cache.field("flag").unwrap(), cache.int("flag") | bits)
+            .unwrap();
+        patches
+            .apply(engine, &super::super::super::GpuHooks::default())
+            .unwrap();
+    }
+
+    /// The name of every entry of the cache folders under `dir`, hidden ones included.
+    pub(crate) fn folder_entries(dir: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        for folder in std::fs::read_dir(dir).unwrap().flatten() {
+            if !folder.path().is_dir() {
+                continue;
+            }
+            for file in std::fs::read_dir(folder.path()).unwrap().flatten() {
+                names.push(file.file_name().to_string_lossy().into_owned());
+            }
+        }
+        names.sort();
+        names
+    }
+
+    /// A host that notes what it is told about files and can refuse a file by name or
+    /// report the job cancelled.
+    pub(crate) struct Journal {
+        pub host: DirectHost,
+        /// The end of the name of the file `before_write` refuses.
+        pub refuse: Option<&'static str>,
+        pub cancelled: bool,
+        pub before: Vec<PathBuf>,
+        pub after: Vec<PathBuf>,
+    }
+
+    impl Journal {
+        pub(crate) fn new(host: &DirectHost) -> Self {
+            Self {
+                host: host.clone(),
+                refuse: None,
+                cancelled: false,
+                before: Vec::new(),
+                after: Vec::new(),
+            }
+        }
+
+        /// The file names the host heard the start, and the end, of.
+        pub(crate) fn names(&self) -> (Vec<String>, Vec<String>) {
+            let names = |paths: &[PathBuf]| {
+                let mut names: Vec<String> = paths
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            };
+            (names(&self.before), names(&self.after))
+        }
+    }
+
+    impl Host for Journal {
+        fn resolve(&self, path: &Path, write: bool) -> Result<PathBuf> {
+            self.host.resolve(path, write)
+        }
+        fn before_write(&mut self, path: &Path) -> Result<()> {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if self.refuse.is_some_and(|end| name.ends_with(end)) {
+                return Err(failed(format!("{name} is locked")));
+            }
+            self.before.push(path.to_owned());
+            Ok(())
+        }
+        fn after_write(&mut self, path: &Path) {
+            self.after.push(path.to_owned());
+        }
+        fn cancelled(&self) -> bool {
+            self.cancelled
+        }
+    }
+
+    /// Run a command on a session's engine with the host `host`, as the session would.
+    pub(crate) fn run_with_host(
+        session: &mut testing::Session,
+        host: &mut dyn Host,
+        name: &str,
+        params: Value,
+    ) -> Result<Value> {
+        with_host(session, host, |ctx| {
+            super::super::super::dispatch(ctx, name, &params)
+        })
+    }
     /// Run `call` on a session's engine with the host `host`.
     pub(crate) fn with_host<T>(
         session: &mut testing::Session,
@@ -946,5 +1152,111 @@ mod tests {
             error.unwrap_err().message,
             "Select distinct mesh objects with SOFT_BODY modifiers"
         );
+    }
+
+    #[test]
+    fn extreme_ranges_are_refused_without_overflow() {
+        let engine = testing::fixture("cloth");
+        let (request, _) = solve_request(
+            &engine,
+            &json!({"frame_start": i64::MAX, "frames": 2}),
+            &RESERVED,
+        )
+        .unwrap();
+        assert_eq!(request.frame_start, i64::MAX);
+        let error = check_range(CLOTH, &request).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert_eq!(
+            error.message,
+            "Invalid GPU cloth range (maximum 10,000 frames)"
+        );
+        for (frame_start, frame_end) in [
+            (5, i64::MIN),
+            (i64::MIN, i64::MAX),
+            (i64::MAX, i64::MAX),
+            (-1_048_575, 0),
+            (0, 1_048_575),
+            (1, 10_001),
+        ] {
+            let request = PhysicsRequest {
+                objects: Vec::new(),
+                frame_start,
+                frame_end,
+                frame_step: 1,
+                overwrite: true,
+            };
+            let error = check_range(SOFT_BODY, &request).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError);
+            assert_eq!(
+                error.message,
+                "Invalid GPU soft body range (maximum 10,000 frames)"
+            );
+        }
+        let mut session = testing::Session::new(testing::fixture("cloth"));
+        for command in ["cloth.solve", "softbody.solve"] {
+            let error = session
+                .run(command, json!({"frame_start": i64::MAX, "frames": 2}))
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError, "{command}");
+            assert!(error.message.contains("maximum 10,000 frames"));
+        }
+    }
+
+    #[test]
+    fn a_kept_bake_collides_with_the_layers_after_it() {
+        const BAKED: i64 = 1;
+        let names =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        let both = names(&["Inner", "Outer"]);
+        let engine = check::layers();
+        let fresh = select(&engine, &both, CLOTH, true, 12).unwrap();
+        let solved: Vec<&str> = fresh.subjects.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(solved, ["Inner", "Outer"]);
+        assert_eq!(fresh.colliders, ["Table"]);
+        assert!(fresh.kept.is_empty() && fresh.skipped.is_empty());
+        let reversed = select(&engine, &names(&["Outer", "Inner"]), CLOTH, true, 12).unwrap();
+        assert_eq!(reversed.subjects[0].name, "Outer");
+
+        // A kept inner layer is replayed before the layer that is solved.
+        let mut inner = check::layers();
+        check::set_cache_flags(&mut inner, CLOTH, "Inner", BAKED);
+        for filter in [&both[..], &[]] {
+            let selection = select(&inner, filter, CLOTH, true, 12).unwrap();
+            assert_eq!(selection.subjects.len(), 1);
+            assert_eq!(selection.subjects[0].name, "Outer");
+            assert_eq!(selection.skipped, ["Inner"]);
+            assert_eq!(
+                selection.kept,
+                [Kept {
+                    name: "Inner".into(),
+                    at: 0
+                }]
+            );
+            assert_eq!(selection.colliders, ["Table"]);
+        }
+        // Named after the layer that is solved, it is an outer layer and does not act on it.
+        let selection = select(&inner, &names(&["Outer", "Inner"]), CLOTH, true, 12).unwrap();
+        assert_eq!(selection.skipped, ["Inner"]);
+        assert!(selection.kept.is_empty());
+        // With overwrite on nothing is kept.
+        let selection = select(&inner, &both, CLOTH, false, 12).unwrap();
+        assert_eq!(selection.subjects.len(), 2);
+        assert!(selection.kept.is_empty() && selection.skipped.is_empty());
+
+        let mut outer = check::layers();
+        check::set_cache_flags(&mut outer, CLOTH, "Outer", BAKED);
+        let selection = select(&outer, &both, CLOTH, true, 12).unwrap();
+        assert_eq!(selection.subjects[0].name, "Inner");
+        assert_eq!(selection.skipped, ["Outer"]);
+        assert!(selection.kept.is_empty());
+
+        // A kept bake that is also a collision object collides as one.
+        let handle = scene::object(&inner, "Inner").unwrap();
+        inner
+            .create_modifier(handle, "COLLISION", "Collision")
+            .unwrap();
+        let selection = select(&inner, &both, CLOTH, true, 12).unwrap();
+        assert_eq!(selection.colliders, ["Inner", "Table"]);
+        assert!(selection.kept.is_empty());
     }
 }
