@@ -252,7 +252,9 @@ pub(super) fn tex_ies(
             if let Some(text) = file.get(n.id).filter(|t| t.ty() == "Text") {
                 for line in text.list("lines") {
                     let len = usize::try_from(line.int("len")).ok()?;
-                    bytes.extend_from_slice(line.data("line")?.get(..len)?);
+                    if len > 0 {
+                        bytes.extend_from_slice(line.data("line")?.get(..len)?);
+                    }
                     bytes.push(b'\n');
                 }
             }
