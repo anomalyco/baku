@@ -14,6 +14,9 @@ use super::{Handle, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, Endian, Value};
 use std::collections::HashSet;
 
+mod attributes;
+mod groups;
+
 const CD_MVERT: i64 = 0;
 const CD_MDEFORMVERT: i64 = 2;
 const CD_MPOLY: i64 = 25;
