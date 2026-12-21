@@ -167,24 +167,29 @@ pub fn encode_exr(pixels: &ImagePixels, depth: u32) -> Result<Vec<u8>, String> {
 
 /// Baseline TIFF: one uncompressed RGBA strip, top row first, unassociated alpha.
 pub fn encode_tiff(pixels: &ImagePixels, depth: u32) -> Result<Vec<u8>, String> {
-    const ENTRIES: u32 = 11;
+    encode_tiff_as(pixels, depth, true)
+}
+
+/// [`encode_tiff`], with or without the alpha channel.
+pub fn encode_tiff_as(pixels: &ImagePixels, depth: u32, alpha: bool) -> Result<Vec<u8>, String> {
+    // The alpha channel is an extra sample, named by one more entry.
+    let entries: u32 = if alpha { 11 } else { 10 };
+    let channels: u32 = if alpha { 4 } else { 3 };
     let sample = depth as usize / 8;
-    let data_len = pixels
-        .rgba
-        .len()
-        .checked_mul(sample)
+    let data_len = (pixels.rgba.len() / 4)
+        .checked_mul(channels as usize * sample)
         .and_then(|len| u32::try_from(len).ok())
         .ok_or("the image is too large for a TIFF file")?;
-    // Header, the directory with its end mark, then the four sample sizes.
-    let bits_at = 8 + 2 + ENTRIES * 12 + 4;
-    let data_at = bits_at + 8;
+    // Header, the directory with its end mark, then the sample sizes.
+    let bits_at = 8 + 2 + entries * 12 + 4;
+    let data_at = bits_at + channels * 2;
     data_at
         .checked_add(data_len)
         .ok_or("the image is too large for a TIFF file")?;
     let mut out = Vec::with_capacity((data_at + data_len) as usize);
     out.extend(b"II*\0");
     out.extend(8u32.to_le_bytes());
-    out.extend((ENTRIES as u16).to_le_bytes());
+    out.extend((entries as u16).to_le_bytes());
     let mut entry = |tag: u16, kind: u16, count: u32, value: u32| {
         out.extend(tag.to_le_bytes());
         out.extend(kind.to_le_bytes());
@@ -195,17 +200,19 @@ pub fn encode_tiff(pixels: &ImagePixels, depth: u32) -> Result<Vec<u8>, String> 
     const LONG: u16 = 4;
     entry(256, LONG, 1, pixels.width);
     entry(257, LONG, 1, pixels.height);
-    entry(258, SHORT, 4, bits_at);
+    entry(258, SHORT, channels, bits_at);
     entry(259, SHORT, 1, 1);
     entry(262, SHORT, 1, 2);
     entry(273, LONG, 1, data_at);
-    entry(277, SHORT, 1, 4);
+    entry(277, SHORT, 1, channels);
     entry(278, LONG, 1, pixels.height);
     entry(279, LONG, 1, data_len);
     entry(284, SHORT, 1, 1);
-    entry(338, SHORT, 1, 2);
+    if alpha {
+        entry(338, SHORT, 1, 2);
+    }
     out.extend(0u32.to_le_bytes());
-    for _ in 0..4 {
+    for _ in 0..channels {
         out.extend((depth as u16).to_le_bytes());
     }
     let samples = pixels
@@ -213,7 +220,9 @@ pub fn encode_tiff(pixels: &ImagePixels, depth: u32) -> Result<Vec<u8>, String> 
         .chunks_exact(pixels.width as usize * 4)
         .rev()
         .flatten()
-        .map(|x| {
+        .enumerate()
+        .filter(|(index, _)| alpha || index % 4 != 3)
+        .map(|(_, x)| {
             if x.is_nan() {
                 0.
             } else {
@@ -509,18 +518,23 @@ pub fn save(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comman
             )?;
             let settings = output_settings(ctx.engine, name)?;
             let mut pixels = pixels;
-            // A file without alpha shows the image over black.
-            if format != "OPEN_EXR" && !data && (format == "JPEG" || !settings.alpha) {
+            // A file without alpha shows the image over black, and is opaque
+            // whatever channels its format writes.
+            let opaque = format != "OPEN_EXR" && (format == "JPEG" || !settings.alpha);
+            if opaque {
                 for pixel in pixels.rgba.as_chunks_mut::<4>().0 {
                     let alpha = pixel[3].clamp(0., 1.);
-                    for channel in &mut pixel[..3] {
-                        *channel *= alpha;
+                    if !data {
+                        for channel in &mut pixel[..3] {
+                            *channel *= alpha;
+                        }
                     }
+                    pixel[3] = 1.;
                 }
             }
             match format {
                 "OPEN_EXR" => encode_exr(&pixels, 32).map_err(fail)?,
-                "TIFF" => encode_tiff(&pixels, settings.depth).map_err(fail)?,
+                "TIFF" => encode_tiff_as(&pixels, settings.depth, settings.alpha).map_err(fail)?,
                 "PNG" => encode_png_as(&pixels, settings.depth, settings.alpha).map_err(fail)?,
                 "JPEG" => encode_jpeg(&pixels, settings.quality).map_err(fail)?,
                 _ => pixels.encoded(format).map_err(|e| fail(e.message))?,

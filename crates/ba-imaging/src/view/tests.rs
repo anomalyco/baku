@@ -774,6 +774,27 @@ fn a_look_of_another_view_is_left_out() {
     let foreign = DisplayView::new("Filmic", "AgX - Punchy", 0., 1.).unwrap();
     let colour = [0.4, 0.2, 0.05];
     assert_eq!(plain.apply(colour), foreign.apply(colour));
+    // So is every look Blender keeps for a view after the view was switched.
+    for view in DisplayView::VIEWS {
+        let plain = DisplayView::new(view, "None", 0., 1.).unwrap();
+        for look in [
+            "False Color - Punchy",
+            "False Color - Greyscale",
+            "False Color - Very Low Contrast",
+            "ACES 1.3 - Reference Gamut Compression",
+            "ACES 2.0 - Reference Gamut Compression",
+        ] {
+            let kept = DisplayView::new(view, look, 0., 1.).unwrap();
+            assert_eq!(kept.apply(colour), plain.apply(colour), "{view} / {look}");
+        }
+    }
+    // A Filmic look is not one of AgX's own; Standard has none and takes it.
+    let agx = DisplayView::new("AgX", "None", 0., 1.).unwrap();
+    let stale = DisplayView::new("AgX", "High Contrast", 0., 1.).unwrap();
+    assert_eq!(stale.apply(colour), agx.apply(colour));
+    let standard = DisplayView::new("Standard", "None", 0., 1.).unwrap();
+    let contrast = DisplayView::new("Standard", "High Contrast", 0., 1.).unwrap();
+    assert_ne!(contrast.apply(colour), standard.apply(colour));
     let punchy = DisplayView::new("AgX", "AgX - Punchy", 0., 1.).unwrap();
     let agx = DisplayView::new("AgX", "None", 0., 1.).unwrap();
     assert_ne!(punchy.apply(colour), agx.apply(colour));
@@ -788,10 +809,15 @@ fn unknown_names_are_refused() {
         error.contains("Khronos PBR Neutral") && error.contains("AgX"),
         "{error}"
     );
-    let error = DisplayView::new("AgX", "AgX - Sepia", 0., 1.)
-        .err()
-        .unwrap();
-    assert!(error.contains("AgX - Sepia"), "{error}");
+    for look in [
+        "AgX - Sepia",
+        "False Color - Sepia",
+        "ACES 1.3 - Sepia",
+        "Sepia",
+    ] {
+        let error = DisplayView::new("AgX", look, 0., 1.).err().unwrap();
+        assert!(error.contains(look), "{error}");
+    }
 }
 
 #[test]
@@ -803,4 +829,34 @@ fn straight_colour_is_not_divided() {
     standard.apply_rgba(&mut associated, true);
     assert_eq!(straight[..3], standard.apply([0.2, 0.4, 0.6]));
     assert_eq!(associated[..3], standard.apply([0.4, 0.8, 1.2]));
+}
+
+#[test]
+fn an_unset_gamma_or_exposure_changes_nothing() {
+    let colour = [0.18, 0.4, 0.02];
+    for view in DisplayView::VIEWS {
+        let plain = DisplayView::new(view, "None", 0., 1.)
+            .unwrap()
+            .apply(colour);
+        for gamma in [0., -2., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let shown = DisplayView::new(view, "None", 0., gamma)
+                .unwrap()
+                .apply(colour);
+            assert_eq!(shown, plain, "{view} gamma {gamma}");
+        }
+        for exposure in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let shown = DisplayView::new(view, "None", exposure, 1.)
+                .unwrap()
+                .apply(colour);
+            assert_eq!(shown, plain, "{view} exposure {exposure}");
+        }
+    }
+    // A set gamma still bends the curve.
+    let bent = DisplayView::new("Standard", "None", 0., 2.)
+        .unwrap()
+        .apply(colour);
+    let plain = DisplayView::new("Standard", "None", 0., 1.)
+        .unwrap()
+        .apply(colour);
+    assert!(bent[0] > plain[0]);
 }

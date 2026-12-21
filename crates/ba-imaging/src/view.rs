@@ -355,6 +355,17 @@ impl Look {
         })
     }
 
+    /// Whether the name is a look of Blender 5.3 for a view this module does
+    /// not serve: False Color's, which mirror AgX's, and the ACES ones.
+    fn of_another_view(name: &str) -> bool {
+        name.strip_prefix("False Color - ")
+            .is_some_and(|look| Self::named(&format!("AgX - {look}")).is_some())
+            || matches!(
+                name,
+                "ACES 1.3 - Reference Gamut Compression" | "ACES 2.0 - Reference Gamut Compression"
+            )
+    }
+
     /// Scene-linear in and out, through the look's process space.
     fn apply(self, v: Rgb) -> Rgb {
         match self {
@@ -429,7 +440,8 @@ impl DisplayView {
     pub const VIEWS: [&'static str; 5] = ["Standard", "AgX", "Filmic", "Filmic Log", "Raw"];
 
     /// `look` is the scene's look name; "None" or an empty name is no look. A
-    /// look made for another view transform is left out, as Blender leaves it.
+    /// look of Blender's that is not one of this view transform's is left
+    /// out, as Blender leaves it; a name Blender has no look for is an error.
     pub fn new(view: &str, look: &str, exposure: f32, gamma: f32) -> Result<Self, String> {
         let kind = match view {
             "Standard" => View::Standard,
@@ -446,15 +458,27 @@ impl DisplayView {
         };
         let look = match look {
             "" | "None" => None,
+            name if Look::of_another_view(name) => None,
             name => {
                 let found =
                     Look::named(name).ok_or_else(|| format!("look '{name}' is not known"))?;
                 match name.split_once(" - ") {
                     Some((owner, _)) if owner != view => None,
+                    // AgX has looks of its own: one made for no view in
+                    // particular is not among them.
+                    None if kind == View::Agx => None,
                     _ => Some(found),
                 }
             }
         };
+        // A gamma that was never set (zero) or is not a number is no gamma;
+        // likewise an exposure that is not a number.
+        let gamma = if gamma.is_finite() && gamma > 0. {
+            gamma
+        } else {
+            1.
+        };
+        let exposure = if exposure.is_finite() { exposure } else { 0. };
         Ok(Self {
             view: kind,
             look,

@@ -820,6 +820,12 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             int_if(e, key, "Scene", "simulation_frame_end", 250)?;
             e.int(key, "lay", 1)?;
             e.floats(key, "unit.scale_length", &[1.0])?;
+            // The view Blender gives a new scene.
+            e.string(key, "display_settings.display_device", "sRGB")?;
+            e.string(key, "view_settings.view_transform", "AgX")?;
+            e.string(key, "view_settings.look", "None")?;
+            e.floats(key, "view_settings.exposure", &[0.0])?;
+            e.floats(key, "view_settings.gamma", &[1.0])?;
             init_scene(e, key)?;
         }
         _ => {}
@@ -1559,6 +1565,12 @@ mod tests {
         assert_eq!(value.ty(), "Scene");
         assert_eq!(value.field("r.cfra").unwrap().int(""), 1);
         assert_eq!(value.list("view_layers").count(), 1);
+        // A new scene shows through the default view, with no gamma applied.
+        assert_eq!(value.string("view_settings.view_transform"), "AgX");
+        assert_eq!(value.string("view_settings.look"), "None");
+        assert_eq!(value.string("display_settings.display_device"), "sRGB");
+        assert_eq!(value.float("view_settings.gamma"), 1.0);
+        assert_eq!(value.float("view_settings.exposure"), 0.0);
 
         let object = engine.create_object("Empty", None).unwrap();
         let collection = engine.create(Kind::Collection, "Props").unwrap();
