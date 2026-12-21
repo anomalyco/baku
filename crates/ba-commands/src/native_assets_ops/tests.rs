@@ -66,6 +66,7 @@ fn every_handler_has_a_spec_and_the_module_is_engine_free() {
     let forbidden = concat!("blender", "_sys");
     for source in [
         include_str!("mod.rs"),
+        include_str!("animation.rs"),
         include_str!("draco.rs"),
         include_str!("export.rs"),
         include_str!("fbx.rs"),
@@ -202,7 +203,6 @@ fn unsupported_requests_fail_closed_and_write_nothing() {
         ("a.usdc", json!({})),
         ("a.usdz", json!({})),
         ("a.abc", json!({})),
-        ("a.glb", json!({"export_animations": true})),
         ("a.fbx", json!({"frame_start": 1, "frame_end": 4})),
     ] {
         let path = dir.path().join(file);
@@ -2366,4 +2366,104 @@ fn gltf_cameras_and_lights_are_imported_and_round_trip() {
         .filter_map(Value::as_f64)
         .collect();
     assert!(close(translation[0], 1.) && close(translation[1], 2.) && close(translation[2], 3.));
+}
+
+#[test]
+fn gltf_export_samples_object_motion_over_the_frame_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = factory();
+    let cube = engine.find(Kind::Object, "Cube").unwrap();
+    let camera = engine.find(Kind::Object, "Camera").unwrap();
+    for (frame, x) in [(1.0, 0.0), (5.0, 4.0)] {
+        engine.set_vec(cube, "location", &[x, 0., 0.]).unwrap();
+        engine
+            .keyframe_insert(cube, "location", -1, Some(frame))
+            .unwrap();
+    }
+    let start = engine.get_json(camera, "location").unwrap();
+    let start: Vec<f32> = serde_json::from_value(start).unwrap();
+    for (frame, lift) in [(1.0, 0.0), (5.0, 2.0)] {
+        let moved = [start[0], start[1], start[2] + lift];
+        engine.set_vec(camera, "location", &moved).unwrap();
+        engine
+            .keyframe_insert(camera, "location", -1, Some(frame))
+            .unwrap();
+    }
+    engine.frame_set(3).unwrap();
+    let before = engine.exact_save().to_vec();
+    let path = dir.path().join("moving.glb");
+    let exported = run(
+        &mut engine,
+        "asset.export",
+        json!({"path": text(&path), "frame_start": 1, "frame_end": 5}),
+    )
+    .unwrap();
+    assert!(exported.get("warnings").is_none(), "{exported}");
+    assert_eq!(
+        engine.exact_save(),
+        before,
+        "sampling leaves the scene as it was"
+    );
+    assert_eq!(engine.frame(), 3);
+    let bytes = std::fs::read(&path).unwrap();
+    let document = ::gltf::Gltf::from_slice(&bytes).unwrap();
+    let blob = document.blob.clone().unwrap();
+    let animation = document.animations().next().unwrap();
+    let fps = 24.0_f32;
+    let mut animated = Vec::new();
+    for channel in animation.channels() {
+        let name = channel.target().node().name().unwrap().to_owned();
+        assert_eq!(
+            channel.target().property(),
+            ::gltf::animation::Property::Translation,
+            "{name} only translates"
+        );
+        let reader = channel.reader(|_| Some(blob.as_slice()));
+        let times: Vec<f32> = reader.read_inputs().unwrap().collect();
+        assert_eq!(times.len(), 5);
+        assert!((times[4] - 4. / fps).abs() < 1e-6);
+        let Some(::gltf::animation::util::ReadOutputs::Translations(values)) =
+            reader.read_outputs()
+        else {
+            panic!("translations");
+        };
+        let values: Vec<[f32; 3]> = values.collect();
+        let travel = [
+            values[4][0] - values[0][0],
+            values[4][1] - values[0][1],
+            values[4][2] - values[0][2],
+        ];
+        // Blender's +X is glTF's +X and its +Z is glTF's +Y.
+        let expected = if name == "Cube" {
+            [4., 0., 0.]
+        } else {
+            [0., 2., 0.]
+        };
+        for axis in 0..3 {
+            assert!(
+                (travel[axis] - expected[axis]).abs() < 1e-4,
+                "{name}: {travel:?}"
+            );
+        }
+        if name == "Cube" {
+            // The mesh is written where frame 3 puts it: its node rests there.
+            let at_rest = values[2];
+            assert!(at_rest.iter().all(|v| v.abs() < 1e-4), "{at_rest:?}");
+        }
+        animated.push(name);
+    }
+    animated.sort();
+    assert_eq!(animated, ["Camera", "Cube"]);
+    // Without motion in the range nothing is written, and the result says so.
+    let still = dir.path().join("still.glb");
+    let params = json!({"path": text(&still), "objects": ["Light"], "export_animations": true});
+    let exported = run(&mut engine, "asset.export", params).unwrap();
+    assert!(
+        exported["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("no object moves")
+    );
+    let document = ::gltf::Gltf::from_slice(&std::fs::read(&still).unwrap()).unwrap();
+    assert_eq!(document.animations().count(), 0);
 }

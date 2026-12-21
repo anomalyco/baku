@@ -6,7 +6,7 @@
 //! the polygon model. USD and Alembic have no native writer and are refused
 //! by name, as is anything else this writer would silently drop.
 use super::{
-    NativeContext, draco, elapsed_ms, failed, fbx,
+    NativeContext, animation, draco, elapsed_ms, failed, fbx,
     files::{Output, Payload, same_file, stage_beside},
     flag, gltf, invalid, meshopt,
     model::Model,
@@ -437,8 +437,8 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
     };
     let range = (frame(params, "frame_start")?, frame(params, "frame_end")?);
     let ranged = range.0.is_some() || range.1.is_some();
-    if ranged {
-        // A bound left out is the scene's.
+    // A bound left out is the scene's.
+    let span = {
         let scene = ctx.engine.active_scene()?;
         let of = |key: &str, fallback: i64| {
             let stored = ctx.engine.get_json(scene, key).ok();
@@ -446,12 +446,13 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         };
         let start = range.0.unwrap_or_else(|| of("frame_start", 1));
         let end = range.1.unwrap_or_else(|| of("frame_end", 250));
-        if start > end {
-            return Err(invalid(
-                format!("frame_start {start} is after frame_end {end}"),
-                "Pass frame_start <= frame_end.",
-            ));
-        }
+        (start, end)
+    };
+    if ranged && span.0 > span.1 {
+        return Err(invalid(
+            format!("frame_start {} is after frame_end {}", span.0, span.1),
+            "Pass frame_start <= frame_end.",
+        ));
     }
     if !selection.objects.is_empty() && selection.selected_only {
         return Err(invalid(
@@ -507,17 +508,23 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             "Export to .glb, .gltf, .fbx, .obj or .stl instead.",
         ));
     }
-    if animate {
+    if animate && !is_gltf {
         return Err(unsupported(
             format!(
                 "The native {} writer exports the current frame only",
                 format.name()
             ),
-            "Omit export_animations and frame_start/frame_end to export the current frame.",
+            "Omit export_animations and frame_start/frame_end to export the current frame, or export to .glb or .gltf.",
+        ));
+    }
+    if animate && span.0 > span.1 {
+        return Err(invalid(
+            format!("The scene's frame range {} to {} is empty", span.0, span.1),
+            "Pass frame_start and frame_end.",
         ));
     }
     let mut warnings = Vec::new();
-    if !qa && animations.is_none() && !ctx.engine.items(Kind::Action).is_empty() {
+    if !qa && animations.is_none() && !animate && !ctx.engine.items(Kind::Action).is_empty() {
         warnings.push(
             "animation is not exported: the native writers write the current frame".to_owned(),
         );
@@ -578,6 +585,18 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         // Textures are resized before the geometry is compressed: a
         // compressed file's views cannot be moved.
         let mut rewritten = false;
+        if animate {
+            match animation::write(ctx.engine, &mut container.json, &mut bin, span)? {
+                Some(notes) => {
+                    warnings.extend(notes);
+                    rewritten = true;
+                }
+                None => warnings.push(format!(
+                    "no object moves between frames {} and {}: no animation was written",
+                    span.0, span.1
+                )),
+            }
+        }
         if let Some(edge) = policy.max_texture_edge {
             let resized =
                 gltf::cap_textures(&mut container.json, &mut bin, edge as u32).map_err(|e| {
