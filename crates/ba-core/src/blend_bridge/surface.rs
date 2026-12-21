@@ -649,6 +649,8 @@ pub(super) fn graph(
     if output_type == "ShaderNodeOutputWorld" {
         settings(file, scene, dir)?;
     }
+    let upgraded = groups::legacy_nodes::upgrade(file, tree);
+    let tree = upgraded.as_ref().unwrap_or(tree);
     let Some(active) = output(tree, output_type) else {
         return Ok(None);
     };
@@ -904,6 +906,15 @@ pub(super) fn graph(
                 }],
             }
         }
+        // Cycles compiles an output without a Surface or Volume link to a
+        // shader with no closure. A zero emission folds to the same graph.
+        (None, None)
+            if output_type == "ShaderNodeOutputMaterial"
+                && root("Surface").is_none()
+                && root("Volume").is_none() =>
+        {
+            unlit()
+        }
         _ => return Ok(None),
     };
     // Only commit procedural assets reachable from the final validated DAG.
@@ -921,6 +932,27 @@ pub(super) fn graph(
         }
     }
     Ok(Some(result))
+}
+
+fn unlit() -> MaterialGraph {
+    MaterialGraph {
+        nodes: BTreeMap::from([(
+            1,
+            Node {
+                ty: "emission",
+                params: BTreeMap::from([
+                    ("color", Value::F3([0.; 3])),
+                    ("strength", Value::F32(0.)),
+                ]),
+            },
+        )]),
+        links: vec![Link {
+            src: 1,
+            out: "emission",
+            dst: 0,
+            inlet: "surface",
+        }],
+    }
 }
 
 pub(super) fn lower(
@@ -942,8 +974,16 @@ fn material_graph(
     scene: &mut Scene,
     base: &Path,
 ) -> Result<MaterialGraph> {
+    // Before 5.0.81 Use Nodes could be off; versioning then replaces the
+    // active output, so an unlinked one says nothing about the material.
+    let versioned = m.use_nodes
+        || (
+            blend.header().version,
+            blend.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
+        ) >= (500, 81);
     if let Some(tree) = m.node_tree()
         && let Some(mut graph) = graph(blend, tree, scene, base, "ShaderNodeOutputMaterial")?
+        && (versioned || graph != unlit())
     {
         shader_attributes::stage(blend, m, &mut graph, scene);
         if graph.nodes.values().any(|node| {

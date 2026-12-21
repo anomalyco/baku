@@ -1554,6 +1554,8 @@ pub(in crate::blend_bridge) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
         {
             if let Some(decoded) = decode_modifier(file, modifier.old) {
                 required.extend(decoded.materials);
+            } else if let Some(materials) = super::nodes_mesh::materials(file, modifier.old) {
+                required.extend(materials);
             }
         }
         if required.is_empty() {

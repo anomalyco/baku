@@ -9,7 +9,7 @@
 use crate::action::Values;
 use anyhow::{Context, bail};
 use ba_blend::{Endian, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 const MAX_DRIVERS: usize = 16_384;
 const MAX_VARIABLES: usize = 256;
@@ -23,7 +23,16 @@ const MAX_GROUP_CHILDREN: usize = 4_096;
 const MAX_ARRAY_ELEMENTS: usize = 1_048_576;
 
 const FCURVE_MUTED: i64 = 1 << 4;
+const FCURVE_MOD_OFF: i64 = 1 << 6;
 const FCURVE_DISABLED: i64 = 1 << 10;
+const FCURVE_INT_VALUES: i64 = 1 << 11;
+
+const FMODIFIER_TYPE_GENERATOR: i64 = 1;
+const FMODIFIER_FLAG_DISABLED: i64 = 1 << 0;
+const FMODIFIER_FLAG_MUTED: i64 = 1 << 3;
+const FMODIFIER_FLAG_RANGERESTRICT: i64 = 1 << 4;
+const FMODIFIER_FLAG_USEINFLUENCE: i64 = 1 << 5;
+const FCM_GENERATOR_ADDITIVE: i64 = 1 << 0;
 
 const IDP_INT: i32 = 1;
 const IDP_FLOAT: i32 = 2;
@@ -40,6 +49,10 @@ const DTAR_OPTION_USE_FALLBACK: i64 = 1;
 pub struct Drivers {
     drivers: Vec<Driver>,
     twists: Vec<Twist>,
+    /// Animated channels a variable was read from in the file, with the
+    /// value read. Blender only writes an animated value that differs from
+    /// the stored one, so an equal value leaves the variable as read.
+    guards: Vec<((String, i32), f32)>,
 }
 
 struct Twist {
@@ -54,6 +67,7 @@ struct Driver {
     path: String,
     index: i32,
     remap: Option<ba_blend::rig::FCurve>,
+    generators: Option<Generators>,
     kind: DriverKind,
     vars: Vec<f64>,
     expr: Option<Expr>,
@@ -78,11 +92,13 @@ impl Drivers {
             return Ok(Self {
                 drivers: Vec::new(),
                 twists: Vec::new(),
+                guards: Vec::new(),
             });
         };
         let curves = list_values(adt, "drivers", MAX_DRIVERS)?;
         let mut drivers = Vec::new();
         let mut twists = Vec::new();
+        let mut guards = Vec::new();
         let mut budget = Budget::default();
         let mut total_variables = 0usize;
         for curve in curves {
@@ -130,7 +146,10 @@ impl Drivers {
                         constrained_space: target.int("flag") & 8 != 0,
                     });
                 }
-                vars.push(read_variable(variable, &mut budget)?);
+                let mut animated = Vec::new();
+                let value = read_variable(variable, file_key(owner), &mut budget, &mut animated)?;
+                guards.extend(animated.into_iter().map(|path| ((path, 0), value as f32)));
+                vars.push(value);
             }
             let kind = match i32::try_from(driver.int("type")).unwrap_or(-1) {
                 0 => DriverKind::Average,
@@ -157,12 +176,21 @@ impl Drivers {
                 None
             };
             let index = i32::try_from(curve.int("array_index")).unwrap_or(0);
+            let generators = Generators::read(curve);
             let remap = if curve.int("totvert") > 0 {
-                Some(ba_blend::rig::driver_curve(curve).context("invalid driver remapping curve")?)
+                let mut remap =
+                    ba_blend::rig::driver_curve(curve).context("invalid driver remapping curve")?;
+                // evaluate_fcurve_ex rounds an integer curve once, after
+                // its modifiers.
+                if generators.is_some() {
+                    remap.flag &= !(FCURVE_INT_VALUES as i32);
+                }
+                Some(remap)
             } else {
                 None
             };
             drivers.push(Driver {
+                generators,
                 remap,
                 path,
                 index,
@@ -183,7 +211,11 @@ impl Drivers {
             })
             .collect();
         twists.retain(|t| !driven.contains(&t.bone));
-        Ok(Self { drivers, twists })
+        Ok(Self {
+            drivers,
+            twists,
+            guards,
+        })
     }
 
     /// Evaluate all driver channels for `frame` and write them into `values`.
@@ -195,12 +227,24 @@ impl Drivers {
         !self.twists.is_empty()
     }
 
+    /// Whether evaluation has to see every animated channel of the owner.
+    pub(crate) fn reads_animation(&self) -> bool {
+        !self.guards.is_empty()
+    }
+
     pub(crate) fn evaluate_with_pose(
         &self,
         frame: f32,
         values: &mut Values,
         pose: Option<(&crate::pose::PosePlan, &[crate::armature::Transform])>,
     ) -> anyhow::Result<()> {
+        for (key, read) in &self.guards {
+            anyhow::ensure!(
+                values.get(key).is_none_or(|value| value == read),
+                "driver variable reads the animated pose bone property {}",
+                key.0
+            );
+        }
         let mut targets = self.twists.iter().peekable();
         for (index, driver) in self.drivers.iter().enumerate() {
             let mut vars = std::borrow::Cow::Borrowed(driver.vars.as_slice());
@@ -219,16 +263,112 @@ impl Drivers {
                     vars.to_mut()[t.variable] = f64::from(angles[t.axis]);
                 }
             }
-            let value = driver.evaluate(frame, &vars);
-            let value = if let Some(remap) = &driver.remap {
+            let input = driver.evaluate(frame, &vars);
+            let value = input;
+            let mut value = if let Some(remap) = &driver.remap {
                 crate::fcurve::evaluate(remap, value)?
             } else {
                 value
             };
+            if let Some(generators) = &driver.generators {
+                value = generators.evaluate(input, value);
+            }
             anyhow::ensure!(value.is_finite(), "nonfinite driver result");
             values.insert((driver.path.clone(), driver.index), value);
         }
         Ok(())
+    }
+}
+
+/// Expanded-polynomial Generator F-Modifiers of a driver curve
+/// (`fcm_generator_evaluate`), applied to the curve value in stack order.
+struct Generators {
+    stack: Vec<Generator>,
+    integer: bool,
+}
+
+struct Generator {
+    coefficients: Vec<f32>,
+    additive: bool,
+    influence: f32,
+}
+
+impl Generators {
+    /// `None` unless every modifier of the curve is an unrestricted
+    /// polynomial Generator; other stacks keep the unmodified curve value.
+    fn read(curve: Value<'_>) -> Option<Self> {
+        if curve.int("flag") & FCURVE_MOD_OFF != 0 {
+            return None;
+        }
+        let mut stack = Vec::new();
+        for modifier in list_values(curve, "modifiers", usize::MAX).ok()? {
+            let flag = modifier.int("flag");
+            if modifier.int("type") != FMODIFIER_TYPE_GENERATOR
+                || flag & FMODIFIER_FLAG_RANGERESTRICT != 0
+            {
+                return None;
+            }
+            if flag & (FMODIFIER_FLAG_DISABLED | FMODIFIER_FLAG_MUTED) != 0 {
+                continue;
+            }
+            let data = modifier.follow("data")?;
+            if data.ty() != "FMod_Generator" || data.int("mode") != 0 {
+                return None;
+            }
+            let count = usize::try_from(data.int("arraysize")).ok()?;
+            let raw = data.data("coefficients").unwrap_or_default();
+            if raw.len() < count.checked_mul(4)? {
+                return None;
+            }
+            if data.int("poly_order") == 0 {
+                continue;
+            }
+            let endian = data.header().endian;
+            let coefficients: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(count)
+                .map(|chunk| endian.f32(*chunk))
+                .collect();
+            let influence = if flag & FMODIFIER_FLAG_USEINFLUENCE != 0 {
+                modifier.float("influence")
+            } else {
+                1.0
+            };
+            if !influence.is_finite() || coefficients.iter().any(|c| !c.is_finite()) {
+                return None;
+            }
+            stack.push(Generator {
+                coefficients,
+                additive: data.int("flag") & FCM_GENERATOR_ADDITIVE != 0,
+                influence,
+            });
+        }
+        (!stack.is_empty()).then_some(Self {
+            stack,
+            integer: curve.int("flag") & FCURVE_INT_VALUES != 0,
+        })
+    }
+
+    fn evaluate(&self, evaltime: f32, mut value: f32) -> f32 {
+        for generator in &self.stack {
+            let mut power = 1.0f32;
+            let mut sum = 0.0f32;
+            for (i, coefficient) in generator.coefficients.iter().enumerate() {
+                if i != 0 {
+                    power *= evaltime;
+                }
+                sum += coefficient * power;
+            }
+            let next = if generator.additive { value + sum } else { sum };
+            // interpf(next, value, influence)
+            value = generator.influence * next + (1.0 - generator.influence) * value;
+        }
+        if self.integer {
+            value = (value + 0.5).floor();
+        }
+        value
     }
 }
 
@@ -307,6 +447,23 @@ fn list_values<'a>(owner: Value<'a>, list: &str, cap: usize) -> anyhow::Result<V
 #[derive(Default)]
 struct Budget {
     nodes: usize,
+    /// Pose channel properties per target ID (file and block address).
+    poses: HashMap<(usize, u64), Option<PoseProperties>>,
+    /// Animated pose bone properties per action, read once and shared by
+    /// every ID the action is assigned to.
+    actions: HashMap<(usize, u64), ActionCurves>,
+}
+
+/// Bone and key of a pose bone custom property.
+type Property = (String, String);
+
+/// The pose bone properties the curves of one action write.
+#[derive(Default)]
+struct ActionCurves {
+    /// Paths of the curves on a property itself.
+    animated: HashMap<Property, BTreeSet<String>>,
+    /// Properties animated below the value.
+    unsupported: HashSet<Property>,
 }
 
 impl Budget {
@@ -316,6 +473,133 @@ impl Budget {
         }
         self.nodes += 1;
         true
+    }
+}
+
+/// What `pose.bones["bone"]["key"]` paths of one ID resolve through.
+#[derive(Default)]
+struct PoseProperties {
+    /// Address of each pose channel's property group, by bone name.
+    groups: HashMap<String, u64>,
+    /// The actions of the ID's animation, each once.
+    actions: Vec<(usize, u64)>,
+    /// Properties whose curves a variable has already asked for.
+    guarded: HashSet<Property>,
+    /// Properties a driver of the ID writes.
+    unsupported: HashSet<Property>,
+}
+
+/// The bone and key of a `pose.bones["bone"]["key"]...` path.
+fn pose_bone_property(segments: &[PathSegment]) -> Option<(&str, &str)> {
+    match segments {
+        [
+            PathSegment::Member(pose),
+            PathSegment::Member(bones),
+            PathSegment::Key(bone),
+            PathSegment::Key(key),
+            ..,
+        ] if pose == "pose" && bones == "bones" => Some((bone, key)),
+        _ => None,
+    }
+}
+
+fn file_key(value: Value<'_>) -> (usize, u64) {
+    (std::ptr::from_ref(value.file()) as usize, value.old())
+}
+
+impl Budget {
+    /// Index the pose channels of `id` once, charging every channel, and
+    /// collect the pose bone properties its animation writes. `None` when
+    /// the ID has no pose.
+    fn pose_properties(&mut self, id: Value<'_>) -> anyhow::Result<Option<&mut PoseProperties>> {
+        let key = file_key(id);
+        if !self.poses.contains_key(&key) {
+            let properties = self.read_pose_properties(id)?;
+            self.poses.insert(key, properties);
+        }
+        Ok(self.poses.get_mut(&key).and_then(Option::as_mut))
+    }
+
+    fn read_pose_properties(&mut self, id: Value<'_>) -> anyhow::Result<Option<PoseProperties>> {
+        let Some(pose) = id.follow("pose") else {
+            return Ok(None);
+        };
+        let mut properties = PoseProperties::default();
+        for channel in list_values(pose, "chanbase", MAX_PROPERTY_NODES)? {
+            anyhow::ensure!(
+                self.take(),
+                "too many pose channels behind driver variables"
+            );
+            properties
+                .groups
+                .entry(channel.string("name").to_owned())
+                .or_insert(channel.ptr("prop"));
+        }
+        let Some(adt) = id.follow("adt") else {
+            return Ok(Some(properties));
+        };
+        // The property a path writes, and whether it is the value itself.
+        let written = |path: &str| {
+            let segments = parse_rna_path(path)?;
+            let (bone, key) = pose_bone_property(&segments)?;
+            Some(((bone.to_owned(), key.to_owned()), segments.len() == 4))
+        };
+        for curve in list_values(adt, "drivers", MAX_DRIVERS)? {
+            let path = field_string(curve, &["rna_path", "rna_path_ptr"]);
+            properties
+                .unsupported
+                .extend(written(&path).map(|(property, _)| property));
+        }
+        let data = ba_blend::rig::anim_data(adt).context("invalid animation data")?;
+        let strips = data.tracks.iter().flat_map(|track| &track.strips);
+        let actions = [data.action, adt.ptr("tmpact")]
+            .into_iter()
+            .chain(strips.map(|strip| strip.action));
+        let mut seen = HashSet::new();
+        for old in actions.filter(|&old| old != 0) {
+            let source = id
+                .file()
+                .get(old)
+                .context("missing action of a driver target")?;
+            if !seen.insert(file_key(source)) {
+                continue;
+            }
+            properties.actions.push(file_key(source));
+            if let Entry::Vacant(entry) = self.actions.entry(file_key(source)) {
+                let action = ba_blend::rig::action(source)
+                    .context("unreadable action of a driver target")?;
+                let mut curves = ActionCurves::default();
+                for curve in action.all_fcurves() {
+                    let Some((property, value)) = written(curve.path()) else {
+                        continue;
+                    };
+                    if value && curve.array_index == 0 {
+                        let paths = curves.animated.entry(property).or_default();
+                        paths.insert(curve.path().to_owned());
+                    } else {
+                        curves.unsupported.insert(property);
+                    }
+                }
+                entry.insert(curves);
+            }
+        }
+        Ok(Some(properties))
+    }
+
+    /// Whether something animates `property` of the ID behind `id` that
+    /// cannot be followed, and the action curves on the property itself.
+    fn animation<'a>(
+        &'a self,
+        id: (usize, u64),
+        property: &'a Property,
+    ) -> (bool, impl Iterator<Item = &'a String>) {
+        let properties = self.poses.get(&id).and_then(Option::as_ref);
+        let actions = properties.map_or(&[][..], |p| &p.actions);
+        let curves = || actions.iter().filter_map(|key| self.actions.get(key));
+        let unsupported = properties.is_some_and(|p| p.unsupported.contains(property))
+            || curves().any(|c| c.unsupported.contains(property));
+        let paths = curves().filter_map(move |c| c.animated.get(property));
+        (unsupported, paths.flatten())
     }
 }
 
@@ -730,19 +1014,30 @@ fn resolve_custom_property<'a>(
     budget: &mut Budget,
 ) -> Result<PropValue, ()> {
     let segments = parse_rna_path(path).ok_or(())?;
-    let first = match segments.first() {
-        Some(PathSegment::Key(key)) => key,
+    // `pose.bones["name"]["key"]` reads the pose channel's own property group.
+    let (root, skip) = match segments.as_slice() {
+        _ if pose_bone_property(&segments).is_some() => {
+            let (bone, _) = pose_bone_property(&segments).ok_or(())?;
+            let properties = budget.poses.get(&file_key(id)).ok_or(())?;
+            let group = *properties.as_ref().ok_or(())?.groups.get(bone).ok_or(())?;
+            (id.file().get(group).ok_or(())?, 3)
+        }
+        [PathSegment::Key(_), ..] => (
+            id.follow("id.properties")
+                .or_else(|| id.follow("properties"))
+                .ok_or(())?,
+            0,
+        ),
         _ => return Err(()),
     };
-    let root = id
-        .follow("id.properties")
-        .or_else(|| id.follow("properties"))
-        .ok_or(())?;
+    let PathSegment::Key(first) = &segments[skip] else {
+        return Err(());
+    };
     if prop_type(root) != IDP_GROUP {
         return Err(());
     }
     let mut prop = find_group_child(root, first, budget).ok_or(())?;
-    let mut position = 1usize;
+    let mut position = skip + 1;
     while position < segments.len() {
         let segment = &segments[position];
         position += 1;
@@ -800,7 +1095,14 @@ fn resolve_custom_property<'a>(
         .unwrap_or(PropValue::NonNumeric))
 }
 
-fn read_variable(variable: Value<'_>, budget: &mut Budget) -> anyhow::Result<f64> {
+/// The value of a variable as stored in the file. `animated` receives the
+/// action channels of `owner` that animate the property it was read from.
+fn read_variable(
+    variable: Value<'_>,
+    owner: (usize, u64),
+    budget: &mut Budget,
+    animated: &mut Vec<String>,
+) -> anyhow::Result<f64> {
     if i32::try_from(variable.int("type")).unwrap_or(-1) != 0 {
         // Transform-derived and context variables would require evaluated
         // transforms. They are not snapshotted; Blender's invalid-target
@@ -816,8 +1118,36 @@ fn read_variable(variable: Value<'_>, budget: &mut Budget) -> anyhow::Result<f64
         return Ok(if use_fallback { fallback } else { 0.0 });
     };
     let path = field_string(target, &["rna_path", "rna_path_ptr"]);
+    // The value is read once from the file. Animation of it is only
+    // followed on the owner, where evaluation can compare the channels.
+    if let Some(segments) = parse_rna_path(&path)
+        && let Some((bone, key)) = pose_bone_property(&segments)
+        && budget.pose_properties(id)?.is_some()
+    {
+        let property = (bone.to_owned(), key.to_owned());
+        let target = file_key(id);
+        let (unsupported, animates) = {
+            let (unsupported, mut paths) = budget.animation(target, &property);
+            (unsupported, paths.next().is_some())
+        };
+        if unsupported || (animates && (target != owner || segments.len() != 4)) {
+            bail!("driver variable reads the animated pose bone property {path}");
+        }
+        // Every variable on a property reads the same value, so its
+        // curves are handed out once.
+        let first = budget
+            .pose_properties(id)?
+            .is_some_and(|p| animates && p.guarded.insert(property.clone()));
+        if first {
+            let paths: BTreeSet<&String> = budget.animation(target, &property).1.collect();
+            animated.extend(paths.into_iter().cloned());
+        }
+    }
     match resolve_custom_property(id, &path, budget) {
         Ok(PropValue::Number(value)) => Ok(value),
+        _ if !animated.is_empty() => {
+            bail!("driver variable reads the animated pose bone property {path}")
+        }
         Ok(PropValue::NonNumeric) => Ok(0.0),
         Err(()) => Ok(if use_fallback { fallback } else { 0.0 }),
     }
@@ -2002,9 +2332,11 @@ mod tests {
         let expr = compile("x*3");
         let drivers = Drivers {
             twists: Vec::new(),
+            guards: Vec::new(),
             drivers: vec![
                 Driver {
                     remap: None,
+                    generators: None,
                     path: "pose.bones[\"a\"].location".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
@@ -2013,6 +2345,7 @@ mod tests {
                 },
                 Driver {
                     remap: None,
+                    generators: None,
                     path: "sum".to_owned(),
                     index: 0,
                     kind: DriverKind::Sum,
@@ -2021,6 +2354,7 @@ mod tests {
                 },
                 Driver {
                     remap: None,
+                    generators: None,
                     path: "avg".to_owned(),
                     index: 1,
                     kind: DriverKind::Average,
@@ -2029,6 +2363,7 @@ mod tests {
                 },
                 Driver {
                     remap: None,
+                    generators: None,
                     path: "min".to_owned(),
                     index: 0,
                     kind: DriverKind::Min,
@@ -2037,6 +2372,7 @@ mod tests {
                 },
                 Driver {
                     remap: None,
+                    generators: None,
                     path: "max".to_owned(),
                     index: 0,
                     kind: DriverKind::Max,
@@ -2045,6 +2381,7 @@ mod tests {
                 },
                 Driver {
                     remap: None,
+                    generators: None,
                     path: "stored".to_owned(),
                     index: 0,
                     kind: DriverKind::Stored(0.25),
@@ -2053,6 +2390,7 @@ mod tests {
                 },
                 Driver {
                     remap: None,
+                    generators: None,
                     path: "frame".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
@@ -2061,6 +2399,7 @@ mod tests {
                 },
                 Driver {
                     remap: None,
+                    generators: None,
                     path: "error".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
@@ -2069,6 +2408,7 @@ mod tests {
                 },
                 Driver {
                     remap: None,
+                    generators: None,
                     path: "nonfinite".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
@@ -2077,6 +2417,7 @@ mod tests {
                 },
                 Driver {
                     remap: None,
+                    generators: None,
                     path: "empty".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,

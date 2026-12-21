@@ -321,6 +321,24 @@ impl MeshDomain {
     }
 }
 
+/// Values of a generic mesh attribute in its stored element type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttributeValues {
+    Bool(Vec<bool>),
+    Int(Vec<i32>),
+    Float(Vec<f32>),
+    Vector(Vec<[f32; 3]>),
+}
+
+/// A named boolean, integer, float or vector attribute of a mesh.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenericAttribute {
+    pub name: String,
+    pub domain: MeshDomain,
+    pub values: AttributeValues,
+    /// True when the file stores one value for the whole domain.
+    pub single: bool,
+}
 /// A named `float2` mesh attribute (UV maps are corner-domain layers).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Float2Attribute {
@@ -410,6 +428,111 @@ impl Blend<'_> {
         extract_mesh(self, id)
     }
 
+    /// Decode the boolean, integer, float and vector attributes stored in
+    /// the mesh's AttributeStorage, except positions and topology. The second
+    /// value is false when the mesh keeps attributes this reader does not
+    /// decode (other element types or legacy CustomData layers), so a caller
+    /// needing all of them can decline.
+    pub fn generic_attributes(&self, mesh: &Mesh) -> Result<(Vec<GenericAttribute>, bool)> {
+        let id = self
+            .get(mesh.old)
+            .filter(|v| v.ty() == "Mesh")
+            .ok_or(Error::Invalid("missing mesh ID"))?;
+        if id.field("attribute_storage").is_none() {
+            return Ok((Vec::new(), false));
+        }
+        let endian = self.header().endian;
+        let attrs = read_storage_attrs(self, id)?;
+        let stored = id
+            .field("attribute_storage")
+            .map_or(0, |storage| storage.int("dna_attributes_num"));
+        let mut complete = usize::try_from(stored).is_ok_and(|count| count == attrs.len());
+        // Files before 5.1.19 have the storage struct but keep attributes in
+        // CustomData layers, which are not decoded here.
+        if stored == 0 && !mesh.positions.is_empty() {
+            complete = false;
+        }
+        for names in [
+            ["vert_data", "vdata"],
+            ["edge_data", "edata"],
+            ["face_data", "pdata"],
+            ["corner_data", "ldata"],
+        ] {
+            // Only layers Blender never turns into a named attribute leave
+            // the list complete: legacy topology, vertex groups, origin
+            // indices, caches, multires grids and custom normals. Generic
+            // layers, legacy UVs and colors, face maps, bevel weights,
+            // creases, masks, skin vertices (`mesh_skin_to_generic`) and
+            // Freestyle marks all become attributes when the file loads.
+            if read_layers(self, id, &names)?.iter().any(|layer| {
+                !matches!(
+                    layer.layer_type,
+                    0 | 2 | 3 | 4 | 7 | 8 | 13 | 14 | 18 | 19 | 23 | 25..=28 | 31 | 33 | 35 | 39..=41
+                )
+            }) {
+                complete = false;
+            }
+        }
+        // A single-value attribute can describe a very large array; bound
+        // the expanded bytes as mesh extraction does.
+        let mut budget = self
+            .as_bytes()
+            .len()
+            .saturating_mul(8)
+            .clamp(16 << 20, 512 << 20);
+        let mut out = Vec::new();
+        for attr in attrs {
+            if matches!(
+                attr.name,
+                "position" | ".edge_verts" | ".corner_vert" | ".corner_edge"
+            ) {
+                continue;
+            }
+            let domain = MeshDomain::from_attr(attr.domain);
+            let count = match domain {
+                MeshDomain::Point => mesh.positions.len(),
+                MeshDomain::Edge => mesh.edges.len(),
+                MeshDomain::Face => mesh.face_count(),
+                MeshDomain::Corner => mesh.corner_verts.len(),
+                MeshDomain::Other => {
+                    complete = false;
+                    continue;
+                }
+            };
+            let size = match attr.data_type {
+                0 => 1,
+                3 | 5 => 4,
+                7 => 12,
+                _ => 0,
+            };
+            budget = budget
+                .checked_sub(count.saturating_mul(size))
+                .ok_or(Error::Invalid("mesh expansion limit"))?;
+            let values = match attr.data_type {
+                0 => AttributeValues::Bool(decode_attr(&attr, Some(count), |b| Ok(b[0] != 0))?),
+                3 => {
+                    AttributeValues::Int(decode_attr(&attr, Some(count), |b| i32_at(b, 0, endian))?)
+                }
+                5 => AttributeValues::Float(decode_attr(&attr, Some(count), |b| {
+                    f32_at(b, 0, endian)
+                })?),
+                7 => AttributeValues::Vector(decode_attr(&attr, Some(count), |b| {
+                    decode_f32::<3>(b, endian)
+                })?),
+                _ => {
+                    complete = false;
+                    continue;
+                }
+            };
+            out.push(GenericAttribute {
+                name: attr.name.to_owned(),
+                domain,
+                values,
+                single: attr.single,
+            });
+        }
+        Ok((out, complete))
+    }
     /// Fetch an edge-domain bevel mask only for users of a weighted
     /// modifier. Modern named floats supersede legacy MEdge byte weights.
     pub fn bevel_weights(&self, mesh: &Mesh, name: &str) -> Result<Option<Vec<f32>>> {
@@ -469,6 +592,95 @@ impl Blend<'_> {
                 .map(|b| f32::from(b[field.offset]) / 255.)
                 .collect(),
         ))
+    }
+
+    /// Fetch the face selection in the mesh's face order: `.select_poly`, or
+    /// the MPoly flags of a file from before the selection attributes.
+    /// `None` when no face is selected.
+    pub fn selected_faces(&self, mesh: &Mesh) -> Result<Option<Vec<bool>>> {
+        let id = self
+            .get(mesh.old)
+            .filter(|v| v.ty() == "Mesh")
+            .ok_or(Error::Invalid("missing mesh ID"))?;
+        let faces = mesh.face_count();
+        let endian = self.header().endian;
+        let attrs = read_storage_attrs(self, id)?;
+        let flayers = read_layers(self, id, &["face_data", "pdata"])?;
+        let mpoly: Option<&[u8]> = flayers
+            .iter()
+            .find(|layer| layer.layer_type == CD_MPOLY)
+            .map(|layer| layer.bytes)
+            .or_else(|| id.data("mpoly"));
+        let mut selected = if let Some(attr) = attrs.iter().find(|attr| {
+            attr.name == ".select_poly" && attr.domain == 2 && attr.data_type == DT_BOOL
+        }) {
+            decode_attr(attr, Some(faces), |bytes| {
+                Ok(bytes.first().is_some_and(|&b| b != 0))
+            })?
+        } else if let Some(layer) = flayers
+            .iter()
+            .find(|layer| layer.name == ".select_poly" && layer.layer_type == CD_PROP_BOOL)
+        {
+            let count = layer_count(Some(faces), layer, 1, 0)?;
+            slice_at(layer.bytes, 0, count)?
+                .iter()
+                .map(|&byte| byte != 0)
+                .collect()
+        } else {
+            // BKE_mesh_legacy_convert_flags_to_selection_layers: the flags
+            // count in a file with legacy vertices and no selection
+            // attribute on any domain.
+            let vlayers = read_layers(self, id, &["vert_data", "vdata"])?;
+            let elayers = read_layers(self, id, &["edge_data", "edata"])?;
+            let named = |layers: &[RawLayer<'_>], name: &str| {
+                layers
+                    .iter()
+                    .any(|layer| layer.name == name && layer.layer_type == CD_PROP_BOOL)
+            };
+            let legacy = (vlayers.iter().any(|layer| layer.layer_type == CD_MVERT)
+                || id.ptr("mvert") != 0)
+                && !named(&vlayers, ".select_vert")
+                && !named(&elayers, ".select_edge")
+                && !attrs
+                    .iter()
+                    .any(|attr| attr.name == ".select_vert" || attr.name == ".select_edge");
+            let Some(bytes) = mpoly.filter(|_| legacy) else {
+                return Ok(None);
+            };
+            let layout = MpolyLayout::new(self.dna())?;
+            let need = faces
+                .checked_mul(layout.stride)
+                .ok_or(Error::Invalid("mesh too large"))?;
+            if layout.stride == 0 || bytes.len() < need {
+                return Err(Error::Invalid("truncated mpoly array"));
+            }
+            bytes[..need]
+                .chunks_exact(layout.stride)
+                .map(|record| {
+                    // ME_FACE_SEL
+                    Ok(read_unsigned(record, layout.flag, layout.flag_size, endian)? & 2 != 0)
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let faces_n = field_count(
+            id,
+            "faces_num",
+            "totpoly",
+            self.as_bytes().len().min(64 << 20),
+        )?;
+        let (_, order) = extract_face_offsets(
+            self,
+            id,
+            &attrs,
+            mpoly,
+            faces_n,
+            mesh.corner_verts.len(),
+            endian,
+        )?;
+        if !order.is_empty() {
+            reorder(&mut selected, &order)?;
+        }
+        Ok(selected.contains(&true).then_some(selected))
     }
 
     /// Replace all vertex positions of the mesh at `old` in place.

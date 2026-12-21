@@ -1,6 +1,7 @@
 //! Bridge from owned SDNA snapshots to the streams consumed by skinning.
 //! Parsing, group remapping and rest inverses happen once at bind time.
 mod external;
+pub mod matrix;
 use crate::{
     action::{self, Values},
     armature::Transform,
@@ -24,6 +25,8 @@ use std::collections::{HashMap, HashSet};
 struct Scope {
     ids: HashMap<(usize, u64), u64>,
     actions: Vec<Action>,
+    stacks: crate::fmodifier::Stacks,
+    curves: HashSet<u64>,
 }
 impl Scope {
     fn id(&mut self, v: Value<'_>) -> u64 {
@@ -60,6 +63,19 @@ impl Scope {
             if self.actions.iter().all(|a| a.old != *pointer) {
                 let mut action = ba_blend::rig::action(source).context("expected linked action")?;
                 action.old = *pointer;
+                // F-Curve addresses key the stacks and are only unique in
+                // one file. Linked actions must not share one.
+                for curve in action.all_fcurves() {
+                    let stack = crate::fmodifier::noise_stack(source.file(), curve);
+                    let fresh = self.curves.insert(curve.old);
+                    ensure!(
+                        fresh || stack.is_none() && !self.stacks.contains_key(&curve.old),
+                        "ambiguous F-Modifier owner"
+                    );
+                    if let Some(stack) = stack {
+                        self.stacks.insert(curve.old, stack);
+                    }
+                }
                 self.actions.push(action);
             }
         }
@@ -126,6 +142,8 @@ pub struct Skin {
     pub weights: Vec<Vec<(u32, f32)>>,
     pub dual_quaternion: bool,
     pub mask: Option<crate::armature::ArmatureMask>,
+    /// Mesh-to-armature transform at bind time, set for segmented rigs.
+    bind: Mat4,
     object: u64,
     keys: Option<ShapeKeys>,
     animation: Option<AnimData>,
@@ -135,6 +153,44 @@ fn indices(src: &[i32]) -> Result<Vec<u32>> {
     src.iter()
         .map(|&x| u32::try_from(x).context("negative mesh index"))
         .collect()
+}
+
+/// Resolve per-vertex group weights to the deforming bones of `pose`.
+fn bone_weights(
+    pose: &PosePlan,
+    groups: &[String],
+    source: &[Vec<(u32, f32)>],
+    count: usize,
+) -> Result<Vec<Vec<(u32, f32)>>> {
+    let map: Vec<_> = groups
+        .iter()
+        .map(|g| {
+            pose.names()
+                .get(g)
+                .copied()
+                .filter(|&i| pose.armature().bones[i].flag & (1 << 12) == 0)
+        })
+        .collect();
+    let mut weights = Vec::with_capacity(count);
+    for vertex in source {
+        let mut mapped = Vec::with_capacity(vertex.len());
+        for &(group, w) in vertex {
+            ensure!(w.is_finite() && w >= 0.0, "invalid vertex weight");
+            if let Some(i) = mapped_weight(&map, group) {
+                mapped.push((i as u32, w));
+            }
+        }
+        // BKE armature_deform skips negligible contributions rather than
+        // amplifying a near-zero influence to full weight.
+        let sum = mapped.iter().map(|pair| pair.1).sum::<f32>();
+        ensure!(sum.is_finite(), "vertex weight sum overflow");
+        if sum <= 1e-4 {
+            mapped.clear();
+        }
+        weights.push(mapped);
+    }
+    weights.resize_with(count, Vec::new);
+    Ok(weights)
 }
 
 fn mapped_weight(map: &[Option<usize>], group: u32) -> Option<usize> {
@@ -173,35 +229,12 @@ impl Skin {
             modifier.string("defgrp_name"),
             flags & i64::from(crate::armature::ARM_DEF_INVERT_VGROUP) != 0,
         )?;
-        let map: Vec<_> = mesh
-            .vertex_groups
-            .iter()
-            .map(|g| {
-                pose.names()
-                    .get(g)
-                    .copied()
-                    .filter(|&i| pose.armature().bones[i].flag & (1 << 12) == 0)
-            })
-            .collect();
-        let mut weights = Vec::with_capacity(mesh.positions.len());
-        for vertex in &mesh.weights {
-            let mut mapped = Vec::with_capacity(vertex.len());
-            for &(group, w) in vertex {
-                ensure!(w.is_finite() && w >= 0.0, "invalid vertex weight");
-                if let Some(i) = mapped_weight(&map, group) {
-                    mapped.push((i as u32, w));
-                }
-            }
-            // BKE armature_deform skips negligible contributions rather than
-            // amplifying a near-zero influence to full weight.
-            let sum = mapped.iter().map(|pair| pair.1).sum::<f32>();
-            ensure!(sum.is_finite(), "vertex weight sum overflow");
-            if sum <= 1e-4 {
-                mapped.clear();
-            }
-            weights.push(mapped);
-        }
-        weights.resize_with(mesh.positions.len(), Vec::new);
+        let weights = bone_weights(
+            pose,
+            &mesh.vertex_groups,
+            &mesh.weights,
+            mesh.positions.len(),
+        )?;
         let (mut keys, animation) = if data.ptr("key") != 0 {
             let key = resolve(data.follow("key").context("missing linked shape key")?)?;
             (shape_keys(key)?, scope.animation(key, resolve)?)
@@ -241,17 +274,23 @@ impl Skin {
             animation,
             dual_quaternion: flags & 4 != 0,
             mask,
+            bind: Mat4::IDENTITY,
         })
     }
 
-    fn coefficients(&self, actions: &[Action], frame: f32) -> Result<Vec<f32>> {
+    fn coefficients(
+        &self,
+        actions: &[Action],
+        stacks: &crate::fmodifier::Stacks,
+        frame: f32,
+    ) -> Result<Vec<f32>> {
         let Some(keys) = &self.keys else {
             return Ok(Vec::new());
         };
         let mut weights: Vec<_> = keys.blocks.iter().map(|k| k.value).collect();
         let mut time = keys.time;
         if let Some(data) = &self.animation {
-            let values = action::evaluate(data, actions, frame, &Values::new())?;
+            let values = action::evaluate_with(data, actions, frame, &Values::new(), stacks)?;
             binding::apply_shapes(&values, keys, &mut weights, &mut time)?;
         }
         shape::coefficients(keys, &weights, time)
@@ -265,14 +304,15 @@ pub struct Rig {
     objects: Vec<Object>,
     drivers: Drivers,
     actions: Vec<Action>,
+    stacks: crate::fmodifier::Stacks,
     dense: Option<crate::dense::DensePose>,
     segments: crate::bendy::Segments,
     skins: Vec<Skin>,
 }
 
 pub struct SkinFrame {
-    /// LBS uses mesh-space matrices. Dual quaternions must be blended in
-    /// armature space before transforming the result back to mesh space.
+    /// Bone deformations are blended in armature space, as in Blender,
+    /// before transforming the result back to mesh space.
     pub to_armature: Mat4,
     pub to_mesh: Mat4,
     pub palette: Vec<Mat4>,
@@ -436,6 +476,28 @@ impl Rig {
                 .collect();
             stretches.push(row);
         }
+        let mut constraint_actions = Vec::new();
+        let decoded = crate::constraints::rig_constraints::decode_pose(
+            owner,
+            &source,
+            resolve,
+            &mut constraint_actions,
+        )?;
+        let mut extras = Vec::with_capacity(decoded.len());
+        for (channel, row) in source.channels.iter_mut().zip(decoded) {
+            let row = channel
+                .constraints
+                .iter_mut()
+                .zip(row)
+                .map(|(constraint, item)| {
+                    let item = item?;
+                    constraint.target = item.target;
+                    constraint.subtarget = item.subtarget;
+                    Some(item.data)
+                })
+                .collect();
+            extras.push(row);
+        }
         let mut required = vec![owner];
         let mut external = external::Sources::default();
         for channel in &mut source.channels {
@@ -462,7 +524,23 @@ impl Rig {
                 }
             }
         }
-        let pose = PosePlan::new_with_decoded(armature, id, &source, &transforms, &stretches)?;
+        let saved = crate::pose_order::Saved::read(owner, &source, |old| {
+            owner
+                .file()
+                .get(old)
+                .and_then(|v| resolve(v).ok())
+                .is_some_and(|v| std::ptr::eq(v.file(), owner.file()) && v.old() == owner.old())
+        })
+        .ok();
+        let pose = PosePlan::new_with_decoded(
+            armature,
+            id,
+            &source,
+            &transforms,
+            &stretches,
+            Some((extras, constraint_actions)),
+            saved.as_ref(),
+        )?;
         let mut skins = Vec::new();
         for &mesh in meshes {
             let obj = lookup(mesh)?;
@@ -507,10 +585,15 @@ impl Rig {
             }
         }
         let actions = scope.actions;
+        let stacks = scope.stacks;
+        let drivers = Drivers::read(owner)?;
+        // Dense sampling reads keys directly: it knows no value modifiers
+        // and skips the channels its drivers have to compare.
         let dense = objects
             .iter()
-            .find(|o| o.id == id)
+            .find(|o| o.id == id && stacks.is_empty())
             .and_then(|o| o.animation.as_ref())
+            .filter(|_| !drivers.reads_animation())
             .and_then(|data| crate::dense::DensePose::bind(data, &actions, &pose));
         let segments = crate::bendy::Segments::new(pose.armature(), data, owner)?;
         if segments.enabled() {
@@ -535,12 +618,8 @@ impl Rig {
                 let mesh = world
                     .get(&skin.object)
                     .context("missing skin bind transform")?;
-                segments.split(
-                    pose.armature(),
-                    rig.inverse() * *mesh,
-                    &skin.basis,
-                    &mut skin.weights,
-                );
+                skin.bind = rig.inverse() * *mesh;
+                segments.split(pose.armature(), skin.bind, &skin.basis, &mut skin.weights);
             }
         }
         Ok(Self {
@@ -551,8 +630,9 @@ impl Rig {
             skins,
             segments,
             actions,
+            stacks,
             dense,
-            drivers: Drivers::read(owner)?,
+            drivers,
         })
     }
     pub fn pose(&self) -> &PosePlan {
@@ -564,6 +644,25 @@ impl Rig {
     }
     pub fn skins(&self) -> &[Skin] {
         &self.skins
+    }
+    /// Palette weights for vertices that are not the bound mesh of skin
+    /// `index` but are deformed like it: groups resolve to deforming bones
+    /// and segmented bones split at `positions`, as the skin's own weights.
+    pub fn bind_weights(
+        &self,
+        index: usize,
+        groups: &[String],
+        weights: &[Vec<(u32, f32)>],
+        positions: &[Vec3],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        let skin = self.skins.get(index).context("missing skin")?;
+        ensure!(weights.len() <= positions.len(), "vertex weight count");
+        let mut out = bone_weights(&self.pose, groups, weights, positions.len())?;
+        if self.segments.enabled() {
+            self.segments
+                .split(self.pose.armature(), skin.bind, positions, &mut out);
+        }
+        Ok(out)
     }
     pub fn evaluate(&self, frame: f32) -> Result<Frame> {
         ensure!(frame.is_finite(), "invalid frame");
@@ -579,7 +678,7 @@ impl Rig {
             {
                 Values::new()
             } else if let Some(data) = &obj.animation {
-                action::evaluate(data, &self.actions, frame, &Values::new())?
+                action::evaluate_with(data, &self.actions, frame, &Values::new(), &self.stacks)?
             } else {
                 Values::new()
             };
@@ -603,9 +702,8 @@ impl Rig {
             let world = if obj.parent == 0 {
                 local
             } else {
-                objects.get(&obj.parent).context("missing parent")?.world
-                    * obj.parent_inverse
-                    * local
+                let parent = objects.get(&obj.parent).context("missing parent")?.world;
+                matrix::mul_m4_m4m4(matrix::mul_m4_m4m4(parent, obj.parent_inverse), local)
             };
             ensure!(world.is_finite(), "invalid object transform");
             // Blender defines LOCAL for an unparented object relative to
@@ -638,18 +736,17 @@ impl Rig {
         for skin in &self.skins {
             let mesh = objects.get(&skin.object).context("missing skin")?.world;
             ensure!(mesh.determinant().abs() > 1e-20, "singular mesh transform");
-            let pre = world.inverse() * mesh;
-            let post = mesh.inverse() * world;
-            let palette = if skin.dual_quaternion {
-                deform.clone()
-            } else {
-                deform.iter().map(|&m| post * m * pre).collect()
-            };
+            // BKE armature_deform inverts the armature-to-target product.
+            let spaces = matrix::invert_m4_m4(mesh)
+                .map(|inverse| matrix::mul_m4_m4m4(inverse, world))
+                .and_then(|post| Some((matrix::invert_m4_m4(post)?, post)));
+            let (pre, post) =
+                spaces.unwrap_or_else(|| (world.inverse() * mesh, mesh.inverse() * world));
             skins.push(SkinFrame {
                 to_armature: pre,
                 to_mesh: post,
-                palette,
-                coefficients: skin.coefficients(&self.actions, frame)?,
+                palette: deform.clone(),
+                coefficients: skin.coefficients(&self.actions, &self.stacks, frame)?,
             });
         }
         Ok(Frame {

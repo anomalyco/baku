@@ -9,6 +9,7 @@
 //! inheritance mode (full, fix shear, average, none, none-legacy, aligned) is
 //! supported. Constraints are intentionally evaluated elsewhere.
 
+use crate::rig::matrix::mul_m4_m4m4;
 use anyhow::{Result, anyhow, bail, ensure};
 use ba_blend::Value;
 use ba_blend::pose::{Constraint, Pose, PoseChannel};
@@ -258,9 +259,11 @@ fn euler_to_mat3(euler: Vec3, mode: i32) -> Result<Mat3> {
 /// Normalize a quaternion like `normalize_qt_qt()` and convert it to a
 /// rotation matrix like `quat_to_mat3_no_error()`.
 fn quat_to_mat3(quat: Quat) -> Mat3 {
-    let len = quat.length();
+    let [x, y, z, w] = quat.to_array();
+    let len = (w * w + x * x + y * y + z * z).sqrt();
     let q = if len != 0.0 {
-        Quat::from_xyzw(quat.x / len, quat.y / len, quat.z / len, quat.w / len)
+        let scale = 1.0 / len;
+        Quat::from_xyzw(x * scale, y * scale, z * scale, w * scale)
     } else {
         // Blender's fallback is (w=0, x=1, y=0, z=0): 180 degrees around X.
         Quat::from_xyzw(1.0, 0.0, 0.0, 0.0)
@@ -518,7 +521,7 @@ fn parent_transform(
     let full_transform = use_rotation && mode == INHERIT_FULL;
     let mut post_scale = Vec3::ONE;
     let rotscale_mat = if full_transform {
-        parent_pose_mat * offs_bone
+        mul_m4_m4m4(parent_pose_mat, offs_bone)
     } else {
         let mut tmat = if use_rotation {
             let mut tmat = parent_pose_mat;
@@ -560,7 +563,7 @@ fn parent_transform(
             multiply_mat3_fl(&mut tmat, factor);
         }
 
-        let mut rotscale = tmat * offs_bone;
+        let mut rotscale = mul_m4_m4m4(tmat, offs_bone);
         if mode == INHERIT_FIX_SHEAR {
             orthogonalize_axis_y(&mut rotscale, false);
         }
@@ -577,7 +580,7 @@ fn parent_transform(
             Vec4::new(translation.x, translation.y, translation.z, 1.0),
         )
     } else if !full_transform {
-        parent_pose_mat * offs_bone
+        mul_m4_m4m4(parent_pose_mat, offs_bone)
     } else {
         rotscale_mat
     };

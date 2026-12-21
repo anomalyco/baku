@@ -542,6 +542,66 @@ fn compute_vertex_normals(
         .collect()
 }
 
+/// Angle-weighted vertex normals of the polygon mesh, as Mesh::vert_normals.
+/// With custom normals on the corners those are the corner normals mixed
+/// back to the vertices: short pairs through their fans, floats as they
+/// are. Float layers on other domains are declined.
+pub(super) fn vertex_normals(mesh: &Mesh) -> Option<Vec<[f32; 3]>> {
+    let mut face_normals = Vec::with_capacity(mesh.face_count());
+    for w in mesh.face_offsets.windows(2) {
+        let verts = mesh.corner_verts.get(w[0] as usize..w[1] as usize)?;
+        if verts.len() < 3
+            || verts
+                .iter()
+                .any(|&v| v < 0 || v as usize >= mesh.positions.len())
+        {
+            return None;
+        }
+        face_normals.push(face_normal(&mesh.positions, verts));
+    }
+    let corner_normals = match &mesh.custom_normals {
+        None | Some(CustomNormals::Encoded(MeshDomain::Point | MeshDomain::Face, _)) => None,
+        Some(CustomNormals::Encoded(MeshDomain::Corner, pairs))
+            if pairs.len() == mesh.corner_verts.len() =>
+        {
+            Some(super::super::geometry::fan_normals(mesh, &face_normals, Some(pairs)).ok()?)
+        }
+        Some(CustomNormals::Float(MeshDomain::Corner, values))
+            if values.len() == mesh.corner_verts.len() =>
+        {
+            Some(values.clone())
+        }
+        Some(_) => return None,
+    };
+    // Unlike the helper above, Mesh::vert_normals keeps a zero sum as zero.
+    let mut sums = vec![[0f32; 3]; mesh.positions.len()];
+    let mut used = vec![false; mesh.positions.len()];
+    for (w, &normal) in mesh.face_offsets.windows(2).zip(&face_normals) {
+        let (start, end) = (w[0] as usize, w[1] as usize);
+        for corner in start..end {
+            let vertex = mesh.corner_verts[corner] as usize;
+            let previous = if corner == start { end - 1 } else { corner - 1 };
+            let next = if corner + 1 == end { start } else { corner + 1 };
+            let point = mesh.positions[vertex];
+            let a = normalize(sub(
+                mesh.positions[mesh.corner_verts[previous] as usize],
+                point,
+            ));
+            let b = normalize(sub(mesh.positions[mesh.corner_verts[next] as usize], point));
+            used[vertex] = true;
+            let normal = corner_normals.as_ref().map_or(normal, |n| n[corner]);
+            sums[vertex] = add(sums[vertex], scale(normal, safe_acos_approx(dot(a, b))));
+        }
+    }
+    Some(
+        sums.into_iter()
+            .zip(used)
+            .zip(&mesh.positions)
+            .map(|((sum, used), &position)| normalize(if used { sum } else { position }))
+            .collect(),
+    )
+}
+
 fn face_normal(positions: &[[f32; 3]], verts: &[i32]) -> [f32; 3] {
     let point = |index: usize| positions[verts[index] as usize];
     let raw = match verts.len() {

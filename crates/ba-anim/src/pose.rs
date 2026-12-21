@@ -14,6 +14,21 @@ use std::collections::{HashMap, VecDeque};
 const IK: i32 = 3;
 const DISABLED: i32 = (1 << 2) | (1 << 9);
 const CONNECTED: i32 = 1 << 4;
+/// Largest relative difference between a saved and an evaluated pose
+/// matrix entry that single precision evaluation of one pose produces.
+const SETTLED: f32 = 1e-4;
+const CYCLIC: &str = "cyclic pose constraints";
+const CHAIN: &str = "unsupported IK chain";
+const RELATIONS: &str = "unsupported pose relations";
+
+/// Whether an evaluated matrix still is the saved one.
+fn settled(now: Mat4, before: Mat4) -> bool {
+    let (now, before) = (now.to_cols_array(), before.to_cols_array());
+    let size = before.iter().fold(1.0f32, |a, b| a.max(b.abs()));
+    now.iter()
+        .zip(before)
+        .all(|(a, b)| (a - b).abs() <= SETTLED * size)
+}
 
 fn inverse(m: Mat4) -> Result<Mat4> {
     ensure!(
@@ -30,11 +45,13 @@ enum Target {
 }
 
 struct Operation {
+    slot: usize,
     path: (String, i32),
     constraint: Constraint,
     target: Option<Target>,
     transform: Option<constraints::transform_constraint::TransformConstraint>,
     stretch: Option<constraints::stretch_to::StretchTo>,
+    extra: Option<constraints::rig_constraints::Data>,
 }
 struct Chain {
     path: (String, i32),
@@ -46,6 +63,13 @@ struct Chain {
     influence: f32,
     iterations: usize,
 }
+
+/// Decoded Action, Floor, Limit Distance and Locked Track constraint data
+/// aligned with the pose channels, and the actions it refers to.
+pub type Extras = (
+    Vec<Vec<Option<constraints::rig_constraints::Data>>>,
+    Vec<ba_blend::rig::Action>,
+);
 
 /// Input object transforms. Local is relative to the parent, without parent inverse.
 #[derive(Clone, Copy)]
@@ -63,11 +87,23 @@ pub struct PosePlan {
     ops: Vec<Vec<Operation>>,
     chains: Vec<Chain>,
     schedule: Vec<usize>,
+    /// `bPoseChannel.pose_mat` per bone: what a bone holds until evaluated.
+    saved: Vec<Mat4>,
+    /// (bone, constraint) reads whose order Blender leaves to its scheduler.
+    racy: Vec<(usize, usize)>,
+    /// The relations between the enabled constraints form a cycle.
+    cyclic: bool,
+    /// Bones on a dependency cycle of Blender's relations, which include
+    /// muted and disabled constraints. `None` where those relations are
+    /// not modelled; empty where the previous evaluator's order stands.
+    settled: Option<Vec<bool>>,
+    /// Actions of the Action constraints.
+    actions: Vec<ba_blend::rig::Action>,
 }
 
 impl PosePlan {
     pub fn new(armature: Armature, object: u64, pose: &Pose) -> Result<Self> {
-        Self::new_with_decoded(armature, object, pose, &[], &[])
+        Self::new_with_decoded(armature, object, pose, &[], &[], None, None)
     }
 
     /// Build a plan with decoded Transformation constraint data aligned with
@@ -78,17 +114,37 @@ impl PosePlan {
         pose: &Pose,
         transforms: &[Vec<Option<constraints::transform_constraint::TransformConstraint>>],
     ) -> Result<Self> {
-        Self::new_with_decoded(armature, object, pose, transforms, &[])
+        Self::new_with_decoded(armature, object, pose, transforms, &[], None, None)
+    }
+
+    /// Build a plan that may evaluate a cyclic pose where it still is the
+    /// one `saved` in the file.
+    pub fn new_with_saved(
+        armature: Armature,
+        object: u64,
+        pose: &Pose,
+        extras: Extras,
+        saved: &crate::pose_order::Saved,
+    ) -> Result<Self> {
+        Self::new_with_decoded(armature, object, pose, &[], &[], Some(extras), Some(saved))
     }
 
     /// Build a plan with decoded Transformation and Stretch To constraint data.
+    /// `saved` lets a cyclic pose evaluate where it is settled.
     pub(crate) fn new_with_decoded(
         armature: Armature,
         object: u64,
         pose: &Pose,
         transforms: &[Vec<Option<constraints::transform_constraint::TransformConstraint>>],
         stretches: &[Vec<Option<constraints::stretch_to::StretchTo>>],
+        extras: Option<Extras>,
+        saved: Option<&crate::pose_order::Saved>,
     ) -> Result<Self> {
+        let (extras, actions) = extras.unwrap_or_default();
+        ensure!(
+            extras.is_empty() || extras.len() == pose.channels.len(),
+            "constraint channel count mismatch"
+        );
         ensure!(
             transforms.is_empty() || transforms.len() == pose.channels.len(),
             "transform constraint channel count mismatch"
@@ -183,12 +239,17 @@ impl PosePlan {
                             "missing decoded Stretch To constraint data"
                         );
                     }
+                    let extra = extras
+                        .get(channel_index)
+                        .and_then(|row| row.get(constraint_index).cloned().flatten());
                     ops[i].push(Operation {
+                        slot: constraint_index,
                         path,
                         constraint: c.clone(),
                         target: t,
                         transform,
                         stretch,
+                        extra,
                     });
                     continue;
                 }
@@ -273,7 +334,38 @@ impl PosePlan {
                 }
             }
         }
-        ensure!(schedule.len() == count, "cyclic pose constraints");
+        let mut racy = Vec::new();
+        let mut settled = Some(Vec::new());
+        let cyclic = schedule.len() != count;
+        // The relations above leave out muted and disabled constraints.
+        // Blender's do not, and its order matters for every pose the
+        // previous evaluator declined.
+        if cyclic || ops.iter().flatten().any(|op| op.extra.is_some()) {
+            let order = saved
+                .context(CYCLIC)
+                .and_then(|saved| crate::pose_order::schedule(&armature, pose, &names, saved));
+            match order {
+                Ok(order) => {
+                    if cyclic {
+                        schedule = order.steps;
+                        racy = order.racy;
+                    }
+                    settled = Some(order.settled);
+                }
+                Err(error) if cyclic => return Err(error),
+                Err(_) => settled = None,
+            }
+        }
+        let saved = match saved {
+            Some(saved) => {
+                let mut matrices = vec![Mat4::IDENTITY; n];
+                for (channel, &m) in pose.channels.iter().zip(&saved.matrices) {
+                    matrices[names[&channel.name]] = m;
+                }
+                matrices
+            }
+            None => vec![Mat4::IDENTITY; n],
+        };
         Ok(Self {
             armature,
             names,
@@ -281,6 +373,11 @@ impl PosePlan {
             ops,
             chains,
             schedule,
+            saved,
+            racy,
+            cyclic,
+            settled,
+            actions,
         })
     }
     pub fn armature(&self) -> &Armature {
@@ -332,8 +429,22 @@ impl PosePlan {
         let bones = &self.armature.bones;
         ensure!(local.len() == bones.len(), "pose channel count");
         let world_inv = inverse(world)?;
-        let mut pose = vec![Mat4::IDENTITY; bones.len()];
+        let mut pose = self.saved.clone();
         let object = |id: &u64| objects.get(id).context("missing constraint target object");
+        // The previous evaluator declined a cyclic pose and one with an
+        // active constraint of a kind it did not know. Such a pose follows
+        // Blender's relations and has no IK solver; any other pose keeps
+        // the previous evaluation.
+        let ported = self.cyclic
+            || self.ops.iter().flatten().any(|op| {
+                let influence = values.get(&op.path).copied();
+                op.extra.is_some() && influence.unwrap_or(op.constraint.influence) > 0.0
+            });
+        let settled_bones = if ported {
+            self.settled.as_deref().context(RELATIONS)?
+        } else {
+            &[]
+        };
         for &i in &self.schedule {
             if i >= bones.len() {
                 let chain = &self.chains[i - bones.len()];
@@ -342,6 +453,7 @@ impl PosePlan {
                     .copied()
                     .unwrap_or(chain.influence)
                     .clamp(0.0, 1.0);
+                ensure!(!ported, "{CHAIN}");
                 if influence == 0.0 {
                     continue;
                 }
@@ -413,7 +525,14 @@ impl PosePlan {
             }
             let b = &bones[i];
             let mut m = solve_bone(&self.armature, i, local[i], b.parent.map(|p| pose[p]))?;
+            // On a cycle Blender may run any reader at any stage of this
+            // bone, so every stage has to hold the saved matrix.
+            let cyclic = settled_bones.get(i).is_some_and(|&cyclic| cyclic);
+            ensure!(!cyclic || settled(m, self.saved[i]), "{CYCLIC}");
             let head = m.w_axis;
+            // A constraint that converts through this bone sees it as
+            // BKE_pose_where_is_bone left it before solving the stack.
+            pose[i] = m;
             for op in &self.ops[i] {
                 let animated;
                 let c = if let Some(&value) = values.get(&op.path) {
@@ -441,6 +560,10 @@ impl PosePlan {
                 if c.influence == 0.0 {
                     continue;
                 }
+                ensure!(
+                    !self.racy.contains(&(i, op.slot)),
+                    "cyclic pose constraints"
+                );
                 let target = match op.target {
                     None => None,
                     Some(Target::Object(id)) => {
@@ -471,7 +594,25 @@ impl PosePlan {
                 } else {
                     1
                 };
-                let solution = if c.kind == ba_blend::pose::CHILD_OF && target.is_some() {
+                let solution = if let Some(extra) = &op.extra {
+                    let solved = extra
+                        .evaluate(
+                            &self.actions,
+                            &constraints::rig_constraints::Owner {
+                                name: &b.name,
+                                rotation_mode: local[i].rotation_mode,
+                                connected: b.flag & CONNECTED != 0,
+                            },
+                            owner,
+                            target,
+                        )
+                        .with_context(|| format!("{}: {}", b.name, c.name))?;
+                    if c.owner_space == 1 {
+                        convert_local(&self.armature, i, &pose, solved, false)?
+                    } else {
+                        self.basis(i, c.owner_space, world_inv)? * solved
+                    }
+                } else if c.kind == ba_blend::pose::CHILD_OF && target.is_some() {
                     // Child Of returns world space directly (SPACEONCE).
                     world_inv * constraints::child_of(c, owner, target, world)?
                 } else {
@@ -505,7 +646,13 @@ impl PosePlan {
                 m.w_axis = head;
             }
             ensure!(m.is_finite(), "invalid pose matrix");
+            ensure!(!cyclic || settled(m, self.saved[i]), "{CYCLIC}");
             pose[i] = m;
+        }
+        // A cyclic rig is only defined where the saved pose already is the
+        // evaluated one: then no order of its constraints changes it.
+        for (i, _) in settled_bones.iter().enumerate().filter(|(_, c)| **c) {
+            ensure!(settled(pose[i], self.saved[i]), "{CYCLIC}");
         }
         Ok(pose)
     }

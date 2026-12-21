@@ -27,7 +27,19 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                 4 => "4D",
                 _ => return None,
             };
+            // versioning_400.cc gives a node saved before 400.16 its storage
+            // and normalizes it; versioning_401.cc makes one saved before
+            // 401.4 fBM (its roughness is clamped with the legacy nodes).
+            // Later files have no valid node without storage.
+            let version = (
+                file.header().version,
+                file.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
+            );
+            if storage.is_none() && version >= (400, 16) {
+                return None;
+            }
             let noise_type = match integer(storage, "type", 1) {
+                _ if version < (401, 4) => "fBM",
                 0 => "multifractal",
                 1 => "fBM",
                 2 => "hybrid_multifractal",
@@ -50,7 +62,7 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                     .param("type", Value::Enum(noise_type.to_owned()))
                     .param(
                         "use_normalize",
-                        Value::Bool(integer(storage, "normalize", 1) != 0),
+                        Value::Bool(version < (400, 16) || integer(storage, "normalize", 1) != 0),
                     )
                     .out("Factor", "fac")
                     .out("Color", "color"),

@@ -1399,3 +1399,15 @@ Run `cargo test --locked --release -p ba-native-script --test pbt_shape_interfac
 ### P-SH-10: Declarative shader graph & skeletal rig `.blend` round-trip
 - **Test:** `tear/tests/pbt_shape_interface.rs::pbt_shape_shader_graph_and_rig_roundtrip_32`
 - **Invariant:** Randomized `mat.graph(n => ...)` (with `blackbody`, `noise`, `lightPath`, `mixShader`) and hierarchical `rig()` chains (2–5 bones, auto capsule skinning, IK constraint, pose keyframes) serialize to valid Blender 5.3 SDNA `.blend` datablocks that parse via `ba_blend::Blend::parse` and load cleanly via `ba_core::blend_bridge::load_blend_to_store`.
+
+### Blender native materials, triangulation, modifiers, rigs and node groups (Track 10A)
+
+Run `cargo test --locked --release -p ba-core --lib pbt_parity_track10a`. Each test checks 1,024 or more generated inputs against an independent model of the Blender 5.3 rule.
+
+| ID | Invariant |
+|---|---|
+| P-PC-51 | Pre-3.0 untyped socket values follow their socket type, and legacy closures, Mapping storage, camera depth of field and light energy match the versioned graph. An unmerged Mirror keeps each face's first corner. Noise F-Modifiers reproduce 40 values recorded from Blender 5.3.1 bit for bit, wrap past 1e5 and 1e6 like its Perlin lattice, and stack by the value rule. A Material Output without a Surface or Volume link has no closure, and collection copies of scene objects share the prototype's evaluated geometry. |
+| P-PC-52 | Quads split along the diagonal that leaves no fold and n-gons follow the polyfill ear sweep, checked in exact integer arithmetic. Matrix products pair their terms like `mul_m4_m4m4`, the inverse is the exact adjugate, linear blend skinning divides the summed offsets, and pose channels keep Blender's rounding. Subsurf loops and corner values follow `subdiv_foreach` order, stay stable, and decline unsupported cages. Legacy Noise Texture storage is versioned by file version. |
+| P-PC-53 | A bevelled cuboid is the offset of the shrunk box and a prism rim bevel matches the fillet's closed form. An unselected bevel keeps every element in order, Array repeats the edge list per copy, and subdivided quads take Blender's edge and corner order. Boolean triangulation and merge follow the exact solver's source faces. Viewport normals round like the glTF exporter before corners merge. |
+| P-PC-54 | A pose with a constraint cycle evaluates only where every bone on a cycle keeps its saved matrix through each stage, and saved matrices never change an acyclic pose. Floor, Locked Track and Action constraints match Blender's matrices and lattice hooks match all seven falloff types. |
+| P-PC-55 | Simple subdivision keeps Blender's element order and interpolation. Selection copies keep order and attributes, face-region extrusion keeps order and offsets, fields follow Blender's math and domain rules, Sample Index reads or defaults, the Normal field matches Newell face normals and angle-weighted vertex normals, and Join appends and fills defaults. |

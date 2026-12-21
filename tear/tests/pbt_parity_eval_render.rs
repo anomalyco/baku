@@ -84,7 +84,7 @@ mod parity {
             for (j, triangle) in copies.indices.iter().enumerate() {
                 let reflected = j >= count as usize;
                 for (k, &v) in triangle.iter().enumerate() {
-                    let [x, y, z] = original.positions[if reflected { 2 - k } else { k }];
+                    let [x, y, z] = original.positions[if reflected { (3 - k) % 3 } else { k }];
                     let x = x + step * (j % count as usize) as f32;
                     assert_eq!(
                         copies.positions[v as usize],

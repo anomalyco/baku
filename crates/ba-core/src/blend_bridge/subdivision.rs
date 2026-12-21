@@ -347,6 +347,10 @@ pub(super) fn restore_order(original: &Mesh, output: &mut Mesh) {
             *v = index as i32;
         }
     }
+    // Multires reads its displacement grids in planner order first.
+    if !CAPTURE_TANGENTS.with(Cell::get) {
+        restore_loop_order(original, 1, output);
+    }
 }
 
 // Blender evaluates Catmull-Clark at resolution (1 << levels) + 1 and lays
@@ -358,6 +362,7 @@ pub(super) fn restore_order(original: &Mesh, output: &mut Mesh) {
 // copies of the authored mesh (Array without merging) inherits the authored
 // edge order and directions per copy.
 struct BaseCage {
+    verts: usize,
     faces: Vec<Vec<u32>>,
     edges: Vec<[u32; 2]>,
     edge_map: HashMap<(u32, u32), usize>,
@@ -448,7 +453,31 @@ impl BaseCage {
                 edges.extend(authored_edges((copy * v) as u32)?);
             }
         }
-        if edges.is_empty() {
+        Self::from_parts(n, faces, edges)
+    }
+
+    fn authored(mesh: &Mesh) -> Option<Self> {
+        let n = mesh.positions.len();
+        let mut faces = Vec::with_capacity(mesh.face_count());
+        for fi in 0..mesh.face_count() {
+            let face = mesh.face_verts(fi)?;
+            if face.iter().any(|&v| v < 0 || v as usize >= n) {
+                return None;
+            }
+            faces.push(face.iter().map(|&v| v as u32).collect());
+        }
+        let mut edges = Vec::with_capacity(mesh.edges.len());
+        for &[a, b] in &mesh.edges {
+            if a < 0 || b < 0 || a as usize >= n || b as usize >= n || a == b {
+                return None;
+            }
+            edges.push([a as u32, b as u32]);
+        }
+        Self::from_parts(n, faces, edges)
+    }
+
+    fn from_parts(verts: usize, faces: Vec<Vec<u32>>, edges: Vec<[u32; 2]>) -> Option<Self> {
+        if faces.is_empty() || edges.is_empty() {
             return None;
         }
         let mut edge_map = HashMap::with_capacity(edges.len());
@@ -467,6 +496,7 @@ impl BaseCage {
             }
         }
         Some(Self {
+            verts,
             faces,
             edges,
             edge_map,
@@ -585,6 +615,26 @@ fn ptex_target(
     None
 }
 
+// Start of every coarse face's interior block in Blender's vertex layout.
+fn inner_starts(base: &BaseCage, max: u32, vcount: usize) -> Option<Vec<usize>> {
+    let nv = max as usize - 1;
+    let half = max as usize / 2;
+    let mut cursor = base.verts.checked_add(base.edges.len().checked_mul(nv)?)?;
+    let mut starts = Vec::with_capacity(base.faces.len());
+    for face in &base.faces {
+        starts.push(cursor);
+        let add = if face.len() == 4 {
+            nv.checked_mul(nv)?
+        } else {
+            ((half - 1).checked_mul(half)?)
+                .checked_mul(face.len())?
+                .checked_add(1)?
+        };
+        cursor = cursor.checked_add(add)?;
+    }
+    (cursor == vcount).then_some(starts)
+}
+
 pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, output: &mut Mesh) {
     if !(1..=6).contains(&levels) {
         return;
@@ -610,42 +660,11 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
     {
         return;
     }
-    let max_usize = max as usize;
-    let nv = max_usize - 1;
+    let nv = max as usize - 1;
     let edge_start = nverts;
-    let Some(edge_slots) = base.edges.len().checked_mul(nv) else {
+    let Some(inner_starts) = inner_starts(&base, max, vcount) else {
         return;
     };
-    let Some(mut cursor) = edge_start.checked_add(edge_slots) else {
-        return;
-    };
-    let mut inner_starts = Vec::with_capacity(base.faces.len());
-    for face in &base.faces {
-        inner_starts.push(cursor);
-        let n = face.len();
-        let add = if n == 4 {
-            let Some(add) = nv.checked_mul(nv) else {
-                return;
-            };
-            add
-        } else {
-            let half = max_usize / 2;
-            let Some(per_patch) = (half - 1).checked_mul(half) else {
-                return;
-            };
-            let Some(add) = per_patch.checked_mul(n).and_then(|x| x.checked_add(1)) else {
-                return;
-            };
-            add
-        };
-        cursor = match cursor.checked_add(add) {
-            Some(c) => c,
-            None => return,
-        };
-    }
-    if cursor != vcount {
-        return;
-    }
     // A patch coordinate determines its Blender index directly. Check
     // consistency through the vertex permutation instead of materializing
     // four hash entries per quad and then walking that table again.
@@ -717,4 +736,208 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
         positions[dest] = point;
     }
     output.positions = positions;
+    // Multires reads its displacement grids in planner order first.
+    if !CAPTURE_TANGENTS.with(Cell::get) {
+        reorder_loops(&base, levels, output);
+    }
+}
+
+fn rotated(quad: [usize; 4], rotation: usize) -> [usize; 4] {
+    std::array::from_fn(|k| quad[(k + 4 - rotation) % 4])
+}
+
+// subdiv_foreach_loops: the quads of every coarse face in Blender's order,
+// each starting at the corner nearest its ptex grid origin.
+fn subdivided_loops(base: &BaseCage, max: u32, inner_starts: &[usize]) -> Option<Vec<[usize; 4]>> {
+    let edge_start = base.verts;
+    let nv = max as usize - 1;
+    let half = max as usize / 2;
+    let mut out = Vec::new();
+    for (face, &start) in base.faces.iter().zip(inner_starts) {
+        let n = face.len();
+        let inner = half - 1;
+        let per_patch = half * inner;
+        let first = start + 1;
+        if n == 4 {
+            for y in 1..nv {
+                for x in 1..nv {
+                    let v0 = start + (y - 1) * nv + (x - 1);
+                    out.push([v0, v0 + 1, v0 + nv + 1, v0 + nv]);
+                }
+            }
+        } else {
+            for corner in 0..n {
+                let patch = first + corner * per_patch;
+                for y in 1..inner {
+                    for x in 1..=inner {
+                        let v0 = patch + (y - 1) * (inner + 1) + (x - 1);
+                        out.push([v0, v0 + 1, v0 + inner + 2, v0 + inner + 1]);
+                    }
+                }
+            }
+            for corner in 0..n {
+                if inner < 2 {
+                    break;
+                }
+                let next = (corner + 1) % n;
+                let mut current = first + corner * per_patch + inner;
+                let mut other = first + next * per_patch + per_patch - half;
+                let (mut v0, mut v1) = (current, other);
+                for _ in 1..inner {
+                    current += inner + 1;
+                    other += 1;
+                    out.push(rotated([v0, v1, other, current], 3));
+                    (v0, v1) = (current, other);
+                }
+            }
+            for corner in 0..n {
+                if half < 2 {
+                    break;
+                }
+                let end = first + corner * per_patch + per_patch - 1;
+                let prev_end = first + ((corner + n - 1) % n) * per_patch + per_patch - 1;
+                out.push(rotated([start, prev_end, end - 1, end], 2));
+            }
+        }
+        for corner in 0..n {
+            let prev = (corner + n - 1) % n;
+            let (vert, prev_vert) = (face[corner], face[prev]);
+            let &edge = base
+                .edge_map
+                .get(&base_edge_key(vert, face[(corner + 1) % n]))?;
+            let &prev_edge = base.edge_map.get(&base_edge_key(prev_vert, vert))?;
+            let flip = base.edges[edge][1] == vert;
+            let prev_end = edge_start
+                + prev_edge * nv
+                + if base.edges[prev_edge][0] == prev_vert {
+                    nv - 1
+                } else {
+                    0
+                };
+            let (mut v0, mut v3) = (vert as usize, prev_end);
+            if n == 4 {
+                let (side, stride) = match corner {
+                    0 => (start, 1),
+                    1 => (start + nv - 1, nv as isize),
+                    2 => (start + nv * nv - 1, -1),
+                    _ => (start + nv * (nv - 1), -(nv as isize)),
+                };
+                for i in 0..nv {
+                    let v1 = edge_start + edge * nv + if flip { nv - 1 - i } else { i };
+                    let v2 = side.checked_add_signed(stride * i as isize)?;
+                    out.push(rotated([v0, v1, v2, v3], corner));
+                    (v0, v3) = (v1, v2);
+                }
+                continue;
+            }
+            let patch = first + corner * per_patch;
+            for i in 0..=inner {
+                let v1 = edge_start + edge * nv + if flip { nv - 1 - i } else { i };
+                let v2 = if inner >= 1 { patch + i } else { start };
+                out.push([v0, v1, v2, v3]);
+                (v0, v3) = (v1, v2);
+            }
+            let flip_prev = base.edges[prev_edge][1] == vert;
+            (v0, v3) = (patch, prev_end);
+            for i in 0..inner {
+                let v1 = if i + 1 == inner {
+                    first + prev * per_patch + inner
+                } else {
+                    v0 + inner + 1
+                };
+                let v2 = if flip_prev {
+                    v3.checked_sub(1)?
+                } else {
+                    v3 + 1
+                };
+                out.push(rotated([v0, v1, v2, v3], 1));
+                (v0, v3) = (v1, v2);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn canonical(quad: [i32; 4]) -> ([i32; 4], usize) {
+    let shift = (0..4).min_by_key(|&k| quad[k]).unwrap_or(0);
+    (std::array::from_fn(|k| quad[(shift + k) % 4]), shift)
+}
+
+// Vertices already follow Blender's layout. Reorder the quads, and rotate
+// each one, to the loop stream subdiv_to_mesh writes. Corner and face
+// values move with them.
+fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> {
+    if !(1..=6).contains(&levels) {
+        return None;
+    }
+    let max = 1u32 << levels;
+    let corners = output.corner_verts.len();
+    let (quads, tail) = output.corner_verts.as_chunks::<4>();
+    let optional = |len: usize, domain: usize| len == 0 || len == domain;
+    if !tail.is_empty()
+        || output.face_offsets.len() != quads.len() + 1
+        || output
+            .face_offsets
+            .iter()
+            .enumerate()
+            .any(|(i, &v)| v as usize != 4 * i)
+        || !optional(output.uvs.len(), corners)
+        || !optional(output.corner_edges.len(), corners)
+        || !optional(output.material_indices.len(), quads.len())
+        || !optional(output.sharp_face.len(), quads.len())
+        || !output.uv_maps.is_empty()
+        || !output.float2_attributes.is_empty()
+        || !output.colors.is_empty()
+        || output.custom_normals.is_some()
+    {
+        return None;
+    }
+    let starts = inner_starts(base, max, output.positions.len())?;
+    let loops = subdivided_loops(base, max, &starts)?;
+    if loops.len() != quads.len() {
+        return None;
+    }
+    let mut lookup = HashMap::with_capacity(quads.len());
+    for (face, &quad) in quads.iter().enumerate() {
+        let (key, shift) = canonical(quad);
+        if lookup.insert(key, (face, shift)).is_some() {
+            return None;
+        }
+    }
+    // Source corner of every output corner.
+    let mut order = Vec::with_capacity(corners);
+    let mut faces = Vec::with_capacity(quads.len());
+    let mut verts = Vec::with_capacity(corners);
+    for quad in loops {
+        let quad = quad.map(|v| v as i32);
+        let (key, shift) = canonical(quad);
+        let (face, source_shift) = lookup.remove(&key)?;
+        faces.push(face);
+        for k in 0..4 {
+            order.push(4 * face + (source_shift + 4 - shift + k) % 4);
+        }
+        verts.extend(quad);
+    }
+    output.corner_verts = verts;
+    if !output.uvs.is_empty() {
+        output.uvs = order.iter().map(|&c| output.uvs[c]).collect();
+    }
+    if !output.corner_edges.is_empty() {
+        output.corner_edges = order.iter().map(|&c| output.corner_edges[c]).collect();
+    }
+    if !output.material_indices.is_empty() {
+        output.material_indices = faces.iter().map(|&f| output.material_indices[f]).collect();
+    }
+    if !output.sharp_face.is_empty() {
+        output.sharp_face = faces.iter().map(|&f| output.sharp_face[f]).collect();
+    }
+    Some(())
+}
+
+/// Reorders a subdivided authored cage whose vertices follow Blender's
+/// layout to Blender's face and corner order.
+pub(super) fn restore_loop_order(authored: &Mesh, levels: u32, output: &mut Mesh) {
+    if let Some(base) = BaseCage::authored(authored) {
+        reorder_loops(&base, levels, output);
+    }
 }

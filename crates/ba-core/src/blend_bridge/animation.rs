@@ -2,7 +2,7 @@
 //! focus and instance transforms are resolved. Keep the SDNA sidecar authored.
 #[path = "layer_geometry.rs"]
 mod layer_geometry;
-use ba_anim::{action, armature::Transform, binding};
+use ba_anim::{action, armature::Transform, binding, fmodifier};
 use ba_blend::{Blend, Value, scene::Object};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
@@ -120,8 +120,14 @@ fn sample_actions(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> Influ
         if data.action == 0 && data.tracks.is_empty() {
             continue;
         }
-        let actions: &Vec<_> = actions.get_or_insert_with(|| file.actions().collect());
-        let Ok(values) = action::evaluate(&data, actions, frame, &action::Values::new()) else {
+        let (actions, stacks) = actions.get_or_insert_with(|| {
+            let actions: Vec<_> = file.actions().collect();
+            let stacks = fmodifier::stacks(file, &actions);
+            (actions, stacks)
+        });
+        let Ok(values) =
+            action::evaluate_with(&data, actions, frame, &action::Values::new(), stacks)
+        else {
             continue;
         };
         if raw.ptr("constraints.first") != 0 {

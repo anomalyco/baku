@@ -182,8 +182,21 @@ impl Armature {
         } else {
             let basis = mesh.positions.cpu()?.to_vec();
             let indices = weights.indices.cpu()?.to_vec();
-            let flat_weights = weights.weights.cpu()?.to_vec();
+            let mut flat_weights = weights.weights.cpu()?.to_vec();
             let counts = weights.counts.cpu()?.to_vec();
+            if !self.dual_quaternion {
+                // Blender divides the blended offset by the summed weight.
+                for (vertex, influences) in self.weights.iter().enumerate() {
+                    if counts[vertex] != 0 {
+                        let raw = influences.iter().map(|pair| pair.1).filter(|&w| w > 0.0);
+                        for (slot, weight) in
+                            flat_weights[vertex * weights.stride..].iter_mut().zip(raw)
+                        {
+                            *slot = weight;
+                        }
+                    }
+                }
+            }
             Backend::Cpu(Box::new(CpuProgram {
                 mesh,
                 basis,
@@ -253,7 +266,8 @@ fn pack(packed: &mut Vec<Mat4>, bones: &[Mat4], rest: &[(Mat4, Mat4)], pre: Mat4
     packed.extend([pre, post]);
 }
 impl DeformProgram {
-    pub(crate) fn bind_rest(&mut self, rest: impl Iterator<Item = Mat4>) {
+    /// Bind the rest matrices dual-quaternion skinning blends against.
+    pub fn bind_rest(&mut self, rest: impl Iterator<Item = Mat4>) {
         if self.dual_quaternion {
             self.rest = rest.map(|m| (m, m.inverse())).collect();
         }
@@ -266,7 +280,9 @@ impl DeformProgram {
     pub fn run(&mut self, e: &Engine, bones: &[Mat4], coefficients: &[f32]) -> Result<&Mesh> {
         self.run_in_space(e, bones, coefficients, Mat4::IDENTITY, Mat4::IDENTITY)
     }
-    pub(crate) fn run_in_space(
+    /// As `run`, with the mesh-to-armature and armature-to-mesh transforms
+    /// dual-quaternion skinning needs.
+    pub fn run_in_space(
         &mut self,
         e: &Engine,
         bones: &[Mat4],
@@ -285,12 +301,16 @@ impl DeformProgram {
             bones.len()
         );
         validate_palette(bones, self.required_bones)?;
+        ensure!(
+            pre.is_finite() && post.is_finite(),
+            "nonfinite armature space"
+        );
         let bones = if self.dual_quaternion {
-            ensure!(
-                pre.is_finite() && post.is_finite(),
-                "nonfinite armature space"
-            );
             pack(&mut self.packed, bones, &self.rest, pre, post);
+            &self.packed[..]
+        } else if matches!(self.backend, Backend::Gpu(_)) {
+            self.packed.clear();
+            self.packed.extend(bones.iter().map(|&m| post * m * pre));
             &self.packed[..]
         } else {
             bones
@@ -314,7 +334,8 @@ impl DeformProgram {
                     !e.is_gpu(),
                     "armature: deform program was prepared for the CPU backend"
                 );
-                self.output = Some(program.run(e, bones, coefficients, self.dual_quaternion)?);
+                let spaces = (!self.dual_quaternion).then_some((pre, post));
+                self.output = Some(program.run(e, bones, coefficients, spaces)?);
                 Ok(self.output.as_ref().expect("just set"))
             }
             Backend::Gpu(program) => {
@@ -333,13 +354,21 @@ impl DeformProgram {
     }
 }
 
+// `math::transform_point`: the columns are added in order, then the origin.
+fn transform_point(m: &Mat4, p: Vec3) -> Vec3 {
+    let linear = Vec3::ZERO + p.x * m.x_axis.truncate() + p.y * m.y_axis.truncate();
+    linear + p.z * m.z_axis.truncate() + m.w_axis.truncate()
+}
+
 impl CpuProgram {
+    /// `spaces` maps to and from the armature for linear blending. A dual
+    /// quaternion palette carries both in its last two entries.
     fn run(
         &self,
         e: &Engine,
         bones: &[Mat4],
         coefficients: &[f32],
-        dual_quaternion: bool,
+        spaces: Option<(Mat4, Mat4)>,
     ) -> Result<Mesh> {
         let n = self.basis.len();
         let stride = self.stride;
@@ -357,14 +386,33 @@ impl CpuProgram {
             let rest_p = p;
             let cnt = (self.counts[i] as usize).min(stride);
             let armature_weight = self.mask.get(i).copied().unwrap_or(1.);
-            if cnt > 0 && armature_weight != 0.0 {
-                let base = i * stride;
+            let base = i * stride;
+            if let Some((pre, post)) = &spaces {
+                // BKE armature_deform: every vertex makes the round trip
+                // through armature space, where the weighted offsets of its
+                // bones are summed and divided by the summed weight.
+                if armature_weight != 0.0 {
+                    let co = transform_point(pre, p);
+                    let mut delta = Vec3::ZERO;
+                    let mut contrib = 0.0f32;
+                    for offset in base..base + cnt {
+                        let weight = self.weights[offset];
+                        let bone = &bones[self.indices[offset] as usize];
+                        delta += weight * (transform_point(bone, co) - co);
+                        contrib += weight;
+                    }
+                    let co = if contrib > 1e-4 {
+                        co + delta * (armature_weight / contrib)
+                    } else {
+                        co
+                    };
+                    p = transform_point(post, co);
+                }
+            } else if cnt > 0 && armature_weight != 0.0 {
                 let mut lbs_p = Vec3::ZERO;
                 let mut dq_real = Vec4::ZERO;
                 let mut dq_dual = Vec4::ZERO;
-                if dual_quaternion {
-                    p = bones[bones.len() - 2].transform_point3(p);
-                }
+                p = bones[bones.len() - 2].transform_point3(p);
 
                 for k in 0..cnt {
                     let offset = base + k;
@@ -374,38 +422,32 @@ impl CpuProgram {
                     let transformed = bone * Vec4::new(p.x, p.y, p.z, 1.0);
                     lbs_p += transformed.truncate() * weight;
 
-                    if dual_quaternion {
-                        let q = bone.row(3);
-                        // At this pivot, scale/shear is exactly a translation
-                        // from the rigidly rotated point to the affine point.
-                        let t = transformed.truncate() - qrot(q, p);
-                        let d = qmul((0.5 * t).extend(0.0), q);
-                        let signed = if dq_real.dot(q) < 0.0 {
-                            -weight
-                        } else {
-                            weight
-                        };
-                        dq_real += signed * q;
-                        dq_dual += signed * d;
-                    }
+                    let q = bone.row(3);
+                    // At this pivot, scale/shear is exactly a translation
+                    // from the rigidly rotated point to the affine point.
+                    let t = transformed.truncate() - qrot(q, p);
+                    let d = qmul((0.5 * t).extend(0.0), q);
+                    let signed = if dq_real.dot(q) < 0.0 {
+                        -weight
+                    } else {
+                        weight
+                    };
+                    dq_real += signed * q;
+                    dq_dual += signed * d;
                 }
 
-                if dual_quaternion {
-                    let real_len2 = dq_real.length_squared();
-                    if real_len2 > 1e-12 {
-                        let inv_len = real_len2.sqrt().recip();
-                        let real_part = dq_real * inv_len;
-                        let dual_orth = dq_dual - dq_real * (dq_real.dot(dq_dual) / real_len2);
-                        let dual_part = dual_orth * inv_len;
-                        let trans_q = qmul(dual_part, qconj(real_part));
-                        p = qrot(real_part, p) + trans_q.truncate() * 2.0;
-                    } else {
-                        p = lbs_p;
-                    }
-                    p = bones[bones.len() - 1].transform_point3(p);
+                let real_len2 = dq_real.length_squared();
+                if real_len2 > 1e-12 {
+                    let inv_len = real_len2.sqrt().recip();
+                    let real_part = dq_real * inv_len;
+                    let dual_orth = dq_dual - dq_real * (dq_real.dot(dq_dual) / real_len2);
+                    let dual_part = dual_orth * inv_len;
+                    let trans_q = qmul(dual_part, qconj(real_part));
+                    p = qrot(real_part, p) + trans_q.truncate() * 2.0;
                 } else {
                     p = lbs_p;
                 }
+                p = bones[bones.len() - 1].transform_point3(p);
                 if armature_weight != 1. {
                     p = rest_p + (p - rest_p) * armature_weight;
                 }
