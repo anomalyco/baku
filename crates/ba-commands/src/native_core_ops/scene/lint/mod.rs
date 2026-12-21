@@ -10,6 +10,8 @@ mod output;
 mod policy;
 mod pose;
 mod rig;
+#[cfg(test)]
+pub(crate) use rig::{MAX_AREA_RATIO, MAX_EDGE_STRAIN, MAX_INFLUENCES};
 mod selection;
 mod shader;
 mod triangulate;

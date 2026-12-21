@@ -839,6 +839,8 @@ fn execute(
     extensions: Option<(ba_ext::Registry, Option<PathBuf>)>,
     (cancel, budget): (Option<CancelCheck>, Arc<Budget>),
 ) -> Result<Option<Outcome>, CommandError> {
+    // A program the .blend carries has neither ba.extensions nor the spec lookups.
+    let file_carried = extensions.is_none();
     let ext = match extensions {
         Some((registry, unbound)) => super::extensions::object(registry, unbound),
         None => HostValue::Undefined,
@@ -847,8 +849,12 @@ fn execute(
     let mut ba = namespace("", commands);
     // Also ba.bulk: programs look for everything under ba.
     if let HostValue::Object(entries) = &mut ba {
-        entries.retain(|(key, _)| *key != "bulk");
+        entries.retain(|(key, _)| *key != "bulk" && *key != "describe" && *key != "search");
         entries.push(("bulk".into(), bulk.clone()));
+        if !file_carried {
+            entries.push(("describe".into(), super::describe::describe()));
+            entries.push(("search".into(), super::describe::search()));
+        }
     }
     let rna = super::rna::functions();
     let fs = fs_object();

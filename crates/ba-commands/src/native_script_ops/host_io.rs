@@ -39,6 +39,20 @@ const fn unbound(op: &'static str, entry: &'static str, meanwhile: &'static str)
     }
 }
 
+const fn bound(
+    op: &'static str,
+    entry: &'static str,
+    meanwhile: &'static str,
+    run: HostIo,
+) -> Binding {
+    Binding {
+        op,
+        entry,
+        bound: Some(run),
+        meanwhile,
+    }
+}
+
 /// Every host-dispatched operator of the `bl_ops` table. To serve one, set its `bound`.
 pub(super) const HOST_IO_BINDINGS: &[Binding] = &[
     unbound(
@@ -61,25 +75,29 @@ pub(super) const HOST_IO_BINDINGS: &[Binding] = &[
         "native_assets_ops::uv_layout::export",
         "Read the UV map with bulk.mesh_read and write the layout with fs.write.",
     ),
-    unbound(
+    bound(
         "import_scene.fbx",
-        "native_assets_ops::fbx",
+        "asset.import",
         "Call ba.asset.import with the file's path.",
+        crate::handlers::asset_operators::import_scene_fbx,
     ),
-    unbound(
+    bound(
         "export_scene.fbx",
-        "native_assets_ops::fbx",
+        "asset.export",
         "Call ba.asset.export with the file's path.",
+        crate::handlers::asset_operators::export_scene_fbx,
     ),
-    unbound(
+    bound(
         "import_scene.gltf",
-        "native_assets_ops::gltf",
+        "asset.import",
         "Call ba.asset.import with the file's path.",
+        crate::handlers::asset_operators::import_scene_gltf,
     ),
-    unbound(
+    bound(
         "export_scene.gltf",
-        "native_assets_ops::gltf",
+        "asset.export",
         "Call ba.export.glb with the file's path.",
+        crate::handlers::asset_operators::export_scene_gltf,
     ),
     unbound(
         "cycles.denoise_animation",
@@ -93,8 +111,8 @@ pub(super) const HOST_IO_BINDINGS: &[Binding] = &[
     ),
     unbound(
         "cycles.use_shading_nodes",
-        "the material commands",
-        "Set material.use_nodes = true on the material.",
+        "a light's node tree",
+        "Set use_nodes = true on the light's data.",
     ),
 ];
 

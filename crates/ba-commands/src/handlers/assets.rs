@@ -5,6 +5,7 @@
 
 use crate::native_assets_ops::files::{DirectFiles, FileHost, Output};
 use crate::native_assets_ops::{self, NativeContext};
+use crate::native_script_ops::fs::{FileTracking, Jail};
 use crate::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::Value;
@@ -17,80 +18,115 @@ fn refused(message: impl ToString) -> CommandError {
     CommandError::new(ErrorCode::ValidationError, message.to_string()).with_hint(ROOT_HINT)
 }
 
-/// The roots of the program running on this thread, when it has any: without a root or a
-/// module path the program has the session's own reach.
-#[cfg(feature = "script")]
-pub(super) fn program_roots() -> Option<std::sync::Arc<crate::native_script_ops::fs::Jail>> {
-    crate::native_script_ops::active_jail()
-        .filter(|jail| jail.root.is_some() || !jail.modules.is_empty())
+/// Whether a program has file roots: without a root or a module path it has the session's
+/// own reach.
+fn has_roots(jail: &Jail) -> bool {
+    jail.root.is_some() || !jail.modules.is_empty()
+}
+
+/// The roots of the program running on this thread, when it has any.
+fn program_roots() -> Option<std::sync::Arc<Jail>> {
+    #[cfg(feature = "script")]
+    return crate::native_script_ops::active_jail().filter(|jail| has_roots(jail));
+    #[cfg(not(feature = "script"))]
+    None
+}
+
+fn source_in(jail: &Jail, path: &Path) -> Result<PathBuf, CommandError> {
+    let raw = path.to_str().ok_or_else(|| refused("invalid path"))?;
+    jail.resolve("command", raw, false).map_err(refused)
+}
+
+fn destination_in(jail: &Jail, path: &Path) -> Result<PathBuf, CommandError> {
+    let raw = path.to_str().ok_or_else(|| refused("invalid path"))?;
+    jail.destination("command", raw)
+        .map_err(|error| CommandError {
+            fix_hint: error.fix_hint.or_else(|| Some(ROOT_HINT.into())),
+            ..error
+        })
 }
 
 /// The path a command may read under the running program's roots, or None outside one.
 pub(super) fn confined_source(path: &Path) -> Option<Result<PathBuf, CommandError>> {
-    #[cfg(feature = "script")]
-    if let Some(jail) = program_roots() {
-        return Some(match path.to_str() {
-            Some(raw) => jail.resolve("command", raw, false).map_err(refused),
-            None => Err(refused("invalid path")),
-        });
-    }
-    let _ = path;
-    None
+    program_roots().map(|jail| source_in(&jail, path))
 }
 
 /// The file a command may replace under the running program's roots, or None outside one.
 pub(super) fn confined_destination(path: &Path) -> Option<Result<PathBuf, CommandError>> {
-    #[cfg(feature = "script")]
-    if let Some(jail) = program_roots() {
-        return Some(match path.to_str() {
-            Some(raw) => jail
-                .destination("command", raw)
-                .map_err(|error| CommandError {
-                    fix_hint: error.fix_hint.or_else(|| Some(ROOT_HINT.into())),
-                    ..error
-                }),
-            None => Err(refused("invalid path")),
-        });
+    program_roots().map(|jail| destination_in(&jail, path))
+}
+
+/// Where the files a command replaces are kept for a rollback.
+pub(super) enum Journal<'a> {
+    /// The session's journal, keeping at most this many bytes
+    /// (config.file_rollback_max_bytes).
+    Session(&'a mut SessionState, u64),
+    /// The journal of the run a program's operator is part of.
+    Run(&'a mut dyn FileTracking),
+}
+
+impl Journal<'_> {
+    fn before_write(&mut self, path: &Path) -> Result<Option<PathBuf>, CommandError> {
+        match self {
+            Journal::Session(state, cap) => state.before_file_write(path, *cap),
+            Journal::Run(files) => files.before_write(path),
+        }
     }
-    let _ = path;
-    None
+
+    fn after_write(&mut self, key: &Path) {
+        match self {
+            Journal::Session(state, _) => state.after_file_write(key),
+            Journal::Run(files) => files.after_write(key),
+        }
+    }
 }
 
 /// The session as a native command's file authority.
-struct SessionFiles<'a> {
-    state: &'a mut SessionState,
-    /// The most bytes of replaced files the journal keeps (config.file_rollback_max_bytes).
-    cap: u64,
+pub(super) struct SessionFiles<'a> {
+    journal: Journal<'a>,
+    /// The roots of the program that made the call, when it has any.
+    roots: Option<&'a Jail>,
     direct: DirectFiles,
+}
+
+impl<'a> SessionFiles<'a> {
+    pub(super) fn new(journal: Journal<'a>, roots: Option<&'a Jail>) -> Self {
+        Self {
+            journal,
+            roots: roots.filter(|jail| has_roots(jail)),
+            direct: DirectFiles,
+        }
+    }
 }
 
 impl FileHost for SessionFiles<'_> {
     fn locate(&self, path: &Path) -> Result<PathBuf, CommandError> {
-        #[cfg(feature = "script")]
-        if let Some(jail) = program_roots() {
-            let raw = path.to_str().ok_or_else(|| refused("invalid path"))?;
-            return jail.resolve("command", raw, true).map_err(refused);
+        match self.roots {
+            Some(jail) => {
+                let raw = path.to_str().ok_or_else(|| refused("invalid path"))?;
+                jail.resolve("command", raw, true).map_err(refused)
+            }
+            None => self.direct.locate(path),
         }
-        self.direct.locate(path)
     }
 
     fn source(&self, path: &Path) -> Result<PathBuf, CommandError> {
-        match confined_source(path) {
-            Some(confined) => confined,
+        match self.roots {
+            Some(jail) => source_in(jail, path),
             None => self.direct.source(path),
         }
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, CommandError> {
-        match confined_source(path) {
-            Some(confined) => self.direct.read(&confined?),
+        match self.roots {
+            Some(jail) => self.direct.read(&source_in(jail, path)?),
             None => self.direct.read(path),
         }
     }
 
     fn destination(&self, path: &Path) -> Result<PathBuf, CommandError> {
-        let destination = match confined_destination(path) {
-            Some(confined) => self.direct.destination(&confined?)?,
+        let destination = match self.roots {
+            Some(jail) => self.direct.destination(&destination_in(jail, path)?)?,
             None => self.direct.destination(path)?,
         };
         // Writing a file with a second name in place would change that one too.
@@ -108,7 +144,7 @@ impl FileHost for SessionFiles<'_> {
         let mut tracked = Vec::new();
         let mut kept = Ok(());
         for output in &outputs {
-            match self.state.before_file_write(&output.path, self.cap) {
+            match self.journal.before_write(&output.path) {
                 Ok(key) => tracked.extend(key),
                 Err(error) => {
                     kept = Err(error);
@@ -118,7 +154,7 @@ impl FileHost for SessionFiles<'_> {
         }
         let result = kept.and_then(|()| self.direct.publish(outputs));
         for key in &tracked {
-            self.state.after_file_write(key);
+            self.journal.after_write(key);
         }
         result
     }
@@ -133,11 +169,11 @@ fn run(ctx: &mut CommandContext<'_>, name: &str, params: &Value) -> Result<Value
             format!("Handler not registered for '{name}'"),
         )
     })?;
-    let mut files = SessionFiles {
-        state: &mut *ctx.state,
-        cap: ctx.config.file_rollback_max_bytes,
-        direct: DirectFiles,
-    };
+    let roots = program_roots();
+    let mut files = SessionFiles::new(
+        Journal::Session(&mut *ctx.state, ctx.config.file_rollback_max_bytes),
+        roots.as_deref(),
+    );
     let mut native = NativeContext {
         engine: &mut *ctx.engine,
         files: &mut files,

@@ -454,7 +454,7 @@ fn tokenize(query: &str) -> Vec<String> {
         .collect()
 }
 /// schema.search `limit`: 1..=100, default 20.
-pub(crate) fn search_limit(params: &Value) -> Result<usize, CommandError> {
+pub fn search_limit(params: &Value) -> Result<usize, CommandError> {
     match params.get("limit") {
         None | Some(Value::Null) => Ok(20),
         Some(value) => match value.as_u64() {

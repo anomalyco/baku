@@ -55,6 +55,17 @@ struct SessionCommands<'a> {
 }
 
 impl SessionCommands<'_> {
+    /// The session as a handler sees it.
+    fn context<'a>(&'a mut self, engine: &'a mut NativeEngine) -> CommandContext<'a> {
+        CommandContext {
+            engine,
+            state: &mut *self.state,
+            config: &mut *self.config,
+            registry: self.specs,
+            registered_commands: &[],
+        }
+    }
+
     /// A script function of `native_physics_bake_ops`, checked against its schema where
     /// `ba-spec` has one.
     fn function(
@@ -77,17 +88,7 @@ impl SessionCommands<'_> {
             })?;
         }
         let before = engine.checkpoint();
-        let result = physics::run(
-            &mut CommandContext {
-                engine: &mut *engine,
-                state: &mut *self.state,
-                config: &mut *self.config,
-                registry: self.specs,
-                registered_commands: &[],
-            },
-            name,
-            &params,
-        );
+        let result = physics::run(&mut self.context(engine), name, &params);
         if engine.diff(&before).authored_changed {
             self.state.dirty = true;
             self.state.producer_generation = self.state.producer_generation.wrapping_add(1);
@@ -159,6 +160,33 @@ impl CommandHost for SessionCommands<'_> {
 
     fn files(&mut self) -> &mut dyn FileTracking {
         self
+    }
+
+    fn save_copy(
+        &mut self,
+        engine: &mut NativeEngine,
+        params: Value,
+        published: &Path,
+        publish: &mut dyn FnMut(Value) -> Result<Value, CommandError>,
+    ) -> Result<Value, CommandError> {
+        use crate::native_core_ops::session::{record_published, reserve_published};
+        // The shot is reserved at the path the copy is published at, not at the private name
+        // the save writes: that save neither moves the session nor ends its checkout.
+        let reserved = reserve_published(&self.context(engine), published)?;
+        self.state.staging_save = true;
+        let saved = self.dispatch(engine, "session.save", params);
+        self.state.staging_save = false;
+        let mut value = publish(saved?)?;
+        record_published(&mut self.context(engine), reserved, &mut value);
+        Ok(value)
+    }
+
+    fn extensions_project(&self) -> Option<PathBuf> {
+        self.state.extensions_project.clone()
+    }
+
+    fn review_slot(&mut self) -> Option<&mut Option<PathBuf>> {
+        Some(&mut self.state.post_preview)
     }
 }
 

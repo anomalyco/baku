@@ -17,9 +17,9 @@ use glam::{DMat4, DQuat, DVec3};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-pub(super) const MAX_INFLUENCES: u64 = 4;
-pub(super) const MAX_EDGE_STRAIN: f64 = 1.65;
-pub(super) const MAX_AREA_RATIO: f64 = 2.2;
+pub(crate) const MAX_INFLUENCES: u64 = 4;
+pub(crate) const MAX_EDGE_STRAIN: f64 = 1.65;
+pub(crate) const MAX_AREA_RATIO: f64 = 2.2;
 
 const DEFORM_GROUPS: i64 = 1;
 const DEFORM_ENVELOPES: i64 = 2;

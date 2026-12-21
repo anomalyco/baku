@@ -72,6 +72,8 @@ mod bulk;
 #[cfg(feature = "script")]
 mod columns;
 #[cfg(feature = "script")]
+mod describe;
+#[cfg(feature = "script")]
 mod extensions;
 #[cfg(feature = "script")]
 mod host_io;

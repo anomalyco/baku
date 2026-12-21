@@ -39,6 +39,32 @@ fn gpu_state(engine: &NativeEngine, config: &BaConfig) -> Value {
     state
 }
 
+/// A save of a published copy of the scene that the session reserved at the path the copy is
+/// published at ([`reserve_published`]), for [`record_published`] once the file is there.
+pub(crate) struct PublishedSave(Option<(ba_edit::lineage::Save, PathBuf)>);
+
+/// Before a copy of the scene is published at `path`: whether the session may write there,
+/// and for a shot of an edit project the save it reserves, as `session.save` to that path
+/// does.
+pub(crate) fn reserve_published(
+    ctx: &NativeCommandContext<'_>,
+    path: &std::path::Path,
+) -> Result<PublishedSave, CommandError> {
+    source::before_save(ctx, path).map(PublishedSave)
+}
+
+/// The copy is at the path [`reserve_published`] reserved: the shot's lineage is recorded and
+/// the session follows it, as after a `session.save` there. `result` is the save's result.
+pub(crate) fn record_published(
+    ctx: &mut NativeCommandContext<'_>,
+    save: PublishedSave,
+    result: &mut Value,
+) {
+    if save.0.is_some() {
+        source::saved(ctx, save.0, false, result);
+    }
+}
+
 fn uptime_s(ctx: &NativeCommandContext<'_>) -> f64 {
     round(ctx.state.started_at.elapsed().as_secs_f64(), 3)
 }
@@ -428,13 +454,11 @@ mod tests {
         let mut gpu = gpu_harness();
         gpu.config.cycles_device = "METAL".into();
         let pong = gpu.ok("session.ping", json!({"init_gpu": true}));
-        // The reason is the process's, recorded once: another test may have recorded one.
-        let mut state = pong["gpu"].clone();
-        state.as_object_mut().expect("gpu").remove("reason");
-        assert_eq!(
-            state,
-            json!({"enabled": true, "backend": "lazy", "cycles_device": "METAL"})
-        );
+        // The rest is the process's, recorded once: another test may have recorded a reason
+        // or a GPU module's info.
+        assert_eq!(pong["gpu"]["enabled"], true);
+        assert_eq!(pong["gpu"]["cycles_device"], "METAL");
+        assert!(pong["gpu"]["backend"].is_string(), "{pong}");
         assert_eq!(gpu.ok("session.info", json!({}))["gpu"], pong["gpu"]);
     }
 
@@ -456,8 +480,13 @@ mod tests {
             return;
         }
         let mut gpu = gpu_harness();
+        gpu.config.cycles_device = "METAL".into();
         let before = gpu.ok("session.info", json!({}));
-        assert!(before["gpu"].get("reason").is_none(), "{before}");
+        // Nothing recorded: the session's own view, lazy until a renderer starts.
+        assert_eq!(
+            before["gpu"],
+            json!({"enabled": true, "backend": "lazy", "cycles_device": "METAL"})
+        );
         assert!(before["gpu"].get("cache_fallback").is_none(), "{before}");
         assert!(before.get("runtime_fs").is_none(), "{before}");
 

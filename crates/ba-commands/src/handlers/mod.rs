@@ -2,6 +2,8 @@
 //! control, GPU admission, the idle clock, and the adapters that give `native_assets_ops`,
 //! `native_physics_bake_ops` and `native_script_ops` the session's files and commands.
 
+#[cfg(feature = "script")]
+pub(crate) mod asset_operators;
 pub mod assets;
 pub mod config;
 pub mod gpu;
@@ -13,6 +15,8 @@ pub mod script;
 #[cfg(feature = "script")]
 pub mod script_modules;
 pub mod session;
+#[cfg(test)]
+mod spec_defaults;
 
 /// What the render handlers export to the rest of the crate.
 pub mod render {

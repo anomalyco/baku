@@ -263,4 +263,86 @@ mod script {
         assert!(s.state.dirty);
         assert_eq!(s.cube_x(), 5.0);
     }
+    #[test]
+    fn a_program_reads_the_specs_without_a_call() {
+        let mut s = Session::factory();
+        let out = run(
+            &mut s,
+            json!({"code": "const short = ba.describe('scene.inspect'); const full = ba.describe('cloth.solve', {full: true}); const found = ba.search('clearance'); let missing; try { ba.describe('scene.inspekt'); } catch (e) { missing = [e.code, e.command, e.details.nearest.includes('scene.inspect')]; } return [short.name, full.name, typeof full.params_schema, found.matches.some((m) => m.name === 'spatial.clearance'), missing];"}),
+        )
+        .unwrap();
+        assert_eq!(
+            out["result"],
+            json!([
+                "scene.inspect",
+                "cloth.solve",
+                "object",
+                true,
+                ["NOT_FOUND", "ba.describe", true]
+            ])
+        );
+        assert!(!s.state.dirty);
+    }
+
+    #[test]
+    fn the_file_operators_run_the_sessions_asset_commands() {
+        let mut s = Session::factory();
+        let root = s.root();
+        let out = run(
+            &mut s,
+            json!({"root": root, "code": "const before = D.objects.length; const wrote = bpy.ops.export_scene.gltf({filepath: 'op/scene.glb', export_format: 'GLB'}); const read = bpy.ops.import_scene.gltf({filepath: 'op/scene.glb'}); let refused; try { bpy.ops.export_scene.gltf({filepath: 'op/other.glb', export_texture_dir: 'tex'}); } catch (e) { refused = [e.code, e.message.includes('export_texture_dir')]; } let outside; try { bpy.ops.export_scene.gltf({filepath: '/outside-the-root.glb'}); } catch (e) { outside = true; } return [wrote, read, D.objects.length > before, refused, outside];"}),
+        )
+        .unwrap();
+        assert_eq!(
+            out["result"],
+            json!([
+                ["FINISHED"],
+                ["FINISHED"],
+                true,
+                ["VALIDATION_ERROR", true],
+                true
+            ]),
+            "{out}"
+        );
+        assert!(root.join("op/scene.glb").is_file());
+        assert!(!root.join("op/other.glb").exists());
+        assert!(!std::path::Path::new("/outside-the-root.glb").exists());
+        assert!(s.state.dirty);
+
+        // A failed atomic run takes the operator's file back with it.
+        run(
+            &mut s,
+            json!({"root": root, "code": "bpy.ops.export_scene.gltf({filepath: 'gone.glb'}); throw new Error('boom');"}),
+        )
+        .unwrap_err();
+        assert!(!root.join("gone.glb").exists());
+    }
+
+    #[test]
+    fn post_save_publishes_a_copy_and_leaves_the_session_where_it_was() {
+        let mut s = Session::factory();
+        let root = s.root();
+        let home = root.join("home.blend");
+        s.ok("session.save", json!({"path": home}));
+        let out = run(
+            &mut s,
+            json!({"root": root, "code": "D.objects.get('Cube').location = [6, 0, 0];", "post": {"save": root.join("takes/one.blend")}}),
+        )
+        .unwrap();
+        let published = root.join("takes/one.blend");
+        assert!(published.is_file(), "{out}");
+        assert!(out["post"].get("error").is_none(), "{out}");
+        // The session still edits its own file, with the program's write unsaved in it.
+        assert_eq!(
+            std::path::Path::new(&s.engine.file_path())
+                .canonicalize()
+                .unwrap(),
+            home.canonicalize().unwrap()
+        );
+        assert!(s.state.dirty);
+        assert!(!s.state.staging_save);
+        // The copy holds the edit.
+        s.ok("session.open", json!({"path": published}));
+        assert_eq!(s.cube_x(), 6.0);
+    }
 }
