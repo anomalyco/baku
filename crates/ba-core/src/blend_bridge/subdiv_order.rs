@@ -164,7 +164,20 @@ pub(super) fn restore(coarse: &Mesh, levels: u32, mesh: &mut Mesh) -> Option<()>
     if mesh.corner_verts.len() != layout.corner_verts.len()
         || mesh.face_count() != faces
         || mesh.face_offsets.windows(2).any(|w| w[1] - w[0] != 4)
-        || !mesh.uv_maps.is_empty()
+        || mesh.uv_maps.iter().any(|l| {
+            l.domain != ba_blend::mesh::MeshDomain::Corner
+                || l.values.len() != mesh.corner_verts.len()
+        })
+        || mesh.float2_attributes.iter().any(|l| match l.domain {
+            ba_blend::mesh::MeshDomain::Corner => l.values.len() != mesh.corner_verts.len(),
+            ba_blend::mesh::MeshDomain::Point => l.values.len() != mesh.positions.len(),
+            _ => true,
+        })
+        || mesh.colors.iter().any(|c| match c.domain {
+            ba_blend::mesh::MeshDomain::Corner => c.values.len() != mesh.corner_verts.len(),
+            ba_blend::mesh::MeshDomain::Point => c.values.len() != mesh.positions.len(),
+            _ => true,
+        })
         || !(mesh.uvs.is_empty() || mesh.uvs.len() == mesh.corner_verts.len())
         || mesh.material_indices.len() != faces
         || mesh.sharp_face.len() != faces
@@ -183,6 +196,7 @@ pub(super) fn restore(coarse: &Mesh, levels: u32, mesh: &mut Mesh) -> Option<()>
             return None;
         }
     }
+    let mut order = Vec::with_capacity(mesh.corner_verts.len());
     let mut uvs = Vec::with_capacity(mesh.uvs.len());
     let mut materials = Vec::with_capacity(faces);
     let mut sharp = Vec::with_capacity(faces);
@@ -191,12 +205,18 @@ pub(super) fn restore(coarse: &Mesh, levels: u32, mesh: &mut Mesh) -> Option<()>
         let &(source, source_first) = native.get(&key)?;
         materials.push(mesh.material_indices[source]);
         sharp.push(mesh.sharp_face[source]);
-        if !mesh.uvs.is_empty() {
-            for k in 0..4 {
-                uvs.push(mesh.uvs[4 * source + (source_first + 4 + k - first) % 4]);
+        for k in 0..4 {
+            let c = 4 * source + (source_first + 4 + k - first) % 4;
+            order.push(c);
+            if !mesh.uvs.is_empty() {
+                uvs.push(mesh.uvs[c]);
             }
         }
     }
+    let active_idx = mesh
+        .uv_maps
+        .iter()
+        .position(|l| std::sync::Arc::ptr_eq(&mesh.uvs, &l.values));
     // Each coarse edge hands its attributes to its chain; inner edges get
     // the default.
     let mut sharp_edge = Vec::new();
@@ -217,6 +237,27 @@ pub(super) fn restore(coarse: &Mesh, levels: u32, mesh: &mut Mesh) -> Option<()>
     mesh.material_indices = materials;
     mesh.sharp_face = sharp;
     mesh.uvs = uvs.into();
+    for (idx, layer) in mesh.uv_maps.iter_mut().enumerate() {
+        if Some(idx) == active_idx {
+            layer.values = mesh.uvs.clone();
+        } else {
+            layer.values = order.iter().map(|&c| layer.values[c]).collect();
+        }
+    }
+    for attr in &mut mesh.float2_attributes {
+        if attr.domain == ba_blend::mesh::MeshDomain::Corner {
+            if let Some(m) = mesh.uv_maps.iter().find(|l| l.name == attr.name) {
+                attr.values = m.values.clone();
+            } else {
+                attr.values = order.iter().map(|&c| attr.values[c]).collect();
+            }
+        }
+    }
+    for color in &mut mesh.colors {
+        if color.domain == ba_blend::mesh::MeshDomain::Corner {
+            color.values = order.iter().map(|&c| color.values[c]).collect();
+        }
+    }
     mesh.sharp_edge = sharp_edge;
     Some(())
 }

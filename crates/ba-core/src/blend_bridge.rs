@@ -679,8 +679,9 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
             mesh.custom_normals = None;
         }
         for (mut id, slots) in users {
+            let mut eval_cage = None;
             let mut lowered = if let Some(owner) = evaluated.get(&id)
-                && let Ok(result) = eval::lower_in(
+                && let Ok(result) = eval::lower_in_with_cage(
                     blend,
                     &mut mesh,
                     owner,
@@ -688,6 +689,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                     skins.get(&owner.old).cloned(),
                     &mut remaining,
                     &nodes_context,
+                    Some(&mut eval_cage),
                 ) {
                 result
             } else {
@@ -723,15 +725,9 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                 lowered.uv.resize(lowered.indices.len() * 3, [0.; 2]);
             }
             generated::project(&mut lowered, &axes);
-            if !mesh.colors.is_empty()
-                && evaluated.get(&id).is_none_or(|o| {
-                    o.modifiers
-                        .iter()
-                        .filter(|m| m.show_render)
-                        .all(|m| matches!(m.kind.as_str(), "ARMATURE" | "DISPLACE"))
-                })
-            {
-                geometry::colors(&mesh, &mut lowered, &mut scene)?;
+            let color_source = eval_cage.as_ref().unwrap_or(&mesh);
+            if !color_source.colors.is_empty() {
+                geometry::colors(color_source, &mut lowered, &mut scene)?;
             }
             scene.meshes.insert(id, lowered);
         }

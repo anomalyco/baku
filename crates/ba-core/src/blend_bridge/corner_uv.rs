@@ -2,13 +2,30 @@
 //! the cage on attribute seams would introduce open edges in Solidify/Bevel.
 use anyhow::{Context, Result, bail, ensure};
 use ba_geonodes_gpu::{Array, Bevel, BevelMode, Mat4, Mesh, Mirror, Modifier, Vec3, Vec4};
-use glam::Vec2;
 use std::collections::{HashMap, HashSet};
 
 type Uv = [f32; 2];
 
+fn lerp_n<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
+    std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
+}
+
+fn avg_n<const N: usize>(face: &[[f32; N]]) -> [f32; N] {
+    let denom = face.len() as f32;
+    std::array::from_fn(|k| face.iter().map(|v| v[k]).sum::<f32>() / denom)
+}
+
 /// Both topologies have already been checked by the modifier engine.
 pub(super) fn remap(op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv]) -> Result<Vec<Uv>> {
+    remap_corners(op, before, after, uv)
+}
+
+pub(super) fn remap_corners<const N: usize>(
+    op: &Modifier,
+    before: &Mesh,
+    after: &Mesh,
+    uv: &[[f32; N]],
+) -> Result<Vec<[f32; N]>> {
     let src = &before.topology;
     let dst = &after.topology;
     ensure!(uv.len() == src.indices.len(), "invalid UV domain");
@@ -86,16 +103,11 @@ pub(super) fn remap(op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv]) -> Re
             let mut values = uv.to_vec();
             for level in 0..s.levels {
                 let mut next = Vec::with_capacity(values.len() * 4);
-                let mut subdivide = |face: &[Uv]| {
-                    let center =
-                        face.iter().copied().map(Vec2::from).sum::<Vec2>() / face.len() as f32;
+                let mut subdivide = |face: &[[f32; N]]| {
+                    let center = avg_n(face);
                     for (i, &p) in face.iter().enumerate() {
-                        let mid = |j: usize| {
-                            Vec2::from(p)
-                                .lerp(face[j % face.len()].into(), 0.5)
-                                .to_array()
-                        };
-                        next.extend([p, mid(i + 1), center.to_array(), mid(i + face.len() - 1)]);
+                        let mid = |j: usize| lerp_n(p, face[j % face.len()], 0.5);
+                        next.extend([p, mid(i + 1), center, mid(i + face.len() - 1)]);
                     }
                 };
                 if level == 0 {
@@ -122,7 +134,7 @@ pub(super) fn remap(op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv]) -> Re
                 vertices.len() <= after.vertex_count() && *segments > 0,
                 "invalid inset"
             );
-            vertices.resize(after.vertex_count(), [0.; 2]);
+            vertices.resize(after.vertex_count(), [0.; N]);
             let mut faces = dst.faces().skip(src.face_count());
             let mut strip = Vec::with_capacity(*segments as usize);
             for _ in 0..uv.len() / 2 {
@@ -134,14 +146,13 @@ pub(super) fn remap(op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv]) -> Re
                 }
                 let last = strip.last().context("empty bevel strip")?;
                 for (a, b) in [(1, 2), (0, 3)] {
-                    let start = Vec2::from(
-                        *uv.get(strip[0][a] as usize)
-                            .context("missing bevel start")?,
-                    );
-                    let end = Vec2::from(*uv.get(last[b] as usize).context("missing bevel end")?);
+                    let start = *uv
+                        .get(strip[0][a] as usize)
+                        .context("missing bevel start")?;
+                    let end = *uv.get(last[b] as usize).context("missing bevel end")?;
                     for (i, quad) in strip.iter().enumerate().skip(1) {
                         vertices[quad[a] as usize] =
-                            start.lerp(end, i as f32 / *segments as f32).to_array();
+                            lerp_n(start, end, i as f32 / *segments as f32);
                     }
                 }
             }
@@ -182,7 +193,11 @@ fn uf_union(parent: &mut [u32], rank: &mut [u8], a: u32, b: u32) {
     }
 }
 
-fn welded_array(a: &Array, before: &Mesh, uv: &[Uv]) -> Result<Vec<Uv>> {
+fn welded_array<const N: usize>(
+    a: &Array,
+    before: &Mesh,
+    uv: &[[f32; N]],
+) -> Result<Vec<[f32; N]>> {
     let threshold = a.merge.context("missing array merge")?;
     ensure!(
         threshold.is_finite() && threshold > 0.0,
@@ -261,7 +276,7 @@ fn welded_array(a: &Array, before: &Mesh, uv: &[Uv]) -> Result<Vec<Uv>> {
     for (old, slot) in remap.iter_mut().enumerate() {
         *slot = uf_find(&mut parent, old as u32);
     }
-    let src_corners: Vec<&[Uv]> = src_corners(before, uv);
+    let src_corners: Vec<&[[f32; N]]> = src_corners(before, uv);
     let flip = a.object.determinant() < 0.0;
     let mut out = Vec::with_capacity(uv.len() * count);
     for copy in 0..count {
@@ -287,7 +302,11 @@ fn welded_array(a: &Array, before: &Mesh, uv: &[Uv]) -> Result<Vec<Uv>> {
     Ok(out)
 }
 
-fn welded_mirror(m: &Mirror, before: &Mesh, uv: &[Uv]) -> Result<Vec<Uv>> {
+fn welded_mirror<const N: usize>(
+    m: &Mirror,
+    before: &Mesh,
+    uv: &[[f32; N]],
+) -> Result<Vec<[f32; N]>> {
     let threshold = m.merge.context("missing mirror merge")?;
     ensure!(
         threshold.is_finite() && threshold >= 0.0,
@@ -396,13 +415,207 @@ fn welded_mirror(m: &Mirror, before: &Mesh, uv: &[Uv]) -> Result<Vec<Uv>> {
     Ok(out)
 }
 
-fn src_corners<'a>(before: &'a Mesh, uv: &'a [Uv]) -> Vec<&'a [Uv]> {
+fn src_corners<'a, const N: usize>(before: &'a Mesh, uv: &'a [[f32; N]]) -> Vec<&'a [[f32; N]]> {
     before
         .topology
         .face_offsets
         .windows(2)
         .map(|pair| &uv[pair[0] as usize..pair[1] as usize])
         .collect()
+}
+
+fn edge_key(a: u32, b: u32) -> (u32, u32) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+#[allow(clippy::type_complexity)]
+fn subsurf_step_topology(
+    cur_v: usize,
+    indices: &[u32],
+    face_offsets: &[u32],
+) -> (Vec<(u32, u32)>, Vec<u32>, Vec<u32>, usize) {
+    let face_count = face_offsets.len().saturating_sub(1);
+    let mut edges = Vec::new();
+    let mut edge_map = HashMap::new();
+    for pair in face_offsets.windows(2) {
+        let face = &indices[pair[0] as usize..pair[1] as usize];
+        let n = face.len();
+        for i in 0..n {
+            let key = edge_key(face[i], face[(i + 1) % n]);
+            edge_map.entry(key).or_insert_with(|| {
+                let id = edges.len() as u32;
+                edges.push(key);
+                id
+            });
+        }
+    }
+    let e_count = edges.len();
+    let cur_v_u = cur_v as u32;
+    let e_count_u = e_count as u32;
+    let mut new_indices = Vec::with_capacity(indices.len() * 4);
+    let mut new_offsets = Vec::with_capacity(indices.len() + 1);
+    new_offsets.push(0);
+    for (fi, pair) in face_offsets.windows(2).enumerate() {
+        let face = &indices[pair[0] as usize..pair[1] as usize];
+        let fp = cur_v_u + e_count_u + fi as u32;
+        let n = face.len();
+        for i in 0..n {
+            let v = face[i];
+            let e_next = edge_map[&edge_key(v, face[(i + 1) % n])];
+            let e_prev = edge_map[&edge_key(face[(i + n - 1) % n], v)];
+            new_indices.extend_from_slice(&[v, cur_v_u + e_next, fp, cur_v_u + e_prev]);
+            new_offsets.push(new_indices.len() as u32);
+        }
+    }
+    (
+        edges,
+        new_indices,
+        new_offsets,
+        cur_v + e_count + face_count,
+    )
+}
+
+pub(super) fn remap_points<const N: usize>(
+    op: &Modifier,
+    before: &Mesh,
+    after: &Mesh,
+    pts: &[[f32; N]],
+) -> Result<Vec<[f32; N]>> {
+    ensure!(pts.len() == before.vertex_count(), "invalid point domain");
+    let out = match op {
+        Modifier::Displace(_) => pts.to_vec(),
+        Modifier::Solidify(_) => [pts, pts].concat(),
+        Modifier::Array(a) => {
+            let copies = a.count as usize;
+            ensure!(
+                before.vertex_count().checked_mul(copies) == Some(after.vertex_count()),
+                "welded array point transfer"
+            );
+            let mut v = Vec::with_capacity(after.vertex_count());
+            for _ in 0..copies {
+                v.extend_from_slice(pts);
+            }
+            v
+        }
+        Modifier::Subsurf(s) => {
+            let mut values = pts.to_vec();
+            let mut cur_v = before.vertex_count();
+            let mut cur_indices = before.topology.indices.clone();
+            let mut cur_offsets = before.topology.face_offsets.clone();
+            for _ in 0..s.levels {
+                let (edges, next_indices, next_offsets, next_v) =
+                    subsurf_step_topology(cur_v, &cur_indices, &cur_offsets);
+                let mut next = Vec::with_capacity(next_v);
+                next.extend_from_slice(&values);
+                for &(a, b) in &edges {
+                    next.push(lerp_n(values[a as usize], values[b as usize], 0.5));
+                }
+                for pair in cur_offsets.windows(2) {
+                    let face = &cur_indices[pair[0] as usize..pair[1] as usize];
+                    let denom = face.len() as f32;
+                    next.push(std::array::from_fn(|k| {
+                        face.iter().map(|&vi| values[vi as usize][k]).sum::<f32>() / denom
+                    }));
+                }
+                values = next;
+                cur_v = next_v;
+                cur_indices = next_indices;
+                cur_offsets = next_offsets;
+            }
+            values
+        }
+        _ => bail!("unsupported point transfer"),
+    };
+    ensure!(
+        out.len() == after.vertex_count() && out.iter().flatten().all(|v| v.is_finite()),
+        "invalid evaluated point domain"
+    );
+    Ok(out)
+}
+
+fn mix_weight_lists(lists: &[&[(u32, f32)]]) -> Vec<(u32, f32)> {
+    let factor = 1.0 / lists.len() as f32;
+    let mut mixed: Vec<(u32, f32)> = Vec::new();
+    for list in lists {
+        for &(group, w) in *list {
+            if w == 0.0 {
+                continue;
+            }
+            if let Some(slot) = mixed.iter_mut().find(|(g, _)| *g == group) {
+                slot.1 += w * factor;
+            } else {
+                mixed.push((group, w * factor));
+            }
+        }
+    }
+    mixed.retain(|(_, w)| *w != 0.0);
+    mixed
+}
+
+pub(super) fn remap_weights(
+    op: &Modifier,
+    before: &Mesh,
+    after: &Mesh,
+    weights: &[Vec<(u32, f32)>],
+) -> Result<Vec<Vec<(u32, f32)>>> {
+    ensure!(
+        weights.len() == before.vertex_count(),
+        "invalid weight domain"
+    );
+    let out = match op {
+        Modifier::Displace(_) => weights.to_vec(),
+        Modifier::Solidify(_) => [weights, weights].concat(),
+        Modifier::Array(a) => {
+            let copies = a.count as usize;
+            ensure!(
+                before.vertex_count().checked_mul(copies) == Some(after.vertex_count()),
+                "welded array weight transfer"
+            );
+            let mut v = Vec::with_capacity(after.vertex_count());
+            for _ in 0..copies {
+                v.extend_from_slice(weights);
+            }
+            v
+        }
+        Modifier::Subsurf(s) => {
+            let mut values = weights.to_vec();
+            let mut cur_v = before.vertex_count();
+            let mut cur_indices = before.topology.indices.clone();
+            let mut cur_offsets = before.topology.face_offsets.clone();
+            for _ in 0..s.levels {
+                let (edges, next_indices, next_offsets, next_v) =
+                    subsurf_step_topology(cur_v, &cur_indices, &cur_offsets);
+                let mut next = Vec::with_capacity(next_v);
+                next.extend_from_slice(&values);
+                for &(a, b) in &edges {
+                    next.push(mix_weight_lists(&[
+                        values[a as usize].as_slice(),
+                        values[b as usize].as_slice(),
+                    ]));
+                }
+                let mut scratch = Vec::new();
+                for pair in cur_offsets.windows(2) {
+                    let face = &cur_indices[pair[0] as usize..pair[1] as usize];
+                    scratch.clear();
+                    for &vi in face {
+                        scratch.push(values[vi as usize].as_slice());
+                    }
+                    next.push(mix_weight_lists(&scratch));
+                }
+                values = next;
+                cur_v = next_v;
+                cur_indices = next_indices;
+                cur_offsets = next_offsets;
+            }
+            values
+        }
+        _ => bail!("unsupported weight transfer"),
+    };
+    ensure!(
+        out.len() == after.vertex_count(),
+        "invalid evaluated weight domain"
+    );
+    Ok(out)
 }
 
 #[cfg(test)]

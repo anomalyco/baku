@@ -652,7 +652,7 @@ pub(super) fn colors(
         .collect();
     let mut loops = None;
     for color in &mesh.colors {
-        if lowered.attrs.len() == 16 || requested.is_empty() {
+        if requested.is_empty() {
             break;
         }
         if !requested.remove(color.name.as_str())

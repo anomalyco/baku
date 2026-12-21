@@ -337,6 +337,34 @@ pub(super) fn restore_order(original: &Mesh, output: &mut Mesh) {
     for (&dest, p) in indices.iter().zip(old) {
         output.positions[dest] = p;
     }
+    if output.weights.len() == output.positions.len() {
+        let old_w = output.weights[first..first + indices.len()].to_vec();
+        for (&dest, w) in indices.iter().zip(old_w) {
+            output.weights[dest] = w;
+        }
+    }
+    for color in &mut output.colors {
+        if color.domain == ba_blend::mesh::MeshDomain::Point
+            && color.values.len() == output.positions.len()
+        {
+            let old_c = color.values[first..first + indices.len()].to_vec();
+            for (&dest, c) in indices.iter().zip(old_c) {
+                color.values[dest] = c;
+            }
+        }
+    }
+    for attr in &mut output.float2_attributes {
+        if attr.domain == ba_blend::mesh::MeshDomain::Point
+            && attr.values.len() == output.positions.len()
+        {
+            let mut vals = attr.values.to_vec();
+            let old_a = vals[first..first + indices.len()].to_vec();
+            for (&dest, a) in indices.iter().zip(old_a) {
+                vals[dest] = a;
+            }
+            attr.values = vals.into();
+        }
+    }
     for v in &mut output.corner_verts {
         if let Some(&index) = (*v as usize)
             .checked_sub(first)
@@ -634,7 +662,7 @@ fn inner_starts(base: &BaseCage, max: u32, vcount: usize) -> Option<Vec<usize>> 
 }
 
 pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, output: &mut Mesh) {
-    if !(1..=6).contains(&levels) {
+    if !(1..=11).contains(&levels) {
         return;
     }
     let Some(base) = BaseCage::new(authored, cage) else {
@@ -734,6 +762,31 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
         positions[dest] = point;
     }
     output.positions = positions;
+    if output.weights.len() == vcount {
+        let mut weights = vec![Vec::new(); vcount];
+        for (&dest, w) in target.iter().zip(std::mem::take(&mut output.weights)) {
+            weights[dest] = w;
+        }
+        output.weights = weights;
+    }
+    for color in &mut output.colors {
+        if color.domain == ba_blend::mesh::MeshDomain::Point && color.values.len() == vcount {
+            let mut vals = vec![[0.0f32; 4]; vcount];
+            for (&dest, &c) in target.iter().zip(&color.values) {
+                vals[dest] = c;
+            }
+            color.values = vals;
+        }
+    }
+    for attr in &mut output.float2_attributes {
+        if attr.domain == ba_blend::mesh::MeshDomain::Point && attr.values.len() == vcount {
+            let mut vals = vec![[0.0f32; 2]; vcount];
+            for (&dest, &a) in target.iter().zip(attr.values.iter()) {
+                vals[dest] = a;
+            }
+            attr.values = vals.into();
+        }
+    }
     // Multires reads its displacement grids in planner order first.
     if !CAPTURE_TANGENTS.with(Cell::get) {
         reorder_loops(&base, levels, output);
@@ -865,13 +918,19 @@ fn canonical(quad: [i32; 4]) -> ([i32; 4], usize) {
 // each one, to the loop stream subdiv_to_mesh writes. Corner and face
 // values move with them.
 fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> {
-    if !(1..=6).contains(&levels) {
+    if !(1..=11).contains(&levels) {
         return None;
     }
     let max = 1u32 << levels;
     let corners = output.corner_verts.len();
+    let nverts = output.positions.len();
     let (quads, tail) = output.corner_verts.as_chunks::<4>();
     let optional = |len: usize, domain: usize| len == 0 || len == domain;
+    let valid_domain = |d: ba_blend::mesh::MeshDomain, len: usize| match d {
+        ba_blend::mesh::MeshDomain::Corner => len == corners,
+        ba_blend::mesh::MeshDomain::Point => len == nverts,
+        _ => false,
+    };
     if !tail.is_empty()
         || output.face_offsets.len() != quads.len() + 1
         || output
@@ -883,9 +942,18 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
         || !optional(output.corner_edges.len(), corners)
         || !optional(output.material_indices.len(), quads.len())
         || !optional(output.sharp_face.len(), quads.len())
-        || !output.uv_maps.is_empty()
-        || !output.float2_attributes.is_empty()
-        || !output.colors.is_empty()
+        || output
+            .uv_maps
+            .iter()
+            .any(|l| l.domain != ba_blend::mesh::MeshDomain::Corner || l.values.len() != corners)
+        || output
+            .float2_attributes
+            .iter()
+            .any(|l| !valid_domain(l.domain, l.values.len()))
+        || output
+            .colors
+            .iter()
+            .any(|c| !valid_domain(c.domain, c.values.len()))
         || output.custom_normals.is_some()
     {
         return None;
@@ -917,8 +985,33 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
         verts.extend(quad);
     }
     output.corner_verts = verts;
+    let active_idx = output
+        .uv_maps
+        .iter()
+        .position(|l| std::sync::Arc::ptr_eq(&output.uvs, &l.values));
     if !output.uvs.is_empty() {
         output.uvs = order.iter().map(|&c| output.uvs[c]).collect();
+    }
+    for (idx, layer) in output.uv_maps.iter_mut().enumerate() {
+        if Some(idx) == active_idx {
+            layer.values = output.uvs.clone();
+        } else {
+            layer.values = order.iter().map(|&c| layer.values[c]).collect();
+        }
+    }
+    for attr in &mut output.float2_attributes {
+        if attr.domain == ba_blend::mesh::MeshDomain::Corner {
+            if let Some(m) = output.uv_maps.iter().find(|l| l.name == attr.name) {
+                attr.values = m.values.clone();
+            } else {
+                attr.values = order.iter().map(|&c| attr.values[c]).collect();
+            }
+        }
+    }
+    for color in &mut output.colors {
+        if color.domain == ba_blend::mesh::MeshDomain::Corner {
+            color.values = order.iter().map(|&c| color.values[c]).collect();
+        }
     }
     if !output.corner_edges.is_empty() {
         output.corner_edges = order.iter().map(|&c| output.corner_edges[c]).collect();

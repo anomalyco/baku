@@ -220,16 +220,283 @@ enum Step {
 
 // A Triangulate modifier changes the cage seen by *subsequent* modifiers.
 // Preserve face ownership and gather UVs by loop, never by vertex ID.
+struct ExtraLayers {
+    uv_maps: Vec<(String, bool, Vec<[f32; 2]>)>,
+    float2_attrs: Vec<(String, ba_blend::mesh::MeshDomain, Vec<[f32; 2]>)>,
+    colors: Vec<ba_blend::mesh::ColorAttribute>,
+    vertex_groups: Vec<String>,
+    weights: Vec<Vec<(u32, f32)>>,
+}
+
+impl ExtraLayers {
+    fn from_mesh(mesh: &Mesh) -> Self {
+        let corners = mesh.corner_verts.len();
+        let nverts = mesh.positions.len();
+        let uv_maps = mesh
+            .uv_maps
+            .iter()
+            .filter(|l| l.domain == ba_blend::mesh::MeshDomain::Corner && l.values.len() == corners)
+            .map(|l| {
+                let active = std::sync::Arc::ptr_eq(&mesh.uvs, &l.values);
+                (
+                    l.name.clone(),
+                    active,
+                    if active {
+                        Vec::new()
+                    } else {
+                        l.values.to_vec()
+                    },
+                )
+            })
+            .collect();
+        let float2_attrs = mesh
+            .float2_attributes
+            .iter()
+            .filter(|l| match l.domain {
+                ba_blend::mesh::MeshDomain::Corner => {
+                    l.values.len() == corners && !mesh.uv_maps.iter().any(|u| u.name == l.name)
+                }
+                ba_blend::mesh::MeshDomain::Point => l.values.len() == nverts,
+                _ => false,
+            })
+            .map(|l| (l.name.clone(), l.domain, l.values.to_vec()))
+            .collect();
+        let colors = mesh
+            .colors
+            .iter()
+            .filter(|c| match c.domain {
+                ba_blend::mesh::MeshDomain::Corner => c.values.len() == corners,
+                ba_blend::mesh::MeshDomain::Point => c.values.len() == nverts,
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        let weights = if mesh.weights.len() == nverts {
+            mesh.weights.clone()
+        } else {
+            Vec::new()
+        };
+        Self {
+            uv_maps,
+            float2_attrs,
+            colors,
+            vertex_groups: mesh.vertex_groups.clone(),
+            weights,
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.uv_maps.clear();
+        self.float2_attrs.clear();
+        self.colors.clear();
+        self.weights.clear();
+    }
+
+    fn gather_corners(&mut self, gather: &[usize]) {
+        for (_, active, vals) in &mut self.uv_maps {
+            if !*active {
+                *vals = gather.iter().map(|&c| vals[c]).collect();
+            }
+        }
+        for (_, domain, vals) in &mut self.float2_attrs {
+            if *domain == ba_blend::mesh::MeshDomain::Corner {
+                *vals = gather.iter().map(|&c| vals[c]).collect();
+            }
+        }
+        for c in &mut self.colors {
+            if c.domain == ba_blend::mesh::MeshDomain::Corner {
+                c.values = gather.iter().map(|&idx| c.values[idx]).collect();
+            }
+        }
+    }
+
+    fn extend_mirrored(
+        &mut self,
+        mirrored_corners: &[usize],
+        new_point_sources: &[usize],
+        compact_order: Option<&[usize]>,
+    ) {
+        for (_, active, vals) in &mut self.uv_maps {
+            if !*active {
+                let extra: Vec<_> = mirrored_corners.iter().map(|&c| vals[c]).collect();
+                vals.extend(extra);
+            }
+        }
+        for (_, domain, vals) in &mut self.float2_attrs {
+            match domain {
+                ba_blend::mesh::MeshDomain::Corner => {
+                    let extra: Vec<_> = mirrored_corners.iter().map(|&c| vals[c]).collect();
+                    vals.extend(extra);
+                }
+                ba_blend::mesh::MeshDomain::Point => {
+                    let extra: Vec<_> = new_point_sources.iter().map(|&i| vals[i]).collect();
+                    vals.extend(extra);
+                    if let Some(ord) = compact_order {
+                        *vals = ord.iter().map(|&i| vals[i]).collect();
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in &mut self.colors {
+            match c.domain {
+                ba_blend::mesh::MeshDomain::Corner => {
+                    let extra: Vec<_> = mirrored_corners.iter().map(|&idx| c.values[idx]).collect();
+                    c.values.extend(extra);
+                }
+                ba_blend::mesh::MeshDomain::Point => {
+                    let extra: Vec<_> = new_point_sources.iter().map(|&i| c.values[i]).collect();
+                    c.values.extend(extra);
+                    if let Some(ord) = compact_order {
+                        c.values = ord.iter().map(|&i| c.values[i]).collect();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !self.weights.is_empty() {
+            let extra: Vec<_> = new_point_sources
+                .iter()
+                .map(|&i| self.weights[i].clone())
+                .collect();
+            self.weights.extend(extra);
+            if let Some(ord) = compact_order {
+                let old = std::mem::take(&mut self.weights);
+                self.weights = ord.iter().map(|&i| old[i].clone()).collect();
+            }
+        }
+    }
+
+    fn remap_op(&mut self, op: &Modifier, before: &Cage, after: &Cage) {
+        self.uv_maps.retain_mut(|(_, active, vals)| {
+            if *active {
+                return true;
+            }
+            match corner_uv::remap_corners(op, before, after, vals) {
+                Ok(next) => {
+                    *vals = next;
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        self.float2_attrs.retain_mut(|(_, domain, vals)| {
+            let res = match domain {
+                ba_blend::mesh::MeshDomain::Corner => {
+                    corner_uv::remap_corners(op, before, after, vals)
+                }
+                ba_blend::mesh::MeshDomain::Point => {
+                    corner_uv::remap_points(op, before, after, vals)
+                }
+                _ => return false,
+            };
+            match res {
+                Ok(next) => {
+                    *vals = next;
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        self.colors.retain_mut(|c| {
+            let res = match c.domain {
+                ba_blend::mesh::MeshDomain::Corner => {
+                    corner_uv::remap_corners(op, before, after, &c.values)
+                }
+                ba_blend::mesh::MeshDomain::Point => {
+                    corner_uv::remap_points(op, before, after, &c.values)
+                }
+                _ => return false,
+            };
+            match res {
+                Ok(next) => {
+                    c.values = next;
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        if !self.weights.is_empty() {
+            match corner_uv::remap_weights(op, before, after, &self.weights) {
+                Ok(next) => self.weights = next,
+                Err(_) => self.weights.clear(),
+            }
+        }
+    }
+
+    fn attach(self, result: &mut Mesh) {
+        let corners = result.corner_verts.len();
+        let nverts = result.positions.len();
+        for (name, active, vals) in self.uv_maps {
+            let arc: std::sync::Arc<[[f32; 2]]> = if active {
+                if result.uvs.len() != corners {
+                    continue;
+                }
+                result.uvs.clone()
+            } else {
+                if vals.len() != corners {
+                    continue;
+                }
+                vals.into()
+            };
+            result.uv_maps.push(ba_blend::mesh::Float2Attribute {
+                name: name.clone(),
+                domain: ba_blend::mesh::MeshDomain::Corner,
+                values: arc.clone(),
+            });
+            result
+                .float2_attributes
+                .push(ba_blend::mesh::Float2Attribute {
+                    name,
+                    domain: ba_blend::mesh::MeshDomain::Corner,
+                    values: arc,
+                });
+        }
+        for (name, domain, vals) in self.float2_attrs {
+            let expected = if domain == ba_blend::mesh::MeshDomain::Corner {
+                corners
+            } else {
+                nverts
+            };
+            if vals.len() == expected {
+                result
+                    .float2_attributes
+                    .push(ba_blend::mesh::Float2Attribute {
+                        name,
+                        domain,
+                        values: vals.into(),
+                    });
+            }
+        }
+        for c in self.colors {
+            let expected = if c.domain == ba_blend::mesh::MeshDomain::Corner {
+                corners
+            } else {
+                nverts
+            };
+            if c.values.len() == expected {
+                result.colors.push(c);
+            }
+        }
+        if self.weights.len() == nverts {
+            result.vertex_groups = self.vertex_groups;
+            result.weights = self.weights;
+        }
+    }
+}
+
 fn triangulate(
     engine: &Engine,
     cage: &Cage,
     uv: &mut Vec<[f32; 2]>,
+    extra: &mut ExtraLayers,
     min: usize,
     quad: i64,
     ngon: i64,
 ) -> Result<Cage> {
     let mut topo = Topology::default();
     let mut loop_uv = Vec::new();
+    let mut gather = Vec::new();
     let mut owners = Vec::new();
     let mut triangles = Vec::new();
     let positions = cage.positions.cpu()?;
@@ -238,6 +505,7 @@ fn triangulate(
         if face.len() < min {
             topo.push(face);
             owners.push(i as u32);
+            gather.extend(start..start + face.len());
             if !uv.is_empty() {
                 loop_uv.extend_from_slice(&uv[start..start + face.len()]);
             }
@@ -271,12 +539,14 @@ fn triangulate(
         for triangle in &triangles {
             topo.push(&triangle.map(|j| face[j]));
             owners.push(i as u32);
+            gather.extend(triangle.map(|j| start + j));
             if !uv.is_empty() {
                 loop_uv.extend(triangle.map(|j| uv[start + j]));
             }
         }
     }
     *uv = loop_uv;
+    extra.gather_corners(&gather);
     Cage::from_parts(
         engine,
         cage.positions.clone(),
@@ -289,10 +559,12 @@ fn triangulate(
 
 // Unlike array welding, a mirror can merge only a vertex with its own
 // reflection. Even two arbitrarily close vertices on a seam stay distinct.
+#[allow(clippy::too_many_arguments)]
 fn reflect(
     engine: &Engine,
     cage: &Cage,
     uv: &mut Vec<[f32; 2]>,
+    extra: &mut ExtraLayers,
     matrix: glam::Mat4,
     tolerance: Option<f32>,
     keep_source: bool,
@@ -303,8 +575,10 @@ fn reflect(
         "invalid mirror tolerance"
     );
     let mut positions = cage.positions.cpu()?.to_vec();
-    let mut remap = Vec::with_capacity(positions.len());
-    for i in 0..positions.len() {
+    let orig_len = positions.len();
+    let mut new_point_sources = Vec::new();
+    let mut remap = Vec::with_capacity(orig_len);
+    for i in 0..orig_len {
         let p = positions[i];
         let q = matrix * p;
         ensure!(q.is_finite(), "invalid reflected point");
@@ -314,10 +588,12 @@ fn reflect(
         } else {
             remap.push(positions.len() as u32);
             positions.push(q);
+            new_point_sources.push(i);
         }
     }
     let mut topology = (*cage.topology).clone();
     let mut mirrored = Vec::new();
+    let mut mirrored_corners = Vec::new();
     let mut owners: Vec<u32> = (0..cage.topology.face_count() as u32).collect();
     for (f, face) in cage.topology.faces().enumerate() {
         // A polygon wholly on the seam becomes a duplicate after the
@@ -330,6 +606,7 @@ fn reflect(
         mirrored.clear();
         for i in std::iter::once(0).chain((1..face.len()).rev()) {
             mirrored.push(remap[face[i] as usize]);
+            mirrored_corners.push(offset + i);
             if !uv.is_empty() {
                 uv.push(uv[offset + i]);
             }
@@ -348,20 +625,24 @@ fn reflect(
             }
         }
     }
+    let mut compact_src = None;
     // Older Mirror records target the copied vertex. Blender compacts
     // unmerged originals first, then all reflected vertices in source order.
     if !keep_source && positions.len() != 2 * remap.len() {
         let mut compact = Vec::with_capacity(positions.len());
+        let mut src_idx = Vec::with_capacity(positions.len());
         let mut order = vec![0u32; positions.len()];
         for (i, &target) in remap.iter().enumerate() {
             if target as usize != i {
                 order[i] = compact.len() as u32;
                 compact.push(positions[i]);
+                src_idx.push(i);
             }
         }
         for target in remap {
             order[target as usize] = compact.len() as u32;
             compact.push(positions[target as usize]);
+            src_idx.push(target as usize);
         }
         for v in &mut topology.indices {
             *v = order[*v as usize];
@@ -370,7 +651,13 @@ fn reflect(
             *edge = edge.map(|v| order[v as usize]);
         }
         positions = compact;
+        compact_src = Some(src_idx);
     }
+    extra.extend_mirrored(
+        &mirrored_corners,
+        &new_point_sources,
+        compact_src.as_deref(),
+    );
     Cage::from_parts(
         engine,
         engine.upload_owned(positions)?,
@@ -390,6 +677,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         face_offsets: mesh.face_offsets.iter().map(|&i| i as u32).collect(),
     };
     let mut uv = mesh.uvs.to_vec();
+    let mut extra = ExtraLayers::from_mesh(mesh);
     ensure!(
         uv.is_empty() || uv.len() == topo.indices.len(),
         "invalid UV domain"
@@ -461,6 +749,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     &engine,
                     &cage,
                     &mut uv,
+                    &mut extra,
                     *matrix,
                     *tolerance,
                     *keep_source,
@@ -481,10 +770,11 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     })
                     .sum::<usize>();
                 charge(remaining, corners.max(cage.vertex_count()))?;
-                cage = triangulate(&engine, &cage, &mut uv, *min, *quad, *ngon)?;
+                cage = triangulate(&engine, &cage, &mut uv, &mut extra, *min, *quad, *ngon)?;
                 continue;
             }
             Step::Boolean(operand) => {
+                extra.clear_all();
                 cage = boolean::apply(&engine, &cage, &mut uv, operand, remaining)?;
                 cage.validate()?;
                 ensure!(
@@ -507,13 +797,15 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     op.apply_flipped(&engine, &cage)?
                 };
                 next.validate()?;
+                let solidify_mod = Modifier::Solidify(op.clone());
                 if !uv.is_empty() {
-                    uv = corner_uv::remap(&Modifier::Solidify(op.clone()), &cage, &next, &uv)?;
+                    uv = corner_uv::remap(&solidify_mod, &cage, &next, &uv)?;
                     ensure!(
                         uv.len() == next.topology.indices.len(),
                         "UV topology mismatch"
                     );
                 }
+                extra.remap_op(&solidify_mod, &cage, &next);
                 cage = next;
             }
             Step::VectorNoise(settings) => {
@@ -550,6 +842,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     BevelLimit::None
                 };
                 ensure!(!outer_arc && material.is_none(), "unsupported bevel fan");
+                extra.clear_all();
                 cage = selective_bevel::apply_with_options(
                     &engine, &cage, &mut uv, op, options, limit, remaining,
                 )?;
@@ -567,6 +860,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     let Modifier::Bevel(bevel) = op else {
                         anyhow::bail!("partial bevel edge mask");
                     };
+                    extra.clear_all();
                     cage =
                         selective_bevel::apply(&engine, &cage, &mut uv, bevel, *angle, remaining)?;
                     cage.validate()?;
@@ -597,6 +891,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                         index == 1,
                     )
                 {
+                    extra.clear_all();
                     next.validate()?;
                     cage = next;
                     continue;
@@ -646,6 +941,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                         "UV topology mismatch"
                     );
                 }
+                extra.remap_op(op, &cage, &next);
                 if let Modifier::Bevel(bevel) = op
                     && bevel.mode == ba_geonodes_gpu::BevelMode::Edges
                     && bevel.segments == 3
@@ -683,6 +979,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         uvs: uv.into(),
         ..Mesh::default()
     };
+    extra.attach(&mut result);
     if !ordered.is_empty() {
         let mut lookup = std::collections::HashMap::new();
         for [a, b] in ordered {
@@ -753,7 +1050,16 @@ pub(super) fn lower_with_cage(
         worlds: &worlds,
         active: std::cell::RefCell::new(Vec::new()),
     };
-    lower_in_with_cage(file, mesh, object, slots, skin, remaining, &nodes, evaluated_cage)
+    lower_in_with_cage(
+        file,
+        mesh,
+        object,
+        slots,
+        skin,
+        remaining,
+        &nodes,
+        evaluated_cage,
+    )
 }
 
 pub(super) fn lower_in(

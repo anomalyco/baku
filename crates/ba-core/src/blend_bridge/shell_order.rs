@@ -62,8 +62,10 @@ pub(super) fn restore(source: &Mesh, shell: &mut Mesh) -> Option<()> {
             edges.push(edge);
         }
     }
-    let mut verts = Vec::with_capacity(shell.corner_verts.len());
-    let mut corner_edges = Vec::with_capacity(shell.corner_verts.len());
+    let corners_len = shell.corner_verts.len();
+    let mut order = Vec::with_capacity(corners_len);
+    let mut verts = Vec::with_capacity(corners_len);
+    let mut corner_edges = Vec::with_capacity(corners_len);
     let mut uvs = Vec::with_capacity(shell.uvs.len());
     let mut materials = Vec::with_capacity(shell.face_count());
     let mut sharp = Vec::with_capacity(shell.face_count());
@@ -83,6 +85,7 @@ pub(super) fn restore(source: &Mesh, shell: &mut Mesh) -> Option<()> {
             let b = face[(j + 1) % face.len()];
             verts.push(a);
             corner_edges.push(*ids.get(&key(a, b))?);
+            order.push(start + j);
             if !shell.uvs.is_empty() {
                 uvs.push(shell.uvs[start + j]);
             }
@@ -90,10 +93,37 @@ pub(super) fn restore(source: &Mesh, shell: &mut Mesh) -> Option<()> {
         materials.push(shell.material_indices[f]);
         sharp.push(shell.sharp_face[f]);
     }
+    let active_idx = shell
+        .uv_maps
+        .iter()
+        .position(|l| std::sync::Arc::ptr_eq(&shell.uvs, &l.values));
     shell.edges = edges;
     shell.corner_edges = corner_edges;
     shell.corner_verts = verts;
     shell.uvs = uvs.into();
+    for (idx, layer) in shell.uv_maps.iter_mut().enumerate() {
+        if layer.domain == ba_blend::mesh::MeshDomain::Corner && layer.values.len() == corners_len {
+            if Some(idx) == active_idx {
+                layer.values = shell.uvs.clone();
+            } else {
+                layer.values = order.iter().map(|&c| layer.values[c]).collect();
+            }
+        }
+    }
+    for attr in &mut shell.float2_attributes {
+        if attr.domain == ba_blend::mesh::MeshDomain::Corner && attr.values.len() == corners_len {
+            if let Some(m) = shell.uv_maps.iter().find(|l| l.name == attr.name) {
+                attr.values = m.values.clone();
+            } else {
+                attr.values = order.iter().map(|&c| attr.values[c]).collect();
+            }
+        }
+    }
+    for color in &mut shell.colors {
+        if color.domain == ba_blend::mesh::MeshDomain::Corner && color.values.len() == corners_len {
+            color.values = order.iter().map(|&c| color.values[c]).collect();
+        }
+    }
     shell.material_indices = materials;
     shell.sharp_face = sharp;
     Some(())
