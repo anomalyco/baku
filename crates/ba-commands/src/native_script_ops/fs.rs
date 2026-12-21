@@ -258,6 +258,7 @@ impl Jail {
     }
 
     /// Let the run read `path`, an asset the extension store verified against `spec`.
+    #[cfg(feature = "script")]
     pub(super) fn grant_asset(&self, path: PathBuf, spec: ba_ext::AssetSpec) {
         self.asset_views
             .lock()

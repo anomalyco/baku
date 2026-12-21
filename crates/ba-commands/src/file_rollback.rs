@@ -526,30 +526,6 @@ pub(crate) fn missing_dirs(dir: Option<&Path>) -> Vec<PathBuf> {
     missing
 }
 
-/// Only adopt a file's stamp after the publisher has committed. A
-/// locally rolled back or refused publication must not replace the stamp
-/// of an earlier write with an unrelated external edit.
-pub(crate) fn publication<T>(
-    ctx: &mut crate::CommandContext<'_>,
-    publish: impl FnOnce(&mut crate::CommandContext<'_>, &mut Vec<PathBuf>) -> Result<T, CommandError>,
-) -> Result<T, CommandError> {
-    let point = ctx.state.files.next_seq();
-    let mut keys = Vec::new();
-    let result = publish(ctx, &mut keys);
-    if result.is_ok() {
-        for key in keys {
-            ctx.state.after_file_write(&key);
-        }
-    } else if ctx.state.files.touched_since(point) {
-        let store = ctx.state.file_store();
-        let journal = &mut ctx.state.files;
-        journal.events.retain(|entry| entry.seq < point);
-        journal.unkept.retain(|entry| entry.seq < point);
-        journal.collect_unreferenced(&store);
-    }
-    result
-}
-
 /// Command-local rollback also runs for a caught error (no script abort).
 /// Record only mkdir calls we won, and remove only empty directories.
 #[derive(Default)]

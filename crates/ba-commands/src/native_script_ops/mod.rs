@@ -60,6 +60,7 @@
 //! policy before it runs, as a courtesy with a clear error: its body reaches the document only
 //! through `D` and `C`, and it is their host functions that hold the boundary.
 
+#[cfg(feature = "script")]
 mod changes;
 pub mod fs;
 mod origin;

@@ -725,28 +725,7 @@ fn slot_request(settings: &Settings) -> (SlotRequest, u64) {
     (request, peak)
 }
 
-/// Clearance already has the Blender fallback in hand. Take the normal
-/// admission path (fair queue, live caps and VRAM reservations), withdrawing
-/// on the first wait rather than blocking a pose edit behind a render.
-/// Ok(None) means admission is disabled or the enclosing command owns it.
-pub(super) fn opportunistic_slot(config: &BaConfig) -> Result<Option<Admission>, AcquireError> {
-    if SCOPE.with(|s| {
-        s.borrow()
-            .as_ref()
-            .is_some_and(|scope| scope.held.is_some())
-    }) {
-        return Ok(None);
-    }
-    let slot = settings(config, true).map(try_admission).transpose();
-    // Even immediate fallback can wait on the admission lock.
-    match &slot {
-        Ok(Some(admission)) => crate::phases::wait(admission.waited, false),
-        Err(AcquireError::Cancelled { waited, .. }) => crate::phases::wait(*waited, false),
-        _ => {}
-    }
-    slot
-}
-
+#[cfg(test)]
 fn try_admission(settings: Settings) -> Result<Admission, AcquireError> {
     let (request, _) = slot_request(&settings);
     // acquire checks cancellation only after an unsuccessful admission.
