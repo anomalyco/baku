@@ -377,6 +377,7 @@ mod native {
                 "ao",
                 "bent_normal",
                 "curvature",
+                "thickness",
                 "height",
                 "material_id",
                 "vertex_color",
@@ -466,7 +467,8 @@ mod native {
                         ([byte(0.5 + 0.5 * height / 0.1); 3], 3)
                     }
                     "vertex_color" => ([255; 3], 1),
-                    _ => ([0; 3], 1),
+                    "thickness" | "material_id" => ([0; 3], 1),
+                    _ => return Err(format!("unexpected map {map}")),
                 };
                 check(
                     (0..3).all(|k| (i32::from(pixel.0[k]) - expected[k]).abs() <= tolerance),

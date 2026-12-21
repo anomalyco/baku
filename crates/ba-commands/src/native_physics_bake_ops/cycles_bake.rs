@@ -555,7 +555,14 @@ fn worker_candidates(
 ) -> Vec<PathBuf> {
     let name = executable_name();
     let mut candidates: Vec<PathBuf> = named.into_iter().map(PathBuf::from).collect();
-    candidates.extend(exe.map(|exe| exe.with_file_name(name)));
+    if let Some(exe) = exe {
+        candidates.push(exe.with_file_name(name));
+        if let Some(bin) = exe.parent().filter(|dir| dir.ends_with("bin"))
+            && let Some(prefix) = bin.parent()
+        {
+            candidates.push(prefix.join("lib/cycles").join(name));
+        }
+    }
     candidates.extend(home.map(|home| home.join(".local/share/baku/current/bin").join(name)));
     candidates.extend(
         std::env::split_paths(&path.unwrap_or_default())
@@ -1490,6 +1497,18 @@ mod tests {
                     .join(name),
                 absolute("opt").join(name),
                 absolute("usr").join(name),
+            ]
+        );
+        assert_eq!(
+            worker_candidates(
+                Vec::new(),
+                Some(absolute("prefix").join("bin/ba")),
+                None,
+                None
+            ),
+            [
+                absolute("prefix").join("bin").join(name),
+                absolute("prefix").join("lib/cycles").join(name)
             ]
         );
         assert!(worker_candidates(Vec::new(), None, None, None).is_empty());
