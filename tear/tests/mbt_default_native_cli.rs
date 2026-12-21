@@ -765,3 +765,63 @@ fn daemon_generation_owns_checkpoint_and_reason() {
     assert_eq!(next["engine"], "ba-daemon");
     assert!(next.get("fallback_reason").is_none());
 }
+
+#[test]
+fn dot_notation_image_commands_are_measured_in_the_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (name, value) in [("01.png", 40), ("02.png", 70)] {
+        image::RgbImage::from_pixel(2, 3, image::Rgb([value; 3]))
+            .save(dir.join(name))
+            .unwrap();
+    }
+    // No daemon exists and none may be started: a daemon route would fail here.
+    let cli = |args: &[&str]| {
+        let out = ba(dir)
+            .arg("--no-start")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty(), "{args:?} printed a hint");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(
+        cli(&["image.stats", "--path", "01.png"]),
+        cli(&["image", "stats", "01.png"])
+    );
+    assert_eq!(
+        cli(&["image.diff", "--a", "01.png", "--b", "02.png"]),
+        cli(&["image", "diff", "01.png", "02.png"])
+    );
+    let series = cli(&["image.diff", "--sequence", "*.png"]);
+    assert_eq!(series["results"][0]["a"], "01.png");
+    assert_eq!(series["results"][0]["b"], "02.png");
+    let absolute = dir.join("01.png");
+    let batch = cli(&[
+        "image.stats",
+        "--json",
+        &json!({"paths":["./02.png",absolute,"*.png"]}).to_string(),
+    ]);
+    let names: Vec<&Value> = batch["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["path"])
+        .collect();
+    assert_eq!(json!(names), json!(["./02.png", absolute, "01.png", "02.png"]));
+    let missing = ba(dir)
+        .args(["image.stats", "--path", "absent.png"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let body: Value = serde_json::from_slice(&missing.stderr).unwrap();
+    assert_eq!(body["error"]["code"], "VALIDATION_ERROR", "{body}");
+    assert!(!dir.join("native").exists(), "no session was touched");
+}
