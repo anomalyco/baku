@@ -3,10 +3,12 @@
 (deny default)
 (import "dyld-support.sb")
 (deny network*)
-(deny process-fork)
-(allow process-exec (literal (param "EXEC")))
-(allow signal (target self))
-(allow process-info* (target self))
+(allow process-fork)
+(allow process-exec
+    (literal (param "EXEC"))
+    (literal (string-append (param "LIB") "/ba-cycles-worker")))
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
 (allow sysctl-read)
 (allow sysctl-write (sysctl-name "kern.wq_limit_cooperative_threads"))
 (allow file-read-metadata file-test-existence

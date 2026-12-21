@@ -8,7 +8,7 @@
 //!   of a **restricted logon token**,
 //! * a **kill-on-close Job Object** with user-CPU time, memory and active-process limits,
 //!   assigned atomically at process creation,
-//! * a private runtime copy (`runtime\bin` plus the adjacent `..\lib\5.3` Blender root) and a
+//! * a private runtime copy (`runtime\bin` for the daemon and `runtime\lib` for the Cycles runtime) and a
 //!   private scene copy, with explicit DACLs naming the user and the AppContainer SID,
 //! * a private output and scratch tree with a **low mandatory integrity label**, so only that tree
 //!   is writable by the low-integrity child,
@@ -16,7 +16,7 @@
 //!   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, with a cleared fixed environment,
 //! * a private non-interactive window station for the runtime's USER32 dependency.
 //!
-//! Every proof is repeated in [`child_paths`] inside the child before Blender loads. The frame is
+//! Every proof is repeated in [`child_paths`] inside the child before any scene loads. The frame is
 //! written only in the private tree and copied into the caller's empty output directory by
 //! [`Job::try_wait`] after a successful exit, so caller files never carry an AppContainer ACE.
 
@@ -55,8 +55,9 @@ const SCENE_NAME: &str = "scene.blend";
 const RUNTIME_DIR: &str = "runtime";
 const BIN_DIR: &str = "bin";
 const LIB_DIR: &str = "lib";
-const BLENDER_VERSION: &str = "5.3";
-const BAKU_DLL: &str = "baku.dll";
+const WORKER_EXE: &str = "ba-cycles-worker.exe";
+const COLORMANAGEMENT_DIR: &str = "colormanagement";
+const OCIO_CONFIG: &str = "config.ocio";
 const JOBS_DIR: &str = "jobs";
 const HOME_DIR: &str = "home";
 const TEMP_DIR: &str = "temp";
@@ -69,8 +70,9 @@ const TRAVERSE: u32 = 0x0000_0020;
 const DELETE: u32 = 0x0001_0000;
 const ALLOWED_ENV: &[&str] = &[
     "APPDATA",
-    "BAKU_LIB_DIR",
+    "BA_CYCLES_WORKER",
     "LOCALAPPDATA",
+    "OCIO",
     "PATH",
     "SYSTEMROOT",
     "TEMP",
@@ -794,11 +796,16 @@ fn child_environment(root: &Path) -> Result<Vec<u16>> {
     let jobs = root.join(JOBS_DIR);
     let home = jobs.join(HOME_DIR);
     let temp = jobs.join(TEMP_DIR);
-    let path = format!("{};{system_root}\\System32;{system_root}", bin.display());
+    let path = format!(
+        "{};{};{system_root}\\System32;{system_root}",
+        bin.display(),
+        lib.display()
+    );
     let entries = [
         ("APPDATA", home.join("AppData").join("Roaming")),
-        ("BAKU_LIB_DIR", lib),
+        ("BA_CYCLES_WORKER", lib.join(WORKER_EXE)),
         ("LOCALAPPDATA", home.join("AppData").join("Local")),
+        ("OCIO", lib.join(COLORMANAGEMENT_DIR).join(OCIO_CONFIG)),
         ("PATH", PathBuf::from(path)),
         ("SYSTEMROOT", PathBuf::from(system_root.clone())),
         ("TEMP", temp.clone()),
@@ -816,9 +823,9 @@ fn child_environment(root: &Path) -> Result<Vec<u16>> {
     Ok(block)
 }
 
-/// Both trees copied for every cold job. Measure the installed generation
+/// Runtime tree copied for every cold job. Measure the installed generation
 /// once, using the same reparse-point policy as copy_tree.
-pub fn runtime_bytes(bin: &Path) -> Result<u64> {
+pub fn runtime_bytes(lib: &Path) -> Result<u64> {
     fn tree(dir: &Path) -> Result<u64> {
         ensure!(!is_reparse(attributes(dir)?), "invalid runtime directory");
         std::fs::read_dir(dir)?.try_fold(0u64, |total, entry| {
@@ -833,26 +840,18 @@ pub fn runtime_bytes(bin: &Path) -> Result<u64> {
             total.checked_add(size).context("oversized runtime")
         })
     }
-    let blender = bin
-        .parent()
-        .context("missing runtime root")?
-        .join(LIB_DIR)
-        .join(BLENDER_VERSION);
-    tree(bin)?
-        .checked_add(tree(&blender)?)
-        .context("oversized runtime")
+    tree(lib)
 }
 
 #[test]
-fn runtime_measurement_includes_nested_blender_files() {
+fn runtime_measurement_includes_nested_cycles_files() {
     let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join(BIN_DIR);
-    let data = dir.path().join(LIB_DIR).join(BLENDER_VERSION).join("data");
-    std::fs::create_dir(&bin).unwrap();
+    let lib = dir.path().join("cycles");
+    let data = lib.join(COLORMANAGEMENT_DIR);
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(bin.join("baku.dll"), [1; 10]).unwrap();
-    std::fs::write(data.join("resource"), [2; 23]).unwrap();
-    assert_eq!(runtime_bytes(&bin).unwrap(), 33);
+    std::fs::write(lib.join(WORKER_EXE), [1; 10]).unwrap();
+    std::fs::write(data.join(OCIO_CONFIG), [2; 23]).unwrap();
+    assert_eq!(runtime_bytes(&lib).unwrap(), 33);
 }
 
 fn copy_tree(source: &Path, destination: &Path, buffer: &mut [u8]) -> Result<()> {
@@ -1101,8 +1100,9 @@ unsafe impl Send for Job {}
 impl Job {
     /// Starts one contained `--render-child` under a fresh per-job AppContainer.
     ///
-    /// `exe` is the daemon to copy and run, `lib` its runtime `bin` directory (holding `baku.dll`,
-    /// with the adjacent `..\lib\5.3` Blender root), `scene` one verified scene copy and `output` a
+    /// `exe` is the daemon to copy and run, `lib` its Cycles runtime directory (holding
+    /// `ba-cycles-worker.exe`, sibling DLLs and `colormanagement\config.ocio`), `scene` one
+    /// verified scene copy and `output` a
     /// fresh, empty directory that receives `frame.png` after a successful exit.
     pub fn spawn(
         exe: &Path,
@@ -1146,25 +1146,24 @@ impl Job {
             );
         }
 
-        let dll = lib.join(BAKU_DLL);
-        let dll_info = std::fs::symlink_metadata(&dll)
-            .with_context(|| format!("inspect {}", dll.display()))?;
+        let worker = lib.join(WORKER_EXE);
+        let worker_info = std::fs::symlink_metadata(&worker)
+            .with_context(|| format!("inspect {}", worker.display()))?;
         ensure!(
-            dll_info.is_file() && !is_reparse(attributes(&dll)?),
-            "{} is not the runtime's {}",
+            worker_info.is_file() && !is_reparse(attributes(&worker)?),
+            "{} is missing {}",
             lib.display(),
-            BAKU_DLL
+            WORKER_EXE
         );
-        let runtime_root = lib
-            .parent()
-            .ok_or_else(|| anyhow!("{} has no runtime root", lib.display()))?;
-        let blender = runtime_root.join(LIB_DIR).join(BLENDER_VERSION);
+        let ocio = lib.join(COLORMANAGEMENT_DIR).join(OCIO_CONFIG);
+        let ocio_info = std::fs::symlink_metadata(&ocio)
+            .with_context(|| format!("inspect {}", ocio.display()))?;
         ensure!(
-            blender.is_dir(),
+            ocio_info.is_file() && !is_reparse(attributes(&ocio)?),
             "{} is missing {}\\{}",
-            runtime_root.display(),
-            LIB_DIR,
-            BLENDER_VERSION
+            lib.display(),
+            COLORMANAGEMENT_DIR,
+            OCIO_CONFIG
         );
         let scene_info = std::fs::symlink_metadata(scene)
             .with_context(|| format!("inspect {}", scene.display()))?;
@@ -1198,12 +1197,9 @@ impl Job {
             .parent()
             .context("private job directory")?
             .join(format!("job-{}", hex::encode(crate::random::<8>())));
-        ensure!(
-            !root.starts_with(lib) && !root.starts_with(&blender),
-            "job inside runtime"
-        );
+        ensure!(!root.starts_with(lib), "job inside runtime");
         let mut guard = RootGuard::new(root.clone())?;
-        let mut staged = stage_job(&root, exe, lib, &blender, scene, &user, &app)?;
+        let mut staged = stage_job(&root, exe, lib, scene, &user, &app)?;
 
         let (stdin_read, stdin_write) = pipe()?;
         let nul = nul_handle()?;
@@ -1284,7 +1280,6 @@ fn stage_job(
     root: &Path,
     exe: &Path,
     lib: &Path,
-    blender_source: &Path,
     scene: &Path,
     user: &Sid,
     app: &Sid,
@@ -1315,10 +1310,6 @@ fn stage_job(
     let lib_root = runtime.join(LIB_DIR);
     create_dir(&lib_root)?;
     set_dacl(&lib_root, &read_acl)?;
-
-    let blender = lib_root.join(BLENDER_VERSION);
-    create_dir(&blender)?;
-    set_dacl(&blender, &read_acl)?;
 
     let input = root.join(IN_DIR);
     create_dir(&input)?;
@@ -1358,8 +1349,7 @@ fn stage_job(
         .with_context(|| format!("create {}", home.display()))?;
 
     let mut buffer = vec![0u8; COPY_BUFFER];
-    copy_tree(lib, &bin, &mut buffer)?;
-    copy_tree(blender_source, &blender, &mut buffer)?;
+    copy_tree(lib, &lib_root, &mut buffer)?;
     copy_file(scene, &input.join(SCENE_NAME), &mut buffer)?;
     let exe_name = exe
         .file_name()
@@ -1634,7 +1624,7 @@ impl Drop for Job {
 
 /// Proves the calling process is the job's contained child and returns its fixed inputs.
 ///
-/// Called by the trusted bootstrap before Blender or any peer data is touched. The scene is read
+/// Called by the trusted bootstrap before any scene or peer data is touched. The scene is read
 /// only; the directory is the only place the child may write, and the child creates `frame.png`
 /// there itself.
 pub fn child_paths() -> Result<(PathBuf, PathBuf)> {
@@ -1716,14 +1706,12 @@ mod tests {
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().expect("fixture directory");
         let runtime = dir.path().join("runtime");
-        let bin = runtime.join(BIN_DIR);
-        let blender = runtime.join(LIB_DIR).join(BLENDER_VERSION);
-        std::fs::create_dir_all(&bin).expect("runtime bin");
-        std::fs::create_dir_all(blender.join("datafiles")).expect("blender layout");
-        std::fs::write(bin.join(BAKU_DLL), b"fake baku").expect("baku.dll");
-        std::fs::write(bin.join("extra.dat"), b"extra").expect("extra runtime file");
-        std::fs::write(blender.join("datafiles").join("fake.bin"), b"blender 5.3")
-            .expect("blender data");
+        let bin = runtime.join(LIB_DIR).join("cycles");
+        let ocio = bin.join(COLORMANAGEMENT_DIR);
+        std::fs::create_dir_all(&ocio).expect("cycles runtime");
+        std::fs::write(bin.join(WORKER_EXE), b"fake worker").expect("worker exe");
+        std::fs::write(bin.join("extra.dll"), b"extra").expect("extra runtime dll");
+        std::fs::write(ocio.join(OCIO_CONFIG), b"ocio").expect("ocio config");
         let scene = dir.path().join("scene.blend");
         std::fs::write(&scene, b"BLENDER-sentinel-scene").expect("scene");
         let output = dir.path().join("output");
@@ -2009,33 +1997,24 @@ mod tests {
 
         match std::env::current_exe()
             .ok()
-            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .and_then(|exe| exe.parent().and_then(Path::parent).map(Path::to_path_buf))
         {
-            Some(bin) => {
-                expect!("runtime_dll", bin.join(BAKU_DLL).is_file());
+            Some(runtime) => {
+                let lib = runtime.join(LIB_DIR);
+                expect!("runtime_worker", lib.join(WORKER_EXE).is_file());
                 expect!(
                     "runtime_write_denied",
                     std::fs::OpenOptions::new()
                         .append(true)
-                        .open(bin.join("extra.dat"))
+                        .open(lib.join("extra.dll"))
                         .is_err()
                 );
-                let layout = bin
-                    .parent()
-                    .map(|runtime| {
-                        runtime
-                            .join(LIB_DIR)
-                            .join(BLENDER_VERSION)
-                            .join("datafiles")
-                            .join("fake.bin")
-                            .is_file()
-                    })
-                    .unwrap_or(false);
-                expect!("blender_layout", layout);
+                let layout = lib.join(COLORMANAGEMENT_DIR).join(OCIO_CONFIG).is_file();
+                expect!("cycles_layout", layout);
             }
             None => {
-                expect!("runtime_dll", false);
-                expect!("blender_layout", false);
+                expect!("runtime_worker", false);
+                expect!("cycles_layout", false);
             }
         }
 
@@ -2155,9 +2134,9 @@ mod tests {
                 "network_denied",
                 "named_object_denied",
                 "stdin_pipe",
-                "runtime_dll",
+                "runtime_worker",
                 "runtime_write_denied",
-                "blender_layout",
+                "cycles_layout",
             ],
         );
         drop(listener);
