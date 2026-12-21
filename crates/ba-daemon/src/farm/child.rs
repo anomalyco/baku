@@ -105,8 +105,6 @@ const OUTPUT: &str = "/out/frame.png";
 /// The worker's input-bundle cap, checked before any allocation.
 #[cfg(target_os = "linux")]
 const MAX_INPUT_BYTES: u64 = ba_farm::MAX_SCENE as u64;
-/// The worker's returned-image cap (256 MiB), checked before writing.
-const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 /// A run cannot hold more units than Blender's frame range has positions.
 const MAX_ORDINAL: u32 = (MAX_FRAME as u32) * 2;
 /// A recipe table index is bounded to a small u16-sized table in v1.
@@ -1037,12 +1035,6 @@ fn scene_cycles_device(engine: &BlenderEngine) -> Option<String> {
 fn validate_frame(frame: &[u8], dimensions: [u32; 2]) -> Result<()> {
     if frame.is_empty() {
         bail!("render produced an empty frame");
-    }
-    if frame.len() > MAX_FRAME_BYTES {
-        bail!(
-            "render produced {} bytes, over the {MAX_FRAME_BYTES} byte frame cap",
-            frame.len()
-        );
     }
     const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
     if frame.get(..8) != Some(PNG_SIGNATURE.as_slice())

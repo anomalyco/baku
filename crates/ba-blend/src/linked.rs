@@ -1,4 +1,4 @@
-//! Recursive, bounded resolution of linked libraries and library overrides.
+//! Depth-first resolution of linked libraries and library overrides.
 //!
 //! This module is a pure read-only analysis layer over [`Blend`]. It never
 //! opens files: every external library is requested through a
@@ -26,15 +26,9 @@ pub const LIBRARY_FLAG_IS_ARCHIVE: u16 = 1 << 0;
 pub const LIBRARY_FLAG_IS_EXTERNAL: u16 = 1 << 1;
 
 /// Default maximum library nesting depth (the root file is depth zero).
-pub const DEFAULT_MAX_DEPTH: usize = 16;
+pub const DEFAULT_MAX_DEPTH: usize = usize::MAX;
 /// Default maximum number of files in a resolved graph, including the root.
-pub const DEFAULT_MAX_FILES: usize = 256;
-/// Maximum number of override properties parsed from one `IDOverrideLibrary`.
-pub const MAX_OVERRIDE_PROPERTIES: usize = 4096;
-/// Maximum number of operations parsed from one override property.
-pub const MAX_OVERRIDE_OPERATIONS: usize = 4096;
-/// Maximum number of top-level IDs retained per file.
-pub const MAX_IDS_PER_FILE: usize = 1_000_000;
+pub const DEFAULT_MAX_FILES: usize = usize::MAX;
 
 /// Index of a file in a [`LinkedGraph`]. The root file is always index zero.
 pub type FileId = usize;
@@ -174,7 +168,7 @@ pub struct OverrideProperty {
     /// Parsed operations in list order.
     pub operations: Vec<OverrideOperation>,
     /// True if the operation list was truncated by a cycle, type mismatch,
-    /// or the operation limit; details are in graph warnings.
+    /// or dangling pointer; details are in graph warnings.
     pub operations_truncated: bool,
 }
 
@@ -190,7 +184,7 @@ pub struct IdOverride {
     /// Parsed properties in list order.
     pub properties: Vec<OverrideProperty>,
     /// True if the property list was truncated by a cycle, type mismatch,
-    /// or the property limit; details are in graph warnings.
+    /// or dangling pointer; details are in graph warnings.
     pub properties_truncated: bool,
 }
 
@@ -359,8 +353,6 @@ pub enum LinkedWarningKind {
     InvalidIdName { name: String },
     /// A second ID with the same code and name in one file was ignored.
     DuplicateId { key: IdKey },
-    /// The per-file ID cap was reached; remaining IDs were ignored.
-    TooManyIds { limit: usize },
     /// An `override_library` pointer was null-checked but did not address an
     /// `IDOverrideLibrary` struct.
     InvalidOverridePointer { pointer: u64 },
@@ -369,8 +361,6 @@ pub enum LinkedWarningKind {
         expected: &'static str,
         found: String,
     },
-    /// A bounded list reached its item cap.
-    TruncatedList { list: &'static str, limit: usize },
     /// A linked list revisited an item address.
     CyclicList { list: &'static str },
     /// A persisted ID pointer did not address an ID in the same file.
@@ -486,7 +476,7 @@ pub struct ResolveOptions {
     /// and to detect a library cycle back to the root. `None` leaves relative
     /// paths unresolved and means the root has no cache key.
     pub root_path: Option<String>,
-    /// Maximum library nesting depth (hard cap 64); root is depth zero. Zero disables
+    /// Maximum library nesting depth; root is depth zero. Zero disables
     /// loading any linked file.
     pub max_depth: usize,
     /// Maximum number of files including the root. Values below one behave
@@ -557,6 +547,7 @@ impl LinkedGraph {
             known: HashMap::new(),
             missing: HashSet::new(),
             active: Vec::new(),
+            next: None,
             warnings: Vec::new(),
         };
         builder.resolve_root(blend)
@@ -893,7 +884,6 @@ fn fill_pointer(
 // namespace used during resolution. Keep each decoded library once,
 // including packed children of external files, in graph index order.
 pub(crate) struct FileViews {
-    pub(crate) remaining: usize,
     pub(crate) children: Vec<Option<Blend<'static>>>,
 }
 
@@ -906,6 +896,7 @@ struct Builder<'p, P: ?Sized> {
     known: HashMap<String, FileId>,
     missing: HashSet<String>,
     active: Vec<FileId>,
+    next: Option<Blend<'static>>,
     warnings: Vec<LinkedWarning>,
 }
 
@@ -942,9 +933,34 @@ impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
         } else {
             &root_path
         };
-        let links = self.resolve_file_libraries(blend, 0, base, 0)?;
-        self.files[0].libraries = links;
-        self.active.pop();
+        // Keep the DFS on the heap: a valid library chain can be deeper
+        // than the thread stack. Only active ancestors count as cycles.
+        let mut pending = vec![(
+            0,
+            base.to_owned(),
+            blend.libraries().collect::<Vec<_>>().into_iter(),
+            None::<Blend<'static>>,
+        )];
+        while let Some((id, path, libs, child)) = pending.last_mut() {
+            let Some(library) = libs.next() else {
+                let (id, _, _, child) = pending.pop().unwrap();
+                self.active.pop();
+                if let (Some(views), Some(child)) = (self.retain.as_deref_mut(), child) {
+                    views.children[id - 1] = Some(child);
+                }
+                continue;
+            };
+            let depth = self.files[*id].depth;
+            let source = child.as_ref().unwrap_or(blend);
+            let link = self.resolve_library(source, *id, path, depth, library)?;
+            self.files[*id].libraries.push(link);
+            if let Some(next) = self.next.take() {
+                let id = self.files.len() - 1;
+                self.active.push(id);
+                let libs = next.libraries().collect::<Vec<_>>().into_iter();
+                pending.push((id, self.files[id].path.clone(), libs, Some(next)));
+            }
+        }
 
         let mut graph = LinkedGraph {
             files: self.files,
@@ -954,22 +970,6 @@ impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
         };
         graph.finish_resolution();
         Ok(graph)
-    }
-
-    fn resolve_file_libraries(
-        &mut self,
-        blend: &Blend<'_>,
-        file_id: FileId,
-        declaring_path: &str,
-        depth: usize,
-    ) -> Result<Vec<LibraryLink>, LinkedError> {
-        let libraries: Vec<Library> = blend.libraries().collect();
-        let mut links = Vec::with_capacity(libraries.len());
-        for library in libraries {
-            let link = self.resolve_library(blend, file_id, declaring_path, depth, library)?;
-            links.push(link);
-        }
-        Ok(links)
     }
 
     fn resolve_library(
@@ -1072,14 +1072,14 @@ impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
         }
 
         let child_depth = depth.saturating_add(1);
-        if child_depth > self.options.max_depth.min(64) {
+        if child_depth > self.options.max_depth {
             link.status = LibraryStatus::DepthLimited;
             self.warnings.push(LinkedWarning {
                 file: from_file,
                 id: None,
                 kind: LinkedWarningKind::DepthLimit {
                     path: resolved_path,
-                    limit: self.options.max_depth.min(64),
+                    limit: self.options.max_depth,
                 },
             });
             return Ok(link);
@@ -1169,57 +1169,27 @@ impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
             path: path.clone(),
             source,
         };
-        if let Some(views) = self.retain.as_deref_mut() {
-            if bytes.len() > views.remaining {
-                return Err(invalid(crate::Error::Invalid(
-                    "linked file budget exceeded",
-                )));
-            }
-            let blend = Blend::from_reader(bytes, views.remaining).map_err(invalid)?;
-            // A caller that only knows the document directory has no
-            // basename to compare. Match a back-link by the entire
-            // decoded buffer rather than guessing a filename.
-            if self.anonymous_root == Some(blend.as_bytes()) {
-                self.known.insert(key, 0);
-                return Ok(0);
-            }
-            views.remaining -= blend.as_bytes().len().max(bytes.len());
-            views.children.push(None);
-            let id = self.visit_child(key, path, parent, depth, &blend)?;
-            self.retain.as_deref_mut().unwrap().children[id - 1] = Some(blend);
-            Ok(id)
-        } else {
-            let blend = Blend::parse(bytes).map_err(invalid)?;
-            self.visit_child(key, path, parent, depth, &blend)
+        let blend = Blend::from_reader(bytes, usize::MAX).map_err(invalid)?;
+        if self.anonymous_root == Some(blend.as_bytes()) {
+            self.known.insert(key, 0);
+            return Ok(0);
         }
-    }
-
-    fn visit_child(
-        &mut self,
-        key: String,
-        path: String,
-        parent: FileId,
-        depth: usize,
-        blend: &Blend<'_>,
-    ) -> Result<FileId, LinkedError> {
-        let file_id = self.files.len();
-        self.files
-            .push(empty_file(file_id, path.clone(), Some(parent), depth));
-        self.known.insert(key, file_id);
-        self.active.push(file_id);
-        let ids = snapshot_ids(blend, file_id, &mut self.warnings);
-        self.files[file_id].ids = ids;
-        let links = self.resolve_file_libraries(blend, file_id, &path, depth)?;
-        self.files[file_id].libraries = links;
-        self.active.pop();
-        Ok(file_id)
+        if let Some(views) = self.retain.as_deref_mut() {
+            views.children.push(None);
+        }
+        let id = self.files.len();
+        let mut file = empty_file(id, path, Some(parent), depth);
+        file.ids = snapshot_ids(&blend, id, &mut self.warnings);
+        self.files.push(file);
+        self.known.insert(key, id);
+        self.next = Some(blend);
+        Ok(id)
     }
 }
 
 enum ListEnd {
     Complete,
     Cycle,
-    Limit,
     Invalid(String),
     Dangling(u64),
 }
@@ -1237,7 +1207,6 @@ fn list_first<'a>(owner: Value<'a>, field: &str) -> (Option<Value<'a>>, u64) {
 
 fn walk_list<'a>(
     first: Option<Value<'a>>,
-    max: usize,
     seen: &mut HashSet<u64>,
     expected: &str,
     mut visit: impl FnMut(Value<'a>),
@@ -1249,9 +1218,6 @@ fn walk_list<'a>(
         }
         if item.ty() != expected {
             return ListEnd::Invalid(item.ty().to_owned());
-        }
-        if seen.len() > max {
-            return ListEnd::Limit;
         }
         visit(item);
         let pointer = item.ptr("next");
@@ -1324,13 +1290,10 @@ fn parse_override(
             },
         });
     }
-    // An operation node can belong to one property only. Share the
-    // traversal budget across properties so malformed shared tails cannot
-    // amplify one list into thousands of copied operation lists.
+    // An operation belongs to one property. Reject cycles and shared tails.
     let mut seen_operations = HashSet::new();
     let end = walk_list(
         first,
-        MAX_OVERRIDE_PROPERTIES,
         &mut HashSet::new(),
         "IDOverrideLibraryProperty",
         |item| {
@@ -1352,7 +1315,6 @@ fn parse_override(
             }
             let op_end = walk_list(
                 first_op,
-                MAX_OVERRIDE_OPERATIONS,
                 &mut seen_operations,
                 "IDOverrideLibraryPropertyOperation",
                 |op| {
@@ -1368,17 +1330,6 @@ fn parse_override(
                         id: Some(key.clone()),
                         kind: LinkedWarningKind::CyclicList {
                             list: "override operations",
-                        },
-                    });
-                }
-                ListEnd::Limit => {
-                    operations_truncated = true;
-                    warnings.push(LinkedWarning {
-                        file: file_id,
-                        id: Some(key.clone()),
-                        kind: LinkedWarningKind::TruncatedList {
-                            list: "override operations",
-                            limit: MAX_OVERRIDE_OPERATIONS,
                         },
                     });
                 }
@@ -1420,17 +1371,6 @@ fn parse_override(
                 id: Some(key.clone()),
                 kind: LinkedWarningKind::CyclicList {
                     list: "override properties",
-                },
-            });
-        }
-        ListEnd::Limit => {
-            properties_truncated = true;
-            warnings.push(LinkedWarning {
-                file: file_id,
-                id: Some(key.clone()),
-                kind: LinkedWarningKind::TruncatedList {
-                    list: "override properties",
-                    limit: MAX_OVERRIDE_PROPERTIES,
                 },
             });
         }
@@ -1522,16 +1462,6 @@ fn snapshot_ids(
                 kind: LinkedWarningKind::DuplicateId { key },
             });
             continue;
-        }
-        if ids.len() >= MAX_IDS_PER_FILE {
-            warnings.push(LinkedWarning {
-                file: file_id,
-                id: None,
-                kind: LinkedWarningKind::TooManyIds {
-                    limit: MAX_IDS_PER_FILE,
-                },
-            });
-            break;
         }
         let override_pointer = id.ptr("override_library");
         let override_library = if override_pointer != 0 {
@@ -2350,6 +2280,33 @@ mod tests {
     }
 
     #[test]
+    fn deep_library_chain_ends_at_the_actual_cycle() {
+        let (bytes, _) = single_library_root("//1.blend", 0, None, false);
+        let root = Blend::parse(&bytes).unwrap();
+        let mut provider = |request: &LibraryRequest<'_>| -> ProviderResult {
+            let next = if request.depth == 65 {
+                0
+            } else {
+                request.depth + 1
+            };
+            Ok(Some(
+                single_library_root(&format!("//{next}.blend"), 0, None, false).0,
+            ))
+        };
+        let graph = LinkedGraph::resolve(
+            &root,
+            ResolveOptions {
+                root_path: Some("/p/0.blend".into()),
+                ..Default::default()
+            },
+            &mut provider,
+        )
+        .unwrap();
+        assert_eq!(graph.files.len(), 66);
+        assert_eq!(graph.files[65].libraries[0].status, LibraryStatus::Cycle(0));
+    }
+
+    #[test]
     fn enforces_depth_and_file_limits() {
         let (root_bytes, a_bytes, b_bytes) = chain_root();
         let root = Blend::parse(&root_bytes).unwrap();
@@ -2985,7 +2942,7 @@ mod tests {
         std::fs::write(dir.path().join("lib.blend"), &bytes).unwrap();
         symlink("lib.blend", dir.path().join("alias.blend")).unwrap();
 
-        let mut provider = FileLibraryProvider::new(dir.path(), 1 << 20).unwrap();
+        let mut provider = FileLibraryProvider::new(dir.path()).unwrap();
 
         let request = |raw_path: &'static str, resolved_path: &str| LibraryRequest {
             from_file: 0,

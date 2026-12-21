@@ -13,8 +13,6 @@ use std::{
     path::{Component, Path},
 };
 
-const MAX_IMAGE: usize = 64 << 20;
-
 #[derive(Default)]
 struct Cache {
     images: HashMap<u64, Option<usize>>,
@@ -44,7 +42,7 @@ fn image_bytes<'a>(
     image: &Image,
 ) -> Option<Cow<'a, [u8]>> {
     if let Some(packed) = image.packed_bytes(blend) {
-        return (packed.len() <= MAX_IMAGE).then_some(Cow::Borrowed(packed));
+        return Some(Cow::Borrowed(packed));
     }
     let base = base?;
     let relative = Path::new(image.path.strip_prefix("//").unwrap_or(&image.path));
@@ -60,14 +58,12 @@ fn image_bytes<'a>(
     if !path.starts_with(&root) || !path.is_file() {
         return None;
     }
-    let limit = u64::try_from(MAX_IMAGE).ok()?.saturating_add(1);
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .ok()?
-        .take(limit)
         .read_to_end(&mut bytes)
         .ok()?;
-    (bytes.len() <= MAX_IMAGE).then_some(Cow::Owned(bytes))
+    Some(Cow::Owned(bytes))
 }
 
 fn texture_for(

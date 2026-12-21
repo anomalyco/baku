@@ -29,7 +29,6 @@ struct VolumeState {
     GridKey asset;
     Hash binding{};
     Id material{};
-    uint64_t voxels = 0;
   };
   std::map<Id, Entry> entries;
 };
@@ -47,7 +46,6 @@ VolumeDelta sync_volume_assets(ccl::Scene &scene,
                                const VolumePayloads &payloads,
                                const std::map<Id, Material> &materials,
                                const std::map<Id, Hash> &graphs,
-                               uint64_t &budget,
                                VolumeState &state,
                                float shutter_seconds);
 } // namespace ba

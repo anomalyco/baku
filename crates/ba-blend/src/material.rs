@@ -7,10 +7,6 @@
 use crate::{Blend, Error, Result, Value};
 use std::collections::HashSet;
 
-const MAX_NODES: usize = 65_536;
-const MAX_SOCKETS: usize = 16_384;
-const MAX_LINKS: usize = 262_144;
-
 /// Boolean socket type code.
 pub const SOCK_BOOLEAN: i32 = 4;
 /// Color socket type code.
@@ -1419,13 +1415,11 @@ fn read_node(value: Value<'_>, sockets: &mut HashSet<u64>) -> Node {
     let id = value.ptr("id");
     let inputs: Vec<Socket> = value
         .list("inputs")
-        .take(MAX_SOCKETS)
         .take_while(|s| s.ty() == "bNodeSocket" && sockets.insert(s.old()))
         .map(read_socket)
         .collect();
     let outputs: Vec<Socket> = value
         .list("outputs")
-        .take(MAX_SOCKETS)
         .take_while(|s| s.ty() == "bNodeSocket" && sockets.insert(s.old()))
         .map(read_socket)
         .collect();
@@ -1502,11 +1496,10 @@ fn read_node_tree(value: Value<'_>) -> NodeTree {
     let mut sockets = HashSet::new();
     let mut nodes: Vec<Node> = value
         .list("nodes")
-        .take(MAX_NODES)
         .filter(|v| v.ty() == "bNode")
         .map(|v| read_node(v, &mut sockets))
         .collect();
-    let links: Vec<Link> = value.list("links").take(MAX_LINKS).map(read_link).collect();
+    let links: Vec<Link> = value.list("links").map(read_link).collect();
     if !links.is_empty() {
         let mut linked = HashSet::new();
         for link in &links {
@@ -1546,7 +1539,7 @@ impl NodeTree {
 
 fn principled_base_color_socket<'a>(tree: Value<'a>) -> Option<Value<'a>> {
     let mut output_nodes = HashSet::new();
-    for link in tree.list("links").take(MAX_LINKS) {
+    for link in tree.list("links") {
         if link
             .follow("tonode")
             .is_some_and(|to| to.string("idname") == "ShaderNodeOutputMaterial")
@@ -1555,13 +1548,12 @@ fn principled_base_color_socket<'a>(tree: Value<'a>) -> Option<Value<'a>> {
         }
     }
     let mut fallback = None;
-    for node in tree.list("nodes").take(MAX_NODES) {
+    for node in tree.list("nodes") {
         if node.string("idname") != "ShaderNodeBsdfPrincipled" {
             continue;
         }
         let Some(socket) = node
             .list("inputs")
-            .take(MAX_SOCKETS)
             .find(|s| s.string("identifier") == "Base Color" || s.string("name") == "Base Color")
         else {
             continue;

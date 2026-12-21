@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
     sync::Mutex,
     time::timeout,
@@ -100,16 +100,12 @@ impl Session {
             "cancel_previous": true,
         });
         let mut line = serde_json::to_vec(&request)?;
-        ensure!(line.len() <= 16382, "oversized request");
         line.push(b'\n');
         let stdin = &mut self.stdin;
         stdin.write_all(&line).await?;
         stdin.flush().await?;
         line.clear();
-        (&mut self.replies)
-            .take(16384)
-            .read_until(b'\n', &mut line)
-            .await?;
+        self.replies.read_until(b'\n', &mut line).await?;
         ensure!(line.last() == Some(&b'\n'), "truncated worker notification");
         let reply: Value = serde_json::from_slice(&line)?;
         ensure!(
@@ -245,10 +241,7 @@ impl CyclesRenderer {
         stop: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
         let dims = recipe.dimensions().ok_or(Reason::Invalid)?;
-        if recipe.device.backend() != self.caps.gpu
-            || dims.iter().any(|n| *n > 16384)
-            || dims[0] * dims[1] > 16 << 20
-        {
+        if recipe.device.backend() != self.caps.gpu {
             return Err(Reason::Invalid);
         }
         let mut slot = self.idle.lock().await;

@@ -1,4 +1,7 @@
 //! Only bytes in the document or beside it may enter a renderer lease.
+#[cfg(all(test, feature = "standalone-mbt"))]
+#[path = "../../../../tear/tests/pbt_no_arbitrary_caps.rs"]
+mod pbt_no_arbitrary_caps;
 #[path = "texture_exr.rs"]
 mod texture_exr;
 use anyhow::{Context, Result, ensure};
@@ -12,18 +15,11 @@ use std::{
     path::{Component, Path},
 };
 
-const MAX_IMAGE: usize = 64 << 20;
-const MAX_IMAGE_DIMENSION: u32 = 8192;
-const MAX_IMAGE_ALLOC: u64 = 256 << 20;
-
 /// Preserve the encoded bytes. Transcoding a JPEG to PNG on every
 /// import duplicated the worker's decode and inflated large leases.
 fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
-    ensure!(
-        !bytes.is_empty() && bytes.len() <= MAX_IMAGE,
-        "expected an image no larger than 64 MiB"
-    );
-    if (33..=MAX_IMAGE).contains(&bytes.len())
+    ensure!(!bytes.is_empty(), "empty image");
+    if bytes.len() >= 33
         && (bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"#?RADIANCE\n"))
     {
         return Ok(bytes);
@@ -39,18 +35,11 @@ fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
         bytes.len() >= 3 && bytes.starts_with(&[0xff, 0xd8, 0xff]),
         "expected packed or relative PNG, Radiance, EXR or JPEG image"
     );
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
     let mut reader =
         image::ImageReader::with_format(Cursor::new(bytes.as_ref()), image::ImageFormat::Jpeg);
-    reader.limits(limits);
+    reader.limits(image::Limits::no_limits());
     let (width, height) = reader.into_dimensions()?;
-    ensure!(
-        width > 0 && height > 0 && width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION,
-        "unsupported image dimensions"
-    );
+    ensure!(width > 0 && height > 0, "unsupported image dimensions");
     Ok(bytes)
 }
 
@@ -69,9 +58,7 @@ fn relative(base: &Path, name: &str) -> Result<Vec<u8>> {
         "image outside document"
     );
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take((MAX_IMAGE + 1) as u64)
-        .read_to_end(&mut bytes)?;
+    std::fs::File::open(path)?.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -83,11 +70,7 @@ fn tiled<'a>(
     image: &ba_blend::library::Image,
 ) -> Result<Vec<Cow<'a, [u8]>>> {
     let raw = blend.get(image.old).context("missing tiled image")?;
-    let tiles: Vec<_> = raw
-        .list("tiles")
-        .take(129)
-        .map(|v| v.int("tile_number"))
-        .collect();
+    let tiles: Vec<_> = raw.list("tiles").map(|v| v.int("tile_number")).collect();
     tile_parts(tiles, |tile| {
         let packed = image
             .packed_files
@@ -115,16 +98,19 @@ fn tile_parts<'a>(
     mut tiles: Vec<i64>,
     mut resolve: impl FnMut(i64) -> Result<Cow<'a, [u8]>>,
 ) -> Result<Vec<Cow<'a, [u8]>>> {
-    ensure!((1..=128).contains(&tiles.len()), "unsupported tile count");
+    ensure!(!tiles.is_empty(), "unsupported tile count");
     tiles.sort_unstable();
     ensure!(!tiles.windows(2).any(|t| t[0] == t[1]), "duplicate tile");
     let mut data = b"BAUDIM01".to_vec();
-    data.extend_from_slice(&(tiles.len() as u32).to_le_bytes());
+    data.extend_from_slice(&u32::try_from(tiles.len())?.to_le_bytes());
     let mut len = data.len();
     let mut parts = vec![Cow::Owned(data)];
     let mut extension: Option<&str> = None;
     for tile in tiles {
-        ensure!((1001..=2000).contains(&tile), "invalid UDIM number");
+        ensure!(
+            (1001..=i64::from(i32::MAX)).contains(&tile),
+            "invalid UDIM number"
+        );
         let bytes = resolve(tile)?;
         let bytes = normalized(bytes)?;
         let kind = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -145,11 +131,13 @@ fn tile_parts<'a>(
         } else {
             extension = Some(kind);
         }
-        ensure!(len + 8 + bytes.len() <= MAX_IMAGE, "UDIM asset too large");
-        len += 8 + bytes.len();
+        len = len
+            .checked_add(8)
+            .and_then(|n| n.checked_add(bytes.len()))
+            .context("UDIM length overflow")?;
         let mut header = Vec::with_capacity(8);
         header.extend_from_slice(&(tile as u32).to_le_bytes());
-        header.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        header.extend_from_slice(&u32::try_from(bytes.len())?.to_le_bytes());
         parts.push(Cow::Owned(header));
         parts.push(bytes);
     }
@@ -169,10 +157,10 @@ fn tag_alpha(parts: &mut Vec<Cow<'_, [u8]>>, alpha: i64) -> Result<()> {
     if !matches!(alpha, 2 | 3) || parts[0].starts_with(&[0xff, 0xd8, 0xff]) {
         return Ok(());
     }
-    ensure!(
-        parts.iter().map(|p| p.len()).sum::<usize>() <= MAX_IMAGE - 12,
-        "image too large"
-    );
+    parts
+        .iter()
+        .try_fold(12usize, |len, p| len.checked_add(p.len()))
+        .context("image length overflow")?;
     let mut tag = b"BAALPH01".to_vec();
     tag.extend_from_slice(&(alpha as u32).to_le_bytes());
     parts.insert(0, Cow::Owned(tag));

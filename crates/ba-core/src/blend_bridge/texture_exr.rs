@@ -1,7 +1,6 @@
 //! Inspect a flat OpenEXR v2 header before admitting the compressed payload.
 //! The image crate's RGB decoder reports the display window, whereas OIIO
 //! allocates the data window and decodes every stored channel.
-use super::{MAX_IMAGE_ALLOC, MAX_IMAGE_DIMENSION};
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     let (head, tail) = bytes.split_at_checked(n)?;
@@ -23,9 +22,6 @@ fn channels(mut bytes: &[u8]) -> Option<u64> {
     let mut widest = 0;
     while !name(&mut bytes)?.is_empty() {
         count += 1;
-        if count > 4 {
-            return None;
-        }
         let size = match word(&mut bytes)? {
             1 => 2, // HALF
             2 => 4, // FLOAT
@@ -45,7 +41,7 @@ fn pixels(mut bytes: &[u8]) -> Option<u64> {
     let mut coord = || Some(i64::from(word(&mut bytes)? as i32));
     let (x, y) = (coord()?, coord()?);
     let (w, h) = (coord()? - x + 1, coord()? - y + 1);
-    let allowed = 1..=i64::from(MAX_IMAGE_DIMENSION);
+    let allowed = 1..=i64::from(i32::MAX);
     (bytes.is_empty() && allowed.contains(&w) && allowed.contains(&h)).then(|| (w * h) as u64)
 }
 
@@ -54,12 +50,12 @@ pub(super) fn layout(mut bytes: &[u8]) -> Option<u64> {
         return None;
     }
     let (mut stride, mut data, mut display) = (None, None, None);
-    for _ in 0..1024 {
+    loop {
         let key = name(&mut bytes)?;
         if key.is_empty() {
             display?;
-            let size = data? * stride?;
-            return (size <= MAX_IMAGE_ALLOC && !bytes.is_empty()).then_some(size);
+            let size = u64::checked_mul(data?, stride?)?;
+            return (isize::try_from(size).is_ok() && !bytes.is_empty()).then_some(size);
         }
         let ty = name(&mut bytes)?;
         let len = word(&mut bytes)? as usize;
@@ -72,7 +68,6 @@ pub(super) fn layout(mut bytes: &[u8]) -> Option<u64> {
             _ => {}
         }
     }
-    None
 }
 
 #[cfg(test)]
@@ -103,10 +98,12 @@ mod tests {
     }
     #[test]
     fn bounds_use_storage_not_the_display_crop() {
-        assert_eq!(layout(&header(8192, 4096, 4, 1)), Some(MAX_IMAGE_ALLOC));
-        assert_eq!(layout(&header(8192, 4096, 4, 2)), None);
-        assert_eq!(layout(&header(8193, 1, 1, 1)), None);
-        assert_eq!(layout(&header(1, 1, 5, 1)), None);
+        assert_eq!(layout(&header(16384, 8192, 4, 2)), Some(2 << 30));
+        assert_eq!(
+            layout(&header(i32::MAX as u32, i32::MAX as u32, 4, 2)),
+            None
+        );
+        assert_eq!(layout(&header(1, 1, 5, 1)), Some(10));
         assert_eq!(layout(&header(1, 1, 3, 0)), None);
         let single = header(32, 16, 1, 2);
         assert_eq!(layout(&single), Some(2048));

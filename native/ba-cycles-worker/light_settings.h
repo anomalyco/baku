@@ -9,7 +9,7 @@ inline void read_light_settings(Reader r, CyclesProfile &p, std::map<std::string
 {
   const auto mode = r.u32(), steps = r.u32();
   const float rate = r.f32();
-  require(mode <= 7 && steps >= 2 && steps <= 65536 && rate >= 0.01f && rate <= 100,
+  require(mode <= 7 && steps >= 2 && steps <= INT32_MAX && rate >= 0.01f && rate <= 100,
           "invalid volume and caustic settings");
   p.reflective = mode & 1;
   p.refractive = mode & 2;
@@ -33,9 +33,9 @@ inline void read_light_settings(Reader r, CyclesProfile &p, std::map<std::string
     a.lights = r.u64();
     a.blocker = r.u8();
     a.shadows = r.u64();
-    require(!name.empty() && name.size() <= 255 && a.flags < 1024 && a.pass <= 32767 &&
+    require(!name.empty() && a.flags < 1024 && a.pass <= 32767 &&
                 a.spread >= 0 && a.spread <= 3.141593f && a.receiver < 64 && a.blocker < 64 &&
-                rays.size() < 65536 && rays.emplace(std::move(name), a).second,
+                rays.emplace(std::move(name), a).second,
             "invalid object ray settings");
   }
 }

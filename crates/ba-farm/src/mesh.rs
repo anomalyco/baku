@@ -277,7 +277,6 @@ impl MeshMsg {
                         && *h > 0
                         && *w <= ba_protocol::farm::MAX_SIDE
                         && *h <= ba_protocol::farm::MAX_SIDE
-                        && u64::from(*w) * u64::from(*h) <= crate::wire::MAX_PIXELS
                         && (1..=MAX_RESULT_BYTES).contains(len)
                         && *timing_ms <= 600_000,
                     "invalid mesh flush frame metadata"

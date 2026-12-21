@@ -29,10 +29,6 @@ const FRAME_HEADER: usize = 24;
 const DESCRIPTOR_HEADER: usize = 128;
 const DESCRIPTOR_ENTRY: usize = 64;
 const DESCRIPTOR_STRIDE: u32 = 64;
-const MAX_ENTRIES: usize = 262_144;
-pub(crate) const MAX_ARENA: usize = 1 << 30;
-pub(crate) const MAX_FRAME: usize =
-    FRAME_HEADER + DESCRIPTOR_HEADER + MAX_ENTRIES * DESCRIPTOR_ENTRY + MAX_ARENA;
 const ALIGNMENT: usize = 64;
 const RAW_STRIDES: [u32; 10] = [1, 2, 4, 4, 4, 8, 12, 16, 12, 48];
 const LEAF: usize = crate::manifest::CHUNK_SIZE as usize;
@@ -129,7 +125,7 @@ fn parse_descriptor(descriptor: &[u8]) -> Result<Vec<Entry>> {
     );
     let count = read_u32(descriptor, 24) as usize;
     ensure!(
-        count != 0 && count <= MAX_ENTRIES,
+        count != 0,
         "BSG1 descriptor slab count {count} out of range"
     );
     ensure!(
@@ -180,8 +176,7 @@ fn parse_descriptor(descriptor: &[u8]) -> Result<Vec<Entry>> {
         check_entry(&entry)?;
         total = total
             .checked_add(entry.byte_len)
-            .filter(|&n| n <= MAX_ARENA as u64)
-            .context("BSG1 descriptor slab bytes exceed limit")?;
+            .context("BSG1 descriptor slab length overflow")?;
         previous = entry.hash;
         entries.push(entry);
     }
@@ -189,10 +184,6 @@ fn parse_descriptor(descriptor: &[u8]) -> Result<Vec<Entry>> {
 }
 
 fn parse_arena(arena: &[u8], entries: &[Entry]) -> Result<Vec<std::ops::Range<usize>>> {
-    ensure!(
-        arena.len() <= MAX_ARENA,
-        "arena exceeds live protocol limit"
-    );
     let mut offset = 0usize;
     let mut ranges = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {

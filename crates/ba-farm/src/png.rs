@@ -1,26 +1,17 @@
-//! Strict, bounded PNG validation for images returned by a render child, plus
+//! Strict PNG validation for images returned by a render child, plus
 //! a canonical lossless re-encoding for the home side.
 //!
 //! The accepted profile is deliberately small: 8-bit or 16-bit RGB or RGBA,
 //! no interlacing, no palette, no transparency chunk, no animation. Blender's
-//! bounded sRGB profile is ignored (never decompressed) and dropped by the
+//! sRGB profile is ignored (never decompressed) and dropped by the
 //! decoder. Validation checks every chunk CRC and the exact end of the
-//! stream, then fully decodes the pixels with the `png` crate under a memory
-//! limit. Canonicalisation decodes the same profile and rewrites it at the exact
+//! stream, then fully decodes the pixels with the `png` crate.
+//! Canonicalisation rewrites the same profile at the exact
 //! same bit depth and channel layout with fixed encoder settings and no
 //! ancillary metadata except a present `sRGB` intent; it never downconverts.
 use anyhow::{Context, Result, bail, ensure};
-use std::io::{self, Write};
+use std::io;
 
-/// 256 MiB is the transfer cap; the extra MiB lets a canonical re-encoding of
-/// a maximal incompressible image still validate.
-const MAX_PNG_BYTES: usize = 256 * 1024 * 1024 + 1024 * 1024;
-const MAX_PIXELS: u64 = 64_000_000;
-use ba_protocol::farm::MAX_SIDE;
-const MAX_METADATA_BYTES: usize = 1024 * 1024;
-const MAX_CHUNKS: usize = 4096;
-const MAX_IDAT_OVERHEAD: u64 = 1024 * 1024;
-const DECODE_SLACK: usize = 8 * 1024 * 1024;
 /// 2.0/255 in normalized terms, expressed per sample in thousandths.
 const MAE_MILLI_LIMIT: u32 = 2_000;
 /// 32/255 in normalized terms, expressed per sample.
@@ -128,16 +119,7 @@ pub fn inspect(data: &[u8], dimensions: [u32; 2]) -> Result<ImageInfo> {
 /// unrelated text, time, physical-size and unknown chunks are removed.
 pub fn canonical(data: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
     let decoded = decode(data, dimensions)?;
-    let raw = raw_len(&Header {
-        width: decoded.width,
-        height: decoded.height,
-        format: decoded.format,
-        srgb: decoded.srgb,
-    })?;
-    let limit = usize::try_from(raw + MAX_IDAT_OVERHEAD)
-        .context("canonical PNG size does not fit in memory")?
-        .min(MAX_PNG_BYTES);
-    let mut out = Bounded::new(limit);
+    let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, decoded.width, decoded.height);
         encoder.set_color(decoded.format.png_color());
@@ -154,7 +136,7 @@ pub fn canonical(data: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
             .write_image_data(&decoded.pixels)
             .context("writing canonical PNG pixels")?;
     }
-    let bytes = out.into_inner();
+    let bytes = out;
     scan(&bytes, dimensions).context("canonical PNG failed its own validation")?;
     Ok(bytes)
 }
@@ -196,7 +178,7 @@ impl Metrics {
 }
 
 /// Compare two canonical PNGs at the given dimensions. Both are decoded with
-/// the same strict profile and memory bound as `validate`; channel layout and
+/// the same strict profile as `validate`; channel layout and
 /// bit depth are not interchangeable, and alpha differences count when both
 /// carry alpha.
 pub fn compare(reference: &[u8], candidate: &[u8], dimensions: [u32; 2]) -> Result<Metrics> {
@@ -220,10 +202,10 @@ pub fn compare(reference: &[u8], candidate: &[u8], dimensions: [u32; 2]) -> Resu
     let samples = reference.pixels.len() as u64 / format.bytes_per_sample();
     // Rounding up is monotonic, so percentiles and maxima need only 256
     // bins even for 16-bit input. Accumulate the mean before rounding.
-    let mut histogram = [0u32; 256];
-    let mut total = 0u64;
+    let mut histogram = [0u64; 256];
+    let mut total = 0u128;
     let mut record = |difference: u16| {
-        total += u64::from(difference);
+        total += u128::from(difference);
         histogram[u64::from(difference).div_ceil(scale) as usize] += 1;
     };
     if format.bit_depth() == 8 {
@@ -247,17 +229,20 @@ pub fn compare(reference: &[u8], candidate: &[u8], dimensions: [u32; 2]) -> Resu
         .rposition(|&count| count != 0)
         .context("empty image")? as u8;
     Ok(Metrics {
-        // <= 64M pixels * 4 channels * 65535 * 1000 fits in u64.
-        mae_milli: (total * 1000).div_ceil(samples * scale) as u32,
+        mae_milli: (total * 1000).div_ceil(u128::from(samples) * u128::from(scale)) as u32,
         max,
         p99_99: percentile(&histogram, u32::from(max), samples) as u8,
-        outliers_gt32: histogram[usize::from(MAX_SAMPLE_LIMIT) + 1..].iter().sum(),
+        outliers_gt32: histogram[usize::from(MAX_SAMPLE_LIMIT) + 1..]
+            .iter()
+            .sum::<u64>()
+            .try_into()
+            .context("outlier count overflow")?,
     })
 }
 
 // Discard exactly floor(N/10000) highest samples; for N < 10000 use max.
-fn percentile(histogram: &[u32], max: u32, samples: u64) -> u32 {
-    let mut tail = (samples / 10_000) as u32;
+fn percentile(histogram: &[u64], max: u32, samples: u64) -> u32 {
+    let mut tail = samples / 10_000;
     let mut value = max;
     while value > 0 && histogram[value as usize] <= tail {
         tail -= histogram[value as usize];
@@ -268,11 +253,6 @@ fn percentile(histogram: &[u32], max: u32, samples: u64) -> u32 {
 
 fn decode(data: &[u8], dimensions: [u32; 2]) -> Result<Decoded> {
     let header = scan(data, dimensions)?;
-    let raw = raw_len(&header)?;
-    let limit = usize::try_from(raw)
-        .context("PNG does not fit in memory")?
-        .checked_add(DECODE_SLACK)
-        .context("PNG decode limit overflow")?;
 
     let mut options = png::DecodeOptions::default();
     options.set_ignore_adler32(false);
@@ -281,7 +261,7 @@ fn decode(data: &[u8], dimensions: [u32; 2]) -> Result<Decoded> {
     options.set_ignore_text_chunk(true);
     options.set_ignore_iccp_chunk(true);
     let mut decoder = png::Decoder::new_with_options(io::Cursor::new(data), options);
-    decoder.set_limits(png::Limits { bytes: limit });
+    decoder.set_limits(png::Limits { bytes: usize::MAX });
     let mut reader = decoder.read_info().context("decoding PNG header")?;
     {
         let info = reader.info();
@@ -321,7 +301,9 @@ fn decode(data: &[u8], dimensions: [u32; 2]) -> Result<Decoded> {
         .output_buffer_size()
         .context("PNG output buffer is too large")?;
     ensure!(size == expected, "PNG decoder output size is unexpected");
-    let mut pixels = vec![0u8; size];
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(size)?;
+    pixels.resize(size, 0);
     let frame = reader
         .next_frame(&mut pixels)
         .context("decoding PNG pixels")?;
@@ -352,10 +334,6 @@ fn decode(data: &[u8], dimensions: [u32; 2]) -> Result<Decoded> {
 
 fn scan(data: &[u8], dimensions: [u32; 2]) -> Result<Header> {
     ensure!(
-        data.len() <= MAX_PNG_BYTES,
-        "PNG exceeds the maximum image size"
-    );
-    ensure!(
         data.len() >= SIGNATURE.len() + 12,
         "PNG is truncated before its first chunk"
     );
@@ -368,14 +346,9 @@ fn scan(data: &[u8], dimensions: [u32; 2]) -> Result<Header> {
     let mut header = None;
     let mut seen_idat = false;
     let mut seen_iend = false;
-    let mut idat_bytes = 0u64;
-    let mut metadata_bytes = 0usize;
     let mut icc = false;
-    let mut chunks = 0usize;
 
     while pos < data.len() {
-        chunks += 1;
-        ensure!(chunks <= MAX_CHUNKS, "PNG has too many chunks");
         ensure!(
             data.len() - pos >= 12,
             "PNG chunk header or CRC is truncated"
@@ -412,12 +385,8 @@ fn scan(data: &[u8], dimensions: [u32; 2]) -> Result<Header> {
                 let height = u32::from_be_bytes(body[4..8].try_into().expect("four bytes"));
                 ensure!(width > 0 && height > 0, "PNG dimensions are zero");
                 ensure!(
-                    width <= MAX_SIDE && height <= MAX_SIDE,
-                    "PNG dimensions exceed the supported side"
-                );
-                ensure!(
-                    u64::from(width) * u64::from(height) <= MAX_PIXELS,
-                    "PNG exceeds the maximum pixel count"
+                    i32::try_from(width).is_ok() && i32::try_from(height).is_ok(),
+                    "invalid PNG dimensions"
                 );
                 let format = match (body[8], body[9]) {
                     (8, 2) => Format::Rgb8,
@@ -439,16 +408,9 @@ fn scan(data: &[u8], dimensions: [u32; 2]) -> Result<Header> {
                 });
             }
             b"IDAT" => {
-                let current = header.context("PNG IDAT precedes IHDR")?;
+                header.context("PNG IDAT precedes IHDR")?;
                 ensure!(!seen_iend, "PNG IDAT follows IEND");
                 seen_idat = true;
-                idat_bytes = idat_bytes
-                    .checked_add(u64::from(len))
-                    .context("PNG compressed size overflow")?;
-                ensure!(
-                    idat_bytes <= raw_len(&current)? + MAX_IDAT_OVERHEAD,
-                    "PNG compressed data exceeds the decoded size bound"
-                );
             }
             b"IEND" => {
                 ensure!(len == 0, "PNG IEND has a body");
@@ -464,13 +426,6 @@ fn scan(data: &[u8], dimensions: [u32; 2]) -> Result<Header> {
                 ensure!(
                     !kind[0].is_ascii_uppercase(),
                     "PNG contains an unknown critical chunk"
-                );
-                metadata_bytes = metadata_bytes
-                    .checked_add(len as usize)
-                    .context("PNG metadata size overflow")?;
-                ensure!(
-                    metadata_bytes <= MAX_METADATA_BYTES,
-                    "PNG metadata exceeds the size bound"
                 );
                 match kind {
                     b"sRGB" => {
@@ -525,56 +480,12 @@ fn scan(data: &[u8], dimensions: [u32; 2]) -> Result<Header> {
     Ok(header)
 }
 
-fn raw_len(header: &Header) -> Result<u64> {
-    (1 + u64::from(header.width) * header.format.bytes_per_pixel())
-        .checked_mul(u64::from(header.height))
-        .context("PNG decoded size overflow")
-}
-
 fn srgb_intent(value: u8) -> png::SrgbRenderingIntent {
     match value {
         0 => png::SrgbRenderingIntent::Perceptual,
         1 => png::SrgbRenderingIntent::RelativeColorimetric,
         2 => png::SrgbRenderingIntent::Saturation,
         _ => png::SrgbRenderingIntent::AbsoluteColorimetric,
-    }
-}
-
-struct Bounded {
-    out: Vec<u8>,
-    max: usize,
-}
-
-impl Bounded {
-    fn new(max: usize) -> Self {
-        Self {
-            out: Vec::new(),
-            max,
-        }
-    }
-
-    fn into_inner(self) -> Vec<u8> {
-        self.out
-    }
-}
-
-impl Write for Bounded {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let next = self
-            .out
-            .len()
-            .checked_add(buf.len())
-            .filter(|n| *n <= self.max)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::WriteZero, "canonical PNG is too large")
-            })?;
-        self.out.reserve(next - self.out.len());
-        self.out.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -868,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_pixel_count_fails_before_decoding() {
+    fn incomplete_large_headers_are_rejected() {
         let header = ihdr(65_536, 65_536, 8, 6, 0);
         assert!(validate(&header, [65_536, 65_536]).is_err());
         let wide = ihdr(65_537, 1, 8, 6, 0);
@@ -876,13 +787,16 @@ mod tests {
     }
 
     #[test]
-    fn metadata_is_bounded() {
+    fn large_text_metadata_is_skipped() {
         let pixels = pixel_bytes(2, 2, Format::Rgba8);
         let data = encode(2, 2, Format::Rgba8, &pixels, false);
         let mut body = b"k\0".to_vec();
-        body.resize(MAX_METADATA_BYTES + 1, b'a');
-        let bomb = insert_after_ihdr(&data, b"tEXt", &body);
-        assert!(validate(&bomb, [2, 2]).is_err());
+        body.resize((1 << 20) + 1, b'a');
+        let tagged = insert_after_ihdr(&data, b"tEXt", &body);
+        assert_eq!(
+            canonical(&tagged, [2, 2]).unwrap(),
+            canonical(&data, [2, 2]).unwrap()
+        );
     }
 
     #[test]

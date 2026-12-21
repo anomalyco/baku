@@ -26,7 +26,6 @@ Strings read_strings(Reader r)
 {
   Strings strings;
   const auto count = r.u32();
-  require(count <= 4096, "oversize shader string table");
   for (uint32_t i = 0; i < count; ++i) {
     auto str = r.text();
     require(!str.empty() && (i == 0 || str > strings.back()), "invalid shader strings");
@@ -62,7 +61,7 @@ void parameter(Store &store, const Strings &strings, const Assets &assets, Shade
   } else if (tag == 2 && type == S::INT) {
     const auto v = std::bit_cast<int32_t>(value.u32());
     if (name == "samples")
-      require(v >= 1 && v <= 128, "invalid shader sample count");
+      require(v >= 1, "invalid shader sample count");
     node.set(s, v);
   } else if (tag == 3 && type == S::UINT)
     node.set(s, value.u32());
@@ -91,7 +90,6 @@ void parameter(Store &store, const Strings &strings, const Assets &assets, Shade
     node.set(s, ustring(space == "Linear" ? "Linear Rec.709" : space.c_str()));
   } else if (tag == 8 && type == S::STRING && name == "attribute" && store.extended_registry) {
     const auto &label = strings.at(value.u32());
-    require(label.size() <= 255, "invalid attribute name");
     node.set(s, ustring(("ba:" + label).c_str()));
   } else if (tag == 10 && type == S::STRING && name == "filename") {
     asset = &assets.at(value.hash());
@@ -152,45 +150,30 @@ std::string input_name(bool compact, std::string name)
 struct Vertex {
   ShaderNode *node;
   std::set<std::string> assigned;
-  struct Edge {
-    Vertex *source;
-    bool height;
-  };
-  std::vector<Edge> dependencies;
-  int depth = 0;
-  size_t extra = 0;
+  std::vector<Vertex *> dependencies;
   bool tangent = false;
+  bool sky_marker = false;
+  enum State { Fresh, Active, Done } state = Fresh;
 
-  size_t subtree_cost(std::set<const Vertex *> &seen) const
+  // Iterative DFS keeps cycle checks independent of graph depth.
+  void visit()
   {
-    if (!seen.insert(this).second)
-      return 0;
-    // Include possible ConvertNodes on input links. Cycles clones each
-    // unique ancestor only once per tap, even across diamond-shaped DAGs.
-    size_t cost = 1 + dependencies.size() + extra;
-    for (const auto &edge : dependencies)
-      cost += edge.source->subtree_cost(seen);
-    return cost;
-  }
-
-  int visit(int level)
-  {
-    require(level <= 64 && depth >= 0, "deep or cyclic shader graph");
-    if (!depth) {
-      depth = -1;
-      int longest = 0;
-      for (auto [dep, height] : dependencies) {
-        longest = std::max(longest, dep->visit(level + 1));
-        if (height) {
-          std::set<const Vertex *> seen;
-          extra = 2 * (1 + dep->subtree_cost(seen));
-          require(extra <= 16384, "shader bump expansion exceeded");
-        }
+    std::vector<std::pair<Vertex *, size_t>> path{{this, 0}};
+    state = Active;
+    while (!path.empty()) {
+      auto &[node, index] = path.back();
+      if (index == node->dependencies.size()) {
+        node->state = Done;
+        path.pop_back();
+        continue;
       }
-      depth = longest + 1;
+      auto *dep = node->dependencies[index++];
+      require(dep->state != Active, "cyclic shader graph");
+      if (dep->state == Fresh) {
+        dep->state = Active;
+        path.emplace_back(dep, 0);
+      }
     }
-    require(depth + level <= 65, "shader graph depth exceeded");
-    return depth;
   }
 };
 } // namespace
@@ -209,18 +192,21 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     require(fingerprint == registry_hash(), "shader registry mismatch");
   auto strings = read_strings(store.get(r.hash(), 14));
   const auto count = r.u32(), links = r.u32();
-  require(count && count <= 64 && links && links <= 128 && r.hash() == Hash{},
+  require(count && links && r.hash() == Hash{},
           "unsupported graph size or options");
   auto g = std::make_unique<ShaderGraph>();
   std::map<uint32_t, Vertex> nodes;
   nodes.emplace(0, Vertex{g->output(), {}, {}});
   bool generated = false, uv = false, has_assets = false;
-  unsigned skies = 0;
+  DisplacementMethod method = DISPLACE_BUMP;
+  bool has_method = false;
   std::vector<std::pair<ShaderNode *, const TextureAsset *>> closures;
   for (uint32_t i = 0; i < count; ++i) {
     const auto id = r.u32();
     require(id > nodes.rbegin()->first, "shader node IDs not increasing");
-    const auto &name = strings.at(r.u32());
+    auto name = strings.at(r.u32());
+    if (name == "bsdf_toon")
+      name = "toon_bsdf";
     static const std::set<std::string> supported = {
         "principled_bsdf", "noise_texture", "rgb_ramp",   "bump",
         "image_texture",   "emission",      "mix",        "mix_color",
@@ -233,18 +219,30 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     auto &v = nodes.emplace(id, Vertex{g->create_node(type), {}, {}}).first->second;
     const TextureAsset *asset = nullptr;
     const auto params = r.u32();
-    require(params <= type->inputs.size(), "too many shader parameters");
+    require(params <= type->inputs.size() + (name == "displacement"), "too many shader parameters");
     uint32_t last = 0;
     for (uint32_t j = 0; j < params; ++j) {
       const auto sid = r.u32();
       require(!j || sid > last, "unordered shader parameters");
       last = sid;
       auto socket = input_name(store.compact_registry, strings.at(sid));
-      const auto *input = type->find_input(ustring(socket.c_str()));
-      require(input && external(*input), "unknown or internal socket");
       const auto tag = r.u16();
       require(!r.u16(), "unsupported socket flags");
-      parameter(store, strings, assets, *v.node, *input, tag, {r.take(r.u32())}, asset);
+      Reader value{r.take(r.u32())};
+      // The material owns this setting in Cycles. Carry it as an optional
+      // enum on one displacement node in the compact graph.
+      if (store.extended_registry && name == "displacement" && socket == "displacement_method") {
+        require(!has_method && tag == 7, "invalid displacement method");
+        const auto &mode = strings.at(value.u32());
+        value.end();
+        require(mode == "bump" || mode == "true" || mode == "both", "invalid displacement method");
+        method = mode == "both" ? DISPLACE_BOTH : mode == "true" ? DISPLACE_TRUE : DISPLACE_BUMP;
+        has_method = true;
+        continue;
+      }
+      const auto *input = type->find_input(ustring(socket.c_str()));
+      require(input && external(*input), "unknown or internal socket");
+      parameter(store, strings, assets, *v.node, *input, tag, value, asset);
       require(v.assigned.insert(strings.at(sid)).second, "duplicate socket");
     }
     if (!store.compact_registry && name == "rgb_ramp")
@@ -277,11 +275,12 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
         closures.emplace_back(v.node, asset);
       }
       if (!asset->sky.empty()) {
-        require(world && name == "environment_texture" && store.extended_registry && ++skies <= 4,
+        require(name == "environment_texture" && store.extended_registry,
                 "unsupported procedural sky");
         // Replace before resolving links; the only shared sockets are
         // Vector and Color. The unlinked file node is pruned by Cycles.
         v.node = sky_node(*g, asset->sky);
+        v.sky_marker = true;
       }
       has_assets = true;
     }
@@ -295,12 +294,19 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     auto &a = nodes.at(src), &b = nodes.at(dst);
     const auto &name = strings.at(input);
     const auto socket = input_name(store.compact_registry, name);
-    require((dst || name == "surface") && b.assigned.insert(name).second,
+    require((dst || name == "surface" || (!world && store.extended_registry && name == "displacement")) && b.assigned.insert(name).second,
             "unsupported output or duplicate input");
     ShaderOutput *out = nullptr;
     ShaderInput *in = nullptr;
+    std::string_view output_name = strings.at(output);
+    if (std::string_view(a.node->type->name.c_str()) == "hair_info") {
+      if (output_name == "length")
+        output_name = "size";
+      if (output_name == "random")
+        output_name = "index";
+    }
     for (auto *s : a.node->outputs)
-      if (strings.at(output) == s->socket_type.name.c_str())
+      if (output_name == s->socket_type.name.c_str())
         out = s;
     for (auto *s : b.node->inputs)
       if (socket == s->socket_type.name.c_str() && external(s->socket_type))
@@ -322,16 +328,12 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     g->connect(out, in);
     require(in->link != nullptr, "Cycles refused shader link");
     b.tangent |= socket == "anisotropic" || socket == "anisotropy";
-    b.dependencies.push_back({&a, socket == "height" &&
-                                     std::string_view(b.node->type->name.c_str()) == "bump"});
+    b.dependencies.push_back(&a);
   }
   r.end();
-  nodes.at(0).visit(0);
-  size_t expanded = count + links;
+  nodes.at(0).visit();
   for (auto &[id, v] : nodes) {
-    require(v.depth > 0, "unreachable shader node");
-    expanded += v.extra;
-    require(expanded <= 16384, "shader bump expansion exceeded");
+    require(v.state == Vertex::Done, "unreachable shader node");
     const std::string_view ty(v.node->type->name.c_str());
     // A constant is an assignment, but Cycles still binds automatic
     // coordinates unless an actual upstream node is connected.
@@ -353,7 +355,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
       generated |= v.tangent || (socket && v.node->get_float(*socket) != 0.0f);
     }
     if (store.compact_registry && id)
-      check_compact(ty == "sky_texture" ? "environment_texture" : v.node->type->name.c_str(),
+      check_compact(v.sky_marker ? "environment_texture" : v.node->type->name.c_str(),
                     v.assigned);
   }
   Hash volume_marker{};
@@ -365,6 +367,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     }
   }
   auto *result = existing ? existing : scene.create_node<Shader>();
+  result->set_displacement_method(method);
   result->set_graph(std::move(g));
   result->tag_update(&scene);
   return {result, generated, uv, has_assets, volume_marker};

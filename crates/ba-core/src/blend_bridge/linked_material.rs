@@ -15,7 +15,7 @@ struct Library {
 }
 
 impl Library {
-    fn open(file: &Blend<'_>, base: &Path, old: u64, remaining: &mut usize) -> Option<Self> {
+    fn open(file: &Blend<'_>, base: &Path, old: u64) -> Option<Self> {
         let lib = file.libraries().find(|l| l.old == old)?;
         let root = base.canonicalize().ok()?;
         let path = lib.path.strip_prefix("//").map(Path::new).filter(|p| {
@@ -24,9 +24,6 @@ impl Library {
                 && p.extension().is_some_and(|e| e == "blend")
         });
         let (file, base) = if let Some(bytes) = lib.packed_bytes(file) {
-            if bytes.len() > *remaining {
-                return None;
-            }
             let dir = path
                 .and_then(Path::parent)
                 .and_then(|parent| root.join(parent).canonicalize().ok())
@@ -34,7 +31,7 @@ impl Library {
             // A packed library remains usable even when its original directory
             // is absent. In that case only embedded image data is available.
             (
-                Blend::from_reader(bytes, *remaining).ok()?,
+                Blend::from_reader(bytes, usize::MAX).ok()?,
                 dir.unwrap_or_default(),
             )
         } else {
@@ -43,21 +40,14 @@ impl Library {
                 return None;
             }
             let input = std::fs::File::open(&path).ok()?;
-            if input.metadata().ok()?.len() > *remaining as u64 {
-                return None;
-            }
             (
-                Blend::from_reader(input, *remaining).ok()?,
+                Blend::from_reader(input, usize::MAX).ok()?,
                 path.parent()?.to_owned(),
             )
         };
-        *remaining = remaining.checked_sub(file.as_bytes().len())?;
         let mut ids = HashMap::new();
         for code in ["MA", "ME", "NT", "IM"] {
             for v in file.ids(code).filter(|v| v.ptr("id.lib") == 0) {
-                if ids.len() >= 65536 {
-                    return None;
-                }
                 ids.entry((code.to_owned(), v.id_name().to_owned()))
                     .and_modify(|old| *old = 0)
                     .or_insert(v.old());
@@ -86,7 +76,6 @@ pub(super) struct Sources {
 impl Sources {
     pub(super) fn for_tree(file: &Blend<'_>, base: &Path, tree: &NodeTree) -> Self {
         let mut sources = Self::default();
-        let mut remaining = 128 << 20;
         let mut seen = HashSet::new();
         for node in &tree.nodes {
             let code = match node.idname.as_str() {
@@ -96,9 +85,8 @@ impl Sources {
             };
             if let Some(id) = placeholder(file, node.id, code) {
                 let lib = id.ptr("lib");
-                if seen.len() < 16
-                    && seen.insert(lib)
-                    && let Some(source) = Library::open(file, base, lib, &mut remaining)
+                if seen.insert(lib)
+                    && let Some(source) = Library::open(file, base, lib)
                 {
                     sources.libs.insert(lib, source);
                 }
@@ -126,7 +114,7 @@ impl Sources {
         tree: &NodeTree,
         root: u64,
     ) -> Option<groups::Flat> {
-        if self.libs.is_empty() || tree.nodes.len() > 4096 || tree.links.len() > 16384 {
+        if self.libs.is_empty() {
             return groups::flatten(file, tree, root);
         }
         let mut flat = groups::Flat {
@@ -200,15 +188,13 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> anyhow::
     if file.libraries().next().is_none() {
         return Ok(());
     }
-    let objects: Vec<_> = file.objects().take(65536).collect();
+    let objects: Vec<_> = file.objects().collect();
     let mut names = HashMap::new();
     for obj in &objects {
         *names.entry(&obj.name).or_insert(0) += 1;
     }
     let mut bindings = BTreeMap::<(&str, usize), Id>::new();
-    let mut remaining = 256 << 20;
-    let mut uv_budget = 2_000_000;
-    for library in file.libraries().take(32) {
+    for library in file.libraries() {
         let references =
             |old, code| placeholder(file, old, code).filter(|v| v.ptr("lib") == library.old);
         if !objects.iter().any(|o| {
@@ -219,12 +205,12 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> anyhow::
         }) {
             continue;
         }
-        let Some(lib) = Library::open(file, dir, library.old, &mut remaining) else {
+        let Some(lib) = Library::open(file, dir, library.old) else {
             continue;
         };
         let mut resolved = HashMap::new();
         for obj in &objects {
-            if obj.name.is_empty() || obj.name.len() > 255 || names[&obj.name] != 1 {
+            if obj.name.is_empty() || names[&obj.name] != 1 {
                 continue;
             }
             let mesh = references(obj.data, "ME").and_then(|v| lib.resolve("ME", v.id_name()));
@@ -244,9 +230,6 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> anyhow::
                 let Some(v) = material.filter(|v| v.ty() == "Material") else {
                     continue;
                 };
-                if bindings.len() >= 65536 || scene.materials.len() >= 1024 {
-                    break;
-                }
                 let id = if let Some(&id) = resolved.get(&v.old()) {
                     id
                 } else {
@@ -266,9 +249,9 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> anyhow::
                     || graph.links.iter().any(|l| l.out == "UV");
                 bindings.insert((&obj.name, slot.index), id);
             }
-            if needs_uv && uv_budget > 0 {
+            if needs_uv {
                 let source = mesh.map_or((file, obj.data), |v| (&lib.file, v.old()));
-                stage_uv(source, &obj.name, scene, &mut uv_budget);
+                stage_uv(source, &obj.name, scene);
             }
         }
     }
@@ -280,9 +263,9 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> anyhow::
                 .material(&MaterialGraph::principled([0.8; 3]))?,
         );
         for ((name, index), id) in bindings {
-            data.extend((name.len() as u32).to_le_bytes());
+            data.extend(u32::try_from(name.len())?.to_le_bytes());
             data.extend(name.as_bytes());
-            data.extend((index as u32).to_le_bytes());
+            data.extend(u32::try_from(index)?.to_le_bytes());
             data.extend(id);
         }
         let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
@@ -294,18 +277,12 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> anyhow::
 // The editor's render projection can discard a UV layer when all local
 // slots are neutral placeholders. Preserve it with a topology guard so
 // deformation keeps the binding, but a topology edit cannot reuse it.
-fn stage_uv(
-    (file, old): (&Blend<'_>, u64),
-    name: &str,
-    scene: &mut Scene,
-    budget: &mut usize,
-) -> Option<()> {
+fn stage_uv((file, old): (&Blend<'_>, u64), name: &str, scene: &mut Scene) -> Option<()> {
     let v = file.get(old)?;
     let corners = usize::try_from(v.int("corners_num").max(v.int("totloop"))).ok()?;
-    if corners == 0 || corners > *budget || scene.assets.0.len() >= 4096 {
+    if corners == 0 {
         return None;
     }
-    *budget -= corners;
     let source = file.mesh(old).ok()?;
     if source.uvs.is_empty() {
         return None;
@@ -329,7 +306,7 @@ fn stage_uv(
         mesh.indices.len() as u64,
         &indices,
     ));
-    data.extend((name.len() as u32).to_le_bytes());
+    data.extend(u32::try_from(name.len()).ok()?.to_le_bytes());
     data.extend(name.as_bytes());
     data.extend(
         mesh.uv

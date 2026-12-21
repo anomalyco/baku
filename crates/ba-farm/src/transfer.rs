@@ -23,7 +23,6 @@ pub const MAX_SCENE: usize = crate::manifest::MAX_DATA as usize;
 pub(crate) fn staging_ms(bytes: u64) -> u32 {
     120_000 + (bytes.div_ceil(1 << 20) * 1000) as u32
 }
-pub const MAX_IMAGE: usize = 256 << 20;
 const IDLE: Duration = Duration::from_secs(30);
 const BLOCK: usize = 64 << 10;
 

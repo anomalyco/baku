@@ -6,14 +6,36 @@
 namespace ba
 {
 using namespace ccl;
+
+// Match Blender's curve length and normalized per-key intercept attributes.
+void sync_hair_info(Hair *hair)
+{
+  const auto *keys = hair->get_position();
+  auto *intercept = hair->attributes.add(ATTR_STD_CURVE_INTERCEPT)->data_for_write<float>();
+  auto *length = hair->attributes.add(ATTR_STD_CURVE_LENGTH)->data_for_write<float>();
+  for (size_t i = 0; i < hair->num_curves(); ++i) {
+    const auto curve = hair->get_curve(i);
+    const int start = curve.first_key, end = start + curve.num_keys;
+    float distance = 0;
+    intercept[start] = 0;
+    for (int j = start + 1; j < end; ++j) {
+      distance += len(float3(keys[j]) - float3(keys[j - 1]));
+      intercept[j] = distance;
+    }
+    length[i] = distance;
+    if (distance > 0)
+      for (int j = start + 1; j < end; ++j)
+        intercept[j] /= distance;
+  }
+}
+
 Geometry *sync_curves(Scene &scene, Store &store, Reader &r,
-                      const std::map<Id, Material> &materials, uint64_t &budget, Geometry *node,
+                      const std::map<Id, Material> &materials, Geometry *node,
                       bool changed)
 {
   const auto shape = r.u32(), keys = r.u32(), strands = r.u32();
-  require(shape <= 1 && strands && uint64_t(keys) + strands <= budget && keys >= 2 * strands,
+  require(shape <= 1 && strands && keys <= INT32_MAX && strands <= keys / 2,
           "invalid strand counts");
-  budget -= uint64_t(keys) + strands;
   auto positions = store.stream(r.hash(), 7, keys), radii = store.stream(r.hash(), 5, keys),
        off = store.stream(r.hash(), 3, strands + 1);
   auto mat = materials.at(r.id());
@@ -52,6 +74,7 @@ Geometry *sync_curves(Scene &scene, Store &store, Reader &r,
   mat.shader->tag_used(&scene);
   shaders.push_back_slow(mat.shader);
   hair->set_used_shaders(shaders);
+  sync_hair_info(hair);
   hair->tag_update(&scene, true);
   return hair;
 }

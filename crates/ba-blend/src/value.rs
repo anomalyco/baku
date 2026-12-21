@@ -141,9 +141,7 @@ impl<'a> Value<'a> {
         }
         out
     }
-    /// Bound C strings before scanning or copying them into typed snapshots.
-    /// A reference to a shared payload must not make each FCurve or socket
-    /// clone that entire payload. Longer strings remain available via data().
+    /// Read a C string within its owning field or pointed-to block.
     pub fn string(self, name: &str) -> &'a str {
         let Some(v) = self.field(name) else { return "" };
         let data = if v.pointer {
@@ -151,13 +149,8 @@ impl<'a> Value<'a> {
         } else {
             v.data
         };
-        const MAX_TEXT: usize = 1024;
-        let prefix = &data[..data.len().min(MAX_TEXT + 1)];
-        let len = prefix.iter().position(|&x| x == 0).unwrap_or(prefix.len());
-        if len > MAX_TEXT {
-            return "";
-        }
-        std::str::from_utf8(&prefix[..len]).unwrap_or_default()
+        let len = data.iter().position(|&x| x == 0).unwrap_or(data.len());
+        std::str::from_utf8(&data[..len]).unwrap_or_default()
     }
     pub fn id_name(self) -> &'a str {
         self.string(if self.ty == "ID" { "name" } else { "id.name" })

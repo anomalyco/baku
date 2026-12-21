@@ -118,7 +118,7 @@ void ExternalLease::attach(Session &session, ccl::Mesh *mesh, const std::string 
   const int memory = number("memory_fd", INT_MAX);
   input.count = number("vertices", INT_MAX);
   input.triangles = number("triangles", INT_MAX / 3);
-  input.bytes = number("bytes", 1ull << 32);
+  input.bytes = number("bytes", SIZE_MAX);
   require(input.count == mesh->num_verts() && input.triangles == mesh->num_triangles() &&
               input.bytes >= uint64_t(input.count) * 16 + uint64_t(input.triangles) * 12,
           "wrong lease size or topology");

@@ -129,7 +129,7 @@ ccl::array<Transform> poses(Store &store, Hash h, Shutter s, bool camera)
 ccl::array<Transform> asset_poses(const std::vector<float> &times,
                                   const std::vector<Matrix> &samples, Shutter s, bool camera)
 {
-  require(times.size() == samples.size() && times.size() >= 2 && times.size() <= 9,
+  require(times.size() == samples.size() && times.size() >= 2 && times.size() <= Object::MAX_MOTION_STEPS,
           "invalid asset motion samples");
   return interpolate_poses(samples, steps_for(times, s), camera);
 }
@@ -142,8 +142,7 @@ void certify_motion_transform(const Matrix &a, const Matrix &b)
 
 void sync_shutter(Scene &scene, Shutter s)
 {
-  require(s.open <= 0 && s.close >= 0 && (s.open == 0 || s.close == 0 || s.open == -s.close) &&
-              s.close - s.open <= 1024.f,
+  require(s.open <= 0 && s.close >= 0 && (s.open == 0 || s.close == 0 || s.open == -s.close),
           "invalid shutter position or duration");
   scene.integrator->set_motion_blur(s.open != s.close);
   scene.camera->set_shuttertime(s.close - s.open);
@@ -181,7 +180,7 @@ void sync_camera_motion(Scene &scene, Store &store, Hash h, Shutter s)
 }
 
 void sync_deform(Scene &scene, ccl::Mesh *mesh, Store &store, Hash h, uint32_t vertices, Shutter s,
-                 bool changed, uint64_t &budget)
+                 bool changed)
 {
   auto *position = mesh->attributes.find(ATTR_STD_POSITION);
   if (h == Hash{}) {
@@ -195,11 +194,6 @@ void sync_deform(Scene &scene, ccl::Mesh *mesh, Store &store, Hash h, uint32_t v
     return;
   }
   Motion motion(store, h, s, 2);
-  // The same small position slab can be referenced at every step of many
-  // geometries. Charge the expanded storage, not just the on-wire payload.
-  const uint64_t extra = motion.steps.empty() ? 0 : (motion.steps.size() - 1) * uint64_t(vertices);
-  require(extra <= budget, "deformation budget exceeded");
-  budget -= extra;
   std::vector<Bytes> streams;
   while (!motion.values.bytes.empty()) {
     auto input = store.stream(motion.values.hash(), 7, vertices);
@@ -254,16 +248,12 @@ void sync_asset_camera_motion(Scene &scene, const std::vector<float> &times,
 
 void sync_asset_deform(Scene &scene, ccl::Mesh *mesh, const std::vector<float> &times,
                        const std::vector<float> &positions, const std::vector<float> &normals,
-                       uint32_t vertices, uint32_t corners, Shutter s,
-                       uint64_t &budget)
+                       uint32_t vertices, uint32_t corners, Shutter s)
 {
-  require(times.size() >= 2 && times.size() <= 9 && vertices > 0 &&
+  require(times.size() >= 2 && times.size() <= Object::MAX_MOTION_STEPS && vertices > 0 &&
               positions.size() == times.size() * size_t(vertices) * 3,
           "invalid asset deformation samples");
   auto steps = steps_for(times, s);
-  const uint64_t extra = steps.empty() ? 0 : (steps.size() - 1) * uint64_t(vertices);
-  require(extra <= budget, "deformation budget exceeded");
-  budget -= extra;
   auto *position = mesh->attributes.find(ATTR_STD_POSITION);
   require(position != nullptr, "missing mesh positions");
   if (!steps.empty())
@@ -285,10 +275,8 @@ void sync_asset_deform(Scene &scene, ccl::Mesh *mesh, const std::vector<float> &
   if (n) {
     position->add_motion(mesh);
     if (normal && !normals.empty()) {
-      const uint64_t cost = (steps.size() - 1) * uint64_t(shaded);
-      require(normals.size() == times.size() * size_t(shaded) * 3 && cost <= budget,
+      require(normals.size() == times.size() * size_t(shaded) * 3,
               "invalid motion normals");
-      budget -= cost;
       normal->add_motion(mesh);
     } else {
       normal = nullptr;

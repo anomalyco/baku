@@ -14,7 +14,7 @@ use crate::{
     png, random,
     scheduler::Scheduler,
     sha256,
-    transfer::{MAX_IMAGE, MAX_SCENE},
+    transfer::MAX_SCENE,
     trust::Trust,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -1303,11 +1303,7 @@ impl Home {
         if self.frame_lane(&spec, generation)? != Some(Some(ocio_hash)) {
             return Ok(None);
         }
-        let [w, h] = spec.recipe.dimensions().context("invalid recipe")?;
-        ensure!(
-            w <= 16384 && h <= 16384 && w * h <= 16 << 20 && arena.len() <= crate::bsg::MAX_ARENA,
-            "snapshot exceeds live worker limits"
-        );
+        spec.recipe.dimensions().context("invalid recipe")?;
         self.start_payload(
             spec,
             Access {
@@ -1809,10 +1805,7 @@ impl Home {
         bytes: Vec<u8>,
         elapsed_ms: u64,
     ) -> Result<FlushCommit> {
-        ensure!(
-            (1..=MAX_IMAGE).contains(&bytes.len()),
-            "invalid image length"
-        );
+        ensure!(!bytes.is_empty(), "invalid image length");
         let digest = sha256(&bytes);
         ensure!(digest == expected_sha256, "flushed PNG SHA-256 mismatch");
         let id = EndpointId::from_bytes(&owner.peer)?;
@@ -1987,10 +1980,7 @@ impl Home {
         bytes: Vec<u8>,
         elapsed_ms: u64,
     ) -> Result<Hash> {
-        ensure!(
-            (1..=MAX_IMAGE).contains(&bytes.len()),
-            "invalid image length"
-        );
+        ensure!(!bytes.is_empty(), "invalid image length");
         let remote = if owner == LOCAL {
             None
         } else {

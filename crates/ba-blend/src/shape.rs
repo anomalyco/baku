@@ -3,13 +3,10 @@
 //! Blender stores mesh shape keys in a separate `KE` ID owned by the mesh
 //! through `Mesh.key`. The key's `block` list holds one `KeyBlock` per shape,
 //! each pointing at a raw float3 array. This module snapshots the container and
-//! its blocks with owned positions, bounding block traversal, copied data and
-//! allocations so a malformed file cannot allocate without limit.
+//! its blocks with owned positions after validating each data span.
 
 use crate::{Error, Result, Value};
 
-const MAX_BLOCKS: usize = 65_536;
-const MAX_COPY_BYTES: usize = 512 << 20;
 const KEY_RELATIVE: i64 = 1;
 const KEYBLOCK_MUTE: i64 = 1;
 const FLOAT3_SIZE: i64 = 12;
@@ -93,27 +90,22 @@ pub fn shape_keys(mesh: Value<'_>) -> Result<Option<ShapeKeys>> {
             }
             let value = usize::try_from(value)
                 .map_err(|_| Error::Invalid("shape key block count too large"))?;
-            if value > MAX_BLOCKS {
-                return Err(Error::Invalid("too many shape key blocks"));
-            }
             Some(value)
         }
         None => None,
     };
-    let limit = declared.unwrap_or(MAX_BLOCKS);
     let refkey = key.ptr("refkey");
 
     let mut blocks = Vec::new();
     let mut olds = Vec::new();
-    let mut budget = MAX_COPY_BYTES;
-    for item in key.list("block").take(limit.saturating_add(1)) {
-        if blocks.len() >= limit {
+    for item in key.list("block") {
+        if declared.is_some_and(|count| blocks.len() >= count) {
             return Err(Error::Invalid("shape key block count mismatch"));
         }
         if item.ty() != "KeyBlock" {
             return Err(Error::Invalid("invalid shape key block"));
         }
-        let block = parse_block(item, elemsize, &mut budget)?;
+        let block = parse_block(item, elemsize)?;
         olds.push(item.old());
         blocks.push(block);
     }
@@ -137,7 +129,7 @@ pub fn shape_keys(mesh: Value<'_>) -> Result<Option<ShapeKeys>> {
     }))
 }
 
-fn parse_block(block: Value<'_>, elemsize: i64, budget: &mut usize) -> Result<KeyBlock> {
+fn parse_block(block: Value<'_>, elemsize: i64) -> Result<KeyBlock> {
     let relative = match first_non_pointer(block, &["relative"]) {
         Some(field) => {
             let value = field.int("");
@@ -157,7 +149,7 @@ fn parse_block(block: Value<'_>, elemsize: i64, budget: &mut usize) -> Result<Ke
         }
         None => 0,
     };
-    let positions = read_positions(block, totelem, elemsize, budget)?;
+    let positions = read_positions(block, totelem, elemsize)?;
     let interpolation = i32::try_from(field_int(block, &["type", "interpolation"])).unwrap_or(0);
     let flag = field_int(block, &["flag"]);
     Ok(KeyBlock {
@@ -174,12 +166,7 @@ fn parse_block(block: Value<'_>, elemsize: i64, budget: &mut usize) -> Result<Ke
     })
 }
 
-fn read_positions(
-    block: Value<'_>,
-    count: usize,
-    elemsize: i64,
-    budget: &mut usize,
-) -> Result<Vec<[f32; 3]>> {
+fn read_positions(block: Value<'_>, count: usize, elemsize: i64) -> Result<Vec<[f32; 3]>> {
     let mut positions = Vec::new();
     if count == 0 {
         return Ok(positions);
@@ -189,9 +176,6 @@ fn read_positions(
     }
     let needed = count
         .checked_mul(12)
-        .ok_or(Error::Invalid("shape key data too large"))?;
-    let remaining = budget
-        .checked_sub(needed)
         .ok_or(Error::Invalid("shape key data too large"))?;
     if block.ptr("data") == 0 {
         return Err(Error::Invalid("missing shape key data"));
@@ -216,7 +200,6 @@ fn read_positions(
     if !positions.iter().flatten().all(|x| x.is_finite()) {
         return Err(Error::Invalid("invalid shape position"));
     }
-    *budget = remaining;
     Ok(positions)
 }
 

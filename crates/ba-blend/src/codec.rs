@@ -17,9 +17,9 @@ pub struct Blend<'a> {
 }
 
 impl<'a> Blend<'a> {
-    /// Default expansion budget for compressed input: 512 MiB. Raw input is borrowed.
+    /// Parse without a caller-imposed decompression limit.
     pub fn parse(input: &'a [u8]) -> Result<Self> {
-        Self::parse_with_limit(input, 512 << 20)
+        Self::parse_with_limit(input, usize::MAX)
     }
 
     pub fn parse_with_limit(input: &'a [u8], max_inflated: usize) -> Result<Self> {
@@ -71,9 +71,6 @@ impl<'a> Blend<'a> {
             blocks.push(block);
             if last {
                 break;
-            }
-            if blocks.len() >= 4_000_000 {
-                return Err(Error::Invalid("too many blocks"));
             }
         }
         let dna = dna.ok_or(Error::Invalid("missing DNA1"))?;
@@ -254,4 +251,36 @@ impl Blend<'static> {
     pub fn from_reader(source: impl std::io::Read, limit: usize) -> Result<Self> {
         Self::index(Cow::Owned(compression::read(source, limit)?))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pbt_no_arbitrary_caps_compressed_blend() {
+    use flate2::{Compression, write::GzEncoder};
+    let header = Header::parse(b"BLENDER17-01v0503").unwrap();
+    let dna = compression::decode(include_bytes!("dna.bin.gz"), usize::MAX).unwrap();
+    let mut out = GzEncoder::new(Vec::new(), Compression::fast());
+    out.write_all(&header.encode().unwrap()).unwrap();
+    for (code, len) in [(*b"TEST", 512 << 20), (*b"DNA1", dna.len()), (*b"ENDB", 0)] {
+        let block = Block {
+            code,
+            old: 0,
+            len,
+            sdna: 0,
+            count: usize::from(len > 0),
+            start: 0,
+        };
+        out.write_all(&block.encode(header).unwrap()).unwrap();
+        if &code == b"DNA1" {
+            out.write_all(&dna).unwrap();
+        } else if len > 0 {
+            use std::io::Read;
+            std::io::copy(&mut std::io::repeat(0).take(len as u64), &mut out).unwrap();
+        }
+    }
+    let bytes = out.finish().unwrap();
+    assert!(Blend::parse_with_limit(&bytes, 4096).is_err());
+    let file = Blend::parse(&bytes).unwrap();
+    assert!(file.as_bytes().len() > 512 << 20);
+    assert_eq!(file.blocks()[0].len, 512 << 20);
 }

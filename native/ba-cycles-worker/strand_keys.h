@@ -1,5 +1,6 @@
 #pragma once
 #include "bsg_reader.h"
+#include "curves.h"
 #include "hair_attributes.h"
 #include "scene/hair.h"
 #include "scene/scene.h"
@@ -15,15 +16,15 @@ struct StrandKeys {
 
 // A saved Curves data-block supplies the original control points. Retain
 // the triangle proxy for authoring, but use Cycles curve intersections.
-inline ccl::Geometry *sync_strands(ccl::Scene &scene, Reader r, uint64_t &budget,
+inline ccl::Geometry *sync_strands(ccl::Scene &scene, Reader r,
                                    ccl::Geometry *existing, ccl::Shader *shader, bool changed,
                                    ccl::CurveShapeType shape, bool poly)
 {
   using namespace ccl;
   const auto keys = r.u32(), count = r.u32();
-  require(count && keys <= 500000 && count <= keys / 2 && keys + count <= budget,
+  require(count && keys <= INT32_MAX && count <= keys / 2 &&
+              r.bytes.size() == uint64_t(keys) * 16 + (uint64_t(count) + 1) * 4,
           "invalid imported curve count");
-  budget -= keys + count;
   if (!changed)
     return existing;
   auto *hair = existing ? static_cast<Hair *>(existing) : scene.create_node<Hair>();
@@ -60,6 +61,7 @@ inline ccl::Geometry *sync_strands(ccl::Scene &scene, Reader r, uint64_t &budget
   ccl::array<Node *> shaders;
   shaders.push_back_slow(shader);
   hair->set_used_shaders(shaders);
+  sync_hair_info(hair);
   if (hair->need_attribute(&scene, ATTR_STD_VERTEX_NORMAL)) {
     // Huang's elliptical cross-section needs the transported curve frame.
     std::vector<std::array<float, 3>> positions(keys);

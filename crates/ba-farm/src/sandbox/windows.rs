@@ -91,7 +91,7 @@ pub fn available(device: Device) -> bool {
 /// Opens the child's `out\frame.png` through an anchored, no-follow handle.
 ///
 /// `output` must be absolute. The directory and the file must be plain, single-link objects and
-/// the size is capped at [`super::MAX_OUTPUT_BYTES`].
+/// the size must fit in a byte vector.
 pub fn open_frame(output: &Path) -> Result<(File, u64)> {
     ensure!(
         output.is_absolute(),
@@ -1564,9 +1564,9 @@ impl Job {
 
     fn commit_frame(&self) -> Result<()> {
         let (mut source, size) = open_frame(&self.private_out)?;
-        let mut bytes = Vec::with_capacity(size.min(super::MAX_OUTPUT_BYTES) as usize);
+        let mut bytes = Vec::with_capacity(size as usize);
         (&mut source)
-            .take(super::MAX_OUTPUT_BYTES + 1)
+            .take(size + 1)
             .read_to_end(&mut bytes)
             .context("read the private render frame")?;
         ensure!(

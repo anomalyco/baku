@@ -57,18 +57,15 @@ template<typename Grids> void add_generated_transform(Scene &scene, Volume &volu
 }
 } // namespace
 
-Geometry *sync_volume(Scene &scene, Store &store, Reader &r, uint64_t &budget, Geometry *node,
-                      bool changed, Shader *&shader, uint64_t &voxels, float seconds)
+Geometry *sync_volume(Scene &scene, Store &store, Reader &r, Geometry *node,
+                      bool changed, Shader *&shader, float seconds)
 {
   auto file = store.get(r.hash(), 13).bytes;
   const auto density = r.text(), velocity = r.text();
   const auto scale = r.f32(), x = r.f32(), y = r.f32(), z = r.f32();
-  require(!density.empty() && velocity != density && scale >= 0 && x >= 0 && y >= 0 && z >= 0 &&
-              file.size() <= (128u << 20),
+  require(!density.empty() && velocity != density && scale >= 0 && x >= 0 && y >= 0 && z >= 0,
           "invalid volume");
   if (!changed) {
-    require(voxels <= budget, "volume exceeds voxel budget");
-    budget -= voxels;
     auto *volume = static_cast<Volume *>(node);
     if (volume->get_velocity_scale() != seconds) {
       volume->set_velocity_scale(seconds);
@@ -76,7 +73,6 @@ Geometry *sync_volume(Scene &scene, Store &store, Reader &r, uint64_t &budget, G
     }
     return node;
   }
-  const auto before = budget;
   openvdb::initialize();
   std::istringstream input(std::string(reinterpret_cast<const char *>(file.data()), file.size()),
                            std::ios::binary);
@@ -118,8 +114,7 @@ Geometry *sync_volume(Scene &scene, Store &store, Reader &r, uint64_t &budget, G
         require(std::isfinite(world[axis]) && std::abs(world[axis]) <= 1e10, "invalid VDB bounds");
     }
     auto n = grid->activeVoxelCount();
-    require(n && n <= budget, "invalid active voxel count");
-    budget -= n;
+    require(n, "invalid active voxel count");
     require(kind == ATTR_STD_VOLUME_DENSITY ? grid->isType<openvdb::FloatGrid>()
                                             : grid->isType<openvdb::Vec3SGrid>(),
             "invalid grid type");
@@ -130,13 +125,12 @@ Geometry *sync_volume(Scene &scene, Store &store, Reader &r, uint64_t &budget, G
   add(density, ATTR_STD_VOLUME_DENSITY);
   if (!velocity.empty())
     add(velocity, ATTR_STD_VOLUME_VELOCITY);
-  voxels = before - budget;
   volume->tag_update(&scene, true);
   return volume;
 }
 #else
-Geometry *sync_volume(Scene &, Store &, Reader &, uint64_t &, Geometry *, bool, Shader *&,
-                      uint64_t &, float)
+Geometry *sync_volume(Scene &, Store &, Reader &, Geometry *, bool, Shader *&,
+                      float)
 {
   throw std::runtime_error("volume support requires OpenVDB");
 }
@@ -208,11 +202,10 @@ ParsedVolume parse_volume(const Hash &asset, Bytes payload)
   require(p.visibility < 64, "invalid volume visibility");
   p.transform = r.matrix();
   p.name = r.text();
-  require(!p.name.empty() && p.name.size() <= 1024, "invalid volume name");
+  require(!p.name.empty(), "invalid volume name");
   p.velocity_grid = r.text();
-  require(p.velocity_grid.size() <= 256, "invalid velocity grid name");
   const auto n = r.u32();
-  require(n > 4 && n <= (128u << 20), "invalid VDB asset length");
+  require(n > 4, "invalid VDB asset length");
   p.vdb = r.take(n);
   require(p.vdb[0] == 0x20 && p.vdb[1] == 0x42 && p.vdb[2] == 0x44 && p.vdb[3] == 0x56,
           "invalid VDB asset magic");
@@ -222,23 +215,20 @@ ParsedVolume parse_volume(const Hash &asset, Bytes payload)
 
 void load_volume_grids(Scene &scene,
                        Volume &volume,
-                       const ParsedVolume &p,
-                       uint64_t &budget,
-                       uint64_t &voxels)
+                       const ParsedVolume &p)
 {
   openvdb::initialize();
   std::istringstream input(std::string(reinterpret_cast<const char *>(p.vdb.data()), p.vdb.size()),
                            std::ios::binary);
   auto grids = openvdb::io::Stream(input, false).getGrids();
-  require(grids && grids->size() <= 256, "invalid VDB grid list");
+  require(bool(grids), "invalid VDB grid list");
   const int precision = p.precision == 0 ? 16 : (p.precision == 1 ? 32 : 0);
-  uint64_t count = 0;
   std::set<std::string> added;
   for (const auto &grid : *grids) {
     if (!grid)
       continue;
     const std::string name = grid->getName();
-    require(!name.empty() && name.size() <= 255, "invalid VDB grid name");
+    require(!name.empty(), "invalid VDB grid name");
     AttributeStandard std = Attribute::name_volume_standard(ustring(name.c_str()));
     if (std == ATTR_STD_NONE && !p.velocity_grid.empty() && name == p.velocity_grid)
       std = ATTR_STD_VOLUME_VELOCITY;
@@ -257,11 +247,8 @@ void load_volume_grids(Scene &scene,
       for (int axis = 0; axis < 3; ++axis)
         require(std::isfinite(world[axis]) && std::abs(world[axis]) <= 1e10, "invalid VDB bounds");
     }
-    require(n <= budget, "volume exceeds voxel budget");
     const int channels = grid_channels(grid);
     require(channels == 1 || channels == 3, "unsupported VDB grid type");
-    budget -= n;
-    count += n;
     Attribute *attr;
     if (need_std) {
       attr = volume.attributes.add(std, ustring(name.c_str()));
@@ -275,7 +262,6 @@ void load_volume_grids(Scene &scene,
         scene.image_manager->add_image(std::move(loader), ImageParams(), false);
   }
   add_generated_transform(scene, volume, *grids);
-  voxels = count;
 }
 } // namespace
 
@@ -283,13 +269,11 @@ VolumeDelta sync_volume_assets(Scene &scene,
                                const VolumePayloads &payloads,
                                const std::map<Id, Material> &materials,
                                const std::map<Id, Hash> &graphs,
-                               uint64_t &budget,
                                VolumeState &state,
                                float shutter_seconds)
 {
   VolumeDelta delta;
   require(std::isfinite(shutter_seconds) && shutter_seconds >= 0.0f, "invalid shutter time");
-  require(payloads.size() <= 1024, "too many volume assets");
   const bool motion = scene.need_motion() != Scene::MOTION_NONE;
   std::map<Hash, Id> slots;
   for (const auto &[id, material] : materials)
@@ -339,7 +323,6 @@ VolumeDelta sync_volume_assets(Scene &scene,
       // Build into a fresh geometry. Never clear an actor's current grids
       // before the replacement is validated, uploaded and merged.
       auto *next = scene.create_node<Volume>();
-      uint64_t voxels = 0;
       try {
         ccl::array<ccl::Node *> used;
         shader->tag_used(&scene);
@@ -347,7 +330,7 @@ VolumeDelta sync_volume_assets(Scene &scene,
         next->set_used_shaders(used);
         next->set_step_size(p.step_size);
         next->set_object_space(p.flags & 1);
-        load_volume_grids(scene, *next, p, budget, voxels);
+        load_volume_grids(scene, *next, p);
         next->merge_grids(&scene);
         next->tag_update(&scene, true);
       } catch (...) {
@@ -361,16 +344,12 @@ VolumeDelta sync_volume_assets(Scene &scene,
         remove_geometry(scene, volume);
       volume = next;
       entry.geometry = next;
-      entry.voxels = voxels;
       entry.asset = p.asset;
       entry.shader = shader;
       entry.binding = p.binding;
       entry.material = p.material;
       ++delta.meshes;
       ++delta.objects;
-    } else {
-      require(entry.voxels <= budget, "volume exceeds voxel budget");
-      budget -= entry.voxels;
     }
     const float velocity = p.velocity_scale * (p.velocity_unit ? shutter_seconds : 1.0f);
     require(std::isfinite(velocity) && std::abs(velocity) <= 1e10f, "invalid volume velocity");
@@ -387,7 +366,6 @@ VolumeDelta sync_volume_assets(Scene &,
                                const VolumePayloads &,
                                const std::map<Id, Material> &,
                                const std::map<Id, Hash> &,
-                               uint64_t &,
                                VolumeState &,
                                float)
 {

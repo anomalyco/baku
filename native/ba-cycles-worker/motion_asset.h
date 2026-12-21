@@ -42,11 +42,10 @@ inline bool same_matrix(const Matrix &a, const Matrix &b)
 inline void read_motion_asset(Reader r, Shutter shutter, MotionAsset &asset, uint32_t frame, float subframe)
 {
   require(!asset.present, "duplicate motion asset");
-  require(r.bytes.size() <= (32u << 20), "motion asset too large");
   const auto source_frame = r.u32();
   const auto fraction = r.f32();
   const auto count = r.u32();
-  require(count >= 2 && count <= 9, "invalid motion asset sample count");
+  require(count >= 2 && count <= ccl::Object::MAX_MOTION_STEPS, "invalid motion asset sample count");
   asset.times.resize(count);
   for (auto &time : asset.times) {
     time = r.f32();
@@ -65,16 +64,16 @@ inline void read_motion_asset(Reader r, Shutter shutter, MotionAsset &asset, uin
   const bool matches = start < end && std::abs(asset.times.front() - start) <= eps &&
                        std::abs(asset.times.back() - end) <= eps;
   const auto records = r.u32();
-  require(records > 0 && records <= 4096, "invalid motion asset record count");
+  require(records > 0, "invalid motion asset record count");
   for (uint32_t i = 0; i < records; ++i) {
     auto name = r.text();
-    require(!name.empty() && name.size() <= 255, "invalid motion asset name");
+    require(!name.empty(), "invalid motion asset name");
     const auto flags = r.u8();
     require(flags == 1 || flags == 2 || flags == 3 || flags == 6 || flags == 7 || flags == 14 ||
                 flags == 15,
             "invalid motion asset flags");
     const auto stride = r.u8();
-    require(stride && stride <= 4 && (count - 1) % stride == 0 && asset.zero % stride == 0 &&
+    require(stride && (count - 1) % stride == 0 && asset.zero % stride == 0 &&
                 (count - 1) / stride >= 2, "invalid motion stride");
     MotionAssetRecord record;
     record.zero = asset.zero / stride;
@@ -95,7 +94,7 @@ inline void read_motion_asset(Reader r, Shutter shutter, MotionAsset &asset, uin
     }
     if (record.deform) {
       record.vertices = r.u32();
-      require(record.vertices > 0 && record.vertices <= (1u << 24),
+      require(record.vertices > 0,
               "invalid motion asset vertex count");
       const uint64_t total = uint64_t(steps) * record.vertices * 3;
       require(total <= r.bytes.size() / 4, "motion asset positions truncated");
@@ -108,7 +107,7 @@ inline void read_motion_asset(Reader r, Shutter shutter, MotionAsset &asset, uin
         uint64_t total = uint64_t(steps) * record.vertices * 3;
         if (flags & 8) {
           record.corners = r.u32();
-          require(record.corners > 0 && record.corners % 3 == 0 && record.corners <= (3u << 24),
+          require(record.corners > 0 && record.corners % 3 == 0,
                   "invalid motion asset corner count");
           total = uint64_t(steps) * record.corners * 3;
         }
@@ -154,7 +153,7 @@ class MotionBinding {
     return record && record->deform ? record : nullptr;
   }
   static bool apply_deform(ccl::Scene &scene, ccl::Mesh *mesh, const MotionAssetRecord *record,
-                           Shutter shutter, uint64_t &budget)
+                           Shutter shutter)
   {
     auto *position = mesh->attributes.find(ccl::ATTR_STD_POSITION);
     if (!position || mesh->num_verts() != int(record->vertices))
@@ -173,7 +172,7 @@ class MotionBinding {
     }
     sync_asset_deform(
         scene, mesh, record->times, record->positions, record->normals, record->vertices,
-        record->corners, shutter, budget);
+        record->corners, shutter);
     return true;
   }
 

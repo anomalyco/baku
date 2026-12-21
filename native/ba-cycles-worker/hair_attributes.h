@@ -113,22 +113,22 @@ inline void calculate_tangents(const std::vector<V3> &positions, std::vector<V3>
     tangents[0] = {0, 0, 1};
     return;
   }
-  int first = -1;
+  size_t first = n;
   for (size_t i = 0; i + 1 < n; ++i) {
     if (delta_dir(positions[i], positions[i + 1], tangents[i])) {
-      first = int(i);
+      first = i;
       break;
     }
   }
-  if (first == -1) {
+  if (first == n) {
     std::fill(tangents.begin(), tangents.end(), V3{0, 0, 1});
     return;
   }
-  for (int i = 0; i < first; ++i)
+  for (size_t i = 0; i < first; ++i)
     tangents[i] = tangents[first];
   V3 prev_delta = tangents[first];
   bool prev_equal = false;
-  for (size_t i = size_t(first) + 1; i + 1 < n; ++i)
+  for (size_t i = first + 1; i + 1 < n; ++i)
     tangents[i] = direction_bisect(positions[i], positions[i + 1], prev_delta, prev_equal);
   if (!delta_dir(positions[n - 2], positions[n - 1], tangents[n - 1]))
     tangents[n - 1] = prev_delta;

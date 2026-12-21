@@ -310,8 +310,8 @@ void write_png(const std::vector<float> &rgba, int width, int height, const ba::
   // Stage a bounded band, not a second full-resolution image.
   const int band = std::min(128, height);
   std::vector<unsigned char> pixels(row_bytes * size_t(band));
-  for (int start = 0; start < height; start += band) {
-    const int end = std::min(height, start + band);
+  for (int start = 0; start < height;) {
+    const int end = start + std::min(height - start, band);
     auto process = [&](const tbb::blocked_range<int> &range) {
       std::vector<float> row(row_bytes);
       for (int y = range.begin(); y < range.end(); ++y) {
@@ -328,6 +328,7 @@ void write_png(const std::vector<float> &rgba, int width, int height, const ba::
     if (!out->write_scanlines(start, end, 0, OIIO::TypeDesc::UINT8, pixels.data())) {
       throw std::runtime_error("ba: cannot write PNG output '" + path + "': " + out->geterror());
     }
+    start = end;
   }
   if (!out->close()) {
     throw std::runtime_error("ba: cannot close PNG output '" + path + "': " + out->geterror());

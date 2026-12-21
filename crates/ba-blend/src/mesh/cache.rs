@@ -1,18 +1,12 @@
-//! Bounded native readers for saved-frame simulation and mesh cache data.
+//! Native readers for saved-frame simulation and mesh cache data.
 //!
 //! The readers never execute a simulation: they decode baked point caches
 //! (`.bphys`), MDD/PC2 mesh caches and Alembic Ogawa polymesh samples as raw
-//! position arrays. Limits bound files, vertex counts and sample counts.
+//! position arrays.
 
 use std::io::Read;
 use std::path::Path;
 
-/// Largest external cache file accepted by the native readers.
-pub const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
-/// Largest vertex array a cache sample may produce.
-pub const MAX_CACHE_VERTICES: usize = 2_000_000;
-const MAX_CHILDREN: u64 = 100_000;
-const MAX_SAMPLES: usize = 1_000_000;
 const FRAME_SNAP_EPS: f32 = 0.0001;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,20 +21,18 @@ pub enum PointCacheKind {
     Cloth = 2,
 }
 
-/// Read a bounded regular file without trusting its length field.
+/// Read a regular cache file, validating sample spans in the decoder.
 pub fn read_file_bounded(path: &Path) -> Option<Vec<u8>> {
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_CACHE_BYTES {
+    if !meta.is_file() {
         return None;
     }
     let mut file = std::fs::File::open(path).ok()?;
     let mut data = Vec::new();
-    data.try_reserve_exact(meta.len() as usize).ok()?;
-    file.by_ref()
-        .take(MAX_CACHE_BYTES.saturating_add(1))
-        .read_to_end(&mut data)
+    data.try_reserve_exact(usize::try_from(meta.len()).ok()?)
         .ok()?;
-    (data.len() as u64 <= MAX_CACHE_BYTES).then_some(data)
+    file.read_to_end(&mut data).ok()?;
+    Some(data)
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +62,7 @@ fn calc_range(frame: f32, interp: i32, frame_tot: usize) -> Option<Range> {
             factor: 1.0,
         });
     }
-    let second = first + 1;
+    let second = first.checked_add(1)?;
     if first >= frame_tot as i64 || second >= frame_tot as i64 {
         let index = frame_tot - 1;
         return Some(Range {
@@ -109,7 +101,7 @@ fn read_frame(
 ) -> Option<Vec<[f32; 3]>> {
     let stride = verts.checked_mul(bytes_per_vertex)?;
     let start = frame_offset.checked_add(index.checked_mul(stride)?)?;
-    let slice = data.get(start..start + stride)?;
+    let slice = data.get(start..start.checked_add(stride)?)?;
     let mut out = Vec::new();
     out.try_reserve_exact(verts).ok()?;
     for i in 0..verts {
@@ -154,7 +146,7 @@ pub fn mesh_cache_type_positions(
     fps: f32,
     time_mode: i32,
 ) -> Option<Vec<[f32; 3]>> {
-    if verts == 0 || verts > MAX_CACHE_VERTICES || !time.is_finite() {
+    if verts == 0 || !time.is_finite() {
         return None;
     }
     match format {
@@ -176,7 +168,7 @@ pub fn mdd_positions(
     }
     let frames = u32::from_be_bytes(data[0..4].try_into().ok()?) as usize;
     let file_verts = u32::from_be_bytes(data[4..8].try_into().ok()?) as usize;
-    if file_verts != verts || frames == 0 || frames > MAX_SAMPLES {
+    if file_verts != verts || frames == 0 {
         return None;
     }
     let times_len = frames.checked_mul(4)?;
@@ -241,9 +233,6 @@ pub fn pc2_positions(
         return None;
     }
     let frames = frames as usize;
-    if frames > MAX_SAMPLES {
-        return None;
-    }
     let frame_bytes = verts.checked_mul(12)?;
     let expected = 32usize.checked_add(frames.checked_mul(frame_bytes)?)?;
     if data.len() < expected {
@@ -279,9 +268,9 @@ pub fn pc2_positions(
 fn zstd_decode(input: &[u8], out_len: usize) -> Option<Vec<u8>> {
     let mut stream = ruzstd::decoding::StreamingDecoder::new(input).ok()?;
     let mut out = Vec::new();
-    out.try_reserve_exact(out_len).ok()?;
+
     (&mut stream)
-        .take(out_len as u64 + 1)
+        .take((out_len as u64).saturating_add(1))
         .read_to_end(&mut out)
         .ok()?;
     (out.len() == out_len).then_some(out)
@@ -377,7 +366,7 @@ pub fn parse_bphys(data: &[u8], kind: PointCacheKind) -> Option<Vec<[f32; 3]>> {
     pos += 4;
     let data_types = u32::from_le_bytes(data.get(pos..pos.checked_add(4)?)?.try_into().ok()?);
     pos += 4;
-    if totpoint > MAX_CACHE_VERTICES || totpoint == 0 {
+    if totpoint == 0 {
         return None;
     }
     let mut fields: [Option<Vec<u8>>; 8] = std::array::from_fn(|_| None);
@@ -393,7 +382,9 @@ pub fn parse_bphys(data: &[u8], kind: PointCacheKind) -> Option<Vec<[f32; 3]>> {
         for (j, slot) in fields.iter_mut().enumerate() {
             if data_types & (1 << j) != 0 {
                 let size = bphys_sizes(j)?;
-                slot.replace(Vec::with_capacity(totpoint.checked_mul(size)?));
+                let len = totpoint.checked_mul(size)?;
+                data.get(pos..pos.checked_add(len)?)?;
+                slot.replace(Vec::with_capacity(len));
             }
         }
         for _ in 0..totpoint {
@@ -408,7 +399,7 @@ pub fn parse_bphys(data: &[u8], kind: PointCacheKind) -> Option<Vec<[f32; 3]>> {
         }
     }
     let location = fields[1].as_ref()?;
-    if location.len() != totpoint * 12 {
+    if location.len() != totpoint.checked_mul(12)? {
         return None;
     }
     let mut positions = Vec::new();
@@ -477,9 +468,6 @@ fn group_count(data: &[u8], group: usize) -> Option<u64> {
         return Some(0);
     }
     let n = read_u64(data, group)?;
-    if n > MAX_CHILDREN {
-        return None;
-    }
     // Validate the complete handle array up front.
     let bytes = usize::try_from(n.checked_mul(8)?).ok()?;
     data.get(group.checked_add(8)?..group.checked_add(8)?.checked_add(bytes)?)?;
@@ -503,7 +491,7 @@ fn group_child(data: &[u8], group: usize, index: usize) -> Option<usize> {
     if handle == 0 || is_data_handle(handle) {
         return None;
     }
-    let pos = handle as usize;
+    let pos = usize::try_from(handle).ok()?;
     read_u64(data, pos)?;
     Some(pos)
 }
@@ -513,14 +501,11 @@ fn data_child(data: &[u8], group: usize, index: usize) -> Option<&[u8]> {
     if !is_data_handle(handle) {
         return None;
     }
-    let pos = (handle & 0x7fff_ffff_ffff_ffff) as usize;
+    let pos = usize::try_from(handle & 0x7fff_ffff_ffff_ffff).ok()?;
     if pos == 0 {
         return Some(&[]);
     }
-    let len = read_u64(data, pos)? as usize;
-    if len > MAX_CACHE_BYTES as usize {
-        return None;
-    }
+    let len = usize::try_from(read_u64(data, pos)?).ok()?;
     data.get(pos.checked_add(8)?..pos.checked_add(8)?.checked_add(len)?)
 }
 
@@ -587,10 +572,7 @@ fn parse_property_headers(buf: &[u8]) -> Option<Vec<PropertyHeader>> {
             }
         }
         let name_len = read_hint(buf, &mut pos, hint)? as usize;
-        if name_len > 512 {
-            return None;
-        }
-        let name = std::str::from_utf8(buf.get(pos..pos + name_len)?).ok()?;
+        let name = std::str::from_utf8(buf.get(pos..pos.checked_add(name_len)?)?).ok()?;
         pos += name_len;
         out_header.name = name.to_string();
         let meta = (info >> 20) & 0xff;
@@ -600,9 +582,6 @@ fn parse_property_headers(buf: &[u8]) -> Option<Vec<PropertyHeader>> {
             if pos > buf.len() {
                 return None;
             }
-        }
-        if out.len() >= 4096 {
-            return None;
         }
         out.push(out_header);
     }
@@ -644,10 +623,7 @@ fn find_child_group(data: &[u8], group: usize, name: &str) -> Option<usize> {
     while pos < headers.len() {
         let name_len = read_u32(headers, pos)? as usize;
         pos += 4;
-        if name_len > 1024 {
-            return None;
-        }
-        let child_name = std::str::from_utf8(headers.get(pos..pos + name_len)?).ok()?;
+        let child_name = std::str::from_utf8(headers.get(pos..pos.checked_add(name_len)?)?).ok()?;
         pos += name_len;
         let meta = *headers.get(pos)?;
         pos += 1;
@@ -669,11 +645,7 @@ fn find_child_group(data: &[u8], group: usize, name: &str) -> Option<usize> {
 
 fn find_object(data: &[u8], top: usize, path: &str) -> Option<usize> {
     let mut current = top;
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() > 32 {
-        return None;
-    }
-    for part in parts {
+    for part in path.split('/').filter(|p| !p.is_empty()) {
         current = find_child_group(data, current, part)?;
     }
     Some(current)
@@ -684,7 +656,7 @@ impl<'a> Abc<'a> {
         if data.len() < 16 || &data[0..5] != b"Ogawa" {
             return None;
         }
-        let root = read_u64(data, 8)? as usize;
+        let root = usize::try_from(read_u64(data, 8)?).ok()?;
         let count = group_count(data, root)?;
         if count < 6 {
             return None;
@@ -693,20 +665,15 @@ impl<'a> Abc<'a> {
         let time_data = data_child(data, root, 4)?;
         let mut times = Vec::new();
         let mut pos = 0usize;
-        let mut sample_budget = MAX_SAMPLES;
         while pos < time_data.len() {
-            if times.len() >= 4096 {
-                return None;
-            }
             let _max = read_u32(time_data, pos)?;
             pos += 4;
             let tpc = read_f64(time_data, pos)?;
             pos += 8;
             let num = read_u32(time_data, pos)? as usize;
             pos += 4;
-            sample_budget = sample_budget.checked_sub(num)?;
             let bytes = num.checked_mul(8)?;
-            time_data.get(pos..pos + bytes)?;
+            time_data.get(pos..pos.checked_add(bytes)?)?;
             let mut samples = Vec::with_capacity(num);
             for i in 0..num {
                 samples.push(read_f64(time_data, pos + i * 8)?);
@@ -734,7 +701,7 @@ impl<'a> Abc<'a> {
         }
         let index = match header.changes {
             Some((first, last)) if index < first || last == 0 => 0,
-            Some((first, last)) => index.min(last) - first + 1,
+            Some((first, last)) => index.min(last).checked_sub(first)?.checked_add(1)?,
             None => index,
         };
         let sample = data_child(self.data, group, index.checked_mul(2)?)?;
@@ -745,7 +712,7 @@ impl<'a> Abc<'a> {
         let extent = header.extent as usize;
         let count = if dims.len() >= 8 {
             let rank = dims.len() / 8;
-            if rank > 4 {
+            if !dims.len().is_multiple_of(8) {
                 return None;
             }
             let mut count = 1u64;
@@ -756,11 +723,8 @@ impl<'a> Abc<'a> {
         } else {
             (sample.len() - 16) / (4 * extent)
         };
-        if count > MAX_CACHE_VERTICES {
-            return None;
-        }
         let values = count.checked_mul(extent)?;
-        if sample.len() < 16 + values * 4 {
+        if sample.len() < 16usize.checked_add(values.checked_mul(4)?)? {
             return None;
         }
         let mut out = Vec::new();
@@ -868,9 +832,6 @@ pub fn alembic_positions(
     let geom_props = property_group(abc.data, geom_group)?;
     let p_index = geom_props.iter().rposition(|p| p.name == "P")?;
     let p_header = &geom_props[p_index];
-    if p_header.samples > MAX_SAMPLES {
-        return None;
-    }
     let p_group = group_child(abc.data, geom_group, p_index)?;
     abc.positions_at(p_group, p_header, time, interpolate)
 }

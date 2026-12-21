@@ -21,8 +21,8 @@ struct Atlas : OutputDriver {
   std::vector<uint8_t> covered;
   bool read = false, written = false;
   Atlas(int w, int h)
-      : width(w), height(h), primitive(3 * w * h, std::bit_cast<float>(-1)),
-        differential(4 * w * h), pixels(4 * w * h), covered(w * h)
+      : width(w), height(h), primitive(3 * size_t(w) * h, std::bit_cast<float>(-1)),
+        differential(4 * size_t(w) * h), pixels(4 * size_t(w) * h), covered(w * h)
   {
   }
   bool read_render_tile(const Tile &tile) override
@@ -66,7 +66,7 @@ struct Atlas : OutputDriver {
         const float du = (b.y - c.y) * inv, dv = (c.y - a.y) * inv;
         const float eu = (c.x - b.x) * inv, ev = (a.x - c.x) * inv;
         auto store = [&](int x, int y, float u, float v) {
-          auto i = y * width + x;
+          const size_t i = size_t(y) * width + x;
           primitive[3 * i] = u;
           primitive[3 * i + 1] = v;
           primitive[3 * i + 2] = std::bit_cast<float>(tri);
@@ -80,7 +80,7 @@ struct Atlas : OutputDriver {
         // Cycles' authoring rasterizer nudges coincident pixel/edge ties.
         for (auto &v : p)
           v = v - make_float2(0.501f, 0.502f);
-        auto bound = [](float v, int n) { return int(std::clamp(std::floor(v), 0.f, float(n))); };
+        auto bound = [](float v, int n) { return int(std::clamp(std::floor(double(v)), 0., double(n))); };
         if (!fill) {
           const float2 bary[3] = {{1, 0}, {0, 1}, {0, 0}};
           for (int k = 0; k < 3; ++k) {
@@ -176,7 +176,7 @@ struct Atlas : OutputDriver {
         visit(i, [&](int j) {
           if (!covered[j]) {
             covered[j] = 1;
-            std::copy_n(&pixels[i * 4], 4, &pixels[j * 4]);
+            std::copy_n(&pixels[size_t(i) * 4], 4, &pixels[size_t(j) * 4]);
             next.push_back(j);
           }
         });
@@ -250,7 +250,7 @@ size_t bake(Session &session, SessionParams params, Object *target, const Settin
     require(out && out->open(png, spec), "cannot open bake PNG");
     for (int y = 0; y < job.height; y++)
       require(out->write_scanline(y, 0, OIIO::TypeDesc::FLOAT,
-                                  atlas->pixels.data() + 4 * job.width * (job.height - 1 - y)),
+                                  atlas->pixels.data() + 4 * size_t(job.width) * (job.height - 1 - y)),
               "bake PNG write failed");
     require(out->close(), "bake PNG close failed");
   }

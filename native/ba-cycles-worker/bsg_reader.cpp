@@ -93,7 +93,6 @@ Matrix Reader::matrix()
 std::string Reader::text()
 {
   const auto raw = take(u32());
-  require(raw.size() <= 4096, "string too long");
   Reader r{raw};
   while (!r.bytes.empty()) {
     const auto first = r.u8();
@@ -124,8 +123,8 @@ Store::Store(Bytes descriptor, Bytes arena)
   require(required == 0, "unsupported BSG1 required feature");
   revision = r.u64();
   const auto count = r.u32();
-  require(count && count <= 262144 && r.u32() == 64 &&
-              descriptor.size() == 128 + size_t(count) * 64,
+  require(count && r.u32() == 64 &&
+              descriptor.size() == 128 + uint64_t(count) * 64,
           "invalid descriptor length");
   root = r.hash();
   const auto schema = r.hash();
@@ -148,7 +147,6 @@ Store::Store(Bytes descriptor, Bytes arena)
   };
   std::vector<Pending> pending;
   Hash previous{};
-  uint64_t total = 0;
   for (uint32_t i = 0; i < count; ++i) {
     const auto h = r.hash();
     require(h > previous, "duplicate or unsorted slab");
@@ -161,9 +159,8 @@ Store::Store(Bytes descriptor, Bytes arena)
     e.count = r.u64();
     const auto size = r.u64();
     require(!r.u64() && e.stride && size % e.stride == 0 && size / e.stride == e.count &&
-                size <= (64ull << 30) - total,
+                size <= data.bytes.size(),
             "invalid slab extent");
-    total += size;
     e.payload = data.take(size);
     // CPU lease allocations are rounded independently, including empty slabs.
     // Also accept a tightly trimmed final allocation in a file transport.

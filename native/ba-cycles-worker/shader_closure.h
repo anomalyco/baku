@@ -31,7 +31,6 @@ inline bool restore_closure(ccl::ShaderGraph &g, ccl::ShaderNode *marker, Bytes 
   };
   auto attribute = [&]() {
     const auto name = r.text();
-    require(name.size() <= 255, "volume attribute name too long");
     return ustring(name.c_str());
   };
   const auto kind = r.u32();

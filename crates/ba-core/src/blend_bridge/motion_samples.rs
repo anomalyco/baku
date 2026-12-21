@@ -1,6 +1,6 @@
 //! Saved-frame shutter motion for transform and deformation animation.
 //! The surface hook runs before BSG1 entities and meshes exist, so bind by a
-//! bounded content-addressed BAMOT001 asset payload consumed by the worker.
+//! content-addressed BAMOT001 asset payload consumed by the worker.
 use crate::blend_bridge::{
     animation, constraints, legacy, matrix, members, rigs, shapes, world_transform,
 };
@@ -16,11 +16,9 @@ use std::{
     path::Path,
 };
 
+// Cycles Object::MAX_MOTION_STEPS is 129 (2^7 intervals + the endpoint).
+const MOTION_EXPONENT: usize = 7;
 const MAGIC: &[u8; 8] = b"BAMOT001";
-const MAX_RECORDS: usize = 4096;
-const MAX_VERTICES: usize = 1 << 20;
-const MAX_PAYLOAD: usize = 32 << 20;
-const DEFORM_WORK: usize = 4_000_000;
 const GEOMETRY: Id = [1; 16];
 
 struct Record {
@@ -98,7 +96,6 @@ fn sample_frame(
     membership: Option<&HashSet<u64>>,
     frame: f32,
     raw: &[Object],
-    mut remaining: usize,
 ) -> Frame {
     let mut objects = raw.to_vec();
     let influences = animation::sample(file, &mut objects, frame);
@@ -141,24 +138,7 @@ fn sample_frame(
         if let Some(entity) = scene.entities.get(&temp_id(object.old)) {
             transforms.insert(object.old, entity.transform);
         }
-        if remaining == 0 {
-            continue;
-        }
-        let count = skins.get(&object.old).map_or_else(
-            || {
-                file.get(object.data).map_or(0, |v| {
-                    v.int("verts_num").max(v.int("totvert")).max(0) as usize
-                })
-            },
-            Vec::len,
-        );
-        if count > remaining {
-            continue;
-        }
-        if let Some(positions) = deform_positions(file, object, frame, &skins)
-            && positions.len() <= remaining
-        {
-            remaining -= positions.len();
+        if let Some(positions) = deform_positions(file, object, frame, &skins) {
             deform.insert(object.old, positions);
         }
     }
@@ -177,7 +157,7 @@ fn put_affine(out: &mut Vec<u8>, affine: &[f32; 12]) {
 }
 
 pub(super) fn sample_offsets([open, close]: [f32; 2], steps: usize) -> Vec<f32> {
-    let last = 1usize << steps.clamp(1, 3);
+    let last = 1usize << steps.clamp(1, MOTION_EXPONENT);
     (0..=last)
         .map(|i| {
             if i == 0 {
@@ -204,7 +184,12 @@ pub(in crate::blend_bridge) fn normals(
 ) -> Option<(u32, Vec<f32>)> {
     let mut mesh = file.mesh(object.data).ok()?;
     if mesh.positions.len() != positions.first()?.len()
-        || mesh.positions.len() * positions.len() * 12 > limit
+        || mesh
+            .positions
+            .len()
+            .checked_mul(positions.len())?
+            .checked_mul(12)?
+            > limit
     {
         return None;
     }
@@ -220,11 +205,13 @@ pub(in crate::blend_bridge) fn normals(
     let reference = lower(positions.get(center)?)?;
     let corner = reference.corner_normals;
     let expected = if corner {
-        reference.indices.len() * 3
+        reference.indices.len().checked_mul(3)?
     } else {
         positions[center].len()
     };
-    if reference.normals.len() != expected || expected * positions.len() * 12 > limit {
+    if reference.normals.len() != expected
+        || expected.checked_mul(positions.len())?.checked_mul(12)? > limit
+    {
         return None;
     }
     // Lowering validated the polygon spans. For a corner stream, each
@@ -247,7 +234,10 @@ pub(in crate::blend_bridge) fn normals(
         }
     }
     let mut generation = faces.len();
-    let mut values = Vec::with_capacity(expected * positions.len() * 3);
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(expected.checked_mul(positions.len())?.checked_mul(3)?)
+        .ok()?;
     for points in positions {
         let lowered = lower(points)?;
         if lowered.corner_normals != corner
@@ -339,7 +329,7 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
                 (
                     get("use_motion_blur") != Some(0.),
                     get("use_deform_motion") != Some(0.),
-                    steps.clamp(1, 3),
+                    steps.clamp(1, MOTION_EXPONENT),
                 ),
             ))
         })
@@ -366,10 +356,7 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         .iter()
         .position(|&value| value == 0.)
         .unwrap_or_default();
-    let objects: Vec<Object> = file.objects().take(65537).collect();
-    if objects.len() > 65536 {
-        return Ok(());
-    }
+    let objects: Vec<Object> = file.objects().collect();
     let mut names = HashMap::<&str, usize>::new();
     for object in &objects {
         *names.entry(object.name.as_str()).or_default() += 1;
@@ -377,28 +364,12 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
     let cameras: HashSet<u64> = file.cameras().map(|camera| camera.old).collect();
     let frames: Vec<Frame> = relative
         .iter()
-        .map(|value| {
-            sample_frame(
-                file,
-                dir,
-                membership.as_ref(),
-                base_frame + value,
-                &objects,
-                MAX_PAYLOAD / 12 / relative.len(),
-            )
-        })
+        .map(|value| sample_frame(file, dir, membership.as_ref(), base_frame + value, &objects))
         .collect();
     let samples = times.len() as u32;
-    let estimate = 16usize
-        .saturating_add(4)
-        .saturating_add(times.len().saturating_mul(4))
-        .saturating_add(4);
-    let mut size = estimate;
     let mut records = Vec::new();
-    let mut work = DEFORM_WORK;
     for object in &objects {
         if object.name.is_empty()
-            || object.name.len() > 255
             || names.get(object.name.as_str()) != Some(&1)
             || membership
                 .as_ref()
@@ -467,7 +438,6 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         if deform_enabled
             && let Some(center_positions) = frames[zero].deform.get(&object.old)
             && !center_positions.is_empty()
-            && center_positions.len() <= MAX_VERTICES
         {
             let mut samples_positions = Vec::with_capacity(samples.len());
             let mut differs = false;
@@ -488,52 +458,28 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
             }
             if all_valid && differs {
                 let vertices = center_positions.len();
-                let extra = (samples.len() - 1).saturating_mul(vertices);
-                let bytes = samples.len().saturating_mul(vertices).saturating_mul(12);
-                if extra <= work && size.saturating_add(bytes) <= MAX_PAYLOAD {
-                    work -= extra;
-                    let mut flat = Vec::with_capacity(samples.len() * vertices * 3);
-                    (corners, shading) = normals(
-                        file,
-                        object,
-                        &samples_positions,
-                        zero / stride,
-                        // Optional normals must leave room for this
-                        // record's name, poses and counts.
-                        (MAX_PAYLOAD - size - bytes).saturating_sub(1024),
-                    )
-                    .unwrap_or_default();
-                    size += 4 * shading.len() + if corners != 0 { 4 } else { 0 };
-                    for positions in samples_positions {
-                        for point in positions {
-                            flat.extend_from_slice(point);
-                        }
+                let mut flat = Vec::new();
+                flat.try_reserve_exact(
+                    samples
+                        .len()
+                        .checked_mul(vertices)
+                        .and_then(|n| n.checked_mul(3))
+                        .ok_or_else(|| anyhow::anyhow!("motion vertex count overflow"))?,
+                )?;
+                (corners, shading) =
+                    normals(file, object, &samples_positions, zero / stride, usize::MAX)
+                        .unwrap_or_default();
+                for positions in samples_positions {
+                    for point in positions {
+                        flat.extend_from_slice(point);
                     }
-                    deform = Some((vertices as u32, flat));
-                    size = size.saturating_add(bytes);
                 }
+                deform = Some((u32::try_from(vertices)?, flat));
             }
         }
         if transform.is_none() && deform.is_none() {
             continue;
         }
-        if records.len() >= MAX_RECORDS {
-            return Ok(());
-        }
-        let record_bytes = 4usize
-            .saturating_add(object.name.len())
-            .saturating_add(2)
-            .saturating_add(48)
-            .saturating_add(if transform.is_some() {
-                times.len().saturating_mul(48)
-            } else {
-                0
-            })
-            .saturating_add(if deform.is_some() { 4 } else { 0 });
-        if size.saturating_add(record_bytes) > MAX_PAYLOAD {
-            return Ok(());
-        }
-        size = size.saturating_add(record_bytes);
         records.push(Record {
             name: object.name.clone(),
             normals: shading,
@@ -547,7 +493,7 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
     if records.is_empty() {
         return Ok(());
     }
-    let mut payload = Vec::with_capacity(size);
+    let mut payload = Vec::new();
     payload.extend_from_slice(MAGIC);
     payload.extend_from_slice(&scene.frame.to_le_bytes());
     put_f32(&mut payload, subframe);
@@ -555,9 +501,9 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
     for &time in &times {
         put_f32(&mut payload, time);
     }
-    payload.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&u32::try_from(records.len())?.to_le_bytes());
     for record in records {
-        payload.extend_from_slice(&(record.name.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&u32::try_from(record.name.len())?.to_le_bytes());
         payload.extend_from_slice(record.name.as_bytes());
         let flags = u8::from(record.transform.is_some()) | (u8::from(record.deform.is_some()) << 1);
         payload.push(
@@ -584,9 +530,6 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
                 put_f32(&mut payload, value);
             }
         }
-    }
-    if payload.len() > MAX_PAYLOAD {
-        return Ok(());
     }
     let hash = wire::slab_hash(13, 1, 1, payload.len() as u64, &payload);
     let id: Id = hash[..16].try_into().unwrap();

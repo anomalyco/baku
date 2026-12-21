@@ -61,8 +61,8 @@ struct Stream final : OutputDriver {
 
   void prepare(const fs::path &scratch, SessionParams &params)
   {
-    auto descriptor = load(request.scene, 128 + 64 * 262144);
-    auto arena = load(request.arena, 1ull << 30);
+    auto descriptor = load(request.scene);
+    auto arena = load(request.arena);
     Store store(descriptor, arena);
     require(request.revision == store.revision, "control/BSG1 revision mismatch");
     const bool first = !sync.width;
@@ -167,8 +167,8 @@ struct Stream final : OutputDriver {
 // commands: a later input line must never silently drop a requested bake.
 void bake_request(const Request &job, SessionParams params, const fs::path &scratch)
 {
-  auto descriptor = load(job.scene, 128 + 64 * 262144);
-  auto arena = load(job.arena, 1ull << 30);
+  auto descriptor = load(job.scene);
+  auto arena = load(job.arena);
   Store store(descriptor, arena);
   require(job.revision == store.revision, "control/BSG1 revision mismatch");
   SceneParams scene_params;

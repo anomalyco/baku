@@ -10,14 +10,8 @@
 use crate::linked::{LibraryProvider, LibraryRequest, LinkedGraph, ProviderResult, ResolveOptions};
 use crate::{Blend, Value};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-
-/// Cap on linked-list traversal so a malformed cyclic or absurd list cannot
-/// allocate without bound. Real UDIM packed lists stay far below this.
-const MAX_LIST_ITEMS: usize = 4096;
 
 fn path_of(v: Value<'_>) -> String {
     let field = if v.field("filepath").is_some() {
@@ -364,7 +358,6 @@ impl Image {
         }
         let packed_files: Vec<ImagePackedFile> = v
             .list("packedfiles")
-            .take(MAX_LIST_ITEMS)
             .filter(|item| item.ty() == "ImagePackedFile")
             .map(|item| ImagePackedFile {
                 old: item.old(),
@@ -541,15 +534,13 @@ impl Blend<'_> {
 /// racing a second disk read, without caching stale data across imports.
 pub(crate) struct FileLibraryProvider {
     root: PathBuf,
-    remaining: usize,
     pub(crate) cache: HashMap<PathBuf, Arc<[u8]>>,
 }
 
 impl FileLibraryProvider {
-    pub(crate) fn new(dir: &Path, limit: usize) -> Option<Self> {
+    pub(crate) fn new(dir: &Path) -> Option<Self> {
         Some(Self {
             root: dir.canonicalize().ok()?,
-            remaining: limit,
             cache: HashMap::new(),
         })
     }
@@ -575,36 +566,22 @@ impl LibraryProvider for FileLibraryProvider {
         if let Some(bytes) = self.cache.get(&path) {
             return Ok(Some(bytes.to_vec()));
         }
-        if self.remaining == 0 {
-            return Ok(None);
-        }
-        let Ok(file) = File::open(&path) else {
+        let Ok(data) = std::fs::read(&path) else {
             return Ok(None);
         };
-        let mut data = Vec::new();
-        if file
-            .take(self.remaining as u64 + 1)
-            .read_to_end(&mut data)
-            .is_err()
-            || data.len() > self.remaining
-        {
-            return Ok(None);
-        }
-        self.remaining -= data.len();
         self.cache.insert(path, Arc::from(data.as_slice()));
         Ok(Some(data))
     }
 }
 
 /// Resolve document-relative libraries once and retain the exact decoded
-/// data blocks for Rig::read_linked. Raw and expanded bytes are both bounded.
+/// data blocks for Rig::read_linked.
 /// Pass the document path when available. A directory alone denotes an
 /// unnamed, in-memory root; no sibling filename is reserved in that case.
 pub fn resolve_file_libraries<'a>(
     file: &'a Blend<'_>,
     location: &Path,
 ) -> Option<(LinkedGraph, Vec<Blend<'a>>)> {
-    const LIMIT: usize = 128 << 20;
     let (dir, root_path) = if location.is_dir() {
         (location, None)
     } else {
@@ -614,14 +591,12 @@ pub fn resolve_file_libraries<'a>(
             .unwrap_or(Path::new("."));
         (dir, Some(location.file_name()?.to_str()?.to_owned()))
     };
-    let mut provider = FileLibraryProvider::new(dir, LIMIT)?;
+    let mut provider = FileLibraryProvider::new(dir)?;
     let options = ResolveOptions {
         root_path,
-        max_depth: 4,
-        max_files: 8,
+        ..ResolveOptions::default()
     };
     let mut views = crate::linked::FileViews {
-        remaining: LIMIT,
         children: Vec::new(),
     };
     let graph = LinkedGraph::resolve_inner(file, options, &mut provider, Some(&mut views)).ok()?;

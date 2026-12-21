@@ -6,26 +6,10 @@
 //! slots and per-slot channel bags). Animation data exposes the active action,
 //! slot, action influence and NLA tracks/strips; F-Curves expose extrapolation,
 //! easing and their first cyclic F-Modifier. Everything is an owned snapshot.
-//!
-//! Malformed files are contained: shared/cyclic links are expanded once, and
-//! traversal and keyframe allocation are capped (see the `MAX_*` constants).
 
 use crate::{Blend, Value};
 use std::collections::HashSet;
 
-const MAX_BONES: usize = 16_384;
-const MAX_SLOTS: usize = 4_096;
-const MAX_LAYERS: usize = 1_024;
-const MAX_STRIPS: usize = 4_096;
-const MAX_STRIP_DATA: usize = 4_096;
-const MAX_CHANNELBAGS: usize = 8_192;
-const MAX_GROUPS: usize = 16_384;
-const MAX_FCURVES: usize = 65_536;
-const MAX_KEYS_PER_FCURVE: usize = 262_144;
-const MAX_KEYS_PER_ACTION: usize = 262_144;
-const MAX_MODIFIERS: usize = 1_024;
-const MAX_NLA_TRACKS: usize = 4_096;
-const MAX_NLA_STRIPS: usize = 65_536;
 const FMODIFIER_TYPE_CYCLES: i32 = 4;
 
 fn as_i32(v: Value<'_>, name: &str) -> i32 {
@@ -44,8 +28,8 @@ fn as_u8(v: Value<'_>, name: &str) -> u8 {
     u8::try_from(v.int(name)).unwrap_or(0)
 }
 
-fn as_usize(v: Value<'_>, name: &str, cap: usize) -> usize {
-    usize::try_from(v.int(name)).unwrap_or(0).min(cap)
+fn as_usize(v: Value<'_>, name: &str) -> usize {
+    usize::try_from(v.int(name)).unwrap_or(0)
 }
 
 fn mat4(v: Value<'_>, name: &str) -> [[f32; 4]; 4] {
@@ -106,16 +90,11 @@ fn follow_typed<'a>(v: Value<'a>, field: &str, ty: &str) -> Option<Value<'a>> {
 }
 
 /// Follow a raw pointer array block using its sibling count field. Iteration is
-/// limited both by the declared count and by the caller's cap.
-fn pointer_values<'a>(
-    owner: Value<'a>,
-    field: &str,
-    count_field: &str,
-    cap: usize,
-) -> Vec<Value<'a>> {
+/// limited by the declared count and the size of the pointer array.
+fn pointer_values<'a>(owner: Value<'a>, field: &str, count_field: &str) -> Vec<Value<'a>> {
     owner
         .pointers(field)
-        .take(as_usize(owner, count_field, cap))
+        .take(as_usize(owner, count_field))
         .filter_map(|old| owner.get(old))
         .collect()
 }
@@ -125,12 +104,11 @@ fn layered_items<'a>(
     array_field: &str,
     count_field: &str,
     list_field: &str,
-    cap: usize,
 ) -> Vec<Value<'a>> {
     if owner.field(array_field).is_some() {
-        pointer_values(owner, array_field, count_field, cap)
+        pointer_values(owner, array_field, count_field)
     } else {
-        owner.list(list_field).take(cap).collect()
+        owner.list(list_field).collect()
     }
 }
 
@@ -506,17 +484,10 @@ fn parse_armature(v: Value<'_>) -> Armature {
     let mut bones: Vec<Bone> = Vec::new();
     let mut roots: Vec<usize> = Vec::new();
     let mut seen: HashSet<(u64, usize)> = HashSet::new();
-    let mut stack: Vec<(Value<'_>, Option<usize>)> = v
-        .list("bonebase")
-        .take(MAX_BONES)
-        .map(|bone| (bone, None))
-        .collect();
+    let mut stack: Vec<(Value<'_>, Option<usize>)> =
+        v.list("bonebase").map(|bone| (bone, None)).collect();
     stack.reverse();
-    let mut scans_left = MAX_BONES.saturating_mul(2);
     while let Some((bv, parent)) = stack.pop() {
-        if bones.len() >= MAX_BONES || scans_left == 0 {
-            break;
-        }
         if !seen.insert((bv.old(), bv.offset())) {
             continue;
         }
@@ -528,18 +499,8 @@ fn parse_armature(v: Value<'_>) -> Armature {
         } else {
             roots.push(index);
         }
-        let remaining = MAX_BONES.saturating_sub(bones.len() + stack.len() + 1);
-        let child_limit = remaining.min(scans_left);
-        if child_limit > 0 {
-            let mut children: Vec<Value<'_>> = Vec::new();
-            for child in bv.list("childbase").take(child_limit) {
-                scans_left = scans_left.saturating_sub(1);
-                children.push(child);
-            }
-            for child in children.into_iter().rev() {
-                stack.push((child, Some(index)));
-            }
-        }
+        let children: Vec<_> = bv.list("childbase").collect();
+        stack.extend(children.into_iter().rev().map(|child| (child, Some(index))));
         bones.push(Bone {
             old: bv.old(),
             name: bv.string("name").to_owned(),
@@ -572,10 +533,6 @@ struct ParseState {
     seen: HashSet<(u64, usize)>,
     seen_curves: HashSet<(u64, usize)>,
     seen_key_arrays: HashSet<u64>,
-    fcurve_count: usize,
-    keys_left: usize,
-    groups_left: usize,
-    bags_left: usize,
 }
 
 impl ParseState {
@@ -584,10 +541,6 @@ impl ParseState {
             seen: HashSet::new(),
             seen_curves: HashSet::new(),
             seen_key_arrays: HashSet::new(),
-            fcurve_count: 0,
-            keys_left: MAX_KEYS_PER_ACTION,
-            groups_left: MAX_GROUPS,
-            bags_left: MAX_CHANNELBAGS,
         }
     }
 
@@ -609,10 +562,6 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
     if !state.seen_curves.insert((v.old(), v.offset())) {
         return None;
     }
-    if state.fcurve_count >= MAX_FCURVES {
-        return None;
-    }
-    state.fcurve_count += 1;
 
     let rna_path = field_string(v, &["rna_path", "rna_path_ptr"]);
     let group = match v.follow("grp") {
@@ -620,8 +569,7 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
         None => String::new(),
     };
     let mut keyframes = Vec::new();
-    let total = as_usize(v, "totvert", MAX_KEYS_PER_FCURVE);
-    let want = total.min(MAX_KEYS_PER_FCURVE).min(state.keys_left);
+    let want = as_usize(v, "totvert");
     if want > 0 {
         let bezt_old = v.ptr("bezt");
         if bezt_old != 0 {
@@ -680,7 +628,6 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
             }
         }
     }
-    state.keys_left = state.keys_left.saturating_sub(keyframes.len());
 
     Some(FCurve {
         old: v.old(),
@@ -695,7 +642,7 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
 }
 
 fn parse_cycles(v: Value<'_>) -> Option<Cycles> {
-    for modifier in v.list("modifiers").take(MAX_MODIFIERS) {
+    for modifier in v.list("modifiers") {
         if modifier.ty() != "FModifier"
             || as_i32(modifier, "type") != FMODIFIER_TYPE_CYCLES
             || modifier.int("flag") & 9 != 0
@@ -758,14 +705,13 @@ fn parse_nla_strip(v: Value<'_>) -> Option<NlaStrip> {
     })
 }
 
-fn parse_nla_track(v: Value<'_>, strips_left: &mut usize) -> Option<NlaTrack> {
+fn parse_nla_track(v: Value<'_>) -> Option<NlaTrack> {
     if v.ty() != "NlaTrack" {
         return None;
     }
     let mut strips = Vec::new();
-    for strip in layered_items(v, "strip_array", "strip_array_num", "strips", *strips_left) {
+    for strip in layered_items(v, "strip_array", "strip_array_num", "strips") {
         if let Some(strip) = parse_nla_strip(strip) {
-            *strips_left -= 1;
             strips.push(strip);
         }
     }
@@ -775,19 +721,10 @@ fn parse_nla_track(v: Value<'_>, strips_left: &mut usize) -> Option<NlaTrack> {
     })
 }
 
-fn parse_nla_tracks(v: Value<'_>, strips_left: &mut usize) -> Vec<NlaTrack> {
+fn parse_nla_tracks(v: Value<'_>) -> Vec<NlaTrack> {
     let mut tracks = Vec::new();
-    for track in layered_items(
-        v,
-        "track_array",
-        "track_array_num",
-        "nla_tracks",
-        MAX_NLA_TRACKS,
-    ) {
-        if tracks.len() >= MAX_NLA_TRACKS {
-            break;
-        }
-        if let Some(track) = parse_nla_track(track, strips_left) {
+    for track in layered_items(v, "track_array", "track_array_num", "nla_tracks") {
+        if let Some(track) = parse_nla_track(track) {
             tracks.push(track);
         }
     }
@@ -795,7 +732,6 @@ fn parse_nla_tracks(v: Value<'_>, strips_left: &mut usize) -> Vec<NlaTrack> {
 }
 
 fn parse_anim_data(v: Value<'_>) -> AnimData {
-    let mut strips_left = MAX_NLA_STRIPS;
     AnimData {
         action: field_ptr(v, &["action"]),
         slot_handle: field_i32(v, &["slot_handle", "action_slot_handle"]),
@@ -803,7 +739,7 @@ fn parse_anim_data(v: Value<'_>) -> AnimData {
         blend_mode: field_i32(v, &["act_blendmode", "blend_mode", "blendmode"]),
         extend_mode: field_i32(v, &["act_extendmode", "extend_mode", "extendmode"]),
         flags: field_i32(v, &["flag", "flags"]),
-        tracks: parse_nla_tracks(v, &mut strips_left),
+        tracks: parse_nla_tracks(v),
     }
 }
 
@@ -834,26 +770,13 @@ fn parse_channelbag(
         .map(|slot| slot.name.clone())
         .unwrap_or_default();
     let mut groups = Vec::new();
-    for group in layered_items(v, "group_array", "group_array_num", "groups", MAX_GROUPS) {
-        if state.groups_left == 0 {
-            break;
-        }
+    for group in layered_items(v, "group_array", "group_array_num", "groups") {
         if let Some(group) = parse_group(group, state) {
-            state.groups_left -= 1;
             groups.push(group);
         }
     }
     let mut fcurves = Vec::new();
-    for fcurve in layered_items(
-        v,
-        "fcurve_array",
-        "fcurve_array_num",
-        "fcurves",
-        MAX_FCURVES,
-    ) {
-        if fcurves.len() >= MAX_FCURVES {
-            break;
-        }
+    for fcurve in layered_items(v, "fcurve_array", "fcurve_array_num", "fcurves") {
         if let Some(fcurve) = parse_fcurve(fcurve, state) {
             fcurves.push(fcurve);
         }
@@ -873,18 +796,8 @@ fn parse_strip_data(
     state: &mut ParseState,
 ) -> Vec<ActionChannelBag> {
     let mut bags = Vec::new();
-    for bag in layered_items(
-        v,
-        "channelbag_array",
-        "channelbag_array_num",
-        "channelbags",
-        MAX_CHANNELBAGS,
-    ) {
-        if state.bags_left == 0 {
-            break;
-        }
+    for bag in layered_items(v, "channelbag_array", "channelbag_array_num", "channelbags") {
         if let Some(bag) = parse_channelbag(bag, slots, state) {
-            state.bags_left -= 1;
             bags.push(bag);
         }
     }
@@ -899,10 +812,7 @@ pub fn action(value: Value<'_>) -> Option<Action> {
 fn parse_action(v: Value<'_>) -> Action {
     let mut state = ParseState::new();
     let mut slots = Vec::new();
-    for slot in layered_items(v, "slot_array", "slot_array_num", "slots", MAX_SLOTS) {
-        if slots.len() >= MAX_SLOTS {
-            break;
-        }
+    for slot in layered_items(v, "slot_array", "slot_array_num", "slots") {
         if state.mark(slot) {
             slots.push(parse_slot(slot));
         }
@@ -913,30 +823,15 @@ fn parse_action(v: Value<'_>) -> Action {
         "strip_keyframe_data_array",
         "strip_keyframe_data_array_num",
         "strip_keyframe_data",
-        MAX_STRIP_DATA,
     );
-    // Strips can refer to the same data index. Copy the previously decoded
-    // bags only within the same action-wide allocation limits.
     let mut sources = std::collections::HashMap::<usize, (usize, usize)>::new();
     let mut layers: Vec<ActionLayer> = Vec::new();
-    for layer in layered_items(v, "layer_array", "layer_array_num", "layers", MAX_LAYERS) {
-        if layers.len() >= MAX_LAYERS {
-            break;
-        }
+    for layer in layered_items(v, "layer_array", "layer_array_num", "layers") {
         if !state.mark(layer) {
             continue;
         }
         let mut strips: Vec<ActionStrip> = Vec::new();
-        for strip in layered_items(
-            layer,
-            "strip_array",
-            "strip_array_num",
-            "strips",
-            MAX_STRIPS,
-        ) {
-            if strips.len() >= MAX_STRIPS {
-                break;
-            }
+        for strip in layered_items(layer, "strip_array", "strip_array_num", "strips") {
             if !state.mark(strip) {
                 continue;
             }
@@ -952,25 +847,7 @@ fn parse_action(v: Value<'_>) -> Action {
                     } else {
                         &layers[layer_idx].strips[strip_idx]
                     };
-                    let bags = &source.channelbags;
-                    let curves: usize = bags.iter().map(|bag| bag.fcurves.len()).sum();
-                    let keys: usize = bags
-                        .iter()
-                        .flat_map(|bag| &bag.fcurves)
-                        .map(|c| c.keys().len())
-                        .sum();
-                    let groups: usize = bags.iter().map(|bag| bag.groups.len()).sum();
-                    if bags.len() <= state.bags_left
-                        && groups <= state.groups_left
-                        && curves <= MAX_FCURVES - state.fcurve_count
-                        && keys <= state.keys_left
-                    {
-                        state.bags_left -= bags.len();
-                        state.groups_left -= groups;
-                        state.fcurve_count += curves;
-                        state.keys_left -= keys;
-                        channelbags = bags.clone();
-                    }
+                    channelbags = source.channelbags.clone();
                 } else {
                     sources.insert(index, (layers.len(), strips.len()));
                     channelbags = parse_strip_data(data, &slots, &mut state);
@@ -1001,7 +878,6 @@ fn parse_action(v: Value<'_>) -> Action {
     // those pointers first so the fallback never steals a slot's curves.
     let fcurves = v
         .list("curves")
-        .take(MAX_FCURVES)
         .filter_map(|curve| parse_fcurve(curve, &mut state))
         .collect();
     Action {

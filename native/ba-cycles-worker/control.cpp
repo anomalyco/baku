@@ -1,4 +1,5 @@
 #include "control.h"
+#include "scene/integrator.h"
 #include "bsg_reader.h"
 #include "optix_sync.h"
 #include "ranges.h"
@@ -30,24 +31,23 @@ static uint64_t number(const Json &value, uint64_t limit)
 
 bool receive(Request &job)
 {
-  char line[16384];
-  if (!std::cin.getline(line, sizeof(line))) {
-    require(std::cin.eof() && !std::cin.gcount(), "invalid or oversized control line");
+  std::string line;
+  if (!std::getline(std::cin, line)) {
+    require(std::cin.eof() && !std::cin.bad(), "invalid control line");
     return false;
   }
   job = {};
   job.received = Clock::now();
-  const auto length = std::cin.gcount() - (std::cin.eof() ? 0 : 1);
-  require(std::string_view(line, length).find('\0') == std::string_view::npos,
+  require(line.find('\0') == std::string::npos,
           "NUL in control frame");
-  const auto msg = Json::parse(line, line + length, [](int depth, Json::parse_event_t, Json &) {
+  const auto msg = Json::parse(line, [](int depth, Json::parse_event_t, Json &) {
     require(depth <= 3, "nested control object");
     return true;
   });
   job.revision = number(msg.at("revision"), UINT64_MAX);
-  job.width = number(msg.at("width"), 16384);
-  job.height = number(msg.at("height"), 16384);
-  require(job.width && job.height && job.width * job.height <= (16 << 20), "bad frame dimensions");
+  job.width = number(msg.at("width"), INT32_MAX);
+  job.height = number(msg.at("height"), INT32_MAX);
+  require(job.width && job.height && int64_t(job.width) * job.height <= INT32_MAX, "bad frame dimensions");
   job.scene = msg.at("bsg_path").get<std::string>();
   job.arena = msg.at("arena_path").get<std::string>();
   for (auto *path : {&job.scene, &job.arena})
@@ -71,19 +71,19 @@ bool receive(Request &job)
     job.lease_object = msg.at("lease_object").get<std::string>();
     require(!job.lease_object.empty() && msg.at("lease").is_object(), "invalid lease");
     job.lease = msg.at("lease").dump();
-    job.milestones = {int(number(msg.at("samples"), 65536))};
+    job.milestones = {int(number(msg.at("samples"), ccl::Integrator::MAX_SAMPLES))};
     require(job.milestones.front() > 0, "invalid sample count");
     job.denoise_start = 0;
     return true;
   }
   require(command == "render", "unknown command");
   require(msg.at("cancel_previous") == true, "latest-only service requires cancel_previous");
-  job.denoise_start = number(msg.at("denoise_start_sample"), 65536);
+  job.denoise_start = number(msg.at("denoise_start_sample"), ccl::Integrator::MAX_SAMPLES);
   const auto &samples = msg.at("progressive_samples");
-  require(samples.is_array() && !samples.empty() && samples.size() <= 64, "bad milestones");
+  require(samples.is_array() && !samples.empty(), "bad milestones");
   job.milestones.clear();
   for (const auto &value : samples) {
-    const int spp = number(value, 65536);
+    const int spp = number(value, ccl::Integrator::MAX_SAMPLES);
     require(spp > (job.milestones.empty() ? 0 : job.milestones.back()), "unordered milestones");
     job.milestones.push_back(spp);
   }
@@ -138,6 +138,7 @@ void Slot::close()
 
 Header *Slot::prepare(size_t pixels)
 {
+  require(pixels <= (SIZE_MAX - sizeof(Header)) / 20, "frame size overflow");
   const size_t bytes = sizeof(Header) + pixels * 20;
   if (size_ != bytes) {
     // Replace the file instead of truncating it under a mapped reader.
@@ -150,7 +151,7 @@ Header *Slot::prepare(size_t pixels)
     auto fd = CreateFileW(file, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY, nullptr);
     require(fd != INVALID_HANDLE_VALUE, "opening frame file failed");
-    auto map = CreateFileMappingW(fd, nullptr, PAGE_READWRITE, 0, DWORD(bytes), nullptr);
+    auto map = CreateFileMappingW(fd, nullptr, PAGE_READWRITE, DWORD(uint64_t(bytes) >> 32), DWORD(bytes), nullptr);
     CloseHandle(fd);
     require(map, "creating frame mapping failed");
     data_ = static_cast<Header *>(MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, bytes));

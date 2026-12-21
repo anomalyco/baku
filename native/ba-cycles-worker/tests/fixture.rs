@@ -232,7 +232,7 @@ fn geometry_data(
     store.record(4, out)
 }
 
-enum Value {
+pub(super) enum Value {
     Bool(bool),
     Float(f32),
     Float3([f32; 3]),
@@ -241,17 +241,17 @@ enum Value {
     Array(Hash),
 }
 
-struct Node {
-    id: u32,
-    ty: &'static str,
-    params: Vec<(&'static str, Value)>,
+pub(super) struct Node {
+    pub(super) id: u32,
+    pub(super) ty: &'static str,
+    pub(super) params: Vec<(&'static str, Value)>,
 }
 
-struct Link {
-    src: u32,
-    output: &'static str,
-    dst: u32,
-    input: &'static str,
+pub(super) struct Link {
+    pub(super) src: u32,
+    pub(super) output: &'static str,
+    pub(super) dst: u32,
+    pub(super) input: &'static str,
 }
 
 fn shader_graph(store: &mut Store, registry: Hash, mut nodes: Vec<Node>, links: Vec<Link>) -> Hash {
@@ -536,8 +536,42 @@ fn world_graph(store: &mut Store, registry: Hash, rgb: [f32; 3], strength: f32) 
 
 const SPACING: f32 = 2.5;
 
+pub(super) struct Extended {
+    pub nodes: Vec<Node>,
+    pub links: Vec<Link>,
+    pub dimensions: [u32; 2],
+    pub asset: Option<Vec<u8>>,
+    pub volume_padding: usize,
+}
+
+#[allow(dead_code)]
+pub(super) fn extended(dir: &Path, scene: Extended) {
+    let registry =
+        *blake3::Hash::from_hex("48b687296218cec2c29d3feadd7148124a2d439c710e73d31186fdc1f872add9")
+            .unwrap()
+            .as_bytes();
+    let kind = if scene.volume_padding == 0 {
+        "triangle"
+    } else {
+        "volume"
+    };
+    build(
+        dir,
+        kind,
+        registry,
+        false,
+        1,
+        1,
+        Live {
+            extended: Some(scene),
+            ..Live::default()
+        },
+    );
+}
+
 #[derive(Default)]
 struct Live {
+    extended: Option<Extended>,
     orbit: f32,
     shift: f32,
     deformation: f32,
@@ -776,6 +810,17 @@ fn build(
     let array_live = live.count > 0;
     let mut store = Store::new();
 
+    let mut dimensions = [512, 512];
+    let mut padding = 0;
+    if let Some(ext) = &live.extended {
+        store.schema = *blake3::Hash::from_hex(
+            "13505b81a9dacc0fb6c5aa8ba2f2480b111f99ff02afe3b054bc61d61ee837a8",
+        )
+        .unwrap()
+        .as_bytes();
+        dimensions = ext.dimensions;
+        padding = ext.volume_padding;
+    }
     let document_id = make_id(0xd0);
     let scene_id = make_id(0xd1);
     let mesh_entity = make_id(0x11);
@@ -796,8 +841,25 @@ fn build(
         None
     };
 
+    let extended_material = live.extended.map(|mut ext| {
+        if let Some(bytes) = ext.asset {
+            let hash = store.record(13, bytes);
+            asset_bytes.extend(asset_id);
+            asset_bytes.extend(hash);
+            for node in &mut ext.nodes {
+                for (_, value) in &mut node.params {
+                    if let Value::Asset(h) = value {
+                        *h = hash;
+                    }
+                }
+            }
+        }
+        shader_graph(&mut store, registry, ext.nodes, ext.links)
+    });
     let assets = store.record(11, asset_bytes);
-    let material = if live.null_material {
+    let material = if let Some(h) = extended_material {
+        h
+    } else if live.null_material {
         [0; 32]
     } else {
         main_material(
@@ -868,7 +930,7 @@ fn build(
         let shape = match fixture {
             "motion" => motion::geometry(&mut store, material_id, &mut actor, dir),
             "hair" => hair::geometry(&mut store, material_id, &mut actor, dir),
-            "volume" => volume::geometry(&mut store, material_id, &mut actor, dir),
+            "volume" => volume::geometry(&mut store, dir, padding),
             _ => {
                 let (xyz, triangles, uv) = super::mesh(fixture);
                 geometry_data(&mut store, &xyz, &triangles, &uv, material_id, false, false)
@@ -955,8 +1017,8 @@ fn build(
 
     let render = {
         let mut out = Vec::new();
-        push_u32(&mut out, 512);
-        push_u32(&mut out, 512);
+        push_u32(&mut out, dimensions[0]);
+        push_u32(&mut out, dimensions[1]);
         let shutter = if fixture == "motion" { 1. } else { 0. };
         for v in [1., 1., 0., 0., 1., 1., -shutter, shutter] {
             push_f32(&mut out, v);

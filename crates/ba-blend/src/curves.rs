@@ -2,9 +2,7 @@
 //!
 //! Geometry follows Blender's legacy curve evaluator: splines are sampled at
 //! their U resolution, non-beveled curves become loose polylines, and beveled or
-//! extruded curves sweep the round bevel profile along the sampled path. Input
-//! counts and generated geometry are bounded so malformed files cannot trigger
-//! unbounded allocations.
+//! extruded curves sweep the round bevel profile along the sampled path.
 
 use crate::mesh::{Float2Attribute, Mesh, MeshDomain};
 use crate::{Blend, Endian, Value};
@@ -38,13 +36,6 @@ const DL_CYCL_U: u32 = 1 << 2;
 const DL_CYCL_V: u32 = 1 << 3;
 const DL_REVERSED: u32 = 1 << 4;
 
-const MAX_RESOLUTION: i64 = 1024;
-const MAX_POINTS: i64 = 262_144;
-const MAX_BEVEL_RESOLUTION: i64 = 32;
-const MAX_SMOOTH_ITER: i64 = 1024;
-const MAX_VERTS: usize = 1_000_000;
-const MAX_FACES: usize = 1_000_000;
-
 /// Tessellate the legacy Curve data-block `old` into an owned polygon mesh.
 /// Returns None when `old` is not a Curve or the result would exceed safety bounds.
 pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
@@ -58,7 +49,7 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
     let bevel = float_field(cu, &["bevel_radius", "bevel_depth", "ext2"], 0.0);
     let offset = float_field(cu, &["offset", "width"], 1.0);
     let bevel_mode = int_field(cu, &["bevel_mode"], CU_BEV_MODE_ROUND);
-    let bevresol = int_field(cu, &["bevresol"], 4).clamp(0, MAX_BEVEL_RESOLUTION) as i32;
+    let bevresol = i32::try_from(int_field(cu, &["bevresol"], 4).max(0)).ok()?;
     let resolu_ren = int_field(cu, &["resolu_ren"], 0);
     let twist_mode = int_field(cu, &["twist_mode"], CU_TWIST_MINIMUM);
     let twist_smooth = float_field(cu, &["twist_smooth"], 0.0);
@@ -70,54 +61,22 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
         Vec::new()
     };
 
-    // Charge input scans and intermediate samples before allocating any
-    // control point or profile array. NURBS evaluates a knot span per sample.
-    let mut work = 32_000_000usize;
-    let mut samples = MAX_VERTS;
     let mut nurbs = Vec::new();
     for n in cu.list("nurb") {
-        let count = usize::try_from(n.int("pntsu")).ok()?;
-        work = work.checked_sub(count)?;
-        if nurbs.len() >= 4096 {
-            return None;
-        }
         if let Some(spec) = read_nurb(n, resolu_ren) {
-            let steps = if matches!(spec.kind, NurbKind::Poly(_)) {
-                count
-            } else {
-                count.checked_mul(spec.resolution as usize)?
-            };
-            let profile = bevel_shapes
-                .iter()
-                .map(|shape| shape.pts.len())
-                .sum::<usize>()
-                .max(1);
-            samples = samples.checked_sub(steps.checked_mul(profile)?)?;
-            let smooth =
-                (twist_smooth * spec.resolution as f32).clamp(0., MAX_SMOOTH_ITER as f32) as usize;
-            let cost = match spec.kind {
-                NurbKind::Nurbs { order, .. } => count + (order as usize).pow(2),
-                _ => 1,
-            };
-            work = work.checked_sub(steps.checked_mul(cost + smooth)?)?;
             nurbs.push(spec);
         }
-    }
-    if !cu_3d && nurbs.len().saturating_mul(MAX_VERTS - samples) > 16_000_000 {
-        return None;
     }
     if nurbs.is_empty() {
         return Some(Mesh::default());
     }
 
-    let mut budget = Budget::default();
     let mut disp = Vec::new();
     let is_filled_2d = !cu_3d && (cu_flag & (CU_FRONT | CU_BACK)) != 0;
 
     if bevel_shapes.is_empty() && offset == 1.0 {
         for spec in &nurbs {
             if let Some(dl) = wire_displist(spec)? {
-                budget.add_disp(&dl)?;
                 disp.push(dl);
             }
         }
@@ -164,7 +123,6 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
                 rt: spec.flag,
                 tris: Vec::new(),
             };
-            budget.add_disp(&dl)?;
             disp.push(dl);
         }
     } else {
@@ -203,6 +161,7 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
                     continue;
                 }
                 let total = steps.checked_mul(prof_n)?;
+                i32::try_from(total).ok()?;
                 let mut verts = Vec::new();
                 verts.try_reserve_exact(total).ok()?;
                 for p in &bl {
@@ -261,14 +220,13 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
                     rt: spec.flag,
                     tris,
                 };
-                budget.add_disp(&dl)?;
                 disp.push(dl);
             }
         }
     }
 
     if is_filled_2d {
-        fill_2d_disp(&mut disp, cu_flag, &mut budget)?;
+        fill_2d_disp(&mut disp, cu_flag)?;
     }
 
     disp_to_mesh(disp).map(|mut mesh| {
@@ -358,10 +316,10 @@ fn read_nurb(n: Value<'_>, resolu_ren: i64) -> Option<NurbSpec> {
     let ty = int_field(n, &["type"], -1);
     let pntsu = int_field(n, &["pntsu"], 0);
     let pntsv = int_field(n, &["pntsv"], 1);
-    if !(2..=MAX_POINTS).contains(&pntsu) || (pntsv > 1 && ty == CU_NURBS) {
+    if pntsu < 2 || (pntsv > 1 && ty == CU_NURBS) {
         return None;
     }
-    let pntsu = pntsu as usize;
+    let pntsu = usize::try_from(pntsu).ok()?;
     let flagu = int_field(n, &["flagu"], 0);
     let cyclic = flagu & CU_NURB_CYCLIC != 0;
     let mat_nr = int_field(n, &["mat_nr"], 0).clamp(-32768, 32767) as i32;
@@ -377,7 +335,6 @@ fn read_nurb(n: Value<'_>, resolu_ren: i64) -> Option<NurbSpec> {
     if resolu <= 0 {
         return None;
     }
-    resolu = resolu.min(MAX_RESOLUTION);
     let orderu = int_field(n, &["orderu"], 0);
 
     let kind = match ty {
@@ -486,7 +443,7 @@ fn read_nurb(n: Value<'_>, resolu_ren: i64) -> Option<NurbSpec> {
     Some(NurbSpec {
         kind,
         pntsu,
-        resolution: resolu as i32,
+        resolution: i32::try_from(resolu).ok()?,
         mat_nr,
         flag,
         cyclic,
@@ -757,7 +714,7 @@ fn nurb_make_curve(spec: &NurbSpec, resolu: usize) -> Option<Vec<BevPoint>> {
     let cyclic = spec.cyclic;
     let segcount = if cyclic { pntsu } else { pntsu - 1 };
     let total = resolu.checked_mul(segcount)?;
-    if total == 0 || total > MAX_VERTS {
+    if total == 0 || i32::try_from(total).is_err() {
         return None;
     }
     let ustart = knots[order_u - 1];
@@ -1041,22 +998,19 @@ fn wire_displist(spec: &NurbSpec) -> Option<Option<DispList>> {
                 let prev = pts[i - 1];
                 let cur = pts[i];
                 if prev.h2 == HD_VECT && cur.h1 == HD_VECT {
-                    samples_len += 1;
+                    samples_len = samples_len.checked_add(1)?;
                 } else {
-                    samples_len += resolu;
+                    samples_len = samples_len.checked_add(resolu)?;
                 }
             }
             if cyclic {
                 if pts[0].h1 == HD_VECT && pts[n - 1].h2 == HD_VECT {
-                    samples_len += 1;
+                    samples_len = samples_len.checked_add(1)?;
                 } else {
-                    samples_len += resolu;
+                    samples_len = samples_len.checked_add(resolu)?;
                 }
             } else {
-                samples_len += 1;
-            }
-            if samples_len > MAX_VERTS {
-                return None;
+                samples_len = samples_len.checked_add(1)?;
             }
             let use_cyclic_sample = cyclic && samples_len != 2;
             let mut verts = Vec::new();
@@ -1107,7 +1061,7 @@ fn wire_displist(spec: &NurbSpec) -> Option<Option<DispList>> {
         NurbKind::Nurbs { .. } => {
             let segcount = if cyclic { spec.pntsu } else { spec.pntsu - 1 };
             let len = resolu.checked_mul(segcount)?;
-            if len == 0 || len > MAX_VERTS {
+            if len == 0 || i32::try_from(len).is_err() {
                 return None;
             }
             let curve = nurb_make_curve(spec, resolu)?;
@@ -1182,8 +1136,8 @@ fn make_bevel_shapes(extrude: f32, bevel: f32, bevresol: i32, cu_flag: i64) -> V
             flags: DL_BACK_CURVE,
         }];
     }
-    let qn = (bevresol + 1) as usize;
-    let dangle = std::f32::consts::FRAC_PI_2 / (bevresol + 1) as f32;
+    let qn = bevresol as usize + 1;
+    let dangle = std::f32::consts::FRAC_PI_2 / qn as f32;
     let mut qx = Vec::with_capacity(qn);
     let mut qy = Vec::with_capacity(qn);
     let mut angle = 0.0f32;
@@ -1484,7 +1438,7 @@ fn orient_2d_or_3d(
             make_bevel_list_segment_3d(bl);
         } else {
             let smooth_iter = ((resolu as f32) * twist_smooth).trunc() as i64;
-            let smooth_iter = smooth_iter.clamp(0, MAX_SMOOTH_ITER) as usize;
+            let smooth_iter = smooth_iter.max(0) as usize;
             make_bevel_list_3d(bl, cyclic, smooth_iter, twist_mode);
         }
     } else if n < 2 {
@@ -1894,48 +1848,12 @@ struct DispList {
     tris: Vec<[i32; 3]>,
 }
 
-#[derive(Default)]
-struct Budget {
-    verts: usize,
-    faces: usize,
-    corners: usize,
-}
-
-impl Budget {
-    fn add_disp(&mut self, dl: &DispList) -> Option<()> {
-        let (v, f, c) = match dl.kind {
-            Kind::Segm | Kind::Poly => (dl.verts.len(), 0usize, 0usize),
-            Kind::Surf => {
-                let v = dl.verts.len();
-                let segs_u = dl.nr.saturating_sub(1) + usize::from(dl.flags & DL_CYCL_U != 0);
-                let segs_v = dl.parts.saturating_sub(1) + usize::from(dl.flags & DL_CYCL_V != 0);
-                let f = segs_u.checked_mul(segs_v)?;
-                (
-                    v,
-                    f.checked_add(dl.tris.len())?,
-                    f.checked_mul(4)?.checked_add(dl.tris.len() * 3)?,
-                )
-            }
-            Kind::Index3 => (dl.verts.len(), dl.tris.len(), dl.tris.len().checked_mul(3)?),
-        };
-        self.verts = self.verts.checked_add(v)?;
-        self.faces = self.faces.checked_add(f)?;
-        self.corners = self.corners.checked_add(c)?;
-        if self.verts > MAX_VERTS || self.faces > MAX_FACES || self.corners > MAX_VERTS * 4 {
-            return None;
-        }
-        Some(())
-    }
-}
-
 fn ear_clip(verts: &[[f32; 3]]) -> Option<Vec<[i32; 3]>> {
     let n = verts.len();
     if n < 3 {
         return Some(Vec::new());
     }
-    if n > 4096 {
-        return None;
-    }
+    i32::try_from(n).ok()?;
     let mut normal = [0.0f32; 3];
     for i in 0..n {
         let a = verts[i];
@@ -1971,7 +1889,6 @@ fn ear_clip(verts: &[[f32; 3]]) -> Option<Vec<[i32; 3]>> {
     }
     let mut tris = Vec::new();
     tris.try_reserve_exact(n.saturating_sub(2)).ok()?;
-    let mut checks = 16_000_000usize;
     while order.len() > 3 {
         let m = order.len();
         let mut found = false;
@@ -1987,7 +1904,6 @@ fn ear_clip(verts: &[[f32; 3]]) -> Option<Vec<[i32; 3]>> {
                 continue;
             }
             let mut inside = false;
-            checks = checks.checked_sub(order.len())?;
             for &ip in &order {
                 if ip == ia || ip == ib || ip == ic {
                     continue;
@@ -2022,7 +1938,7 @@ fn ear_clip(verts: &[[f32; 3]]) -> Option<Vec<[i32; 3]>> {
     Some(tris)
 }
 
-fn fill_2d_disp(disp: &mut Vec<DispList>, cu_flag: i64, budget: &mut Budget) -> Option<()> {
+fn fill_2d_disp(disp: &mut Vec<DispList>, cu_flag: i64) -> Option<()> {
     let mut front_caps: Vec<DispList> = Vec::new();
     let mut back_caps: Vec<DispList> = Vec::new();
     if disp.first().map(|d| d.kind) == Some(Kind::Surf) {
@@ -2038,7 +1954,6 @@ fn fill_2d_disp(disp: &mut Vec<DispList>, cu_flag: i64, budget: &mut Budget) -> 
                     }
                 }
                 let t = triangulate_disp_raw(&verts, d.col, d.rt, true)?;
-                budget.add_disp(&t)?;
                 back_caps.push(t);
             }
             if cu_flag & CU_FRONT != 0 && d.flags & DL_FRONT_CURVE != 0 {
@@ -2049,7 +1964,6 @@ fn fill_2d_disp(disp: &mut Vec<DispList>, cu_flag: i64, budget: &mut Budget) -> 
                     }
                 }
                 let t = triangulate_disp_raw(&verts, d.col, d.rt, false)?;
-                budget.add_disp(&t)?;
                 front_caps.push(t);
             }
         }
@@ -2060,7 +1974,6 @@ fn fill_2d_disp(disp: &mut Vec<DispList>, cu_flag: i64, budget: &mut Budget) -> 
             continue;
         }
         let t = triangulate_disp_raw(&d.verts, d.col, d.rt, false)?;
-        budget.add_disp(&t)?;
         filled.push(t);
     }
     disp.retain(|d| d.kind != Kind::Poly || d.nr < 3);
@@ -2101,6 +2014,7 @@ fn disp_to_mesh(disp: Vec<DispList>) -> Option<Mesh> {
 
     let to_i32 = |v: usize| -> Option<i32> { i32::try_from(v).ok() };
     for dl in &disp {
+        to_i32(positions.len().checked_add(dl.verts.len())?)?;
         let is_smooth = dl.rt & CU_SMOOTH != 0;
         match dl.kind {
             Kind::Segm => {
@@ -2419,19 +2333,8 @@ impl DeformPath {
         };
         let n = cu.list("nurb").next()?;
         let spec = read_nurb(n, render_resolution)?;
-        let count = usize::try_from(n.int("pntsu")).ok()?;
-        let resolution = spec.resolution as usize;
         let smooth = cu.float("twist_smooth");
         if !smooth.is_finite() {
-            return None;
-        }
-        let iterations = (smooth * resolution as f32).clamp(0., MAX_SMOOTH_ITER as f32) as usize;
-        let cost = match spec.kind {
-            NurbKind::Nurbs { order, .. } => count + (order as usize).pow(2),
-            _ => 1,
-        };
-        let samples = count.checked_mul(resolution)?;
-        if samples > MAX_VERTS || samples.checked_mul(cost + iterations)? > 32_000_000 {
             return None;
         }
         let twist = int_field(cu, &["twist_mode"], CU_TWIST_MINIMUM);
@@ -2550,7 +2453,7 @@ mod tests {
             rt: 0,
             tris: vec![],
         }];
-        fill_2d_disp(&mut list, CU_FRONT | CU_BACK, &mut Budget::default()).unwrap();
+        fill_2d_disp(&mut list, CU_FRONT | CU_BACK).unwrap();
         let mesh = disp_to_mesh(list).unwrap();
         assert_eq!(mesh.face_count(), 8);
         assert!(mesh.positions[0][2] > 0.);

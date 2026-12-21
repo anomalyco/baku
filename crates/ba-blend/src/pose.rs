@@ -36,10 +36,6 @@ pub const DAMPED_TRACK: i32 = 21;
 /// Blender constraint type code for Copy Transforms.
 pub const COPY_TRANSFORMS: i32 = 23;
 
-const MAX_CHANNELS: usize = 16_384;
-const MAX_CONSTRAINTS_PER_OWNER: usize = 16_384;
-const MAX_CONSTRAINTS: usize = 65_536;
-
 const INT_TYPES: &[&str] = &[
     "char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "bool", "int8_t",
     "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t", "size_t",
@@ -208,14 +204,12 @@ pub fn pose(object: Value<'_>) -> Result<Option<Pose>> {
         value,
         "chanbase",
         "bPoseChannel",
-        MAX_CHANNELS,
         "missing pose channel list",
     )?;
     let mut channels = Vec::with_capacity(items.len());
     let mut names = HashSet::with_capacity(items.len());
-    let mut constraint_count = 0usize;
     for item in items {
-        channels.push(parse_channel(item, &mut names, &mut constraint_count)?);
+        channels.push(parse_channel(item, &mut names)?);
     }
     Ok(Some(Pose { channels }))
 }
@@ -226,16 +220,12 @@ pub fn pose(object: Value<'_>) -> Result<Option<Pose>> {
 /// kinds are returned with only their common `bConstraint` fields populated.
 pub fn constraints(owner: Value<'_>) -> Result<Vec<Constraint>> {
     match owner.ty() {
-        "Object" | "bPoseChannel" => parse_constraints(owner, MAX_CONSTRAINTS_PER_OWNER),
+        "Object" | "bPoseChannel" => parse_constraints(owner),
         _ => Err(Error::Invalid("not a constraint owner")),
     }
 }
 
-fn parse_channel(
-    value: Value<'_>,
-    names: &mut HashSet<String>,
-    constraint_count: &mut usize,
-) -> Result<PoseChannel> {
+fn parse_channel(value: Value<'_>, names: &mut HashSet<String>) -> Result<PoseChannel> {
     if value.ty() != "bPoseChannel" {
         return Err(Error::Invalid("not a pose channel"));
     }
@@ -257,13 +247,7 @@ fn parse_channel(
         return Err(Error::Invalid("invalid pose rotation mode"));
     }
     let scale = floats_field::<3>(value, &["scale", "size"], "missing pose scale")?;
-    let constraints = parse_constraints(value, MAX_CONSTRAINTS_PER_OWNER)?;
-    *constraint_count = constraint_count
-        .checked_add(constraints.len())
-        .ok_or(Error::Invalid("too many pose constraints"))?;
-    if *constraint_count > MAX_CONSTRAINTS {
-        return Err(Error::Invalid("too many pose constraints"));
-    }
+    let constraints = parse_constraints(value)?;
     Ok(PoseChannel {
         name,
         location,
@@ -277,12 +261,11 @@ fn parse_channel(
     })
 }
 
-fn parse_constraints(owner: Value<'_>, cap: usize) -> Result<Vec<Constraint>> {
+fn parse_constraints(owner: Value<'_>) -> Result<Vec<Constraint>> {
     let items = list_items(
         owner,
         "constraints",
         "bConstraint",
-        cap,
         "missing constraints list",
     )?;
     let mut out = Vec::with_capacity(items.len());
@@ -561,7 +544,6 @@ fn list_items<'a>(
     owner: Value<'a>,
     list_name: &'static str,
     item_type: &'static str,
-    cap: usize,
     error: &'static str,
 ) -> Result<Vec<Value<'a>>> {
     let list = owner.field(list_name).ok_or(Error::Invalid(error))?;
@@ -584,9 +566,6 @@ fn list_items<'a>(
     let mut items = Vec::new();
     let mut tail = 0u64;
     while current != 0 {
-        if items.len() >= cap {
-            return Err(Error::Invalid("too many pose list items"));
-        }
         if !seen.insert(current) {
             return Err(Error::Invalid("cyclic pose list"));
         }

@@ -59,8 +59,8 @@ compile_error!("ba-farm render containment is only implemented for linux, macos 
 /// The single file name a render child may produce in its output directory.
 pub const FRAME_FILE: &str = "frame.png";
 
-/// Hard cap for one returned frame, enforced on read.
-pub const MAX_OUTPUT_BYTES: u64 = ba_protocol::farm::WORKER_FILE_BYTES;
+/// Maximum representable frame allocation on this target.
+pub const MAX_OUTPUT_BYTES: u64 = crate::wire::MAX_RESULT_BYTES;
 
 /// Render working set plus bounded space for the input mapping, loaded
 /// scene and exact re-save. Input size is checked by the trusted launcher.
@@ -70,9 +70,6 @@ pub fn render_memory_limit(bytes: u64) -> u64 {
             .min(crate::manifest::MAX_DATA)
             .next_multiple_of(1 << 20)
 }
-
-/// Hard cap for a returned frame's declared pixel count.
-pub const MAX_OUTPUT_PIXELS: u64 = 64_000_000;
 
 /// Size of the private, quota-limited scratch tmpfs at `/jobs`.
 pub const SCRATCH_BYTES: u64 = ba_protocol::farm::WORKER_SCRATCH_BYTES;
@@ -134,9 +131,9 @@ pub fn available(device: Device) -> bool {
 ///
 /// `output` is the host directory that was bound at `/out`. The directory and
 /// the file are opened without following links, the handle must be a
-/// single-link regular file, and the size is capped at [`MAX_OUTPUT_BYTES`].
+/// single-link regular file, and the read must match its declared size.
 /// The bytes are only cheaply sanity checked here; the home side still decodes
-/// them with a bounded PNG decoder.
+/// them with a PNG decoder.
 pub fn read_output(output: &Path) -> Result<Vec<u8>> {
     if !output.is_absolute() {
         bail!("output directory must be absolute: {}", output.display());
@@ -146,12 +143,12 @@ pub fn read_output(output: &Path) -> Result<Vec<u8>> {
         bail!("frame has an invalid size: {size} bytes");
     }
     let mut bytes = Vec::with_capacity(size as usize);
-    // Read at most one byte past the cap so a growing file cannot escape it.
-    std::io::Read::take(file, MAX_OUTPUT_BYTES + 1)
+    // Reject a file that changes length while being read.
+    std::io::Read::take(file, size + 1)
         .read_to_end(&mut bytes)
         .context("reading frame")?;
-    if bytes.len() as u64 > MAX_OUTPUT_BYTES {
-        bail!("frame exceeds the size cap");
+    if bytes.len() as u64 != size {
+        bail!("frame length changed");
     }
     check_png(&bytes)?;
     Ok(bytes)
@@ -222,7 +219,7 @@ fn check_png(bytes: &[u8]) -> Result<()> {
     }
     let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as u64;
     let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as u64;
-    if width == 0 || height == 0 || width.saturating_mul(height) > MAX_OUTPUT_PIXELS {
+    if width == 0 || height == 0 || width > i32::MAX as u64 || height > i32::MAX as u64 {
         bail!("PNG dimensions are out of range: {width}x{height}");
     }
     let (depth, color, compression, filter, interlace) =
@@ -326,7 +323,7 @@ mod tests {
         std::fs::write(dir.path().join(FRAME_FILE), b"<html>").expect("frame");
         assert!(read_output(dir.path()).is_err());
 
-        let huge = png(65_536, 65_536);
+        let huge = png(u32::MAX, u32::MAX);
         std::fs::write(dir.path().join(FRAME_FILE), &huge).expect("frame");
         assert!(read_output(dir.path()).is_err());
 
@@ -337,10 +334,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_frames() {
+    fn rejects_empty_frames() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let file = std::fs::File::create(dir.path().join(FRAME_FILE)).expect("frame");
-        file.set_len(MAX_OUTPUT_BYTES + 1).expect("size");
+        std::fs::File::create(dir.path().join(FRAME_FILE)).expect("frame");
         assert!(read_output(dir.path()).is_err());
     }
 

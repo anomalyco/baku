@@ -417,17 +417,12 @@ impl Manifest {
                 self.chunks.len()
             );
         }
-        let [w, h] = self
-            .recipe
+        self.recipe
             .dimensions()
             .context("manifest recipe is not renderable")?;
         if self.ocio.is_some() {
             anyhow::ensure!(
-                self.recipe.product == crate::Product::Sequence
-                    && w <= 16_384
-                    && h <= 16_384
-                    && w * h <= 16 << 20
-                    && self.len <= crate::bsg::MAX_FRAME as u64,
+                self.recipe.product == crate::Product::Sequence,
                 "BSG1 manifest exceeds live worker limits"
             );
         }
@@ -801,7 +796,7 @@ mod tests {
             assert!(Manifest::decode(&wire).is_err());
         };
         m.recipe.width = 32_768;
-        rejected(&m);
+        assert!(Manifest::decode(&m.encode().unwrap()).is_ok());
         m.recipe = recipe(1);
         m.chunks = vec![
             Chunk {
@@ -811,6 +806,8 @@ mod tests {
             300
         ];
         m.len = u64::from(CHUNK_SIZE) * 300;
+        assert!(Manifest::decode(&m.encode().unwrap()).is_ok());
+        m.len -= 1;
         rejected(&m);
     }
 }

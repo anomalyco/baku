@@ -11,6 +11,7 @@
 #include "imported_bindings.h"
 #include "volume.h"
 #include "scene/mesh.h"
+#include "scene/integrator.h"
 
 #include <OpenImageIO/imageio.h>
 #include <tbb/parallel_for.h>
@@ -35,12 +36,11 @@ struct Settings {
 };
 
 using Directory = std::map<Id, Hash>;
-static Directory directory(Store &store, Hash h, size_t limit, bool assets = false)
+static Directory directory(Store &store, Hash h, bool assets = false)
 {
   Directory dir;
   if (h != Hash{}) {
     auto r = assets ? store.get(h, 11) : store.get(h, 2, 1, 48);
-    require(r.bytes.size() <= limit * 48, "directory too large");
     Id previous{};
     while (!r.bytes.empty()) {
       auto id = r.id();
@@ -62,10 +62,10 @@ static void absent(Reader &r, int count)
 
 // Texture names are derived from verified content only. Fully decode up front:
 // Cycles otherwise silently replaces an unreadable texture with magenta.
-static uint64_t texture(Bytes bytes, const fs::path &path, bool hdr, bool jpeg, bool exr = false)
+static void texture(Bytes bytes, const fs::path &path, bool hdr, bool jpeg, bool exr = false)
 {
   constexpr uint8_t signature[]{137, 80, 78, 71, 13, 10, 26, 10};
-  require(bytes.size() >= 33 && bytes.size() <= (64 << 20) &&
+  require(bytes.size() >= 33 &&
               (hdr || jpeg || exr || std::equal(std::begin(signature), std::end(signature), bytes.begin())),
           "expected PNG, JPEG, EXR or Radiance asset");
   std::ofstream out(path, std::ios::binary);
@@ -76,44 +76,47 @@ static uint64_t texture(Bytes bytes, const fs::path &path, bool hdr, bool jpeg, 
   const char *format = exr ? "openexr" : hdr ? "hdr" : (jpeg ? "jpeg" : "png");
   require(image && std::string_view(image->format_name()) == format, "invalid image");
   const auto &s = image->spec();
-  require(s.width > 0 && s.height > 0 && s.width <= 8192 && s.height <= 8192 && s.nchannels >= 1 &&
-              s.nchannels <= 4 && s.depth == 1 && !s.deep && s.image_bytes() <= (256 << 20) &&
+  require(s.width > 0 && s.height > 0 && s.nchannels >= 1 &&
+              s.depth == 1 && !s.deep &&
               (exr ? s.format == OIIO::TypeDesc::HALF || s.format == OIIO::TypeDesc::FLOAT :
                hdr ? s.format == OIIO::TypeDesc::FLOAT :
                      s.format == OIIO::TypeDesc::UINT8 || s.format == OIIO::TypeDesc::UINT16),
           "unsupported texture format");
   const size_t pixel_bytes = s.format.size() * size_t(s.nchannels);
+  require(size_t(s.width) <= PTRDIFF_MAX / pixel_bytes / size_t(s.height),
+          "texture size overflow");
   constexpr size_t chunk_bytes = 4ull << 20;
   if (s.x == 0 && s.y == 0 && s.tile_width == 0) {
     const size_t row_bytes = size_t(s.width) * pixel_bytes;
     const size_t rows = std::max<size_t>(
         1, std::min<size_t>(s.height, chunk_bytes / std::max<size_t>(row_bytes, 1)));
     std::vector<uint8_t> pixels(rows * row_bytes);
-    for (int y = 0; y < s.height; y += int(rows)) {
-      const int yend = std::min<int>(s.height, y + int(rows));
+    for (int y = 0; y < s.height;) {
+      const int yend = y + std::min(s.height - y, int(rows));
       require(image->read_scanlines(0, 0, y, yend, 0, 0, s.nchannels, s.format, pixels.data()),
               "invalid texture pixels");
+      y = yend;
     }
   } else if (s.x == 0 && s.y == 0 && s.tile_width > 0 && s.tile_height > 0) {
-    const size_t row_bytes = size_t(s.width) * size_t(s.tile_height) * pixel_bytes;
+    const size_t row_bytes = size_t(s.width) * std::min(s.height, s.tile_height) * pixel_bytes;
     const size_t tile_rows = std::max<size_t>(
-        1, std::min<size_t>((s.height + s.tile_height - 1) / s.tile_height,
+        1, std::min<size_t>((size_t(s.height) + s.tile_height - 1) / s.tile_height,
                             chunk_bytes / std::max<size_t>(row_bytes, 1)));
     const size_t band_height =
         std::min<size_t>(s.height, tile_rows * size_t(s.tile_height));
     std::vector<uint8_t> pixels(band_height * size_t(s.width) * pixel_bytes);
-    for (int y = 0; y < s.height; y += int(band_height)) {
-      const int yend = std::min<int>(s.height, y + int(band_height));
+    for (int y = 0; y < s.height;) {
+      const int yend = y + std::min(s.height - y, int(band_height));
       require(image->read_tiles(0, 0, 0, s.width, y, yend, 0, 1, 0, s.nchannels, s.format,
                                 pixels.data()),
               "invalid texture pixels");
+      y = yend;
     }
   } else {
-    std::vector<uint8_t> pixels(s.image_bytes());
+    std::vector<uint8_t> pixels(size_t(s.width) * s.height * pixel_bytes);
     require(image->read_image(0, 0, 0, s.nchannels, s.format, pixels.data()),
             "invalid texture pixels");
   }
-  return s.image_bytes();
 }
 
 // Only content hashes and numeric tile identifiers can become paths.
@@ -132,7 +135,7 @@ static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Has
   };
   const auto stem = scratch / hex(hash);
   if (starts(data, "BACL0002")) {
-    require(data.size() >= 56 && data.size() <= 1056, "invalid bound volume closure");
+    require(data.size() >= 56, "invalid bound volume closure");
     result.volume_binding = Reader{data.last(32)}.hash();
     require(result.volume_binding != Hash{}, "empty volume binding");
     result.closure.assign(data.begin(), data.end() - 32);
@@ -140,7 +143,6 @@ static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Has
   }
   if (starts(data, "BACL0001") || starts(data, "BACRV001")) {
     const bool curve = starts(data, "BACRV001");
-    require(data.size() <= (curve ? 8192u : 1024u), "invalid shader asset length");
     auto &payload = curve ? result.curve : result.closure;
     payload.assign(data.begin(), data.end());
     return result;
@@ -159,12 +161,11 @@ static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Has
   if (starts(data, "BAUDIM01")) {
     Reader r{data.subspan(8)};
     const auto count = r.u32();
-    require(count > 0 && count <= 128, "invalid UDIM tile count");
-    uint64_t decoded = 0;
+    require(count > 0, "invalid UDIM tile count");
     std::string extension;
     for (uint32_t i = 0; i < count; ++i) {
       const auto tile = r.u32();
-      require(tile >= 1001 && tile <= 2000 && (!i || tile > uint32_t(result.tiles.back())),
+      require(tile >= 1001 && tile <= INT32_MAX && (!i || tile > uint32_t(result.tiles.back())),
               "invalid UDIM tile number");
       const auto bytes = r.take(r.u32());
       constexpr uint8_t png[]{137, 80, 78, 71, 13, 10, 26, 10};
@@ -185,8 +186,7 @@ static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Has
         require(ext == std::string_view(extension), "mixed UDIM tile formats");
       }
       result.tiles.push_back(int(tile));
-      decoded += texture(bytes, tile_path(result.path, tile), hdr, jpeg, exr);
-      require(decoded <= (256ull << 20), "UDIM decoded size exceeded");
+      texture(bytes, tile_path(result.path, tile), hdr, jpeg, exr);
     }
     r.end();
     return result;
@@ -215,8 +215,8 @@ static void read_attribute(ExtraAttributes &attributes, Hash hash, Reader r)
   const auto positions = r.hash(), indices = r.hash();
   auto owner = r.text(), name = r.text();
   const auto corners = r.u8();
-  require(!owner.empty() && owner.size() <= 255 && name.starts_with(".cycles.") &&
-              name.size() <= 255 && corners <= 1 && r.bytes.size() <= (16 << 20) &&
+  require(!owner.empty() && name.starts_with(".cycles.") &&
+              corners <= 1 &&
               r.bytes.size() % 16 == 0, "invalid auxiliary attribute");
   attributes.emplace(owner, ExtraAttribute{hash, positions, indices, "ba:" + name,
                                             bool(corners), r.bytes});
@@ -231,14 +231,12 @@ static Entities entities(Store &store, Hash h)
 {
   Entities result;
   auto pages = store.get(h, 17);
-  size_t count = 0;
   for (int page = 0; page < 256; ++page) {
     auto hash = pages.hash();
     if (hash == Hash{})
       continue;
-    auto entries = directory(store, hash, 65536 - count);
+    auto entries = directory(store, hash);
     require(!entries.empty(), "empty entity page");
-    count += entries.size();
     for (const auto &[id, record] : entries) {
       auto r = store.get(record, 3);
       require(r.id() == id && id.front() == page, "invalid entity page");
@@ -293,7 +291,6 @@ struct Sync {
     uint32_t vertices = 0;
     bool generated = false, corner_normals = false;
     uint32_t subtype = 1;
-    uint64_t voxels = 0;
     ccl::Shader *volume_shader = nullptr;
     std::vector<Hash> attributes;
     std::vector<Id> bindings;
@@ -364,14 +361,13 @@ struct Sync {
 
 static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutter shutter,
                      const std::map<Id, Material> &materials, Sync::Shape &slot,
-                     Sync::Changes &changes, uint64_t &budget, const ExtraAttributes &attributes,
+                     Sync::Changes &changes, const ExtraAttributes &attributes,
                      const std::map<Id, Instance> &instances, const StrandKeys *keys,
                      const MotionAssetRecord *sample, Hash motion_hash,
                      const ImportedBindings &imported, const Directory &graphs)
 {
   const auto flags = r.u32(), v = r.u32(), t = r.u32();
-  require(flags <= 1 && v && t && uint64_t(v) + t <= budget, "unsupported mesh size or flags");
-  budget -= uint64_t(v) + t;
+  require(flags <= 1 && v && t && v <= INT32_MAX && t <= INT32_MAX / 3, "unsupported mesh size or flags");
   Mesh m{};
   m.vertices = v;
   m.triangles = t;
@@ -389,23 +385,22 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   m.flags = optional(1, t);
   if (const auto attributes = r.hash(); attributes != Hash{}) {
     auto table = store.get(attributes, 5, 1, 80);
-    require(store.extended_registry && table.bytes.size() <= 16 * 80, "unsupported mesh attributes");
+    require(store.extended_registry, "unsupported mesh attributes");
     Hash previous{};
     while (!table.bytes.empty()) {
       const auto name = table.hash();
       const auto domain = table.u16();
       const size_t count = domain == 4 ? 3 * size_t(t) : v;
       require(name > previous && (domain == 1 || domain == 4) && table.u16() == 8 &&
-                  !table.u16() && !table.u16() && table.u64() == count && count <= budget,
+                  !table.u16() && !table.u16() && table.u64() == count,
               "invalid color attribute");
       previous = name;
-      budget -= count;
       auto strings = store.get(name, 14);
       require(strings.u32() == 1, "invalid color name table");
       auto label = strings.text();
       strings.end();
       auto colors = store.stream(table.hash(), 8, count);
-      require(!label.empty() && label.size() <= 255 &&
+      require(!label.empty() &&
                   m.colors.emplace("ba:" + label, std::pair{domain == 4, colors.bytes}).second, "invalid color name");
       while (!colors.bytes.empty())
         colors.f32();
@@ -420,9 +415,8 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
         if (a.positions != positions || a.indices != indices_hash || m.colors.contains(a.name))
           continue;
         const size_t n = a.corners ? 3 * size_t(t) : v;
-        require(n <= budget && a.values.size() == n * 16 && m.colors.size() < 32,
+        require(a.values.size() == n * 16,
                 "invalid auxiliary attribute count");
-        budget -= n;
         Reader values{a.values};
         while (!values.bytes.empty())
           require(std::abs(values.f32()) <= 1e10f, "invalid auxiliary attribute value");
@@ -432,7 +426,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     }
   }
   auto slots = store.get(r.hash(), 13);
-  require(!slots.bytes.empty() && slots.bytes.size() <= 4096 * 16, "invalid material slots");
+  require(!slots.bytes.empty(), "invalid material slots");
   std::vector<Id> bindings;
   const auto owner = imported.slots.find(instances.begin()->second.name);
   const bool bound = owner != imported.slots.end() &&
@@ -492,22 +486,9 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   }
   auto *existing = keys ? nullptr : static_cast<ccl::Mesh *>(slot.node);
   if (!keys && slot.hash == hash && slot.generated == m.generated) {
-    if (slot.imported_motion != Hash{}) {
-      // Charge what sync_asset_deform kept resident: the expanded motion
-      // steps of the positions and of the normal domain that has motion.
-      const uint32_t steps = shutter.open == shutter.close ? 0 :
-                                                              (uint32_t(sample->times.size()) | 1u);
-      const auto *moving = existing->attributes.find(sample->corners ? ccl::ATTR_STD_CORNER_NORMAL :
-                                                                        ccl::ATTR_STD_VERTEX_NORMAL);
-      const uint64_t shaded = !sample->normals.empty() && moving && moving->has_motion() ?
-                                  (sample->corners ? sample->corners : v) :
-                                  0;
-      const uint64_t cost = steps ? uint64_t(steps - 1) * (uint64_t(v) + shaded) : 0;
-      require(cost <= budget, "deformation budget exceeded");
-      budget -= cost;
-    } else {
-      sync_deform(scene, existing, store, deform, v, shutter, false, budget);
-      if (sample && MotionBinding::apply_deform(scene, existing, sample, shutter, budget)) {
+    if (slot.imported_motion == Hash{}) {
+      sync_deform(scene, existing, store, deform, v, shutter, false);
+      if (sample && MotionBinding::apply_deform(scene, existing, sample, shutter)) {
         slot.imported_motion = motion_hash;
         slot.motion_owner = instances.begin()->first;
         ++changes.meshes;
@@ -536,7 +517,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
                            ccl::CURVE_THICK_LINEAR : ccl::CurveShapeType(imported.shape);
     const bool changed = changes.shaders || !slot.node || slot.hash != hash || slot.layout != keys->hash ||
                          static_cast<ccl::Hair *>(slot.node)->curve_shape != shape;
-    slot.node = sync_strands(scene, {keys->keys}, budget, slot.node, m.shaders[0], changed,
+    slot.node = sync_strands(scene, {keys->keys}, slot.node, m.shaders[0], changed,
                              shape, poly);
     scene.params.hair_shape = ccl::CurveShapeType(imported.shape);
     scene.params.hair_subdivisions = imported.subdivisions;
@@ -559,12 +540,12 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
                               slot.generated == m.generated &&
                               slot.corner_normals == m.corner_normals;
   auto *mesh = sync_mesh(scene, m, existing, positions_only);
-  sync_deform(scene, mesh, store, deform, v, shutter, true, budget);
+  sync_deform(scene, mesh, store, deform, v, shutter, true);
   slot = {hash, layout, mesh, v, m.generated, m.corner_normals};
   slot.use_face_normals = use_face_normals;
   slot.attributes = std::move(attribute_hashes);
   slot.bindings = std::move(bindings);
-  if (sample && MotionBinding::apply_deform(scene, mesh, sample, shutter, budget)) {
+  if (sample && MotionBinding::apply_deform(scene, mesh, sample, shutter)) {
     slot.imported_motion = motion_hash;
     slot.motion_owner = instances.begin()->first;
   }
@@ -584,14 +565,14 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   require(fraction >= 0 && fraction < 1 && fps_num && fps_den && root.u64() == store.required,
           "invalid scene timing or features");
   auto objects = entities(store, root.hash());
-  auto shapes = directory(store, root.hash(), 4096);
-  auto graphs = directory(store, root.hash(), 1024);
-  auto cameras = directory(store, root.hash(), 1);
-  auto lights = directory(store, root.hash(), 4096);
+  auto shapes = directory(store, root.hash());
+  auto graphs = directory(store, root.hash());
+  auto cameras = directory(store, root.hash());
+  auto lights = directory(store, root.hash());
   auto world = store.get(root.hash(), 9);
   auto render = store.get(root.hash(), 10);
   auto color = store.get(root.hash(), 16);
-  auto images = directory(store, root.hash(), 4096, true);
+  auto images = directory(store, root.hash(), true);
   auto provenance = store.get(root.hash(), 15);
   const auto source = provenance.text();
   auto profile = CyclesProfile::read(source);
@@ -609,8 +590,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   auto camera_id = render.id();
   require(camera_id == Id{} || cameras.contains(camera_id), "missing active camera");
   absent(render, 1);
-  require(width && height && uint64_t(width) * height <= (16u << 20) && width <= 16384 &&
-              height <= 16384 && spp && spp <= 65536 && seed <= INT32_MAX,
+  require(width && height && uint64_t(width) * height <= INT32_MAX &&
+              spp && spp <= ccl::Integrator::MAX_SAMPLES && seed <= INT32_MAX,
           "unsupported render settings");
   render.end();
   Settings settings{int(width), int(height), int(spp), int(seed), false, {}, profile};
@@ -659,14 +640,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   Matrix authored{}, evaluated{};
   std::map<Hash, Bytes> grids;
   std::map<std::pair<Hash,Hash>,StrandKeys> strands;
-  // Permit larger sets of small images without increasing the old
-  // aggregate byte budget (32 images of at most 64 MiB each).
-  size_t image_count = 0;
-  uint64_t texture_budget = 32ull * (64 << 20);
   for (auto &[id, h] : images) {
     auto data = store.get(h, 13).bytes;
-    require(data.size() <= texture_budget, "texture byte budget exceeded");
-    texture_budget -= data.size();
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAHAIR01")) {
       Reader keys{data.subspan(8)};
       const auto p = keys.hash(), t = keys.hash();
@@ -686,7 +661,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       Reader camera_pose{data.subspan(8)};
       require(camera_owner.empty(), "duplicate tracked camera");
       camera_owner = camera_pose.text();
-      require(!camera_owner.empty() && camera_owner.size() <= 255, "invalid tracked camera");
+      require(!camera_owner.empty(), "invalid tracked camera");
       authored = camera_pose.matrix();
       evaluated = camera_pose.matrix();
       camera_pose.end();
@@ -695,9 +670,9 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BACNR001")) {
       Reader owners{data.subspan(8)};
       require(imported.split_normals.empty(), "duplicate normal settings");
-      for (size_t n = 0; !owners.bytes.empty(); ++n) {
+      while (!owners.bytes.empty()) {
         const auto name = owners.text();
-        require(n < 65536 && !name.empty() && name.size() <= 255, "invalid split normal owner");
+        require(!name.empty(), "invalid split normal owner");
         imported.split_normals.insert(name);
       }
       continue;
@@ -706,7 +681,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       Reader uv{data.subspan(8)};
       const auto indices = uv.hash();
       const auto name = uv.text();
-      require(!name.empty() && name.size() <= 255 && uv.bytes.size() % 24 == 0 &&
+      require(!name.empty() && uv.bytes.size() % 24 == 0 &&
                   imported.uv.emplace(name, ImportedBindings::UV{h, indices, uv.bytes}).second,
               "invalid linked UV binding");
       continue;
@@ -760,7 +735,6 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
          std::equal(data.begin(), data.begin() + 8, "BACL0001") ||
          std::equal(data.begin(), data.begin() + 8, "BACL0002") ||
          std::equal(data.begin(), data.begin() + 8, "BASKY001"));
-    require(procedural || ++image_count <= 256, "too many image assets");
     auto [slot, inserted] = assets.try_emplace(h);
     require(inserted, "duplicate asset");
     if (auto found = sync.images.find(h); found != sync.images.end())
@@ -770,7 +744,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     else
       textures.push_back({h, data, &slot->second});
   }
-  // All budgets, paths and destinations are settled before dispatch. Each
+  // Paths and destinations are settled before dispatch. Each
   // decoder owns one hash-derived file set and one stable map value. Bound
   // concurrency independently of core count to limit decoded staging RSS.
   auto stage = [&](size_t i) {
@@ -814,7 +788,6 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   for (auto &[id, h] : graphs)
     materials.emplace(id, sync.graph(scene, store, h, sync.graphs[id], assets, false, same_assets));
   require(shapes.size() == objects.meshes.size(), "unbound geometry");
-  uint64_t budget = 32000000;
   // Blender background renders bake single-user meshes into world space.
   // Reproduce that rounding and emitter sampling for imported jobs. Native
   // live jobs and external leases keep local-space, refittable BLASes.
@@ -831,7 +804,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     for (const auto &[id, h] : images)
       if (const auto payload = grids.find(h); payload != grids.end())
         actors.emplace(id, std::pair{h, payload->second});
-    const auto delta = sync_volume_assets(scene, actors, materials, graphs, budget, sync.volumes,
+    const auto delta = sync_volume_assets(scene, actors, materials, graphs, sync.volumes,
         (shutter.close - shutter.open) * shutter.seconds_per_frame);
     changes.meshes += delta.meshes;
     changes.objects += delta.objects;
@@ -888,7 +861,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
         shape.hash = {};
         shape.layout = {};
       }
-      geometry(scene, store, h, r, shutter, materials, shape, changes, budget, attributes,
+      geometry(scene, store, h, r, shutter, materials, shape, changes, attributes,
                objects.meshes.at(id), keys, motions.deformation(objects.meshes.at(id)), motion_hash,
                imported, graphs);
     } else {
@@ -898,15 +871,15 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
         auto kind = peek.u32();
         require(curve_shape == UINT32_MAX || curve_shape == kind, "mixed curve shapes");
         curve_shape = kind;
-        shape.node = sync_curves(scene, store, r, materials, budget, shape.node, changed);
+        shape.node = sync_curves(scene, store, r, materials, shape.node, changed);
       } else {
         if (!shape.volume_shader && !sync.spare.empty()) {
           shape.volume_shader = sync.spare.back();
           sync.spare.pop_back();
         }
         const float seconds = (shutter.close - shutter.open) * shutter.seconds_per_frame;
-        shape.node = sync_volume(scene, store, r, budget, shape.node, changed, shape.volume_shader,
-                                 shape.voxels, seconds);
+        shape.node = sync_volume(scene, store, r, shape.node, changed, shape.volume_shader,
+                                 seconds);
       }
       r.end();
       shape.subtype = subtype;

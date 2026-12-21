@@ -27,11 +27,11 @@ struct ImportedBindings {
     require(fallback == Hash{}, "duplicate linked material table");
     fallback = r.hash();
     require(fallback != Hash{}, "invalid fallback graph");
-    for (size_t n = 0; !r.bytes.empty(); ++n) {
+    while (!r.bytes.empty()) {
       const auto name = r.text();
       const auto slot = r.u32();
       const auto material = r.id();
-      require(n < 65536 && !name.empty() && name.size() <= 255 && slot < 4096 &&
+      require(!name.empty() &&
                   material != Id{} && slots[name].emplace(slot, material).second,
               "invalid linked material");
     }
@@ -44,9 +44,9 @@ struct ImportedBindings {
     shape = r.u8();
     subdivisions = r.u8();
     require(shape < ccl::CURVE_NUM_SHAPE_TYPES && subdivisions <= 24, "invalid curve settings");
-    for (size_t n = 0; !r.bytes.empty(); ++n) {
+    while (!r.bytes.empty()) {
       const auto name = r.text();
-      require(n < 65536 && !name.empty() && name.size() <= 255, "invalid curve owner");
+      require(!name.empty(), "invalid curve owner");
       poly.insert(name);
     }
   }

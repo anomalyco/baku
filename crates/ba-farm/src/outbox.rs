@@ -5,7 +5,7 @@
 //! rename). On reconnect (direct, relay or 1-hop mesh), every entry is
 //! re-verified against its SHA-256 digest before flushing to Home, and removed
 //! immediately upon `Committed`, `Cancel` or `Revoke`.
-use crate::{Hash, Id, Recipe, leases::attempt_sequence, sha256, transfer::MAX_IMAGE};
+use crate::{Hash, Id, Recipe, leases::attempt_sequence, sha256};
 use anyhow::{Context, Result, bail, ensure};
 use ba_protocol::platform::{OwnerOnly, replace_file};
 use serde::{Deserialize, Serialize};
@@ -20,9 +20,6 @@ use std::{
 
 /// Maximum number of verified frames queued offline (matches max lease slice).
 pub const MAX_OUTBOX_ENTRIES: usize = 64;
-
-/// Maximum aggregate bytes stored in the local outbox (512 MiB).
-pub const MAX_OUTBOX_BYTES: u64 = 512 << 20;
 
 /// Maximum local lifetime for an unacknowledged outbox frame before pruning.
 pub const OUTBOX_TTL: Duration = Duration::from_secs(900);
@@ -169,7 +166,8 @@ fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     }
     ensure!(meta.len() <= max_bytes, "outbox file exceeds byte bound");
     let mut buf = Vec::with_capacity(meta.len().min(1 << 20) as usize);
-    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
     ensure!(buf.len() as u64 <= max_bytes, "outbox file grew past bound");
     Ok(buf)
 }
@@ -212,12 +210,9 @@ fn unlink_entry(dir: &Path, key: OutboxKey) {
 }
 
 fn validate_png_header(png: &[u8], recipe: Recipe) -> Result<()> {
-    ensure!(
-        (PNG_MAGIC.len()..=MAX_IMAGE).contains(&png.len()) && png.starts_with(PNG_MAGIC),
-        "invalid outbox PNG payload"
-    );
+    ensure!(png.starts_with(PNG_MAGIC), "invalid outbox PNG payload");
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
-    decoder.set_limits(png::Limits { bytes: 64 << 20 });
+    decoder.set_limits(png::Limits { bytes: usize::MAX });
     let reader = decoder.read_info().context("malformed outbox PNG header")?;
     let info = reader.info();
     if let Some([w, h]) = recipe.dimensions() {
@@ -233,7 +228,7 @@ impl Outbox {
     /// Open or create the outbox directory under `spool`, sweeping any corrupt
     /// or leftover temporary files and recovering valid unexpired entries.
     pub fn open(spool: &Path) -> Result<Self> {
-        Self::open_with_limits(spool, MAX_OUTBOX_ENTRIES, MAX_OUTBOX_BYTES)
+        Self::open_with_limits(spool, MAX_OUTBOX_ENTRIES, u64::MAX)
     }
 
     pub fn open_with_limits(spool: &Path, max_entries: usize, max_bytes: u64) -> Result<Self> {
@@ -287,7 +282,6 @@ impl Outbox {
             let blob = png_path(&dir, meta.key);
             let intact = !expired
                 && meta.len >= PNG_MAGIC.len() as u64
-                && meta.len <= MAX_IMAGE as u64
                 && fs::symlink_metadata(&blob)
                     .is_ok_and(|m| m.file_type().is_file() && m.len() == meta.len);
             if !intact {
@@ -296,14 +290,14 @@ impl Outbox {
             }
             let created = now_i.checked_sub(Duration::from_secs(age)).unwrap_or(now_i);
             recovered.push((meta, created));
-            if recovered.len() >= max_entries * 4 {
+            if recovered.len() >= max_entries.saturating_mul(4) {
                 break;
             }
         }
         recovered.sort_by_key(|(m, _)| (m.created_unix, m.key.ordinal));
         for (meta, created) in recovered {
             if inner.entries.len() >= inner.max_entries
-                || inner.total_bytes.saturating_add(meta.len) > inner.max_bytes
+                || meta.len > inner.max_bytes - inner.total_bytes
             {
                 unlink_entry(&dir, meta.key);
                 continue;
@@ -385,11 +379,7 @@ impl Outbox {
                 unlink_entry(&self.dir, key);
             }
             while inner.entries.len() + inner.reserved_entries >= inner.max_entries
-                || inner
-                    .total_bytes
-                    .saturating_add(inner.reserved_bytes)
-                    .saturating_add(len)
-                    > inner.max_bytes
+                || len > inner.max_bytes - inner.total_bytes - inner.reserved_bytes
             {
                 let Some(oldest) = inner.order.pop_front() else {
                     break;
@@ -401,11 +391,7 @@ impl Outbox {
                 }
             }
             if inner.entries.len() + inner.reserved_entries >= inner.max_entries
-                || inner
-                    .total_bytes
-                    .saturating_add(inner.reserved_bytes)
-                    .saturating_add(len)
-                    > inner.max_bytes
+                || len > inner.max_bytes - inner.total_bytes - inner.reserved_bytes
             {
                 inner.in_flight_keys.remove(&key);
                 bail!("outbox capacity busy");
@@ -487,7 +473,7 @@ impl Outbox {
                 .meta
                 .clone()
         };
-        let bytes = read_regular_bounded(&png_path(&self.dir, key), MAX_IMAGE as u64)
+        let bytes = read_regular_bounded(&png_path(&self.dir, key), meta.len)
             .context("reading outbox PNG")?;
         if bytes.len() as u64 != meta.len
             || !bytes.starts_with(PNG_MAGIC)

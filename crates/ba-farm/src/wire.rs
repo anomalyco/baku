@@ -127,11 +127,8 @@ pub const MAX_BULK_NODE: u32 = crate::manifest::MAX_DESCRIPTOR as u32;
 /// Largest leaf chunk of a file or image.
 pub const MAX_BULK_LEAF: u32 = 4 * 1024 * 1024;
 
-/// Largest returned image accepted from a worker (256 MiB).
-pub const MAX_RESULT_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Largest decoded image accepted from a worker (64 MP).
-pub const MAX_PIXELS: u64 = 64_000_000;
+/// Returned images are assembled in a single byte vector.
+pub const MAX_RESULT_BYTES: u64 = isize::MAX as u64;
 
 /// Most indices in one `Need` or `Receive`.
 pub const MAX_INDICES: usize = 512;
@@ -1154,9 +1151,6 @@ fn validate(msg: &Message) -> Result<()> {
             {
                 bail!("result dimensions {w}x{h} are out of range");
             }
-            if u64::from(*w) * u64::from(*h) > MAX_PIXELS {
-                bail!("result dimensions {w}x{h} exceed {MAX_PIXELS} pixels");
-            }
             if *len == 0 {
                 bail!("result without image bytes");
             }
@@ -1177,9 +1171,6 @@ fn validate(msg: &Message) -> Result<()> {
                 || *h > ba_protocol::farm::MAX_SIDE
             {
                 bail!("flush result dimensions {w}x{h} are out of range");
-            }
-            if u64::from(*w) * u64::from(*h) > MAX_PIXELS {
-                bail!("flush result dimensions {w}x{h} exceed {MAX_PIXELS} pixels");
             }
             if *len == 0 {
                 bail!("flush result without image bytes");
@@ -2964,13 +2955,13 @@ mod tests {
             body
         }
 
-        // 65536x65536 is far past the 64 MP cap.
+        // A large nonzero image shape is representable on the wire.
         let square = [0x80, 0x80, 0x04];
-        assert!(decode_body(20, &result_body(&square, &square, &[1], &[0])).is_err());
+        assert!(decode_body(20, &result_body(&square, &square, &[1], &[0])).is_ok());
         // A warning list may not claim more entries than the cap.
         let huge = [0xff, 0xff, 0xff, 0xff, 0x0f];
         assert!(decode_body(20, &result_body(&[1], &[1], &[1], &huge)).is_err());
-        // A result may not claim more than 256 MiB.
+        // Malformed length varints must still fail.
         assert!(decode_body(20, &result_body(&[1], &[1], &[0xff; 10], &[0])).is_err());
 
         // A lease with a gap is not a contiguous physical chunk.

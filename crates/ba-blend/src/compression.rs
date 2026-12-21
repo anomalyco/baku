@@ -112,6 +112,10 @@ pub(crate) fn read(mut source: impl Read, limit: usize) -> Result<Vec<u8>> {
 // than its entire output. No valid backreference can extend further than
 // the maximum number of bytes left to produce. Bound the history to the
 // next representable window above that budget (minimum 1 KiB).
+fn window_size(wd: u8) -> u64 {
+    (8 + u64::from(wd & 7)) << (7 + (wd >> 3))
+}
+
 fn frame_prefix(source: &mut impl Read, remaining: usize) -> Result<([u8; 6], usize, u64)> {
     let mut prefix = [0x28, 0xb5, 0x2f, 0xfd, 0, 0];
     source.read_exact(&mut prefix[4..5])?;
@@ -121,14 +125,13 @@ fn frame_prefix(source: &mut impl Read, remaining: usize) -> Result<([u8; 6], us
         return Ok((prefix, 5, remaining as u64));
     }
     source.read_exact(&mut prefix[5..])?;
-    let window = |wd: u8| (8 + u64::from(wd & 7)) << (7 + (wd >> 3));
-    if window(prefix[5]) > 1 << 31 {
+    if usize::try_from(window_size(prefix[5])).is_err() {
         return Err(Error::Invalid("unsupported zstd window"));
     }
-    if let Some(wd) = (0..prefix[5]).find(|&wd| window(wd) >= remaining as u64) {
+    if let Some(wd) = (0..prefix[5]).find(|&wd| window_size(wd) >= remaining as u64) {
         prefix[5] = wd;
     }
-    Ok((prefix, 6, window(prefix[5])))
+    Ok((prefix, 6, window_size(prefix[5])))
 }
 
 fn verify_frame(decoder: &FrameDecoder, descriptor: u8, produced: usize) -> Result<()> {
@@ -154,10 +157,12 @@ fn seekable(input: &[u8], limit: usize) -> Option<Result<Vec<u8>>> {
         return None;
     }
     let n = word(&footer[..4]);
-    if !(4..=65536).contains(&n) {
+    if n < 4 {
         return None;
     }
-    let start = input.len().checked_sub(n * 8 + 17)?;
+    let start = input
+        .len()
+        .checked_sub(n.checked_mul(8)?.checked_add(17)?)?;
     let (data, table) = input.split_at(start);
     if table[..4] != [0x5e, 0x2a, 0x4d, 0x18] || word(&table[4..8]) != n * 8 + 9 {
         return None;
@@ -166,10 +171,9 @@ fn seekable(input: &[u8], limit: usize) -> Option<Result<Vec<u8>>> {
     let (mut compressed, mut size) = (0usize, 0usize);
     for record in entries {
         let len = word(&record[4..]);
-        if len > 4 << 20
-            || !data
-                .get(compressed..)?
-                .starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        if !data
+            .get(compressed..)?
+            .starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
         {
             return None;
         }
@@ -204,8 +208,6 @@ fn seekable(input: &[u8], limit: usize) -> Option<Result<Vec<u8>>> {
             threads.push(std::thread::Builder::new().spawn_scoped(
                 scope,
                 move || -> Result<()> {
-                    let mut decoder = FrameDecoder::new();
-                    decoder.set_max_window_size(8 << 20);
                     let mut src = src;
                     let mut dst = dst;
                     for r in chunk {
@@ -213,12 +215,17 @@ fn seekable(input: &[u8], limit: usize) -> Option<Result<Vec<u8>>> {
                         src = tail;
                         let (target, tail) = dst.split_at_mut(word(&r[4..]));
                         dst = tail;
+                        // A fresh decoder grows its history on demand instead of
+                        // reserving a potentially oversized streaming window on reset.
+                        let mut decoder = FrameDecoder::new();
                         let descriptor =
                             *frame.get(4).ok_or(Error::Invalid("short seekable frame"))?;
                         if descriptor & 0x20 != 0 {
                             decoder.set_max_window_size(target.len() as u64)
                         } else {
-                            decoder.set_max_window_size(8 << 20)
+                            decoder.set_max_window_size(window_size(
+                                *frame.get(5).ok_or(Error::Invalid("short seekable frame"))?,
+                            ))
                         }
                         let mut stream = StreamingDecoder::new_with_decoder(frame, &mut decoder)
                             .map_err(|_| Error::Invalid("invalid seekable frame"))?;

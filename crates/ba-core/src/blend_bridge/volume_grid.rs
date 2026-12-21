@@ -16,12 +16,6 @@ use std::{
     path::{Component, Path},
 };
 
-const MAX_VDB: usize = 128 << 20;
-const MAX_NAME: usize = 1024;
-const MAX_VELOCITY_GRID: usize = 256;
-const MAX_GRID_BYTES: usize = 256 << 20;
-const MAX_GRID_OBJECTS: usize = 1024;
-
 /// Local Blender node-tree identities survive edits to individual sockets.
 /// Distinct material datablocks may have byte-identical volume graphs.
 pub(super) fn binding(scene: &Scene, tree: u64) -> H {
@@ -30,15 +24,6 @@ pub(super) fn binding(scene: &Scene, tree: u64) -> H {
     hash.update(&scene.scene_id);
     hash.update(&tree.to_le_bytes());
     *hash.finalize().as_bytes()
-}
-
-fn grid_budget<'a>(assets: impl Iterator<Item = &'a Vec<u8>>) -> (usize, usize) {
-    assets
-        .filter(|b| b.starts_with(b"BAVDB002") || b.starts_with(b"BAVDB001"))
-        .fold(
-            (MAX_GRID_OBJECTS, MAX_GRID_BYTES),
-            |(slots, bytes), asset| (slots.saturating_sub(1), bytes.saturating_sub(asset.len())),
-        )
 }
 
 fn active_members(blend: &Blend<'_>) -> Option<HashSet<u64>> {
@@ -62,7 +47,7 @@ fn shares_material(blend: &Blend<'_>, o: &Object, m: &Material) -> bool {
         return false;
     };
     let count = vol.int("totcol");
-    if !(1..=4096).contains(&count) {
+    if count < 1 {
         return false;
     }
     // Blender renders only the first material on a Volume.
@@ -84,7 +69,7 @@ fn packed(vol: Value<'_>) -> Option<Vec<u8>> {
         return None;
     }
     let size = usize::try_from(pf.int("size")).ok()?;
-    if size == 0 || size > MAX_VDB {
+    if size == 0 {
         return None;
     }
     Some(pf.data("data")?.get(..size)?.to_vec())
@@ -109,10 +94,9 @@ fn relative(base: &Path, name: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .ok()?
-        .take((MAX_VDB as u64) + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_VDB {
+    if bytes.is_empty() {
         return None;
     }
     Some(bytes)
@@ -165,9 +149,6 @@ fn volume_data(base: &Path, vol: Value<'_>) -> Option<GridData> {
         return None;
     }
     let velocity_grid = vol.string("velocity_grid");
-    if velocity_grid.len() > MAX_VELOCITY_GRID {
-        return None;
-    }
     Some(GridData {
         bytes,
         object_space: space == 0,
@@ -190,10 +171,7 @@ fn put_f32(out: &mut Vec<u8>, value: f32) -> Option<()> {
 }
 
 fn put_text(out: &mut Vec<u8>, text: &str) -> Option<()> {
-    if text.len() > 4096 {
-        return None;
-    }
-    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(text.len()).ok()?.to_le_bytes());
     out.extend_from_slice(text.as_bytes());
     Some(())
 }
@@ -205,13 +183,18 @@ fn encode(
     visibility: u32,
     binding_key: H,
 ) -> Option<Vec<u8>> {
-    if name.is_empty() || name.len() > MAX_NAME || data.velocity_grid.len() > MAX_VELOCITY_GRID {
+    if name.is_empty() {
         return None;
     }
     let flags: u32 = if data.object_space { 1 } else { 0 };
-    let mut out = Vec::with_capacity(
-        116 + 8 + name.len() + 8 + data.velocity_grid.len() + 4 + data.bytes.len(),
-    );
+    let mut out = Vec::new();
+    out.try_reserve(
+        128usize
+            .checked_add(name.len())?
+            .checked_add(data.velocity_grid.len())?
+            .checked_add(data.bytes.len())?,
+    )
+    .ok()?;
     out.extend_from_slice(b"BAVDB002");
     out.extend_from_slice(&binding_key);
     out.extend_from_slice(&flags.to_le_bytes());
@@ -226,7 +209,7 @@ fn encode(
     }
     put_text(&mut out, name)?;
     put_text(&mut out, &data.velocity_grid)?;
-    out.extend_from_slice(&(data.bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(data.bytes.len()).ok()?.to_le_bytes());
     out.extend_from_slice(&data.bytes);
     Some(out)
 }
@@ -249,7 +232,6 @@ pub(super) fn import(
     let Some(membership) = active_members(blend) else {
         return Ok(());
     };
-    let (mut slots, mut remaining) = grid_budget(scene.assets.0.values());
     for object in blend.objects() {
         if object.ty != ObjectType::Volume || object.data == 0 {
             continue;
@@ -263,9 +245,6 @@ pub(super) fn import(
         let Some(vol) = blend.get(object.data).filter(|v| v.ty() == "Volume") else {
             continue;
         };
-        if slots == 0 || remaining == 0 {
-            break;
-        }
         let Some(data) = volume_data(base, vol) else {
             continue;
         };
@@ -277,11 +256,6 @@ pub(super) fn import(
         let Some(bytes) = encode(&data, &object.name, transform, visibility, binding_key) else {
             continue;
         };
-        if bytes.len() > remaining {
-            continue;
-        }
-        remaining -= bytes.len();
-        slots -= 1;
         // Directory keys identify actors, not payloads. The arena still
         // hashes and verifies the complete bytes independently.
         let id = super::super::key(scene.scene_id, b"VDB", object.old);
@@ -293,14 +267,6 @@ pub(super) fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn grid_budget_is_shared_and_excludes_images() {
-        let mut assets = vec![vec![1; 12]; 300];
-        assert_eq!(grid_budget(assets.iter()), (1024, 256 << 20));
-        assets.extend([b"BAVDB001".to_vec(), b"BAVDB002".to_vec()]);
-        assert_eq!(grid_budget(assets.iter()), (1022, (256 << 20) - 16));
-    }
 
     #[test]
     fn identical_shaders_on_different_trees_have_distinct_bindings() {

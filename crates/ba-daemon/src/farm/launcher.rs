@@ -3,8 +3,8 @@
 use super::child;
 use anyhow::{Context, Result, ensure};
 use ba_farm::{
-    CancellationToken, Device, Hash, MAX_IMAGE, Recipe, Unit, broker::Cohort, sandbox,
-    wire::Reason, worker::Renderer,
+    CancellationToken, Device, Hash, Recipe, Unit, broker::Cohort, sandbox, wire::Reason,
+    worker::Renderer,
 };
 use ba_protocol::BaConfig;
 use ba_supervisor::{Permit, gpu_slot};
@@ -698,7 +698,6 @@ async fn render_pid(child: &mut tokio::process::Child, _: bool) -> Result<u32> {
 /// The broker doesn't decode remote containers inside a live Blender process.
 /// Only losslessly re-encoded bytes enter the journal and home finishing path.
 pub(super) fn decode(png: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
-    ensure!(png.len() <= MAX_IMAGE, "oversized PNG");
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("--farm-verify")
@@ -720,25 +719,17 @@ pub(super) fn decode(png: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
         .stdout
         .take()
         .context("decoder output")?
-        .take(MAX_IMAGE as u64 + 1)
         .read_to_end(&mut out)?;
     let status = process.wait()?;
     sent?;
-    ensure!(
-        status.success() && (1..=MAX_IMAGE).contains(&out.len()),
-        "invalid PNG"
-    );
+    ensure!(status.success() && !out.is_empty(), "invalid PNG");
     Ok(out)
 }
 
 pub(super) fn verify() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        for (kind, max) in [
-            (libc::RLIMIT_CPU, 30),
-            (libc::RLIMIT_AS, 4 << 30),
-            (libc::RLIMIT_CORE, 0),
-        ] {
+        for (kind, max) in [(libc::RLIMIT_CPU, 30), (libc::RLIMIT_CORE, 0)] {
             let limit = libc::rlimit {
                 rlim_cur: max,
                 rlim_max: max,
@@ -758,8 +749,7 @@ pub(super) fn verify() -> Result<()> {
         *n = u32::from_be_bytes(bytes);
     }
     let mut bytes = Vec::new();
-    input.take(MAX_IMAGE as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_IMAGE, "oversized PNG");
+    input.read_to_end(&mut bytes)?;
     std::io::stdout()
         .lock()
         .write_all(&ba_farm::png::canonical(&bytes, dims)?)?;

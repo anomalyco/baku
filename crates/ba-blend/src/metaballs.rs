@@ -3,8 +3,8 @@
 //! The density field follows Blender's Metaball formula
 //! `(1 - r^2 / R^2)^3 * s` with the stored threshold, radius, stiffness and
 //! negative flags. The polygonizer uses Blender's cubical edge tables on a
-//! uniform lattice derived from the stored render resolution, with a bounded
-//! cell budget. Vertices are shared by edge identity, so the result is
+//! uniform lattice derived from the stored render resolution.
+//! Vertices are shared by edge identity, so the result is
 //! watertight.
 
 use crate::mesh::Mesh;
@@ -15,7 +15,6 @@ use std::sync::OnceLock;
 const MB_BALL: i64 = 0;
 const MB_NEGATIVE: i64 = 1 << 1;
 const MB_HIDE: i64 = 1 << 3;
-const MAX_CELLS: usize = 131_072;
 
 const L: usize = 0;
 const R: usize = 1;
@@ -266,7 +265,7 @@ fn converge(
     }
 }
 
-fn collect_cubes(balls: &[Ball], step: f64, cap: usize) -> Option<Vec<CornerKey>> {
+fn collect_cubes(balls: &[Ball], step: f64) -> Option<Vec<CornerKey>> {
     let mut set = HashSet::new();
     for b in balls {
         if b.s <= 0.0 {
@@ -292,16 +291,12 @@ fn collect_cubes(balls: &[Ball], step: f64, cap: usize) -> Option<Vec<CornerKey>
         let nx = (x1 - x0 + 1) as u128;
         let ny = (y1 - y0 + 1) as u128;
         let nz = (z1 - z0 + 1) as u128;
-        if nx.saturating_mul(ny).saturating_mul(nz) > cap as u128 {
-            return None;
-        }
+        let cells = usize::try_from(nx.checked_mul(ny)?.checked_mul(nz)?).ok()?;
+        std::alloc::Layout::array::<CornerKey>(cells).ok()?;
         for i in x0..=x1 {
             for j in y0..=y1 {
                 for k in z0..=z1 {
                     set.insert((i, j, k));
-                    if set.len() > cap {
-                        return None;
-                    }
                 }
             }
         }
@@ -371,8 +366,8 @@ fn build_mesh(old: u64, name: String, positions: Vec<[f32; 3]>, faces: &[Face]) 
     for face in faces {
         let n = face.n as usize;
         for k in 0..n {
-            let a = face.v[k] as i32;
-            let b = face.v[(k + 1) % n] as i32;
+            let a = i32::try_from(face.v[k]).ok()?;
+            let b = i32::try_from(face.v[(k + 1) % n]).ok()?;
             corner_verts.push(a);
             let key = if a < b {
                 (a as u32, b as u32)
@@ -382,14 +377,14 @@ fn build_mesh(old: u64, name: String, positions: Vec<[f32; 3]>, faces: &[Face]) 
             let edge = if let Some(&idx) = edge_lookup.get(&key) {
                 idx
             } else {
-                let idx = edges.len() as i32;
+                let idx = i32::try_from(edges.len()).ok()?;
                 edges.push([key.0 as i32, key.1 as i32]);
                 edge_lookup.insert(key, idx);
                 idx
             };
             corner_edges.push(edge);
         }
-        face_offsets.push(corner_verts.len() as i32);
+        face_offsets.push(i32::try_from(corner_verts.len()).ok()?);
     }
 
     let mut acc = vec![[0.0f64; 3]; positions.len()];
@@ -456,7 +451,7 @@ fn tessellate_balls(
     thresh: f32,
     resolution: f32,
 ) -> Option<Mesh> {
-    if balls.is_empty() || balls.len() > 256 || !thresh.is_finite() || thresh <= 0.0 {
+    if balls.is_empty() || !thresh.is_finite() || thresh <= 0.0 {
         return None;
     }
     let base = if resolution.is_finite() && resolution > 0.0 {
@@ -464,16 +459,8 @@ fn tessellate_balls(
     } else {
         0.2
     };
-    let mut step = base.max(1.0e-4);
-    let cubes = loop {
-        if let Some(cubes) = collect_cubes(balls, step, MAX_CELLS.min(4_000_000 / balls.len())) {
-            break cubes;
-        }
-        step *= 1.5;
-        if !step.is_finite() || step > 1.0e30 {
-            return None;
-        }
-    };
+    let step = base;
+    let cubes = collect_cubes(balls, step)?;
     if cubes.is_empty() {
         return None;
     }

@@ -8,7 +8,7 @@ use crate::{
     link::{BEAT, HEARTBEAT_MS, HELLO, Hello, LEASE_MS, Link},
     manifest::Manifest,
     random,
-    transfer::{Expected, MAX_IMAGE, Scope, Traffic},
+    transfer::{Expected, Scope, Traffic},
     wire::{Kind, Message, Reason},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -898,7 +898,7 @@ impl Home {
                     f.format == 1
                         && unit.frame == f.frame
                         && recipe.dimensions() == Some([f.w, f.h])
-                        && (1..=MAX_IMAGE as u64).contains(&f.len)
+                        && (1..=crate::wire::MAX_RESULT_BYTES).contains(&f.len)
                         && f.timing_ms <= 600_000,
                     "invalid flush receipt"
                 );
@@ -1296,7 +1296,7 @@ impl Home {
                             ensure!(
                                 unit.frame == frame
                                     && recipe.dimensions() == Some([w, h])
-                                    && (1..=MAX_IMAGE as u64).contains(&len),
+                                    && (1..=crate::wire::MAX_RESULT_BYTES).contains(&len),
                                 "invalid mesh flush metadata"
                             );
                             if crate::endpoint::path(&relay_conn).0 != "direct" {
@@ -2266,7 +2266,7 @@ impl Home {
                 && ordinal == unit.ordinal
                 && profile == o.profile
                 && recipe.dimensions() == Some([w, h])
-                && (1..=MAX_IMAGE as u64).contains(&len)
+                && (1..=crate::wire::MAX_RESULT_BYTES).contains(&len)
                 && timing_ms <= 600_000
                 && warning_codes.is_empty(),
             "invalid frame receipt"
@@ -2345,7 +2345,7 @@ impl Home {
                 "wrong result table"
             );
             let mut download = self.track(o.owner, "frame_download", len);
-            let mut image = Vec::with_capacity(len as usize);
+            let mut image = Vec::new();
             let out_window = if crate::wire::metered(link.conn.alpn()) {
                 crate::transfer::INPUT_WINDOW
             } else {

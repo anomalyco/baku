@@ -40,10 +40,14 @@ struct CyclesProfile {
         p.world_mis >> p.map_resolution;
     require(in && in.eof(), "invalid Cycles profile");
     for (int count : {p.total, p.diffuse, p.glossy, p.transmission, p.transparent, p.volume})
-      require(count >= 0 && count <= 1024, "invalid bounce count");
+      require(count >= 0 && count < INT32_MAX, "invalid bounce count");
     auto valid = [](float n, float max) { return std::isfinite(n) && n >= 0 && n <= max; };
+    // Cycles uses signed row offsets into its (width + 1) x height CDF.
+    const int64_t width = p.map_resolution;
+    require(width == 0 || (width >= 4 && (width + 1) * (width / 2) <= INT32_MAX),
+            "invalid environment map resolution");
     require(valid(p.direct, 1e8f) && valid(p.indirect, 1e8f) && valid(p.filter, 100) &&
-                valid(p.exposure, 1e6f) && (p.map_resolution == 0 || (p.map_resolution >= 4 && p.map_resolution <= 8192)),
+                valid(p.exposure, 1e6f),
             "invalid Cycles settings");
     return p;
   }

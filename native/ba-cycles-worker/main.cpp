@@ -60,7 +60,7 @@ struct Scratch {
 
 // Snapshot both inputs before verifying the bytes. A read-only mapping alone
 // would not freeze the contents of a file still held by another process.
-std::vector<uint8_t> load(const std::string &path, size_t limit)
+std::vector<uint8_t> load(const std::string &path)
 {
 #ifndef _WIN32
   int fd;
@@ -79,7 +79,7 @@ std::vector<uint8_t> load(const std::string &path, size_t limit)
   } guard{fd};
   struct stat st{};
   require(!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
-              uint64_t(st.st_size) <= limit,
+              uint64_t(st.st_size) <= std::vector<uint8_t>().max_size(),
           "invalid input file size or type");
   std::vector<uint8_t> data(st.st_size);
   for (size_t i = 0; i < data.size();) {
@@ -92,7 +92,7 @@ std::vector<uint8_t> load(const std::string &path, size_t limit)
 #else
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   auto len = in.tellg();
-  require(len >= 0 && size_t(len) <= limit, "invalid input size");
+  require(len >= 0 && uint64_t(len) <= std::vector<uint8_t>().max_size(), "invalid input size");
   std::vector<uint8_t> data(static_cast<size_t>(len));
   require(bool(in.seekg(0).read(reinterpret_cast<char *>(data.data()), len)), "short input read");
 #endif
@@ -239,7 +239,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
   const auto config = (base / "colormanagement" / "config.ocio").string();
   // Blender 5.3 sRGB/AgX uses this config and a tetrahedral display LUT.
   auto pinned = [&](const fs::path &file, std::string_view expected) {
-    auto bytes = load(file.string(), 4u << 20);
+    auto bytes = load(file.string());
     require(hex(digest({reinterpret_cast<const char *>(bytes.data()), bytes.size()})) == expected,
             "OCIO resource mismatch");
   };
@@ -366,8 +366,8 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
   Settings settings;
   Sync sync;
   {
-    auto descriptor = load(options.at("--scene"), 128 + 64 * 262144);
-    auto arena = load(options.at("--arena"), 1ull << 30);
+    auto descriptor = load(options.at("--scene"));
+    auto arena = load(options.at("--arena"));
     Store store(descriptor, arena);
     settings = populate(*session.scene, store, scratch.path, sync);
     validate_display(settings.display);

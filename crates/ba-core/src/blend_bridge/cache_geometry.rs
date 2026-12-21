@@ -14,7 +14,6 @@ use ba_blend::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const MAX_CACHE_VERTICES: usize = cache::MAX_CACHE_VERTICES;
 const PTCACHE_EXTERNAL: i64 = 1 << 9;
 
 pub(super) fn is_cache_modifier(kind: &str) -> bool {
@@ -54,11 +53,7 @@ fn c_string(v: Value<'_>, name: &str) -> String {
         return String::new();
     };
     let bytes = field.bytes();
-    let end = bytes
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(bytes.len())
-        .min(1024);
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
@@ -108,8 +103,6 @@ pub(in crate::blend_bridge) fn stage(
     let members = scene(file).and_then(crate::blend_bridge::members);
     let fps = saved_fps(file);
     let frame = f64::from(frame);
-    let mut remaining = MAX_CACHE_VERTICES;
-    let mut reads = 0;
     for object in objects {
         if members
             .as_ref()
@@ -135,11 +128,9 @@ pub(in crate::blend_bridge) fn stage(
             .max(raw.int("totvert"))
             .max(raw.int("corners_num"))
             .max(raw.int("totloop"));
-        if cost <= 0 || cost as usize > remaining || reads >= 64 {
+        if cost <= 0 {
             continue;
         }
-        remaining -= cost as usize;
-        reads += 1;
         let Some(value) = file.get(m.old) else {
             continue;
         };
@@ -268,10 +259,9 @@ fn candidate_point_cache_paths(
 fn embedded_positions(cache: Value<'_>, frame: i32) -> Option<Vec<[f32; 3]>> {
     let entry = cache
         .list("mem_cache")
-        .take(100_000)
         .find(|p| p.ty() == "PTCacheMem" && p.int("frame") == i64::from(frame))?;
     let count = usize::try_from(entry.int("totpoint")).ok()?;
-    if !(1..=MAX_CACHE_VERTICES).contains(&count) || entry.int("data_types") & 3 != 2 {
+    if count == 0 || entry.int("data_types") & 3 != 2 {
         return None;
     }
     let bytes = entry.field("data")?.at(1)?.data("")?;

@@ -1,4 +1,4 @@
-//! Bounded native Hair/Curves (`CV`) and PointCloud (`PT`) readers that
+//! Native Hair/Curves (`CV`) and PointCloud (`PT`) readers that
 //! tessellate stored geometry into renderable surfaces.
 //!
 //! Curves are read from 5.x `AttributeStorage` or legacy `CustomData`
@@ -11,7 +11,7 @@
 //! Every curve is swept as a fixed six-sided, uncapped tube around its
 //! evaluated centerline using per-point radii (default `0.01`). PointCloud
 //! `Points` are emitted as radius-sized octahedra; `GSplat` clouds,
-//! missing positions, empty/degenerate data and malformed or excessive
+//! missing positions, empty/degenerate data and malformed
 //! counts return `None` rather than placeholder geometry. All faces use
 //! material slot 0 (Curves and PointCloud have a single material slot in
 //! Blender). Modifiers, surface attachment, instancing and attribute
@@ -26,13 +26,6 @@ pub use particles::particle_paths;
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 
-const MAX_POINTS: usize = 1_000_000;
-const MAX_CURVES: usize = 500_000;
-const MAX_TESS_VERTICES: usize = 500_000;
-const MAX_TESS_FACES: usize = 666_666;
-const MAX_ATTRIBUTES: usize = 65_536;
-const MAX_LAYERS: usize = 65_536;
-const MAX_RESOLUTION: i32 = 256;
 const TUBE_SIDES: usize = 6;
 const DEFAULT_RADIUS: f32 = 0.01;
 
@@ -112,9 +105,6 @@ fn read_storage_attrs<'a>(blend: &'a Blend<'a>, storage: Value<'a>) -> Option<Ve
         return Some(Vec::new());
     }
     let count = usize::try_from(count_i).ok()?;
-    if count > MAX_ATTRIBUTES {
-        return None;
-    }
     let ptr = storage.ptr("dna_attributes");
     if ptr == 0 {
         return None;
@@ -125,7 +115,7 @@ fn read_storage_attrs<'a>(blend: &'a Blend<'a>, storage: Value<'a>) -> Option<Ve
     }
     let endian = blend.header().endian;
     let pointer_size = blend.header().pointer_size;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::new();
     for attr in storage.array("dna_attributes").take(count) {
         let dtype_i = attr.int("data_type");
         let dtype = i16::try_from(dtype_i).ok()?;
@@ -230,9 +220,6 @@ fn read_legacy_layers<'a>(
         return Some(Vec::new());
     }
     let count = usize::try_from(count_i).ok()?;
-    if count > MAX_LAYERS {
-        return None;
-    }
     let ptr = custom.ptr("layers");
     if ptr == 0 {
         return None;
@@ -499,11 +486,15 @@ impl Builder {
     }
 
     fn reserve_vertices(&self, add: usize) -> Option<()> {
-        (self.positions.len().checked_add(add)? <= MAX_TESS_VERTICES).then_some(())
+        i32::try_from(self.positions.len().checked_add(add)?)
+            .ok()
+            .map(|_| ())
     }
 
     fn reserve_faces(&self, add: usize) -> Option<()> {
-        (self.faces.len().checked_add(add)? <= MAX_TESS_FACES).then_some(())
+        i32::try_from(self.faces.len().checked_add(add)?.checked_mul(3)?)
+            .ok()
+            .map(|_| ())
     }
 
     fn add_vertex(&mut self, p: [f32; 3]) -> Option<i32> {
@@ -516,9 +507,6 @@ impl Builder {
     }
 
     fn add_face(&mut self, a: i32, b: i32, c: i32) -> Option<()> {
-        if self.faces.len() >= MAX_TESS_FACES {
-            return None;
-        }
         self.faces.push([a, b, c]);
         Some(())
     }
@@ -544,9 +532,6 @@ impl Builder {
                     edge
                 } else {
                     let edge = i32::try_from(edges.len()).ok()?;
-                    if edges.len() >= MAX_TESS_FACES.checked_mul(2)? {
-                        return None;
-                    }
                     edges.push([key.0, key.1]);
                     edge_map.insert(key, edge);
                     edge
@@ -626,9 +611,6 @@ fn push_catmull_segment(
     resolution: usize,
 ) -> Option<()> {
     for i in 0..resolution {
-        if out_p.len() >= MAX_TESS_VERTICES {
-            return None;
-        }
         let t = i as f32 / resolution as f32;
         let p = catmull_point(a.0, b.0, c.0, d.0, t);
         let r = catmull_scalar(a.1, b.1, c.1, d.1, t);
@@ -651,7 +633,7 @@ fn evaluate_curve(
     if points.is_empty() || points.len() != radii.len() {
         return None;
     }
-    let resolution = resolution.clamp(1, MAX_RESOLUTION) as usize;
+    let resolution = resolution.max(1) as usize;
     if curve_type != 0 && curve_type != 1 {
         return Some((points.to_vec(), radii.to_vec()));
     }
@@ -662,7 +644,7 @@ fn evaluate_curve(
     let samples = (n - usize::from(!cyclic))
         .checked_mul(resolution)?
         .checked_add(usize::from(!cyclic))?;
-    if samples > MAX_TESS_VERTICES / TUBE_SIDES {
+    if i32::try_from(samples.checked_mul(TUBE_SIDES)?).is_err() {
         return None;
     }
     let p = |i: usize| (points[i], radii[i]);
@@ -820,7 +802,7 @@ fn tessellate_strands(
         }
         let segments = slice.len() - usize::from(!cyclic[curve]);
         let steps = if curve_types[curve] == 0 {
-            resolutions[curve].clamp(1, MAX_RESOLUTION) as usize
+            resolutions[curve].max(1) as usize
         } else {
             1
         };
@@ -848,11 +830,6 @@ fn tessellate_strands(
 
 fn tessellate_points(positions: &[[f32; 3]], radii: &[f32]) -> Option<Mesh> {
     if positions.is_empty() || positions.len() != radii.len() {
-        return None;
-    }
-    if positions.len().checked_mul(6)? > MAX_TESS_VERTICES
-        || positions.len().checked_mul(8)? > MAX_TESS_FACES
-    {
         return None;
     }
     let mut builder = Builder::new();
@@ -901,7 +878,7 @@ fn read_curves(id: Value<'_>) -> Option<Mesh> {
     let curve_i = int_field(&id, &["geometry.curve_num", "geometry.curve_size"])?;
     let points = usize::try_from(point_i).ok()?;
     let curves = usize::try_from(curve_i).ok()?;
-    if points == 0 || curves == 0 || points > MAX_POINTS || curves > MAX_CURVES || points < curves {
+    if points == 0 || curves == 0 || points < curves {
         return None;
     }
     let offset_ptr = id.ptr("geometry.curve_offsets");
@@ -975,10 +952,7 @@ fn read_curves(id: Value<'_>) -> Option<Mesh> {
         Some(attr) => decode_i32(attr, curves, endian)?,
         None => vec![12; curves],
     };
-    let resolutions: Vec<i32> = resolutions
-        .into_iter()
-        .map(|r| r.clamp(1, MAX_RESOLUTION))
-        .collect();
+    let resolutions: Vec<i32> = resolutions.into_iter().map(|r| r.max(1)).collect();
     let curve_types: Vec<i8> = curve_types
         .into_iter()
         .map(|t| if (0..=3).contains(&t) { t } else { 0 })
@@ -1000,7 +974,7 @@ fn read_pointcloud(id: Value<'_>) -> Option<Mesh> {
     }
     let count_i = int_field(&id, &["totpoint"])?;
     let count = usize::try_from(count_i).ok()?;
-    if count == 0 || count > MAX_POINTS {
+    if count == 0 {
         return None;
     }
     let storage = match id.field("attribute_storage") {

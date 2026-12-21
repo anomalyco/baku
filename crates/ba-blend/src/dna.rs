@@ -10,7 +10,7 @@
 use crate::{Endian, Error, Header, Result};
 use std::collections::{HashMap, HashSet};
 
-/// Maximum count Blender accepts for a table or a flattened field array.
+/// SDNA table indices are signed shorts in Blender.
 const MAX_IDS: usize = i16::MAX as usize;
 
 /// Parsed SDNA schema.
@@ -70,11 +70,6 @@ impl Dna {
         if header.pointer_size != 4 && header.pointer_size != 8 {
             return Err(Error::Invalid("invalid SDNA pointer size"));
         }
-        // Current Blender schemas are ~135 KiB. Bound the total storage for
-        // interned strings as well as the individual table counts.
-        if bytes.len() > 16 << 20 {
-            return Err(Error::Invalid("SDNA exceeds size limit"));
-        }
         let mut reader = Reader {
             bytes,
             pos: 0,
@@ -113,7 +108,6 @@ impl Dna {
 
         let mut structures = Vec::with_capacity(struct_count);
         let mut seen_types = HashSet::with_capacity(struct_count);
-        let mut total_members = 0usize;
 
         for _ in 0..struct_count {
             let type_idx = reader.u16()? as usize;
@@ -124,14 +118,6 @@ impl Dna {
             if !seen_types.insert(type_idx) {
                 return Err(Error::Invalid("duplicate SDNA struct type index"));
             }
-
-            let new_total = total_members
-                .checked_add(field_count)
-                .ok_or(Error::Invalid("SDNA member count overflow"))?;
-            if new_total > MAX_IDS {
-                return Err(Error::Invalid("too many SDNA struct members"));
-            }
-            total_members = new_total;
 
             let field_bytes = field_count
                 .checked_mul(4)
@@ -446,9 +432,6 @@ fn parse_member_name(name: &str) -> Result<NameMeta> {
                         .checked_mul(10)
                         .and_then(|value| value.checked_add(usize::from(byte - b'0')))
                         .ok_or(Error::Invalid("SDNA array dimension overflow"))?;
-                    if dim > MAX_IDS {
-                        return Err(Error::Invalid("SDNA array dimension too large"));
-                    }
                     digits += 1;
                     cursor += 1;
                 }
@@ -458,9 +441,6 @@ fn parse_member_name(name: &str) -> Result<NameMeta> {
                 count = count
                     .checked_mul(dim)
                     .ok_or(Error::Invalid("SDNA array count overflow"))?;
-                if count > MAX_IDS {
-                    return Err(Error::Invalid("SDNA array count too large"));
-                }
                 index = cursor + 1;
             }
             b']' => return Err(Error::Invalid("unbalanced SDNA array bracket")),

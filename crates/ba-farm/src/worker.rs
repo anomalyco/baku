@@ -9,7 +9,7 @@ use crate::{
     manifest::Manifest,
     random, sha256,
     store::Store,
-    transfer::{Expected, MAX_IMAGE, MAX_SCENE, Scope, Traffic},
+    transfer::{Expected, MAX_SCENE, Scope, Traffic},
     trust::Trust,
     wire::{Kind, Message, Reason, RenderChildDiagnostic},
 };
@@ -3653,7 +3653,7 @@ impl<R: Renderer> Worker<R> {
         png: Vec<u8>,
         ms: u64,
     ) -> Result<()> {
-        ensure!((1..=MAX_IMAGE).contains(&png.len()), "invalid return size");
+        ensure!(!png.is_empty(), "invalid return size");
         let [w, h] = work.recipe.dimensions().context("dimensions")?;
         let manifest = Manifest::from_bytes(&png, work.recipe)?;
         let table = manifest.encode()?;
@@ -3872,7 +3872,7 @@ impl PendingUpload {
         png: Vec<u8>,
         ms: u64,
     ) -> Result<Self> {
-        ensure!((1..=MAX_IMAGE).contains(&png.len()), "invalid return size");
+        ensure!(!png.is_empty(), "invalid return size");
         let [w, h] = work.recipe.dimensions().context("dimensions")?;
         let recipe = work.recipe;
         let png = Arc::new(png);

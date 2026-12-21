@@ -4,7 +4,7 @@ use crate::actor::CloudPermit;
 use anyhow::{Context, Result, bail, ensure};
 use ba_commands::handlers::{jobs, script};
 use ba_farm::{
-    Hash, Id, MAX_IMAGE, Unit,
+    Hash, Id, Unit,
     broker::{Event, Home, RunHandle},
 };
 use ba_protocol::{
@@ -189,10 +189,11 @@ pub(super) fn read<T: DeserializeOwned>(s: &mut Stream) -> Result<T> {
 pub(super) fn write<T: Serialize>(s: &mut Stream, m: &T) -> Result<()> {
     Ok(write_frame_with_limit(s, m, REQUEST_LIMIT)?)
 }
-fn body(s: &mut impl Read, n: u64, max: usize) -> Result<Vec<u8>> {
-    ensure!((1..=max as u64).contains(&n), "invalid bulk length");
-    let mut data = vec![0; n as usize];
-    s.read_exact(&mut data)?;
+fn body(s: &mut impl Read, n: u64) -> Result<Vec<u8>> {
+    ensure!(n > 0 && n <= isize::MAX as u64, "invalid bulk length");
+    let mut data = Vec::new();
+    s.take(n).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 == n, "truncated bulk body");
     Ok(data)
 }
 
@@ -414,7 +415,7 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         {
             match message {
                 ClientMessage::Pixels(p) => {
-                    let Ok(bytes) = body(&mut reader, p.bytes, MAX_IMAGE) else {
+                    let Ok(bytes) = body(&mut reader, p.bytes) else {
                         break;
                     };
                     if send.try_send((p, bytes)).is_err() {
@@ -748,8 +749,7 @@ impl FarmClient for Client {
                         elapsed_ms,
                         done,
                     } if done == delivered + 1 && done <= total as u32 => {
-                        let png =
-                            broker_wait(|| body(&mut socket, bytes, MAX_IMAGE)).map_err(failed)?;
+                        let png = broker_wait(|| body(&mut socket, bytes)).map_err(failed)?;
                         lane.verified(unit, &png, elapsed_ms)?;
                         delivered = done;
                     }

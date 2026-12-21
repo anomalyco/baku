@@ -60,7 +60,7 @@ volumeData.materials.append(mat);
     )
 }
 
-pub(super) fn geometry(store: &mut Store, _material: Id, _entity: &mut [u8], dir: &Path) -> Hash {
+pub(super) fn geometry(store: &mut Store, dir: &Path, padding: usize) -> Hash {
     let worker =
         std::env::var_os("BA_CYCLES_WORKER").expect("volume fixture requires BA_CYCLES_WORKER");
     let worker = std::path::PathBuf::from(worker);
@@ -82,10 +82,11 @@ pub(super) fn geometry(store: &mut Store, _material: Id, _entity: &mut [u8], dir
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr),
     );
-    let bytes = std::fs::read(&output)
+    let mut bytes = std::fs::read(&output)
         .unwrap_or_else(|error| panic!("reading volume fixture {}: {error}", output.display()));
     assert!(!bytes.is_empty(), "smoke executable wrote an empty VDB");
 
+    bytes.resize(bytes.len() + padding, 0);
     let vdb = store.record(13, bytes);
     let mut out = Vec::with_capacity(67);
     push_u32(&mut out, 3);

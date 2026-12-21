@@ -19,11 +19,6 @@ const TEMP_PREFIX: &str = ".tmp-";
 /// A header or commit record is about 100 bytes. The bound leaves room for a
 /// future version without letting a corrupt length allocate unbounded memory.
 const MAX_RECORD_PAYLOAD: u32 = 1024;
-const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_RECORDS: usize = 100_000;
-/// Matches the farm's per-image cap; the journal never accepts a frame larger
-/// than one result may be.
-const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Deterministic record of one accepted unit. `peer`, `epoch` and `attempt`
 /// identify the lease authority; `ordinal`, `frame` and `sha256` identify the
@@ -202,14 +197,8 @@ impl Journal {
         let mut log = locked_log(&dir)?;
 
         let mut data = Vec::new();
-        (&mut log)
-            .take(MAX_LOG_BYTES + 1)
-            .read_to_end(&mut data)
+        log.read_to_end(&mut data)
             .context("reading the journal log")?;
-        ensure!(
-            data.len() as u64 <= MAX_LOG_BYTES,
-            "journal log is too large"
-        );
 
         let mut records = BTreeMap::new();
         let mut seen_header = false;
@@ -263,12 +252,9 @@ impl Journal {
                 }
                 Record::Commit { receipt, len } => {
                     ensure!(seen_header, "journal commit precedes its header");
+
                     ensure!(
-                        records.len() < MAX_RECORDS,
-                        "journal contains too many records"
-                    );
-                    ensure!(
-                        len <= MAX_BLOB_BYTES,
+                        len <= crate::wire::MAX_RESULT_BYTES,
                         "journal record content length is too large"
                     );
                     ensure!(
@@ -310,11 +296,6 @@ impl Journal {
     /// replacement.
     pub fn commit(&mut self, receipt: Receipt, bytes: &[u8]) -> Result<bool> {
         ensure!(!self.failed, "journal is unusable after a failed append");
-        ensure!(
-            bytes.len() as u64 <= MAX_BLOB_BYTES,
-            "journal content for ordinal {} is too large",
-            receipt.ordinal
-        );
         ensure!(
             sha256(bytes) == receipt.sha256,
             "journal content hash does not match ordinal {}",
@@ -508,7 +489,6 @@ impl Journal {
             .log_len
             .checked_add(frame.len() as u64)
             .context("journal log length overflow")?;
-        ensure!(next <= MAX_LOG_BYTES, "journal log is full");
 
         let result = self
             .log
@@ -591,7 +571,7 @@ fn read_file(path: &Path, len: u64, digest: &Hash) -> Result<Vec<u8>> {
         "journal content is not a regular file"
     );
     ensure!(
-        metadata.len() == len && len <= MAX_BLOB_BYTES,
+        metadata.len() == len && len <= crate::wire::MAX_RESULT_BYTES,
         "journal content length changed"
     );
     let mut file = File::open(path).context("opening journal content")?;
@@ -612,7 +592,7 @@ fn verify_file(path: &Path, len: u64, digest: &Hash) -> Result<()> {
         "journal content is not a regular file"
     );
     ensure!(
-        metadata.len() == len && len <= MAX_BLOB_BYTES,
+        metadata.len() == len && len <= crate::wire::MAX_RESULT_BYTES,
         "journal content length changed"
     );
     let mut file = File::open(path).context("opening journal content")?;
