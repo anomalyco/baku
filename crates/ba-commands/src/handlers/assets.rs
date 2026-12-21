@@ -296,7 +296,7 @@ mod tests {
         // make it the session's own write.
         let plan = state.plan_files(point, u64::MAX, true, false).unwrap();
         let restored = state.apply_files(plan);
-        assert_eq!(restored.changed_outside, [file.clone()]);
+        assert_eq!(restored.changed_outside, std::slice::from_ref(&file));
         assert!(restored.removed.is_empty() && restored.restored.is_empty());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "the user's");
     }

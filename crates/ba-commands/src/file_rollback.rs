@@ -1279,9 +1279,9 @@ mod tests {
         // The edit is the user's: a restore reports it and leaves it. The file that was never
         // made is not journaled, and the one left half done is put back.
         let restored = restore(&mut j, &store, point, point);
-        assert_eq!(restored.changed_outside, [kept.clone()]);
+        assert_eq!(restored.changed_outside, std::slice::from_ref(&kept));
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "user v2");
-        assert_eq!(restored.restored, [changed.clone()]);
+        assert_eq!(restored.restored, std::slice::from_ref(&changed));
         assert_eq!(std::fs::read_to_string(&changed).unwrap(), "before");
         assert!(restored.removed.is_empty() && restored.not_restored.is_empty());
         assert!(!made.exists());
