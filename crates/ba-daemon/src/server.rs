@@ -36,12 +36,13 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::Shutdown;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub(crate) mod bku2_session;
 mod session_rpc;
 
 pub(crate) enum Work {
@@ -73,6 +74,8 @@ pub(crate) enum ActorMsg {
         target: String,
         reply: Sender<bool>,
     },
+    /// Zero-JSON `BKU2` main-thread actor operation.
+    Bku2(bku2_session::Bku2ActorReq),
     /// A job was queued (or a worker woke up); re-check the queue.
     Wake,
 }
@@ -81,6 +84,8 @@ pub(crate) enum ActorMsg {
 pub(crate) struct Shared {
     pub scene_revision: Mutex<u64>,
     pub changed: std::sync::Condvar,
+    pub bku2_blobs: Arc<bku2_session::BlobCas>,
+    pub last_actor_role: AtomicU8,
     pub observers: crate::observe::Mailbox,
     pub subscriptions: AtomicUsize,
     pub queue: Arc<crate::jobs::JobQueue>,
@@ -152,6 +157,8 @@ impl Shared {
             connections: AtomicUsize::new(0),
             scene_revision: Default::default(),
             changed: Default::default(),
+            bku2_blobs: Default::default(),
+            last_actor_role: AtomicU8::new(1),
             observers: Default::default(),
             subscriptions: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
@@ -765,6 +772,10 @@ fn connection_loop(
                 Ok(Preface::Eof) => break,
                 Ok(Preface::Binary) => {
                     binary_session(&writer, &shared, &tx, &opts);
+                    break;
+                }
+                Ok(Preface::BinaryV2) => {
+                    bku2_session::serve_direct(&writer, &reader, &shared, &tx, &opts);
                     break;
                 }
                 Ok(Preface::Legacy(bytes)) => read_frame(&mut bytes.as_slice().chain(input)),

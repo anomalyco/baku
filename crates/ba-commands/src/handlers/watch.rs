@@ -101,7 +101,7 @@ fn rigid_mesh(ob: ba_blend::Value<'_>) -> bool {
     })
 }
 
-pub(super) fn decode_entity_name(bytes: &[u8]) -> Option<String> {
+pub fn decode_entity_name(bytes: &[u8]) -> Option<String> {
     if bytes.len() < 8 {
         return None;
     }
@@ -113,7 +113,7 @@ pub(super) fn decode_entity_name(bytes: &[u8]) -> Option<String> {
     std::str::from_utf8(&bytes[8..]).ok().map(str::to_owned)
 }
 
-pub(super) fn affine_to_mat4(a: &[f32; 12]) -> Mat4 {
+pub fn affine_to_mat4(a: &[f32; 12]) -> Mat4 {
     Mat4::from_cols_array(&[
         a[0], a[4], a[8], 0.0, a[1], a[5], a[9], 0.0, a[2], a[6], a[10], 0.0, a[3], a[7], a[11],
         1.0,
@@ -121,7 +121,7 @@ pub(super) fn affine_to_mat4(a: &[f32; 12]) -> Mat4 {
 }
 
 /// Encode an evaluated BSG1 mesh into the watch binary chunk wire layout.
-fn triangle_edge_masks(
+pub fn triangle_edge_masks(
     mesh: &ba_core::dom::eval::EvaluatedMesh,
     authored: Option<&ba_blend::mesh::Mesh>,
 ) -> Vec<u8> {
@@ -271,6 +271,13 @@ pub(super) fn encode_geometry(
     Ok(bytes)
 }
 
+/// Record a direct transport-level scene mutation on `SessionState`.
+pub fn mark_scene_write(state: &mut crate::SessionState) {
+    state.producer_generation = state.producer_generation.wrapping_add(1);
+    state.dirty = true;
+    state.command_count += 1;
+}
+
 /// Apply a transport frame edit on the same actor as scene commands.
 pub fn set_frame(
     engine: &mut NativeEngine,
@@ -278,9 +285,7 @@ pub fn set_frame(
     frame: i32,
 ) -> Result<(), ba_protocol::CommandError> {
     engine.scene_set_frame(frame).map_err(|e| e.command_error())?;
-    state.producer_generation = state.producer_generation.wrapping_add(1);
-    state.dirty = true;
-    state.command_count += 1;
+    mark_scene_write(state);
     Ok(())
 }
 
@@ -288,7 +293,7 @@ pub fn capture(engine: &NativeEngine) -> Result<Snapshot, String> {
     capture_after(engine, None, 0)
 }
 
-pub(super) fn evaluated_cameras(
+pub fn evaluated_cameras(
     graph: &ba_scene_graph::Snapshot,
 ) -> BTreeMap<String, ba_scene_graph::Camera> {
     let mut out = BTreeMap::new();
@@ -304,7 +309,7 @@ pub(super) fn evaluated_cameras(
     out
 }
 
-pub(super) fn collection_memberships(file: &ba_blend::Blend<'_>, root_old: u64) -> BTreeMap<String, Vec<String>> {
+pub fn collection_memberships(file: &ba_blend::Blend<'_>, root_old: u64) -> BTreeMap<String, Vec<String>> {
     let mut by_object = BTreeMap::<String, Vec<String>>::new();
     let mut seen = BTreeSet::new();
     let mut stack = Vec::new();

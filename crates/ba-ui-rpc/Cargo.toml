@@ -10,3 +10,6 @@ description = "Session RPC client for local and paired Baku sessions"
 ba-protocol = { path = "../ba-protocol" }
 ba-supervisor = { path = "../ba-supervisor", features = ["farm"] }
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

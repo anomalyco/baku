@@ -121,9 +121,10 @@ impl Routed {
         );
         Ok(Self::Binary(r.id, r.call))
     }
-    fn local(reply: &mut Reply<'_>) -> Result<(Option<String>, Self)> {
+    fn local_preface(reply: &mut Reply<'_>) -> Result<LocalPreface> {
         match binary::detect(&mut reply.socket)? {
             binary::Preface::Eof => anyhow::bail!("closed"),
+            binary::Preface::BinaryV2 => Ok(LocalPreface::Bku2),
             binary::Preface::Legacy(prefix) => {
                 let req = ba_protocol::read_frame_with_limit(
                     &mut prefix.as_slice().chain(reply.socket),
@@ -131,15 +132,22 @@ impl Routed {
                 )?
                 .context("closed")?;
                 let (peer, q) = Query::parse(req, None)?;
-                Ok((peer, Self::Legacy(q)))
+                Ok(LocalPreface::Routed(peer, Self::Legacy(q)))
             }
             binary::Preface::Binary => {
                 reply.binary = Some(0);
                 let r = binary::Request::read(&mut reply.socket, LIMIT - 16)?;
                 reply.binary = Some(r.id);
                 ensure!(r.token.is_none(), "invalid route");
-                Ok((r.peer, Self::Binary(r.id, r.call)))
+                Ok(LocalPreface::Routed(r.peer, Self::Binary(r.id, r.call)))
             }
+        }
+    }
+    #[cfg(test)]
+    fn local(reply: &mut Reply<'_>) -> Result<(Option<String>, Self)> {
+        match Self::local_preface(reply)? {
+            LocalPreface::Routed(peer, q) => Ok((peer, q)),
+            LocalPreface::Bku2 => anyhow::bail!("expected BKU1 or legacy request"),
         }
     }
     fn relay(&self, reply: &mut Reply<'_>, source: &mut impl Read, remote: bool) -> Result<()> {
@@ -459,7 +467,10 @@ impl Service {
         names: &BTreeMap<String, String>,
         control: bool,
     ) -> Result<()> {
-        let (peer, q) = Routed::local(reply)?;
+        let (peer, q) = match Routed::local_preface(reply)? {
+            LocalPreface::Bku2 => return self.client_bku2(reply.socket, ep, rt, names, control),
+            LocalPreface::Routed(peer, q) => (peer, q),
+        };
         if q.requires_control() && !control {
             reply.fail("PERMISSION_DENIED");
             return Ok(());
@@ -656,7 +667,17 @@ impl Service {
         session: Arc<ClientSlots>,
         opening: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<()> {
-        let bytes = timeout(OPEN, recv.read_to_end(LIMIT)).await??;
+        let mut magic = [0u8; 4];
+        if timeout(OPEN, recv.read_exact(&mut magic)).await?.is_err() {
+            return Ok(());
+        }
+        if magic == ba_ui_rpc::bku2::MAGIC {
+            return self.serve_bku2_quic(send, recv, id, channels, opening).await;
+        }
+        let tail = timeout(OPEN, recv.read_to_end(LIMIT - 4)).await??;
+        let mut bytes = Vec::with_capacity(4 + tail.len());
+        bytes.extend_from_slice(&magic);
+        bytes.extend_from_slice(&tail);
         drop(opening);
         let query = Routed::remote(&bytes)?;
         let farm_watch = matches!(&query, Routed::Binary(_, Call::FarmWatch {}));
@@ -793,6 +814,831 @@ impl Service {
         }
         send.finish()?;
         timeout(OPEN, send.stopped()).await??;
+        Ok(())
+    }
+}
+
+pub(crate) fn bku2_prio_to_stream_class(prio: u8) -> StreamClass {
+    use ba_ui_rpc::bku2;
+    if prio >= bku2::PRIO_CONTROL {
+        StreamClass::Control
+    } else if prio >= bku2::PRIO_INTERACTIVE {
+        StreamClass::Interactive
+    } else if prio >= bku2::PRIO_OUTPUT {
+        StreamClass::Output
+    } else {
+        StreamClass::Bulk
+    }
+}
+
+enum LocalPreface {
+    Bku2,
+    Routed(Option<String>, Routed),
+}
+
+async fn read_bku2_chunk_quic(
+    recv: &mut RecvStream,
+) -> Result<Option<(ba_ui_rpc::bku2::ChunkHeader, Vec<u8>)>> {
+    use ba_ui_rpc::bku2::{CHUNK_HEADER_LEN, ChunkHeader};
+    let mut hdr_buf = [0u8; CHUNK_HEADER_LEN];
+    match recv.read(&mut hdr_buf[..1]).await? {
+        None | Some(0) => return Ok(None),
+        Some(_) => {}
+    }
+    recv.read_exact(&mut hdr_buf[1..]).await?;
+    let hdr = ChunkHeader::from_bytes(&hdr_buf)?;
+    ensure!(
+        !hdr.has_scm_fd(),
+        "SCM_RIGHTS FDs cannot traverse Iroh QUIC"
+    );
+    let mut payload = vec![0u8; hdr.chunk_len as usize];
+    recv.read_exact(&mut payload).await?;
+    Ok(Some((hdr, payload)))
+}
+
+async fn read_bku2_frame_quic(
+    recv: &mut RecvStream,
+    asm: &mut ba_ui_rpc::bku2::ChunkAssembler,
+) -> Result<Option<ba_ui_rpc::bku2::InboundFrame>> {
+    loop {
+        let Some((hdr, payload)) = read_bku2_chunk_quic(recv).await? else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        let done = asm.push_chunk(hdr, &payload, None)?;
+        #[cfg(not(unix))]
+        let done = asm.push_chunk(hdr, &payload)?;
+        if let Some(frame) = done {
+            return Ok(Some(frame));
+        }
+    }
+}
+
+fn parse_broker_auth_route(auth_cap: &[u8]) -> Result<(Option<String>, Option<String>)> {
+    if auth_cap.is_empty() {
+        return Ok((None, None));
+    }
+    let s = std::str::from_utf8(auth_cap).context("invalid UTF-8 in BKU2 auth_cap")?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed == "@local" {
+        return Ok((None, None));
+    }
+    if let Some(local_sess) = trimmed
+        .strip_prefix("session:")
+        .or_else(|| trimmed.strip_prefix('/'))
+    {
+        let sess = (!local_sess.is_empty()).then(|| local_sess.to_owned());
+        return Ok((None, sess));
+    }
+    if let Some((peer_part, sess_part)) = trimmed.split_once('/') {
+        let peer_opt = (!peer_part.is_empty() && peer_part != "@local").then(|| peer_part.to_owned());
+        let sess_opt = (!sess_part.is_empty()).then(|| sess_part.to_owned());
+        return Ok((peer_opt, sess_opt));
+    }
+    Ok((Some(trimmed.to_owned()), None))
+}
+
+fn open_local_bku2_upstream(root: &std::path::Path, session_name: &str) -> Result<Stream> {
+    use ba_ui_rpc::bku2;
+    let (mut sock, token) = session::observe_socket(root, session_name)?;
+    sock.set_read_timeout(None)?;
+    sock.set_write_timeout(Some(Duration::from_secs(30)))?;
+    sock.write_all(&bku2::MAGIC)?;
+    let hello = bku2::Frame::Hello(bku2::Hello::new(
+        bku2::ALL_REMOTE_CAPS,
+        token.into_bytes(),
+    ));
+    let mut sched = bku2::PriorityScheduler::new();
+    sched.enqueue(&hello)?;
+    while let Some(ch) = sched.pop_next_chunk()? {
+        ch.write_to(&mut sock)?;
+    }
+    let mut asm = bku2::ChunkAssembler::new();
+    let Some((hdr, payload)) = bku2::read_chunk_plain(&mut sock)? else {
+        anyhow::bail!("local session closed before BKU2 Hello");
+    };
+    #[cfg(unix)]
+    let inb = asm.push_chunk(hdr, &payload, None)?;
+    #[cfg(not(unix))]
+    let inb = asm.push_chunk(hdr, &payload)?;
+    match inb {
+        Some(bku2::InboundFrame {
+            frame: bku2::Frame::Hello(sh),
+            ..
+        }) => {
+            sh.validate_version_and_schema()?;
+            Ok(sock)
+        }
+        _ => anyhow::bail!("expected single-chunk BKU2 Hello from local session"),
+    }
+}
+
+impl Service {
+    fn client_bku2(
+        &self,
+        socket: &Stream,
+        ep: Endpoint,
+        rt: &Handle,
+        names: &BTreeMap<String, String>,
+        control: bool,
+    ) -> Result<()> {
+        use ba_ui_rpc::bku2;
+        use std::sync::{Condvar, Mutex};
+
+        let mut reader_sock = socket.try_clone()?;
+        reader_sock.set_read_timeout(None)?;
+        let mut asm = bku2::ChunkAssembler::new();
+        let client_hello = loop {
+            let Some((hdr, payload)) = bku2::read_chunk_plain(&mut reader_sock)? else {
+                return Ok(());
+            };
+            #[cfg(unix)]
+            let inb = asm.push_chunk(hdr, &payload, None)?;
+            #[cfg(not(unix))]
+            let inb = asm.push_chunk(hdr, &payload)?;
+            if let Some(item) = inb {
+                match item.frame {
+                    bku2::Frame::Hello(h) => break h,
+                    _ => anyhow::bail!("expected BKU2 Hello"),
+                }
+            }
+        };
+        client_hello.validate_version_and_schema()?;
+        let (peer_route, default_session) = parse_broker_auth_route(&client_hello.auth_cap)?;
+
+        if let Some(peer_raw) = peer_route {
+            let peer = match names.get(&peer_raw) {
+                Some(id) => {
+                    ensure!(id.len() == 64, "expected full peer key");
+                    id.as_str()
+                }
+                None => peer_raw.as_str(),
+            };
+            let addr = self.peers.resolve(peer)?;
+            let peer_id = addr.id;
+            let channels = self.peers.channels(peer_id)?;
+            let _slot = channels.ui(StreamClass::Interactive)?;
+            let mut client_write = socket.try_clone()?;
+
+            return rt.block_on(async {
+                let (mut q_tx, mut q_rx) = timeout(OPEN, async {
+                    let conn = self.peers.connect(&ep, addr, &channels).await?;
+                    let (mut send, recv) = conn.open_bi().await?;
+                    StreamClass::Control.apply(&send)?;
+                    send.write_all(&bku2::MAGIC).await?;
+                    let fwd_hello = bku2::Frame::Hello(bku2::Hello {
+                        proto: bku2::PROTO_VERSION,
+                        schema_hash: bku2::SCHEMA_HASH,
+                        caps: client_hello.caps & bku2::ALL_REMOTE_CAPS,
+                        inline_limit: client_hello.inline_limit.min(bku2::DEFAULT_INLINE_LIMIT),
+                        credit_bytes: client_hello.credit_bytes,
+                        auth_cap: default_session.unwrap_or_default().into_bytes(),
+                    });
+                    let mut sched = bku2::PriorityScheduler::new();
+                    sched.enqueue(&fwd_hello)?;
+                    while let Some(ch) = sched.pop_next_chunk()? {
+                        send.write_all(&ch.header.to_bytes()?).await?;
+                        send.write_all(&ch.payload).await?;
+                    }
+                    Ok::<_, anyhow::Error>((send, recv))
+                })
+                .await??;
+
+                let mut q_asm = bku2::ChunkAssembler::new();
+                let Some(remote_inb) = timeout(OPEN, read_bku2_frame_quic(&mut q_rx, &mut q_asm)).await?? else {
+                    anyhow::bail!("remote closed before BKU2 Hello");
+                };
+                let bku2::Frame::Hello(remote_hello) = remote_inb.frame else {
+                    anyhow::bail!("expected remote BKU2 Hello");
+                };
+                remote_hello.validate_version_and_schema()?;
+
+                let out_sched = Arc::new((Mutex::new(bku2::PriorityScheduler::new()), Condvar::new()));
+                let out_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                {
+                    let mut g = out_sched.0.lock().unwrap();
+                    g.enqueue(&bku2::Frame::Hello(remote_hello))?;
+                    out_sched.1.notify_one();
+                }
+
+                let writer_sched = Arc::clone(&out_sched);
+                let writer_done = Arc::clone(&out_done);
+                let local_writer = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                    loop {
+                        let next = {
+                            let mut g = writer_sched.0.lock().unwrap();
+                            loop {
+                                if let Some(ch) = g.pop_next_chunk()? {
+                                    break Some(ch);
+                                }
+                                if writer_done.load(std::sync::atomic::Ordering::Acquire) {
+                                    break None;
+                                }
+                                g = writer_sched
+                                    .1
+                                    .wait_timeout(g, Duration::from_millis(50))
+                                    .unwrap()
+                                    .0;
+                            }
+                        };
+                        let Some(ch) = next else { break Ok(()) };
+                        ch.write_to(&mut client_write)?;
+                        client_write.flush()?;
+                    }
+                });
+
+                let (c2q_tx, mut c2q_rx) = tokio::sync::mpsc::channel::<bku2::InboundFrame>(64);
+                let reader_sched = Arc::clone(&out_sched);
+                let local_reader = tokio::task::spawn_blocking(move || {
+                    while let Ok(Some((hdr, payload))) = bku2::read_chunk_plain(&mut reader_sock) {
+                        #[cfg(unix)]
+                        let res = asm.push_chunk(hdr, &payload, None);
+                        #[cfg(not(unix))]
+                        let res = asm.push_chunk(hdr, &payload);
+                        match res {
+                            Ok(Some(inb)) => {
+                                if let bku2::Frame::Control(bku2::Control::Cancel { req_id }) =
+                                    &inb.frame
+                                {
+                                    reader_sched.0.lock().unwrap().cancel_request(*req_id);
+                                }
+                                if !control
+                                    && let bku2::Frame::Action(ref act) = inb.frame
+                                    && bku2::ActionOp::from_u16(act.op)
+                                        .is_some_and(bku2::ActionOp::requires_control)
+                                {
+                                    let err_rep = bku2::Frame::Reply(bku2::Reply::err(
+                                        act.seq,
+                                        act.trace_id,
+                                        0,
+                                        "PERMISSION_DENIED",
+                                        "control.sock capability required",
+                                    ));
+                                    let _ = reader_sched.0.lock().unwrap().enqueue(&err_rep);
+                                    reader_sched.1.notify_one();
+                                    continue;
+                                }
+                                if c2q_tx.blocking_send(inb).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => break,
+                        }
+                    }
+                });
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = self.stopping.cancelled() => break,
+                        maybe_out = c2q_rx.recv() => {
+                            let Some(inb) = maybe_out else { break };
+                            if channels.revoked() || !self.peers.admitted(peer_id) {
+                                break;
+                            }
+                            let class = bku2_prio_to_stream_class(inb.prio);
+                            class.apply(&q_tx)?;
+                            let mut tmp = bku2::PriorityScheduler::new();
+                            tmp.enqueue_with_prio(&inb.frame, inb.prio, None)?;
+                            while let Some(ch) = tmp.pop_next_chunk()? {
+                                q_tx.write_all(&ch.header.to_bytes()?).await?;
+                                q_tx.write_all(&ch.payload).await?;
+                            }
+                        }
+                        remote_res = read_bku2_frame_quic(&mut q_rx, &mut q_asm) => {
+                            let Some(rem) = remote_res? else { break };
+                            let req_id = match &rem.frame {
+                                bku2::Frame::BlobData(b) => Some(b.req_id),
+                                _ => None,
+                            };
+                            out_sched.0.lock().unwrap().enqueue_with_prio(&rem.frame, rem.prio, req_id)?;
+                            out_sched.1.notify_one();
+                        }
+                    }
+                }
+
+                let _ = q_tx.finish();
+                let _ = q_rx.stop(0u32.into());
+                out_done.store(true, std::sync::atomic::Ordering::Release);
+                out_sched.1.notify_all();
+                let _ = local_reader.await;
+                let _ = local_writer.await;
+                Ok(())
+            });
+        }
+
+        // Local broker BKU2 path (no remote peer):
+        let negotiated = client_hello.caps & bku2::ALL_REMOTE_CAPS;
+        let out_sched = Arc::new((
+            Mutex::new(bku2::PriorityScheduler::new()),
+            Condvar::new(),
+        ));
+        let out_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut g = out_sched.0.lock().unwrap();
+            g.enqueue(&bku2::Frame::Hello(bku2::Hello {
+                proto: bku2::PROTO_VERSION,
+                schema_hash: bku2::SCHEMA_HASH,
+                caps: negotiated,
+                inline_limit: bku2::DEFAULT_INLINE_LIMIT,
+                credit_bytes: bku2::DEFAULT_CREDIT_BYTES,
+                auth_cap: Vec::new(),
+            }))?;
+            out_sched.1.notify_one();
+        }
+
+        let mut writer_sock = socket.try_clone()?;
+        let writer_sched = Arc::clone(&out_sched);
+        let writer_done = Arc::clone(&out_done);
+        let writer_handle = std::thread::spawn(move || {
+            loop {
+                let next = {
+                    let mut g = writer_sched.0.lock().unwrap();
+                    loop {
+                        match g.pop_next_chunk() {
+                            Ok(Some(ch)) => break Some(ch),
+                            Ok(None) => {
+                                if writer_done.load(std::sync::atomic::Ordering::Acquire) {
+                                    break None;
+                                }
+                                g = writer_sched
+                                    .1
+                                    .wait_timeout(g, Duration::from_millis(50))
+                                    .unwrap()
+                                    .0;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                };
+                let Some(ch) = next else { break };
+                if ch.write_to(&mut writer_sock).is_err() || writer_sock.flush().is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut upstream: Option<(Stream, std::thread::JoinHandle<()>)> = None;
+        let bind_upstream = |sess_name: &str,
+                             target: &mut Option<(Stream, std::thread::JoinHandle<()>)>|
+         -> Result<()> {
+            if target.is_some() {
+                return Ok(());
+            }
+            let up = open_local_bku2_upstream(&self.root, sess_name)?;
+            let mut up_read = up.try_clone()?;
+            let up_sched = Arc::clone(&out_sched);
+            let relay_handle = std::thread::spawn(move || {
+                let mut u_asm = bku2::ChunkAssembler::new();
+                while let Ok(Some((hdr, payload))) = bku2::read_chunk_plain(&mut up_read) {
+                    #[cfg(unix)]
+                    let res = u_asm.push_chunk(hdr, &payload, None);
+                    #[cfg(not(unix))]
+                    let res = u_asm.push_chunk(hdr, &payload);
+                    match res {
+                        Ok(Some(inb)) => {
+                            let req_id = match &inb.frame {
+                                bku2::Frame::BlobData(b) => Some(b.req_id),
+                                _ => None,
+                            };
+                            let _ = up_sched.0.lock().unwrap().enqueue_with_prio(
+                                &inb.frame,
+                                inb.prio,
+                                req_id,
+                            );
+                            up_sched.1.notify_one();
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+            *target = Some((up, relay_handle));
+            Ok(())
+        };
+
+        if let Some(ref sname) = default_session {
+            let _ = bind_upstream(sname, &mut upstream);
+        }
+
+        while !self.stopping.is_cancelled() {
+            let Ok(Some((hdr, payload))) = bku2::read_chunk_plain(&mut reader_sock) else {
+                break;
+            };
+            #[cfg(unix)]
+            let inb_res = asm.push_chunk(hdr, &payload, None);
+            #[cfg(not(unix))]
+            let inb_res = asm.push_chunk(hdr, &payload);
+            let Ok(Some(inb)) = inb_res else {
+                if inb_res.is_err() {
+                    break;
+                }
+                continue;
+            };
+
+            match &inb.frame {
+                bku2::Frame::Control(bku2::Control::Cancel { req_id }) => {
+                    out_sched.0.lock().unwrap().cancel_request(*req_id);
+                }
+                bku2::Frame::Control(bku2::Control::Subscribe { subject, topic, .. })
+                    if *topic != bku2::Topic::FarmWatch && upstream.is_none() && !subject.is_empty() =>
+                {
+                    let sess = subject.split(':').next().unwrap_or(subject);
+                    let _ = bind_upstream(sess, &mut upstream);
+                }
+                bku2::Frame::Action(act) if act.op == bku2::ActionOp::SessionList.as_u16() => {
+                    let rep = match self
+                        .list(None)
+                        .and_then(|v| Ok(binary::from_header(&v)?.encode_body()?))
+                    {
+                        Ok(bytes) => bku2::Reply::ok(act.seq, act.trace_id, 0, Some(bytes)),
+                        Err(e) => {
+                            bku2::Reply::err(act.seq, act.trace_id, 0, "LIST_ERROR", e.to_string())
+                        }
+                    };
+                    let _ = out_sched.0.lock().unwrap().enqueue(&bku2::Frame::Reply(rep));
+                    out_sched.1.notify_one();
+                    continue;
+                }
+                bku2::Frame::Action(act)
+                    if !control
+                        && bku2::ActionOp::from_u16(act.op)
+                            .is_some_and(bku2::ActionOp::requires_control) =>
+                {
+                    let rep = bku2::Reply::err(
+                        act.seq,
+                        act.trace_id,
+                        0,
+                        "PERMISSION_DENIED",
+                        "control.sock capability required",
+                    );
+                    let _ = out_sched.0.lock().unwrap().enqueue(&bku2::Frame::Reply(rep));
+                    out_sched.1.notify_one();
+                    continue;
+                }
+                _ => {}
+            }
+
+            if let Some((ref mut up_write, _)) = upstream {
+                let mut tmp = bku2::PriorityScheduler::new();
+                tmp.enqueue_with_prio(&inb.frame, inb.prio, None)?;
+                let mut failed = false;
+                while let Some(ch) = tmp.pop_next_chunk()? {
+                    if ch.write_to(up_write).is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                if failed {
+                    break;
+                }
+            } else if let bku2::Frame::Action(act) = &inb.frame {
+                let rep = bku2::Reply::err(
+                    act.seq,
+                    act.trace_id,
+                    0,
+                    "NO_SESSION",
+                    "no local session bound on BKU2 broker route",
+                );
+                let _ = out_sched.0.lock().unwrap().enqueue(&bku2::Frame::Reply(rep));
+                out_sched.1.notify_one();
+            }
+        }
+
+        if let Some((up_sock, handle)) = upstream {
+            transport::interrupt(&up_sock, std::net::Shutdown::Both);
+            let _ = handle.join();
+        }
+        out_done.store(true, std::sync::atomic::Ordering::Release);
+        out_sched.1.notify_all();
+        let _ = writer_handle.join();
+        Ok(())
+    }
+
+    async fn serve_bku2_quic(
+        &self,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        id: EndpointId,
+        channels: Arc<ChannelLimiter>,
+        opening: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<()> {
+        use ba_ui_rpc::bku2;
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+
+        let _perf = ba_core::perf_ring::SpanGuard::start(
+            ba_core::perf_ring::kinds::FARM_QUIC_STREAM,
+            0,
+            0,
+        );
+
+        let mut asm = bku2::ChunkAssembler::new();
+        let Some(first_inb) = timeout(OPEN, read_bku2_frame_quic(&mut recv, &mut asm)).await?? else {
+            return Ok(());
+        };
+        drop(opening);
+
+        let bku2::Frame::Hello(client_hello) = first_inb.frame else {
+            anyhow::bail!("expected BKU2 Hello on QUIC stream");
+        };
+        client_hello.validate_version_and_schema()?;
+
+        let _slot = channels.ui(StreamClass::Interactive)?;
+        ensure!(self.peers.admitted(id) && !channels.revoked(), "denied");
+
+        let default_session = if client_hello.auth_cap.is_empty() {
+            None
+        } else {
+            let s = std::str::from_utf8(&client_hello.auth_cap)
+                .context("invalid session UTF-8 in QUIC BKU2 Hello")?
+                .trim();
+            (!s.is_empty()).then(|| s.to_owned())
+        };
+
+        let negotiated_caps = client_hello.caps & bku2::ALL_REMOTE_CAPS;
+        let out_sched = Arc::new(Mutex::new(bku2::PriorityScheduler::new()));
+        let out_notify = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(Mutex::new(HashSet::<u64>::new()));
+
+        {
+            let mut g = out_sched.lock().unwrap();
+            g.enqueue(&bku2::Frame::Hello(bku2::Hello {
+                proto: bku2::PROTO_VERSION,
+                schema_hash: bku2::SCHEMA_HASH,
+                caps: negotiated_caps,
+                inline_limit: bku2::DEFAULT_INLINE_LIMIT,
+                credit_bytes: bku2::DEFAULT_CREDIT_BYTES,
+                auth_cap: Vec::new(),
+            }))?;
+            out_notify.notify_one();
+        }
+
+        let writer_sched = Arc::clone(&out_sched);
+        let writer_notify = Arc::clone(&out_notify);
+        let writer_channels = Arc::clone(&channels);
+        let writer_peers = self.peers.clone();
+        let writer_stopping = self.stopping.clone();
+        let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done_flag = Arc::clone(&writer_done);
+
+        let quic_writer = tokio::spawn(async move {
+            let mut last_class = None;
+            loop {
+                let next_chunk = {
+                    let mut g = writer_sched.lock().unwrap();
+                    g.pop_next_chunk()?
+                };
+                let Some(chunk) = next_chunk else {
+                    if writer_done_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = writer_stopping.cancelled() => break,
+                        _ = send.stopped() => break,
+                        _ = writer_notify.notified() => continue,
+                    }
+                };
+                if writer_channels.revoked() || !writer_peers.admitted(id) {
+                    let _ = send.reset(2u32.into());
+                    anyhow::bail!("revoked");
+                }
+                let class = bku2_prio_to_stream_class(chunk.header.prio);
+                if last_class != Some(class) {
+                    class.apply(&send)?;
+                    last_class = Some(class);
+                }
+                let hdr_bytes = chunk.header.to_bytes()?;
+                timeout(OPEN, async {
+                    send.write_all(&hdr_bytes).await?;
+                    send.write_all(&chunk.payload).await
+                })
+                .await??;
+                tokio::task::yield_now().await;
+            }
+            let _ = send.finish();
+            let _ = timeout(OPEN, send.stopped()).await;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let mut upstream: Option<(Arc<Stream>, tokio::task::JoinHandle<()>)> = None;
+        let bind_session = |sess: String,
+                            up_slot: &mut Option<(Arc<Stream>, tokio::task::JoinHandle<()>)>|
+         -> Result<bool> {
+            if up_slot.is_some() {
+                return Ok(true);
+            }
+            if !self.allowed(id, &sess) {
+                return Ok(false);
+            }
+            let root = self.root.clone();
+            let sock = Arc::new(open_local_bku2_upstream(&root, &sess)?);
+            let mut read_clone = sock.try_clone()?;
+            let sched_c = Arc::clone(&out_sched);
+            let notify_c = Arc::clone(&out_notify);
+            let cancelled_c = Arc::clone(&cancelled);
+            let reader_task = tokio::task::spawn_blocking(move || {
+                let mut u_asm = bku2::ChunkAssembler::new();
+                while let Ok(Some((hdr, payload))) = bku2::read_chunk_plain(&mut read_clone) {
+                    #[cfg(unix)]
+                    let res = u_asm.push_chunk(hdr, &payload, None);
+                    #[cfg(not(unix))]
+                    let res = u_asm.push_chunk(hdr, &payload);
+                    match res {
+                        Ok(Some(inb)) => {
+                            let req_id = match &inb.frame {
+                                bku2::Frame::BlobData(b) => Some(b.req_id),
+                                _ => None,
+                            };
+                            if let Some(rid) = req_id
+                                && cancelled_c.lock().unwrap().contains(&rid)
+                            {
+                                continue;
+                            }
+                            let _ =
+                                sched_c.lock().unwrap().enqueue_with_prio(&inb.frame, inb.prio, req_id);
+                            notify_c.notify_one();
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+            *up_slot = Some((sock, reader_task));
+            Ok(true)
+        };
+
+        if let Some(ref s) = default_session {
+            let sess_clone = s.clone();
+            let root_clone = self.root.clone();
+            if self.allowed(id, &sess_clone)
+                && let Ok(Ok(sock)) = tokio::task::spawn_blocking(move || {
+                    open_local_bku2_upstream(&root_clone, &sess_clone)
+                })
+                .await
+            {
+                let sock = Arc::new(sock);
+                let mut read_clone = sock.try_clone()?;
+                let sched_c = Arc::clone(&out_sched);
+                let notify_c = Arc::clone(&out_notify);
+                let cancelled_c = Arc::clone(&cancelled);
+                let reader_task = tokio::task::spawn_blocking(move || {
+                    let mut u_asm = bku2::ChunkAssembler::new();
+                    while let Ok(Some((hdr, payload))) = bku2::read_chunk_plain(&mut read_clone) {
+                        #[cfg(unix)]
+                        let res = u_asm.push_chunk(hdr, &payload, None);
+                        #[cfg(not(unix))]
+                        let res = u_asm.push_chunk(hdr, &payload);
+                        if let Ok(Some(inb)) = res {
+                            let req_id = match &inb.frame {
+                                bku2::Frame::BlobData(b) => Some(b.req_id),
+                                _ => None,
+                            };
+                            if let Some(rid) = req_id
+                                && cancelled_c.lock().unwrap().contains(&rid)
+                            {
+                                continue;
+                            }
+                            let _ = sched_c.lock().unwrap().enqueue_with_prio(
+                                &inb.frame,
+                                inb.prio,
+                                req_id,
+                            );
+                            notify_c.notify_one();
+                        }
+                    }
+                });
+                upstream = Some((sock, reader_task));
+            }
+        }
+
+        loop {
+            let next_inb = tokio::select! {
+                biased;
+                _ = self.stopping.cancelled() => break,
+                res = read_bku2_frame_quic(&mut recv, &mut asm) => match res? {
+                    Some(f) => f,
+                    None => break,
+                },
+            };
+            if channels.revoked() || !self.peers.admitted(id) {
+                break;
+            }
+
+            match &next_inb.frame {
+                bku2::Frame::Control(bku2::Control::Cancel { req_id }) => {
+                    cancelled.lock().unwrap().insert(*req_id);
+                    out_sched.lock().unwrap().cancel_request(*req_id);
+                    out_notify.notify_one();
+                }
+                bku2::Frame::Control(bku2::Control::Subscribe { topic, subject, .. })
+                    if *topic != bku2::Topic::FarmWatch && upstream.is_none() && !subject.is_empty() =>
+                {
+                    let sess = subject.split(':').next().unwrap_or(subject).to_owned();
+                    let _ = bind_session(sess, &mut upstream);
+                }
+                bku2::Frame::Action(act) if act.op == bku2::ActionOp::SessionList.as_u16() => {
+                    let svc = self.clone();
+                    let ro = !self.controls_session(id);
+                    let view_res = tokio::task::spawn_blocking(move || svc.list(Some(id))).await?;
+                    let rep = match view_res.and_then(|mut view| {
+                        if let Some(entries) = view["entries"].as_array_mut() {
+                            for entry in entries {
+                                entry["readonly"] = ro.into();
+                            }
+                        }
+                        Ok(binary::from_header(&view)?.encode_body()?)
+                    }) {
+                        Ok(bytes) => bku2::Reply::ok(act.seq, act.trace_id, 0, Some(bytes)),
+                        Err(e) => {
+                            bku2::Reply::err(act.seq, act.trace_id, 0, "LIST_ERROR", e.to_string())
+                        }
+                    };
+                    out_sched.lock().unwrap().enqueue(&bku2::Frame::Reply(rep))?;
+                    out_notify.notify_one();
+                    continue;
+                }
+                bku2::Frame::Action(act)
+                    if bku2::ActionOp::from_u16(act.op)
+                        .is_some_and(bku2::ActionOp::requires_control)
+                        && !self.controls_session(id) =>
+                {
+                    let rep = bku2::Reply::err(
+                        act.seq,
+                        act.trace_id,
+                        0,
+                        "PERMISSION_DENIED",
+                        "peer lacks control grant for mutating BKU2 Action",
+                    );
+                    out_sched.lock().unwrap().enqueue(&bku2::Frame::Reply(rep))?;
+                    out_notify.notify_one();
+                    continue;
+                }
+                bku2::Frame::GetBlobs(gb) if upstream.is_none() => {
+                    // Without a bound session, emit `Missing` unless `req_id` was cancelled!
+                    let prio = if gb.prio == 0 { bku2::PRIO_BULK } else { gb.prio };
+                    for item in &gb.items {
+                        if cancelled.lock().unwrap().contains(&gb.req_id) {
+                            break;
+                        }
+                        let miss = bku2::Frame::BlobData(bku2::BlobData {
+                            req_id: gb.req_id,
+                            hash: item.hash,
+                            offset: item.offset,
+                            total_len: 0,
+                            encoding: 0,
+                            payload: bku2::BlobPayload::Missing,
+                        });
+                        out_sched
+                            .lock()
+                            .unwrap()
+                            .enqueue_with_prio(&miss, prio, Some(gb.req_id))?;
+                    }
+                    out_notify.notify_one();
+                    continue;
+                }
+                _ => {}
+            }
+
+            if let Some((ref up_sock, _)) = upstream {
+                let sock_c = Arc::clone(up_sock);
+                let frame_c = next_inb.frame.clone();
+                let prio_c = next_inb.prio;
+                let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                    let mut w = sock_c.as_ref();
+                    let mut tmp = bku2::PriorityScheduler::new();
+                    tmp.enqueue_with_prio(&frame_c, prio_c, None)?;
+                    while let Some(ch) = tmp.pop_next_chunk()? {
+                        ch.write_to(&mut w)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+                if write_res.is_err() {
+                    break;
+                }
+            } else if let bku2::Frame::Action(act) = &next_inb.frame {
+                let rep = bku2::Reply::err(
+                    act.seq,
+                    act.trace_id,
+                    0,
+                    "PERMISSION_DENIED",
+                    "session unavailable or peer denied",
+                );
+                out_sched.lock().unwrap().enqueue(&bku2::Frame::Reply(rep))?;
+                out_notify.notify_one();
+            }
+        }
+
+        if let Some((up_sock, handle)) = upstream {
+            transport::interrupt(&up_sock, std::net::Shutdown::Both);
+            let _ = handle.await;
+        }
+        writer_done.store(true, std::sync::atomic::Ordering::Release);
+        out_notify.notify_one();
+        let _ = quic_writer.await;
         Ok(())
     }
 }

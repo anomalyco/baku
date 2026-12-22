@@ -115,6 +115,7 @@ struct Upgrade {
 struct Actor {
     upgrade: Option<Upgrade>,
     playback: handlers::watch::Playback,
+    bku2_cache: crate::server::bku2_session::ActorBku2Cache,
     engine: NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
@@ -460,6 +461,20 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                 });
             }
         }
+        ActorMsg::Bku2(req) => {
+            crate::server::bku2_session::handle_actor_req(
+                req,
+                &mut actor.bku2_cache,
+                &mut actor.playback,
+                &mut actor.engine,
+                &actor.handlers,
+                &actor.specs,
+                &mut actor.state,
+                &mut actor.config,
+                shared,
+            );
+            actor.publish_status(shared);
+        }
         msg @ ActorMsg::Dispatch { .. } => {
             // A real message ends the session's idle advertisement before any of its work runs,
             // whether it arrived first or was drained after a Wake. A dispatch can queue and run
@@ -506,6 +521,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         command: req.cmd.clone(),
         since: Instant::now(),
     });
+    let _ = actor.engine.flush_deferred_eval();
     let before = actor.state.producer_generation();
     let mut resp = if gone.load(Ordering::SeqCst) {
         let error = CommandError::new(
@@ -516,18 +532,31 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     } else {
         cmd_jobs::with_request_cancel(gone, || match &work {
             Work::Command(admitted) | Work::Invoke(admitted) => {
-                actor.playback.invalidate();
+                let before_gen = actor.engine.doc_generation();
+                let before_rev = actor.engine.snapshot().revision();
+                let before_touch = actor.state.script_touch_epoch;
                 // Only after draining earlier jobs. In particular a script
                 // invoking render.sequence never inherits a request ID.
                 #[cfg(feature = "farm")]
                 let _cloud = CloudPermit::enter(CloudPermit::for_request(&req, &work));
-                actor.dispatch(&req, admitted)
+                let response = actor.dispatch(&req, admitted);
+                if actor.engine.doc_generation() != before_gen
+                    || actor.engine.snapshot().revision() != before_rev
+                    || actor.state.script_touch_epoch != before_touch
+                {
+                    actor.playback.invalidate();
+                }
+                response
             }
             Work::Panel(admitted) => {
-                let before = actor.state.script_touch_epoch;
+                let before_gen = actor.engine.doc_generation();
+                let before_rev = actor.engine.snapshot().revision();
+                let before_touch = actor.state.script_touch_epoch;
                 let response = actor.dispatch(&req, admitted);
-                // A successful panel can still have written and rolled back.
-                if !response.ok || actor.state.script_touch_epoch != before {
+                if actor.engine.doc_generation() != before_gen
+                    || actor.engine.snapshot().revision() != before_rev
+                    || actor.state.script_touch_epoch != before_touch
+                {
                     actor.playback.invalidate();
                 }
                 response
@@ -573,6 +602,9 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     if (resp.ok && matches!(work, Work::Invoke(_) | Work::SetFrame(_)))
         || (matches!(work, Work::Command(_)) && before != actor.state.producer_generation())
     {
+        if matches!(work, Work::Command(_)) {
+            shared.last_actor_role.store(1, Ordering::Release);
+        }
         scene_changed(shared);
         if matches!(work, Work::Invoke(_) | Work::SetFrame(_))
             && let Some(result) = resp.result.as_mut()
@@ -630,6 +662,7 @@ pub(crate) fn run(
     let mut actor = Actor {
         upgrade: None,
         playback: Default::default(),
+        bku2_cache: Default::default(),
         engine,
         handlers,
         specs: SpecRegistry::load_all(),
@@ -763,6 +796,7 @@ pub(crate) fn run(
                             return Err("live session scratch output cannot be relocated".into());
                         }
                     }
+                    let _ = actor.engine.flush_deferred_eval();
                     let mut meta =
                         ba_commands::checkpoint::save(dir, &actor.engine, &mut actor.state)?;
                     // Only this clean checkpoint may cross builds, and
@@ -832,6 +866,7 @@ pub(crate) fn run(
     }
     // Stop honouring cross-thread cancel before the engine is dropped below.
     cmd_jobs::set_engine_ready(false);
+    let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
     log(&format!(
         "shutting down ({}) - dropping Blender to release VRAM",
         reason
@@ -846,14 +881,15 @@ impl Actor {
         revision: u64,
     ) -> Result<crate::observe::Sample, String> {
         use crate::observe::Sample;
+        self.engine
+            .flush_deferred_eval()
+            .map_err(|e| e.to_string())?;
         use ba_commands::render_executor::{self, Operation};
         if let crate::observe::Read::Pack(range) = read {
-            self.playback.invalidate();
             let (header, bytes) = handlers::playback::capture(&mut self.engine, range, revision)?;
             return Ok(Sample::Pack(header, bytes));
         }
         if let crate::observe::Read::Lint(params) = read {
-            self.playback.invalidate();
             return self
                 .handlers
                 .dispatch(
@@ -868,7 +904,6 @@ impl Actor {
                 .map_err(|e| e.to_string());
         }
         if let crate::observe::Read::Preview(params) = read {
-            self.playback.invalidate();
             if self.engine.gpu_enabled() && !render_executor::enabled() {
                 let samples = params["samples"]
                     .as_u64()

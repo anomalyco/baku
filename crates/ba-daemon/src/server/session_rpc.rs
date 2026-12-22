@@ -11,6 +11,160 @@ const ANIM_EDIT_OPS: [&str; 5] = [
     "anim.clip.set_loop",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileMetaStamp {
+    present: bool,
+    mtime_ns: u128,
+    len: u64,
+}
+
+fn stat_stamp(path: &std::path::Path) -> FileMetaStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            FileMetaStamp {
+                present: true,
+                mtime_ns,
+                len: meta.len(),
+            }
+        }
+        Err(_) => FileMetaStamp {
+            present: false,
+            mtime_ns: 0,
+            len: 0,
+        },
+    }
+}
+
+struct CachedRegistryEntry {
+    lockfile_mtime_ns: u128,
+    lockfile_len: u64,
+    lockfile_blake3: [u8; 32],
+    project_policy: FileMetaStamp,
+    user_policy: FileMetaStamp,
+    registry: Arc<ba_ext::Registry>,
+}
+
+pub(super) fn resolve_extensions_project(extensions: Option<&str>) -> Option<std::path::PathBuf> {
+    extensions
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("BAKU_SESSION_EXTENSIONS")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute())
+        })
+        .or_else(ba_ext::env_extensions_project)
+}
+
+/// Process-wide `Arc<ba_ext::Registry>` cache keyed by
+/// `(canonical_project_path, lockfile_mtime_ns, lockfile_len, lockfile_blake3)`.
+///
+/// Stats `baku.extensions.lock` in `~1 us` and only re-hashes / reloads `ba_ext::Registry::new`
+/// when `(mtime_ns, len)` (or policy file metadata) actually changed.
+pub(super) fn cached_registry(
+    project: Option<std::path::PathBuf>,
+) -> io::Result<Arc<ba_ext::Registry>> {
+    use std::collections::HashMap;
+
+    static CACHE: OnceLock<Mutex<HashMap<Option<std::path::PathBuf>, CachedRegistryEntry>>> =
+        OnceLock::new();
+
+    let canonical_key = project
+        .as_ref()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+    let lock_path = canonical_key
+        .as_ref()
+        .map(|dir| dir.join(ba_ext::LOCKFILE_NAME));
+    let lock_stamp = lock_path
+        .as_deref()
+        .map_or(
+            FileMetaStamp {
+                present: false,
+                mtime_ns: 0,
+                len: 0,
+            },
+            stat_stamp,
+        );
+    let project_policy = canonical_key
+        .as_ref()
+        .map(|dir| dir.join(".baku").join("extensions").join("policy.json"))
+        .as_deref()
+        .map_or(
+            FileMetaStamp {
+                present: false,
+                mtime_ns: 0,
+                len: 0,
+            },
+            stat_stamp,
+        );
+    let user_policy = ba_ext::user_extensions_config_path()
+        .as_deref()
+        .map_or(
+            FileMetaStamp {
+                present: false,
+                mtime_ns: 0,
+                len: 0,
+            },
+            stat_stamp,
+        );
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&canonical_key)
+            && entry.lockfile_mtime_ns == lock_stamp.mtime_ns
+            && entry.lockfile_len == lock_stamp.len
+            && entry.project_policy == project_policy
+            && entry.user_policy == user_policy
+        {
+            return Ok(Arc::clone(&entry.registry));
+        }
+    }
+
+    let lockfile_blake3 = match lock_path.as_deref() {
+        Some(path) if lock_stamp.present => {
+            let bytes = std::fs::read(path)?;
+            *blake3::hash(&bytes).as_bytes()
+        }
+        _ => [0u8; 32],
+    };
+
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&canonical_key)
+            && entry.lockfile_blake3 == lockfile_blake3
+            && entry.project_policy == project_policy
+            && entry.user_policy == user_policy
+        {
+            entry.lockfile_mtime_ns = lock_stamp.mtime_ns;
+            entry.lockfile_len = lock_stamp.len;
+            return Ok(Arc::clone(&entry.registry));
+        }
+    }
+
+    let registry = Arc::new(ba_ext::Registry::new(project, &Value::Null).map_err(io::Error::other)?);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        canonical_key,
+        CachedRegistryEntry {
+            lockfile_mtime_ns: lock_stamp.mtime_ns,
+            lockfile_len: lock_stamp.len,
+            lockfile_blake3,
+            project_policy,
+            user_policy,
+            registry: Arc::clone(&registry),
+        },
+    );
+    Ok(registry)
+}
+
+pub(super) const BKU2_ANIM_EDIT_OPS: [&str; 5] = ANIM_EDIT_OPS;
+
 #[derive(Clone, Copy)]
 enum ReplyKind<'a> {
     Panel(&'a ba_ext::PanelSpec),
@@ -46,16 +200,7 @@ pub(super) fn serve_query(
 ) -> io::Result<()> {
     // The direct authenticated socket can use the normal explicit binding.
     // A broker only forwards a typed Query, so it always uses the daemon's binding.
-    let project = extensions
-        .as_deref()
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("BAKU_SESSION_EXTENSIONS")
-                .map(std::path::PathBuf::from)
-                .filter(|p| p.is_absolute())
-        })
-        .or_else(ba_ext::env_extensions_project);
+    let project = resolve_extensions_project(extensions.as_deref());
 
     if q.session() != Some(&shared.session_id) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -103,8 +248,7 @@ pub(super) fn serve_query(
         }
         _ => {}
     }
-    let registry =
-        ba_ext::Registry::new(project.clone(), &Value::Null).map_err(io::Error::other)?;
+    let registry = cached_registry(project.clone())?;
     #[derive(Clone, Copy, PartialEq)]
     enum ExtKind {
         Panel,

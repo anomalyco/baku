@@ -367,6 +367,8 @@ name = "ba-daemon"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-anim",
+ "ba-blend",
  "ba-cloth-gpu",
  "ba-commands",
  "ba-core",
@@ -378,11 +380,14 @@ dependencies = [
  "ba-mcp",
  "ba-protocol",
  "ba-remote-edit",
+ "ba-scene-graph",
  "ba-spec",
  "ba-supervisor",
  "ba-test-support",
  "ba-ui-rpc",
  "base64 0.22.1",
+ "blake3",
+ "glam",
  "hostname",
  "image",
  "libc",
@@ -781,6 +786,7 @@ version = "0.7.5"
 dependencies = [
  "ba-protocol",
  "ba-supervisor",
+ "libc",
  "serde_json",
 ]
 

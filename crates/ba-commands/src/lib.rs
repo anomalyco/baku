@@ -26,6 +26,10 @@ pub mod state;
 mod tests;
 
 pub use ba_core::dom::NativeEngine;
+
+pub fn ba_imaging_decode_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    ba_imaging::decode_rgba8(bytes)
+}
 pub use native_core_ops::checkpoint;
 
 use ba_protocol::{BaConfig, CommandError, ErrorCode};

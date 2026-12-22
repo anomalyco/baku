@@ -525,3 +525,152 @@ async fn truncated_local_bridge_resets_only_the_reply() -> Result<()> {
     );
     p.server.shutdown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bku2_quic_priority_mapping_inspect_denial_and_cancel_req_id() -> Result<()> {
+    use ba_ui_rpc::bku2::{
+        self, ActionCall, BlobPayload, BlobSliceReq, ChunkAssembler, Control, Frame, GetBlobs,
+        Hello, PRIO_BULK, PRIO_CONTROL, PRIO_INTERACTIVE, PRIO_OUTPUT, PriorityScheduler,
+        ReplyStatus, Topic,
+    };
+
+    // 1. Exact priority -> StreamClass mapping check
+    assert_eq!(bku2_prio_to_stream_class(PRIO_CONTROL), StreamClass::Control);
+    assert_eq!(
+        bku2_prio_to_stream_class(PRIO_INTERACTIVE),
+        StreamClass::Interactive
+    );
+    assert_eq!(bku2_prio_to_stream_class(PRIO_OUTPUT), StreamClass::Output);
+    assert_eq!(bku2_prio_to_stream_class(PRIO_BULK), StreamClass::Bulk);
+
+    // 2. Open a persistent multiplexed BKU2 stream over the paired Home <-> Worker Iroh QUIC link
+    let mut p = timeout(OPEN, Pair::new()).await??;
+    let (mut tx, mut rx) = p.render.open_bi().await?;
+    StreamClass::Interactive.apply(&tx)?;
+    tx.write_all(&bku2::MAGIC).await?;
+
+    let send_frame = |frame: Frame, prio: u8| {
+        let mut sched = PriorityScheduler::new();
+        sched.enqueue_with_prio(&frame, prio, None).unwrap();
+        let mut out = Vec::new();
+        while let Some(ch) = sched.pop_next_chunk().unwrap() {
+            ch.write_to(&mut out).unwrap();
+        }
+        out
+    };
+
+    tx.write_all(&send_frame(
+        Frame::Hello(Hello::new(bku2::ALL_LOCAL_CAPS, b"shot".to_vec())),
+        PRIO_CONTROL,
+    ))
+    .await?;
+
+    let mut asm = ChunkAssembler::new();
+    let server_hello = timeout(OPEN, read_bku2_frame_quic(&mut rx, &mut asm))
+        .await??
+        .context("missing server BKU2 Hello")?;
+    match server_hello.frame {
+        Frame::Hello(h) => {
+            h.validate_version_and_schema()?;
+            // Remote QUIC MUST strip local Unix FD capabilities!
+            assert_eq!(h.caps & (bku2::CAP_REGION_FD | bku2::CAP_POOL_SLOT), 0);
+        }
+        other => anyhow::bail!("expected Hello, got {other:?}"),
+    }
+
+    // 3. SessionList (ActionOp = 13) succeeds on inspect-only peer
+    let list_act = ActionCall::SessionList.into_action(1, 0xaaaa, Topic::Scene, 0, None)?;
+    tx.write_all(&send_frame(Frame::Action(list_act), PRIO_INTERACTIVE))
+        .await?;
+    let list_rep = timeout(OPEN, read_bku2_frame_quic(&mut rx, &mut asm))
+        .await??
+        .context("missing SessionList reply")?;
+    assert!(matches!(
+        list_rep.frame,
+        Frame::Reply(ref r) if r.seq == 1 && r.status == ReplyStatus::Ok && r.value.is_some()
+    ));
+
+    // 4. Mutating SetFrame & DragHandle are denied (`PERMISSION_DENIED`) for inspect-only peer
+    for (seq, call) in [
+        (2u64, ActionCall::SetFrame { frame: 10 }),
+        (
+            3u64,
+            ActionCall::DragHandle {
+                ext_id: "baku.humanoid".into(),
+                handle_id: "l_wrist".into(),
+                phase: 1,
+                mode: 0,
+                pos: [0.0, 0.0, 1.0],
+                rot: [0.0, 0.0, 0.0, 1.0],
+            },
+        ),
+    ] {
+        let act = call.into_action(seq, 0xbbbb + seq, Topic::Scene, 0, None)?;
+        tx.write_all(&send_frame(Frame::Action(act), PRIO_INTERACTIVE))
+            .await?;
+        let rep = timeout(OPEN, read_bku2_frame_quic(&mut rx, &mut asm))
+            .await??
+            .context("missing denied reply")?;
+        assert!(matches!(
+            rep.frame,
+            Frame::Reply(ref r)
+                if r.seq == seq
+                    && r.status == ReplyStatus::Err
+                    && r.error.as_ref().is_some_and(|(code, _)| code == "PERMISSION_DENIED")
+        ));
+    }
+
+    // 5. `Control::Cancel(req_id)` before/during `GetBlobs(req_id)` suppresses cancelled items cleanly
+    let cancel_req_id = 777u64;
+    let mut batch = send_frame(
+        Frame::Control(Control::Cancel {
+            req_id: cancel_req_id,
+        }),
+        PRIO_CONTROL,
+    );
+    batch.extend_from_slice(&send_frame(
+        Frame::GetBlobs(GetBlobs {
+            req_id: cancel_req_id,
+            prio: PRIO_BULK,
+            items: vec![
+                BlobSliceReq {
+                    hash: [0x11; 32],
+                    offset: 0,
+                    len: 0,
+                },
+                BlobSliceReq {
+                    hash: [0x22; 32],
+                    offset: 0,
+                    len: 0,
+                },
+            ],
+        }),
+        PRIO_INTERACTIVE,
+    ));
+    // Uncancelled GetBlobs right after proves the stream stays healthy and frame-aligned!
+    batch.extend_from_slice(&send_frame(
+        Frame::GetBlobs(GetBlobs {
+            req_id: 778,
+            prio: PRIO_BULK,
+            items: vec![BlobSliceReq {
+                hash: [0x33; 32],
+                offset: 0,
+                len: 0,
+            }],
+        }),
+        PRIO_INTERACTIVE,
+    ));
+    tx.write_all(&batch).await?;
+
+    let follow = timeout(OPEN, read_bku2_frame_quic(&mut rx, &mut asm))
+        .await??
+        .context("missing uncancelled BlobData")?;
+    assert!(matches!(
+        follow.frame,
+        Frame::BlobData(ref b) if b.req_id == 778 && b.payload == BlobPayload::Missing
+    ));
+
+    let _ = tx.finish();
+    p.ping(5).await?;
+    p.server.shutdown().await
+}

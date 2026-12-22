@@ -553,6 +553,11 @@ fn serve_in_runtime(
     setup: impl FnOnce(&Path),
 ) -> Result<(), String> {
     install_build_identity();
+    ba_core::perf_ring::global().configure(
+        ba_core::perf_ring::PerfRole::Daemon,
+        &opts.runtime_root,
+        &opts.session_id,
+    );
     if let Some(path) = &opts.config_path {
         config::set_config_path_override(Some(path.clone()));
     }
@@ -830,6 +835,7 @@ fn serve_in_runtime(
     if let Ok(life) = Arc::try_unwrap(life) {
         life.release();
     }
+    let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
     // Drop the park handoff only after the old socket, record and life
     // lock are gone. Requests refused unrun can now resolve the document.
     result.map(drop)

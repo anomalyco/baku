@@ -62,7 +62,14 @@ fn main() {
         first.as_deref().and_then(std::ffi::OsStr::to_str),
         Some("--farm-home" | "--farm-worker" | "--farm-admin" | "--render-child" | "--farm-verify")
     ) {
-        if let Err(error) = ba_daemon::farm::entry() {
+        ba_core::perf_ring::global().configure(
+            ba_core::perf_ring::PerfRole::Farm,
+            ba_supervisor::resolve_runtime_root(None),
+            "farm",
+        );
+        let res = ba_daemon::farm::entry();
+        let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
+        if let Err(error) = res {
             eprintln!("ba-daemon: {error:#}");
             std::process::exit(1);
         }

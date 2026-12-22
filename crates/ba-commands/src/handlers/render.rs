@@ -6734,12 +6734,12 @@ pub fn watch_preview(
     watch_preview_options(eng, config, samples, &Value::Null)
 }
 
-pub fn watch_preview_options(
+pub fn watch_preview_rgba8(
     eng: &mut NativeEngine,
     config: &ba_protocol::BaConfig,
     samples: u8,
     params: &Value,
-) -> Result<Vec<u8>, CommandError> {
+) -> Result<(u32, u32, Vec<u8>), CommandError> {
     let width = params["width"].as_u64().unwrap_or(640);
     let height = params["height"].as_u64().unwrap_or(360);
     if !(4..=2048).contains(&width) || !(4..=2048).contains(&height) || width * height > 1_000_000 {
@@ -6754,7 +6754,7 @@ pub fn watch_preview_options(
             "preview unavailable: samples must be 1..=16",
         ));
     }
-    let mut png = Vec::new();
+    let mut raw_out: Option<(u32, u32, Vec<u8>)> = None;
     let checkpoint = eng.checkpoint();
     let run = super::gpu::run_command(super::gpu::settings(config, eng.gpu_enabled()), || {
         let safe = eng
@@ -6835,18 +6835,23 @@ pub fn watch_preview_options(
             let _ = cap.restore(eng);
         }
         let out = res?;
-        png = ba_imaging::encode_png_rgba8(
-            out.width,
-            out.height,
-            &out.rgba,
-            ba_imaging::PngChannels::Rgba,
-        )
-        .map_err(|e| CommandError::new(ErrorCode::InternalError, e))?;
+        raw_out = Some((out.width, out.height, out.rgba));
         Ok(Value::Null)
     });
     let _ = eng.restore(&checkpoint);
     run?;
-    Ok(png)
+    raw_out.ok_or_else(|| CommandError::new(ErrorCode::InternalError, "missing preview buffer"))
+}
+
+pub fn watch_preview_options(
+    eng: &mut NativeEngine,
+    config: &ba_protocol::BaConfig,
+    samples: u8,
+    params: &Value,
+) -> Result<Vec<u8>, CommandError> {
+    let (w, h, rgba) = watch_preview_rgba8(eng, config, samples, params)?;
+    ba_imaging::encode_png_rgba8(w, h, &rgba, ba_imaging::PngChannels::Rgba)
+        .map_err(|e| CommandError::new(ErrorCode::InternalError, e))
 }
 
 // --------------------------------------------------------------------------- //

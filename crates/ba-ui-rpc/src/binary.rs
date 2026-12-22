@@ -554,6 +554,26 @@ impl Response {
         }
         Ok(meshes)
     }
+    /// Encode this response's raw body bytes without the 12-byte BKU1 envelope (used by BKU2).
+    pub fn encode_body(&self) -> Result<Vec<u8>> {
+        let mut e = Encoder::default();
+        self.encode(&mut e)?;
+        Ok(e.bytes)
+    }
+    /// Decode a BKU1 response body of opcode `op` from the prefix of `bytes`, returning `(Response, bytes_consumed)`.
+    pub fn decode_body_prefix(op: u8, bytes: &[u8]) -> Result<(Self, usize)> {
+        let limit = bytes.len().min(HEADER);
+        let mut cursor: &[u8] = &bytes[..limit];
+        let mut d = Decoder {
+            input: &mut cursor,
+            left: limit,
+            items: MAX_ITEMS,
+        };
+        let resp = Self::decode(op, &mut d)?;
+        let used = limit - d.left;
+        let _ = resp.payloads(0, used)?;
+        Ok((resp, used))
+    }
     /// `remaining` includes the 36-byte descriptor for each mesh.
     pub fn prefix(&self, id: u32, remaining: usize) -> Result<Vec<u8>> {
         check(remaining <= MAX_FRAME_BYTES)?;
@@ -728,11 +748,30 @@ impl Frame {
 
 /// Select once, leaving the four length bytes available for the legacy reader.
 /// The long spelling BAKU followed by version byte 1 is also accepted.
+pub fn encode_binval(val: &BinVal) -> Result<Vec<u8>> {
+    let mut e = Encoder::default();
+    e.put(val)?;
+    Ok(e.bytes)
+}
+
+pub fn decode_binval_prefix(bytes: &[u8]) -> Result<(BinVal, usize)> {
+    let limit = bytes.len().min(HEADER);
+    let mut cursor: &[u8] = &bytes[..limit];
+    let mut d = Decoder {
+        input: &mut cursor,
+        left: limit,
+        items: MAX_ITEMS,
+    };
+    let val = d.get::<BinVal>()?;
+    Ok((val, limit - d.left))
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Preface {
     Eof,
     Legacy([u8; 4]),
     Binary,
+    BinaryV2,
 }
 
 pub fn detect(r: &mut impl Read) -> Result<Preface> {
@@ -753,6 +792,8 @@ pub fn detect(r: &mut impl Read) -> Result<Preface> {
     }
     Ok(if first == MAGIC {
         Preface::Binary
+    } else if first == crate::bku2::MAGIC {
+        Preface::BinaryV2
     } else {
         Preface::Legacy(first)
     })

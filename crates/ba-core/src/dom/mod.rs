@@ -383,8 +383,27 @@ struct LazyDoc {
 }
 
 #[derive(Clone)]
+struct PendingStudioProp {
+    target: Handle,
+    key: String,
+    value: String,
+}
+
+#[derive(Clone, Copy)]
+struct PendingBindAction {
+    owner: Handle,
+    action: Handle,
+    slot: i32,
+    need_adt: bool,
+}
+
+#[derive(Clone)]
 struct Document {
     file: Arc<crate::blend_bridge::BlendSidecar>,
+    authored: Option<Arc<Blend<'static>>>,
+    pending_frame: Option<i32>,
+    pending_bind: Option<PendingBindAction>,
+    pending_studio_props: Vec<PendingStudioProp>,
     evaluated: Option<Arc<crate::blend_bridge::BlendSidecar>>,
     graph: Arc<Snapshot>,
     pending_writes: Vec<drivers::PendingAnimWrite>,
@@ -394,6 +413,7 @@ struct Document {
     original: Option<Arc<[u8]>>,
     path: PathBuf,
     generation: u64,
+    doc_generation: u64,
     lifetimes: Arc<HashMap<Key, u64>>,
     object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_scene_graph::Id>>>,
     dirty_images: Arc<HashSet<u64>>,
@@ -595,6 +615,10 @@ impl Document {
         }
         let next_addr = next_address(file.blend());
         let mut doc = Self {
+            authored: None,
+            pending_frame: None,
+            pending_bind: None,
+            pending_studio_props: Vec::new(),
             evaluated,
             pending_writes: previous
                 .map(|doc| doc.pending_writes.clone())
@@ -605,6 +629,7 @@ impl Document {
             original,
             path,
             generation: previous.map_or(fresh, |d| d.generation),
+            doc_generation: fresh,
             lifetimes: Arc::new(lifetimes),
             object_ids: Arc::new(std::sync::OnceLock::new()),
             dirty_images: previous
@@ -623,8 +648,16 @@ impl Document {
         doc.object_ids = Arc::new(std::sync::OnceLock::new());
         Ok(doc)
     }
+    fn blend(&self) -> &Blend<'static> {
+        self.authored
+            .as_deref()
+            .unwrap_or_else(|| self.file.blend())
+    }
     fn frame(&self) -> i32 {
-        scene(self.file.blend()).map_or(1, |v| v.int("r.cfra") as i32)
+        if let Some(f) = self.pending_frame {
+            return f;
+        }
+        scene(self.blend()).map_or(1, |v| v.int("r.cfra") as i32)
     }
     pub(super) fn object_entity_id(&self, name: &str) -> Option<ba_scene_graph::Id> {
         let map = self.object_ids.get_or_init(|| {
@@ -748,6 +781,11 @@ impl Document {
             }
         }
         Ok(Self {
+            authored: None,
+            pending_frame: None,
+            pending_bind: None,
+            pending_studio_props: Vec::new(),
+            doc_generation: generation(),
             evaluated: None,
             pending_writes: previous.pending_writes.clone(),
             stacks: previous.stacks.clone(),
@@ -786,6 +824,11 @@ impl Document {
             Arc::clone(&empty_graph),
         ));
         Ok(Self {
+            authored: None,
+            pending_frame: None,
+            pending_bind: None,
+            pending_studio_props: Vec::new(),
+            doc_generation: fresh,
             evaluated: None,
             pending_writes: previous.pending_writes.clone(),
             stacks: previous.stacks.clone(),
@@ -845,6 +888,9 @@ impl Document {
         Ok(doc)
     }
     fn bytes(&self) -> &[u8] {
+        if let Some(ref authored) = self.authored {
+            return authored.as_bytes();
+        }
         self.original
             .as_deref()
             .unwrap_or_else(|| self.file.blend().as_bytes())
@@ -862,8 +908,11 @@ impl Checkpoint {
     pub fn exact_save(&self) -> &[u8] {
         self.document.bytes()
     }
+    pub fn doc_generation(&self) -> u64 {
+        self.document.doc_generation
+    }
     pub fn document(&self) -> &Blend<'static> {
-        self.document.file.blend()
+        self.document.blend()
     }
     fn snapshot_arc(&self) -> &Arc<Snapshot> {
         self.evaluated.get_or_init(|| {
@@ -901,6 +950,7 @@ pub struct NativeEngine {
     renderer: Option<LiveRenderer>,
     cancel: RenderCancel,
     gpu: bool,
+    defer_eval: bool,
     temp: std::sync::OnceLock<tempfile::TempDir>,
     in_transaction: bool,
     transaction_base: Option<Document>,
@@ -995,6 +1045,7 @@ impl NativeEngine {
             cancel: RenderCancel::default(),
             epochs: epochs::Epochs::default(),
             gpu: false,
+            defer_eval: false,
             temp: std::sync::OnceLock::new(),
             in_transaction: false,
             transaction_base: None,
@@ -1012,7 +1063,151 @@ impl NativeEngine {
             && self.epochs.readers.iter().all(|r| r.strong_count() == 0))
     }
     pub fn document(&self) -> &Blend<'static> {
-        self.doc.file.blend()
+        self.doc.blend()
+    }
+    /// Run a batch of authored SDNA edits (such as interactive clip switching or timeline/pose
+    /// writes) without re-running CPU mesh deformation on every intermediate edit. Call
+    /// [`Self::flush_deferred_eval`] before operations that consume evaluated BSG1 geometry.
+    pub fn with_deferred_eval<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let prev = std::mem::replace(&mut self.defer_eval, true);
+        let out = run(self);
+        self.defer_eval = prev;
+        out
+    }
+    /// O(1) stage of scene frame seek for interactive scrubbing; flushed by [`Self::flush_deferred_eval`].
+    pub fn stage_deferred_frame(&mut self, frame: i32) -> Result<()> {
+        if !(-1_048_574..=1_048_574).contains(&frame) {
+            return Err(ShimError::range("frame outside scene limits"));
+        }
+        let scene_h = self.active_scene()?;
+        self.writable(scene_h)?;
+        self.doc.pending_frame = Some(frame);
+        self.doc.doc_generation = generation();
+        Ok(())
+    }
+    /// O(1) stage of active studio action + frame switch; flushed into SDNA & BSG1 by [`Self::flush_deferred_eval`].
+    pub fn stage_deferred_bind_action_at_frame(
+        &mut self,
+        owner: Handle,
+        action: Handle,
+        slot: i32,
+        frame: i32,
+        need_adt: bool,
+    ) -> Result<()> {
+        if !(-1_048_574..=1_048_574).contains(&frame) {
+            return Err(ShimError::range("frame outside scene limits"));
+        }
+        if self.value(action)?.ty() != "bAction" {
+            return Err(ShimError::invalid("expected an action"));
+        }
+        let scene_h = self.active_scene()?;
+        self.writable(owner)?;
+        self.writable(scene_h)?;
+        self.doc.pending_bind = Some(PendingBindAction {
+            owner,
+            action,
+            slot,
+            need_adt,
+        });
+        self.doc.pending_frame = Some(frame);
+        self.doc.doc_generation = generation();
+        Ok(())
+    }
+    pub fn stage_deferred_idprop_string(&mut self, target: Handle, key: &str, value: String) {
+        if let Some(existing) = self
+            .doc
+            .pending_studio_props
+            .iter_mut()
+            .find(|p| p.target == target && p.key == key)
+        {
+            existing.value = value;
+        } else {
+            self.doc.pending_studio_props.push(PendingStudioProp {
+                target,
+                key: key.to_owned(),
+                value,
+            });
+        }
+        self.doc.doc_generation = generation();
+    }
+    /// Bind `owner`'s `AnimData.action` + `slot` and set active scene frame in one single SDNA edit.
+    pub fn bind_action_at_frame(
+        &mut self,
+        owner: Handle,
+        action: Handle,
+        slot: i32,
+        frame: i32,
+    ) -> Result<()> {
+        let value = self.value(owner)?;
+        let adt = value
+            .follow("adt")
+            .filter(|a| a.ty() == "AnimData")
+            .ok_or_else(|| ShimError::missing("the ID has no animation data"))?;
+        if self.value(action)?.ty() != "bAction" {
+            return Err(ShimError::invalid("expected an action"));
+        }
+        let slot_field = if adt.field("slot_handle").is_some() {
+            "slot_handle"
+        } else {
+            "action_slot_handle"
+        };
+        let adt_key = Key::data(owner.key.owner, adt.old());
+        let action_addr = action.old();
+        let scene_h = self.active_scene()?;
+        self.writable(owner)?;
+        self.writable(scene_h)?;
+        self.edit(move |e| {
+            e.ptr(adt_key, "action", action_addr)?;
+            e.int(adt_key, slot_field, i64::from(slot))?;
+            e.int(scene_h.key, "r.cfra", i64::from(frame))?;
+            if e.value(scene_h.key)?.field("r.subframe").is_some() {
+                e.floats(scene_h.key, "r.subframe", &[0.0])?;
+            }
+            Ok(())
+        })
+    }
+    pub fn has_deferred_eval(&self) -> bool {
+        self.doc.dirty
+            || self.doc.authored.is_some()
+            || self.doc.pending_frame.is_some()
+            || self.doc.pending_bind.is_some()
+            || !self.doc.pending_studio_props.is_empty()
+    }
+    pub fn flush_deferred_eval(&mut self) -> Result<()> {
+        let pending_bind = self.doc.pending_bind.take();
+        let pending_frame = self.doc.pending_frame.take();
+        let props = std::mem::take(&mut self.doc.pending_studio_props);
+        if pending_bind.is_some() || pending_frame.is_some() || !props.is_empty() {
+            let prev = std::mem::replace(&mut self.defer_eval, true);
+            if let Some(pb) = pending_bind {
+                if pb.need_adt {
+                    let _ = self.animation_data_create(pb.owner);
+                }
+                let f = pending_frame.unwrap_or_else(|| self.doc.frame());
+                let _ = self.bind_action_at_frame(pb.owner, pb.action, pb.slot, f);
+            } else if let Some(f) = pending_frame {
+                let _ = self.frame_set(f);
+            }
+            for p in props {
+                let _ = self.idprop_set(p.target, &p.key, serde_json::Value::String(p.value));
+            }
+            self.defer_eval = prev;
+        }
+        if let Some(authored) = self.doc.authored.take() {
+            let doc = Document::parse(authored.as_bytes(), self.doc.path.clone(), Some(&self.doc))?;
+            let graph = (*doc.graph).clone();
+            return self.publish(doc, graph);
+        }
+        if self.doc.dirty {
+            let flushed = self.doc.flush_document()?;
+            let graph = flushed.graph.clone();
+            if graph.root() != self.store.head().root() {
+                self.publish((*flushed).clone(), (*graph).clone())?;
+            } else {
+                self.doc = (*flushed).clone();
+            }
+        }
+        Ok(())
     }
     pub fn exact_save(&self) -> &[u8] {
         self.doc.bytes()
@@ -1056,6 +1251,9 @@ impl NativeEngine {
         }
         self.doc.object_entity_id(name)
     }
+    pub fn doc_generation(&self) -> u64 {
+        self.doc.doc_generation
+    }
     pub fn checkpoint(&self) -> Checkpoint {
         let store_head = self.store.head();
         let evaluated = Arc::new(OnceLock::new());
@@ -1073,8 +1271,16 @@ impl NativeEngine {
     pub fn diff(&self, checkpoint: &Checkpoint) -> Diff {
         let now = self.snapshot();
         let before = checkpoint.snapshot_arc();
+        let authored_changed = if !self.has_deferred_eval()
+            && (self.doc.doc_generation == checkpoint.document.doc_generation
+                || std::ptr::eq(self.exact_save(), checkpoint.exact_save()))
+        {
+            false
+        } else {
+            self.exact_save() != checkpoint.exact_save()
+        };
         Diff {
-            authored_changed: self.exact_save() != checkpoint.exact_save(),
+            authored_changed,
             added_slabs: now.diff(before).collect(),
             removed_slabs: before.diff(&now).collect(),
         }
@@ -1179,6 +1385,7 @@ impl NativeEngine {
             cancel: RenderCancel::default(),
             epochs: epochs::Epochs::default(),
             gpu: self.gpu,
+            defer_eval: self.defer_eval,
             temp: std::sync::OnceLock::new(),
             in_transaction: true,
             transaction_base: None,
@@ -1206,6 +1413,20 @@ impl NativeEngine {
     }
     fn replace_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
         if bytes == self.document().as_bytes() {
+            return Ok(());
+        }
+        if self.defer_eval {
+            let parsed = Blend::from_reader(bytes.as_slice(), usize::MAX)?;
+            let fresh = generation();
+            let mut lifetimes = HashMap::with_capacity(parsed.blocks().len());
+            for key in keys(&parsed) {
+                let lifetime = self.doc.lifetimes.get(&key).copied().unwrap_or(fresh);
+                lifetimes.insert(key, lifetime);
+            }
+            self.doc.authored = Some(Arc::new(parsed));
+            self.doc.original = None;
+            self.doc.doc_generation = fresh;
+            self.doc.lifetimes = Arc::new(lifetimes);
             return Ok(());
         }
         let lazy = self.in_transaction || !self.has_live_observers();
@@ -1257,7 +1478,7 @@ impl NativeEngine {
                 return Err(error);
             }
         };
-        if self.defer_eval_depth > 0 || ((in_transaction || !live) && lazy_safe) {
+        if self.defer_eval_depth > 0 || ((self.defer_eval || in_transaction || !live) && lazy_safe) {
             self.doc = doc;
         } else {
             let flushed = doc.flush_document()?;
@@ -1288,7 +1509,6 @@ impl NativeEngine {
         }
         Ok(value)
     }
-
     pub fn frame(&self) -> i32 {
         self.doc.frame()
     }
@@ -1319,14 +1539,9 @@ impl NativeEngine {
         self.frame_set(frame)
     }
     pub fn depsgraph_update(&mut self) -> Result<()> {
-        if self.doc.dirty {
-            let flushed = self.doc.flush_document()?;
-            let graph = flushed.graph.clone();
-            if graph.root() != self.store.head().root() {
-                self.publish((*flushed).clone(), (*graph).clone())?;
-            } else {
-                self.doc = (*flushed).clone();
-            }
+        let was_dirty = self.doc.dirty;
+        self.flush_deferred_eval()?;
+        if was_dirty {
             return Ok(());
         }
         let doc = self.doc.reevaluated()?;
