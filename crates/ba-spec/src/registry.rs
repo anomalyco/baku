@@ -71,6 +71,7 @@ impl SpecRegistry {
                 | "mesh.evaluate"
                 | "spatial.clearance"
                 | "spatial.section"
+                | "spatial.lasso"
                 | "scene.lint"
                 | "rigid.solve"
                 | "rigid.presets"

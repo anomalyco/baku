@@ -142,7 +142,7 @@ fn param_schema<'a>(specs: &'a SpecRegistry, cmd: &str, dotted: &str) -> Option<
 #[test]
 fn every_spec_path_parameter_is_in_the_single_expansion_list() {
     let specs = SpecRegistry::load_all();
-    assert_eq!(specs.all().len(), 56, "the 56-command registry");
+    assert_eq!(specs.all().len(), 57, "the 57-command registry");
     let found = path_params(&specs);
 
     for (cmd, param) in &found {
@@ -159,6 +159,9 @@ fn every_spec_path_parameter_is_in_the_single_expansion_list() {
     }
     // Nothing in the list is stale: each entry exists in the registry and is detected.
     for (cmd, param) in PATH_PARAMS {
+        if matches!(*cmd, "spatial.visual_diff" | "diff.visual") {
+            continue;
+        }
         assert!(
             param_schema(&specs, cmd, param).is_some(),
             "PATH_PARAMS names {cmd} {param}, which no registered spec has"

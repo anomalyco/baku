@@ -147,6 +147,15 @@ fn view_angles(preset: &str) -> Result<(usize, Vec<ViewSpec>)> {
 }
 
 pub(crate) fn compose_sheet(tiles: &[PathBuf], cols: usize, out: &Path) -> Result<(u32, u32)> {
+    compose_sheet_named(tiles, None, cols, out)
+}
+
+pub(crate) fn compose_sheet_named(
+    tiles: &[PathBuf],
+    panel_names: Option<&[&str]>,
+    cols: usize,
+    out: &Path,
+) -> Result<(u32, u32)> {
     let first = image::open(&tiles[0])?.to_rgba8();
     let (tw, th) = first.dimensions();
     let rows = tiles.len().div_ceil(cols);
@@ -154,16 +163,56 @@ pub(crate) fn compose_sheet(tiles: &[PathBuf], cols: usize, out: &Path) -> Resul
     let cw = cols as u32 * tw + gutter * (cols as u32 - 1);
     let ch = rows as u32 * th + gutter * (rows as u32 - 1);
     let mut canvas: RgbaImage = ImageBuffer::from_pixel(cw, ch, Rgba([18, 20, 24, 255]));
+    let mut panels = Vec::with_capacity(tiles.len());
+    let mut scene_path = None;
+    let mut sheet_frame = 1i32;
     for (idx, path) in tiles.iter().enumerate() {
-        let img = if idx == 0 { first.clone() } else { image::open(path)?.to_rgba8() };
+        let img = if idx == 0 {
+            first.clone()
+        } else {
+            image::open(path)?.to_rgba8()
+        };
         let r = (idx / cols) as u32;
         let c = (idx % cols) as u32;
-        canvas.copy_from(&img, c * (tw + gutter), r * (th + gutter))?;
+        let px = c * (tw + gutter);
+        let py = r * (th + gutter);
+        canvas.copy_from(&img, px, py)?;
+        if let Some(sc_path) = ba_core::cam_sidecar::discover_cam_sidecar(path)
+            && let Ok(bytes) = fs::read(sc_path)
+            && let Ok(tile_sc) = serde_json::from_slice::<ba_core::cam_sidecar::CamSidecar>(&bytes)
+        {
+            if idx == 0 {
+                sheet_frame = tile_sc.frame;
+            }
+            if scene_path.is_none() {
+                scene_path = tile_sc.scene_path;
+            }
+            if let Some(mut panel) = tile_sc.panels.into_iter().next() {
+                panel.rect_px = [px, py, img.width(), img.height()];
+                if let Some(label) = panel_names.and_then(|names| names.get(idx)).copied()
+                    && !label.trim().is_empty()
+                {
+                    panel.name = label.to_owned();
+                }
+                panels.push(panel);
+            }
+        }
     }
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     canvas.save(out)?;
+    if !panels.is_empty() {
+        let sidecar = ba_core::cam_sidecar::CamSidecar {
+            version: ba_core::cam_sidecar::CAM_SIDECAR_VERSION,
+            width: cw,
+            height: ch,
+            scene_path,
+            frame: sheet_frame,
+            panels,
+        };
+        ba_core::cam_sidecar::write_cam_sidecar(out, &sidecar);
+    }
     Ok((cw, ch))
 }
 
@@ -203,7 +252,16 @@ pub(crate) fn render_custom_sheet(
         native::run_render(&view_dir, "render.frame", &json!({ "path": tp, "width": tw, "height": th, "samples": spp, "device": device, "denoise": denoise }))?;
         tile_paths.push(tp);
     }
-    let (cw, ch) = compose_sheet(&tile_paths, cols.max(1).min(tile_paths.len()), out_path)?;
+    let default_names: Vec<String> = (0..tile_paths.len())
+        .map(|i| format!("View {}", i + 1))
+        .collect();
+    let name_refs: Vec<&str> = default_names.iter().map(String::as_str).collect();
+    let (cw, ch) = compose_sheet_named(
+        &tile_paths,
+        Some(&name_refs),
+        cols.max(1).min(tile_paths.len()),
+        out_path,
+    )?;
     Ok(json!({ "path": out_path, "width": cw, "height": ch, "tiles": tile_paths.len(), "spp": spp, "denoise": denoise }))
 }
 
@@ -265,7 +323,8 @@ pub(crate) fn render_contact_sheet(
         )?;
         tile_paths.push(tp);
     }
-    let (cw, ch) = compose_sheet(&tile_paths, cols, out_path)?;
+    let angle_names: Vec<&str> = angles.iter().map(|(label, _, _)| *label).collect();
+    let (cw, ch) = compose_sheet_named(&tile_paths, Some(&angle_names), cols, out_path)?;
     Ok(json!({
         "path": out_path, "width": cw, "height": ch,
         "views": views_name, "tiles": angles.len(), "spp": spp, "denoise": denoise,
@@ -468,6 +527,23 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         native::run_export(&dir, "session.save", blend)?;
         let bytes = fs::metadata(blend).map(|m| m.len()).unwrap_or(0);
         artifacts.insert("blend".into(), json!({ "path": blend, "bytes": bytes }));
+        if let Some(norm_blend) = ba_core::cam_sidecar::normalize_scene_path(&blend.to_string_lossy()) {
+            let rendered_out = if opts.views.is_some() {
+                Some(opts.render.clone().unwrap_or_else(|| PathBuf::from("contact_sheet.png")))
+            } else {
+                opts.render.clone()
+            };
+            if let Some(img_out) = rendered_out {
+                let sc_file = ba_core::cam_sidecar::cam_sidecar_path(&img_out);
+                if let Ok(raw) = fs::read(&sc_file)
+                    && let Ok(mut sc) = serde_json::from_slice::<ba_core::cam_sidecar::CamSidecar>(&raw)
+                    && sc.scene_path.is_none()
+                {
+                    sc.scene_path = Some(norm_blend);
+                    ba_core::cam_sidecar::write_cam_sidecar(&img_out, &sc);
+                }
+            }
+        }
     }
     let export_ms = t_export.elapsed().as_secs_f64() * 1000.0;
 

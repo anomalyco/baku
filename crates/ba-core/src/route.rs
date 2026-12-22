@@ -69,6 +69,7 @@ const COMMANDS: &[(&str, Requirement)] = &[
     ("scene.overlaps", EvaluatedScene),
     ("spatial.clearance", EvaluatedScene),
     ("spatial.section", EvaluatedScene),
+    ("spatial.lasso", EvaluatedScene),
     ("camera.project", EvaluatedScene),
     ("camera.fit", EvaluatedScene),
     ("mesh.from_buffers", MeshStack),
@@ -181,7 +182,7 @@ mod tests {
     #[test]
     fn exact_registry() {
         for (rows, specs, count) in [
-            (COMMANDS, specs::all_specs(), 56),
+            (COMMANDS, specs::all_specs(), 57),
             (HELPERS, specs::script_functions(), 9),
         ] {
             let mut registered: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();

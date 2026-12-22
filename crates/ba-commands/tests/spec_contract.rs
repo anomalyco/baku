@@ -27,6 +27,7 @@ const COMMANDS: &[&str] = &[
     "scene.validate",
     "scene.lint",
     "spatial.clearance",
+    "spatial.lasso",
     "spatial.section",
     "scene.overlaps",
     "camera.project",

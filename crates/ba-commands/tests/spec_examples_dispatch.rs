@@ -44,6 +44,7 @@ const SIDE_EFFECTING: &[&str] = &[
     "snapshot.diff",
     "snapshot.restore",
     "snapshot.save",
+    "spatial.lasso",
 ];
 
 fn example_is_safe(cmd: &str, params: &Value) -> bool {

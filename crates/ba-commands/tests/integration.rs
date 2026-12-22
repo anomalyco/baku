@@ -456,6 +456,8 @@ mod step1_session_file;
 #[cfg(feature = "script")]
 #[path = "text_references.rs"]
 mod text_references;
+#[path = "spatial_lasso.rs"]
+mod spatial_lasso;
 #[path = "tilde_expansion.rs"]
 mod tilde_expansion;
 #[path = "verified_sequence.rs"]

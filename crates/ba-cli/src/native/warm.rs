@@ -27,6 +27,8 @@ pub(super) struct CameraMeta {
     pub name: String,
     pub source: String,
     pub auto_selected: bool,
+    #[serde(default)]
+    pub scene_path: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

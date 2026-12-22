@@ -185,6 +185,24 @@ impl Renderer {
                 } else {
                     ("Camera", "scene", false)
                 };
+                if !exr
+                    && let Some(snapshot) = self.studio.snapshot()
+                    && let Some(panel) = ba_core::cam_sidecar::panel_from_snapshot(
+                        &snapshot,
+                        Some(cam_name),
+                        [0, 0, w, h],
+                    )
+                {
+                    let sidecar = ba_core::cam_sidecar::CamSidecar {
+                        version: ba_core::cam_sidecar::CAM_SIDECAR_VERSION,
+                        width: w,
+                        height: h,
+                        scene_path: camera.and_then(|m| m.scene_path.clone()),
+                        frame,
+                        panels: vec![panel],
+                    };
+                    ba_core::cam_sidecar::write_cam_sidecar(&path, &sidecar);
+                }
                 let mut result = json!({
                     "path": path,
                     "frame": frame,
@@ -515,6 +533,7 @@ fn main() {
             name: "Camera".into(),
             source: "scene".into(),
             auto_selected: false,
+            scene_path: None,
         };
 
         // 1. PNG still with percentage scaling: verifies exact 8-key ImageStats parity.

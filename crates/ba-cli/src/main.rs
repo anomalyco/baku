@@ -270,6 +270,20 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     // Normalize the same unambiguous scalar strings as the daemon. Keep
     // deprecated keys intact for the daemon's existing warning path.
     ba_spec::coerce_params(&mut params, &spec.params_schema);
+    if command == "spatial.lasso" {
+        for key in ["image", "cam_meta", "scene", "out_crop"] {
+            if let Some(path) = params[key].as_str() {
+                if path.starts_with('~') {
+                    params[key] = serde_json::json!(ba_protocol::platform::expand_home(path));
+                } else if !path.starts_with("//")
+                    && !std::path::Path::new(path).is_absolute()
+                    && let Ok(absolute) = std::path::absolute(path)
+                {
+                    params[key] = Value::String(absolute.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
     if matches!(
         command,
         "bake"

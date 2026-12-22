@@ -64,6 +64,7 @@ pub const COMMANDS: &[&str] = &[
     "mesh.compare",
     "mesh.evaluate",
     "spatial.clearance",
+    "spatial.lasso",
     "spatial.section",
     "camera.project",
     "camera.fit",

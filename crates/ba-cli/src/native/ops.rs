@@ -170,6 +170,17 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
         }
         "scene.overlaps" => super::spatial::overlaps(dir, p),
         "spatial.clearance" => super::spatial::clearance(dir, p),
+        "spatial.lasso" => {
+            let checkpoint = if p["scene"].as_str().is_none_or(|s| s.trim().is_empty())
+                && dir.join("scene.bin").is_file()
+            {
+                Some(super::document::checkpoint(dir)?)
+            } else {
+                None
+            };
+            ba_core::lasso::run_standalone_lasso(p, checkpoint.as_deref())
+                .map_err(|e| anyhow::anyhow!("{}", e.message))
+        }
         "mesh.compare" => {
             let a = p["a"].as_str().or_else(|| p["object_a"].as_str()).or_else(|| p["source"].as_str())
                 .context("mesh.compare requires 'a' and 'b'")?;

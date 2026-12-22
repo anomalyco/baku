@@ -235,6 +235,153 @@ pub(super) fn section_spec() -> CommandSpec {
     }
 }
 
+pub(super) fn lasso_spec() -> CommandSpec {
+    let vec3_or_null = |description: &str| {
+        json!({
+            "anyOf": [
+                {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                {"type": "null"}
+            ],
+            "description": description
+        })
+    };
+    let poly_2d = |description: &str| {
+        json!({
+            "type": "array",
+            "minItems": 3,
+            "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+            "description": description
+        })
+    };
+    CommandSpec {
+        name: "spatial.lasso".into(),
+        category: "spatial".into(),
+        summary: "Resolve a 2D lasso or rectangle on a rendered PNG or contact sheet into exact 3D surface coordinates, normals, hit objects, and an optional annotated crop PNG.".into(),
+        description: "Pure-Rust raycast from a 2D image region (polygon, polygon_px, or rect, top-left origin) through <image>.cam.json camera panel metadata against evaluated renderable solid triangle BVHs. Supports single-frame renders and multi-panel perspective/orthographic contact sheets, optional out_crop annotated PNG output, and emits a structured agent_prompt.".into(),
+        side_effects: "Optional out_crop PNG written when requested; temporary playhead evaluation never mutates the active session.".into(),
+        cost_hint: "Pure-Rust BVH raycast over dense interior grid (< 15 ms).".into(),
+        params_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["image"],
+            "oneOf": [
+                {"required": ["polygon"]},
+                {"required": ["polygon_px"]},
+                {"required": ["rect"]}
+            ],
+            "properties": {
+                "image": {"type": "string", "minLength": 1, "description": "Path to rendered PNG image file (single frame or contact sheet)."},
+                "polygon": poly_2d("Normalized 2D lasso vertices [[u, v], ...] in [0..1] with top-left origin (0, 0) to (1, 1)."),
+                "polygon_px": poly_2d("Pixel-space 2D lasso vertices [[x, y], ...] with top-left origin."),
+                "rect": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}, "description": "Normalized 2D rectangle [u0, v0, u1, v1] in [0..1] with top-left origin."},
+                "cam_meta": {
+                    "anyOf": [
+                        {"type": "string", "minLength": 1},
+                        {"type": "object"}
+                    ],
+                    "description": "Camera sidecar JSON file path or inline camera metadata object; defaults to <image>.cam.json (fallback <stem>.cam.json)."
+                },
+                "scene": {"type": "string", "minLength": 1, "description": "Optional .blend scene file path to evaluate instead of the active session scene."},
+                "frame": {"type": "integer", "minimum": -1048574, "maximum": 1048574, "description": "Frame to evaluate at; defaults to cam_meta.frame or the active scene frame."},
+                "out_crop": {"type": "string", "minLength": 1, "description": "Optional PNG file path for a cropped view around the lasso with context margin and high-contrast outline."},
+                "margin": {"type": "number", "minimum": 0.0, "maximum": 10.0, "default": 0.35, "description": "Context margin around the lasso 2D bounding box as a fraction of its max dimension (minimum 24 px, clamped to image bounds)."},
+                "note": {"type": "string", "description": "Optional user comment or repair instruction included in agent_prompt."},
+                "objects": names("Only these objects are hit-tested. Defaults to every renderable object visible to the camera."),
+                "exclude": names("Objects never hit.")
+            }
+        }),
+        result_schema: json!({
+            "type": "object",
+            "required": [
+                "hit", "rays_cast", "hit_count", "hit_objects", "center", "nearest",
+                "normal", "bbox", "radius", "panel", "panels_hit", "frame", "image",
+                "image_size", "lasso_bbox_px", "lasso_bbox_norm", "crop", "agent_prompt",
+                "elapsed_ms"
+            ],
+            "properties": {
+                "hit": {"type": "boolean"},
+                "rays_cast": {"type": "integer", "minimum": 0},
+                "hit_count": {"type": "integer", "minimum": 0},
+                "hit_objects": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["name", "coverage_pct", "hit_share_pct", "hit_count"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "name": {"type": "string"},
+                            "coverage_pct": {"type": "number", "minimum": 0.0},
+                            "hit_share_pct": {"type": "number", "minimum": 0.0},
+                            "hit_count": {"type": "integer", "minimum": 1}
+                        }
+                    }
+                },
+                "center": vec3_or_null("Mean 3D world hit position in meters; null when hit is false."),
+                "nearest": vec3_or_null("Closest 3D world hit position to the camera in meters; null when hit is false."),
+                "normal": vec3_or_null("Normalized average surface normal oriented toward the camera; null when hit is false."),
+                "bbox": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "required": ["min", "max"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "min": vec3("Minimum 3D hit coordinates."),
+                                "max": vec3("Maximum 3D hit coordinates.")
+                            }
+                        },
+                        {"type": "null"}
+                    ]
+                },
+                "radius": {"type": "number", "minimum": 0.0, "description": "Maximum Euclidean distance in meters from center to any 3D hit point."},
+                "panel": {"type": ["string", "null"], "description": "Primary camera panel name."},
+                "panels_hit": {"type": "array", "items": {"type": "string"}},
+                "frame": {"type": "integer"},
+                "image": {"type": "string"},
+                "image_size": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+                "lasso_bbox_px": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                "lasso_bbox_norm": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                "crop": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "required": ["path", "rect_px", "width", "height", "bytes"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "path": {"type": "string"},
+                                "rect_px": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
+                                "width": {"type": "integer", "minimum": 1},
+                                "height": {"type": "integer", "minimum": 1},
+                                "bytes": {"type": "integer", "minimum": 0}
+                            }
+                        },
+                        {"type": "null"}
+                    ]
+                },
+                "out_path": {"type": "string", "description": "Present when out_crop was written; path to the cropped annotated PNG."},
+                "note": {"type": "string"},
+                "agent_prompt": {"type": "string"},
+                "elapsed_ms": {"type": "number", "minimum": 0.0}
+            }
+        }),
+        examples: vec![
+            CommandExample {
+                params: json!({
+                    "image": "/work/hero.png",
+                    "polygon": [[0.42, 0.31], [0.56, 0.31], [0.54, 0.48], [0.41, 0.46]],
+                    "out_crop": "/work/hero_lasso_crop.png",
+                    "note": "fix the dent behind the ear"
+                }),
+                note: "Resolve a 2D polygon lasso on a rendered PNG into 3D coordinates and write an annotated crop PNG.".into(),
+            },
+        ],
+        mutating: false,
+        scene_write: crate::schema::SceneWrite::Never,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
 pub(super) fn lint_spec() -> CommandSpec {
     CommandSpec {
         name: "scene.lint".into(),
@@ -306,6 +453,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         clearance_spec(),
         section_spec(),
+        lasso_spec(),
         CommandSpec {
             name: "camera.project".into(),
             category: "camera".into(),

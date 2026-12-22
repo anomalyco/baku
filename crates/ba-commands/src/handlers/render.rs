@@ -2810,11 +2810,15 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let device = DeviceOverride::apply(ctx, params, engine, &engine_source)?;
     let _denoise_param = DenoiseParamGuard::apply(get_bool(params, "denoise")?);
     let isolate = isolate::IsolateGuard::apply(ctx.engine, params)?;
-    let view = params
+    let parsed_view = params
         .get("view")
-        .map(|value| {
+        .map(|value| View::parse(value, "view"))
+        .transpose()?;
+    let view = parsed_view
+        .as_ref()
+        .map(|v| {
             let camera = ViewCamera::new(ctx.engine)?;
-            camera.aim(ctx.engine, &View::parse(value, "view")?)?;
+            camera.aim(ctx.engine, v)?;
             Ok::<_, CommandError>(camera)
         })
         .transpose()?;
@@ -3063,6 +3067,22 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         .unwrap_or_else(|| rna_str(ctx.engine, "scene.render.engine").unwrap_or_default());
     let (device_used, cpu_warning) =
         render_device_report(ctx.engine, &engine_name, params["device"].as_str());
+    let cam_sidecar = if format == "PNG"
+        && !out.starts_with(&ctx.state.scratch_dir)
+        && !ba_core::cam_sidecar::is_internal_staging_file(&out)
+    {
+        capture_frame_cam_sidecar(
+            ctx.engine,
+            frame,
+            camera_name.as_deref(),
+            parsed_view.as_ref(),
+            (width, height, percentage),
+            (width_px, height_px),
+            crop.then_some(border).flatten(),
+        )
+    } else {
+        None
+    };
     drop(_wireframe);
     drop(_denoise_param);
     film.restore(ctx.engine);
@@ -3148,6 +3168,9 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         )
     })?;
     dirs.commit();
+    if let Some(sidecar) = &cam_sidecar {
+        ba_core::cam_sidecar::write_cam_sidecar(&out, sidecar);
+    }
     Ok(result)
 }
 
@@ -3591,6 +3614,19 @@ fn handle_contact_sheet_scene(
         })
         .collect();
     let cells_path = write_cells(Some(ctx.engine), &out, &cells, &sheet_cells, cols)?;
+    if !out.starts_with(&ctx.state.scratch_dir)
+        && !ba_core::cam_sidecar::is_internal_staging_file(&out)
+    {
+        write_sheet_cam_sidecar(
+            ctx.engine,
+            &out,
+            (sheet_w_out, sheet_h_out),
+            frames.first().copied().unwrap_or_else(|| current_frame(ctx.engine)),
+            views.is_some(),
+            &cells,
+            &sheet_cells,
+        );
+    }
 
     let requested = frames.len() as f64;
     // Per-frame times come from the frame-write callbacks; fall back to the call average if
@@ -3767,6 +3803,98 @@ fn write_cells(
         )
     })?;
     Ok(path)
+}
+
+fn capture_frame_cam_sidecar(
+    eng: &mut NativeEngine,
+    frame: i32,
+    camera_name: Option<&str>,
+    parsed_view: Option<&View>,
+    (width, height, percentage): (i32, i32, i32),
+    (out_w, out_h): (u32, u32),
+    crop_border: Option<[f32; 4]>,
+) -> Option<ba_core::cam_sidecar::CamSidecar> {
+    let (full_w, full_h) = scale_dims(eng, width, height, percentage);
+    let crop_subwindow = crop_border
+        .and_then(|b| window::render_window([full_w, full_h], b).ok())
+        .filter(|r| *r != [0, 0, full_w, full_h])
+        .map(|r| ([full_w, full_h], r));
+    let meta = views::capture(eng, frame, camera_name, parsed_view, [full_w, full_h]).ok()?;
+    let asp_x = rna_f64(eng, "scene.render.pixel_aspect_x").unwrap_or(1.0);
+    let asp_y = rna_f64(eng, "scene.render.pixel_aspect_y").unwrap_or(1.0);
+    let panel_name = camera_name.unwrap_or(if parsed_view.is_some() {
+        "View"
+    } else {
+        "Camera"
+    });
+    let panel = ba_core::cam_sidecar::panel_from_metadata_json(
+        panel_name,
+        &meta,
+        [0, 0, out_w, out_h],
+        [asp_x, asp_y],
+        crop_subwindow,
+    )?;
+    let scene_path = ba_core::cam_sidecar::normalize_scene_path(&eng.file_path());
+    Some(ba_core::cam_sidecar::CamSidecar {
+        version: ba_core::cam_sidecar::CAM_SIDECAR_VERSION,
+        width: out_w,
+        height: out_h,
+        scene_path,
+        frame,
+        panels: vec![panel],
+    })
+}
+
+fn write_sheet_cam_sidecar(
+    eng: &NativeEngine,
+    sheet: &Path,
+    (sheet_w, sheet_h): (u32, u32),
+    frame: i32,
+    custom_views: bool,
+    cells: &[Cell],
+    composed: &[ba_imaging::CellInfo],
+) {
+    let asp_x = rna_f64(eng, "scene.render.pixel_aspect_x").unwrap_or(1.0);
+    let asp_y = rna_f64(eng, "scene.render.pixel_aspect_y").unwrap_or(1.0);
+    let default_cam = rna_str(eng, "scene.camera");
+    let mut panels = Vec::with_capacity(cells.len());
+    for (cell, comp) in cells.iter().zip(composed) {
+        let Some(meta) = &cell.metadata else {
+            continue;
+        };
+        let panel_name = if custom_views {
+            cell.label.as_str()
+        } else {
+            cell.camera
+                .as_deref()
+                .or(default_cam.as_deref())
+                .unwrap_or(cell.label.as_str())
+        };
+        if let Some(panel) = ba_core::cam_sidecar::panel_from_metadata_json(
+            panel_name,
+            meta,
+            comp.rect,
+            [asp_x, asp_y],
+            None,
+        ) {
+            panels.push(panel);
+        }
+    }
+    if panels.is_empty() {
+        return;
+    }
+    let scene_path = ba_core::cam_sidecar::normalize_scene_path(&eng.file_path());
+    ba_core::cam_sidecar::write_cam_sidecar(
+        sheet,
+        &ba_core::cam_sidecar::CamSidecar {
+            version: ba_core::cam_sidecar::CAM_SIDECAR_VERSION,
+            width: sheet_w,
+            height: sheet_h,
+            scene_path,
+            frame,
+            panels,
+        },
+    );
 }
 
 /// Sheet width a contact sheet's unset tile sizes fill.

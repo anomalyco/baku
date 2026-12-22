@@ -28,7 +28,11 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         // Avoid building unrelated camera and scene schemas for
         // diagnostics, but apply the common job envelope below.
         "scene" if name == "scene.lint" => vec![spatial::lint_spec()],
-        "spatial" => vec![spatial::clearance_spec(), spatial::section_spec()],
+        "spatial" => vec![
+            spatial::clearance_spec(),
+            spatial::section_spec(),
+            spatial::lasso_spec(),
+        ],
         "scene" => {
             let mut all = scene::specs();
             all.extend(spatial::specs());

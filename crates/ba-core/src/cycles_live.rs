@@ -1644,6 +1644,10 @@ impl StudioRenderer {
         }
         Ok(output)
     }
+
+    pub fn snapshot(&self) -> Option<std::sync::Arc<ba_scene_graph::Snapshot>> {
+        self.current.as_ref().map(|(store, _)| store.head())
+    }
 }
 
 #[cfg(all(test, unix))]

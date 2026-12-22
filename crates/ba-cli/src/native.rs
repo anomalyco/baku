@@ -224,8 +224,8 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
         "mesh.boolean" => Requirement::SampledGeometry,
         "mesh.from_buffers" | "mesh.compare" => Requirement::MeshStack,
         "mesh.inspect" | "scene.lint" | "scene.inspect" | "scene.object_inspect"
-        | "scene.validate" | "scene.overlaps" | "spatial.clearance" | "camera.fit"
-        | "camera.project" => Requirement::EvaluatedScene,
+        | "scene.validate" | "scene.overlaps" | "spatial.clearance" | "spatial.lasso"
+        | "camera.fit" | "camera.project" => Requirement::EvaluatedScene,
         "snapshot.save" | "snapshot.diff" | "snapshot.restore" | "snapshot.list" => {
             Requirement::NativeSnapshot
         }
@@ -313,7 +313,8 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             Ok(value)
         }
         "scene.inspect" | "scene.object_inspect" | "scene.validate" | "scene.overlaps"
-        | "spatial.clearance" | "mesh.compare" | "camera.fit" | "camera.project"
+        | "spatial.clearance" | "spatial.lasso" | "mesh.compare" | "camera.fit"
+        | "camera.project"
         | "snapshot.save" | "snapshot.diff" | "snapshot.restore" | "snapshot.list"
         | "render.contact_sheet" | "asset.import" | "cloth.presets" | "fluid.presets"
         | "cloth.solve" | "fluid.solve" | "rigid.solve" => ops::dispatch(dir, cmd, p),
@@ -676,6 +677,52 @@ fn route(
         return serve("an explicit daemon connection or this session name requires ba-daemon");
     }
     let dir = directory(g);
+    let standalone_lasso = cmd == "spatial.lasso" && !g.daemon && g.request_key.is_none() && {
+        if p["scene"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+            true
+        } else if !g.has_explicit_session() {
+            let sidecar_has_scene = |path: &Path| -> bool {
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .and_then(|v| v.get("scene_path").and_then(Value::as_str).map(|s| !s.trim().is_empty()))
+                    .unwrap_or(false)
+            };
+            let from_meta = match p.get("cam_meta") {
+                Some(Value::Object(map)) => map
+                    .get("scene_path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty()),
+                Some(Value::String(s)) if !s.trim().is_empty() => sidecar_has_scene(Path::new(s)),
+                _ => p["image"]
+                    .as_str()
+                    .and_then(|img| ba_core::cam_sidecar::discover_cam_sidecar(Path::new(img)))
+                    .is_some_and(|sc| sidecar_has_scene(&sc)),
+            };
+            from_meta || (store::owner(&dir)? == store::Owner::None && !reserved(g)?)
+        } else {
+            store::owner(&dir)? == store::Owner::None && !reserved(g)?
+        }
+    };
+    if standalone_lasso {
+        return match ba_core::lasso::run_standalone_lasso(p, None) {
+            Ok(value) => {
+                output::print_json(&value, g.pretty);
+                Ok(0)
+            }
+            Err(err) => {
+                let mut cli_err = CliError::new(err.code.as_str(), err.message);
+                if let Some(hint) = err.fix_hint {
+                    cli_err = cli_err.with_hint(hint);
+                }
+                if let Some(details) = err.details {
+                    cli_err = cli_err.with_details(details);
+                }
+                output::print_error(&cli_err, g.pretty);
+                Ok(cli_err.exit)
+            }
+        };
+    }
     if !dir.exists()
         && (g.no_start && !g.native || cmd == "session.shutdown" || cmd.starts_with("job."))
     {

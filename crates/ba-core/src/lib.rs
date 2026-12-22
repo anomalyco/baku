@@ -3,6 +3,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod blend_bridge;
 pub mod bmesh;
+pub mod cam_sidecar;
 pub mod broker;
 pub mod compiler;
 pub mod cycles_live;
@@ -10,6 +11,7 @@ pub mod dom;
 pub mod geonodes_bridge;
 pub mod glb;
 pub mod ipc;
+pub mod lasso;
 pub mod lightmap;
 pub mod lint;
 pub mod preview_raster;
