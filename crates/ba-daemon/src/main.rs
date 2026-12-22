@@ -53,6 +53,10 @@ fn usage() {
 
 fn main() {
     let first = std::env::args_os().nth(1);
+    if matches!(first.as_deref().and_then(std::ffi::OsStr::to_str), Some("--help" | "-h")) {
+        usage();
+        return;
+    }
     #[cfg(feature = "farm")]
     if matches!(
         first.as_deref().and_then(std::ffi::OsStr::to_str),
