@@ -290,6 +290,11 @@ pub(crate) enum Bku2ActorReq {
         seq: u64,
         reply: Sender<Result<Bku2DragSample, String>>,
     },
+    CommitDragEnd {
+        trace_id: u64,
+        seq: u64,
+        reply: Sender<Result<Bku2TimelineSample, String>>,
+    },
     ClipSelect {
         actor: String,
         clip: String,
@@ -1359,9 +1364,6 @@ impl ActorBku2Cache {
     pub(crate) fn drag_handle(
         &mut self,
         engine: &mut NativeEngine,
-        state: &mut SessionState,
-        cas: &BlobCas,
-        bump_rev: impl FnOnce() -> u64,
         current_rev: u64,
         handle_id: &str,
         phase: u8,
@@ -1507,18 +1509,29 @@ impl ActorBku2Cache {
             overlay_bytes,
         };
 
-        if phase != 2 {
-            return Ok(Bku2DragSample {
-                rev: current_rev,
-                meta,
-                data,
-                committed_timeline: None,
-            });
-        }
+        Ok(Bku2DragSample {
+            rev: current_rev,
+            meta,
+            data,
+            committed_timeline: None,
+        })
+    }
 
-        // Phase 2 (`end`): commit solved bone pose channels & keyframe cleanly into Blender Action + studio state!
+    pub(crate) fn commit_drag_end(
+        &mut self,
+        engine: &mut NativeEngine,
+        state: &mut SessionState,
+        cas: &BlobCas,
+        bump_rev: impl FnOnce() -> u64,
+        trace_id: u64,
+        seq: u64,
+    ) -> Result<Bku2TimelineSample, String> {
+        let Some(ref ik_ref) = self.live_ik else {
+            let rev = bump_rev();
+            return self.sample_timeline(engine, cas, rev, None, trace_id, seq);
+        };
         let (rig_handle, rig_name, actor_name, frame_to_key, chan_updates) = {
-            let ik = self.live_ik.as_ref().unwrap();
+            let ik = ik_ref;
             let mut d_arm_all = Vec::with_capacity(ik.bones.len());
             let mut p_arm_all = Vec::with_capacity(ik.bones.len());
             for b in &ik.bones {
@@ -1560,6 +1573,8 @@ impl ActorBku2Cache {
             .iter()
             .map(|(n, q, l)| (n.as_str(), (q, *l)))
             .collect();
+        let mut batch_channels: Vec<(String, Vec<f32>)> = Vec::new();
+        let mut any_pose_changed = false;
         {
             let mut edits = engine.field_edits();
             let obj_val = engine.value(rig_handle).map_err(|e| e.to_string())?;
@@ -1570,34 +1585,60 @@ impl ActorBku2Cache {
                     }
                     let bname = ch.string("name");
                     if let Some(&(q_wxyz, loc_opt)) = by_bone.get(bname) {
-                        if let Some(rm) = ch.field("rotmode") {
-                            let _ = edits.int(rm, 0);
-                        }
-                        if let Some(qf) = ch.field("quat") {
-                            for (k, &val) in q_wxyz.iter().enumerate() {
-                                if let Some(elem) = qf.at(k) {
-                                    let _ = edits.float(elem, val);
+                        let old_q = ch.floats::<4>("quat");
+                        let q_dot = old_q[0] * q_wxyz[0]
+                            + old_q[1] * q_wxyz[1]
+                            + old_q[2] * q_wxyz[2]
+                            + old_q[3] * q_wxyz[3];
+                        let q_changed = (1.0 - q_dot.abs()) > 1e-5;
+                        let mut l_changed = false;
+                        if let Some(loc) = loc_opt {
+                            let old_l = ch.floats::<3>("loc");
+                            l_changed = (old_l[0] - loc[0]).abs() > 1e-4
+                                || (old_l[1] - loc[1]).abs() > 1e-4
+                                || (old_l[2] - loc[2]).abs() > 1e-4;
+                            if l_changed {
+                                any_pose_changed = true;
+                                if let Some(lf) = ch.field("loc") {
+                                    for (k, &val) in loc.iter().enumerate() {
+                                        if let Some(elem) = lf.at(k) {
+                                            let _ = edits.float(elem, val);
+                                        }
+                                    }
                                 }
+                                batch_channels.push((
+                                    format!("pose.bones[\"{bname}\"].location"),
+                                    vec![loc[0], loc[1], loc[2]],
+                                ));
                             }
                         }
-                        if let Some(loc) = loc_opt
-                            && let Some(lf) = ch.field("loc")
-                        {
-                            for (k, &val) in loc.iter().enumerate() {
-                                if let Some(elem) = lf.at(k) {
-                                    let _ = edits.float(elem, val);
+                        if q_changed || l_changed {
+                            any_pose_changed = true;
+                            if let Some(rm) = ch.field("rotmode") {
+                                let _ = edits.int(rm, 0);
+                            }
+                            if let Some(qf) = ch.field("quat") {
+                                for (k, &val) in q_wxyz.iter().enumerate() {
+                                    if let Some(elem) = qf.at(k) {
+                                        let _ = edits.float(elem, val);
+                                    }
                                 }
                             }
+                            batch_channels.push((
+                                format!("pose.bones[\"{bname}\"].rotation_quaternion"),
+                                vec![q_wxyz[0], q_wxyz[1], q_wxyz[2], q_wxyz[3]],
+                            ));
                         }
                     }
                 }
             }
-            engine
-                .with_deferred_eval(|eng| eng.apply_fields(edits))
-                .map_err(|e| e.to_string())?;
+            if any_pose_changed {
+                engine
+                    .with_deferred_eval(|eng| eng.apply_fields(edits))
+                    .map_err(|e| e.to_string())?;
+            }
         }
 
-        // Ensure Action exists and insert keyframe at `frame_to_key` without CPU-reskinning 135k vertices!
         let active_clip_name = engine
             .with_deferred_eval(|eng| -> ba_core::dom::Result<String> {
                 let _ = eng.animation_data_create(rig_handle);
@@ -1615,30 +1656,12 @@ impl ActorBku2Cache {
                     eng.bind_action(rig_handle, Some((created, 0)))?;
                     name
                 };
-                for (bname, q_wxyz, loc_opt) in &chan_updates {
-                    if let Some(loc) = loc_opt {
-                        let lpath = format!("pose.bones[\"{bname}\"].location");
-                        let _ = eng.keyframes_insert(
-                            rig_handle,
-                            &lpath,
-                            &[(frame_to_key as f64, vec![loc[0], loc[1], loc[2]])],
-                        );
-                    }
-                    let moved = (q_wxyz[0].abs() - 1.0).abs() > 1e-5
-                        || q_wxyz[1].abs() > 1e-5
-                        || q_wxyz[2].abs() > 1e-5
-                        || q_wxyz[3].abs() > 1e-5;
-                    if moved || loc_opt.is_some() {
-                        let qpath = format!("pose.bones[\"{bname}\"].rotation_quaternion");
-                        let _ = eng.keyframes_insert(
-                            rig_handle,
-                            &qpath,
-                            &[(
-                                frame_to_key as f64,
-                                vec![q_wxyz[0], q_wxyz[1], q_wxyz[2], q_wxyz[3]],
-                            )],
-                        );
-                    }
+                if !batch_channels.is_empty() {
+                    let _ = eng.keyframes_insert_frame_batch(
+                        rig_handle,
+                        frame_to_key as f64,
+                        &batch_channels,
+                    );
                 }
                 record_animator_key_provenance(
                     eng,
@@ -1657,15 +1680,7 @@ impl ActorBku2Cache {
             ik.doc_gen = engine.doc_generation();
         }
         let next_rev = bump_rev();
-        let timeline =
-            self.sample_timeline(engine, cas, next_rev, Some(&active_clip_name), trace_id, seq)?;
-
-        Ok(Bku2DragSample {
-            rev: next_rev,
-            meta,
-            data,
-            committed_timeline: Some(timeline),
-        })
+        self.sample_timeline(engine, cas, next_rev, Some(&active_clip_name), trace_id, seq)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2246,7 +2261,7 @@ fn record_animator_key_provenance(
             false,
         );
         if let Ok(encoded) = serde_json::to_string(&meta) {
-            let _ = engine.idprop_set(scene_h, "baku_anim_studio", Value::String(encoded));
+            engine.stage_deferred_idprop_string(scene_h, "baku_anim_studio", encoded);
         }
     }
 
@@ -2281,7 +2296,7 @@ fn record_animator_key_provenance(
             }));
         }
         if let Ok(encoded) = serde_json::to_string(&studio) {
-            let _ = engine.idprop_set(rig_handle, "baku_anim_studio_v1", Value::String(encoded));
+            engine.stage_deferred_idprop_string(rig_handle, "baku_anim_studio_v1", encoded);
         }
     }
 }
@@ -2360,9 +2375,6 @@ pub(crate) fn handle_actor_req(
             let rev = cur_rev();
             let res = cache.drag_handle(
                 engine,
-                state,
-                &shared.bku2_blobs,
-                bump_rev_animator,
                 rev,
                 &handle_id,
                 phase,
@@ -2372,7 +2384,22 @@ pub(crate) fn handle_actor_req(
                 trace_id,
                 seq,
             );
-            if phase == 2 && res.is_ok() {
+            let _ = reply.send(res);
+        }
+        Bku2ActorReq::CommitDragEnd {
+            trace_id,
+            seq,
+            reply,
+        } => {
+            let res = cache.commit_drag_end(
+                engine,
+                state,
+                &shared.bku2_blobs,
+                bump_rev_animator,
+                trace_id,
+                seq,
+            );
+            if res.is_ok() {
                 playback.frame_changed();
             }
             let _ = reply.send(res);
@@ -3297,6 +3324,9 @@ fn action_worker_loop(
         }
 
         let reply = execute_action(&current, &conn, &out, &shared, &tx, &runtime_root);
+        if reply.seq == 0 && current.seq != 0 {
+            continue;
+        }
         conn.acked_seq.fetch_max(current.seq, Ordering::AcqRel);
         if out.enqueue(&Frame::Reply(reply)).is_err() {
             break;
@@ -3529,23 +3559,44 @@ fn execute_action(
                             });
                             let _ = out.enqueue_with_prio(&eph, PRIO_INTERACTIVE, None);
                         }
-                        if let Some(tl) = sample.committed_timeline {
-                            // Update subscription cursor so subscription_push_loop doesn't double-push
-                            mark_sub_rev(conn, Topic::AnimTimeline, tl.rev);
-                            if let Ok(body_bytes) = tl.body.encode() {
-                                let sf = conn.authorize_and_pack_state(
-                                    Topic::AnimTimeline,
-                                    tl.rev,
-                                    tl.rev.saturating_sub(1),
-                                    action.trace_id,
-                                    ActorRole::Animator,
-                                    body_bytes,
-                                    tl.refs,
-                                    tl.candidate_inlines,
-                                );
-                                let _ = out.enqueue(&Frame::State(sf));
+                        if phase == 2 {
+                            // Enqueue Reply immediately so mouse-up acks in < 1 ms, then commit single-pass keyframe batch in FIFO order!
+                            let immediate = finalize_idempotency(
+                                action,
+                                conn,
+                                Reply::ok(action.seq, action.trace_id, sample.rev, None),
+                            );
+                            conn.acked_seq.fetch_max(action.seq, Ordering::AcqRel);
+                            drop(action_span);
+                            let _ = out.enqueue(&Frame::Reply(immediate.clone()));
+                            let (c_tx, c_rx) = mpsc::channel();
+                            if tx
+                                .send(ActorMsg::Bku2(Bku2ActorReq::CommitDragEnd {
+                                    trace_id: action.trace_id,
+                                    seq: action.seq,
+                                    reply: c_tx,
+                                }))
+                                .is_ok()
+                                && let Ok(Ok(tl)) = c_rx.recv()
+                            {
+                                mark_sub_rev(conn, Topic::AnimTimeline, tl.rev);
+                                if let Ok(body_bytes) = tl.body.encode() {
+                                    let sf = conn.authorize_and_pack_state(
+                                        Topic::AnimTimeline,
+                                        tl.rev,
+                                        tl.rev.saturating_sub(1),
+                                        action.trace_id,
+                                        ActorRole::Animator,
+                                        body_bytes,
+                                        tl.refs,
+                                        tl.candidate_inlines,
+                                    );
+                                    let _ = out.enqueue(&Frame::State(sf));
+                                }
                             }
+                            return Reply::superseded(0, 0, 0);
                         }
+                        let _ = sample.committed_timeline;
                         Reply::ok(action.seq, action.trace_id, sample.rev, None)
                     }
                     Ok(Err(err)) => {

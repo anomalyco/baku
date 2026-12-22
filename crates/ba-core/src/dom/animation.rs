@@ -1709,6 +1709,41 @@ impl NativeEngine {
             Ok(())
         })
     }
+    /// Key multiple properties on the same owner at a single frame in ONE `Edit` pass.
+    pub fn keyframes_insert_frame_batch(
+        &mut self,
+        h: Handle,
+        frame: f64,
+        channels: &[(String, Vec<f32>)],
+    ) -> Result<()> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        self.writable(h)?;
+        let frame_f = self.frame_f32(Some(frame))?;
+        let first_owner = self.animation_owner(h, &channels[0].0)?;
+        let mut prepared = Vec::with_capacity(channels.len());
+        for (path, values) in channels {
+            if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+                return Err(ShimError::value("invalid animation data path"));
+            }
+            if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
+                return Err(ShimError::value(format!("invalid key values for {path:?}")));
+            }
+            let owner = self.animation_owner(h, path)?;
+            prepared.push((owner.action_path, values.clone()));
+        }
+        self.edit(move |e| {
+            let mut container = prepared_container(e, &first_owner)?;
+            for (action_path, values) in &prepared {
+                for (array_index, &val) in values.iter().enumerate() {
+                    upsert_curve(e, &mut container, action_path, array_index as i32, frame_f, val)?;
+                }
+            }
+            finalize_container(e, &container)?;
+            Ok(())
+        })
+    }
     pub fn keyframe_delete(
         &mut self,
         h: Handle,

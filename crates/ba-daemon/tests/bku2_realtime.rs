@@ -487,8 +487,13 @@ fn bku2_realtime_scene_scm_rights_clip_select_drag_ik_preemption_and_bperf() -> 
     client.send(&Frame::Action(act_fight), PRIO_INTERACTIVE)?;
     let (fight_tl_opt, _) = drain_until_reply(&mut client, 102)?;
     let fight_repeat_elapsed = t_fight_start.elapsed();
+    #[cfg(not(debug_assertions))]
     assert!(
         fight_repeat_elapsed < Duration::from_millis(5),
+        "cached ClipSelect took {fight_repeat_elapsed:?} (wave cold took {wave_elapsed:?})"
+    );
+    assert!(
+        fight_repeat_elapsed < Duration::from_millis(25),
         "cached ClipSelect took {fight_repeat_elapsed:?} (wave cold took {wave_elapsed:?})"
     );
     let fight_tl = fight_tl_opt.context("missing State(AnimTimeline) on ClipSelect(fight-stance)")?;
@@ -541,9 +546,14 @@ fn bku2_realtime_scene_scm_rights_clip_select_drag_ik_preemption_and_bperf() -> 
     client.send(&Frame::Action(drag_move), PRIO_INTERACTIVE)?;
     let (_, move_extras) = drain_until_reply(&mut client, 105)?;
     let drag_elapsed = t_drag.elapsed();
+    #[cfg(not(debug_assertions))]
     assert!(
         drag_elapsed < Duration::from_millis(5),
         "DragHandle(move) took {drag_elapsed:?} (expected < 5 ms)"
+    );
+    assert!(
+        drag_elapsed < Duration::from_millis(25),
+        "DragHandle(move) took {drag_elapsed:?}"
     );
 
     let eph_pose = move_extras
