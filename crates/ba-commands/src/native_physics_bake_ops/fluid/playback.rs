@@ -791,10 +791,11 @@ fn rain_streak_surface(config: &RainConfig, streaks: &[Streak]) -> Result<Surfac
             tail = center - half;
             head = center + half;
         }
-        let peak = glint * (close.w / projected.max(close.w)).sqrt();
+        let opacity = (config.optics.opacity * 0.55).clamp(0.05, 0.78);
+        let peak = (glint * (close.w / projected.max(close.w)).sqrt()).clamp(0.0, 1.0) * opacity;
         let phase = (glint * 23.0).fract();
-        let offset = side * (1.16 * radius);
-        let ridge = tail.lerp(head, 0.38 + 0.26 * phase) + facing * (0.2 * radius);
+        let offset = side * radius;
+        let ridge = tail.lerp(head, 0.38 + 0.26 * phase) + facing * (0.15 * radius);
         let vertices = [tail, ridge - offset, head, ridge + offset];
         let vertex_weights = [
             0.0,

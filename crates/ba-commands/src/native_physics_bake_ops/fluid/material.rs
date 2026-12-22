@@ -448,29 +448,42 @@ impl RainMaterials {
             .then(|| {
                 let look = rain_look(config, config.preset == RainPreset::BloodRain);
                 let optics = config.optics;
-                rain_graph(engine, 1, "streaks", &(&look, optics), |graph| {
+                rain_graph(engine, 2, "streaks", &(&look, optics), |graph| {
                     principled(graph, &look)?;
+                    graph.flag(PRINCIPLED, "Thin Wall", true)?;
                     let [r, g, b] = optics.tint;
-                    graph.color(PRINCIPLED, "Base Color", [r, g, b, 0.9])?;
-                    graph.color(PRINCIPLED, "Emission Color", [r, g, b, 1.0])?;
-                    graph.scalar(
-                        PRINCIPLED,
-                        "Emission Strength",
-                        (optics.glint * 0.08).clamp(0.0, 2.0),
-                    )?;
+                    graph.color(PRINCIPLED, "Base Color", [r, g, b, 1.0])?;
+                    graph.color(PRINCIPLED, "Emission Color", [0.0, 0.0, 0.0, 1.0])?;
+                    graph.scalar(PRINCIPLED, "Emission Strength", 0.0)?;
                     graph.scalar(PRINCIPLED, "IOR", look.ior)?;
                     graph.scalar(
                         PRINCIPLED,
                         "Roughness",
-                        optics.roughness.hypot(0.08).min(1.0),
+                        optics.roughness.clamp(0.015, 0.14),
                     )?;
-                    graph.scalar(PRINCIPLED, "Transmission Weight", 0.84)?;
-                    graph.scalar(PRINCIPLED, "Coat Weight", look.coat_weight.max(0.32))?;
-                    graph.scalar(
-                        PRINCIPLED,
-                        "Coat Roughness",
-                        look.coat_roughness.max(0.04),
-                    )
+                    graph.scalar(PRINCIPLED, "Transmission Weight", 0.88)?;
+                    graph.scalar(PRINCIPLED, "Coat Weight", look.coat_weight.max(0.65))?;
+                    graph.scalar(PRINCIPLED, "Coat Roughness", 0.03)?;
+                    // Feather streak quads smoothly to zero alpha at tail/head tips using
+                    // the per-vertex rain_weight attribute (already scaled by optics.opacity).
+                    let tree = graph.tree()?;
+                    let attr = graph
+                        .engine
+                        .create_node_at(tree, "ShaderNodeAttribute", "RainWeight", [-320.0, -180.0])
+                        .map_err(text)?;
+                    graph
+                        .engine
+                        .create_output_socket(attr, "NodeSocketFloat", "Fac", "Fac")
+                        .map_err(text)?;
+                    graph
+                        .engine
+                        .set_json(
+                            attr,
+                            "attribute_name",
+                            serde_json::Value::String("rain_weight".to_owned()),
+                        )
+                        .map_err(text)?;
+                    graph.link("RainWeight", "Fac", PRINCIPLED, "Alpha")
                 })
             })
             .transpose()?;
@@ -480,29 +493,50 @@ impl RainMaterials {
                         film: bool|
          -> Result<String> {
             let (look, roughness, blood) = key;
-            rain_graph(engine, 1, label, key, |graph| {
+            rain_graph(engine, 2, label, key, |graph| {
                 let mut filled = look.clone();
-                filled.roughness = *roughness;
+                filled.roughness = if *blood {
+                    roughness.clamp(0.01, 0.08)
+                } else {
+                    *roughness
+                };
                 principled(graph, &filled)?;
                 thin_wall(graph, &filled)?;
-                graph.scalar(PRINCIPLED, "Transmission Weight", 0.97)?;
+                if *blood {
+                    let beam = filled.transmittance(0.018);
+                    graph.color(
+                        PRINCIPLED,
+                        "Base Color",
+                        [
+                            beam[0] * (0.45 + 0.55 * filled.color_thin[0]),
+                            beam[1] * (0.45 + 0.55 * filled.color_thin[1]),
+                            beam[2] * (0.45 + 0.55 * filled.color_thin[2]),
+                            1.0,
+                        ],
+                    )?;
+                    graph.scalar(PRINCIPLED, "Transmission Weight", 0.65)?;
+                    graph.scalar(PRINCIPLED, "Coat Weight", 0.9)?;
+                    graph.scalar(PRINCIPLED, "Coat Roughness", 0.025)?;
+                } else {
+                    graph.scalar(PRINCIPLED, "Transmission Weight", 0.97)?;
+                    graph.scalar(PRINCIPLED, "Coat Weight", filled.coat_weight.max(0.32))?;
+                    graph.scalar(
+                        PRINCIPLED,
+                        "Coat Roughness",
+                        filled.coat_roughness.max(0.04),
+                    )?;
+                }
                 graph.scalar(PRINCIPLED, "IOR", filled.ior)?;
-                graph.scalar(PRINCIPLED, "Coat Weight", filled.coat_weight.max(0.32))?;
-                graph.scalar(
-                    PRINCIPLED,
-                    "Coat Roughness",
-                    filled.coat_roughness.max(0.04),
-                )?;
                 if film {
                     graph.scalar(PRINCIPLED, "Roughness", 0.05)?;
                 }
-                let _ = blood;
                 Ok(())
             })
         };
         let puddle = match &config.puddle {
             Some(puddle) => {
-                let blood = puddle.preset == PuddlePreset::BloodPool;
+                let blood = puddle.preset == PuddlePreset::BloodPool
+                    || config.preset == RainPreset::BloodRain;
                 let look = rain_look(config, blood);
                 let key = (look, config.optics.roughness, blood);
                 Some(receiver(engine, "puddle", &key, false)?)
