@@ -310,15 +310,15 @@ pub(super) fn lasso_spec() -> CommandSpec {
                         "additionalProperties": false,
                         "properties": {
                             "name": {"type": "string"},
-                            "coverage_pct": {"type": "number", "minimum": 0.0},
-                            "hit_share_pct": {"type": "number", "minimum": 0.0},
+                            "coverage_pct": {"type": "number", "minimum": 0.0, "description": "Percentage of cast lasso rays that hit this object (0..100)."},
+                            "hit_share_pct": {"type": "number", "minimum": 0.0, "description": "Percentage of total surface hits accounted for by this object (0..100)."},
                             "hit_count": {"type": "integer", "minimum": 1}
                         }
                     }
                 },
-                "center": vec3_or_null("Mean 3D world hit position in meters; null when hit is false."),
-                "nearest": vec3_or_null("Closest 3D world hit position to the camera in meters; null when hit is false."),
-                "normal": vec3_or_null("Normalized average surface normal oriented toward the camera; null when hit is false."),
+                "center": vec3_or_null("Mean 3D world surface hit position of the lassoed patch in meters; null when hit is false."),
+                "nearest": vec3_or_null("Closest 3D world surface hit position in the lassoed patch to the camera in meters; null when hit is false."),
+                "normal": vec3_or_null("Normalized average outward surface normal of the lassoed patch oriented toward the camera; null when hit is false."),
                 "bbox": {
                     "anyOf": [
                         {
@@ -326,14 +326,14 @@ pub(super) fn lasso_spec() -> CommandSpec {
                             "required": ["min", "max"],
                             "additionalProperties": false,
                             "properties": {
-                                "min": vec3("Minimum 3D hit coordinates."),
-                                "max": vec3("Maximum 3D hit coordinates.")
+                                "min": vec3("Minimum 3D surface hit coordinates of the lassoed patch in meters (not full object bounds)."),
+                                "max": vec3("Maximum 3D surface hit coordinates of the lassoed patch in meters (not full object bounds).")
                             }
                         },
                         {"type": "null"}
                     ]
                 },
-                "radius": {"type": "number", "minimum": 0.0, "description": "Maximum Euclidean distance in meters from center to any 3D hit point."},
+                "radius": {"type": "number", "minimum": 0.0, "description": "Maximum Euclidean distance in meters from surface hit center to any 3D hit point in the lassoed patch."},
                 "panel": {"type": ["string", "null"], "description": "Primary camera panel name."},
                 "panels_hit": {"type": "array", "items": {"type": "string"}},
                 "frame": {"type": "integer"},

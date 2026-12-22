@@ -255,6 +255,15 @@ fn cli_render_frame_ba_run_views_and_ba_call_spatial_lasso_work_without_daemon()
     );
     assert_eq!(live_lasso["hit"], true);
     assert_eq!(live_lasso["hit_objects"][0]["name"], "LiveBox");
+    let live_prompt = live_lasso["agent_prompt"].as_str().unwrap();
+    assert!(
+        live_prompt.contains("Objects: LiveBox (100.0% of lasso rays, 100.0% hit share)"),
+        "{live_prompt}"
+    );
+    assert!(live_prompt.contains("
+Surface Hit Center: ["), "{live_prompt}");
+    assert!(live_prompt.contains("
+Surface Hit BBox: min ["), "{live_prompt}");
     let center = live_lasso["center"].as_array().unwrap();
     assert!((center[0].as_f64().unwrap() - 0.0).abs() < 1e-3);
     assert!((center[1].as_f64().unwrap() - (-1.0)).abs() < 1e-3);

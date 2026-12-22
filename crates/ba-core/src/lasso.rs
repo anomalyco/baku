@@ -1328,30 +1328,30 @@ fn build_hit_prompt(
             let cov = (count as f64 / rays_cast.max(1) as f64) * 100.0;
             let share = (count as f64 / total_hits.max(1) as f64) * 100.0;
             format!(
-                "{} ({cov:.1}% coverage, {share:.1}% share)",
+                "{} ({cov:.1}% of lasso rays, {share:.1}% hit share)",
                 surfaces[idx].name
             )
         })
         .collect();
     lines.push(format!("Objects: {}", obj_summary.join(", ")));
     lines.push(format!(
-        "Center: [{:.4}, {:.4}, {:.4}] m",
+        "Surface Hit Center: [{:.4}, {:.4}, {:.4}] m",
         center[0], center[1], center[2]
     ));
     lines.push(format!(
-        "Nearest: [{:.4}, {:.4}, {:.4}] m",
+        "Nearest Surface Hit: [{:.4}, {:.4}, {:.4}] m",
         nearest[0], nearest[1], nearest[2]
     ));
     lines.push(format!(
-        "Normal: [{:.4}, {:.4}, {:.4}]",
+        "Surface Normal: [{:.4}, {:.4}, {:.4}]",
         normal[0], normal[1], normal[2]
     ));
     lines.push(format!(
-        "BBox: min [{:.4}, {:.4}, {:.4}] .. max [{:.4}, {:.4}, {:.4}] m",
+        "Surface Hit BBox: min [{:.4}, {:.4}, {:.4}] .. max [{:.4}, {:.4}, {:.4}] m",
         bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]
     ));
     lines.push(format!(
-        "Radius: {:.4} m ({:.1} mm)",
+        "Surface Hit Radius: {:.4} m ({:.1} mm)",
         radius,
         radius * 1000.0
     ));

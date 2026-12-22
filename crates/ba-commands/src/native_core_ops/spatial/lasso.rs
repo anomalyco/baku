@@ -349,12 +349,23 @@ mod tests {
             5e-3,
             "cube bbox.max",
         );
+        let cube_prompt = cube_hit["agent_prompt"].as_str().unwrap();
+        assert!(cube_prompt.contains("smooth front panel"), "{cube_prompt}");
         assert!(
-            cube_hit["agent_prompt"]
-                .as_str()
-                .unwrap()
-                .contains("smooth front panel")
+            cube_prompt.contains("Objects: TargetCube (100.0% of lasso rays, 100.0% hit share)"),
+            "{cube_prompt}"
         );
+        assert!(!cube_prompt.contains("% coverage"), "{cube_prompt}");
+        assert!(cube_prompt.contains("
+Surface Hit Center: ["), "{cube_prompt}");
+        assert!(cube_prompt.contains("
+Nearest Surface Hit: ["), "{cube_prompt}");
+        assert!(cube_prompt.contains("
+Surface Normal: ["), "{cube_prompt}");
+        assert!(cube_prompt.contains("
+Surface Hit BBox: min ["), "{cube_prompt}");
+        assert!(cube_prompt.contains("
+Surface Hit Radius: "), "{cube_prompt}");
 
         // Sphere centered at (3, 0, 0), camera at (3, -6, 0) looking +Y with explicit view_plane.
         // Tight lasso [0.49, 0.49, 0.51, 0.51] around the pole (3.0, -1.0, 0.0).

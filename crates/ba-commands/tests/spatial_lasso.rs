@@ -327,6 +327,21 @@ fn render_frame_and_contact_sheet_sidecars_feed_spatial_lasso_end_to_end() {
     assert_close3(as_vec3(&hit0["normal"]), [0.0, -1.0, 0.0], 1e-6, "sheet panel 0 normal");
     assert!(crop0.is_file());
     assert_eq!(hit0["out_path"], json!(crop0.to_string_lossy()));
+    let hit0_prompt = hit0["agent_prompt"].as_str().unwrap();
+    assert!(
+        hit0_prompt.contains("Objects: HeroCube (100.0% of lasso rays, 100.0% hit share)"),
+        "{hit0_prompt}"
+    );
+    assert!(hit0_prompt.contains("
+Surface Hit Center: ["), "{hit0_prompt}");
+    assert!(hit0_prompt.contains("
+Nearest Surface Hit: ["), "{hit0_prompt}");
+    assert!(hit0_prompt.contains("
+Surface Normal: ["), "{hit0_prompt}");
+    assert!(hit0_prompt.contains("
+Surface Hit BBox: min ["), "{hit0_prompt}");
+    assert!(hit0_prompt.contains("
+Surface Hit Radius: "), "{hit0_prompt}");
 
     // Lasso in Panel 1 center -> hits HeroCube top face z = +1.0, normal [0, 0, 1].
     let r1: [u32; 4] = serde_json::from_value(panels[1]["rect_px"].clone()).unwrap();
