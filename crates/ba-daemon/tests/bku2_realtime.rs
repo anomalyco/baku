@@ -396,6 +396,17 @@ fn bku2_realtime_scene_scm_rights_clip_select_drag_ik_preemption_and_bperf() -> 
             ref other => anyhow::bail!("expected RegionFd on Unix, got {other:?}"),
         }
     }
+    #[cfg(not(unix))]
+    {
+        let Frame::BlobData(ref bd) = skin_resp.frame else {
+            anyhow::bail!("expected BlobData for skin, got {:?}", skin_resp.frame);
+        };
+        assert_eq!(bd.hash, authorized_skin_hash);
+        let BlobPayload::Inline(ref data) = bd.payload else {
+            anyhow::bail!("expected Inline BlobData on non-Unix");
+        };
+        assert_eq!(*blake3::hash(data).as_bytes(), authorized_skin_hash);
+    }
 
     let bmot_resp = client.recv_frame()?;
     {
