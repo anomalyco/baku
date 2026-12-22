@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs @NAME@ (@CLI@ and the Blender library it drives) from Anomaly's release service.
+# Installs @NAME@ (@CLI@, @CLI@-daemon and the standalone Cycles worker) from Anomaly's release service.
 #
 #   curl -fsSL @SERVICE@/cli/stable/install | sh
 #   curl -fsSL @SERVICE@/cli/stable/install | sh -s -- uninstall
@@ -26,9 +26,8 @@
 # An update unpacks the new version beside the running one and swaps current to it in one rename,
 # so a daemon still running the previous version keeps its files: the previous version stays until
 # the next install, which removes it.
-# Linux x64 with glibc 2.28 or newer, zstd to unpack it, and the X11 and OpenGL client libraries
-# stock Blender needs too (libX11, libXext, libSM, libICE, libGL), or macOS on Apple silicon. GPU
-# rendering needs the NVIDIA driver (Cycles CUDA/OptiX, EEVEE on Vulkan) on Linux; Metal on macOS.
+# Linux x64 with glibc 2.28 or newer and zstd to unpack it, or macOS on Apple silicon. GPU
+# rendering uses the NVIDIA or Vulkan driver on Linux, and Metal on macOS.
 set -eu
 
 name="@NAME@"
@@ -233,16 +232,13 @@ else
 fi
 rm -f "$tmp/$archive"
 new="$tmp/unpacked/$app-$version-$platform"
-[ -x "$new/bin/$cli" ] && [ -x "$new/bin/$cli-daemon" ] && [ -d "$new/lib" ] || fail "$archive is not a $name $platform build"
+[ -x "$new/bin/$cli" ] && [ -x "$new/bin/$cli-daemon" ] && [ -x "$new/lib/cycles/ba-cycles-worker" ] ||
+  fail "$archive is not a $name $platform build"
 
-# Like stock Blender, the library needs the system's X11 and OpenGL client libraries (USD links
-# them), even headless; desktops have them, minimal containers don't.
+# Check that the host provides the runtime libraries the binaries link.
 if [ "$platform" = linux-x64 ] && command -v ldd >/dev/null 2>&1; then
-  missing="$(ldd "$new/bin/$cli-daemon" 2>/dev/null | awk '/not found/ { print $1 }' | sort -u | tr '\n' ' ')"
-  [ -z "$missing" ] || fail "$name needs system libraries this system lacks: $missing
-Install them, then run this again:
-  Debian, Ubuntu:        apt install libx11-6 libxext6 libsm6 libice6 libgl1
-  Fedora, RHEL, Rocky:   dnf install libX11 libXext libSM libICE libglvnd-glx"
+  missing="$(ldd "$new/bin/$cli-daemon" "$new/lib/cycles/ba-cycles-worker" 2>/dev/null | awk '/not found/ { print $1 }' | sort -u | tr '\n' ' ')"
+  [ -z "$missing" ] || fail "$name needs system libraries this system lacks: $missing"
 fi
 
 # The receipt: only an install from a channel updates itself; one from elsewhere (BAKU_RELEASE_URL

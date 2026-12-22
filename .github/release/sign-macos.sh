@@ -5,8 +5,7 @@
 # Hex's sign-macos.sh, for a prefix of executables and libraries instead of an app):
 #
 #   baku-<version>-darwin-arm64.tar.xz   bin/ba (anomaly.baku.cli), bin/ba-daemon
-#                                        (anomaly.baku.daemon, entitlements.plist), Blender's
-#                                        Python (anomaly.baku.python, no entitlements), the
+#                                        (anomaly.baku.daemon, entitlements.plist), the
 #                                        standalone Cycles worker lib/cycles/ba-cycles-worker
 #                                        (anomaly.baku.cycles, entitlements.plist) and
 #                                        every Mach-O library under lib/; notarized, not stapled (bare
@@ -26,7 +25,6 @@ build=$(cd "$1" && pwd)
 out=$2
 release=$(cd "$(dirname "$0")" && pwd)
 archive=$(archive darwin-arm64)
-PYTHON=lib/5.3/python/bin/python3.13
 WORKER=lib/cycles/ba-cycles-worker
 prefix=${archive%.tar.xz}
 work=$(mktemp -d)
@@ -43,31 +41,30 @@ sign() {
   codesign --force --timestamp --options runtime --keychain "$RELEASE_KEYCHAIN" --sign "$RELEASE_SIGNING_IDENTITY" "$@"
 }
 
-# Every Mach-O file: thin arm64, inside bin/ or lib/. The executables are the two in bin/, Python
-# and the Cycles worker.
+# Every Mach-O file: thin arm64, inside bin/ or lib/. The executables are the two in bin/ and
+# the Cycles worker.
 (cd "$root" && find . -type f -print0 | xargs -0 file | sed -n 's|^\./\([^:]*\): *Mach-O.*|\1|p' | LC_ALL=C sort) > "$work/macho"
 [ -s "$work/macho" ] || die "$archive holds no Mach-O files."
 while IFS= read -r file; do
   case "$file" in bin/"$CLI" | bin/"$CLI-daemon" | lib/*) ;; *) die "Unexpected code in $archive: $file" ;; esac
   [ "$(lipo -archs "$root/$file")" = arm64 ] || die "$file is not a thin arm64 Mach-O."
   if [ "${file#lib/}" = "$file" ]; then continue; fi
-  # The executables under lib/ are Blender's Python interpreter (WITH_PYTHON_INSTALL) and the
-  # Cycles worker, by exact path: a Blender or Python update comes back through review here.
+  # The one executable under lib/ is the Cycles worker, by exact path.
   case "$(file -b "$root/$file")" in
-    *executable*) [ "$file" = "$PYTHON" ] || [ "$file" = "$WORKER" ] || die "Unexpected executable in lib/: $file" ;;
+    *executable*) [ "$file" = "$WORKER" ] || die "Unexpected executable in lib/: $file" ;;
   esac
 done < "$work/macho"
+grep -qxF "$WORKER" "$work/macho" || die "$archive lacks $WORKER."
 echo "Signing $(wc -l < "$work/macho" | tr -d ' ') Mach-O files."
 
 # Libraries first, then the executables that load them.
-grep '^lib/' "$work/macho" | grep -vxF -e "$PYTHON" -e "$WORKER" | while IFS= read -r file; do sign "$root/$file" > /dev/null; done
-# Hardened runtime, no entitlements: nothing in Baku runs it (bpy embeds Python in ba-daemon, the
-# library starts no subprocess, and script.run is JavaScript); it ships because Blender installs it.
-if grep -qxF "$PYTHON" "$work/macho"; then sign --identifier "$ID.python" "$root/$PYTHON"; fi
+while IFS= read -r file; do
+  case "$file" in
+    lib/*) [ "$file" = "$WORKER" ] || sign "$root/$file" > /dev/null ;;
+  esac
+done < "$work/macho"
 # The worker compiles OSL shaders with LLVM, as ba-daemon does.
-if grep -qxF "$WORKER" "$work/macho"; then
-  sign --identifier "$ID.cycles" --entitlements "$release/entitlements.plist" "$root/$WORKER"
-fi
+sign --identifier "$ID.cycles" --entitlements "$release/entitlements.plist" "$root/$WORKER"
 sign --identifier "$ID.daemon" --entitlements "$release/entitlements.plist" "$root/bin/$CLI-daemon"
 sign --identifier "$ID.cli" "$root/bin/$CLI"
 while IFS= read -r file; do

@@ -1,4 +1,4 @@
-# install.ps1 - installs @NAME@ (@CLI@ and the Blender library it drives) on Windows x64 from
+# install.ps1 - installs @NAME@ (@CLI@, @CLI@-daemon and the standalone Cycles worker) on Windows x64 from
 # Anomaly's release service.
 #
 #   irm @SERVICE@/cli/stable/install-ps1 | iex
@@ -167,6 +167,12 @@ param(
             return ([string]$target).TrimEnd('\', '/')
         }
 
+        function Test-VersionDir([string]$Dir) {
+            $bin = Join-Path $Dir 'bin'
+            return (Test-Path -LiteralPath (Join-Path $bin "$cli.exe") -PathType Leaf) -and
+                (Test-Path -LiteralPath (Join-Path $bin "$cli-daemon.exe") -PathType Leaf)
+        }
+
         # ssh-keygen -Y verify (OpenSSH 8.1 or later) over SHA256SUMS.sshsig: 'ok', 'bad', or
         # 'old' when this ssh-keygen predates -Y.
         function Test-SshSignature([string]$Keygen, [string]$Signers, [string]$Signature, [string]$Sums) {
@@ -261,7 +267,7 @@ param(
             if (Test-Path -LiteralPath $versions) {
                 foreach ($entry in @(Get-ChildItem -LiteralPath $versions -Force)) {
                     if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
-                    if (!(Test-Path -LiteralPath "$($entry.FullName)\bin\baku.dll")) { continue }
+                    if (-not (Test-VersionDir $entry.FullName)) { continue }
                     try { Remove-Item -LiteralPath $entry.FullName -Recurse -Force }
                     catch { Write-Warning "could not remove $($entry.FullName): $($_.Exception.Message)" }
                 }
@@ -525,13 +531,13 @@ param(
                 if ($candidates.Count -eq 1) { $package = $candidates[0].FullName }
             }
             if (-not $package) { Fail "$archive is not a $name $platform build: it has no bin\$cli.exe" }
-            foreach ($file in @("$cli.exe", "$cli-daemon.exe", 'baku.dll')) {
-                if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $package 'bin') $file))) {
+            foreach ($file in @("$cli.exe", "$cli-daemon.exe")) {
+                if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $package 'bin') $file) -PathType Leaf)) {
                     Fail "$archive is not a $name $platform build: bin\$file is missing"
                 }
             }
-            if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $package 'lib') '5.3') -PathType Container)) {
-                Fail "$archive is not a $name $platform build: lib\5.3 is missing"
+            if (-not (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $package 'lib') 'cycles') 'ba-cycles-worker.exe') -PathType Leaf)) {
+                Fail "$archive is not a $name $platform build: lib\cycles\ba-cycles-worker.exe is missing"
             }
             if (-not (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $package 'skills') 'baku') 'SKILL.md'))) {
                 Fail "$archive is not a $name $platform build: skills\baku\SKILL.md is missing"
@@ -551,7 +557,7 @@ param(
 
             # A copy of this version that is not current (a failed or older install) is replaced.
             if ((Get-LinkState $target) -ne 'none') {
-                if ((Get-LinkState $target) -eq 'link' -or !(Test-Path -LiteralPath "$target\bin\baku.dll")) {
+                if ((Get-LinkState $target) -eq 'link' -or -not (Test-VersionDir $target)) {
                     Fail "$target exists and is not a Baku version"
                 }
                 Remove-Item -LiteralPath $target -Recurse -Force
@@ -590,7 +596,7 @@ param(
             $removed = @()
             foreach ($dir in @(Get-ChildItem -LiteralPath $versions -Directory -Force)) {
                 if ($dir.Name.StartsWith('.') -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-                if (!(Test-Path -LiteralPath "$($dir.FullName)\bin\baku.dll")) { continue }
+                if (-not (Test-VersionDir $dir.FullName)) { continue }
                 if ($dir.Name -eq $version) { continue }
                 if ($previous -and $dir.Name -eq $previous) { continue }
                 try { Remove-Item -LiteralPath $dir.FullName -Recurse -Force; $removed += $dir.Name }

@@ -1,7 +1,7 @@
 # Checks the Authenticode signatures CI applied through Azure Artifact
 # Signing to every file with one of -Extensions in the given folders (Hex's,
-# for Baku's ba.exe, ba-daemon.exe and baku.dll): each must be validly signed
-# and carry an RFC 3161 timestamp.
+# for Baku's ba.exe, ba-daemon.exe, ba-cycles-worker.exe, ba_media.dll and
+# ba_ffi.dll): each must be validly signed and carry an RFC 3161 timestamp.
 #
 #   .github/release/verify-authenticode.ps1 -Folders work -Extensions .exe, .dll
 [CmdletBinding()]
