@@ -75,6 +75,20 @@ const COMMANDS: &[&str] = &[
     "anim.track.add",
     "anim.clip.set_length",
     "anim.clip.set_loop",
+    "rig.transfer_weights",
+    "rig.reduce_game_rig",
+    "rig.check_poke_through",
+    "macro.save",
+    "macro.record",
+    "macro.list",
+    "macro.show",
+    "macro.rm",
+    "macro.run",
+    "mocap.info",
+    "mocap.import_bvh",
+    "mocap.import_smpl",
+    "mocap.apply_bmot",
+    "mocap.export_bmot",
 ];
 
 #[test]

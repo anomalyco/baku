@@ -638,6 +638,11 @@ const ba=group("ba",{
         solve_fullbody_ik:(p={})=>call("anim.fullbody_ik",p),
         fullbody_ik:(p={})=>call("anim.fullbody_ik",p)
     }),
+    rig:group("ba.rig",{
+        transfer_weights:(p={})=>call("rig.transfer_weights",p),
+        reduce_game_rig:(p={})=>call("rig.reduce_game_rig",p),
+        check_poke_through:(p={})=>call("rig.check_poke_through",p)
+    }),
     asset:group("ba.asset",{import:(p={})=>__shapeApi.import(typeof p==="string"?p:p.path,typeof p==="object"?p:{})}),
     export:group("ba.export",{glb:p=>{shapeFinish();return call("export.glb",p);}})
 });

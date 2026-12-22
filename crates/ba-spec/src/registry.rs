@@ -52,7 +52,7 @@ impl SpecRegistry {
     /// Commands routed through ba_exec instead of dedicated MCP tools.
     /// Use an explicit allowlist: future commands need their own review.
     pub fn via_exec(name: &str) -> bool {
-        name.starts_with("anim.")
+        name.starts_with("anim.") || name.starts_with("rig.")
             || matches!(
             name,
             "texture.extract"

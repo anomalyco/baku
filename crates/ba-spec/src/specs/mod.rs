@@ -27,7 +27,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
     let prefix = name.split('.').next()?;
     let candidates: Vec<CommandSpec> = match prefix {
         "session" => session::specs(),
-        "anim" => anim::specs(),
+        "anim" | "rig" => anim::specs(),
         "snapshot" => snapshot::specs(),
         // Avoid building unrelated camera and scene schemas for
         // diagnostics, but apply the common job envelope below.

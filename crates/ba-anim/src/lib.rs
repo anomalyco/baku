@@ -20,3 +20,4 @@ pub mod retarget;
 pub mod rig;
 pub mod shape;
 pub mod video_frame;
+pub mod weight_transfer;

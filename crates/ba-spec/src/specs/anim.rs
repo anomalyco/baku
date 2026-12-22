@@ -168,8 +168,8 @@ fn keys_set_spec() -> CommandSpec {
         },
         result_schema: json!({"type": "object"}),
         examples: vec![CommandExample {
-            params: json!({"actor": "Shinobi", "frame": 12, "author": "agent", "ease_in": "auto", "ease_out": "auto"}),
-            note: "Write an agent-authored key on the Shinobi track.".into()
+            params: json!({"actor": "Character", "frame": 12, "author": "agent", "ease_in": "auto", "ease_out": "auto"}),
+            note: "Write an agent-authored key on the Character track.".into()
         }],
         mutating: true,
         scene_write: SceneWrite::Always,
@@ -202,7 +202,7 @@ fn keys_delete_spec() -> CommandSpec {
         },
         result_schema: json!({"type": "object"}),
         examples: vec![CommandExample {
-            params: json!({"actor": "Shinobi", "frame": 12}),
+            params: json!({"actor": "Character", "frame": 12}),
             note: "Delete the key at frame 12.".into()
         }],
         mutating: true,
@@ -238,8 +238,8 @@ fn track_add_spec() -> CommandSpec {
         },
         result_schema: json!({"type": "object"}),
         examples: vec![CommandExample {
-            params: json!({"actor": "Shinobi", "length": 48, "fps": 24, "loop": true}),
-            note: "Add a looping 48-frame track for Shinobi.".into()
+            params: json!({"actor": "Character", "length": 48, "fps": 24, "loop": true}),
+            note: "Add a looping 48-frame track for Character.".into()
         }],
         mutating: true,
         scene_write: SceneWrite::Always,
@@ -313,6 +313,127 @@ fn clip_loop_spec() -> CommandSpec {
     }
 }
 
+fn rig_transfer_weights_spec() -> CommandSpec {
+    CommandSpec {
+        name: "rig.transfer_weights".into(),
+        category: "rig".into(),
+        summary: "Transfer skinning weights from a rigged body mesh onto a garment or accessory.".into(),
+        description: "Projects target garment or accessory vertices onto a rigged source mesh via a normal-filtered BVH barycentric support-triangle query, applies Laplacian smoothing or rigid-island single-bone binding, prunes and normalizes to max_influences (default 4), writes vertex groups, and binds an ARMATURE modifier.".into(),
+        side_effects: "Replaces vertex groups on the target mesh, creates or updates its ARMATURE modifier, and optionally writes a covered-body Mask group on the source mesh.".into(),
+        cost_hint: "Fast; pure-Rust BVH projection typically completes in under 25 ms.".into(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "minLength": 1, "description": "Source rigged body mesh object name."},
+                "target": {"type": "string", "minLength": 1, "description": "Target garment or accessory mesh object name."},
+                "armature": {"type": "string", "description": "Optional armature object name; auto-discovered from source when omitted."},
+                "mode": {"type": "string", "enum": ["smooth", "rigid_islands", "single_bone"], "default": "smooth"},
+                "single_bone": {"type": "string", "description": "Explicit bone name when mode is single_bone."},
+                "max_influences": {"type": "integer", "minimum": 1, "maximum": 32, "default": 4},
+                "min_weight": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.0001},
+                "min_normal_dot": {"type": "number", "minimum": -1, "maximum": 1, "default": -0.15},
+                "smooth_iters": {"type": "integer", "minimum": 0, "maximum": 32, "default": 2},
+                "smooth_alpha": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.35},
+                "reduce_to": {"type": "string", "enum": ["mixamo", "ue_mannequin", "mhr_core"]},
+                "mask_covered_body": {"type": "boolean", "default": false},
+                "mask_margin_m": {"type": "number", "minimum": 0.001, "maximum": 0.5, "default": 0.012},
+                "mask_group": {"type": "string", "default": "Mask"},
+                "bind_armature": {"type": "boolean", "default": true},
+                "check_poke_through": {"type": "boolean", "default": false}
+            },
+            "required": ["source", "target"],
+            "additionalProperties": false
+        }),
+        result_schema: json!({"type": "object"}),
+        examples: vec![CommandExample {
+            params: json!({"source": "Human", "target": "Jacket", "mode": "smooth", "max_influences": 4}),
+            note: "Transfer normalized 4-influence skinning weights from Human onto Jacket.".into()
+        }],
+        mutating: true,
+        scene_write: SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn rig_reduce_game_rig_spec() -> CommandSpec {
+    CommandSpec {
+        name: "rig.reduce_game_rig".into(),
+        category: "rig".into(),
+        summary: "Collapse helper and twist vertex groups into a 4-influence game-engine skeleton.".into(),
+        description: "Maps procedural twist, helper and leaf vertex groups onto a target game-engine skeleton profile (mixamo, ue_mannequin or mhr_core), merges weights per vertex, prunes to max_influences (default 4) and re-normalizes every vertex to exact sum 1.0.".into(),
+        side_effects: "Replaces vertex groups on the target mesh with the reduced, normalized weight set.".into(),
+        cost_hint: "Cheap; in-memory sparse weight merge.".into(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "object": {"type": "string", "minLength": 1},
+                "preset": {"type": "string", "enum": ["mixamo", "ue_mannequin", "mhr_core"], "default": "ue_mannequin"},
+                "reduce_to": {"type": "string", "enum": ["mixamo", "ue_mannequin", "mhr_core"]},
+                "armature": {"type": "string"},
+                "max_influences": {"type": "integer", "minimum": 1, "maximum": 32, "default": 4},
+                "min_weight": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.0001}
+            },
+            "required": ["object"],
+            "additionalProperties": false
+        }),
+        result_schema: json!({"type": "object"}),
+        examples: vec![CommandExample {
+            params: json!({"object": "Human", "preset": "ue_mannequin", "max_influences": 4}),
+            note: "Collapse helper bones on Human into a 4-influence UE mannequin weight budget.".into()
+        }],
+        mutating: true,
+        scene_write: SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn rig_check_poke_through_spec() -> CommandSpec {
+    CommandSpec {
+        name: "rig.check_poke_through".into(),
+        category: "rig".into(),
+        summary: "Audit posed or rest body triangles poking outside a fitted garment mesh.".into(),
+        description: "Evaluates the body and garment meshes in world space and runs a boundary-aware BVH shell penetration check, reporting any body triangles protruding outside the garment while ignoring open collar, cuff and hem borders.".into(),
+        side_effects: String::new(),
+        cost_hint: "Fast; read-only pure-Rust BVH shell query.".into(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "body": {"type": "string", "minLength": 1},
+                "garment": {"type": "string", "minLength": 1},
+                "source": {"type": "string", "minLength": 1},
+                "target": {"type": "string", "minLength": 1},
+                "evaluated": {"type": "boolean", "default": true},
+                "shell_thickness_m": {"type": "number", "minimum": 0.001, "maximum": 0.5, "default": 0.025},
+                "tolerance_m": {"type": "number", "minimum": 0, "maximum": 0.05, "default": 0.0005}
+            },
+            "additionalProperties": false
+        }),
+        result_schema: json!({
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "penetrating_triangles": {"type": "integer"},
+                "penetrating_vertices": {"type": "integer"},
+                "max_penetration_mm": {"type": "number"},
+                "samples": {"type": "array", "items": {"type": "object"}},
+                "check_us": {"type": "integer"}
+            },
+            "required": ["ok", "penetrating_triangles", "penetrating_vertices", "max_penetration_mm", "samples", "check_us"],
+            "additionalProperties": false
+        }),
+        examples: vec![CommandExample {
+            params: json!({"body": "Human", "garment": "Jacket", "evaluated": true}),
+            note: "Check whether the posed Human mesh pokes through Jacket.".into()
+        }],
+        mutating: false,
+        scene_write: SceneWrite::Never,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         fullbody_ik_spec(),
@@ -322,5 +443,8 @@ pub fn specs() -> Vec<CommandSpec> {
         track_add_spec(),
         clip_length_spec(),
         clip_loop_spec(),
+        rig_transfer_weights_spec(),
+        rig_reduce_game_rig_spec(),
+        rig_check_poke_through_spec(),
     ]
 }

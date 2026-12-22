@@ -1226,3 +1226,110 @@ fn anim_studio_commands_are_reachable_from_psychoscript() {
         }), "{out}");
     });
 }
+
+#[test]
+fn rig_weight_transfer_and_reducer_bind_garments_cleanly_in_psychoscript() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let out = s
+            .script(
+                r#"
+                const armData = D.armatures.new("CharRig");
+                const rig = D.objects.new("CharRig", armData);
+                C.scene.collection.objects.link(rig);
+                C.view_layer.objects.active = rig;
+                rig.select_set(true);
+                bpy.ops.object.mode_set({mode: "EDIT"});
+                const bHip = armData.edit_bones.new("c_hip");
+                bHip.head = [0, 0, 0]; bHip.tail = [0, 0, 0.5];
+                const bChest = armData.edit_bones.new("c_spine2");
+                bChest.head = [0, 0, 0.5]; bChest.tail = [0, 0, 1.0]; bChest.parent = bHip;
+                const bArm = armData.edit_bones.new("l_uparm");
+                bArm.head = [0.2, 0, 0.9]; bArm.tail = [0.5, 0, 0.9]; bArm.parent = bChest;
+                const bTwist = armData.edit_bones.new("l_uparm_twist1_proc");
+                bTwist.head = [0.3, 0, 0.9]; bTwist.tail = [0.4, 0, 0.9]; bTwist.parent = bArm;
+                bpy.ops.object.mode_set({mode: "OBJECT"});
+
+                function cyl(name, cx, r, z0, z1, segs = 16, rings = 6) {
+                    const ob = D.objects.new(name, D.meshes.new(name));
+                    C.scene.collection.objects.link(ob);
+                    const pos = [], tris = [];
+                    for (let h = 0; h <= rings; h++) {
+                        const z = z0 + (z1 - z0) * (h / rings);
+                        for (let i = 0; i < segs; i++) {
+                            const a = (i / segs) * Math.PI * 2;
+                            pos.push(cx + r * Math.cos(a), r * Math.sin(a), z);
+                        }
+                    }
+                    for (let h = 0; h < rings; h++) {
+                        for (let i = 0; i < segs; i++) {
+                            const n = (i + 1) % segs;
+                            const i0 = h * segs + i, i1 = h * segs + n;
+                            const i2 = (h + 1) * segs + n, i3 = (h + 1) * segs + i;
+                            tris.push(i0, i1, i2, i0, i2, i3);
+                        }
+                    }
+                    bulk.mesh_upload({
+                        object: name,
+                        positions: new Float32Array(pos),
+                        face_vertices: new Uint32Array(tris),
+                        face_sizes: new Uint32Array(tris.length / 3).fill(3),
+                    });
+                    return ob;
+                }
+
+                const body = cyl("BodyMesh", 0.25, 0.04, 0.6, 1.2);
+                const nVerts = body.data.vertices.length;
+                bulk.vertex_groups({
+                    object: "BodyMesh",
+                    groups: [
+                        {name: "l_uparm", weights: new Float32Array(nVerts).fill(0.7)},
+                        {name: "l_uparm_twist1_proc", weights: new Float32Array(nVerts).fill(0.3)},
+                    ],
+                });
+                body.modifiers.new("Arm", "ARMATURE").object = rig;
+
+                cyl("SleeveMesh", 0.25, 0.046, 0.68, 1.12);
+                const xfer = await ba.rig.transfer_weights({
+                    source: "BodyMesh",
+                    target: "SleeveMesh",
+                    mode: "smooth",
+                    max_influences: 4,
+                    mask_covered_body: true,
+                    check_poke_through: true,
+                });
+                const poke = await ba.rig.check_poke_through({
+                    body: "BodyMesh",
+                    garment: "SleeveMesh",
+                });
+                const reduced = await ba.rig.reduce_game_rig({
+                    object: "SleeveMesh",
+                    preset: "ue_mannequin",
+                    max_influences: 4,
+                });
+                const sleeveWeights = bulk.vertex_group_weights({object: "SleeveMesh"});
+                return {
+                    ok: xfer.ok,
+                    armature: xfer.armature,
+                    poke_ok: xfer.poke_through.ok && poke.ok,
+                    masked: xfer.masked_body_vertices > 0,
+                    reduced_groups: reduced.groups_after,
+                    reduced_bone: sleeveWeights.groups[0].name,
+                };
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out["result"],
+            json!({
+                "ok": true,
+                "armature": "CharRig",
+                "poke_ok": true,
+                "masked": true,
+                "reduced_groups": 1,
+                "reduced_bone": "upperarm_l",
+            }),
+            "{out}"
+        );
+    });
+}

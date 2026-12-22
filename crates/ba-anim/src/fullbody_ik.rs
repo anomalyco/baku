@@ -1,20 +1,41 @@
-//! Pure-Rust full-body humanoid IK with floor pinning and center-of-mass balance.
+//! Pure-Rust full-body humanoid IK with floor pinning, center-of-mass balance,
+//! hard biomechanical joint-angle constraints and graded forearm twist distribution.
 //!
 //! All positions are Blender Z-up world metres and all quaternions are
-//! [x, y, z, w]. The solver is deterministic, allocation-light and intended to
+//! `[x, y, z, w]`. The solver is deterministic, allocation-light and intended to
 //! run inside the animation daemon's interactive drag path.
 
 use anyhow::{Result, anyhow, bail, ensure};
 use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::f32::consts::FRAC_PI_2;
 use std::time::Instant;
 
 const MAX_ITERATIONS: usize = 64;
 const FLOOR_EPS: f32 = 0.08;
 
+/// Maximum anatomical elbow flexion (1-DOF hinge: `0°..145°`).
+pub const ELBOW_MAX_FLEX_RAD: f32 = 145.0 * std::f32::consts::PI / 180.0;
+/// Maximum anatomical knee flexion (1-DOF hinge: `0°..150°`).
+pub const KNEE_MAX_FLEX_RAD: f32 = 150.0 * std::f32::consts::PI / 180.0;
+/// Wrist flexion/extension bounds (`-60°..+70°`).
+pub const WRIST_MIN_FLEX_RAD: f32 = -60.0 * std::f32::consts::PI / 180.0;
+pub const WRIST_MAX_FLEX_RAD: f32 = 70.0 * std::f32::consts::PI / 180.0;
+/// Wrist radial/ulnar deviation bounds (`-25°..+30°`).
+pub const WRIST_MIN_DEV_RAD: f32 = -25.0 * std::f32::consts::PI / 180.0;
+pub const WRIST_MAX_DEV_RAD: f32 = 30.0 * std::f32::consts::PI / 180.0;
+/// Local carpal axial roll bounds (`-15°..+15°`).
+pub const WRIST_MAX_LOCAL_ROLL_RAD: f32 = 15.0 * std::f32::consts::PI / 180.0;
+/// Maximum forearm pronation/supination distributed across twist helpers (`-75°..+75°`).
+pub const FOREARM_MAX_TWIST_RAD: f32 = 75.0 * std::f32::consts::PI / 180.0;
+
 fn default_iters() -> usize {
     10
+}
+
+fn deg(d: f32) -> f32 {
+    d.to_radians()
 }
 
 /// Semantic humanoid joint role independent of the source rig's naming scheme.
@@ -45,20 +66,26 @@ pub enum HumanoidRole {
     RToe,
 }
 
+fn normalize_bone_token(name: &str) -> String {
+    let mut normalized = name.trim().to_ascii_lowercase();
+    if let Some((_, tail)) = normalized.rsplit_once(':') {
+        normalized = tail.to_string();
+    }
+    if let Some((_, tail)) = normalized.rsplit_once('|') {
+        normalized = tail.to_string();
+    }
+    normalized.replace([' ', '-'], "_")
+}
+
 impl HumanoidRole {
     /// Recognize MHR, Mixamo, UE Manny/Quinn and generic humanoid bone names.
     pub fn from_bone_name(name: &str) -> Option<Self> {
-        let mut normalized = name.trim().to_ascii_lowercase();
-        if let Some((_, tail)) = normalized.rsplit_once(':') {
-            normalized = tail.to_string();
-        }
-        if let Some((_, tail)) = normalized.rsplit_once('|') {
-            normalized = tail.to_string();
-        }
-        let s = normalized.replace([' ', '-'], "_");
+        let s = normalize_bone_token(name);
         let role = match s.as_str() {
             // Pelvis / root of the body.
-            "pelvis" | "hips" | "hip" | "c_hip" | "c_pelvis" | "body_world" => Self::Pelvis,
+            "pelvis" | "hips" | "hip" | "c_hip" | "c_pelvis" | "root" | "body_world" => {
+                Self::Pelvis
+            }
 
             // Spine chain.
             "spine" | "spine_0" | "spine_01" | "c_spine0" => Self::Spine,
@@ -111,7 +138,7 @@ impl HumanoidRole {
     }
 }
 
-/// One input joint with its parent-relative rest transform.
+/// One input joint with its parent-relative transform and optional rest-pose transform.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct JointInput {
     pub id: String,
@@ -121,6 +148,12 @@ pub struct JointInput {
     pub role: Option<HumanoidRole>,
     pub local_pos: [f32; 3],
     pub local_rot: [f32; 4],
+    /// Optional bind/rest parent-relative translation; defaults to `local_pos`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_local_pos: Option<[f32; 3]>,
+    /// Optional bind/rest parent-relative quaternion; defaults to `local_rot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_local_rot: Option<[f32; 4]>,
 }
 
 /// How a pinned joint is allowed to move.
@@ -198,15 +231,83 @@ pub struct FullBodyIkResult {
     pub solve_us: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct HingeSpec {
+    mid: usize,
+    /// Unit 1-DOF hinge axis in rest-world coordinates (`+theta` = anatomical flexion).
+    h_rest: Vec3,
+    /// Unit hinge axis expressed in `root`'s local bone frame.
+    h_in_root: Vec3,
+    /// Distal bone unit vector projected into the plane perpendicular to `h_rest`.
+    f_plane: Vec3,
+    /// Rest-pose pre-bend flexion angle in `[0, max_flex]`.
+    theta_rest: f32,
+    /// Maximum anatomical flexion angle (`145°` elbow, `150°` knee).
+    max_flex: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SwingTwistSpec {
+    e_twist: Vec3,
+    e_swing1: Vec3,
+    e_swing2: Vec3,
+    min_swing1: f32,
+    max_swing1: f32,
+    min_swing2: f32,
+    max_swing2: f32,
+    min_twist: f32,
+    max_twist: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TwistHelper {
+    idx: usize,
+    alpha: f32,
+}
+
+#[derive(Clone, Debug)]
+struct ForearmChain {
+    fore: usize,
+    hand: usize,
+    wrist_spec: SwingTwistSpec,
+    /// Helpers sorted in topological parent-before-child order (`(parent_helper_pos, TwistHelper)`).
+    helpers: Vec<(Option<usize>, TwistHelper)>,
+    /// True when at least one twist helper is an ancestor of `hand` (e.g. MHR `wrist_twist` or serial chain).
+    serial_to_hand: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClavicleCoupling {
+    clav: usize,
+    upper: usize,
+    fore: usize,
+    /// Rest-world axis that elevates the distal clavicle upward (`+Z`).
+    elev_axis_rest: Vec3,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BiomechanicalModel {
+    hinges: Vec<HingeSpec>,
+    hinge_by_mid: Vec<Option<usize>>,
+    swing_twist: Vec<(usize, SwingTwistSpec)>,
+    forearms: Vec<ForearmChain>,
+    clavicles: Vec<ClavicleCoupling>,
+}
+
 #[derive(Clone)]
 struct Rig {
+    tokens: Vec<String>,
     roles: Vec<Option<HumanoidRole>>,
     parent: Vec<Option<usize>>,
     order: Vec<usize>,
+    active_order: Vec<usize>,
+    active_mask: Vec<bool>,
     order_pos: Vec<usize>,
     subtree_end: Vec<usize>,
     local_pos: Vec<Vec3>,
     local_rot: Vec<Quat>,
+    rest_local_pos: Vec<Vec3>,
+    rest_local_rot: Vec<Quat>,
     world_pos: Vec<Vec3>,
     world_rot: Vec<Quat>,
     rest_world_pos: Vec<Vec3>,
@@ -217,6 +318,47 @@ impl Rig {
     fn fk(&mut self) {
         for k in 0..self.order.len() {
             let i = self.order[k];
+            match self.parent[i] {
+                Some(p) => {
+                    self.world_rot[i] = (self.world_rot[p] * self.local_rot[i]).normalize();
+                    self.world_pos[i] = self.world_pos[p] + self.world_rot[p] * self.local_pos[i];
+                }
+                None => {
+                    self.world_rot[i] = self.local_rot[i].normalize();
+                    self.world_pos[i] = self.local_pos[i];
+                }
+            }
+        }
+    }
+
+    fn compute_rest_fk(&mut self) {
+        let n = self.order.len();
+        self.rest_world_pos = vec![Vec3::ZERO; n];
+        self.rest_world_rot = vec![Quat::IDENTITY; n];
+        for k in 0..n {
+            let i = self.order[k];
+            match self.parent[i] {
+                Some(p) => {
+                    self.rest_world_rot[i] =
+                        (self.rest_world_rot[p] * self.rest_local_rot[i]).normalize();
+                    self.rest_world_pos[i] = self.rest_world_pos[p]
+                        + self.rest_world_rot[p] * self.rest_local_pos[i];
+                }
+                None => {
+                    self.rest_world_rot[i] = self.rest_local_rot[i].normalize();
+                    self.rest_world_pos[i] = self.rest_local_pos[i];
+                }
+            }
+        }
+    }
+
+    fn fk_active(&mut self) {
+        if self.active_order.is_empty() {
+            self.fk();
+            return;
+        }
+        for k in 0..self.active_order.len() {
+            let i = self.active_order[k];
             match self.parent[i] {
                 Some(p) => {
                     self.world_rot[i] = self.world_rot[p] * self.local_rot[i];
@@ -233,8 +375,12 @@ impl Rig {
     fn fk_subtree(&mut self, idx: usize) {
         let start = self.order_pos[idx];
         let end = self.subtree_end[idx];
+        let filter = !self.active_mask.is_empty();
         for k in start..end {
             let i = self.order[k];
+            if filter && !self.active_mask[i] {
+                continue;
+            }
             match self.parent[i] {
                 Some(p) => {
                     self.world_rot[i] = self.world_rot[p] * self.local_rot[i];
@@ -252,6 +398,42 @@ impl Rig {
         self.roles.iter().position(|r| *r == Some(role))
     }
 
+    fn is_ancestor(&self, ancestor: usize, mut node: usize) -> bool {
+        while let Some(p) = self.parent[node] {
+            if p == ancestor {
+                return true;
+            }
+            node = p;
+        }
+        false
+    }
+
+    fn parent_rest_world_rot(&self, idx: usize) -> Quat {
+        self.parent[idx]
+            .map(|p| self.rest_world_rot[p])
+            .unwrap_or(Quat::IDENTITY)
+    }
+
+    /// Joint rotation relative to rest expressed in rest-world anatomical coordinates.
+    fn anatomical_delta(&self, idx: usize) -> Quat {
+        let r_p = self.parent_rest_world_rot(idx);
+        let q_rel = self.local_rot[idx] * self.rest_local_rot[idx].inverse();
+        canonical_quat((r_p * q_rel * r_p.inverse()).normalize())
+    }
+
+    /// Write a rest-world anatomical delta onto `local_rot[idx]` without running subtree FK.
+    fn set_anatomical_delta_no_fk(&mut self, idx: usize, delta_anatomical: Quat) {
+        let r_p = self.parent_rest_world_rot(idx);
+        let q_rel = r_p.inverse() * delta_anatomical.normalize() * r_p;
+        self.local_rot[idx] = (q_rel * self.rest_local_rot[idx]).normalize();
+    }
+
+    /// Write a rest-world anatomical delta back onto `local_rot[idx]` and refresh subtree FK.
+    fn set_anatomical_delta(&mut self, idx: usize, delta_anatomical: Quat) {
+        self.set_anatomical_delta_no_fk(idx, delta_anatomical);
+        self.fk_subtree(idx);
+    }
+
     fn translate_world(&mut self, idx: usize, delta: Vec3) {
         match self.parent[idx] {
             Some(p) => {
@@ -267,7 +449,7 @@ impl Rig {
         let rot = rot.normalize();
         match self.parent[idx] {
             Some(p) => {
-                self.local_rot[idx] = self.world_rot[p].inverse() * rot;
+                self.local_rot[idx] = (self.world_rot[p].inverse() * rot).normalize();
             }
             None => self.local_rot[idx] = rot,
         }
@@ -281,6 +463,726 @@ impl Rig {
 
     fn segment_len(&self, parent: usize, child: usize) -> f32 {
         self.rest_world_pos[parent].distance(self.rest_world_pos[child])
+    }
+}
+
+fn canonical_quat(q: Quat) -> Quat {
+    if q.w < 0.0 { -q } else { q }
+}
+
+fn fallback_orthogonal(axis: Vec3) -> Vec3 {
+    let ref_v = if axis.x.abs() < 0.8 { Vec3::X } else { Vec3::Y };
+    axis.cross(ref_v).normalize()
+}
+
+fn orthonormal_frame(e_twist_raw: Vec3, pref_swing1: Vec3) -> (Vec3, Vec3, Vec3) {
+    let e_twist = if e_twist_raw.length_squared() > 1e-10 {
+        e_twist_raw.normalize()
+    } else {
+        Vec3::Z
+    };
+    let mut s1 = pref_swing1 - e_twist * pref_swing1.dot(e_twist);
+    if s1.length_squared() < 1e-8 {
+        s1 = fallback_orthogonal(e_twist);
+    } else {
+        s1 = s1.normalize();
+    }
+    let s2 = e_twist.cross(s1).normalize();
+    (e_twist, s1, s2)
+}
+
+/// Decompose `d` (`d = swing * twist`) around unit axis `e_twist`, returning
+/// `(swing1_rad, swing2_rad, twist_rad)` in the orthonormal basis `(e_twist, e_swing1, e_swing2)`.
+fn decompose_swing_twist(
+    d: Quat,
+    e_twist: Vec3,
+    e_swing1: Vec3,
+    e_swing2: Vec3,
+) -> (f32, f32, f32) {
+    let d = canonical_quat(d.normalize());
+    let proj = e_twist * d.xyz().dot(e_twist);
+    let twist_len2 = proj.length_squared() + d.w * d.w;
+    let (swing, twist_angle) = if twist_len2 > 1e-12 {
+        let twist = canonical_quat(Quat::from_xyzw(proj.x, proj.y, proj.z, d.w).normalize());
+        let angle = 2.0 * twist.xyz().dot(e_twist).atan2(twist.w);
+        let s = canonical_quat((d * twist.inverse()).normalize());
+        (s, angle)
+    } else {
+        (d, 0.0)
+    };
+    let sin_half = swing.xyz().length();
+    let (theta1, theta2) = if sin_half > 1e-8 {
+        let ang = 2.0 * sin_half.atan2(swing.w);
+        let axis = swing.xyz() / sin_half;
+        (ang * axis.dot(e_swing1), ang * axis.dot(e_swing2))
+    } else {
+        (0.0, 0.0)
+    };
+    (theta1, theta2, twist_angle)
+}
+
+fn clamp_elliptical_swing(
+    theta1: f32,
+    theta2: f32,
+    min1: f32,
+    max1: f32,
+    min2: f32,
+    max2: f32,
+) -> (f32, f32) {
+    let mid1 = 0.5 * (min1 + max1);
+    let mid2 = 0.5 * (min2 + max2);
+    let half1 = (0.5 * (max1 - min1)).max(1e-5);
+    let half2 = (0.5 * (max2 - min2)).max(1e-5);
+    let u = (theta1 - mid1) / half1;
+    let v = (theta2 - mid2) / half2;
+    let r2 = u * u + v * v;
+    if r2 > 1.0 {
+        let inv_r = 1.0 / r2.sqrt();
+        (
+            (mid1 + u * inv_r * half1).clamp(min1, max1),
+            (mid2 + v * inv_r * half2).clamp(min2, max2),
+        )
+    } else {
+        (theta1.clamp(min1, max1), theta2.clamp(min2, max2))
+    }
+}
+
+fn compose_swing_twist(
+    c1: f32,
+    c2: f32,
+    twist_rad: f32,
+    e_twist: Vec3,
+    e_swing1: Vec3,
+    e_swing2: Vec3,
+) -> Quat {
+    let v2 = e_swing1 * c1 + e_swing2 * c2;
+    let ang = v2.length();
+    let swing = if ang > 1e-8 {
+        Quat::from_axis_angle(v2 / ang, ang)
+    } else {
+        Quat::IDENTITY
+    };
+    let twist = Quat::from_axis_angle(e_twist, twist_rad);
+    (swing * twist).normalize()
+}
+
+fn clamp_swing_twist_quat(d: Quat, spec: &SwingTwistSpec) -> Quat {
+    let (t1, t2, tw) = decompose_swing_twist(d, spec.e_twist, spec.e_swing1, spec.e_swing2);
+    let (c1, c2) = clamp_elliptical_swing(
+        t1,
+        t2,
+        spec.min_swing1,
+        spec.max_swing1,
+        spec.min_swing2,
+        spec.max_swing2,
+    );
+    let c_tw = tw.clamp(spec.min_twist, spec.max_twist);
+    compose_swing_twist(c1, c2, c_tw, spec.e_twist, spec.e_swing1, spec.e_swing2)
+}
+
+fn build_hinge_spec(
+    rig: &Rig,
+    root: usize,
+    mid: usize,
+    end: usize,
+    flex_pref: Vec3,
+    max_flex: f32,
+) -> HingeSpec {
+    let u_raw = rig.rest_world_pos[mid] - rig.rest_world_pos[root];
+    let f_raw = rig.rest_world_pos[end] - rig.rest_world_pos[mid];
+    let u_rest = if u_raw.length_squared() > 1e-10 {
+        u_raw.normalize()
+    } else {
+        Vec3::NEG_Z
+    };
+    let f_rest = if f_raw.length_squared() > 1e-10 {
+        f_raw.normalize()
+    } else {
+        u_rest
+    };
+
+    let cross_rest = u_rest.cross(f_rest);
+    let pref_axis = u_rest.cross(flex_pref);
+    let h_rest = if cross_rest.length() > 0.12 {
+        let mut h = cross_rest.normalize();
+        if pref_axis.length_squared() > 1e-6 && h.dot(pref_axis) < 0.0 {
+            h = -h;
+        }
+        h
+    } else if pref_axis.length_squared() > 1e-8 {
+        pref_axis.normalize()
+    } else {
+        fallback_orthogonal(u_rest)
+    };
+
+    let u_p = (u_rest - h_rest * u_rest.dot(h_rest)).normalize_or_zero();
+    let f_p = (f_rest - h_rest * f_rest.dot(h_rest)).normalize_or_zero();
+    let (f_plane, theta_rest) = if u_p.length_squared() > 0.5 && f_p.length_squared() > 0.5 {
+        let angle = h_rest.dot(u_p.cross(f_p)).atan2(u_p.dot(f_p));
+        (f_p, angle.clamp(0.0, max_flex))
+    } else {
+        (fallback_orthogonal(h_rest), 0.0)
+    };
+    let h_in_root = (rig.rest_world_rot[root].inverse() * h_rest).normalize();
+
+    HingeSpec {
+        mid,
+        h_rest,
+        h_in_root,
+        f_plane,
+        theta_rest,
+        max_flex,
+    }
+}
+
+fn compute_clamped_hinge_delta(rig: &Rig, spec: &HingeSpec) -> Quat {
+    let d = rig.anatomical_delta(spec.mid);
+    let f_rot = d * spec.f_plane;
+    let ortho = spec.h_rest.cross(spec.f_plane);
+    let x = f_rot.dot(spec.f_plane);
+    let y = f_rot.dot(ortho);
+    let delta_theta = if x * x + y * y > 1e-8 {
+        y.atan2(x)
+    } else {
+        2.0 * d.xyz().dot(spec.h_rest).atan2(d.w)
+    };
+    let total_flex = (spec.theta_rest + delta_theta).clamp(0.0, spec.max_flex);
+    Quat::from_axis_angle(spec.h_rest, total_flex - spec.theta_rest)
+}
+
+fn clamp_hinge_joint(rig: &mut Rig, spec: &HingeSpec) {
+    let clamped = compute_clamped_hinge_delta(rig, spec);
+    rig.set_anatomical_delta(spec.mid, clamped);
+}
+
+fn is_forearm_twist_name(token: &str) -> bool {
+    token.contains("forearm_twist")
+        || token.contains("lowarm_twist")
+        || token.contains("lowerarm_twist")
+        || token.contains("lower_arm_twist")
+        || token.contains("wrist_twist")
+}
+
+fn detect_forearm_helpers(rig: &Rig, fore: usize, hand: usize, left: bool) -> Vec<TwistHelper> {
+    let p_elbow = rig.rest_world_pos[fore];
+    let p_wrist = rig.rest_world_pos[hand];
+    let seg = p_wrist - p_elbow;
+    let seg_len2 = seg.length_squared();
+
+    let mut raw: Vec<(usize, f32)> = Vec::new();
+    for &i in &rig.order {
+        if i == fore || i == hand || rig.roles[i].is_some() {
+            continue;
+        }
+        let token = rig.tokens[i].as_str();
+        let under_this_forearm = rig.is_ancestor(fore, i) && !rig.is_ancestor(hand, i);
+        let named_twist = is_forearm_twist_name(token);
+        if !named_twist && !(under_this_forearm && token.contains("twist")) {
+            continue;
+        }
+        let belongs_to_side = if under_this_forearm {
+            true
+        } else if left {
+            token.starts_with("l_")
+                || token.ends_with("_l")
+                || token.contains("_l_")
+                || token.contains("left")
+        } else {
+            token.starts_with("r_")
+                || token.ends_with("_r")
+                || token.contains("_r_")
+                || token.contains("right")
+        };
+        if !belongs_to_side {
+            continue;
+        }
+        let alpha = if seg_len2 > 1e-8 {
+            ((rig.rest_world_pos[i] - p_elbow).dot(seg) / seg_len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        raw.push((i, alpha));
+    }
+
+    if raw.is_empty() {
+        return Vec::new();
+    }
+
+    let min_a = raw.iter().fold(f32::INFINITY, |a, x| a.min(x.1));
+    let max_a = raw.iter().fold(f32::NEG_INFINITY, |a, x| a.max(x.1));
+    let count = raw.len();
+    if (max_a - min_a) < 1e-3 {
+        // Co-located twist chain: distribute linearly (e.g. 0.25, 0.50, 0.75, 1.00 for 4 helpers).
+        for (k, entry) in raw.iter_mut().enumerate() {
+            entry.1 = (k + 1) as f32 / count as f32;
+        }
+    }
+
+    raw.into_iter()
+        .map(|(idx, alpha)| TwistHelper { idx, alpha })
+        .collect()
+}
+
+fn build_biomechanical_model(rig: &Rig, forward: Vec3) -> BiomechanicalModel {
+    let mut model = BiomechanicalModel {
+        hinge_by_mid: vec![None; rig.order.len()],
+        ..Default::default()
+    };
+    let lateral_axis = forward.cross(Vec3::Z).normalize_or_zero();
+    let lat = if lateral_axis.length_squared() > 0.5 {
+        lateral_axis
+    } else {
+        Vec3::X
+    };
+
+    // 1. Elbows (1-DOF hinge 0°..145°) & Shoulders + Clavicles + Wrists + 4-bone Forearm Twist.
+    let elbow_flex_pref = (forward * 0.85 + Vec3::Z * 0.52).normalize();
+    for (clav_role, upper_role, fore_role, hand_role, left) in [
+        (
+            HumanoidRole::LShoulder,
+            HumanoidRole::LUpperArm,
+            HumanoidRole::LForearm,
+            HumanoidRole::LHand,
+            true,
+        ),
+        (
+            HumanoidRole::RShoulder,
+            HumanoidRole::RUpperArm,
+            HumanoidRole::RForearm,
+            HumanoidRole::RHand,
+            false,
+        ),
+    ] {
+        let clav_opt = rig.role_idx(clav_role);
+        let upper_opt = rig.role_idx(upper_role);
+        let fore_opt = rig.role_idx(fore_role);
+        let hand_opt = rig.role_idx(hand_role);
+
+        if let (Some(upper), Some(fore), Some(hand)) = (upper_opt, fore_opt, hand_opt) {
+            let hinge_idx = model.hinges.len();
+            model.hinges.push(build_hinge_spec(
+                rig,
+                upper,
+                fore,
+                hand,
+                elbow_flex_pref,
+                ELBOW_MAX_FLEX_RAD,
+            ));
+            model.hinge_by_mid[fore] = Some(hinge_idx);
+        }
+
+        // Clavicle subtle cone + automatic scapulohumeral elevation coupling.
+        if let (Some(clav), Some(upper)) = (clav_opt, upper_opt) {
+            let clav_dir = (rig.rest_world_pos[upper] - rig.rest_world_pos[clav]).normalize_or_zero();
+            let c_dir = if clav_dir.length_squared() > 0.5 {
+                clav_dir
+            } else if left {
+                -lat
+            } else {
+                lat
+            };
+            // Rotation around `c_dir.cross(Vec3::Z)` elevates `c_dir` straight toward `+Z`.
+            let elev_axis = {
+                let a = c_dir.cross(Vec3::Z);
+                if a.length_squared() > 1e-8 {
+                    a.normalize()
+                } else {
+                    forward
+                }
+            };
+            let (e_tw, e_s1, e_s2) = orthonormal_frame(c_dir, elev_axis);
+            model.swing_twist.push((
+                clav,
+                SwingTwistSpec {
+                    e_twist: e_tw,
+                    e_swing1: e_s1, // +s1 = elevation (+Z), -s1 = depression
+                    e_swing2: e_s2, // protraction / retraction
+                    min_swing1: deg(-10.0),
+                    max_swing1: deg(32.0),
+                    min_swing2: deg(-20.0),
+                    max_swing2: deg(25.0),
+                    min_twist: deg(-15.0),
+                    max_twist: deg(15.0),
+                },
+            ));
+            if let Some(fore) = fore_opt {
+                model.clavicles.push(ClavicleCoupling {
+                    clav,
+                    upper,
+                    fore,
+                    elev_axis_rest: e_s1,
+                });
+            }
+        }
+
+        // Glenohumeral shoulder swing-twist cone (adapts automatically to T-pose vs A-pose).
+        if let (Some(upper), Some(fore)) = (upper_opt, fore_opt) {
+            let u_dir_raw = rig.rest_world_pos[fore] - rig.rest_world_pos[upper];
+            let u_dir = if u_dir_raw.length_squared() > 1e-10 {
+                u_dir_raw.normalize()
+            } else if left {
+                -lat
+            } else {
+                lat
+            };
+            // Axis that lifts `u_dir` toward `+Z`: `u_dir.cross(Vec3::Z)`.
+            let lift_axis = {
+                let a = u_dir.cross(Vec3::Z);
+                if a.length_squared() > 1e-8 {
+                    a.normalize()
+                } else {
+                    forward
+                }
+            };
+            let (e_tw, mut e_elev, mut e_horiz) = orthonormal_frame(u_dir, lift_axis);
+            // Ensure `+e_elev` lifts `u_dir` toward `+Z`: `(e_elev × e_tw) · Z > 0`.
+            if e_elev.cross(e_tw).dot(Vec3::Z) < 0.0 {
+                e_elev = -e_elev;
+            }
+            // Ensure `+e_horiz` swings `u_dir` toward `+forward` (cross-body adduction):
+            if e_horiz.cross(e_tw).dot(forward) < 0.0 {
+                e_horiz = -e_horiz;
+            }
+            // Rest elevation from horizontal (`0°` in T-pose, negative in A-pose).
+            let rest_elev_from_horiz = FRAC_PI_2 - u_dir.angle_between(Vec3::Z);
+            let min_elev = (deg(-95.0) - rest_elev_from_horiz).clamp(deg(-115.0), deg(-15.0));
+            let max_elev = (deg(95.0) - rest_elev_from_horiz).clamp(deg(45.0), deg(145.0));
+
+            model.swing_twist.push((
+                upper,
+                SwingTwistSpec {
+                    e_twist: e_tw,
+                    e_swing1: e_elev,
+                    e_swing2: e_horiz,
+                    min_swing1: min_elev,
+                    max_swing1: max_elev,
+                    min_swing2: deg(-55.0),
+                    max_swing2: deg(125.0),
+                    min_twist: deg(-95.0),
+                    max_twist: deg(95.0),
+                },
+            ));
+        }
+
+        // Wrist (-60°..+70° flex/ext, -25°..+30° radial/ulnar dev, -15°..+15° local roll)
+        // + 4-bone graded forearm twist distribution.
+        if let (Some(fore), Some(hand)) = (fore_opt, hand_opt) {
+            let f_dir_raw = rig.rest_world_pos[hand] - rig.rest_world_pos[fore];
+            let f_dir = if f_dir_raw.length_squared() > 1e-10 {
+                f_dir_raw.normalize()
+            } else {
+                Vec3::X
+            };
+            let (e_roll, e_flex, e_dev) = orthonormal_frame(f_dir, forward);
+            let wrist_spec = SwingTwistSpec {
+                e_twist: e_roll,
+                e_swing1: e_flex,
+                e_swing2: e_dev,
+                min_swing1: WRIST_MIN_FLEX_RAD,
+                max_swing1: WRIST_MAX_FLEX_RAD,
+                min_swing2: WRIST_MIN_DEV_RAD,
+                max_swing2: WRIST_MAX_DEV_RAD,
+                min_twist: -WRIST_MAX_LOCAL_ROLL_RAD,
+                max_twist: WRIST_MAX_LOCAL_ROLL_RAD,
+            };
+            let raw_helpers = detect_forearm_helpers(rig, fore, hand, left);
+            let serial_to_hand = raw_helpers
+                .iter()
+                .any(|h| rig.is_ancestor(h.idx, hand));
+            let helpers: Vec<(Option<usize>, TwistHelper)> = raw_helpers
+                .iter()
+                .map(|&h| {
+                    let parent_pos = rig.parent[h.idx]
+                        .and_then(|p| raw_helpers.iter().position(|x| x.idx == p));
+                    (parent_pos, h)
+                })
+                .collect();
+            model.forearms.push(ForearmChain {
+                fore,
+                hand,
+                wrist_spec,
+                helpers,
+                serial_to_hand,
+            });
+        }
+    }
+
+    // 2. Knees (1-DOF hinge 0°..150°), Hips & Ankles.
+    for (thigh_role, shin_role, foot_role, left) in [
+        (
+            HumanoidRole::LThigh,
+            HumanoidRole::LShin,
+            HumanoidRole::LFoot,
+            true,
+        ),
+        (
+            HumanoidRole::RThigh,
+            HumanoidRole::RShin,
+            HumanoidRole::RFoot,
+            false,
+        ),
+    ] {
+        let thigh_opt = rig.role_idx(thigh_role);
+        let shin_opt = rig.role_idx(shin_role);
+        let foot_opt = rig.role_idx(foot_role);
+
+        if let (Some(thigh), Some(shin), Some(foot)) = (thigh_opt, shin_opt, foot_opt) {
+            let hinge_idx = model.hinges.len();
+            model.hinges.push(build_hinge_spec(
+                rig,
+                thigh,
+                shin,
+                foot,
+                -forward,
+                KNEE_MAX_FLEX_RAD,
+            ));
+            model.hinge_by_mid[shin] = Some(hinge_idx);
+        }
+
+        if let (Some(thigh), Some(shin)) = (thigh_opt, shin_opt) {
+            let t_dir_raw = rig.rest_world_pos[shin] - rig.rest_world_pos[thigh];
+            let t_dir = if t_dir_raw.length_squared() > 1e-10 {
+                t_dir_raw.normalize()
+            } else {
+                Vec3::NEG_Z
+            };
+            // Flexion swings thigh forward (`+forward`): axis is `t_dir.cross(forward)`.
+            let hip_flex_axis = {
+                let a = t_dir.cross(forward);
+                if a.length_squared() > 1e-8 {
+                    a.normalize()
+                } else {
+                    lat
+                }
+            };
+            let (e_tw, mut e_flex, mut e_abd) = orthonormal_frame(t_dir, hip_flex_axis);
+            if e_flex.cross(e_tw).dot(forward) < 0.0 {
+                e_flex = -e_flex;
+            }
+            let outward = if let Some(pelvis) = rig.role_idx(HumanoidRole::Pelvis) {
+                let d = rig.rest_world_pos[thigh] - rig.rest_world_pos[pelvis];
+                let flat = Vec3::new(d.x, d.y, 0.0);
+                if flat.length_squared() > 1e-6 {
+                    flat.normalize()
+                } else if left {
+                    -lat
+                } else {
+                    lat
+                }
+            } else if left {
+                -lat
+            } else {
+                lat
+            };
+            if e_abd.cross(e_tw).dot(outward) < 0.0 {
+                e_abd = -e_abd;
+            }
+            model.swing_twist.push((
+                thigh,
+                SwingTwistSpec {
+                    e_twist: e_tw,
+                    e_swing1: e_flex, // +flexion (forward kick/squat), -extension
+                    e_swing2: e_abd,  // +abduction (outward), -adduction (inward)
+                    min_swing1: deg(-45.0),
+                    max_swing1: deg(125.0),
+                    min_swing2: deg(-35.0),
+                    max_swing2: deg(65.0),
+                    min_twist: deg(-45.0),
+                    max_twist: deg(45.0),
+                },
+            ));
+        }
+
+        if let (Some(shin), Some(foot)) = (shin_opt, foot_opt) {
+            let s_dir_raw = rig.rest_world_pos[foot] - rig.rest_world_pos[shin];
+            let s_dir = if s_dir_raw.length_squared() > 1e-10 {
+                s_dir_raw.normalize()
+            } else {
+                Vec3::NEG_Z
+            };
+            let dorsiflex_axis = {
+                let a = forward.cross(Vec3::Z);
+                if a.length_squared() > 1e-8 {
+                    a.normalize()
+                } else {
+                    Vec3::X
+                }
+            };
+            let (e_tw, e_dorsi, e_inv) = orthonormal_frame(s_dir, dorsiflex_axis);
+            model.swing_twist.push((
+                foot,
+                SwingTwistSpec {
+                    e_twist: e_tw,
+                    e_swing1: e_dorsi,
+                    e_swing2: e_inv,
+                    min_swing1: deg(-55.0),
+                    max_swing1: deg(55.0),
+                    min_swing2: deg(-28.0),
+                    max_swing2: deg(28.0),
+                    min_twist: deg(-30.0),
+                    max_twist: deg(30.0),
+                },
+            ));
+        }
+    }
+
+    // 3. Spine, Neck and Head anatomical cones.
+    for (i, role_opt) in rig.roles.iter().copied().enumerate() {
+        let Some(role) = role_opt else { continue };
+        let (min_flex, max_flex, max_lat, max_tw) = match role {
+            HumanoidRole::Spine | HumanoidRole::Spine1 | HumanoidRole::Chest => {
+                (deg(-22.0), deg(30.0), deg(22.0), deg(25.0))
+            }
+            HumanoidRole::Neck => (deg(-35.0), deg(40.0), deg(30.0), deg(42.0)),
+            HumanoidRole::Head => (deg(-35.0), deg(40.0), deg(30.0), deg(48.0)),
+            _ => continue,
+        };
+        let (e_tw, mut e_flex, e_lat) = orthonormal_frame(Vec3::Z, lat);
+        if e_flex.cross(e_tw).dot(forward) < 0.0 {
+            e_flex = -e_flex;
+        }
+        model.swing_twist.push((
+            i,
+            SwingTwistSpec {
+                e_twist: e_tw,
+                e_swing1: e_flex,
+                e_swing2: e_lat,
+                min_swing1: min_flex,
+                max_swing1: max_flex,
+                min_swing2: -max_lat,
+                max_swing2: max_lat,
+                min_twist: -max_tw,
+                max_twist: max_tw,
+            },
+        ));
+    }
+
+    model
+}
+
+fn clamp_forearm_and_wrist_no_fk(rig: &mut Rig, chain: &ForearmChain) {
+    let spec = &chain.wrist_spec;
+    let r_fore = rig.rest_world_rot[chain.fore];
+    let rest_fore_to_hand = r_fore.inverse() * rig.rest_world_rot[chain.hand];
+    let cur_fore_to_hand = rig.world_rot[chain.fore].inverse() * rig.world_rot[chain.hand];
+    let q_rel = cur_fore_to_hand * rest_fore_to_hand.inverse();
+    let d_total = canonical_quat((r_fore * q_rel * r_fore.inverse()).normalize());
+
+    let (t1, t2, mut raw_total_roll) =
+        decompose_swing_twist(d_total, spec.e_twist, spec.e_swing1, spec.e_swing2);
+    let (c1, c2) = clamp_elliptical_swing(
+        t1,
+        t2,
+        spec.min_swing1,
+        spec.max_swing1,
+        spec.min_swing2,
+        spec.max_swing2,
+    );
+
+    if chain.helpers.is_empty() {
+        let carpal_roll = raw_total_roll.clamp(spec.min_twist, spec.max_twist);
+        let d_clamped =
+            compose_swing_twist(c1, c2, carpal_roll, spec.e_twist, spec.e_swing1, spec.e_swing2);
+        rig.set_anatomical_delta_no_fk(chain.hand, d_clamped);
+        return;
+    }
+
+    // When twist helpers are parallel siblings of `hand` (not ancestors of `hand`),
+    // include any forearm pronation already distributed onto the helpers so repeated
+    // limit passes remain strictly idempotent.
+    if !chain.serial_to_hand
+        && let Some((_, top_h)) = chain
+            .helpers
+            .iter()
+            .max_by(|a, b| a.1.alpha.total_cmp(&b.1.alpha))
+        && top_h.alpha > 1e-3
+    {
+        let d_h = rig.anatomical_delta(top_h.idx);
+        let (_, _, helper_tw) =
+            decompose_swing_twist(d_h, spec.e_twist, spec.e_swing1, spec.e_swing2);
+        raw_total_roll += helper_tw / top_h.alpha;
+    }
+
+    let max_combined = FOREARM_MAX_TWIST_RAD + WRIST_MAX_LOCAL_ROLL_RAD;
+    let clamped_total = raw_total_roll.clamp(-max_combined, max_combined);
+    let forearm_roll =
+        (clamped_total * 0.85).clamp(-FOREARM_MAX_TWIST_RAD, FOREARM_MAX_TWIST_RAD);
+    let carpal_roll = (clamped_total - forearm_roll)
+        .clamp(-WRIST_MAX_LOCAL_ROLL_RAD, WRIST_MAX_LOCAL_ROLL_RAD);
+
+    let mut cums = [0.0_f32; 16];
+    for (pos, &(parent_pos, h)) in chain.helpers.iter().enumerate() {
+        let parent_cum = parent_pos
+            .and_then(|p| cums.get(p).copied())
+            .unwrap_or(0.0);
+        let target_cum = h.alpha * forearm_roll;
+        let local_twist = target_cum - parent_cum;
+        if pos < cums.len() {
+            cums[pos] = target_cum;
+        }
+        rig.set_anatomical_delta_no_fk(h.idx, Quat::from_axis_angle(spec.e_twist, local_twist));
+    }
+
+    let d_hand_local =
+        compose_swing_twist(c1, c2, carpal_roll, spec.e_twist, spec.e_swing1, spec.e_swing2);
+    rig.set_anatomical_delta_no_fk(chain.hand, d_hand_local);
+}
+
+fn apply_scapulohumeral_clavicle_rhythm_no_fk(rig: &mut Rig, model: &BiomechanicalModel) {
+    for c in &model.clavicles {
+        let arm_vec = rig.world_pos[c.fore] - rig.world_pos[c.upper];
+        if arm_vec.length_squared() < 1e-8 {
+            continue;
+        }
+        let elev_deg = Vec3::NEG_Z.angle_between(arm_vec.normalize()).to_degrees();
+        if elev_deg <= 75.0 {
+            continue;
+        }
+        let target_lift_rad = deg(((elev_deg - 75.0) * 0.30).clamp(0.0, 28.0));
+        let cur_d = rig.anatomical_delta(c.clav);
+        let clav_dir =
+            (rig.rest_world_pos[c.upper] - rig.rest_world_pos[c.clav]).normalize_or_zero();
+        let (e_tw, e_s1, e_s2) = orthonormal_frame(
+            if clav_dir.length_squared() > 0.5 {
+                clav_dir
+            } else {
+                Vec3::X
+            },
+            c.elev_axis_rest,
+        );
+        let (mut s1, s2, tw) = decompose_swing_twist(cur_d, e_tw, e_s1, e_s2);
+        let sign = if e_s1.cross(e_tw).dot(Vec3::Z) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        if sign > 0.0 {
+            s1 = s1.max(target_lift_rad);
+        } else {
+            s1 = s1.min(-target_lift_rad);
+        }
+        let next_d = compose_swing_twist(s1, s2, tw, e_tw, e_s1, e_s2);
+        rig.set_anatomical_delta_no_fk(c.clav, next_d);
+    }
+}
+
+fn enforce_biomechanical_limits(rig: &mut Rig, model: &BiomechanicalModel) {
+    apply_scapulohumeral_clavicle_rhythm_no_fk(rig, model);
+    for &(idx, ref spec) in &model.swing_twist {
+        let d = rig.anatomical_delta(idx);
+        let clamped = clamp_swing_twist_quat(d, spec);
+        rig.set_anatomical_delta_no_fk(idx, clamped);
+    }
+    for hinge in &model.hinges {
+        let clamped = compute_clamped_hinge_delta(rig, hinge);
+        rig.set_anatomical_delta_no_fk(hinge.mid, clamped);
+    }
+    rig.fk_active();
+    if !model.forearms.is_empty() {
+        for forearm in &model.forearms {
+            clamp_forearm_and_wrist_no_fk(rig, forearm);
+        }
+        rig.fk_active();
     }
 }
 
@@ -368,12 +1270,25 @@ fn aim_joint(rig: &mut Rig, joint: usize, end: usize, target: Vec3, weight: f32)
     rig.rotate_world(joint, damped);
 }
 
-fn solve_two_bone(rig: &mut Rig, root: usize, mid: usize, end: usize, target: Vec3, pole: Vec3) {
+fn solve_two_bone(
+    rig: &mut Rig,
+    model: &BiomechanicalModel,
+    root: usize,
+    mid: usize,
+    end: usize,
+    target: Vec3,
+    pole: Vec3,
+) {
     let l1 = rig.segment_len(root, mid);
     let l2 = rig.segment_len(mid, end);
     if l1 < 1e-5 || l2 < 1e-5 {
         return;
     }
+    let hinge = model
+        .hinge_by_mid
+        .get(mid)
+        .and_then(|&opt| opt)
+        .map(|idx| model.hinges[idx]);
     let root_pos = rig.world_pos[root];
     let delta = target - root_pos;
     let raw_dist = delta.length();
@@ -388,8 +1303,14 @@ fn solve_two_bone(rig: &mut Rig, root: usize, mid: usize, end: usize, target: Ve
         }
     };
     let max_reach = l1 + l2;
-    let min_reach = (l1 - l2).abs() + 1e-5;
-    let d = raw_dist.max(min_reach).min(max_reach);
+    let geom_min = (l1 - l2).abs() + 1e-5;
+    let min_reach = if let Some(h) = hinge {
+        let d2 = l1 * l1 + l2 * l2 + 2.0 * l1 * l2 * h.max_flex.cos();
+        geom_min.max(d2.max(1e-8).sqrt())
+    } else {
+        geom_min
+    };
+    let d = raw_dist.clamp(min_reach.min(max_reach), max_reach);
     let cos_a = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
     let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
 
@@ -415,18 +1336,53 @@ fn solve_two_bone(rig: &mut Rig, root: usize, mid: usize, end: usize, target: Ve
     let des1 = mid_target - root_pos;
     rig.rotate_world(root, arc_between(cur1, des1));
 
+    // Align the proximal bone's axial twist so `mid`'s 1-DOF hinge axis matches
+    // the bend plane `(des1 × (end_target - mid_target))` before clamping!
+    if let Some(h) = hinge {
+        let des2 = end_target - mid_target;
+        let plane_n = des1.cross(des2);
+        let axis1 = des1.normalize_or_zero();
+        if plane_n.length_squared() > 1e-8 && axis1.length_squared() > 0.5 {
+            let desired_h = plane_n.normalize();
+            let cur_h = rig.world_rot[root] * h.h_in_root;
+            let cur_p = (cur_h - axis1 * cur_h.dot(axis1)).normalize_or_zero();
+            let des_p = (desired_h - axis1 * desired_h.dot(axis1)).normalize_or_zero();
+            if cur_p.length_squared() > 0.5 && des_p.length_squared() > 0.5 {
+                let twist_angle = axis1.dot(cur_p.cross(des_p)).atan2(cur_p.dot(des_p));
+                rig.rotate_world(root, Quat::from_axis_angle(axis1, twist_angle));
+            }
+        }
+        // Clamp `root` to its anatomical cone if one is registered, then aim `mid` purely via 1-DOF hinge.
+        if let Some((_, spec)) = model.swing_twist.iter().find(|(idx, _)| *idx == root) {
+            let d_root = rig.anatomical_delta(root);
+            rig.set_anatomical_delta(root, clamp_swing_twist_quat(d_root, spec));
+        }
+    }
+
     let cur2 = rig.world_pos[end] - rig.world_pos[mid];
     let des2 = end_target - rig.world_pos[mid];
     rig.rotate_world(mid, arc_between(cur2, des2));
+    if let Some(h) = hinge {
+        clamp_hinge_joint(rig, &h);
+    }
 }
 
-fn arm_pole(rig: &Rig, left: bool, root: usize, mid: usize) -> Vec3 {
-    let outward = if left { Vec3::NEG_X } else { Vec3::X };
-    let current = rig.world_pos[mid] - rig.world_pos[root];
-    let current_dir = current.normalize_or_zero();
-    let pole = outward * 0.8 + current_dir * 0.45 + Vec3::NEG_Z * 0.45;
+fn arm_pole(rig: &Rig, forward: Vec3, left: bool, root: usize, mid: usize) -> Vec3 {
+    let rest_out = {
+        let v = rig.rest_world_pos[mid] - rig.rest_world_pos[root];
+        let flat = Vec3::new(v.x, v.y, 0.0);
+        if flat.length_squared() > 1e-6 {
+            flat.normalize()
+        } else if left {
+            Vec3::NEG_X
+        } else {
+            Vec3::X
+        }
+    };
+    // Anatomical olecranon (elbow tip) points posteriorly (`-forward`), downward (`-Z`) and slightly outward.
+    let pole = -forward * 0.75 + Vec3::NEG_Z * 0.55 + rest_out * 0.35;
     if pole.length_squared() < 1e-6 {
-        outward
+        -forward
     } else {
         pole
     }
@@ -511,13 +1467,13 @@ fn build_pin_plans(
     rig: &Rig,
     pins: &[PinConstraint],
     floor_z: f32,
-    ids: &HashMap<String, usize>,
+    ids: &HashMap<&str, usize>,
 ) -> Result<Vec<PinPlan>> {
     let mut plans = Vec::with_capacity(pins.len());
     let pelvis_idx = rig.role_idx(HumanoidRole::Pelvis);
     for pin in pins {
         let &joint_idx = ids
-            .get(&pin.joint_id)
+            .get(pin.joint_id.as_str())
             .ok_or_else(|| anyhow!("pin joint `{}` not found", pin.joint_id))?;
         let mut joint_target = parse_vec3(pin.target_pos, "pin target_pos")?;
         if pin.mode == PinMode::Floor {
@@ -700,6 +1656,7 @@ fn project_pelvis_for_pins(
 
 fn enforce_pins(
     rig: &mut Rig,
+    model: &BiomechanicalModel,
     plans: &[PinPlan],
     pelvis_idx: usize,
     floor_z: f32,
@@ -739,7 +1696,7 @@ fn enforce_pins(
                 }
                 let outward = if left { Vec3::NEG_X } else { Vec3::X };
                 let pole = forward + outward * 0.05;
-                solve_two_bone(rig, thigh, shin, ankle, plan.effector_target, pole);
+                solve_two_bone(rig, model, thigh, shin, ankle, plan.effector_target, pole);
                 if let Some(rot) = plan.desired_rot {
                     rig.set_world_rot(ankle, rot);
                 }
@@ -750,8 +1707,8 @@ fn enforce_pins(
                 hand,
                 left,
             } => {
-                let pole = arm_pole(rig, left, upper, fore);
-                solve_two_bone(rig, upper, fore, hand, plan.effector_target, pole);
+                let pole = arm_pole(rig, forward, left, upper, fore);
+                solve_two_bone(rig, model, upper, fore, hand, plan.effector_target, pole);
                 if let Some(rot) = plan.target_rot {
                     rig.set_world_rot(hand, rot);
                 }
@@ -962,6 +1919,18 @@ fn apply_arm_recruitment(
     if arm_len <= 1e-5 {
         return;
     }
+    // Elevate clavicle proactively whenever target rises above shoulder height (~75°+ arm elevation).
+    if let Some(clav_idx) = clav {
+        let to_target = target - rig.world_pos[upper];
+        if to_target.length_squared() > 1e-6 {
+            let elev_deg = Vec3::NEG_Z.angle_between(to_target.normalize()).to_degrees();
+            if elev_deg > 75.0 {
+                let weight = ((elev_deg - 75.0) / 85.0).clamp(0.0, 1.0) * 0.36;
+                aim_joint(rig, clav_idx, upper, target, weight);
+            }
+        }
+    }
+
     let dist = rig.world_pos[upper].distance(target);
     if dist <= 0.85 * arm_len {
         return;
@@ -989,7 +1958,6 @@ fn apply_arm_recruitment(
     for (joint, weight) in spine_joints {
         aim_joint(rig, joint, hand, target, weight * factor);
     }
-    let _ = clav;
     let _ = left;
 
     let shoulder = rig.world_pos[upper];
@@ -1002,16 +1970,19 @@ fn apply_arm_recruitment(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_arm_analytic(
     rig: &mut Rig,
+    model: &BiomechanicalModel,
     upper: usize,
     fore: usize,
     hand: usize,
     left: bool,
+    forward: Vec3,
     target: Vec3,
 ) {
-    let pole = arm_pole(rig, left, upper, fore);
-    solve_two_bone(rig, upper, fore, hand, target, pole);
+    let pole = arm_pole(rig, forward, left, upper, fore);
+    solve_two_bone(rig, model, upper, fore, hand, target, pole);
 }
 
 fn solve_spine_pull(
@@ -1066,6 +2037,7 @@ fn solve_spine_pull(
 #[allow(clippy::too_many_arguments)]
 fn solve_leg_pull(
     rig: &mut Rig,
+    model: &BiomechanicalModel,
     thigh: usize,
     shin: usize,
     ankle: usize,
@@ -1103,16 +2075,18 @@ fn solve_leg_pull(
             let rest_offset = rig.rest_world_pos[toe_idx] - rig.rest_world_pos[ankle];
             let local_offset = rig.rest_world_rot[ankle].inverse() * rest_offset;
             let ankle_target = target - foot_rot * local_offset;
-            solve_two_bone(rig, thigh, shin, ankle, ankle_target, pole);
+            solve_two_bone(rig, model, thigh, shin, ankle, ankle_target, pole);
         }
         _ => {
-            solve_two_bone(rig, thigh, shin, ankle, target, pole);
+            solve_two_bone(rig, model, thigh, shin, ankle, target, pole);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_drag_pull(
     rig: &mut Rig,
+    model: &BiomechanicalModel,
     spec: &DragSpec,
     plans: &[PinPlan],
     pelvis_idx: usize,
@@ -1154,7 +2128,7 @@ fn solve_drag_pull(
                 let to = target - rig.world_pos[upper];
                 rig.rotate_world(upper, arc_between(from, to));
             } else {
-                apply_arm_analytic(rig, upper, fore, hand, true, target);
+                apply_arm_analytic(rig, model, upper, fore, hand, true, forward, target);
             }
         }
         PullKind::ArmRight {
@@ -1174,7 +2148,7 @@ fn solve_drag_pull(
                 let to = target - rig.world_pos[upper];
                 rig.rotate_world(upper, arc_between(from, to));
             } else {
-                apply_arm_analytic(rig, upper, fore, hand, false, target);
+                apply_arm_analytic(rig, model, upper, fore, hand, false, forward, target);
             }
         }
         PullKind::Leg {
@@ -1187,6 +2161,7 @@ fn solve_drag_pull(
         } => {
             solve_leg_pull(
                 rig,
+                model,
                 thigh,
                 shin,
                 ankle,
@@ -1210,14 +2185,23 @@ fn solve_drag_pull(
     }
 }
 
-fn solve_drag_rotate(rig: &mut Rig, spec: &DragSpec) {
+fn solve_drag_rotate(rig: &mut Rig, model: &BiomechanicalModel, spec: &DragSpec) {
     if let Some(rot) = spec.target_rot {
+        for chain in &model.forearms {
+            if chain.hand == spec.idx && !chain.serial_to_hand {
+                for &(_, h) in &chain.helpers {
+                    rig.local_rot[h.idx] = rig.rest_local_rot[h.idx];
+                }
+            }
+        }
         rig.set_world_rot(spec.idx, rot);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn maintain_limb_drag(
     rig: &mut Rig,
+    model: &BiomechanicalModel,
     spec: &DragSpec,
     pelvis_idx: usize,
     floor_z: f32,
@@ -1246,7 +2230,7 @@ fn maintain_limb_drag(
                 let to = target - rig.world_pos[upper];
                 rig.rotate_world(upper, arc_between(from, to));
             } else {
-                apply_arm_analytic(rig, upper, fore, hand, true, target);
+                apply_arm_analytic(rig, model, upper, fore, hand, true, forward, target);
             }
         }
         PullKind::ArmRight {
@@ -1264,7 +2248,7 @@ fn maintain_limb_drag(
                 let to = target - rig.world_pos[upper];
                 rig.rotate_world(upper, arc_between(from, to));
             } else {
-                apply_arm_analytic(rig, upper, fore, hand, false, target);
+                apply_arm_analytic(rig, model, upper, fore, hand, false, forward, target);
             }
         }
         PullKind::Leg {
@@ -1277,6 +2261,7 @@ fn maintain_limb_drag(
         } => {
             solve_leg_pull(
                 rig,
+                model,
                 thigh,
                 shin,
                 ankle,
@@ -1486,45 +2471,64 @@ fn max_pin_error(rig: &Rig, plans: &[PinPlan]) -> f32 {
     })
 }
 
-/// Solve a full-body IK request with pinned feet, optional drag and CoM balance.
-pub fn solve_fullbody_ik(req: &FullBodyIkRequest) -> Result<FullBodyIkResult> {
-    let start = Instant::now();
-    ensure!(req.floor_z.is_finite(), "floor_z must be finite");
-    let iterations = req.iterations.clamp(1, MAX_ITERATIONS);
-    let n = req.joints.len();
-
-    let mut ids: HashMap<String, usize> = HashMap::with_capacity(n);
+fn build_rig<'a>(joints: &'a [JointInput]) -> Result<(Rig, HashMap<&'a str, usize>)> {
+    let n = joints.len();
+    let mut ids: HashMap<&'a str, usize> = HashMap::with_capacity(n);
+    let mut tokens: Vec<String> = Vec::with_capacity(n);
     let mut parent: Vec<Option<usize>> = vec![None; n];
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut roles: Vec<Option<HumanoidRole>> = Vec::with_capacity(n);
     let mut local_pos: Vec<Vec3> = Vec::with_capacity(n);
     let mut local_rot: Vec<Quat> = Vec::with_capacity(n);
+    let mut rest_local_pos: Vec<Vec3> = Vec::with_capacity(n);
+    let mut rest_local_rot: Vec<Quat> = Vec::with_capacity(n);
 
-    for (i, joint) in req.joints.iter().enumerate() {
+    for (i, joint) in joints.iter().enumerate() {
         ensure!(!joint.id.is_empty(), "joint id must not be empty");
         ensure!(
-            ids.insert(joint.id.clone(), i).is_none(),
+            ids.insert(joint.id.as_str(), i).is_none(),
             "duplicate joint id `{}`",
             joint.id
         );
-        local_pos.push(parse_vec3(
-            joint.local_pos,
-            &format!("{} local_pos", joint.id),
-        )?);
-        local_rot.push(parse_quat(
-            joint.local_rot,
-            &format!("{} local_rot", joint.id),
-        )?);
+        let token = normalize_bone_token(&joint.id);
+        let lp = parse_vec3(joint.local_pos, "joint local_pos")?;
+        let lr = parse_quat(joint.local_rot, "joint local_rot")?;
+        let rlp = match joint.rest_local_pos {
+            Some(v) => parse_vec3(v, "joint rest_local_pos")?,
+            None => lp,
+        };
+        let rlr = match joint.rest_local_rot {
+            Some(v) => parse_quat(v, "joint rest_local_rot")?,
+            None => lr,
+        };
+        local_pos.push(lp);
+        local_rot.push(lr);
+        rest_local_pos.push(rlp);
+        rest_local_rot.push(rlr);
         roles.push(
             joint
                 .role
-                .or_else(|| HumanoidRole::from_bone_name(&joint.id)),
+                .or_else(|| HumanoidRole::from_bone_name(&token)),
         );
+        tokens.push(token);
     }
-    for (i, joint) in req.joints.iter().enumerate() {
+
+    let has_primary_pelvis = joints.iter().enumerate().any(|(i, j)| {
+        roles[i] == Some(HumanoidRole::Pelvis)
+            && (j.role.is_some() || tokens[i].as_str() != "body_world")
+    });
+    if has_primary_pelvis {
+        for (i, j) in joints.iter().enumerate() {
+            if j.role.is_none() && tokens[i].as_str() == "body_world" {
+                roles[i] = None;
+            }
+        }
+    }
+
+    for (i, joint) in joints.iter().enumerate() {
         if let Some(parent_id) = &joint.parent {
             let &p = ids
-                .get(parent_id)
+                .get(parent_id.as_str())
                 .ok_or_else(|| anyhow!("joint `{}` has unknown parent `{parent_id}`", joint.id))?;
             ensure!(p != i, "joint `{}` cannot parent itself", joint.id);
             parent[i] = Some(p);
@@ -1550,32 +2554,48 @@ pub fn solve_fullbody_ik(req: &FullBodyIkRequest) -> Result<FullBodyIkResult> {
     }
 
     let mut rig = Rig {
+        tokens,
         roles,
         parent,
         order,
+        active_order: Vec::new(),
+        active_mask: Vec::new(),
         order_pos,
         subtree_end,
         local_pos,
         local_rot,
+        rest_local_pos,
+        rest_local_rot,
         world_pos: vec![Vec3::ZERO; n],
         world_rot: vec![Quat::IDENTITY; n],
         rest_world_pos: Vec::new(),
         rest_world_rot: Vec::new(),
     };
+    rig.compute_rest_fk();
     rig.fk();
-    rig.rest_world_pos = rig.world_pos.clone();
-    rig.rest_world_rot = rig.world_rot.clone();
+    Ok((rig, ids))
+}
 
+/// Solve a full-body IK request with pinned feet, optional drag, CoM balance and
+/// hard biomechanical joint constraints.
+pub fn solve_fullbody_ik(req: &FullBodyIkRequest) -> Result<FullBodyIkResult> {
+    let start = Instant::now();
+    ensure!(req.floor_z.is_finite(), "floor_z must be finite");
+    let iterations = req.iterations.clamp(1, MAX_ITERATIONS);
+    let n = req.joints.len();
+
+    let (mut rig, ids) = build_rig(&req.joints)?;
     let pelvis_idx = rig
         .role_idx(HumanoidRole::Pelvis)
         .or_else(|| rig.order.first().copied())
         .unwrap_or(0);
     let forward = determine_forward(&rig);
+    let model = build_biomechanical_model(&rig, forward);
     let plans = build_pin_plans(&rig, &req.pins, req.floor_z, &ids)?;
 
     let drag = if let Some(d) = &req.drag {
         let &idx = ids
-            .get(&d.joint_id)
+            .get(d.joint_id.as_str())
             .ok_or_else(|| anyhow!("drag joint `{}` not found", d.joint_id))?;
         match d.mode {
             DragMode::Pull => {
@@ -1605,6 +2625,47 @@ pub fn solve_fullbody_ik(req: &FullBodyIkRequest) -> Result<FullBodyIkResult> {
         None
     };
 
+    // Mark only IK-relevant joints (and their ancestors) active during iterative solving
+    // so large finger/face/prop leaf subtrees are updated once at the end.
+    if n > 0 {
+        let mut active = vec![false; n];
+        let mut mark = |mut idx: usize| {
+            while !active[idx] {
+                active[idx] = true;
+                match rig.parent[idx] {
+                    Some(p) => idx = p,
+                    None => break,
+                }
+            }
+        };
+        mark(pelvis_idx);
+        for (i, r) in rig.roles.iter().enumerate() {
+            if r.is_some() {
+                mark(i);
+            }
+        }
+        for chain in &model.forearms {
+            mark(chain.fore);
+            mark(chain.hand);
+            for &(_, h) in &chain.helpers {
+                mark(h.idx);
+            }
+        }
+        for p in &plans {
+            mark(p.joint_idx);
+        }
+        if let Some(d) = &drag {
+            mark(d.idx);
+        }
+        rig.active_order = rig
+            .order
+            .iter()
+            .copied()
+            .filter(|&i| active[i])
+            .collect();
+        rig.active_mask = active;
+    }
+
     let support_points = floor_support_points(&plans);
     let needs_solver = drag.is_some() || !plans.is_empty() || req.balance;
 
@@ -1613,6 +2674,7 @@ pub fn solve_fullbody_ik(req: &FullBodyIkRequest) -> Result<FullBodyIkResult> {
             if spec.mode == DragMode::Pull {
                 solve_drag_pull(
                     &mut rig,
+                    &model,
                     spec,
                     &plans,
                     pelvis_idx,
@@ -1621,20 +2683,30 @@ pub fn solve_fullbody_ik(req: &FullBodyIkRequest) -> Result<FullBodyIkResult> {
                     true,
                 );
             } else {
-                solve_drag_rotate(&mut rig, spec);
+                solve_drag_rotate(&mut rig, &model, spec);
             }
         }
+        enforce_biomechanical_limits(&mut rig, &model);
 
         for _ in 0..iterations {
             if let Some(spec) = &drag {
                 if spec.mode == DragMode::Pull {
-                    maintain_limb_drag(&mut rig, spec, pelvis_idx, req.floor_z, forward, &plans);
+                    maintain_limb_drag(
+                        &mut rig,
+                        &model,
+                        spec,
+                        pelvis_idx,
+                        req.floor_z,
+                        forward,
+                        &plans,
+                    );
                 } else {
-                    solve_drag_rotate(&mut rig, spec);
+                    solve_drag_rotate(&mut rig, &model, spec);
                 }
             }
             enforce_pins(
                 &mut rig,
+                &model,
                 &plans,
                 pelvis_idx,
                 req.floor_z,
@@ -1661,6 +2733,7 @@ pub fn solve_fullbody_ik(req: &FullBodyIkRequest) -> Result<FullBodyIkResult> {
                     }
                     enforce_pins(
                         &mut rig,
+                        &model,
                         &plans,
                         pelvis_idx,
                         req.floor_z,
@@ -1670,6 +2743,7 @@ pub fn solve_fullbody_ik(req: &FullBodyIkRequest) -> Result<FullBodyIkResult> {
                     if let Some(spec) = &drag {
                         maintain_limb_drag(
                             &mut rig,
+                            &model,
                             spec,
                             pelvis_idx,
                             req.floor_z,
@@ -1678,6 +2752,7 @@ pub fn solve_fullbody_ik(req: &FullBodyIkRequest) -> Result<FullBodyIkResult> {
                         );
                         enforce_pins(
                             &mut rig,
+                            &model,
                             &plans,
                             pelvis_idx,
                             req.floor_z,
@@ -1687,7 +2762,14 @@ pub fn solve_fullbody_ik(req: &FullBodyIkRequest) -> Result<FullBodyIkResult> {
                     }
                 }
             }
+            enforce_biomechanical_limits(&mut rig, &model);
         }
+    }
+
+    // Final authoritative anatomical clamp + full FK pass across all leaf bones.
+    if n > 0 {
+        enforce_biomechanical_limits(&mut rig, &model);
+        rig.fk();
     }
 
     let joints: Vec<SolvedJoint> = (0..n)
@@ -1733,6 +2815,8 @@ mod tests {
             role,
             local_pos,
             local_rot: [0.0, 0.0, 0.0, 1.0],
+            rest_local_pos: Some(local_pos),
+            rest_local_rot: Some([0.0, 0.0, 0.0, 1.0]),
         }
     }
 
@@ -1868,16 +2952,104 @@ mod tests {
         ]
     }
 
+    fn humanoid_with_4bone_forearm_twist() -> Vec<JointInput> {
+        let mut joints = humanoid();
+        for (fore, side, sign) in [("l_lowarm", "l", -1.0_f32), ("r_lowarm", "r", 1.0_f32)] {
+            for k in 1..=4 {
+                let frac = k as f32 * 0.25;
+                joints.push(joint(
+                    &format!("{side}_forearm_twist_{k}"),
+                    Some(fore),
+                    None,
+                    [sign * 0.28 * frac, 0.0, 0.0],
+                ));
+            }
+        }
+        joints
+    }
+
     fn rotation_angle(a: [f32; 4], b: [f32; 4]) -> f32 {
         let qa = Quat::from_xyzw(a[0], a[1], a[2], a[3]);
         let qb = Quat::from_xyzw(b[0], b[1], b[2], b[3]);
         qa.angle_between(qb)
     }
 
+    /// Assert every solved pose satisfies 1-DOF elbow/knee hinges and wrist bounds.
+    fn assert_pose_biomechanics(req_joints: &[JointInput], solved: &FullBodyIkResult) {
+        let mut posed_inputs = req_joints.to_vec();
+        for (inp, sol) in posed_inputs.iter_mut().zip(&solved.joints) {
+            assert!(sol.world_pos.iter().all(|v| v.is_finite()));
+            assert!(sol.world_rot.iter().all(|v| v.is_finite()));
+            assert!(sol.local_rot.iter().all(|v| v.is_finite()));
+            inp.local_pos = sol.local_pos;
+            inp.local_rot = sol.local_rot;
+        }
+        let (rig, _) = build_rig(&posed_inputs).unwrap();
+        let forward = determine_forward(&rig);
+        let model = build_biomechanical_model(&rig, forward);
+        let eps = deg(0.15);
+
+        // 1. Check 1-DOF elbow (`0°..145°`) and knee (`0°..150°`) hinges.
+        for hinge in &model.hinges {
+            let d = rig.anatomical_delta(hinge.mid);
+            let (s1, s2, twist_hinge) = decompose_swing_twist(
+                d,
+                hinge.h_rest,
+                hinge.f_plane,
+                hinge.h_rest.cross(hinge.f_plane),
+            );
+            let off_axis = (s1 * s1 + s2 * s2).sqrt();
+            assert!(
+                off_axis <= eps,
+                "joint `{}` violated 1-DOF hinge off-axis bend: {:.3}°",
+                rig.tokens[hinge.mid],
+                off_axis.to_degrees()
+            );
+            let total_flex = hinge.theta_rest + twist_hinge;
+            assert!(
+                total_flex >= -eps && total_flex <= hinge.max_flex + eps,
+                "joint `{}` flexion {:.2}° outside [0°, {:.1}°]",
+                rig.tokens[hinge.mid],
+                total_flex.to_degrees(),
+                hinge.max_flex.to_degrees()
+            );
+        }
+
+        // 2. Check wrist flex/extension (`-60°..+70°`), deviation (`-25°..+30°`) and local roll (`-15°..+15°`).
+        for chain in &model.forearms {
+            let d_hand = rig.anatomical_delta(chain.hand);
+            let spec = &chain.wrist_spec;
+            let (flex, dev, local_roll) =
+                decompose_swing_twist(d_hand, spec.e_twist, spec.e_swing1, spec.e_swing2);
+            assert!(
+                flex >= WRIST_MIN_FLEX_RAD - eps && flex <= WRIST_MAX_FLEX_RAD + eps,
+                "wrist `{}` flex {:.2}° outside [-60°, +70°]",
+                rig.tokens[chain.hand],
+                flex.to_degrees()
+            );
+            assert!(
+                dev >= WRIST_MIN_DEV_RAD - eps && dev <= WRIST_MAX_DEV_RAD + eps,
+                "wrist `{}` deviation {:.2}° outside [-25°, +30°]",
+                rig.tokens[chain.hand],
+                dev.to_degrees()
+            );
+            assert!(
+                local_roll.abs() <= WRIST_MAX_LOCAL_ROLL_RAD + eps,
+                "wrist `{}` local roll {:.2}° outside [-15°, +15°]",
+                rig.tokens[chain.hand],
+                local_roll.to_degrees()
+            );
+        }
+    }
+
     #[test]
     fn bone_name_roles_cover_mhr_mixamo_ue_and_generic() {
         assert_eq!(
             HumanoidRole::from_bone_name("c_hip"),
+            Some(HumanoidRole::Pelvis)
+        );
+        assert_eq!(
+            HumanoidRole::from_bone_name("root"),
             Some(HumanoidRole::Pelvis)
         );
         assert_eq!(
@@ -1928,6 +3100,7 @@ mod tests {
         });
 
         let solved = solve_fullbody_ik(&req).unwrap();
+        assert_pose_biomechanics(&req.joints, &solved);
         let get = |id: &str| solved.joints.iter().find(|j| j.id == id).unwrap();
         let chest = get("c_spine2");
         let spine = get("c_spine0");
@@ -1955,9 +3128,86 @@ mod tests {
             after_dist < before_dist - 1e-4,
             "shoulder should move toward the target: {before_dist} -> {after_dist}"
         );
-        for j in &solved.joints {
-            assert!(j.world_pos.iter().all(|v| v.is_finite()));
-            assert!(j.world_rot.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn overhead_arm_raise_automatically_elevates_clavicle() {
+        let joints = humanoid();
+        let req = FullBodyIkRequest {
+            joints: joints.clone(),
+            drag: Some(DragTarget {
+                joint_id: "l_wrist".to_string(),
+                mode: DragMode::Pull,
+                target_pos: Some([-0.22, -0.10, 2.02]),
+                target_rot: None,
+            }),
+            pins: Vec::new(),
+            balance: false,
+            floor_z: 0.0,
+            iterations: 16,
+        };
+        let solved = solve_fullbody_ik(&req).unwrap();
+        assert_pose_biomechanics(&joints, &solved);
+        let clav_z = solved
+            .joints
+            .iter()
+            .find(|j| j.id == "l_uparm")
+            .unwrap()
+            .world_pos[2];
+        // Rest shoulder Z is 1.53 m; raising arm overhead should elevate the shoulder socket via clavicle lift.
+        assert!(
+            clav_z > 1.55,
+            "expected clavicle elevation to lift shoulder above 1.55 m, got {clav_z}"
+        );
+    }
+
+    #[test]
+    fn four_bone_forearm_twist_distributes_wrist_roll_linearly() {
+        let joints = humanoid_with_4bone_forearm_twist();
+        // Twist left wrist 80° around forearm shaft (-X) + 95° broken wrist bend (must clamp!).
+        let extreme_rot = (Quat::from_axis_angle(Vec3::NEG_X, deg(80.0))
+            * Quat::from_axis_angle(Vec3::Y, deg(95.0)))
+        .normalize();
+        let req = FullBodyIkRequest {
+            joints: joints.clone(),
+            drag: Some(DragTarget {
+                joint_id: "l_wrist".to_string(),
+                mode: DragMode::Rotate,
+                target_pos: None,
+                target_rot: Some(extreme_rot.to_array()),
+            }),
+            pins: Vec::new(),
+            balance: false,
+            floor_z: 0.0,
+            iterations: 12,
+        };
+        let solved = solve_fullbody_ik(&req).unwrap();
+        assert_pose_biomechanics(&joints, &solved);
+
+        let twist_angles: Vec<f32> = (1..=4)
+            .map(|k| {
+                let id = format!("l_forearm_twist_{k}");
+                let j = solved.joints.iter().find(|j| j.id == id).unwrap();
+                let q = canonical_quat(Quat::from_array(j.local_rot));
+                2.0 * q.xyz().dot(Vec3::NEG_X).atan2(q.w).to_degrees()
+            })
+            .collect();
+
+        // Expect linear distribution 0.25 : 0.50 : 0.75 : 1.00 of forearm pronation (~68°).
+        let full = twist_angles[3];
+        assert!(
+            full > 50.0 && full <= 75.1,
+            "expected ~68° full forearm twist, got {twist_angles:?}"
+        );
+        for (idx, frac) in [0.25_f32, 0.50, 0.75, 1.00].into_iter().enumerate() {
+            let expected = full * frac;
+            assert!(
+                (twist_angles[idx] - expected).abs() < 0.25,
+                "twist bone {} expected {:.2}°, got {:.2}° ({twist_angles:?})",
+                idx + 1,
+                expected,
+                twist_angles[idx]
+            );
         }
     }
 
@@ -1977,8 +3227,9 @@ mod tests {
                 target_rot: None,
             },
         ];
+        let joints = humanoid();
         let req = FullBodyIkRequest {
-            joints: humanoid(),
+            joints: joints.clone(),
             drag: Some(DragTarget {
                 joint_id: "c_hip".to_string(),
                 mode: DragMode::Pull,
@@ -1991,6 +3242,7 @@ mod tests {
             iterations: 24,
         };
         let solved = solve_fullbody_ik(&req).unwrap();
+        assert_pose_biomechanics(&joints, &solved);
         assert!(
             solved.max_pin_error < 0.001,
             "pin error too large: {}",
@@ -2027,16 +3279,18 @@ mod tests {
     #[test]
     fn balance_keeps_com_inside_support_during_lateral_reach() {
         let mut joints = humanoid();
-        // Narrow stance leaves a clear support span to test lateral balance.
         for j in &mut joints {
             if matches!(j.id.as_str(), "l_upleg" | "l_lowleg" | "l_ankle" | "l_ball") {
                 j.local_pos[0] *= 0.6;
+                j.rest_local_pos = Some(j.local_pos);
             }
             if matches!(j.id.as_str(), "r_upleg" | "r_lowleg" | "r_ankle" | "r_ball") {
                 j.local_pos[0] *= 0.6;
+                j.rest_local_pos = Some(j.local_pos);
             }
             if j.id == "c_hip" {
                 j.local_pos[2] = 0.92;
+                j.rest_local_pos = Some(j.local_pos);
             }
         }
         let pins = vec![
@@ -2068,6 +3322,8 @@ mod tests {
         };
         let unbalanced = solve_fullbody_ik(&make_req(false)).unwrap();
         let balanced = solve_fullbody_ik(&make_req(true)).unwrap();
+        assert_pose_biomechanics(&joints, &unbalanced);
+        assert_pose_biomechanics(&joints, &balanced);
         let hip_unbalanced = unbalanced
             .joints
             .iter()
@@ -2109,7 +3365,7 @@ mod tests {
     }
 
     fn mhr_133_joints() -> Vec<JointInput> {
-        let mut joints = humanoid();
+        let mut joints = humanoid_with_4bone_forearm_twist();
         let base_count = joints.len();
         for i in 0..(133 - base_count) {
             let parent = if i < 30 {
@@ -2118,7 +3374,7 @@ mod tests {
                 "r_wrist"
             } else if i < 80 {
                 "c_head"
-            } else if i < 100 {
+            } else if i < 95 {
                 "l_ball"
             } else {
                 "r_ball"
@@ -2136,8 +3392,9 @@ mod tests {
 
     #[test]
     fn solves_133_bone_mhr_humanoid_under_two_milliseconds() {
+        let joints = mhr_133_joints();
         let req = FullBodyIkRequest {
-            joints: mhr_133_joints(),
+            joints: joints.clone(),
             drag: Some(DragTarget {
                 joint_id: "l_wrist".to_string(),
                 mode: DragMode::Pull,
@@ -2164,11 +3421,153 @@ mod tests {
         };
         let solved = solve_fullbody_ik(&req).unwrap();
         assert_eq!(solved.joints.len(), 133);
+        assert_pose_biomechanics(&joints, &solved);
         assert!(
             solved.solve_us < 2000,
             "full-body solve took {} us (expected < 2000 us)",
             solved.solve_us
         );
+    }
+
+    #[test]
+    fn fuzz_200_adversarial_drags_satisfy_all_biomechanical_bounds_under_2ms() {
+        let base_joints = mhr_133_joints();
+        let drag_joints = [
+            "l_wrist",
+            "r_wrist",
+            "l_lowarm",
+            "r_lowarm",
+            "l_ankle",
+            "r_ankle",
+            "l_lowleg",
+            "r_lowleg",
+            "c_spine2",
+            "c_head",
+            "c_hip",
+        ];
+        let pins = vec![
+            PinConstraint {
+                joint_id: "l_ankle".to_string(),
+                mode: PinMode::Floor,
+                target_pos: [-0.10, 0.0, 0.0],
+                target_rot: None,
+            },
+            PinConstraint {
+                joint_id: "r_ankle".to_string(),
+                mode: PinMode::Floor,
+                target_pos: [0.10, 0.0, 0.0],
+                target_rot: None,
+            },
+        ];
+
+        // Deterministic xorshift64 PRNG covering 200 extreme adversarial pull & rotate targets:
+        // behind the back, straight overhead, inside the ribcage, below floor, and 180° twisted rotations.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_f32 = || -> f32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+
+        for case_idx in 0..200 {
+            let mut joints = base_joints.clone();
+            // Inject adversarial pre-twisted local rotations on limbs on odd cases to ensure
+            // even broken input poses are clamped strictly back into anatomical bounds.
+            if case_idx % 2 == 1 {
+                for j in &mut joints {
+                    if matches!(
+                        j.id.as_str(),
+                        "l_lowarm" | "r_lowarm" | "l_lowleg" | "r_lowleg" | "l_wrist" | "r_wrist"
+                    ) {
+                        let q = Quat::from_xyzw(
+                            next_f32() * 2.0 - 1.0,
+                            next_f32() * 2.0 - 1.0,
+                            next_f32() * 2.0 - 1.0,
+                            next_f32() * 2.0 - 1.0,
+                        )
+                        .normalize();
+                        j.local_rot = q.to_array();
+                    }
+                }
+            }
+
+            let joint_id = drag_joints[case_idx % drag_joints.len()].to_string();
+            let drag = if case_idx % 3 == 2 {
+                let q = Quat::from_xyzw(
+                    next_f32() * 2.0 - 1.0,
+                    next_f32() * 2.0 - 1.0,
+                    next_f32() * 2.0 - 1.0,
+                    (next_f32() * 2.0 - 1.0).max(1e-3),
+                )
+                .normalize();
+                DragTarget {
+                    joint_id,
+                    mode: DragMode::Rotate,
+                    target_pos: None,
+                    target_rot: Some(q.to_array()),
+                }
+            } else {
+                let target_pos = match case_idx % 5 {
+                    // Behind the back / across opposite scapula
+                    0 => [
+                        (next_f32() * 2.0 - 1.0) * 0.9,
+                        0.35 + next_f32() * 0.9,
+                        0.7 + next_f32() * 1.1,
+                    ],
+                    // Straight overhead / hyper-reach
+                    1 => [
+                        (next_f32() * 2.0 - 1.0) * 0.4,
+                        (next_f32() * 2.0 - 1.0) * 0.4,
+                        2.1 + next_f32() * 1.2,
+                    ],
+                    // Inside the ribcage / collapsed zero-distance target
+                    2 => [
+                        (next_f32() * 2.0 - 1.0) * 0.08,
+                        (next_f32() * 2.0 - 1.0) * 0.06,
+                        1.15 + next_f32() * 0.30,
+                    ],
+                    // Extreme below-floor / lateral lunge
+                    3 => [
+                        (next_f32() * 2.0 - 1.0) * 2.5,
+                        (next_f32() * 2.0 - 1.0) * 2.5,
+                        -0.8 + next_f32() * 0.9,
+                    ],
+                    // Wide uniform workspace
+                    _ => [
+                        (next_f32() * 2.0 - 1.0) * 1.8,
+                        (next_f32() * 2.0 - 1.0) * 1.8,
+                        next_f32() * 2.6 - 0.3,
+                    ],
+                };
+                DragTarget {
+                    joint_id,
+                    mode: DragMode::Pull,
+                    target_pos: Some(target_pos),
+                    target_rot: None,
+                }
+            };
+
+            let req = FullBodyIkRequest {
+                joints: joints.clone(),
+                drag: Some(drag),
+                pins: if case_idx % 4 == 0 {
+                    Vec::new()
+                } else {
+                    pins.clone()
+                },
+                balance: case_idx % 2 == 0,
+                floor_z: 0.0,
+                iterations: default_iters(),
+            };
+            let solved = solve_fullbody_ik(&req).unwrap();
+            assert_pose_biomechanics(&joints, &solved);
+            assert!(
+                solved.solve_us < 2000,
+                "case {case_idx} took {} us (expected < 2000 us)",
+                solved.solve_us
+            );
+        }
     }
 
     #[test]
