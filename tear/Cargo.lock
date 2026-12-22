@@ -150,6 +150,8 @@ version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-blend",
+ "blake3",
+ "flate2",
  "glam",
  "image",
 ]

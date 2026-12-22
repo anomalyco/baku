@@ -80,6 +80,11 @@ impl SpecRegistry {
                 | "macro.show"
                 | "macro.rm"
                 | "macro.run"
+                | "mocap.import_bvh"
+                | "mocap.import_smpl"
+                | "mocap.apply_bmot"
+                | "mocap.export_bmot"
+                | "mocap.info"
         )
     }
 
