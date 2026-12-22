@@ -262,7 +262,7 @@ fn studio_panel_body() -> std.bytes.Bytes {
     b.push_u32_le(1); bk_str(mut b,"grp-shinobi"); bk_str(mut b,"Hero female shinobi"); bk_opt(mut b,"+ New"); bk_opt(mut b,"clip_new")
     bk_map(mut b,"actor","Shinobi")
     b.push_u32_le(1)
-    b.push_byte(10); bk_str(mut b,"clip-walk"); bk_str(mut b,"Walk"); b.push_byte(1); b.push_byte(1); bk_opt(mut b,"Quinn")
+    b.push_byte(10); bk_str(mut b,"clip-walk"); bk_str(mut b,"Walk"); b.push_byte(1); b.push_byte(1); bk_opt(mut b,"mocap")
     bk_str(mut b,"clip_select"); bk_map(mut b,"clip","walk"); bk_opt(mut b,""); bk_opt(mut b,"clip_duplicate"); bk_opt(mut b,"clip_delete")
     // inspector
     b.push_byte(1); bk_str(mut b,"Shinobi"); bk_opt(mut b,"Hero female shinobi"); bk_opt(mut b,"Animator"); bk_opt(mut b,"animator")
@@ -295,7 +295,7 @@ test "BKU1 0x88 decodes all eleven controls, toolbar, drawer and inspector in co
     assert g.title == "Hero female shinobi" && g.action_label == "+ New" && g.action_input.member("actor").text() == "Shinobi"
     assert g.start == 11 && g.end == 12
     let row = p.controls[11]
-    assert row.kind == "clip_row" && row.selected && row.looping && row.tag == "Quinn" && row.duplicate_op == "clip_duplicate"
+    assert row.kind == "clip_row" && row.selected && row.looping && row.tag == "mocap" && row.duplicate_op == "clip_duplicate"
     assert row.delete_op == "clip_delete" && row.rename_op == "" && row.extra_input.member("clip").text() == "walk"
     assert p.has_inspector && p.inspector.badge == "Animator" && p.inspector.badge_tone == "animator"
     assert p.inspector.sections.len() == 1 && p.inspector.sections[0].start == 12 && p.controls[12].value.text() == "Left wrist"

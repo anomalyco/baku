@@ -30,7 +30,11 @@ fn SceneTime.seek(mut t: SceneTime, n: i64) {
 }
 
 fn scene_transport(mut s: Studio, action: str) {
-    if !live_view(s) || s.vp.version == 0 || s.vp.offline || (s.vp.read_only && s.vp.time.ready.len() == 0) { return }
+    if !live_view(s) || s.vp.version == 0 { return }
+    if (s.vp.offline || s.vp.read_only) && s.vp.time.ready.len() == 0 {
+        if s.vp.offline { s.status = "Offline — waiting for session daemon" }
+        return
+    }
     let t = s.vp.time.clone()
     if action == "play" {
         s.vp.time.playing = !t.playing
@@ -67,9 +71,9 @@ fn SceneTime.advance(mut t: SceneTime, now: u64) -> bool {
 
 fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
-    if s.vp.offline || (s.vp.read_only && s.vp.time.ready.len() == 0) { return false }
+    if (s.vp.offline || s.vp.read_only) && s.vp.time.ready.len() == 0 { return false }
     let now = std.sys.Clock.now()
-    if s.vp.requested || s.vp.ext.queue.len() > 0 {
+    if !s.vp.offline && (s.vp.requested || s.vp.ext.queue.len() > 0) {
         s.vp.time.playing = false
         s.vp.time.frame = s.vp.time.shown
         s.vp.time.pending = false
@@ -82,14 +86,14 @@ fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
     }
     // Playback itself never synchronizes a cache hit. A subsequent render
     // or edit, however, must operate on the frame shown in the viewport.
-    let commit = (s.vp.requested || s.vp.ext.queue.len() > 0) && link.cache.local &&
+    let commit = !s.vp.offline && (s.vp.requested || s.vp.ext.queue.len() > 0) && link.cache.local &&
         (s.vp.packet.frame != link.state.packet.frame || s.vp.time.waiting)
     if commit {
         s.vp.time.playing = false
         s.vp.time.seek(s.vp.packet.frame)
     }
     let measuring = link.measure && s.vp.time.pending
-    if !commit && s.vp.time.pending && link.bku2.active && link.bku2.show_frame(link.state, mut s.vp, s.vp.time.frame) {
+    if !commit && s.vp.time.pending && link.bku2.show_frame(link.state, mut s.vp, s.vp.time.frame) {
         let done_ns = std.sys.Clock.now()
         if measuring { link.apply_ns += done_ns - now }
         link.cache.local = true
@@ -127,6 +131,10 @@ fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
         if !failed && link.state.packet.frame == s.vp.time.sent { s.vp.time.waiting = false }
     }
     if s.vp.time.waiting && now-s.vp.time.sent_at > 30000000000 { s.vp.time.waiting = false }
+    if s.vp.offline {
+        if s.vp.time.pending { s.vp.time.pending = false }
+        return changed
+    }
     if !failed && s.vp.time.pending && !s.vp.time.waiting {
         if !commit && (link.bku2.active || !link.pack.unavailable) { return changed }
         if s.vp.read_only { deny_control(mut s.vp); leave_render(mut s.vp); return true }
@@ -177,7 +185,7 @@ fn scene_scrub(mut t: SceneTime, x: f32, width: f32) {
 }
 
 fn scene_drag(mut s: Studio, input: ui.Input, width: f32, height: f32) -> bool {
-    if s.vp.offline || (s.vp.read_only && s.vp.time.ready.len() == 0) { return false }
+    if (s.vp.offline || s.vp.read_only) && s.vp.time.ready.len() == 0 { return false }
     match input {
         .Down { x,y } => {
             if y < height-14.0-SCENE_DECK || y > height-14.0 || x < RAIL_X || x > RAIL_X+rail_span(width) { return false }
@@ -229,7 +237,7 @@ fn scene_deck(s: Studio, mut v: ui.View<Msg>, width: f32) {
     let row = open_aligned(mut v, "scene-time",.Fill,.Fixed(SCENE_DECK),0.0,.Center)
     apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(22,22,22,0.96)),radius:12.0,
         border_w:s.kit.hair,border:.Some(rgb(0x3f3c39)),pad:ui.Insets.xy(10.0,0.0) })
-    let live = (!s.vp.read_only || t.ready.len() > 0) && !s.vp.offline
+    let live = (!s.vp.read_only || t.ready.len() > 0) && (!s.vp.offline || t.ready.len() > 0)
     if live {
         let names = ["Start","Step back",if t.playing { "Pause" } else { "Play" },"Step forward","End"]
         let symbols = ["backward.end.fill","backward.frame.fill",if t.playing { "pause.fill" } else { "play.fill" },"forward.frame.fill","forward.end.fill"]

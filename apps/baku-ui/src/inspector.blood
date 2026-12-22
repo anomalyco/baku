@@ -336,17 +336,34 @@ fn flags_panel(s: Studio, mut v: ui.View<Msg>) {
 
 fn farm_panel(s: Studio, mut v: ui.View<Msg>) {
     let k = s.kit
-    let p = pulse(s)
+    let ready = 0u64
+    for w in s.live.workers { if w.state != "offline" { ready += 1 } }
+    let fp = if s.live.job != "" {
+        let prog = if s.live.total > 0 { "  ${s.live.done}/${s.live.total}" } else { "" }
+        Pulse { text: "Rendering$prog", role: Role.Accent, live: true }
+    } else if ready > 0 {
+        Pulse { text: "Ready", role: Role.Ok, live: false }
+    } else {
+        pulse(s)
+    }
     let top = open_aligned(mut v, "id", .Fill, .Fixed(32.0), 10.0, .Center)
     word(mut v, "title", "Farm", 22.0, BOLD, TEXT)
-    pill(mut v, k, "state", p.text, p.role, true, BASE)
+    pill(mut v, k, "state", fp.text, fp.role, true, BASE)
     v.end(move top)
-    label(mut v, "session", if s.live.session == "" { "No ba session attached" } else { "session  ${short(s.live.session, 36)}" }, 0.0, 18.0, 11.0, MONO, FAINT)
+    if s.live.local_host != "" {
+        label(mut v, "host", short(s.live.local_host, 44), 0.0, 18.0, 11.0, MONO, MUTED)
+    }
+    let sess_note = if s.live.session == "" {
+        "No ba session attached"
+    } else if live_view(s) && s.vp.offline {
+        "session  ${short(s.live.session, 26)} (offline)"
+    } else {
+        "session  ${short(s.live.session, 36)}"
+    }
+    label(mut v, "session", sess_note, 0.0, 18.0, 11.0, MONO, FAINT)
     v.spacer("air", .Fill, .Fixed(8.0))
     let job = panel(mut v, k, "job")
     fact(mut v, "active", "Active job", first(s.live.job, "None"))
-    let ready = 0u64
-    for w in s.live.workers { if w.state != "offline" { ready += 1 } }
     fact(mut v, "ready", "Lanes", "$ready ready  ·  ${s.live.workers.len() - ready} offline")
     if s.live.total > 0 {
         fact(mut v, "frames", "Verified", "${s.live.done} / ${s.live.total} frames")
@@ -363,16 +380,16 @@ fn farm_panel(s: Studio, mut v: ui.View<Msg>) {
     for i in 0..std.num.min(MAX_ROWS, s.live.workers.len()) {
         let w = s.live.workers[i]
         let role = lane_role(w.state)
-        let rtt = if w.rtt == "" { "—" } else { "${w.rtt} ms" }
+        let rtt = if w.rtt == "" { "—" } else if w.rtt == "local" { "local" } else { "${w.rtt} ms" }
         let cell = open_stack(mut v, "worker$i", .Fill, .Fixed(30.0))
-        hit(mut v, k, "farm.worker.${w.id}", "${short(w.name, 9)}    ${w.cycles}    ${w.state}    $rtt",
+        hit(mut v, k, "farm.worker.${w.id}", "${short(w.name, 14)}    ${w.cycles}    ${w.state}    $rtt",
             "id=${w.id} cycles=${w.cycles} state=${w.state} rtt_ms=${w.rtt}", i == s.worker, BASE, R_SM, .WorkerAt { i })
         let content = open_aligned(mut v, "content", .Fill, .Fill, 8.0, .Center)
         v.decorative()
         apply_pad(mut v, ui.Insets.xy(8.0, 0.0))
         block(mut v, "dot", .Fixed(6.0), .Fixed(6.0), role.signal(), 3.0)
-        word(mut v, "name", short(w.name, 12), 12.5, MEDIUM, if w.state == "offline" { MUTED } else { TEXT })
-        if w.cycles != "" { chip(mut v, k, "gpu", w.cycles, Role.Muted, BASE) }
+        word(mut v, "name", short(w.name, 16), 12.5, MEDIUM, if w.state == "offline" { MUTED } else { TEXT })
+        if w.cycles != "" { chip(mut v, k, "gpu", short(w.cycles, 14), Role.Muted, BASE) }
         v.spacer("push", .Fill, .Fill)
         word(mut v, "state", w.state, 11.5, ui.FACE_REGULAR, role.ink())
         label_at(mut v, "rtt", rtt, 46.0, 18.0, 10.5, MONO, MUTED, .Right)

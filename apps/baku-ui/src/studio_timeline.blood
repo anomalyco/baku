@@ -154,7 +154,7 @@ fn timeline_controls(s: Studio, mut v: ui.View<Msg>, width: f32) {
     let t = s.vp.time
     let wide = width >= 1400.0
     let narrow = width < 1320.0
-    let live = (!s.vp.read_only || t.ready.len() > 0) && !s.vp.offline
+    let live = (!s.vp.read_only || t.ready.len() > 0) && (!s.vp.offline || t.ready.len() > 0)
     let edit = !s.vp.read_only && !s.vp.offline
     let row = open_aligned(mut v, "studio-controls", .Fill, .Fixed(TL_CONTROLS), 4.0, .Center)
     apply_pad(mut v, ui.Insets.xy(10.0,0.0))
@@ -303,7 +303,7 @@ fn studio_timeline_bar(s: Studio, mut v: ui.View<Msg>, width: f32) {
 // Click or drag over the lanes scrubs; within six points of a diamond the
 // playhead lands on its key.
 fn timeline_input(mut s: Studio, input: ui.Input, width: f32, height: f32) -> bool {
-    if !studio_timeline(s) || s.vp.offline || (s.vp.read_only && s.vp.time.ready.len() == 0) { return false }
+    if !studio_timeline(s) || ((s.vp.offline || s.vp.read_only) && s.vp.time.ready.len() == 0) { return false }
     let top = height-STUDIO_TIMELINE_H+TL_CONTROLS+s.kit.hair
     let left = TL_HEADER_W+s.kit.hair
     let w = lane_width(width,s.kit.hair)

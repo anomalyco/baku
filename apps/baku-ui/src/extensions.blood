@@ -210,8 +210,17 @@ fn panel_click(mut vp: SceneView, action: str, i: u64, choice: u64) {
         return
     }
     if action == "refresh" { vp.ext.reload = true; return }
-    if vp.read_only || vp.offline || i >= vp.ext.page.controls.len() { return }
+    if i >= vp.ext.page.controls.len() { return }
     let c = vp.ext.page.controls[i]
+    if vp.offline {
+        if c.kind == "clip_row" && choice == 0 {
+            if !c.selected { let _ = ext_invoke(mut vp.ext, c.op, c.extra_input) }
+        } else {
+            vp.ext.error = "Offline — reconnect daemon to edit scene"
+        }
+        return
+    }
+    if vp.read_only { return }
     if action == "menu" { vp.ext.menu = if vp.ext.menu == i { NONE } else { i }; return }
     vp.ext.menu = NONE
     match c.kind {

@@ -132,7 +132,7 @@ fn control_height(c: PanelControl, menu: bool) -> f32 {
     match c.kind {
         "clip_row" => 26.0
         "segmented" | "number" => 28.0
-        "vec2" => 48.0
+        "vec2" => 58.0
         "badge" => 24.0
         "slider" => 53.0
         "button" => 30.0
@@ -206,27 +206,31 @@ fn studio_control(s: Studio, mut v: ui.View<Msg>, i: u64, width: f32) {
         }
         "number" => {
             let row = open_aligned(mut v, "num$i", .Fill, .Fixed(28.0), 4.0, .Center)
-            word(mut v, "name", header_name(c.label,12), 12.0, MEDIUM, if dim { MUTED } else { TEXT })
+            word(mut v, "name", header_name(c.label,16), 12.0, MEDIUM, if dim { MUTED } else { TEXT })
             v.spacer("push", .Fill, .Fill)
             stepper(mut v,k,c,i,0,dim)
             let unit = if c.unit == "" { "" } else { " ${short(c.unit,4)}" }
-            label_at(mut v, "value", short("${panel_number(number_value(c.value),c.step)}$unit",9), 64.0, 22.0, 11.5, MONO, TEXT, .Center)
+            label_at(mut v, "value", short("${panel_number(number_value(c.value),c.step)}$unit",10), 68.0, 22.0, 11.5, MONO, TEXT, .Center)
             stepper(mut v,k,c,i,1,dim)
             v.end(move row)
         }
         "vec2" => {
-            let box = open_col(mut v, "pair$i", .Fill, .Fixed(48.0), 2.0)
-            label(mut v, "name", header_name(c.label,26), 0.0, 18.0, 12.0, MEDIUM, if dim { MUTED } else { TEXT })
-            let row = open_aligned(mut v, "axes", .Fill, .Fixed(26.0), 2.0, .Center)
+            let base_lbl = c.label.split(" ")[0].clone()
+            let prefix = if base_lbl != "" && c.label.contains("/") { "$base_lbl " } else { "" }
+            let box = open_col(mut v, "pair$i", .Fill, .Fixed(58.0), 2.0)
             for axis in 0..2u64 {
-                if axis == 1 { v.spacer("between", .Fill, .Fill) }
-                label_at(mut v, "axis$axis", short(if axis == 0 { c.axis_x } else { c.axis_y },1), 12.0, 22.0, 11.0, MEDIUM, MUTED, .Center)
+                let ax_name = short(if axis == 0 { c.axis_x } else { c.axis_y }, 2)
+                let row_lbl = if prefix != "" { "$prefix$ax_name" } else { "${header_name(c.label,13)} $ax_name" }
+                let row = open_aligned(mut v, "axis_row$axis", .Fill, .Fixed(28.0), 4.0, .Center)
+                word(mut v, "axis$axis", row_lbl, 12.0, MEDIUM, if dim { MUTED } else { TEXT })
+                v.spacer("push$axis", .Fill, .Fill)
                 stepper(mut v,k,c,i,2*axis,dim)
                 let value = if c.vec2_val.len() == 2 { c.vec2_val[axis] } else { 0.0 }
-                label_at(mut v, "value$axis", short(panel_number(value,c.step),7), 46.0, 22.0, 11.0, MONO, TEXT, .Center)
+                let unit = if c.unit == "" { " m" } else { " ${short(c.unit,4)}" }
+                label_at(mut v, "value$axis", short("${panel_number(value,c.step)}$unit",10), 68.0, 22.0, 11.5, MONO, TEXT, .Center)
                 stepper(mut v,k,c,i,2*axis+1,dim)
+                v.end(move row)
             }
-            v.end(move row)
             v.end(move box)
         }
         "badge" => {
@@ -249,7 +253,7 @@ fn stepper(mut v: ui.View<Msg>, k: Kit, c: PanelControl, i: u64, choice: u64, di
     let up = choice%2 == 1
     let axis = if c.kind == "vec2" { if choice < 2 { ".${c.axis_x}" } else { ".${c.axis_y}" } } else { "" }
     button(mut v,k,Btn { key:"panel.step.${c.id}.$choice",label:"${if up { "Increase" } else { "Decrease" }} ${c.label}$axis",
-        symbol:if up { "plus" } else { "minus" },icon_only:true,width:20.0,height:22.0,tone:Tone.Ghost,ground:GLASS,dim },
+        symbol:if up { "plus" } else { "minus" },icon_only:true,width:22.0,height:22.0,tone:Tone.Neutral,ground:GLASS,dim },
         .Panel { action:"step",i,choice })
 }
 
@@ -456,10 +460,19 @@ fn camera_preset(mut s: Studio, item: ToolbarItem) -> bool {
         _ => return false
     }
     leave_render(mut s.vp)
-    s.vp.rig.gate = false
-    s.vp.rig.yaw = yaw
-    s.vp.rig.pitch = pitch
+    ensure_orbit_handoff(mut s)
     s.vp.fitted = false
+    if s.animate {
+        s.vp.orbit.yaw = shortest_yaw_target(s.vp.rig.yaw, yaw)
+        s.vp.orbit.pitch = std.num.clamp(pitch, -1.48f32, 1.48f32)
+        s.vp.orbit.rate = 14.0f32
+        s.vp.orbit.active = true
+        s.vp.orbit.last_ns = 0
+    } else {
+        s.vp.rig.yaw = yaw
+        s.vp.rig.pitch = pitch
+        sync_orbit_goal(mut s.vp)
+    }
     s.vp.dirty = true
     true
 }
@@ -532,7 +545,11 @@ fn studio_action(mut s: Studio, action: str, i: u64, choice: u64) {
         let _ = camera_preset(mut s,page.toolbar[i])
         s.event = "studio.tool"
     }
-    if s.vp.read_only || s.vp.offline { return }
+    if s.vp.offline {
+        if action != "tool" { s.status = "Offline — daemon required for keyframe edits" }
+        return
+    }
+    if s.vp.read_only { return }
     match action {
         "tool" => {
             if i < page.toolbar.len() { let _ = ext_invoke(mut s.vp.ext,page.toolbar[i].op,page.toolbar[i].input) }

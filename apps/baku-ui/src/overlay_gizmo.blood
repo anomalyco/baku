@@ -295,7 +295,16 @@ fn pick_handle(mut s: Studio, i: u64) {
 // Pointer routing over the pane, after the HUD buttons and before the
 // camera: the selected handle's gizmo, then any joint dot.
 fn overlay_input(mut s: Studio, input: ui.Input, left: f32, top: f32, w: f32, h: f32, hud: bool) -> bool {
-    if !studio_mode(s) || s.vp.offline { return false }
+    if !studio_mode(s) { return false }
+    if s.vp.offline {
+        if input is .Down { x, y } && !hud && x >= left && y >= top && x < left+w && y < top+h {
+            if handle_at(s, w, h, x-left, y-top) != NONE {
+                s.status = "Offline — daemon required for live IK posing"
+                return true
+            }
+        }
+        return false
+    }
     match input {
         .Down { x,y } => {
             if hud || x < left || y < top || x >= left+w || y >= top+h { return false }

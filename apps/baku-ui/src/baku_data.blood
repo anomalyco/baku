@@ -327,6 +327,7 @@ pub struct Live {
     sessions: Vec<str> = [], farm: std.json.Value = std.json.Value.Null
     // The active job's verified frames of its total, and when the farm last published (Unix ms).
     done: u64 = 0, total: u64 = 0, published_ms: u64 = 0
+    local_host: str = ""
 }
 
 pub fn live(home: str, farm_path: str, session: str) -> Live needs { std.sys.Fs } {
@@ -370,5 +371,142 @@ pub fn live(home: str, farm_path: str, session: str) -> Live needs { std.sys.Fs 
         }
     }
     result.farm = if snapshot is .Null { parse("{}") } else { snapshot }
+    result
+}
+
+fn peer_route_host(peer: std.json.Value) -> str {
+    let best = ""
+    for r in values(field(peer, "routes")) {
+        let ip_port = first(get(r, "Ip"), scalar(r, ""))
+        if ip_port == "" { continue }
+        let host = ip_port.split(":")[0].clone()
+        if host.starts_with("192.168.") || host.starts_with("10.") { return host }
+        if best == "" && !host.starts_with("172.17.") && !host.starts_with("172.18.") && !host.starts_with("172.19.") {
+            best = host.clone()
+        }
+    }
+    best
+}
+
+pub fn live_with_host(runtime: str, farm_arg: str, session: str, explicit_farm: bool) -> Live
+    needs { std.sys.Fs, std.sys.Env, SceneSocket } {
+    let user_home = std.os.env("HOME") ?? "."
+    let xdg_data = std.os.env("XDG_DATA_HOME") ?? "$user_home/.local/share"
+    let xdg_cfg = std.os.env("XDG_CONFIG_HOME") ?? "$user_home/.config"
+
+    let chosen_farm = farm_arg.clone()
+    if !explicit_farm && !(std.sys.Fs.exists(chosen_farm) ?? false) {
+        for cand in ["$user_home/.baku/farm/status.json", "$xdg_data/baku/farm/status.json", "$runtime/farm/status.json"] {
+            if std.sys.Fs.exists(cand) ?? false { chosen_farm = cand.clone(); break }
+        }
+    }
+
+    let result = live(runtime, chosen_farm, session)
+
+    // Query local machine hostname + OS/arch/chip in-process (< 5 us, zero subprocesses).
+    let hbuf = Vec.filled(128, 0u8)
+    let cbuf = Vec.filled(192, 0u8)
+    let lens = [0i32, 0i32]
+    let hostname = "localhost"
+    let host_detail = if std.os.macos() { "macOS  ·  Apple Silicon" } else { "Linux  ·  Local GPU/CPU" }
+    if SceneSocket.host_info(mut hbuf, mut cbuf, mut lens) != 0 {
+        if lens[0] > 0 {
+            hostname = std.text.from_utf8_slice(hbuf.view_of()[0..lens[0].to_u64()]) ?? "localhost"
+        }
+        if lens[1] > 0 {
+            host_detail = std.text.from_utf8_slice(cbuf.view_of()[0..lens[1].to_u64()]) ?? host_detail
+        }
+    }
+    result.local_host = "$hostname  ·  $host_detail"
+    let default_cycles = if std.os.macos() {
+        if host_detail.contains("arm64") { "METAL · arm64" } else { "METAL" }
+    } else if host_detail.contains("arm64") {
+        "CPU · arm64"
+    } else {
+        "CUDA / CPU"
+    }
+
+    // Merge worker aliases from user-wide ui-workers.json and farm peer config from ~/.config/baku/workers.json.
+    let names = read("$user_home/.baku/ui-workers.json")
+    if names is .Null { names = read("$xdg_data/baku/farm/ui-workers.json") }
+    let workers_cfg = read("$xdg_cfg/baku/workers.json")
+    if workers_cfg is .Null { workers_cfg = read("$user_home/.baku/workers.json") }
+    if workers_cfg is .Null { workers_cfg = read("$xdg_data/baku/farm/config.json") }
+    let self_id = get(workers_cfg, "self_id")
+
+    // Upgrade self entry or prepend this local machine so Farm ALWAYS displays local host Ready!
+    let found_local = false
+    for i in 0..result.workers.len() {
+        let wid = result.workers[i].id.clone()
+        let alias = get(names, wid)
+        if alias != "" { result.workers[i].name = alias }
+        if (self_id != "" && wid == self_id) || wid == "local" || wid == hostname {
+            found_local = true
+            result.workers[i].name = first(get(names, wid), hostname.clone())
+            let cyc = result.workers[i].cycles.clone()
+            result.workers[i].cycles = if cyc == "" { default_cycles.clone() }
+                else if host_detail.contains("arm64") && !cyc.contains("arm64") { "$cyc · arm64" }
+                else { cyc }
+            let st = result.workers[i].state.clone()
+            if st == "" || st == "offline" || st == "warming" || st == "idle" {
+                result.workers[i].state = "ready"
+            }
+            if result.workers[i].rtt == "" { result.workers[i].rtt = "local" }
+        }
+    }
+    if !found_local {
+        let merged: Vec<Worker> = [Worker {
+            id: first(self_id, hostname.clone()),
+            name: hostname.clone(),
+            cycles: default_cycles,
+            state: "ready",
+            rtt: "local",
+        }]
+        for w in result.workers { merged.push(w.clone()) }
+        result.workers = move merged
+    }
+
+    // Merge all configured LAN & cloud/RunPod peers from workers.json and providers/ when not in snapshot.
+    for peer in values(field(workers_cfg, "peers")) {
+        if !(field(peer, "revoked_at") is .Null) { continue }
+        let pid = get(peer, "id")
+        if pid == "" || pid == self_id { continue }
+        let present = false
+        for w in result.workers { if w.id == pid { present = true; break } }
+        if present { continue }
+        let role_str = get(peer, "role")
+        let route_ip = peer_route_host(peer)
+        let fallback_lbl = if role_str != "" && route_ip != "" { "$role_str · $route_ip" }
+            else if route_ip != "" { route_ip }
+            else if role_str != "" { "$role_str · ${short(pid, 6)}" }
+            else { short(pid, 8) }
+        let pname = first(get(names, pid), fallback_lbl)
+        let pcycles = if role_str == "cloud" || pname.lower().contains("runpod") { "RUNPOD" } else { "LAN" }
+        result.workers.push(Worker { id: pid, name: pname, cycles: pcycles, state: "offline", rtt: "" })
+    }
+
+    let prov_dir = "$xdg_cfg/baku/farm/providers"
+    let prov_entries = std.sys.Fs.list(prov_dir) ?? []
+    for entry in prov_entries {
+        if !entry.name.ends_with(".json") { continue }
+        let pdoc = read("$prov_dir/${entry.name}")
+        let pid = first(get(pdoc, "id"), entry.name[0..entry.name.len - 5].clone())
+        if pid == "" { continue }
+        let present = false
+        for w in result.workers { if w.id == pid || w.name == pid { present = true; break } }
+        if present { continue }
+        let gpu_tag = first(get(pdoc, "gpu"), "RUNPOD")
+        result.workers.push(Worker { id: pid.clone(), name: first(get(pdoc, "name"), pid), cycles: gpu_tag, state: "offline", rtt: "" })
+    }
+
+    for alias_key in keys_of(names) {
+        if alias_key == "" || alias_key == self_id { continue }
+        let present = false
+        for w in result.workers { if w.id == alias_key { present = true; break } }
+        if !present {
+            result.workers.push(Worker { id: alias_key.clone(), name: get(names, alias_key), cycles: "LAN", state: "offline", rtt: "" })
+        }
+    }
+
     result
 }

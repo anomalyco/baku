@@ -109,8 +109,9 @@ fn stroke(c: Glyph, width: f32) -> ui.canvas.StrokeStyle {
 }
 
 fn gp(g: Glyph, c: ui.canvas.Ctx, x: f32, y: f32) -> ui.canvas.Pt {
-    let o = (c.bounds.w - g.size) / 2.0
-    ui.canvas.Pt.new(o + x * g.size, o + y * g.size)
+    let ox = (c.bounds.w - g.size) * 0.5
+    let oy = (c.bounds.h - g.size) * 0.5
+    ui.canvas.Pt.new(ox + x * g.size, oy + y * g.size)
 }
 
 // A line icon for hosts without SF Symbols, drawn in a unit box scaled to `size`.
@@ -212,8 +213,12 @@ fn shape_of(symbol: str) -> u8 {
 
 /// An SF Symbol `size` points tall in a square `box`, or its line drawing where the host has none.
 pub fn icon(mut v: ui.View<Msg>, k: Kit, key: str, symbol: str, box: f32, size: f32, color: u32) {
-    if k.symbols && symbol != "rig" && symbol != "axes" { v.system_symbol(key, symbol, box, size, 1u8, .Color { color: rgb(color) }) }
-    else { put_canvas(mut v, key, ui.Size { w: box, h: box }, Glyph { shape: shape_of(symbol), size, ink: rgb(color) }, glyph_paint) }
+    // Draw plus/minus with exact geometric-centered vector strokes so small square stepper buttons never drift off-center.
+    if k.symbols && symbol != "rig" && symbol != "axes" && symbol != "plus" && symbol != "minus" {
+        v.system_symbol(key, symbol, box, size, 1u8, .Color { color: rgb(color) })
+    } else {
+        put_canvas(mut v, key, ui.Size { w: box, h: box }, Glyph { shape: shape_of(symbol), size, ink: rgb(color) }, glyph_paint)
+    }
     v.decorative()
 }
 
@@ -250,12 +255,16 @@ pub fn button(mut v: ui.View<Msg>, k: Kit, move b: Btn, move msg: Msg) {
     })
     ax(mut v, b.key, b.label, b.value)
     let ink = if b.dim { MUTED } else if hot || held || b.selected { m.lit } else { m.ink }
-    let content = open_aligned(mut v, "content", if b.fill || b.width > 0.0 { .Fill } else { .Hug }, .Fill, 6.0, .Center)
+    let items_n = (if b.symbol != "" { 1u64 } else { 0u64 }) + (if text != "" { 1u64 } else { 0u64 }) + (if b.note != "" { 1u64 } else { 0u64 })
+    let item_gap = if items_n > 1 { 6.0f32 } else { 0.0f32 }
+    let content = open_aligned(mut v, "content", if b.fill || b.width > 0.0 { .Fill } else { .Hug }, .Fill, item_gap, .Center)
     v.decorative()
     apply_pad(mut v, ui.Insets.xy(if b.icon_only { 0.0 } else { px }, 0.0))
     if b.fill || b.width > 0.0 { v.spacer("lead", .Fill, .Fill) }
     let dot = b.symbol == "circle.fill"
-    if b.symbol != "" { icon(mut v, k, "icon", b.symbol, if dot { 8.0 } else { 16.0 }, if dot { 6.5 } else if small { 11.0 } else { 12.5 }, if b.tint != 0 { b.tint } else { ink }) }
+    let icon_box = if dot { 8.0f32 } else if b.icon_only && b.width > 0.0 && b.width < 24.0 { 14.0f32 } else { 16.0f32 }
+    let icon_sz = if dot { 6.5f32 } else if b.symbol == "plus" || b.symbol == "minus" { 11.0f32 } else if small { 11.0f32 } else { 12.5f32 }
+    if b.symbol != "" { icon(mut v, k, "icon", b.symbol, icon_box, icon_sz, if b.tint != 0 { b.tint } else { ink }) }
     if text != "" { word(mut v, "label", text, if small { 12.0 } else { 13.0 }, MEDIUM, ink) }
     if b.note != "" { word(mut v, "note", b.note, if small { 11.5 } else { 12.5 }, ui.FACE_REGULAR, MUTED) }
     if b.fill || b.width > 0.0 { v.spacer("tail", .Fill, .Fill) }

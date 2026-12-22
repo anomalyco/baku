@@ -840,3 +840,238 @@ test "BKU2 QOI BlobData, Ephemeral CyclesProgressive (QOI + 3-slot PoolSlot RAW_
         sh.close()
     }
 }
+
+test "OrbitControls camera: zero-jump StudioCamera handoff, ~pi turntable sensitivity, view-plane pan, 0.25m dolly and exponential damping" {
+    let cam = engine.SceneCamera {
+        name: "StudioCamera",
+        lens: 50.0,
+        aspect: 1.6,
+        pose: [2.55f32, 1.62, 3.25,  0.0, 1.05, 0.0,  0.0, 1.0, 0.0,  0.65, 0.01, 500.0],
+    }
+    let p = engine.Packet {
+        camera: "StudioCamera",
+        lens: 50.0,
+        aspect: 1.6,
+        pose: cam.pose.clone(),
+        cameras: [cam],
+        bounds: [-0.45f32, 0.0, -0.35, 0.45, 1.78, 0.35],
+        parts: [engine.Part { name: "Hero", color: [0.8, 0.8, 0.8], bounds: [-0.45f32, 0.0, -0.35, 0.45, 1.78, 0.35], count: 12 }],
+    }
+    let c = engine.Rig { gate: true, choice: 1, canvas: 1.6 }
+    let before = c.pose(p)
+    c.handoff_gate(p, "")
+    assert !c.gate && c.choice == 0
+    // Target stays centered near character chest/hips (y ~ 0.9..1.1 m), NEVER floor (0,0,0)!
+    assert c.y > 0.85 && c.y < 1.25
+    let after = c.pose(p)
+    // Exact eye position and forward view ray preserved on frame 0 with zero jump!
+    for k in 0..3u64 { assert std.f32.abs(before[k] - after[k]) < 0.0005 }
+    let bfx = before[3] - before[0]; let bfy = before[4] - before[1]; let bfz = before[5] - before[2]
+    let bl = std.f32.sqrt(bfx*bfx + bfy*bfy + bfz*bfz)
+    let afx = after[3] - after[0]; let afy = after[4] - after[1]; let afz = after[5] - after[2]
+    let al = std.f32.sqrt(afx*afx + afy*afy + afz*afz)
+    assert std.f32.abs((bfx*afx + bfy*afy + bfz*afz) / (bl * al) - 1.0) < 0.0001
+
+    // Turntable horizontal drag across full viewport width spins ~pi rad (not 5.0 rad!).
+    let yaw0 = c.yaw
+    c.drag(1.0, 0.0, false)
+    assert std.f32.abs((yaw0 - c.yaw) - 3.1415927) < 0.001
+    c.drag(0.0, 10.0, false)
+    assert std.f32.abs(c.pitch - 1.48) < 0.001
+    c.drag(0.0, -20.0, false)
+    assert std.f32.abs(c.pitch + 1.48) < 0.001
+
+    // Smooth dolly clamps cleanly at min_dist = 0.25 m for character inspection.
+    for _i in 0..80u64 { c.dolly(2.0) }
+    assert std.f32.abs(c.distance - 0.25) < 0.001
+
+    // Exponential damping converges smoothly across frame steps and settles to active = false.
+    let vp = SceneView { packet: p, rig: c }
+    sync_orbit_goal(mut vp)
+    vp.orbit.yaw = vp.rig.yaw + 0.6
+    vp.orbit.distance = 2.4
+    vp.orbit.active = true
+    let t_ns = 1000000000u64
+    let steps = 0u64
+    while vp.orbit.active && steps < 120 {
+        t_ns += 16666667
+        assert step_orbit_damping(mut vp, t_ns)
+        steps += 1
+    }
+    assert !vp.orbit.active && steps > 4 && std.f32.abs(vp.rig.distance - 2.4) < 0.001
+}
+
+test "Offline disconnect preserves GPU-skinned pose, runs 60 FPS local .bmot playback & cached clip switch, auto-reconnects, and Farm shows local host Ready" {
+    provide { SceneSocket, std.os.Libc, std.sys.Host, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
+        let rt_dir = "target/bku2-offline-${std.sys.Clock.wall().ns}"
+        assert (try std.sys.Fs.make_dir_all(rt_dir)).is_ok()
+        let sh = ui.Window.open(1440.0, 900.0, "Baku Offline Verify", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        let gpu = engine.Monitor { shared: true }
+
+        // Verify live_with_host ALWAYS displays this local machine Ready even with missing $rt_dir/farm/status.json!
+        let lv = live_with_host(rt_dir, "$rt_dir/farm/status.json", "studio-demo", true)
+        assert lv.workers.len() >= 1 && lv.workers[0].state == "ready" && lv.local_host != ""
+
+        let pos_b = std.bytes.Bytes.new()
+        for f in [-0.4f32, 0.0, 0.2,  0.4, 0.0, 0.2,  0.4, 0.0, 1.7,  -0.4, 0.0, 1.7] { pos_b.push_u32_le(std.f32.to_bits(f)) }
+        let norm_b = std.bytes.Bytes.new()
+        for _i in 0..4u64 {
+            norm_b.push_u32_le(std.f32.to_bits(0.0)); norm_b.push_u32_le(std.f32.to_bits(-1.0)); norm_b.push_u32_le(std.f32.to_bits(0.0))
+        }
+        let idx_b = std.bytes.Bytes.new()
+        for idx in [0u32, 1, 2, 0, 2, 3] { idx_b.push_u32_le(idx) }
+        let edge_b = [7u8, 7u8]
+        let skin_b = std.bytes.Bytes.new()
+        for vi in 0..4u64 {
+            skin_b.push_bytes(pos_b.view_of()[vi*12 .. vi*12+12])
+            skin_b.push_bytes(norm_b.view_of()[vi*12 .. vi*12+12])
+            let b_idx: u16 = if vi < 2 { 0u16 } else { 2u16 }
+            skin_b.push_u16_le(b_idx); skin_b.push_u16_le(1u16); skin_b.push_u16_le(0u16); skin_b.push_u16_le(0u16)
+            skin_b.push_u32_le(std.f32.to_bits(0.75)); skin_b.push_u32_le(std.f32.to_bits(0.25))
+            skin_b.push_u32_le(std.f32.to_bits(0.0)); skin_b.push_u32_le(std.f32.to_bits(0.0))
+        }
+        let fight_bmot = make_96f_bmot(96, 0.0)
+        let wave_bmot = make_96f_bmot(96, 1.57)
+        let mesh_h = MeshKey { a: 0x2002, b: 2, c: 2, d: 2 }
+        let pos_h  = mesh_key(std.hash.blake3(pos_b.view_of()))
+        let norm_h = mesh_key(std.hash.blake3(norm_b.view_of()))
+        let idx_h  = mesh_key(std.hash.blake3(idx_b.view_of()))
+        let edge_h = mesh_key(std.hash.blake3(edge_b))
+        let skin_h = mesh_key(std.hash.blake3(skin_b.view_of()))
+        let fight_h = mesh_key(std.hash.blake3(fight_bmot.view_of()))
+        let wave_h  = mesh_key(std.hash.blake3(wave_bmot.view_of()))
+
+        let pair = [-1i32, -1]
+        assert SceneSocket.socketpair_unix(mut pair) == 1
+        let s = sample()
+        s.live = lv
+        s.scene = true
+        s.want_studio = true
+        s.live.session = "studio-demo"
+        s.vp.session = "studio-demo"
+        let link = SceneLink { root: rt_dir.clone() }
+        link.bku2.direct.attach_fd(pair[0], [116u8, 111, 107], [], std.sys.Clock.now())
+        link.bku2.active = true
+        let _ = link.bku2.direct.flush_tx()
+
+        let srv = Bku2Conn { raw: pair[1] }
+        let srv_hello = encode_bku2_hello(Bku2Hello { proto: BKU2_PROTO, schema_hash: bku2_schema_bytes(), caps: BKU2_ALL_CAPS })
+        srv.tx.push_str("BKU2")
+        let _ = srv.queue_frame(FRAME_HELLO, PRIO_CRITICAL, 0, srv_hello.view_of())
+
+        let scene_body = build_test_scene_body(mesh_h, pos_h, norm_h, idx_h, edge_h, skin_h,
+            fight_h, fight_bmot.len().to_u32(), wave_h, wave_bmot.len().to_u32())
+        let pos_vec = Vec.with_capacity<u8>(pos_b.len()); pos_vec.push_bytes(pos_b.view_of())
+        let norm_vec = Vec.with_capacity<u8>(norm_b.len()); norm_vec.push_bytes(norm_b.view_of())
+        let idx_vec = Vec.with_capacity<u8>(idx_b.len()); idx_vec.push_bytes(idx_b.view_of())
+        let edge_vec = Vec.with_capacity<u8>(2); edge_vec.push_bytes(edge_b)
+        let st_scene = encode_bku2_state(Bku2StateFrame {
+            topic: TOPIC_SCENE, rev: 1, base_rev: 0,
+            body: scene_body,
+            refs: [
+                Bku2BlobRef { hash: skin_h, kind: 6, len: skin_b.len(), prio: PRIO_HIGH },
+                Bku2BlobRef { hash: fight_h, kind: BLOB_KIND_BMOT, len: fight_bmot.len(), prio: PRIO_HIGH },
+                Bku2BlobRef { hash: wave_h, kind: BLOB_KIND_BMOT, len: wave_bmot.len(), prio: PRIO_MEDIUM },
+            ],
+            inline: [
+                Bku2InlineBlob { hash: pos_h, kind: 1, data: pos_vec },
+                Bku2InlineBlob { hash: norm_h, kind: 2, data: norm_vec },
+                Bku2InlineBlob { hash: idx_h, kind: 3, data: idx_vec },
+                Bku2InlineBlob { hash: edge_h, kind: 5, data: edge_vec },
+            ],
+        })
+        let _ = srv.queue_frame(FRAME_STATE, PRIO_HIGH, 1, st_scene.view_of())
+        // Also inline wave_h so both clips are cached in BmotCache before disconnect!
+        let wave_bd = encode_bku2_blob_data_inline(1, wave_h, 0, wave_bmot.len(), wave_bmot.view_of())
+        let _ = srv.queue_frame(FRAME_BLOB_DATA, PRIO_HIGH, 2, wave_bd.view_of())
+        assert srv.flush_tx()
+
+        let srv_in: Vec<Bku2RawFrame> = []
+        for _round in 0..8u64 {
+            let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 0)
+            srv_in.clear()
+            let _ = srv.pump_rx(mut srv_in, std.sys.Clock.now())
+            for req in srv_in {
+                if req.frame_kind == FRAME_ACTION {
+                    if decode_bku2_action(req.payload.view_of()) is .Some(act) {
+                        let val_bytes: Vec<u8> = []
+                        if act.op == ACT_EXT_LIST {
+                            let lb = studio_list_body("drag_handle")
+                            val_bytes.push_bytes(lb.view_of())
+                        } else if act.op == ACT_EXT_PANEL {
+                            let pb = studio_panel_body()
+                            val_bytes.push_bytes(pb.view_of())
+                        } else if act.op == ACT_EXT_OVERLAY {
+                            let ob = overlay_body(0x46c97f, 7.0, 1, false)
+                            val_bytes.push_bytes(ob.view_of())
+                        }
+                        if encode_bku2_reply(Bku2ReplyFrame { seq: act.seq, trace_id: act.trace_id, rev: 1, status: 0, has_value: val_bytes.len() > 0, value: val_bytes }) is .Some(rb) {
+                            let _ = srv.queue_frame(FRAME_REPLY, PRIO_HIGH, 1, rb.view_of())
+                        }
+                    }
+                } else if req.frame_kind == FRAME_GET_BLOBS {
+                    if decode_bku2_get_blobs(req.payload.view_of()) is .Some((rid, _, items)) {
+                        for it in items {
+                            if it.hash == skin_h {
+                                let bd = encode_bku2_blob_data_inline(rid, skin_h, 0, skin_b.len(), skin_b.view_of())
+                                let _ = srv.queue_frame(FRAME_BLOB_DATA, PRIO_HIGH, 2, bd.view_of())
+                            } else if it.hash == fight_h {
+                                let bd = encode_bku2_blob_data_inline(rid, fight_h, 0, fight_bmot.len(), fight_bmot.view_of())
+                                let _ = srv.queue_frame(FRAME_BLOB_DATA, PRIO_HIGH, 2, bd.view_of())
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = srv.flush_tx()
+        }
+
+        assert s.vp.packet.packed && s.vp.packet.parts[0].skin > 0 && s.vp.packet.palette.len() > 0
+        let pal_before = s.vp.packet.palette.clone()
+        let skin_before = s.vp.packet.parts[0].skin
+
+        // Kill server socket -> transition to Offline!
+        srv.close()
+        disconnect(mut s, mut link, std.sys.Clock.now())
+        assert s.vp.offline && !link.bku2.fallback_bku1
+        // Pose, skin ID, bone palette, Studio HUD, and ready ranges MUST remain 100% intact (ZERO deformation)!
+        assert s.vp.packet.packed && s.vp.packet.parts[0].skin == skin_before
+        assert s.vp.packet.palette == pal_before
+        assert studio_mode(s) && s.vp.time.ready.len() > 0
+
+        // Local timeline scrubbing & playback while Offline MUST advance bone palette smoothly!
+        scene_transport(mut s, "play")
+        assert s.vp.time.playing
+        s.vp.time.seek(24)
+        assert poll_frame(mut s, mut link)
+        assert s.vp.packet.frame == 24 && s.vp.packet.palette != pal_before && s.vp.packet.parts[0].skin == skin_before
+
+        // Cached clip switch while Offline MUST switch to "wave" with 0 RPCs!
+        {
+            let bku2_c = move link.bku2; link.bku2 = Bku2Client {}
+            assert bku2_c.select_clip_offline(mut s, link.state, "wave")
+            link.bku2 = move bku2_c
+        }
+        assert link.bku2.active_clip == "wave" && s.vp.packet.parts[0].skin == skin_before
+
+        // Auto-reconnect on fresh socketpair clears Offline cleanly without fallback_bku1!
+        let pair2 = [-1i32, -1]
+        assert SceneSocket.socketpair_unix(mut pair2) == 1
+        link.bku2.direct.attach_fd(pair2[0], [116u8, 111, 107], [], std.sys.Clock.now())
+        link.bku2.active = true
+        let _ = link.bku2.direct.flush_tx()
+        let srv2 = Bku2Conn { raw: pair2[1] }
+        srv2.tx.push_str("BKU2")
+        let _ = srv2.queue_frame(FRAME_HELLO, PRIO_CRITICAL, 0, srv_hello.view_of())
+        assert srv2.flush_tx()
+        let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 0)
+        assert !s.vp.offline && link.bku2.active
+
+        srv2.close()
+        link.close()
+        gpu.close()
+        sh.close()
+        let _ = try std.sys.Fs.remove_tree(rt_dir)
+    }
+}

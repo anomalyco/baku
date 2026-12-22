@@ -32,6 +32,65 @@ fn Rig.orbiter(c: Rig) -> OrbitCamera {
         fov_y: c.fov, near: c.near(), far: c.far() }
 }
 
+// Seamless handoff from an authored camera (`StudioCamera` / `c.gate == true`) to turntable orbit:
+// preserves the exact active eye position and view ray on frame 0 while placing the orbit target
+// at the character/subject chest-hips depth (`y ~ 1.0 m` in renderer space == `z ~ 1.0 m` in Blender Z-up),
+// never snapping to floor `(0, 0, 0)` or jumping orientation.
+pub fn Rig.handoff_gate(mut c: Rig, p: Packet, subject: str) {
+    if !c.gate { return }
+    let cam = c.current(p)
+    let a = cam.pose
+    c.gate = false
+    c.choice = 0
+    if a.len() != 12 { return }
+    let eye = triple(a, 0)
+    let look = triple(a, 3)
+    let raw_dir = look.sub(eye)
+    let dir_len = raw_dir.length()
+    if !std.f32.is_finite(dir_len) || !(dir_len > 0.00001) { return }
+    let fwd = raw_dir.scale(1.0 / dir_len)
+
+    let ids = framing_parts(p, subject)
+    let lo = Vec3.splat(1.0e30)
+    let hi = Vec3.splat(-1.0e30)
+    let found = false
+    for idx in ids {
+        if idx >= p.parts.len() || p.parts[idx].bounds.len() < 6 { continue }
+        let pa = triple(p.parts[idx].bounds, 0)
+        let pb = triple(p.parts[idx].bounds, 3)
+        lo = vec3(std.f32.min(lo.x, pa.x), std.f32.min(lo.y, pa.y), std.f32.min(lo.z, pa.z))
+        hi = vec3(std.f32.max(hi.x, pb.x), std.f32.max(hi.y, pb.y), std.f32.max(hi.z, pb.z))
+        found = true
+    }
+    if !found && p.bounds.len() == 6 {
+        lo = triple(p.bounds, 0)
+        hi = triple(p.bounds, 3)
+        found = true
+    }
+    let center = if found {
+        let mid = lo.add(hi).scale(0.5)
+        let span = hi.sub(lo)
+        c.radius = std.num.max(0.1f32, 0.5 * span.length())
+        // If standing on floor y ~ 0..1.8, mid.y is naturally ~0.9..1.0 m (chest/hips).
+        mid
+    } else {
+        c.radius = std.num.max(0.5f32, c.radius)
+        vec3(0.0, 1.0, 0.0)
+    }
+
+    let proj_d = center.sub(eye).dot(fwd)
+    let fallback_d = std.f32.max(0.25f32, center.sub(eye).length())
+    let dist = if std.f32.is_finite(proj_d) && proj_d >= 0.25f32 { proj_d } else { fallback_d }
+    let target = eye.add(fwd.scale(dist))
+    c.x = target.x; c.y = target.y; c.z = target.z
+    c.distance = dist
+    c.pitch = std.num.clamp(std.f32.asin(std.num.clamp(-fwd.y, -1.0f32, 1.0f32)), -1.48f32, 1.48f32)
+    c.yaw = std.f32.atan2(-fwd.x, -fwd.z)
+    if cam.ortho <= 0.0 && std.f32.is_finite(a[9]) && a[9] > 0.05 && a[9] < 2.8 {
+        c.fov = a[9]
+    }
+}
+
 pub fn Rig.drag(mut c: Rig, dx: f32, dy: f32, pan: bool) {
     c.gate = false
     let cam = c.orbiter()
@@ -42,8 +101,10 @@ pub fn Rig.drag(mut c: Rig, dx: f32, dy: f32, pan: bool) {
             c.x = t.x; c.y = t.y; c.z = t.z
         }
     } else {
-        cam.orbit(-dx * 5.0, dy * 5.0)
-        c.yaw = cam.yaw; c.pitch = cam.pitch
+        // OrbitControls / Blender Z-up turntable sensitivity: ~pi rad per full viewport width.
+        cam.orbit(-dx * 3.1415927, dy * 2.6)
+        c.yaw = cam.yaw
+        c.pitch = std.num.clamp(cam.pitch, -1.48f32, 1.48f32)
     }
 }
 

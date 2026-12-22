@@ -238,3 +238,87 @@ int32_t baku_scm_socketpair(int32_t *pair, size_t pair_cap) {
     pair[1] = (int32_t)fds[1];
     return 1;
 }
+
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+#include <stdio.h>
+
+int32_t baku_scm_host_info(
+    uint8_t *host_buf,
+    size_t host_cap,
+    uint8_t *chip_buf,
+    size_t chip_cap,
+    int32_t *out_lens,
+    size_t out_lens_cap
+) {
+    if (!host_buf || host_cap == 0 || !chip_buf || chip_cap == 0 || !out_lens || out_lens_cap < 2) {
+        return 0;
+    }
+    char htmp[128];
+    memset(htmp, 0, sizeof(htmp));
+    if (gethostname(htmp, sizeof(htmp) - 1) != 0 || htmp[0] == '\0') {
+        memcpy(htmp, "localhost", 9);
+    }
+    for (size_t i = 0; htmp[i] != '\0'; i++) {
+        if (htmp[i] == '.') {
+            htmp[i] = '\0';
+            break;
+        }
+    }
+    size_t hlen = strlen(htmp);
+    if (hlen > host_cap) hlen = host_cap;
+    memcpy(host_buf, htmp, hlen);
+
+    char ctmp[128];
+    memset(ctmp, 0, sizeof(ctmp));
+#ifdef __APPLE__
+    size_t clen = sizeof(ctmp) - 1;
+    if (sysctlbyname("machdep.cpu.brand_string", ctmp, &clen, NULL, 0) != 0 || ctmp[0] == '\0') {
+        memcpy(ctmp, "Apple Silicon", 13);
+    }
+#else
+    FILE *fp = fopen("/proc/cpuinfo", "r");
+    if (fp) {
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "model name", 10) == 0) {
+                const char *colon = strchr(line, ':');
+                if (colon) {
+                    colon++;
+                    while (*colon == ' ' || *colon == '\t') colon++;
+                    size_t n = strlen(colon);
+                    while (n > 0 && (colon[n - 1] == '\n' || colon[n - 1] == '\r' || colon[n - 1] == ' ')) n--;
+                    if (n >= sizeof(ctmp)) n = sizeof(ctmp) - 1;
+                    memcpy(ctmp, colon, n);
+                    ctmp[n] = '\0';
+                    break;
+                }
+            }
+        }
+        fclose(fp);
+    }
+    if (ctmp[0] == '\0') {
+        memcpy(ctmp, "Local CPU", 9);
+    }
+#endif
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+    const char *plat = "macOS arm64";
+#elif defined(__APPLE__)
+    const char *plat = "macOS x86_64";
+#elif defined(__aarch64__) || defined(__arm64__)
+    const char *plat = "Linux arm64";
+#else
+    const char *plat = "Linux x86_64";
+#endif
+    char full_chip[192];
+    int written = snprintf(full_chip, sizeof(full_chip), "%s  ·  %s", plat, ctmp);
+    size_t out_clen = written > 0 ? (size_t)written : strlen(ctmp);
+    if (out_clen >= sizeof(full_chip)) out_clen = sizeof(full_chip) - 1;
+    if (out_clen > chip_cap) out_clen = chip_cap;
+    memcpy(chip_buf, full_chip, out_clen);
+
+    out_lens[0] = (int32_t)hlen;
+    out_lens[1] = (int32_t)out_clen;
+    return 1;
+}

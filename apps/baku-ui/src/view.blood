@@ -49,7 +49,7 @@ fn status(s: Studio, mut v: ui.View<Msg>, wide: bool) {
 }
 
 fn lane_role(state: str) -> Role {
-    match state { "idle" => Role.Ok, "warming" => Role.Warn, "offline" => Role.Muted, _ => Role.Accent }
+    match state { "idle" | "ready" | "local" => Role.Ok, "warming" => Role.Warn, "offline" => Role.Muted, _ => Role.Accent }
 }
 
 // Shorten long project names in the middle so version suffixes survive.

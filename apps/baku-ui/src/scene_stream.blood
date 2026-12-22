@@ -65,23 +65,46 @@ fn connect(mut s: Studio, mut link: SceneLink) needs { SceneSocket, std.sys.Net 
     s.vp.session = s.live.session.clone()
 }
 
+fn SceneLink.drop_transport(mut link: SceneLink) needs { SceneSocket, std.sys.Net } {
+    link.bku2.drop_socket()
+    link.transfer.close()
+    link.transfer = Rpc {}
+    link.seek.close()
+    link.panels.close()
+    link.sent = Query {}
+    link.watch.close()
+    link.preview.close()
+    link.lint.close()
+    link.watch.rx.clear()
+    link.lint_at = 0
+}
+
 fn disconnect(mut s: Studio, mut link: SceneLink, now: u64) needs { SceneSocket, std.sys.Net } {
     let why = link.watch.error.clone()
-    link.close()
-    link.retry_at = now + 1000000000
-    if s.tab >= FIRST_EXTENSION { s.tab = 0 }
-    s.vp.ext = Extensions {}
+    // Drop only dead sockets; preserve GPU meshes, skinning palette, resident .bmot clips, and Studio HUD!
+    link.drop_transport()
+    link.retry_at = now + 500000000
+    s.vp.ext.queue.clear()
+    s.vp.ext.loading = false
+    s.vp.ext.reload = false
+    s.vp.ext.overlay_reload = false
+    s.vp.ext.keys_reload = false
+    s.vp.ext.drag = NONE
+    s.vp.ext.grab = HandleGrab {}
     s.vp.read_only = false
-    s.vp.time.playing = false
-    s.vp.time.pending = false
-    s.vp.time.ready.clear()
-    s.vp.time.dragging = false
     s.vp.time.waiting = false
+    if s.vp.time.ready.len() == 0 {
+        s.vp.time.playing = false
+        s.vp.time.pending = false
+        s.vp.time.dragging = false
+    }
     s.vp.cycles = false
     s.vp.requested = false
-    if !s.vp.offline { s.event = "scene_disconnect" }
+    if !s.vp.offline {
+        s.event = "scene_disconnect"
+        s.status = first(why, if s.vp.time.ready.len() > 0 { "Offline — local playback active, auto-reconnecting…" } else { "Waiting for a live session" })
+    }
     s.vp.offline = true
-    s.status = first(why,"Waiting for a live session")
 }
 
 fn watch_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> bool

@@ -121,6 +121,7 @@ pub fn Monitor.mark_triangle(m: Monitor, part: Part, face: u64, mut zones: Vec<f
 pub fn Monitor.paint(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flagged: Vec<str>, w: u64, h: u64) -> bool needs { engine.gpu.Dawn } { false }
 pub fn Monitor.pick(m: Monitor, p: Packet, c: Rig, u: f32, v: f32) -> str { "" }
 pub fn Monitor.close(m: Monitor) needs { engine.gpu.Dawn } {}
+pub fn Rig.handoff_gate(mut c: Rig, p: Packet, subject: str) { c.gate = false; c.choice = 0 }
 pub fn Rig.drag(mut c: Rig, dx: f32, dy: f32, pan: bool) {}
 pub fn Rig.pose(c: Rig, p: Packet) -> Vec<f32> {
     if c.gate { return c.current(p).pose.clone() }

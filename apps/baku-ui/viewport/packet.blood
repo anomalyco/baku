@@ -54,9 +54,9 @@ pub fn Rig.fit(mut c: Rig, bounds: Vec<f32>, aspect: f32) {
 
 pub fn Rig.dolly(mut c: Rig, steps: f32) {
     c.gate = false
-    // Exponential steps keep trackpad deltas continuous at any world scale.
-    let factor = std.f32.exp(-0.10536052 * std.num.clamp(steps,-2.0f32,2.0f32))
-    let closest = std.f32.max(0.02,c.radius * 0.025)
+    // Exponential steps keep trackpad and pinch deltas continuous at any world scale.
+    let factor = std.f32.exp(-0.10536052 * std.num.clamp(steps,-2.5f32,2.5f32))
+    let closest = if c.radius >= 0.35 { std.f32.max(0.25f32,c.radius * 0.025f32) } else { std.f32.max(0.02f32,c.radius * 0.15f32) }
     c.distance = std.num.clamp(c.distance * factor,closest,std.f32.max(closest,c.radius * 80.0))
 }
 

@@ -1,7 +1,18 @@
 namespace baku
 
+@derive(Copy)
+pub struct OrbitMotion {
+    pub active: bool = false
+    pub tx: f32 = 0.0, pub ty: f32 = 1.0, pub tz: f32 = 0.0
+    pub yaw: f32 = 0.46, pub pitch: f32 = 0.32, pub distance: f32 = 8.0, pub fov: f32 = 0.76
+    pub rate: f32 = 18.0
+    pub last_ns: u64 = 0
+    pub click_ns: u64 = 0, pub click_x: f32 = 0.0, pub click_y: f32 = 0.0
+}
+
 pub struct SceneView {
     packet: engine.Packet = engine.Packet {}, rig: engine.Rig = engine.Rig {}
+    orbit: OrbitMotion = OrbitMotion {}
     offline: bool = false, fitted: bool = true
     time: SceneTime = SceneTime {}, tree: Outliner = Outliner {}
     pixel_w: u64 = 1, pixel_h: u64 = 1, presented: u64 = 0
@@ -36,9 +47,109 @@ fn scene_pose(vp: SceneView) -> Vec<f32> {
     vp.rig.pose(vp.packet)
 }
 
+fn sync_orbit_goal(mut vp: SceneView) {
+    vp.orbit.tx = vp.rig.x
+    vp.orbit.ty = vp.rig.y
+    vp.orbit.tz = vp.rig.z
+    vp.orbit.yaw = vp.rig.yaw
+    vp.orbit.pitch = vp.rig.pitch
+    vp.orbit.distance = vp.rig.distance
+    vp.orbit.fov = vp.rig.fov
+    vp.orbit.active = false
+    vp.orbit.last_ns = 0
+}
+
+fn shortest_yaw_target(from_yaw: f32, want_yaw: f32) -> f32 {
+    let pi = 3.1415927f32
+    let two_pi = 6.2831853f32
+    let diff = want_yaw - from_yaw
+    while diff > pi { diff -= two_pi }
+    while diff < -pi { diff += two_pi }
+    from_yaw + diff
+}
+
+fn subject_name_for_handoff(s: Studio) -> str {
+    if s.object != "" && !s.object.starts_with("handle:") { s.object.clone() } else { "" }
+}
+
+fn ensure_orbit_handoff(mut s: Studio) {
+    if s.vp.rig.gate {
+        let subj = subject_name_for_handoff(s)
+        s.vp.rig.handoff_gate(s.vp.packet, subj)
+        sync_orbit_goal(mut s.vp)
+    } else if !s.vp.orbit.active {
+        sync_orbit_goal(mut s.vp)
+    }
+}
+
+fn step_orbit_damping(mut vp: SceneView, now_ns: u64) -> bool {
+    if !vp.orbit.active { return false }
+    if vp.rig.gate {
+        vp.orbit.active = false
+        vp.orbit.last_ns = 0
+        return false
+    }
+    let dt = if vp.orbit.last_ns == 0 || now_ns <= vp.orbit.last_ns {
+        0.0083333f32
+    } else {
+        std.num.clamp((now_ns - vp.orbit.last_ns).to_f32() * 1.0e-9f32, 0.001f32, 0.05f32)
+    }
+    vp.orbit.last_ns = now_ns
+    let alpha = 1.0f32 - std.f32.exp(-vp.orbit.rate * dt)
+    vp.rig.x += (vp.orbit.tx - vp.rig.x) * alpha
+    vp.rig.y += (vp.orbit.ty - vp.rig.y) * alpha
+    vp.rig.z += (vp.orbit.tz - vp.rig.z) * alpha
+    vp.rig.yaw += (vp.orbit.yaw - vp.rig.yaw) * alpha
+    vp.rig.pitch = std.num.clamp(vp.rig.pitch + (vp.orbit.pitch - vp.rig.pitch) * alpha, -1.48f32, 1.48f32)
+    vp.rig.distance = std.f32.max(0.02f32, vp.rig.distance + (vp.orbit.distance - vp.rig.distance) * alpha)
+    vp.rig.fov += (vp.orbit.fov - vp.rig.fov) * alpha
+
+    let dx = vp.orbit.tx - vp.rig.x
+    let dy = vp.orbit.ty - vp.rig.y
+    let dz = vp.orbit.tz - vp.rig.z
+    let pos_eps = std.f32.max(0.00015f32, vp.orbit.distance * 0.0002f32)
+    if std.f32.sqrt(dx*dx + dy*dy + dz*dz) <= pos_eps &&
+        std.f32.abs(vp.orbit.yaw - vp.rig.yaw) <= 0.00018f32 &&
+        std.f32.abs(vp.orbit.pitch - vp.rig.pitch) <= 0.00018f32 &&
+        std.f32.abs(vp.orbit.distance - vp.rig.distance) <= pos_eps &&
+        std.f32.abs(vp.orbit.fov - vp.rig.fov) <= 0.0002f32 {
+        vp.rig.x = vp.orbit.tx
+        vp.rig.y = vp.orbit.ty
+        vp.rig.z = vp.orbit.tz
+        vp.rig.yaw = vp.orbit.yaw
+        vp.rig.pitch = std.num.clamp(vp.orbit.pitch, -1.48f32, 1.48f32)
+        vp.rig.distance = vp.orbit.distance
+        vp.rig.fov = vp.orbit.fov
+        vp.orbit.active = false
+        vp.orbit.last_ns = 0
+    }
+    vp.dirty = true
+    true
+}
+
 fn frame_scene(mut s: Studio, selected: bool) {
-    s.vp.fitted = !selected || s.object == ""
-    s.vp.rig.frame(s.vp.packet,if selected { s.object.clone() } else { "" })
+    let target = if selected && !s.object.starts_with("handle:") { s.object.clone() } else { "" }
+    s.vp.fitted = !selected || target == ""
+    if !s.animate || s.vp.version == 0 {
+        s.vp.rig.frame(s.vp.packet, target)
+        sync_orbit_goal(mut s.vp)
+        return
+    }
+    ensure_orbit_handoff(mut s)
+    let goal = s.vp.rig
+    goal.frame(s.vp.packet, target)
+    s.vp.rig.radius = goal.radius
+    s.vp.orbit.tx = goal.x
+    s.vp.orbit.ty = goal.y
+    s.vp.orbit.tz = goal.z
+    s.vp.orbit.yaw = shortest_yaw_target(s.vp.rig.yaw, goal.yaw)
+    s.vp.orbit.pitch = std.num.clamp(goal.pitch, -1.48f32, 1.48f32)
+    s.vp.orbit.distance = goal.distance
+    s.vp.orbit.fov = goal.fov
+    s.vp.orbit.rate = 14.0f32
+    s.vp.orbit.active = true
+    s.vp.orbit.last_ns = 0
+    s.vp.dirty = true
 }
 
 fn choose_object(mut s: Studio, name: str) {
@@ -62,8 +173,14 @@ fn leave_render(mut vp: SceneView) {
 fn look_through(mut s: Studio, name: str) {
     leave_render(mut s.vp)
     s.vp.menu = false
-    s.vp.rig.choice = camera_choice(s.vp.packet,name)
-    s.vp.rig.gate = s.vp.rig.choice != 0
+    if name == "" {
+        ensure_orbit_handoff(mut s)
+    } else {
+        s.vp.orbit.active = false
+        s.vp.orbit.last_ns = 0
+        s.vp.rig.choice = camera_choice(s.vp.packet,name)
+        s.vp.rig.gate = s.vp.rig.choice != 0
+    }
     s.vp.dirty = true
     s.event = "viewport.gate"
 }
@@ -97,6 +214,10 @@ fn scene_action(mut s: Studio, action: str) {
         if s.vp.packet.cameras.len() > 1 { s.vp.menu = !s.vp.menu; return }
     }
     s.vp.menu = false
+    if action == "cycles" && s.vp.offline {
+        s.status = "Offline — reconnect daemon to render Cycles preview"
+        return
+    }
     let cycles = action == "cycles" && !s.vp.cycles
     if cycles && s.vp.packet.camera == "" { s.status = "No active camera"; return }
     s.vp.cycles = cycles
@@ -106,16 +227,23 @@ fn scene_action(mut s: Studio, action: str) {
     s.event = "viewport.$action"
     match action {
         "picker" | "gate" => {
-            if s.vp.rig.gate { s.vp.rig.gate = false; s.vp.rig.choice = 0 }
-            else if s.vp.packet.cameras.len() == 1 { s.vp.rig.gate = true; s.vp.rig.choice = 1 }
-            else if s.vp.packet.pose.len() == 12 { s.vp.rig.gate = true; s.vp.rig.choice = 0 }
+            if s.vp.rig.gate { ensure_orbit_handoff(mut s) }
+            else if s.vp.packet.cameras.len() == 1 { s.vp.orbit.active = false; s.vp.rig.gate = true; s.vp.rig.choice = 1 }
+            else if s.vp.packet.pose.len() == 12 { s.vp.orbit.active = false; s.vp.rig.gate = true; s.vp.rig.choice = 0 }
             else { s.status = "No perspective camera" }
         }
-        "orbit" => s.vp.rig.drag(0.08,0.0,false)
+        "orbit" => { ensure_orbit_handoff(mut s); s.vp.rig.drag(0.08,0.0,false); sync_orbit_goal(mut s.vp) }
         "frame" => frame_scene(mut s,true)
         "all" => frame_scene(mut s,false)
-        "reset" => { s.vp.rig = engine.Rig { canvas:s.vp.rig.canvas,scale:s.vp.rig.scale }; frame_scene(mut s,false) }
-        "refresh" => { s.vp.refresh = true }
+        "reset" => {
+            s.vp.orbit.active = false
+            s.vp.rig = engine.Rig { canvas:s.vp.rig.canvas,scale:s.vp.rig.scale }
+            frame_scene(mut s,false)
+        }
+        "refresh" => {
+            if s.vp.offline { s.status = "Offline — reconnect daemon to run lint" }
+            else { s.vp.refresh = true }
+        }
         _ => ()
     }
 }
@@ -235,7 +363,25 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.Scene<Msg>, input:
             leave_render(mut s.vp)
             s.vp.fitted = false
             s.vp.moved = true
-            s.vp.rig.drag(dx/ih,dy/ih,s.vp.pan)
+            ensure_orbit_handoff(mut s)
+            let goal = engine.Rig {
+                x: s.vp.orbit.tx, y: s.vp.orbit.ty, z: s.vp.orbit.tz,
+                yaw: s.vp.orbit.yaw, pitch: s.vp.orbit.pitch, distance: s.vp.orbit.distance,
+                radius: s.vp.rig.radius, fov: s.vp.orbit.fov, canvas: s.vp.rig.canvas, scale: s.vp.rig.scale,
+            }
+            if s.vp.pan {
+                goal.drag(dx / std.f32.max(1.0, ih), dy / std.f32.max(1.0, ih), true)
+            } else {
+                goal.drag(dx / std.f32.max(1.0, iw), dy / std.f32.max(1.0, ih), false)
+            }
+            s.vp.orbit.tx = goal.x
+            s.vp.orbit.ty = goal.y
+            s.vp.orbit.tz = goal.z
+            s.vp.orbit.yaw = goal.yaw
+            s.vp.orbit.pitch = goal.pitch
+            s.vp.orbit.rate = 20.0f32
+            s.vp.orbit.active = true
+            let _ = step_orbit_damping(mut s.vp, s.now)
             s.vp.x = x; s.vp.y = y
         }
         .Up { x,y } => {
@@ -243,6 +389,23 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.Scene<Msg>, input:
             s.vp.held = false
             if !s.vp.moved && !s.vp.pan && !s.vp.cycles {
                 let hit = gpu.pick(s.vp.packet,s.vp.rig,(x-left)/iw,(y-top)/ih)
+                let now_ns = s.now
+                if hit == "" {
+                    let cdx = x - s.vp.orbit.click_x
+                    let cdy = y - s.vp.orbit.click_y
+                    if s.vp.orbit.click_ns > 0 && now_ns - s.vp.orbit.click_ns <= 380000000 && cdx*cdx + cdy*cdy <= 64.0 {
+                        s.vp.orbit.click_ns = 0
+                        frame_scene(mut s, false)
+                        s.vp.dirty = true
+                        s.event = "viewport.frame"
+                        return true
+                    }
+                    s.vp.orbit.click_ns = now_ns
+                    s.vp.orbit.click_x = x
+                    s.vp.orbit.click_y = y
+                } else {
+                    s.vp.orbit.click_ns = 0
+                }
                 choose_object(mut s,hit)
                 if s.tab < 4 { s.tab = 0 }
                 return true
@@ -254,7 +417,17 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.Scene<Msg>, input:
             if dy == 0.0 { return false }
             leave_render(mut s.vp)
             s.vp.fitted = false
-            s.vp.rig.dolly(dy / 40.0)
+            ensure_orbit_handoff(mut s)
+            let goal = engine.Rig {
+                x: s.vp.orbit.tx, y: s.vp.orbit.ty, z: s.vp.orbit.tz,
+                yaw: s.vp.orbit.yaw, pitch: s.vp.orbit.pitch, distance: s.vp.orbit.distance,
+                radius: s.vp.rig.radius, fov: s.vp.orbit.fov, canvas: s.vp.rig.canvas, scale: s.vp.rig.scale,
+            }
+            goal.dolly(dy / 40.0)
+            s.vp.orbit.distance = goal.distance
+            s.vp.orbit.rate = 18.0f32
+            s.vp.orbit.active = true
+            let _ = step_orbit_damping(mut s.vp, s.now)
         }
         _ => return false
     }
@@ -442,6 +615,49 @@ fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mu
     connect(mut s,mut link)
     if !live_view(s) { return false }
     let deadline = std.sys.Clock.now()+120000000000
+    if !link.disabled && link.bku2.enabled && !link.bku2.fallback_bku1 {
+        link.registration = s.live.registration(s.vp.session)
+        let posed = false
+        while std.sys.Clock.now() < deadline && !posed {
+            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
+            let perf = move link.perf; link.perf = PerfRing {}
+            let _ = bku2.poll(mut s, mut link, mut gpu, mut sh, mut perf)
+            let is_active = bku2.active
+            let fell_back = bku2.fallback_bku1
+            let skins_done = bku2.skin_records.len() == 0 || bku2.uploaded_skins.len() >= bku2.skin_records.len()
+            let blobs_done = bku2.in_flight_blobs.len() == 0
+            if is_active && link.state.revision > 0 && skins_done && blobs_done {
+                if bku2.skin_records.len() == 0 {
+                    s.vp.time.frame = frame
+                    s.vp.time.shown = frame
+                    posed = true
+                } else if bku2.show_frame(link.state, mut s.vp, frame) {
+                    s.vp.time.frame = frame
+                    s.vp.time.shown = frame
+                    posed = true
+                }
+            }
+            link.bku2 = move bku2
+            link.perf = move perf
+            if fell_back { break }
+            if !is_active { return false }
+            if !posed { sleep_ns(200000) }
+        }
+        if posed {
+            s.vp.time.pending = false
+            if !settle_studio_bku2(mut s, mut link, mut gpu, mut sh, std.sys.Clock.now()+15000000000) { return false }
+            let _ = size_pane(mut s.vp,1440.0,900.0,viewer_width(s,1440.0),viewer_height(s,900.0),sh.pixel_size())
+            frame_scene(mut s,false)
+            s.vp.rig.yaw = if studio_mode(s) { 0.68f32 } else { 0.0f32 }
+            s.vp.rig.pitch = if studio_mode(s) { 0.16f32 } else { 0.10f32 }
+            sync_orbit_goal(mut s.vp)
+            let bku2_f = move link.bku2; link.bku2 = Bku2Client {}
+            let _ = bku2_f.show_frame(link.state, mut s.vp, s.vp.time.frame)
+            link.bku2 = move bku2_f
+            if link.trace { std.sys.Stdio.eprintln("Captured BKU2 frame=$frame skins=${link.bku2.uploaded_skins.len()} shared=${gpu.shared} studio=${studio_mode(s)}") }
+            return capture_present(mut s,mut gpu,mut sh)
+        }
+    }
     let posed = false
     while std.sys.Clock.now() < deadline && !posed {
         if link.state.revision == 0 {
@@ -481,9 +697,38 @@ fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mu
     frame_scene(mut s,false)
     s.vp.rig.yaw = 0.0
     s.vp.rig.pitch = 0.10
+    sync_orbit_goal(mut s.vp)
     if !settle_studio(mut s,mut link,mut gpu,std.sys.Clock.now()+30000000000) { return false }
     if link.trace { std.sys.Stdio.eprintln("Captured frame=$frame skins=${link.pack.skins.len()} shared=${gpu.shared} studio=${studio_mode(s)}") }
     capture_present(mut s,mut gpu,mut sh)
+}
+
+fn settle_studio_bku2(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window, deadline: u64) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, engine.gpu.Dawn, ui.WindowHost } {
+    let quiet = 0u64
+    while std.sys.Clock.now() < deadline {
+        let bku2 = move link.bku2; link.bku2 = Bku2Client {}
+        let perf = move link.perf; link.perf = PerfRing {}
+        let _ = bku2.poll(mut s, mut link, mut gpu, mut sh, mut perf)
+        let is_active = bku2.active
+        let idle = is_active && s.vp.ext.listed && s.vp.ext.queue.len() == 0 && bku2.pending_actions.len() == 0 &&
+            bku2.in_flight_blobs.len() == 0 && !bku2.cold_clip.active &&
+            (extension_target(s) == "" || s.vp.ext.page.is_studio() || s.vp.ext.page.sections.len() > 0)
+        if idle && bku2.active_clip != "" {
+            let _ = bku2.show_frame(link.state, mut s.vp, s.vp.time.frame)
+        }
+        link.bku2 = move bku2
+        link.perf = move perf
+        if !is_active { return false }
+        if idle {
+            if quiet == 0 { quiet = std.sys.Clock.now() + 80000000 }
+            if std.sys.Clock.now() >= quiet { return true }
+        } else {
+            quiet = 0
+        }
+        sleep_ns(200000)
+    }
+    false
 }
 
 fn studio_idle(s: Studio, link: SceneLink) -> bool {
@@ -577,13 +822,26 @@ fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut
         if poll_preview(mut s,mut link,mut sh) { changed = true }
         if poll_lint(mut s,mut link,gpu) { changed = true }
     }
-    let moving = s.vp.time.playing || s.vp.time.dragging
+    // When Offline, still serve local cached `.bmot` clip switches and 60 FPS playback/scrubbing!
+    if s.vp.offline {
+        while s.vp.ext.queue.len() > 0 {
+            let .Ok(q) = try s.vp.ext.queue.remove(0) else { break }
+            if q.cmd == "ext.invoke" && q.operation == "clip_select" {
+                let clip = first(q.input.member("clip").text(), q.input.member("name").text())
+                let bku2_off = move link.bku2; link.bku2 = Bku2Client {}
+                if bku2_off.select_clip_offline(mut s, link.state, clip) { changed = true }
+                link.bku2 = move bku2_off
+            }
+        }
+        if poll_frame(mut s, mut link) { changed = true }
+    }
+    if step_orbit_damping(mut s.vp, std.sys.Clock.now()) { changed = true }
+    let moving = s.vp.time.playing || s.vp.time.dragging || s.vp.orbit.active || s.vp.held
     let fast = moving || s.vp.time.pending || s.vp.time.waiting
     if fast != s.vp.rig.fast {
         s.vp.rig.fast = fast
         s.vp.dirty = true
     }
-    if s.vp.offline { return changed }
     if s.vp.dirty && s.vp.version > 0 {
         let w = s.vp.pixel_w
         let h = s.vp.pixel_h

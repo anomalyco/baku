@@ -92,6 +92,8 @@ fn FrameCache.show(mut cache: FrameCache, mut vp: SceneView, at: u64) {
 }
 
 fn FrameCache.replay(mut cache: FrameCache, mut vp: SceneView, frame: i64) -> bool {
+    // Never overwrite an active GPU-skinned pose with an unskinned rigid frame cache entry.
+    if vp.packet.packed && vp.packet.palette.len() > 0 { return false }
     for i in 0..cache.frames.len() {
         if cache.frames[i].frame != frame { continue }
         if cache.frames[i].parts.len() != vp.packet.parts.len() { cache.invalidate(); return false }

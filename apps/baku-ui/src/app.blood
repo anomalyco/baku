@@ -67,6 +67,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     let hex = option(args, "--hex-out", "")
     if hex != "" { return export_hex(args, home, hex) }
     let runtime = std.os.env("BAKU_RUNTIME_DIR") ?? "${std.os.env("HOME") ?? "."}/.baku"
+    let explicit_farm = args.contains("--farm")
     let farm = option(args, "--farm", "$runtime/farm/status.json")
     let standalone = launch
     let session = option(args,"--session",std.os.env("BAKU_SESSION") ?? "")
@@ -82,7 +83,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     if project.total == 0 { std.sys.Stdio.eprintln("No picture timeline in ${args[0]}"); return 2 }
     let output = option(args, "--screenshot", "")
     let want_studio = args.contains("--studio")
-    let s = Studio { project, live: live(runtime,farm,session), scene: standalone || args.contains("--scene") || want_studio, want_studio }
+    let s = Studio { project, live: live_with_host(runtime,farm,session,explicit_farm), scene: standalone || args.contains("--scene") || want_studio, want_studio }
     let link = SceneLink { root:runtime.clone(), trace:args.contains("--scene-stats") }
     link.perf.init(runtime, session, std.sys.Process.pid(), std.sys.Clock.now(), output == "")
     let reference = option(args,"--reference","")
@@ -213,7 +214,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             if !press(mut w, mut s, id) { std.sys.Stdio.eprintln("No control $id in this frame"); plates.close(mut s,mut sh); sh.close(); return 5 }
             s.event = ""
             // A scene capture pumps every round trip the press started, then repaints.
-            if pose != "" && (!settle_studio(mut s,mut link,mut gpu,std.sys.Clock.now()+30000000000) || !capture_present(mut s,mut gpu,mut sh)) {
+            if pose != "" && live_view(s) && (!settle_studio_bku2(mut s,mut link,mut gpu,mut sh,std.sys.Clock.now()+30000000000) || !capture_present(mut s,mut gpu,mut sh)) {
                 std.sys.Stdio.eprintln("Scene unavailable after $id")
                 link.close(); ref_video_close(mut s,mut sh); sh.clear_external(SCENE_SLOT); gpu.close(); plates.close(mut s,mut sh); sh.close()
                 return 5
@@ -238,6 +239,85 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         while warm(mut s, 8) {}
         w.invalidate()
         kind = w.step_host(s, mut sh)
+    }
+    if output != "" && pose != "" {
+        let cam_dirty = false
+        if args.contains("--cam-gate") {
+            s.vp.rig.gate = true
+            s.vp.rig.choice = if s.vp.packet.cameras.len() > 0 { 1u64 } else { 0u64 }
+            cam_dirty = true
+        }
+        if args.contains("--cam-handoff") {
+            ensure_orbit_handoff(mut s)
+            cam_dirty = true
+        }
+        let orbit_arg = option(args, "--cam-orbit", "")
+        if orbit_arg != "" {
+            let parts = orbit_arg.split(",")
+            if parts.len() == 2 {
+                let odx = (std.num.parse_f64(parts[0]) ?? 0.0).to_f32()
+                let ody = (std.num.parse_f64(parts[1]) ?? 0.0).to_f32()
+                ensure_orbit_handoff(mut s)
+                s.vp.rig.drag(odx, ody, false)
+                sync_orbit_goal(mut s.vp)
+                cam_dirty = true
+            }
+        }
+        let pan_arg = option(args, "--cam-pan", "")
+        if pan_arg != "" {
+            let parts = pan_arg.split(",")
+            if parts.len() == 2 {
+                let pdx = (std.num.parse_f64(parts[0]) ?? 0.0).to_f32()
+                let pdy = (std.num.parse_f64(parts[1]) ?? 0.0).to_f32()
+                ensure_orbit_handoff(mut s)
+                s.vp.rig.drag(pdx, pdy, true)
+                sync_orbit_goal(mut s.vp)
+                cam_dirty = true
+            }
+        }
+        let dolly_arg = option(args, "--cam-dolly", "")
+        if dolly_arg != "" {
+            let steps = (std.num.parse_f64(dolly_arg) ?? 0.0).to_f32()
+            ensure_orbit_handoff(mut s)
+            s.vp.rig.dolly(steps)
+            sync_orbit_goal(mut s.vp)
+            cam_dirty = true
+        }
+        if args.contains("--cam-frame") {
+            frame_scene(mut s, false)
+            cam_dirty = true
+        }
+        if args.contains("--simulate-offline") {
+            disconnect(mut s, mut link, std.sys.Clock.now())
+            let off_clip = option(args, "--offline-clip", "")
+            if off_clip != "" {
+                let bku2_c = move link.bku2; link.bku2 = Bku2Client {}
+                let _ = bku2_c.select_clip_offline(mut s, link.state, off_clip)
+                link.bku2 = move bku2_c
+            }
+            let off_frame = option(args, "--offline-frame", "")
+            if off_frame != "" {
+                let tf = std.num.parse_i64(off_frame) ?? s.vp.time.shown
+                s.vp.time.seek(tf)
+                let _ = poll_frame(mut s, mut link)
+                s.vp.time.shown = s.vp.packet.frame
+            }
+            if args.contains("--offline-farm") {
+                s.scene = false
+                s.tab = 3
+            }
+            cam_dirty = true
+        }
+        if cam_dirty {
+            if live_view(s) { let _ = capture_present(mut s, mut gpu, mut sh) }
+            if node_budget(s.project)+studio_budget(s.vp.ext) > reserved {
+                reserved = node_budget(s.project)+studio_budget(s.vp.ext)
+                w = ui.Scene.open<Msg>(reserved,1440.0,900.0)
+                w.prefer(.Instant)
+            }
+            w.invalidate()
+            kind = w.step_host(s, mut sh)
+        }
     }
     if output != "" {
         if s.remote.id != "" {
@@ -288,7 +368,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             let wait = if burst || (local_bench && local.warm > 0) || (benchmark && s.vp.version > 0) || (playback_bench && bench.warm > 0) { 0u64 }
                 else if s.remote.pending != 0 || s.directory.waiting > 0 ||
                     (s.remote.id != "" && !s.remote.offline && (s.remote.buffering || pictures.ahead || pictures.ahead_b || s.dragging)) { 1u64 }
-                else if s.vp.held || s.vp.lasso.dragging || s.vp.time.waiting || s.vp.time.playing || s.vp.time.dragging || s.vp.ext.grab.active { 1u64 }
+                else if s.vp.held || s.vp.orbit.active || s.vp.lasso.dragging || s.vp.time.waiting || s.vp.time.playing || s.vp.time.dragging || s.vp.ext.grab.active { 1u64 }
                 else if s.playing || rolling { 4u64 }
                 else if live_view(s) && link.bku2.active { 8u64 }
                 else { 30u64 }
@@ -316,6 +396,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
                     continue
                 }
                 if wipe_input(mut s,input,width,floor) { w.invalidate(); continue }
+                s.now = if e.t_ns > 0 { e.t_ns } else { std.sys.Clock.now() }
                 if scene_input(mut s,gpu,w,input,e.mods,width,floor) { w.invalidate() }
                 let rail = !s.scene && w.eph.pointer_x >= GUTTER && w.eph.pointer_x < width - RIGHT
                 match input {
@@ -345,6 +426,9 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
                     }
                     _ => ()
                 }
+            }
+            if (e.mods & 0x8000u32) != 0u32 && (e.kind == ui.engine.EV_DOWN || e.kind == ui.engine.EV_UP) {
+                continue
             }
             let prev_mode = current_top_mode(s)
             let prev_rpcs = link.bku2.rpcs_sent
@@ -405,12 +489,15 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         if collect(mut s) { w.invalidate(); next_poll = 0 }
         let retry = now >= next_poll
         if retry {
-            s.live = live(runtime,farm,session)
+            s.live = live_with_host(runtime,farm,session,explicit_farm)
+            if !s.desk.detached && s.live.session == "" && s.vp.session != "" {
+                s.live.session = s.vp.session.clone()
+            }
             if s.desk.detached { s.live.session = ""; s.live.jobs.clear(); s.live.job = "" }
             let _ = expire(mut s, now)
             s.wall_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
             reload = refresh(mut s) || reload
-            next_poll = now + 2000000000
+            next_poll = now + (if s.vp.offline { 500000000u64 } else { 2000000000u64 })
             w.invalidate()
         }
         {

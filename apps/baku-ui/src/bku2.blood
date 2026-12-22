@@ -1585,25 +1585,31 @@ pub struct Bku2Client {
     base_overlay_frame: i64 = -2147483648
 }
 
-pub fn Bku2Client.close(mut cl: Bku2Client) needs { SceneSocket, std.sys.Net } {
+// Close only transport sockets and transient in-flight state on daemon disconnect so local GPU
+// meshes, skinning weights, and resident `.bmot` playback buffers stay 100% live while Offline.
+pub fn Bku2Client.drop_socket(mut cl: Bku2Client) needs { SceneSocket, std.sys.Net } {
     cl.direct.close()
     cl.broker_watch.close()
     cl.broker_control.close()
     cl.active = false
-    cl.use_broker = false
-    cl.blobs.clear()
     cl.in_flight_blobs.clear()
-    cl.mesh_records.clear()
-    cl.skin_records.clear()
-    cl.clip_chunks.clear()
-    cl.uploaded_skins.clear()
     cl.pending_scene = .None
     cl.pending_actions.clear()
     cl.subscribed_scene = false
     cl.subscribed_studio = ""
+    cl.cold_clip = ColdClipTimer {}
+}
+
+pub fn Bku2Client.close(mut cl: Bku2Client) needs { SceneSocket, std.sys.Net } {
+    cl.drop_socket()
+    cl.use_broker = false
+    cl.blobs.clear()
+    cl.mesh_records.clear()
+    cl.skin_records.clear()
+    cl.clip_chunks.clear()
+    cl.uploaded_skins.clear()
     cl.applied_layout = 0
     cl.live_pose_active = false
-    cl.cold_clip = ColdClipTimer {}
 }
 
 pub fn Bku2Client.primary_fd(cl: Bku2Client) -> i32 {
@@ -1828,11 +1834,20 @@ fn Bku2Client.try_assemble_scene(mut cl: Bku2Client, mut s: Studio, mut link: Sc
             let _ = cl.request_missing_blobs(missing, PRIO_HIGH, mut perf, std.sys.Clock.now())
         }
         if all_meshes_ready {
+            // Preserve the last valid GPU bone palette across publish_delta so a scene delta
+            // (including right before daemon shutdown) never flashes unposed bind-space skin!
+            let prev_palette = s.vp.packet.palette.clone()
+            let had_skins = cl.uploaded_skins.len() > 0 && prev_palette.len() > 0
             // Ensure expected sequential revision on DeltaState for BKU2 State jumps.
             sc.delta.revision = link.state.revision + 1
             if instance_delta(mut link.state, sc.delta) {
                 publish_delta(mut s, mut link, sc.delta)
                 cl.applied_layout = 0
+                if had_skins {
+                    cl.bind_skins_to_packet(link.state, mut s.vp)
+                    s.vp.packet.palette = move prev_palette
+                    s.vp.dirty = true
+                }
                 progressed = true
             }
             cl.pending_scene = .None
@@ -2099,6 +2114,42 @@ fn mark_clip_controls_selected(mut page: PanelPage, clip_name: str) {
     }
 }
 
+// Switch to a resident `.bmot` clip in local GPU/RAM while Offline without any daemon RPC.
+pub fn Bku2Client.select_clip_offline(mut cl: Bku2Client, mut s: Studio, state: DeltaState, clip: str) -> bool {
+    if clip == "" { return false }
+    let warm_handle: Option<engine.SlotHandle> = .None
+    let known_chunk: Option<ClipChunkRef> = .None
+    for ch in cl.clip_chunks {
+        if ch.clip == clip {
+            known_chunk = .Some(ch.clone())
+            if cl.bmot_cache.lookup(ch.bmot_hash) is .Some(h) {
+                warm_handle = .Some(h)
+                break
+            }
+        }
+    }
+    let .Some(wh) = warm_handle else {
+        s.status = "Offline — reconnect daemon to load '$clip'"
+        return false
+    }
+    cl.active_clip = clip.clone()
+    cl.active_bmot = wh
+    s.vp.anim.active_clip = clip.clone()
+    mark_clip_controls_selected(mut s.vp.ext.page, clip)
+    cl.sync_ready_ranges(mut s.vp.time)
+    if known_chunk is .Some(kc) && kc.frame_count > 0 {
+        s.vp.time.start = kc.first_frame.to_i64()
+        s.vp.time.end = kc.first_frame.to_i64() + kc.frame_count.to_i64() - 1
+    }
+    let target_f = if known_chunk is .Some(kc) { kc.first_frame.to_i64() } else { s.vp.time.start }
+    s.vp.time.frame = target_f
+    s.vp.time.shown = target_f
+    s.vp.time.pending = false
+    let _ = cl.show_frame(state, mut s.vp, target_f)
+    s.status = "Playing cached '$clip' locally (Offline)"
+    true
+}
+
 pub fn Bku2Client.select_clip(mut cl: Bku2Client, mut s: Studio, mut link: SceneLink, ext_id: str, actor: str, clip: str,
     mut perf: PerfRing) -> bool needs { SceneSocket, std.sys.Fs, std.sys.Clock } {
     if clip == "" { return false }
@@ -2253,8 +2304,10 @@ pub fn Bku2Client.poll(mut cl: Bku2Client, mut s: Studio, mut link: SceneLink, m
     let frames: Vec<Bku2RawFrame> = []
     if cl.use_broker {
         if !cl.broker_watch.pump_rx(mut frames, now_ns) {
-            if !cl.broker_watch.welcomed { cl.fallback_bku1 = true }
-            cl.close()
+            if !cl.broker_watch.welcomed && cl.broker_watch.error == "Peer does not speak BKU2" {
+                cl.fallback_bku1 = true
+            }
+            cl.drop_socket()
             return false
         }
         if cl.broker_control.raw >= 0 {
@@ -2262,8 +2315,10 @@ pub fn Bku2Client.poll(mut cl: Bku2Client, mut s: Studio, mut link: SceneLink, m
         }
     } else {
         if !cl.direct.pump_rx(mut frames, now_ns) {
-            if !cl.direct.welcomed { cl.fallback_bku1 = true }
-            cl.close()
+            if !cl.direct.welcomed && cl.direct.error == "Peer does not speak BKU2" {
+                cl.fallback_bku1 = true
+            }
+            cl.drop_socket()
             return false
         }
     }
@@ -2277,9 +2332,16 @@ pub fn Bku2Client.poll(mut cl: Bku2Client, mut s: Studio, mut link: SceneLink, m
                 if fr.scm_fd >= 0 { let _ = SceneSocket.close_fd(fr.scm_fd) }
                 if decode_bku2_hello(fr.payload.view_of()).is_some() {
                     if cl.use_broker { cl.broker_watch.welcomed = true } else { cl.direct.welcomed = true }
+                    let was_offline = s.vp.offline
                     s.vp.offline = false
+                    if was_offline {
+                        s.status = ""
+                        s.vp.ext.error = ""
+                        s.event = "scene_reconnect"
+                        changed = true
+                    }
                 } else {
-                    cl.close()
+                    cl.drop_socket()
                     return false
                 }
             }

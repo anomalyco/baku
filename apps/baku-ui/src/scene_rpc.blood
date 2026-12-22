@@ -21,6 +21,7 @@ extern service SceneSocket {
     fn close_fd(fd: i32) -> i32 = "baku_scm_close_fd"
     fn mem_fd_from_bytes(bytes: [u8]) -> i32 = "baku_scm_mem_fd"
     fn socketpair_unix(mut pair: [i32]) -> i32 = "baku_scm_socketpair"
+    fn host_info(mut host: [u8], mut chip: [u8], mut out_lens: [i32]) -> i32 = "baku_scm_host_info"
 }
 
 const PREVIEW_WIDTH: u64 = 960
