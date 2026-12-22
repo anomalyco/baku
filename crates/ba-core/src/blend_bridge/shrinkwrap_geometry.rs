@@ -745,10 +745,12 @@ mod tests {
         let mut remaining = 1000;
         let skins = std::collections::HashMap::new();
         let worlds = std::collections::HashMap::new();
+        let poses = std::collections::HashMap::new();
         let nodes = super::super::nodes_mesh::NodesContext {
             objects: &[],
             skins: &skins,
             worlds: &worlds,
+            poses: &poses,
             active: std::cell::RefCell::new(Vec::new()),
         };
         assert!(

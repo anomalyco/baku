@@ -132,8 +132,18 @@ impl Drivers {
                     });
                 }
                 let mut animated = Vec::new();
-                let value = read_variable(variable, file_key(owner), &mut budget, &mut animated)?;
+                let mut indexed_guard = None;
+                let value = read_variable(
+                    variable,
+                    file_key(owner),
+                    &mut budget,
+                    &mut animated,
+                    &mut indexed_guard,
+                )?;
                 guards.extend(animated.into_iter().map(|path| ((path, 0), value as f32)));
+                if let Some((gpath, gidx)) = indexed_guard {
+                    guards.push(((gpath, gidx), value as f32));
+                }
                 vars.push(value);
             }
             let kind = match i32::try_from(driver.int("type")).unwrap_or(-1) {
@@ -225,7 +235,9 @@ impl Drivers {
     ) -> anyhow::Result<()> {
         for (key, read) in &self.guards {
             anyhow::ensure!(
-                values.get(key).is_none_or(|value| value == read),
+                values
+                    .get(key)
+                    .is_none_or(|value| (*value - *read).abs() <= 1e-4 * read.abs().max(1.0)),
                 "driver variable reads the animated pose bone property {}",
                 key.0
             );
@@ -1037,11 +1049,82 @@ fn resolve_custom_property<'a>(
 
 /// The value of a variable as stored in the file. `animated` receives the
 /// action channels of `owner` that animate the property it was read from.
+fn resolve_builtin_rna(id: Value<'_>, path: &str) -> Option<(f64, Option<(String, i32)>)> {
+    let segments = parse_rna_path(path)?;
+    let channel_comp = |v: Value<'_>,
+                        field: &str,
+                        idx: usize,
+                        prefix: &str|
+     -> Option<(f64, Option<(String, i32)>)> {
+        let val = match field {
+            "location" => *v.floats::<3>("loc").get(idx)?,
+            "rotation_euler" => *v
+                .floats::<3>(if prefix.is_empty() { "rot" } else { "eul" })
+                .get(idx)?,
+            "rotation_quaternion" => *v.floats::<4>("quat").get(idx)?,
+            "rotation_axis_angle" => {
+                let ax = v.floats::<3>("rotAxis");
+                *[v.float("rotAngle"), ax[0], ax[1], ax[2]].get(idx)?
+            }
+            "scale" => *v.floats::<3>("size").get(idx)?,
+            _ => return None,
+        };
+        let key_path = if prefix.is_empty() {
+            field.to_owned()
+        } else {
+            format!("{prefix}.{field}")
+        };
+        Some((f64::from(val), Some((key_path, idx as i32))))
+    };
+    let index_of = |seg: &PathSegment, max: usize| -> Option<usize> {
+        match seg {
+            PathSegment::Index(i) => usize::try_from(*i).ok().filter(|&k| k < max),
+            PathSegment::Member(m) => member_index(m, max),
+            _ => None,
+        }
+    };
+    match segments.as_slice() {
+        [PathSegment::Member(field), last] if id.ty() == "Object" => {
+            let max = if field.starts_with("rotation_q") || field.starts_with("rotation_a") {
+                4
+            } else {
+                3
+            };
+            let idx = index_of(last, max)?;
+            channel_comp(id, field, idx, "")
+        }
+        [
+            PathSegment::Member(pose_m),
+            PathSegment::Member(bones_m),
+            PathSegment::Key(bone_name),
+            PathSegment::Member(field),
+            last,
+        ] if pose_m == "pose" && bones_m == "bones" => {
+            let pose = id.follow("pose")?;
+            let chan = list_values(pose, "chanbase")
+                .ok()?
+                .into_iter()
+                .find(|c| c.string("name") == bone_name)?;
+            let max = if field.starts_with("rotation_q") || field.starts_with("rotation_a") {
+                4
+            } else {
+                3
+            };
+            let idx = index_of(last, max)?;
+            let escaped = bone_name.replace('\\', "\\\\").replace('"', "\\\"");
+            let prefix = format!("pose.bones[\"{escaped}\"]");
+            channel_comp(chan, field, idx, &prefix)
+        }
+        _ => None,
+    }
+}
+
 fn read_variable(
     variable: Value<'_>,
     owner: (usize, u64),
     budget: &mut Budget,
     animated: &mut Vec<String>,
+    indexed_guard: &mut Option<(String, i32)>,
 ) -> anyhow::Result<f64> {
     if i32::try_from(variable.int("type")).unwrap_or(-1) != 0 {
         // Transform-derived and context variables would require evaluated
@@ -1089,7 +1172,16 @@ fn read_variable(
             bail!("driver variable reads the animated pose bone property {path}")
         }
         Ok(PropValue::NonNumeric) => Ok(0.0),
-        Err(()) => Ok(if use_fallback { fallback } else { 0.0 }),
+        Err(()) => {
+            if let Some((val, guard)) = resolve_builtin_rna(id, &path) {
+                if file_key(id) == owner {
+                    *indexed_guard = guard;
+                }
+                Ok(val)
+            } else {
+                Ok(if use_fallback { fallback } else { 0.0 })
+            }
+        }
     }
 }
 

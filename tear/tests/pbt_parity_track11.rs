@@ -1027,10 +1027,12 @@ mod cases {
                 worlds.insert(77, target_w);
                 let objects = [];
                 let skins = HashMap::new();
+                let poses = HashMap::new();
                 let ctx = NodesContext {
                     objects: &objects,
                     skins: &skins,
                     worlds: &worlds,
+                    poses: &poses,
                     active: std::cell::RefCell::new(Vec::new()),
                 };
                 let geo = Geo {

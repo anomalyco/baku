@@ -1094,7 +1094,7 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
         endian,
     )?;
 
-    let vertex_groups = extract_vertex_group_names(id);
+    let vertex_groups = extract_vertex_group_names(blend, id);
     let weights = extract_weights(blend, id, &vlayers, positions.len(), &vertex_groups, endian)?;
     let mut custom_normals = custom_normals(
         &attrs,
@@ -1836,7 +1836,7 @@ fn srgb_to_linear(byte: u8) -> f32 {
     }
 }
 
-fn extract_vertex_group_names(id: Value<'_>) -> Vec<String> {
+fn extract_vertex_group_names(blend: &Blend<'_>, id: Value<'_>) -> Vec<String> {
     let mut names: Vec<String> = id
         .list("vertex_group_names")
         .map(|group| group.string("name").to_string())
@@ -1846,6 +1846,18 @@ fn extract_vertex_group_names(id: Value<'_>) -> Vec<String> {
             .list("defbase")
             .map(|group| group.string("name").to_string())
             .collect();
+    }
+    if names.is_empty() {
+        let mesh_old = id.old();
+        if let Some(ob) = blend
+            .ids("OB")
+            .find(|o| o.ptr("data") == mesh_old && o.ptr("defbase.first") != 0)
+        {
+            names = ob
+                .list("defbase")
+                .map(|group| group.string("name").to_string())
+                .collect();
+        }
     }
     names
 }

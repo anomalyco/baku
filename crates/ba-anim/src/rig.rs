@@ -271,13 +271,19 @@ fn mapped_weight(map: &[Option<usize>], group: u32) -> Option<usize> {
 }
 
 fn same_channel(a: &Transform, b: &Transform) -> bool {
-    a.location == b.location
-        && a.rotation_euler == b.rotation_euler
-        && a.rotation_quaternion == b.rotation_quaternion
-        && a.axis == b.axis
-        && a.angle == b.angle
-        && a.rotation_mode == b.rotation_mode
-        && a.scale == b.scale
+    let near = |x: f32, y: f32| (x - y).abs() <= 1e-4 * y.abs().max(1.0);
+    let near3 = |u: glam::Vec3, v: glam::Vec3| near(u.x, v.x) && near(u.y, v.y) && near(u.z, v.z);
+    let near4 = |u: glam::Quat, v: glam::Quat| {
+        let (ua, va) = (u.to_array(), v.to_array());
+        (0..4).all(|i| near(ua[i], va[i]))
+    };
+    a.rotation_mode == b.rotation_mode
+        && near3(a.location, b.location)
+        && near3(a.rotation_euler, b.rotation_euler)
+        && near4(a.rotation_quaternion, b.rotation_quaternion)
+        && near3(a.axis, b.axis)
+        && near(a.angle, b.angle)
+        && near3(a.scale, b.scale)
 }
 
 impl Skin {

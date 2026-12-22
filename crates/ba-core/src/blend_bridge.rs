@@ -640,23 +640,13 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
             rig.world.inverse(),
             initial,
         );
-        if o.name.contains("sock.L upper") || o.name.contains("ankle fit ankle.L") {
-            eprintln!(
-                "T11W8 {} initial={:?} rigw={:?} world={:?} bone={:?} len={}",
-                o.name,
-                initial.to_cols_array(),
-                rig.world.to_cols_array(),
-                world.to_cols_array(),
-                bone.to_cols_array(),
-                length
-            );
-        }
         worlds.insert(o.old, world);
     }
     let nodes_context = eval::NodesContext {
         objects: &objects,
         skins: &skins,
         worlds: &worlds,
+        poses: &poses,
         active: std::cell::RefCell::new(Vec::new()),
     };
     let mut remaining = usize::MAX;
@@ -737,7 +727,15 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
     eval::nonmesh::render_instances(blend, dir, &mut scene, namespace, |old| {
         !unposed.contains(&old)
     })?;
-    eval::particle_hair::stage(blend, &mut scene, &objects, namespace)?;
+    eval::particle_hair::stage(
+        blend,
+        &mut scene,
+        &objects,
+        namespace,
+        frame,
+        &mut remaining,
+        &nodes_context,
+    )?;
     Ok(scene)
 }
 

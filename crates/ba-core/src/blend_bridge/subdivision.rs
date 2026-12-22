@@ -228,8 +228,14 @@ struct Ring {
 pub(super) fn project(
     engine: &Engine,
     mesh: &mut Cage,
-    corners: Option<(&Cage, u32)>,
+    corners: Option<(&Cage, u32, u32)>,
 ) -> Result<()> {
+    if !CAPTURE_TANGENTS.with(Cell::get)
+        && let Some((coarse, levels, quality)) = corners
+        && super::osd_limit::try_project(engine, coarse, mesh, levels, quality)?
+    {
+        return Ok(());
+    }
     let positions = mesh.positions.cpu()?;
     if CAPTURE_TANGENTS.with(|a| a.get())
         && let Some(tangents) = build_limit_tangents(positions, mesh)
@@ -265,7 +271,7 @@ pub(super) fn project(
     let mut result = Vec::with_capacity(positions.len());
     let mut controls = None;
     let mut pins = Vec::new();
-    if let Some((coarse, quality)) = corners {
+    if let Some((coarse, _, quality)) = corners {
         pins = ba_geonodes_gpu::subdivision_junctions(coarse)?;
         controls = Some((coarse.positions.cpu()?, 0.25f32.powi(quality as i32)));
     }

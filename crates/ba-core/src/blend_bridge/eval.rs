@@ -13,12 +13,16 @@ mod boolean;
 pub(super) mod cache_geometry;
 #[path = "cap_geometry.rs"]
 pub(super) mod cap_geometry;
+#[path = "cast_geometry.rs"]
+mod cast_geometry;
 #[path = "clouds.rs"]
 mod clouds;
 #[path = "curve_geometry.rs"]
 mod curve_geometry;
 #[path = "deform.rs"]
 mod deform;
+#[path = "displace_image.rs"]
+mod displace_image;
 #[path = "even_shell.rs"]
 mod even_shell;
 #[path = "gn_blur.rs"]
@@ -41,6 +45,8 @@ mod mask_geometry;
 mod mesh_nodes;
 #[path = "mesh_subdiv.rs"]
 mod mesh_subdiv;
+#[path = "meshdeform_geometry.rs"]
+mod meshdeform_geometry;
 #[path = "multires_geometry.rs"]
 mod multires_geometry;
 #[path = "node_curve.rs"]
@@ -55,6 +61,8 @@ pub(super) mod nodes_mesh;
 mod noise_geometry;
 #[path = "nonmesh.rs"]
 pub(super) mod nonmesh;
+#[path = "osd_limit.rs"]
+mod osd_limit;
 #[path = "particle_geometry.rs"]
 mod particle_geometry;
 #[path = "particle_hair.rs"]
@@ -83,6 +91,10 @@ pub(super) mod surface_geometry;
 mod trihedral;
 #[path = "../glb/viewport.rs"]
 mod viewport_export;
+#[path = "warp_geometry.rs"]
+mod warp_geometry;
+#[path = "weight_mix_geometry.rs"]
+mod weight_mix_geometry;
 #[path = "weighted_geometry.rs"]
 mod weighted_geometry;
 
@@ -942,7 +954,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     && !s.simple
                 {
                     let corners = match step {
-                        Step::Subdivision(_, quality) => Some((&cage, *quality)),
+                        Step::Subdivision(_, quality) => Some((&cage, s.levels, *quality)),
                         _ => None,
                     };
                     subdivision::project(&engine, &mut next, corners)?;
@@ -1059,10 +1071,12 @@ pub(super) fn lower_with_cage(
     let objects = [];
     let skins = std::collections::HashMap::new();
     let worlds = std::collections::HashMap::new();
+    let poses = std::collections::HashMap::new();
     let nodes = NodesContext {
         objects: &objects,
         skins: &skins,
         worlds: &worlds,
+        poses: &poses,
         active: std::cell::RefCell::new(Vec::new()),
     };
     lower_in_with_cage(
@@ -1136,7 +1150,7 @@ pub(super) fn lower_in_with_cage(
         .iter()
         .filter(|m| m.show_render && !skip_in_stack(&m.kind))
         .peekable();
-    let armature = active.peek().is_some_and(|m| m.kind == "ARMATURE");
+    let armature = skin.is_some() && active.peek().is_some_and(|m| m.kind == "ARMATURE");
     let cached = active
         .peek()
         .is_some_and(|m| cache_geometry::is_cache_modifier(&m.kind));
@@ -1241,10 +1255,12 @@ pub(super) fn emitter_mesh(
     let objects = [];
     let skins = std::collections::HashMap::new();
     let worlds = std::collections::HashMap::new();
+    let poses = std::collections::HashMap::new();
     let nodes = NodesContext {
         objects: &objects,
         skins: &skins,
         worlds: &worlds,
+        poses: &poses,
         active: std::cell::RefCell::new(Vec::new()),
     };
     match run_stack(
@@ -1263,6 +1279,100 @@ pub(super) fn emitter_mesh(
     }
 }
 
+pub(in crate::blend_bridge) fn hair_emitter_pair(
+    file: &Blend<'_>,
+    source: &Mesh,
+    object: &Object,
+    modifier_old: u64,
+    use_modifier_stack: bool,
+    remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
+) -> Result<(Mesh, bool)> {
+    let is_deform_only = |kind: &str| {
+        matches!(
+            kind,
+            "ARMATURE"
+                | "MESH_DEFORM"
+                | "LATTICE"
+                | "WARP"
+                | "CAST"
+                | "SMOOTH"
+                | "SIMPLE_DEFORM"
+                | "CURVE"
+                | "CORRECTIVE_SMOOTH"
+                | "SHRINKWRAP"
+                | "VERTEX_WEIGHT_MIX"
+                | "WEIGHT_VG_MIX"
+        ) || cache_geometry::is_cache_modifier(kind)
+    };
+    let prefix: Vec<_> = object
+        .modifiers
+        .iter()
+        .take_while(|m| m.old != modifier_old)
+        .filter(|m| m.show_render && !skip_in_stack(&m.kind))
+        .filter(|m| use_modifier_stack || is_deform_only(&m.kind))
+        .collect();
+    if prefix.is_empty() {
+        return Ok((source.clone(), true));
+    }
+    let skin = nodes.skins.get(&object.old).cloned();
+    let mut working = source.clone();
+    let first_arm = skin.is_some() && prefix.first().is_some_and(|m| m.kind == "ARMATURE");
+    let first_cache = skin.is_some()
+        && prefix
+            .first()
+            .is_some_and(|m| cache_geometry::is_cache_modifier(&m.kind));
+    let mut start_idx = 0usize;
+    if first_arm || first_cache {
+        let pts = skin.context("missing emitter skin")?;
+        ensure!(pts.len() == working.positions.len(), "emitter skin count");
+        working.positions = pts;
+        working.normals.clear();
+        working.custom_normals = None;
+        start_idx = 1;
+        if first_arm {
+            let skip_lat = lattice_geometry::following(file, object).count();
+            while start_idx < prefix.len()
+                && start_idx <= skip_lat
+                && prefix[start_idx].kind == "LATTICE"
+            {
+                start_idx += 1;
+            }
+        }
+    }
+    let tail = &prefix[start_idx..];
+    if tail.is_empty() {
+        let deformed_only = working.positions.len() == source.positions.len()
+            && working.face_offsets == source.face_offsets;
+        return Ok((working, deformed_only));
+    }
+    let sentinel = object
+        .modifiers
+        .iter()
+        .find(|m| m.old == modifier_old)
+        .context("missing hair modifier summary")?;
+    let chain = tail.iter().copied().chain(std::iter::once(sentinel));
+    match run_stack(
+        file,
+        object,
+        &working,
+        chain,
+        &[],
+        remaining,
+        nodes,
+        Some(modifier_old),
+        None,
+    )? {
+        StackResult::Mesh(mesh) => {
+            let deformed_only = !use_modifier_stack
+                && mesh.positions.len() == source.positions.len()
+                && mesh.face_offsets == source.face_offsets;
+            Ok((mesh, deformed_only))
+        }
+        StackResult::Render(_) => anyhow::bail!("hair emitter sentinel missed"),
+    }
+}
+
 pub(super) fn target_mesh(
     file: &Blend<'_>,
     object_old: u64,
@@ -1274,7 +1384,7 @@ pub(super) fn target_mesh(
         "cyclic object info dependency"
     );
     ensure!(
-        file.libraries().next().is_none(),
+        file.get(object_old).is_some_and(|v| v.ptr("id.lib") == 0),
         "linked object info target"
     );
     let object = nodes
@@ -1385,6 +1495,7 @@ fn run_stack<'a>(
     // authored mesh itself.
     let mut beveled = false;
     let mut masked_current = false;
+    let mut prev_deform_cos: Option<Vec<[f32; 3]>> = None;
     let mut stack = Vec::new();
     // The node interpreter keeps materials and selection in `carry`, which
     // no bevel kernel reads. A node modifier with a bevel anywhere below it
@@ -1405,6 +1516,12 @@ fn run_stack<'a>(
         let carried = carry.take();
         let after_bevel = std::mem::take(&mut beveled);
         let after_mask = std::mem::take(&mut masked_current);
+        let prev_cos = if m.kind == "ARMATURE" {
+            prev_deform_cos.take()
+        } else {
+            prev_deform_cos = None;
+            None
+        };
         // The general bevel depends on Blender's own edge order: it takes
         // the authored mesh, or pending steps replayed from it in order,
         // never a mesh another kernel has left in `current`. MOD_bevel
@@ -1525,6 +1642,11 @@ fn run_stack<'a>(
                 | "MASK"
                 | "WEIGHTED_NORMAL"
                 | "SHRINKWRAP"
+                | "MESH_DEFORM"
+                | "CAST"
+                | "WARP"
+                | "VERTEX_WEIGHT_MIX"
+                | "WEIGHT_VG_MIX"
         ) {
             if !stack.is_empty() {
                 current = Some(evaluate(
@@ -1609,9 +1731,23 @@ fn run_stack<'a>(
                         file,
                         mesh,
                     ),
-                    "LATTICE" => lattice_geometry::apply(file, object, m.old, mesh),
+                    "LATTICE" => lattice_geometry::apply_in_stack(file, object, m.old, mesh, nodes),
                     "SHRINKWRAP" => {
                         shrinkwrap_geometry::apply(file, object, m.old, mesh, remaining, nodes)
+                    }
+                    "MESH_DEFORM" => {
+                        let saved_prev = mesh.positions.clone();
+                        let res =
+                            meshdeform_geometry::apply(file, object, m.old, mesh, remaining, nodes);
+                        if res.is_some() {
+                            prev_deform_cos = Some(saved_prev);
+                        }
+                        res
+                    }
+                    "CAST" => cast_geometry::apply(file, object, m.old, mesh, nodes),
+                    "WARP" => warp_geometry::apply(file, object, m.old, mesh, nodes),
+                    "VERTEX_WEIGHT_MIX" | "WEIGHT_VG_MIX" => {
+                        weight_mix_geometry::apply(file, m.old, mesh)
                     }
                     "WEIGHTED_NORMAL" => {
                         let mut output = current.take().unwrap_or_else(|| source.clone());
@@ -1697,8 +1833,11 @@ fn run_stack<'a>(
                 "missing generated armature weights"
             );
             charge(remaining, super::rigs::generated_skin_cost(file, object)?)?;
-            mesh.positions = super::rigs::skin_generated(file, object, m, &mesh)
-                .context("unsupported armature stack")?;
+            let saved_prev = mesh.positions.clone();
+            mesh.positions =
+                super::rigs::skin_generated(file, object, m, &mesh, prev_cos.as_deref(), nodes)
+                    .context("unsupported armature stack")?;
+            prev_deform_cos = Some(saved_prev);
             mesh.normals.clear();
             current = Some(mesh);
             continue;
@@ -1839,6 +1978,25 @@ fn run_stack<'a>(
             && let Some(settings) = clouds::decode(file, m)
         {
             stack.push(Step::Clouds(settings));
+            continue;
+        }
+        if m.kind == "DISPLACE" && modifiers::decode(file, object, mesh, m).is_none() {
+            if !stack.is_empty() {
+                current = Some(evaluate(
+                    current.as_ref().unwrap_or(source),
+                    &stack,
+                    remaining,
+                )?);
+                stack.clear();
+            }
+            let cur_mesh = current.as_ref().unwrap_or(source);
+            charge(
+                remaining,
+                cur_mesh.corner_verts.len().max(cur_mesh.positions.len()),
+            )?;
+            let displaced = displace_image::apply(file, m.old, cur_mesh)
+                .context("unsupported image displace")?;
+            current = Some(displaced);
             continue;
         }
         let op = modifiers::decode(file, object, mesh, m).context("unsupported modifier")?;

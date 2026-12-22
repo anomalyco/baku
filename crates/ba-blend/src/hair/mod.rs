@@ -40,6 +40,7 @@ const KINK_NO: i64 = 0;
 const KINK_CURL: i64 = 1;
 const KINK_RADIAL: i64 = 2;
 const KINK_WAVE: i64 = 3;
+const KINK_SPIRAL: i64 = 5;
 
 const PSYS_GLOBAL_HAIR: i64 = 1 << 1;
 const PSYS_HAIR_DYNAMICS: i64 = 1 << 2;
@@ -88,6 +89,9 @@ struct Settings {
     kink_shape: f32,
     kink_flat: f32,
     kink_amp_clump: f32,
+    kink_extra_steps: usize,
+    kink_amp_random: f32,
+    kink_axis_random: f32,
     rough1: f32,
     rough1_size: f32,
     rough2: f32,
@@ -152,12 +156,26 @@ fn parse_settings(part: Value<'_>, simplify_child: f32, use_simplify: bool) -> O
     if part.int("from") != 1 || part.int("phystype") == 2 && false {
         return None;
     }
-    let mtex = part.field("mtex").map(|v| v.bytes()).unwrap_or(&[]);
-    if mtex
-        .chunks(part.header().pointer_size)
-        .any(|p| p.iter().any(|&b| b != 0))
-    {
-        return None;
+    for m_idx in 0..18 {
+        let Some(slot_field) = part.field("mtex").and_then(|f| f.at(m_idx)) else {
+            break;
+        };
+        let slot_ptr = slot_field.ptr("");
+        if slot_ptr == 0 {
+            continue;
+        }
+        let mtex = part.get(slot_ptr).filter(|v| v.ty() == "MTex")?;
+        if mtex.ptr("tex") == 0 {
+            continue;
+        }
+        let mapto = mtex.int("mapto");
+        if mapto == 0 {
+            continue;
+        }
+        // PAMAP_DENS (1 << 2) and PAMAP_LENGTH (1 << 4) are evaluated via the texture sampler.
+        if mapto & !((1 << 2) | (1 << 4)) != 0 {
+            return None;
+        }
     }
     let legacy = part.field("shape").is_none();
     let (shape, root, tip, scale, close_tip) = if legacy {
@@ -201,7 +219,10 @@ fn parse_settings(part: Value<'_>, simplify_child: f32, use_simplify: bool) -> O
         return None;
     }
     let kink = part.int("kink");
-    if !matches!(kink, KINK_NO | KINK_CURL | KINK_RADIAL | KINK_WAVE) {
+    if !matches!(
+        kink,
+        KINK_NO | KINK_CURL | KINK_RADIAL | KINK_WAVE | KINK_SPIRAL
+    ) {
         return None;
     }
     let child_flag = part.int("child_flag");
@@ -239,6 +260,9 @@ fn parse_settings(part: Value<'_>, simplify_child: f32, use_simplify: bool) -> O
         kink_shape: float_or(part, "kink_shape", 0.),
         kink_flat: float_or(part, "kink_flat", 0.),
         kink_amp_clump: float_or(part, "kink_amp_clump", 1.),
+        kink_extra_steps: int_or(part, "kink_extra_steps", 4).clamp(1, 64) as usize,
+        kink_amp_random: float_or(part, "kink_amp_random", 0.),
+        kink_axis_random: float_or(part, "kink_axis_random", 0.),
         rough1: float_or(part, "rough1", 0.),
         rough1_size: float_or(part, "rough1_size", 1.),
         rough2: float_or(part, "rough2", 0.),
@@ -537,6 +561,7 @@ fn texspace(mesh_old: u64, file: &crate::Blend<'_>) -> Option<([f32; 3], [f32; 3
 fn interpolated_children(
     psys: Value<'_>,
     mesh: &Mesh,
+    rest_pos: &[[f32; 3]],
     faces: &[Face],
     parents: &[ParentData],
     num: usize,
@@ -635,7 +660,7 @@ fn interpolated_children(
         .iter()
         .map(|pa| {
             let f = &faces[pa.face];
-            space_p(face_point(pos, f, &pa.fuv))
+            space_p(face_point(rest_pos, f, &pa.fuv))
         })
         .collect();
     for &face_i in &elements {
@@ -644,7 +669,7 @@ fn interpolated_children(
         let randv = rng.get_float();
         rng.step();
         let fuv = uv_to_w(randu, randv, f.n == 4);
-        let point = face_point(pos, f, &fuv);
+        let point = face_point(rest_pos, f, &fuv);
         let q = space_p(point);
         // Three nearest parents; weights 2^(-6 d / maxd).
         let mut best: [(f32, usize); 3] = [(f32::MAX, usize::MAX); 3];
@@ -930,12 +955,14 @@ fn modifier_parameters(
     face: &Face,
     fuv: &[f32; 4],
     vg: &BTreeMap<usize, Vec<f32>>,
+    ptex_exist: f32,
+    ptex_length: f32,
 ) -> Option<f32> {
     let i = child_index;
-    if 1. < psys_frand(psys_seed, (i + 24) as u32) {
+    if ptex_exist < psys_frand(psys_seed, (i + 24) as u32) {
         return None;
     }
-    let mut length = 1. - s.randlength * psys_frand(psys_seed, (i + 26) as u32);
+    let mut length = ptex_length * (1. - s.randlength * psys_frand(psys_seed, (i + 26) as u32));
     if s.clength_thres < psys_frand(psys_seed, (i + 27) as u32) {
         length *= s.clength;
     }
@@ -945,11 +972,47 @@ fn modifier_parameters(
     Some(length)
 }
 
+fn do_kink_spiral_deform(
+    state: &mut V3,
+    dir: V3,
+    kink: V3,
+    time: f32,
+    freq: f32,
+    shape: f32,
+    amplitude: f32,
+    spiral_start: V3,
+) {
+    let time = time.clamp(0., 1.);
+    let b = shape * (1.0 + 5.0f32.sqrt()) / std::f32::consts::PI * 0.25;
+    let start_angle = (if b != 0.0 {
+        (1.0 / b).atan()
+    } else {
+        -std::f32::consts::FRAC_PI_2
+    }) + if b > 0.0 {
+        -std::f32::consts::FRAC_PI_2
+    } else {
+        std::f32::consts::FRAC_PI_2
+    };
+    let mut theta = freq * time * 2.0 * std::f32::consts::PI;
+    let radius = amplitude * (b * theta).exp();
+    if amplitude < 0.0 {
+        theta = -theta;
+    }
+    let spiral_axis = normalize(cross(dir, kink));
+    let mut vec = mul(kink, -radius);
+    vec = rotate(vec, spiral_axis, theta);
+    vec = madd(vec, kink, amplitude);
+    vec = rotate(vec, spiral_axis, -start_angle);
+    *state = add(spiral_start, vec);
+}
+
 fn apply_child_modifiers(
     s: &Settings,
     psys_seed: i64,
+    child_seed: i64,
     child_index: usize,
-    keys: &mut [Key],
+    obmat_rot: &[V3; 3],
+    keys: &mut Vec<Key>,
     parent: &[Key],
     mat: &[V3; 3],
     orco: V3,
@@ -994,6 +1057,122 @@ fn apply_child_modifiers(
         }
     }
     let orco_offset = sub(orco, par_orco);
+    if s.kink == KINK_SPIRAL {
+        if max_length <= 0.0 {
+            return 0;
+        }
+        let extrakeys = s.kink_extra_steps;
+        let seed = (child_seed as i32).wrapping_add(child_index as i32);
+        let kink_amp = s.kink_amp
+            * (1.0 - s.kink_amp_random * psys_frand(psys_seed, 93541u32.wrapping_add(seed as u32)));
+        let cut_time = (totkeys - 1) as f32 * ptex_len.clamp(0.0, 1.0);
+        let mut start_index = totkeys - 1;
+        let mut spiral_start = keys[totkeys - 1].co;
+        let mut spiral_start_time = 1.0f32;
+        let mut spiral_par_co = parent[totkeys - 1].co;
+        let mut spiral_par_vel = parent[totkeys - 1].vel;
+        let mut spiral_par_rot = parent[totkeys - 1].rot;
+        for k in 0..totkeys - 1 {
+            if (k + 1) as f32 >= cut_time {
+                let fac = cut_time - k as f32;
+                start_index = k + 1;
+                spiral_start_time = (k as f32 + fac) / (totkeys - 1) as f32;
+                spiral_start = interp(keys[k].co, keys[k + 1].co, fac);
+                spiral_par_co = interp(parent[k].co, parent[k + 1].co, fac);
+                spiral_par_vel = interp(parent[k].vel, parent[k + 1].vel, fac);
+                let q = [
+                    parent[k].rot[0] + (parent[k + 1].rot[0] - parent[k].rot[0]) * fac,
+                    parent[k].rot[1] + (parent[k + 1].rot[1] - parent[k].rot[1]) * fac,
+                    parent[k].rot[2] + (parent[k + 1].rot[2] - parent[k].rot[2]) * fac,
+                    parent[k].rot[3] + (parent[k + 1].rot[3] - parent[k].rot[3]) * fac,
+                ];
+                let ql = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                spiral_par_rot = if ql > 0.0 {
+                    [q[0] / ql, q[1] / ql, q[2] / ql, q[3] / ql]
+                } else {
+                    unit_qt()
+                };
+                break;
+            }
+        }
+        let end_index = start_index + extrakeys;
+        if keys.len() < end_index {
+            let last = keys.last().cloned().unwrap();
+            keys.resize(end_index, last);
+        }
+        let kink_base = obmat_rot[s.kink_axis];
+        let mut dir = [0.0f32; 3];
+        for k in 0..end_index {
+            let (par_time, par_co, par_vel, par_rot_raw) = if k < start_index {
+                dir = normalize(sub(keys[k + 1].co, keys[k].co));
+                (
+                    k as f32 / (totkeys - 1) as f32,
+                    parent[k].co,
+                    parent[k].vel,
+                    parent[k].rot,
+                )
+            } else {
+                let spiral_time = if extrakeys > 1 {
+                    (k - start_index) as f32 / (extrakeys - 1) as f32
+                } else {
+                    0.0
+                };
+                let mut kink = normalize(sub(kink_base, project(kink_base, dir)));
+                if s.kink_axis_random > 0.0 {
+                    let a = s.kink_axis_random
+                        * (psys_frand(psys_seed, 7112u32.wrapping_add(seed as u32)) * 2.0 - 1.0)
+                        * std::f32::consts::PI;
+                    kink = rotate(kink, dir, a);
+                }
+                do_kink_spiral_deform(
+                    &mut keys[k].co,
+                    dir,
+                    kink,
+                    spiral_time,
+                    s.kink_freq,
+                    s.kink_shape,
+                    kink_amp,
+                    spiral_start,
+                );
+                (
+                    spiral_start_time,
+                    spiral_par_co,
+                    spiral_par_vel,
+                    spiral_par_rot,
+                )
+            };
+            let _ = par_vel;
+            let _ = par_rot_raw;
+            let mut state = keys[k].co;
+            do_clump(&mut state, par_co, par_time, orco_offset, 1.0, s);
+            if let Some(curve) = &s.rough_curve {
+                let fac = s.rough1 * curve.eval(par_time).clamp(0., 1.);
+                do_rough(orco, mat, par_time, fac, s.rough1_size, 0., &mut state);
+            } else {
+                if s.rough1 > 0. {
+                    do_rough(orco, mat, par_time, s.rough1, s.rough1_size, 0., &mut state);
+                }
+                if s.rough2 > 0. {
+                    let v = psys_frand_vec(psys_seed, (child_index + 27) as u32);
+                    do_rough(
+                        v,
+                        mat,
+                        par_time,
+                        s.rough2,
+                        s.rough2_size,
+                        s.rough2_thres,
+                        &mut state,
+                    );
+                }
+                if s.rough_end > 0. {
+                    let v = psys_frand_vec(psys_seed, (child_index + 27) as u32);
+                    do_rough_end(v, mat, par_time, s.rough_end, s.rough_end_shape, &mut state);
+                }
+            }
+            keys[k].co = state;
+        }
+        return end_index - 1;
+    }
     for k in 0..totkeys {
         let t = k as f32 / segments as f32;
         let par = &parent[k];
@@ -1081,6 +1260,42 @@ pub fn particle_strands(
     simplify_child: f32,
     use_simplify: bool,
 ) -> Option<StrandSet> {
+    particle_strands_with_rest(modifier, mesh, mesh, true, simplify_child, use_simplify)
+}
+
+pub fn particle_strands_with_rest(
+    modifier: Value<'_>,
+    mesh: &Mesh,
+    rest_mesh: &Mesh,
+    deformed_only: bool,
+    simplify_child: f32,
+    use_simplify: bool,
+) -> Option<StrandSet> {
+    particle_strands_with_sampler(
+        modifier,
+        mesh,
+        rest_mesh,
+        deformed_only,
+        simplify_child,
+        use_simplify,
+        &[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        None,
+    )
+}
+
+/// Sampler returning `(exist, length)` particle texture multipliers for `(face, fuv)`.
+pub type HairTexSampler<'a> = &'a dyn Fn(usize, &[f32; 4]) -> (f32, f32);
+
+pub fn particle_strands_with_sampler(
+    modifier: Value<'_>,
+    mesh: &Mesh,
+    rest_mesh: &Mesh,
+    deformed_only: bool,
+    simplify_child: f32,
+    use_simplify: bool,
+    obmat_rot: &[[f32; 3]; 3],
+    tex_sampler: Option<HairTexSampler<'_>>,
+) -> Option<StrandSet> {
     let system = modifier.follow("psys")?;
     let part = system.follow("part")?;
     if modifier.ty() != "ParticleSystemModifierData"
@@ -1099,6 +1314,12 @@ pub fn particle_strands(
     let s = parse_settings(part, simplify_child, use_simplify)?;
     let faces = faces(mesh)?;
     let pos = &mesh.positions;
+    let rest_pos =
+        if rest_mesh.positions.len() == pos.len() && rest_mesh.face_offsets == mesh.face_offsets {
+            &rest_mesh.positions
+        } else {
+            pos
+        };
     let parent_n = usize::try_from(system.int("totpart")).ok()?;
     if parent_n == 0 {
         return None;
@@ -1113,8 +1334,10 @@ pub fn particle_strands(
     let mut arr = system.array("particles");
     for _ in 0..parent_n {
         let pa = arr.next().filter(|p| p.ty() == "ParticleData")?;
-        let face_i = if matches!(pa.int("num_dmcache"), -1 | -2) {
+        let face_i = if deformed_only || matches!(pa.int("num_dmcache"), -1 | -2) {
             pa.int("num")
+        } else if part.int("use_modifier_stack") != 0 {
+            pa.int("num_dmcache")
         } else {
             return None;
         };
@@ -1189,6 +1412,7 @@ pub fn particle_strands(
             interpolated_children(
                 system,
                 mesh,
+                rest_pos,
                 &faces,
                 &parents,
                 num,
@@ -1206,12 +1430,21 @@ pub fn particle_strands(
     let mut offsets = Vec::new();
     offsets.push(0u32);
     let mut emission = Vec::new();
+    let child_seed = int_or(system, "child_seed", 0);
     let mut push_curve = |pts: &[Key], max_k: isize, do_close: bool| -> Option<()> {
+        if max_k <= 0 {
+            return Some(());
+        }
+        let out_keys = if s.kink == KINK_SPIRAL && pts.len() > keys_per_curve {
+            (max_k as usize) + 1
+        } else {
+            keys_per_curve
+        };
         let start = positions.len();
         let mut prev = [0f32; 3];
         let mut curve_length = 0f32;
-        let mut times = Vec::with_capacity(keys_per_curve);
-        for step in 0..keys_per_curve {
+        let mut times = Vec::with_capacity(out_keys);
+        for step in 0..out_keys {
             let co = if (step as isize) <= max_k {
                 pts.get(step)?.co
             } else {
@@ -1233,7 +1466,7 @@ pub fn particle_strands(
                 0.
             };
             let mut r = shaperadius(s.shape, shape_root, shape_tip, time);
-            if do_close && i + 1 == keys_per_curve {
+            if do_close && i + 1 == out_keys {
                 r = 0.;
             }
             if !r.is_finite() || r < 0. {
@@ -1252,7 +1485,7 @@ pub fn particle_strands(
             let pdata = &parents[cpa.parent];
             let axes = parents_emission[cpa.parent].0;
             let parent_face = &faces[pdata.face];
-            let orco = face_point(pos, parent_face, &pdata.fuv);
+            let orco = face_point(rest_pos, parent_face, &pdata.fuv);
             let par_orco = orco;
             let mut keys = Vec::with_capacity(keys_per_curve);
             if s.childtype == 1 {
@@ -1267,13 +1500,29 @@ pub fn particle_strands(
                     key.time = k as f32 / segments as f32;
                     keys.push(key);
                 }
-                let max_length =
-                    modifier_parameters(&s, psys_seed, child_index, parent_face, &pdata.fuv, &vg)
-                        .unwrap_or(0.);
-                let max_k = apply_child_modifiers(
+                let (ptex_exist, ptex_len) =
+                    tex_sampler.map_or((1.0, 1.0), |f| f(pdata.face, &pdata.fuv));
+                let Some(max_length) = modifier_parameters(
                     &s,
                     psys_seed,
                     child_index,
+                    parent_face,
+                    &pdata.fuv,
+                    &vg,
+                    ptex_exist,
+                    ptex_len,
+                ) else {
+                    continue;
+                };
+                if max_length <= 0.0 {
+                    continue;
+                }
+                let max_k = apply_child_modifiers(
+                    &s,
+                    psys_seed,
+                    child_seed,
+                    child_index,
+                    obmat_rot,
                     &mut keys,
                     parent,
                     &axes,
@@ -1281,8 +1530,10 @@ pub fn particle_strands(
                     par_orco,
                     max_length,
                 );
-                emission.push((pdata.face, pdata.fuv));
-                push_curve(&keys, max_k as isize, s.close_tip)?;
+                if max_k > 0 {
+                    emission.push((pdata.face, pdata.fuv));
+                    push_curve(&keys, max_k as isize, s.close_tip)?;
+                }
             } else {
                 // INTERPOLATED children are built between four parent paths.
                 let mut key_ptrs = [&parent_paths[0]; 4];
@@ -1295,7 +1546,7 @@ pub fn particle_strands(
                 let child_fuv = cpa.fuv;
                 let cf = &faces[child_face];
                 let child_point = face_point(pos, cf, &child_fuv);
-                let child_orco = child_point;
+                let child_orco = face_point(rest_pos, cf, &child_fuv);
                 let mut weight = cpa.w;
                 if s.parting_fac > 0. {
                     let p_min = s.parting_min;
@@ -1377,19 +1628,34 @@ pub fn particle_strands(
                         rot: key_ptrs[0][k].rot,
                     });
                 }
-                let max_length =
-                    modifier_parameters(&s, psys_seed, child_index, cf, &child_fuv, &vg)
-                        .unwrap_or(0.);
+                let (ptex_exist, ptex_len) =
+                    tex_sampler.map_or((1.0, 1.0), |f| f(child_face, &child_fuv));
+                let Some(max_length) = modifier_parameters(
+                    &s,
+                    psys_seed,
+                    child_index,
+                    cf,
+                    &child_fuv,
+                    &vg,
+                    ptex_exist,
+                    ptex_len,
+                ) else {
+                    continue;
+                };
+                if max_length <= 0.0 {
+                    continue;
+                }
                 let par_idx = cpa.parent;
                 let par_path = &parent_paths[par_idx];
                 let par_data = &parents[par_idx];
                 let par_face = &faces[par_data.face];
-                let par_co = face_point(pos, par_face, &par_data.fuv);
-                let par_orco = par_co;
+                let par_orco = face_point(rest_pos, par_face, &par_data.fuv);
                 let max_k = apply_child_modifiers(
                     &s,
                     psys_seed,
+                    child_seed,
                     child_index,
+                    obmat_rot,
                     &mut keys,
                     par_path,
                     hairmat,
@@ -1397,8 +1663,10 @@ pub fn particle_strands(
                     par_orco,
                     max_length,
                 );
-                emission.push((child_face, child_fuv));
-                push_curve(&keys, max_k as isize, s.close_tip)?;
+                if max_k > 0 {
+                    emission.push((child_face, child_fuv));
+                    push_curve(&keys, max_k as isize, s.close_tip)?;
+                }
             }
         }
         let _ = num;

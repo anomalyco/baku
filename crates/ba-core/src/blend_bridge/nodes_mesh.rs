@@ -1260,6 +1260,7 @@ pub(crate) struct NodesContext<'a> {
     pub objects: &'a [Object],
     pub skins: &'a HashMap<u64, Vec<[f32; 3]>>,
     pub worlds: &'a HashMap<u64, Mat4>,
+    pub poses: &'a HashMap<u64, crate::blend_bridge::rigs::Pose>,
     pub active: RefCell<Vec<u64>>,
 }
 

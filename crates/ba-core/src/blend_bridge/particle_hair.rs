@@ -42,11 +42,164 @@ fn cycles_srgb_to_linear(c: f32) -> f32 {
     }
 }
 
+struct HairMtexSlot {
+    img: image::RgbaImage,
+    extend: bool,
+    bright: f32,
+    contrast: f32,
+    uv_layer: Option<usize>,
+    mapto: i64,
+    def_var: f32,
+    blendtype: i64,
+    dens_fac: f32,
+    len_fac: f32,
+}
+
+fn tex_value_blend(def: f32, out: f32, tex: f32, fac: f32, blend: i64) -> f32 {
+    let mut fac = fac.abs().clamp(0.0, 1.0);
+    match blend {
+        0 => tex * fac + out * (1.0 - fac),
+        1 => out + (tex * fac),
+        2 => out - (tex * fac),
+        3 => (1.0 - fac + tex * fac) * out,
+        4 => {
+            let t = 1.0 - (1.0 - tex) * (1.0 - out);
+            t * fac + out * (1.0 - fac)
+        }
+        _ => {
+            let _ = def;
+            fac = fac.clamp(0.0, 1.0);
+            tex * fac + out * (1.0 - fac)
+        }
+    }
+}
+
+fn build_hair_mtex(
+    part: ba_blend::Value<'_>,
+    mesh: &ba_blend::mesh::Mesh,
+) -> Option<Vec<HairMtexSlot>> {
+    let mut slots = Vec::new();
+    for m_idx in 0..18 {
+        let Some(sf) = part.field("mtex").and_then(|f| f.at(m_idx)) else {
+            break;
+        };
+        let ptr = sf.ptr("");
+        if ptr == 0 {
+            continue;
+        }
+        let mtex = part.get(ptr).filter(|v| v.ty() == "MTex")?;
+        if mtex.ptr("tex") == 0 {
+            continue;
+        }
+        let mapto = mtex.int("mapto");
+        if mapto == 0 {
+            continue;
+        }
+        let tex = mtex.follow("tex").filter(|v| v.ty() == "Tex")?;
+        if tex.int("type") != 8 || tex.int("use_nodes") != 0 {
+            return None;
+        }
+        let ima = tex.follow("ima").filter(|v| v.ty() == "Image")?;
+        let pf = ima
+            .list("packedfiles")
+            .next()
+            .and_then(|item| item.follow("packedfile"))
+            .or_else(|| ima.follow("packedfile"))?;
+        let size = usize::try_from(pf.int("size")).ok()?;
+        let bytes = pf.data("data")?.get(..size)?;
+        let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let uvname = mtex.string("uvname");
+        let uv_layer = if uvname.is_empty() {
+            (!mesh.uv_maps.is_empty()).then_some(0)
+        } else {
+            mesh.uv_maps
+                .iter()
+                .position(|l| l.name == uvname)
+                .or_else(|| (!mesh.uv_maps.is_empty()).then_some(0))
+        };
+        slots.push(HairMtexSlot {
+            img,
+            extend: tex.int("extend") == 1,
+            bright: tex.float("bright"),
+            contrast: tex.float("contrast"),
+            uv_layer,
+            mapto,
+            def_var: mtex.float("def_var"),
+            blendtype: mtex.int("blendtype"),
+            dens_fac: mtex.float("padensfac"),
+            len_fac: mtex.float("lengthfac"),
+        });
+    }
+    Some(slots)
+}
+
+fn sample_hair_mtex(
+    slots: &[HairMtexSlot],
+    mesh: &ba_blend::mesh::Mesh,
+    face: usize,
+    fuv: &[f32; 4],
+) -> (f32, f32) {
+    let mut exist = 1.0f32;
+    let mut length = 1.0f32;
+    let start = mesh.face_offsets.get(face).copied().unwrap_or(0) as usize;
+    let end = mesh.face_offsets.get(face + 1).copied().unwrap_or(0) as usize;
+    let n = (end.saturating_sub(start)).min(4);
+    for slot in slots {
+        let uvs: &[[f32; 2]] = match slot.uv_layer.and_then(|idx| mesh.uv_maps.get(idx)) {
+            Some(l) if l.values.len() >= end => &l.values,
+            _ if mesh.uvs.len() >= end => &mesh.uvs,
+            _ => continue,
+        };
+        let (mut u, mut v) = (0.0f32, 0.0f32);
+        for k in 0..n {
+            u += fuv[k] * uvs[start + k][0];
+            v += fuv[k] * uvs[start + k][1];
+        }
+        let (w, h) = (slot.img.width(), slot.img.height());
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let su = if slot.extend {
+            u.clamp(0.0, 1.0)
+        } else {
+            u.rem_euclid(1.0)
+        };
+        let sv = if slot.extend {
+            v.clamp(0.0, 1.0)
+        } else {
+            v.rem_euclid(1.0)
+        };
+        let fx = (su * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let fy = ((1.0 - sv) * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let (x0, y0) = (fx.floor() as u32, fy.floor() as u32);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let lum = |x: u32, y: u32| -> f32 {
+            let p = slot.img.get_pixel(x, y).0;
+            (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0
+        };
+        let c0 = lum(x0, y0) + (lum(x1, y0) - lum(x0, y0)) * tx;
+        let c1 = lum(x0, y1) + (lum(x1, y1) - lum(x0, y1)) * tx;
+        let raw_i = c0 + (c1 - c0) * ty;
+        let val = (((raw_i - 0.5) * slot.contrast + 0.5) * slot.bright).clamp(0.0, 1.0);
+        if slot.mapto & (1 << 2) != 0 {
+            exist = tex_value_blend(slot.def_var, exist, val, slot.dens_fac, slot.blendtype);
+        }
+        if slot.mapto & (1 << 4) != 0 {
+            length = tex_value_blend(slot.def_var, length, val, slot.len_fac, slot.blendtype);
+        }
+    }
+    (exist.clamp(0.0, 1.0), length.max(0.0))
+}
+
 pub(in crate::blend_bridge) fn stage(
     file: &Blend<'_>,
     scene: &mut Scene,
     objects: &[ba_blend::scene::Object],
     namespace: ba_scene_graph::Id,
+    frame: f32,
+    remaining: &mut usize,
+    nodes: &super::nodes_mesh::NodesContext,
 ) -> Result<()> {
     if file.evaluation() != ba_blend::scene::InstanceMode::Render {
         return Ok(());
@@ -84,16 +237,8 @@ pub(in crate::blend_bridge) fn stage(
         if data.ty() != "Mesh" {
             continue;
         }
-        let mut prefix = false;
         for m in o.modifiers.iter().filter(|m| m.show_render) {
-            if m.kind == "COLLISION" {
-                continue;
-            }
             if m.kind != "PARTICLE_SYSTEM" {
-                prefix = true;
-                continue;
-            }
-            if prefix {
                 continue;
             }
             let Some(raw) = file.get(m.old) else { continue };
@@ -103,17 +248,68 @@ pub(in crate::blend_bridge) fn stage(
             if part.ty() != "ParticleSettings" || part.int("type") != 2 || part.int("ren_as") != 6 {
                 continue;
             }
-            let mesh = match meshes.entry(o.data) {
+            let rest_entry = match meshes.entry(o.data) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => match file.mesh(o.data) {
-                    Ok(mesh) => e.insert(Some(mesh)),
-                    Err(_) => e.insert(None),
-                },
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let loaded = file.mesh(o.data).ok().and_then(|mut m_src| {
+                        crate::blend_bridge::legacy::restore(file, &mut m_src).ok()?;
+                        if data.ptr("key") != 0
+                            && !nodes.skins.contains_key(&o.old)
+                            && let Ok(pos) =
+                                crate::blend_bridge::shapes::positions(file, &m_src, frame)
+                        {
+                            m_src.positions = pos;
+                            m_src.normals.clear();
+                            m_src.custom_normals = None;
+                        }
+                        Some(m_src)
+                    });
+                    e.insert(loaded)
+                }
             };
-            let Some(mesh) = mesh.as_ref() else { continue };
-            let Some(strands) =
-                ba_blend::hair::particle_strands(raw, mesh, simplify_child, use_simplify)
-            else {
+            let Some(rest_mesh) = rest_entry.as_ref() else {
+                continue;
+            };
+            let use_mod_stack = part.int("use_modifier_stack") != 0;
+            let Ok((emit_mesh, deformed_only)) = super::hair_emitter_pair(
+                file,
+                rest_mesh,
+                o,
+                m.old,
+                use_mod_stack,
+                remaining,
+                nodes,
+            ) else {
+                continue;
+            };
+            let mesh = &emit_mesh;
+            let Some(mtex_slots) = build_hair_mtex(part, mesh) else {
+                continue;
+            };
+            let ow = nodes
+                .worlds
+                .get(&o.old)
+                .copied()
+                .unwrap_or_else(|| glam::Mat4::from_cols_array_2d(&o.matrix_world));
+            let obmat_rot = [
+                ow.x_axis.truncate().to_array(),
+                ow.y_axis.truncate().to_array(),
+                ow.z_axis.truncate().to_array(),
+            ];
+            let sampler_fn =
+                |face: usize, fuv: &[f32; 4]| sample_hair_mtex(&mtex_slots, mesh, face, fuv);
+            let sampler_opt: Option<ba_blend::hair::HairTexSampler<'_>> =
+                (!mtex_slots.is_empty()).then_some(&sampler_fn);
+            let Some(strands) = ba_blend::hair::particle_strands_with_sampler(
+                raw,
+                mesh,
+                rest_mesh,
+                deformed_only,
+                simplify_child,
+                use_simplify,
+                &obmat_rot,
+                sampler_opt,
+            ) else {
                 continue;
             };
             let slot = if o.material_slots.is_empty() {
