@@ -21,9 +21,10 @@ use ba_blend::scene::ObjectType;
 use ba_commands::handlers;
 use ba_commands::{CommandContext, HandlerRegistry, NativeEngine, SessionState};
 use ba_core::dom::{Handle, Kind};
+#[cfg(unix)]
+use ba_core::perf_ring::{FLAG_POOL_SLOT, FLAG_REGION_FD};
 use ba_core::perf_ring::{
-    self, FLAG_CACHE_HIT, FLAG_COALESCED, FLAG_ERROR, FLAG_POOL_SLOT, FLAG_REGION_FD, FlushTrigger,
-    SpanGuard, kinds,
+    self, FLAG_CACHE_HIT, FLAG_COALESCED, FLAG_ERROR, FlushTrigger, SpanGuard, kinds,
 };
 use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, transport::Stream};
 use ba_spec::SpecRegistry;
@@ -32,16 +33,15 @@ use ba_ui_rpc::binary::{
     Object as BinObject, OverlayBone, OverlayHandle, Response as BinResponse,
 };
 #[cfg(unix)]
-use ba_ui_rpc::bku2::ALL_LOCAL_CAPS;
+use ba_ui_rpc::bku2::{ALL_LOCAL_CAPS, CAP_POOL_SLOT, CAP_REGION_FD};
 #[cfg(not(unix))]
 use ba_ui_rpc::bku2::ALL_REMOTE_CAPS;
 use ba_ui_rpc::bku2::{
-    self, Action, ActionCall, ActionOp, ActorRole,
-    AnimTimelineBody, BlobData, BlobKind, BlobPayload, BlobRef, BsgMeshRef, BsgSkinRef,
-    CAP_POOL_SLOT, CAP_REGION_FD, ChunkAssembler, ClipChunkRef, Control, DEFAULT_INLINE_LIMIT,
-    Ephemeral, EphemeralKind, EphemeralPayload, Frame, GetBlobs, H, Hello, InlineBlob,
-    LiveBonePoseData, LiveBonePoseMeta, PRIO_BULK, PRIO_INTERACTIVE, PRIO_OUTPUT, PoolSlotRing,
-    PriorityScheduler, Reply, SceneStateBody, StateFrame, Topic,
+    self, Action, ActionCall, ActionOp, ActorRole, AnimTimelineBody, BlobData, BlobKind,
+    BlobPayload, BlobRef, BsgMeshRef, BsgSkinRef, ChunkAssembler, ClipChunkRef, Control,
+    DEFAULT_INLINE_LIMIT, Ephemeral, EphemeralKind, EphemeralPayload, Frame, GetBlobs, H, Hello,
+    InlineBlob, LiveBonePoseData, LiveBonePoseMeta, PRIO_BULK, PRIO_INTERACTIVE, PRIO_OUTPUT,
+    PoolSlotRing, PriorityScheduler, Reply, SceneStateBody, StateFrame, Topic,
 };
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
@@ -49,7 +49,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+#[cfg(unix)]
+use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -2250,6 +2252,7 @@ struct TopicSub {
 }
 
 struct ConnState {
+    #[cfg_attr(not(unix), allow(dead_code))]
     peer_caps: u32,
     inline_limit: usize,
     authorized_refs: Mutex<HashSet<H>>,
@@ -3524,9 +3527,9 @@ fn emit_cycles_ephemeral(
     width: u32,
     height: u32,
     spp: u16,
-    rgba: &[u8],
+    #[cfg_attr(not(unix), allow(unused_variables))] rgba: &[u8],
     qoi: &[u8],
-    span: &mut SpanGuard,
+    #[cfg_attr(not(unix), allow(unused_variables))] span: &mut SpanGuard,
 ) {
     let eph_seq = conn.ephemeral_seq.fetch_add(1, Ordering::Relaxed);
 

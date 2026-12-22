@@ -1208,11 +1208,11 @@ fn remap_loops(
                     }
                 }
             }
-            for f_dst in 0..dst.face_count() {
+            for (f_dst, &dst_fnor) in dst_fnors.iter().enumerate().take(dst.face_count()) {
                 let s_dst = dst.face_offsets[f_dst] as usize;
                 let e_dst = dst.face_offsets[f_dst + 1] as usize;
                 let pnor_dst_src = {
-                    let d = xform.dir_to_src(dst_fnors[f_dst]);
+                    let d = xform.dir_to_src(dst_fnor);
                     Vec3::new(d[0] as f32, d[1] as f32, d[2] as f32)
                 };
                 let mut pcent_dst_in_src: Option<Vec3> = None;
