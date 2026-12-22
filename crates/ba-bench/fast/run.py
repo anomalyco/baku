@@ -30,7 +30,7 @@ def flags(items):
                 "BAKU_DAEMON_BIN",
                 "BAKU_RUNTIME_DIR",
                 "BAKU_STATE_DIR",
-                "BAKU_LIB_DIR",
+                "BAKU_EDIT_LIB_DIR",
                 "BAKU_GPU",
                 "BAKU_SOCKET",
                 "BAKU_TOKEN",
@@ -56,9 +56,15 @@ def arguments():
     p.add_argument(
         "--ba", default=os.getenv("BAKU_BIN", "ba"), help="baseline CLI (BAKU_BIN or ba on PATH)"
     )
-    p.add_argument("--lib", default=os.getenv("BAKU_LIB_DIR"), help="baseline library directory")
+    p.add_argument(
+        "--lib",
+        help="optional baseline native lib/ directory (cycles/ba-cycles-worker, edit/libba_media.so)",
+    )
     p.add_argument("--candidate", help="run paired comparisons with a second ba executable")
-    p.add_argument("--candidate-lib", help="candidate library directory")
+    p.add_argument(
+        "--candidate-lib",
+        help="optional candidate native lib/ directory (cycles/ba-cycles-worker, edit/libba_media.so)",
+    )
     p.add_argument("--base-env", action="append", default=[], metavar="BAKU_FLAG=value")
     p.add_argument("--candidate-env", action="append", default=[], metavar="BAKU_FLAG=value")
     p.add_argument("--reverse", action="store_true", help="start with candidate, then alternate")

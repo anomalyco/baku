@@ -81,11 +81,13 @@ def summary(run):
         f"`{run['started']}` · `{run['arch']}` · protocol `{run['protocol_sha256'][:12]}`",
     ]
     for name, build in run["builds"].items():
+        lib_hash = build.get("lib_sha256")
+        lib_part = f" · lib `{lib_hash[:12]}`" if lib_hash else ""
         lines += [
             "",
             (
                 f"{name}: CLI `{build['cli_sha256'][:12]}` · daemon `{build['daemon_sha256'][:12]}`"
-                f" · lib `{build['lib_sha256'][:12]}`"
+                f"{lib_part}"
             ),
         ]
     if "a" in run:

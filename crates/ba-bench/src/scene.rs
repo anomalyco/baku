@@ -1,10 +1,12 @@
 //! Toy scene construction and camera math for `ba-bench`.
 //!
-//! The toy scene is built through the in-process C ABI: `ba_op_call_json` for object
-//! creation, `ba_mesh_upload` for geometry, `ba_rna_set_*` for transforms and the
-//! custom-property op for control properties. No Python and no subprocess.
+//! The toy scene is built natively in-process on `NativeEngine`: `create` /
+//! `create_object` for object creation, `mesh_upload` for geometry, `rna_set_*`
+//! for transforms and camera/light settings, and `custom_props_op_json` for
+//! control properties. No Python and no subprocess.
 
-use blender_sys::BlenderEngine;
+use ba_commands::NativeEngine;
+use ba_core::dom::Kind;
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -12,25 +14,26 @@ fn quoted(name: &str) -> String {
     serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-/// Add one object of `type_name` (MESH, EMPTY, CAMERA, LIGHT, ...) under `name`.
-pub fn add_object(eng: &BlenderEngine, type_name: &str, name: &str) -> Result<(), String> {
-    let raw = eng
-        .op_call_json(
-            "OBJECT_OT_add",
-            &json!({"type": type_name}).to_string(),
-            None,
-        )
+/// Add one object of `type_name` (MESH, EMPTY, CAMERA, LIGHT, ARMATURE) under `name`.
+pub fn add_object(eng: &mut NativeEngine, type_name: &str, name: &str) -> Result<(), String> {
+    let data = match type_name {
+        "MESH" => Some(eng.create(Kind::Mesh, name).map_err(|e| e.to_string())?),
+        "CAMERA" => Some(eng.create(Kind::Camera, name).map_err(|e| e.to_string())?),
+        "LIGHT" => Some(eng.create(Kind::Light, name).map_err(|e| e.to_string())?),
+        "ARMATURE" => Some(
+            eng.create(Kind::Armature, name)
+                .map_err(|e| e.to_string())?,
+        ),
+        "EMPTY" => None,
+        other => return Err(format!("unsupported object type {other:?}")),
+    };
+    let created = eng.create_object(name, data).map_err(|e| e.to_string())?;
+    let created_name = eng
+        .value(created)
+        .map(|v| v.id_name().to_owned())
         .map_err(|e| e.to_string())?;
-    let value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    if value.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("object add {type_name} failed: {raw}"));
-    }
-    let created = value
-        .get("active_object")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("object add {type_name} named no active object"))?;
-    if created != name {
-        eng.rna_set_str(&format!("objects[{}].name", quoted(created)), name)
+    if created_name != name {
+        eng.rna_set_str(&format!("objects[{}].name", quoted(&created_name)), name)
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -38,7 +41,7 @@ pub fn add_object(eng: &BlenderEngine, type_name: &str, name: &str) -> Result<()
 
 /// Set an object's location, rotation (XYZ euler, radians) and/or scale.
 pub fn set_transform(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     name: &str,
     loc: Option<[f32; 3]>,
     rot: Option<[f32; 3]>,
@@ -62,7 +65,7 @@ pub fn set_transform(
 
 /// Set one float custom property through the custom-property op.
 pub fn set_custom_prop(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     object: &str,
     prop: &str,
     value: f64,
@@ -74,7 +77,7 @@ pub fn set_custom_prop(
 
 /// Read one float custom property (0.0 when absent).
 #[allow(dead_code)]
-pub fn get_custom_prop(eng: &BlenderEngine, object: &str, prop: &str) -> Result<f64, String> {
+pub fn get_custom_prop(eng: &mut NativeEngine, object: &str, prop: &str) -> Result<f64, String> {
     let raw = eng
         .custom_props_op_json("inspect", object, "{}")
         .map_err(|e| e.to_string())?;
@@ -101,7 +104,7 @@ pub struct ToyBuild {
 
 /// Build a small lit scene: a ring of shaded spheres over a ground plane, a
 /// camera framed with Rust-computed look-at euler angles, and three point lights.
-pub fn build_toy_scene(eng: &BlenderEngine) -> Result<ToyBuild, String> {
+pub fn build_toy_scene(eng: &mut NativeEngine) -> Result<ToyBuild, String> {
     let mut notes = Vec::new();
 
     let t = Instant::now();
@@ -278,7 +281,7 @@ fn normalize(a: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// UV-sphere geometry as flat triangle data for `ba_mesh_upload`.
+/// UV-sphere geometry as flat triangle data for `mesh_upload`.
 pub fn sphere_geometry(lat: u32, lon: u32) -> (Vec<f32>, Vec<i32>, Vec<i32>) {
     let lat = lat.max(3);
     let lon = lon.max(3);
@@ -388,5 +391,21 @@ mod tests {
             assert!((forward[i] - expected[i]).abs() < 1e-4);
         }
         assert!((camera_distance_to_origin(pos) - (59.0f64).sqrt()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn toy_scene_builds_natively_and_round_trips_custom_props() {
+        let mut eng = NativeEngine::init_default(false).expect("native engine init");
+        let build = build_toy_scene(&mut eng).expect("toy scene build");
+        assert_eq!(build.object_count, TOY_OBJECTS + 6);
+        assert_eq!(eng.items(Kind::Object).len(), TOY_OBJECTS + 6);
+        assert!(
+            !build.notes.iter().any(|n| n.contains("skipped")),
+            "unexpected skipped RNA writes: {:?}",
+            build.notes
+        );
+        set_custom_prop(&mut eng, "Controls_Toy", "amount", 0.75).expect("set custom prop");
+        let got = get_custom_prop(&mut eng, "Controls_Toy", "amount").expect("get custom prop");
+        assert!((got - 0.75).abs() < 1e-6);
     }
 }

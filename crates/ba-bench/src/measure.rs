@@ -4,19 +4,20 @@
 //! Every timing is a median of `repeat` runs unless the metric name says
 //! otherwise. Previews are rendered twice and the warm (second) call is reported;
 //! the first call's cost is attached as a note. Renders use the same preview
-//! modes the agent-facing commands use: Workbench, EEVEE with `simplify_subdiv
+//! presets the agent-facing commands use: Workbench, EEVEE with `simplify_subdiv
 //! = 0`, and full-fidelity EEVEE.
 
 use crate::report::{Comparison, Metric, Report, round3};
 use crate::scene;
+use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
+use ba_core::dom::{Kind, ShimError};
 use ba_imaging::compute_image_stats;
-use ba_protocol::transport;
-use ba_protocol::{Request, Response, read_frame, write_frame};
-use blender_sys::BlenderEngine;
+use ba_protocol::{BaConfig, CommandError, Request, Response, read_frame, transport, write_frame};
+use ba_spec::SpecRegistry;
 use serde_json::{Value, json};
-use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 pub const EEVEE: &str = "BLENDER_EEVEE";
@@ -33,12 +34,46 @@ const SCENE_ANIM_FRAMES: i32 = 16;
 const BENCH_CONTROL: &str = "BA_BenchControl";
 const BENCH_PROP: &str = "amount";
 
+static BENCH_SESSION_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct BenchDispatch {
+    state: SessionState,
+    config: BaConfig,
+    specs: SpecRegistry,
+}
+
+impl BenchDispatch {
+    fn new() -> Self {
+        let seq = BENCH_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self {
+            state: SessionState::new(format!("ba-bench-{seq}")),
+            config: BaConfig::default(),
+            specs: SpecRegistry::load_all(),
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        eng: &mut NativeEngine,
+        cmd: &str,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        HandlerRegistry::shared().dispatch(
+            cmd,
+            params,
+            eng,
+            &mut self.state,
+            &mut self.config,
+            &self.specs,
+        )
+    }
+}
+
 /// Init a fresh process (only used by the `--init-probe` child mode) and report
-/// how long `ba_init` took. Blender may only be initialized once per process,
-/// which is why the parent runs each probe in a child process.
+/// how long `NativeEngine::init_default` took.
 pub fn probe_init(gpu: bool) -> Result<Value, String> {
     let t = Instant::now();
-    let eng = BlenderEngine::init_default(gpu).map_err(|e| e.to_string())?;
+    let eng = NativeEngine::init_default(gpu).map_err(|e| e.to_string())?;
     let init_ms = elapsed_ms(t);
     let version = eng.version();
     let gpu_info = eng
@@ -56,7 +91,7 @@ pub fn probe_init(gpu: bool) -> Result<Value, String> {
 }
 
 pub fn measure_toy(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     out_dir: &Path,
     repeat: usize,
     gpu: bool,
@@ -111,7 +146,7 @@ pub fn measure_toy(
     }
     report.add(Metric::us("toy", "custom_prop_set", round3(median(prop_us))).at_most(1.0));
 
-    match median_ms(repeat, || eng.depsgraph_update().map(|_| ())) {
+    match median_ms(repeat, || eng.depsgraph_update()) {
         Ok(ms) => report.add(Metric::ms("toy", "depsgraph_update", round3(ms)).at_most(1.0)),
         Err(e) => report.add(Metric::skipped("toy", "depsgraph_update", e)),
     }
@@ -136,10 +171,11 @@ pub fn measure_toy(
     measure_snapshots(eng, out_dir, "toy", report);
 
     if gpu {
-        if warm_up(eng, out_dir, report, "toy") {
-            measure_previews(eng, out_dir, "toy", report);
-            measure_animation(eng, out_dir, "toy", TOY_ANIM_FRAMES, report);
-            measure_contact_sheets(eng, out_dir, "toy", report);
+        let mut dispatch = BenchDispatch::new();
+        if warm_up(eng, &mut dispatch, out_dir, report, "toy") {
+            measure_previews(eng, &mut dispatch, out_dir, "toy", report);
+            measure_animation(eng, &mut dispatch, out_dir, "toy", TOY_ANIM_FRAMES, report);
+            measure_contact_sheets(eng, &mut dispatch, out_dir, "toy", report);
         }
     } else {
         report.add(Metric::skipped(
@@ -151,7 +187,7 @@ pub fn measure_toy(
 }
 
 pub fn measure_scene(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     scene: &Path,
     out_dir: &Path,
     repeat: usize,
@@ -206,7 +242,12 @@ pub fn measure_scene(
     report.add(Metric::count("scene", "objects", count as f64));
 
     // The scene gets its own control empty, so any .blend works.
-    let mut prop_error = scene::add_object(eng, "EMPTY", BENCH_CONTROL)
+    let ensure_control = if eng.find(Kind::Object, BENCH_CONTROL).is_ok() {
+        Ok(())
+    } else {
+        scene::add_object(eng, "EMPTY", BENCH_CONTROL)
+    };
+    let mut prop_error = ensure_control
         .and_then(|_| scene::set_custom_prop(eng, BENCH_CONTROL, BENCH_PROP, 0.0))
         .err();
     let mut prop_us = Vec::with_capacity(200);
@@ -235,7 +276,7 @@ pub fn measure_scene(
         )),
     }
 
-    match median_ms(repeat, || eng.depsgraph_update().map(|_| ())) {
+    match median_ms(repeat, || eng.depsgraph_update()) {
         Ok(ms) => report.add(Metric::ms("scene", "depsgraph_update", round3(ms)).at_most(1.0)),
         Err(e) => report.add(Metric::skipped("scene", "depsgraph_update", e)),
     }
@@ -268,12 +309,20 @@ pub fn measure_scene(
         return;
     }
 
-    if warm_up(eng, out_dir, report, "scene") {
-        measure_previews(eng, out_dir, "scene", report);
-        measure_animation(eng, out_dir, "scene", SCENE_ANIM_FRAMES, report);
-        measure_contact_sheets(eng, out_dir, "scene", report);
+    let mut dispatch = BenchDispatch::new();
+    if warm_up(eng, &mut dispatch, out_dir, report, "scene") {
+        measure_previews(eng, &mut dispatch, out_dir, "scene", report);
+        measure_animation(
+            eng,
+            &mut dispatch,
+            out_dir,
+            "scene",
+            SCENE_ANIM_FRAMES,
+            report,
+        );
+        measure_contact_sheets(eng, &mut dispatch, out_dir, "scene", report);
         if heavy {
-            measure_heavy_sequence(eng, out_dir, report);
+            measure_heavy_sequence(eng, &mut dispatch, out_dir, report);
         } else {
             report.add(Metric::skipped(
                 "scene",
@@ -284,7 +333,8 @@ pub fn measure_scene(
     }
 }
 
-pub fn measure_cycles(eng: &BlenderEngine, out_dir: &Path, report: &mut Report) {
+pub fn measure_cycles(eng: &mut NativeEngine, out_dir: &Path, report: &mut Report) {
+    let mut dispatch = BenchDispatch::new();
     for (device, first_name, warm_name) in [
         ("OPTIX", "optix_first", "optix_warm"),
         ("CUDA", "cuda_first", "cuda_warm"),
@@ -292,34 +342,46 @@ pub fn measure_cycles(eng: &BlenderEngine, out_dir: &Path, report: &mut Report) 
         ("METAL", "metal_first", "metal_warm"),
         ("ONEAPI", "oneapi_first", "oneapi_warm"),
     ] {
-        let device_json = match eng.cycles_set_device(device) {
-            Ok(v) => v,
-            Err(e) => {
-                report.add(Metric::skipped(
-                    "cycles",
-                    first_name,
-                    format!("{device} device setup failed: {e}"),
-                ));
-                continue;
-            }
-        };
+        let (_, device_json) =
+            match ba_commands::handlers::render::activate_cycles_device(eng, device) {
+                Ok(v) => v,
+                Err(e) => {
+                    report.add(Metric::skipped(
+                        "cycles",
+                        first_name,
+                        format!("{device} device setup failed: {e}"),
+                    ));
+                    continue;
+                }
+            };
+        let cp = eng.checkpoint();
+        let _ = eng.rna_set_str("scene.cycles.device", "GPU");
         let path = out_dir.join(format!("cycles_{}.png", device.to_ascii_lowercase()));
         let mut times = Vec::with_capacity(2);
         let mut last_bytes = 0u64;
         let mut err_msg = None;
         for _ in 0..2 {
-            match eng.render_frame(
-                path.to_str().unwrap_or("cycles.png"),
-                Some(CYCLES),
-                Some(1),
-                PREVIEW_W,
-                PREVIEW_H,
-                8,
-                0,
+            match dispatch.dispatch(
+                eng,
+                "render.frame",
+                &json!({
+                    "path": path.to_string_lossy(),
+                    "engine": CYCLES,
+                    "frame": 1,
+                    "width": PREVIEW_W,
+                    "height": PREVIEW_H,
+                    "samples": 8,
+                    "attach": "none",
+                }),
             ) {
                 Ok(result) => {
-                    times.push(result.render_ms);
-                    last_bytes = result.bytes;
+                    let render_ms = result
+                        .get("render_ms")
+                        .or_else(|| result.get("elapsed_ms"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    times.push(render_ms);
+                    last_bytes = result.get("bytes").and_then(Value::as_u64).unwrap_or(0);
                 }
                 Err(e) => {
                     err_msg = Some(e.to_string());
@@ -327,6 +389,7 @@ pub fn measure_cycles(eng: &BlenderEngine, out_dir: &Path, report: &mut Report) 
                 }
             }
         }
+        let _ = eng.restore(&cp);
         match (err_msg, times.as_slice()) {
             (None, [first, warm, ..]) => {
                 let stats = compute_image_stats(&path)
@@ -653,33 +716,43 @@ fn summarize_device(raw: &str) -> String {
 }
 
 fn measure_previews(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
+    dispatch: &mut BenchDispatch,
     out_dir: &Path,
     scene_name: &'static str,
     report: &mut Report,
 ) {
-    let modes: [(&'static str, &'static str, i32, f64); 3] = [
-        ("preview_workbench", WORKBENCH, 0, 35.0),
-        ("preview_eevee_fast", EEVEE, 0, 300.0),
-        ("preview_eevee_full", EEVEE, -1, 1000.0),
+    let modes: [(&'static str, &'static str, &'static str, f64); 3] = [
+        ("preview_workbench", "workbench", WORKBENCH, 35.0),
+        ("preview_eevee_fast", "eevee_fast", EEVEE, 300.0),
+        ("preview_eevee_full", "eevee_full", EEVEE, 1000.0),
     ];
-    for (metric, engine, simplify, target) in modes {
+    for (metric, preset, engine, target) in modes {
         let path = out_dir.join(format!("{scene_name}_{metric}.png"));
         let mut runs = Vec::with_capacity(2);
         let mut note = String::new();
         let mut failed = None;
         for _ in 0..2 {
-            match eng.render_frame(
-                path.to_str().unwrap_or("preview.png"),
-                Some(engine),
-                Some(1),
-                PREVIEW_W,
-                PREVIEW_H,
-                PREVIEW_SAMPLES,
-                simplify,
+            match dispatch.dispatch(
+                eng,
+                "render.frame",
+                &json!({
+                    "path": path.to_string_lossy(),
+                    "preset": preset,
+                    "frame": 1,
+                    "width": PREVIEW_W,
+                    "height": PREVIEW_H,
+                    "samples": PREVIEW_SAMPLES,
+                    "attach": "none",
+                }),
             ) {
                 Ok(result) => {
-                    runs.push(result.render_ms);
+                    let render_ms = result
+                        .get("render_ms")
+                        .or_else(|| result.get("elapsed_ms"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    runs.push(render_ms);
                     match compute_image_stats(&path) {
                         Ok(stats) => {
                             note = format!(
@@ -736,8 +809,38 @@ fn measure_previews(
     }
 }
 
+fn sequence_render_ms(result: &Value, fallback_ms: f64) -> f64 {
+    result
+        .get("chunks")
+        .and_then(Value::as_array)
+        .map(|chunks| {
+            chunks
+                .iter()
+                .filter_map(|c| c.get("elapsed_ms").and_then(Value::as_f64))
+                .sum::<f64>()
+        })
+        .filter(|sum| *sum > 0.0)
+        .or_else(|| result.get("elapsed_ms").and_then(Value::as_f64))
+        .unwrap_or(fallback_ms)
+}
+
+fn with_progress_counter<T>(counter: &Arc<AtomicUsize>, f: impl FnOnce() -> T) -> T {
+    let sink = Arc::clone(counter);
+    let scope = Arc::new(ba_commands::handlers::jobs::JobScope::new(
+        "ba-bench-anim",
+        Arc::new(AtomicBool::new(false)),
+        move |ev| {
+            if ev.stage == "render" {
+                sink.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+    ));
+    ba_commands::handlers::jobs::with_job_scope(scope, f)
+}
+
 fn measure_animation(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
+    dispatch: &mut BenchDispatch,
     out_dir: &Path,
     scene_name: &'static str,
     frames: i32,
@@ -752,71 +855,82 @@ fn measure_animation(
         ));
         return;
     }
-    let pattern = dir.join("f_####");
-    let counter = AtomicUsize::new(0);
+    let counter = Arc::new(AtomicUsize::new(0));
+    let cp = eng.checkpoint();
+    let _ = eng.rna_set_str("scene.render.engine", EEVEE);
     let t = Instant::now();
-    let result = unsafe {
-        eng.render_anim(
-            pattern.to_str().unwrap_or("f_####"),
-            Some(EEVEE),
-            1,
-            frames * 2 - 1,
-            2,
-            PREVIEW_W,
-            PREVIEW_H,
-            PREVIEW_SAMPLES,
-            -1,
-            Some(count_progress),
-            &counter as *const AtomicUsize as *mut c_void,
+    let result = with_progress_counter(&counter, || {
+        dispatch.dispatch(
+            eng,
+            "render.sequence",
+            &json!({
+                "out_dir": dir.to_string_lossy(),
+                "frame_start": 1,
+                "frame_end": frames * 2 - 1,
+                "frame_step": 2,
+                "chunk_size": frames.max(1),
+                "width": PREVIEW_W,
+                "height": PREVIEW_H,
+                "samples": PREVIEW_SAMPLES,
+                "detail": true,
+            }),
         )
-    };
+    });
     let wall_ms = elapsed_ms(t);
+    let _ = eng.restore(&cp);
     match result {
-        Ok(anim) if anim.frames_rendered > 0 => {
-            let per_frame = anim.total_ms / anim.frames_rendered as f64;
-            report.add(
-                Metric::ms(scene_name, "anim_16f_320x180", round3(per_frame))
-                    .at_most(400.0)
-                    .with_note(format!(
-                        "{} frames via one RE_RenderAnim; total {:.1} ms, wall {:.1} ms",
-                        anim.frames_rendered, anim.total_ms, wall_ms
-                    )),
-            );
-            report.add(
-                Metric::count(
+        Ok(res) => {
+            let frames_rendered = res
+                .get("frames_rendered")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if frames_rendered > 0 {
+                let total_ms = sequence_render_ms(&res, wall_ms);
+                let per_frame = total_ms / frames_rendered as f64;
+                report.add(
+                    Metric::ms(scene_name, "anim_16f_320x180", round3(per_frame))
+                        .at_most(400.0)
+                        .with_note(format!(
+                            "{frames_rendered} frames via render.sequence; total {total_ms:.1} ms, wall {wall_ms:.1} ms"
+                        )),
+                );
+                report.add(
+                    Metric::count(
+                        scene_name,
+                        "anim_progress_events",
+                        counter.load(Ordering::Relaxed) as f64,
+                    )
+                    .target(frames_rendered as f64, Comparison::AtLeast)
+                    .with_note("per-frame progress callbacks delivered"),
+                );
+            } else {
+                report.add(Metric::skipped(
                     scene_name,
-                    "anim_progress_events",
-                    counter.load(Ordering::Relaxed) as f64,
-                )
-                .target(anim.frames_rendered as f64, Comparison::AtLeast)
-                .with_note("per-frame progress callbacks delivered"),
-            );
+                    "anim_16f_320x180",
+                    format!("render.sequence rendered {frames_rendered} frames"),
+                ));
+            }
         }
-        Ok(anim) => report.add(Metric::skipped(
-            scene_name,
-            "anim_16f_320x180",
-            format!("render_anim rendered {} frames", anim.frames_rendered),
-        )),
         Err(e) => report.add(Metric::skipped(
             scene_name,
             "anim_16f_320x180",
-            format!("render_anim failed: {e}"),
+            format!("render.sequence failed: {e}"),
         )),
     }
 }
 
 fn measure_contact_sheets(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
+    dispatch: &mut BenchDispatch,
     out_dir: &Path,
     scene_name: &'static str,
     report: &mut Report,
 ) {
-    // 6 tiles (frames 1,3,5,7,9,11) rendered through ONE RE_RenderAnim each.
-    // Compositing itself is ba-imaging's job (RS-02 target: < 25 ms).
-    for (metric, engine, simplify, target) in [
-        ("contact_sheet_6f_workbench", WORKBENCH, 0, 200.0),
-        ("contact_sheet_6f_eevee_fast", EEVEE, 0, 1600.0),
-        ("contact_sheet_6f_eevee_full", EEVEE, -1, 2500.0),
+    // 6 tiles (frames 1,3,5,7,9,11) rendered through render.contact_sheet.
+    for (metric, preset, engine, target) in [
+        ("contact_sheet_6f_workbench", "workbench", WORKBENCH, 200.0),
+        ("contact_sheet_6f_eevee_fast", "eevee_fast", EEVEE, 1600.0),
+        ("contact_sheet_6f_eevee_full", "eevee_full", EEVEE, 2500.0),
     ] {
         let dir = out_dir.join(format!("{scene_name}_{metric}"));
         if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -827,29 +941,49 @@ fn measure_contact_sheets(
             ));
             continue;
         }
-        let pattern = dir.join("f_####");
-        let frames = [1, 3, 5, 7, 9, 11];
-        match unsafe {
-            eng.render_frames(
-                pattern.to_str().unwrap_or("f_####"),
-                Some(engine),
-                &frames,
-                PREVIEW_W,
-                PREVIEW_H,
-                PREVIEW_SAMPLES,
-                simplify,
-                None,
-                std::ptr::null_mut(),
-            )
-        } {
-            Ok(anim) => report.add(
-                Metric::ms(scene_name, metric, round3(anim.total_ms))
-                    .at_most(target)
-                    .with_note(format!(
-                        "{} tiles, render only; add ba-imaging compositing (<25 ms)",
-                        anim.frames_rendered
-                    )),
-            ),
+        let sheet_path = dir.join("sheet.png");
+        match dispatch.dispatch(
+            eng,
+            "render.contact_sheet",
+            &json!({
+                "path": sheet_path.to_string_lossy(),
+                "preset": preset,
+                "frames": [1, 3, 5, 7, 9, 11],
+                "tile_width": PREVIEW_W,
+                "tile_height": PREVIEW_H,
+                "samples": PREVIEW_SAMPLES,
+                "detail": true,
+            }),
+        ) {
+            Ok(res) => {
+                let frames_rendered = res
+                    .get("anim_frames_rendered")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let compose_ms = res
+                    .get("compose_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let total_ms = res
+                    .get("frame_times_ms")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_f64).sum::<f64>())
+                    .filter(|sum| *sum > 0.0)
+                    .unwrap_or_else(|| {
+                        let elapsed = res
+                            .get("elapsed_ms")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        (elapsed - compose_ms).max(0.0)
+                    });
+                report.add(
+                    Metric::ms(scene_name, metric, round3(total_ms))
+                        .at_most(target)
+                        .with_note(format!(
+                            "{frames_rendered} tiles, render only (compose {compose_ms:.1} ms)"
+                        )),
+                );
+            }
             Err(e) => report.add(Metric::skipped(
                 scene_name,
                 metric,
@@ -859,7 +993,12 @@ fn measure_contact_sheets(
     }
 }
 
-fn measure_heavy_sequence(eng: &BlenderEngine, out_dir: &Path, report: &mut Report) {
+fn measure_heavy_sequence(
+    eng: &mut NativeEngine,
+    dispatch: &mut BenchDispatch,
+    out_dir: &Path,
+    report: &mut Report,
+) {
     let dir = out_dir.join("scene_anim_1080p");
     if let Err(e) = std::fs::create_dir_all(&dir) {
         report.add(Metric::skipped(
@@ -869,39 +1008,53 @@ fn measure_heavy_sequence(eng: &BlenderEngine, out_dir: &Path, report: &mut Repo
         ));
         return;
     }
-    let pattern = dir.join("f_####");
-    match unsafe {
-        eng.render_anim(
-            pattern.to_str().unwrap_or("f_####"),
-            Some(EEVEE),
-            1,
-            31,
-            2,
-            1920,
-            1080,
-            12,
-            -1,
-            None,
-            std::ptr::null_mut(),
-        )
-    } {
-        Ok(anim) if anim.frames_rendered > 0 => report.add(
-            Metric::ms(
-                "scene",
-                "anim_16f_1080p_12spp",
-                round3(anim.total_ms / anim.frames_rendered as f64),
-            )
-            .at_most(600.0)
-            .with_note(format!(
-                "{} frames via one RE_RenderAnim; total {:.0} ms",
-                anim.frames_rendered, anim.total_ms
-            )),
-        ),
-        Ok(anim) => report.add(Metric::skipped(
-            "scene",
-            "anim_16f_1080p_12spp",
-            format!("rendered {} frames", anim.frames_rendered),
-        )),
+    let cp = eng.checkpoint();
+    let _ = eng.rna_set_str("scene.render.engine", EEVEE);
+    let t = Instant::now();
+    let result = dispatch.dispatch(
+        eng,
+        "render.sequence",
+        &json!({
+            "out_dir": dir.to_string_lossy(),
+            "frame_start": 1,
+            "frame_end": 31,
+            "frame_step": 2,
+            "chunk_size": 16,
+            "width": 1920,
+            "height": 1080,
+            "samples": 12,
+            "detail": true,
+        }),
+    );
+    let wall_ms = elapsed_ms(t);
+    let _ = eng.restore(&cp);
+    match result {
+        Ok(res) => {
+            let frames_rendered = res
+                .get("frames_rendered")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if frames_rendered > 0 {
+                let total_ms = sequence_render_ms(&res, wall_ms);
+                report.add(
+                    Metric::ms(
+                        "scene",
+                        "anim_16f_1080p_12spp",
+                        round3(total_ms / frames_rendered as f64),
+                    )
+                    .at_most(600.0)
+                    .with_note(format!(
+                        "{frames_rendered} frames via render.sequence; total {total_ms:.0} ms"
+                    )),
+                );
+            } else {
+                report.add(Metric::skipped(
+                    "scene",
+                    "anim_16f_1080p_12spp",
+                    format!("rendered {frames_rendered} frames"),
+                ));
+            }
+        }
         Err(e) => report.add(Metric::skipped(
             "scene",
             "anim_16f_1080p_12spp",
@@ -911,7 +1064,7 @@ fn measure_heavy_sequence(eng: &BlenderEngine, out_dir: &Path, report: &mut Repo
 }
 
 fn measure_snapshots(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     out_dir: &Path,
     scene_name: &'static str,
     report: &mut Report,
@@ -938,7 +1091,7 @@ fn measure_snapshots(
             let save_ms = elapsed_ms(t);
             report.add(
                 Metric::ms(scene_name, "snapshot_save", round3(save_ms)).with_note(format!(
-                    "{name}.blend via BLO_write_file (scratch dir), {} bytes",
+                    "{name}.blend via file_save_exact (scratch dir), {} bytes",
                     bytes
                 )),
             );
@@ -971,35 +1124,34 @@ fn snapshot_dir(_out_dir: &Path) -> PathBuf {
 }
 
 fn warm_up(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
+    dispatch: &mut BenchDispatch,
     out_dir: &Path,
     report: &mut Report,
     scene_name: &'static str,
 ) -> bool {
     let mut ok = true;
-    for engine in [WORKBENCH, EEVEE] {
-        let slug = if engine == WORKBENCH {
-            "workbench"
-        } else {
-            "eevee"
-        };
+    for (engine, slug, preset, metric) in [
+        (WORKBENCH, "workbench", "workbench", "warmup_workbench"),
+        (EEVEE, "eevee", "eevee_fast", "warmup_eevee"),
+    ] {
         let path = out_dir.join(format!("{scene_name}_warm_{slug}.png"));
-        if let Err(e) = eng.render_frame(
-            path.to_str().unwrap_or("warm.png"),
-            Some(engine),
-            Some(1),
-            160,
-            90,
-            1,
-            0,
+        if let Err(e) = dispatch.dispatch(
+            eng,
+            "render.frame",
+            &json!({
+                "path": path.to_string_lossy(),
+                "preset": preset,
+                "frame": 1,
+                "width": 160,
+                "height": 90,
+                "samples": 1,
+                "attach": "none",
+            }),
         ) {
             report.add(Metric::skipped(
                 scene_name,
-                if engine == WORKBENCH {
-                    "warmup_workbench"
-                } else {
-                    "warmup_eevee"
-                },
+                metric,
                 format!("{engine} warm-up failed: {e}"),
             ));
             ok = false;
@@ -1008,22 +1160,9 @@ fn warm_up(
     ok
 }
 
-unsafe extern "C" fn count_progress(
-    _frame: i32,
-    _frames_done: i32,
-    _total_frames: i32,
-    _progress: f32,
-    user_data: *mut c_void,
-) {
-    if !user_data.is_null() {
-        let counter = unsafe { &*(user_data as *const AtomicUsize) };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 fn median_ms<F>(repeat: usize, mut f: F) -> Result<f64, String>
 where
-    F: FnMut() -> Result<(), blender_sys::ShimError>,
+    F: FnMut() -> Result<(), ShimError>,
 {
     let runs = repeat.max(1);
     let mut samples = Vec::with_capacity(runs);
@@ -1055,6 +1194,7 @@ fn elapsed_ms(t: Instant) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ba_core::dom::{BA_ERR_BLENDER, RNA_ERROR};
 
     #[test]
     fn median_handles_odd_even_and_empty() {
@@ -1065,14 +1205,15 @@ mod tests {
 
     #[test]
     fn progress_callback_counts_events() {
-        let counter = AtomicUsize::new(0);
-        unsafe {
-            count_progress(1, 1, 4, 0.25, &counter as *const AtomicUsize as *mut c_void);
-            count_progress(2, 2, 4, 0.5, &counter as *const AtomicUsize as *mut c_void);
-        }
+        let counter = Arc::new(AtomicUsize::new(0));
+        with_progress_counter(&counter, || {
+            ba_commands::handlers::jobs::render_frame_done(1, 1, 4, 0.25);
+            ba_commands::handlers::jobs::render_frame_done(2, 2, 4, 0.5);
+        });
         assert_eq!(counter.load(Ordering::Relaxed), 2);
-        // A null user data pointer must be ignored, not crash.
-        unsafe { count_progress(3, 3, 4, 0.75, std::ptr::null_mut()) };
+        // Outside a job scope, progress events are ignored safely.
+        ba_commands::handlers::jobs::render_frame_done(3, 3, 4, 0.75);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -1080,10 +1221,7 @@ mod tests {
         let mut calls = 0;
         let result = median_ms(2, || {
             calls += 1;
-            Err(blender_sys::ShimError {
-                code: blender_sys::BA_ERR_BLENDER,
-                message: "boom".into(),
-            })
+            Err(ShimError::new(BA_ERR_BLENDER, RNA_ERROR, "boom".into()))
         });
         assert!(result.is_err());
         assert_eq!(calls, 1);
@@ -1108,30 +1246,119 @@ mod tests {
         assert!(large.value.unwrap() >= small.value.unwrap());
     }
 
+    #[test]
+    fn workbench_render_dispatch_frame_sheet_and_sequence() {
+        let mut eng = NativeEngine::init_default(false).expect("CPU engine init");
+        let out = std::env::temp_dir().join(format!(
+            "ba_bench_wb_test_{}_{}",
+            std::process::id(),
+            BENCH_SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&out).expect("temp dir");
+        let build = scene::build_toy_scene(&mut eng).expect("toy scene build");
+        assert!(build.object_count >= 24);
+
+        let mut dispatch = BenchDispatch::new();
+
+        // 1. render.frame (workbench)
+        let frame_path = out.join("frame.png");
+        let frame_res = dispatch
+            .dispatch(
+                &mut eng,
+                "render.frame",
+                &json!({
+                    "path": frame_path.to_string_lossy(),
+                    "preset": "workbench",
+                    "frame": 1,
+                    "width": 160,
+                    "height": 90,
+                    "samples": 2,
+                    "attach": "none",
+                }),
+            )
+            .expect("workbench render.frame");
+        assert!(frame_res["bytes"].as_u64().unwrap_or(0) > 0);
+        let stats = compute_image_stats(&frame_path).expect("decode rendered PNG");
+        assert_eq!((stats.width, stats.height), (160, 90));
+        assert!(!stats.is_blank, "toy scene workbench render should not be blank");
+
+        // 2. render.contact_sheet (workbench)
+        let sheet_path = out.join("sheet.png");
+        let sheet_res = dispatch
+            .dispatch(
+                &mut eng,
+                "render.contact_sheet",
+                &json!({
+                    "path": sheet_path.to_string_lossy(),
+                    "preset": "workbench",
+                    "frames": [1, 3],
+                    "tile_width": 160,
+                    "tile_height": 90,
+                    "samples": 2,
+                    "detail": true,
+                }),
+            )
+            .expect("workbench render.contact_sheet");
+        assert_eq!(sheet_res["anim_frames_rendered"].as_i64(), Some(2));
+        assert!(sheet_path.is_file());
+
+        // 3. render.sequence (workbench) + progress counter
+        let seq_dir = out.join("seq");
+        eng.rna_set_str("scene.render.engine", WORKBENCH)
+            .expect("set workbench engine");
+        let counter = Arc::new(AtomicUsize::new(0));
+        let seq_res = with_progress_counter(&counter, || {
+            dispatch.dispatch(
+                &mut eng,
+                "render.sequence",
+                &json!({
+                    "out_dir": seq_dir.to_string_lossy(),
+                    "frame_start": 1,
+                    "frame_end": 3,
+                    "frame_step": 2,
+                    "chunk_size": 2,
+                    "width": 160,
+                    "height": 90,
+                    "detail": true,
+                }),
+            )
+        })
+        .expect("workbench render.sequence");
+        assert_eq!(seq_res["frames_rendered"].as_i64(), Some(2));
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
     /// GPU smoke test. Ignored by default so a busy RTX 5090 is never touched by
     /// `cargo test`; run it after training with:
     /// `cargo test -p ba-bench -- --ignored`.
     #[test]
     #[ignore = "needs GPU; run after training"]
     fn gpu_toy_benchmark_smoke() {
-        let eng = BlenderEngine::init_default(true).expect("Vulkan GPU init failed");
+        let mut eng = NativeEngine::init_default(true).expect("GPU init failed");
         let out = std::env::temp_dir().join(format!("ba_bench_gpu_smoke_{}", std::process::id()));
         std::fs::create_dir_all(&out).expect("temp dir");
-        let build = scene::build_toy_scene(&eng).expect("toy scene build");
+        let build = scene::build_toy_scene(&mut eng).expect("toy scene build");
         assert!(build.object_count >= 24);
         let path = out.join("gpu_smoke.png");
-        let result = eng
-            .render_frame(
-                path.to_str().unwrap(),
-                Some(WORKBENCH),
-                Some(1),
-                160,
-                90,
-                2,
-                0,
+        let mut dispatch = BenchDispatch::new();
+        let result = dispatch
+            .dispatch(
+                &mut eng,
+                "render.frame",
+                &json!({
+                    "path": path.to_string_lossy(),
+                    "preset": "workbench",
+                    "frame": 1,
+                    "width": 160,
+                    "height": 90,
+                    "samples": 2,
+                    "attach": "none",
+                }),
             )
             .expect("workbench render");
-        assert!(result.bytes > 0);
+        assert!(result["bytes"].as_u64().unwrap_or(0) > 0);
         let stats = compute_image_stats(&path).expect("decode rendered PNG");
         assert_eq!((stats.width, stats.height), (160, 90));
         drop(eng);

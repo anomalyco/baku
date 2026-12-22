@@ -6,7 +6,7 @@
 //! benchmarks (Workbench, EEVEE previews/sequences, contact sheets, Cycles) are
 //! behind `--gpu` because the GPU may be busy with training or another job.
 //!
-//! It measures a synthetic toy scene built through the C ABI and, when one is given with
+//! It measures a synthetic toy scene built natively on `NativeEngine` and, when one is given with
 //! `--scene PATH` (or `BA_BENCH_SCENE`), any .blend of your own.
 
 mod capture;
@@ -15,7 +15,7 @@ mod measure;
 mod report;
 mod scene;
 
-use blender_sys::BlenderEngine;
+use ba_commands::NativeEngine;
 use report::{Metric, Report, round3};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -123,20 +123,20 @@ fn run(args: &cli::Args, out: &mut impl Write) -> i32 {
         }
     }
 
-    let eng = match BlenderEngine::init_default(args.gpu) {
+    let eng = match NativeEngine::init_default(args.gpu) {
         Ok(eng) => Some(eng),
         Err(e) if args.gpu => {
             report.note(format!(
                 "GPU init failed ({e}); falling back to a no-GPU session. Render metrics are skipped."
             ));
-            BlenderEngine::init_default(false).ok()
+            NativeEngine::init_default(false).ok()
         }
         Err(e) => {
-            report.note(format!("Blender init failed: {e}"));
+            report.note(format!("Engine init failed: {e}"));
             None
         }
     };
-    let Some(eng) = eng else {
+    let Some(mut eng) = eng else {
         emit(&report, args, out);
         return 1;
     };
@@ -164,14 +164,14 @@ fn run(args: &cli::Args, out: &mut impl Write) -> i32 {
     }
 
     if !args.scene_only {
-        measure::measure_toy(&eng, &out_dir, args.repeat, args.gpu, &mut report);
+        measure::measure_toy(&mut eng, &out_dir, args.repeat, args.gpu, &mut report);
     }
 
     if !args.toy_only {
         let scene = resolve_scene(args);
         if let Some(scene) = scene.as_ref().filter(|p| p.is_file()) {
             measure::measure_scene(
-                &eng,
+                &mut eng,
                 scene,
                 &out_dir,
                 args.repeat,
@@ -197,7 +197,7 @@ fn run(args: &cli::Args, out: &mut impl Write) -> i32 {
     }
 
     if args.cycles && args.gpu {
-        measure::measure_cycles(&eng, &out_dir, &mut report);
+        measure::measure_cycles(&mut eng, &out_dir, &mut report);
     } else if args.cycles {
         report.add(Metric::skipped(
             "cycles",
@@ -321,7 +321,7 @@ fn probe(scene: &'static str, metric: &'static str, gpu: bool, target: f64, repo
     match spawn_probe(gpu) {
         Ok(value) => {
             let init_ms = value.get("init_ms").and_then(Value::as_f64).unwrap_or(0.0);
-            let mut note = String::from("child process, ba_init only");
+            let mut note = String::from("child process, NativeEngine::init_default only");
             if let Some(backend) = value
                 .get("gpu")
                 .and_then(|g| g.get("backend"))

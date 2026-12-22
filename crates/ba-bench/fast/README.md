@@ -9,8 +9,9 @@ the in-process engine.
 Use Python 3.11+ with Pillow, `bubblewrap` (unprivileged user namespaces enabled)
 and Baku with [stateless MCP](https://github.com/anomalyco/baku/pull/142).
 Put `ba` on `PATH` with `ba-daemon` beside it. The runner follows symlinks to
-find the package's `../lib/libbaku.so`. Override with `--ba` / `BAKU_BIN` and
-`--lib` / `BAKU_LIB_DIR` for a source build.
+find the package's optional `../lib/` directory (`cycles/ba-cycles-worker` and
+`edit/libba_media.so`). Override with `--ba` / `BAKU_BIN` and `--lib` for a
+source build.
 
 ```sh
 cd crates/ba-bench/fast

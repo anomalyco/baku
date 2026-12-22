@@ -37,7 +37,7 @@ def dump(path, data):
 class Build:
     binary: Path
     daemon: Path
-    lib: Path
+    lib: Path | None
     env: dict[str, str]
 
     @classmethod
@@ -49,20 +49,56 @@ class Build:
         daemon = binary.with_name("ba-daemon")
         checked(daemon.is_file() and os.access(daemon, os.X_OK), f"Missing executable: {daemon}")
         packaged = binary.parent.parent / "lib"
-        if lib is None:
-            lib = packaged if (packaged / "libbaku.so").is_file() else fallback_lib
-        checked(
-            lib and (Path(lib).expanduser() / "libbaku.so").is_file(),
-            f"No libbaku.so for {binary.name}. Set BAKU_LIB_DIR, --lib or --candidate-lib.",
-        )
-        return cls(binary, daemon.resolve(), Path(lib).expanduser().resolve(), env)
+        if lib is not None:
+            resolved_lib = Path(lib).expanduser().resolve()
+            checked(resolved_lib.is_dir(), f"Missing library directory: {resolved_lib}")
+        elif packaged.is_dir() and (
+            (packaged / "cycles" / "ba-cycles-worker").is_file()
+            or (packaged / "edit" / "libba_media.so").is_file()
+        ):
+            resolved_lib = packaged.resolve()
+        elif fallback_lib is not None:
+            resolved_lib = fallback_lib
+        else:
+            resolved_lib = packaged.resolve() if packaged.is_dir() else None
+        return cls(binary, daemon.resolve(), resolved_lib, env)
+
+    def _cycles_worker(self) -> Path | None:
+        if self.lib is None:
+            return None
+        for rel in (Path("cycles") / "ba-cycles-worker", Path("ba-cycles-worker")):
+            candidate = self.lib / rel
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def _media_lib(self) -> Path | None:
+        if self.lib is None:
+            return None
+        for rel in (Path("edit") / "libba_media.so", Path("libba_media.so")):
+            candidate = self.lib / rel
+            if candidate.is_file():
+                return candidate
+        return None
 
     def info(self):
+        cycles = self._cycles_worker()
+        media = self._media_lib()
+        cycles_sha = sha(cycles) if cycles else None
+        media_sha = sha(media) if media else None
+        parts = [h for h in (cycles_sha, media_sha) if h]
+        lib_sha = (
+            parts[0]
+            if len(parts) == 1
+            else (hashlib.sha256(":".join(parts).encode()).hexdigest() if parts else None)
+        )
         return {
             "env": self.env,
             "cli_sha256": sha(self.binary),
             "daemon_sha256": sha(self.daemon),
-            "lib_sha256": sha(self.lib / "libbaku.so"),
+            "cycles_worker_sha256": cycles_sha,
+            "media_lib_sha256": media_sha,
+            "lib_sha256": lib_sha,
         }
 
     def command(self, work: Path, gpu=False):
@@ -86,6 +122,7 @@ class Build:
             elif path.is_dir():
                 argv.extend(["--ro-bind", str(path), str(path)])
         dev = ["--dev-bind", "/dev", "/dev"] if gpu else ["--dev", "/dev"]
+        mounts = ["--ro-bind", str(self.lib), "/baku/lib"] if self.lib and self.lib.is_dir() else []
         argv.extend(
             [
                 "--proc",
@@ -97,9 +134,7 @@ class Build:
                 "/tmp",
                 "--dir",
                 "/tmp/home",
-                "--ro-bind",
-                str(self.lib),
-                "/baku/lib",
+                *mounts,
                 "--ro-bind",
                 str(self.binary),
                 "/baku/bin/ba",
@@ -119,8 +154,6 @@ class Build:
             PATH="/baku/bin:/usr/bin:/bin",
             LANG="C.UTF-8",
             HOME="/tmp/home",
-            BAKU_LIB_DIR="/baku/lib",
-            LD_LIBRARY_PATH="/baku/lib:/baku/lib/lib",
             BAKU_GPU="1" if gpu else "0",
             BAKU_RUNTIME_DIR="/tmp/rt",
             BAKU_STATE_DIR="/tmp/state",
@@ -129,6 +162,15 @@ class Build:
             OMP_NUM_THREADS="4",
             OPENBLAS_NUM_THREADS="1",
         )
+        if self.lib and self.lib.is_dir():
+            if (self.lib / "ba-cycles-worker").is_file() and not (
+                self.lib / "cycles" / "ba-cycles-worker"
+            ).is_file():
+                env.setdefault("BA_CYCLES_WORKER", "/baku/lib/ba-cycles-worker")
+            if (self.lib / "libba_media.so").is_file() and not (
+                self.lib / "edit" / "libba_media.so"
+            ).is_file():
+                env.setdefault("BAKU_EDIT_LIB_DIR", "/baku/lib")
         if gpu:
             argv.extend(["--ro-bind", "/sys", "/sys"])
         else:
