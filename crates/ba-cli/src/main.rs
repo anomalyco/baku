@@ -175,6 +175,9 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Run { cmd, args } if diff_cmd::handles(&cmd) => diff_cmd::run(&globals, &cmd, &args),
         Invocation::Run { cmd, args } if cmd == "image" => image::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "macro" => macro_cmd::run(&globals, &args),
+        Invocation::Run { cmd, args } if macro_cmd::handles_dotted(&cmd, &args) => {
+            macro_cmd::run_dotted(&globals, &cmd, &args)
+        }
         Invocation::Run { cmd, args } if cmd == "texture" => texture::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "status" && args.is_empty() => {
             run_command(&globals, "status", &[])

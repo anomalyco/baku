@@ -641,3 +641,52 @@ fn macro_rpc_via_ba_call_and_zero_mcp_tools_list_growth() {
     assert_eq!(parsed["succeeded"], 1);
     assert_eq!(parsed["results"][0]["result"]["tris"], 12);
 }
+
+#[test]
+fn dotted_cli_shorthand_and_discovery_search_work() {
+    let env = TestEnv::new();
+    let asset = env.make_asset("dotted/part.glb", r#"ba.shape.box(0.5).z0(0).put("Part");"#);
+
+    // `ba macro.show qa_audit` positional dotted shorthand works cleanly.
+    let shown = env.run_ok(&["macro.show", "qa_audit"]);
+    assert_eq!(shown["ok"], true);
+    assert_eq!(shown["name"], "qa_audit");
+    assert_eq!(shown["scope"], "builtin");
+    assert!(shown["source"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // `ba macro.run qa_audit <file> --json` positional dotted shorthand + `--json` switch works cleanly.
+    let ran = env.run_ok(&["macro.run", "qa_audit", asset.to_str().unwrap(), "--json"]);
+    assert_eq!(ran["macro"], "qa_audit");
+    assert_eq!(ran["total"], 1);
+    assert_eq!(ran["succeeded"], 1);
+    assert_eq!(ran["failed"], 0);
+    assert_eq!(ran["results"][0]["result"]["verdict"], "PASS");
+
+    // Dotted `macro.list`, `macro.save`, `macro.rm`, and RPC typed flags (`--name`, `--json {...}`) coexist cleanly.
+    let listed = env.run_ok(&["macro.list", "--json"]);
+    assert!(listed["count"].as_u64().unwrap_or(0) >= 5);
+
+    let script = env.project_dir.join("noop.js");
+    fs::write(&script, "return { ok: true, stem: ba.macro.stem };").unwrap();
+    let saved = env.run_ok(&["macro.save", "noop_dot", "--from", script.to_str().unwrap()]);
+    assert_eq!(saved["name"], "noop_dot");
+    let shown_rpc = env.run_ok(&["macro.show", "--name", "noop_dot"]);
+    assert_eq!(shown_rpc["name"], "noop_dot");
+    let removed = env.run_ok(&["macro.rm", "noop_dot"]);
+    assert_eq!(removed["removed"], true);
+
+    // `ba search qa` and `ba search overlap` surface `macro.run`.
+    for query in ["qa", "overlap", "watertight", "batch", "replay"] {
+        let search_res = env.run_ok(&["search", query, "--json"]);
+        let hit_names: Vec<&str> = search_res["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert!(
+            hit_names.contains(&"macro.run"),
+            "expected `ba search {query}` to surface `macro.run`, got {hit_names:?}"
+        );
+    }
+}

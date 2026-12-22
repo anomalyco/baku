@@ -244,8 +244,8 @@ fn run_spec() -> CommandSpec {
     CommandSpec {
         name: "macro.run".into(),
         category: "macro".into(),
-        summary: "Replay a macro deterministically in parallel across `.blend`, `.glb`, `.gltf`, `.obj`, `.stl`, and `.fbx` assets for zero LLM tokens.".into(),
-        description: "Expands files, directories, and globs; loads each input asset in parallel across `jobs` pure-Rust worker threads (`NativeEngine` + `ba-native-script`), injects `ba.macro`, runs the macro with per-asset fault isolation, optionally writes outputs to `out`, and returns a deterministic batch report.".into(),
+        summary: "Batch replay a macro in parallel across `.blend`, `.glb`, `.gltf`, `.obj`, `.stl`, and `.fbx` assets (zero-token QA, watertight and overlap audit, pivot/material transforms).".into(),
+        description: "Zero-token batch replay engine: expands files, directories, and globs; loads each input asset in parallel across `jobs` pure-Rust worker threads (`NativeEngine` + `ba-native-script`), injects `ba.macro`, runs built-in QA (`qa_audit` for watertight, non-manifold, bounds, and overlap checks) or custom macros with per-asset fault isolation, optionally writes outputs to `out`, and returns a deterministic batch report.".into(),
         side_effects: "Reads input assets and writes converted/edited/rendered files under `out` (or macro-specified paths) unless `dry_run` is true.".into(),
         cost_hint: "Scales linearly across CPU cores; pure-Rust in-memory execution with zero LLM tokens.".into(),
         params_schema: json!({

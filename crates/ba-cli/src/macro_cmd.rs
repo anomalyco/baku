@@ -93,6 +93,112 @@ fn parse_typed_value(raw: &str) -> Value {
     serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
 }
 
+fn dotted_subcommand(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "macro.save" => Some("save"),
+        "macro.record" => Some("record"),
+        "macro.list" => Some("list"),
+        "macro.show" => Some("show"),
+        "macro.rm" => Some("rm"),
+        "macro.run" => Some("run"),
+        _ => None,
+    }
+}
+
+fn is_json_payload_arg(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    raw == "-" || raw.starts_with('@') || trimmed.starts_with('{') || trimmed.starts_with('[')
+}
+
+fn uses_rpc_syntax(args: &[String]) -> bool {
+    let mut has_positional = false;
+    let mut has_bare_json_flag = false;
+    let mut has_rpc_only_flag = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            if i + 1 < args.len() {
+                has_positional = true;
+            }
+            break;
+        }
+        if a.starts_with("--json=") || a.starts_with("--params=") {
+            return true;
+        }
+        if a == "--json" {
+            if args.get(i + 1).is_some_and(|next| is_json_payload_arg(next)) {
+                return true;
+            }
+            has_bare_json_flag = true;
+            i += 1;
+            continue;
+        }
+        if a == "--params" {
+            if args.get(i + 1).is_some_and(|next| is_json_payload_arg(next)) {
+                return true;
+            }
+            has_rpc_only_flag = true;
+            i += 2;
+            continue;
+        }
+        if let Some(flag) = a.strip_prefix("--") {
+            let name = flag.split_once('=').map_or(flag, |(k, _)| k);
+            if matches!(
+                name,
+                "name" | "code" | "from_session" | "macro" | "inputs" | "fail_fast" | "dry_run"
+            ) {
+                has_rpc_only_flag = true;
+            }
+            let takes_value = !flag.contains('=')
+                && matches!(
+                    name,
+                    "from"
+                        | "description"
+                        | "project"
+                        | "session"
+                        | "last"
+                        | "out"
+                        | "format"
+                        | "param"
+                        | "jobs"
+                        | "name"
+                        | "code"
+                        | "from_session"
+                        | "macro"
+                        | "inputs"
+                );
+            i += if takes_value { 2 } else { 1 };
+            continue;
+        }
+        if a == "-j" {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        has_positional = true;
+        i += 1;
+    }
+    !has_positional && !has_bare_json_flag && has_rpc_only_flag
+}
+
+pub fn handles_dotted(cmd: &str, args: &[String]) -> bool {
+    dotted_subcommand(cmd).is_some()
+        && !args
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| matches!(a.as_str(), "-h" | "--help"))
+        && !uses_rpc_syntax(args)
+}
+
+pub fn run_dotted(globals: &Globals, cmd: &str, args: &[String]) -> i32 {
+    let sub = dotted_subcommand(cmd).expect("checked by handles_dotted");
+    run_sub(globals, sub, args)
+}
+
 pub fn run(globals: &Globals, args: &[String]) -> i32 {
     if args
         .iter()
@@ -117,8 +223,12 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
         return 0;
     }
 
+    run_sub(globals, sub, rest)
+}
+
+fn run_sub(globals: &Globals, sub: &str, rest: &[String]) -> i32 {
     let mut pretty = globals.pretty;
-    let parsed = match sub.as_str() {
+    let parsed = match sub {
         "save" => parse_save(rest, &mut pretty).map(|p| ("macro.save", p)),
         "record" => parse_record(globals, rest, &mut pretty).map(|p| ("macro.record", p)),
         "list" => parse_list(rest, &mut pretty).map(|p| ("macro.list", p)),
@@ -457,12 +567,12 @@ fn parse_run(args: &[String], pretty: &mut bool) -> Result<Value, CliError> {
                 project = Some(take_val(args, &mut i, "--project")?);
                 continue;
             }
-            if a == "--fail-fast" {
+            if matches!(a, "--fail-fast" | "--fail_fast") {
                 fail_fast = true;
                 i += 1;
                 continue;
             }
-            if a == "--dry-run" {
+            if matches!(a, "--dry-run" | "--dry_run") {
                 dry_run = true;
                 i += 1;
                 continue;
