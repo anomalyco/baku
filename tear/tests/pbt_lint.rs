@@ -2,8 +2,7 @@
 //! the implementation's BVH, triangulation, visibility or baseline code.
 #[path = "support/scene.rs"]
 mod scene;
-use blender_sys::shared_engine;
-use scene::Scene;
+use scene::{Scene, shared_engine};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use tear_pbt::prelude::*;

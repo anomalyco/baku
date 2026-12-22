@@ -3,10 +3,12 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 use ba_commands::external::{Surface, with_surface};
 use ba_commands::handlers::{gpu, render};
+use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
+use ba_core::dom::ShimError;
 use ba_fluid_gpu::{gpu_context::GpuContext, interop::Export};
 use ba_protocol::BaConfig;
-use blender_sys::BlenderEngine;
-use serde_json::Value;
+use ba_spec::SpecRegistry;
+use serde_json::{Value, json};
 use tear_pbt::prelude::*;
 
 #[path = "support/scene.rs"]
@@ -42,9 +44,11 @@ fn topology_and_handoff() {
     .unwrap();
     gpu::run_command(gpu::settings(&cfg, true), || {
         gpu::acquire()?;
-        let engine = BlenderEngine::init_default(true).unwrap();
+        let mut engine = NativeEngine::init_default(true).unwrap();
         assert_eq!(
-            render::activate_cycles_device(&engine, backend).unwrap().0,
+            render::activate_cycles_device(&mut engine, backend)
+                .unwrap()
+                .0,
             backend
         );
         let ctx = GpuContext::for_interop().unwrap();
@@ -61,17 +65,30 @@ fn topology_and_handoff() {
             });
         let dir = tempfile::tempdir().unwrap();
         let png = dir.path().join("test.png");
-        let draw = || {
-            engine.render_frame(
-                png.to_str().unwrap(),
-                Some("CYCLES"),
-                Some(1),
-                48,
-                36,
-                1,
-                -1,
-            )?;
-            Ok::<_, blender_sys::ShimError>(image::open(&png).unwrap().to_rgba8().into_raw())
+        let handlers = HandlerRegistry::new();
+        let specs = SpecRegistry::load_all();
+        let draw = |eng: &mut NativeEngine| {
+            let mut state = SessionState::new("mbt-external");
+            let mut config = cfg.clone();
+            handlers
+                .dispatch(
+                    "render.frame",
+                    &json!({
+                        "path": &png,
+                        "engine": "CYCLES",
+                        "frame": 1,
+                        "width": 48,
+                        "height": 36,
+                        "samples": 1,
+                        "attach": "none",
+                    }),
+                    eng,
+                    &mut state,
+                    &mut config,
+                    &specs,
+                )
+                .map_err(|e| ShimError::invalid(e.message))?;
+            Ok::<_, ShimError>(image::open(&png).unwrap().to_rgba8().into_raw())
         };
         let make = |rows: u32| {
             let n = 500 * rows;
@@ -95,7 +112,7 @@ fn topology_and_handoff() {
             }
         };
         property(r#gen::vec(r#gen::u32_range(4..=72), 96..=96), |_, tail| {
-            let mut scene = scene::Scene::new(&engine);
+            let mut scene = scene::Scene::new(&mut engine);
             scene.js(r#"
 const sc=C.scene;
 sc.render.engine='CYCLES';
@@ -116,7 +133,10 @@ return true;
             for (step, rows) in [0, 1000, 6, 64].into_iter().chain(tail).enumerate() {
                 if rows == 0 {
                     prop_assert!(make(0).is_none());
-                    engine.mesh_upload("Fluid", &[], &[], &[], true).unwrap();
+                    scene
+                        .engine
+                        .mesh_upload("Fluid", &[], &[], &[], true)
+                        .unwrap();
                     continue;
                 }
                 let n = 500 * rows;
@@ -134,7 +154,8 @@ return true;
                         faces.extend([v, v + 1, v + 501, v + 501, v + 500, v]);
                     }
                 }
-                engine
+                scene
+                    .engine
                     .mesh_upload("Fluid", &xyz, &faces, &vec![3; t as usize], true)
                     .unwrap();
                 if step % 17 == 0 {
@@ -146,9 +167,10 @@ slots.clear(); slots.append(mat);
 return true;
 "#);
                 }
-                engine.gpu_release().unwrap();
-                let reference = draw().unwrap();
-                engine
+                scene.engine.gpu_release().unwrap();
+                let reference = draw(scene.engine).unwrap();
+                scene
+                    .engine
                     .mesh_upload(
                         "Fluid",
                         &[0., 0., 0., 1., 0., 0., 0., 1., 0.],
@@ -175,9 +197,10 @@ return true;
                     ],
                 };
                 // SAFETY: sole identity proxy, diffuse shader, one offline frame.
-                let actual = unsafe { with_surface(&engine, surface, make(rows).unwrap(), draw) }
-                    .unwrap()
-                    .unwrap();
+                let actual =
+                    unsafe { with_surface(scene.engine, surface, make(rows).unwrap(), draw) }
+                        .unwrap()
+                        .unwrap();
                 prop_assert_eq!(reference.len(), actual.len());
                 let mut err = 0u64;
                 for (&a, &b) in reference.iter().zip(&actual) {
@@ -215,25 +238,82 @@ return true;
 
 #[test]
 fn invalid_exports_never_register() {
-    // The ABI must reject truncated buffers without dereferencing the handle.
+    // Invalid descriptors and uninitialised/invalid surfaces must return None
+    // without dereferencing handles or invoking the render callback.
     property(r#gen::u32_range(2..=500_000), |_, count| {
-        let raw = blender_sys::external::External {
-            version: 1,
-            device_id: [0; 16],
-            backend: 2,
-            count,
-            triangles: count,
-            handle: 1,
-            bytes: 28 * u64::from(count) - 1,
-            bounds: [0.; 6],
-            object: c"invalid".as_ptr(),
-            wait: None,
-            fence: -1,
-        };
-        // SAFETY: the POD descriptor and static name are live during the call.
-        let ok = unsafe { blender_sys::external::ba_ccl_import_mesh_gpu(&raw) };
-        prop_assert_eq!(ok, 0);
+        let bytes = 28 * u64::from(count) - 1;
+        prop_assert!(unsafe { Export::receive(bytes, [0; 16], Vec::new()) }.is_none());
+        #[cfg(target_os = "macos")]
+        {
+            let f = std::os::fd::OwnedFd::from(tempfile::tempfile().unwrap());
+            prop_assert!(unsafe { Export::receive(bytes, [0; 16], vec![f]) }.is_none());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let make_export = || {
+                let a = std::os::fd::OwnedFd::from(tempfile::tempfile().unwrap());
+                let b = std::os::fd::OwnedFd::from(tempfile::tempfile().unwrap());
+                unsafe { Export::receive(bytes, [0; 16], vec![a, b]) }.unwrap()
+            };
+            let mut cpu_engine = NativeEngine::init_default(false).unwrap();
+            let valid = Surface {
+                object: "Fluid",
+                count,
+                triangles: count,
+                bounds: [-1., -1., -1., 1., 1., 1.],
+            };
+            let out = unsafe {
+                with_surface::<()>(&mut cpu_engine, valid, make_export(), |_| {
+                    panic!("GPU-disabled engine must not invoke render")
+                })
+            }
+            .unwrap();
+            prop_assert!(out.is_none());
+
+            let mut gpu_engine = NativeEngine::init_default(true).unwrap();
+            for bad in [
+                Surface {
+                    object: "bad\0name",
+                    count,
+                    triangles: count,
+                    bounds: [0.; 6],
+                },
+                Surface {
+                    object: "Fluid",
+                    count: 1,
+                    triangles: 0,
+                    bounds: [0.; 6],
+                },
+                Surface {
+                    object: "Fluid",
+                    count,
+                    triangles: count,
+                    bounds: [f32::NAN, 0., 0., 1., 1., 1.],
+                },
+                Surface {
+                    object: "Fluid",
+                    count,
+                    triangles: count,
+                    bounds: [2., 0., 0., 1., 1., 1.],
+                },
+                Surface {
+                    object: "Fluid",
+                    count,
+                    triangles: count,
+                    bounds: [-1., -1., -1., 1., 1., 1.],
+                },
+            ] {
+                let out = unsafe {
+                    with_surface::<()>(&mut gpu_engine, bad, make_export(), |_| {
+                        panic!("unwired/invalid surface must not invoke render")
+                    })
+                }
+                .unwrap();
+                prop_assert!(out.is_none());
+            }
+        }
     })
+    .runs(16)
     .property_id("M2-TRUNCATED-SLAB")
     .check();
 }

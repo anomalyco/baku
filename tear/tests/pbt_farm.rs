@@ -915,7 +915,8 @@ fn farm_fetch_includes_only_the_referenced_bfluid_samples() {
     fs::write(dir.join("frame_0002.bfluid"), b"unrequested filler").unwrap();
     let path = base.join("home.blend");
     let wanted = frames.clone();
-    let bundle = blender_sys::shared_engine(move |e| {
+    let bundle = {
+        let mut e = ba_commands::NativeEngine::new().unwrap();
         e.file_reset(64, 64, 1, 24).unwrap();
         HandlerRegistry::new()
             .dispatch(
@@ -927,17 +928,17 @@ fn farm_fetch_includes_only_the_referenced_bfluid_samples() {
             const ob=D.objects.new('Foam',D.meshes.new('Proxy'));
             s.collection.objects.link(ob); ob['baku_fluid_path']='//cache/frame_0001.bfluid';
         "#}),
-                e,
+                &mut e,
                 &mut SessionState::new("tear-farm-fluid"),
                 &mut ba_protocol::BaConfig::default(),
                 &ba_spec::SpecRegistry::load_all(),
             )
             .unwrap();
         e.file_save(&path, false, false).unwrap();
-        Bundle::capture(e, path.parent().unwrap(), &wanted, true)
+        Bundle::capture(&e, path.parent().unwrap(), &wanted, true)
             .unwrap()
             .unwrap()
-    });
+    };
     let offset = bundle.blend().len();
     fs::remove_dir_all(dir).unwrap();
     let _run = home
@@ -1209,9 +1210,8 @@ mod blend_fixture;
 
 #[tear_pbt::test(profile = "pr")]
 fn p_farm_15_pose_reload_and_failure_detail() {
-    use ba_commands::blend_digest::{digest_blend, digest_exact};
+    use ba_commands::blend_digest::{ExactSave, digest_blend, digest_exact};
     use blend_fixture::pose_scene;
-    use blender_sys::ExactSave;
     let word = r#gen::u32_range(0..=u32::MAX);
     property(
         r#gen::tuple((
@@ -1290,50 +1290,52 @@ fn check_keyed_sequence(first: i32, split: bool) {
     use ba_commands::{HandlerRegistry, SessionState};
     use serde_json::json;
 
-    blender_sys::shared_engine(move |engine| {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let mut state = SessionState::in_dir(
-            "fluid-track",
-            ba_supervisor::OwnedDir::create(&root.join("actor")).unwrap(),
-        );
-        let mut cfg = ba_protocol::BaConfig::default();
-        let registry = HandlerRegistry::new();
-        let specs = ba_spec::SpecRegistry::load_all();
-        engine.file_reset(64, 64, 1, 24).unwrap();
-        let mut call =
-            |op: &str, args| registry.dispatch(op, &args, engine, &mut state, &mut cfg, &specs);
-        call(
-            "script.run",
-            json!({"code":r#"
+    let mut engine = ba_commands::NativeEngine::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut state = SessionState::in_dir(
+        "fluid-track",
+        ba_supervisor::OwnedDir::create(&root.join("actor")).unwrap(),
+    );
+    let mut cfg = ba_protocol::BaConfig::default();
+    let registry = HandlerRegistry::new();
+    let specs = ba_spec::SpecRegistry::load_all();
+    engine.file_reset(64, 64, 1, 24).unwrap();
+    let mut call = |eng: &mut ba_commands::NativeEngine, op: &str, args| {
+        registry.dispatch(op, &args, eng, &mut state, &mut cfg, &specs)
+    };
+    call(
+        &mut engine,
+        "script.run",
+        json!({"code":r#"
             const s=C.scene; s.render.engine="CYCLES"; s.cycles.use_denoising=false;
             const cam=D.objects.new("Cam",D.cameras.new("Cam"));
             s.collection.objects.link(cam); cam.location=[0,0,5]; s.camera=cam;
             await bpy.ops.mesh.primitive_cube_add({size:1.4});
             C.object.name="Regrouped"; C.object["baku_fluid_sequence"]="FormerTrack";
         "#}),
-        )
+    )
+    .unwrap();
+    engine
+        .file_save(root.join("take.blend"), false, false)
         .unwrap();
-        engine
-            .file_save(root.join("take.blend"), false, false)
-            .unwrap();
-        let args = json!({"out_dir":root.join("out"),"frame_start":first,"frame_end":first+1,
-            "device":"CPU","worker":"home","samples":1,"chunk_size":if split {1} else {2}});
-        let rendered = call("render.sequence", args.clone()).unwrap();
-        assert_eq!(rendered["frames_rendered"], 2);
-        call(
-            "script.run",
-            json!({"code":r#"D.objects["Regrouped"]["baku_fluid_path"]="//missing/frame_0001.bfluid";"#}),
-        )
-        .unwrap();
-        let error = call("render.sequence", args).unwrap_err();
-        for detail in [
-            "Regrouped",
-            &format!("frame {first}"),
-            &format!("frame_{first:04}.bfluid"),
-        ] {
-            assert!(error.message.contains(detail), "{}", error.message);
-        }
-        assert!(!error.message.contains("Sequence verification"));
-    });
+    let args = json!({"out_dir":root.join("out"),"frame_start":first,"frame_end":first+1,
+        "device":"CPU","worker":"home","samples":1,"chunk_size":if split {1} else {2}});
+    let rendered = call(&mut engine, "render.sequence", args.clone()).unwrap();
+    assert_eq!(rendered["frames_rendered"], 2);
+    call(
+        &mut engine,
+        "script.run",
+        json!({"code":r#"D.objects["Regrouped"]["baku_fluid_path"]="//missing/frame_0001.bfluid";"#}),
+    )
+    .unwrap();
+    let error = call(&mut engine, "render.sequence", args).unwrap_err();
+    for detail in [
+        "Regrouped",
+        &format!("frame {first}"),
+        &format!("frame_{first:04}.bfluid"),
+    ] {
+        assert!(error.message.contains(detail), "{}", error.message);
+    }
+    assert!(!error.message.contains("Sequence verification"));
 }

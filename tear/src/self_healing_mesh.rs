@@ -4,8 +4,7 @@
 //! `telemetry::Snapshot` and `snapshot()` JSON under randomized disconnects, asymmetric
 //! 1-hop mesh heals, provider `Healthy`/`Unhealthy`/`Terminated`/`Unknown` flips,
 //! outbox flushes, late duplicate arrivals, tampered PNG rejections, and `>= 60 s` grace expiry.
-#[path = "../tests/support/farm_fixture.rs"]
-mod fixture;
+use crate::farm_fixture as fixture;
 
 use crate::harness::{
     self, AppTest, Choice, Ctx,

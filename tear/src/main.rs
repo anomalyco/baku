@@ -16,6 +16,8 @@
 
 mod authoring;
 mod cloud_farm;
+#[path = "../tests/support/farm_fixture.rs"]
+pub(crate) mod farm_fixture;
 mod export;
 mod freestyle;
 mod frontdoors;

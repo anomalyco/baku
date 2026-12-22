@@ -1,14 +1,13 @@
 //! P-SCULPT-1..4: real Blender data, through the command and script front doors.
 #[path = "support/scene.rs"]
 mod scene;
-use blender_sys::{BlenderEngine, shared_engine};
-use scene::Scene;
+use scene::{NativeEngine, Scene, shared_engine};
 use serde_json::{Value, json};
 use tear_pbt::prelude::*;
 
 const CMD: &str = "mesh.sculpt_strokes";
 
-fn grid(engine: &BlenderEngine, width: i32, height: i32, layers: i32, spacing: f32) {
+fn grid(s: &mut Scene<'_>, width: i32, height: i32, layers: i32, spacing: f32) {
     let mut positions = Vec::new();
     let mut faces = Vec::new();
     for k in 0..layers {
@@ -26,12 +25,12 @@ fn grid(engine: &BlenderEngine, width: i32, height: i32, layers: i32, spacing: f
             }
         }
     }
-    engine
+    s.engine
         .mesh_upload("Head", &positions, &faces, &vec![4; faces.len() / 4], true)
         .unwrap();
 }
 
-fn head(engine: &BlenderEngine) -> Scene<'_> {
+fn head(engine: &mut NativeEngine) -> Scene<'_> {
     let mut s = Scene::new(engine);
     s.js("C.scene.collection.objects.link(D.objects.new('Head',D.meshes.new('Head')))");
     s
@@ -78,7 +77,7 @@ fn replay_and_symmetry() {
     .check();
 }
 
-fn check_replay(engine: &BlenderEngine, x: i32, a: i32, falloff: &'static str) {
+fn check_replay(engine: &mut NativeEngine, x: i32, a: i32, falloff: &'static str) {
     let mut s = head(engine);
     let x = x as f64 / 128.;
     let strength = a as f64 / 10000.;
@@ -90,7 +89,7 @@ fn check_replay(engine: &BlenderEngine, x: i32, a: i32, falloff: &'static str) {
         {"op":"grab","at":[x,0,0],"radius":0.04,"delta":[strength,0,strength],"mirror":"x"}
     ]);
     let mut run = || {
-        grid(engine, 15, 15, 1, 1. / 128.);
+        grid(&mut s, 15, 15, 1, 1. / 128.);
         let out = sculpt(&mut s, recipe.clone());
         assert_eq!(out["strokes_applied"], 5);
         assert!(out["vertices_affected"].as_u64().unwrap() > 10);
@@ -112,7 +111,7 @@ fn check_replay(engine: &BlenderEngine, x: i32, a: i32, falloff: &'static str) {
 
 // P-SCULPT-2: the sheets are one component. Their only join is 50 mm
 // from the stroke centre, well beyond the 20 mm brush.
-fn connected_fold(engine: &BlenderEngine, s: &mut Scene<'_>, offset: i32) {
+fn connected_fold(s: &mut Scene<'_>, offset: i32) {
     const N: usize = 21 * 3;
     let mut p = Vec::new();
     let mut quads = Vec::new();
@@ -130,7 +129,7 @@ fn connected_fold(engine: &BlenderEngine, s: &mut Scene<'_>, offset: i32) {
     for i in [20, 41] {
         quads.extend([i, i + 21, i + 84, i + 63]);
     }
-    engine
+    s.engine
         .mesh_upload("Head", &p, &quads, &vec![4; quads.len() / 4], true)
         .unwrap();
     let before = read(s);
@@ -165,7 +164,7 @@ fn air_gap() {
             shared_engine(move |engine| {
                 let mut s = head(engine);
                 if curve {
-                    connected_fold(engine, &mut s, x);
+                    connected_fold(&mut s, x);
                 }
                 let offset = x;
                 let x = x as f64 / 256.;
@@ -174,7 +173,7 @@ fn air_gap() {
                     stroke["at"] = json!([x, 0, 0.002]);
                 }
                 for aware in [true, false] {
-                    grid(engine, 13, 13, 2, 1. / 256.);
+                    grid(&mut s, 13, 13, 2, 1. / 256.);
                     if curve {
                         // The second sample is nearer the wrong sheet. Seeding
                         // each sample independently would paint both layers.
@@ -212,7 +211,7 @@ fn shape_and_support() {
     .check();
 }
 
-fn check_shape(engine: &BlenderEngine, k: i32) {
+fn check_shape(engine: &mut NativeEngine, k: i32) {
     let mut s = head(engine);
     let factor = k as f64 / 10.;
     // A closed triangulated sphere: measure signed volume independently of the brush.
@@ -239,7 +238,7 @@ fn check_shape(engine: &BlenderEngine, k: i32) {
             assert!(ratio < 0.995, "ordinary Laplacian: {ratio}");
         }
     }
-    grid(engine, 9, 9, 1, 0.01);
+    grid(&mut s, 9, 9, 1, 0.01);
     let base = read(&mut s);
     let out = sculpt(
         &mut s,
@@ -258,7 +257,7 @@ fn check_shape(engine: &BlenderEngine, k: i32) {
         json!([{"op":"flatten","at":[0,0,0],"strength":factor,"radius":0.03}]),
     );
     assert!(read(&mut s)[40][2].abs() < raised[40][2]);
-    grid(engine, 9, 9, 1, 0.01);
+    grid(&mut s, 9, 9, 1, 0.01);
     sculpt(
         &mut s,
         json!([{"op":"grab","at":[0,0,0],"delta":[0.003,-0.002,0.001],"radius":0.025}]),
@@ -277,9 +276,9 @@ fn masks_degeneracy_and_rollback() {
     .check();
 }
 
-fn check_rollback(engine: &BlenderEngine, k: i32) {
+fn check_rollback(engine: &mut NativeEngine, k: i32) {
     let mut s = head(engine);
-    grid(engine, 5, 5, 1, 0.01);
+    grid(&mut s, 5, 5, 1, 0.01);
     s.js(r#"
                 const ob=D.objects['Head']; ob.scale=[2,1,0.5]; ob.location=[0,0,1];
                 ob.data.vertices[0].co=ob.data.vertices[1].co;
@@ -337,7 +336,7 @@ fn check_rollback(engine: &BlenderEngine, k: i32) {
 fn sculpt_latency() {
     shared_engine(|engine| {
         let mut s = head(engine);
-        grid(engine, 250, 200, 1, 0.005);
+        grid(&mut s, 250, 200, 1, 0.005);
         for n in [5, 10] {
             let strokes: Vec<_> = (0..n)
                 .map(|i| {
@@ -368,7 +367,7 @@ fn sculpt_latency() {
 fn cross_platform_recipe() {
     shared_engine(|engine| {
         let mut s = head(engine);
-        grid(engine, 9, 9, 1, 1. / 128.);
+        grid(&mut s, 9, 9, 1, 1. / 128.);
         let strokes = json!([
             {"op":"inflate","at":[0,0,0],"radius":0.03,"strength":0.002},
             {"op":"deflate","at":[0.02,0,0],"radius":0.02,"strength":0.001,"mirror":"x"},
@@ -404,7 +403,7 @@ fn quad_pyramid_volume() {
             ([0., 0., 0.], 1.1),
             ([0., 0., 0.], 0.9),
         ] {
-            engine
+            s.engine
                 .mesh_upload(
                     "Head",
                     &[0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0., 0.5, 0.5, 1.],
@@ -442,7 +441,7 @@ fn warm_bounds_and_raycast() {
                         e.dimensions[2],Math.max(...e.bound_box.map(v=>v[2])),hit[1][2]];
             "#);
             let hits: Value = serde_json::from_str(
-                &engine
+                &s.engine
                     .inspect_op_json("spatial_raycast", r#"{"rays":[[0.25,0.25,4,0,0,-1]]}"#)
                     .unwrap(),
             )
@@ -450,7 +449,7 @@ fn warm_bounds_and_raycast() {
             (bounds, hits["hits"][0]["position"][2].clone())
         };
         for recalc in [false, true] {
-            engine
+            s.engine
                 .mesh_upload(
                     "Head",
                     &[0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0.],
@@ -521,7 +520,7 @@ fn refused(s: &mut Scene<'_>, object: &str) {
 fn reject_shape_keys() {
     shared_engine(|engine| {
         let mut s = head(engine);
-        grid(engine, 3, 3, 1, 1.);
+        grid(&mut s, 3, 3, 1, 1.);
         s.js("D.objects['Head'].shape_key_add({name:'Basis'})");
         refused(&mut s, "Head");
     });
@@ -531,7 +530,7 @@ fn reject_shape_keys() {
 fn reject_linked_data() {
     shared_engine(|engine| {
         let mut s = head(engine);
-        grid(engine, 3, 3, 1, 1.);
+        grid(&mut s, 3, 3, 1, 1.);
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("library.blend");
         s.ok("session.save", json!({"path":file}));
@@ -558,7 +557,7 @@ fn reflected_world_brush_signs() {
         s.js("D.objects['Head'].scale=[-1,1,1]");
         let mut actual = Vec::new();
         for op in ["inflate", "deflate", "ridge", "crease", "clay"] {
-            grid(engine, 3, 3, 1, 1.);
+            grid(&mut s, 3, 3, 1, 1.);
             s.ok(
                 CMD,
                 json!({
@@ -576,7 +575,7 @@ fn reflected_world_brush_signs() {
 fn diagonal_curve_reaches_tail() {
     shared_engine(|engine| {
         let mut s = head(engine);
-        grid(engine, 9, 9, 1, 1.);
+        grid(&mut s, 9, 9, 1, 1.);
         sculpt(
             &mut s,
             json!([{"op":"grab","curve":[[-4,-4,0],[4,4,0]],"delta":[0,0,1],"radius":0.75,"falloff":"constant"}]),
@@ -592,7 +591,7 @@ fn diagonal_curve_reaches_tail() {
 fn curve_locks_first_sheet() {
     shared_engine(|engine| {
         let mut s = head(engine);
-        grid(engine, 13, 13, 2, 0.005);
+        grid(&mut s, 13, 13, 2, 0.005);
         s.js("const v=D.objects['Head'].data.vertices; for(let i=0;i<169;i++) v[i].co[0]+=0.001;");
         let before = read(&mut s);
         sculpt(
@@ -614,7 +613,7 @@ fn boundary_sample_does_not_claim_curve() {
         let mut s = head(engine);
         // First vertex is exactly one radius off the curve. The rest of the
         // curve passes over the other disconnected triangle.
-        engine
+        s.engine
             .mesh_upload(
                 "Head",
                 &[

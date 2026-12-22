@@ -729,7 +729,7 @@ fn image_set_rollback() {
     property(
         r#gen::tuple((r#gen::bool(), r#gen::u32_range(2..=31))),
         |_, (pack, side)| {
-            blender_sys::shared_engine(move |engine| {
+            scene::shared_engine(move |engine| {
                 let mut scene = scene::Scene::new(engine);
                 let root = tempfile::tempdir().unwrap();
                 let previous = root.path().join("normal.png");

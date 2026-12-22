@@ -8,9 +8,9 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-#[path = "../../native/ba-cycles-worker/tests/fixture.rs"]
+#[path = "support/cycles_fixture.rs"]
 mod fixture;
-#[path = "../../native/ba-cycles-worker/tests/oracle.rs"]
+#[path = "support/cycles_oracle.rs"]
 mod oracle;
 
 const ENTITY: &str = "1142534733420102030405060708090a";

@@ -10,9 +10,9 @@ use std::{
     time::Duration,
 };
 
-#[path = "../../native/ba-cycles-worker/tests/fixture.rs"]
+#[path = "support/cycles_fixture.rs"]
 mod fixture;
-#[path = "../../native/ba-cycles-worker/tests/oracle.rs"]
+#[path = "support/cycles_oracle.rs"]
 mod oracle;
 #[cfg(target_os = "linux")]
 #[path = "../../native/ba-cycles-worker/tests/stress.rs"]

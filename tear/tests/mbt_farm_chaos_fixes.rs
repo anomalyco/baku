@@ -183,7 +183,9 @@ mod eligibility {
     #[test]
     fn p_ch_4_original_export_preflight() {
         let root = std::env::var_os("BAKU_CHAOS_CORPUS").map(std::path::PathBuf::from);
-        blender_sys::shared_engine(move |engine| {
+        let mut raw_engine = ba_commands::NativeEngine::new().unwrap();
+        let engine = &mut raw_engine;
+        {
             let specs = ba_spec::SpecRegistry::load_all();
             let handlers = HandlerRegistry::new();
             let mut state = SessionState::new("farm-chaos");
@@ -304,10 +306,10 @@ mod eligibility {
             };
             for mode in ["RGB", "RGBA"] {
                 for depth in ["8", "16"] {
-                    engine
+                    ctx.engine
                         .rna_set_str("scene.render.image_settings.color_mode", mode)
                         .unwrap();
-                    engine
+                    ctx.engine
                         .rna_set_str("scene.render.image_settings.color_depth", depth)
                         .unwrap();
                     assert_eq!(
@@ -316,20 +318,20 @@ mod eligibility {
                     );
                 }
             }
-            engine
+            ctx.engine
                 .rna_set_f64("scene.render.border_max_x", 0.5)
                 .unwrap();
             let err = preflight_farm_sequence(&mut ctx, &params, false).unwrap_err();
             assert!(err.message.contains("border"), "{err:?}");
-            engine
+            ctx.engine
                 .rna_set_bool("scene.render.use_border", false)
                 .unwrap();
-            engine
+            ctx.engine
                 .rna_set_bool("scene.render.use_compositing", true)
                 .unwrap();
             let err = preflight_farm_sequence(&mut ctx, &params, false).unwrap_err();
             assert!(err.message.contains("compositor_output"), "{err:?}");
-        });
+        }
     }
 }
 mod warm_lane {

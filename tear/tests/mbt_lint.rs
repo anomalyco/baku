@@ -5,7 +5,7 @@ mod model;
 #[path = "support/scene.rs"]
 mod scene;
 
-use blender_sys::shared_engine;
+use scene::shared_engine;
 use model::{ACTIONS, Action::*, START, State};
 use scene::Scene;
 use serde_json::json;

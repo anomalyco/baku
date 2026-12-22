@@ -4,8 +4,7 @@
 
 #[path = "support/scene.rs"]
 mod scene;
-use blender_sys::shared_engine;
-use scene::Scene;
+use scene::{Scene, shared_engine};
 use serde_json::{Map, Value, json};
 use tear_pbt::prelude::*;
 
@@ -176,11 +175,12 @@ const out = {};
 for (const name of params.names) {
     const ob = D.objects.get(name);
     if (!ob) throw new Error("missing original " + name);
-    const co = ob.data.vertices[0].co;
+    const co = new Float32Array(ob.data.vertices.length * 3);
+    ob.data.vertices.foreach_get("co", co);
     out[name] = {
         vertices: ob.data.vertices.length,
         polygons: ob.data.polygons.length,
-        co: [co.x, co.y, co.z],
+        co: [co[0], co[1], co[2]],
         location: [ob.location.x, ob.location.y, ob.location.z],
         rotation: [ob.rotation_euler.x, ob.rotation_euler.y, ob.rotation_euler.z],
         scale: [ob.scale.x, ob.scale.y, ob.scale.z],

@@ -1,8 +1,7 @@
 //! M-CLOUD-1..4. Tear drives the production reservation store and Home together.
 //! Only provider replies, transport delivery, the monotonic clock and the tiny
 //! frame source are controlled. Neither secrets nor random IDs enter Tear's tape.
-#[path = "../tests/support/farm_fixture.rs"]
-mod fixture;
+use crate::farm_fixture as fixture;
 
 use crate::harness::{
     self, AppTest, Choice, Ctx,

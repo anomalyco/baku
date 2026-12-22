@@ -70,7 +70,6 @@ fixtures live outside git. On the Linux review machine:
 
 ```sh
 export BA_PARITY_CORPUS="$HOME/work/blender-parity-corpus"
-export BAKU_LIB_DIR="$HOME/.local/share/baku/current/lib" # standard Tear link setup
 cargo test --manifest-path tear/Cargo.toml --test blender_parity_corpus -- --ignored --exact corpus_integrity
 # Use the reviewed source in the dataset to build the standalone adapter against this checkout.
 "$BA_PARITY_CORPUS/build-probe.sh" "$PWD"
@@ -555,8 +554,8 @@ use `PBT_SEED` or the printed `PBT_REPLAY` token to reproduce a failure.
 
 ### P-EDIT portable editing, frame reuse and delivery (`tests/pbt_edit.rs`)
 
-From the repository root, set `BAKU_LIB_DIR` to the matching Blender SDK and
-`BAKU_EDIT_LIB_DIR` to the private codec bundle (see [build instructions](../DESIGN-AND-BENCH.md)).
+From the repository root, set `BAKU_EDIT_LIB_DIR` to the private codec bundle
+(see [build instructions](../DESIGN-AND-BENCH.md)).
 Run `cargo test --manifest-path tear/Cargo.toml --locked`. Append `--test pbt_edit --test mbt_edit`
 for just these edit suites. They use temporary projects, CPU Cycles and real codecs. Edit trials
 disable Tear's `TooSlow` check: only case counts bound the search, never wall time. Use

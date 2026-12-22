@@ -1,8 +1,7 @@
 //! Independent, analytically known results across the real script boundary.
 #[path = "support/scene.rs"]
 mod scene;
-use blender_sys::shared_engine;
-use scene::Scene;
+use scene::{Scene, shared_engine};
 use serde_json::json;
 use tear_pbt::prelude::*;
 

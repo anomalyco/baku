@@ -7,9 +7,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[path = "../../native/ba-cycles-worker/tests/fixture.rs"]
+#[path = "support/cycles_fixture.rs"]
 mod fixture;
-#[path = "../../native/ba-cycles-worker/tests/oracle.rs"]
+#[path = "support/cycles_oracle.rs"]
 mod oracle;
 
 fn mesh(fixture: &str) -> (Vec<f32>, Vec<i32>, Vec<f32>) {
@@ -221,7 +221,7 @@ fn descriptor_and_refusals() {
 
 #[test]
 fn legacy_child() {
-    // One BlenderEngine per fresh process. The normal test run never initializes Blender.
+    // Run the oracle in a fresh child process.
     if let Ok(dir) = env::var("BA_CCL_ORACLE_DIR") {
         oracle::render(
             Path::new(&dir),

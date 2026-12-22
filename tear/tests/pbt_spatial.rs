@@ -1,7 +1,7 @@
 //! Differential geometry properties against the live Blender command plane.
 #[path = "support/scene.rs"]
 mod scene;
-use blender_sys::shared_engine;
+use scene::shared_engine;
 use glam::{DQuat, DVec3 as P};
 use scene::Scene;
 use serde_json::{Value, json};

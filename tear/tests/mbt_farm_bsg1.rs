@@ -1,9 +1,8 @@
 //! M-FARM-9..11. An independent writer, real FsStore, and the paired GPU
 //! harness in `ba-farm/examples/bsg_fleet.rs` share only public farm APIs.
-#[allow(dead_code)]
-#[path = "../../native/ba-cycles-worker/tests/fixture.rs"]
+#[path = "support/cycles_fixture.rs"]
 mod fixture;
-#[path = "../../native/ba-cycles-worker/tests/oracle.rs"]
+#[path = "support/cycles_oracle.rs"]
 mod oracle;
 
 use anyhow::{Result, ensure};

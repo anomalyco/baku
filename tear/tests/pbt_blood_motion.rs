@@ -73,14 +73,15 @@ fn sample_alignment() {
         assert_eq!(impulse as i32,500+at);
         // Read the same bundle through the verified JS adapter. The receiver
         // rounds ties to even and treats zero offset as a phase fallback.
-        let doc=blender_sys::shared_engine(move |engine| {
+        let doc={
+            let mut engine=ba_commands::NativeEngine::new().unwrap();
             let code=r#"const bm=await ba.extensions.use("baku.blood-motion");
                 return bm.toBloodMotionEdit(".");"#;
             ba_commands::HandlerRegistry::new().dispatch("script.run",
-                &json!({"code":code,"root":out}),engine,
+                &json!({"code":code,"root":out}),&mut engine,
                 &mut ba_commands::SessionState::new("tear-edit-interop"),
                 &mut ba_protocol::BaConfig::default(),&ba_spec::SpecRegistry::load_all()).unwrap()
-        });
+        };
         let doc=&doc["result"];
         let tail=&doc["clips"][1];
         let event=&doc["media"][tail["src"].as_str().unwrap()]["events"][0];

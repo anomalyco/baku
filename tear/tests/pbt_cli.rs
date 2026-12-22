@@ -1029,6 +1029,7 @@ enum RefInv {
     Changelog(Vec<String>),
     Mcp,
     SubHelp,
+    RunScript(Vec<String>),
     Run { cmd: String, args: Vec<String> },
 }
 
@@ -1052,6 +1053,7 @@ fn inv_of(invocation: &Invocation) -> RefInv {
         Invocation::Changelog(v) => RefInv::Changelog(v.clone()),
         Invocation::Mcp(_) => RefInv::Mcp,
         Invocation::SubHelp(_) => RefInv::SubHelp,
+        Invocation::RunScript(v) => RefInv::RunScript(v.clone()),
         Invocation::Run { cmd, args } => RefInv::Run {
             cmd: cmd.clone(),
             args: args.clone(),

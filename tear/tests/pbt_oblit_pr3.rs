@@ -6,12 +6,6 @@
 #[test]
 fn live_schema_and_native_properties() {
     let mut command = std::process::Command::new(env!("CARGO"));
-    // The snapshot includes platform-specific defaults (Metal, audio
-    // devices). Only use a matching platform as the live reference.
-    #[cfg(target_os = "macos")]
-    let reference = live_reference();
-    #[cfg(target_os = "macos")]
-    command.env("BA_OB3_LIVE", reference.path());
     assert!(
         command
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
@@ -28,61 +22,6 @@ fn live_schema_and_native_properties() {
             .unwrap()
             .success()
     );
-}
-#[cfg(all(not(feature = "standalone-mbt"), target_os = "macos"))]
-fn live_reference() -> tempfile::NamedTempFile {
-    use ba_commands::{HandlerRegistry, SessionState};
-    use ba_protocol::BaConfig;
-    use ba_spec::SpecRegistry;
-    use blender_sys::BlenderEngine;
-    use serde_json::{Value, json};
-    let engine = BlenderEngine::init_default(false).unwrap();
-    let registry = HandlerRegistry::new();
-    let specs = SpecRegistry::load_all();
-    let mut state = SessionState::new("oblit-pr3");
-    let mut config = BaConfig::default();
-    let index: Value =
-        serde_json::from_str(&engine.oracle_introspect_json(r#"{"op":"index"}"#).unwrap()).unwrap();
-    assert_eq!(index["structs"].as_object().unwrap().len(), 4111);
-    let mut describes = std::collections::BTreeMap::new();
-    for (field, kind) in [
-        ("structs", "struct"),
-        ("operators", "operator"),
-        ("nodes", "node"),
-        ("modifiers", "modifier"),
-        ("constraints", "constraint"),
-    ] {
-        let ids: Vec<_> = match index[field].as_array() {
-            Some(list) => list.iter().map(|v| v.as_str().unwrap()).collect(),
-            None => index[field]
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect(),
-        };
-        for id in ids {
-            let kind = if kind == "node" {
-                index[field][id]["kind"].as_str().unwrap()
-            } else {
-                kind
-            };
-            let result = registry
-                .dispatch(
-                    "schema.describe",
-                    &json!({"id":id,"kind":kind}),
-                    &engine,
-                    &mut state,
-                    &mut config,
-                    &specs,
-                )
-                .unwrap();
-            describes.insert(format!("{kind}:{id}"), result);
-        }
-    }
-    let file = tempfile::NamedTempFile::new().unwrap();
-    serde_json::to_writer(&file, &json!({"describes":describes})).unwrap();
-    file
 }
 
 #[cfg(feature = "standalone-mbt")]

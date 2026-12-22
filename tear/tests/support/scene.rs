@@ -1,11 +1,18 @@
+#![allow(dead_code)]
+
+pub use ba_commands::NativeEngine;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, GpuMode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
+pub fn shared_engine<R>(f: impl FnOnce(&mut NativeEngine) -> R) -> R {
+    let mut engine = NativeEngine::new().expect("NativeEngine::new");
+    f(&mut engine)
+}
+
 pub struct Scene<'a> {
-    engine: &'a BlenderEngine,
+    pub engine: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     pub state: SessionState,
@@ -13,7 +20,7 @@ pub struct Scene<'a> {
 }
 
 impl<'a> Scene<'a> {
-    pub fn new(engine: &'a BlenderEngine) -> Self {
+    pub fn new(engine: &'a mut NativeEngine) -> Self {
         let mut s = Self {
             engine,
             handlers: HandlerRegistry::new(),

@@ -583,17 +583,18 @@ mod fanout {
             },
         };
         let data = if let Some(scene) = std::env::var_os("BAKU_FR_CLASSROOM") {
-            blender_sys::shared_engine(move |engine| {
+            {
+                let mut engine = ba_commands::NativeEngine::new().unwrap();
                 let dir = tempfile::tempdir().unwrap();
                 engine.file_open(scene).unwrap();
                 engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
                 engine
                     .rna_set_bool("scene.render.use_compositing", false)
                     .unwrap();
-                ba_commands::render_export::seal_detailed(engine, dir.path())
+                ba_commands::render_export::seal_detailed(&engine, dir.path())
                     .unwrap()
                     .to_vec()
-            })
+            }
         } else {
             // Classroom-sized, non-repeating leaves and a short final tail.
             let mut data = vec![0u8; 80_669_517];

@@ -184,7 +184,8 @@ fn keyed_playback_after_reopen() {
         return;
     }
     property(r#gen::f64_range(0.04..=0.25), |_cx, side| {
-        let (before, after) = blender_sys::shared_engine(move |engine| {
+        let (before, after) = {
+            let mut engine = ba_commands::NativeEngine::new().unwrap();
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("body.blend");
             engine.file_reset(64, 64, 1, 24).unwrap();
@@ -199,12 +200,12 @@ fn keyed_playback_after_reopen() {
                 json!({"enabled":true,"backend":"lazy"}),
                 None,
             );
-            let mut js = |code: &str| {
+            let mut js = |eng: &mut ba_commands::NativeEngine, code: &str| {
                 handlers
                     .dispatch(
                         "script.run",
                         &json!({"code":code,"params":{"side":side},"atomic":false}),
-                        engine,
+                        eng,
                         &mut state,
                         &mut config,
                         &specs,
@@ -212,7 +213,7 @@ fn keyed_playback_after_reopen() {
                     .unwrap()["result"]
                     .take()
             };
-            js(r#"
+            js(&mut engine, r#"
                 const h=params.side,d=D.meshes.new("Tet");
                 d.from_pydata([[0,0,0],[h,0,0],[0,h,0],[0,0,h]],[],
                               [[0,2,1],[0,1,3],[1,2,3],[2,0,3]]);
@@ -226,12 +227,12 @@ fn keyed_playback_after_reopen() {
                 C.scene.frame_set(f);
                 return Array.from(bulk.mesh_read({object:"Tet"}).positions);
             })"#;
-            let before = js(probe);
+            let before = js(&mut engine, probe);
             engine.file_save(&path, false, false).unwrap();
             engine.file_reset(64, 64, 1, 24).unwrap();
             engine.file_open(&path).unwrap();
-            (before, js(probe))
-        });
+            (before, js(&mut engine, probe))
+        };
         prop_assert!(before[0] != before[1]);
         prop_assert_eq!(before, after);
     })

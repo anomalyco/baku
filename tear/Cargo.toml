@@ -30,7 +30,7 @@ serde_json = "1"
 libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
-# Crates that link libbaku.so are test-only so the host binary stays small.
+# In-process engine and solver crates are test-only so the host binary stays small.
 [dev-dependencies]
 wgpu = "30"
 ba-ui-rpc = { path = "../crates/ba-ui-rpc" }
@@ -45,14 +45,17 @@ ba-cloth-gpu = { path = "../crates/ba-cloth-gpu" }
 ba-remesh-gpu = { path = "../crates/ba-remesh-gpu" }
 glam = "0.30"
 ba-frames = { path = "../crates/ba-frames" }
-blender-sys = { path = "../crates/blender-sys" }
+ba-core = { path = "../crates/ba-core", default-features = false }
+ba-blend = { path = "../crates/ba-blend" }
+ba-scene-graph = { path = "../crates/ba-scene-graph" }
+ba-native-script = { path = "../crates/ba-native-script", default-features = false }
 anyhow = "1"
 tempfile = "3"
 hound = "3.5"
 crc32fast = "1"
 ba-ext = { path = "../crates/ba-ext", features = ["test-hooks"] }
 http = "1"
-ba-commands = { path = "../crates/ba-commands", features = ["farm"] }
+ba-commands = { path = "../crates/ba-commands", features = ["farm", "script"] }
 blake3 = "1"
 ba-daemon = { path = "../crates/ba-daemon", features = ["test-hooks"] }
 ba-mcp = { path = "../crates/ba-mcp" }

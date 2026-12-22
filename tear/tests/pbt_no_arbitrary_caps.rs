@@ -81,8 +81,7 @@ fn bridge_and_compressed_blend() {
 }
 
 #[cfg(not(feature = "standalone-mbt"))]
-#[allow(dead_code)]
-#[path = "../../native/ba-cycles-worker/tests/fixture.rs"]
+#[path = "support/cycles_fixture.rs"]
 mod fixture;
 
 #[cfg(not(feature = "standalone-mbt"))]

@@ -90,7 +90,9 @@ const SCENE: &str = r#"
 "#;
 
 fn preflight(depth: &'static str, mode: &'static str, frame: i32, size: u64, kind: u8) {
-    blender_sys::shared_engine(move |engine| {
+    let mut raw_engine = ba_commands::NativeEngine::new().unwrap();
+    let engine = &mut raw_engine;
+    {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let take = root.join("take");
@@ -230,10 +232,10 @@ fn preflight(depth: &'static str, mode: &'static str, frame: i32, size: u64, kin
             assert_eq!(row[2], 0.0);
             assert!(row[3].is_number() && row[4].is_number());
             assert_eq!(fs::read(row[5].as_str().unwrap()).unwrap(), vdb);
-            guard.finish().unwrap();
+            guard.finish(engine).unwrap();
             assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
         }
-    });
+    }
 }
 
 #[tear_pbt::test(profile = "pr")]

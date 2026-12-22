@@ -1,7 +1,6 @@
 #[path = "support/scene.rs"]
 mod scene;
-use blender_sys::shared_engine;
-use scene::Scene;
+use scene::{Scene, shared_engine};
 use serde_json::json;
 use tear_pbt::prelude::*;
 
@@ -127,10 +126,10 @@ fn bake_transfer_includes_clean_buffers_and_preserves_samples() {
             return [a.is_dirty,a.pixels[0],b.pixels.length,b.pixels[0]];
         "#));
         assert_eq!(before[0],false);
-        ba_commands::render_bake::capture_bake_inputs(dir.path(),&json!({"Clean":["Sheet"]})).unwrap();
+        ba_commands::render_bake::capture_bake_inputs(s.engine, dir.path(), &json!({"Clean":["Sheet"]})).unwrap();
         assert!(!std::fs::read_to_string(dir.path().join("images.json")).unwrap().contains("Unrelated"));
         s.js("D.images['Clean'].pixels[0]=0.75; D.images['Map'].scale(2,2); D.images['Map'].pixels[0]=42;");
-        ba_commands::render_bake::restore_worker(dir.path()).unwrap();
+        ba_commands::render_bake::restore_worker(s.engine, dir.path()).unwrap();
         let after=s.js("const b=D.images['Map']; return [D.images['Clean'].pixels[0],b.pixels.length,b.pixels[0]];");
         assert_eq!(after,json!([before[1],before[2],before[3]]));
     })).total_generation_timeout_ms(Some(SCENE_BUDGET_MS)).property_id("P-GAME-4").seed(4194).check();

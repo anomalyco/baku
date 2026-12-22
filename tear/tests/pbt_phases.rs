@@ -3,10 +3,9 @@
 //! receipts, and on a real engine behind a session queue and a held GPU slot.
 use ba_commands::handlers::jobs;
 use ba_commands::phases::Clock;
-use ba_commands::{HandlerRegistry, SessionState};
+use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
 use ba_protocol::{BaConfig, ErrorCode, GpuMode};
 use ba_spec::SpecRegistry;
-use blender_sys::shared_engine;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -195,7 +194,8 @@ fn real_commands_report_the_session_queue_and_the_slot_they_waited_for() {
             r#gen::bool(),
         )),
         |_, (queue, hold, kind, cancel_first)| {
-            shared_engine(move |engine| {
+            let mut engine = NativeEngine::new().unwrap();
+            {
                 let dir = tempfile::tempdir().unwrap();
                 let prefix = dir.path().join("slot");
                 let handlers = HandlerRegistry::new();
@@ -216,7 +216,7 @@ fn real_commands_report_the_session_queue_and_the_slot_they_waited_for() {
                         let request = handlers.admit(cmd, &params, &specs)?.queued();
                         admitted();
                         std::thread::sleep(Duration::from_millis(queue));
-                        handlers.run(&request, engine, &mut state, &mut config, &specs)
+                        handlers.run(&request, &mut engine, &mut state, &mut config, &specs)
                     };
                 let reset = json!({"width": 16, "height": 16, "samples": 1});
                 call("session.reset", reset, 0, &mut || {}).unwrap();
@@ -310,7 +310,7 @@ fn real_commands_report_the_session_queue_and_the_slot_they_waited_for() {
                 .unwrap();
                 assert_eq!(nested["result"]["queue_wait_ms"], 0.0, "{nested}");
                 phases(&nested["result"]);
-            });
+            }
         },
     )
     .suppress_health_check(HealthCheck::TooSlow)

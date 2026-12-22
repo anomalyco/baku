@@ -3,7 +3,7 @@
 //! PBT_MAX_RUNS, PBT_SEED and PBT_REPLAY use the usual Tear machinery.
 #[path = "support/edit.rs"]
 mod edit;
-#[path = "../../crates/ba-commands/tests/support/sequence_inputs.rs"]
+#[path = "support/sequence_inputs.rs"]
 mod scene;
 use ba_edit::{
     Clip, Effect, Grade, Item, Op, Project, Shot, Source, Take, Timeline, Transition, codec, meter,

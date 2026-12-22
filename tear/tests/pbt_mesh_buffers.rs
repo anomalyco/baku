@@ -1,8 +1,7 @@
 //! Real engine readback, not receipt-only assertions.
 #[path = "support/scene.rs"]
 mod scene;
-use blender_sys::shared_engine;
-use scene::Scene;
+use scene::{Scene, shared_engine};
 use serde_json::{Value, json};
 use tear_pbt::prelude::*;
 

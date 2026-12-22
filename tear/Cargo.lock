@@ -261,7 +261,6 @@ dependencies = [
  "ba-supervisor",
  "base64 0.22.1",
  "blake3",
- "blender-sys",
  "bytemuck",
  "draco-gltf",
  "exr",
@@ -270,14 +269,12 @@ dependencies = [
  "gltf",
  "image",
  "libc",
- "libloading 0.8.9",
  "manifold-rust",
  "memmap2",
  "meshopt-pure",
  "png",
  "psychoscript",
  "psychoscript-std",
- "quick-xml",
  "rayon",
  "ruzstd 0.9.1",
  "serde",
@@ -321,6 +318,7 @@ version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-commands",
+ "ba-core",
  "ba-ext",
  "ba-farm",
  "ba-protocol",
@@ -329,7 +327,6 @@ dependencies = [
  "ba-supervisor",
  "ba-ui-rpc",
  "base64 0.22.1",
- "blender-sys",
  "hostname",
  "libc",
  "memmap2",
@@ -541,9 +538,13 @@ version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-blend",
+ "ba-cloth-gpu",
  "ba-core",
+ "ba-fluid-gpu",
  "ba-geonodes-gpu",
+ "ba-rigid-gpu",
  "ba-scene-graph",
+ "base64 0.22.1",
  "glam",
  "manifold-rust",
  "oxc_allocator",
@@ -656,9 +657,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ba-bake-gpu",
+ "ba-blend",
  "ba-cli",
  "ba-cloth-gpu",
  "ba-commands",
+ "ba-core",
  "ba-daemon",
  "ba-edit",
  "ba-eval-gpu",
@@ -669,16 +672,17 @@ dependencies = [
  "ba-hair-gpu",
  "ba-imaging",
  "ba-mcp",
+ "ba-native-script",
  "ba-protocol",
  "ba-remesh-gpu",
  "ba-remote-edit",
  "ba-rigid-gpu",
+ "ba-scene-graph",
  "ba-spec",
  "ba-supervisor",
  "ba-test-support",
  "ba-ui-rpc",
  "blake3",
- "blender-sys",
  "crc32fast",
  "glam",
  "hound",
@@ -835,15 +839,6 @@ dependencies = [
  "cfg-if",
  "constant_time_eq 0.6.2",
  "cpufeatures 0.3.2",
-]
-
-[[package]]
-name = "blender-sys"
-version = "0.7.5"
-dependencies = [
- "libc",
- "serde_json",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1578,6 +1573,12 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "fax"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
 
 [[package]]
 name = "fdeflate"
@@ -2390,6 +2391,7 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "tiff",
  "zune-core",
  "zune-jpeg",
 ]
@@ -5613,6 +5615,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiff"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
+dependencies = [
+ "fax",
+ "flate2",
+ "half",
+ "quick-error",
+ "weezl",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6239,6 +6255,12 @@ checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
+
+[[package]]
+name = "weezl"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wgpu"
