@@ -347,14 +347,10 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                 .at(1, "gamma")
                 .output_at(0, "color"),
         ),
-        // Invert is mix(color, white, fac) with the legacy difference blend.
         "ShaderNodeInvert" => Some(
-            Definition::new("mix")
+            Definition::new("invert")
                 .at(0, "fac")
-                .at(1, "color1")
-                .param("color2", Value::F3([1.; 3]))
-                .param("mix_type", Value::Enum("difference".into()))
-                .param("use_clamp", Value::Bool(false))
+                .at(1, "color")
                 .output_at(0, "color"),
         ),
         _ => None,

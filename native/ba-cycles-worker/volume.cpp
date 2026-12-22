@@ -234,7 +234,9 @@ void load_volume_grids(Scene &scene,
       std = ATTR_STD_VOLUME_VELOCITY;
     const bool need_std = std != ATTR_STD_NONE && volume.need_attribute(&scene, std);
     const bool need_named = volume.need_attribute(&scene, ustring(name.c_str()));
-    if (!need_std && !need_named)
+    const std::string ba_name = "ba:" + name;
+    const bool need_ba = volume.need_attribute(&scene, ustring(ba_name.c_str()));
+    if (!need_std && !need_named && !need_ba)
       continue;
     // Empty grids have sentinel min/max coordinates, not spatial bounds.
     const uint64_t n = grid->activeVoxelCount();
@@ -249,17 +251,23 @@ void load_volume_grids(Scene &scene,
     }
     const int channels = grid_channels(grid);
     require(channels == 1 || channels == 3, "unsupported VDB grid type");
-    Attribute *attr;
-    if (need_std) {
-      attr = volume.attributes.add(std, ustring(name.c_str()));
-    } else {
-      const TypeDesc type = channels == 3 ? TypeVector : TypeFloat;
-      attr = volume.attributes.add(ustring(name.c_str()), type, ATTR_ELEMENT_VOXEL);
+    require(added.insert(name).second, "duplicate volume attribute");
+    const TypeDesc type = channels == 3 ? TypeVector : TypeFloat;
+    if (need_std || need_named) {
+      Attribute *attr = need_std ? volume.attributes.add(std, ustring(name.c_str()))
+                                 : volume.attributes.add(ustring(name.c_str()), type, ATTR_ELEMENT_VOXEL);
+      require(attr, "failed to allocate volume attribute");
+      auto loader = std::make_unique<VolumeGridLoader>(grid, name, precision, p.clipping);
+      attr->data_voxel_for_write() =
+          scene.image_manager->add_image(std::move(loader), ImageParams(), false);
     }
-    require(attr && added.insert(name).second, "duplicate volume attribute");
-    auto loader = std::make_unique<VolumeGridLoader>(grid, name, precision, p.clipping);
-    attr->data_voxel_for_write() =
-        scene.image_manager->add_image(std::move(loader), ImageParams(), false);
+    if (need_ba) {
+      Attribute *attr = volume.attributes.add(ustring(ba_name.c_str()), type, ATTR_ELEMENT_VOXEL);
+      require(attr, "failed to allocate named volume attribute");
+      auto loader = std::make_unique<VolumeGridLoader>(grid, name, precision, p.clipping);
+      attr->data_voxel_for_write() =
+          scene.image_manager->add_image(std::move(loader), ImageParams(), false);
+    }
   }
   add_generated_transform(scene, volume, *grids);
 }

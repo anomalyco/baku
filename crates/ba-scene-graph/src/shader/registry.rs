@@ -33,6 +33,8 @@ registry! {
     } -> { ao: F32, color: Color };
     attribute {
         attribute: Str = true,
+        missing: Color,
+        missing_alpha: F32,
     } -> { alpha: F32, color: Color, fac: F32, vector: Vector };
     bevel {
         normal: Vector, radius: F32, samples: I32 @ false,
@@ -83,6 +85,12 @@ registry! {
         scale: F32,
         vector: Vector,
     } -> { color: Color, fac: F32 };
+    clamp {
+        clamp_type: Enum["minmax", "range"],
+        max: F32,
+        min: F32,
+        value: F32,
+    } -> { result: F32 };
     color {
         value: Color @ false,
     } -> { color: Color };
@@ -116,7 +124,7 @@ registry! {
     } -> { emission: Closure };
     environment_texture {
         alpha_type: Enum["auto", "straight", "premul"] = true,
-        colorspace: Enum["Linear", "Non-Color", "sRGB"] = true,
+        colorspace: Str = true,
         filename: Asset = true,
         interpolation: Enum["closest", "cubic", "linear", "smart"],
         projection: Enum["equirectangular", "mirror_ball"],
@@ -124,6 +132,7 @@ registry! {
     } -> { alpha: F32, color: Color };
     fresnel {
         IOR: F32,
+        normal: Vector,
     } -> { fac: F32 };
     gamma {
         color: Color,
@@ -165,7 +174,7 @@ registry! {
     } -> { color: Color };
     image_texture {
         alpha_type: Enum["auto", "straight", "premul"] = true,
-        colorspace: Enum["Linear", "Non-Color", "sRGB"] = true,
+        colorspace: Str = true,
         extension: Enum["black", "clamp", "mirror", "periodic"],
         filename: Asset = true,
         interpolation: Enum["closest", "cubic", "linear", "smart"],
@@ -173,8 +182,13 @@ registry! {
         projection_blend: F32 @ false,
         vector: Vector,
     } -> { alpha: F32, color: Color };
+    invert {
+        color: Color,
+        fac: F32,
+    } -> { color: Color };
     layer_weight {
         blend: F32,
+        normal: Vector,
     } -> { facing: F32, fresnel: F32 };
     ies_light {
         ies: Asset,
@@ -268,6 +282,7 @@ registry! {
         normal: Vector,
     } -> { dot: F32, normal: Vector };
     normal_map {
+        attribute: Str,
         base: Enum["displaced", "original"],
         color: Color,
         convention: Enum["directx", "opengl"],
@@ -368,6 +383,11 @@ registry! {
     } -> { BSSRDF: Closure };
     texture_coordinate {
         from_dupli: Bool,
+        ob_tfm_t: Vector @ false,
+        ob_tfm_x: Vector @ false,
+        ob_tfm_y: Vector @ false,
+        ob_tfm_z: Vector @ false,
+        use_transform: Bool,
     } -> { UV: Vector, camera: Vector, generated: Vector, normal: Vector, object: Vector, reflection: Vector, window: Vector };
     toon_bsdf {
         color: Color,

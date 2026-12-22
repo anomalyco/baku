@@ -51,6 +51,12 @@ fn rewrite_object_coordinates(
     graph: &mut MaterialGraph,
     objects: &[ba_blend::scene::Object],
 ) {
+    if graph.nodes.values().any(|node| {
+        node.ty == "texture_coordinate"
+            && node.params.get("use_transform") == Some(&Value::Bool(true))
+    }) {
+        return;
+    }
     let mut tex_coords = tree.nodes_of("ShaderNodeTexCoord");
     let Some(coord) = tex_coords.next() else {
         return;

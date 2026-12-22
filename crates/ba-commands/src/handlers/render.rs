@@ -22,12 +22,12 @@ pub(super) mod views;
 pub mod window;
 use super::render_console::{self, run_captured};
 use crate::{CommandContext, HandlerRegistry};
-use ba_imaging::sequence::{frame_from_file_name, wildcard_match};
 use ba_blend::scene::ObjectType;
 use ba_core::cycles_live::{self, LiveConfig};
 use ba_core::dom::render::RenderOutput;
 use ba_core::dom::{Checkpoint, Kind, NativeEngine, ShimError};
 use ba_core::preview_raster;
+use ba_imaging::sequence::{frame_from_file_name, wildcard_match};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -103,6 +103,15 @@ fn io_err(message: impl Into<String>, hint: impl Into<String>) -> CommandError {
 /// shutdown): never retried another way.
 fn cancelled_render() -> CommandError {
     CommandError::new(ErrorCode::JobCancelled, "The render was cancelled")
+}
+
+/// Append the engine's current lowering warnings, keeping each distinct message once.
+fn extend_engine_warnings(engine: &NativeEngine, warnings: &mut Vec<String>) {
+    for warning in engine.warnings() {
+        if !warnings.iter().any(|seen| seen == warning) {
+            warnings.push(warning.clone());
+        }
+    }
 }
 
 /// The worker or shim returns the device message, "Error: ...\n", or
@@ -258,7 +267,10 @@ fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandE
         }
         return super::gpu::acquire();
     }
-    if effective == "CYCLES" || effective.is_empty() || (effective == "BLENDER_EEVEE" && !daemon_gpu_free) {
+    if effective == "CYCLES"
+        || effective.is_empty()
+        || (effective == "BLENDER_EEVEE" && !daemon_gpu_free)
+    {
         if !super::gpu::cpu_renders_queue() {
             super::gpu::skip_slot();
         }
@@ -474,7 +486,9 @@ fn probe_cycles_device(device: &str, gpu: bool) -> Result<String, ShimError> {
         .to_string());
     }
     if !gpu {
-        return Err(ShimError::invalid("GPU rendering is disabled for this session"));
+        return Err(ShimError::invalid(
+            "GPU rendering is disabled for this session",
+        ));
     }
     let supported = match device {
         "METAL" => cfg!(target_os = "macos"),
@@ -533,8 +547,7 @@ pub fn init_scene_device(
     engine: &mut NativeEngine,
     config: &ba_protocol::BaConfig,
 ) -> Result<(), CommandError> {
-    let local_gpu =
-        engine.gpu_enabled() && last_cycles_device().is_some_and(|s| s != "CPU");
+    let local_gpu = engine.gpu_enabled() && last_cycles_device().is_some_and(|s| s != "CPU");
     if local_gpu
         || (cfg!(target_os = "macos")
             && crate::render_executor::enabled()
@@ -981,10 +994,7 @@ impl Drop for CameraOverride {
 
 struct CpuCompositor;
 impl CpuCompositor {
-    fn apply(
-        _eng: &NativeEngine,
-        _engine: Option<&str>,
-    ) -> Result<Option<Self>, CommandError> {
+    fn apply(_eng: &NativeEngine, _engine: Option<&str>) -> Result<Option<Self>, CommandError> {
         Ok(None)
     }
 }
@@ -1213,7 +1223,9 @@ fn effective_denoise(eng: &NativeEngine) -> bool {
     if let Ok(scene) = eng.active_scene()
         && let Ok(Some(val)) = eng.scene_cycles_setting(scene, "use_denoising")
     {
-        return val.as_bool().unwrap_or_else(|| val.as_i64().unwrap_or(0) != 0);
+        return val
+            .as_bool()
+            .unwrap_or_else(|| val.as_i64().unwrap_or(0) != 0);
     }
     false
 }
@@ -1684,7 +1696,12 @@ fn render_sequence_run_with(
         let png = encode_render_output(&out, "PNG", &color_mode, &color_depth, 90)?;
         write_bytes(&frame_png_path(stage, frame), &png)?;
         rendered += 1;
-        frame_cb(frame, rendered, total, rendered as f32 / total.max(1) as f32);
+        frame_cb(
+            frame,
+            rendered,
+            total,
+            rendered as f32 / total.max(1) as f32,
+        );
     }
     if !restore_frame && eng.frame() != initial_frame {
         let _ = eng.frame_set(initial_frame);
@@ -2266,8 +2283,8 @@ fn resolve_frames(
     let span = i64::from(end) - i64::from(start);
     let mut frames = Vec::with_capacity(count as usize);
     for i in 0..count {
-        let offset = (i128::from(i) * i128::from(span) + i128::from(count - 1) / 2)
-            / i128::from(count - 1);
+        let offset =
+            (i128::from(i) * i128::from(span) + i128::from(count - 1) / 2) / i128::from(count - 1);
         let frame = i32::try_from(i64::from(start) + offset as i64).unwrap_or(end);
         if frames.last() != Some(&frame) {
             frames.push(frame);
@@ -2837,8 +2854,8 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     };
     // The frame shim already scopes an engine override on every exit. Keep
     // explicit engine/preset requests on the normal device admission path.
-    let canonical_req = requested
-        .map(|raw| ba_spec::deprecated::canonical_value("render.frame", "engine", raw));
+    let canonical_req =
+        requested.map(|raw| ba_spec::deprecated::canonical_value("render.frame", "engine", raw));
     let daemon_gpu_free = !eng.gpu_enabled() && super::gpu::has_daemon_session();
     let fallback = (!daemon_gpu_free && canonical_req == Some("BLENDER_EEVEE"))
         || (canonical_req.is_none()
@@ -3021,16 +3038,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         set_format(ctx.engine, &format)?;
         set_use_file_extension(ctx.engine, false)?;
         let res = render_frame_raw(
-            ctx.engine,
-            engine,
-            frame,
-            width,
-            height,
-            percentage,
-            samples,
-            simplify,
-            -1,
-            &temp.0,
+            ctx.engine, engine, frame, width, height, percentage, samples, simplify, -1, &temp.0,
         )
         .map_err(|error| rebase_path_in_error(error, &temp.0, &out))?;
         if format == "OPEN_EXR" {
@@ -3177,6 +3185,13 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     }
     let first_render_in_session = note_engine_render(&engine_name);
     note_gpu_backend(ctx.engine);
+    let mut warnings: Vec<String> = Vec::new();
+    extend_engine_warnings(ctx.engine, &mut warnings);
+    if let Some(reason) = &cpu_warning
+        && !warnings.iter().any(|seen| seen == reason)
+    {
+        warnings.push(reason.clone());
+    }
 
     let mut result = json!({
         "path": out.to_string_lossy(),
@@ -3194,7 +3209,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         "camera": camera_name,
         "camera_source": camera_source,
         "stats": stats,
-        "warnings": cpu_warning.iter().collect::<Vec<_>>(),
+        "warnings": warnings,
     });
     if auto_camera {
         result["auto_camera"] = json!(camera_name);
@@ -3297,7 +3312,9 @@ fn handle_contact_sheet_scene(
     };
     let mut labels = match &shot_plan {
         Some(plan) if params.get("labels").is_none_or(Value::is_null) => plan.labels(),
-        _ => resolve_labels(params, &tile_frames(&frames), || timeline_markers(ctx.engine))?,
+        _ => resolve_labels(params, &tile_frames(&frames), || {
+            timeline_markers(ctx.engine)
+        })?,
     };
     let warmup = get_bool(params, "warmup")?.unwrap_or(false);
     let title = sheet_title(params)?;
@@ -3612,7 +3629,13 @@ fn handle_contact_sheet_scene(
                 Some(c) => Some(c.clone()),
                 None => camera_used(ctx.engine, params, frame)?.0,
             };
-            metadata.push(views::capture(ctx.engine, frame, name.as_deref(), None, size)?);
+            metadata.push(views::capture(
+                ctx.engine,
+                frame,
+                name.as_deref(),
+                None,
+                size,
+            )?);
         }
     }
 
@@ -3707,7 +3730,8 @@ fn handle_contact_sheet_scene(
     #[cfg(not(feature = "farm"))]
     let home_rendered = true;
     let first_render_in_session = home_rendered && note_engine_render(&engine_name) && !warmup;
-    let (_, cpu_warning) = render_device_report(ctx.engine, &engine_name, params["device"].as_str());
+    let (_, cpu_warning) =
+        render_device_report(ctx.engine, &engine_name, params["device"].as_str());
     if home_rendered {
         note_gpu_backend(ctx.engine);
     }
@@ -3768,6 +3792,7 @@ fn handle_contact_sheet_scene(
         result["device_fallback_reason"] = json!(warning);
         warnings.push(warning);
     }
+    extend_engine_warnings(ctx.engine, &mut warnings);
     if !warnings.is_empty() {
         result["warnings"] = json!(warnings);
     }
@@ -4790,7 +4815,10 @@ fn shot_tile_keys(
         return Err(why.clone());
     }
     let st = cycles_device_state(eng);
-    let device = format!("{}:{}:{}", st.compute_type, st.scene_device, st.devices_enabled);
+    let device = format!(
+        "{}:{}:{}",
+        st.compute_type, st.scene_device, st.devices_enabled
+    );
     // Farm-eligible tiles have a closed dependency set. Never bless a
     // metadata-only external-file hit before the exporter can refuse it.
     #[cfg(feature = "farm")]
@@ -5052,9 +5080,7 @@ fn encode_mp4(
     let even_h = ((size[1].max(2) as u32) & !1).max(2);
     let (fps, fps_base) = rate;
     let num = (f64::from(fps.max(1)) * 1000.0).round() as u32;
-    let den = (f64::from(fps_base.max(1e-3)) * 1000.0)
-        .round()
-        .max(1.0) as u32;
+    let den = (f64::from(fps_base.max(1e-3)) * 1000.0).round().max(1.0) as u32;
     let video_rate = ba_edit::time::Rate::new(num, den).map_err(movie_err)?;
     let spec = ba_edit::codec::Video {
         rate: video_rate,
@@ -5093,8 +5119,7 @@ fn encode_mp4(
     pcm.resize(target_len, 0.0);
     let audio_packets = ba_edit::codec::audio(&pcm).map_err(movie_err)?;
     let abs_video = std::path::absolute(video).map_err(|e| movie_err(e.into()))?;
-    ba_edit::codec::mux(&abs_video, spec, &segments, &audio_packets, samples)
-        .map_err(movie_err)?;
+    ba_edit::codec::mux(&abs_video, spec, &segments, &audio_packets, samples).map_err(movie_err)?;
     Ok(())
 }
 #[cfg(feature = "test-hooks")]
@@ -5698,6 +5723,7 @@ fn render_sequence_inner(
     let (device, cpu_warning) =
         render_device_report(ctx.engine, &engine_name, params["device"].as_str());
     warnings.extend(cpu_warning.iter().cloned());
+    extend_engine_warnings(ctx.engine, &mut warnings);
     let scale = |v: i32| (i64::from(v) * i64::from(resolution[2]) / 100).max(1) as u32;
     let crop = rna_bool(ctx.engine, "scene.render.use_border") == Some(true)
         && rna_bool(ctx.engine, "scene.render.use_crop_to_border") == Some(true);
@@ -7237,12 +7263,17 @@ mod tests {
         };
         let saved = (last_cycles_device(), cycles_device_reason());
         // Case 1: previously set GPU device is restored on drop.
-        let gpu_name = if cfg!(target_os = "macos") { "METAL" } else { "OPTIX" };
+        let gpu_name = if cfg!(target_os = "macos") {
+            "METAL"
+        } else {
+            "OPTIX"
+        };
         record_cycles_device(gpu_name, Some("prior".into()));
         {
-            let _guard = DeviceOverride::apply(&mut ctx, &json!({"device": "CPU"}), Some("CYCLES"), "test")
-                .unwrap()
-                .unwrap();
+            let _guard =
+                DeviceOverride::apply(&mut ctx, &json!({"device": "CPU"}), Some("CYCLES"), "test")
+                    .unwrap()
+                    .unwrap();
             assert_eq!(last_cycles_device().as_deref(), Some("CPU"));
         }
         assert_eq!(last_cycles_device().as_deref(), Some(gpu_name));
@@ -7251,9 +7282,10 @@ mod tests {
         // Case 2: previously unset state clears back to None on drop.
         clear_last_cycles_device();
         {
-            let _guard = DeviceOverride::apply(&mut ctx, &json!({"device": "CPU"}), Some("CYCLES"), "test")
-                .unwrap()
-                .unwrap();
+            let _guard =
+                DeviceOverride::apply(&mut ctx, &json!({"device": "CPU"}), Some("CYCLES"), "test")
+                    .unwrap()
+                    .unwrap();
             assert_eq!(last_cycles_device().as_deref(), Some("CPU"));
         }
         assert_eq!(last_cycles_device(), None);
@@ -7346,7 +7378,8 @@ mod tests {
         // Add a second camera pointing far away so its rendered pixels differ from Camera (sees Cube).
         let cam_data = eng.create(Kind::Camera, "AwayCam").unwrap();
         let cam_obj = eng.create_object("AwayCam", Some(cam_data)).unwrap();
-        eng.set_vec(cam_obj, "location", &[500.0, 500.0, 500.0]).unwrap();
+        eng.set_vec(cam_obj, "location", &[500.0, 500.0, 500.0])
+            .unwrap();
         // Keep the default Camera as scene.camera.
         assert_eq!(rna_str(&eng, "scene.camera").as_deref(), Some("Camera"));
         let mut eng = crate::native_core_ops::camera::project::fixtures::with_markers(
@@ -7385,7 +7418,10 @@ mod tests {
         assert_eq!(f5["camera_source"], "marker");
         assert_eq!(rna_str(&eng, "scene.camera").as_deref(), Some("Camera"));
         let f5_bytes = std::fs::read(&f5_path).unwrap();
-        assert_ne!(f1_bytes, f5_bytes, "marker at frame 5 must render through AwayCam");
+        assert_ne!(
+            f1_bytes, f5_bytes,
+            "marker at frame 5 must render through AwayCam"
+        );
 
         // Explicit per-call camera override suppresses the marker.
         let ov_path = dir.path().join("ov.png");
@@ -7649,9 +7685,17 @@ mod tests {
         let store = ba_frames::Store::new(&store_dir);
         let (_, first) = store
             .resolve(&proof, &[1, 2], 1, 10, Some(&out_dir), |run, stage| {
-                render_sequence_run(ctx.engine, run, 1, [32, 24, 100, 0], stage, on_timed_frame, false)
-                    .map(|_| ())
-                    .map_err(|e| anyhow::anyhow!(e.message))
+                render_sequence_run(
+                    ctx.engine,
+                    run,
+                    1,
+                    [32, 24, 100, 0],
+                    stage,
+                    on_timed_frame,
+                    false,
+                )
+                .map(|_| ())
+                .map_err(|e| anyhow::anyhow!(e.message))
             })
             .unwrap();
         assert_eq!((first.rendered, first.hit_verified), (2, 0));

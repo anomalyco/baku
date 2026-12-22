@@ -36,7 +36,9 @@ const PASSES: &[&str] = &[
     "ENVIRONMENT",
 ];
 const PASS_FILTERS: &[&str] = &["DIRECT", "INDIRECT", "COLOR"];
-const DEVICES: &[&str] = &["CPU", "METAL", "OPTIX"];
+const DEVICES: &[&str] = &[
+    "AUTO", "GPU", "CPU", "METAL", "OPTIX", "CUDA", "HIP", "ONEAPI",
+];
 
 /// Slab and arena limits of the worker's scene reader.
 const MAX_SLABS: usize = 262_144;
@@ -288,7 +290,19 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
         height,
         samples: integer(params, "samples", 16),
         margin: integer(params, "margin", 0),
-        device: text("device", "CPU"),
+        device: {
+            let requested = text("device", "AUTO");
+            match requested.as_str() {
+                "AUTO" | "GPU" => {
+                    if host.gpu_enabled() && std::env::var("BAKU_GPU").as_deref() != Ok("0") {
+                        "AUTO".to_owned()
+                    } else {
+                        "CPU".to_owned()
+                    }
+                }
+                _ => requested,
+            }
+        },
         uv_map,
         uv,
         unwrap,
@@ -512,9 +526,7 @@ fn layer_triangle_uvs(
     })?;
     if map.values.len() != authored.corner_verts.len() {
         return Err(state(
-            format!(
-                "UV map '{layer_name}' on object '{object}' does not match its face corners"
-            ),
+            format!("UV map '{layer_name}' on object '{object}' does not match its face corners"),
             "Check the mesh UV layer and bake again.",
         ));
     }
@@ -629,15 +641,7 @@ fn rewrite_materials(scene: &mut Scene, entity: Id, geometry: Id, render_uv: &st
         let Some(rewritten) = rewrite_graph(graph, render_uv) else {
             continue;
         };
-        let hash = blake3::hash(
-            &[
-                &b"bake target material"[..],
-                &old,
-                &entity,
-                &geometry,
-            ]
-            .concat(),
-        );
+        let hash = blake3::hash(&[&b"bake target material"[..], &old, &entity, &geometry].concat());
         let mut private = [0u8; 16];
         private.copy_from_slice(&hash.as_bytes()[..16]);
         scene.materials.insert(private, rewritten);
@@ -879,23 +883,14 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
     let mut new_uv = None;
     let mut render_uv_name = None;
     if let Some(name) = request.uv_map.as_deref() {
-        let uvs = layer_triangle_uvs(
-            object,
-            &authored,
-            &evaluated,
-            name,
-            carried.as_deref(),
-        )?;
+        let uvs = layer_triangle_uvs(object, &authored, &evaluated, name, carried.as_deref())?;
         new_uv = Some(uvs);
         let render = if !default_name.is_empty() {
             default_name.as_str()
         } else {
             active_name.as_str()
         };
-        if !render.is_empty()
-            && render != name
-            && authored.uv_map(render).is_some()
-        {
+        if !render.is_empty() && render != name && authored.uv_map(render).is_some() {
             render_uv_name = Some(render.to_owned());
         }
     } else if request.uv.is_none()
@@ -921,13 +916,7 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
     }
     let mut render_attribute = None;
     if let Some(render_uv) = &render_uv_name {
-        let uvs = layer_triangle_uvs(
-            object,
-            &authored,
-            &evaluated,
-            render_uv,
-            carried.as_deref(),
-        )?;
+        let uvs = layer_triangle_uvs(object, &authored, &evaluated, render_uv, carried.as_deref())?;
         geometry = ensure_private_geometry(&mut scene, evaluated.entity, geometry);
         if rewrite_materials(&mut scene, evaluated.entity, geometry, render_uv) {
             render_attribute = Some((render_uv.clone(), uvs));
@@ -1015,7 +1004,14 @@ fn arguments(
         args.push("--bake-pass-filter".into());
         args.push(request.pass_filter.clone().into());
     }
-    args.push(if request.exr { "--out-exr" } else { "--out-png" }.into());
+    args.push(
+        if request.exr {
+            "--out-exr"
+        } else {
+            "--out-png"
+        }
+        .into(),
+    );
     args.push(output.into());
     args
 }
@@ -2140,11 +2136,16 @@ mod tests {
             Path::new("b"),
             Path::new("c.exr"),
         );
+        let auto_device = if std::env::var("BAKU_GPU").as_deref() != Ok("0") {
+            "AUTO"
+        } else {
+            "CPU"
+        };
         assert_eq!(
             args[4..],
             [
                 "--device",
-                "CPU",
+                auto_device,
                 "--bake-object",
                 "ab000000000000000000000000000007",
                 "--bake-type",
@@ -2739,7 +2740,10 @@ mod tests {
             Path::new("b"),
             Path::new("c.png"),
         );
-        let filter = args.iter().position(|arg| arg == "--bake-pass-filter").unwrap();
+        let filter = args
+            .iter()
+            .position(|arg| arg == "--bake-pass-filter")
+            .unwrap();
         assert_eq!(args[filter + 1], "INDIRECT");
         assert_eq!(args[filter + 2], "--out-png");
         args.clear();

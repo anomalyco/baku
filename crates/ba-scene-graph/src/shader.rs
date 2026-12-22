@@ -919,7 +919,7 @@ mod tests {
                     "image_texture",
                     vec![
                         ("alpha_type", Value::Enum("auto".to_string())),
-                        ("colorspace", Value::Enum("sRGB".to_string())),
+                        ("colorspace", Value::Str("sRGB".to_string())),
                         ("filename", Value::Asset([7u8; 32])),
                     ],
                 ),
@@ -1012,7 +1012,7 @@ mod tests {
                 "image_texture",
                 vec![
                     ("alpha_type", Value::Enum("auto".to_string())),
-                    ("colorspace", Value::Enum("sRGB".to_string())),
+                    ("colorspace", Value::Str("sRGB".to_string())),
                     ("filename", Value::Asset([0u8; 32])),
                 ],
             )],

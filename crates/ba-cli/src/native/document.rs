@@ -79,8 +79,17 @@ pub(super) fn render_job(
             }
         }
     }
-    if params["samples"].is_null() && settings["samples"].as_i64().is_some_and(|n| n > 0) {
-        params["samples"] = settings["samples"].clone();
+    if params["samples"].is_null() {
+        if settings["samples"].as_i64().is_some_and(|n| n > 0) {
+            params["samples"] = settings["samples"].clone();
+        } else if render["samples"].as_i64().is_some_and(|n| n > 0) {
+            params["samples"] = render["samples"].clone();
+        }
+    }
+    if params["device"].is_null()
+        && let Some(device) = settings["device"].as_str()
+    {
+        params["device"] = json!(device);
     }
     if params["percentage"].is_null() {
         let override_size =

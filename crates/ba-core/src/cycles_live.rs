@@ -2281,9 +2281,14 @@ fn blend_has_animation(blend: &ba_blend::Blend<'_>) -> bool {
 pub struct StudioRenderer {
     current: Option<(SceneStore, LiveRenderer)>,
     animated: Option<(crate::dom::NativeEngine, LiveConfig)>,
+    warnings: Vec<String>,
 }
 
 impl StudioRenderer {
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     pub fn load(&mut self, blend: &Path, config: LiveConfig) -> Result<()> {
         self.load_at(blend, None, config)
     }
@@ -2313,13 +2318,9 @@ impl StudioRenderer {
         let has_anim = blend_has_animation(&parsed);
         drop(parsed);
         if has_anim || first_frame.is_some_and(|f| f != saved_frame) {
-            let mut engine = crate::dom::NativeEngine::open(blend)?;
-            if let Some(f) = first_frame
-                && f != engine.frame()
-            {
-                engine.frame_set(f)?;
-            }
-            let fresh = crate::scene::rebuild(&engine.snapshot())?.build()?;
+            let engine = crate::dom::NativeEngine::open_at(blend, first_frame)?;
+            self.warnings = engine.warnings().to_vec();
+            let fresh = (*engine.snapshot()).clone();
             if let Some((store, _)) = &mut self.current {
                 let base = store.head().revision();
                 if store.publish(base, "blend.load", fresh).is_err() {
@@ -2327,7 +2328,7 @@ impl StudioRenderer {
                 }
             }
             if self.current.is_none() {
-                let fresh = crate::scene::rebuild(&engine.snapshot())?.build()?;
+                let fresh = (*engine.snapshot()).clone();
                 let store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
                 store.publish(0, "blend.load", fresh)?;
                 let renderer = LiveRenderer::start(&store, config.clone())?;
@@ -2335,19 +2336,23 @@ impl StudioRenderer {
             }
             if has_anim {
                 self.animated = Some((engine, config));
+            } else {
+                self.animated = None;
             }
             return Ok(());
         }
-        if let Some((store, _)) = &mut self.current {
+        let loaded = if let Some((store, _)) = &mut self.current {
             // Import against this stream's revision, not a fresh revision
             // zero: returning to a prior edit must not reuse tombstoned IDs.
-            crate::blend_bridge::load_blend_to_store(blend, store)?;
+            crate::blend_bridge::load_blend_to_store(blend, store)?
         } else {
             let mut store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
-            crate::blend_bridge::load_blend_to_store(blend, &mut store)?;
+            let loaded = crate::blend_bridge::load_blend_to_store(blend, &mut store)?;
             let renderer = LiveRenderer::start(&store, config)?;
             self.current = Some((store, renderer));
-        }
+            loaded
+        };
+        self.warnings = loaded.sidecar.warnings().to_vec();
         Ok(())
     }
 
@@ -2359,7 +2364,8 @@ impl StudioRenderer {
         if advance {
             if let (Some((engine, config)), Some(target_frame)) = (&mut self.animated, frame) {
                 engine.frame_set(target_frame)?;
-                let fresh = crate::scene::rebuild(&engine.snapshot())?.build()?;
+                self.warnings = engine.warnings().to_vec();
+                let fresh = (*engine.snapshot()).clone();
                 let rotate = match &self.current {
                     Some((store, _)) => {
                         let base = store.head().revision();
@@ -2368,7 +2374,7 @@ impl StudioRenderer {
                     None => true,
                 };
                 if rotate {
-                    let fresh = crate::scene::rebuild(&engine.snapshot())?.build()?;
+                    let fresh = (*engine.snapshot()).clone();
                     let store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
                     store.publish(0, "render.sequence", fresh)?;
                     let renderer = LiveRenderer::start(&store, config.clone())?;

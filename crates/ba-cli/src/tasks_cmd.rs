@@ -231,6 +231,11 @@ fn run_inner(
                 if link && assets.iter().any(|a| a["glb"] == true) {
                     return Err(CliError::validation("link requires .blend collections"));
                 }
+                crate::native::handoff_core_session_to_daemon(
+                    globals,
+                    session,
+                    "task.assemble: requires ba-daemon",
+                )?;
                 return crate::session::call_logical(
                     globals,
                     session,
@@ -337,6 +342,11 @@ fn run_inner(
                         "put --recipe requires --session NAME for the running producer",
                     )
                 })?;
+                crate::native::handoff_core_session_to_daemon(
+                    globals,
+                    session,
+                    "put --recipe: producer session.info requires ba-daemon",
+                )?;
                 let attach = Globals {
                     no_start: true,
                     ..globals.clone()

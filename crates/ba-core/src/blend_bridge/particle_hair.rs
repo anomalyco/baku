@@ -330,7 +330,8 @@ pub(in crate::blend_bridge) fn stage(
             let mut data = b"BAPHAR01".to_vec();
             data.extend(entity);
             data.extend(material);
-            data.extend([shape, 0, 0, 0]);
+            let vis_byte = 0x80u8 | ((crate::blend_bridge::visibility(o) as u8) & 0x3f);
+            data.extend([shape, vis_byte, 0, 0]);
             data.extend((curves as u32).to_le_bytes());
             data.extend((keys as u32).to_le_bytes());
             for (p, r) in strands.positions.iter().zip(&strands.radii) {

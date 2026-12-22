@@ -7,7 +7,7 @@
 
 namespace ba
 {
-inline void read_light_settings(Reader r, CyclesProfile &p, std::map<std::string, RaySettings> &rays)
+inline void read_light_settings_header(Reader &r, CyclesProfile &p)
 {
   const auto mode = r.u32(), steps = r.u32();
   const float rate = r.f32();
@@ -26,23 +26,45 @@ inline void read_light_settings(Reader r, CyclesProfile &p, std::map<std::string
               p.light_threshold >= 0.f && p.light_threshold <= 1.f, "invalid sampler settings");
   p.sobol = sobol;
   p.pixel_filter = int(filter);
+}
+
+inline RaySettings read_ray_settings(Reader &r)
+{
+  RaySettings a;
+  a.flags = r.u32();
+  a.pass = r.u32();
+  a.spread = r.f32();
+  a.receiver = r.u8();
+  a.lights = r.u64();
+  a.blocker = r.u8();
+  a.shadows = r.u64();
+  a.light_flags = r.u32();
+  a.max_bounces = r.u32();
+  require(a.flags < 1024 && a.pass <= 32767 &&
+              a.spread >= 0 && a.spread <= 3.141593f && a.receiver < 64 && a.blocker < 64 &&
+              a.light_flags < 4 && a.max_bounces <= INT32_MAX,
+          "invalid object ray settings");
+  return a;
+}
+
+inline void read_light_settings(Reader r, CyclesProfile &p, std::map<std::string, RaySettings> &rays)
+{
+  read_light_settings_header(r, p);
   while (!r.bytes.empty()) {
     auto name = r.text();
-    RaySettings a;
-    a.flags = r.u32();
-    a.pass = r.u32();
-    a.spread = r.f32();
-    a.receiver = r.u8();
-    a.lights = r.u64();
-    a.blocker = r.u8();
-    a.shadows = r.u64();
-    a.light_flags = r.u32();
-    a.max_bounces = r.u32();
-    require(!name.empty() && a.flags < 1024 && a.pass <= 32767 &&
-                a.spread >= 0 && a.spread <= 3.141593f && a.receiver < 64 && a.blocker < 64 &&
-                a.light_flags < 4 && a.max_bounces <= INT32_MAX &&
-                rays.emplace(std::move(name), a).second,
+    auto a = read_ray_settings(r);
+    require(!name.empty() && rays.emplace(std::move(name), a).second,
             "invalid object ray settings");
+  }
+}
+
+inline void read_light_settings_v2(Reader r, CyclesProfile &p, std::map<Id, RaySettings> &rays)
+{
+  read_light_settings_header(r, p);
+  while (!r.bytes.empty()) {
+    const auto entity = r.id();
+    auto a = read_ray_settings(r);
+    require(entity != Id{} && rays.emplace(entity, a).second, "invalid object ray settings");
   }
 }
 

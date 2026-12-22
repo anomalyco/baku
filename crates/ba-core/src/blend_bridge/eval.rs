@@ -1138,7 +1138,62 @@ pub(super) fn lower_in_with_cage(
     skin: Option<Vec<[f32; 3]>>,
     remaining: &mut usize,
     nodes: &nodes_mesh::NodesContext,
+    evaluated_cage: Option<&mut Option<Mesh>>,
+) -> Result<RenderMesh> {
+    let mut warnings = Vec::new();
+    lower_in_with_cage_impl(
+        file,
+        mesh,
+        object,
+        slots,
+        skin,
+        remaining,
+        nodes,
+        evaluated_cage,
+        &mut warnings,
+        false,
+    )
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_in_with_cage_warnings(
+    file: &Blend<'_>,
+    mesh: &mut Mesh,
+    object: &Object,
+    slots: &[Id],
+    skin: Option<Vec<[f32; 3]>>,
+    remaining: &mut usize,
+    nodes: &NodesContext<'_>,
+    evaluated_cage: Option<&mut Option<Mesh>>,
+    warnings: &mut Vec<String>,
+) -> Result<RenderMesh> {
+    lower_in_with_cage_impl(
+        file,
+        mesh,
+        object,
+        slots,
+        skin,
+        remaining,
+        nodes,
+        evaluated_cage,
+        warnings,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_in_with_cage_impl(
+    file: &Blend<'_>,
+    mesh: &mut Mesh,
+    object: &Object,
+    slots: &[Id],
+    skin: Option<Vec<[f32; 3]>>,
+    remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
     mut evaluated_cage: Option<&mut Option<Mesh>>,
+    warnings: &mut Vec<String>,
+    partial_on_unsupported: bool,
 ) -> Result<RenderMesh> {
     // Fully disabled objects stay available as authored cages for
     // round-tripping. They have no active viewport or render stack.
@@ -1171,15 +1226,37 @@ pub(super) fn lower_in_with_cage(
     }
     // A particle system modifier records the emitter at its stack position
     // and leaves the mesh untouched (MOD_particlesystem.cc, deform_verts).
-    let mut active = object
+    let mut active_modifiers: Vec<_> = object
         .modifiers
         .iter()
         .filter(|m| m.show_render && !skip_in_stack(&m.kind))
-        .peekable();
+        .collect();
+    if partial_on_unsupported
+        && skin.is_none()
+        && active_modifiers
+            .first()
+            .is_some_and(|m| m.kind == "ARMATURE")
+    {
+        let skipped = active_modifiers.remove(0);
+        warnings.push(format!(
+            "Object '{}': unsupported modifier '{}' (ARMATURE): unsupported armature settings (e.g. bone envelopes)",
+            object.name, skipped.name
+        ));
+    }
+    let mut active = active_modifiers.into_iter().peekable();
     let armature = skin.is_some() && active.peek().is_some_and(|m| m.kind == "ARMATURE");
-    let cached = active
+    let mut cached = active
         .peek()
         .is_some_and(|m| cache_geometry::is_cache_modifier(&m.kind));
+    if cached && skin.is_none() && partial_on_unsupported {
+        if let Some(skipped) = active.next() {
+            warnings.push(format!(
+                "Object '{}': unsupported modifier '{}' ({}): unresolved saved cache",
+                object.name, skipped.name, skipped.kind
+            ));
+        }
+        cached = false;
+    }
     if armature || cached {
         active.next();
     }
@@ -1211,6 +1288,8 @@ pub(super) fn lower_in_with_cage(
             nodes,
             None,
             evaluated_cage.as_deref_mut(),
+            warnings,
+            partial_on_unsupported,
         );
         mesh.custom_normals = custom;
         mesh.normals = normals;
@@ -1227,6 +1306,8 @@ pub(super) fn lower_in_with_cage(
             nodes,
             None,
             evaluated_cage,
+            warnings,
+            partial_on_unsupported,
         )
     }?;
     match result {
@@ -1284,6 +1365,7 @@ pub(super) fn emitter_mesh(
     let worlds = std::collections::HashMap::new();
     let poses = std::collections::HashMap::new();
     let nodes = NodesContext::new(&objects, &skins, &worlds, &poses);
+    let mut warnings = Vec::new();
     match run_stack(
         file,
         object,
@@ -1294,6 +1376,8 @@ pub(super) fn emitter_mesh(
         &nodes,
         Some(modifier_old),
         None,
+        &mut warnings,
+        false,
     )? {
         StackResult::Mesh(mesh) => Ok(mesh),
         StackResult::Render(_) => anyhow::bail!("particle modifier not in stack"),
@@ -1373,6 +1457,7 @@ pub(in crate::blend_bridge) fn hair_emitter_pair(
         .find(|m| m.old == modifier_old)
         .context("missing hair modifier summary")?;
     let chain = tail.iter().copied().chain(std::iter::once(sentinel));
+    let mut warnings = Vec::new();
     match run_stack(
         file,
         object,
@@ -1383,6 +1468,8 @@ pub(in crate::blend_bridge) fn hair_emitter_pair(
         nodes,
         Some(modifier_old),
         None,
+        &mut warnings,
+        false,
     )? {
         StackResult::Mesh(mesh) => {
             let deformed_only = !use_modifier_stack
@@ -1514,6 +1601,11 @@ pub(super) fn target_geometry(
 // Flush polygon operations only when the next stage needs a full Mesh
 // domain. The original cage stays borrowed; a failed stage discards the
 // whole replacement rather than publishing a partially evaluated stack.
+enum StepFlow {
+    Continue,
+    Return(Box<StackResult>),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_stack<'a>(
     file: &Blend<'_>,
@@ -1525,6 +1617,8 @@ fn run_stack<'a>(
     nodes: &nodes_mesh::NodesContext,
     stop: Option<u64>,
     mut evaluated_cage: Option<&mut Option<Mesh>>,
+    warnings: &mut Vec<String>,
+    partial_on_unsupported: bool,
 ) -> Result<StackResult> {
     let active: Vec<_> = active.collect();
     let has_nodes = active.iter().any(|m| m.kind == "NODES");
@@ -1607,6 +1701,18 @@ fn run_stack<'a>(
             };
             return Ok(StackResult::Mesh(mesh));
         }
+        let saved_carry = if partial_on_unsupported { carry.clone() } else { None };
+        let saved_beveled = beveled;
+        let saved_masked = masked_current;
+        let saved_ordered = ordered_current;
+        let saved_prev_deform = if partial_on_unsupported {
+            prev_deform_cos.clone()
+        } else {
+            None
+        };
+        let prior_stack_len = stack.len();
+        let mut flushed_this_step = false;
+        let step_result = (|| -> Result<StepFlow> {
         let carried = carry.take();
         let after_bevel = std::mem::take(&mut beveled);
         let after_mask = std::mem::take(&mut masked_current);
@@ -1705,8 +1811,8 @@ fn run_stack<'a>(
                 current = Some(output);
                 // A replay keeps the UV values but not the layer's name.
                 beveled = stack.is_empty();
-                stack.clear();
-                continue;
+                stack.clear(); flushed_this_step = true;
+                return Ok(StepFlow::Continue);
             }
         }
         // A topology planner has no provenance for custom split fans.
@@ -1719,12 +1825,35 @@ fn run_stack<'a>(
                 "EDGE_SPLIT" | "WEIGHTED_NORMAL" | "SUBSURF" | "MULTIRES" | "BOOLEAN"
             )
         {
-            let custom = current.as_ref().unwrap_or(source).custom_normals.as_ref();
-            ensure!(
-                custom.is_none()
-                    || matches!(custom,Some(ba_blend::mesh::CustomNormals::Encoded(_,v)) if v.iter().all(|n| *n==[0,0])),
-                "unsupported custom-normal propagation"
-            );
+            let unsupported_custom = current
+                .as_ref()
+                .unwrap_or(source)
+                .custom_normals
+                .as_ref()
+                .is_some_and(|custom| {
+                    !matches!(
+                        custom,
+                        ba_blend::mesh::CustomNormals::Encoded(_, v)
+                            if v.iter().all(|n| *n == [0, 0])
+                    )
+                });
+            if unsupported_custom {
+                if partial_on_unsupported {
+                    warnings.push(format!(
+                        "Object '{}': modifier '{}' ({}) dropped custom split normals (unsupported custom-normal propagation)",
+                        object.name, m.name, m.kind
+                    ));
+                    if let Some(cur) = current.as_mut() {
+                        cur.custom_normals = None;
+                    } else {
+                        let mut dropped = source.clone();
+                        dropped.custom_normals = None;
+                        current = Some(dropped);
+                    }
+                } else {
+                    anyhow::bail!("unsupported custom-normal propagation");
+                }
+            }
         }
         if matches!(
             m.kind.as_str(),
@@ -1757,7 +1886,7 @@ fn run_stack<'a>(
                     &stack,
                     remaining,
                 )?);
-                stack.clear();
+                stack.clear(); flushed_this_step = true;
                 after_ordered = subsurf_ord;
             }
             if m.kind == "MASK"
@@ -1789,7 +1918,11 @@ fn run_stack<'a>(
             current = Some(
                 match m.kind.as_str() {
                     "CORRECTIVE_SMOOTH" => {
-                        let mut output = current.take().unwrap_or_else(|| source.clone());
+                        let mut output = if partial_on_unsupported {
+                            current.as_ref().unwrap_or(source).clone()
+                        } else {
+                            current.take().unwrap_or_else(|| source.clone())
+                        };
                         stack_geometry::corrective(
                             file,
                             object,
@@ -1859,7 +1992,11 @@ fn run_stack<'a>(
                         weight_mix_geometry::apply(file, m.old, mesh)
                     }
                     "WEIGHTED_NORMAL" => {
-                        let mut output = current.take().unwrap_or_else(|| source.clone());
+                        let mut output = if partial_on_unsupported {
+                            current.as_ref().unwrap_or(source).clone()
+                        } else {
+                            current.take().unwrap_or_else(|| source.clone())
+                        };
                         weighted_geometry::apply(
                             file.get(m.old).context("missing weighted normal")?,
                             &mut output,
@@ -1880,7 +2017,7 @@ fn run_stack<'a>(
                     carry = Some(g);
                 }
             }
-            continue;
+            return Ok(StepFlow::Continue);
         }
         if m.kind == "MULTIRES" {
             // MDisps is indexed by the authored loops. Earlier topology
@@ -1899,20 +2036,19 @@ fn run_stack<'a>(
             if stage.level(render) == 0 {
                 // Disabled subdivision is an identity. Finish through
                 // the usual cage path (budget and flat cap handling).
-                continue;
+                return Ok(StepFlow::Continue);
             }
             let output = stage.evaluate(mesh, render, remaining)?;
             if active.peek().is_none() {
                 // The subdivision planner has already checked its 3M
                 // corner limit. Stream the final cage straight to BSG1.
                 store_cage(&mut evaluated_cage, &output);
-                return Ok(StackResult::Render(geometry::lower_owned(
-                    output,
-                    slots.to_vec(),
-                )?));
+                return Ok(StepFlow::Return(Box::new(StackResult::Render(
+                    geometry::lower_owned(output, slots.to_vec())?,
+                ))));
             }
             current = Some(output);
-            continue;
+            return Ok(StepFlow::Continue);
         }
         if m.kind == "SKIN" {
             // On a loose edge Subsurf inserts spline-interpolated
@@ -1936,19 +2072,28 @@ fn run_stack<'a>(
                 )
                 .context("unsupported skin graph")?,
             );
-            stack.clear();
-            continue;
+            stack.clear(); flushed_this_step = true;
+            return Ok(StepFlow::Continue);
         }
         if m.kind == "ARMATURE" {
             // Only an armature below other modifiers reaches this point: it
             // deforms what they generated, with the weights they propagated.
             let was_ordered = stack.is_empty() && (current.is_none() || after_ordered);
             let mut mesh = if stack.is_empty() {
-                current.take().unwrap_or_else(|| source.clone())
+                if partial_on_unsupported {
+                    current.as_ref().unwrap_or(source).clone()
+                } else {
+                    current.take().unwrap_or_else(|| source.clone())
+                }
             } else {
                 let evaluated = evaluate(current.as_ref().unwrap_or(source), &stack, remaining)?;
-                stack.clear();
-                evaluated
+                stack.clear(); flushed_this_step = true;
+                if partial_on_unsupported {
+                    current = Some(evaluated);
+                    current.as_ref().unwrap().clone()
+                } else {
+                    evaluated
+                }
             };
             charge(remaining, mesh.corner_verts.len().max(mesh.positions.len()))?;
             ensure!(
@@ -1970,22 +2115,31 @@ fn run_stack<'a>(
                 carry = Some(g);
             }
             current = Some(mesh);
-            continue;
+            return Ok(StepFlow::Continue);
         }
         if m.kind == "NODES"
             && let Some(angle) = smooth_geometry::decode(file, m.old)
         {
             let mut mesh = if stack.is_empty() {
-                current.take().unwrap_or_else(|| source.clone())
+                if partial_on_unsupported {
+                    current.as_ref().unwrap_or(source).clone()
+                } else {
+                    current.take().unwrap_or_else(|| source.clone())
+                }
             } else {
                 let evaluated = evaluate(current.as_ref().unwrap_or(source), &stack, remaining)?;
-                stack.clear();
-                evaluated
+                stack.clear(); flushed_this_step = true;
+                if partial_on_unsupported {
+                    current = Some(evaluated);
+                    current.as_ref().unwrap().clone()
+                } else {
+                    evaluated
+                }
             };
             charge(remaining, mesh.corner_verts.len().max(mesh.positions.len()))?;
             smooth_geometry::apply(&mut mesh, angle)?;
             current = Some(mesh);
-            continue;
+            return Ok(StepFlow::Continue);
         }
         if m.kind == "NODES" {
             // The interpreter reads Blender's element order off a mesh: the
@@ -2005,7 +2159,7 @@ fn run_stack<'a>(
                     &stack,
                     remaining,
                 )?);
-                stack.clear();
+                stack.clear(); flushed_this_step = true;
                 after_ordered = subsurf_ord;
             }
             if let Some(cur) = current.as_mut() {
@@ -2039,18 +2193,18 @@ fn run_stack<'a>(
                 current = Some(generated);
                 ordered_current = true;
                 carry = Some(geo);
-                continue;
+                return Ok(StepFlow::Continue);
             }
             if let Some(generated) =
                 surface_geometry::evaluate(file, object, m.old, mesh, remaining)
             {
                 current = Some(generated);
-                continue;
+                return Ok(StepFlow::Continue);
             }
             if let Some(generated) = nodes_geometry::evaluate(file, object, m.old, mesh, remaining)
             {
                 current = Some(generated?);
-                continue;
+                return Ok(StepFlow::Continue);
             }
             ensure!(
                 index == 0 && active.peek().is_none(),
@@ -2065,7 +2219,7 @@ fn run_stack<'a>(
                 .context("missing generated material")?;
             generated.material_indices = vec![slot as i32; generated.face_count()];
             current = Some(generated);
-            continue;
+            return Ok(StepFlow::Continue);
         }
         if matches!(m.kind.as_str(), "SUBSURF" | "MIRROR")
             && matches!(
@@ -2081,7 +2235,7 @@ fn run_stack<'a>(
                 shell_sharp_edges(mesh, &mut shell);
             }
             current = Some(shell);
-            stack.clear();
+            stack.clear(); flushed_this_step = true;
         }
         if matches!(m.kind.as_str(), "SUBSURF" | "SOLIDIFY")
             && !stack.is_empty()
@@ -2092,7 +2246,20 @@ fn run_stack<'a>(
                 &stack,
                 remaining,
             )?);
-            stack.clear();
+            stack.clear(); flushed_this_step = true;
+        }
+        if m.kind == "ARRAY"
+            && !stack.is_empty()
+            && file
+                .get(m.old)
+                .is_some_and(|v| v.ty() == "ArrayModifierData" && v.int("fit_type") != 0)
+        {
+            current = Some(evaluate(
+                current.as_ref().unwrap_or(source),
+                &stack,
+                remaining,
+            )?);
+            stack.clear(); flushed_this_step = true;
         }
         let mesh = current.as_ref().unwrap_or(source);
         if m.kind == "TRIANGULATE" {
@@ -2103,49 +2270,67 @@ fn run_stack<'a>(
                 quad: v.int("quad_method"),
                 ngon: v.int("ngon_method"),
             });
-            continue;
+            return Ok(StepFlow::Continue);
         }
         if m.kind == "BOOLEAN" {
+            let operand =
+                boolean::decode(file, object, m, remaining).context("unsupported boolean")?;
             if let Some(cur) = current.as_mut() {
                 cur.custom_normals = None;
             }
-            let operand =
-                boolean::decode(file, object, m, remaining).context("unsupported boolean")?;
             stack.push(Step::Boolean(operand));
-            continue;
+            return Ok(StepFlow::Continue);
         }
         if m.kind == "DISPLACE"
             && let Some(settings) = noise_geometry::decode(file, object, m.old)
         {
             stack.push(Step::VectorNoise(settings));
-            continue;
+            return Ok(StepFlow::Continue);
         }
         if m.kind == "DISPLACE"
             && let Some(settings) = clouds::decode(file, m)
         {
             stack.push(Step::Clouds(settings));
-            continue;
+            return Ok(StepFlow::Continue);
         }
-        if m.kind == "DISPLACE" && modifiers::decode(file, object, mesh, m).is_none() {
-            if !stack.is_empty() {
-                current = Some(evaluate(
-                    current.as_ref().unwrap_or(source),
-                    &stack,
+        if m.kind == "DISPLACE" {
+            let decoded = modifiers::decode_checked(file, object, mesh, m);
+            if let Err(reason) = decoded {
+                if !stack.is_empty() {
+                    current = Some(evaluate(
+                        current.as_ref().unwrap_or(source),
+                        &stack,
+                        remaining,
+                    )?);
+                    stack.clear(); flushed_this_step = true;
+                }
+                let cur_mesh = current.as_ref().unwrap_or(source);
+                charge(
                     remaining,
-                )?);
-                stack.clear();
+                    cur_mesh.corner_verts.len().max(cur_mesh.positions.len()),
+                )?;
+                let displaced = match displace_image::apply(file, m.old, cur_mesh) {
+                    Some(displaced) => displaced,
+                    None if partial_on_unsupported => {
+                        return Err(anyhow::Error::msg(reason));
+                    }
+                    None => anyhow::bail!("unsupported image displace"),
+                };
+                current = Some(displaced);
+                return Ok(StepFlow::Continue);
             }
-            let cur_mesh = current.as_ref().unwrap_or(source);
-            charge(
-                remaining,
-                cur_mesh.corner_verts.len().max(cur_mesh.positions.len()),
-            )?;
-            let displaced = displace_image::apply(file, m.old, cur_mesh)
-                .context("unsupported image displace")?;
-            current = Some(displaced);
-            continue;
         }
-        let op = modifiers::decode(file, object, mesh, m).context("unsupported modifier")?;
+        let op = match modifiers::decode_checked(file, object, mesh, m) {
+            Ok(op) => op,
+            Err(reason) => {
+                let err = anyhow::Error::msg(reason);
+                return Err(if partial_on_unsupported {
+                    err
+                } else {
+                    err.context("unsupported modifier")
+                });
+            }
+        };
         let raw = file.get(m.old).context("missing modifier")?;
         if let Modifier::Mirror(ref mirror) = op {
             // Blender merges corresponding pairs per axis, testing the
@@ -2208,7 +2393,7 @@ fn run_stack<'a>(
                 );
                 if !stack.is_empty() {
                     current = Some(evaluate(mesh, &stack, remaining)?);
-                    stack.clear();
+                    stack.clear(); flushed_this_step = true;
                 }
                 let weights = if raw.int("lim_flags") == 16 {
                     ensure!(current.is_none(), "missing authored weights");
@@ -2247,9 +2432,9 @@ fn run_stack<'a>(
                         &stack,
                         remaining,
                     )?);
-                    stack.clear();
+                    stack.clear(); flushed_this_step = true;
                 }
-                continue;
+                return Ok(StepFlow::Continue);
             }
             if let Modifier::Bevel(bevel) = &op
                 && raw.int("flags") & (1 << 15) != 0
@@ -2262,7 +2447,7 @@ fn run_stack<'a>(
                 let mut output = evaluate(mesh, &[Step::Geometry(op, angle)], remaining)?;
                 stack_geometry::harden(mesh, &mut output, segments)?;
                 current = Some(output);
-                continue;
+                return Ok(StepFlow::Continue);
             }
             if matches!(&op, Modifier::Subsurf(_)) {
                 // Blender 2.80 migration sets missing quality to min(renderLevels, 3)
@@ -2290,10 +2475,41 @@ fn run_stack<'a>(
                     })
                 {
                     current = Some(evaluate(mesh, &stack, remaining)?);
-                    stack.clear();
+                    stack.clear(); flushed_this_step = true;
                 }
             } else {
                 stack.push(Step::Geometry(op, angle));
+            }
+        }
+        Ok(StepFlow::Continue)
+        })();
+        match step_result {
+            Ok(StepFlow::Continue) => {}
+            Ok(StepFlow::Return(result)) => return Ok(*result),
+            Err(err) => {
+                if !partial_on_unsupported {
+                    return Err(err);
+                }
+                carry = saved_carry;
+                beveled = saved_beveled;
+                masked_current = saved_masked;
+                ordered_current = saved_ordered;
+                prev_deform_cos = saved_prev_deform;
+                if flushed_this_step {
+                    stack.clear();
+                } else {
+                    stack.truncate(prior_stack_len);
+                    if !stack.is_empty() {
+                        let base = current.as_ref().unwrap_or(source);
+                        let flushed = evaluate(base, &stack, remaining)?;
+                        current = Some(flushed);
+                        stack.clear();
+                    }
+                }
+                warnings.push(format!(
+                    "Object '{}': unsupported modifier '{}' ({}): {:#}",
+                    object.name, m.name, m.kind, err
+                ));
             }
         }
     }

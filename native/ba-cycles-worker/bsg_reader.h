@@ -102,6 +102,7 @@ struct Instance {
   uint32_t random_id = 0;
   bool has_random_id = false;
   std::array<float, 3> dupli_generated{0, 0, 0};
+  std::vector<std::pair<std::string, std::array<float, 4>>> object_attrs;
   RaySettings rays{};
   bool operator==(const Instance &) const = default;
 };
@@ -137,6 +138,7 @@ struct Material {
   Hash volume_marker{};
   // Cycles moves the vertices of meshes with true displacement in place.
   bool displaced = false;
+  std::vector<Hash> asset_hashes;
 };
 struct TextureAsset {
   std::string path, ies;

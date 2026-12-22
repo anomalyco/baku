@@ -4,7 +4,6 @@
 use ba_blend::{Blend, Value};
 use ba_scene_graph::{Scene, wire};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write;
 
 pub(super) fn properties<'a>(id: Value<'a>, name: &str) -> Option<Value<'a>> {
     ["id.system_properties", "id.properties"]
@@ -178,16 +177,105 @@ pub(in crate::blend_bridge) fn adaptive_profile(
     }
 }
 
-pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
-    let Some(source) = file
+struct ObjectLightSettings {
+    flags: u32,
+    pass: u32,
+    spread: f32,
+    light_flags: u32,
+    max_bounces: u32,
+    l: (u8, u64),
+    s: (u8, u64),
+}
+
+fn object_settings(
+    o: &Value<'_>,
+    lights: &Sets,
+    shadows: &Sets,
+) -> Option<ObjectLightSettings> {
+    let visibility = o
+        .field("visibility_flag")
+        .or_else(|| o.field("restrictflag"))
+        .map_or(0, |v| v.int(""));
+    let mut flags = ((visibility as u32) >> 9) & 3;
+    let pass = o.int("index").clamp(0, 32767) as u32;
+    let mut spread = std::f32::consts::PI;
+    let mut light_flags = 0u32;
+    let mut max_bounces = 1024u32;
+    if o.int("type") == 10
+        && let Some(light) = o.follow("data")
+        && matches!(light.ty(), "Light" | "Lamp")
+    {
+        if light.int("type") == 4
+            && let Some(field) = light.field("area_spread")
+        {
+            let angle = field.float("");
+            if (0.0..=std::f32::consts::PI).contains(&angle) {
+                spread = angle;
+            }
+        }
+        let cycles = properties(light, "cycles");
+        let fields = light_cycles(light.int("mode"), &|name| number(cycles, name));
+        if !fields.cast_shadow {
+            flags |= 4;
+        }
+        if !fields.mis {
+            flags |= 8;
+        }
+        light_flags = u32::from(fields.portal) | (u32::from(fields.caustics) << 1);
+        max_bounces = fields.max_bounces;
+    }
+    let link = |sets: &Sets| {
+        (
+            *sets.receiver.get(&o.old()).unwrap_or(&0),
+            *sets.membership.get(&o.old()).unwrap_or(&u64::MAX),
+        )
+    };
+    let l = link(lights);
+    let s = link(shadows);
+    if flags == 0
+        && pass == 0
+        && spread == std::f32::consts::PI
+        && light_flags == 0
+        && max_bounces == 1024
+        && l == (0, u64::MAX)
+        && s == l
+    {
+        return None;
+    }
+    Some(ObjectLightSettings {
+        flags,
+        pass,
+        spread,
+        light_flags,
+        max_bounces,
+        l,
+        s,
+    })
+}
+
+fn append_object_settings(data: &mut Vec<u8>, settings: ObjectLightSettings) {
+    data.extend(settings.flags.to_le_bytes());
+    data.extend(settings.pass.to_le_bytes());
+    data.extend(settings.spread.abs().to_le_bytes());
+    for (set, mask) in [settings.l, settings.s] {
+        data.push(set);
+        data.extend(mask.to_le_bytes());
+    }
+    data.extend(settings.light_flags.to_le_bytes());
+    data.extend(settings.max_bounces.to_le_bytes());
+}
+
+fn settings_header(
+    file: &Blend<'_>,
+    scene: &mut Scene,
+    tag: &[u8],
+) -> Option<(Vec<u8>, bool)> {
+    let source = file
         .ids("GLOB")
         .next()
         .and_then(|g| g.follow("curscene"))
         .filter(|v| v.ty() == "Scene")
-        .or_else(|| file.ids("SC").next())
-    else {
-        return;
-    };
+        .or_else(|| file.ids("SC").next())?;
     let group = properties(source, "cycles");
     let dither = source.field("r.dither_intensity").map(|f| f.float(""));
     let adaptive = adaptive_profile(&|name| number(group, name), dither);
@@ -198,17 +286,16 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
             || adaptive.adaptive_min_samples != 0
             || adaptive.dither_intensity != 0.0)
     {
-        let _ = write!(
-            scene.provenance,
+        scene.provenance.push_str(&format!(
             "\ncycles-v2 {} {} {} {}",
             u32::from(adaptive.use_adaptive_sampling),
             adaptive.adaptive_threshold,
             adaptive.adaptive_min_samples,
             adaptive.dither_intensity
-        );
+        ));
     }
     let (reflective, refractive, biased) = caustic_settings(&|name| number(group, name));
-    let mut data = b"BALIT001".to_vec();
+    let mut data = tag.to_vec();
     let settings = u32::from(reflective) | (u32::from(refractive) << 1) | (u32::from(biased) << 2);
     let steps = number(group, "volume_max_steps")
         .filter(|v| (2.0..i32::MAX as f32).contains(v))
@@ -238,6 +325,25 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
     data.extend(filter.to_le_bytes());
     data.extend(width.to_le_bytes());
     data.extend(threshold.abs().to_le_bytes());
+    let default_header = settings == 3
+        && steps == 1024
+        && rate == 1.
+        && !sobol
+        && filter == 2
+        && width == 1.5
+        && threshold == 0.01;
+    Some((data, default_header))
+}
+
+fn insert_light_settings(scene: &mut Scene, data: Vec<u8>) {
+    let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
+    scene.assets.0.insert(hash[..16].try_into().unwrap(), data);
+}
+
+pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
+    let Some((mut data, default_header)) = settings_header(file, scene, b"BALIT001") else {
+        return;
+    };
     let objects: Vec<_> = file.ids("OB").collect();
     let lights = linking(&objects, "receiver_collection").unwrap_or_default();
     let shadows = linking(&objects, "blocker_collection").unwrap_or_default();
@@ -250,79 +356,45 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
         if name.is_empty() || unique[name] != 1 {
             continue;
         }
-        let visibility = o
-            .field("visibility_flag")
-            .or_else(|| o.field("restrictflag"))
-            .map_or(0, |v| v.int(""));
-        let mut flags = ((visibility as u32) >> 9) & 3;
-        let pass = o.int("index").clamp(0, 32767) as u32;
-        let mut spread = std::f32::consts::PI;
-        let mut light_flags = 0u32;
-        let mut max_bounces = 1024u32;
-        if o.int("type") == 10
-            && let Some(light) = o.follow("data")
-            && matches!(light.ty(), "Light" | "Lamp")
-        {
-            if light.int("type") == 4
-                && let Some(field) = light.field("area_spread")
-            {
-                let angle = field.float("");
-                if (0.0..=std::f32::consts::PI).contains(&angle) {
-                    spread = angle;
-                }
-            }
-            let cycles = properties(light, "cycles");
-            let fields = light_cycles(light.int("mode"), &|name| number(cycles, name));
-            if !fields.cast_shadow {
-                flags |= 4;
-            }
-            if !fields.mis {
-                flags |= 8;
-            }
-            light_flags = u32::from(fields.portal) | (u32::from(fields.caustics) << 1);
-            max_bounces = fields.max_bounces;
-        }
-        let link = |sets: &Sets| {
-            (
-                *sets.receiver.get(&o.old()).unwrap_or(&0),
-                *sets.membership.get(&o.old()).unwrap_or(&u64::MAX),
-            )
-        };
-        let l = link(&lights);
-        let s = link(&shadows);
-        if flags == 0
-            && pass == 0
-            && spread == std::f32::consts::PI
-            && light_flags == 0
-            && max_bounces == 1024
-            && l == (0, u64::MAX)
-            && s == l
-        {
+        let Some(settings) = object_settings(&o, &lights, &shadows) else {
             continue;
-        }
+        };
         data.extend((name.len() as u32).to_le_bytes());
         data.extend(name.as_bytes());
-        data.extend(flags.to_le_bytes());
-        data.extend(pass.to_le_bytes());
-        data.extend(spread.abs().to_le_bytes());
-        for (set, mask) in [l, s] {
-            data.push(set);
-            data.extend(mask.to_le_bytes());
-        }
-        data.extend(light_flags.to_le_bytes());
-        data.extend(max_bounces.to_le_bytes());
+        append_object_settings(&mut data, settings);
     }
-    if data.len() == 36
-        && settings == 3
-        && steps == 1024
-        && rate == 1.
-        && !sobol
-        && filter == 2
-        && width == 1.5
-        && threshold == 0.01
-    {
+    if data.len() == 36 && default_header {
         return;
     }
-    let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
-    scene.assets.0.insert(hash[..16].try_into().unwrap(), data);
+    insert_light_settings(scene, data);
+}
+
+#[allow(dead_code)]
+pub(in crate::blend_bridge) fn sync_with_ids(
+    file: &Blend<'_>,
+    scene: &mut Scene,
+    object_id: &impl Fn(u64) -> ba_scene_graph::Id,
+) {
+    let Some((mut data, default_header)) = settings_header(file, scene, b"BALIT002") else {
+        return;
+    };
+    let objects: Vec<_> = file.ids("OB").collect();
+    let lights = linking(&objects, "receiver_collection").unwrap_or_default();
+    let shadows = linking(&objects, "blocker_collection").unwrap_or_default();
+    for o in objects {
+        let Some(settings) = object_settings(&o, &lights, &shadows) else {
+            continue;
+        };
+        data.extend(object_id(o.old()));
+        append_object_settings(&mut data, settings);
+    }
+    if data.len() == 36 && default_header {
+        return;
+    }
+    insert_light_settings(scene, data);
+}
+
+#[allow(dead_code)]
+pub(in crate::blend_bridge) fn sync(file: &Blend<'_>, scene: &mut Scene) {
+    apply(file, scene);
 }

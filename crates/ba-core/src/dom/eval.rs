@@ -822,140 +822,118 @@ fn low_byte(
 /// Hooks are host-side evaluators, never executable data from the blend.
 pub type StackHook = Arc<dyn GpuStackEvaluator + Send + Sync>;
 
-impl super::Document {
-    /// Driver values are evaluated on a transient copy. In particular, a
-    /// frame seek must never bake a sampled value into the author's base pose.
-    /// Feed the copy to the regular bridge *before* parenting and constraints.
-    fn sample_channels(&mut self) -> Result<()> {
-        let file = self.file.blend();
-        let endian = file.header().endian;
-        let frame = self.frame() as f32 + super::scene(file).map_or(0., |s| s.float("r.subframe"));
-        let mut actions_cache: Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)> =
-            None;
-        let mut patches: Vec<(super::Key, usize, Vec<u8>)> = Vec::new();
-        let mut flags = Vec::new();
+/// Sample animated channels and drivers on the authored stream and return
+/// the patched bytes when any channel differs from the authored value.
+pub(crate) fn compute_channel_patches(file: &ba_blend::Blend<'static>) -> Result<Option<Vec<u8>>> {
+    let endian = file.header().endian;
+    let frame = super::scene(file).map_or(1f32, |s| s.int("r.cfra") as f32 + s.float("r.subframe"));
+    let mut actions_cache: Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)> = None;
+    let mut patches: Vec<(super::Key, usize, Vec<u8>)> = Vec::new();
+    let mut flags = Vec::new();
 
-        let eval_adt =
-            |owner: ba_blend::Value<'_>,
-             sample_action: bool,
-             only_visibility: bool,
-             cache: &mut Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)>|
-             -> Option<(ba_anim::action::Values, ba_anim::action::Values)> {
-                let adt = owner.follow("adt")?;
-                let mut action_vals = ba_anim::action::Values::new();
-                if sample_action
-                    && let Some(data) = ba_anim::action::anim_data(owner)
-                    && (data.action != 0 || !data.tracks.is_empty())
-                {
-                    let (actions, stacks) = cache.get_or_insert_with(|| {
-                        let acts: Vec<_> = file.actions().collect();
-                        let st = ba_anim::fmodifier::stacks(file, &acts);
-                        (acts, st)
-                    });
-                    if let Ok(mut sampled) = ba_anim::action::evaluate_with(
-                        &data,
-                        actions,
-                        frame,
-                        &ba_anim::action::Values::new(),
-                        stacks,
-                    ) {
-                        if only_visibility {
-                            sampled.retain(|(path, _), _| visibility_bit(path).is_some());
+    let eval_adt =
+        |owner: ba_blend::Value<'_>,
+         sample_action: bool,
+         only_visibility: bool,
+         cache: &mut Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)>|
+         -> Option<(ba_anim::action::Values, ba_anim::action::Values)> {
+            let adt = owner.follow("adt")?;
+            let mut action_vals = ba_anim::action::Values::new();
+            if sample_action
+                && let Some(data) = ba_anim::action::anim_data(owner)
+                && (data.action != 0 || !data.tracks.is_empty())
+            {
+                let (actions, stacks) = cache.get_or_insert_with(|| {
+                    let acts: Vec<_> = file.actions().collect();
+                    let st = ba_anim::fmodifier::stacks(file, &acts);
+                    (acts, st)
+                });
+                if let Ok(mut sampled) = ba_anim::action::evaluate_with(
+                    &data,
+                    actions,
+                    frame,
+                    &ba_anim::action::Values::new(),
+                    stacks,
+                ) {
+                    if only_visibility {
+                        sampled.retain(|(path, _), _| visibility_bit(path).is_some());
+                    }
+                    action_vals = sampled;
+                }
+            }
+            let mut driver_vals = ba_anim::action::Values::new();
+            // An existing file can contain non-simple drivers, and a
+            // simple one can divide by zero. Those channels keep their
+            // authored value; there is no interpreter fallback.
+            if adt.ptr("drivers.first") != 0
+                && let Ok(drivers) = ba_anim::driver::Drivers::read_at(owner, frame)
+            {
+                let mut driven = action_vals.clone();
+                if drivers.evaluate(frame, &mut driven).is_ok() {
+                    for (dpath, dindex) in drivers.driven_channels() {
+                        if let Some(&val) = driven.get(&(dpath.to_owned(), dindex)) {
+                            driver_vals.insert((dpath.to_owned(), dindex), val);
                         }
-                        action_vals = sampled;
                     }
                 }
-                let mut driver_vals = ba_anim::action::Values::new();
-                // An existing file can contain non-simple drivers, and a
-                // simple one can divide by zero. Those channels keep their
-                // authored value; there is no interpreter fallback.
-                if adt.ptr("drivers.first") != 0
-                    && let Ok(drivers) = ba_anim::driver::Drivers::read_at(owner, frame)
-                {
-                    let mut driven = action_vals.clone();
-                    if drivers.evaluate(frame, &mut driven).is_ok() {
-                        for (dpath, dindex) in drivers.driven_channels() {
-                            if let Some(&val) = driven.get(&(dpath.to_owned(), dindex)) {
-                                driver_vals.insert((dpath.to_owned(), dindex), val);
-                            }
-                        }
-                    }
-                }
-                Some((action_vals, driver_vals))
-            };
+            }
+            Some((action_vals, driver_vals))
+        };
 
-        for code in ["OB", "CA", "LA", "MA", "WO"] {
-            for id in file.ids(code) {
-                let sample_action = code != "OB"
-                    || ba_anim::action::anim_data(id)
-                        .is_some_and(|data| keys_visibility(file, &data));
-                if let Some((action_vals, driver_vals)) =
-                    eval_adt(id, sample_action, code == "OB", &mut actions_cache)
-                {
-                    let embedded_tree = matches!(code, "MA" | "WO" | "LA")
-                        .then(|| id.follow("nodetree").filter(|t| t.ty() == "bNodeTree"))
-                        .flatten();
-                    for values in [action_vals, driver_vals] {
-                        for ((path, index), value) in values {
-                            if code == "OB"
-                                && let Some(bit) = visibility_bit(&path)
-                            {
-                                flags.extend(visibility_patch(id, bit, value, endian));
-                                continue;
-                            }
-                            if let Some(tree) = embedded_tree
-                                && let Some(patch) =
-                                    node_socket_patch(id.old(), tree, &path, index, value, endian)
-                            {
-                                patches.push(patch);
-                                continue;
-                            }
-                            let Some(field) = channel_field(id, &path, index) else {
-                                continue;
-                            };
-                            let Some(slot) = id.field(field.0).and_then(|v| v.at(field.1)) else {
-                                continue;
-                            };
-                            if slot.bytes().len() == 4 && slot.ty() == "float" && value.is_finite()
-                            {
-                                let [min, max] = field.2;
-                                let bytes = float_bytes(value.clamp(min, max), endian);
-                                if slot.bytes() != bytes.as_slice() {
-                                    patches.push((
-                                        super::Key::id(id.old()),
-                                        slot.offset(),
-                                        bytes.to_vec(),
-                                    ));
-                                }
-                            }
+    for code in ["OB", "CA", "LA", "MA", "WO"] {
+        for id in file.ids(code) {
+            let sample_action = code != "OB"
+                || ba_anim::action::anim_data(id).is_some_and(|data| keys_visibility(file, &data));
+            if let Some((action_vals, driver_vals)) =
+                eval_adt(id, sample_action, code == "OB", &mut actions_cache)
+            {
+                let embedded_tree = matches!(code, "MA" | "WO" | "LA")
+                    .then(|| id.follow("nodetree").filter(|t| t.ty() == "bNodeTree"))
+                    .flatten();
+                for values in [action_vals, driver_vals] {
+                    for ((path, index), value) in values {
+                        if code == "OB"
+                            && let Some(bit) = visibility_bit(&path)
+                        {
+                            flags.extend(visibility_patch(id, bit, value, endian));
+                            continue;
                         }
-                    }
-                }
-                if matches!(code, "MA" | "WO" | "LA")
-                    && let Some(tree) = id.follow("nodetree").filter(|t| t.ty() == "bNodeTree")
-                    && let Some((action_vals, driver_vals)) =
-                        eval_adt(tree, true, false, &mut actions_cache)
-                {
-                    for values in [action_vals, driver_vals] {
-                        for ((path, index), value) in values {
-                            if let Some(patch) =
+                        if let Some(tree) = embedded_tree
+                            && let Some(patch) =
                                 node_socket_patch(id.old(), tree, &path, index, value, endian)
-                            {
-                                patches.push(patch);
+                        {
+                            patches.push(patch);
+                            continue;
+                        }
+                        let Some(field) = channel_field(id, &path, index) else {
+                            continue;
+                        };
+                        let Some(slot) = id.field(field.0).and_then(|v| v.at(field.1)) else {
+                            continue;
+                        };
+                        if slot.bytes().len() == 4 && slot.ty() == "float" && value.is_finite() {
+                            let [min, max] = field.2;
+                            let bytes = float_bytes(value.clamp(min, max), endian);
+                            if slot.bytes() != bytes.as_slice() {
+                                patches.push((
+                                    super::Key::id(id.old()),
+                                    slot.offset(),
+                                    bytes.to_vec(),
+                                ));
                             }
                         }
                     }
                 }
             }
-        }
-        for tree in file.ids("NT") {
-            if let Some((action_vals, driver_vals)) =
-                eval_adt(tree, true, false, &mut actions_cache)
+            if matches!(code, "MA" | "WO" | "LA")
+                && let Some(tree) = id.follow("nodetree").filter(|t| t.ty() == "bNodeTree")
+                && let Some((action_vals, driver_vals)) =
+                    eval_adt(tree, true, false, &mut actions_cache)
             {
                 for values in [action_vals, driver_vals] {
                     for ((path, index), value) in values {
                         if let Some(patch) =
-                            node_socket_patch(tree.old(), tree, &path, index, value, endian)
+                            node_socket_patch(id.old(), tree, &path, index, value, endian)
                         {
                             patches.push(patch);
                         }
@@ -963,51 +941,93 @@ impl super::Document {
                 }
             }
         }
-        self.evaluated = None;
-        if !patches.is_empty() || !flags.is_empty() {
-            let mut edit = super::Edit::new(file);
-            for (old, offset, bit, hidden) in flags {
-                let byte = edit
-                    .bytes_mut(super::Key::id(old))?
-                    .get_mut(offset)
-                    .ok_or_else(|| ShimError::range("visibility flags outside the object"))?;
-                *byte = if hidden { *byte | bit } else { *byte & !bit };
-            }
-            for (key, offset, bytes) in patches {
-                let end = offset
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| ShimError::range("channel patch offset overflow"))?;
-                let dst = edit
-                    .bytes_mut(key)?
-                    .get_mut(offset..end)
-                    .ok_or_else(|| ShimError::range("channel patch outside block"))?;
-                dst.copy_from_slice(&bytes);
-            }
-            let (sampled, graph) = lower_in_memory(
-                &edit.finish()?,
-                &self.path,
-                Some(self.file.namespace()),
-                Some(self.file.document_id()),
-                Some(&self.eval_cache),
-            )?;
-            self.graph = graph;
-            self.evaluated = Some(sampled);
-        }
-        Ok(())
     }
+    for tree in file.ids("NT") {
+        if let Some((action_vals, driver_vals)) = eval_adt(tree, true, false, &mut actions_cache) {
+            for values in [action_vals, driver_vals] {
+                for ((path, index), value) in values {
+                    if let Some(patch) =
+                        node_socket_patch(tree.old(), tree, &path, index, value, endian)
+                    {
+                        patches.push(patch);
+                    }
+                }
+            }
+        }
+    }
+    if patches.is_empty() && flags.is_empty() {
+        return Ok(None);
+    }
+    let mut edit = super::Edit::new(file);
+    for (old, offset, bit, hidden) in flags {
+        let byte = edit
+            .bytes_mut(super::Key::id(old))?
+            .get_mut(offset)
+            .ok_or_else(|| ShimError::range("visibility flags outside the object"))?;
+        *byte = if hidden { *byte | bit } else { *byte & !bit };
+    }
+    for (key, offset, bytes) in patches {
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or_else(|| ShimError::range("channel patch offset overflow"))?;
+        let dst = edit
+            .bytes_mut(key)?
+            .get_mut(offset..end)
+            .ok_or_else(|| ShimError::range("channel patch outside block"))?;
+        dst.copy_from_slice(&bytes);
+    }
+    Ok(Some(edit.finish()?))
+}
 
+impl super::Document {
     /// Lower the authored bytes again and reapply sampled channels and stacks.
     pub(super) fn reevaluated(&self) -> Result<Self> {
         let mut doc = self.clone();
         self.eval_cache.clear();
-        (doc.file, doc.graph) = lower_in_memory(
-            self.file.blend().as_bytes(),
-            &self.path,
-            Some(self.file.namespace()),
-            Some(self.file.document_id()),
-            Some(&self.eval_cache),
-        )?;
-        doc.apply_stacks()?;
+        let bytes = self.file.blend().as_bytes();
+        let authored = ba_blend::Blend::from_reader(bytes, usize::MAX)?;
+        let namespace = self.file.namespace();
+        let document_id = self.file.document_id();
+        match compute_channel_patches(&authored)? {
+            Some(patched) => {
+                let (sampled, graph) = lower_in_memory(
+                    &patched,
+                    &self.path,
+                    Some(namespace),
+                    Some(document_id),
+                    Some(&self.eval_cache),
+                )?;
+                let original = Arc::clone(sampled.original());
+                doc.file = Arc::new(BlendSidecar::unlowered(
+                    authored,
+                    namespace,
+                    document_id,
+                    original,
+                ));
+                doc.evaluated = Some(sampled);
+                doc.graph = graph;
+            }
+            None => {
+                let dir = self
+                    .path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                let loaded = blend_bridge::load_blend_cached(
+                    authored,
+                    dir,
+                    Some(namespace),
+                    Some(document_id),
+                    Some(&self.eval_cache),
+                )?;
+                let sidecar = Arc::new(loaded.sidecar);
+                let graph = Arc::clone(sidecar.original());
+                doc.file = sidecar;
+                doc.evaluated = None;
+                doc.graph = graph;
+            }
+        }
+        doc.apply_stacks_only()?;
         Ok(doc)
     }
 
@@ -1015,8 +1035,7 @@ impl super::Document {
         self.evaluated.as_deref().unwrap_or(&self.file)
     }
 
-    pub(super) fn apply_stacks(&mut self) -> Result<()> {
-        self.sample_channels()?;
+    pub(super) fn apply_stacks_only(&mut self) -> Result<()> {
         self.stacks
             .retain(|key, _| self.lifetimes.contains_key(key));
         for (&key, hook) in &self.stacks {

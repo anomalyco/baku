@@ -16,7 +16,6 @@
 
 #include <OpenImageIO/imageio.h>
 #include <tbb/parallel_for.h>
-#include <tbb/task_arena.h>
 
 #include <algorithm>
 #include <climits>
@@ -40,7 +39,7 @@ struct Settings {
 struct ParticleHairAsset {
   Id entity{}, material{};
   Hash hash{};
-  uint8_t shape = 0;
+  uint8_t shape = 0, vis_override = 0;
   uint32_t curves = 0, keys = 0;
   Bytes body;
 };
@@ -69,8 +68,8 @@ static void absent(Reader &r, int count)
     require(r.hash() == Hash{}, "unsupported BSG1 extension");
 }
 
-// Texture names are derived from verified content only. Fully decode up front:
-// Cycles otherwise silently replaces an unreadable texture with magenta.
+// Texture names are derived from verified content only. Validate image headers
+// up front; Cycles' ImageManager decodes the pixels in parallel.
 static void texture(Bytes bytes, const fs::path &path, bool hdr, bool jpeg, bool exr = false)
 {
   constexpr uint8_t signature[]{137, 80, 78, 71, 13, 10, 26, 10};
@@ -94,38 +93,6 @@ static void texture(Bytes bytes, const fs::path &path, bool hdr, bool jpeg, bool
   const size_t pixel_bytes = s.format.size() * size_t(s.nchannels);
   require(size_t(s.width) <= PTRDIFF_MAX / pixel_bytes / size_t(s.height),
           "texture size overflow");
-  constexpr size_t chunk_bytes = 4ull << 20;
-  if (s.x == 0 && s.y == 0 && s.tile_width == 0) {
-    const size_t row_bytes = size_t(s.width) * pixel_bytes;
-    const size_t rows = std::max<size_t>(
-        1, std::min<size_t>(s.height, chunk_bytes / std::max<size_t>(row_bytes, 1)));
-    std::vector<uint8_t> pixels(rows * row_bytes);
-    for (int y = 0; y < s.height;) {
-      const int yend = y + std::min(s.height - y, int(rows));
-      require(image->read_scanlines(0, 0, y, yend, 0, 0, s.nchannels, s.format, pixels.data()),
-              "invalid texture pixels");
-      y = yend;
-    }
-  } else if (s.x == 0 && s.y == 0 && s.tile_width > 0 && s.tile_height > 0) {
-    const size_t row_bytes = size_t(s.width) * std::min(s.height, s.tile_height) * pixel_bytes;
-    const size_t tile_rows = std::max<size_t>(
-        1, std::min<size_t>((size_t(s.height) + s.tile_height - 1) / s.tile_height,
-                            chunk_bytes / std::max<size_t>(row_bytes, 1)));
-    const size_t band_height =
-        std::min<size_t>(s.height, tile_rows * size_t(s.tile_height));
-    std::vector<uint8_t> pixels(band_height * size_t(s.width) * pixel_bytes);
-    for (int y = 0; y < s.height;) {
-      const int yend = y + std::min(s.height - y, int(band_height));
-      require(image->read_tiles(0, 0, 0, s.width, y, yend, 0, 1, 0, s.nchannels, s.format,
-                                pixels.data()),
-              "invalid texture pixels");
-      y = yend;
-    }
-  } else {
-    std::vector<uint8_t> pixels(size_t(s.width) * s.height * pixel_bytes);
-    require(image->read_image(0, 0, 0, s.nchannels, s.format, pixels.data()),
-            "invalid texture pixels");
-  }
 }
 
 // Only content hashes and numeric tile identifiers can become paths.
@@ -222,6 +189,7 @@ struct ExtraAttribute {
   Bytes values;
 };
 using ExtraAttributes = std::multimap<std::string, ExtraAttribute>;
+using ExtraAttributesById = std::multimap<Id, ExtraAttribute>;
 
 static void read_attribute(ExtraAttributes &attributes, Hash hash, Reader r)
 {
@@ -233,6 +201,19 @@ static void read_attribute(ExtraAttributes &attributes, Hash hash, Reader r)
               r.bytes.size() % 16 == 0, "invalid auxiliary attribute");
   attributes.emplace(owner, ExtraAttribute{hash, positions, indices, "ba:" + name,
                                             bool(corners), r.bytes});
+}
+
+static void read_attribute_v2(ExtraAttributesById &attributes, Hash hash, Reader r)
+{
+  const auto positions = r.hash(), indices = r.hash();
+  const auto owner = r.id();
+  auto name = r.text();
+  const auto corners = r.u8();
+  require(owner != Id{} && name.starts_with(".cycles.") &&
+              corners <= 1 &&
+              r.bytes.size() % 16 == 0, "invalid auxiliary attribute");
+  attributes.emplace(owner, ExtraAttribute{hash, positions, indices, "ba:" + name,
+                                           bool(corners), r.bytes});
 }
 
 struct Entities {
@@ -290,6 +271,12 @@ static Entities entities(Store &store, Hash h)
             stream.f32();
             stream.f32();
           }
+          else if (name.starts_with(".cycles.obj.") || name.starts_with(".cycles.inst.")) {
+            std::array<float, 4> rgba{};
+            for (auto &channel : rgba)
+              channel = stream.f32();
+            instance.object_attrs.emplace_back("ba:" + name, rgba);
+          }
           else {
             require(false, "unsupported instance attribute");
           }
@@ -321,6 +308,7 @@ struct Sync {
     Hash hash{};
     Material material{};
     std::vector<Hash> dependencies;
+    std::vector<Hash> asset_hashes;
   };
   struct Shape {
     Hash hash{}, layout{};
@@ -386,7 +374,20 @@ struct Sync {
   Material graph(ccl::Scene &scene, Store &store, Hash hash, Graph &slot, const Assets &assets,
                  bool is_world, bool same_assets)
   {
-    if (slot.material.shader && slot.hash == hash && (!slot.material.has_assets || same_assets)) {
+    (void)same_assets;
+    bool reusable = slot.material.shader && slot.hash == hash;
+    if (reusable) {
+      for (const Hash &h : slot.asset_hashes) {
+        const auto old_it = images.find(h);
+        const auto new_it = assets.find(h);
+        if (old_it == images.end() || new_it == assets.end() ||
+            old_it->second != new_it->second) {
+          reusable = false;
+          break;
+        }
+      }
+    }
+    if (reusable) {
       // Each dependency was type checked on first use. A slab's digest
       // includes its kind, stride, count, format, schema and payload.
       for (auto &dep : slot.dependencies)
@@ -400,6 +401,7 @@ struct Sync {
       const auto begin = store.visited.size();
       slot.material = shader(scene, store, hash, assets, is_world, node);
       slot.dependencies.assign(store.visited.begin() + begin, store.visited.end());
+      slot.asset_hashes = slot.material.asset_hashes;
       slot.hash = hash;
       ++changes.shaders;
     }
@@ -410,6 +412,7 @@ struct Sync {
 static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutter shutter,
                      const std::map<Id, Material> &materials, Sync::Shape &slot,
                      Sync::Changes &changes, const ExtraAttributes &attributes,
+                     const ExtraAttributesById &attributes_by_id,
                      const std::map<Id, Instance> &instances, const StrandKeys *keys,
                      const MotionAssetRecord *sample, Hash motion_hash,
                      const ImportedBindings &imported, const Directory &graphs)
@@ -455,13 +458,11 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     }
   }
   std::vector<Hash> attribute_hashes;
-  if (!attributes.empty()) {
+  if (!attributes.empty() || !attributes_by_id.empty()) {
     for (const auto &[id, instance] : instances) {
-      const auto [begin, end] = attributes.equal_range(instance.name);
-      for (auto it = begin; it != end; ++it) {
-        const auto &a = it->second;
+      auto add = [&](const ExtraAttribute &a) {
         if (a.positions != positions || a.indices != indices_hash || m.colors.contains(a.name))
-          continue;
+          return;
         const size_t n = a.corners ? 3 * size_t(t) : v;
         require(a.values.size() == n * 16,
                 "invalid auxiliary attribute count");
@@ -470,7 +471,13 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
           values.f32();
         m.colors.emplace(a.name, std::pair{a.corners, a.values});
         attribute_hashes.push_back(a.hash);
-      }
+      };
+      const auto [begin_id, end_id] = attributes_by_id.equal_range(id);
+      for (auto it = begin_id; it != end_id; ++it)
+        add(it->second);
+      const auto [begin, end] = attributes.equal_range(instance.name);
+      for (auto it = begin; it != end; ++it)
+        add(it->second);
     }
   }
   auto slots = store.get(r.hash(), 13);
@@ -690,9 +697,11 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   MotionAsset motion_asset;
   Hash motion_hash{};
   std::map<std::string, RaySettings> rays;
+  std::map<Id, RaySettings> rays_by_id;
   bool has_lighting = false;
   bool has_profile_v2 = false;
   ExtraAttributes attributes;
+  ExtraAttributesById attributes_by_id;
   ImportedBindings imported;
   imported.blender = source.starts_with("ba-blend ");
   std::string camera_owner;
@@ -731,15 +740,17 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAPHAR01")) {
       Reader ph{data.subspan(8)};
       const auto entity = ph.id(), material = ph.id();
-      const auto shape = ph.u8();
-      ph.take(3);
+      const auto shape = ph.u8(), vis_override = ph.u8();
+      ph.take(2);
       const auto curves = ph.u32(), keys = ph.u32();
       require(shape < ccl::CURVE_NUM_SHAPE_TYPES && curves && keys <= INT32_MAX &&
                   curves <= keys / 2 &&
                   ph.bytes.size() >=
                       uint64_t(keys) * 16 + (uint64_t(curves) + 1) * 4 + 4 + uint64_t(curves) * 12,
               "invalid particle hair asset");
-      require(particle_hair_assets.emplace(id, ParticleHairAsset{entity, material, h, shape, curves, keys, ph.bytes}).second,
+      require(particle_hair_assets.emplace(
+                  id, ParticleHairAsset{entity, material, h, shape, vis_override, curves, keys,
+                                        ph.bytes}).second,
               "duplicate particle hair asset");
       continue;
     }
@@ -801,10 +812,20 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       read_attribute(attributes, h, {data.subspan(8)});
       continue;
     }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAATTR02")) {
+      read_attribute_v2(attributes_by_id, h, {data.subspan(8)});
+      continue;
+    }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BALIT001")) {
       require(!has_lighting, "duplicate light settings");
       has_lighting = true;
       read_light_settings({data.subspan(8)}, profile, rays);
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BALIT002")) {
+      require(!has_lighting, "duplicate light settings");
+      has_lighting = true;
+      read_light_settings_v2({data.subspan(8)}, profile, rays_by_id);
       continue;
     }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BACYC001")) {
@@ -833,15 +854,13 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       textures.push_back({h, data, &slot->second});
   }
   // Paths and destinations are settled before dispatch. Each
-  // decoder owns one hash-derived file set and one stable map value. Bound
-  // concurrency independently of core count to limit decoded staging RSS.
+  // decoder owns one hash-derived file set and one stable map value.
   auto stage = [&](size_t i) {
     const auto &job = textures[i];
     *job.target = stage_texture(job.data, scratch, job.hash);
   };
   if (textures.size() > 1 && !std::getenv("BA_CYCLES_SERIAL")) {
-    tbb::task_arena decoders(3);
-    decoders.execute([&] { tbb::parallel_for(size_t(0), textures.size(), stage); });
+    tbb::parallel_for(size_t(0), textures.size(), stage);
   } else {
     for (size_t i = 0; i < textures.size(); ++i)
       stage(i);
@@ -859,13 +878,17 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       s += ccl::hash_uint2(uint32_t(int(fraction * float(INT_MAX))), uint32_t(settings.seed));
     settings.seed = int(s);
   }
-  if (!rays.empty()) {
+  if (!rays.empty() || !rays_by_id.empty()) {
     auto resolve = [&](auto &actors) {
-      for (auto &[id, actor] : actors)
-        if (auto it = rays.find(actor.name); it != rays.end()) {
+      for (auto &[id, actor] : actors) {
+        if (auto by_id = rays_by_id.find(id); by_id != rays_by_id.end()) {
+          actor.rays = by_id->second;
+          actor.visibility &= ~(actor.rays.flags >> 4);
+        } else if (auto it = rays.find(actor.name); it != rays.end()) {
           actor.rays = it->second;
           actor.visibility &= ~(actor.rays.flags >> 4);
         }
+      }
     };
     resolve(objects.standalone);
     for (auto &[id, actors] : objects.meshes)
@@ -963,8 +986,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
         shape.layout = {};
       }
       geometry(scene, store, h, r, shutter, materials, shape, changes, attributes,
-               objects.meshes.at(id), keys, motions.deformation(objects.meshes.at(id)), motion_hash,
-               imported, graphs);
+               attributes_by_id, objects.meshes.at(id), keys,
+               motions.deformation(objects.meshes.at(id)), motion_hash, imported, graphs);
     } else {
       const bool changed = shape.hash != h;
       if (subtype == 2) {
@@ -1050,12 +1073,15 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
         continue;
       found = true;
       const Instance &pose = it->second;
-      if (!slot.has_object || !slot.object || slot.pose != pose) {
-        changes.structural |= !slot.has_object || slot.pose.visibility != pose.visibility ||
-                              slot.pose.rays != pose.rays;
-        slot.object = sync_instance(scene, slot.node, pose, slot.object);
-        apply_rays(scene, slot.object, pose.rays, false);
-        slot.pose = pose;
+      Instance hair_pose = pose;
+      if (asset.vis_override & 0x80)
+        hair_pose.visibility = uint32_t(asset.vis_override & 0x3f) & ~(pose.rays.flags >> 4);
+      if (!slot.has_object || !slot.object || slot.pose != hair_pose) {
+        changes.structural |= !slot.has_object || slot.pose.visibility != hair_pose.visibility ||
+                              slot.pose.rays != hair_pose.rays;
+        slot.object = sync_instance(scene, slot.node, hair_pose, slot.object);
+        apply_rays(scene, slot.object, hair_pose.rays, false);
+        slot.pose = hair_pose;
         slot.has_object = true;
         ++changes.objects;
       }

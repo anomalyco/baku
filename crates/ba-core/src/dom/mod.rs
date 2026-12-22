@@ -134,50 +134,116 @@ impl Document {
         bytes: &[u8],
         path: PathBuf,
         previous: Option<&Self>,
-        on_disk: bool,
+        _on_disk: bool,
         namespace: Option<ba_scene_graph::Id>,
         document_id: Option<ba_scene_graph::Id>,
     ) -> Result<Self> {
         let eval_cache = previous
             .map(|doc| Arc::clone(&doc.eval_cache))
             .unwrap_or_default();
-        let (file, graph) = if on_disk && !path.as_os_str().is_empty() {
-            eval::lower_in_memory(bytes, &path, namespace, document_id, Some(&eval_cache))?
-        } else if previous.is_none()
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let use_init_cache = previous.is_none()
             && namespace.is_none()
             && document_id.is_none()
-            && path.as_os_str().is_empty()
-        {
-            type CachedInit = (
-                [u8; 32],
-                Arc<crate::blend_bridge::BlendSidecar>,
-                Arc<Snapshot>,
-            );
-            static INIT_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedInit>>> =
-                std::sync::OnceLock::new();
-            let digest = *blake3::hash(bytes).as_bytes();
-            let cache = INIT_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(8)));
-            let hit = cache
+            && path.as_os_str().is_empty();
+        type CachedInit = (
+            [u8; 32],
+            Arc<crate::blend_bridge::BlendSidecar>,
+            Arc<Snapshot>,
+        );
+        static INIT_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedInit>>> =
+            std::sync::OnceLock::new();
+        let init_digest = use_init_cache.then(|| *blake3::hash(bytes).as_bytes());
+        let cached_init = init_digest.and_then(|digest| {
+            INIT_CACHE
+                .get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(8)))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .find(|(h, _, _)| *h == digest)
-                .map(|(_, f, g)| (Arc::clone(f), Arc::clone(g)));
-            if let Some(pair) = hit {
-                pair
+                .map(|(_, f, g)| (Arc::clone(f), Arc::clone(g)))
+        });
+        let (file, evaluated, graph, cache_entry) = if let Some((cached_file, cached_graph)) =
+            cached_init
+        {
+            let namespace = cached_file.namespace();
+            let document_id = cached_file.document_id();
+            if let Some(patched) = eval::compute_channel_patches(cached_file.blend())? {
+                let (sampled, graph) = eval::lower_in_memory(
+                    &patched,
+                    &path,
+                    Some(namespace),
+                    Some(document_id),
+                    Some(&eval_cache),
+                )?;
+                let original = Arc::clone(sampled.original());
+                let authored = Blend::from_reader(bytes, usize::MAX)?;
+                let file = Arc::new(crate::blend_bridge::BlendSidecar::unlowered(
+                    authored,
+                    namespace,
+                    document_id,
+                    original,
+                ));
+                (file, Some(sampled), graph, None)
             } else {
-                let pair =
-                    eval::lower_in_memory(bytes, &path, None, None, Some(&eval_cache))?;
-                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                (cached_file, None, cached_graph, None)
+            }
+        } else {
+            let authored = Blend::from_reader(bytes, usize::MAX)?;
+            let patches = eval::compute_channel_patches(&authored)?;
+            let (namespace, document_id) =
+                crate::blend_bridge::derive_identity(&authored, namespace, document_id);
+            match patches {
+                Some(patched) => {
+                    let (sampled, graph) = eval::lower_in_memory(
+                        &patched,
+                        &path,
+                        Some(namespace),
+                        Some(document_id),
+                        Some(&eval_cache),
+                    )?;
+                    let original = Arc::clone(sampled.original());
+                    let file = Arc::new(crate::blend_bridge::BlendSidecar::unlowered(
+                        authored,
+                        namespace,
+                        document_id,
+                        original,
+                    ));
+                    (file, Some(sampled), graph, None)
+                }
+                None => {
+                    let loaded = crate::blend_bridge::load_blend_cached(
+                        authored,
+                        dir,
+                        Some(namespace),
+                        Some(document_id),
+                        Some(&eval_cache),
+                    )?;
+                    let sidecar = Arc::new(loaded.sidecar);
+                    let graph = Arc::clone(sidecar.original());
+                    let cache_entry = use_init_cache
+                        .then(|| {
+                            init_digest
+                                .map(|digest| (digest, Arc::clone(&sidecar), Arc::clone(&graph)))
+                        })
+                        .flatten();
+                    (sidecar, None, graph, cache_entry)
+                }
+            }
+        };
+        if let Some((digest, sidecar, graph)) = cache_entry {
+            let cache = INIT_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(8)));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.iter().any(|(h, _, _)| *h == digest) {
                 if guard.len() >= 8 {
                     guard.remove(0);
                 }
-                guard.push((digest, Arc::clone(&pair.0), Arc::clone(&pair.1)));
-                pair
+                guard.push((digest, sidecar, graph));
             }
-        } else {
-            eval::lower_in_memory(bytes, &path, namespace, document_id, Some(&eval_cache))?
-        };
+        }
         let original = (!bytes.starts_with(b"BLENDER")).then(|| Arc::from(bytes));
         let fresh = generation();
         let mut lifetimes = HashMap::with_capacity(file.blend().blocks().len());
@@ -189,7 +255,7 @@ impl Document {
             lifetimes.insert(key, lifetime);
         }
         let mut doc = Self {
-            evaluated: None,
+            evaluated,
             pending_writes: previous
                 .map(|doc| doc.pending_writes.clone())
                 .unwrap_or_default(),
@@ -209,7 +275,7 @@ impl Document {
                 .unwrap_or_default(),
             eval_cache,
         };
-        doc.apply_stacks()?;
+        doc.apply_stacks_only()?;
         doc.object_ids = Arc::new(std::sync::OnceLock::new());
         Ok(doc)
     }
@@ -325,6 +391,26 @@ impl NativeEngine {
         let raw = std::fs::read(path)?;
         Self::load(strip_fluid_trailer(&raw), path.to_owned())
     }
+    pub fn open_at(path: impl AsRef<Path>, frame: Option<i32>) -> Result<Self> {
+        let path = path.as_ref();
+        let raw = std::fs::read(path)?;
+        let bytes = strip_fluid_trailer(&raw);
+        if let Some(frame) = frame {
+            if !(-1_048_574..=1_048_574).contains(&frame) {
+                return Err(ShimError::range("frame outside scene limits"));
+            }
+            let blend = Blend::from_reader(bytes, usize::MAX)?;
+            let current = scene(&blend).map_or(1, |v| v.int("r.cfra") as i32);
+            if current != frame {
+                let target = scene(&blend).ok_or_else(|| ShimError::missing("no scene"))?;
+                let mut edit = Edit::new(&blend);
+                edit.int(Key::id(target.old()), "r.cfra", frame.into())?;
+                let patched = edit.finish()?;
+                return Self::load(&patched, path.to_owned());
+            }
+        }
+        Self::load(bytes, path.to_owned())
+    }
     fn load(bytes: &[u8], path: PathBuf) -> Result<Self> {
         let doc = Document::parse(bytes, path, None)?;
         let graph = (*doc.graph).clone();
@@ -349,6 +435,9 @@ impl NativeEngine {
     }
     pub fn eval_cache_stats(&self) -> (u64, u64) {
         (self.doc.eval_cache.hits(), self.doc.eval_cache.misses())
+    }
+    pub fn warnings(&self) -> &[String] {
+        self.doc.evaluated().warnings()
     }
     /// The evaluated BSG1 entity id of the authored scene object named `name`,
     /// distinct from any synthetic instance copies sharing that name.

@@ -86,8 +86,7 @@ struct Stream final : OutputDriver {
       auto arena = load(request.arena);
       Store store(descriptor, arena);
       require(request.revision == store.revision, "control/BSG1 revision mismatch");
-      settings = populate(scene, store, scratch, sync, request.width, request.height,
-                          request.lease.empty());
+      settings = populate(scene, store, scratch, sync, request.width, request.height, false);
     } else {
       sync.changes = {};
     }
@@ -111,9 +110,10 @@ struct Stream final : OutputDriver {
       raw->set_type(PASS_COMBINED);
       raw->set_mode(PassMode::NOISY);
       raw->set_name(ustring("Raw"));
-    } else if (reapply_profile) {
+    } else {
       scene.integrator->set_aa_samples(settings.samples);
-      apply_profile(scene, settings.profile);
+      if (reapply_profile)
+        apply_profile(scene, settings.profile);
     }
     if (preview_optix && (first || reapply_profile)) {
       scene.integrator->set_denoiser_type(DENOISER_OPTIX);

@@ -16,7 +16,15 @@ const UV: &str = ".cycles.uv.";
 const ATTR: &str = ".cycles.attr.";
 
 fn generic_label(name: &str) -> String {
-    format!("{ATTR}{name}")
+    if name.starts_with(ATTR) {
+        name.to_owned()
+    } else {
+        format!("{ATTR}{name}")
+    }
+}
+
+fn raw_generic_name(name: &str) -> &str {
+    name.strip_prefix(ATTR).unwrap_or(name)
 }
 
 fn attribute_values(
@@ -98,11 +106,68 @@ pub(super) fn named_uv(file: &Blend<'_>, node: &BlenderNode) -> Option<Definitio
     )
 }
 
-fn pointiness(mesh: &Mesh, normals: &[[f32; 3]]) -> Option<Vec<[f32; 4]>> {
+fn smooth_cage_normals(mesh: &Mesh) -> Option<Vec<[f32; 3]>> {
     let n = mesh.positions.len();
-    if n != normals.len() {
+    if n == 0 {
         return None;
     }
+    let mut sums = vec![Vec3::ZERO; n];
+    for pair in mesh.face_offsets.windows(2) {
+        let start = usize::try_from(pair[0]).ok()?;
+        let end = usize::try_from(pair[1]).ok()?;
+        let face = mesh.corner_verts.get(start..end)?;
+        if face.len() < 3 {
+            continue;
+        }
+        let mut fn_sum = Vec3::ZERO;
+        let p0 = Vec3::from(*mesh.positions.get(usize::try_from(face[0]).ok()?)?);
+        for w in face[1..].windows(2) {
+            let p1 = Vec3::from(*mesh.positions.get(usize::try_from(w[0]).ok()?)?);
+            let p2 = Vec3::from(*mesh.positions.get(usize::try_from(w[1]).ok()?)?);
+            fn_sum += (p1 - p0).cross(p2 - p0);
+        }
+        let face_normal = fn_sum.normalize_or_zero();
+        if face_normal == Vec3::ZERO {
+            continue;
+        }
+        for (i, &vi) in face.iter().enumerate() {
+            let idx = usize::try_from(vi).ok()?;
+            let prev = usize::try_from(face[(i + face.len() - 1) % face.len()]).ok()?;
+            let next = usize::try_from(face[(i + 1) % face.len()]).ok()?;
+            let p = Vec3::from(*mesh.positions.get(idx)?);
+            let e1 = (Vec3::from(*mesh.positions.get(prev)?) - p).normalize_or_zero();
+            let e2 = (Vec3::from(*mesh.positions.get(next)?) - p).normalize_or_zero();
+            let angle = e1.dot(e2).clamp(-1.0, 1.0).acos();
+            sums[idx] += face_normal * angle;
+        }
+    }
+    Some(
+        sums.into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let v = s.normalize_or_zero();
+                if v != Vec3::ZERO {
+                    v.to_array()
+                } else {
+                    Vec3::from(mesh.positions[i])
+                        .try_normalize()
+                        .unwrap_or(Vec3::Z)
+                        .to_array()
+                }
+            })
+            .collect(),
+    )
+}
+
+fn pointiness(mesh: &Mesh, normals: &[[f32; 3]]) -> Option<Vec<[f32; 4]>> {
+    let n = mesh.positions.len();
+    let computed_normals;
+    let normals = if n == normals.len() {
+        normals
+    } else {
+        computed_normals = smooth_cage_normals(mesh)?;
+        computed_normals.as_slice()
+    };
     let edge_pairs: Vec<[i32; 2]>;
     let raw_edges: &[[i32; 2]] = if !mesh.edges.is_empty() {
         &mesh.edges
@@ -475,6 +540,522 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
         }
         node.params
             .insert("attribute", Value::Str(generic_label(&name)));
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum EvalVariant {
+    Base,
+    Uv(String),
+}
+
+#[allow(dead_code)]
+struct EvaluatedMesh {
+    lowered: ba_scene_graph::Mesh,
+    cage: Option<Mesh>,
+}
+
+#[allow(dead_code)]
+fn valid_attribute_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(".cycles.obj.")
+        && !name.starts_with(".cycles.inst.")
+        && !name.starts_with(".cycles.view_layer.")
+        && name != ".cycles.default_color"
+}
+
+#[allow(dead_code)]
+fn load_base_mesh(
+    file: &Blend<'_>,
+    object: &ba_blend::scene::Object,
+    source_id: u64,
+    evaluated_meshes: &BTreeMap<u64, Mesh>,
+) -> Option<Mesh> {
+    let mut mesh = evaluated_meshes
+        .get(&object.data)
+        .cloned()
+        .or_else(|| file.mesh(object.data).ok())
+        .or_else(|| {
+            (source_id != object.data)
+                .then(|| file.mesh(source_id).ok())
+                .flatten()
+        })?;
+    if mesh.old != source_id && file.get(source_id).is_some_and(|v| v.ty() == "Mesh") {
+        mesh.old = source_id;
+    }
+    Some(mesh)
+}
+
+#[allow(dead_code)]
+fn apply_shape_keys(
+    file: &Blend<'_>,
+    object: &ba_blend::scene::Object,
+    mesh: &mut Mesh,
+    skins: &HashMap<u64, Vec<[f32; 3]>>,
+    frame: f32,
+) -> bool {
+    if file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
+        && !skins.contains_key(&object.old)
+    {
+        match super::super::shapes::positions(file, mesh, frame) {
+            Ok(positions) => {
+                mesh.positions = positions;
+                mesh.normals.clear();
+                mesh.custom_normals = None;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_attribute_mesh(
+    file: &Blend<'_>,
+    object: &ba_blend::scene::Object,
+    source_id: u64,
+    variant: &EvalVariant,
+    clear_pointiness: bool,
+    evaluated_meshes: &BTreeMap<u64, Mesh>,
+    skins: &HashMap<u64, Vec<[f32; 3]>>,
+    nodes_context: &super::super::eval::NodesContext<'_>,
+    frame: f32,
+    remaining: &mut usize,
+    warnings: &mut Vec<String>,
+) -> Option<EvaluatedMesh> {
+    let mut mesh = load_base_mesh(file, object, source_id, evaluated_meshes)?;
+    if let EvalVariant::Uv(uv_name) = variant {
+        let map = mesh.uv_map(uv_name)?;
+        mesh.uvs = map.values.clone();
+    }
+    if !apply_shape_keys(file, object, &mut mesh, skins, frame) {
+        return None;
+    }
+    let _ = clear_pointiness;
+    let slots = vec![[1; 16]; object.material_slots.len().max(1)];
+    let mut cage = None;
+    let has_stack = object.modifiers.iter().any(|m| m.show_render);
+    let lowered = if has_stack {
+        let skin = skins.get(&object.old).cloned();
+        match super::super::eval::lower_in_with_cage_warnings(
+            file,
+            &mut mesh,
+            object,
+            &slots,
+            skin,
+            remaining,
+            nodes_context,
+            Some(&mut cage),
+            warnings,
+        ) {
+            Ok(lowered) => lowered,
+            Err(_) => return None,
+        }
+    } else {
+        match super::super::geometry::lower(&mesh, slots) {
+            Ok(lowered) => lowered,
+            Err(_) => return None,
+        }
+    };
+    if lowered.indices.is_empty() {
+        return None;
+    }
+    Some(EvaluatedMesh {
+        lowered,
+        cage: cage.or(Some(mesh)),
+    })
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::blend_bridge) fn stage_evaluated(
+    file: &Blend<'_>,
+    materials: &mut BTreeMap<ba_scene_graph::Id, MaterialGraph>,
+    blend_materials: &[Material],
+    objects: &[ba_blend::scene::Object],
+    membership: Option<&HashSet<u64>>,
+    skins: &HashMap<u64, Vec<[f32; 3]>>,
+    nodes_context: &super::super::eval::NodesContext<'_>,
+    key: &impl Fn(&[u8], u64) -> ba_scene_graph::Id,
+    scene: &mut Scene,
+) {
+    let fallback_membership;
+    let membership = match membership {
+        Some(ids) => Some(ids),
+        None => {
+            fallback_membership = file
+                .ids("GLOB")
+                .next()
+                .and_then(|g| g.follow("curscene"))
+                .or_else(|| file.ids("SC").next())
+                .and_then(super::super::members);
+            fallback_membership.as_ref()
+        }
+    };
+    let mut stage_objects: Vec<_> = objects
+        .iter()
+        .filter(|o| membership.is_none_or(|ids| ids.contains(&o.old)))
+        .cloned()
+        .collect();
+    let original_data: Vec<u64> = stage_objects.iter().map(|o| o.data).collect();
+    let mut users_by_material: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (idx, o) in stage_objects.iter().enumerate() {
+        if o.ty != ba_blend::scene::ObjectType::Mesh {
+            continue;
+        }
+        for slot in &o.material_slots {
+            let users = users_by_material.entry(slot.material).or_default();
+            if !users.contains(&idx) {
+                users.push(idx);
+            }
+        }
+    }
+    struct MaterialPlan {
+        id: ba_scene_graph::Id,
+        users: Vec<usize>,
+        wanted: Vec<String>,
+        staged_generic: BTreeSet<String>,
+    }
+    let mut plans = Vec::new();
+    for m in blend_materials {
+        let id = key(b"MA", m.old);
+        let Some(graph) = materials.get_mut(&id) else {
+            continue;
+        };
+        let users = users_by_material.get(&m.old).cloned().unwrap_or_default();
+        let mut wanted_scan = BTreeSet::new();
+        for node in graph.nodes.values() {
+            if !matches!(node.ty, "attribute" | "normal_map") {
+                continue;
+            }
+            if let Some(Value::Str(name)) = node.params.get("attribute")
+                && valid_attribute_name(name)
+            {
+                wanted_scan.insert(name.clone());
+            }
+        }
+        if wanted_scan.is_empty() {
+            continue;
+        }
+        let mut present = BTreeSet::new();
+        let mut auxiliary = BTreeSet::new();
+        if wanted_scan.iter().any(|name| name.starts_with(UV)) {
+            let mut seen = HashSet::new();
+            for &idx in &users {
+                let o = &stage_objects[idx];
+                if !seen.insert(o.data) {
+                    continue;
+                }
+                let Ok(mesh) = file.mesh(o.data) else {
+                    continue;
+                };
+                classify_uvs(&mesh, &wanted_scan, &mut present, &mut auxiliary);
+            }
+        }
+        let active = |label: &str| present.contains(label) && !auxiliary.contains(label);
+        for (&node_id, node) in &mut graph.nodes {
+            if !matches!(node.ty, "attribute" | "normal_map") {
+                continue;
+            }
+            let Some(Value::Str(name)) = node.params.get("attribute").cloned() else {
+                continue;
+            };
+            if !name.starts_with(UV) || !active(&name) {
+                continue;
+            }
+            if node.ty == "attribute" {
+                *node = Definition::new("texture_coordinate").node;
+                for link in graph.links.iter_mut().filter(|l| l.src == node_id) {
+                    link.out = "UV";
+                }
+            } else {
+                node.params.remove("attribute");
+            }
+        }
+        let wanted: Vec<String> = wanted_scan
+            .into_iter()
+            .filter(|name| {
+                if name.as_str() == POINTINESS {
+                    true
+                } else if name.starts_with(UV) {
+                    present.contains(name) && !active(name)
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        plans.push(MaterialPlan {
+            id,
+            users,
+            wanted,
+            staged_generic: BTreeSet::new(),
+        });
+    }
+    if plans.is_empty() {
+        return;
+    }
+    let mut pointiness_objects = HashSet::new();
+    for plan in &plans {
+        if plan.wanted.iter().any(|name| name == POINTINESS) {
+            for &idx in &plan.users {
+                pointiness_objects.insert(stage_objects[idx].old);
+            }
+        }
+    }
+    super::super::eval::nonmesh::prepare(file, &mut stage_objects);
+    let mut evaluated_meshes = BTreeMap::new();
+    super::super::eval::nonmesh::collect(file, &stage_objects, &mut evaluated_meshes);
+    let frame = scene.frame as f32 + scene.subframe;
+    let mut budget = usize::MAX;
+    let mut warnings = Vec::new();
+    let mut eval_cache: HashMap<(u64, EvalVariant), Option<EvaluatedMesh>> = HashMap::new();
+    let mut staged: HashSet<(u64, String)> = HashSet::new();
+    let mut attempted: HashSet<(u64, String)> = HashSet::new();
+    for plan in &mut plans {
+        let users = plan.users.clone();
+        let wanted = plan.wanted.clone();
+        for idx in users {
+            let o = &stage_objects[idx];
+            let source_id = original_data[idx];
+            for name in &wanted {
+                let is_uv = name.starts_with(UV);
+                let is_pointiness = name == POINTINESS;
+                let is_generic = !is_uv && !is_pointiness;
+                let emit_label = if is_generic {
+                    generic_label(name)
+                } else {
+                    name.clone()
+                };
+                let stage_key = (o.old, emit_label.clone());
+                if staged.contains(&stage_key) {
+                    if is_generic {
+                        plan.staged_generic.insert(name.clone());
+                    }
+                    continue;
+                }
+                if !attempted.insert(stage_key.clone()) {
+                    continue;
+                }
+                let clear_pointiness = pointiness_objects.contains(&o.old);
+                let (variant, mut generic_source) = if is_uv {
+                    let Some(uv_name) = name.strip_prefix(UV) else {
+                        continue;
+                    };
+                    (EvalVariant::Uv(uv_name.to_string()), None)
+                } else if is_pointiness {
+                    (EvalVariant::Base, None)
+                } else {
+                    let Some(mut source_mesh) =
+                        load_base_mesh(file, o, source_id, &evaluated_meshes)
+                    else {
+                        continue;
+                    };
+                    if !apply_shape_keys(file, o, &mut source_mesh, skins, frame) {
+                        continue;
+                    }
+                    let Some(values) = attribute_values(file, &source_mesh, raw_generic_name(name)) else {
+                        continue;
+                    };
+                    (EvalVariant::Base, Some((source_mesh, values)))
+                };
+                let cache_key = (o.old, variant.clone());
+                if !eval_cache.contains_key(&cache_key) {
+                    let evaluated = evaluate_attribute_mesh(
+                        file,
+                        o,
+                        source_id,
+                        &variant,
+                        clear_pointiness,
+                        &evaluated_meshes,
+                        skins,
+                        nodes_context,
+                        frame,
+                        &mut budget,
+                        &mut warnings,
+                    );
+                    eval_cache.insert(cache_key.clone(), evaluated);
+                }
+                let Some(evaluated) = eval_cache.get(&cache_key).and_then(|entry| entry.as_ref())
+                else {
+                    continue;
+                };
+                let computed: Option<(bool, Vec<[f32; 4]>)> = if is_uv {
+                    Some((
+                        true,
+                        evaluated
+                            .lowered
+                            .uv
+                            .iter()
+                            .map(|&[u, v]| [u, v, 0., 1.])
+                            .collect(),
+                    ))
+                } else if is_pointiness {
+                    let Some(cage) = evaluated.cage.as_ref() else {
+                        continue;
+                    };
+                    pointiness(cage, &evaluated.lowered.normals)
+                        .map(|values| (false, values))
+                } else {
+                    let Some((source_mesh, (domain, source_values))) = generic_source.take()
+                    else {
+                        continue;
+                    };
+                    let positions = if evaluated.lowered.positions.len()
+                        == source_mesh.positions.len()
+                    {
+                        evaluated.lowered.positions.as_slice()
+                    } else {
+                        source_mesh.positions.as_slice()
+                    };
+                    match domain {
+                        MeshDomain::Point => {
+                            if source_values.len() != source_mesh.positions.len()
+                                || source_values.len() != evaluated.lowered.positions.len()
+                            {
+                                None
+                            } else {
+                                Some((false, source_values))
+                            }
+                        }
+                        MeshDomain::Corner => {
+                            let Some((loops, _)) =
+                                super::super::geometry::expanded_faces(&source_mesh, positions)
+                                    .ok()
+                            else {
+                                continue;
+                            };
+                            if source_values.len() != source_mesh.corner_verts.len()
+                                || loops.len() != evaluated.lowered.indices.len() * 3
+                            {
+                                None
+                            } else {
+                                let mut values = Vec::with_capacity(loops.len());
+                                let mut valid = true;
+                                for &corner in &loops {
+                                    if let Some(&value) = source_values.get(corner) {
+                                        values.push(value);
+                                    } else {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                                valid.then_some((true, values))
+                            }
+                        }
+                        MeshDomain::Face => {
+                            let Some((_, face_ids)) =
+                                super::super::geometry::expanded_faces(&source_mesh, positions)
+                                    .ok()
+                            else {
+                                continue;
+                            };
+                            if source_values.len() != source_mesh.face_count()
+                                || face_ids.len() != evaluated.lowered.indices.len() * 3
+                            {
+                                None
+                            } else {
+                                let mut values = Vec::with_capacity(face_ids.len());
+                                let mut valid = true;
+                                for &face in &face_ids {
+                                    if let Some(&value) = source_values.get(face) {
+                                        values.push(value);
+                                    } else {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                                valid.then_some((true, values))
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                let Some((corners, values)) = computed else {
+                    continue;
+                };
+                if values.is_empty() || !values.iter().flatten().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let p: Vec<_> = evaluated
+                    .lowered
+                    .positions
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .flat_map(super::super::geometry::color_bytes)
+                    .collect();
+                let t: Vec<_> = evaluated
+                    .lowered
+                    .indices
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                let mut data = b"BAATTR02".to_vec();
+                data.extend(wire::slab_hash(
+                    13,
+                    7,
+                    12,
+                    evaluated.lowered.positions.len() as u64,
+                    &p,
+                ));
+                data.extend(wire::slab_hash(
+                    13,
+                    9,
+                    12,
+                    evaluated.lowered.indices.len() as u64,
+                    &t,
+                ));
+                data.extend(key(b"OB", o.old));
+                data.extend((emit_label.len() as u32).to_le_bytes());
+                data.extend(emit_label.as_bytes());
+                data.push(u8::from(corners));
+                data.extend(
+                    values
+                        .into_iter()
+                        .flatten()
+                        .flat_map(super::super::geometry::color_bytes),
+                );
+                let h = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
+                scene
+                    .assets
+                    .0
+                    .entry(h[..16].try_into().unwrap())
+                    .or_insert(data);
+                staged.insert(stage_key);
+                if is_generic {
+                    plan.staged_generic.insert(name.clone());
+                }
+            }
+        }
+    }
+    for plan in &plans {
+        let Some(graph) = materials.get_mut(&plan.id) else {
+            continue;
+        };
+        for node in graph.nodes.values_mut() {
+            if !matches!(node.ty, "attribute" | "normal_map") {
+                continue;
+            }
+            let Some(Value::Str(name)) = node.params.get("attribute").cloned() else {
+                continue;
+            };
+            if name.is_empty()
+                || name == POINTINESS
+                || name.starts_with(UV)
+                || !plan.staged_generic.contains(&name)
+            {
+                continue;
+            }
+            node.params
+                .insert("attribute", Value::Str(generic_label(&name)));
+        }
     }
 }
 

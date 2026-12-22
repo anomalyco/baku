@@ -51,8 +51,9 @@ bool external(const SocketType &s)
          name != "tiles";
 }
 
-void parameter(Store &store, const Strings &strings, const Assets &assets, ShaderNode &node,
-               const SocketType &s, uint16_t tag, Reader value, const TextureAsset *&asset)
+void parameter(Store &store, const Strings &strings, const Assets &assets,
+               std::vector<Hash> &asset_hashes, ShaderNode &node, const SocketType &s,
+               uint16_t tag, Reader value, const TextureAsset *&asset)
 {
   using S = SocketType;
   const auto type = s.type;
@@ -85,18 +86,24 @@ void parameter(Store &store, const Strings &strings, const Assets &assets, Shade
     const ustring key(label.c_str());
     require(s.enum_values && s.enum_values->exists(key), "invalid socket enum");
     node.set(s, (*s.enum_values)[key]);
-  } else if (tag == (store.compact_registry ? 7 : 8) && type == S::STRING && name == "colorspace") {
+  } else if ((tag == 7 || tag == 8) && type == S::STRING && name == "colorspace") {
     const auto &space = strings.at(value.u32());
-    const std::string mapped = space == "Linear" ? "Linear Rec.709" : space;
+    std::string mapped = space;
+    if (mapped == "Linear")
+      mapped = "Linear Rec.709";
+    else if (mapped == "Non-Colour" || mapped == "Non-Color Data")
+      mapped = "Non-Color";
     const OCIO::ConstConfigRcPtr config = OCIO::Config::CreateFromEnv();
     require(!mapped.empty() && config && config->getColorSpace(mapped.c_str()),
             "unsupported texture space");
     node.set(s, ustring(mapped.c_str()));
   } else if (tag == 8 && type == S::STRING && name == "attribute" && store.extended_registry) {
     const auto &label = strings.at(value.u32());
-    node.set(s, ustring(("ba:" + label).c_str()));
+    node.set(s, label.empty() ? ustring() : ustring(("ba:" + label).c_str()));
   } else if (tag == 10 && type == S::STRING && (name == "filename" || name == "ies")) {
-    asset = &assets.at(value.hash());
+    const auto hash = value.hash();
+    asset_hashes.push_back(hash);
+    asset = &assets.at(hash);
     const auto &text = name == "ies" ? asset->ies : asset->path;
     node.set(s, ustring(text.c_str()));
   } else if (tag == 11 && type == S::COLOR_ARRAY && name == "ramp") {
@@ -174,7 +181,8 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   const auto fingerprint = r.hash();
   if (store.extended_registry)
     require(hex(fingerprint) == "e06be1790d9436be92fc26302fe35a0bbdd3a102aab35e9ff4afcad1c31523e7" ||
-                hex(fingerprint) == "48b687296218cec2c29d3feadd7148124a2d439c710e73d31186fdc1f872add9",
+                hex(fingerprint) == "48b687296218cec2c29d3feadd7148124a2d439c710e73d31186fdc1f872add9" ||
+                hex(fingerprint) == "29455b3502884d207ee8a7609a5d27de6e958842b93cef3b6ce1824f56573524",
             "extended compact shader registry mismatch");
   else if (store.compact_registry)
     require(hex(fingerprint) == "d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8",
@@ -189,6 +197,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   std::map<uint32_t, Vertex> nodes;
   nodes.emplace(0, Vertex{g->output(), {}, {}});
   bool generated = false, uv = false, has_assets = false;
+  std::vector<Hash> asset_hashes;
   DisplacementMethod method = DISPLACE_BUMP;
   bool has_method = false;
   std::vector<std::pair<ShaderNode *, const TextureAsset *>> closures;
@@ -204,7 +213,12 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     const TextureAsset *asset = nullptr;
     const auto params = r.u32();
     const bool displacement = name == "displacement" || name == "vector_displacement";
-    require(params <= type->inputs.size() + displacement, "too many shader parameters");
+    const bool texture_coordinate = name == "texture_coordinate";
+    require(params <= type->inputs.size() + displacement + (texture_coordinate ? 4 : 0),
+            "too many shader parameters");
+    float3 ob_tfm_x = make_float3(1, 0, 0), ob_tfm_y = make_float3(0, 1, 0);
+    float3 ob_tfm_z = make_float3(0, 0, 1), ob_tfm_t = make_float3(0, 0, 0);
+    bool has_ob_tfm = false;
     uint32_t last = 0;
     for (uint32_t j = 0; j < params; ++j) {
       const auto sid = r.u32();
@@ -225,10 +239,31 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
         has_method = true;
         continue;
       }
+      if (store.extended_registry && texture_coordinate &&
+          (socket == "ob_tfm_x" || socket == "ob_tfm_y" || socket == "ob_tfm_z" ||
+           socket == "ob_tfm_t")) {
+        require(tag == 6, "invalid texture coordinate transform");
+        float3 &target = socket == "ob_tfm_x"   ? ob_tfm_x :
+                         socket == "ob_tfm_y"   ? ob_tfm_y :
+                         socket == "ob_tfm_z"   ? ob_tfm_z :
+                                                  ob_tfm_t;
+        target = triple(value);
+        value.end();
+        has_ob_tfm = true;
+        require(v.assigned.insert(strings.at(sid)).second, "duplicate socket");
+        continue;
+      }
       const auto *input = type->find_input(ustring(socket.c_str()));
       require(input && external(*input), "unknown or internal socket");
-      parameter(store, strings, assets, *v.node, *input, tag, value, asset);
+      parameter(store, strings, assets, asset_hashes, *v.node, *input, tag, value, asset);
       require(v.assigned.insert(strings.at(sid)).second, "duplicate socket");
+    }
+    if (texture_coordinate &&
+        (has_ob_tfm || v.assigned.contains("use_transform"))) {
+      static_cast<TextureCoordinateNode *>(v.node)->set_ob_tfm(
+          make_transform(ob_tfm_x.x, ob_tfm_y.x, ob_tfm_z.x, ob_tfm_t.x,
+                         ob_tfm_x.y, ob_tfm_y.y, ob_tfm_z.y, ob_tfm_t.y,
+                         ob_tfm_x.z, ob_tfm_y.z, ob_tfm_z.z, ob_tfm_t.z));
     }
     if (!store.compact_registry && name == "rgb_ramp")
       require(v.assigned.contains("ramp") && v.assigned.contains("ramp_alpha"), "incomplete ramp");
@@ -352,6 +387,6 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   result->set_displacement_method(method);
   result->set_graph(std::move(g));
   result->tag_update(&scene);
-  return {result, generated, uv, has_assets, volume_marker, displaced};
+  return {result, generated, uv, has_assets, volume_marker, displaced, asset_hashes};
 }
 } // namespace ba

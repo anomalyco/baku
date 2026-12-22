@@ -1977,7 +1977,10 @@ fn run_rain_bake(
         }
     }
     if first == 0 {
-        return Err(validation("Rain starts at frame 1", "Use frame_start >= 1."));
+        return Err(validation(
+            "Rain starts at frame 1",
+            "Use frame_start >= 1.",
+        ));
     }
     let cfg = RainConfig::resolve(map.get("rain").unwrap_or(&json!({}))).map_err(fluid_error)?;
     let base = output_name(map, "output_object")?;
@@ -2071,15 +2074,7 @@ fn run_rain_bake(
         if ctx.host.cancelled() {
             return Err(fluid_error(FluidError::Cancelled));
         }
-        playback::publish_rain(
-            ctx,
-            out_dir,
-            &seq,
-            &base,
-            playback,
-            None,
-            device.clone(),
-        )
+        playback::publish_rain(ctx, out_dir, &seq, &base, playback, None, device.clone())
     })?;
     let elapsed = round_ms(started.elapsed().as_secs_f64() * 1000.0);
     let frames = last - first + 1;
@@ -2366,6 +2361,15 @@ fn run_gpu_fluid_bake(
     if maps_only {
         sequence.layers.clear();
     }
+    // A gas-only take records its gas preset as the look so material resolution
+    // can build the matching Principled Volume optics when it is loaded again.
+    if mode != SolverMode::Liquid
+        && !sequence.layers.is_empty()
+        && sequence.layers.keys().all(|&layer| layer == Layer::Vdb)
+    {
+        sequence.look = Some(gas_preset_name(domain.gas.preset).to_owned());
+        sequence.optics = None;
+    }
     let layers: Vec<_> = sequence.layers.keys().copied().collect();
     let has_mesh = layers.iter().any(|&layer| layer != Layer::Vdb);
     // Explicit cache-only output suppresses both mesh and volume publication.
@@ -2374,7 +2378,7 @@ fn run_gpu_fluid_bake(
         .as_deref()
         .filter(|_| layers.contains(&Layer::Vdb) && playback != Some(Playback::None));
     let volume_object: Option<String> = volume.map(|_| {
-        if has_mesh {
+        if has_mesh || mode == SolverMode::Coupled {
             format!("{output_object}.gas")
         } else {
             output_object.clone()
@@ -2709,22 +2713,27 @@ fn run_gpu_fluid_bake(
                 &sequence,
                 &output_object,
                 &materials,
+                vdb_dir.as_deref(),
             )?,
             Playback::Last if !final_surfaces.is_empty() => {
                 playback::last(ctx, &sequence, &output_object, final_surfaces, &materials)?
             }
             _ => vec![],
         };
-        if let (Some(vol_name), Some(vdb_out)) = (&volume_object, vdb_dir.as_deref()) {
-            let first_vdb = vdb_out.join(format!("frame_{first_frame:04}.vdb"));
-            let vol_err = |e: ba_core::dom::ShimError| {
-                CommandError::new(ErrorCode::BlenderError, e.message)
-            };
+        if playback != Playback::Keyed
+            && let (Some(vol_name), Some(vdb_out)) = (&volume_object, vdb_dir.as_deref())
+        {
+            let first_vdb = vdb_out.join(Layer::Vdb.file(first_frame));
+            let vol_err =
+                |e: ba_core::dom::ShimError| CommandError::new(ErrorCode::BlenderError, e.message);
+            let user = material::user_material(ctx.engine, vol_name);
             if let Ok(old_ob) = ctx.engine.find(ba_core::dom::Kind::Object, vol_name) {
-                let _ = ctx.engine.remove_object_unlinking(old_ob);
+                ctx.engine
+                    .remove_object_unlinking(old_ob)
+                    .map_err(vol_err)?;
             }
             if let Ok(old_vol) = ctx.engine.find(ba_core::dom::Kind::Volume, vol_name) {
-                let _ = ctx.engine.remove(old_vol);
+                ctx.engine.remove(old_vol).map_err(vol_err)?;
             }
             let vol_h = ctx
                 .engine
@@ -2745,10 +2754,27 @@ fn run_gpu_fluid_bake(
             ctx.engine
                 .set_i32(vol_h, "frame_offset", first_frame as i32 - 1)
                 .map_err(vol_err)?;
-            let _ob_h = ctx
-                .engine
+            ctx.engine
+                .set_str(vol_h, "sequence_mode", "EXTEND")
+                .map_err(vol_err)?;
+            ctx.engine
                 .create_object(vol_name, Some(vol_h))
                 .map_err(vol_err)?;
+            let resolved = material::Materials::resolve(ctx.engine, &sequence, &materials)
+                .map_err(|message| {
+                    CommandError::new(
+                        ErrorCode::InvalidState,
+                        format!("Fluid playback: {message}"),
+                    )
+                })?;
+            resolved
+                .bind(ctx.engine, vol_name, Layer::Vdb, user)
+                .map_err(|message| {
+                    CommandError::new(
+                        ErrorCode::InvalidState,
+                        format!("Fluid playback: {message}"),
+                    )
+                })?;
             published.push(vol_name.clone());
         }
         Ok((published, publish_start))
@@ -3806,6 +3832,16 @@ fn gas_preset(name: &str) -> Option<GasPreset> {
         "steam" => GasPreset::Steam,
         _ => return None,
     })
+}
+
+fn gas_preset_name(preset: GasPreset) -> &'static str {
+    match preset {
+        GasPreset::Smoke => "smoke",
+        GasPreset::Fire => "fire",
+        GasPreset::Explosion => "explosion",
+        GasPreset::Steam => "steam",
+        GasPreset::Custom => "fire",
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5208,8 +5244,6 @@ mod tests {
         assert_eq!(session.engine.exact_save(), before);
     }
 
-
-
     #[test]
     fn shallow_water_solve_and_seek_carry_all_point_attributes() {
         if !testing::gpu() {
@@ -5272,9 +5306,13 @@ mod tests {
                 velocity: vector("velocity"),
                 custom_normal: vector("custom_normal")
             };
-        "#).unwrap();
+        "#)
+        .unwrap();
         assert!(result["seek"]["vertices"].as_u64().unwrap() > 0, "{result}");
-        assert!(result["seek"]["triangles"].as_u64().unwrap() > 0, "{result}");
+        assert!(
+            result["seek"]["triangles"].as_u64().unwrap() > 0,
+            "{result}"
+        );
         for (name, value) in [
             ("thickness", &result["thickness"]),
             ("wet_mask", &result["wet_mask"]),
@@ -5284,7 +5322,10 @@ mod tests {
             ("custom_normal", &result["custom_normal"]),
         ] {
             let value = value.as_f64().unwrap_or_else(|| panic!("{name}: {result}"));
-            assert!(value.is_finite() && value > 0.0, "{name}: {value} in {result}");
+            assert!(
+                value.is_finite() && value > 0.0,
+                "{name}: {value} in {result}"
+            );
         }
         for frame in [1u32, 2, 1] {
             let result = run(&format!(r#"
@@ -5304,7 +5345,6 @@ mod tests {
             assert!(result["vertices"].as_u64().unwrap() > 0, "{result}");
         }
     }
-
 
     #[test]
     fn spray_frames_seek_as_3d_droplets_with_attributes() {
@@ -5349,7 +5389,10 @@ mod tests {
         assert!(frame.positions.len() >= 6);
         let attributes = result["attributes"].as_array().unwrap();
         for name in ["velocity", "radius", "age", "lifetime", "kind", "slot"] {
-            assert!(attributes.iter().any(|attr| attr == name), "{name}: {result}");
+            assert!(
+                attributes.iter().any(|attr| attr == name),
+                "{name}: {result}"
+            );
         }
         let handle = session.engine.find(Kind::Object, "Drops").unwrap();
         let carried = session.engine.mesh_attributes(handle).unwrap();
@@ -5362,8 +5405,7 @@ mod tests {
             assert_eq!(attribute.domain, "POINT");
         }
         synthetic::assert_geometry(&session.engine, "Drops", frame);
-        let slot = session.engine.material_slots(handle).unwrap()[0]
-            .expect("droplet material");
+        let slot = session.engine.material_slots(handle).unwrap()[0].expect("droplet material");
         let name = session.engine.value(slot).unwrap().id_name().to_owned();
         assert!(name.starts_with("BA drops p1 · "), "{name}");
         let distance = |a: [f32; 3], b: [f32; 3]| {
@@ -5372,7 +5414,10 @@ mod tests {
         let along = distance(frame.positions[0], frame.positions[1]);
         let across = distance(frame.positions[2], frame.positions[3]);
         assert!(along >= across, "{along} < {across}");
-        assert!(along > 2.0 * 0.001, "spray droplets keep a 3D radius: {along}");
+        assert!(
+            along > 2.0 * 0.001,
+            "spray droplets keep a 3D radius: {along}"
+        );
         // Seeking a different frame changes the topology and attributes together.
         let other = take
             .spray
@@ -5433,8 +5478,14 @@ mod tests {
         assert_eq!(result["gpu_fluid"]["layers"]["rain"]["frames"], 2);
         assert_eq!(result["gpu_fluid"]["layers"]["shallow_water"]["frames"], 2);
         let objects = result["baked"][0]["objects"].as_array().unwrap();
-        assert!(objects.contains(&json!("Rain.shallow_water.0001")), "{objects:?}");
-        assert!(objects.contains(&json!("Rain.shallow_water.0002")), "{objects:?}");
+        assert!(
+            objects.contains(&json!("Rain.shallow_water.0001")),
+            "{objects:?}"
+        );
+        assert!(
+            objects.contains(&json!("Rain.shallow_water.0002")),
+            "{objects:?}"
+        );
         let dir = root.path().join("rain-cache");
         assert!(dir.join(RAIN_MANIFEST).is_file());
         assert!(dir.join("rain_0001.bin").is_file());
@@ -5467,8 +5518,13 @@ mod tests {
         assert_eq!(
             seek["attributes"],
             json!([
-                "custom_normal", "velocity", "height", "foam", "thickness",
-                "wet_mask", "rain_rim"
+                "custom_normal",
+                "velocity",
+                "height",
+                "foam",
+                "thickness",
+                "wet_mask",
+                "rain_rim"
             ])
         );
         let handle = session.engine.find(Kind::Object, "Puddle").unwrap();
@@ -5480,7 +5536,10 @@ mod tests {
             .map(|attribute| attribute.name)
             .collect();
         for name in ["thickness", "wet_mask", "height", "foam", "rain_rim"] {
-            assert!(carried.iter().any(|found| found == name), "{name}: {carried:?}");
+            assert!(
+                carried.iter().any(|found| found == name),
+                "{name}: {carried:?}"
+            );
         }
         let drops = session
             .run(
@@ -5495,7 +5554,12 @@ mod tests {
         assert!(drops["triangles"].as_u64().unwrap() > 0);
         assert_eq!(
             drops["attributes"],
-            json!(["custom_normal", "rain_clear", "rain_path_m", "material_index"])
+            json!([
+                "custom_normal",
+                "rain_clear",
+                "rain_path_m",
+                "material_index"
+            ])
         );
         let handle = session.engine.find(Kind::Object, "Glass").unwrap();
         let carried: Vec<String> = session
@@ -5506,7 +5570,10 @@ mod tests {
             .map(|attribute| attribute.name)
             .collect();
         for name in ["rain_clear", "rain_path_m", "material_index"] {
-            assert!(carried.iter().any(|found| found == name), "{name}: {carried:?}");
+            assert!(
+                carried.iter().any(|found| found == name),
+                "{name}: {carried:?}"
+            );
         }
         let slots = session.engine.material_slots(handle).unwrap();
         assert_eq!(slots.iter().filter(|slot| slot.is_some()).count(), 4);

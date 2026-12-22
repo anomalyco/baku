@@ -70,27 +70,185 @@ fn worker() -> Result<Option<PathBuf>> {
     Ok(candidate)
 }
 
-fn probe_worker_binary(binary: &Path) -> Result<()> {
-    let stamp = fs::metadata(binary).ok().and_then(|meta| {
-        let mtime = meta
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_nanos();
-        Some((meta.len(), mtime.to_string()))
-    });
-    let cache_file = std::env::var_os("BAKU_RUNTIME_DIR")
+fn worker_probe_cache_file() -> PathBuf {
+    std::env::var_os("BAKU_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(ba_protocol::platform::runtime_dir)
-        .join("cycles-worker-probe.json");
+        .join("cycles-worker-probe.json")
+}
+
+fn worker_stamp(binary: &Path) -> Option<(u64, String)> {
+    let meta = match fs::metadata(binary) {
+        Ok(meta) => meta,
+        Err(error) => {
+            eprintln!(
+                "ba: warning: could not read metadata for {}: {error}",
+                binary.display()
+            );
+            return None;
+        }
+    };
+    let time = match meta.modified() {
+        Ok(time) => time,
+        Err(error) => {
+            eprintln!(
+                "ba: warning: could not read modification time for {}: {error}",
+                binary.display()
+            );
+            return None;
+        }
+    };
+    let mtime = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos().to_string(),
+        Err(error) => {
+            eprintln!(
+                "ba: warning: worker {} timestamp precedes the Unix epoch: {error}",
+                binary.display()
+            );
+            return None;
+        }
+    };
+    Some((meta.len(), mtime))
+}
+
+fn read_worker_cache(binary: &Path) -> Option<Value> {
+    let (size, mtime) = worker_stamp(binary)?;
+    let cache_file = worker_probe_cache_file();
+    let raw = match fs::read(&cache_file) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!(
+                "ba: warning: could not read {}: {error}",
+                cache_file.display()
+            );
+            return None;
+        }
+    };
+    let cached: Value = match serde_json::from_slice(&raw) {
+        Ok(cached) => cached,
+        Err(error) => {
+            eprintln!(
+                "ba: warning: ignoring invalid {}: {error}",
+                cache_file.display()
+            );
+            return None;
+        }
+    };
     let path_str = binary.to_string_lossy();
-    if let Some((size, ref mtime)) = stamp
-        && let Ok(raw) = fs::read(&cache_file)
-        && let Ok(cached) = serde_json::from_slice::<Value>(&raw)
-        && cached["path"].as_str() == Some(path_str.as_ref())
+    (cached["path"].as_str() == Some(path_str.as_ref())
         && cached["size"].as_u64() == Some(size)
-        && cached["mtime_ns"].as_str() == Some(mtime.as_str())
+        && cached["mtime_ns"].as_str() == Some(mtime.as_str()))
+    .then_some(cached)
+}
+
+fn cached_worker_devices(binary: &Path) -> Option<Vec<String>> {
+    let cached = read_worker_cache(binary)?;
+    let entries = cached.get("devices")?.as_array()?;
+    let mut devices = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let device = entry.as_str()?;
+        devices.push(device.to_ascii_uppercase());
+    }
+    (!devices.is_empty()).then_some(devices)
+}
+
+fn detect_worker_devices(binary: &Path) -> Vec<String> {
+    let output = match std::process::Command::new(binary)
+        .arg("--list-devices")
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            eprintln!(
+                "ba: warning: could not run {} --list-devices: {error}; assuming CPU",
+                binary.display()
+            );
+            return vec!["CPU".to_owned()];
+        }
+    };
+    // Older workers do not implement --list-devices (and may exit non-zero or
+    // print nothing); they only run on CPU unless a device is named explicitly.
+    if !output.status.success() {
+        return vec!["CPU".to_owned()];
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let devices: Vec<String> = match stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("devices="))
+    {
+        Some(list) => list
+            .split(',')
+            .map(str::trim)
+            .filter(|device| !device.is_empty())
+            .map(str::to_ascii_uppercase)
+            .collect(),
+        None => Vec::new(),
+    };
+    if devices.is_empty() {
+        vec!["CPU".to_owned()]
+    } else {
+        devices
+    }
+}
+
+/// Cycles backends the worker binary reports through --list-devices.
+pub(crate) fn worker_devices(binary: &Path) -> Vec<String> {
+    if let Some(devices) = cached_worker_devices(binary) {
+        return devices;
+    }
+    if let Err(error) = probe_worker_binary(binary) {
+        eprintln!(
+            "ba: warning: could not probe {} for Cycles devices: {error:#}; using CPU",
+            binary.display()
+        );
+    }
+    cached_worker_devices(binary).unwrap_or_else(|| detect_worker_devices(binary))
+}
+
+/// Resolves AUTO/GPU (or an omitted device) to the best worker backend
+/// available on this platform, keeping explicit selections unchanged.
+pub(crate) fn resolve_cycles_device(binary: &Path, requested: Option<&str>) -> String {
+    let requested = requested
+        .map(str::trim)
+        .unwrap_or("AUTO")
+        .to_ascii_uppercase();
+    match requested.as_str() {
+        "CPU" => return "CPU".to_owned(),
+        "METAL" | "OPTIX" | "CUDA" | "HIP" | "ONEAPI" => return requested,
+        "AUTO" | "GPU" | "" => {}
+        _ => {
+            return requested;
+        }
+    }
+    if std::env::var("BAKU_GPU").as_deref() == Ok("0") {
+        return "CPU".to_owned();
+    }
+    let available = worker_devices(binary);
+    let priority: &[&str] = if cfg!(target_os = "macos") {
+        &["METAL"]
+    } else {
+        &["OPTIX", "CUDA", "HIP", "ONEAPI"]
+    };
+    for backend in priority {
+        if available
+            .iter()
+            .any(|device| device.eq_ignore_ascii_case(backend))
+        {
+            return (*backend).to_owned();
+        }
+    }
+    "CPU".to_owned()
+}
+
+fn probe_worker_binary(binary: &Path) -> Result<()> {
+    let cache_file = worker_probe_cache_file();
+    let path_str = binary.to_string_lossy();
+    if let Some(cached) = read_worker_cache(binary)
+        && cached
+            .get("devices")
+            .and_then(Value::as_array)
+            .is_some_and(|devices| !devices.is_empty())
     {
         if cached["ok"] == true {
             return Ok(());
@@ -103,7 +261,7 @@ fn probe_worker_binary(binary: &Path) -> Result<()> {
         .args(["--version", "--features"])
         .output()
         .with_context(|| format!("probing {}", binary.display()));
-    let verdict: Result<(), String> = match probe {
+    let (verdict, devices): (Result<(), String>, Vec<String>) = match probe {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let features = stdout
@@ -115,25 +273,39 @@ fn probe_worker_binary(binary: &Path) -> Result<()> {
                     .iter()
                     .all(|key| features.split(',').any(|v| v == *key))
             {
-                Ok(())
+                (Ok(()), detect_worker_devices(binary))
             } else {
-                Err(format!(
-                    "incompatible ba-cycles-worker at {}: expected --version --features with aovs,bake,serve; update the worker or set BA_CYCLES_WORKER",
-                    binary.display()
-                ))
+                (
+                    Err(format!(
+                        "incompatible ba-cycles-worker at {}: expected --version --features with aovs,bake,serve; update the worker or set BA_CYCLES_WORKER",
+                        binary.display()
+                    )),
+                    vec!["CPU".to_owned()],
+                )
             }
         }
-        Err(e) => Err(format!("{e:#}")),
+        Err(e) => (Err(format!("{e:#}")), vec!["CPU".to_owned()]),
     };
-    if let Some((size, mtime)) = stamp
+    if let Some((size, mtime)) = worker_stamp(binary)
         && cache_file.parent().is_some_and(Path::is_dir)
     {
         let record = match &verdict {
-            Ok(()) => json!({"path": path_str, "size": size, "mtime_ns": mtime, "ok": true}),
-            Err(err) => json!({"path": path_str, "size": size, "mtime_ns": mtime, "ok": false, "error": err}),
+            Ok(()) => {
+                json!({"path": path_str, "size": size, "mtime_ns": mtime, "ok": true, "devices": &devices})
+            }
+            Err(err) => {
+                json!({"path": path_str, "size": size, "mtime_ns": mtime, "ok": false, "error": err, "devices": &devices})
+            }
         };
-        if let Ok(bytes) = serde_json::to_vec(&record) {
-            let _ = write_atomic(&cache_file, &bytes);
+        match serde_json::to_vec(&record)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| write_atomic(&cache_file, &bytes))
+        {
+            Ok(()) => {}
+            Err(error) => eprintln!(
+                "ba: warning: could not write {}: {error:#}",
+                cache_file.display()
+            ),
         }
     }
     verdict.map_err(anyhow::Error::msg)
@@ -194,7 +366,7 @@ pub fn bake_spec() -> ba_spec::CommandSpec {
             "height":{"type":"integer","minimum":1,"maximum":16384},
             "samples":{"type":"integer","minimum":1,"maximum":65536},
             "margin":{"type":"integer","minimum":0,"maximum":16384},
-            "device":{"type":"string","enum":["CPU","METAL","OPTIX"]},
+            "device":{"type":"string","enum":["AUTO","GPU","CPU","METAL","OPTIX","CUDA","HIP","ONEAPI"]},
             "pass_filter":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string","enum":["DIRECT","INDIRECT","COLOR"]}}]},
             "uv_map":{"type":"string","minLength":1},
             "uv_layer":{"type":"string","minLength":1},
@@ -301,7 +473,17 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
         "bake" => {
             let binary = worker()?.ok_or_else(|| fallback(NO_WORKER))?;
             let blend = document::checkpoint(dir)?;
-            ba_core::lightmap::bake(&binary, &blend, p)
+            let mut params = p.clone();
+            let requested = params["device"].as_str().map(str::to_owned);
+            if requested.as_deref().is_none_or(|device| {
+                matches!(
+                    device.trim().to_ascii_uppercase().as_str(),
+                    "AUTO" | "GPU" | ""
+                )
+            }) {
+                params["device"] = json!(resolve_cycles_device(&binary, requested.as_deref()));
+            }
+            ba_core::lightmap::bake(&binary, &blend, &params)
         }
         "render.frame" | "render.sequence" => {
             let binary = worker()?.ok_or_else(|| fallback(NO_WORKER))?;
@@ -414,6 +596,178 @@ fn write_active_core_status(
     Some(ActiveStatusGuard(snap))
 }
 
+fn iso_utc(epoch: f64) -> String {
+    let secs = epoch.floor() as i64;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year,
+        month,
+        day,
+        sod / 3_600,
+        (sod % 3_600) / 60,
+        sod % 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = year + i64::from(month <= 2);
+    (year, month as u32, day as u32)
+}
+
+fn native_snapshot_rows(dir: &Path) -> Result<(Vec<Value>, Option<String>)> {
+    let listed = execute(dir, "snapshot.list", &json!({}))?;
+    let names: Vec<String> = listed["snapshots"]
+        .as_array()
+        .context("snapshot.list result is missing its snapshots array")?
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .map(str::to_owned)
+                .context("snapshot.list returned a non-string snapshot name")
+        })
+        .collect::<Result<_>>()?;
+    let live_path = dir.join("scene.bin");
+    let live = match fs::read(&live_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", live_path.display()));
+        }
+    };
+    let snap_dir = dir.join("snapshots");
+    let mut rows = Vec::with_capacity(names.len());
+    for name in names {
+        let summary_path = snap_dir.join(format!("{name}.json"));
+        let summary_bytes = fs::read(&summary_path)
+            .with_context(|| format!("reading snapshot summary {}", summary_path.display()))?;
+        let summary: Value = serde_json::from_slice(&summary_bytes)
+            .with_context(|| format!("parsing snapshot summary {}", summary_path.display()))?;
+        let json_meta = fs::metadata(&summary_path)
+            .with_context(|| format!("reading metadata {}", summary_path.display()))?;
+        let modified = json_meta
+            .modified()
+            .with_context(|| format!("reading modification time {}", summary_path.display()))?;
+        let since_epoch = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .with_context(|| format!("snapshot {name} time precedes the Unix epoch"))?;
+        let bin_path = snap_dir.join(format!("{name}.bin"));
+        let bin_meta = match fs::metadata(&bin_path) {
+            Ok(meta) => Some(meta),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("reading metadata {}", bin_path.display()));
+            }
+        };
+        let bytes = bin_meta.as_ref().map_or(json_meta.len(), |meta| meta.len());
+        let matches_live = match (&live, &bin_meta) {
+            (Some(live), Some(meta)) if meta.len() == live.len() as u64 => {
+                let bin = fs::read(&bin_path)
+                    .with_context(|| format!("reading snapshot {}", bin_path.display()))?;
+                bin == *live
+            }
+            _ => false,
+        };
+        let object_count = summary["parts"]
+            .as_object()
+            .map_or(0, |parts| parts.len() as u64);
+        rows.push((
+            since_epoch.as_nanos(),
+            name,
+            iso_utc(since_epoch.as_secs_f64()),
+            bytes,
+            object_count,
+            matches_live,
+        ));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let current = rows
+        .iter()
+        .rev()
+        .find(|row| row.5)
+        .or_else(|| rows.last())
+        .map(|row| row.1.clone());
+    let snapshots = rows
+        .into_iter()
+        .map(|(_, name, created_at, bytes, object_count, _)| {
+            let current_row = current.as_deref() == Some(name.as_str());
+            json!({
+                "name": name,
+                "note": Value::Null,
+                "created_at": created_at,
+                "bytes": bytes,
+                "object_count": object_count,
+                "current": current_row,
+            })
+        })
+        .collect();
+    Ok((snapshots, current))
+}
+
+fn session_gpu(value: &Value) -> Value {
+    let gpu_allowed = std::env::var("BAKU_GPU").as_deref() != Ok("0");
+    let cycles_device = if gpu_allowed {
+        match worker() {
+            Ok(Some(binary)) => resolve_cycles_device(&binary, Some("AUTO")),
+            Ok(None) => "CPU".to_owned(),
+            Err(error) => {
+                eprintln!(
+                    "ba: warning: cannot probe ba-cycles-worker for the session's Cycles device: {error:#}"
+                );
+                "CPU".to_owned()
+            }
+        }
+    } else {
+        "CPU".to_owned()
+    };
+    json!({
+        "enabled": value["cycles_worker"]["available"] == true && gpu_allowed,
+        "authoring_enabled": false,
+        "backend": "lazy",
+        "cycles_device": cycles_device,
+        "worker_pid": null
+    })
+}
+
+fn session_base_metadata(value: &mut Value) -> Result<()> {
+    value["blender_version"] = json!("5.3.0");
+    let gpu = session_gpu(value);
+    value["gpu"] = gpu;
+    Ok(())
+}
+
+fn session_snapshot_metadata(dir: &Path, value: &mut Value) {
+    match native_snapshot_rows(dir) {
+        Ok((snapshots, current)) => {
+            value["snapshots_count"] = json!(snapshots.len());
+            value["snapshots"] = json!(snapshots);
+            value["current_snapshot"] = json!(current);
+        }
+        Err(error) => {
+            value["snapshots"] = json!([]);
+            value["snapshots_count"] = json!(0);
+            value["current_snapshot"] = Value::Null;
+            eprintln!(
+                "ba: warning: could not list snapshots for {}: {error:#}",
+                dir.display()
+            );
+        }
+    }
+}
+
 fn metadata_readonly(dir: &Path, value: &mut Value) -> Result<()> {
     let counts = store::accounting(dir)?;
     let now = std::time::SystemTime::now()
@@ -425,22 +779,12 @@ fn metadata_readonly(dir: &Path, value: &mut Value) -> Result<()> {
     value["uptime_s"] = json!((now - started).max(0.));
     value["idle_seconds"] = json!((now - last).max(0.));
     value["pid"] = json!(std::process::id());
-    value["blender_version"] = json!("");
-    value["gpu"] = json!({
-        "enabled": value["cycles_worker"]["available"] == true
-            && std::env::var("BAKU_GPU").as_deref() != Ok("0"),
-        "authoring_enabled": false,
-        "backend": "lazy",
-        "cycles_device": "CPU",
-        "worker_pid": null
-    });
+    session_base_metadata(value)?;
     let commands = ba_spec::SpecRegistry::load_all().names();
     value["registered_commands"] = json!(commands.len());
     value["commands"] = json!(commands);
     value["command_count"] = json!(n);
-    value["snapshots"] = json!([]);
-    value["snapshots_count"] = json!(0);
-    value["current_snapshot"] = Value::Null;
+    session_snapshot_metadata(dir, value);
     value["build"] = json!({
         "version": env!("BA_BUILD_VERSION"),
         "commit": env!("BA_BUILD_COMMIT"),
@@ -552,6 +896,40 @@ fn move_to_daemon(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
         return Err(error);
     }
     retire(dir)
+}
+
+/// Moves an in-process session to ba-daemon before a daemon-only operation,
+/// preserving the exact in-process scene and the store's owner record.
+pub fn handoff_core_session_to_daemon(
+    g: &Globals,
+    session_name: &str,
+    reason: &str,
+) -> Result<(), CliError> {
+    let mut selected = g.clone();
+    selected.session = Some(session_name.to_owned());
+    selected.no_start = false;
+    let dir = directory(&selected);
+    if !dir.exists() {
+        return Ok(());
+    }
+    let _guard = lock(&dir).map_err(|e| CliError::connection(e.to_string()))?;
+    let owner = store::owner(&dir).map_err(|e| CliError::internal(e.to_string()))?;
+    if owner != store::Owner::Core {
+        return Ok(());
+    }
+    if g.native_strict {
+        return Err(CliError::validation(format!(
+            "--native-strict forbids moving session '{session_name}' to ba-daemon: {reason}"
+        )));
+    }
+    if g.no_start {
+        return Err(CliError::connection(format!(
+            "{reason}; --no-start prevents starting ba-daemon"
+        )));
+    }
+    move_to_daemon(&selected, &dir, reason)
+        .map_err(|e| CliError::internal(format!("{e:#}")))?;
+    Ok(())
 }
 
 // What a move left of the in-process document once the daemon owns the session.
@@ -1065,16 +1443,13 @@ fn metadata(dir: &Path, cmd: &str, value: &mut Value) -> Result<()> {
         value["uptime_s"] = json!((now - started).max(0.));
         value["idle_seconds"] = json!((now - last).max(0.));
         value["pid"] = json!(std::process::id());
-        value["blender_version"] = json!("");
-        value["gpu"] = json!({"enabled":value["cycles_worker"]["available"] == true && std::env::var("BAKU_GPU").as_deref()!=Ok("0"),"authoring_enabled":false,"backend":"lazy","cycles_device":"CPU","worker_pid":null});
+        session_base_metadata(value)?;
         if cmd == "session.info" {
             let commands = ba_spec::SpecRegistry::load_all().names();
             value["registered_commands"] = json!(commands.len());
             value["commands"] = json!(commands);
             value["command_count"] = json!(n);
-            value["snapshots"] = json!([]);
-            value["snapshots_count"] = json!(0);
-            value["current_snapshot"] = Value::Null;
+            session_snapshot_metadata(dir, value);
             value["build"] = json!({"version":env!("BA_BUILD_VERSION"),"commit":env!("BA_BUILD_COMMIT"),"date":env!("BA_BUILD_DATE"),"lib":"","lib_patch":null});
         }
     }

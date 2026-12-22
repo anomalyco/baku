@@ -75,20 +75,16 @@ fn packed(vol: Value<'_>) -> Option<Vec<u8>> {
     Some(pf.data("data")?.get(..size)?.to_vec())
 }
 
-fn relative(base: &Path, name: &str) -> Option<Vec<u8>> {
-    if name.is_empty() {
-        return None;
-    }
-    let relative = Path::new(name.strip_prefix("//").unwrap_or(name));
-    if !relative
-        .components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        return None;
-    }
-    let root = base.canonicalize().ok()?;
-    let path = root.join(relative).canonicalize().ok()?;
-    if !path.starts_with(&root) || !path.is_file() {
+fn is_vdb_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vdb"))
+}
+
+/// Read a regular OpenVDB file. Anything missing, unreadable or without the
+/// OpenVDB magic number is not a volume grid.
+fn read_vdb(path: &Path) -> Option<Vec<u8>> {
+    if !path.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
@@ -96,20 +92,123 @@ fn relative(base: &Path, name: &str) -> Option<Vec<u8>> {
         .ok()?
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    Some(bytes)
+    (bytes.len() >= 8 && bytes.starts_with(b" BDV")).then_some(bytes)
 }
 
-fn volume_bytes(base: &Path, vol: Value<'_>) -> Option<Vec<u8>> {
-    if vol.int("is_sequence") != 0 {
+fn resolve_vdb_bytes(base: &Path, filepath: &str) -> Option<Vec<u8>> {
+    if filepath.is_empty() || filepath.contains('\0') {
         return None;
     }
+    if let Some(relative) = filepath.strip_prefix("//") {
+        let relative = Path::new(relative);
+        if !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return None;
+        }
+        let root = base.canonicalize().ok()?;
+        let path = root.join(relative).canonicalize().ok()?;
+        if !path.starts_with(&root) {
+            return None;
+        }
+        return read_vdb(&path);
+    }
+    let path = Path::new(filepath);
+    if path.is_absolute() {
+        if !is_vdb_extension(path) {
+            return None;
+        }
+        return read_vdb(path);
+    }
+    // Relative paths without the blend-relative marker are tried against the
+    // blend folder first, then as given.
+    let candidate = base.join(path);
+    if path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        if let Some(bytes) = read_vdb(&candidate) {
+            return Some(bytes);
+        }
+    } else if let (Some(root), Some(confined)) =
+        (base.canonicalize().ok(), candidate.canonicalize().ok())
+        && confined.starts_with(&root)
+        && let Some(bytes) = read_vdb(&confined)
+    {
+        return Some(bytes);
+    }
+    read_vdb(path)
+}
+
+/// Blender's volume_sequence_frame: the cycle/clip/extend/ping-pong rule,
+/// then the authored frame offset. Returns the one-based file frame number.
+fn sequence_frame(
+    scene_frame: i32,
+    frame_start: i64,
+    frame_duration: i64,
+    frame_offset: i64,
+    sequence_mode: i64,
+) -> Option<u32> {
+    if frame_duration <= 0 {
+        return None;
+    }
+    let t = i64::from(scene_frame) - frame_start;
+    let relative = match sequence_mode {
+        0 if !(0..frame_duration).contains(&t) => return None,
+        0 | 1 => t.clamp(0, frame_duration - 1),
+        2 => t.rem_euclid(frame_duration),
+        3 if frame_duration == 1 => 0,
+        3 => {
+            frame_duration - 1 - (t.rem_euclid(2 * frame_duration - 2) - (frame_duration - 1)).abs()
+        }
+        _ => return None,
+    };
+    let file_frame = relative.checked_add(1)?.checked_add(frame_offset)?;
+    u32::try_from(file_frame).ok()
+}
+
+/// Replace the trailing run of digits (or '#' placeholders) in the VDB filename
+/// stem with the file frame, preserving the zero-padding width.
+fn sequence_filepath(filepath: &str, frame: u32) -> Option<String> {
+    let (directory, name) = match filepath.rfind(['/', '\\']) {
+        Some(index) => filepath.split_at(index + 1),
+        None => ("", filepath),
+    };
+    if name.len() < 4 || !name[name.len() - 4..].eq_ignore_ascii_case(".vdb") {
+        return None;
+    }
+    let extension_start = name.len() - 4;
+    let stem = &name[..extension_start];
+    let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '#');
+    let width = stem.len() - prefix.len();
+    if width == 0 {
+        return None;
+    }
+    Some(format!(
+        "{directory}{prefix}{frame:0width$}{}",
+        &name[extension_start..]
+    ))
+}
+
+fn volume_bytes(base: &Path, vol: Value<'_>, scene_frame: i32) -> Option<Vec<u8>> {
     let bytes = if vol.ptr("packedfile") != 0 {
         packed(vol)?
     } else {
-        relative(base, vol.string("filepath"))?
+        let filepath = vol.string("filepath");
+        let resolved = if vol.int("is_sequence") != 0 {
+            let file_frame = sequence_frame(
+                scene_frame,
+                vol.int("frame_start"),
+                vol.int("frame_duration"),
+                vol.int("frame_offset"),
+                vol.int("sequence_mode"),
+            )?;
+            sequence_filepath(filepath, file_frame)?
+        } else {
+            filepath.to_owned()
+        };
+        resolve_vdb_bytes(base, &resolved)?
     };
     if bytes.len() < 8 || !bytes.starts_with(b" BDV") {
         return None;
@@ -128,8 +227,8 @@ struct GridData {
     velocity_grid: String,
 }
 
-fn volume_data(base: &Path, vol: Value<'_>) -> Option<GridData> {
-    let bytes = volume_bytes(base, vol)?;
+fn volume_data(base: &Path, vol: Value<'_>, scene_frame: i32) -> Option<GridData> {
+    let bytes = volume_bytes(base, vol, scene_frame)?;
     let clipping = finite_field(vol, "render.clipping", 0.001)?;
     let step_size = finite_field(vol, "render.step_size", 0.0)?;
     if clipping < 0.0 || step_size < 0.0 {
@@ -245,7 +344,7 @@ pub(super) fn import(
         let Some(vol) = blend.get(object.data).filter(|v| v.ty() == "Volume") else {
             continue;
         };
-        let Some(data) = volume_data(base, vol) else {
+        let Some(data) = volume_data(base, vol, scene.frame) else {
             continue;
         };
         let visibility = super::super::visibility(&object);
@@ -277,5 +376,89 @@ mod tests {
             .materials
             .insert([1; 16], ba_scene_graph::MaterialGraph::principled([0.1; 3]));
         assert_eq!(key, binding(&scene, 23));
+    }
+
+    fn vdb_bytes(tag: u8) -> Vec<u8> {
+        let mut bytes = b" BDV".to_vec();
+        bytes.extend_from_slice(&[0; 8]);
+        bytes.push(tag);
+        bytes
+    }
+
+    #[test]
+    fn absolute_vdb_paths_resolve_outside_the_blend_folder() {
+        let blend = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let file = cache.path().join("frame_0001.vdb");
+        let bytes = vdb_bytes(1);
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(
+            resolve_vdb_bytes(blend.path(), &file.to_string_lossy()),
+            Some(bytes)
+        );
+
+        let wrong_extension = cache.path().join("frame_0001.bin");
+        std::fs::write(&wrong_extension, vdb_bytes(2)).unwrap();
+        assert_eq!(
+            resolve_vdb_bytes(blend.path(), &wrong_extension.to_string_lossy()),
+            None
+        );
+
+        let bad_magic = cache.path().join("bad.vdb");
+        std::fs::write(&bad_magic, b"not a volume").unwrap();
+        assert_eq!(
+            resolve_vdb_bytes(blend.path(), &bad_magic.to_string_lossy()),
+            None
+        );
+    }
+
+    #[test]
+    fn sequence_resolves_every_scene_frame_and_keeps_zero_padding() {
+        let root = tempfile::tempdir().unwrap();
+        for frame in 1..=3u32 {
+            std::fs::write(
+                root.path().join(format!("frame_{frame:04}.vdb")),
+                vdb_bytes(frame as u8),
+            )
+            .unwrap();
+        }
+        let filepath = root.path().join("frame_0001.vdb");
+        let filepath = filepath.to_string_lossy();
+        for (scene_frame, expected_frame, expected_tag) in
+            [(1, "0001", 1u8), (2, "0002", 2), (3, "0003", 3)]
+        {
+            let frame = sequence_frame(scene_frame, 1, 3, 0, 1).unwrap();
+            let path = sequence_filepath(&filepath, frame).unwrap();
+            assert!(
+                path.ends_with(&format!("frame_{expected_frame}.vdb")),
+                "{path}"
+            );
+            let bytes = resolve_vdb_bytes(root.path(), &path).unwrap();
+            assert_eq!(bytes.last(), Some(&expected_tag));
+        }
+    }
+
+    #[test]
+    fn sequence_modes_match_blender_volume_rules() {
+        // Clip: outside the range has no frame.
+        assert_eq!(sequence_frame(0, 2, 3, 0, 0), None);
+        assert_eq!(sequence_frame(2, 2, 3, 0, 0), Some(1));
+        assert_eq!(sequence_frame(4, 2, 3, 0, 0), Some(3));
+        assert_eq!(sequence_frame(5, 2, 3, 0, 0), None);
+        // Extend holds before and after the authored range.
+        assert_eq!(sequence_frame(0, 2, 3, 0, 1), Some(1));
+        assert_eq!(sequence_frame(7, 2, 3, 0, 1), Some(3));
+        // Repeat cycles over the duration.
+        assert_eq!(sequence_frame(5, 2, 3, 0, 2), Some(1));
+        assert_eq!(sequence_frame(6, 2, 3, 0, 2), Some(2));
+        // Ping-pong reflects at both ends and holds a single frame.
+        assert_eq!(sequence_frame(2, 2, 3, 0, 3), Some(1));
+        assert_eq!(sequence_frame(5, 2, 3, 0, 3), Some(2));
+        assert_eq!(sequence_frame(6, 2, 3, 0, 3), Some(1));
+        assert_eq!(sequence_frame(7, 2, 3, 0, 3), Some(2));
+        assert_eq!(sequence_frame(9, 2, 1, 0, 3), Some(1));
+        // Frame offset is applied after cycling.
+        assert_eq!(sequence_frame(2, 2, 3, 4, 0), Some(5));
+        assert_eq!(sequence_frame(5, 2, 3, 0, 2), Some(1));
     }
 }

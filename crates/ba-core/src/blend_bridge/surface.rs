@@ -11,7 +11,7 @@ mod linked_shading;
 #[path = "motion_samples.rs"]
 pub(super) mod motion_samples;
 #[path = "shader_attributes.rs"]
-mod shader_attributes;
+pub(super) mod shader_attributes;
 #[path = "shader_closure.rs"]
 mod shader_closure;
 #[path = "shader_hair.rs"]
@@ -21,7 +21,7 @@ mod shader_normals;
 #[path = "sky.rs"]
 mod sky;
 #[path = "spectral.rs"]
-mod spectral;
+pub(super) mod spectral;
 #[path = "volume_grid.rs"]
 mod volume_grid;
 #[path = "world_settings.rs"]
@@ -162,6 +162,12 @@ impl Definition {
             }
             "bump" => BTreeMap::from([("height", Value::F32(0.)), ("strength", Value::F32(1.))]),
             "rgb_ramp" => BTreeMap::from([("fac", Value::F32(0.5))]),
+            "clamp" => BTreeMap::from([
+                ("value", Value::F32(1.)),
+                ("min", Value::F32(0.)),
+                ("max", Value::F32(1.)),
+            ]),
+            "invert" => BTreeMap::from([("fac", Value::F32(1.)), ("color", Value::F3([0.; 3]))]),
             _ => BTreeMap::new(),
         };
         Self {
@@ -214,9 +220,10 @@ fn texture_definition(
     storage: Option<TextureSettings>,
 ) -> Definition {
     let space = match space {
-        "Non-Color" | "Non-Colour" | "Raw" | "Non-Color Data" => "Non-Color",
-        "Linear" | "Linear Rec.709" => "Linear",
-        _ => "sRGB",
+        "" => "sRGB",
+        "Non-Color" | "Non-Colour" | "Non-Color Data" => "Non-Color",
+        "Linear" => "Linear Rec.709",
+        other => other,
     };
     let alpha = match alpha {
         Some(0) => "straight",
@@ -229,7 +236,7 @@ fn texture_definition(
         "image_texture"
     })
     .param("filename", Value::Asset(hash))
-    .param("colorspace", Value::Enum(space.into()))
+    .param("colorspace", Value::Str(space.into()))
     .param("alpha_type", Value::Enum(alpha.into()))
     .input("Vector", "vector")
     .out("Color", "color")
@@ -277,7 +284,14 @@ fn describe(
     scene: &mut Scene,
     dir: &Path,
 ) -> Result<Option<Definition>> {
-    describe_with_sources(file, n, scene, dir, &linked_material::Sources::default())
+    describe_with_sources(
+        file,
+        n,
+        scene,
+        dir,
+        &linked_material::Sources::default(),
+        None,
+    )
 }
 
 fn describe_with_sources(
@@ -286,11 +300,12 @@ fn describe_with_sources(
     scene: &mut Scene,
     dir: &Path,
     libraries: &linked_material::Sources,
+    worlds: Option<&std::collections::HashMap<u64, glam::Mat4>>,
 ) -> Result<Option<Definition>> {
     if n.idname == "ShaderNodeGeometry" {
         let mut node = n.clone();
         node.idname = "ShaderNodeNewGeometry".into();
-        return describe_with_sources(file, &node, scene, dir, libraries);
+        return describe_with_sources(file, &node, scene, dir, libraries, worlds);
     }
     Ok(match n.idname.as_str() {
         "ShaderNodeTexSky" => sky::environment(file, n, scene),
@@ -299,16 +314,22 @@ fn describe_with_sources(
         }
         "ShaderNodeBlackbody" | "ShaderNodeWavelength" => spectral::constant(n),
         "ShaderNodeVertexColor" => {
-            let Some(storage) = file.get(n.old).and_then(|v| v.follow("storage")) else {
-                return Ok(None);
+            let name = file
+                .get(n.old)
+                .and_then(|v| v.follow("storage"))
+                .map(|s| s.string("layer_name"))
+                .unwrap_or("");
+            let attr = if name.is_empty() {
+                ".cycles.default_color"
+            } else {
+                name
             };
-            let name = storage.string("layer_name");
-            (!name.is_empty()).then(|| {
+            Some(
                 Definition::new("attribute")
-                    .param("attribute", Value::Str(name.into()))
+                    .param("attribute", Value::Str(attr.into()))
                     .out("Color", "color")
-                    .out("Alpha", "alpha")
-            })
+                    .out("Alpha", "alpha"),
+            )
         }
         // A direct vector-to-float conversion averages components. RGB to
         // BW instead applies the scene-linear Rec.709 luminance weights.
@@ -319,21 +340,15 @@ fn describe_with_sources(
                 .input("Color", "vector1")
                 .output_at(0, "value"),
         ),
-        "ShaderNodeClamp"
-            if n.inputs.get(1..3).is_some_and(|limits| {
-                !limits[0].linked
-                    && !limits[1].linked
-                    && limits[0].float() == 0.
-                    && limits[1].float() == 1.
-            }) =>
-        {
+        "ShaderNodeClamp" => {
+            let mode = if n.custom1 == 1 { "range" } else { "minmax" };
             Some(
-                Definition::new("math")
-                    .param("math_type", Value::Enum("add".into()))
-                    .param("value2", Value::F32(0.))
-                    .param("use_clamp", Value::Bool(true))
-                    .at(0, "value1")
-                    .output_at(0, "value"),
+                Definition::new("clamp")
+                    .param("clamp_type", Value::Enum(mode.into()))
+                    .at(0, "value")
+                    .at(1, "min")
+                    .at(2, "max")
+                    .output_at(0, "result"),
             )
         }
         "ShaderNodeValToRGB" => {
@@ -384,7 +399,7 @@ fn describe_with_sources(
         }),
         _ => shader_closure::describe(file, n)
             .or_else(|| closures::describe(file, n))
-            .or_else(|| coordinates::describe(file, n))
+            .or_else(|| coordinates::describe(file, n, worlds))
             .or_else(|| operations::describe(file, n))
             .or_else(|| textures::describe(file, n)),
     })
@@ -403,6 +418,26 @@ fn mute_priority(from: i32, to: i32) -> Option<usize> {
         _ => &[to],
     };
     order.iter().position(|&v| v == from)
+}
+
+fn warn_unsupported(
+    warnings: &mut Vec<String>,
+    warned: &mut std::collections::HashSet<u64>,
+    context: &str,
+    source: &BlenderNode,
+    target: &str,
+    inlet: &str,
+) {
+    if !warned.insert(source.old) {
+        return;
+    }
+    let message = format!(
+        "{context}: unsupported shader node '{}' ({}) connected to '{target}.{inlet}' was skipped",
+        source.name, source.idname
+    );
+    if !warnings.contains(&message) {
+        warnings.push(message);
+    }
 }
 
 struct Sources<'a> {
@@ -439,7 +474,7 @@ impl<'a> Sources<'a> {
                         continue;
                     };
                     let linked = self.links.contains_key(&(node.old, s.old));
-                    if best.is_none_or(|(r, l, _): (usize, bool, _)| rank > r || (linked && !l)) {
+                    if best.is_none_or(|(r, l, _): (usize, bool, _)| (rank, linked) > (r, l)) {
                         best = Some((rank, linked, s));
                     }
                 }
@@ -547,6 +582,7 @@ pub(super) fn settings(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Resul
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn graph(
     file: &Blend<'_>,
     tree: &NodeTree,
@@ -557,6 +593,7 @@ pub(super) fn graph(
     graph_method(file, tree, scene, dir, output_type, "bump")
 }
 
+#[cfg(test)]
 pub(super) fn graph_method(
     file: &Blend<'_>,
     tree: &NodeTree,
@@ -564,6 +601,37 @@ pub(super) fn graph_method(
     dir: &Path,
     output_type: &str,
     displacement_method: &'static str,
+) -> Result<Option<MaterialGraph>> {
+    let context = match output_type {
+        "ShaderNodeOutputMaterial" => format!("Material '{}'", tree.name),
+        "ShaderNodeOutputWorld" => format!("World '{}'", tree.name),
+        "ShaderNodeOutputLight" => format!("Light '{}'", tree.name),
+        _ => format!("Shader '{}'", tree.name),
+    };
+    graph_with_context(
+        file,
+        tree,
+        scene,
+        dir,
+        output_type,
+        displacement_method,
+        None,
+        &context,
+        &mut Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn graph_with_context(
+    file: &Blend<'_>,
+    tree: &NodeTree,
+    scene: &mut Scene,
+    dir: &Path,
+    output_type: &str,
+    displacement_method: &'static str,
+    worlds: Option<&std::collections::HashMap<u64, glam::Mat4>>,
+    context: &str,
+    warnings: &mut Vec<String>,
 ) -> Result<Option<MaterialGraph>> {
     if output_type == "ShaderNodeOutputWorld" {
         settings(file, scene, dir)?;
@@ -602,7 +670,7 @@ pub(super) fn graph_method(
             }
             return Ok(sky::material(owner.0, node));
         }
-        describe_with_sources(owner.0, node, scene, owner.1, owner.2)
+        describe_with_sources(owner.0, node, scene, owner.1, owner.2, worlds)
     };
     let sources = Sources {
         nodes: tree.nodes.iter().map(|n| (n.old, n)).collect(),
@@ -652,7 +720,19 @@ pub(super) fn graph_method(
         }
         true
     };
-    let volume = root("Volume").filter(|(node, _)| volume_tree(node));
+    let surface_root = root("Surface");
+    let volume_root = root("Volume");
+    let mut warned_nodes = std::collections::HashSet::new();
+    if let Some((node, _)) = surface_root
+        && is_volume(node)
+    {
+        warn_unsupported(warnings, &mut warned_nodes, context, node, &active.name, "Surface");
+    }
+    if let Some((node, _)) = volume_root
+        && !volume_tree(node)
+    {
+        warn_unsupported(warnings, &mut warned_nodes, context, node, &active.name, "Volume");
+    }
     let mut lower = |root: Option<(&BlenderNode, &Socket)>,
                      inlet: &'static str,
                      method: &'static str,
@@ -661,6 +741,13 @@ pub(super) fn graph_method(
         let Some((root, socket)) = root else {
             return Ok(None);
         };
+        let target_socket = if volume_context {
+            "Volume"
+        } else if inlet == "displacement" {
+            "Displacement"
+        } else {
+            "Surface"
+        };
         let pointiness = shader_attributes::pointiness_socket(root, &socket.identifier);
         let def = if pointiness {
             Some(shader_attributes::curvature())
@@ -668,9 +755,24 @@ pub(super) fn graph_method(
             definition(root, scene)?
         };
         let Some(def) = def else {
+            warn_unsupported(
+                warnings,
+                &mut warned_nodes,
+                context,
+                root,
+                &active.name,
+                target_socket,
+            );
             return Ok(None);
         };
         let Some(out) = def.outlet(root, socket) else {
+            let message = format!(
+                "{context}: shader node '{}' ({}) output '{}' connected to '{}.{}' could not be lowered and was skipped",
+                root.name, root.idname, socket.name, active.name, target_socket
+            );
+            if !warnings.contains(&message) {
+                warnings.push(message);
+            }
             return Ok(None);
         };
         let mut graph = MaterialGraph {
@@ -751,9 +853,24 @@ pub(super) fn graph_method(
                         definition(source, scene)?
                     };
                     let Some(def) = definition else {
+                        warn_unsupported(
+                            warnings,
+                            &mut warned_nodes,
+                            context,
+                            source,
+                            &node.name,
+                            &input.name,
+                        );
                         continue;
                     };
                     let Some(out) = def.outlet(source, socket) else {
+                        let message = format!(
+                            "{context}: shader node '{}' ({}) output '{}' connected to '{}.{}' could not be lowered and was skipped",
+                            source.name, source.idname, socket.name, node.name, input.name
+                        );
+                        if !warnings.contains(&message) {
+                            warnings.push(message);
+                        }
                         continue;
                     };
                     pending.push((source, def));
@@ -858,12 +975,17 @@ pub(super) fn graph_method(
         Ok((emit_numeric(&mut graph).is_some() && graph.encode().is_ok()).then_some(graph))
     };
     let surface = lower(
-        root("Surface").filter(|(node, _)| !is_volume(node)),
+        surface_root.filter(|(node, _)| !is_volume(node)),
         "surface",
         "bump",
         false,
     )?;
-    let volume = lower(volume, "surface", "bump", true)?;
+    let volume = match volume_root {
+        Some((node, socket)) if volume_tree(node) => {
+            lower(Some((node, socket)), "surface", "bump", true)?
+        }
+        _ => None,
+    };
     let displacement = if output_type == "ShaderNodeOutputMaterial" {
         lower(
             root("Displacement"),
@@ -940,16 +1062,40 @@ pub(super) fn graph_method(
     Ok(Some(result))
 }
 
+
+
+#[cfg(test)]
 pub(super) fn light_graph(
     file: &Blend<'_>,
     tree: &NodeTree,
     scene: &mut Scene,
     dir: &Path,
 ) -> Result<Option<MaterialGraph>> {
+    light_graph_with_warnings(file, tree, scene, dir, &mut Vec::new())
+}
+
+pub(super) fn light_graph_with_warnings(
+    file: &Blend<'_>,
+    tree: &NodeTree,
+    scene: &mut Scene,
+    dir: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Option<MaterialGraph>> {
     if !scene.provenance.contains("\ncycles-v1 ") {
         settings(file, scene, dir)?;
     }
-    graph(file, tree, scene, dir, "ShaderNodeOutputLight")
+    let context = format!("Light '{}'", tree.name);
+    graph_with_context(
+        file,
+        tree,
+        scene,
+        dir,
+        "ShaderNodeOutputLight",
+        "bump",
+        None,
+        &context,
+        warnings,
+    )
 }
 
 fn unlit() -> MaterialGraph {
@@ -973,17 +1119,29 @@ fn unlit() -> MaterialGraph {
     }
 }
 
+pub(super) fn material_with_context(
+    blend: &Blend<'_>,
+    m: &Material,
+    scene: &mut Scene,
+    base: &Path,
+    worlds: Option<&std::collections::HashMap<u64, glam::Mat4>>,
+    defer_stage: bool,
+    warnings: &mut Vec<String>,
+) -> Result<MaterialGraph> {
+    // Files without a world node tree still have saved scene settings.
+    if scene.materials.is_empty() {
+        settings(blend, scene, base)?;
+    }
+    material_graph_with_context(blend, m, scene, base, worlds, defer_stage, warnings)
+}
+
 pub(super) fn lower(
     blend: &Blend<'_>,
     m: &Material,
     scene: &mut Scene,
     base: &Path,
 ) -> Result<MaterialGraph> {
-    // Files without a world node tree still have saved scene settings.
-    if scene.materials.is_empty() {
-        settings(blend, scene, base)?;
-    }
-    material_graph(blend, m, scene, base)
+    material_with_context(blend, m, scene, base, None, false, &mut Vec::new())
 }
 
 fn displacement_method(blend: &Blend<'_>, m: &Material) -> &'static str {
@@ -1026,6 +1184,18 @@ fn material_graph(
     scene: &mut Scene,
     base: &Path,
 ) -> Result<MaterialGraph> {
+    material_graph_with_context(blend, m, scene, base, None, false, &mut Vec::new())
+}
+
+fn material_graph_with_context(
+    blend: &Blend<'_>,
+    m: &Material,
+    scene: &mut Scene,
+    base: &Path,
+    worlds: Option<&std::collections::HashMap<u64, glam::Mat4>>,
+    defer_stage: bool,
+    warnings: &mut Vec<String>,
+) -> Result<MaterialGraph> {
     // Before 5.0.81 Use Nodes could be off; versioning then replaces the
     // active output, so an unlinked one says nothing about the material.
     let versioned = m.use_nodes
@@ -1034,17 +1204,25 @@ fn material_graph(
             blend.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
         ) >= (500, 81);
     if let Some(tree) = m.node_tree()
-        && let Some(mut graph) = graph_method(
-            blend,
-            tree,
-            scene,
-            base,
-            "ShaderNodeOutputMaterial",
-            displacement_method(blend, m),
-        )?
+        && let Some(mut graph) = {
+            let context = format!("Material '{}'", m.name);
+            graph_with_context(
+                blend,
+                tree,
+                scene,
+                base,
+                "ShaderNodeOutputMaterial",
+                displacement_method(blend, m),
+                worlds,
+                &context,
+                warnings,
+            )?
+        }
         && (versioned || graph != unlit())
     {
-        shader_attributes::stage(blend, m, &mut graph, scene);
+        if !defer_stage {
+            shader_attributes::stage(blend, m, &mut graph, scene);
+        }
         if graph.nodes.values().any(|node| {
             let Some(Value::Asset(h)) = node.params.get("filename") else {
                 return false;
@@ -1087,6 +1265,40 @@ pub(super) fn world(w: &ba_blend::scene::World, scene: &mut Scene) -> Result<()>
         }],
     })?;
     Ok(())
+}
+
+pub(super) fn world_with_warnings(
+    blend: &Blend<'_>,
+    w: &ba_blend::scene::World,
+    scene: &mut Scene,
+    base: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    if let Some(tree_val) = blend
+        .get(w.old)
+        .and_then(|world| world.follow("nodetree"))
+        .filter(|tree| tree.ty() == "bNodeTree")
+    {
+        let mut tree = NodeTree::from_value(tree_val);
+        let frame = scene.frame as f32 + scene.subframe;
+        super::animation::sample_node_tree(blend, tree_val, frame, &mut tree);
+        let context = format!("World '{}'", w.name);
+        if let Some(graph) = graph_with_context(
+            blend,
+            &tree,
+            scene,
+            base,
+            "ShaderNodeOutputWorld",
+            "bump",
+            None,
+            &context,
+            warnings,
+        )? {
+            scene.world.shader = scene.resources.material(&graph)?;
+            return Ok(());
+        }
+    }
+    world(w, scene)
 }
 
 pub(super) fn fresh(name: String, graph: &MaterialGraph) -> Result<Shader> {

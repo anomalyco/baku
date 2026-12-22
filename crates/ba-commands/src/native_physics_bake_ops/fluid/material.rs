@@ -4,7 +4,10 @@
 
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
 use ba_fluid_gpu::{
-    materials::{BeerLambertLiquidShader, material_preset_by_name},
+    GasPreset,
+    materials::{
+        BeerLambertLiquidShader, VolumeFireShader, gas_material_preset, material_preset_by_name,
+    },
     sequence::{Layer, Sequence},
 };
 use std::collections::BTreeMap;
@@ -64,6 +67,19 @@ pub(super) fn resolved_look(seq: &Sequence) -> Result<BeerLambertLiquidShader> {
         .as_liquid()
         .cloned()
         .ok_or_else(|| "a gas shader cannot shade a liquid".to_string())
+}
+
+/// The optical preset for a gas/smoke/fire volume. A volume look names its
+/// preset directly; a liquid look on a coupled bake or an absent look falls
+/// back to the neutral smoke optics.
+fn resolved_gas_look(seq: &Sequence) -> VolumeFireShader {
+    if let Some(name) = seq.look.as_deref()
+        && let Some(preset) = material_preset_by_name(name)
+        && let Some(volume) = preset.as_volume()
+    {
+        return volume.clone();
+    }
+    gas_material_preset(GasPreset::Smoke)
 }
 
 /// Resolve the current node and socket by name as the graph is built.
@@ -149,6 +165,36 @@ impl Graph<'_> {
         self.engine
             .create_output_socket(node, "NodeSocketShader", "Volume", "Volume")
             .map_err(text)?;
+        Ok(())
+    }
+
+    /// Remove every link of the fresh tree, leaving its nodes unconnected.
+    fn clear_links(&mut self) -> Result<()> {
+        let tree = self.tree()?;
+        let links = self.engine.links(tree).map_err(text)?;
+        for link in links {
+            self.engine.remove_link(tree, link).map_err(text)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the nodes of one type from the graph.
+    fn remove_nodes(&mut self, idname: &str) -> Result<()> {
+        let tree = self.tree()?;
+        let nodes: Vec<Handle> = self
+            .engine
+            .nodes(tree)
+            .map_err(text)?
+            .into_iter()
+            .filter(|&node| {
+                self.engine
+                    .value(node)
+                    .is_ok_and(|value| value.string("idname") == idname)
+            })
+            .collect();
+        for node in nodes {
+            self.engine.remove_node(tree, node).map_err(text)?;
+        }
         Ok(())
     }
 
@@ -401,6 +447,55 @@ fn droplet_material(engine: &mut NativeEngine, look: &BeerLambertLiquidShader) -
     finish(graph, &name)
 }
 
+/// Cycles Principled Volume optics for a gas, smoke or fire volume. Only the
+/// Volume input of the material output is linked: the VDB grids drive density
+/// and temperature, never a uniform surface or emission box.
+fn gas_material(engine: &mut NativeEngine, look: &VolumeFireShader) -> Result<String> {
+    let name = format!("baku_fluid_gas_{}", look.name);
+    let (mut graph, fresh) = managed(engine, &name)?;
+    if !fresh {
+        return Ok(graph.material);
+    }
+    graph.clear_links()?;
+    graph.remove_nodes(PRINCIPLED)?;
+    graph.shader(
+        "ShaderNodeVolumePrincipled",
+        MEDIUM,
+        [-550.0, -320.0],
+        &[
+            ("NodeSocketColor", "Color"),
+            ("NodeSocketFloat", "Density"),
+            ("NodeSocketString", "Density Attribute"),
+            ("NodeSocketFloat", "Anisotropy"),
+            ("NodeSocketFloat", "Emission Strength"),
+            ("NodeSocketFloatFactor", "Blackbody Intensity"),
+            ("NodeSocketColor", "Blackbody Tint"),
+            ("NodeSocketFloat", "Temperature"),
+            ("NodeSocketString", "Temperature Attribute"),
+        ],
+    )?;
+    let [r, g, b] = look.smoke_color;
+    graph.color(MEDIUM, "Color", [r, g, b, 1.0])?;
+    graph.scalar(MEDIUM, "Density", look.density_scale)?;
+    graph.scalar(MEDIUM, "Anisotropy", look.anisotropy)?;
+    graph.scalar(MEDIUM, "Emission Strength", 0.0)?;
+    graph.scalar(MEDIUM, "Blackbody Intensity", look.blackbody_intensity)?;
+    let [r, g, b] = look.blackbody_tint;
+    graph.color(MEDIUM, "Blackbody Tint", [r, g, b, 1.0])?;
+    graph.scalar(MEDIUM, "Temperature", look.temperature_scale)?;
+    let density_attribute = graph.input(MEDIUM, "Density Attribute")?;
+    graph
+        .engine
+        .set_socket_string(density_attribute, &look.density_attribute)
+        .map_err(text)?;
+    let temperature_attribute = graph.input(MEDIUM, "Temperature Attribute")?;
+    graph
+        .engine
+        .set_socket_string(temperature_attribute, &look.temperature_attribute)
+        .map_err(text)?;
+    graph.link(MEDIUM, "Volume", OUTPUT, "Volume")?;
+    finish(graph, &name)
+}
 
 /// Cycles optics for a precipitation take: camera streaks, wet receivers, glass drops.
 pub(super) struct RainMaterials {
@@ -410,7 +505,10 @@ pub(super) struct RainMaterials {
     drops: Option<[String; 4]>,
 }
 
-fn rain_look(_config: &ba_fluid_gpu::precipitation::RainConfig, blood: bool) -> BeerLambertLiquidShader {
+fn rain_look(
+    _config: &ba_fluid_gpu::precipitation::RainConfig,
+    blood: bool,
+) -> BeerLambertLiquidShader {
     let preset = if blood {
         ba_fluid_gpu::LiquidPreset::ArterialBlood
     } else {
@@ -426,8 +524,7 @@ fn rain_graph(
     key: &impl serde::Serialize,
     build: impl FnOnce(&mut Graph<'_>) -> Result<()>,
 ) -> Result<String> {
-    let digest =
-        blake3::hash(&serde_json::to_vec(key).map_err(|e| e.to_string())?).to_hex();
+    let digest = blake3::hash(&serde_json::to_vec(key).map_err(|e| e.to_string())?).to_hex();
     let name = format!("BA Rain v{version} · {label} · {}", &digest[..16]);
     let (mut graph, fresh) = managed(engine, &name)?;
     if !fresh {
@@ -456,11 +553,7 @@ impl RainMaterials {
                     graph.color(PRINCIPLED, "Emission Color", [0.0, 0.0, 0.0, 1.0])?;
                     graph.scalar(PRINCIPLED, "Emission Strength", 0.0)?;
                     graph.scalar(PRINCIPLED, "IOR", look.ior)?;
-                    graph.scalar(
-                        PRINCIPLED,
-                        "Roughness",
-                        optics.roughness.clamp(0.015, 0.14),
-                    )?;
+                    graph.scalar(PRINCIPLED, "Roughness", optics.roughness.clamp(0.015, 0.14))?;
                     graph.scalar(PRINCIPLED, "Transmission Weight", 0.88)?;
                     graph.scalar(PRINCIPLED, "Coat Weight", look.coat_weight.max(0.65))?;
                     graph.scalar(PRINCIPLED, "Coat Roughness", 0.03)?;
@@ -550,8 +643,7 @@ impl RainMaterials {
         };
         let film = match &config.thin_film {
             Some(film_cfg) if config.surface_drops.is_none() => {
-                let blood = config.preset == RainPreset::BloodRain
-                    || film_cfg.density > 1030.0;
+                let blood = config.preset == RainPreset::BloodRain || film_cfg.density > 1030.0;
                 let look = rain_look(config, blood);
                 let key = (look, config.optics.roughness, blood);
                 Some(receiver(engine, "film", &key, true)?)
@@ -620,10 +712,7 @@ impl RainMaterials {
         user: Option<Handle>,
     ) -> Result<()> {
         if layer == "surface_drops" {
-            let names = self
-                .drops
-                .as_ref()
-                .ok_or("rain has no surface drops")?;
+            let names = self.drops.as_ref().ok_or("rain has no surface drops")?;
             let handle = engine.find(Kind::Object, object).map_err(text)?;
             let mut slots = engine.material_slots(handle).map_err(text)?;
             for (index, name) in names.iter().enumerate() {
@@ -673,6 +762,8 @@ pub(super) struct Materials {
     droplets: Option<String>,
     /// The open film of a turbid look.
     thin_film: Option<String>,
+    /// The Principled Volume optical preset of a gas/smoke/fire volume.
+    gas: Option<String>,
 }
 
 impl Materials {
@@ -695,6 +786,7 @@ impl Materials {
         let has_spray =
             (seq.layers.contains_key(&Layer::Spray) || seq.embedded_spray()) && auto(Layer::Spray);
         let has_thin = seq.layers.contains_key(&Layer::ThinFilm) && auto(Layer::ThinFilm);
+        let has_vdb = seq.layers.contains_key(&Layer::Vdb) && auto(Layer::Vdb);
         let has_other = seq.layers.keys().any(|layer| {
             !matches!(
                 *layer,
@@ -705,6 +797,7 @@ impl Materials {
         let mut liquid = None;
         let mut droplets = None;
         let mut thin_film = None;
+        let mut gas = None;
         if has_liquid || has_spray || has_other || has_thin {
             let look = resolved_look(seq)?;
             if has_thin && look.clear_fraction < 1. {
@@ -724,12 +817,17 @@ impl Materials {
                 }
             }
         }
+        if has_vdb {
+            let look = resolved_gas_look(seq);
+            gas = Some(gas_material(engine, &look)?);
+        }
         Ok(Self {
             custom,
             default,
             liquid,
             droplets,
             thin_film,
+            gas,
         })
     }
 
@@ -746,6 +844,7 @@ impl Materials {
             Layer::Liquid => self.liquid.as_ref().or(self.default.as_ref()),
             Layer::Spray => self.droplets.as_ref().or(self.default.as_ref()),
             Layer::ThinFilm => self.thin_film.as_ref().or(self.default.as_ref()),
+            Layer::Vdb => self.gas.as_ref(),
             _ => self.default.as_ref(),
         };
         let named = |name: &String| {

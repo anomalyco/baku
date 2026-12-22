@@ -72,7 +72,12 @@ impl Renderer {
         for (key, v) in p.as_object().context("expected render parameters")? {
             let supported = match key.as_str() {
                 "width" | "height" | "percentage" | "samples" | "auto_bake" => true,
-                "device" => matches!(v.as_str(), Some("AUTO" | "GPU" | "CPU")),
+                "device" => v.as_str().is_some_and(|device| {
+                    matches!(
+                        device.trim().to_ascii_uppercase().as_str(),
+                        "AUTO" | "GPU" | "CPU" | "METAL" | "OPTIX" | "CUDA" | "HIP" | "ONEAPI"
+                    )
+                }),
                 "frame" | "path" => !sequence,
                 "attach" => !sequence && matches!(v.as_str(), Some("full" | "small" | "none")),
                 "out_dir" | "frame_start" | "frame_end" | "frame_step" | "detail"
@@ -114,14 +119,10 @@ impl Renderer {
         ensure!(samples > 0, "invalid sample count");
         let chunk_size = usize::try_from(number("chunk_size", 10))?;
         ensure!(chunk_size > 0, "invalid chunk_size");
-        let device = match p["device"].as_str() {
-            Some("GPU") if cfg!(target_os = "macos") => "METAL",
-            Some("GPU") => "OPTIX",
-            _ => "CPU",
-        };
+        let device = super::resolve_cycles_device(binary, p["device"].as_str());
         let denoise = p["denoise"].as_bool().unwrap_or(false);
         let config = LiveConfig::new(binary.to_owned(), w, h, vec![samples])
-            .with_device(device)
+            .with_device(device.clone())
             .with_denoise(denoise);
         let first = i32::try_from(number(if sequence { "frame_start" } else { "frame" }, 1))?;
         let last = i32::try_from(number(
@@ -202,7 +203,7 @@ impl Renderer {
                     "camera": cam_name,
                     "camera_source": cam_source,
                     "stats": serde_json::to_value(&stats)?,
-                    "warnings": [],
+                    "warnings": self.studio.warnings(),
                 });
                 if auto_cam {
                     result["auto_camera"] = json!(cam_name);
@@ -245,6 +246,7 @@ impl Renderer {
         }
         let (first_frame_ms, steady_frame_ms, warmup_ms) = frame_timing(&chunk_intervals);
         let first_render_in_session = !std::mem::replace(&mut self.rendered, true);
+        let warnings = self.studio.warnings();
         let mut result = json!({
             "out_dir": dir,
             "frames_rendered": frames.len(),
@@ -265,10 +267,13 @@ impl Renderer {
             result["frames"] = json!(frames);
             result["chunks"] = json!(chunks);
             result["video_path"] = Value::Null;
-            result["warnings"] = json!([]);
+            result["warnings"] = json!(warnings);
         } else {
             if !blank_frames.is_empty() {
                 result["blank_frames"] = json!(blank_frames);
+            }
+            if !warnings.is_empty() {
+                result["warnings"] = json!(warnings);
             }
             let mut detail_params = p.clone();
             detail_params["detail"] = json!(true);

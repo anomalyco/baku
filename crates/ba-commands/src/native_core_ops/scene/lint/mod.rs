@@ -706,6 +706,30 @@ fn pair(
     })
 }
 
+/// The finding kind of one engine lowering warning.
+fn warning_kind(message: &str) -> &'static str {
+    if message.contains("unsupported modifier") || message.contains("custom split normals") {
+        "unsupported_modifier"
+    } else if message.contains("unsupported shader node")
+        || message.starts_with("Material '")
+        || message.starts_with("World")
+        || message.starts_with("Light")
+    {
+        "unsupported_shader_node"
+    } else if message.starts_with("Object '") {
+        "unsupported_modifier"
+    } else {
+        "unsupported_shader_node"
+    }
+}
+
+/// The object named by an `Object 'NAME': ...` warning.
+fn warning_object(message: &str) -> Option<&str> {
+    let rest = message.strip_prefix("Object '")?;
+    let (name, _) = rest.split_once("':")?;
+    (!name.is_empty()).then_some(name)
+}
+
 fn handle(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let mut scan = Scan {
         include_static: params["include_static"] == true,
@@ -848,6 +872,26 @@ fn handle(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, C
                     .is_none_or(|kind| policy.keep(kind))
         })
         .partition(|row| row["severity"] == "info");
+    let listed = params["objects"].as_array();
+    for message in ctx.engine.warnings() {
+        let object = warning_object(message);
+        if let (Some(listed), Some(name)) = (listed, object)
+            && !listed.iter().any(|value| value.as_str() == Some(name))
+        {
+            continue;
+        }
+        let kind = warning_kind(message);
+        if !policy.keep(kind) {
+            continue;
+        }
+        let objects = object.map(|name| vec![name.to_owned()]).unwrap_or_default();
+        findings.push(json!({
+            "kind": kind,
+            "severity": "warning",
+            "objects": objects,
+            "message": message,
+        }));
+    }
     let (mut fitted, mut seams): (Vec<_>, Vec<_>) = info
         .into_iter()
         .partition(|row| row["kind"] == "fitted_attachment");

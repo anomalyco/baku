@@ -3,12 +3,12 @@
 //! no frame callback.
 
 use super::super::{NativeContext, scene};
+use super::Playback;
 use super::material::{self, Materials};
 use super::{
     DEFAULT_OUTPUT_OBJECT, RAIN_MANIFEST, count, fluid_error, get, option, output_name, round_ms,
     validation,
 };
-use super::Playback;
 use ba_core::dom::{
     Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
     ShimError,
@@ -16,9 +16,7 @@ use ba_core::dom::{
 use ba_fluid_gpu::FluidError;
 use ba_fluid_gpu::gpu_context::GpuContext;
 use ba_fluid_gpu::mesher::FluidMesh;
-use ba_fluid_gpu::precipitation::{
-    DropletMesher, RainConfig, RainFrame, RainSequence, Streak,
-};
+use ba_fluid_gpu::precipitation::{DropletMesher, RainConfig, RainFrame, RainSequence, Streak};
 use ba_fluid_gpu::sequence::{Layer, Sequence, Surface};
 use ba_protocol::{CommandError, ErrorCode};
 use glam::{Vec3, Vec4};
@@ -123,7 +121,9 @@ fn swap_mesh(
             true,
         )
         .map_err(|e| error(text(e)))?;
-    let temp_object = engine.find(Kind::Object, &temp_name).map_err(|e| error(text(e)))?;
+    let temp_object = engine
+        .find(Kind::Object, &temp_name)
+        .map_err(|e| error(text(e)))?;
     let new_mesh = engine
         .ptr(temp_object, "data")
         .map_err(|e| error(text(e)))?
@@ -139,7 +139,10 @@ fn swap_mesh(
                     engine
                         .append_material(new_mesh, material)
                         .map_err(|e| error(text(e)))?;
-                    let count = engine.material_slots(new_mesh).map_err(|e| error(text(e)))?.len();
+                    let count = engine
+                        .material_slots(new_mesh)
+                        .map_err(|e| error(text(e)))?
+                        .len();
                     engine
                         .set_material_slot(new_mesh, count - 1, None)
                         .map_err(|e| error(text(e)))?;
@@ -268,7 +271,9 @@ pub(super) fn upload_mesh(
     if vertex_count == 0 {
         return Ok(());
     }
-    let object = engine.find(Kind::Object, name).map_err(|e| error(text(e)))?;
+    let object = engine
+        .find(Kind::Object, name)
+        .map_err(|e| error(text(e)))?;
     let set = |engine: &mut NativeEngine,
                name: &str,
                ty: MeshAttributeType,
@@ -425,9 +430,8 @@ fn replaceable(engine: &NativeEngine, group: Handle, base: &str) -> Result<bool,
     }
     others.push(master);
     for object in objects(group)? {
-        if !owned(engine, object, base)
-            || scene::object_type(engine, object).map_err(|e| e.message)? != "MESH"
-        {
+        let kind = scene::object_type(engine, object).map_err(|e| e.message)?;
+        if !owned(engine, object, base) || !matches!(kind.as_str(), "MESH" | "VOLUME") {
             return Ok(false);
         }
         for &other in &others {
@@ -445,19 +449,27 @@ fn remove_mesh(engine: &mut NativeEngine, object: Handle) -> Result<(), String> 
     // The addresses are the references we have actually checked. Names can be shared
     // between local IDs and a linked library.
     let mesh = value.ptr("data");
+    let volume = value
+        .follow("data")
+        .filter(|data| data.ty() == "Volume")
+        .map(|data| data.old());
     let action = value.follow("adt").map_or(0, |adt| adt.ptr("action"));
     engine.remove(object).map_err(text)?;
     let in_use = |engine: &NativeEngine, kind: Kind, id: Handle| {
         engine.items(Kind::Object).into_iter().any(|other| {
             engine.value(other).is_ok_and(|other| match kind {
-                Kind::Mesh => other.ptr("data") == id.old(),
+                Kind::Mesh | Kind::Volume => other.ptr("data") == id.old(),
                 _ => other
                     .follow("adt")
                     .is_some_and(|adt| adt.ptr("action") == id.old()),
             })
         })
     };
-    for (kind, id) in [(Kind::Mesh, mesh), (Kind::Action, action)] {
+    for (kind, id) in [
+        (Kind::Mesh, mesh),
+        (Kind::Volume, volume.unwrap_or(0)),
+        (Kind::Action, action),
+    ] {
         if id != 0
             && let Some(handle) = engine.items(kind).into_iter().find(|h| h.old() == id)
             && engine
@@ -467,7 +479,9 @@ fn remove_mesh(engine: &mut NativeEngine, object: Handle) -> Result<(), String> 
         {
             // The engine refuses to remove a datablock something else still points at
             // (a constraint, a modifier, another datablock's animation); that one stays.
-            let _ = engine.remove(handle);
+            if let Err(failure) = engine.remove(handle) {
+                eprintln!("Fluid playback: keeping referenced data: {failure}");
+            }
         }
     }
     Ok(())
@@ -549,6 +563,175 @@ pub(super) fn check_last_names(base: &str, layers: &[Layer]) -> Result<(), Comma
     Ok(())
 }
 
+fn volume_error(failure: ShimError) -> CommandError {
+    error(text(failure))
+}
+
+fn configure_volume(
+    engine: &mut NativeEngine,
+    volume: Handle,
+    filepath: &Path,
+    is_sequence: bool,
+    frame_start: i32,
+    frame_duration: i32,
+    frame_offset: i32,
+) -> Result<(), CommandError> {
+    engine
+        .set_volume_filepath(volume, &filepath.to_string_lossy())
+        .map_err(volume_error)?;
+    engine
+        .set_bool(volume, "is_sequence", is_sequence)
+        .map_err(volume_error)?;
+    engine
+        .set_i32(volume, "frame_start", frame_start)
+        .map_err(volume_error)?;
+    engine
+        .set_i32(volume, "frame_duration", frame_duration)
+        .map_err(volume_error)?;
+    engine
+        .set_i32(volume, "frame_offset", frame_offset)
+        .map_err(volume_error)?;
+    engine
+        .set_str(volume, "sequence_mode", "EXTEND")
+        .map_err(volume_error)?;
+    Ok(())
+}
+
+fn publish_volume_sequence(
+    engine: &mut NativeEngine,
+    seq: &Sequence,
+    vdb_dir: &Path,
+    name: &str,
+    materials: &Materials,
+    user: Option<Handle>,
+    collection: Option<&str>,
+) -> Result<(), CommandError> {
+    let frame_start = i32::try_from(seq.frame_start)
+        .map_err(|_| error(format!("VDB frame_start {} out of range", seq.frame_start)))?;
+    let frame_end = i32::try_from(seq.frame_end)
+        .map_err(|_| error(format!("VDB frame_end {} out of range", seq.frame_end)))?;
+    let duration = frame_end
+        .checked_sub(frame_start)
+        .and_then(|span| span.checked_add(1))
+        .ok_or_else(|| error("VDB frame range overflow".into()))?;
+    let offset = frame_start
+        .checked_sub(1)
+        .ok_or_else(|| error("VDB frame offset overflow".into()))?;
+    let first = seq
+        .layers
+        .get(&Layer::Vdb)
+        .and_then(|track| track.first())
+        .map(|sample| sample.frame)
+        .ok_or_else(|| error("sequence has no VDB frames".into()))?;
+    let filepath = vdb_dir.join(Layer::Vdb.file(first));
+    if !filepath.is_file() {
+        return Err(error(format!(
+            "VDB frame '{}' not found",
+            filepath.display()
+        )));
+    }
+    let volume = engine.create(Kind::Volume, name).map_err(volume_error)?;
+    configure_volume(
+        engine,
+        volume,
+        &filepath,
+        duration > 1,
+        frame_start,
+        duration,
+        offset,
+    )?;
+    engine
+        .create_object(name, Some(volume))
+        .map_err(volume_error)?;
+    if let Some(collection) = collection {
+        scene::move_to_collection(engine, name, collection)?;
+        set_owner(engine, Kind::Object, name, collection).map_err(error)?;
+    }
+    materials
+        .bind(engine, name, Layer::Vdb, user)
+        .map_err(error)?;
+    Ok(())
+}
+
+fn vdb_frame_file(
+    dir: &Path,
+    seq: &Sequence,
+    frame: u32,
+) -> Result<std::path::PathBuf, CommandError> {
+    if !seq.layers.contains_key(&Layer::Vdb) || !(seq.frame_start..=seq.frame_end).contains(&frame)
+    {
+        return Err(fluid_error(FluidError::InvalidGeometry(format!(
+            "not a playable vdb frame: {frame}"
+        ))));
+    }
+    let stride = seq.output.stride;
+    if stride == 0 {
+        return Err(fluid_error(FluidError::InvalidGeometry(
+            "fluid sequence has zero stride".into(),
+        )));
+    }
+    let index = ((frame - seq.frame_start) / stride) as usize;
+    let sample = seq
+        .layers
+        .get(&Layer::Vdb)
+        .and_then(|track| track.get(index))
+        .ok_or_else(|| fluid_error(FluidError::InvalidGeometry(format!("no VDB frame {frame}"))))?;
+    Ok(dir.join(Layer::Vdb.file(sample.frame)))
+}
+
+fn load_vdb_frame(
+    engine: &mut NativeEngine,
+    seq: &Sequence,
+    dir: &Path,
+    materials: &BTreeMap<Layer, String>,
+    object: &str,
+    frame: u32,
+) -> Result<std::path::PathBuf, CommandError> {
+    let path = vdb_frame_file(dir, seq, frame)?;
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|failure| error(format!("VDB frame '{}': {failure}", path.display())))?;
+    if !metadata.is_file() {
+        return Err(error(format!(
+            "'{}' is not a regular VDB file",
+            path.display()
+        )));
+    }
+    let bytes = std::fs::read(&path)
+        .map_err(|failure| error(format!("reading VDB frame '{}': {failure}", path.display())))?;
+    if bytes.len() < 8 || !bytes.starts_with(b" BDV") {
+        return Err(error(format!(
+            "'{}' is not an OpenVDB volume",
+            path.display()
+        )));
+    }
+    let existing = engine.find(Kind::Object, object).ok();
+    if let Some(handle) = existing
+        && scene::object_type(engine, handle)? != "VOLUME"
+    {
+        return Err(error(format!("'{object}' must be a volume in Object mode")));
+    }
+    let user = material::user_material(engine, object);
+    let volume = match existing {
+        Some(handle) => engine
+            .ptr(handle, "data")
+            .map_err(volume_error)?
+            .ok_or_else(|| error(format!("'{object}' has no volume data")))?,
+        None => {
+            let volume = engine.create(Kind::Volume, object).map_err(volume_error)?;
+            engine
+                .create_object(object, Some(volume))
+                .map_err(volume_error)?;
+            volume
+        }
+    };
+    configure_volume(engine, volume, &path, false, 1, 1, 0)?;
+    let resolved = Materials::resolve(engine, seq, materials).map_err(error)?;
+    resolved
+        .bind(engine, object, Layer::Vdb, user)
+        .map_err(error)?;
+    Ok(path)
+}
+
 /// Publish every nonempty sample as `<base>.<layer>.<frame:04>` in the collection `base`,
 /// visible on its own interval. A take this module published under `base` before is
 /// replaced; a collection or object of that name it does not own is left alone.
@@ -563,6 +746,7 @@ pub(super) fn keyed(
     seq: &Sequence,
     base: &str,
     materials: &BTreeMap<Layer, String>,
+    vdb_dir: Option<&Path>,
 ) -> Result<Vec<String>, CommandError> {
     check_limits(base, seq.frame_end)?;
     let engine = &mut *ctx.engine;
@@ -574,6 +758,13 @@ pub(super) fn keyed(
             Ok(())
         }
     };
+    let volume_name = seq.layers.contains_key(&Layer::Vdb).then(|| {
+        if seq.layers.keys().all(|&layer| layer == Layer::Vdb) {
+            base.to_owned()
+        } else {
+            format!("{base}.gas")
+        }
+    });
     let mut tracks: Vec<_> = seq
         .layers
         .iter()
@@ -607,6 +798,13 @@ pub(super) fn keyed(
             )));
         }
     }
+    if let Some(name) = &volume_name
+        && engine.find(Kind::Object, name).is_ok()
+    {
+        return Err(error(format!(
+            "object '{name}' is in use; choose a new output_object"
+        )));
+    }
     let materials = Materials::resolve(engine, seq, materials).map_err(error)?;
     scene::ensure_collection(engine, base)?;
     set_owner(engine, Kind::Collection, base, base).map_err(error)?;
@@ -622,6 +820,19 @@ pub(super) fn keyed(
             .saturating_add(seq.output.stride)
             .min(seq.frame_end + 1);
         visibility(engine, name, *frame, after).map_err(error)?;
+    }
+    if let Some(name) = &volume_name {
+        cancelled()?;
+        let vdb_dir = vdb_dir.unwrap_or(dir);
+        publish_volume_sequence(
+            engine,
+            seq,
+            vdb_dir,
+            name,
+            &materials,
+            looks.get(name).copied(),
+            Some(base),
+        )?;
     }
     for (layer, frame, name) in &samples {
         cancelled()?;
@@ -643,7 +854,11 @@ pub(super) fn keyed(
         )?;
     }
     engine.apply_fields(patches)?;
-    Ok(samples.into_iter().map(|(_, _, name)| name).collect())
+    let mut names: Vec<String> = samples.into_iter().map(|(_, _, name)| name).collect();
+    if let Some(name) = volume_name {
+        names.push(name);
+    }
+    Ok(names)
 }
 
 /// Put one sample of `layer` into the mesh object `object` with the layer's material. A
@@ -693,7 +908,6 @@ pub(crate) fn bounds(positions: &[[f32; 3]]) -> Option<[[f32; 3]; 2]> {
     }
     Some([lo, hi])
 }
-
 
 // ---------------------------------------------------------------------------
 // Precipitation (rain.json) playback
@@ -756,7 +970,12 @@ fn rain_attributes(config: &RainConfig, layer: &str) -> Vec<&'static str> {
         ],
         "shallow_water" => Layer::ShallowWater.attributes().to_vec(),
         "thin_film" => Layer::ThinFilm.attributes().to_vec(),
-        "surface_drops" => vec!["custom_normal", "rain_clear", "rain_path_m", "material_index"],
+        "surface_drops" => vec![
+            "custom_normal",
+            "rain_clear",
+            "rain_path_m",
+            "material_index",
+        ],
         _ => vec![],
     }
 }
@@ -859,10 +1078,7 @@ fn rain_geometry(
                 || mesh.normals.len() != vertices
                 || mesh.clear.len() != vertices
                 || mesh.path_m.len() != vertices
-                || mesh
-                    .path_m
-                    .iter()
-                    .any(|v| !v.is_finite() || *v < 0.0)
+                || mesh.path_m.iter().any(|v| !v.is_finite() || *v < 0.0)
                 || mesh
                     .indices
                     .iter()
@@ -876,7 +1092,9 @@ fn rain_geometry(
                     .all(|v| v.is_finite())
                 || !mesh.clear.iter().all(|v| (0.0..=1.0).contains(v))
             {
-                return Err(error("invalid surface drop geometry or attribute column".into()));
+                return Err(error(
+                    "invalid surface drop geometry or attribute column".into(),
+                ));
             }
             let mut sliding = 0usize;
             let mut beads = 0usize;
@@ -896,10 +1114,7 @@ fn rain_geometry(
                         indices: mesh.indices.into_iter().map(|i| i as u32).collect(),
                         ..Default::default()
                     },
-                    scalars: vec![
-                        ("rain_clear", mesh.clear),
-                        ("rain_path_m", mesh.path_m),
-                    ],
+                    scalars: vec![("rain_clear", mesh.clear), ("rain_path_m", mesh.path_m)],
                 },
                 faces: Some(mesh.materials),
                 beads,
@@ -1028,31 +1243,19 @@ pub(super) fn publish_rain(
         }
         engine.apply_fields(patches)?;
         for (_, _, name, geometry) in &planned {
-            upload_mesh(
-                engine,
-                name,
-                &geometry.surface,
-                geometry.faces.as_deref(),
-            )?;
+            upload_mesh(engine, name, &geometry.surface, geometry.faces.as_deref())?;
         }
     } else {
         let materials = material::RainMaterials::resolve(engine, &seq.config).map_err(error)?;
         for (layer, _, name, geometry) in &planned {
             let user = material::user_material(engine, name);
-            upload_mesh(
-                engine,
-                name,
-                &geometry.surface,
-                geometry.faces.as_deref(),
-            )?;
+            upload_mesh(engine, name, &geometry.surface, geometry.faces.as_deref())?;
             materials.bind(engine, name, layer, user).map_err(error)?;
         }
     }
     out.decode_ms = round_ms(decoded.as_secs_f64() * 1000.0);
     out.drop_mesh_ms = round_ms(out.drop_mesh_ms);
-    out.upload_ms = round_ms(
-        (started.elapsed().saturating_sub(decoded)).as_secs_f64() * 1000.0,
-    );
+    out.upload_ms = round_ms((started.elapsed().saturating_sub(decoded)).as_secs_f64() * 1000.0);
     drop(slot_guard);
     Ok(out)
 }
@@ -1068,15 +1271,7 @@ fn rain_load(
     if import {
         let base = output_name(map, "output_object")?;
         check_limits(&base, seq.last)?;
-        let result = publish_rain(
-            ctx,
-            dir,
-            &seq,
-            &base,
-            Playback::Keyed,
-            None,
-            None,
-        )?;
+        let result = publish_rain(ctx, dir, &seq, &base, Playback::Keyed, None, None)?;
         return Ok(json!({
             "collection": base, "uploads": result.names.len(), "layers": seq.summary(),
             "frame_start": seq.first, "frame_end": seq.last, "stride": 1,
@@ -1158,14 +1353,8 @@ pub(super) fn load(
     }
     let materials = option(map, "materials")?.unwrap_or_default();
     if import {
-        if seq.layers.keys().all(|&layer| layer == Layer::Vdb) {
-            return Err(validation(
-                "Sequence has no mesh layers",
-                "Open a liquid, thin_film or shallow_water sequence.",
-            ));
-        }
         let base = output_name(map, "output_object")?;
-        let names = keyed(ctx, dir, &seq, &base, &materials)?;
+        let names = keyed(ctx, dir, &seq, &base, &materials, Some(dir))?;
         return Ok(json!({
             "collection": base, "uploads": names.len(), "layers": seq.summary(),
             "frame_start": seq.frame_start, "frame_end": seq.frame_end, "stride": seq.output.stride,
@@ -1173,7 +1362,15 @@ pub(super) fn load(
         }));
     }
     let frame = count(get(map, "frame").unwrap_or(&Value::Null), "frame")?;
-    let layer = option(map, "layer")?.unwrap_or(Layer::Liquid);
+    let layer = match option::<Layer>(map, "layer")? {
+        Some(layer) => layer,
+        None if !seq.layers.contains_key(&Layer::Liquid)
+            && seq.layers.contains_key(&Layer::Vdb) =>
+        {
+            Layer::Vdb
+        }
+        None => Layer::Liquid,
+    };
     if get(map, "object").is_none() {
         return Err(validation(
             "Missing target object",
@@ -1181,6 +1378,17 @@ pub(super) fn load(
         ));
     }
     let object = output_name(map, "object")?;
+    if layer == Layer::Vdb {
+        let path = load_vdb_frame(ctx.engine, &seq, dir, &materials, &object, frame)?;
+        let elapsed = started.elapsed();
+        return Ok(json!({
+            "object": object,
+            "frame": frame,
+            "layer": layer,
+            "path": path.to_string_lossy().into_owned(),
+            "elapsed_ms": round_ms(elapsed.as_secs_f64() * 1000.0),
+        }));
+    }
     let surface = seq.load(dir, layer, frame).map_err(fluid_error)?;
     let vertices = surface.mesh.vertex_count();
     let triangles = surface.mesh.triangle_count();
@@ -1262,12 +1470,7 @@ mod tests {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
             for streak in &streaks {
-                for lane in streak
-                    .head
-                    .iter()
-                    .chain(&streak.tail)
-                    .chain(&streak.motion)
-                {
+                for lane in streak.head.iter().chain(&streak.tail).chain(&streak.motion) {
                     bytes.extend_from_slice(&lane.to_le_bytes());
                 }
             }
@@ -1289,14 +1492,9 @@ mod tests {
             "sequence": serde_json::to_value(&sequence).unwrap(),
             "blake3": digest.to_string(),
         });
-        std::fs::write(
-            dir.join(RAIN_MANIFEST),
-            serde_json::to_vec(&index).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(dir.join(RAIN_MANIFEST), serde_json::to_vec(&index).unwrap()).unwrap();
         dir
     }
-
 
     fn count(engine: &NativeEngine, kind: Kind) -> usize {
         engine.items(kind).len()
@@ -1480,7 +1678,6 @@ mod tests {
         synthetic::assert_geometry(&session.engine, "Default", &take.liquid[0]);
     }
 
-
     #[test]
     fn rain_json_imports_and_seeks_cleanly() {
         let root = tempfile::tempdir().unwrap();
@@ -1501,8 +1698,14 @@ mod tests {
         assert_eq!(imported["layers"]["rain"]["frames"], 2);
         let first = "RainTake.rain.0001";
         let carried = mesh_attributes(&session.engine, first).unwrap();
-        assert!(carried.iter().any(|name| name == "rain_weight"), "{carried:?}");
-        assert!(carried.iter().any(|name| name == "rain_kind"), "{carried:?}");
+        assert!(
+            carried.iter().any(|name| name == "rain_weight"),
+            "{carried:?}"
+        );
+        assert!(
+            carried.iter().any(|name| name == "rain_kind"),
+            "{carried:?}"
+        );
         let handle = session.engine.find(Kind::Object, first).unwrap();
         let geometry = session.engine.mesh_geometry(handle).unwrap();
         assert_eq!(geometry.positions.len(), 4);
@@ -1542,7 +1745,10 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
-        assert!(error.message.contains("Unavailable rain layer"), "{error:?}");
+        assert!(
+            error.message.contains("Unavailable rain layer"),
+            "{error:?}"
+        );
         let error = session
             .run(
                 "fluid.load_sequence_frame",
@@ -1550,7 +1756,10 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
-        assert!(error.message.contains("outside the rain sequence"), "{error:?}");
+        assert!(
+            error.message.contains("outside the rain sequence"),
+            "{error:?}"
+        );
     }
 
     #[test]

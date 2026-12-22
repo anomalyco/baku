@@ -133,16 +133,56 @@ void checkpoint(const char *phase)
 #endif
 }
 
+bool available_device(DeviceType type, DeviceInfo &result)
+{
+  for (auto info : Device::available_devices(DEVICE_MASK(type))) {
+    if (info.type == type && info.error_msg.empty() && info.meets_driver_requirement) {
+      result = info;
+      return true;
+    }
+  }
+  return false;
+}
+
+constexpr DeviceType device_priority[] = {
+    DEVICE_METAL, DEVICE_OPTIX, DEVICE_CUDA, DEVICE_HIP, DEVICE_ONEAPI, DEVICE_CPU};
+
+std::string available_devices()
+{
+  std::string out;
+  std::vector<std::string> seen;
+  for (DeviceType type : device_priority) {
+    DeviceInfo info;
+    if (!available_device(type, info))
+      continue;
+    const std::string name = Device::string_from_type(info.type);
+    if (name.empty() || std::find(seen.begin(), seen.end(), name) != seen.end())
+      continue;
+    seen.push_back(name);
+    if (!out.empty())
+      out += ',';
+    out += name;
+  }
+  return out;
+}
+
 DeviceInfo select_device(const std::string &name)
 {
+  if (name == "AUTO" || name == "GPU") {
+    for (DeviceType type : device_priority) {
+      DeviceInfo info;
+      if (available_device(type, info))
+        return info;
+    }
+    throw std::runtime_error("no Cycles device available");
+  }
   const auto type = Device::type_from_string(name.c_str());
   require(type == DEVICE_CPU || type == DEVICE_CUDA || type == DEVICE_OPTIX || type == DEVICE_HIP ||
               type == DEVICE_METAL || type == DEVICE_ONEAPI,
           "unsupported device");
-  for (auto info : Device::available_devices(DEVICE_MASK(type))) {
-    if (info.type == type && info.error_msg.empty() && info.meets_driver_requirement)
-      return info;
-  }
+  DeviceInfo info;
+  if (available_device(type, info))
+    return info;
   throw std::runtime_error("requested device unavailable: " + name);
 }
 
@@ -280,28 +320,45 @@ int run(int argc, char **argv)
 {
   const std::string_view arg1 = argc > 1 ? argv[1] : "";
   if (argc == 2 && (arg1 == "--help" || arg1 == "-h")) {
-    std::cout << R"(ba-cycles-worker --scene FILE --arena FILE [--device CPU|CUDA|OPTIX|HIP|METAL|ONEAPI]
+    std::cout << R"(ba-cycles-worker --scene FILE --arena FILE [--device AUTO|GPU|CPU|CUDA|OPTIX|HIP|METAL|ONEAPI]
   --validate | --out-exr FILE [--out-png FILE] | --out-png FILE
   --oidn (alias --denoise)
   --aovs beauty,alpha,normal,depth,albedo,emission,diffuse_direct,glossy_direct,transmittance,holdout
     [--transparent-film | --holdout-object HEX_ID] [--depth-bg 0..65504]
   --bake-object HEX_ID --bake-type TYPE [--bake-margin PX] [--bake-pass-filter CSV]
   --lease-object HEX_ID --lease JSON
-ba-cycles-worker --serve stdio [--device CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] [--oidn]
-ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h | --help
+ba-cycles-worker --serve stdio [--device AUTO|GPU|CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] [--oidn]
+ba-cycles-worker --dump-node-registry | --version [--features] | --features | --list-devices | -h | --help
 )";
     return 0;
   }
-  if ((argc == 2 && (arg1 == "--features" || arg1 == "--version")) ||
-      (argc == 3 && arg1 == "--version" && std::string_view(argv[2]) == "--features")) {
-    if (arg1 == "--version")
+  bool want_version = false, want_features = false, want_list_devices = false;
+  bool metadata = argc > 1;
+  for (int i = 1; i < argc && metadata; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--version")
+      want_version = true;
+    else if (arg == "--features")
+      want_features = true;
+    else if (arg == "--list-devices")
+      want_list_devices = true;
+    else
+      metadata = false;
+  }
+  if (metadata) {
+    if (want_version)
       std::cout << "ba-cycles-worker BSG1 Cycles 5.3.0\n";
-    if (arg1 == "--features" || argc == 3)
+    if (want_features)
       std::cout << "features=aovs,bake,serve,motion,hair,"
 #ifdef WITH_OPENVDB
                    "volume,"
 #endif
                    "external_lease,profile_v2,request_id,gpu_oidn\n";
+    if (!want_list_devices)
+      return 0;
+    log_init(nullptr);
+    const auto devices = available_devices();
+    std::cout << "devices=" << devices << '\n';
     return 0;
   }
   log_init(nullptr);
@@ -381,7 +438,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
   require(live || (!options["--scene"].empty() && !options["--arena"].empty() &&
                    (validate ? exr.empty() && png.empty() : exr != png)),
           "usage: ba-cycles-worker --scene FILE --arena FILE [--device "
-          "CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] [--oidn] "
+          "AUTO|GPU|CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] [--oidn] "
           "(--validate | --out-exr FILE | --out-png FILE | both outputs)");
 
   const bool aov_mode = options.contains("--aovs");

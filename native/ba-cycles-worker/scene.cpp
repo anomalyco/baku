@@ -10,6 +10,7 @@
 #include "scene/scene.h"
 #include "scene/shader_nodes.h"
 #include "util/hash.h"
+#include "util/param.h"
 
 #include <algorithm>
 #include <cmath>
@@ -93,6 +94,9 @@ Object *instance(Scene &scene, Geometry *geometry, const Instance &i, Object *ex
       make_float3(i.dupli_generated[0], i.dupli_generated[1], i.dupli_generated[2]));
   object->set_tfm(transform(i.transform));
   object->set_visibility(ray_mask(i.visibility) | PATH_RAY_VISIBILITY_RAYCAST);
+  object->attributes.clear();
+  for (const auto &[attr_name, rgba] : i.object_attrs)
+    object->attributes.emplace_back(ustring(attr_name.c_str()), TypeFloat4, 1, rgba.data());
   object->tag_update(&scene);
   return object;
 }
@@ -214,10 +218,26 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool posi
   }
   for (const auto &[name, color] : m.colors) {
     const auto &[corners, data] = color;
-    auto *attr = mesh->attributes.add(ustring(name.c_str()), TypeRGBA,
-                                      corners ? ATTR_ELEMENT_CORNER : ATTR_ELEMENT_VERTEX);
-    static_assert(sizeof(float4) == 16);
-    copy_buffer(attr->data_for_write<float4>(), data.data(), data.size(), parallel);
+    if (corners && name.starts_with("ba:.cycles.uv.")) {
+      require(data.size() % 16 == 0, "invalid UV attribute size");
+      auto *attr = mesh->attributes.add(ustring(name.c_str()), TypeFloat2, ATTR_ELEMENT_CORNER);
+      auto *dst = attr->data_for_write<float2>();
+      const size_t count = data.size() / 16;
+      populate_ranges(count, sizeof(float2), parallel, [&](const auto &range) {
+        Reader r{data.subspan(range.begin() * 16, range.size() * 16)};
+        for (size_t i = range.begin(); i != range.end(); ++i) {
+          const float x = r.f32(), y = r.f32();
+          r.f32();
+          r.f32();
+          dst[i] = make_float2(x, y);
+        }
+      });
+    } else {
+      auto *attr = mesh->attributes.add(ustring(name.c_str()), TypeRGBA,
+                                        corners ? ATTR_ELEMENT_CORNER : ATTR_ELEMENT_VERTEX);
+      static_assert(sizeof(float4) == 16);
+      copy_buffer(attr->data_for_write<float4>(), data.data(), data.size(), parallel);
+    }
   }
   if (m.generated)
     generated(*mesh, verts, m.vertices, parallel);
@@ -329,7 +349,7 @@ Object *add_world(Scene &scene, Shader *sh, uint32_t visibility, bool mis, int r
   light->set_map_resolution(resolution);
   light_shader(scene, light, sh);
   light->set_use_mis(mis);
-  auto *object = instance(scene, light, Instance{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}, 63});
+  auto *object = instance(scene, light, Instance{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}, visibility});
   object->set_is_shadow_catcher(true);
   return object;
 }
