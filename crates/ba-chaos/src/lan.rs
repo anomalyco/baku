@@ -116,8 +116,7 @@ fn ssh_command(host: &str, script: &str) -> Command {
 
 fn remote_probe(host: &str, deadline: Instant) -> Result<(String, Vec<(&'static str, String)>)> {
     tick(deadline, true)?;
-    let script =
-        r#"printf '%s\n' "$PATH" "${DYLD_LIBRARY_PATH-}" "${LD_LIBRARY_PATH-}" "${BAKU_LIB_DIR-}""#;
+    let script = r#"printf '%s\n' "$PATH" "${DYLD_LIBRARY_PATH-}" "${LD_LIBRARY_PATH-}""#;
     let cap = run_capture(ssh_command(host, script), None, deadline, true)?;
     if !cap.status.success() {
         bail!(
@@ -133,7 +132,7 @@ fn remote_probe(host: &str, deadline: Instant) -> Result<(String, Vec<(&'static 
         "invalid remote worker PATH"
     );
     let mut extra = Vec::new();
-    for key in ["DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH", "BAKU_LIB_DIR"] {
+    for key in ["DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH"] {
         let value = lines.next().unwrap_or("").to_owned();
         ensure!(!value.contains('\0'), "invalid remote worker environment");
         if !value.is_empty() {
@@ -823,7 +822,6 @@ rm -rf {root}"#,
             "LD_LIBRARY_PATH",
             "DYLD_LIBRARY_PATH",
             "DYLD_FALLBACK_LIBRARY_PATH",
-            "BAKU_LIB_DIR",
         ] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);

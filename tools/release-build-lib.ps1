@@ -1,8 +1,8 @@
 #Requires -Version 5.1
 # Stage before Azure signing; verify and pack on a fresh, unprivileged runner.
 #
-# When BAKU_LIB_DIR holds cycles\ (tools/build-blender.ps1 with BAKU_BUNDLE_CYCLES=1, or
-# <prefix>\lib from tools/ci-build-native.ps1), the SDK ships it as lib\cycles\: the standalone
+# When BAKU_NATIVE_DIR holds lib\cycles\ or cycles\ (<prefix> or <prefix>\lib from
+# tools/ci-build-native.ps1), the SDK ships it as lib\cycles\: the standalone
 # ba-cycles-worker.exe with its DLLs, kernels and colour management, which bin\ba_ffi.dll finds
 # beside its own directory. BAKU_BUNDLE_CYCLES=1 makes an SDK without it an error. Every PE file
 # in it must be x64, free of Python and import only what sits beside it or in Windows, and the
@@ -41,8 +41,8 @@ function Get-CyclesFiles([string] $Sdk) {
     return @($found | Sort-Object)
 }
 
-# The standalone Cycles worker: the executable and what it loads at runtime, nothing of Blender,
-# libbaku or Python, and imports that resolve beside each file or in Windows.
+# The standalone Cycles worker: the executable and what it loads at runtime, no Blender shared
+# libraries or Python, and imports that resolve beside each file or in Windows.
 function Test-Cycles([string] $Dir) {
     $bad = New-Object System.Collections.Generic.List[string]
     foreach ($relative in 'ba-cycles-worker.exe', 'colormanagement\config.ocio', 'lib\kernel_optix.ptx.zst',
@@ -53,7 +53,7 @@ function Test-Cycles([string] $Dir) {
     $checked = 0
     foreach ($item in Get-ChildItem -LiteralPath $Dir -Recurse -Force) {
         $relative = 'lib\cycles\' + $item.FullName.Substring($Dir.Length + 1)
-        if ($item.Name -match '^(lib)?(baku|bf_|blender|usd_)') { $bad.Add("$relative is Blender or libbaku") }
+        if ($item.Name -match '^(lib)?(baku|bf_|blender|usd_)') { $bad.Add("$relative is a Blender shared library") }
         if ($item.PSIsContainer -or $item.Extension -notin '.exe', '.dll') { continue }
         $dump = & dumpbin.exe /nologo /headers /dependents /exports $item.FullName
         if ($LASTEXITCODE -or !($dump -match '^\s*8664 machine ')) {
@@ -152,9 +152,15 @@ New-Item -ItemType Directory -Force -Path $Out, $temp | Out-Null
 Push-Location $root
 try {
     if (!$Pack) {
-        $cycles = if ($env:BAKU_LIB_DIR) { Join-Path $env:BAKU_LIB_DIR 'cycles' }
-        if ($cycles -and !(Test-Path -LiteralPath $cycles -PathType Container)) { $cycles = $null }
-        if (!$cycles -and $env:BAKU_BUNDLE_CYCLES -eq '1') { throw 'BAKU_BUNDLE_CYCLES=1 needs cycles\ in BAKU_LIB_DIR' }
+        $cycles = $null
+        if ($env:BAKU_NATIVE_DIR) {
+            foreach ($candidate in (Join-Path $env:BAKU_NATIVE_DIR 'lib\cycles'), (Join-Path $env:BAKU_NATIVE_DIR 'cycles')) {
+                if (Test-Path -LiteralPath $candidate -PathType Container) { $cycles = $candidate; break }
+            }
+        }
+        if (!$cycles -and $env:BAKU_BUNDLE_CYCLES -eq '1') {
+            throw 'BAKU_BUNDLE_CYCLES=1 needs lib\cycles\ or cycles\ in BAKU_NATIVE_DIR'
+        }
         $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = 's'
         $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
         $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'

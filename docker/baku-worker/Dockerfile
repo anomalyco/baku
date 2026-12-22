@@ -71,15 +71,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libfontconfig1 libglvnd0 libgomp1 libstdc++6 libvulkan1 libxext6 zlib1g \
     && chmod 0755 /usr/bin/bwrap \
     && rm -rf /var/lib/apt/lists/*
-# Split /opt/baku into parallel layers so cloud hosts pull concurrently and cache libbaku/kernels across Rust-only updates.
-COPY --from=verify /opt/baku/lib/5.3/scripts /opt/baku/lib/5.3/scripts
-COPY --from=verify /opt/baku/lib/5.3/datafiles /opt/baku/lib/5.3/datafiles
-COPY --from=verify /opt/baku/lib/5.3/extensions /opt/baku/lib/5.3/extensions
-COPY --from=verify /opt/baku/lib/lib /opt/baku/lib/lib
-COPY --from=verify /opt/baku/lib/libbaku.so /opt/baku/lib/libbaku.so
+# Split /opt/baku into parallel layers so cloud hosts pull concurrently and cache the Cycles worker/kernels across Rust-only updates.
+COPY --from=verify /opt/baku/lib/cycles /opt/baku/lib/cycles
 COPY --from=verify /opt/baku/lib/edit /opt/baku/lib/edit
 COPY --from=verify /opt/baku/lib/license /opt/baku/lib/license
-COPY --from=verify /opt/baku/lib/readme.html /opt/baku/lib/readme.html
 COPY --from=verify /opt/baku/LICENSE /opt/baku/LICENSE
 COPY --from=verify /opt/baku/skills /opt/baku/skills
 COPY --from=verify /opt/baku/bin /opt/baku/bin
@@ -106,9 +101,9 @@ WORKDIR /home/baku
 RUN <<'CHECK'
 set -eu
 test -x /usr/bin/bwrap
-test -s /opt/baku/lib/libbaku.so
-test -s /opt/baku/lib/5.3/datafiles/colormanagement/config.ocio
-kernels=/opt/baku/lib/5.3/scripts/addons_core/cycles/lib
+test -x /opt/baku/lib/cycles/ba-cycles-worker
+test -s /opt/baku/lib/cycles/colormanagement/config.ocio
+kernels=/opt/baku/lib/cycles/lib
 for kernel in "$kernels"/kernel_optix*.ptx.zst "$kernels"/kernel_compute_*.ptx.zst \
               "$kernels"/kernel_sm_*.cubin.zst; do
     test -s "$kernel"

@@ -1,7 +1,7 @@
 # Baku Extensions Host (`feat/baku-extensions`) — Design & Proof
 
 Pure-Rust, domain-agnostic, 1-turn searchable extensions host for Baku (`baku.extension/1`).
-Zero Blender C++ patch changes (`patches/` untouched), zero Python/Node/Bun dependencies, zero `libbaku.so` linkage in `ba` CLI.
+Zero Blender C++ patch changes (`patches/` untouched), zero Python/Node/Bun dependencies, zero Blender shared-library linkage in `ba` CLI.
 
 ## 1. Architecture Overview
 
@@ -60,7 +60,7 @@ Search invariants enforced at index and query time:
 - `cargo clippy --manifest-path tear/Cargo.toml --all-targets -- -D warnings`: PASS
 - `cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings`: PASS
 - `patches/` diff against `origin/dev`: empty (zero C++ patch changes)
-- `ba` CLI binary `ldd`: zero `libbaku.so` linkage
+- `ba` CLI binary `ldd`: zero Blender shared-library linkage
 - Workspace tests (`ba-ext`, `ba-protocol`, `ba-spec`, `ba-imaging`, `ba-supervisor`, `ba-mcp`, `ba-cli`): **507 passed, 0 failed** (3 ignored; includes #187's `step1_spec_bugs` describe test & protocol v6 `wire_version`)
 - Blender 5.3 + Psychoscript tests (`ba-commands --features script`: `extensions_e2e`, `script_fs`, `script_modules`, `script_run`, `spec_contract`): **41 passed, 0 failed**
 - `tear` full PBT/MBT suite (`cargo test --locked --manifest-path tear/Cargo.toml`): **80 passed, 0 failed** (including `pbt_extensions` 6/6 and `mbt_extensions` 1/1)

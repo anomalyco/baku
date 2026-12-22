@@ -281,14 +281,11 @@ fn key_parser_reads_literals() {
     assert!(calls[2].keys.is_none());
 }
 
-/// The daemon and the CLI run with a cleared environment, so they need the library search
-/// path the test was started with: without it the spawned `ba-daemon` resolves
-/// `libbaku.so` through the rpath baked in at build time (the installed library),
-/// which may predate this checkout's shim (no `ba_rna_*` symbols the new binding calls, so
-/// every `D.<collection>` comes back undefined). A lane run exports its own library here.
+/// The daemon and the CLI run with a cleared environment, so forward the dynamic library
+/// search path the test was started with.
 #[cfg(unix)]
 fn forward_lib_env(command: &mut Command) {
-    for key in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "BAKU_LIB_DIR"] {
+    for key in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }

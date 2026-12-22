@@ -1465,28 +1465,10 @@ pub fn js_module_source() -> String {
 /// places, because a run whose program is not an install (a test binary in a target tree, a
 /// daemon started through another program) still has its distribution's datafiles.
 ///
-/// `BAKU_LIB_DIR` is a distribution's lib directory (`<lib>/<major.minor>/datafiles`), the same
-/// layout its `5.3/` directory has and the default install `~/opt/baku/lib` beside it;
 /// `BLENDER_SYSTEM_DATAFILES` is the datafiles directory itself and `BLENDER_SYSTEM_RESOURCES` its
 /// parent, as Blender reads them.
 fn installed_datafiles() -> Vec<String> {
-    let version = &BLENDER_VERSION[..BLENDER_VERSION.rfind('.').unwrap_or(BLENDER_VERSION.len())];
     let mut roots = Vec::new();
-    let lib = std::env::var_os("BAKU_LIB_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(|home| {
-                    std::path::PathBuf::from(home)
-                        .join("opt")
-                        .join("baku")
-                        .join("lib")
-                })
-        });
-    if let Some(lib) = lib {
-        roots.push(lib.join(version).join("datafiles"));
-    }
     if let Some(dir) = std::env::var_os("BLENDER_SYSTEM_DATAFILES") {
         roots.push(std::path::PathBuf::from(dir));
     }

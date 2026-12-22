@@ -37,7 +37,7 @@ const GPU_UNAVAILABLE_HINT: &str = "No usable GPU device (Metal on macOS). Start
 /// The stages of a daemon's boot, in order. Ready (it answers session.ping) follows the last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
-    /// Process start and loading its libraries (libbaku.so), before it reports anything.
+    /// Process start and dynamic loader startup, before it reports anything.
     Exec,
     /// Its own setup: config, GPU decision, scratch folder.
     Setup,

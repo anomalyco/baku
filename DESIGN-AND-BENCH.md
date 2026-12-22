@@ -10,8 +10,8 @@ including inline tests; 7,352 lines before each file's `#[cfg(test)]`
 module (6,757 nonblank, non-comment). Its separate integration tests add
 1,141 lines. `ba-frames` is 916 library + 388 integration test lines. The standalone
 fast gate is 921 lines including its packet oracle and latency study.
-`cargo tree --edges normal -p ba-edit-fast` contains neither `blender-sys`
-nor a CLI, MCP, daemon, FilmCraft or GUI crate. Only the application and
+`cargo tree --edges normal -p ba-edit-fast` contains no Blender FFI crate,
+CLI, MCP, daemon, FilmCraft or GUI crate. Only the application and
 test adapters depend on the command layer.
 
 ## Build and use
@@ -468,7 +468,7 @@ benchmark, never to `cargo test` or the edit properties.
   and lints, not runtime codec certification.
 
 Reproduce the CPU gates with `tools/test-edit.sh --latency`, then, with
-`BAKU_LIB_DIR` pointing to the matching Baku SDK, `cargo test --release
+`BA_CYCLES_WORKER` pointing to `ba-cycles-worker`, `cargo test --release
 -p ba-commands --features script --test verified_sequence` and the same
 command followed by `-- --ignored --exact still_microbenchmark --nocapture`.
 The actual GPU case is `verified_cycles_gpu` and must be scheduled separately.

@@ -1505,11 +1505,6 @@ mod tests {
                 && window[1] == "OCIO"
                 && window[2] == "/app/lib/colormanagement/config.ocio"
         }));
-        assert!(
-            !args
-                .windows(2)
-                .any(|window| window[0] == "--setenv" && window[1] == "BAKU_LIB_DIR")
-        );
         assert!(args.windows(4).any(|window| {
             window[0] == "--size"
                 && window[1] == SCRATCH_BYTES.to_string()
@@ -2106,7 +2101,6 @@ mod tests {
         assert!(env_strings.windows(3).any(|w| {
             w[0] == "--setenv" && w[1] == "LD_LIBRARY_PATH" && w[2] == "/app/lib:/app/lib/lib"
         }));
-        assert!(!env_strings.iter().any(|s| s == "BAKU_LIB_DIR"));
 
         let base: Vec<String> = base_args()
             .unwrap()

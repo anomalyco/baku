@@ -88,7 +88,6 @@ fn a_prefix_copied_anywhere_runs_without_environment() {
             "PATH",
             PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32"),
         )
-        .env_remove("BAKU_LIB_DIR")
         .env_remove("BAKU_GPU")
         .env_remove("BA_CYCLES_WORKER")
         .env_remove("BA_CORE_CYCLES_WORKER")

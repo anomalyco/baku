@@ -11,14 +11,14 @@ irm https://anoma.ly/release/baku/cli/stable/install-ps1 | iex
 Use 64-bit PowerShell 5.1 or 7, Git with Git LFS, stable Rust (`x86_64-pc-windows-msvc`),
 and VS 2022 Build Tools with Desktop development with C++, Windows SDK and CMake tools
 (includes Ninja). The scripts import `vcvars64.bat` automatically. Use a short local
-NTFS path for the checkout and Blender build. Clone `dev` with `--depth 1`.
+NTFS path for the checkout and Cycles SDK build. Clone `dev` with `--depth 1`.
 
 ```powershell
-$env:BLENDER_SRC_ROOT = "$HOME\bsrc"
-$env:BAKU_LIB_DIR = "$HOME\opt\baku\lib"
-.\tools\build-blender.ps1 -Jobs 6
-$env:Path = "$env:BAKU_LIB_DIR;$env:Path"
-$env:BA_STOCK_BLENDER = "$env:BLENDER_SRC_ROOT\blender-portable\blender.exe"
+$env:BLENDER_SRC_ROOT = "$HOME\src\cycles-sdk"
+$env:BAKU_NATIVE_DIR = "$HOME\opt\baku-native"
+.\tools\ci-build-native.ps1 -Prefix $env:BAKU_NATIVE_DIR -Jobs 6
+$env:BA_CYCLES_WORKER = "$env:BAKU_NATIVE_DIR\lib\cycles\ba-cycles-worker.exe"
+$env:BA_STOCK_BLENDER = "$env:BLENDER_SRC_ROOT\blender-official\blender.exe"
 cargo build --locked --release -p ba-cli -p ba-daemon
 cargo test --locked --workspace
 cargo check --manifest-path tear/Cargo.toml --locked --all-targets
@@ -26,17 +26,22 @@ cargo check --manifest-path tear/Cargo.toml --locked --all-targets
 .\target\release\ba.exe describe script.run
 ```
 
-`build-blender.ps1` checks out Blender 5.3.0, its Windows x64 libraries and the OptiX
-headers, applies the Baku patch, and runs a Release Ninja install. Use `-ConfigureOnly`
-to stop before compilation. Use a clean source tree when the patch changes. To reuse a
-checkout, set `BLENDER_DIR`, `BLENDER_LIBDIR` or `BLENDER_BUILD_DIR`. The official Blender
-Windows zip supplies CUDA and OptiX kernels; `PORTABLE_BLENDER_DIR` can point at an
+`ci-build-native.ps1` calls `build-cycles-sdk.ps1`, `build-cycles-worker.ps1` and
+`build-edit-codecs.ps1` to stage the standalone Cycles 5.3 worker
+(`lib\cycles\ba-cycles-worker.exe`), its runtime DLLs, colour management and CUDA/OptiX
+kernels alongside the FFmpeg 8 edit codecs (`bin\*.dll` and `lib\edit\ba_media.dll`).
+`build-cycles-sdk.ps1` checks out Blender 5.3.0, its Windows x64 libraries and the OptiX
+headers, applies `patches/cycles-5.3-worker.patch`, and builds the standalone Cycles
+archives. Use `-ConfigureOnly` on `build-cycles-sdk.ps1` to stop before compilation. To
+reuse a checkout, set `BLENDER_DIR`, `BLENDER_LIBDIR` or `BLENDER_BUILD_DIR`. The official
+Blender Windows zip supplies CUDA and OptiX kernels; `PORTABLE_BLENDER_DIR` can point at an
 already verified Blender 5.3.0 distribution. Set `BA_STOCK_BLENDER` to its `blender.exe`
 for the stock comparison tests. Cycles CPU needs no NVIDIA driver.
 
-MSVC links `baku.lib`. During development use the PATH above so Cargo's test executables
-can load `baku.dll` and its dependencies. The release puts the DLLs next to `ba-daemon.exe`
-and the data under `lib\5.3`, relative to the install, so it needs no build-time PATH.
+`ba.exe` and `ba-daemon.exe` are pure-Rust executables with no Blender link-time
+dependency. During development set `BA_CYCLES_WORKER` so Cargo's render tests locate
+`ba-cycles-worker.exe`. The release stages `lib\cycles` and `lib\edit` beside
+`bin\ba-daemon.exe`, relative to the install, so it needs no environment configuration.
 
 Sessions use native Windows AF_UNIX (Windows 10 1803 or later). Keep `BAKU_RUNTIME_DIR`
 (default `%USERPROFILE%\.baku`) on a private local drive. Winsock limits a socket path
@@ -46,10 +51,11 @@ to 107 UTF-8 bytes. Use a short runtime directory if the path is too long.
 
 ```powershell
 $env:RELEASE_VERSION = '0.4.30'  # replace with the release version
+$env:BAKU_NATIVE_DIR = "$HOME\opt\baku-native"
 .\tools\release-build.ps1 .\dist
 ```
 
-For signing, run with `-StageOnly`, sign `ba.exe`, `ba-daemon.exe` and `baku.dll` under
+For signing, run with `-StageOnly`, sign `ba.exe` and `ba-daemon.exe` under
 `dist\stage\baku-<version>-windows-x64\bin`, then run with `-Pack`. The resulting
 `baku-<version>-windows-x64.zip` is portable. Unpack it and run `bin\ba.exe` directly
 for a local build.

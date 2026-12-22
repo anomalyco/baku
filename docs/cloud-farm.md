@@ -128,7 +128,7 @@ environment and cleanup. It must not log private request bodies.
 
 ## Reproduce the local proof
 
-Run on a local disk with the matching Blender runtime (`BAKU_LIB_DIR`). This uses only
+Run on a local disk with the standalone Cycles worker (`BA_CYCLES_WORKER` or a built native bundle). This uses only
 a loopback HTTP listener, isolated short-lived command roots and the literal test
 credential built into the fixture. Production builds have no HTTP override.
 

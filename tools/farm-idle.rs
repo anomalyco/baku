@@ -314,8 +314,11 @@ impl Side {
             .env_remove("BAKU_TOKEN")
             .env_remove("BAKU_SESSION")
             .env_remove("BA_INIT_GPU");
-        if std::env::var_os("BAKU_LIB_DIR").is_none() {
-            cmd.env("BAKU_LIB_DIR", &self.lib_dir);
+        if std::env::var_os("BA_CYCLES_WORKER").is_none() {
+            let worker = self.lib_dir.join("cycles").join("ba-cycles-worker");
+            if worker.is_file() {
+                cmd.env("BA_CYCLES_WORKER", worker);
+            }
         }
     }
 }

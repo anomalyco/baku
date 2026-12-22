@@ -117,7 +117,6 @@ impl Node {
             "PATH",
             "SystemRoot",
             "WINDIR",
-            "BAKU_LIB_DIR",
             "LD_LIBRARY_PATH",
             "DYLD_LIBRARY_PATH",
         ] {

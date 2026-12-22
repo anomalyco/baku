@@ -3,7 +3,7 @@
 //! GPU POLICY: every test gets an isolated runtime dir and never touches a real
 //! Blender session or the GPU. Daemon lifecycle tests spawn a tiny rustc-built
 //! stub that speaks the length-prefixed JSON protocol, so no
-//! libbaku.so, no Vulkan/CUDA context and no render command is involved.
+//! Cycles worker, no Vulkan/CUDA context and no render command is involved.
 //! The CLI never passes --init-gpu, so even a real auto-started daemon would
 //! initialise Blender without a GPU backend.
 //!

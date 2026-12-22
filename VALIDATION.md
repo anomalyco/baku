@@ -138,7 +138,7 @@ blob service, port-mapping or default DNS publication.
 
 ## Build checks
 
-From the repository root with `BAKU_LIB_DIR` pointing to the matched runtime:
+From the repository root with the standalone Cycles worker available:
 
 ```sh
 cargo fmt --all --check

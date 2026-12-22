@@ -84,7 +84,7 @@ function __bl_install_specs(specs) {
   __bl_frozen = true;
 }
 
-/* The datafiles directories the environment names (BAKU_LIB_DIR, BLENDER_SYSTEM_DATAFILES,
+/* The datafiles directories the environment names (BLENDER_SYSTEM_DATAFILES,
    BLENDER_SYSTEM_RESOURCES), installed from Rust after the batch files, so an operator that
    loads shipped assets finds its distribution's datafiles even when the program is not an
    install (a test binary in a target tree, a daemon started through another program). */

@@ -1,7 +1,7 @@
 GNU GENERAL PUBLIC LICENSE
 Version 3, 29 June 2007
 
-Baku links directly against Blender 5.3 in-process via libbaku.so.
+Baku bundles a standalone Cycles 5.3 render worker derived from Blender.
 In accordance with Blender's licensing terms, the entire Baku codebase
 is licensed under the GNU General Public License, version 3 or (at your option)
 any later version (GPL-3.0-or-later).

@@ -85,33 +85,21 @@ fn extract(file: File, dest: &Path, release: &Verified) -> Result<PathBuf> {
     }
 }
 
-/// A package renders through its Cycles worker. One from before the worker carries the
-/// engine library and its data directory instead, and one in between may carry both.
+/// A package renders through its bundled Cycles worker (`lib/cycles/ba-cycles-worker`).
 fn validate(root: &Path, version: &str) -> Result<()> {
     plain_dir(root)?;
-    for d in ["bin", "skills/baku"] {
+    for d in ["bin", "lib", "lib/cycles", "skills/baku"] {
         plain_dir(&root.join(d)).with_context(|| format!("Missing {d}"))?;
     }
     let cli = root.join("bin").join(binary("ba"));
     let worker = root.join("lib/cycles").join(binary("ba-cycles-worker"));
-    let mut files = vec![
+    let files = [
         cli.clone(),
         root.join("bin").join(binary("ba-daemon")),
+        worker.clone(),
         root.join("LICENSE"),
         root.join("skills/baku/SKILL.md"),
     ];
-    let library = root.join("lib/5.3");
-    if present(&library)? {
-        plain_dir(&library)?;
-        #[cfg(windows)]
-        ensure!(root.join("bin/baku.dll").is_file(), "Missing bin/baku.dll");
-    }
-    if present(&worker)? || !present(&library)? {
-        for d in ["lib", "lib/cycles"] {
-            plain_dir(&root.join(d)).with_context(|| format!("Missing {d}"))?;
-        }
-        files.push(worker.clone());
-    }
     for path in files {
         let m = path
             .symlink_metadata()

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Cycles' precompiled CUDA and OptiX kernels from the official Blender 5.3.0 Linux build, checked
 # against the SHA-256 blender.org publishes for it, into <dir>/5.3/scripts/addons_core/cycles/lib:
-# a PORTABLE_BLENDER_DIR for build-blender.sh, which builds no GPU kernels itself
-# (WITH_CYCLES_CUDA_BINARIES=OFF) and fails without these.
+# a PORTABLE_BLENDER_DIR for build-cycles-sdk.sh and build-cycles-worker.sh, which build no GPU
+# kernels themselves (WITH_CYCLES_CUDA_BINARIES=OFF) and fail without these.
 #
 # usage: tools/fetch-cycles-kernels.sh <dir>
 set -euo pipefail

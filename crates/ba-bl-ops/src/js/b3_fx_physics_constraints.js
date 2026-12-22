@@ -657,7 +657,7 @@ __bl_register("object.quick_explode", {
 
 /* The datafiles directory bpy.utils.system_resource('DATAFILES') names: bpy.utils is a Python
    module script.run does not have, so the directory is read first where the environment says an
-   install keeps it (BAKU_LIB_DIR, BLENDER_SYSTEM_DATAFILES, BLENDER_SYSTEM_RESOURCES: the
+   install keeps it (BLENDER_SYSTEM_DATAFILES, BLENDER_SYSTEM_RESOURCES: the
    runtime installed those before the first operator ran), then beside the program
    (<bin>/../lib/<major.minor>/datafiles, the baku layout) or as Blender's own release keeps it
    (<bin>/../<major.minor>/datafiles). */

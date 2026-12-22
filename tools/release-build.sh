@@ -1,17 +1,13 @@
 #!/usr/bin/env bash
-# Builds ba and ba-daemon in release mode against the lib in BAKU_LIB_DIR, stamped with
-# RELEASE_VERSION (BAKU_VERSION), and packs them with the lib as one prefix:
+# Builds ba and ba-daemon in release mode, stamped with RELEASE_VERSION (BAKU_VERSION), and packs
+# them with the native bundle from BAKU_NATIVE_DIR (<prefix> or <prefix>/lib built by
+# tools/ci-build-native.sh) as one relocatable prefix:
 #
-#   bin/ba, bin/ba-daemon    executables; they find the lib in ../lib ($ORIGIN/../lib on Linux,
-#                            @loader_path/../lib on macOS), wherever the prefix is unpacked
-#   lib/                     the lib tree: libbaku, Blender's libraries in lib/lib (OpenUSD
-#                            included) and its data dir (5.3/: datafiles, Cycles kernels; no
-#                            Python)
-#   lib/edit/                private FFmpeg 8 runtime loaded by ba edit
-#   lib/cycles/              the standalone ba-cycles-worker with its own libraries, kernels and
-#                            colour management, when the lib holds cycles/ (tools/ci-build-lib.sh
-#                            with BAKU_BUNDLE_CYCLES=1; that variable makes a lib without it an
-#                            error here)
+#   bin/ba, bin/ba-daemon    executables; they find sibling runtime assets in ../lib, wherever
+#                            the prefix is unpacked
+#   lib/cycles/              the standalone ba-cycles-worker with its own libraries, GPU kernels
+#                            (or Metal kernel sources on macOS) and colour management
+#   lib/edit/                private FFmpeg 8 runtime (libba_media) loaded by ba edit
 #   lib/license/             third-party attribution, including the vendored ufbx license
 #   skills/baku/             the agent skill (.opencode/skills/baku), which the README's setup
 #                            has agents copy
@@ -19,32 +15,29 @@
 # into <out>/baku-<version>-<platform>.tar.zst (Linux) or .tar.xz (macOS, whose tar reads no zstd).
 # It refuses the package when any executable or library in it searches an absolute directory for
 # libraries, when (Linux) one needs a newer glibc or libstdc++ than RHEL 8's (Blender's own floor:
-# glibc 2.28), when a required library (including edit/libba_media) is
-# missing from its exact runtime path, is empty or not an ELF/Mach-O object, or does not export
-# the ABI symbols it is loaded for (a 0-byte decoy with the right name used to pass), when fewer
-# than six binaries were inspected at all (nothing inspected is a failure, not a pass), when
-# any ELF/Mach-O file carries a Python/boost::python symbol or links a versioned libpython (or
-# Python.framework), when (Linux) libbaku or libusd_ms links X11/GL/OpenGL/Vulkan or has an
-# unresolved dependency, when it carries CPython at all (a 5.3/python tree, a libpython, a .py,
+# glibc 2.28), when a required library (edit/libba_media) is missing from its exact runtime path,
+# is empty or not an ELF/Mach-O object, or does not export the ABI symbols it is loaded for, when
+# fewer than five binaries were inspected at all (nothing inspected is a failure, not a pass),
+# when any ELF/Mach-O file carries a Python/boost::python symbol or links a versioned libpython
+# (or Python.framework), when (Linux) a binary links X11/GL/OpenGL or has an unresolved
+# dependency, when the package carries CPython at all (a python directory, a libpython, a .py,
 # .pyc, .pyo, python3* or __pycache__), when the skill is missing, when lib/cycles lacks the
-# worker, its colour management, denoiser plugin or kernels, holds Blender or libbaku, or loads
-# a library that is neither the system's nor in lib/cycles/lib, or when the packed
-# `ba --version` or `ba-cycles-worker --version`, run from a copy elsewhere, fails or doesn't
-# name the version.
+# worker, its colour management, denoiser plugin or kernels, holds a Blender shared library, or
+# loads a library that is neither the system's nor in lib/cycles/lib, or when the packed
+# `ba --version`, `ba-daemon --help` or `ba-cycles-worker --version`, run from a copy elsewhere,
+# fails or doesn't name the version.
 #
 # Every symbol/dependency check captures the producer's output and checks its exit status before
 # grepping: `nm ... | grep -q` under `set -o pipefail` gets SIGPIPE (141) on an early match and
 # silently passes. `--verify-gates [known-python-binary]` runs the gate's own positive and
-# negative controls (symbol, dependency, payload and required-library matchers, plus a real
-# binary when one is given, or BA_PYTHON_CONTROL): the positives prove detections still fire (a
-# stock Python-linked libusd_ms.so must be caught), the negatives prove the gate refuses a
-# package that ships 0-byte files instead of the libraries, so a gate that inspects zero binaries can
-# never pass. Both have to hold for --verify-gates to exit 0.
+# negative controls (symbol, dependency, payload, Cycles bundle and required-library matchers,
+# plus a real binary when one is given, or BA_PYTHON_CONTROL): the positives prove detections
+# still fire, the negatives prove the gate refuses 0-byte decoys or incomplete bundles, so a gate
+# that inspects zero binaries can never pass. Both have to hold for --verify-gates to exit 0.
 #
 # usage: tools/release-build.sh <out>
 #        tools/release-build.sh --verify-gates [known-python-binary]
-# Environment: RELEASE_VERSION, PLATFORM (linux-x64 or darwin-arm64), BAKU_LIB_DIR,
-#              BAKU_BUNDLE_CYCLES (1 requires lib/cycles),
+# Environment: RELEASE_VERSION, PLATFORM (linux-x64 or darwin-arm64), BAKU_NATIVE_DIR,
 #              BA_PYTHON_CONTROL (optional control binary for --verify-gates).
 set -euo pipefail
 
@@ -59,9 +52,8 @@ PY_SYM_RE='(^|[[:space:]])(_?Py[A-Z_]|BPY_|PyInit_|boost.*python)'
 PY_DEP_SO_RE='NEEDED.*\[libpython[0-9.]*\.so'
 PY_DEP_DYLIB_RE='libpython[0-9.]*\.dylib|/Python\.framework/'
 BANNED_SO_RE='NEEDED.*\[(libX11|libGLX|libGL\.|libOpenGL)'
-# Exact runtime paths inside the lib tree (the flat WITH_BAKU_LIB install layout: the shim at the
-# lib root, OpenUSD and the native KTX bridge under lib/).
-REQUIRED_LIBS=(libbaku lib/libusd_ms lib/libbf_intern_ktx_bridge edit/libba_media)
+# Exact runtime paths inside the lib tree.
+REQUIRED_LIBS=(edit/libba_media)
 
 bad=""
 add_bad() {
@@ -93,20 +85,15 @@ shlib_ext() {
 gate_accepts() { [ -z "$bad" ]; }
 
 # A required library is the exact runtime file, not a file whose name matches: a non-empty regular
-# file with a valid ELF/Mach-O header that exports the symbols it is loaded for. The name-only
-# check this replaces accepted three zero-byte decoys named libbaku.so, libusd_ms.so and
-# libbf_intern_ktx_bridge.so and inspected 0 binaries.
+# file with a valid ELF/Mach-O header that exports the symbols it is loaded for.
 check_required_lib() {
   local root=$1 rel=$2 label ext_ path dump names req sym missing=""
   ext_="$(shlib_ext)"
   label="${rel}.${ext_}"
   path="${root}/${label}"
   case "${rel}" in
-    libbaku)                     req='^ba_init$ ^ba_abi_manifest$' ;;
-    lib/libusd_ms)               req='UsdStage' ;;
-    lib/libbf_intern_ktx_bridge) req='^decodeFromFile$ ^encodeToFile$' ;;
-    edit/libba_media)            req='^avcodec_version$ ^avformat_version$ ^avutil_version$' ;;
-    *)                           req='' ;;
+    edit/libba_media) req='^avcodec_version$ ^avformat_version$ ^avutil_version$' ;;
+    *)                req='' ;;
   esac
   if [ ! -e "${path}" ]; then
     echo "release-build: required library ${label} is missing from $root" >&2
@@ -184,10 +171,8 @@ scan_binary_file() {
       fi
       n="$(count_matches "$deps" "$PY_DEP_SO_RE")"
       [ "$n" -eq 0 ] || add_bad "$rel links libpython: $(sample_matches "$deps" "$PY_DEP_SO_RE" 2 | tr -s ' ' | tr '\n' ' ')"
-      # The required libraries own their whole link closure: the shim, OpenUSD and the KTX bridge
-      # the glTF path loads at runtime (which the name-only closure check used to skip).
       case "$base" in
-        libbaku.*|libusd_ms.*|libbf_intern_ktx_bridge.*)
+        ba|ba-daemon|libba_media.*)
           n="$(count_matches "$deps" "$BANNED_SO_RE")"
           [ "$n" -eq 0 ] || add_bad "$rel links X11/GL/OpenGL: $(sample_matches "$deps" "$BANNED_SO_RE" 2 | tr -s ' ' | tr '\n' ' ')"
           case "$deps" in
@@ -221,11 +206,11 @@ scan_binary_file() {
 }
 
 # The standalone Cycles worker in <dir> (lib/cycles): the executable and what it loads at
-# runtime, nothing of Blender or libbaku, and a closure of its own. Every library a binary in
-# it needs is the system's or sits in <dir>/lib, never one of libbaku's beside it. The package
-# scan covers search paths, the glibc floors and Python for these files like any other.
+# runtime, no Blender shared libraries, and a closure of its own. Every library a binary in
+# it needs is the system's or sits in <dir>/lib. The package scan covers search paths, the
+# glibc floors and Python for these files like any other.
 check_cycles_bundle() {
-  local dir=$1 file rel deps dep
+  local dir=$1 file rel deps dep pattern n
   if [ ! -f "$dir/ba-cycles-worker" ] || [ ! -x "$dir/ba-cycles-worker" ] || ! is_binary "$dir/ba-cycles-worker"; then
     add_bad "lib/cycles/ba-cycles-worker is missing, empty or not an executable"
     return
@@ -239,13 +224,17 @@ check_cycles_bundle() {
       add_bad "lib/cycles/${file#"$dir"/}: the OIDN CPU plugin is not a library"
   done
   case "${platform}" in
-    linux-x64) [ -s "$dir/lib/kernel_optix.ptx.zst" ] || add_bad "no Cycles GPU kernels in lib/cycles/lib" ;;
+    linux-x64)
+      [ -s "$dir/lib/kernel_optix.ptx.zst" ] || add_bad "no Cycles GPU kernels in lib/cycles/lib"
+      for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst' 'kernel_gfx*.fatbin.zst'; do
+        compgen -G "$dir/lib/$pattern" > /dev/null || add_bad "no Cycles kernels $pattern in lib/cycles/lib"
+      done
+      ;;
     *) [ -d "$dir/source/kernel/device/metal" ] || add_bad "no Metal kernel sources in lib/cycles/source" ;;
   esac
   while IFS= read -r file; do
-    add_bad "lib/cycles/${file#"$dir"/}: Blender or libbaku in the worker package"
-  done < <(find "$dir" \( -iname 'baku*' -o -iname 'libbaku*' -o -iname 'bf_*' -o -iname 'libbf_*' \
-             -o -iname 'blender*' -o -iname 'libblender*' \) -print)
+    add_bad "lib/cycles/${file#"$dir"/}: Blender shared library in the worker package"
+  done < <(find "$dir" -mindepth 1 -print | { grep -iE '/(lib)?(baku|bf_|blender|usd_)[^/]*$' || true; })
   while IFS= read -r file; do
     is_binary "$file" || continue
     rel="lib/cycles/${file#"$dir"/}"
@@ -255,6 +244,8 @@ check_cycles_bundle() {
           add_bad "$rel: readelf -d failed: $(printf '%s' "$deps" | sed -n '1p')"
           continue
         fi
+        n="$(count_matches "$deps" "$BANNED_SO_RE")"
+        [ "$n" -eq 0 ] || add_bad "$rel links X11/GL/OpenGL: $(sample_matches "$deps" "$BANNED_SO_RE" 2 | tr -s ' ' | tr '\n' ' ')"
         deps="$(printf '%s\n' "$deps" | sed -nE 's/.*\(NEEDED\).*\[(.*)\]/\1/p')"
         ;;
       *)
@@ -287,7 +278,6 @@ check_cycles_bundle() {
 
 scan_python_payload() {
   local dir=$1 file rel
-  [ ! -e "$dir/lib/5.3/python" ] || add_bad "lib/5.3/python in the package: the lib ships a Python interpreter"
   while IFS= read -r -d '' file; do
     rel="${file#"$dir"/}"
     case "$rel" in
@@ -295,7 +285,8 @@ scan_python_payload() {
     esac
     add_bad "Python payload in the package: $rel"
   done < <(find "$dir" \( -name '*.py' -o -name '*.pyc' -o -name '*.pyo' \
-             -o -name 'libpython*' -o -name 'python3*' -o -name '__pycache__' \) -print0 2>/dev/null)
+             -o -name 'libpython*' -o -name 'python3*' -o -name '__pycache__' \
+             -o \( -type d -name 'python' \) \) -print0 2>/dev/null)
 }
 
 # ---------------------------------------------------------------------------
@@ -310,7 +301,6 @@ verify_gates() {
     esac
   fi
   echo "release-build --verify-gates: controls for the Python-free gate (${platform})"
-
 
   local fake_syms='0000000000000000 T Py_Initialize
                  U _PyImport_ImportModule
@@ -346,7 +336,7 @@ verify_gates() {
   fi
 
   tmp="$(mktemp -d)"
-  mkdir -p "$tmp/lib/lib" "$tmp/bin" "$tmp/lib/__pycache__" "$tmp/lib/license/spdx"
+  mkdir -p "$tmp/lib/edit" "$tmp/bin" "$tmp/lib/__pycache__" "$tmp/lib/python" "$tmp/lib/license/spdx"
   : > "$tmp/lib/mod.py"
   : > "$tmp/lib/__pycache__/mod.cpython-313.pyc"
   : > "$tmp/lib/libpython3.13.so"
@@ -354,13 +344,14 @@ verify_gates() {
   : > "$tmp/lib/license/spdx/Python-2.0.txt"
   saved="$bad"
   bad=""
-  check_required_binaries "$tmp"
+  check_required_binaries "$tmp/lib" 2>/dev/null
+  check_cycles_bundle "$tmp/lib/cycles"
   scan_python_payload "$tmp"
   n="$(printf '%s\n' "$bad" | grep -c . || true)"
-  if [ "$n" -ge 7 ]; then
-    echo "  ok: tree scan flags $n expected findings (missing required libraries + Python payloads)"
+  if [ "$n" -ge 8 ]; then
+    echo "  ok: tree scan flags $n expected findings (missing edit/libba_media, missing lib/cycles + Python payloads)"
   else
-    echo "  FAILED: tree scan found $n/7 expected findings in the fixture tree" >&2
+    echo "  FAILED: tree scan found $n/8 expected findings in the fixture tree" >&2
     failures=$((failures + 1))
   fi
   if [ "$(count_matches "$bad" 'Python-2\.0\.txt')" -gt 0 ]; then
@@ -373,22 +364,18 @@ verify_gates() {
   rm -rf "$tmp"
 
   # Negative control: all required libraries as 0-byte files with the right names at the
-  # right paths. The name-only required-library check this replaces inspected 0 ELF/Mach-O files
-  # and passed exactly such a tree ("libbaku, libusd_ms and bf_intern_ktx_bridge present"). The
-  # gate must refuse it, and the refusal must come from its own decision, not from a crashed
-  # helper: both are checked here.
+  # right paths. The gate must refuse it, and the refusal must come from its own decision,
+  # not from a crashed helper: both are checked here.
   fake="$(mktemp -d)"
   fake_ext="$(shlib_ext)"
   local rel required=${#REQUIRED_LIBS[@]}
-  mkdir -p "$fake/lib" "$fake/edit"
+  mkdir -p "$fake/edit"
   for rel in "${REQUIRED_LIBS[@]}"; do : > "$fake/$rel.$fake_ext"; done
   saved="$bad"
   bad=""
   check_required_binaries "$fake" 2>/dev/null
   n="$(count_matches "$bad" '.')"
   bad="$saved"
-  # The decision itself must be a non-zero status, taken in a clean subshell: 0-byte files may
-  # never be "present" libraries, however many the tree holds.
   if ( bad=""; check_required_binaries "$fake" >/dev/null 2>&1; gate_accepts ); then
     echo "  FAILED: the required-library gate accepted 0-byte libraries ($n/$required findings)" >&2
     failures=$((failures + 1))
@@ -396,12 +383,13 @@ verify_gates() {
     echo "  FAILED: 0-byte libraries produced only $n/$required required-library findings" >&2
     failures=$((failures + 1))
   else
-    echo "  ok: all $required empty .$fake_ext libraries rejected, including edit/libba_media"
+    echo "  ok: all $required empty .$fake_ext libraries rejected (edit/libba_media)"
   fi
   rm -rf "$fake"
 
   # Negative control: a lib/cycles whose worker is a 0-byte file, and one whose worker (this
-  # shell, a real binary) has none of its resources. Both must be refused.
+  # shell, a real binary) lacks resources, has an empty OIDN plugin or carries a Blender shared
+  # library. All must be refused.
   fake="$(mktemp -d)"
   mkdir -p "$fake/empty" "$fake/bare"
   : > "$fake/empty/ba-cycles-worker"
@@ -414,17 +402,18 @@ verify_gates() {
   bad=""
   check_cycles_bundle "$fake/bare"
   flagged="$(count_matches "$bad" 'config\.ocio|no OIDN CPU plugin')"
-  # A 0-byte file with the plugin's name, which no import and no test run would ever load.
+  # A 0-byte file with the plugin's name and a decoy Blender shared library.
   mkdir "$fake/bare/lib"
   : > "$fake/bare/lib/libOpenImageDenoise_device_cpu.$(shlib_ext)"
+  : > "$fake/bare/lib/libbf_blenkernel.$(shlib_ext)"
   bad=""
   check_cycles_bundle "$fake/bare"
-  flagged=$((flagged + $(count_matches "$bad" 'the OIDN CPU plugin is not a library')))
+  flagged=$((flagged + $(count_matches "$bad" 'the OIDN CPU plugin is not a library|Blender shared library in the worker package')))
   bad="$saved"
-  if [ "$n" -eq 1 ] && [ "$flagged" -eq 3 ]; then
-    echo "  ok: lib/cycles with an empty worker, without its resources or with an empty plugin is rejected"
+  if [ "$n" -eq 1 ] && [ "$flagged" -eq 4 ]; then
+    echo "  ok: lib/cycles with an empty worker, missing resources, empty plugin or Blender shared library is rejected"
   else
-    echo "  FAILED: the lib/cycles gate accepted an empty worker ($n/1) or a bare one ($flagged/3)" >&2
+    echo "  FAILED: the lib/cycles gate accepted an empty worker ($n/1) or a broken bundle ($flagged/4)" >&2
     failures=$((failures + 1))
   fi
   rm -rf "$fake"
@@ -454,7 +443,7 @@ verify_gates() {
     bad="$saved"
   else
     echo "  note: pass a known-Python binary (or set BA_PYTHON_CONTROL) to run the binary-level"
-    echo "        positive control, for example Blender's stock libusd_ms.so"
+    echo "        positive control, for example a system libpython shared library"
   fi
 
   if [ "$failures" -ne 0 ]; then
@@ -476,7 +465,13 @@ out=$1
 
 # ---- Package ----------------------------------------------------------------------------------
 v=${RELEASE_VERSION:?set RELEASE_VERSION}
-lib=${BAKU_LIB_DIR:?set BAKU_LIB_DIR}
+native=${BAKU_NATIVE_DIR:?set BAKU_NATIVE_DIR}
+if [ -d "$native/lib/cycles" ]; then
+  native="$native/lib"
+fi
+[ -d "$native/cycles" ] || die "no cycles/ in $native (set BAKU_NATIVE_DIR to the ci-build-native.sh prefix)"
+[ -d "$native/edit" ] || die "no edit/ in $native (set BAKU_NATIVE_DIR to the ci-build-native.sh prefix)"
+
 env_platform=${PLATFORM:?set PLATFORM}
 case "$env_platform" in
   linux-x64)
@@ -504,12 +499,7 @@ trap 'rm -rf "$stage"' EXIT
 pkg="$stage/$name"
 mkdir -p "$pkg/bin" "$pkg/lib"
 cp "$target/ba" "$target/ba-daemon" "$pkg/bin/"
-cp -a "$lib/." "$pkg/lib/"
-# What Blender's install puts beside a blender executable this package doesn't have, and the
-# header only builds use.
-rm -rf "$pkg/lib/include" "$pkg/lib/blender-launcher" "$pkg/lib/blender.desktop" \
-  "$pkg/lib/blender.svg" "$pkg/lib/blender-symbolic.svg" "$pkg/lib/blender-system-info.sh" \
-  "$pkg/lib/blender-thumbnailer"
+cp -a "$native/." "$pkg/lib/"
 cp LICENSE "$pkg/LICENSE"
 # Vendored third-party attribution ships with every tarball.
 ufbx_license="$root/crates/ufbx-write/vendor/LICENSE"
@@ -580,46 +570,36 @@ else
   done < <(find "$pkg" -type f)
 fi
 
-# A package that produced no binaries (or fewer than its required libraries plus the two
-# executables) must never pass: zero inspected is a failure, not "nothing to complain about".
-minimum=$((2 + ${#REQUIRED_LIBS[@]}))
+# A package that produced no binaries (or fewer than its executables, Cycles worker/plugin and
+# required libraries) must never pass: zero inspected is a failure, not "nothing to complain about".
+minimum=$((4 + ${#REQUIRED_LIBS[@]}))
 if [ "$platform" = linux-x64 ]; then
   [ "$elves" -ge "$minimum" ] || add_bad "only $elves ELF files inspected (at least $minimum required)"
 else
   [ "$machos" -ge "$minimum" ] || add_bad "only $machos Mach-O files inspected (at least $minimum required)"
 fi
 
-# Required libraries, then the Python-free gate over every binary and the whole tree.
+# Required libraries, Python-free payload scan, and the standalone Cycles worker bundle.
 check_required_binaries "$pkg/lib"
 scan_python_payload "$pkg"
-if [ -d "$pkg/lib/cycles" ]; then
-  check_cycles_bundle "$pkg/lib/cycles"
-elif [ "${BAKU_BUNDLE_CYCLES:-}" = 1 ]; then
-  add_bad "BAKU_BUNDLE_CYCLES=1, but $lib has no cycles/"
-fi
+check_cycles_bundle "$pkg/lib/cycles"
 gate_accepts || die "the package failed the release gates:$(printf '\n%s' "$bad" | sed -n '1,40p')"
 
 if [ "$platform" = linux-x64 ]; then
   echo "Checked $elves ELF files: search paths relative, glibc 2.28 and libstdc++ 3.4.25 at most,"
   echo "  no Python/boost::python symbols or libpython dependencies, required libraries present."
-  # Cycles on NVIDIA and AMD GPUs needs the official kernels (build-blender.sh installs them).
-  kernels="$pkg/lib/5.3/scripts/addons_core/cycles/lib"
-  for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst' 'kernel_gfx*.fatbin.zst'; do
-    compgen -G "$kernels/$pattern" > /dev/null || die "no Cycles kernels $pattern in lib/5.3/scripts/addons_core/cycles/lib"
-  done
-  echo "Cycles kernels: $(find "$kernels" -name 'kernel_*' -type f | wc -l) files."
-  readelf -d "$pkg/bin/ba-daemon" | grep -E 'RUNPATH|RPATH|NEEDED.*blender' || true
+  echo "Cycles kernels: $(find "$pkg/lib/cycles/lib" -name 'kernel_*' -type f | wc -l) files in lib/cycles/lib."
+  readelf -d "$pkg/bin/ba-daemon" | grep -E 'RUNPATH|RPATH' || true
 else
   echo "Checked $machos Mach-O files: search paths relative, links only the system and the package,"
   echo "  no Python/boost::python symbols or Python.framework/libpython, required libraries present."
   otool -l "$pkg/bin/ba-daemon" | grep -A2 LC_RPATH || true
 fi
-echo "No CPython: no 5.3/python, no libpython, no .py/.pyc/.pyo/python3*/__pycache__; vendored licenses included."
+echo "No CPython: no python directory, no libpython, no .py/.pyc/.pyo/python3*/__pycache__; vendored licenses included."
 
-# The packed ba, run from a copy at another path with nothing inherited: no BAKU_LIB_DIR, no
-# LD_LIBRARY_PATH/DYLD_*, no builder's HOME. It must resolve its libraries from the copy alone and
-# report exactly this release: a version that does not start with "ba $v " or that carries the
-# dirty-tree suffix is not this package.
+# The packed ba, ba-daemon and ba-cycles-worker, run from a copy at another path with nothing
+# inherited: no LD_LIBRARY_PATH/DYLD_*, no builder's HOME. They must resolve their runtime from
+# the copy alone and report exactly this release.
 moved="$stage/moved"
 mkdir "$moved"
 cp -a "$pkg" "$moved/"
@@ -637,16 +617,19 @@ case "$reported" in
   "ba $v "*) ;;
   *) die "ba --version says '$reported', not 'ba $v ...'" ;;
 esac
-# The bundled worker, from the same copy and the same empty environment: its libraries and
-# resources resolve from lib/cycles alone.
-if [ -d "$pkg/lib/cycles" ]; then
-  rc=0
-  reported="$(env -i PATH=/usr/bin:/bin HOME="$moved/home" "$moved/$name/lib/cycles/ba-cycles-worker" --version --features 2>&1)" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    die "the packed ba-cycles-worker does not run from $moved/$name in an empty environment (rc $rc): $(printf '%s' "$reported" | sed -n '1,3p' | tr '\n' ' ')"
-  fi
-  echo "$reported"
+rc=0
+daemon_reported="$(env -i PATH=/usr/bin:/bin HOME="$moved/home" "$moved/$name/bin/ba-daemon" --help 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  die "the packed ba-daemon does not run from $moved/$name in an empty environment (rc $rc): $(printf '%s' "$daemon_reported" | sed -n '1,3p' | tr '\n' ' ')"
 fi
+[ "$(printf '%s\n' "$daemon_reported" | sed -n '1p')" = "ba-daemon $v" ] ||
+  die "ba-daemon --help did not start with 'ba-daemon $v'"
+rc=0
+reported="$(env -i PATH=/usr/bin:/bin HOME="$moved/home" "$moved/$name/lib/cycles/ba-cycles-worker" --version --features 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  die "the packed ba-cycles-worker does not run from $moved/$name in an empty environment (rc $rc): $(printf '%s' "$reported" | sed -n '1,3p' | tr '\n' ' ')"
+fi
+echo "$reported"
 
 # ---- Archive ----------------------------------------------------------------------------------
 mkdir -p "$out"

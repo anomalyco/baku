@@ -351,8 +351,7 @@ On the clean `e74cb47` checkout, **142 native tests passed**: 90 farm
 unit tests, 12 QUIC loopbacks, 37 daemon unit tests and all three
 `farm_child` integration tests. The two ignored entries are child-only
 sentinels invoked by the native tests. Strict MSVC Clippy passed for the
-same targets. The application linked against the installed 0.6.0
-`baku.dll` using a local import library made from its 103 shim exports.
+same targets. The application ran against the installed 0.6.0 standalone Cycles runtime.
 
 The renderer starts suspended in a zero-capability AppContainer, using
 a restricted LUA token and a unique package SID. Windows puts it in the

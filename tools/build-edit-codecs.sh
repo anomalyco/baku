@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Relink the existing FFmpeg 8 SDK archives alongside Baku. No libbaku,
-# Blender process, system ffmpeg executable or host codec search at runtime.
+# Relink the existing FFmpeg 8 SDK archives alongside Baku. No Blender shared
+# library, Blender process, system ffmpeg executable or host codec search at runtime.
 set -euo pipefail
 root=${BAKU_EDIT_FFMPEG:?set BAKU_EDIT_FFMPEG to the Blender precompiled ffmpeg directory}
 out=${1:?usage: tools/build-edit-codecs.sh output-directory}

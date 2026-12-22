@@ -343,7 +343,6 @@ mod tests {
         let ocio = std::env::var_os("OCIO").expect("OCIO");
         assert!(Path::new(&worker).ends_with("ba-cycles-worker"));
         assert!(Path::new(&ocio).ends_with("colormanagement/config.ocio"));
-        assert!(std::env::var_os("BAKU_LIB_DIR").is_none());
         permission(c"process-exec*", Path::new(&worker), true).unwrap();
         assert!(Command::new(&worker).status().unwrap().success());
         let port = fs::read_to_string(out.join("port")).unwrap();
@@ -453,6 +452,5 @@ mod tests {
             envs.get("OCIO").map(String::as_str),
             ocio_dir.join("config.ocio").to_str()
         );
-        assert!(!envs.contains_key("BAKU_LIB_DIR"));
     }
 }

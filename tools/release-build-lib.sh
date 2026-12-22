@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Build the standalone SDK in the unprivileged build job. No CLI or Blender prefix.
 #
-# When BAKU_LIB_DIR holds cycles/ (tools/ci-build-lib.sh with BAKU_BUNDLE_CYCLES=1, or
-# <prefix>/lib from tools/ci-build-native.sh), the SDK ships it as lib/cycles/: the
-# standalone ba-cycles-worker with its libraries, kernels and colour management, which
-# libba_ffi finds beside itself. BAKU_BUNDLE_CYCLES=1 makes a lib without it an error.
+# When BAKU_NATIVE_DIR holds lib/cycles/ or cycles/ (<prefix> or <prefix>/lib from
+# tools/ci-build-native.sh), the SDK ships it as lib/cycles/: the standalone
+# ba-cycles-worker with its libraries, kernels and colour management, which
+# libba_ffi finds beside itself. BAKU_BUNDLE_CYCLES=1 makes a build without it an error.
 # Every ELF/Mach-O file in the archive then passes the same portability and
 # Python-free gates as libba_ffi, and the smoke program renders with the bundled worker
 # from an empty environment.
@@ -30,10 +30,12 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pkg=$work/$name
 cycles=
-if [ -n "${BAKU_LIB_DIR:-}" ] && [ -d "$BAKU_LIB_DIR/cycles" ]; then
-  cycles=$(cd "$BAKU_LIB_DIR/cycles" && pwd)
+if [ -n "${BAKU_NATIVE_DIR:-}" ] && [ -d "$BAKU_NATIVE_DIR/lib/cycles" ]; then
+  cycles=$(cd "$BAKU_NATIVE_DIR/lib/cycles" && pwd)
+elif [ -n "${BAKU_NATIVE_DIR:-}" ] && [ -d "$BAKU_NATIVE_DIR/cycles" ]; then
+  cycles=$(cd "$BAKU_NATIVE_DIR/cycles" && pwd)
 elif [ "${BAKU_BUNDLE_CYCLES:-}" = 1 ]; then
-  die "BAKU_BUNDLE_CYCLES=1 needs cycles/ in BAKU_LIB_DIR"
+  die "BAKU_BUNDLE_CYCLES=1 needs lib/cycles/ or cycles/ in BAKU_NATIVE_DIR"
 fi
 
 CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin \
@@ -118,7 +120,7 @@ check_binary() {
 }
 
 # The worker's closure is its own: every library a file under lib/cycles loads is the
-# system's or ships in lib/cycles/lib, and none of it is Blender, libbaku or Python.
+# system's or ships in lib/cycles/lib, and none of it is a Blender shared library or Python.
 is_binary() {
   case "$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')" in
     7f454c46 | cffaedfe | cefaedfe | cafebabe | feedface | feedfacf) return 0 ;;
@@ -142,8 +144,8 @@ check_cycles() {
   else
     [ -d "$dir/source/kernel/device/metal" ] || die "No Metal kernel sources in lib/cycles/source"
   fi
-  [ -z "$(find "$dir" \( -iname 'baku*' -o -iname 'libbaku*' -o -iname 'bf_*' -o -iname 'libbf_*' \
-    -o -iname 'blender*' -o -iname 'libblender*' \) -print)" ] || die "libbaku or Blender in lib/cycles"
+  [ -z "$(find "$dir" -mindepth 1 -print | { grep -iE '/(lib)?(baku|bf_|blender|usd_)[^/]*$' || true; })" ] ||
+    die "Blender shared library in lib/cycles"
   while IFS= read -r binary; do
     is_binary "$binary" || continue
     check_binary "$binary"
