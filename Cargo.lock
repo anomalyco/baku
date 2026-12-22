@@ -176,9 +176,11 @@ dependencies = [
 name = "ba-bench"
 version = "0.7.5"
 dependencies = [
+ "ba-commands",
+ "ba-core",
  "ba-imaging",
  "ba-protocol",
- "blender-sys",
+ "ba-spec",
  "libc",
  "serde_json",
 ]
@@ -881,16 +883,6 @@ dependencies = [
  "cfg-if",
  "constant_time_eq 0.6.2",
  "cpufeatures 0.3.2",
-]
-
-[[package]]
-name = "blender-sys"
-version = "0.7.5"
-dependencies = [
- "libc",
- "memchr",
- "serde_json",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
