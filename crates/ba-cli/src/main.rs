@@ -9,6 +9,7 @@
 
 mod changelog;
 mod client;
+mod diag_cmd;
 mod diff_cmd;
 #[cfg(feature = "farm")]
 mod cloud;
@@ -173,6 +174,7 @@ fn dispatch(argv: &[String]) -> i32 {
         }
         Invocation::Mcp(args) => run_mcp(&globals, args),
         Invocation::RunScript(args) => run_cmd::run(&globals, &args),
+        Invocation::Run { cmd, args } if cmd == "diag" => diag_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "gpu" => gpu_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
         Invocation::Run { cmd, args } if diff_cmd::handles(&cmd) => diff_cmd::run(&globals, &cmd, &args),

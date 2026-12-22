@@ -561,11 +561,7 @@ impl PerfRing {
         } else {
             prev_flushed.max(oldest_available)
         };
-        let dropped = if prev_flushed < oldest_available {
-            oldest_available - prev_flushed
-        } else {
-            0
-        };
+        let dropped = oldest_available.saturating_sub(prev_flushed);
         if advance_cursor {
             let _ = self.flushed_seq.fetch_max(head, Ordering::AcqRel);
         }
@@ -705,8 +701,7 @@ pub fn decode_bperf_bytes(mut bytes: &[u8]) -> io::Result<Vec<BperfBatch>> {
             ));
         }
         let mut spans = Vec::with_capacity(count);
-        for chunk in bytes[..need].chunks_exact(RECORD_BYTES) {
-            let arr: &[u8; RECORD_BYTES] = chunk.try_into().unwrap();
+        for arr in bytes[..need].as_chunks::<RECORD_BYTES>().0 {
             spans.push(PerfSpan::from_bytes(arr));
         }
         bytes = &bytes[need..];
