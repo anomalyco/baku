@@ -2,6 +2,7 @@
 
 pub mod clearance;
 pub mod section;
+pub mod visual_diff;
 
 use super::NativeRegistry;
 

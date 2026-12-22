@@ -9,6 +9,7 @@
 
 mod changelog;
 mod client;
+mod diff_cmd;
 #[cfg(feature = "farm")]
 mod cloud;
 mod edit;
@@ -132,6 +133,9 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Changelog(args) => changelog::run(&globals, &args),
         Invocation::Guide => registry_cmds::guide(&globals, &[]),
         Invocation::Describe(list) if parsed.command.as_deref() == Some("describe") => {
+            if diff_cmd::matches_describe(&list) {
+                return diff_cmd::describe(&globals, &list);
+            }
             registry_cmds::describe(&globals, &list)
         }
         Invocation::Describe(list) => registry_cmds::guide(&globals, &list),
@@ -167,6 +171,7 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::RunScript(args) => run_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "gpu" => gpu_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
+        Invocation::Run { cmd, args } if diff_cmd::handles(&cmd) => diff_cmd::run(&globals, &cmd, &args),
         Invocation::Run { cmd, args } if cmd == "image" => image::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "texture" => texture::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "status" && args.is_empty() => {

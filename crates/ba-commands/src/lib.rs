@@ -169,6 +169,9 @@ impl HandlerRegistry {
 
     /// The handler of `cmd`, for a caller that runs it without [`run`](Self::run).
     pub fn handler(&self, cmd: &str) -> Option<HandlerFn> {
+        if matches!(cmd, "spatial.visual_diff" | "diff.visual") {
+            return Some(crate::native_core_ops::spatial::visual_diff::handle);
+        }
         self.handlers.get(cmd).copied()
     }
 
@@ -195,6 +198,15 @@ impl HandlerRegistry {
         params: &Value,
         specs: &SpecRegistry,
     ) -> Result<Admitted, CommandError> {
+        if matches!(cmd, "spatial.visual_diff" | "diff.visual") {
+            let clean = crate::native_core_ops::spatial::visual_diff::validate(params)?;
+            let (_, params) = handlers::jobs::extract_job_options(&clean);
+            return Ok(Admitted {
+                cmd: cmd.to_string(),
+                params,
+                queued_at: None,
+            });
+        }
         let spec = specs.get(cmd).ok_or_else(|| {
             unknown_command(cmd)
                 .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")
@@ -246,6 +258,20 @@ impl HandlerRegistry {
         // A render's elapsed_ms is the whole call: path expansion and dispatch too.
         let started = std::time::Instant::now();
         let cmd = admitted.cmd();
+        if matches!(cmd, "spatial.visual_diff" | "diff.visual") {
+            let mut clean_params = admitted.params.clone();
+            expand_path_params(cmd, &mut clean_params, &engine.file_path())?;
+            let mut ctx = CommandContext {
+                engine,
+                state,
+                config,
+                registry: specs,
+                registered_commands: &self.names,
+            };
+            let val = crate::native_core_ops::spatial::visual_diff::handle(&mut ctx, &clean_params)?;
+            ctx.state.command_count += 1;
+            return Ok(val);
+        }
         let spec = specs.get(cmd).ok_or_else(|| unknown_command(cmd))?;
         let handler = *self.handlers.get(cmd).ok_or_else(|| not_registered(cmd))?;
         let mut clean_params = admitted.params.clone();
@@ -425,6 +451,14 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("texture.extract", "image"),
     ("texture.extract", "out"),
     ("mesh.compare", "heatmap_out"),
+    ("spatial.visual_diff", "before"),
+    ("spatial.visual_diff", "after"),
+    ("spatial.visual_diff", "out"),
+    ("spatial.visual_diff", "path"),
+    ("diff.visual", "before"),
+    ("diff.visual", "after"),
+    ("diff.visual", "out"),
+    ("diff.visual", "path"),
     ("texture.project", "mesh"),
     ("texture.project", "mask"),
     ("texture.project", "views"),
