@@ -21,19 +21,17 @@ use ba_blend::scene::ObjectType;
 use ba_commands::handlers;
 use ba_commands::{CommandContext, HandlerRegistry, NativeEngine, SessionState};
 use ba_core::dom::{Handle, Kind};
-#[cfg(unix)]
-use ba_core::perf_ring::{FLAG_POOL_SLOT, FLAG_REGION_FD};
 use ba_core::perf_ring::{
     self, FLAG_CACHE_HIT, FLAG_COALESCED, FLAG_ERROR, FlushTrigger, SpanGuard, kinds,
 };
+#[cfg(unix)]
+use ba_core::perf_ring::{FLAG_POOL_SLOT, FLAG_REGION_FD};
 use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, transport::Stream};
 use ba_spec::SpecRegistry;
 use ba_ui_rpc::binary::{
     self, AnimKey, AnimTrack, BinVal, Camera as BinCamera, Delta, Entity as BinEntity,
     Object as BinObject, OverlayBone, OverlayHandle, Response as BinResponse,
 };
-#[cfg(unix)]
-use ba_ui_rpc::bku2::{ALL_LOCAL_CAPS, CAP_POOL_SLOT, CAP_REGION_FD};
 #[cfg(not(unix))]
 use ba_ui_rpc::bku2::ALL_REMOTE_CAPS;
 use ba_ui_rpc::bku2::{
@@ -43,14 +41,16 @@ use ba_ui_rpc::bku2::{
     InlineBlob, LiveBonePoseData, LiveBonePoseMeta, PRIO_BULK, PRIO_INTERACTIVE, PRIO_OUTPUT,
     PoolSlotRing, PriorityScheduler, Reply, SceneStateBody, StateFrame, Topic,
 };
+#[cfg(unix)]
+use ba_ui_rpc::bku2::{ALL_LOCAL_CAPS, CAP_POOL_SLOT, CAP_REGION_FD};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
 #[cfg(unix)]
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -84,11 +84,7 @@ impl CasBlob {
             |dst| dst.copy_from_slice(&self.bytes),
         )?);
         let _ = self.region.set(Arc::clone(&created));
-        Ok(self
-            .region
-            .get()
-            .map(Arc::clone)
-            .unwrap_or(created))
+        Ok(self.region.get().map(Arc::clone).unwrap_or(created))
     }
 }
 
@@ -106,7 +102,8 @@ impl BlobCas {
             }
         }
         let mut w = self.blobs.write().unwrap_or_else(|e| e.into_inner());
-        w.entry(hash).or_insert_with(|| Arc::new(CasBlob::new(bytes)));
+        w.entry(hash)
+            .or_insert_with(|| Arc::new(CasBlob::new(bytes)));
     }
 
     pub fn get(&self, hash: &H) -> Option<Arc<CasBlob>> {
@@ -147,9 +144,18 @@ impl ShmSlot {
             rw_file.set_len(cap as u64)?;
             // Seal size so peers can never shrink/grow and trigger SIGBUS, while keeping producer mmap writable.
             let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
-            let _ = unsafe { libc::fcntl( std::os::fd::AsRawFd::as_raw_fd(&rw_file), libc::F_ADD_SEALS, seals) };
+            let _ = unsafe {
+                libc::fcntl(
+                    std::os::fd::AsRawFd::as_raw_fd(&rw_file),
+                    libc::F_ADD_SEALS,
+                    seals,
+                )
+            };
             let mmap = unsafe { memmap2::MmapOptions::new().len(cap).map_mut(&rw_file)? };
-            let ro_path = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&rw_file));
+            let ro_path = format!(
+                "/proc/self/fd/{}",
+                std::os::fd::AsRawFd::as_raw_fd(&rw_file)
+            );
             let read_file = std::fs::OpenOptions::new()
                 .read(true)
                 .open(&ro_path)
@@ -474,25 +480,110 @@ fn resolve_target_rig(
 
 /// Canonical 19 studio overlay handles (`OverlayPage` `0x8c`) for humanoid / custom armatures.
 const STUDIO_19_SPECS: [(&[&str], &str, u32, f32); 19] = [
-    (&["root", "pelvis", "hips", "c_hip", "c_pelvis"], "Pelvis", 0xf59e0b, 9.0),
-    (&["c_spine0", "spine", "spine_01"], "Lower spine", 0x38bdf8, 6.5),
-    (&["c_spine3", "c_spine2", "chest", "spine2", "spine_03"], "Chest", 0x38bdf8, 7.5),
+    (
+        &["root", "pelvis", "hips", "c_hip", "c_pelvis"],
+        "Pelvis",
+        0xf59e0b,
+        9.0,
+    ),
+    (
+        &["c_spine0", "spine", "spine_01"],
+        "Lower spine",
+        0x38bdf8,
+        6.5,
+    ),
+    (
+        &["c_spine3", "c_spine2", "chest", "spine2", "spine_03"],
+        "Chest",
+        0x38bdf8,
+        7.5,
+    ),
     (&["c_neck", "neck", "neck_01"], "Neck", 0x38bdf8, 6.0),
     (&["c_head", "head", "head_01"], "Head", 0xfbbf24, 8.0),
-    (&["l_clavicle", "clavicle_l", "l_shoulder", "leftshoulder"], "Left clavicle", 0x60a5fa, 5.5),
-    (&["l_uparm", "upperarm_l", "leftarm", "l_upper_arm"], "Left shoulder", 0x3b82f6, 7.0),
-    (&["l_lowarm", "lowerarm_l", "leftforearm", "l_forearm"], "Left elbow", 0x3b82f6, 6.5),
-    (&["l_wrist", "hand_l", "lefthand", "l_hand"], "Left wrist", 0x2563eb, 7.5),
-    (&["r_clavicle", "clavicle_r", "r_shoulder", "rightshoulder"], "Right clavicle", 0xf472b6, 5.5),
-    (&["r_uparm", "upperarm_r", "rightarm", "r_upper_arm"], "Right shoulder", 0xec4899, 7.0),
-    (&["r_lowarm", "lowerarm_r", "rightforearm", "r_forearm"], "Right elbow", 0xec4899, 6.5),
-    (&["r_wrist", "hand_r", "righthand", "r_hand"], "Right wrist", 0xdb2777, 7.5),
-    (&["l_upleg", "thigh_l", "leftupleg", "l_thigh"], "Left hip", 0x34d399, 7.0),
-    (&["l_lowleg", "calf_l", "leftleg", "l_shin"], "Left knee", 0x10b981, 6.5),
-    (&["l_foot", "l_ankle", "foot_l", "leftfoot"], "Left ankle", 0x059669, 7.5),
-    (&["r_upleg", "thigh_r", "rightupleg", "r_thigh"], "Right hip", 0x34d399, 7.0),
-    (&["r_lowleg", "calf_r", "rightleg", "r_shin"], "Right knee", 0x10b981, 6.5),
-    (&["r_foot", "r_ankle", "foot_r", "rightfoot"], "Right ankle", 0x059669, 7.5),
+    (
+        &["l_clavicle", "clavicle_l", "l_shoulder", "leftshoulder"],
+        "Left clavicle",
+        0x60a5fa,
+        5.5,
+    ),
+    (
+        &["l_uparm", "upperarm_l", "leftarm", "l_upper_arm"],
+        "Left shoulder",
+        0x3b82f6,
+        7.0,
+    ),
+    (
+        &["l_lowarm", "lowerarm_l", "leftforearm", "l_forearm"],
+        "Left elbow",
+        0x3b82f6,
+        6.5,
+    ),
+    (
+        &["l_wrist", "hand_l", "lefthand", "l_hand"],
+        "Left wrist",
+        0x2563eb,
+        7.5,
+    ),
+    (
+        &["r_clavicle", "clavicle_r", "r_shoulder", "rightshoulder"],
+        "Right clavicle",
+        0xf472b6,
+        5.5,
+    ),
+    (
+        &["r_uparm", "upperarm_r", "rightarm", "r_upper_arm"],
+        "Right shoulder",
+        0xec4899,
+        7.0,
+    ),
+    (
+        &["r_lowarm", "lowerarm_r", "rightforearm", "r_forearm"],
+        "Right elbow",
+        0xec4899,
+        6.5,
+    ),
+    (
+        &["r_wrist", "hand_r", "righthand", "r_hand"],
+        "Right wrist",
+        0xdb2777,
+        7.5,
+    ),
+    (
+        &["l_upleg", "thigh_l", "leftupleg", "l_thigh"],
+        "Left hip",
+        0x34d399,
+        7.0,
+    ),
+    (
+        &["l_lowleg", "calf_l", "leftleg", "l_shin"],
+        "Left knee",
+        0x10b981,
+        6.5,
+    ),
+    (
+        &["l_foot", "l_ankle", "foot_l", "leftfoot"],
+        "Left ankle",
+        0x059669,
+        7.5,
+    ),
+    (
+        &["r_upleg", "thigh_r", "rightupleg", "r_thigh"],
+        "Right hip",
+        0x34d399,
+        7.0,
+    ),
+    (
+        &["r_lowleg", "calf_r", "rightleg", "r_shin"],
+        "Right knee",
+        0x10b981,
+        6.5,
+    ),
+    (
+        &["r_foot", "r_ankle", "foot_r", "rightfoot"],
+        "Right ankle",
+        0x059669,
+        7.5,
+    ),
 ];
 
 fn build_studio_overlay_bytes(
@@ -620,8 +711,8 @@ fn init_live_ik_session(
         .armatures()
         .find(|a| a.old == arm_old)
         .ok_or_else(|| format!("missing bArmature for '{rig_name}'"))?;
-    let skel = ba_anim::retarget::TargetSkeleton::from_armature(&armature)
-        .map_err(|e| e.to_string())?;
+    let skel =
+        ba_anim::retarget::TargetSkeleton::from_armature(&armature).map_err(|e| e.to_string())?;
 
     let mut deform_count = 0usize;
     let mut deform_indices = Vec::with_capacity(armature.bones.len());
@@ -634,20 +725,20 @@ fn init_live_ik_session(
         }
     }
 
-    let (rig_world, posed_arm_mats) =
-        if let Ok(anim_rig) = ba_anim::rig::Rig::read(engine.document(), &rig_name, &[])
-            && let Ok(posed) = anim_rig.evaluate(frame as f32)
-        {
-            (posed.world, posed.bones)
-        } else {
-            let posed = engine
-                .evaluated_bone_matrices(rig_handle)
-                .map_err(|e| e.to_string())?;
-            (
-                posed.world,
-                posed.bones.into_iter().map(|b| b.matrix).collect(),
-            )
-        };
+    let (rig_world, posed_arm_mats) = if let Ok(anim_rig) =
+        ba_anim::rig::Rig::read(engine.document(), &rig_name, &[])
+        && let Ok(posed) = anim_rig.evaluate(frame as f32)
+    {
+        (posed.world, posed.bones)
+    } else {
+        let posed = engine
+            .evaluated_bone_matrices(rig_handle)
+            .map_err(|e| e.to_string())?;
+        (
+            posed.world,
+            posed.bones.into_iter().map(|b| b.matrix).collect(),
+        )
+    };
 
     let rig_rot = mat4_rot3(rig_world);
     let rig_rot_inv = rig_rot.transpose();
@@ -700,7 +791,9 @@ fn init_live_ik_session(
         };
         if matches!(
             role,
-            Some(HumanoidRole::LFoot | HumanoidRole::RFoot | HumanoidRole::LToe | HumanoidRole::RToe)
+            Some(
+                HumanoidRole::LFoot | HumanoidRole::RFoot | HumanoidRole::LToe | HumanoidRole::RToe
+            )
         ) {
             min_foot_z = min_foot_z.min(world_pos_vec[i].z);
         }
@@ -708,8 +801,8 @@ fn init_live_ik_session(
         let (rest_local_pos, local_pos, local_rot) = match ik_parent {
             Some(p) => {
                 let r_off = (rest_world_pos[i] - rest_world_pos[p]).to_array();
-                let l_pos = (world_rot_vec[p].inverse() * (world_pos_vec[i] - world_pos_vec[p]))
-                    .to_array();
+                let l_pos =
+                    (world_rot_vec[p].inverse() * (world_pos_vec[i] - world_pos_vec[p])).to_array();
                 let l_rot = (world_rot_vec[p].inverse() * world_rot_vec[i])
                     .normalize()
                     .to_array();
@@ -770,7 +863,10 @@ fn resolve_ik_handle_bone(ik: &LiveIkSession, handle_id: &str) -> Result<String,
         return Ok(ik.bones[idx].name.clone());
     }
     if let Some(target_role) = HumanoidRole::from_bone_name(handle_id)
-        && let Some(b) = ik.bones.iter().find(|b| !b.stationary && b.role == Some(target_role))
+        && let Some(b) = ik
+            .bones
+            .iter()
+            .find(|b| !b.stationary && b.role == Some(target_role))
     {
         return Ok(b.name.clone());
     }
@@ -787,27 +883,121 @@ fn resolve_ik_handle_bone(ik: &LiveIkSession, handle_id: &str) -> Result<String,
     ))
 }
 
-fn build_timeline_tracks(engine: &NativeEngine) -> (String, Vec<AnimTrack>) {
-    let mut active_clip = String::new();
-    let mut tracks_out = Vec::new();
-    if let Ok(scene_h) = engine.active_scene()
-        && let Ok(val) = engine.idprop_get(scene_h, "baku_anim_studio")
-        && let Some(text) = val.as_str()
-        && let Ok(parsed) = serde_json::from_str::<Value>(text)
-    {
-        if let Some(ac) = parsed.get("active_clip").and_then(Value::as_str) {
-            active_clip = ac.to_owned();
+struct RealRigAction {
+    name: String,
+    length: i32,
+    key_frames: Vec<i32>,
+}
+
+/// Enumerate real pose/rig `bAction` datablocks actually present in `D.actions` so neither the
+/// clip drawer nor the timeline ever advertises phantom hardcoded clips.
+fn collect_real_rig_actions(engine: &NativeEngine, scene_efra: i32) -> Vec<RealRigAction> {
+    let mut out = Vec::new();
+    for act_h in engine.items(Kind::Action) {
+        let Ok(val) = engine.value(act_h) else {
+            continue;
+        };
+        let Some(act) = ba_blend::rig::action(val) else {
+            continue;
+        };
+        if act.name.is_empty() {
+            continue;
         }
-        if let Ok(BinResponse::AnimKeysList {
-            active_clip: ac,
-            tracks,
-        }) = binary::from_header(&parsed)
+        // Skip actions explicitly slotted exclusively to non-Object datablocks (e.g. ShaderNodeTree / Camera / Light data).
+        if !act.slots.is_empty()
+            && !act
+                .slots
+                .iter()
+                .any(|s| s.name.is_empty() || s.name.starts_with("OB"))
         {
-            return (ac, tracks);
+            continue;
+        }
+        let mut has_any_curve = false;
+        let mut has_pose_or_obj_curve = false;
+        let mut key_set = BTreeSet::new();
+        for c in act.all_fcurves() {
+            has_any_curve = true;
+            if c.rna_path.starts_with("pose.bones[")
+                || c.rna_path == "location"
+                || c.rna_path == "rotation_quaternion"
+                || c.rna_path == "rotation_euler"
+            {
+                has_pose_or_obj_curve = true;
+            }
+            for k in c.keys() {
+                if k.frame.is_finite() {
+                    key_set.insert(k.frame.round() as i32);
+                }
+            }
+        }
+        if has_any_curve && !has_pose_or_obj_curve {
+            continue;
+        }
+        let max_k = key_set.iter().copied().max().unwrap_or(scene_efra);
+        let length = if act.frame_end > act.frame_start {
+            ((act.frame_end.round() as i32) - (act.frame_start.round() as i32) + 1).max(1)
+        } else {
+            max_k.max(1)
+        };
+        out.push(RealRigAction {
+            name: act.name,
+            length,
+            key_frames: key_set.into_iter().collect(),
+        });
+    }
+    out
+}
+
+fn resolve_real_action_for_clip<'a>(
+    clip_name: &str,
+    actor_name: &str,
+    rig_name: &str,
+    action_hint: Option<&str>,
+    real_actions: &'a [RealRigAction],
+) -> Option<&'a RealRigAction> {
+    let candidates = [
+        action_hint.unwrap_or(""),
+        clip_name,
+        &format!("BMOT_{actor_name}_{clip_name}"),
+        &format!("{actor_name}.{clip_name}"),
+        &format!("{actor_name}_{clip_name}"),
+        &format!("{rig_name}_{clip_name}"),
+    ];
+    for cand in candidates {
+        if cand.is_empty() {
+            continue;
+        }
+        if let Some(found) = real_actions.iter().find(|a| a.name == cand) {
+            return Some(found);
         }
     }
+    None
+}
 
-    let file = engine.document();
+fn collect_real_rig_actors(engine: &NativeEngine) -> Vec<(String, String)> {
+    let mut actors = Vec::new();
+    for h in engine.items(Kind::Object) {
+        let Ok(v) = engine.value(h) else { continue };
+        let Some(data) = v.follow("data") else {
+            continue;
+        };
+        if data.ty() != "bArmature" {
+            continue;
+        }
+        let rig_name = v.id_name().to_owned();
+        let actor_name = rig_name
+            .strip_suffix(".Rig")
+            .or_else(|| rig_name.strip_suffix("_rig"))
+            .unwrap_or(rig_name.as_str())
+            .to_owned();
+        if !actors.iter().any(|(a, _)| a == &actor_name) {
+            actors.push((actor_name, rig_name));
+        }
+    }
+    actors
+}
+
+fn build_timeline_tracks(engine: &NativeEngine) -> (String, Vec<AnimTrack>) {
     let fps = engine
         .active_scene()
         .ok()
@@ -815,7 +1005,11 @@ fn build_timeline_tracks(engine: &NativeEngine) -> (String, Vec<AnimTrack>) {
         .map(|sv| {
             let num = (sv.int("r.frs_sec") as f32).max(1.0);
             let base = sv.float("r.frs_sec_base");
-            num / if base.is_finite() && base > 0.0 { base } else { 1.0 }
+            num / if base.is_finite() && base > 0.0 {
+                base
+            } else {
+                1.0
+            }
         })
         .unwrap_or(24.0);
     let scene_efra = engine
@@ -824,39 +1018,68 @@ fn build_timeline_tracks(engine: &NativeEngine) -> (String, Vec<AnimTrack>) {
         .and_then(|s| engine.value(s).ok())
         .map_or(120, |sv| (sv.int("r.efra") as i32).max(1));
 
-    for ob in file.ids("OB") {
-        let Some(ad) = ba_blend::rig::anim_data(ob) else {
-            continue;
-        };
-        if ad.action == 0 {
-            continue;
+    let real_actions = collect_real_rig_actions(engine, scene_efra);
+    let rig_actors = collect_real_rig_actors(engine);
+    let primary_actor = rig_actors
+        .first()
+        .map(|(a, _)| a.clone())
+        .unwrap_or_else(|| "Human".to_owned());
+    let primary_rig = rig_actors
+        .first()
+        .map(|(_, r)| r.clone())
+        .unwrap_or_else(|| format!("{primary_actor}.Rig"));
+
+    let mut active_clip = String::new();
+    let mut tracks_out = Vec::new();
+    let mut claimed_actions = HashSet::<String>::new();
+
+    if let Ok(scene_h) = engine.active_scene()
+        && let Ok(val) = engine.idprop_get(scene_h, "baku_anim_studio")
+        && let Some(text) = val.as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(text)
+        && let Ok(BinResponse::AnimKeysList {
+            active_clip: ac,
+            tracks,
+        }) = binary::from_header(&parsed)
+    {
+        if resolve_real_action_for_clip(&ac, &primary_actor, &primary_rig, None, &real_actions)
+            .is_some()
+        {
+            active_clip = ac;
         }
-        let Some(act_raw) = file.get(ad.action) else {
-            continue;
-        };
-        let Some(act) = ba_blend::rig::action(act_raw) else {
-            continue;
-        };
-        if active_clip.is_empty() {
-            active_clip = act.name.clone();
-        }
-        let mut key_frames = BTreeSet::new();
-        for c in act.fcurves.iter().chain(act.slot_fcurves(ad.slot_handle)) {
-            for k in c.keys() {
-                if k.frame.is_finite() {
-                    key_frames.insert(k.frame.round() as i32);
-                }
+        for mut tr in tracks {
+            let valid_actor = rig_actors.is_empty()
+                || rig_actors
+                    .iter()
+                    .any(|(a, r)| a == &tr.actor || r == &tr.actor);
+            if !valid_actor {
+                continue;
             }
+            let Some(real_act) = resolve_real_action_for_clip(
+                &tr.clip,
+                &tr.actor,
+                &primary_rig,
+                None,
+                &real_actions,
+            ) else {
+                continue;
+            };
+            claimed_actions.insert(real_act.name.clone());
+            if tr.length <= 0 {
+                tr.length = real_act.length;
+            }
+            tracks_out.push(tr);
         }
-        let max_k = key_frames.iter().copied().max().unwrap_or(scene_efra);
-        let length = if act.frame_end > act.frame_start {
-            ((act.frame_end.round() as i32) - (act.frame_start.round() as i32) + 1).max(1)
-        } else {
-            max_k.max(1)
-        };
-        let keys: Vec<AnimKey> = key_frames
-            .into_iter()
-            .map(|f| AnimKey {
+    }
+
+    for act in &real_actions {
+        if claimed_actions.contains(&act.name) {
+            continue;
+        }
+        let keys: Vec<AnimKey> = act
+            .key_frames
+            .iter()
+            .map(|&f| AnimKey {
                 frame: f,
                 author: KeyAuthor::Animator.as_u8(),
                 ease_in: 0,
@@ -864,15 +1087,33 @@ fn build_timeline_tracks(engine: &NativeEngine) -> (String, Vec<AnimTrack>) {
             })
             .collect();
         tracks_out.push(AnimTrack {
-            actor: ob.id_name().to_owned(),
-            clip: act.name,
-            length,
+            actor: primary_actor.clone(),
+            clip: act.name.clone(),
+            length: act.length,
             fps,
-            looping: false,
+            looping: true,
             keys,
             sparkline: Vec::new(),
         });
     }
+
+    if active_clip.is_empty() {
+        if let Ok((rig_h, _, _, _)) = resolve_target_rig(engine, None)
+            && let Ok(Some((act_h, _))) = engine.bound_action(rig_h)
+            && let Ok(av) = engine.value(act_h)
+        {
+            let bname = av.id_name();
+            if !bname.is_empty() {
+                active_clip = bname.to_owned();
+            }
+        }
+        if active_clip.is_empty()
+            && let Some(first) = tracks_out.first()
+        {
+            active_clip = first.clip.clone();
+        }
+    }
+
     (active_clip, tracks_out)
 }
 
@@ -885,7 +1126,15 @@ impl ActorBku2Cache {
         action_or_clip: Option<&str>,
         trace_id: u64,
         req_id: u64,
-    ) -> Result<(String, Vec<ClipChunkRef>, Vec<(H, BlobKind, Arc<Vec<u8>>)>, bool), String> {
+    ) -> Result<
+        (
+            String,
+            Vec<ClipChunkRef>,
+            Vec<(H, BlobKind, Arc<Vec<u8>>)>,
+            bool,
+        ),
+        String,
+    > {
         let mut span = SpanGuard::start(kinds::DAEMON_BMOT_CHUNK, trace_id, req_id);
         let Some((clip_name, action_name, digest)) =
             handlers::playback::clip_cache_signature(engine, action_or_clip)
@@ -959,14 +1208,15 @@ impl ActorBku2Cache {
         let target_clip = explicit_clip
             .filter(|s| !s.is_empty())
             .or_else(|| (!active_clip.is_empty()).then_some(active_clip.as_str()));
-        let (resolved_clip, clip_chunks, candidate_inlines, cache_hit) =
+        let (resolved_clip, mut clip_chunks, candidate_inlines, cache_hit) =
             self.get_or_build_bmot_chunks(engine, cas, target_clip, trace_id, req_id)?;
         if active_clip.is_empty() {
             active_clip = resolved_clip;
         } else if let Some(exp) = explicit_clip.filter(|s| !s.is_empty()) {
             active_clip = exp.to_owned();
         }
-        let refs: Vec<BlobRef> = clip_chunks
+        let mut seen_refs: HashSet<H> = clip_chunks.iter().map(|c| c.bmot_hash).collect();
+        let mut refs: Vec<BlobRef> = clip_chunks
             .iter()
             .map(|c| BlobRef {
                 hash: c.bmot_hash,
@@ -975,6 +1225,33 @@ impl ActorBku2Cache {
                 prio: PRIO_INTERACTIVE,
             })
             .collect();
+        // Pre-index and authorize `.bmot` chunks for all other real tracks in the `.blend`
+        // so clicking any clip in the drawer pipelines GetBlobs immediately without cold misses.
+        for tr in tracks.iter().take(16) {
+            if tr.clip == active_clip || tr.clip.is_empty() {
+                continue;
+            }
+            if let Ok((_, extra_chunks, _, _)) =
+                self.get_or_build_bmot_chunks(engine, cas, Some(tr.clip.as_str()), trace_id, req_id)
+            {
+                for ch in extra_chunks {
+                    if seen_refs.insert(ch.bmot_hash) {
+                        refs.push(BlobRef {
+                            hash: ch.bmot_hash,
+                            kind: BlobKind::BmotChunk96,
+                            len: u64::from(ch.byte_len),
+                            prio: PRIO_OUTPUT,
+                        });
+                    }
+                    if !clip_chunks
+                        .iter()
+                        .any(|e| e.clip == ch.clip && e.first_frame == ch.first_frame)
+                    {
+                        clip_chunks.push(ch);
+                    }
+                }
+            }
+        }
         Ok(Bku2TimelineSample {
             rev,
             body: AnimTimelineBody {
@@ -1027,8 +1304,10 @@ impl ActorBku2Cache {
         // Only flush deferred BSG1 evaluation if the scene contains non-skinned meshes.
         if engine.has_deferred_eval() {
             let need_bsg_meshes = engine.document().ids("OB").any(|ob| {
-                matches!(ObjectType::from_raw(ob.int("type") as i16), ObjectType::Mesh)
-                    && !self.skinned_meshes.contains_key(ob.id_name())
+                matches!(
+                    ObjectType::from_raw(ob.int("type") as i16),
+                    ObjectType::Mesh
+                ) && !self.skinned_meshes.contains_key(ob.id_name())
             });
             if need_bsg_meshes {
                 let _ = engine.flush_deferred_eval();
@@ -1136,7 +1415,9 @@ impl ActorBku2Cache {
                 })
                 .unwrap_or(Mat4::IDENTITY);
             let eval = eval_cameras.get(name.as_str());
-            let lens = eval.map_or_else(|| data.float("lens"), |c| c.lens_mm).max(1.0);
+            let lens = eval
+                .map_or_else(|| data.float("lens"), |c| c.lens_mm)
+                .max(1.0);
             let sensor_w = eval
                 .map_or_else(|| data.float("sensor_x"), |c| c.sensor_x_mm)
                 .max(1.0);
@@ -1144,7 +1425,9 @@ impl ActorBku2Cache {
                 .map_or_else(|| data.float("ortho_scale"), |c| c.ortho_scale)
                 .max(1e-6);
             let is_ortho = eval.map_or_else(|| data.int("type") == 1, |c| c.projection == 2);
-            let clip_start = eval.map_or_else(|| data.float("clipsta"), |c| c.near).max(1e-6);
+            let clip_start = eval
+                .map_or_else(|| data.float("clipsta"), |c| c.near)
+                .max(1e-6);
             let clip_end = eval
                 .map_or_else(|| data.float("clipend"), |c| c.far)
                 .max(clip_start + 1.0);
@@ -1331,7 +1614,7 @@ impl ActorBku2Cache {
         };
 
         let ov_clip = self.active_clip_override.clone();
-        let (active_clip, clip_chunks, clip_blobs, _) =
+        let (active_clip, mut clip_chunks, clip_blobs, _) =
             self.get_or_build_bmot_chunks(engine, cas, ov_clip.as_deref(), trace_id, req_id)?;
         for (h, kind, b) in clip_blobs {
             if seen_blob_hashes.insert(h) {
@@ -1342,6 +1625,36 @@ impl ActorBku2Cache {
                     prio: PRIO_INTERACTIVE,
                 });
                 candidate_inlines.push((h, kind, b));
+            }
+        }
+        let real_scene_actions = collect_real_rig_actions(engine, frame_end.max(1));
+        for act in real_scene_actions.iter().take(16) {
+            if act.name == active_clip {
+                continue;
+            }
+            if let Ok((_, extra_chunks, _, _)) = self.get_or_build_bmot_chunks(
+                engine,
+                cas,
+                Some(act.name.as_str()),
+                trace_id,
+                req_id,
+            ) {
+                for ch in extra_chunks {
+                    if seen_blob_hashes.insert(ch.bmot_hash) {
+                        refs.push(BlobRef {
+                            hash: ch.bmot_hash,
+                            kind: BlobKind::BmotChunk96,
+                            len: u64::from(ch.byte_len),
+                            prio: PRIO_OUTPUT,
+                        });
+                    }
+                    if !clip_chunks
+                        .iter()
+                        .any(|e| e.clip == ch.clip && e.first_frame == ch.first_frame)
+                    {
+                        clip_chunks.push(ch);
+                    }
+                }
             }
         }
 
@@ -1397,10 +1710,7 @@ impl ActorBku2Cache {
         let mut joints = Vec::with_capacity(ik.bones.len());
         let mut pins = Vec::new();
         let mut pinned_ids = HashSet::new();
-        let target_role = ik
-            .by_name
-            .get(&target_bone)
-            .and_then(|&i| ik.bones[i].role);
+        let target_role = ik.by_name.get(&target_bone).and_then(|&i| ik.bones[i].role);
 
         for b in &ik.bones {
             if b.stationary {
@@ -1421,7 +1731,12 @@ impl ActorBku2Cache {
                 && b.name != target_bone
                 && !matches!(
                     target_role,
-                    Some(HumanoidRole::LFoot | HumanoidRole::RFoot | HumanoidRole::LToe | HumanoidRole::RToe)
+                    Some(
+                        HumanoidRole::LFoot
+                            | HumanoidRole::RFoot
+                            | HumanoidRole::LToe
+                            | HumanoidRole::RToe
+                    )
                 )
                 && (b.world_pos[2] - ik.floor_z).abs() <= 0.12
             {
@@ -1481,7 +1796,9 @@ impl ActorBku2Cache {
             };
             let d_world = Mat3::from_quat(Quat::from_array(b.world_rot).normalize());
             let d_arm = ik.rig_rot_inv * d_world * ik.rig_rot;
-            let p_arm = ik.rig_world_inv.transform_point3(Vec3::from_array(b.world_pos));
+            let p_arm = ik
+                .rig_world_inv
+                .transform_point3(Vec3::from_array(b.world_pos));
             let trans = p_arm - d_arm * b.rest_head_arm;
             let arm_mat = Mat4::from_cols(
                 d_arm.x_axis.extend(0.0),
@@ -1537,7 +1854,10 @@ impl ActorBku2Cache {
             for b in &ik.bones {
                 let d_w = Mat3::from_quat(Quat::from_array(b.world_rot).normalize());
                 d_arm_all.push(ik.rig_rot_inv * d_w * ik.rig_rot);
-                p_arm_all.push(ik.rig_world_inv.transform_point3(Vec3::from_array(b.world_pos)));
+                p_arm_all.push(
+                    ik.rig_world_inv
+                        .transform_point3(Vec3::from_array(b.world_pos)),
+                );
             }
 
             let mut updates: Vec<(String, [f32; 4], Option<[f32; 3]>)> =
@@ -1680,7 +2000,14 @@ impl ActorBku2Cache {
             ik.doc_gen = engine.doc_generation();
         }
         let next_rev = bump_rev();
-        self.sample_timeline(engine, cas, next_rev, Some(&active_clip_name), trace_id, seq)
+        self.sample_timeline(
+            engine,
+            cas,
+            next_rev,
+            Some(&active_clip_name),
+            trace_id,
+            seq,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1706,7 +2033,10 @@ impl ActorBku2Cache {
         let mut rig_studio_json = engine
             .idprop_get(rig_handle, "baku_anim_studio_v1")
             .ok()
-            .and_then(|v| v.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()));
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            });
         if let Some(ref rs) = rig_studio_json
             && let Some(act_s) = rs
                 .get("library")
@@ -1779,7 +2109,10 @@ impl ActorBku2Cache {
             let mut sm = engine
                 .idprop_get(scene_h, "baku_anim_studio")
                 .ok()
-                .and_then(|v| v.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()))
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                })
                 .unwrap_or_else(|| {
                     json!({
                         "schema": "baku.anim-timeline/1",
@@ -1834,8 +2167,7 @@ impl ActorBku2Cache {
         handlers::watch::mark_scene_write(state);
         let next_rev = bump_rev();
 
-        let sample =
-            self.sample_timeline(engine, cas, next_rev, Some(clip_arg), trace_id, seq)?;
+        let sample = self.sample_timeline(engine, cas, next_rev, Some(clip_arg), trace_id, seq)?;
         if sample.cache_hit {
             span.add_flags(FLAG_CACHE_HIT);
         }
@@ -1876,35 +2208,58 @@ impl ActorBku2Cache {
         rev: u64,
         selection: &[String],
     ) -> Result<(u64, Value), String> {
-        let (rig_handle, _rig_name, actor_name, _) = resolve_target_rig(engine, None)?;
-        let raw_text = engine
+        let (rig_handle, rig_name, actor_name, _) = resolve_target_rig(engine, None)?;
+        let state: Value = engine
             .idprop_get(rig_handle, "baku_anim_studio_v1")
-            .map_err(|e| e.to_string())?;
-        let text = raw_text
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "missing baku_anim_studio_v1 state".to_owned())?;
-        let state: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+            .ok()
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            })
+            .unwrap_or_else(|| json!({}));
 
-        let active_clip = self
+        let scene_efra = engine
+            .active_scene()
+            .ok()
+            .and_then(|s| engine.value(s).ok())
+            .map_or(120, |sv| (sv.int("r.efra") as i32).max(1));
+        let real_actions = collect_real_rig_actions(engine, scene_efra);
+        let bound_action_name = engine
+            .bound_action(rig_handle)
+            .ok()
+            .flatten()
+            .and_then(|(ah, _)| engine.value(ah).ok().map(|v| v.id_name().to_owned()));
+
+        let requested_clip = self
             .active_clip_override
             .as_deref()
-            .or_else(|| state.get("activeClip").and_then(Value::as_str))
-            .unwrap_or("fight-stance");
-        let active_actor = state
-            .get("activeActor")
-            .and_then(Value::as_str)
-            .unwrap_or(actor_name.as_str());
+            .or_else(|| state.get("activeClip").and_then(Value::as_str));
+        let active_clip_owned = requested_clip
+            .filter(|c| {
+                resolve_real_action_for_clip(c, &actor_name, &rig_name, None, &real_actions)
+                    .is_some()
+            })
+            .map(str::to_owned)
+            .or_else(|| {
+                bound_action_name
+                    .as_deref()
+                    .filter(|b| real_actions.iter().any(|a| a.name == *b))
+                    .map(str::to_owned)
+            })
+            .or_else(|| real_actions.first().map(|a| a.name.clone()))
+            .unwrap_or_default();
+        let active_clip = active_clip_owned.as_str();
+        let active_actor = actor_name.as_str();
         let subtitle = state
             .get("subtitle")
             .and_then(Value::as_str)
-            .unwrap_or(if actor_name == "Shinobi" {
-                "Hero female shinobi"
-            } else {
-                actor_name.as_str()
-            });
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Meta MHR 127 + GNM v3.0");
         let mode = state.get("mode").and_then(Value::as_str).unwrap_or("pull");
-        let balance = state.get("balance").and_then(Value::as_bool).unwrap_or(true);
+        let balance = state
+            .get("balance")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let show_joints = state
             .get("showJoints")
             .and_then(Value::as_bool)
@@ -1988,75 +2343,97 @@ impl ActorBku2Cache {
         }
         toolbar.push(json!({"id":"tool-frame","label":"Frame","shortcut":"F","icon":null,"active":false,"tone":"primary","group":4,"op":"camera_preset","input":{"preset":"frame"}}));
 
+        // Populate the clip drawer 100% dynamically from the real Actions present in the `.blend`
+        // for actual scene rig actors — never from hardcoded or stale phantom actor/clip names.
         let mut groups = Vec::new();
-        if let Some(lib_map) = state.get("library").and_then(Value::as_object) {
-            let mut order_actors = Vec::new();
-            for pref in ["Shinobi", "Manny", "Quinn"] {
-                if lib_map.contains_key(pref) {
-                    order_actors.push(pref.to_owned());
-                }
-            }
-            for k in lib_map.keys() {
-                if !order_actors.contains(k) {
-                    order_actors.push(k.clone());
-                }
-            }
-            for akey in order_actors {
-                let Some(alib) = lib_map.get(&akey) else {
-                    continue;
-                };
-                let title = alib
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or(akey.as_str());
-                let clips_map = alib.get("clips").and_then(Value::as_object);
-                let clip_order: Vec<String> = alib
-                    .get("order")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_else(|| {
-                        clips_map
-                            .map(|m| m.keys().cloned().collect())
-                            .unwrap_or_default()
-                    });
-                let mut controls = Vec::new();
-                for cname in clip_order {
-                    let Some(cmeta) = clips_map.and_then(|m| m.get(&cname)) else {
-                        continue;
-                    };
-                    let looping = cmeta
-                        .get("looping")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let tag = cmeta.get("tag").and_then(Value::as_str);
-                    controls.push(json!({
-                        "type": "clip_row",
-                        "id": format!("clip-row-{akey}-{cname}"),
-                        "label": cname,
-                        "selected": active_actor == akey && active_clip == cname,
-                        "looping": looping,
-                        "tag": tag,
-                        "select_op": "clip_select",
-                        "input": {"actor": akey, "clip": cname},
-                        "rename_op": "clip_rename",
-                        "duplicate_op": "clip_duplicate",
-                        "delete_op": "clip_delete"
-                    }));
-                }
-                groups.push(json!({
-                    "id": format!("grp-{akey}"),
-                    "title": title,
-                    "action_label": "+ New",
-                    "action_op": "clip_new",
-                    "action_input": {"actor": akey},
-                    "controls": controls
-                }));
-            }
+        let lib_map = state.get("library").and_then(Value::as_object);
+        let alib = lib_map.and_then(|m| m.get(&actor_name).or_else(|| m.get(&rig_name)));
+        let group_title = alib
+            .and_then(|a| a.get("title"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(subtitle);
+        let clips_map = alib.and_then(|a| a.get("clips")).and_then(Value::as_object);
+        let saved_order: Vec<String> = alib
+            .and_then(|a| a.get("order"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                clips_map
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default()
+            });
+
+        let mut controls = Vec::new();
+        let mut claimed_actions = HashSet::<String>::new();
+        for cname in saved_order {
+            let cmeta = clips_map.and_then(|m| m.get(&cname));
+            let action_hint = cmeta
+                .and_then(|m| m.get("action").or_else(|| m.get("actionName")))
+                .and_then(Value::as_str);
+            let Some(real_act) = resolve_real_action_for_clip(
+                &cname,
+                &actor_name,
+                &rig_name,
+                action_hint,
+                &real_actions,
+            ) else {
+                continue;
+            };
+            claimed_actions.insert(real_act.name.clone());
+            let looping = cmeta
+                .and_then(|m| m.get("looping"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let tag = cmeta
+                .and_then(|m| m.get("tag"))
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty());
+            controls.push(json!({
+                "type": "clip_row",
+                "id": format!("clip-row-{actor_name}-{cname}"),
+                "label": cname,
+                "selected": active_actor == actor_name && active_clip == cname,
+                "looping": looping,
+                "tag": tag,
+                "select_op": "clip_select",
+                "input": {"actor": actor_name, "clip": cname},
+                "rename_op": "clip_rename",
+                "duplicate_op": "clip_duplicate",
+                "delete_op": "clip_delete"
+            }));
         }
+        for act in &real_actions {
+            if claimed_actions.contains(&act.name) {
+                continue;
+            }
+            let cname = &act.name;
+            controls.push(json!({
+                "type": "clip_row",
+                "id": format!("clip-row-{actor_name}-{cname}"),
+                "label": cname,
+                "selected": active_actor == actor_name && active_clip == cname,
+                "looping": true,
+                "tag": null,
+                "select_op": "clip_select",
+                "input": {"actor": actor_name, "clip": cname},
+                "rename_op": "clip_rename",
+                "duplicate_op": "clip_duplicate",
+                "delete_op": "clip_delete"
+            }));
+        }
+        groups.push(json!({
+            "id": format!("grp-{actor_name}"),
+            "title": group_title,
+            "action_label": "+ New",
+            "action_op": "clip_new",
+            "action_input": {"actor": actor_name},
+            "controls": controls
+        }));
 
         let hand_controls = json!([
             {
@@ -2161,7 +2538,11 @@ impl ActorBku2Cache {
                     if deg < 0.0 {
                         deg += 360.0;
                     }
-                    (loc[0].clamp(-5.0, 5.0), loc[2].clamp(-5.0, 5.0), deg.clamp(0.0, 360.0))
+                    (
+                        loc[0].clamp(-5.0, 5.0),
+                        loc[2].clamp(-5.0, 5.0),
+                        deg.clamp(0.0, 360.0),
+                    )
                 })
                 .unwrap_or((0.0, 0.0, 0.0));
             json!({
@@ -2374,15 +2755,7 @@ pub(crate) fn handle_actor_req(
         } => {
             let rev = cur_rev();
             let res = cache.drag_handle(
-                engine,
-                rev,
-                &handle_id,
-                phase,
-                mode,
-                pos,
-                rot,
-                trace_id,
-                seq,
+                engine, rev, &handle_id, phase, mode, pos, rot, trace_id, seq,
             );
             let _ = reply.send(res);
         }
@@ -2606,12 +2979,7 @@ impl SharedWriter {
         Ok(())
     }
 
-    fn enqueue_with_prio(
-        &self,
-        frame: &Frame,
-        prio: u8,
-        req_id: Option<u64>,
-    ) -> io::Result<()> {
+    fn enqueue_with_prio(&self, frame: &Frame, prio: u8, req_id: Option<u64>) -> io::Result<()> {
         let mut g = self.sched.lock().unwrap_or_else(|e| e.into_inner());
         g.enqueue_with_prio(frame, prio, req_id)?;
         self.wake.notify_one();
@@ -2717,10 +3085,7 @@ impl ConnState {
             let mut sent = self.sent_inline.lock().unwrap_or_else(|e| e.into_inner());
             let mut budget = 128 * 1024usize;
             for (h, kind, bytes) in candidate_inlines {
-                if bytes.len() <= self.inline_limit
-                    && bytes.len() <= budget
-                    && sent.insert(h)
-                {
+                if bytes.len() <= self.inline_limit && bytes.len() <= budget && sent.insert(h) {
                     budget -= bytes.len();
                     inline.push(InlineBlob {
                         hash: h,
@@ -2801,6 +3166,7 @@ pub(crate) fn serve_direct(
     let Ok(writer_sock) = writer_stream.try_clone() else {
         return;
     };
+    let _ui_sub = crate::server::UiSubscriberGuard::new(shared);
 
     // Spawn dedicated priority-preempting writer thread and live subscription push thread.
     thread::scope(|scope| {
@@ -2836,12 +3202,15 @@ pub(crate) fn serve_direct(
                     break;
                 }
                 Frame::Control(ctrl) => {
+                    handlers::session::mark_work();
                     handle_control(ctrl, &conn, &out, shared, tx);
                 }
                 Frame::GetBlobs(req) => {
+                    handlers::session::mark_work();
                     handle_get_blobs(req, &conn, &out, shared);
                 }
                 Frame::Action(action) => {
+                    handlers::session::mark_work();
                     if act_tx.send(action).is_err() {
                         break;
                     }
@@ -2900,7 +3269,9 @@ fn writer_loop(
                 match sched.pop_next_chunk() {
                     Ok(Some(ch)) => break Some(ch),
                     Ok(None) => {
-                        if out.closed.load(Ordering::Acquire) || shared.shutdown.load(Ordering::SeqCst) {
+                        if out.closed.load(Ordering::Acquire)
+                            || shared.shutdown.load(Ordering::SeqCst)
+                        {
                             break None;
                         }
                         sched = out
@@ -3044,7 +3415,11 @@ fn handle_get_blobs(
             continue;
         }
         let rem = total_len - item.offset;
-        let slice_len = if item.len == 0 { rem } else { item.len.min(rem) };
+        let slice_len = if item.len == 0 {
+            rem
+        } else {
+            item.len.min(rem)
+        };
         served_bytes = served_bytes.saturating_add(slice_len.min(u64::from(u32::MAX)) as u32);
 
         #[cfg(unix)]
@@ -3412,13 +3787,25 @@ fn execute_action(
                 }))
                 .is_err()
             {
-                Reply::err(action.seq, action.trace_id, cur_rev(), "SESSION_STOPPING", "actor stopped")
+                Reply::err(
+                    action.seq,
+                    action.trace_id,
+                    cur_rev(),
+                    "SESSION_STOPPING",
+                    "actor stopped",
+                )
             } else {
                 match r_rx.recv() {
                     Ok(Ok(rev)) => Reply::ok(action.seq, action.trace_id, rev, None),
                     Ok(Err(e)) => {
                         action_span.add_flags(FLAG_ERROR);
-                        Reply::err(action.seq, action.trace_id, cur_rev(), e.code.as_str(), e.message)
+                        Reply::err(
+                            action.seq,
+                            action.trace_id,
+                            cur_rev(),
+                            e.code.as_str(),
+                            e.message,
+                        )
                     }
                     Err(_) => Reply::err(
                         action.seq,
@@ -3439,7 +3826,13 @@ fn execute_action(
                 }
                 Err(e) => {
                     action_span.add_flags(FLAG_ERROR);
-                    Reply::err(action.seq, action.trace_id, cur_rev(), "EXT_ERROR", e.to_string())
+                    Reply::err(
+                        action.seq,
+                        action.trace_id,
+                        cur_rev(),
+                        "EXT_ERROR",
+                        e.to_string(),
+                    )
                 }
             }
         }
@@ -3458,14 +3851,21 @@ fn execute_action(
         }
         ActionCall::ExtOverlay { ext_id, selection } => {
             action_span.set_label("ext_overlay");
-            match execute_ext_overlay(&ext_id, &selection, action.trace_id, action.seq, shared, tx) {
+            match execute_ext_overlay(&ext_id, &selection, action.trace_id, action.seq, shared, tx)
+            {
                 Ok((rev, bytes)) => {
                     action_span.set_bytes(bytes.len() as u32);
                     Reply::ok(action.seq, action.trace_id, rev, Some(bytes))
                 }
                 Err(e) => {
                     action_span.add_flags(FLAG_ERROR);
-                    Reply::err(action.seq, action.trace_id, cur_rev(), "EXT_OVERLAY_ERROR", e)
+                    Reply::err(
+                        action.seq,
+                        action.trace_id,
+                        cur_rev(),
+                        "EXT_OVERLAY_ERROR",
+                        e,
+                    )
                 }
             }
         }
@@ -3475,8 +3875,7 @@ fn execute_action(
             input,
         } => {
             action_span.set_label(&operation);
-            let is_clip_select =
-                operation == "clip_select" || operation.ends_with(".clip_select");
+            let is_clip_select = operation == "clip_select" || operation.ends_with(".clip_select");
             if is_clip_select
                 && let BinVal::Map(ref m) = input
                 && let Some(BinVal::Str(clip_name)) = m.get("clip")
@@ -3506,15 +3905,28 @@ fn execute_action(
                     );
                 }
             }
-            match execute_ext_invoke(&ext_id, &operation, input, action.trace_id, action.seq, shared, tx)
-            {
+            match execute_ext_invoke(
+                &ext_id,
+                &operation,
+                input,
+                action.trace_id,
+                action.seq,
+                shared,
+                tx,
+            ) {
                 Ok((rev, val_bytes)) => {
                     action_span.set_bytes(val_bytes.len() as u32);
                     Reply::ok(action.seq, action.trace_id, rev, Some(val_bytes))
                 }
                 Err(e) => {
                     action_span.add_flags(FLAG_ERROR);
-                    Reply::err(action.seq, action.trace_id, cur_rev(), "EXT_INVOKE_ERROR", e)
+                    Reply::err(
+                        action.seq,
+                        action.trace_id,
+                        cur_rev(),
+                        "EXT_INVOKE_ERROR",
+                        e,
+                    )
                 }
             }
         }
@@ -3541,7 +3953,13 @@ fn execute_action(
                 }))
                 .is_err()
             {
-                Reply::err(action.seq, action.trace_id, cur_rev(), "SESSION_STOPPING", "actor stopped")
+                Reply::err(
+                    action.seq,
+                    action.trace_id,
+                    cur_rev(),
+                    "SESSION_STOPPING",
+                    "actor stopped",
+                )
             } else {
                 match r_rx.recv() {
                     Ok(Ok(sample)) => {
@@ -3619,19 +4037,17 @@ fn execute_action(
             clip,
         } => {
             action_span.set_label("clip_select");
-            match run_clip_select_fast(
-                &actor,
-                &clip,
-                action.trace_id,
-                action.seq,
-                conn,
-                out,
-                tx,
-            ) {
+            match run_clip_select_fast(&actor, &clip, action.trace_id, action.seq, conn, out, tx) {
                 Ok(sample) => Reply::ok(action.seq, action.trace_id, sample.rev, None),
                 Err(err) => {
                     action_span.add_flags(FLAG_ERROR);
-                    Reply::err(action.seq, action.trace_id, cur_rev(), "CLIP_SELECT_ERROR", err)
+                    Reply::err(
+                        action.seq,
+                        action.trace_id,
+                        cur_rev(),
+                        "CLIP_SELECT_ERROR",
+                        err,
+                    )
                 }
             }
         }
@@ -3646,7 +4062,13 @@ fn execute_action(
                 }))
                 .is_err()
             {
-                Reply::err(action.seq, action.trace_id, cur_rev(), "SESSION_STOPPING", "actor stopped")
+                Reply::err(
+                    action.seq,
+                    action.trace_id,
+                    cur_rev(),
+                    "SESSION_STOPPING",
+                    "actor stopped",
+                )
             } else {
                 match r_rx.recv() {
                     Ok(Ok(sample)) => {
@@ -3742,7 +4164,9 @@ fn execute_action(
                                 let _ = out.enqueue(&Frame::State(sf));
                             }
                             match binary::encode_binval(&out_bin) {
-                                Ok(bytes) => Reply::ok(action.seq, action.trace_id, rev, Some(bytes)),
+                                Ok(bytes) => {
+                                    Reply::ok(action.seq, action.trace_id, rev, Some(bytes))
+                                }
                                 Err(e) => Reply::err(
                                     action.seq,
                                     action.trace_id,
@@ -3789,7 +4213,13 @@ fn execute_action(
                 }))
                 .is_err()
             {
-                Reply::err(action.seq, action.trace_id, cur_rev(), "SESSION_STOPPING", "actor stopped")
+                Reply::err(
+                    action.seq,
+                    action.trace_id,
+                    cur_rev(),
+                    "SESSION_STOPPING",
+                    "actor stopped",
+                )
             } else {
                 match r_rx.recv() {
                     Ok(Ok((rev, bytes))) => {
@@ -3798,7 +4228,13 @@ fn execute_action(
                     }
                     Ok(Err(e)) => {
                         action_span.add_flags(FLAG_ERROR);
-                        Reply::err(action.seq, action.trace_id, cur_rev(), e.code.as_str(), e.message)
+                        Reply::err(
+                            action.seq,
+                            action.trace_id,
+                            cur_rev(),
+                            e.code.as_str(),
+                            e.message,
+                        )
                     }
                     Err(_) => Reply::err(
                         action.seq,
@@ -3830,7 +4266,13 @@ fn execute_action(
                 }))
                 .is_err()
             {
-                Reply::err(action.seq, action.trace_id, cur_rev(), "SESSION_STOPPING", "actor stopped")
+                Reply::err(
+                    action.seq,
+                    action.trace_id,
+                    cur_rev(),
+                    "SESSION_STOPPING",
+                    "actor stopped",
+                )
             } else {
                 match r_rx.recv() {
                     Ok(Ok(PreviewRgbaSample {
@@ -3863,7 +4305,13 @@ fn execute_action(
                             }
                             Err(err) => {
                                 action_span.add_flags(FLAG_ERROR);
-                                Reply::err(action.seq, action.trace_id, cur_rev(), "QOI_ENCODE_ERROR", err)
+                                Reply::err(
+                                    action.seq,
+                                    action.trace_id,
+                                    cur_rev(),
+                                    "QOI_ENCODE_ERROR",
+                                    err,
+                                )
                             }
                         }
                     }
@@ -3914,7 +4362,13 @@ fn execute_action(
                 }
                 Err(e) => {
                     action_span.add_flags(FLAG_ERROR);
-                    Reply::err(action.seq, action.trace_id, cur_rev(), "LIST_ERROR", e.to_string())
+                    Reply::err(
+                        action.seq,
+                        action.trace_id,
+                        cur_rev(),
+                        "LIST_ERROR",
+                        e.to_string(),
+                    )
                 }
             }
         }
@@ -3964,9 +4418,7 @@ fn emit_cycles_ephemeral(
         if let Some(acq) = ring.try_acquire(rgba.len() as u32) {
             let mut slots = conn.shm_slots.lock().unwrap_or_else(|e| e.into_inner());
             let idx = usize::from(acq.slot);
-            let need_alloc = slots[idx]
-                .as_ref()
-                .is_none_or(|s| s.capacity < rgba.len());
+            let need_alloc = slots[idx].as_ref().is_none_or(|s| s.capacity < rgba.len());
             let first_bind = acq.first_bind || need_alloc;
             if need_alloc
                 && let Ok(shm) = ShmSlot::allocate(rgba.len().next_power_of_two().max(65_536))
@@ -4002,9 +4454,7 @@ fn emit_cycles_ephemeral(
                 });
                 span.add_flags(FLAG_POOL_SLOT);
                 if first_bind {
-                    if let Ok(fd) =
-                        bku2::duplicate_fd(std::os::fd::AsFd::as_fd(&shm.read_file))
-                    {
+                    if let Ok(fd) = bku2::duplicate_fd(std::os::fd::AsFd::as_fd(&shm.read_file)) {
                         let _ = out.enqueue_with_fd(&frame, PRIO_OUTPUT, None, fd);
                         return;
                     }
@@ -4055,9 +4505,7 @@ fn run_clip_select_fast(
         reply: r_tx,
     }))
     .map_err(|_| "actor stopped".to_owned())?;
-    let sample = r_rx
-        .recv()
-        .map_err(|_| "actor disconnected".to_owned())??;
+    let sample = r_rx.recv().map_err(|_| "actor disconnected".to_owned())??;
 
     mark_sub_rev(conn, Topic::AnimTimeline, sample.rev);
     let body_bytes = sample.body.encode().map_err(|e| e.to_string())?;
@@ -4116,7 +4564,8 @@ fn execute_ext_panel(
         .map_err(|e| e.to_string())?;
     let op = registry.resolve(&selector).map_err(|e| e.to_string())?;
     let mut input = json!({"selection": selection});
-    if op.schema["additionalProperties"] == false && op.schema["properties"].get("selection").is_none()
+    if op.schema["additionalProperties"] == false
+        && op.schema["properties"].get("selection").is_none()
     {
         input = json!({});
     }
@@ -4206,9 +4655,7 @@ fn execute_ext_overlay(
         reply: r_tx,
     }))
     .map_err(|_| "actor stopped".to_owned())?;
-    let (rev, bytes) = r_rx
-        .recv()
-        .map_err(|_| "actor disconnected".to_owned())??;
+    let (rev, bytes) = r_rx.recv().map_err(|_| "actor disconnected".to_owned())??;
     span.set_bytes(bytes.len() as u32);
     Ok((rev, bytes))
 }
@@ -4304,4 +4751,65 @@ fn dispatch_ext_script(
 #[allow(dead_code)]
 fn _keep_peer_closed_import(s: &Stream) -> bool {
     peer_closed(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::JobQueue;
+    use crate::server::UiSubscriberGuard;
+
+    #[test]
+    fn ui_subscriber_guard_blocks_idle_gate_and_releases_on_drop() {
+        let queue = Arc::new(JobQueue::new(16));
+        let shared = Shared::new(
+            "ui-sub-test".to_owned(),
+            queue,
+            "5.3.0".to_owned(),
+            false,
+            None,
+            None,
+        );
+        {
+            let _sub = UiSubscriberGuard::new(&shared);
+            assert_eq!(shared.ui_subscribers.load(Ordering::SeqCst), 1);
+            assert!(
+                !shared.begin_park(),
+                "park must be blocked while UI is connected"
+            );
+            assert!(
+                !shared.begin_idle_exit(),
+                "idle exit must be blocked while UI is connected"
+            );
+        }
+        assert_eq!(shared.ui_subscribers.load(Ordering::SeqCst), 0);
+        assert!(shared.begin_park(), "park must succeed once UI disconnects");
+        shared.abort_park();
+    }
+
+    #[test]
+    fn resolve_real_action_filters_nonexistent_clips_and_keeps_real_ones() {
+        let real = vec![
+            RealRigAction {
+                name: "idle-breathe".to_owned(),
+                length: 120,
+                key_frames: vec![1, 60, 120],
+            },
+            RealRigAction {
+                name: "walk-cycle".to_owned(),
+                length: 120,
+                key_frames: vec![1, 30, 60, 90, 120],
+            },
+        ];
+        assert!(
+            resolve_real_action_for_clip("idle-breathe", "Hero", "Hero.Rig", None, &real).is_some()
+        );
+        assert!(
+            resolve_real_action_for_clip("walk-cycle", "Hero", "Hero.Rig", None, &real).is_some()
+        );
+        assert!(
+            resolve_real_action_for_clip("missing-fake-clip", "Hero", "Hero.Rig", None, &real)
+                .is_none()
+        );
+    }
 }

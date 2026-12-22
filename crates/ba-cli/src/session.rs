@@ -22,12 +22,21 @@ pub struct StopWait {
 
 pub struct Paths {
     pub root: Option<PathBuf>,
+    pub idle_shutdown_secs: Option<u64>,
 }
 
 impl Paths {
     pub fn resolve(explicit: Option<&Path>) -> Self {
         Self {
             root: explicit.map(Path::to_path_buf),
+            idle_shutdown_secs: None,
+        }
+    }
+
+    pub fn from_globals(globals: &Globals) -> Self {
+        Self {
+            root: globals.runtime_dir.clone(),
+            idle_shutdown_secs: globals.idle_shutdown_secs,
         }
     }
 
@@ -39,6 +48,9 @@ impl Paths {
     pub fn manager(&self) -> SessionManager {
         let mut cfg = BaConfig::load_file(BaConfig::config_path()).unwrap_or_default();
         let _ = cfg.apply_env_overrides();
+        if let Some(secs) = self.idle_shutdown_secs {
+            cfg.idle_shutdown_secs = secs;
+        }
         SessionManager::new(self.root.clone(), cfg)
     }
 }
@@ -719,7 +731,7 @@ pub fn list_logical(globals: &Globals) -> Result<Value, CliError> {
 }
 
 pub fn resolve_for_call(globals: &Globals, start: Start) -> Result<Session, CliError> {
-    let paths = Paths::resolve(globals.runtime_dir.as_deref());
+    let paths = Paths::from_globals(globals);
     if let Some(socket) = &globals.socket {
         let token = globals
             .token

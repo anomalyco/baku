@@ -843,11 +843,9 @@ impl SessionManager {
             .arg(socket_path)
             .arg("--session")
             .arg(session_id);
-        if self.config.idle_shutdown_secs > 0 {
-            command
-                .arg("--idle-shutdown")
-                .arg(self.config.idle_shutdown_secs.to_string());
-        }
+        command
+            .arg("--idle-shutdown")
+            .arg(self.config.idle_shutdown_secs.to_string());
         let gpu = if parked_gpu == Some(false) {
             GpuDecision {
                 enabled: false,

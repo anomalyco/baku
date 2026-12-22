@@ -613,3 +613,79 @@ fn gpu_idle_shutdown_releases_vram() {
         eprintln!("idle renderer {worker}: {mib} -> 0 MiB");
     }
 }
+
+/// While a `BKU2` UI session is connected and authenticated on `<session>.sock`, idle shutdown
+/// must NEVER terminate or park the daemon; once the UI window closes, the idle clock starts fresh.
+#[test]
+fn bku2_ui_subscriber_prevents_idle_shutdown_until_ui_closes() {
+    use ba_ui_rpc::bku2::{
+        self, ChunkAssembler, DEFAULT_CREDIT_BYTES, DEFAULT_INLINE_LIMIT, Frame, Hello,
+        PROTO_VERSION, PriorityScheduler, SCHEMA_HASH,
+    };
+    use std::io::Write;
+
+    let tmp = Tmp::new("bku2ui");
+    let manager = manager(&tmp.0, IDLE_SECS, false);
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-bku2ui");
+    let client = manager.ensure_running(&session).expect("session daemon");
+    let record = manager.read_record(&session).expect("record");
+    let pid = daemon_pid(&manager, &session);
+    call(&client, "session.info", json!({}));
+    drop(client);
+
+    // Connect a real authenticated BKU2 UI session over <session>.sock.
+    let mut ui_sock = ba_protocol::transport::connect(&record.socket_path).expect("connect bku2");
+    ui_sock.write_all(b"BKU2").expect("write BKU2 magic");
+    let mut sched = PriorityScheduler::new();
+    sched
+        .enqueue(&Frame::Hello(Hello {
+            proto: PROTO_VERSION,
+            schema_hash: SCHEMA_HASH,
+            caps: 0,
+            inline_limit: DEFAULT_INLINE_LIMIT,
+            credit_bytes: DEFAULT_CREDIT_BYTES,
+            auth_cap: record.token.clone().into_bytes(),
+        }))
+        .expect("enqueue hello");
+    while let Ok(Some(chunk)) = sched.pop_next_chunk() {
+        chunk.write_to(&mut ui_sock).expect("write hello chunk");
+    }
+    ui_sock.flush().expect("flush hello");
+
+    let mut asm = ChunkAssembler::new();
+    let (hdr, payload) = bku2::read_chunk_plain(&mut ui_sock)
+        .expect("read server hello")
+        .expect("non-eof");
+    #[cfg(unix)]
+    let inb = asm
+        .push_chunk(hdr, &payload, None)
+        .expect("assemble")
+        .expect("complete hello");
+    #[cfg(not(unix))]
+    let inb = asm
+        .push_chunk(hdr, &payload)
+        .expect("assemble")
+        .expect("complete hello");
+    assert!(matches!(inb.frame, Frame::Hello(_)));
+
+    // Stay completely silent for 2.5 * IDLE_SECS: daemon MUST remain alive while BKU2 UI is attached!
+    std::thread::sleep(Duration::from_millis(2500 * IDLE_SECS));
+    assert!(
+        runs(&manager, &session, pid),
+        "daemon {pid} shut down on idle timeout while BKU2 UI was still connected!"
+    );
+
+    // Close BKU2 UI connection: daemon must now shut down cleanly after IDLE_SECS.
+    let closed_at = Instant::now();
+    drop(ui_sock);
+    assert!(
+        wait_exit(&manager, &session, pid, Duration::from_secs(10 * IDLE_SECS)),
+        "daemon {pid} did not idle-shutdown after BKU2 UI disconnected"
+    );
+    assert!(
+        closed_at.elapsed() >= Duration::from_millis(900 * IDLE_SECS),
+        "daemon exited too early ({:?}) after UI disconnect",
+        closed_at.elapsed()
+    );
+}

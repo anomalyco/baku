@@ -207,6 +207,7 @@ fn observe(
     if count >= 8 {
         return Err(io::Error::other("too many observers"));
     }
+    let _ui_sub = (!interval.is_zero()).then(|| crate::server::UiSubscriberGuard::new(shared));
     let mut cursor = Cursor::default();
     let mut heartbeat = Instant::now();
     let mut seen = 0;

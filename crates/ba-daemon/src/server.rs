@@ -94,6 +94,9 @@ pub(crate) struct Shared {
     /// Requests being handled on connection threads. An open but silent connection
     /// does not hold the session up; one waiting for a reply does.
     pub in_flight: AtomicUsize,
+    /// Active connected UI subscribers (`BKU2` sessions and live `session.watch` streams).
+    /// Idle shutdown never fires while any UI subscriber is attached.
+    pub ui_subscribers: AtomicUsize,
     pub actor_wake: std::sync::OnceLock<Sender<ActorMsg>>,
     /// Closed while a park holds admission (see [`Shared::begin_park`]). It is changed
     /// only under this lock, in the same critical section that checks [`Self::in_flight`],
@@ -162,6 +165,7 @@ impl Shared {
             observers: Default::default(),
             subscriptions: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
+            ui_subscribers: AtomicUsize::new(0),
             actor_wake: std::sync::OnceLock::new(),
             park_closed: Mutex::new(false),
             upgrade_committed: Mutex::new(false),
@@ -329,7 +333,10 @@ impl Shared {
 
     fn close_idle_gate(&self, stopping: bool) -> bool {
         let mut closed = self.park_closed.lock().unwrap_or_else(|e| e.into_inner());
-        if *closed || self.in_flight.load(Ordering::SeqCst) != 0 {
+        if *closed
+            || self.in_flight.load(Ordering::SeqCst) != 0
+            || self.ui_subscribers.load(Ordering::SeqCst) != 0
+        {
             return false;
         }
         // Only an admitted request queues or starts a job, so with nothing in flight this
@@ -1178,6 +1185,33 @@ impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         if self.registered
             && self.shared.in_flight.fetch_sub(1, Ordering::SeqCst) == 1
+            && let Some(tx) = self.shared.actor_wake.get()
+        {
+            let _ = tx.send(ActorMsg::Wake);
+        }
+    }
+}
+
+/// RAII guard for an active UI subscriber (`BKU2` multiplexed UI session or continuous
+/// `session.watch` stream). Keeps the session resident while the UI is open and resets
+/// the idle timer on detach so the full `idle_shutdown` grace window begins when the
+/// last UI window closes.
+pub(crate) struct UiSubscriberGuard<'a> {
+    shared: &'a Shared,
+}
+
+impl<'a> UiSubscriberGuard<'a> {
+    pub(crate) fn new(shared: &'a Shared) -> Self {
+        shared.ui_subscribers.fetch_add(1, Ordering::SeqCst);
+        handlers::session::mark_work();
+        Self { shared }
+    }
+}
+
+impl Drop for UiSubscriberGuard<'_> {
+    fn drop(&mut self) {
+        handlers::session::mark_work();
+        if self.shared.ui_subscribers.fetch_sub(1, Ordering::SeqCst) == 1
             && let Some(tx) = self.shared.actor_wake.get()
         {
             let _ = tx.send(ActorMsg::Wake);

@@ -33,6 +33,8 @@ pub struct Globals {
     pub runtime_dir: Option<PathBuf>,
     /// One stable key for a retried session.open/session.reset (`--request-key`).
     pub request_key: Option<String>,
+    /// Override `idle_shutdown_secs` when starting a session daemon (`--idle-shutdown SECS`, `0` disables).
+    pub idle_shutdown_secs: Option<u64>,
     pub pretty: bool,
     pub no_start: bool,
     pub native: bool,
@@ -231,6 +233,7 @@ const VALUE_GLOBALS: &[&str] = &[
     "token",
     "runtime-dir",
     "request-key",
+    "idle-shutdown",
     "disable-extension",
 ];
 const BOOL_GLOBALS: &[&str] = &[
@@ -366,6 +369,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
             | "--token"
             | "--runtime-dir"
             | "--request-key"
+            | "--idle-shutdown"
             | "--disable-extension" => {
                 let value = argv.get(i + 1).ok_or_else(|| {
                     CliError::parse(format!("{arg} expects a value"))
@@ -1036,6 +1040,18 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
             check_conflict("runtime-dir", existing.as_deref(), &clean)?;
             globals.runtime_dir = Some(ba_protocol::platform::expand_home(&clean));
         }
+        "idle-shutdown" => {
+            let clean = non_empty(name, value)?;
+            let existing = globals.idle_shutdown_secs.map(|v| v.to_string());
+            check_conflict("idle-shutdown", existing.as_deref(), &clean)?;
+            let secs = clean.parse::<u64>().map_err(|_| {
+                CliError::parse(format!(
+                    "--idle-shutdown expects non-negative seconds, got '{clean}'"
+                ))
+                .with_hint("Pass --idle-shutdown 0 to disable idle shutdown.")
+            })?;
+            globals.idle_shutdown_secs = Some(secs);
+        }
         "disable-extension" => globals
             .extensions
             .disable(&value)
@@ -1611,7 +1627,12 @@ mod tests {
     #[test]
     fn daemon_flag_conflicts_with_native() {
         // --legacy-blender is the deprecated spelling of --daemon.
-        for flag in ["--daemon", "--daemon=true", "--legacy-blender", "--legacy-blender=1"] {
+        for flag in [
+            "--daemon",
+            "--daemon=true",
+            "--legacy-blender",
+            "--legacy-blender=1",
+        ] {
             let parsed = parsed_for(&[flag, "commands"]);
             assert!(parsed.globals.daemon, "{flag}");
             assert!(!parsed.globals.native);

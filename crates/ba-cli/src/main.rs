@@ -9,10 +9,10 @@
 
 mod changelog;
 mod client;
-mod diag_cmd;
-mod diff_cmd;
 #[cfg(feature = "farm")]
 mod cloud;
+mod diag_cmd;
+mod diff_cmd;
 mod edit;
 mod extension_cmd;
 mod fluid_cmd;
@@ -20,12 +20,12 @@ mod gpu_cmd;
 mod image;
 mod macro_cmd;
 mod native;
-mod run_cmd;
-mod shape_guide;
 mod observe;
 mod output;
 mod registry_cmds;
+mod run_cmd;
 mod session;
+mod shape_guide;
 mod tasks_cmd;
 mod texture;
 mod update;
@@ -177,7 +177,9 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Run { cmd, args } if cmd == "diag" => diag_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "gpu" => gpu_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
-        Invocation::Run { cmd, args } if diff_cmd::handles(&cmd) => diff_cmd::run(&globals, &cmd, &args),
+        Invocation::Run { cmd, args } if diff_cmd::handles(&cmd) => {
+            diff_cmd::run(&globals, &cmd, &args)
+        }
         Invocation::Run { cmd, args } if cmd == "image" => image::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "macro" => macro_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if macro_cmd::handles_dotted(&cmd, &args) => {
@@ -773,7 +775,7 @@ fn format_bytes(bytes: u64) -> String {
 /// Start or recover the named session through the supervisor (restoring the last
 /// snapshot after a crash) and connect to it.
 fn recover_session(globals: &Globals) -> Result<(session::Session, client::Client), CliError> {
-    let paths = session::Paths::resolve(globals.runtime_dir.as_deref());
+    let paths = session::Paths::from_globals(globals);
     let mut fresh = session::ensure_session_slow(&paths, &globals.session_name())?;
     if let Some(tok) = &globals.token {
         fresh.token = Some(tok.clone());
@@ -834,7 +836,7 @@ fn run_session_list(globals: &Globals, args: &[String]) -> i32 {
 }
 
 fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
-    let paths = session::Paths::resolve(globals.runtime_dir.as_deref());
+    let paths = session::Paths::from_globals(globals);
     let mut operation: Option<String> = None;
     let mut name: Option<String> = None;
     let mut all = false;

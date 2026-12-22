@@ -207,6 +207,7 @@ impl Actor {
     /// thread at work.
     fn is_idle(&self, shared: &Shared) -> bool {
         shared.in_flight.load(Ordering::SeqCst) == 0
+            && shared.ui_subscribers.load(Ordering::SeqCst) == 0
             && self.queue.pending() == 0
             && self.queue.running() == 0
             && !handlers::session::working()
