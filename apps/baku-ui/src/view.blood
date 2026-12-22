@@ -2,7 +2,7 @@ namespace baku
 
 // The window: a steering bar, the monitor beside the inspector, and the timeline under both.
 
-fn pick_mode(i: u64) -> Msg { Msg.Mode { scene: i == 1 } }
+fn pick_mode(i: u64) -> Msg { Msg.TopMode { kind: i } }
 
 /// What the agent and the farm are doing, as a word, a colour and a dot that breathes only while
 /// something runs. Stalled is its own state: a job with no farm heartbeat for ninety seconds.
@@ -69,7 +69,7 @@ fn header(s: Studio, mut v: ui.View<Msg>, width: f32) {
     paint(mut v,BASE,0.0)
     // Reserve 80 pt for the macOS traffic lights in full-size content.
     apply_pad(mut v, ui.Insets { left:if k.symbols { 80.0 } else { 16.0 },top:0.0,right:16.0,bottom:0.0 })
-    let title = header_name(s.project.title,if compact { 18u64 } else if width < 1500.0 { 24u64 } else { 32u64 })
+    let title = header_name(s.project.title,if compact { 14u64 } else if width < 1500.0 { 22u64 } else { 30u64 })
     button(mut v,k,Btn { key:"workspace",label:"Open projects and sessions",shown:"BAKU  /  $title",
         value:"Project ${s.project.title}  Session ${s.live.session}",tone:Tone.Ghost,symbol:"chevron.down",
         selected:s.desk.panel == WORKSPACES },.Drawer { panel:WORKSPACES })
@@ -91,9 +91,23 @@ fn header(s: Studio, mut v: ui.View<Msg>, width: f32) {
             symbol:if fresh { "circle.fill" } else { "" }, tint:ACCENT, tone:Tone.Quiet, round:true, height:24.0
         },.Changes)
     }
-    if !s.desk.standalone && (s.remote.id == "" || s.live.session != "") {
-        segments(mut v,k,"mode",["Edit","Scene"],[if s.scene { "inactive" } else { "active" },if s.scene { "active" } else { "inactive" }],
-            ["Edit","Scene"],if s.scene { 1u64 } else { 0u64 },124.0,BASE,pick_mode)
+    if s.remote.id == "" || s.live.session != "" {
+        let studio_ext = studio_extension_tab(s)
+        if studio_ext != NONE {
+            let active = if s.scene && s.tab == studio_ext { 3u64 }
+                else if s.tab == 3 { 2u64 }
+                else if s.scene { 1u64 } else { 0u64 }
+            segments(mut v,k,"mode",["Edit","Scene","Farm","Studio"],
+                [if active == 0 { "active" } else { "inactive" },if active == 1 { "active" } else { "inactive" },
+                 if active == 2 { "active" } else { "inactive" },if active == 3 { "active" } else { "inactive" }],
+                ["Edit","Scene","Farm","Studio"],active,if compact { 232.0 } else { 252.0 },BASE,pick_mode)
+        } else {
+            let active = if s.tab == 3 { 2u64 } else if s.scene { 1u64 } else { 0u64 }
+            segments(mut v,k,"mode",["Edit","Scene","Farm"],
+                [if active == 0 { "active" } else { "inactive" },if active == 1 { "active" } else { "inactive" },
+                 if active == 2 { "active" } else { "inactive" }],
+                ["Edit","Scene","Farm"],active,if compact { 168.0 } else { 186.0 },BASE,pick_mode)
+        }
     }
     v.spacer("push",.Fill,.Fill)
     // Activity earns space; idle workers and the empty job state stay in Farm.

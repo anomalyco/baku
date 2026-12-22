@@ -73,9 +73,9 @@ fn PlaybackBench.step(mut b: PlaybackBench, mut vp: SceneView, mut link: SceneLi
 // transport, Metal render, external bind and host flush as interactive play.
 // No sampling or frame requests are allowed during the timed window.
 struct PackBench {
-    start: u64 = 0, measured: u64 = 0, warm: u64 = 0, paints: u64 = 0
+    start: u64 = 0, measured: u64 = 0, last_ns: u64 = 0, warm: u64 = 0, paints: u64 = 0
     packs: u64 = 0, seeks: u64 = 0, played: u64 = 0, previous: i64 = 0
-    total: u64 = 240, delay: u64 = 0
+    total: u64 = 240, delay: u64 = 0, frame_ns: Vec<u64> = []
 }
 
 fn PackBench.step(mut b: PackBench, mut vp: SceneView, mut link: SceneLink, now: u64) -> i32 needs { std.sys.Stdio } {
@@ -96,8 +96,11 @@ fn PackBench.step(mut b: PackBench, mut vp: SceneView, mut link: SceneLink, now:
         std.sys.Stdio.eprintln("Pack benchmark missed a pose or issued a request")
         return -1
     }
+    if b.warm > 16 && b.last_ns > 0 { b.frame_ns.push(now-b.last_ns) }
+    b.last_ns = now
     if b.warm == 16 {
         b.measured = now
+        b.frame_ns.clear()
         b.paints = vp.presented
         b.played = link.pack.played
         link.apply_ns = 0; link.draw_ns = 0; link.wait_ns = 0; link.flush_ns = 0
@@ -105,6 +108,9 @@ fn PackBench.step(mut b: PackBench, mut vp: SceneView, mut link: SceneLink, now:
     if b.warm == b.total+16 {
         let frames = vp.presented-b.paints
         if frames != b.total || link.pack.played-b.played != frames { return -1 }
+        b.frame_ns.sort()
+        let p50 = if b.frame_ns.len() > 0 { b.frame_ns[b.frame_ns.len()/2].to_f64()/1.0e6 } else { 0.0 }
+        let p99 = if b.frame_ns.len() > 0 { b.frame_ns[(b.frame_ns.len()*99)/100].to_f64()/1.0e6 } else { 0.0 }
         let scale = frames.to_f64()*1.0e6
         let elapsed = (now-b.measured).to_f64()/scale
         let draw = link.draw_ns.to_f64()/scale
@@ -112,7 +118,7 @@ fn PackBench.step(mut b: PackBench, mut vp: SceneView, mut link: SceneLink, now:
         let pose = link.apply_ns.to_f64()/scale
         let flush = link.flush_ns.to_f64()/scale
         std.sys.Stdio.eprintln("Local pack: frames=$frames size=${vp.pixel_w}x${vp.pixel_h} skins=${link.pack.skins.len()} rigs=${link.pack.chunks[0].rigs.len()} prefill_ms=${b.delay.to_f64()/1.0e6} RPCs=0")
-        std.sys.Stdio.eprintln("ms/frame pose=$pose draw_to_bind=$draw queue_wait=$wait encode_and_bind=${draw-wait} host_flush=$flush total=$elapsed fps=${1000.0/elapsed}")
+        std.sys.Stdio.eprintln("ms/frame pose=$pose draw_to_bind=$draw queue_wait=$wait encode_and_bind=${draw-wait} host_flush=$flush total=$elapsed p50=$p50 p99=$p99 fps=${1000.0/elapsed}")
         return 1
     }
     b.previous = vp.time.start+(b.warm%target).to_i64()

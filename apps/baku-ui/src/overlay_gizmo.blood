@@ -57,10 +57,26 @@ struct GizmoShape {
     rings: [f32;150] = [0.0f32;150], ring_ok: [bool;75] = [false;75]
 }
 
+fn live_overlay_active(s: Studio) -> bool {
+    s.vp.packet.packed && s.vp.ext.live_frame == s.vp.packet.frame && !s.vp.ext.grab.active &&
+        s.vp.ext.live_pos.len() == s.vp.ext.overlay.handles.len()
+}
+
+fn handle_pos(s: Studio, i: u64) -> [f32;3] {
+    if live_overlay_active(s) && i < s.vp.ext.live_pos.len() { return s.vp.ext.live_pos[i] }
+    s.vp.ext.overlay.handles[i].pos
+}
+
+fn handle_index_by_id(s: Studio, id: str) -> u64 {
+    let hs = s.vp.ext.overlay.handles
+    for i in 0..hs.len() { if hs[i].id == id { return i } }
+    NONE
+}
+
 fn gizmo_shape(s: Studio, w: f32, h: f32, i: u64) -> GizmoShape {
     if i >= s.vp.ext.overlay.handles.len() { return GizmoShape {} }
     let handle = s.vp.ext.overlay.handles[i]
-    gizmo_at(s,w,h,handle.pos,handle.gizmo)
+    gizmo_at(s,w,h,handle_pos(s,i),handle.gizmo)
 }
 
 fn gizmo_at(s: Studio, w: f32, h: f32, pos: [f32;3], kind: u8) -> GizmoShape {
@@ -157,7 +173,7 @@ fn handle_at(s: Studio, w: f32, h: f32, x: f32, y: f32) -> u64 {
     let best = NONE
     let depth = 2.0f32
     for i in 0..std.num.min(o.handles.len(),MAX_DRAWN_HANDLES) {
-        let p = studio_project(s,w,h,o.handles[i].pos)
+        let p = studio_project(s,w,h,handle_pos(s,i))
         if p.len() != 3 { continue }
         let dx = p[0]-x
         let dy = p[1]-y
@@ -290,8 +306,10 @@ fn overlay_input(mut s: Studio, input: ui.Input, left: f32, top: f32, w: f32, h:
             let target = if part > 0 { chosen } else { handle_at(s,w,h,px,py) }
             if target == NONE { return false }
             if part == 0 && target != chosen { pick_handle(mut s,target) }
+            let start_pos = handle_pos(s,target)
+            s.vp.ext.overlay.handles[target].pos = start_pos
             let handle = s.vp.ext.overlay.handles[target]
-            s.vp.ext.grab = HandleGrab { armed:!s.vp.read_only, handle:target, part, x:px, y:py, pos:handle.pos, rot:handle.rot,
+            s.vp.ext.grab = HandleGrab { armed:!s.vp.read_only, handle:target, part, x:px, y:py, pos:start_pos, rot:handle.rot,
                 hover:part, hover_handle:target }
             s.vp.held = false
             return true
@@ -410,7 +428,7 @@ fn floor_ink(s: Studio, w: f32, h: f32) -> FloorInk {
     if hs.len() > 0 {
         let cx = 0.0f32
         let cy = 0.0f32
-        for handle in hs { cx += handle.pos[0]; cy += handle.pos[1] }
+        for hi in 0..hs.len() { let hp = handle_pos(s,hi); cx += hp[0]; cy += hp[1] }
         cx = cx/hs.len().to_f32()
         cy = cy/hs.len().to_f32()
         let centre = studio_project(s,w,h,[cx,cy,0.0f32])
@@ -451,6 +469,27 @@ fn paint_bones(b: BoneInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
 
 fn bone_ink(s: Studio, w: f32, h: f32) -> BoneInk {
     let b = BoneInk {}
+    if live_overlay_active(s) {
+        let pairs = [
+            ("pelvis","spine",0xf5c542u32), ("spine","chest",0xf5c542u32), ("chest","neck",0xf5c542u32), ("neck","head",0xf5c542u32),
+            ("chest","l_shoulder",0x46c97fu32), ("l_shoulder","l_elbow",0x46c97fu32), ("l_elbow","l_wrist",0x46c97fu32),
+            ("pelvis","l_hip",0x46c97fu32), ("l_hip","l_knee",0x46c97fu32), ("l_knee","l_ankle",0x46c97fu32), ("l_ankle","l_toe",0x46c97fu32),
+            ("chest","r_shoulder",0xe5484du32), ("r_shoulder","r_elbow",0xe5484du32), ("r_elbow","r_wrist",0xe5484du32),
+            ("pelvis","r_hip",0xe5484du32), ("r_hip","r_knee",0xe5484du32), ("r_knee","r_ankle",0xe5484du32), ("r_ankle","r_toe",0xe5484du32)
+        ]
+        for (a_id,b_id,col) in pairs {
+            let ia = handle_index_by_id(s,a_id)
+            let ib = handle_index_by_id(s,b_id)
+            if ia == NONE || ib == NONE || b.n >= MAX_DRAWN_BONES { continue }
+            let p = studio_project(s,w,h,handle_pos(s,ia))
+            let q = studio_project(s,w,h,handle_pos(s,ib))
+            if p.len() != 3 || q.len() != 3 { continue }
+            b.seg[4*b.n] = p[0]; b.seg[4*b.n+1] = p[1]; b.seg[4*b.n+2] = q[0]; b.seg[4*b.n+3] = q[1]
+            b.color[b.n] = col
+            b.n += 1
+        }
+        return b
+    }
     for bone in s.vp.ext.overlay.bones {
         if b.n >= MAX_DRAWN_BONES { break }
         let p = studio_project(s,w,h,bone.a)
@@ -498,7 +537,7 @@ fn joint_ink(s: Studio, w: f32, h: f32) -> JointInk {
     let order: Vec<u64> = []
     let points: Vec<f32> = []
     for i in 0..std.num.min(o.handles.len(),MAX_DRAWN_HANDLES) {
-        let p = studio_project(s,w,h,o.handles[i].pos)
+        let p = studio_project(s,w,h,handle_pos(s,i))
         if p.len() != 3 { continue }
         order.push(i)
         depth.push(p[2])
@@ -586,7 +625,7 @@ fn overlay_layer(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
         put_canvas(mut v,"joints",size,joint_ink(s,w,h),paint_joints)
         v.decorative()
         let chosen = selected_handle(s)
-        if chosen != NONE {
+        if chosen != NONE && !s.vp.time.playing {
             let hot = if s.vp.ext.grab.armed { s.vp.ext.grab.part } else { s.vp.ext.grab.hover }
             put_canvas(mut v,"gizmo",size,GizmoInk { g:gizmo_shape(s,w,h,chosen),hot },paint_gizmo)
             v.decorative()

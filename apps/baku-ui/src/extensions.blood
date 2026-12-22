@@ -51,6 +51,7 @@ struct Extensions {
     // frame it was read at. A handle drag owns the overlay until it ends.
     overlay_op: str = "", overlay: OverlayPage = OverlayPage {}, overlay_reload: bool = false
     keys_reload: bool = false, frame: i64 = -2147483648, grab: HandleGrab = HandleGrab {}
+    live_frame: i64 = -2147483648, live_pos: Vec<[f32;3]> = []
 }
 
 // Transport authority lives on the session. Once the destination declines
@@ -103,6 +104,8 @@ fn panel_target(mut e: Extensions, id: str, selection: str) {
     if e.id != id {
         e.folded.clear()
         e.overlay = OverlayPage {}
+        e.live_frame = -2147483648
+        e.live_pos.clear()
         e.grab = HandleGrab {}
         e.overlay_op = ""
         for tab in e.tabs { if tab.id == id { e.overlay_op = tab.overlay_op.clone() } }
@@ -281,7 +284,12 @@ fn extension_reply(mut vp: SceneView, sent: Query, mut reply: Rpc, error: str) {
             return
         }
         "ext.overlay" => {
-            if !vp.ext.grab.active { vp.ext.overlay = move reply.overlay; reply.overlay = OverlayPage {} }
+            if !vp.ext.grab.active {
+                vp.ext.overlay = move reply.overlay
+                reply.overlay = OverlayPage {}
+                vp.ext.live_frame = -2147483648
+                vp.ext.live_pos.clear()
+            }
             return
         }
         "anim.keys.list" => {
@@ -329,25 +337,33 @@ fn next_extension(mut e: Extensions, now: u64) -> Query {
     Query {}
 }
 
+fn studio_extension_tab(s: Studio) -> u64 {
+    if !s.scene && s.live.session == "" { return NONE }
+    for i in 0..s.vp.ext.tabs.len() {
+        if s.vp.ext.tabs[i].overlay_op != "" { return FIRST_EXTENSION+i }
+    }
+    NONE
+}
+
 // Opening a session whose extension draws an overlay enters its studio at once.
 fn studio_entry(mut s: Studio) {
     if s.tab >= FIRST_EXTENSION { return }
-    for i in 0..s.vp.ext.tabs.len() {
-        if s.vp.ext.tabs[i].overlay_op != "" { s.tab = FIRST_EXTENSION+i; return }
-    }
+    let ext = studio_extension_tab(s)
+    if ext != NONE { s.tab = ext }
 }
 
 fn poll_extensions(mut s: Studio, mut link: SceneLink) -> bool
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
     if s.vp.offline || link.watch.raw < 0 { return false }
+    let moving = s.vp.time.playing || s.vp.time.dragging
     let id = extension_target(s)
     let changed = s.vp.ext.id != id || s.vp.ext.selection != s.object
     if changed {
         if s.vp.ext.id != id { s.vp.anim = AnimTimeline {} }
         panel_target(mut s.vp.ext,id,s.object)
     }
-    // A seek, or the host moving its own frame, moves every joint.
-    if s.vp.ext.overlay_op != "" && link.state.packet.frame != s.vp.ext.frame {
+    // A seek, or the host moving its own frame, refreshes the overlay once settled.
+    if !moving && s.vp.ext.overlay_op != "" && link.state.packet.frame != s.vp.ext.frame {
         s.vp.ext.frame = link.state.packet.frame
         s.vp.ext.overlay_reload = true
     }
@@ -359,10 +375,16 @@ fn poll_extensions(mut s: Studio, mut link: SceneLink) -> bool
         let wrote = link.sent.cmd == "ext.invoke" || link.sent.cmd == "anim.keys.edit"
         if wrote && status > 0 { link.cache.invalidate() }
         let listing = link.sent.cmd == "ext.list"
+        let was_overlay = link.sent.cmd == "ext.overlay"
         extension_reply(mut s.vp,link.sent,mut link.panels,why)
+        if was_overlay && why == "" && s.vp.packet.packed {
+            let chunk_at = link.pack.find(s.vp.packet.frame)
+            if chunk_at != NONE { update_live_handles(link.pack,link.state,mut s.vp,chunk_at,s.vp.packet.frame) }
+        }
         if listing && why == "" { studio_entry(mut s) }
         changed = true
     }
+    if moving && s.vp.ext.listed && s.vp.ext.queue.len() == 0 { return changed }
     if s.vp.ext.queue.len() > 0 && (s.vp.time.waiting || s.vp.time.pending || link.seek.raw >= 0) { return changed }
     let q = next_extension(mut s.vp.ext,std.sys.Clock.now())
     if q.cmd == "" { return changed }

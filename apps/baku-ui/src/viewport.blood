@@ -120,13 +120,28 @@ fn scene_action(mut s: Studio, action: str) {
     }
 }
 
-// The HUD shares the viewport's bounds, but owns only its actual controls.
-fn over_hud(w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+// Interactive buttons inside the floating overlay layer.
+fn over_hud_button(w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
     for n in w.a11y.curr.nodes {
         if !(n.role is .Button) { continue }
         let .Some(ix) = w.slab.v.decl.find(n.id) else { continue }
-        if !w.slab.shown.style[ix.to_u64()].overlay { continue }
-        let r = w.slab.shown.presented[ix.to_u64()]
+        let u = ix.to_u64()
+        if u >= w.slab.shown.style.len() || !w.slab.shown.style[u].overlay { continue }
+        let r = w.slab.shown.presented[u]
+        if x >= r.x && x < r.right() && y >= r.y && y < r.bottom() { return true }
+    }
+    false
+}
+
+// The HUD shares the viewport's bounds, owning both its buttons and every painted floating card.
+fn over_hud(w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    if over_hud_button(w,x,y) { return true }
+    let count = std.num.min(w.slab.v.decl.len(),std.num.min(w.slab.shown.style.len(),w.slab.shown.presented.len()))
+    for i in 0..count {
+        let st = w.slab.shown.style[i]
+        if !st.overlay || st.bg.is_none() { continue }
+        let r = w.slab.shown.presented[i]
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
         if x >= r.x && x < r.right() && y >= r.y && y < r.bottom() { return true }
     }
     false
@@ -189,9 +204,10 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.Scene<Msg>, input:
             _ => ()
         }
     }
+    let hud_btn = match input { .Down { x,y } | .Move { x,y } => over_hud_button(window,x,y), _ => false }
     let hud = match input { .Down { x,y } | .Move { x,y } => over_hud(window,x,y), _ => false }
     if !s.vp.lasso.active {
-        if reference_input(mut s,input,left,top,iw,ih,hud) { return true }
+        if reference_input(mut s,input,left,top,iw,ih,hud_btn) { return true }
         if overlay_input(mut s,input,left,top,iw,ih,hud) { return true }
     }
     match input {
@@ -313,7 +329,7 @@ fn scene_canvas(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
     if studio && !picture.image.is_none() { overlay_layer(s,mut v,width,height) }
     if studio {
         let hud = open_stack(mut v, "hud",.Fill,.Fill)
-        apply_style(mut v, ui.Style { overlay:true })
+        apply_style(mut v, ui.Style { overlay:true,blocks_input:false })
         studio_hud(s,mut v,width,height)
         v.end(move hud)
         v.end(move stack)
@@ -321,7 +337,7 @@ fn scene_canvas(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
     }
 
     let hud = open_col(mut v, "hud",.Fill,.Fill,0.0)
-    apply_style(mut v, ui.Style { overlay:true,pad:ui.Insets.all(14.0) })
+    apply_style(mut v, ui.Style { overlay:true,blocks_input:false,pad:ui.Insets.all(14.0) })
     let row = open_aligned(mut v, "tools",.Fill,.Fixed(30.0),if compact { 5.0 } else { 7.0 },.Center)
     let values: Vec<str> = []
     for i in 0..4u64 { values.push("selected=${!s.vp.cycles && s.vp.shading == i}") }

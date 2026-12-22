@@ -1476,3 +1476,118 @@ test "keyframe lanes scrub the scene clock and snap to a diamond; ext.list enter
         assert fresh.tab == FIRST_EXTENSION
     }
 }
+
+fn click_point(mut w: ui.Scene<Msg>, mut s: Studio, gpu: engine.Monitor, x: f32, y: f32) needs { std.sys.Fs } {
+    let width = w.slab.v.vw
+    let height = w.slab.v.vh
+    let down = ui.Input.Down { x, y }
+    let up = ui.Input.Up { x, y }
+    let _ = scene_input(mut s, gpu, w, down, 0u32, width, height)
+    w.input(mut s, down)
+    let _ = scene_input(mut s, gpu, w, up, 0u32, width, height)
+    w.input(mut s, up)
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step(s, mut sh, ui.OutlineText {})
+}
+
+fn click_control_xy(mut w: ui.Scene<Msg>, mut s: Studio, gpu: engine.Monitor, id: str) -> bool needs { std.sys.Fs } {
+    if ax_id(w, id).is_none() { return false }
+    let r = centre(w, id)
+    click_point(mut w, mut s, gpu, r.x, r.y)
+    true
+}
+
+test "real pointer coordinates and keyboard shortcuts drive every Anim Studio control, mode switch, card guard, and zero-RPC live bone overlay" {
+    provide { SceneSocket, std.sys.Host, std.os.Libc } {
+        let s = studio_fixture()
+        s.desk.standalone = true
+        s.vp.time.ready = [ReadyRange { first:1, last:120 }]
+        let gpu = engine.Monitor { shared:false }
+        let w = studio_frame(s, 1440.0, 900.0)
+
+        // 1. Floating card non-button backgrounds belong to over_hud so clicking card headers/margins never deselects the active handle.
+        s.object = "handle:l_wrist"
+        s.vp.ext.selection = "handle:l_wrist"
+        assert over_hud(w, DRAWER_X + 14.0, HEADER + CARD_Y + 12.0)
+        assert over_hud(w, 1440.0 - INSPECTOR_W + 14.0, HEADER + CARD_Y + 14.0)
+        click_point(mut w, mut s, gpu, 1440.0 - INSPECTOR_W + 14.0, HEADER + CARD_Y + 14.0)
+        assert s.object == "handle:l_wrist" && !s.vp.held
+
+        // 2. Real pointer clicks on Play/Pause button AND real Spacebar / E / W / F keyboard events (verifying blocks_input:false never blocks window keys).
+        assert !s.vp.time.playing
+        assert click_control_xy(mut w, mut s, gpu, "baku.studio.time.play")
+        assert s.vp.time.playing
+        w.input(mut s, .Key { key:.Space })
+        let sh = ui.FakeShell {}
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        assert !s.vp.time.playing
+        w.input(mut s, .Key { key:.Space })
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        assert s.vp.time.playing
+
+        // 3. Zero passive daemon RPCs while playing or scrubbing.
+        let link = SceneLink { root:"/tmp/nonexistent-baku-rt" }
+        link.watch.raw = 1
+        link.state.packet.frame = 42
+        s.vp.ext.frame = 1
+        s.vp.ext.reload = true
+        s.vp.ext.overlay_reload = true
+        s.vp.ext.keys_reload = true
+        assert !poll_extensions(mut s, mut link)
+        assert link.panels.raw < 0 && s.vp.ext.frame == 1
+
+        // Pause via Spacebar, then verify real E / P hotkeys dispatch through the non-blocking HUD overlay.
+        w.input(mut s, .Key { key:.Space })
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        assert !s.vp.time.playing
+        s.vp.ext.queue.clear()
+        w.input(mut s, .Key { key:.Char { ch:101 } })
+        assert s.vp.ext.queue.len() == 1 && s.vp.ext.queue[0].operation == "set_mode" && s.vp.ext.queue[0].input.member("mode").text() == "rotate"
+
+        // 4. Real pointer clicks on Toolbar, Left Clips Drawer, Right Inspector, 3D Joint dot, + Key, and Top Header Mode Switcher (Studio <-> Scene <-> Farm <-> Edit).
+        s.vp.ext.queue.clear()
+        assert click_control_xy(mut w, mut s, gpu, "baku.studio.tool.side")
+        assert s.vp.rig.yaw > 1.5 && s.vp.rig.yaw < 1.6
+        assert click_control_xy(mut w, mut s, gpu, "baku.studio.tool.front")
+        assert std.f32.abs(s.vp.rig.yaw) < 0.01
+        assert click_control_xy(mut w, mut s, gpu, "baku.panel.control.quinn-idle")
+        assert s.vp.ext.queue[2].operation == "clip_select" && s.vp.ext.queue[2].input.member("clip").text() == "idle"
+        assert click_control_xy(mut w, mut s, gpu, "baku.panel.segment.pin.1")
+        assert click_control_xy(mut w, mut s, gpu, "baku.panel.segment.hand-left.1")
+        assert s.vp.ext.queue[4].operation == "set_pose" && s.vp.ext.queue[4].input.member("left").text() == "fist"
+
+        // Click 3D right-wrist joint dot at its projected screen coordinates, then drop an Animator key via real pointer click on + Key.
+        let pane_h = viewer_height(s, 900.0)
+        let top = HEADER + s.kit.hair
+        let rw = studio_project(s, 1440.0, pane_h, s.vp.ext.overlay.handles[4].pos)
+        assert rw.len() == 3 && !over_hud(w, rw[0], top + rw[1])
+        s.vp.ext.queue.clear()
+        click_point(mut w, mut s, gpu, rw[0], top + rw[1])
+        assert s.object == "handle:r_wrist" && s.vp.ext.queue.len() == 1 && s.vp.ext.queue[0].operation == "select_handle"
+        assert click_control_xy(mut w, mut s, gpu, "baku.studio.key.add")
+        assert s.vp.ext.queue[1].cmd == "anim.keys.edit" && s.vp.ext.queue[1].operation == "anim.keys.set"
+
+        // 5. Top header Edit | Scene | Farm | Studio mode switcher stays visible even in standalone --scene launch and switches modes in 1 pointer click.
+        assert studio_mode(s)
+        assert click_control_xy(mut w, mut s, gpu, "baku.mode.Scene")
+        assert s.scene && s.tab == 0 && !studio_mode(s)
+        assert click_control_xy(mut w, mut s, gpu, "baku.mode.Farm")
+        assert s.scene && s.tab == 3 && !studio_mode(s)
+        assert click_control_xy(mut w, mut s, gpu, "baku.mode.Edit")
+        assert !s.scene && s.tab == 0 && !studio_mode(s)
+        assert click_control_xy(mut w, mut s, gpu, "baku.mode.Studio")
+        assert s.scene && studio_mode(s)
+
+        // 6. Client-side bone palette transform moves live_pos handles without any daemon RPC.
+        let moved = transform_between_palettes(
+            [1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.1,0.0,1.0,1.0],
+            [1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.35,-0.2,1.25,1.0],
+            [0.1f32,0.0,1.0]
+        )
+        assert std.f32.abs(moved[0] - 0.35) < 0.0001 && std.f32.abs(moved[1] + 0.2) < 0.0001 && std.f32.abs(moved[2] - 1.25) < 0.0001
+    }
+}

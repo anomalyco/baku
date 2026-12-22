@@ -10,7 +10,7 @@ pub enum Msg {
     Play, Previous, Next, Back, Forward, In, Out, Fit, Ruler, Flag, Copy, Build, Cancel, Disarm, Lint, Analyze
     CompareView { mode: CompareMode }, CompareTake { i: u64 }, PinB, Swap, PickB
     Confirm { deadline: u64 }, Compare, Reviewed, Reveal, Changes
-    Mode { scene: bool }, Tab { i: u64 }, ClipAt { i: u64 }, StemAt { i: u64 }, Pick { i: u64 }
+    Mode { scene: bool }, TopMode { kind: u64 }, Tab { i: u64 }, ClipAt { i: u64 }, StemAt { i: u64 }, Pick { i: u64 }
     Jump { i: u64 }, Select { i: u64 }, WorkerAt { i: u64 }, Session { i: u64 }, Note { change: ui.FieldChange }
     Finding { i: u64 }, Solo { i: u64 }, Mute { i: u64 }, Fold { i: u64 }
 }
@@ -194,6 +194,22 @@ impl ui.App<Msg> for Studio {
             .Fit => { s.span = s.project.total; s.left = 0; s.phase = 0.0; s.event = "zoom" }
             .Ruler => { s.event = "scrub" }
             .Mode { scene } => { s.scene = scene; s.tab = 0; s.event = "mode" }
+            .TopMode { kind } => {
+                if kind <= 1 {
+                    s.scene = kind == 1
+                    s.tab = 0
+                    s.event = "mode"
+                } else if kind == 2 {
+                    s.tab = 3
+                    s.event = "inspector"
+                } else {
+                    let ext = studio_extension_tab(s)
+                    s.scene = true
+                    s.tab = if ext != NONE { ext } else { FIRST_EXTENSION }
+                    s.vp.ext.reload = true
+                    s.event = "inspector"
+                }
+            }
             .Tab { i } => { s.tab = i; s.event = "inspector"; if i >= FIRST_EXTENSION { s.vp.ext.reload = true } }
             .ClipAt { i } => { seek(mut s, s.project.clips[i].start); s.event = "select_clip"; s.tab = 0 }
             .StemAt { i } => { s.stem = i; s.tab = 1; s.event = "select_stem" }

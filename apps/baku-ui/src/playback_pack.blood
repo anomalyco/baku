@@ -307,8 +307,101 @@ fn PlaybackPack.show(mut pack: PlaybackPack, state: DeltaState, mut vp: SceneVie
     pack.played += 1
     pack.chunks[at].used = pack.tick
     animate_chunk(mut vp.packet,state,pack.chunks[at],frame)
+    update_live_handles(pack,state,mut vp,at,frame)
     vp.dirty = true
     true
+}
+
+fn handle_bone_index(names: Vec<str>, id: str) -> u64 {
+    for i in 0..names.len() { if names[i] == id { return i } }
+    let candidates: [str] = match id {
+        "pelvis" => ["root","hips","pelvis"]
+        "spine" => ["c_spine1","c_spine0","spine"]
+        "chest" => ["c_spine3","c_spine2","chest"]
+        "neck" => ["c_neck","neck"]
+        "head" => ["c_head","head"]
+        "l_shoulder" => ["l_uparm","l_upperarm","upperarm_l","l_arm"]
+        "l_elbow" => ["l_lowarm","l_forearm","lowerarm_l","forearm_l"]
+        "l_wrist" => ["l_wrist","l_hand","hand_l"]
+        "l_hip" => ["l_upleg","l_thigh","thigh_l","l_leg"]
+        "l_knee" => ["l_lowleg","l_shin","shin_l","calf_l"]
+        "l_ankle" => ["l_foot","l_ankle","foot_l"]
+        "l_toe" => ["l_ball","l_toe","ball_l","toe_l"]
+        "r_shoulder" => ["r_uparm","r_upperarm","upperarm_r","r_arm"]
+        "r_elbow" => ["r_lowarm","r_forearm","lowerarm_r","forearm_r"]
+        "r_wrist" => ["r_wrist","r_hand","hand_r"]
+        "r_hip" => ["r_upleg","r_thigh","thigh_r","r_leg"]
+        "r_knee" => ["r_lowleg","r_shin","shin_r","calf_r"]
+        "r_ankle" => ["r_foot","r_ankle","foot_r"]
+        "r_toe" => ["r_ball","r_toe","ball_r","toe_r"]
+        _ => []
+    }
+    for c in candidates {
+        for i in 0..names.len() { if names[i] == c { return i } }
+    }
+    NONE
+}
+
+fn read_bone_mat(chunk: MotionChunk, row: u64, bone_idx: u64) -> [f32;16] {
+    let bytes = chunk.bytes.view_of()
+    let per_frame = (bytes.len-chunk.bones)/(chunk.last-chunk.first+1).to_u64()
+    let at = chunk.bones+row*per_frame+bone_idx*64
+    let m = [1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0]
+    if at+64 <= bytes.len {
+        for i in 0..16u64 { m[i] = read_float(bytes,at+4*i) }
+    }
+    m
+}
+
+fn transform_between_palettes(s0: [f32;16], s1: [f32;16], p: [f32;3]) -> [f32;3] {
+    let c0x = s0[0]; let c0y = s0[1]; let c0z = s0[2]
+    let c1x = s0[4]; let c1y = s0[5]; let c1z = s0[6]
+    let c2x = s0[8]; let c2y = s0[9]; let c2z = s0[10]
+    let r0x = c1y*c2z-c1z*c2y; let r0y = c1z*c2x-c1x*c2z; let r0z = c1x*c2y-c1y*c2x
+    let det = c0x*r0x+c0y*r0y+c0z*r0z
+    if std.f32.abs(det) < 1.0e-10 { return p }
+    let inv = 1.0/det
+    let r1x = c2y*c0z-c2z*c0y; let r1y = c2z*c0x-c2x*c0z; let r1z = c2x*c0y-c2y*c0x
+    let r2x = c0y*c1z-c0z*c1y; let r2y = c0z*c1x-c0x*c1z; let r2z = c0x*c1y-c0y*c1x
+    let qx = p[0]-s0[12]; let qy = p[1]-s0[13]; let qz = p[2]-s0[14]
+    let x0 = (r0x*qx+r0y*qy+r0z*qz)*inv
+    let x1 = (r1x*qx+r1y*qy+r1z*qz)*inv
+    let x2 = (r2x*qx+r2y*qy+r2z*qz)*inv
+    [s1[0]*x0+s1[4]*x1+s1[8]*x2+s1[12],
+     s1[1]*x0+s1[5]*x1+s1[9]*x2+s1[13],
+     s1[2]*x0+s1[6]*x1+s1[10]*x2+s1[14]]
+}
+
+fn update_live_handles(pack: PlaybackPack, state: DeltaState, mut vp: SceneView, cur_idx: u64, frame: i64) {
+    if vp.ext.grab.active || pack.skeleton.len() == 0 || vp.ext.overlay.handles.len() == 0 {
+        vp.ext.live_frame = -2147483648
+        return
+    }
+    let base_frame = if vp.ext.frame >= vp.time.start && vp.ext.frame <= vp.time.end { vp.ext.frame } else { state.packet.frame }
+    if base_frame == frame {
+        vp.ext.live_frame = -2147483648
+        return
+    }
+    let base_idx = pack.find(base_frame)
+    if base_idx == NONE || pack.chunks[base_idx].rigs.len() == 0 || pack.chunks[cur_idx].rigs.len() == 0 {
+        vp.ext.live_frame = -2147483648
+        return
+    }
+    let names = pack.skeleton[0].bone_names
+    let base_row = (base_frame-pack.chunks[base_idx].first).to_u64()
+    let cur_row = (frame-pack.chunks[cur_idx].first).to_u64()
+    vp.ext.live_pos.clear()
+    for h in vp.ext.overlay.handles {
+        let bi = handle_bone_index(names,h.id)
+        if bi == NONE || bi >= pack.chunks[base_idx].rigs[0].count {
+            vp.ext.live_pos.push(h.pos)
+        } else {
+            let s0 = read_bone_mat(pack.chunks[base_idx],base_row,bi)
+            let s1 = read_bone_mat(pack.chunks[cur_idx],cur_row,bi)
+            vp.ext.live_pos.push(transform_between_palettes(s0,s1,h.pos))
+        }
+    }
+    vp.ext.live_frame = frame
 }
 
 fn pack_reset(mut link: SceneLink, mut vp: SceneView, mut gpu: engine.Monitor)

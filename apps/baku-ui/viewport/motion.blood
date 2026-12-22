@@ -238,9 +238,10 @@ fn upload_items(mut staging: Vec<f32>, skins: Vec<DeformBody>, r: Renderer, buff
         let world = if part.skin == 0 { part_matrix(part) } else { skin_relative(part,skins[part.skin-1],p.palette) }
         world.push_to(mut staging)
         world.normal_matrix().push_to(mut staging)
+        let authored = part.color.len() >= 3 && (std.f32.abs(part.color[0]-1.0) > 0.01 || std.f32.abs(part.color[1]-1.0) > 0.01 || std.f32.abs(part.color[2]-1.0) > 0.01)
         let tint = if part.name == selected { vec4(0.89,0.57,0.28,1.0) }
             else if mode == 3 && flagged.contains(part.name) { vec4(0.94,0.085,0.034,1.0) }
-            else if mode == 1 { triple(part.color,0).to_vec4(1.0) } else { vec4(0.57,0.55,0.53,1.0) }
+            else if mode == 1 || (mode == 0 && authored) { triple(part.color,0).to_vec4(1.0) } else { vec4(0.57,0.55,0.53,1.0) }
         push_vec4(mut staging,tint)
         push_vec4(mut staging,vec4(part.bone_base.to_f32(),if part.visible { 1.0 } else { 0.0 },mode.to_f32(),if part.name == selected { 1.0 } else { 0.0 }))
     }
