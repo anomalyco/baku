@@ -963,9 +963,12 @@ test "3D viewport freehand lasso drag raycasts exact 3D mesh coordinates, update
         assert !s.allow_clipboard && s.vp.lasso.clipboard == s.vp.lasso.prompt
         assert s.vp.lasso.clipboard.contains(s.vp.lasso.crop_path)
         assert s.vp.lasso.clipboard.contains("object: Head")
-        assert s.vp.lasso.clipboard.contains("center: [0.250, -0.150, 1.620]")
-        assert s.vp.lasso.clipboard.contains("normal: [0.000, 0.000, 1.000]")
-        assert s.vp.lasso.clipboard.contains("hit_objects: Head")
+        assert s.vp.lasso.clipboard.contains("surface_hit_center: [0.250, -0.150, 1.620]")
+        assert s.vp.lasso.clipboard.contains("nearest_surface_hit: [")
+        assert s.vp.lasso.clipboard.contains("surface_normal: [0.000, 0.000, 1.000]")
+        assert s.vp.lasso.clipboard.contains("surface_hit_bbox: min=[")
+        assert s.vp.lasso.clipboard.contains("surface_hit_radius: ")
+        assert s.vp.lasso.clipboard.contains("hit_objects: Head (100.0% of lasso rays,")
 
         assert (try std.sys.Fs.remove_tree(out_root)).is_ok()
     }

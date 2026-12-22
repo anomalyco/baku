@@ -867,14 +867,14 @@ fn lasso_build_prompt(s: Studio, frame: i64) -> str {
     if l.hit {
         let objs: Vec<str> = []
         for item in l.hit_objects {
-            objs.push("${item.name} (${lasso_fmt1(item.coverage_pct)}%, ${item.hit_count} hits)")
+            objs.push("${item.name} (${lasso_fmt1(item.coverage_pct)}% of lasso rays, ${item.hit_count} hits)")
         }
         lines.push("object: ${l.object}")
-        lines.push("center: ${lasso_format_vec3(l.center)}")
-        lines.push("nearest: ${lasso_format_vec3(l.nearest)}")
-        lines.push("normal: ${lasso_format_vec3(l.normal)}")
-        lines.push("bbox: min=${lasso_format_vec3(l.bbox_min)} max=${lasso_format_vec3(l.bbox_max)}")
-        lines.push("radius: ${lasso_fmt3(l.radius)}m")
+        lines.push("surface_hit_center: ${lasso_format_vec3(l.center)}")
+        lines.push("nearest_surface_hit: ${lasso_format_vec3(l.nearest)}")
+        lines.push("surface_normal: ${lasso_format_vec3(l.normal)}")
+        lines.push("surface_hit_bbox: min=${lasso_format_vec3(l.bbox_min)} max=${lasso_format_vec3(l.bbox_max)}")
+        lines.push("surface_hit_radius: ${lasso_fmt3(l.radius)}m")
         lines.push("hit_objects: ${std.text.join(objs, ", ")}")
     } else {
         lines.push("hit: false (no surface hit)")
