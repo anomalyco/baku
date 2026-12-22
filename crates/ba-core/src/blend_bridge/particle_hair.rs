@@ -1,6 +1,7 @@
 //! Particle PATH hair systems are separate Cycles Hair geometries. The emitter
 //! mesh keeps its evaluated modifier stack; each hair system is attached to
 //! the emitter entity by asset.
+#![allow(clippy::needless_range_loop)]
 use super::geometry::color_bytes;
 use crate::blend_bridge::{ObjectType, key};
 use anyhow::Result;
@@ -373,7 +374,7 @@ pub(in crate::blend_bridge) fn stage(
                     }
                 }
             }
-            // Hair generated coordinates follow Cycles' mesh_texture_space.
+            // Hair generated coordinates follow Cycles' mesh_texture_space on the rest cage.
             let id = file.get(o.data).unwrap();
             let loc = if id.field("texspace_location").is_some() {
                 id.floats::<3>("texspace_location")
@@ -387,10 +388,66 @@ pub(in crate::blend_bridge) fn stage(
             };
             let inv = size.map(|s| if s != 0. { 0.5 / s } else { s });
             let gloc = std::array::from_fn::<f32, 3, _>(|i| loc[i] * inv[i] - 0.5);
+            let same_rest = rest_mesh.face_offsets == mesh.face_offsets
+                && rest_mesh.corner_verts.len() == mesh.corner_verts.len();
             for curve in 0..curves {
-                let co = strands.positions[strands.offsets[curve] as usize];
+                let (face, fuv) = strands.emission[curve];
+                let co = if same_rest && let Some(verts) = rest_mesh.face_verts(face) {
+                    let mut p = [0.0f32; 3];
+                    for (k, &vi) in verts.iter().take(4).enumerate() {
+                        if let Some(rp) = rest_mesh.positions.get(vi as usize) {
+                            p[0] += fuv[k] * rp[0];
+                            p[1] += fuv[k] * rp[1];
+                            p[2] += fuv[k] * rp[2];
+                        }
+                    }
+                    p
+                } else {
+                    strands.positions[strands.offsets[curve] as usize]
+                };
                 for i in 0..3 {
                     data.extend(color_bytes(co[i] * inv[i] - gloc[i]));
+                }
+            }
+            let interp_uv = |uv_values: &[[f32; 2]], face: usize, fuv: &[f32; 4]| -> [f32; 2] {
+                let start = mesh.face_offsets.get(face).copied().unwrap_or(0) as usize;
+                let end = mesh.face_offsets.get(face + 1).copied().unwrap_or(0) as usize;
+                let n = end.saturating_sub(start).min(4);
+                let mut uv = [0.0f32; 2];
+                for k in 0..n {
+                    if let Some(&cuv) = uv_values.get(start + k) {
+                        uv[0] += fuv[k] * cuv[0];
+                        uv[1] += fuv[k] * cuv[1];
+                    }
+                }
+                uv
+            };
+            let has_active_uv = !mesh.uvs.is_empty() && mesh.uvs.len() >= mesh.corner_verts.len();
+            data.extend(u32::from(has_active_uv).to_le_bytes());
+            if has_active_uv {
+                for &(face, fuv) in &strands.emission {
+                    let [u, v] = interp_uv(&mesh.uvs, face, &fuv);
+                    data.extend(color_bytes(u));
+                    data.extend(color_bytes(v));
+                }
+            }
+            let uv_layers: Vec<_> = mesh
+                .uv_maps
+                .iter()
+                .filter(|l| {
+                    l.domain == MeshDomain::Corner
+                        && l.values.len() >= mesh.corner_verts.len()
+                        && !l.name.is_empty()
+                })
+                .collect();
+            data.extend((uv_layers.len() as u32).to_le_bytes());
+            for layer in uv_layers {
+                data.extend((layer.name.len() as u32).to_le_bytes());
+                data.extend(layer.name.as_bytes());
+                for &(face, fuv) in &strands.emission {
+                    let [u, v] = interp_uv(&layer.values, face, &fuv);
+                    data.extend(color_bytes(u));
+                    data.extend(color_bytes(v));
                 }
             }
             let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);

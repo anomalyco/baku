@@ -136,6 +136,32 @@ void sync_particle_hair(Scene &scene, Reader &r, Hair *&hair, Shader *shader, bo
         data[i] = make_float3(x, y, z);
       }
     }
+    if (!r.bytes.empty()) {
+      const auto has_active_uv = r.u32();
+      require(has_active_uv <= 1, "invalid hair active UV flag");
+      if (has_active_uv) {
+        auto *attr = hair->attributes.add(ATTR_STD_UV, ustring("UVMap"));
+        auto *data = attr->data_for_write<float2>();
+        for (uint32_t i = 0; i < curves; ++i) {
+          const float u = r.f32(), v = r.f32();
+          require(std::isfinite(u) && std::isfinite(v), "invalid hair UV");
+          data[i] = make_float2(u, v);
+        }
+      }
+      const auto uv_count = r.u32();
+      for (uint32_t a = 0; a < uv_count; ++a) {
+        const auto name = r.text();
+        require(!name.empty(), "invalid hair UV layer name");
+        auto *attr = hair->attributes.add(ustring(("ba:.cycles.uv." + name).c_str()),
+                                          TypeFloat2, ATTR_ELEMENT_CURVE);
+        auto *data = attr->data_for_write<float2>();
+        for (uint32_t i = 0; i < curves; ++i) {
+          const float u = r.f32(), v = r.f32();
+          require(std::isfinite(u) && std::isfinite(v), "invalid hair named UV");
+          data[i] = make_float2(u, v);
+        }
+      }
+    }
     r.end();
     sync_hair_info(hair);
     hair->tag_update(&scene, true);

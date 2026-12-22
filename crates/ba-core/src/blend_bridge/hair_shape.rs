@@ -54,10 +54,7 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) {
             record.extend(name.as_bytes());
         }
     }
-    let has_hair = file
-        .objects()
-        .any(|o| o.modifiers.iter().any(|m| m.kind == "PARTICLE_SYSTEM"));
-    if has_hair || file.ids("CV").next().is_some() || shape != 0 || subdivisions != 2 {
+    if record.len() > 10 || shape != 0 || subdivisions != 2 {
         let hash = wire::slab_hash(13, 1, 1, record.len() as u64, &record);
         scene
             .assets

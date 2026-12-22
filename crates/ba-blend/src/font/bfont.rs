@@ -19,6 +19,7 @@ const HD_VECT: bool = true;
 struct Layout {
     size: f32,
     extrude: f32,
+    widfac: f32,
     resolu: usize,
     spacing: f32,
     wordspace: f32,
@@ -46,12 +47,26 @@ fn curve_text<'a>(curve: crate::Value<'a>) -> Option<&'a [u8]> {
 }
 
 fn read_layout(curve: crate::Value<'_>) -> Option<Layout> {
-    let bevel = curve.field("ext2").map_or(0.0, |_| curve.float("ext2"));
+    let bevel = curve
+        .field("bevel_radius")
+        .or_else(|| curve.field("ext2"))
+        .map_or(0.0, |f| f.float(""));
     if !bevel.is_finite() || bevel != 0.0 {
         return None;
     }
-    let extrude = curve.field("ext1").map_or(0.0, |_| curve.float("ext1"));
+    let extrude = curve
+        .field("extrude")
+        .or_else(|| curve.field("ext1"))
+        .map_or(0.0, |f| f.float(""));
     if !extrude.is_finite() || extrude < 0.0 {
+        return None;
+    }
+    let widfac = curve
+        .field("offset")
+        .or_else(|| curve.field("width"))
+        .map_or(1.0, |f| f.float(""))
+        - 1.0;
+    if !widfac.is_finite() {
         return None;
     }
     let size = curve.field("fsize").map_or(1.0, |_| curve.float("fsize"));
@@ -96,6 +111,7 @@ fn read_layout(curve: crate::Value<'_>) -> Option<Layout> {
     Some(Layout {
         size,
         extrude,
+        widfac,
         resolu: usize::try_from(resolu).ok()?,
         spacing,
         wordspace,
@@ -273,6 +289,226 @@ fn bevel_prepare(contours: &mut [Vec<[f32; 2]>], resolu: usize) -> Option<()> {
     Some(())
 }
 
+fn calc_bevel_sin_cos(x1: f32, y1: f32, x2: f32, y2: f32) -> (f32, f32) {
+    let mut t01 = (x1 * x1 + y1 * y1).sqrt();
+    let mut t02 = (x2 * x2 + y2 * y2).sqrt();
+    if t01 == 0.0 {
+        t01 = 1.0;
+    }
+    if t02 == 0.0 {
+        t02 = 1.0;
+    }
+    let x1 = x1 / t01;
+    let y1 = y1 / t01;
+    let x2 = x2 / t02;
+    let y2 = y2 / t02;
+    let dot = x1 * x2 + y1 * y2;
+    let half = if dot.abs() >= 1.0 {
+        std::f32::consts::FRAC_PI_2
+    } else {
+        dot.clamp(-1.0, 1.0).acos() * 0.5
+    };
+    let mut denom = half.sin();
+    if denom == 0.0 {
+        denom = 1.0;
+    }
+    let mut x3 = x1 - x2;
+    let mut y3 = y1 - y2;
+    if x3 == 0.0 && y3 == 0.0 {
+        x3 = y1;
+        y3 = -x1;
+    } else {
+        let len = (x3 * x3 + y3 * y3).sqrt();
+        x3 /= len;
+        y3 /= len;
+    }
+    (-y3 / denom, x3 / denom)
+}
+
+fn seg_intersection_2d(a0: [f32; 2], a1: [f32; 2], b0: [f32; 2], b1: [f32; 2]) -> Option<[f32; 2]> {
+    let dax = a1[0] - a0[0];
+    let day = a1[1] - a0[1];
+    let dbx = b1[0] - b0[0];
+    let dby = b1[1] - b0[1];
+    let denom = dax * dby - day * dbx;
+    if denom.abs() <= 1e-12 {
+        return None;
+    }
+    let rx = b0[0] - a0[0];
+    let ry = b0[1] - a0[1];
+    let t = (rx * dby - ry * dbx) / denom;
+    let u = (rx * day - ry * dax) / denom;
+    if (-0.05..=1.05).contains(&t) && (-0.05..=1.05).contains(&u) {
+        let p = [a0[0] + t * dax, a0[1] + t * day];
+        (p[0].is_finite() && p[1].is_finite()).then_some(p)
+    } else {
+        None
+    }
+}
+
+fn apply_curve_offset(contours: &mut [Vec<[f32; 2]>], widfac: f32) -> Option<()> {
+    if widfac == 0.0 {
+        return Some(());
+    }
+    for pts in contours.iter_mut() {
+        let nr = pts.len();
+        if nr < 3 {
+            return None;
+        }
+        let orig = pts.clone();
+        let mut shifted = Vec::with_capacity(nr);
+        for k in 0..nr {
+            let p0 = orig[(k + nr - 1) % nr];
+            let p1 = orig[k];
+            let p2 = orig[(k + 1) % nr];
+            let (sina, cosa) =
+                calc_bevel_sin_cos(p1[0] - p0[0], p1[1] - p0[1], p1[0] - p2[0], p1[1] - p2[1]);
+            let q = [p1[0] + widfac * sina, p1[1] + widfac * cosa];
+            if !q[0].is_finite() || !q[1].is_finite() {
+                return None;
+            }
+            shifted.push(q);
+        }
+        // Collapse local retrograde miter bow-ties at narrow concave crotches.
+        let mut orig_cur = orig;
+        for _ in 0..4 {
+            let m = shifted.len();
+            if m < 5 || orig_cur.len() != m {
+                break;
+            }
+            let mut collapsed = false;
+            for k in 0..m {
+                let next = (k + 1) % m;
+                let odx = orig_cur[next][0] - orig_cur[k][0];
+                let ody = orig_cur[next][1] - orig_cur[k][1];
+                let sdx = shifted[next][0] - shifted[k][0];
+                let sdy = shifted[next][1] - shifted[k][1];
+                if odx * sdx + ody * sdy < 0.0 {
+                    let prev = (k + m - 1) % m;
+                    let next2 = (k + 2) % m;
+                    let hit = seg_intersection_2d(
+                        shifted[prev],
+                        shifted[k],
+                        shifted[next],
+                        shifted[next2],
+                    )
+                    .unwrap_or([
+                        0.5 * (shifted[k][0] + shifted[next][0]),
+                        0.5 * (shifted[k][1] + shifted[next][1]),
+                    ]);
+                    let mid_orig = [
+                        0.5 * (orig_cur[k][0] + orig_cur[next][0]),
+                        0.5 * (orig_cur[k][1] + orig_cur[next][1]),
+                    ];
+                    shifted[k] = hit;
+                    orig_cur[k] = mid_orig;
+                    shifted.remove(next);
+                    orig_cur.remove(next);
+                    collapsed = true;
+                    break;
+                }
+            }
+            if !collapsed {
+                break;
+            }
+        }
+        if shifted.len() < 3 {
+            return None;
+        }
+        *pts = shifted;
+    }
+    Some(())
+}
+
+/// Relaxed ear-clipping fallback for a single offset glyph ring whose miter
+/// dilation leaves a mild self-overlap pinch (such as lowercase 'm').
+fn clip_offset_ring(ring_ids: &[usize], points: &[[f64; 2]]) -> Option<Vec<[usize; 3]>> {
+    if ring_ids.len() < 3 {
+        return None;
+    }
+    let orient2d = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| -> f64 {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let in_tri = |p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]| -> bool {
+        let eps = 1e-9;
+        orient2d(a, b, p) >= -eps && orient2d(b, c, p) >= -eps && orient2d(c, a, p) >= -eps
+    };
+    let mut ring: Vec<usize> = ring_ids.to_vec();
+    let mut tris = Vec::with_capacity(ring.len() - 2);
+    let mut cursor = 0usize;
+    while ring.len() > 3 {
+        let n = ring.len();
+        let mut strict_ear = None;
+        let mut best_convex: Option<(usize, usize, f64)> = None;
+        for step in 0..n {
+            let j = (cursor + step) % n;
+            let ia = ring[(j + n - 1) % n];
+            let ib = ring[j];
+            let ic = ring[(j + 1) % n];
+            let (a, b, c) = (points[ia], points[ib], points[ic]);
+            let area2 = orient2d(a, b, c);
+            if area2 <= 1e-9 {
+                continue;
+            }
+            let mut blockers = 0usize;
+            for &q in &ring {
+                if q == ia || q == ib || q == ic {
+                    continue;
+                }
+                if in_tri(points[q], a, b, c) {
+                    blockers += 1;
+                }
+            }
+            if blockers == 0 {
+                strict_ear = Some((j, [ia, ib, ic]));
+                break;
+            }
+            if best_convex.is_none_or(|(_, b_cnt, b_area)| {
+                blockers < b_cnt || (blockers == b_cnt && area2 < b_area)
+            }) {
+                best_convex = Some((j, blockers, area2));
+            }
+        }
+        if let Some((j, tri)) = strict_ear {
+            tris.push(tri);
+            ring.remove(j);
+            cursor = j % ring.len();
+        } else if let Some((j, _, _)) = best_convex {
+            let ia = ring[(j + n - 1) % n];
+            let ib = ring[j];
+            let ic = ring[(j + 1) % n];
+            tris.push([ia, ib, ic]);
+            ring.remove(j);
+            cursor = j % ring.len();
+        } else {
+            // Only degenerate/inverted pinch vertices remain; drop the smallest-magnitude corner.
+            let j = (0..n)
+                .min_by(|&x, &y| {
+                    let ax = orient2d(
+                        points[ring[(x + n - 1) % n]],
+                        points[ring[x]],
+                        points[ring[(x + 1) % n]],
+                    )
+                    .abs();
+                    let ay = orient2d(
+                        points[ring[(y + n - 1) % n]],
+                        points[ring[y]],
+                        points[ring[(y + 1) % n]],
+                    )
+                    .abs();
+                    ax.total_cmp(&ay)
+                })
+                .unwrap_or(0);
+            ring.remove(j);
+            cursor = j % ring.len();
+        }
+    }
+    if orient2d(points[ring[0]], points[ring[1]], points[ring[2]]) > 1e-9 {
+        tris.push([ring[0], ring[1], ring[2]]);
+    }
+    (!tris.is_empty()).then_some(tris)
+}
+
 struct CharCaps {
     contours: Vec<Vec<[f32; 2]>>,
 }
@@ -354,7 +590,11 @@ fn triangulate_char(contours: &[Vec<[f32; 2]>], size: f32) -> Option<Vec<[usize;
                 holes.push(oriented[j].clone());
             }
         }
-        let tris = triangulate_group(&oriented[i], &holes, &points)?;
+        let tris = match triangulate_group(&oriented[i], &holes, &points) {
+            Some(t) => t,
+            None if holes.is_empty() => clip_offset_ring(&oriented[i], &points)?,
+            None => return None,
+        };
         triangles.extend_from_slice(&tris);
     }
     Some(triangles)
@@ -445,6 +685,7 @@ fn build(text: &str, lay: Layout) -> Option<Mesh> {
             caps.contours.push(pts);
         }
         bevel_prepare(&mut caps.contours, lay.resolu)?;
+        apply_curve_offset(&mut caps.contours, lay.widfac)?;
         chars.push(caps);
     }
     let fill_front = lay.flag & CU_FRONT != 0;
@@ -637,6 +878,7 @@ mod tests {
         Layout {
             size: 1.,
             extrude: 0.02,
+            widfac: 0.,
             resolu: 12,
             spacing: 1.,
             wordspace: 1.,

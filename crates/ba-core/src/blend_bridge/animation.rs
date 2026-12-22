@@ -34,7 +34,11 @@ fn constraint_influence_name(path: &str) -> Option<String> {
     }
 }
 
-fn local(raw: Value<'_>, o: &Object, values: &action::Values) -> Option<Mat4> {
+fn local_matrix(
+    raw: Value<'_>,
+    o: &Object,
+    values: Option<&action::Values>,
+) -> Option<(Mat4, bool)> {
     let [w, x, y, z] = o.quat;
     let mut t = Transform {
         location: o.loc.into(),
@@ -46,11 +50,10 @@ fn local(raw: Value<'_>, o: &Object, values: &action::Values) -> Option<Mat4> {
         scale: o.scale.into(),
     };
     let mut changed = false;
-    for ((name, index), &v) in values {
-        changed |= binding::apply_transform(&mut t, name, *index, v).ok()?;
-    }
-    if !changed {
-        return None;
+    if let Some(values) = values {
+        for ((name, index), &v) in values {
+            changed |= binding::apply_transform(&mut t, name, *index, v).ok()?;
+        }
     }
     let [w, x, y, z] = raw.floats("dquat");
     let delta = Transform {
@@ -71,11 +74,39 @@ fn local(raw: Value<'_>, o: &Object, values: &action::Values) -> Option<Mat4> {
         ..delta.matrix().ok()? * m
     };
     let inv = raw.floats("parentinv");
-    Some(if o.parent.is_some() && inv != [0.; 16] {
+    let out = if o.parent.is_some() && inv != [0.; 16] {
         Mat4::from_cols_array(&inv) * local
     } else {
         local
-    })
+    };
+    Some((out, changed))
+}
+
+fn local(raw: Value<'_>, o: &Object, values: &action::Values) -> Option<Mat4> {
+    let (m, changed) = local_matrix(raw, o, Some(values))?;
+    changed.then_some(m)
+}
+
+/// Sampled `parentinv * BKE_object_to_mat4(ob)` at `frame`, used by bone and
+/// vertex parenting so saved `obmat` poses are never applied twice.
+pub(super) fn parent_local(file: &Blend<'_>, raw: Value<'_>, frame: f32) -> Option<Mat4> {
+    let o = file.object(raw.old())?;
+    if let Some(data) = action::anim_data(raw)
+        && (data.action != 0 || !data.tracks.is_empty())
+    {
+        let actions: Vec<_> = file.actions().collect();
+        let stacks = fmodifier::stacks(file, &actions);
+        if let Ok(values) =
+            action::evaluate_with(&data, &actions, frame, &action::Values::new(), &stacks)
+            && let Some((m, _)) = local_matrix(raw, &o, Some(&values))
+            && m.is_finite()
+            && m.determinant().abs() > 1e-20
+        {
+            return Some(m);
+        }
+    }
+    let (m, _) = local_matrix(raw, &o, None)?;
+    (m.is_finite() && m.determinant().abs() > 1e-20).then_some(m)
 }
 
 pub(super) fn sample(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> Influences {

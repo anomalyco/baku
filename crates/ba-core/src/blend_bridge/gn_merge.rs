@@ -945,6 +945,7 @@ pub(super) fn merge_by_distance_all(
         materials: geo.materials.clone(),
         complete: geo.complete,
         unmodeled: geo.unmodeled.clone(),
+        active_uv: geo.active_uv.clone(),
         source: false,
         custom_normals: false,
         cloud: false,

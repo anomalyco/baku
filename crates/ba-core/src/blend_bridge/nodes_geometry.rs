@@ -1593,9 +1593,10 @@ pub(in crate::blend_bridge) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
             });
         }
         for id in required {
-            if file.get(id).is_none_or(|v| v.ty() != "Material")
-                || object.material_slots.iter().any(|slot| slot.material == id)
-            {
+            if object.material_slots.iter().any(|slot| slot.material == id) {
+                continue;
+            }
+            if id != 0 && file.get(id).is_none_or(|v| v.ty() != "Material") {
                 continue;
             }
             object.material_slots.push(MaterialSlot {

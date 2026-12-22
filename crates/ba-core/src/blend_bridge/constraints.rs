@@ -60,10 +60,10 @@ pub(super) fn solve(
         {
             targets.insert(old, list);
         }
-        if scene
-            .entities
-            .get(&id(old))
-            .is_some_and(|e| e.geometry != [0; 16] || instancers.contains(&old))
+        // Camera Track-To uses `camera_light::stage_camera` (`BACAM001`) so
+        // its `constraint.cc::vectomat` rounding stays bit-identical.
+        if object.int("type") != 11
+            && (scene.entities.contains_key(&id(old)) || instancers.contains(&old))
         {
             active.insert(old);
         }
@@ -205,11 +205,48 @@ pub(super) fn solve(
                 valid.insert(old, false);
                 continue;
             };
-            let Some((bone, length)) = rig.bones.get(object.string("parsubstr")) else {
+            let bone_name = object.string("parsubstr");
+            let Some(&(bone_pose, bone_len)) = rig.bones.get(bone_name) else {
                 valid.insert(old, false);
                 continue;
             };
-            pose = bone_parented_initial(rig.world, *bone, *length, before.inverse(), original);
+            let version = (
+                blend.header().version,
+                blend.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
+            );
+            let head_tail =
+                if version >= (502, 35) && object.field("parent_bone_head_tail_factor").is_some() {
+                    object.float("parent_bone_head_tail_factor")
+                } else {
+                    1.0
+                };
+            let rest_bone = blend
+                .get(parent)
+                .map(|v| v.ptr("data"))
+                .and_then(|arm_old| blend.armatures().find(|a| a.old == arm_old))
+                .and_then(|arm| arm.bones.into_iter().find(|b| b.name == bone_name));
+            let relative = rest_bone.as_ref().is_some_and(|b| b.flag & (1 << 23) != 0);
+            let frame = scene.frame as f32 + scene.subframe;
+            if let Some(parent_local) = animation::parent_local(blend, object, frame) {
+                let bone_local = if relative
+                    && let Some(rb) = &rest_bone
+                    && let rest_m = Mat4::from_cols_array_2d(&rb.rest)
+                    && rest_m.determinant().abs() > 1e-20
+                {
+                    bone_pose * rest_m.inverse()
+                } else {
+                    bone_pose * Mat4::from_translation(Vec3::new(0., bone_len * head_tail, 0.))
+                };
+                pose = rig.world * bone_local * parent_local;
+            } else {
+                pose = bone_parented_initial(
+                    rig.world,
+                    bone_pose,
+                    bone_len * head_tail,
+                    before.inverse(),
+                    original,
+                );
+            }
             if let Some(shift) = shift {
                 pose = shift * pose;
             }

@@ -913,12 +913,15 @@ fn build_glyph_geom(
             ring.reverse();
         }
     }
+    let norm = 1000.0 / units;
+    let mut unscaled: Vec<[f64; 2]> = Vec::new();
     let mut points: Vec<[f64; 2]> = Vec::new();
     let mut ring_ids: Vec<Vec<usize>> = Vec::with_capacity(count);
     for ring in &rings {
         let mut ids = Vec::with_capacity(ring.len());
         for &p in ring {
             let id = points.len();
+            unscaled.push([p[0] * norm, p[1] * norm]);
             points.push([p[0] * scale + cursor, p[1] * scale]);
             ids.push(id);
         }
@@ -935,7 +938,7 @@ fn build_glyph_geom(
                 holes.push(ring_ids[j].clone());
             }
         }
-        let tris = triangulate_group(&ring_ids[i], &holes, &points)?;
+        let tris = triangulate_group(&ring_ids[i], &holes, &unscaled)?;
         triangles.extend_from_slice(&tris);
     }
     Some(GlyphGeom {
@@ -1175,14 +1178,16 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
     let font = Font::parse(data)?;
 
     let bevel = curve
-        .field("ext2")
-        .map_or(0.0, |_| f64::from(curve.float("ext2")));
+        .field("bevel_radius")
+        .or_else(|| curve.field("ext2"))
+        .map_or(0.0, |f| f64::from(f.float("")));
     if !bevel.is_finite() || bevel != 0.0 {
         return None;
     }
     let extrude = curve
-        .field("ext1")
-        .map_or(0.0, |_| f64::from(curve.float("ext1")));
+        .field("extrude")
+        .or_else(|| curve.field("ext1"))
+        .map_or(0.0, |f| f64::from(f.float("")));
     if !extrude.is_finite() || extrude < 0.0 {
         return None;
     }

@@ -2,7 +2,7 @@
 use crate::{Error, H, NULL, require};
 use std::sync::LazyLock;
 
-pub const MAX_ENTRIES: usize = 262_144;
+pub const MAX_ENTRIES: usize = 16_777_216;
 pub const MAX_BYTES: u64 = 64 << 30;
 pub const HEADER: usize = 128;
 pub const ENTRY: usize = 64;

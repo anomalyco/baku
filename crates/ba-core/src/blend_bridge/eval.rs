@@ -218,7 +218,9 @@ fn all_edges_selected(cage: &Cage, angle: f32) -> Result<bool> {
 
 enum Step {
     Geometry(Modifier, Option<f32>),
+    #[allow(dead_code)]
     Subdivision(Modifier, u32),
+    SubdivisionUv(Modifier, u32, u8),
     Profile {
         op: ba_geonodes_gpu::Bevel,
         options: BevelGeometryOptions,
@@ -393,12 +395,18 @@ impl ExtraLayers {
         }
     }
 
-    fn remap_op(&mut self, op: &Modifier, before: &Cage, after: &Cage) {
+    fn remap_op(
+        &mut self,
+        op: &Modifier,
+        before: &Cage,
+        after: &Cage,
+        subsurf_uv: Option<(u8, u32)>,
+    ) {
         self.uv_maps.retain_mut(|(_, active, vals)| {
             if *active {
                 return true;
             }
-            match corner_uv::remap_corners(op, before, after, vals) {
+            match corner_uv::remap_corners_uv(op, before, after, vals, subsurf_uv) {
                 Ok(next) => {
                     *vals = next;
                     true
@@ -409,7 +417,7 @@ impl ExtraLayers {
         self.float2_attrs.retain_mut(|(_, domain, vals)| {
             let res = match domain {
                 ba_blend::mesh::MeshDomain::Corner => {
-                    corner_uv::remap_corners(op, before, after, vals)
+                    corner_uv::remap_corners_uv(op, before, after, vals, subsurf_uv)
                 }
                 ba_blend::mesh::MeshDomain::Point => {
                     corner_uv::remap_points(op, before, after, vals)
@@ -425,6 +433,11 @@ impl ExtraLayers {
             }
         });
         self.colors.retain_mut(|c| {
+            if matches!(op, Modifier::Subsurf(_))
+                && (c.name.starts_with(".ba_pi.") || c.name.starts_with(".ba_pb."))
+            {
+                return false;
+            }
             let res = match c.domain {
                 ba_blend::mesh::MeshDomain::Corner => {
                     corner_uv::remap_corners(op, before, after, &c.values)
@@ -495,10 +508,11 @@ impl ExtraLayers {
             }
         }
         for c in self.colors {
-            let expected = if c.domain == ba_blend::mesh::MeshDomain::Corner {
-                corners
-            } else {
-                nverts
+            let expected = match c.domain {
+                ba_blend::mesh::MeshDomain::Corner => corners,
+                ba_blend::mesh::MeshDomain::Point => nverts,
+                ba_blend::mesh::MeshDomain::Face => result.face_count(),
+                _ => continue,
             };
             if c.values.len() == expected {
                 result.colors.push(c);
@@ -831,7 +845,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                         "UV topology mismatch"
                     );
                 }
-                extra.remap_op(&solidify_mod, &cage, &next);
+                extra.remap_op(&solidify_mod, &cage, &next, None);
                 cage = next;
             }
             Step::VectorNoise(settings) => {
@@ -874,7 +888,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 )?;
                 cage.validate()?;
             }
-            Step::Geometry(op, _) | Step::Subdivision(op, _) => {
+            Step::Geometry(op, _) | Step::Subdivision(op, _) | Step::SubdivisionUv(op, _, _) => {
                 let limit = match step {
                     Step::Geometry(_, angle) => angle.as_ref(),
                     _ => None,
@@ -948,26 +962,33 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                         }
                     }
                 }
+                let subsurf_uv = match step {
+                    Step::Subdivision(_, quality) => Some((0, *quality)),
+                    Step::SubdivisionUv(_, quality, uv_smooth) => Some((*uv_smooth, *quality)),
+                    _ => None,
+                };
                 let mut next = op.apply(&engine, &cage)?;
                 if let Modifier::Subsurf(s) = op
                     && s.levels > 0
                     && !s.simple
                 {
                     let corners = match step {
-                        Step::Subdivision(_, quality) => Some((&cage, s.levels, *quality)),
+                        Step::Subdivision(_, quality) | Step::SubdivisionUv(_, quality, _) => {
+                            Some((&cage, s.levels, *quality))
+                        }
                         _ => None,
                     };
                     subdivision::project(&engine, &mut next, corners)?;
                 }
                 next.validate()?;
                 if !uv.is_empty() {
-                    uv = corner_uv::remap(op, &cage, &next, &uv)?;
+                    uv = corner_uv::remap_corners_uv(op, &cage, &next, &uv, subsurf_uv)?;
                     ensure!(
                         uv.len() == next.topology.indices.len(),
                         "UV topology mismatch"
                     );
                 }
-                extra.remap_op(op, &cage, &next);
+                extra.remap_op(op, &cage, &next, subsurf_uv);
                 if let Modifier::Bevel(bevel) = op
                     && bevel.mode == ba_geonodes_gpu::BevelMode::Edges
                     && bevel.segments == 3
@@ -1056,6 +1077,21 @@ pub(super) fn lower(
     skin: Option<Vec<[f32; 3]>>,
     remaining: &mut usize,
 ) -> Result<RenderMesh> {
+    if !(object.hide_viewport && object.hide_render) {
+        let mut single = object
+            .modifiers
+            .iter()
+            .filter(|m| m.show_render && m.kind != "COLLISION")
+            .peekable();
+        if let Some(&m) = single.peek()
+            && m.kind == "PARTICLE_SYSTEM"
+            && single.clone().count() == 1
+            && particle_geometry::is_path_hair(file, m.old)
+            && let Some(raw) = file.get(m.old)
+        {
+            return particle_geometry::lower(raw, object, mesh, slots, remaining);
+        }
+    }
     lower_with_cage(file, mesh, object, slots, skin, remaining, None)
 }
 
@@ -1224,8 +1260,9 @@ pub(super) fn particle_instances(
     key: &impl Fn(&[u8], u64) -> Id,
     objects: &[Object],
     remaining: &mut usize,
+    dupli_order: &mut std::collections::HashMap<u64, Vec<Id>>,
 ) -> Result<()> {
-    particle_geometry::instances(file, scene, key, objects, remaining)
+    particle_geometry::instances(file, scene, key, objects, remaining, dupli_order)
 }
 
 /// Evaluate the emitter mesh at the particle system modifier's position.
@@ -1482,6 +1519,60 @@ fn run_stack<'a>(
     stop: Option<u64>,
     mut evaluated_cage: Option<&mut Option<Mesh>>,
 ) -> Result<StackResult> {
+    let active: Vec<_> = active.collect();
+    let has_nodes = active.iter().any(|m| m.kind == "NODES");
+    let has_bevel = active.iter().any(|m| m.kind == "BEVEL");
+    let mut enriched_source: Option<Mesh> = None;
+    if has_nodes
+        && !has_bevel
+        && source.old != 0
+        && !source.colors.iter().any(|c| c.name.starts_with(".ba_p"))
+        && let Ok((gattrs, _)) = file.generic_attributes(source)
+    {
+        let mut extra_cols = Vec::new();
+        for ga in gattrs {
+            if ga.name.starts_with('.') || ga.domain != ba_blend::mesh::MeshDomain::Point {
+                continue;
+            }
+            match ga.values {
+                ba_blend::mesh::AttributeValues::Float(f) if f.len() == source.positions.len() => {
+                    extra_cols.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pf.{}", ga.name),
+                        domain: ba_blend::mesh::MeshDomain::Point,
+                        values: f.iter().map(|&v| [v, 0.0, 0.0, 1.0]).collect(),
+                    });
+                    if !source.colors.iter().any(|c| c.name == ga.name) {
+                        extra_cols.push(ba_blend::mesh::ColorAttribute {
+                            name: ga.name,
+                            domain: ba_blend::mesh::MeshDomain::Point,
+                            values: f.into_iter().map(|v| [v, v, v, 1.0]).collect(),
+                        });
+                    }
+                }
+                ba_blend::mesh::AttributeValues::Vector(v) if v.len() == source.positions.len() => {
+                    extra_cols.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pv.{}", ga.name),
+                        domain: ba_blend::mesh::MeshDomain::Point,
+                        values: v.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect(),
+                    });
+                    if !source.colors.iter().any(|c| c.name == ga.name) {
+                        extra_cols.push(ba_blend::mesh::ColorAttribute {
+                            name: ga.name,
+                            domain: ba_blend::mesh::MeshDomain::Point,
+                            values: v.into_iter().map(|[x, y, z]| [x, y, z, 1.0]).collect(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !extra_cols.is_empty() {
+            let mut cloned = source.clone();
+            cloned.colors.extend(extra_cols);
+            enriched_source = Some(cloned);
+        }
+    }
+    let source = enriched_source.as_ref().unwrap_or(source);
     let mut current: Option<Mesh> = None;
     // Attributes of `current` while it is the result of a node graph.
     let mut carry: Option<mesh_nodes::Geo> = None;
@@ -1495,13 +1586,9 @@ fn run_stack<'a>(
     // authored mesh itself.
     let mut beveled = false;
     let mut masked_current = false;
+    let mut ordered_current = false;
     let mut prev_deform_cos: Option<Vec<[f32; 3]>> = None;
     let mut stack = Vec::new();
-    // The node interpreter keeps materials and selection in `carry`, which
-    // no bevel kernel reads. A node modifier with a bevel anywhere below it
-    // therefore takes the constant-chain decoder, as at base, or the stack
-    // declines there.
-    let active: Vec<_> = active.collect();
     let last_bevel = active.iter().rposition(|m| m.kind == "BEVEL");
     let mut active = active.into_iter().enumerate().peekable();
     while let Some((index, m)) = active.next() {
@@ -1516,6 +1603,7 @@ fn run_stack<'a>(
         let carried = carry.take();
         let after_bevel = std::mem::take(&mut beveled);
         let after_mask = std::mem::take(&mut masked_current);
+        let mut after_ordered = std::mem::take(&mut ordered_current);
         let prev_cos = if m.kind == "ARMATURE" {
             prev_deform_cos.take()
         } else {
@@ -1621,7 +1709,7 @@ fn run_stack<'a>(
         if stack.is_empty()
             && !matches!(
                 m.kind.as_str(),
-                "EDGE_SPLIT" | "WEIGHTED_NORMAL" | "SUBSURF" | "MULTIRES"
+                "EDGE_SPLIT" | "WEIGHTED_NORMAL" | "SUBSURF" | "MULTIRES" | "BOOLEAN"
             )
         {
             let custom = current.as_ref().unwrap_or(source).custom_normals.as_ref();
@@ -1649,12 +1737,21 @@ fn run_stack<'a>(
                 | "WEIGHT_VG_MIX"
         ) {
             if !stack.is_empty() {
+                let subsurf_ord = (current.is_none() || after_ordered)
+                    && stack.len() == 1
+                    && matches!(
+                        &stack[0],
+                        Step::Subdivision(Modifier::Subsurf(s), _)
+                            | Step::SubdivisionUv(Modifier::Subsurf(s), _, _)
+                            if !s.simple && (1..=6).contains(&s.levels)
+                    );
                 current = Some(evaluate(
                     current.as_ref().unwrap_or(source),
                     &stack,
                     remaining,
                 )?);
                 stack.clear();
+                after_ordered = subsurf_ord;
             }
             if m.kind == "MASK"
                 && let Some(cur) = current.as_mut()
@@ -1687,6 +1784,8 @@ fn run_stack<'a>(
                     "CORRECTIVE_SMOOTH" => {
                         let mut output = current.take().unwrap_or_else(|| source.clone());
                         stack_geometry::corrective(
+                            file,
+                            object,
                             file.get(m.old).context("missing corrective smooth")?,
                             &mut output,
                             remaining,
@@ -1698,28 +1797,31 @@ fn run_stack<'a>(
                             current.is_none() || !mesh.weights.is_empty(),
                             "missing generated mask weights"
                         );
-                        let masked =
+                        let mut masked =
                             mask_geometry::apply(file.get(m.old).context("missing mask")?, mesh)
                                 .context("unsupported mask")?;
-                        let next_nodes =
-                            active.peek().is_some_and(|(_, next)| next.kind == "NODES");
-                        // A later polygon-only planner cannot carry loose
-                        // domains. Check now, before any buffered step.
-                        if active.peek().is_some() && !next_nodes {
-                            let mut vertices = vec![false; masked.positions.len()];
-                            let mut edges = vec![false; masked.edges.len()];
-                            for &v in &masked.corner_verts {
-                                *vertices
-                                    .get_mut(v as usize)
-                                    .context("invalid mask vertex")? = true;
-                            }
-                            for &e in &masked.corner_edges {
-                                *edges.get_mut(e as usize).context("invalid mask edge")? = true;
-                            }
-                            ensure!(
-                                !vertices.contains(&false) && !edges.contains(&false),
-                                "unsupported loose mask topology"
-                            );
+                        let keep_loose = active.peek().is_none_or(|(_, next)| {
+                            matches!(
+                                next.kind.as_str(),
+                                "NODES"
+                                    | "MASK"
+                                    | "ARMATURE"
+                                    | "LATTICE"
+                                    | "SMOOTH"
+                                    | "CORRECTIVE_SMOOTH"
+                                    | "MESH_DEFORM"
+                                    | "SHRINKWRAP"
+                                    | "CAST"
+                                    | "WARP"
+                                    | "CURVE"
+                                    | "VERTEX_WEIGHT_MIX"
+                                    | "WEIGHT_VG_MIX"
+                                    | "SIMPLE_DEFORM"
+                            )
+                        });
+                        if !keep_loose {
+                            compact_polygon_domain(&mut masked)
+                                .context("invalid mask polygon compaction")?;
                         }
                         masked_current = true;
                         Some(masked)
@@ -1761,6 +1863,16 @@ fn run_stack<'a>(
                 }
                 .context("unsupported deformation")?,
             );
+            if m.kind != "EDGE_SPLIT" {
+                ordered_current = after_ordered || masked_current || index == 0;
+                if m.kind != "MASK"
+                    && let (Some(mut g), Some(cur)) = (carried, current.as_ref())
+                    && g.positions.len() == cur.positions.len()
+                {
+                    g.positions.clone_from(&cur.positions);
+                    carry = Some(g);
+                }
+            }
             continue;
         }
         if m.kind == "MULTIRES" {
@@ -1800,7 +1912,10 @@ fn run_stack<'a>(
             // points; there are no polygon stencils to evaluate.
             let (levels, simple) = match stack.as_slice() {
                 [] => (0, true),
-                [Step::Subdivision(Modifier::Subsurf(s), _)] => (s.levels, s.simple),
+                [
+                    Step::Subdivision(Modifier::Subsurf(s), _)
+                    | Step::SubdivisionUv(Modifier::Subsurf(s), _, _),
+                ] => (s.levels, s.simple),
                 _ => anyhow::bail!("unsupported pre-skin stack"),
             };
             current = Some(
@@ -1820,6 +1935,7 @@ fn run_stack<'a>(
         if m.kind == "ARMATURE" {
             // Only an armature below other modifiers reaches this point: it
             // deforms what they generated, with the weights they propagated.
+            let was_ordered = stack.is_empty() && (current.is_none() || after_ordered);
             let mut mesh = if stack.is_empty() {
                 current.take().unwrap_or_else(|| source.clone())
             } else {
@@ -1839,6 +1955,13 @@ fn run_stack<'a>(
                     .context("unsupported armature stack")?;
             prev_deform_cos = Some(saved_prev);
             mesh.normals.clear();
+            ordered_current = was_ordered;
+            if let Some(mut g) = carried
+                && g.positions.len() == mesh.positions.len()
+            {
+                g.positions.clone_from(&mesh.positions);
+                carry = Some(g);
+            }
             current = Some(mesh);
             continue;
         }
@@ -1860,26 +1983,32 @@ fn run_stack<'a>(
         if m.kind == "NODES" {
             // The interpreter reads Blender's element order off a mesh: the
             // authored one, or the general bevel's result with every layer
-            // the authored mesh had.
-            let ordered = stack.is_empty()
-                && (current.is_none()
-                    || (after_bevel && source.custom_normals.is_none())
-                    || after_mask);
+            // the authored mesh had, or an order-preserving deform/Subsurf step.
             if !stack.is_empty() {
+                let subsurf_ord = (current.is_none() || after_ordered)
+                    && stack.len() == 1
+                    && matches!(
+                        &stack[0],
+                        Step::Subdivision(Modifier::Subsurf(s), _)
+                            | Step::SubdivisionUv(Modifier::Subsurf(s), _, _)
+                            if !s.simple && (1..=6).contains(&s.levels)
+                    );
                 current = Some(evaluate(
                     current.as_ref().unwrap_or(source),
                     &stack,
                     remaining,
                 )?);
                 stack.clear();
+                after_ordered = subsurf_ord;
             }
+            if let Some(cur) = current.as_mut() {
+                stack_geometry::edges(cur)?;
+            }
+            let ordered = current.is_none()
+                || after_ordered
+                || (after_bevel && source.custom_normals.is_none())
+                || after_mask;
             let mesh = current.as_ref().unwrap_or(source);
-            if let Some(generated) =
-                surface_geometry::evaluate(file, object, m.old, mesh, remaining)
-            {
-                current = Some(generated);
-                continue;
-            }
             // An earlier step that dropped the vertex weights leaves a mesh
             // the interpreter cannot hand on: it would give every vertex
             // an empty list where Blender still has the weights.
@@ -1901,7 +2030,14 @@ fn run_stack<'a>(
                 && let Ok(generated) = nodes_mesh::lower(file, &geo, object, mesh)
             {
                 current = Some(generated);
+                ordered_current = true;
                 carry = Some(geo);
+                continue;
+            }
+            if let Some(generated) =
+                surface_geometry::evaluate(file, object, m.old, mesh, remaining)
+            {
+                current = Some(generated);
                 continue;
             }
             if let Some(generated) = nodes_geometry::evaluate(file, object, m.old, mesh, remaining)
@@ -1963,6 +2099,9 @@ fn run_stack<'a>(
             continue;
         }
         if m.kind == "BOOLEAN" {
+            if let Some(cur) = current.as_mut() {
+                cur.custom_normals = None;
+            }
             let operand =
                 boolean::decode(file, object, m, remaining).context("unsupported boolean")?;
             stack.push(Step::Boolean(operand));
@@ -2119,11 +2258,22 @@ fn run_stack<'a>(
                 continue;
             }
             if matches!(&op, Modifier::Subsurf(_)) {
-                // Blender 2.80 migration sets missing quality to min(renderLevels, 3).
+                // Blender 2.80 migration sets missing quality to min(renderLevels, 3)
+                // and converts legacy eSubsurfModifierFlag_SubsurfUv_DEPRECATED (1 << 3)
+                // into SUBSURF_UV_SMOOTH_PRESERVE_CORNERS (1).
                 let quality = raw
                     .field("quality")
                     .map_or_else(|| raw.int("renderLevels").min(3), |v| v.int(""));
-                stack.push(Step::Subdivision(op, quality.clamp(1, 10) as u32));
+                let uv_smooth = raw.field("uv_smooth").map_or_else(
+                    || u8::from(raw.int("flags") & (1 << 3) != 0),
+                    |v| v.int("").clamp(0, 5) as u8,
+                );
+                stack.push(Step::SubdivisionUv(
+                    op,
+                    quality.clamp(1, 10) as u32,
+                    uv_smooth,
+                ));
+                ordered_current = after_ordered;
                 // A following Mirror compacts the source and copy in
                 // vertex-index order. Establish Blender's coarse-edge
                 // and face-grid order before it builds those maps.
@@ -2239,7 +2389,8 @@ fn evaluate_ordered(
                 }
             }
             Step::Geometry(Modifier::Subsurf(s), _)
-            | Step::Subdivision(Modifier::Subsurf(s), _) => {
+            | Step::Subdivision(Modifier::Subsurf(s), _)
+            | Step::SubdivisionUv(Modifier::Subsurf(s), _, _) => {
                 subdiv_order::restore(input, s.levels, &mut output).context("unordered subsurf")?;
                 if let Some(flags) = selected.as_deref_mut() {
                     let cells = 1usize
@@ -2329,7 +2480,117 @@ fn finish_with_cage(
     geometry::lower_owned(final_mesh, slots.to_vec())
 }
 
+fn compact_polygon_domain(mesh: &mut Mesh) -> Option<()> {
+    if mesh.corner_verts.is_empty() {
+        mesh.positions.clear();
+        mesh.weights.clear();
+        mesh.edges.clear();
+        mesh.sharp_edge.clear();
+        mesh.corner_edges.clear();
+        mesh.face_offsets = vec![0];
+        mesh.material_indices.clear();
+        mesh.sharp_face.clear();
+        mesh.uvs = Vec::new().into();
+        mesh.uv_maps.clear();
+        mesh.float2_attributes.clear();
+        mesh.colors.clear();
+        mesh.normals.clear();
+        mesh.custom_normals = None;
+        return Some(());
+    }
+    let mut used_v = vec![false; mesh.positions.len()];
+    let mut used_e = vec![false; mesh.edges.len()];
+    for &v in &mesh.corner_verts {
+        *used_v.get_mut(v as usize)? = true;
+    }
+    for &e in &mesh.corner_edges {
+        *used_e.get_mut(e as usize)? = true;
+    }
+    if !used_v.contains(&false) && !used_e.contains(&false) {
+        return Some(());
+    }
+    let mut v_map = vec![-1i32; mesh.positions.len()];
+    let mut new_pos = Vec::new();
+    let mut new_weights = Vec::new();
+    let mut kept_points = Vec::new();
+    for (i, &keep) in used_v.iter().enumerate() {
+        if keep {
+            v_map[i] = new_pos.len() as i32;
+            new_pos.push(mesh.positions[i]);
+            if let Some(w) = mesh.weights.get(i) {
+                new_weights.push(w.clone());
+            }
+            kept_points.push(i);
+        }
+    }
+    let mut e_map = vec![-1i32; mesh.edges.len()];
+    let mut new_edges = Vec::new();
+    let mut new_sharp_edge = Vec::new();
+    for (i, &keep) in used_e.iter().enumerate() {
+        if keep {
+            let [a, b] = mesh.edges[i];
+            let (na, nb) = (*v_map.get(a as usize)?, *v_map.get(b as usize)?);
+            if na < 0 || nb < 0 {
+                return None;
+            }
+            e_map[i] = new_edges.len() as i32;
+            new_edges.push([na, nb]);
+            new_sharp_edge.push(mesh.sharp_edge.get(i).copied().unwrap_or(false));
+        }
+    }
+    for v in &mut mesh.corner_verts {
+        *v = *v_map.get(*v as usize)?;
+        if *v < 0 {
+            return None;
+        }
+    }
+    for e in &mut mesh.corner_edges {
+        *e = *e_map.get(*e as usize)?;
+        if *e < 0 {
+            return None;
+        }
+    }
+    for attr in &mut mesh.float2_attributes {
+        if attr.domain == ba_blend::mesh::MeshDomain::Point
+            && attr.values.len() == mesh.positions.len()
+        {
+            attr.values = kept_points.iter().map(|&p| attr.values[p]).collect();
+        }
+    }
+    for color in &mut mesh.colors {
+        if color.domain == ba_blend::mesh::MeshDomain::Point
+            && color.values.len() == mesh.positions.len()
+        {
+            color.values = kept_points.iter().map(|&p| color.values[p]).collect();
+        }
+    }
+    mesh.positions = new_pos;
+    mesh.weights = new_weights;
+    mesh.edges = new_edges;
+    mesh.sharp_edge = new_sharp_edge;
+    mesh.normals.clear();
+    mesh.custom_normals = None;
+    Some(())
+}
+
 fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
+    if mesh.corner_verts.is_empty()
+        && (mesh.positions.is_empty()
+            || stack.iter().all(|s| {
+                matches!(
+                    s,
+                    Step::Subdivision(..)
+                        | Step::SubdivisionUv(..)
+                        | Step::Geometry(Modifier::Subsurf(_), _)
+                )
+            }))
+    {
+        return Ok(Mesh {
+            old: mesh.old,
+            face_offsets: vec![0],
+            ..Default::default()
+        });
+    }
     ensure!(!mesh.corner_verts.is_empty(), "empty modifier cage");
     if let [
         Step::Profile {
@@ -2376,8 +2637,11 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
         return Ok(grid);
     }
     let mut evaluated = polygon_mesh(mesh, stack, remaining)?;
-    if let [Step::Geometry(Modifier::Subsurf(s), _) | Step::Subdivision(Modifier::Subsurf(s), _)] =
-        stack
+    if let [
+        Step::Geometry(Modifier::Subsurf(s), _)
+        | Step::Subdivision(Modifier::Subsurf(s), _)
+        | Step::SubdivisionUv(Modifier::Subsurf(s), _, _),
+    ] = stack
         && s.levels == 1
     {
         subdivision::restore_order(mesh, &mut evaluated);

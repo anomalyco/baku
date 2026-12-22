@@ -438,41 +438,18 @@ impl Blend<'_> {
             .get(mesh.old)
             .filter(|v| v.ty() == "Mesh")
             .ok_or(Error::Invalid("missing mesh ID"))?;
-        if id.field("attribute_storage").is_none() {
-            return Ok((Vec::new(), false));
-        }
         let endian = self.header().endian;
-        let attrs = read_storage_attrs(self, id)?;
+        let has_storage = id.field("attribute_storage").is_some();
+        let attrs = if has_storage {
+            read_storage_attrs(self, id)?
+        } else {
+            Vec::new()
+        };
         let stored = id
             .field("attribute_storage")
             .map_or(0, |storage| storage.int("dna_attributes_num"));
-        let mut complete = usize::try_from(stored).is_ok_and(|count| count == attrs.len());
-        // Files before 5.1.19 have the storage struct but keep attributes in
-        // CustomData layers, which are not decoded here.
-        if stored == 0 && !mesh.positions.is_empty() {
-            complete = false;
-        }
-        for names in [
-            ["vert_data", "vdata"],
-            ["edge_data", "edata"],
-            ["face_data", "pdata"],
-            ["corner_data", "ldata"],
-        ] {
-            // Only layers Blender never turns into a named attribute leave
-            // the list complete: legacy topology, vertex groups, origin
-            // indices, caches, multires grids and custom normals. Generic
-            // layers, legacy UVs and colors, face maps, bevel weights,
-            // creases, masks, skin vertices (`mesh_skin_to_generic`) and
-            // Freestyle marks all become attributes when the file loads.
-            if read_layers(self, id, &names)?.iter().any(|layer| {
-                !matches!(
-                    layer.layer_type,
-                    0 | 2 | 3 | 4 | 7 | 8 | 13 | 14 | 18 | 19 | 23 | 25..=28 | 31 | 33 | 35 | 39..=41
-                )
-            }) {
-                complete = false;
-            }
-        }
+        let mut complete =
+            !has_storage || usize::try_from(stored).is_ok_and(|count| count == attrs.len());
         let mut out = Vec::new();
         for attr in attrs {
             if matches!(
@@ -503,6 +480,10 @@ impl Blend<'_> {
                 7 => AttributeValues::Vector(decode_attr(&attr, Some(count), |b| {
                     decode_f32::<3>(b, endian)
                 })?),
+                DT_FLOAT2 | DT_COLOR_BYTE | DT_COLOR_FLOAT => {
+                    // Already decoded into `Mesh::float2_attributes` / `uv_maps` and `Mesh::colors`.
+                    continue;
+                }
                 _ => {
                     complete = false;
                     continue;
@@ -514,6 +495,145 @@ impl Blend<'_> {
                 values,
                 single: attr.single,
             });
+        }
+
+        // Files before 5.1.19 store generic attributes in CustomData layers.
+        let flayers = read_layers(self, id, &["face_data", "pdata"])?;
+        let mpoly: Option<&[u8]> = flayers
+            .iter()
+            .find(|layer| layer.layer_type == CD_MPOLY)
+            .map(|layer| layer.bytes)
+            .or_else(|| id.data("mpoly"));
+        let faces_n = field_count(id, "faces_num", "totpoly")?;
+        let (_, face_order) = extract_face_offsets(
+            self,
+            id,
+            &[],
+            mpoly,
+            faces_n,
+            mesh.corner_verts.len(),
+            endian,
+        )
+        .unwrap_or_default();
+        if !face_order.is_empty() {
+            complete = false;
+        }
+        let vlayers = read_layers(self, id, &["vert_data", "vdata"])?;
+        if vlayers.iter().any(|l| l.layer_type == CD_MVERT) || id.ptr("mvert") != 0 {
+            // Legacy MVert/MEdge flags synthesize selection/sharpness layers on load.
+            complete = false;
+        }
+        for (names, domain, count) in [
+            (
+                ["vert_data", "vdata"],
+                MeshDomain::Point,
+                mesh.positions.len(),
+            ),
+            (["edge_data", "edata"], MeshDomain::Edge, mesh.edges.len()),
+            (["face_data", "pdata"], MeshDomain::Face, mesh.face_count()),
+            (
+                ["corner_data", "ldata"],
+                MeshDomain::Corner,
+                mesh.corner_verts.len(),
+            ),
+        ] {
+            for layer in read_layers(self, id, &names)? {
+                if layer.name.is_empty()
+                    || matches!(
+                        layer.name,
+                        "position" | ".edge_verts" | ".corner_vert" | ".corner_edge"
+                    )
+                    || out
+                        .iter()
+                        .any(|a: &GenericAttribute| a.name == layer.name && a.domain == domain)
+                {
+                    if !matches!(
+                        layer.layer_type,
+                        0 | 2 | 3 | 4 | 7 | 8 | 10 | 11 | 13 | 14 | 16 | 17 | 18 | 19 | 23
+                            | 25..=28 | 31 | 33 | 35 | 39..=41 | 46..=50
+                    ) {
+                        complete = false;
+                    }
+                    continue;
+                }
+                if !face_order.is_empty() && matches!(domain, MeshDomain::Face | MeshDomain::Corner)
+                {
+                    complete = false;
+                    continue;
+                }
+                let values = match layer.layer_type {
+                    CD_PROP_BOOL => {
+                        if layer_count(Some(count), &layer, 1, 0).is_err() {
+                            complete = false;
+                            continue;
+                        }
+                        AttributeValues::Bool(
+                            layer.bytes[..count].iter().map(|&b| b != 0).collect(),
+                        )
+                    }
+                    CD_PROP_INT32 => {
+                        if layer_count(Some(count), &layer, 4, 0).is_err() {
+                            complete = false;
+                            continue;
+                        }
+                        AttributeValues::Int(
+                            (0..count)
+                                .map(|i| i32_at(layer.bytes, i * 4, endian))
+                                .collect::<Result<_>>()?,
+                        )
+                    }
+                    10 => {
+                        if layer_count(Some(count), &layer, 4, 0).is_err() {
+                            complete = false;
+                            continue;
+                        }
+                        AttributeValues::Float(
+                            (0..count)
+                                .map(|i| f32_at(layer.bytes, i * 4, endian))
+                                .collect::<Result<_>>()?,
+                        )
+                    }
+                    CD_PROP_FLOAT3 => {
+                        if layer_count(Some(count), &layer, 12, 0).is_err() {
+                            complete = false;
+                            continue;
+                        }
+                        AttributeValues::Vector(
+                            (0..count)
+                                .map(|i| decode_f32::<3>(&layer.bytes[i * 12..i * 12 + 12], endian))
+                                .collect::<Result<_>>()?,
+                        )
+                    }
+                    CD_MLOOPUV | CD_PROP_FLOAT2 | CD_PROP_BYTE_COLOR | CD_PROP_COLOR
+                    | CD_PROP_INT32_2D => continue,
+                    0
+                    | 2
+                    | 3
+                    | 4
+                    | 7
+                    | 8
+                    | 13
+                    | 14
+                    | 18
+                    | 19
+                    | 23
+                    | 25..=28
+                    | 31
+                    | 33
+                    | 35
+                    | 39..=41 => continue,
+                    _ => {
+                        complete = false;
+                        continue;
+                    }
+                };
+                out.push(GenericAttribute {
+                    name: layer.name.to_owned(),
+                    domain,
+                    values,
+                    single: false,
+                });
+            }
         }
         Ok((out, complete))
     }

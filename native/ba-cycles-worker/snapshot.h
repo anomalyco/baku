@@ -521,7 +521,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   const auto deform = r.hash();
   r.end();
   require(!flags || !m.n.empty(), "missing corner normals");
-  require(!m.material.empty() && !m.flags.empty(), "missing triangle material or flags");
+  require(!t || (!m.material.empty() && !m.flags.empty()), "missing triangle material or flags");
   if (deform != Hash{} || keys)
     sample = nullptr;
   // Rehydrate the original center and normals when a source sample
@@ -697,8 +697,19 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   std::map<Hash, Bytes> grids;
   std::map<std::pair<Hash,Hash>,StrandKeys> strands;
   std::map<Id, ParticleHairAsset> particle_hair_assets;
+  std::map<Id, uint32_t> actor_order;
   for (auto &[id, h] : images) {
     auto data = store.get(h, 13).bytes;
+    if (data.size() >= 12 && std::equal(data.begin(), data.begin() + 8, "BAORD001")) {
+      Reader ord{data.subspan(8)};
+      const auto cnt = ord.u32();
+      require(ord.bytes.size() == uint64_t(cnt) * 16, "invalid object order table");
+      for (uint32_t rank_i = 0; rank_i < cnt; ++rank_i) {
+        actor_order.try_emplace(ord.id(), rank_i);
+      }
+      ord.end();
+      continue;
+    }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAHAIR01")) {
       Reader keys{data.subspan(8)};
       const auto p = keys.hash(), t = keys.hash();
@@ -1186,6 +1197,62 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     sync.visibility = visibility;
     sync.world.hash = world_graph;
     changes.structural = true;
+  }
+  if (!actor_order.empty()) {
+    std::map<ccl::Object *, std::pair<uint32_t, uint32_t>> rank;
+    constexpr uint32_t kUnranked = 0x7ffffffeu;
+    for (const auto &[id, actor] : sync.objects) {
+      if (actor.node) {
+        auto it = actor_order.find(id);
+        rank.emplace(actor.node, std::pair{it != actor_order.end() ? it->second : kUnranked, 0u});
+      }
+    }
+    uint32_t hair_sub = 1;
+    for (const auto &[asset_id, slot] : sync.particle_hair) {
+      if (slot.object) {
+        auto it = actor_order.find(slot.entity);
+        rank.emplace(slot.object,
+                     std::pair{it != actor_order.end() ? it->second : kUnranked, hair_sub++});
+      }
+    }
+    for (const auto &[id, slot] : sync.lights) {
+      if (slot.node) {
+        auto it = actor_order.find(id);
+        rank.emplace(slot.node, std::pair{it != actor_order.end() ? it->second : kUnranked, 0u});
+      }
+    }
+    if (sync.background) {
+      rank.emplace(sync.background, std::pair{0xffffffffu, 0u});
+    }
+    auto key_of = [&](ccl::Object *obj) {
+      auto it = rank.find(obj);
+      return it != rank.end() ? it->second : std::pair{kUnranked, 0u};
+    };
+    bool sorted = true;
+    for (size_t i = 1; i < scene.objects.size(); ++i) {
+      if (key_of(scene.objects[i]) < key_of(scene.objects[i - 1])) {
+        sorted = false;
+        break;
+      }
+    }
+    if (!sorted) {
+      const size_t n = scene.objects.size();
+      std::vector<size_t> perm(n);
+      for (size_t i = 0; i < n; ++i)
+        perm[i] = i;
+      std::stable_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
+        return key_of(scene.objects[a]) < key_of(scene.objects[b]);
+      });
+      std::vector<ccl::unique_ptr<ccl::Object>> owned(n);
+      for (size_t i = 0; i < n; ++i)
+        owned[i] = scene.objects.steal(i);
+      for (size_t i = 0; i < n; ++i)
+        scene.objects.replace(i, std::move(owned[perm[i]]));
+      changes.structural = true;
+      ++changes.objects;
+      scene.object_manager->tag_update(&scene, ccl::ObjectManager::UPDATE_ALL);
+      scene.light_manager->tag_update(&scene, ccl::LightManager::UPDATE_ALL);
+    }
   }
   store.finish();
   for (const auto &[hash, asset] : sync.images) {

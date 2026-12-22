@@ -376,8 +376,17 @@ fn prototype(
             slots.push(fallback_material(namespace, scene));
         }
         let mut remaining = usize::MAX;
+        let mut eval_cage = None;
         let mut lowered = if member.modifiers.iter().any(|m| m.show_render) {
-            match eval::lower(mesh_doc, &mut mesh, member, &slots, None, &mut remaining) {
+            match eval::lower_with_cage(
+                mesh_doc,
+                &mut mesh,
+                member,
+                &slots,
+                None,
+                &mut remaining,
+                Some(&mut eval_cage),
+            ) {
                 Ok(result) => result,
                 Err(_) => geometry::lower(&mesh, slots.clone())?,
             }
@@ -398,14 +407,9 @@ fn prototype(
         {
             lowered.uv.resize(lowered.indices.len() * 3, [0.; 2]);
         }
-        if !mesh.colors.is_empty()
-            && member
-                .modifiers
-                .iter()
-                .filter(|m| m.show_render)
-                .all(|m| matches!(m.kind.as_str(), "ARMATURE" | "DISPLACE"))
-        {
-            geometry::colors(&mesh, &mut lowered, scene)?;
+        let color_src = eval_cage.as_ref().unwrap_or(&mesh);
+        if !color_src.colors.is_empty() {
+            geometry::colors(color_src, &mut lowered, scene)?;
         }
         let geometry = key(
             key(namespace, b"collection", file as u64),
@@ -578,12 +582,25 @@ fn per_copy(file: &Blend<'_>, material: Value<'_>) -> bool {
 /// libraries are resolved through the same confined graph as the rest of
 /// the bridge; members without a scene entity receive one shared prototype
 /// mesh evaluated in their defining document.
+#[allow(dead_code)]
 pub(in crate::blend_bridge) fn render_instances(
     file: &Blend<'_>,
     dir: &Path,
     scene: &mut Scene,
     namespace: Id,
     posed: impl Fn(u64) -> bool,
+) -> Result<()> {
+    let mut unused = HashMap::new();
+    render_instances_ordered(file, dir, scene, namespace, posed, &mut unused)
+}
+
+pub(in crate::blend_bridge) fn render_instances_ordered(
+    file: &Blend<'_>,
+    dir: &Path,
+    scene: &mut Scene,
+    namespace: Id,
+    posed: impl Fn(u64) -> bool,
+    dupli_order: &mut HashMap<u64, Vec<Id>>,
 ) -> Result<()> {
     if scene.render.shutter[0] < scene.render.shutter[1]
         || file.evaluation() != InstanceMode::Render
@@ -889,6 +906,10 @@ pub(in crate::blend_bridge) fn render_instances(
         if !scene.entities.contains_key(&entity_id) {
             copied_roots.insert(instance.path[0]);
         }
+        dupli_order
+            .entry(instance.path[0])
+            .or_default()
+            .push(entity_id);
         scene.entities.entry(entity_id).or_insert(entity);
         if let Some((doc, light_file, light)) = light_data {
             let base = base_dir(dir, &linked, light_file);

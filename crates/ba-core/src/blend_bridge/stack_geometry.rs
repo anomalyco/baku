@@ -129,61 +129,339 @@ pub(super) fn array_source(mesh: &Mesh, cage: &super::Cage, copies: usize) -> Op
     })
 }
 
-/// The Only Smooth mode has no rest/bind correction. Each iteration reads
-/// the preceding complete position stream and accumulates undirected edge
-/// deltas, resetting both the delta and length sum between iterations.
+fn safe_acos_approx(x: f32) -> f32 {
+    let f = x.abs();
+    let m = if f < 1.0 { f } else { 1.0 };
+    let a = (1.0 - m).sqrt()
+        * (std::f32::consts::FRAC_PI_2
+            + m * (-0.213_300_99 + m * (0.077_980_48 - m * 0.021_640_95)));
+    if x < 0.0 { std::f32::consts::PI - a } else { a }
+}
+
+fn calc_tangent_loop(prev: Vec3, next: Vec3) -> Option<glam::Mat3> {
+    let eps = f32::EPSILON * 10.0;
+    if (prev.x - next.x).abs() <= eps
+        && (prev.y - next.y).abs() <= eps
+        && (prev.z - next.z).abs() <= eps
+    {
+        return None;
+    }
+    let t2 = prev.cross(next).normalize_or_zero();
+    let t0 = (prev + next).normalize_or_zero();
+    let t1 = t2.cross(t0);
+    Some(glam::Mat3::from_cols(t0, t1, t2))
+}
+
+fn calc_tangent_spaces(
+    mesh: &Mesh,
+    coords: &[[f32; 3]],
+    with_weights: bool,
+) -> (Vec<glam::Mat3>, Vec<f32>, Vec<f32>) {
+    let nc = mesh.corner_verts.len();
+    let nv = coords.len();
+    let mut spaces = vec![glam::Mat3::IDENTITY; nc];
+    let mut weights = if with_weights {
+        vec![0.0f32; nc]
+    } else {
+        Vec::new()
+    };
+    let mut per_vert = if with_weights {
+        vec![0.0f32; nv]
+    } else {
+        Vec::new()
+    };
+    for pair in mesh.face_offsets.windows(2) {
+        let start = pair[0] as usize;
+        let term = pair[1] as usize;
+        if term < start + 3 || term > nc {
+            continue;
+        }
+        let mut prev_c = term - 2;
+        let mut curr_c = term - 1;
+        let mut v_prev = (Vec3::from(coords[mesh.corner_verts[prev_c] as usize])
+            - Vec3::from(coords[mesh.corner_verts[curr_c] as usize]))
+        .normalize_or_zero();
+        for next_c in start..term {
+            let v_curr_idx = mesh.corner_verts[curr_c] as usize;
+            let v_next_idx = mesh.corner_verts[next_c] as usize;
+            let v_next = (Vec3::from(coords[v_curr_idx]) - Vec3::from(coords[v_next_idx]))
+                .normalize_or_zero();
+            if let Some(ts) = calc_tangent_loop(v_prev, v_next) {
+                spaces[curr_c] = ts;
+                if with_weights {
+                    let w = safe_acos_approx(v_next.dot(v_prev)).abs();
+                    weights[curr_c] = w;
+                    per_vert[v_curr_idx] += w;
+                }
+            }
+            v_prev = v_next;
+            let _ = prev_c;
+            prev_c = curr_c;
+            curr_c = next_c;
+        }
+    }
+    (spaces, weights, per_vert)
+}
+
+fn smooth_positions(
+    edges: &[[i32; 2]],
+    coords: &mut [[f32; 3]],
+    degree: &[f32],
+    smooth_weights: Option<&[f32]>,
+    weighted: bool,
+    factor: f32,
+    iterations: usize,
+) -> Result<()> {
+    let n = coords.len();
+    if weighted {
+        let lambda = factor * 2.0;
+        let mut delta = vec![glam::Vec4::ZERO; n];
+        for _ in 0..iterations {
+            for &[a, b] in edges {
+                let (a, b) = (a as usize, b as usize);
+                let diff = Vec3::from(coords[b]) - Vec3::from(coords[a]);
+                let dist = diff.length();
+                let d = diff * dist;
+                delta[a] += d.extend(dist);
+                delta[b] += (-d).extend(dist);
+            }
+            for (i, ((p, &count), sum)) in coords.iter_mut().zip(degree).zip(&mut delta).enumerate()
+            {
+                let div = count * sum.w;
+                if div > 10.0 * f32::EPSILON {
+                    let w = smooth_weights.map_or(lambda, |sw| lambda * sw[i]);
+                    let q = Vec3::from(*p) + sum.truncate() * (w / div);
+                    ensure!(q.is_finite(), "non-finite smoothing result");
+                    *p = q.to_array();
+                }
+                *sum = glam::Vec4::ZERO;
+            }
+        }
+    } else {
+        let div: Vec<f32> = (0..n)
+            .map(|i| {
+                let inv = if degree[i] != 0.0 {
+                    1.0 / degree[i]
+                } else {
+                    1.0
+                };
+                smooth_weights.map_or(factor * inv, |sw| sw[i] * factor * inv)
+            })
+            .collect();
+        let mut delta = vec![Vec3::ZERO; n];
+        for _ in 0..iterations {
+            for &[a, b] in edges {
+                let (a, b) = (a as usize, b as usize);
+                let diff = Vec3::from(coords[b]) - Vec3::from(coords[a]);
+                delta[a] += diff;
+                delta[b] -= diff;
+            }
+            for ((p, &d_scale), sum) in coords.iter_mut().zip(&div).zip(&mut delta) {
+                let q = Vec3::from(*p) + *sum * d_scale;
+                ensure!(q.is_finite(), "non-finite smoothing result");
+                *p = q.to_array();
+                *sum = Vec3::ZERO;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Port of Blender 5.3 `MOD_correctivesmooth.cc`: supports Only Smooth as well
+/// as `ORCO` / `BIND` tangent-space rest-delta ("delta-mush"), vertex groups,
+/// group inversion, boundary pinning and scale.
 pub(super) fn corrective(
+    file: &ba_blend::Blend<'_>,
+    object: &ba_blend::scene::Object,
     raw: ba_blend::Value<'_>,
     mesh: &mut Mesh,
     remaining: &mut usize,
 ) -> Result<()> {
+    let flag = raw.int("flag");
+    let smooth_type = raw.int("smooth_type");
+    let rest_source = raw.field("rest_source").map_or(0, |f| f.int(""));
     ensure!(
         raw.ty() == "CorrectiveSmoothModifierData"
-            && raw.int("flag") == 2
-            && raw.string("defgrp_name").is_empty()
-            && matches!(raw.int("smooth_type"), 0 | 1),
+            && flag & !7 == 0
+            && matches!(smooth_type, 0 | 1)
+            && matches!(rest_source, 0 | 1),
         "unsupported corrective smooth binding"
     );
-    let weighted = raw.int("smooth_type") == 1;
-    let iterations = usize::try_from(raw.int("repeat"))?;
+    let invert_vgroup = flag & 1 != 0;
+    let only_smooth = flag & 2 != 0;
+    let pin_boundary = flag & 4 != 0;
+    let weighted = smooth_type == 1;
+    let iterations = usize::try_from(raw.int("repeat").max(0))?;
     let factor = raw.float("lambda");
-    ensure!(factor.is_finite(), "invalid corrective smooth settings");
+    let scale = raw.field("scale").map_or(1.0, |f| f.float(""));
+    ensure!(
+        factor.is_finite() && scale.is_finite(),
+        "invalid corrective smooth settings"
+    );
     edges(mesh)?;
     let n = mesh.positions.len();
+    for &cv in &mesh.corner_verts {
+        ensure!(
+            cv >= 0 && (cv as usize) < n,
+            "corrective smooth corner vertex out of range"
+        );
+    }
     super::charge(
         remaining,
-        iterations.saturating_mul(n.max(mesh.edges.len())),
+        iterations
+            .saturating_add(2)
+            .saturating_mul(n.max(mesh.edges.len()).max(mesh.corner_verts.len())),
     )?;
+
     let mut degree = vec![0f32; n];
     for &[a, b] in &mesh.edges {
         for v in [a, b] {
             *degree.get_mut(v as usize).context("bad smooth edge")? += 1.;
         }
     }
-    let mut delta = vec![glam::Vec4::ZERO; n];
-    for _ in 0..iterations {
-        for &[a, b] in &mesh.edges {
-            let (a, b) = (a as usize, b as usize);
-            let diff = Vec3::from(mesh.positions[b]) - Vec3::from(mesh.positions[a]);
-            let weight = if weighted { diff.length() } else { 1. };
-            let d = diff * weight;
-            delta[a] += d.extend(weight);
-            delta[b] += (-d).extend(weight);
-        }
-        for ((p, &count), sum) in mesh.positions.iter_mut().zip(&degree).zip(&mut delta) {
-            let divisor = if weighted { count * sum.w } else { count };
-            if divisor > 10. * f32::EPSILON {
-                let weight = if weighted {
-                    2. * factor / divisor
-                } else {
-                    factor * divisor.recip()
-                };
-                let q = Vec3::from(*p) + sum.truncate() * weight;
-                ensure!(q.is_finite(), "non-finite smoothing result");
-                *p = q.to_array();
+
+    let defgrp_name = raw.string("defgrp_name");
+    let vgroup = if defgrp_name.is_empty() || mesh.weights.len() != n {
+        None
+    } else {
+        mesh.vertex_groups.iter().position(|g| g == defgrp_name)
+    };
+    let smooth_weights = if vgroup.is_some() || pin_boundary {
+        let mut sw = if let Some(grp) = vgroup {
+            mesh.weights
+                .iter()
+                .map(|list| {
+                    let w = list
+                        .iter()
+                        .find(|&&(g, _)| g as usize == grp)
+                        .map_or(0.0, |&(_, v)| v);
+                    if invert_vgroup { 1.0 - w } else { w }
+                })
+                .collect::<Vec<f32>>()
+        } else {
+            vec![1.0f32; n]
+        };
+        if pin_boundary {
+            let mut boundaries = vec![0u8; mesh.edges.len()];
+            for &ce in &mesh.corner_edges {
+                if let Some(b) = boundaries.get_mut(ce as usize) {
+                    *b |= b.wrapping_add(1);
+                }
             }
-            *sum = glam::Vec4::ZERO;
+            for (ei, &b) in boundaries.iter().enumerate() {
+                if b == 1 {
+                    let [u, v] = mesh.edges[ei];
+                    sw[u as usize] = 0.0;
+                    sw[v as usize] = 0.0;
+                }
+            }
         }
+        Some(sw)
+    } else {
+        None
+    };
+
+    if only_smooth {
+        smooth_positions(
+            &mesh.edges,
+            &mut mesh.positions,
+            &degree,
+            smooth_weights.as_deref(),
+            weighted,
+            factor,
+            iterations,
+        )?;
+        mesh.normals.clear();
+        return Ok(());
+    }
+
+    let rest_coords: Vec<[f32; 3]> = if rest_source == 0 {
+        let mut orig = file
+            .mesh(object.data)
+            .context("missing corrective smooth rest mesh")?;
+        let _ = crate::blend_bridge::legacy::restore(file, &mut orig);
+        if orig.positions.len() != n {
+            // Match Blender's BKE_modifier_set_error(..., "Original vertex count mismatch"):
+            // leave vertexCos unchanged when topology changed upstream.
+            return Ok(());
+        }
+        orig.positions
+    } else {
+        let bind_num = usize::try_from(raw.int("bind_coords_num")).unwrap_or(0);
+        let Some(bytes) = raw.data("bind_coords") else {
+            return Ok(());
+        };
+        if bind_num != n || bytes.len() < n.saturating_mul(12) {
+            return Ok(());
+        }
+        let endian = file.header().endian;
+        let mut coords = Vec::with_capacity(n);
+        for i in 0..n {
+            let base = i * 12;
+            let p = [
+                endian.f32(bytes[base..base + 4].try_into().unwrap()),
+                endian.f32(bytes[base + 4..base + 8].try_into().unwrap()),
+                endian.f32(bytes[base + 8..base + 12].try_into().unwrap()),
+            ];
+            ensure!(
+                p.iter().all(|v| v.is_finite()),
+                "non-finite corrective bind coord"
+            );
+            coords.push(p);
+        }
+        coords
+    };
+
+    let mut smooth_rest = rest_coords.clone();
+    smooth_positions(
+        &mesh.edges,
+        &mut smooth_rest,
+        &degree,
+        smooth_weights.as_deref(),
+        weighted,
+        factor,
+        iterations,
+    )?;
+    let (rest_tangents, _, _) = calc_tangent_spaces(mesh, &smooth_rest, false);
+    let nc = mesh.corner_verts.len();
+    let mut rest_deltas = Vec::with_capacity(nc);
+    for (&cv, &ts) in mesh.corner_verts.iter().zip(&rest_tangents).take(nc) {
+        let v_idx = cv as usize;
+        let delta = Vec3::from(rest_coords[v_idx]) - Vec3::from(smooth_rest[v_idx]);
+        let imat = if ts.determinant().abs() > 1e-12 {
+            ts.inverse()
+        } else {
+            ts.transpose()
+        };
+        rest_deltas.push(imat * delta);
+    }
+
+    smooth_positions(
+        &mesh.edges,
+        &mut mesh.positions,
+        &degree,
+        smooth_weights.as_deref(),
+        weighted,
+        factor,
+        iterations,
+    )?;
+    let (posed_tangents, tangent_weights, weights_per_vert) =
+        calc_tangent_spaces(mesh, &mesh.positions, true);
+    for (l_idx, &cv) in mesh.corner_verts.iter().enumerate().take(nc) {
+        let v_idx = cv as usize;
+        let denom = weights_per_vert[v_idx];
+        let weight = if denom > 0.0 {
+            tangent_weights[l_idx] / denom
+        } else {
+            0.0
+        };
+        if weight <= 0.0 || !weight.is_finite() {
+            continue;
+        }
+        let d = (posed_tangents[l_idx] * rest_deltas[l_idx]) * (weight * scale);
+        let q = Vec3::from(mesh.positions[v_idx]) + d;
+        ensure!(q.is_finite(), "non-finite corrective smooth output");
+        mesh.positions[v_idx] = q.to_array();
     }
     mesh.normals.clear();
     Ok(())

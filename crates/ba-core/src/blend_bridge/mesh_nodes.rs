@@ -413,6 +413,7 @@ pub(super) struct Geo {
     /// Names of the input's UV, float2 and color layers, which only the
     /// lowered mesh carries.
     pub unmodeled: Vec<String>,
+    pub active_uv: Option<String>,
     /// True while the points, edges, faces and corners are the modifier
     /// input's own, in its order: only then do the `unmodeled` layers
     /// still belong to them.
@@ -610,8 +611,19 @@ impl Geo {
                 .iter()
                 .chain(&mesh.float2_attributes)
                 .map(|layer| layer.name.clone())
-                .chain(mesh.colors.iter().map(|layer| layer.name.clone()))
+                .chain(
+                    mesh.colors
+                        .iter()
+                        .filter(|layer| !layer.name.starts_with(".ba_"))
+                        .map(|layer| layer.name.clone()),
+                )
                 .collect(),
+            active_uv: mesh
+                .uv_maps
+                .iter()
+                .find(|l| std::sync::Arc::ptr_eq(&mesh.uvs, &l.values))
+                .map(|l| l.name.clone())
+                .or_else(|| (!mesh.uvs.is_empty()).then(|| "UVMap".to_owned())),
             custom_normals,
             ..Geo::default()
         };
@@ -676,6 +688,14 @@ impl Geo {
                     storage,
                 });
             }
+        } else if mesh.old == 0
+            || file
+                .mesh(mesh.old)
+                .ok()
+                .and_then(|orig| file.generic_attributes(&orig).ok())
+                .is_some_and(|(_, complete)| complete)
+        {
+            geo.complete = true;
         }
         // Without them in the file's list, whether the attribute exists and
         // how it is stored is not known; one of zeros is left out.
@@ -710,6 +730,167 @@ impl Geo {
                 domain: Domain::Edge,
                 data: Data::Bool(mesh.sharp_edge.clone()),
                 storage: Storage::Unsure,
+            });
+        }
+        let corners_n = geo.corner_verts.len();
+        if mesh.uv_maps.is_empty() && mesh.uvs.len() == corners_n && corners_n > 0 {
+            geo.attrs.push(Attr {
+                name: ".ba_uv.UVMap".into(),
+                domain: Domain::Corner,
+                data: Data::Vector(mesh.uvs.iter().map(|&[u, v]| [u, v, 0.0]).collect()),
+                storage: Storage::Array,
+            });
+        }
+        for layer in &mesh.uv_maps {
+            if layer.domain == MeshDomain::Corner && layer.values.len() == corners_n {
+                let v3: Vec<[f32; 3]> = layer.values.iter().map(|&[u, v]| [u, v, 0.0]).collect();
+                if !geo.attrs.iter().any(|a| a.name == layer.name) {
+                    geo.attrs.push(Attr {
+                        name: layer.name.clone(),
+                        domain: Domain::Corner,
+                        data: Data::Vector(v3.clone()),
+                        storage: Storage::Array,
+                    });
+                }
+                geo.attrs.push(Attr {
+                    name: format!(".ba_uv.{}", layer.name),
+                    domain: Domain::Corner,
+                    data: Data::Vector(v3),
+                    storage: Storage::Array,
+                });
+            }
+        }
+        for layer in &mesh.float2_attributes {
+            if mesh
+                .uv_maps
+                .iter()
+                .any(|u| u.name == layer.name && u.domain == layer.domain)
+            {
+                continue;
+            }
+            let dom = match layer.domain {
+                MeshDomain::Point => Domain::Point,
+                MeshDomain::Edge => Domain::Edge,
+                MeshDomain::Face => Domain::Face,
+                MeshDomain::Corner => Domain::Corner,
+                MeshDomain::Other => continue,
+            };
+            if layer.values.len() == geo.domain_size(dom) {
+                let v3: Vec<[f32; 3]> = layer.values.iter().map(|&[u, v]| [u, v, 0.0]).collect();
+                if !geo.attrs.iter().any(|a| a.name == layer.name) {
+                    geo.attrs.push(Attr {
+                        name: layer.name.clone(),
+                        domain: dom,
+                        data: Data::Vector(v3.clone()),
+                        storage: Storage::Array,
+                    });
+                }
+                geo.attrs.push(Attr {
+                    name: format!(".ba_f2.{}", layer.name),
+                    domain: dom,
+                    data: Data::Vector(v3),
+                    storage: Storage::Array,
+                });
+            }
+        }
+        // Unpack typed `.ba_p*` point/face/corner attributes first so typed
+        // Float/Int/Bool attributes take precedence over shader RGBA copies.
+        for col in mesh.colors.iter().filter(|c| c.name.starts_with(".ba_p")) {
+            let dom = match col.domain {
+                MeshDomain::Point => Domain::Point,
+                MeshDomain::Edge => Domain::Edge,
+                MeshDomain::Face => Domain::Face,
+                MeshDomain::Corner => Domain::Corner,
+                MeshDomain::Other => continue,
+            };
+            if col.values.len() != geo.domain_size(dom) {
+                continue;
+            }
+            if let Some(name) = col.name.strip_prefix(".ba_pf.") {
+                if !geo.attrs.iter().any(|a| a.name == name) {
+                    geo.attrs.push(Attr {
+                        name: name.to_owned(),
+                        domain: dom,
+                        data: Data::Float(col.values.iter().map(|c| c[0]).collect()),
+                        storage: Storage::Array,
+                    });
+                }
+            } else if let Some(name) = col.name.strip_prefix(".ba_pv.") {
+                if !geo.attrs.iter().any(|a| a.name == name) {
+                    geo.attrs.push(Attr {
+                        name: name.to_owned(),
+                        domain: dom,
+                        data: Data::Vector(
+                            col.values.iter().map(|&[x, y, z, _]| [x, y, z]).collect(),
+                        ),
+                        storage: Storage::Array,
+                    });
+                }
+            } else if let Some(name) = col.name.strip_prefix(".ba_pi.") {
+                if !geo.attrs.iter().any(|a| a.name == name) {
+                    geo.attrs.push(Attr {
+                        name: name.to_owned(),
+                        domain: dom,
+                        data: Data::Int(col.values.iter().map(|c| c[0].to_bits() as i32).collect()),
+                        storage: Storage::Array,
+                    });
+                }
+            } else if let Some(name) = col.name.strip_prefix(".ba_pb.")
+                && !geo.attrs.iter().any(|a| a.name == name)
+            {
+                geo.attrs.push(Attr {
+                    name: name.to_owned(),
+                    domain: dom,
+                    data: Data::Bool(col.values.iter().map(|c| c[0] != 0.0).collect()),
+                    storage: Storage::Array,
+                });
+            }
+        }
+        let has_ba_typed: std::collections::HashSet<&str> = mesh
+            .colors
+            .iter()
+            .filter_map(|c| {
+                c.name
+                    .strip_prefix(".ba_pf.")
+                    .or_else(|| c.name.strip_prefix(".ba_pv."))
+                    .or_else(|| c.name.strip_prefix(".ba_pi."))
+                    .or_else(|| c.name.strip_prefix(".ba_pb."))
+            })
+            .collect();
+        for col in mesh.colors.iter().filter(|c| !c.name.starts_with(".ba_p")) {
+            if has_ba_typed.contains(col.name.as_str()) {
+                continue;
+            }
+            let dom = match col.domain {
+                MeshDomain::Point => Domain::Point,
+                MeshDomain::Edge => Domain::Edge,
+                MeshDomain::Face => Domain::Face,
+                MeshDomain::Corner => Domain::Corner,
+                MeshDomain::Other => continue,
+            };
+            if col.values.len() != geo.domain_size(dom) {
+                continue;
+            }
+            let rgb: Vec<[f32; 3]> = col.values.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+            if !geo.attrs.iter().any(|a| a.name == col.name) {
+                geo.attrs.push(Attr {
+                    name: col.name.clone(),
+                    domain: dom,
+                    data: Data::Vector(rgb.clone()),
+                    storage: Storage::Array,
+                });
+            }
+            geo.attrs.push(Attr {
+                name: format!(".ba_col_rgb.{}", col.name),
+                domain: dom,
+                data: Data::Vector(rgb),
+                storage: Storage::Array,
+            });
+            geo.attrs.push(Attr {
+                name: format!(".ba_col_a.{}", col.name),
+                domain: dom,
+                data: Data::Float(col.values.iter().map(|&[_, _, _, a]| a).collect()),
+                storage: Storage::Array,
             });
         }
         geo.check()?;
@@ -769,6 +950,154 @@ impl Geo {
         };
         let mut weights = self.weights.clone();
         weights.resize(self.positions.len(), Vec::new());
+        let to_mesh_dom = |d: Domain| match d {
+            Domain::Point => MeshDomain::Point,
+            Domain::Edge => MeshDomain::Edge,
+            Domain::Face => MeshDomain::Face,
+            Domain::Corner => MeshDomain::Corner,
+        };
+        let mut uv_maps = Vec::new();
+        let mut float2_attributes = Vec::new();
+        let mut colors = Vec::new();
+        for attr in &self.attrs {
+            if let Some(name) = attr.name.strip_prefix(".ba_uv.")
+                && attr.domain == Domain::Corner
+                && let Data::Vector(v) = &attr.data
+            {
+                let arc: std::sync::Arc<[[f32; 2]]> =
+                    v.iter().map(|&[x, y, _]| [x, y]).collect::<Vec<_>>().into();
+                uv_maps.push(ba_blend::mesh::Float2Attribute {
+                    name: name.to_owned(),
+                    domain: MeshDomain::Corner,
+                    values: arc.clone(),
+                });
+                float2_attributes.push(ba_blend::mesh::Float2Attribute {
+                    name: name.to_owned(),
+                    domain: MeshDomain::Corner,
+                    values: arc,
+                });
+            } else if let Some(name) = attr.name.strip_prefix(".ba_f2.")
+                && let Data::Vector(v) = &attr.data
+            {
+                let arc: std::sync::Arc<[[f32; 2]]> =
+                    v.iter().map(|&[x, y, _]| [x, y]).collect::<Vec<_>>().into();
+                float2_attributes.push(ba_blend::mesh::Float2Attribute {
+                    name: name.to_owned(),
+                    domain: to_mesh_dom(attr.domain),
+                    values: arc,
+                });
+            } else if let Some(name) = attr.name.strip_prefix(".ba_col_rgb.")
+                && let Data::Vector(rgb) = &attr.data
+            {
+                let a_name = format!(".ba_col_a.{name}");
+                let alpha = self.attr(&a_name).and_then(|a| match &a.data {
+                    Data::Float(f) if a.domain == attr.domain && f.len() == rgb.len() => {
+                        Some(f.as_slice())
+                    }
+                    _ => None,
+                });
+                let vals: Vec<[f32; 4]> = rgb
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &[r, g, b])| [r, g, b, alpha.map_or(1.0, |f| f[i])])
+                    .collect();
+                colors.push(ba_blend::mesh::ColorAttribute {
+                    name: name.to_owned(),
+                    domain: to_mesh_dom(attr.domain),
+                    values: vals,
+                });
+            }
+        }
+        for attr in &self.attrs {
+            if attr.name.starts_with('.')
+                || attr.domain == Domain::Edge
+                || matches!(
+                    attr.name.as_str(),
+                    "position" | "material_index" | "sharp_face" | "sharp_edge"
+                )
+                || colors.iter().any(|c| c.name == attr.name)
+                || float2_attributes.iter().any(|f| f.name == attr.name)
+            {
+                continue;
+            }
+            let dom = to_mesh_dom(attr.domain);
+            let n = self.domain_size(attr.domain);
+            match &attr.data {
+                Data::Float(f) if f.len() == n => {
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pf.{}", attr.name),
+                        domain: dom,
+                        values: f.iter().map(|&v| [v, 0.0, 0.0, 1.0]).collect(),
+                    });
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: attr.name.clone(),
+                        domain: dom,
+                        values: f.iter().map(|&v| [v, v, v, 1.0]).collect(),
+                    });
+                }
+                Data::Vector(v) if v.len() == n => {
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pv.{}", attr.name),
+                        domain: dom,
+                        values: v.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect(),
+                    });
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: attr.name.clone(),
+                        domain: dom,
+                        values: v.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect(),
+                    });
+                }
+                Data::Int(ints) if ints.len() == n => {
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pi.{}", attr.name),
+                        domain: dom,
+                        values: ints
+                            .iter()
+                            .map(|&v| [f32::from_bits(v as u32), 0.0, 0.0, 1.0])
+                            .collect(),
+                    });
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: attr.name.clone(),
+                        domain: dom,
+                        values: ints
+                            .iter()
+                            .map(|&i| {
+                                let v = i as f32;
+                                [v, v, v, 1.0]
+                            })
+                            .collect(),
+                    });
+                }
+                Data::Bool(bools) if bools.len() == n => {
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pb.{}", attr.name),
+                        domain: dom,
+                        values: bools
+                            .iter()
+                            .map(|&b| [if b { 1.0 } else { 0.0 }, 0.0, 0.0, 1.0])
+                            .collect(),
+                    });
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: attr.name.clone(),
+                        domain: dom,
+                        values: bools
+                            .iter()
+                            .map(|&b| {
+                                let v = if b { 1.0 } else { 0.0 };
+                                [v, v, v, 1.0]
+                            })
+                            .collect(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let uvs = self
+            .active_uv
+            .as_deref()
+            .and_then(|act| uv_maps.iter().find(|u| u.name == act))
+            .or_else(|| uv_maps.first())
+            .map_or_else(|| Vec::<[f32; 2]>::new().into(), |u| u.values.clone());
         Ok(BlendMesh {
             positions: self.positions.clone(),
             edges: self.edges.clone(),
@@ -784,6 +1113,10 @@ impl Geo {
             sharp_edge: flags("sharp_edge", Domain::Edge, self.edges.len())?,
             vertex_groups: self.groups.clone(),
             weights,
+            uvs,
+            uv_maps,
+            float2_attributes,
+            colors,
             ..BlendMesh::default()
         })
     }
@@ -1134,6 +1467,7 @@ impl Geo {
             materials: self.materials.clone(),
             complete: self.complete,
             unmodeled: self.unmodeled.clone(),
+            active_uv: self.active_uv.clone(),
             custom_normals: self.custom_normals,
             cloud: self.cloud,
             ..Geo::default()
@@ -1460,6 +1794,7 @@ impl Geo {
     pub(super) fn join(parts: &[&Geo], budget: &mut usize) -> Result<Geo> {
         let mut out = Geo {
             complete: parts.iter().all(|p| p.complete),
+            active_uv: parts.iter().find_map(|p| p.active_uv.clone()),
             custom_normals: parts.iter().any(|p| p.custom_normals),
             ..Geo::default()
         };

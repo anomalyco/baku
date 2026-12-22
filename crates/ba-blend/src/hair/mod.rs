@@ -1,7 +1,7 @@
 //! Blender 5.3 particle PATH hair evaluation: saved parent keys, render-step
 //! interpolation, SIMPLE and INTERPOLATED children, child modifiers, vertex
 //! groups, shape/radius and Cycles curve attributes.
-#![allow(clippy::too_many_arguments)]
+#![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 mod curve;
 mod math;
@@ -65,6 +65,7 @@ struct ParentData {
     face: usize,
     fuv: [f32; 4],
     flag: i64,
+    size: f32,
 }
 
 struct Settings {
@@ -149,8 +150,18 @@ fn cycles_bool(part: Value<'_>, name: &str, default: bool) -> bool {
     cycles_float(part, name).map_or(default, |v| v != 0.)
 }
 
-fn parse_settings(part: Value<'_>, simplify_child: f32, use_simplify: bool) -> Option<Settings> {
-    if part.ty() != "ParticleSettings" || part.int("type") != 2 || part.int("ren_as") != 6 {
+fn parse_settings(
+    part: Value<'_>,
+    simplify_child: f32,
+    use_simplify: bool,
+    for_dupli: bool,
+) -> Option<Settings> {
+    let ren_ok = if for_dupli {
+        matches!(part.int("ren_as"), 6..=8)
+    } else {
+        part.int("ren_as") == 6
+    };
+    if part.ty() != "ParticleSettings" || part.int("type") != 2 || !ren_ok {
         return None;
     }
     if part.int("from") != 1 || part.int("phystype") == 2 && false {
@@ -1244,6 +1255,16 @@ fn apply_child_modifiers(
     segments
 }
 
+/// Duplication metadata per emitted curve for `PART_DRAW_OB` / `PART_DRAW_GR` hair systems.
+#[derive(Clone, Copy, Debug)]
+pub struct DupliStrand {
+    pub particle_index: usize,
+    pub parent_index: usize,
+    pub parent_face: usize,
+    pub parent_fuv: [f32; 4],
+    pub size: f32,
+}
+
 /// Tessellated render keys and radii for one particle PATH hair system.
 pub struct StrandSet {
     pub positions: Vec<[f32; 3]>,
@@ -1252,6 +1273,8 @@ pub struct StrandSet {
     pub material_slot: usize,
     /// Emitter tessface and interpolation weights for each output curve.
     pub emission: Vec<(usize, [f32; 4])>,
+    /// Per-curve duplication metadata when evaluated for object/collection instancing.
+    pub dupli: Vec<DupliStrand>,
 }
 
 pub fn particle_strands(
@@ -1296,6 +1319,53 @@ pub fn particle_strands_with_sampler(
     obmat_rot: &[[f32; 3]; 3],
     tex_sampler: Option<HairTexSampler<'_>>,
 ) -> Option<StrandSet> {
+    eval_particle_strands(
+        modifier,
+        mesh,
+        rest_mesh,
+        deformed_only,
+        simplify_child,
+        use_simplify,
+        obmat_rot,
+        tex_sampler,
+        false,
+    )
+}
+
+pub fn particle_dupli_strands(
+    modifier: Value<'_>,
+    mesh: &Mesh,
+    rest_mesh: &Mesh,
+    deformed_only: bool,
+    simplify_child: f32,
+    use_simplify: bool,
+    obmat_rot: &[[f32; 3]; 3],
+    tex_sampler: Option<HairTexSampler<'_>>,
+) -> Option<StrandSet> {
+    eval_particle_strands(
+        modifier,
+        mesh,
+        rest_mesh,
+        deformed_only,
+        simplify_child,
+        use_simplify,
+        obmat_rot,
+        tex_sampler,
+        true,
+    )
+}
+
+fn eval_particle_strands(
+    modifier: Value<'_>,
+    mesh: &Mesh,
+    rest_mesh: &Mesh,
+    deformed_only: bool,
+    simplify_child: f32,
+    use_simplify: bool,
+    obmat_rot: &[[f32; 3]; 3],
+    tex_sampler: Option<HairTexSampler<'_>>,
+    for_dupli: bool,
+) -> Option<StrandSet> {
     let system = modifier.follow("psys")?;
     let part = system.follow("part")?;
     if modifier.ty() != "ParticleSystemModifierData"
@@ -1305,13 +1375,29 @@ pub fn particle_strands_with_sampler(
         return None;
     }
     let flag = system.int("flag");
-    if flag & (PSYS_GLOBAL_HAIR | PSYS_HAIR_DYNAMICS | PSYS_DISABLED) != 0 {
+    if flag & (PSYS_GLOBAL_HAIR | PSYS_DISABLED) != 0 {
         return None;
+    }
+    if flag & PSYS_HAIR_DYNAMICS != 0 {
+        const PTCACHE_BAKED: i64 = 1 << 0;
+        let ptcache = system.follow("pointcache")?;
+        let scene = system
+            .file()
+            .ids("GLOB")
+            .next()
+            .and_then(|g| g.follow("curscene"))
+            .or_else(|| system.file().ids("SC").next())?;
+        let cfra = scene.int("r.cfra");
+        let subframe = scene.float("r.subframe");
+        let startframe = ptcache.int("startframe");
+        if ptcache.int("flag") & PTCACHE_BAKED != 0 || cfra != startframe || subframe != 0.0 {
+            return None;
+        }
     }
     if system.ptr("effectors") != 0 || system.ptr("lattice_deform_data") != 0 {
         return None;
     }
-    let s = parse_settings(part, simplify_child, use_simplify)?;
+    let s = parse_settings(part, simplify_child, use_simplify, for_dupli)?;
     let faces = faces(mesh)?;
     let pos = &mesh.positions;
     let rest_pos =
@@ -1369,6 +1455,7 @@ pub fn particle_strands_with_sampler(
             face,
             fuv: pa.floats::<4>("fuv"),
             flag: pa.int("flag"),
+            size: pa.float("size"),
         });
     }
     let mut vg: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
@@ -1430,6 +1517,10 @@ pub fn particle_strands_with_sampler(
     let mut offsets = Vec::new();
     offsets.push(0u32);
     let mut emission = Vec::new();
+    let mut dupli = Vec::new();
+    let childsize = float_or(part, "childsize", 1.0);
+    let childrandsize = float_or(part, "childrandsize", 0.0);
+    let draw_parent = part.int("draw") & (1 << 11) != 0;
     let child_seed = int_or(system, "child_seed", 0);
     let mut push_curve = |pts: &[Key], max_k: isize, do_close: bool| -> Option<()> {
         if max_k <= 0 {
@@ -1479,6 +1570,22 @@ pub fn particle_strands_with_sampler(
         Some(())
     };
     if let Some(children) = &children {
+        if for_dupli && draw_parent {
+            for (p, path) in parent_paths.iter().enumerate() {
+                if parents[p].flag & 1 != 0 {
+                    continue;
+                }
+                emission.push((parents[p].face, parents[p].fuv));
+                dupli.push(DupliStrand {
+                    particle_index: p,
+                    parent_index: p,
+                    parent_face: parents[p].face,
+                    parent_fuv: parents[p].fuv,
+                    size: parents[p].size,
+                });
+                push_curve(path, segments as isize, s.close_tip)?;
+            }
+        }
         let num = children.len();
         for (child_index, cpa) in children.iter().enumerate() {
             let parent = &parent_paths[cpa.parent];
@@ -1531,7 +1638,19 @@ pub fn particle_strands_with_sampler(
                     max_length,
                 );
                 if max_k > 0 {
+                    let mut csize = pdata.size * childsize;
+                    if childrandsize != 0.0 {
+                        csize *=
+                            1.0 - childrandsize * psys_frand(psys_seed, (child_index + 26) as u32);
+                    }
                     emission.push((pdata.face, pdata.fuv));
+                    dupli.push(DupliStrand {
+                        particle_index: parent_n + child_index,
+                        parent_index: cpa.parent,
+                        parent_face: pdata.face,
+                        parent_fuv: pdata.fuv,
+                        size: csize,
+                    });
                     push_curve(&keys, max_k as isize, s.close_tip)?;
                 }
             } else {
@@ -1664,7 +1783,26 @@ pub fn particle_strands_with_sampler(
                     max_length,
                 );
                 if max_k > 0 {
+                    let mut base_size = 0.0f32;
+                    for w in 0..4 {
+                        if cpa.pa[w] >= 0 {
+                            base_size += cpa.w[w] * parents[cpa.pa[w] as usize].size;
+                        }
+                    }
+                    let mut csize = base_size * childsize;
+                    if childrandsize != 0.0 {
+                        csize *=
+                            1.0 - childrandsize * psys_frand(psys_seed, (child_index + 26) as u32);
+                    }
+                    let p0 = cpa.pa[0].max(0) as usize;
                     emission.push((child_face, child_fuv));
+                    dupli.push(DupliStrand {
+                        particle_index: parent_n + child_index,
+                        parent_index: p0,
+                        parent_face: parents[p0].face,
+                        parent_fuv: parents[p0].fuv,
+                        size: csize,
+                    });
                     push_curve(&keys, max_k as isize, s.close_tip)?;
                 }
             }
@@ -1676,6 +1814,13 @@ pub fn particle_strands_with_sampler(
                 continue;
             }
             emission.push((parents[p].face, parents[p].fuv));
+            dupli.push(DupliStrand {
+                particle_index: p,
+                parent_index: p,
+                parent_face: parents[p].face,
+                parent_fuv: parents[p].fuv,
+                size: parents[p].size,
+            });
             push_curve(path, segments as isize, s.close_tip)?;
         }
     }
@@ -1688,6 +1833,7 @@ pub fn particle_strands_with_sampler(
         offsets,
         material_slot: s.mat_slot,
         emission,
+        dupli,
     })
 }
 

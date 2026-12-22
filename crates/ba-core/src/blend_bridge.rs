@@ -31,7 +31,7 @@ use ba_blend::{
     writer,
 };
 use ba_scene_graph::{self as graph, Entity, Id, MaterialGraph, NULL, Scene, Snapshot};
-use glam::{EulerRot, Mat4};
+use glam::{EulerRot, Mat4, Vec3};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
@@ -476,6 +476,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
     let cameras: HashMap<_, _> = blend.cameras().map(|c| (c.old, c)).collect();
     let lights: HashMap<_, _> = blend.lights().map(|l| (l.old, l)).collect();
     let mut camera_objects = Vec::new();
+    let mut light_objects = Vec::new();
     let rigs::Sample {
         skins,
         poses,
@@ -588,9 +589,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                 }
             }
             ObjectType::Light if entity.visibility != 0 && lights.contains_key(&o.data) => {
-                let pose = matrix(entity.transform);
-                let l = lower_light(blend, id, &lights[&o.data], pose, &mut scene, dir)?;
-                scene.lights.insert(id, l);
+                light_objects.push((id, &lights[&o.data]));
             }
             _ => {}
         }
@@ -608,7 +607,12 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         let pose = matrix(scene.entities[&id].transform);
         scene.cameras.insert(id, camera(id, c, pose, focus)?);
     }
-    let mut worlds: HashMap<u64, Mat4> = objects
+    for (id, l_data) in light_objects {
+        let pose = matrix(scene.entities[&id].transform);
+        let l = lower_light(blend, id, l_data, pose, &mut scene, dir)?;
+        scene.lights.insert(id, l);
+    }
+    let worlds: HashMap<u64, Mat4> = objects
         .iter()
         .filter_map(|o| {
             scene
@@ -617,31 +621,6 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                 .map(|e| (o.old, matrix(e.transform)))
         })
         .collect();
-    for o in &objects {
-        let Some(raw) = blend.get(o.old) else {
-            continue;
-        };
-        if raw.int("partype") & 15 != 7 {
-            continue;
-        }
-        let bone_name = raw.string("parsubstr");
-        let parent = raw.ptr("parent");
-        let Some(rig) = poses.get(&parent) else {
-            continue;
-        };
-        let Some(&(bone, length)) = rig.bones.get(bone_name) else {
-            continue;
-        };
-        let initial = Mat4::from_cols_array_2d(&o.matrix_world);
-        let world = constraints::bone_parented_initial(
-            rig.world,
-            bone,
-            length,
-            rig.world.inverse(),
-            initial,
-        );
-        worlds.insert(o.old, world);
-    }
     let nodes_context = eval::NodesContext {
         objects: &objects,
         skins: &skins,
@@ -649,6 +628,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         poses: &poses,
         active: std::cell::RefCell::new(Vec::new()),
     };
+    let mut eval_cages: HashMap<u64, Vec<[f32; 3]>> = HashMap::new();
     let mut remaining = usize::MAX;
     for mesh in blend.meshes().chain(linked.into_values().map(Ok)) {
         let mut mesh = mesh?;
@@ -681,6 +661,18 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                     &nodes_context,
                     Some(&mut eval_cage),
                 ) {
+                if let Some(cage) = &eval_cage {
+                    eval_cages.insert(owner.old, cage.positions.clone());
+                }
+                if result.indices.is_empty()
+                    && blend.evaluation() == ba_blend::scene::InstanceMode::Render
+                {
+                    if let Some(ent) = scene.entities.get_mut(&key(b"OB", owner.old)) {
+                        ent.visibility = 0;
+                        ent.geometry = [0; 16];
+                    }
+                    continue;
+                }
                 result
             } else {
                 // Reuse the original geometry when an unsupported stack
@@ -723,10 +715,75 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         }
     }
     ensure!(bindings.is_empty(), "unresolved mesh bindings");
-    eval::particle_instances(blend, &mut scene, &key, &objects, &mut remaining)?;
-    eval::nonmesh::render_instances(blend, dir, &mut scene, namespace, |old| {
-        !unposed.contains(&old)
-    })?;
+    for o in &objects {
+        let Some(raw) = blend.get(o.old) else {
+            continue;
+        };
+        let partype = raw.int("partype") & 15;
+        if !matches!(partype, 5 | 6) {
+            continue;
+        }
+        let parent = raw.ptr("parent");
+        let Some(verts) = eval_cages.get(&parent).or_else(|| skins.get(&parent)) else {
+            continue;
+        };
+        let Some(&par_world) = worlds.get(&parent) else {
+            continue;
+        };
+        let Some(parent_local) = animation::parent_local(blend, raw, frame) else {
+            continue;
+        };
+        let get_v = |idx: i64| -> Option<Vec3> {
+            usize::try_from(idx)
+                .ok()
+                .and_then(|i| verts.get(i))
+                .copied()
+                .map(Vec3::from)
+        };
+        let parmat = if partype == 5 {
+            let Some(v1) = get_v(raw.int("par1")) else {
+                continue;
+            };
+            Mat4::from_translation(par_world.transform_point3(v1))
+        } else {
+            let (Some(v1), Some(v2), Some(v3)) = (
+                get_v(raw.int("par1")),
+                get_v(raw.int("par2")),
+                get_v(raw.int("par3")),
+            ) else {
+                continue;
+            };
+            let q = tri_to_quat(v1, v2, v3);
+            let mut local_tri = Mat4::from_quat(q);
+            local_tri.w_axis = ((v1 + v2 + v3) / 3.0).extend(1.0);
+            par_world * local_tri
+        };
+        let solved = parmat * parent_local;
+        if solved.is_finite()
+            && solved.determinant() != 0.0
+            && let Some(ent) = scene.entities.get_mut(&key(b"OB", o.old))
+        {
+            let cols = solved.to_cols_array_2d();
+            ent.transform = std::array::from_fn(|i| cols[i % 4][i / 4]);
+        }
+    }
+    let mut dupli_order: HashMap<u64, Vec<Id>> = HashMap::new();
+    eval::particle_instances(
+        blend,
+        &mut scene,
+        &key,
+        &objects,
+        &mut remaining,
+        &mut dupli_order,
+    )?;
+    eval::nonmesh::render_instances_ordered(
+        blend,
+        dir,
+        &mut scene,
+        namespace,
+        |old| !unposed.contains(&old),
+        &mut dupli_order,
+    )?;
     eval::particle_hair::stage(
         blend,
         &mut scene,
@@ -736,6 +793,71 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         &mut remaining,
         &nodes_context,
     )?;
+    if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
+        let mut base_order = Vec::new();
+        if let Some(sc) = source {
+            let vl = sc
+                .list("view_layers")
+                .find(|vl| vl.int("flag") & 1 != 0)
+                .or_else(|| sc.list("view_layers").next());
+            if let Some(vl) = vl {
+                for base in vl.list("object_bases") {
+                    let ob = base.ptr("object");
+                    if ob != 0 {
+                        base_order.push(ob);
+                    }
+                }
+            }
+            if base_order.is_empty() {
+                for base in sc.list("base") {
+                    let ob = base.ptr("object");
+                    if ob != 0 {
+                        base_order.push(ob);
+                    }
+                }
+            }
+        }
+        let mut seen_ob = std::collections::HashSet::new();
+        for o in &objects {
+            if !base_order.contains(&o.old) {
+                base_order.push(o.old);
+            }
+        }
+        let mut ordered_ids = Vec::new();
+        let mut seen_id = std::collections::HashSet::new();
+        for ob_old in base_order {
+            if !seen_ob.insert(ob_old) {
+                continue;
+            }
+            let ob_id = key(b"OB", ob_old);
+            if (scene.entities.contains_key(&ob_id) || scene.lights.contains_key(&ob_id))
+                && seen_id.insert(ob_id)
+            {
+                ordered_ids.push(ob_id);
+            }
+            if let Some(duplis) = dupli_order.remove(&ob_old) {
+                for did in duplis {
+                    if seen_id.insert(did) {
+                        ordered_ids.push(did);
+                    }
+                }
+            }
+        }
+        if !ordered_ids.is_empty() && u32::try_from(ordered_ids.len()).is_ok() {
+            let mut bytes = Vec::with_capacity(12 + ordered_ids.len() * 16);
+            bytes.extend_from_slice(b"BAORD001");
+            bytes.extend_from_slice(&(ordered_ids.len() as u32).to_le_bytes());
+            for id in &ordered_ids {
+                bytes.extend_from_slice(id);
+            }
+            let h = graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+            scene
+                .assets
+                .0
+                .entry(h[..16].try_into().unwrap())
+                .or_insert(bytes);
+        }
+    }
     Ok(scene)
 }
 
@@ -762,6 +884,27 @@ pub fn save_store_to_blend<'a>(
     tmp.write_all(&bytes)?;
     tmp.persist(path)?;
     Ok(())
+}
+
+fn tri_to_quat(v1: Vec3, v2: Vec3, v3: Vec3) -> glam::Quat {
+    let e1 = v2 - v1;
+    let e2 = v3 - v1;
+    let no_orig = e1.cross(e2).try_normalize().unwrap_or(Vec3::Z);
+    let mut n = Vec3::new(no_orig.y, -no_orig.x, 0.0)
+        .try_normalize()
+        .unwrap_or(Vec3::ZERO);
+    if n.x == 0.0 && n.y == 0.0 {
+        n.x = 1.0;
+    }
+    let a1 = -0.5 * no_orig.z.clamp(-1.0, 1.0).acos();
+    let q1 = glam::Quat::from_xyzw(n.x * a1.sin(), n.y * a1.sin(), 0.0, a1.cos());
+    let imat = glam::Mat3::from_quat(q1).inverse();
+    let mut vec = imat * (v2 - v1);
+    vec.z = 0.0;
+    let vec = vec.try_normalize().unwrap_or(Vec3::X);
+    let a2 = 0.5 * vec.y.atan2(vec.x);
+    let q2 = glam::Quat::from_xyzw(0.0, 0.0, a2.sin(), a2.cos());
+    (q1 * q2).normalize()
 }
 
 fn matrix(t: graph::Affine) -> Mat4 {

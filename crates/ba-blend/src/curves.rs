@@ -25,6 +25,9 @@ const CU_TWIST_MINIMUM: i64 = 3;
 const CU_TWIST_TANGENT: i64 = 4;
 
 const CU_BEV_MODE_ROUND: i64 = 0;
+const CU_BEVFAC_MAP_RESOLU: i64 = 0;
+const CU_BEVFAC_MAP_SEGMENT: i64 = 1;
+const CU_BEVFAC_MAP_SPLINE: i64 = 2;
 const CU_POLY: i64 = 0;
 const CU_BEZIER: i64 = 1;
 const CU_NURBS: i64 = 4;
@@ -54,6 +57,26 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
     let twist_mode = int_field(cu, &["twist_mode"], CU_TWIST_MINIMUM);
     let twist_smooth = float_field(cu, &["twist_smooth"], 0.0);
     let do_radius = cu_flag & (CU_PATH_RADIUS | CU_3D) != 0 || extrude != 0.0 || bevel != 0.0;
+    let file_ver = (
+        file.header().version,
+        file.ids("GLOB")
+            .next()
+            .map_or(0, |g| int_field(g, &["subversionfile"], 0)),
+    );
+    let (mut bevfac1, mut bevfac2) = if cu.field("bevfac2").is_some() {
+        (
+            float_field(cu, &["bevfac1"], 0.0).clamp(0.0, 1.0),
+            float_field(cu, &["bevfac2"], 1.0).clamp(0.0, 1.0),
+        )
+    } else {
+        (0.0, 1.0)
+    };
+    if file_ver < (263, 4) && bevfac2 == 0.0 {
+        bevfac1 = 0.0;
+        bevfac2 = 1.0;
+    }
+    let bevfac1_mapping = int_field(cu, &["bevfac1_mapping"], CU_BEVFAC_MAP_RESOLU);
+    let bevfac2_mapping = int_field(cu, &["bevfac2_mapping"], CU_BEVFAC_MAP_RESOLU);
 
     let bevel_shapes = if bevel_mode == CU_BEV_MODE_ROUND {
         make_bevel_shapes(extrude, bevel, bevresol, cu_flag)
@@ -154,7 +177,22 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
                 spec.resolution,
             );
             let widfac = offset - 1.0;
-            let steps = bl.len();
+            let (start, first_blend, steps, last_blend) = if cyclic {
+                (0usize, 1.0f32, bl.len(), 1.0f32)
+            } else {
+                if (bevfac2 - bevfac1).abs() < f32::EPSILON {
+                    continue;
+                }
+                calc_bevfac_mapping(
+                    &bl,
+                    spec,
+                    bevfac1,
+                    bevfac2,
+                    bevfac1_mapping,
+                    bevfac2_mapping,
+                )
+            };
+            let nr = bl.len();
             for shape in &bevel_shapes {
                 let prof_n = shape.pts.len();
                 if prof_n == 0 || steps == 0 {
@@ -164,27 +202,52 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
                 i32::try_from(total).ok()?;
                 let mut verts = Vec::new();
                 verts.try_reserve_exact(total).ok()?;
-                for p in &bl {
+                for a in 0..steps {
+                    let i = start + a;
+                    let p = &bl[i];
                     let radius_factor = p.radius;
+                    let (nbevp, bev_blend) = if a == 0 && i + 1 < nr {
+                        (Some(&bl[i + 1]), 1.0 - first_blend)
+                    } else if a + 1 == steps && i > 0 {
+                        (Some(&bl[i - 1]), 1.0 - last_blend)
+                    } else {
+                        (None, 0.0)
+                    };
+                    let base_vec = match nbevp {
+                        Some(nb) => [
+                            p.vec[0] + (nb.vec[0] - p.vec[0]) * bev_blend,
+                            p.vec[1] + (nb.vec[1] - p.vec[1]) * bev_blend,
+                            p.vec[2] + (nb.vec[2] - p.vec[2]) * bev_blend,
+                        ],
+                        None => p.vec,
+                    };
                     if cu_3d {
-                        let q = p.quat;
+                        let q = match nbevp {
+                            Some(nb) => qt_slerp(p.quat, nb.quat, bev_blend),
+                            None => p.quat,
+                        };
                         for fp in &shape.pts {
                             let v = qt_mul_vec(q, [fp[1] + widfac, fp[2], 0.0]);
                             verts.push([
-                                p.vec[0] + radius_factor * v[0],
-                                p.vec[1] + radius_factor * v[1],
-                                p.vec[2] + radius_factor * v[2],
+                                base_vec[0] + radius_factor * v[0],
+                                base_vec[1] + radius_factor * v[1],
+                                base_vec[2] + radius_factor * v[2],
                             ]);
                         }
                     } else {
-                        let sina = p.sina;
-                        let cosa = p.cosa;
+                        let (sina, cosa) = match nbevp {
+                            Some(nb) => (
+                                nb.sina * bev_blend + p.sina * (1.0 - bev_blend),
+                                nb.cosa * bev_blend + p.cosa * (1.0 - bev_blend),
+                            ),
+                            None => (p.sina, p.cosa),
+                        };
                         for fp in &shape.pts {
                             let r = radius_factor * (widfac + fp[1]);
                             verts.push([
-                                p.vec[0] + r * sina,
-                                p.vec[1] + r * cosa,
-                                p.vec[2] + radius_factor * fp[2],
+                                base_vec[0] + r * sina,
+                                base_vec[1] + r * cosa,
+                                base_vec[2] + radius_factor * fp[2],
                             ]);
                         }
                     }
@@ -1297,6 +1360,205 @@ fn qt_mul_vec(q: [f32; 4], r: [f32; 3]) -> [f32; 3] {
     let o3 = t0 * -q[3] + r2 * q[0] - t1 * q[2] + t2 * q[1];
     [o1, o2, o3]
 }
+fn qt_slerp(q1: [f32; 4], mut q2: [f32; 4], t: f32) -> [f32; 4] {
+    if t <= 0.0 {
+        return q1;
+    }
+    if t >= 1.0 {
+        return q2;
+    }
+    let mut dot = q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3];
+    if dot < 0.0 {
+        dot = -dot;
+        q2 = [-q2[0], -q2[1], -q2[2], -q2[3]];
+    }
+    if dot < 0.9995 {
+        let angle = dot.clamp(-1.0, 1.0).acos();
+        let sin_a = angle.sin();
+        if sin_a > 1e-7 {
+            let w1 = ((1.0 - t) * angle).sin() / sin_a;
+            let w2 = (t * angle).sin() / sin_a;
+            return [
+                w1 * q1[0] + w2 * q2[0],
+                w1 * q1[1] + w2 * q2[1],
+                w1 * q1[2] + w2 * q2[2],
+                w1 * q1[3] + w2 * q2[3],
+            ];
+        }
+    }
+    qt_normalize([
+        q1[0] + t * (q2[0] - q1[0]),
+        q1[1] + t * (q2[1] - q1[1]),
+        q1[2] + t * (q2[2] - q1[2]),
+        q1[3] + t * (q2[3] - q1[3]),
+    ])
+}
+
+fn calc_bevfac_spline_mapping(bl: &[BevPoint], bevfac: f32, spline_length: f32) -> (usize, f32) {
+    let nr = bl.len();
+    if nr <= 1 || spline_length <= 0.0 {
+        return (0, 0.0);
+    }
+    let len_target = bevfac * spline_length;
+    let mut len = 0.0f32;
+    let mut i = 0usize;
+    while i + 1 < nr {
+        let off = v_len(v_sub(bl[i + 1].vec, bl[i].vec));
+        let len_next = len + off;
+        if len_next > len_target {
+            let blend = if off > 0.0 {
+                (len_target - len) / off
+            } else {
+                0.0
+            };
+            return (i, blend);
+        }
+        len = len_next;
+        i += 1;
+    }
+    (nr - 1, 0.0)
+}
+
+fn calc_bevfac_segment_mapping(
+    bl: &[BevPoint],
+    seglen: &[f32],
+    segbevcount: &[usize],
+    bevfac: f32,
+    spline_length: f32,
+) -> (usize, f32) {
+    let nr = bl.len();
+    if nr <= 1 || spline_length <= 0.0 {
+        return (0, 0.0);
+    }
+    let mut normsum = 0.0f32;
+    let mut bevcount = 0usize;
+    let bev_fl = bevfac * (nr - 1) as f32;
+    let mut r_bev = (bev_fl as usize).min(nr - 1);
+    let mut r_blend = (bev_fl - r_bev as f32).clamp(0.0, 1.0);
+    for (&sl, &sc) in seglen.iter().zip(segbevcount) {
+        if bevcount >= nr - 1 {
+            break;
+        }
+        let normlen = sl / spline_length;
+        if normsum + normlen > bevfac && normlen > 0.0 {
+            let fl = bevcount as f32 + (bevfac - normsum) / normlen * sc as f32;
+            r_bev = (fl as usize).min(nr - 1);
+            r_blend = (fl - r_bev as f32).clamp(0.0, 1.0);
+            break;
+        }
+        normsum += normlen;
+        bevcount += sc;
+    }
+    (r_bev, r_blend)
+}
+
+fn calc_bevfac_mapping(
+    bl: &[BevPoint],
+    spec: &NurbSpec,
+    bevfac1: f32,
+    bevfac2: f32,
+    map1: i64,
+    map2: i64,
+) -> (usize, f32, usize, f32) {
+    let nr = bl.len();
+    if nr <= 1 || (bevfac1.min(bevfac2) == 0.0 && bevfac1.max(bevfac2) == 1.0) {
+        return (0, 1.0, nr, 1.0);
+    }
+    let need_len = matches!(map1, CU_BEVFAC_MAP_SEGMENT | CU_BEVFAC_MAP_SPLINE)
+        || matches!(map2, CU_BEVFAC_MAP_SEGMENT | CU_BEVFAC_MAP_SPLINE);
+    let mut segbevcount = Vec::new();
+    let mut seglen = Vec::new();
+    let mut total_length = 0.0f32;
+    if need_len {
+        let segs = spec.pntsu.saturating_sub(1).max(1);
+        let resolu = (spec.resolution as usize).max(1);
+        let steps_total = nr - 1;
+        match &spec.kind {
+            NurbKind::Poly(_) => {
+                segbevcount.resize(steps_total, 1);
+            }
+            NurbKind::Bezier(pts) => {
+                let mut rem = steps_total;
+                for s in 0..pts.len().saturating_sub(1) {
+                    let want = if pts[s].h2 == HD_VECT && pts[s + 1].h1 == HD_VECT {
+                        1
+                    } else {
+                        resolu
+                    };
+                    let c = want.min(rem);
+                    segbevcount.push(c);
+                    rem = rem.saturating_sub(c);
+                }
+                if rem > 0
+                    && let Some(last) = segbevcount.last_mut()
+                {
+                    *last += rem;
+                }
+            }
+            NurbKind::Nurbs { .. } => {
+                let mut rem = steps_total;
+                for s in 0..segs {
+                    let c = if s + 1 == segs { rem } else { resolu.min(rem) };
+                    segbevcount.push(c);
+                    rem = rem.saturating_sub(c);
+                }
+            }
+        }
+        let mut cursor = 0usize;
+        for &sc in &segbevcount {
+            let mut sl = 0.0f32;
+            for k in 0..sc {
+                if cursor + k + 1 < nr {
+                    sl += v_len(v_sub(bl[cursor + k + 1].vec, bl[cursor + k].vec));
+                }
+            }
+            cursor += sc;
+            seglen.push(sl);
+            total_length += sl;
+        }
+    }
+
+    let (mut start, mut first_blend) = match map1 {
+        CU_BEVFAC_MAP_SEGMENT => {
+            let (s, b) =
+                calc_bevfac_segment_mapping(bl, &seglen, &segbevcount, bevfac1, total_length);
+            (s, 1.0 - b)
+        }
+        CU_BEVFAC_MAP_SPLINE => {
+            let (s, b) = calc_bevfac_spline_mapping(bl, bevfac1, total_length);
+            (s, 1.0 - b)
+        }
+        _ => {
+            let start_fl = bevfac1 * (nr - 1) as f32;
+            let s = (start_fl as usize).min(nr - 1);
+            (s, 1.0 - (start_fl - s as f32))
+        }
+    };
+    let (mut end, mut last_blend) = match map2 {
+        CU_BEVFAC_MAP_SEGMENT => {
+            calc_bevfac_segment_mapping(bl, &seglen, &segbevcount, bevfac2, total_length)
+        }
+        CU_BEVFAC_MAP_SPLINE => calc_bevfac_spline_mapping(bl, bevfac2, total_length),
+        _ => {
+            let end_fl = bevfac2 * (nr - 1) as f32;
+            let e = (end_fl as usize).min(nr - 1);
+            (e, end_fl - e as f32)
+        }
+    };
+    if end < start || (end == start && last_blend < 1.0 - first_blend) {
+        std::mem::swap(&mut start, &mut end);
+        let tmpf = last_blend;
+        last_blend = 1.0 - first_blend;
+        first_blend = 1.0 - tmpf;
+    }
+    let mut steps = end + 2 - start;
+    if start + steps > nr {
+        steps = nr - start;
+        last_blend = 1.0;
+    }
+    (start, first_blend, steps, last_blend)
+}
+
 fn qt_normalize(q: [f32; 4]) -> [f32; 4] {
     let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     if l > 0.0 {

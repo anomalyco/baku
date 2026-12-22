@@ -767,6 +767,7 @@ pub(super) fn subdivide(geo: &Geo, level: u32, budget: &mut usize) -> Result<Geo
         materials: geo.materials.clone(),
         complete: geo.complete,
         unmodeled: geo.unmodeled.clone(),
+        active_uv: geo.active_uv.clone(),
         custom_normals: geo.custom_normals,
         ..Geo::default()
     };

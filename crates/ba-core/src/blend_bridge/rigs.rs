@@ -69,14 +69,14 @@ pub(super) fn evaluate_pose(
                 }
             }
         }
-        if o.ty != ObjectType::Mesh {
-            continue;
-        }
         if let Some(v) = file.get(o.old)
             && v.int("partype") & 15 == 7
             && !v.string("parsubstr").is_empty()
         {
             groups.entry(o.parent_old).or_default();
+        }
+        if o.ty != ObjectType::Mesh {
+            continue;
         }
         for m in o
             .modifiers

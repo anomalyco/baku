@@ -1,6 +1,7 @@
 //! Native library tests run inside the cage evaluator. Every case builds
 //! its own input and compares the native result with an independent model
 //! of the Blender 5.3 rule it implements.
+#![allow(clippy::needless_range_loop)]
 #![allow(unexpected_cfgs)]
 #[cfg(not(feature = "standalone-mbt"))]
 #[test]
@@ -8657,6 +8658,936 @@ mod cases {
                     }
                 }
             }
+        }
+    }
+
+    mod p_pc_66_round2_parity {
+        use super::super::super::*;
+        use ba_blend::material::{Link, Node, NodeTree, Socket, SocketValue};
+        use ba_geonodes_gpu::{Engine, Mesh as GpuMesh, Modifier, Subsurf, Topology, Vec3};
+        use mesh_nodes::{Data, Geo};
+
+        const TRIALS: usize = 1024;
+        const EVAL: &[u8] = include_bytes!("../../crates/ba-core/tests/fixtures/eval/eval.blend");
+
+        fn rng(seed: usize) -> impl FnMut() -> u32 {
+            let mut s = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            move || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 32) as u32
+            }
+        }
+
+        fn unit(next: &mut impl FnMut() -> u32) -> f32 {
+            (next() % 4096) as f32 / 4096.0
+        }
+
+        fn signed(next: &mut impl FnMut() -> u32) -> f32 {
+            unit(next) * 2.0 - 1.0
+        }
+
+        fn socket(old: u64, id: &str, code: i32, default: SocketValue, input: bool) -> Socket {
+            Socket {
+                old,
+                identifier: id.into(),
+                name: id.into(),
+                idname: String::new(),
+                type_code: code,
+                flag: 0,
+                in_out: if input { 1 } else { 2 },
+                is_input: input,
+                is_output: !input,
+                linked: false,
+                default,
+            }
+        }
+
+        #[derive(Default)]
+        struct Graph {
+            next: u64,
+            nodes: Vec<Node>,
+            links: Vec<Link>,
+        }
+
+        impl Graph {
+            fn id(&mut self) -> u64 {
+                self.next += 1;
+                self.next
+            }
+
+            fn node(
+                &mut self,
+                idname: &str,
+                custom1: i16,
+                custom2: i16,
+                inputs: &[(&str, i32, SocketValue)],
+                outputs: &[(&str, i32)],
+            ) -> (usize, u64) {
+                let old = self.id();
+                let inputs = inputs
+                    .iter()
+                    .map(|(id, code, default)| socket(self.id(), id, *code, default.clone(), true))
+                    .collect();
+                let outputs = outputs
+                    .iter()
+                    .map(|(id, code)| socket(self.id(), id, *code, SocketValue::None, false))
+                    .collect();
+                self.nodes.push(Node {
+                    old,
+                    name: format!("node_{old}"),
+                    idname: idname.into(),
+                    label: String::new(),
+                    node_type: 0,
+                    identifier: old as i32,
+                    flag: 0,
+                    location: [0.0; 2],
+                    width: 0.0,
+                    height: 0.0,
+                    custom1,
+                    custom2,
+                    custom3: 0.0,
+                    custom4: 0.0,
+                    id: 0,
+                    inputs,
+                    outputs,
+                    principled: None,
+                    noise: None,
+                    wave: None,
+                    image: None,
+                    color_ramp: None,
+                    bump: None,
+                    mix: None,
+                    mapping: None,
+                    tex_coord: None,
+                });
+                (self.nodes.len() - 1, old)
+            }
+
+            fn link(&mut self, from: (usize, &str), to: (usize, &str)) {
+                let find = |sockets: &[Socket], id: &str| {
+                    sockets.iter().find(|s| s.identifier == id).unwrap().old
+                };
+                let old = self.id();
+                self.links.push(Link {
+                    old,
+                    from_node: self.nodes[from.0].old,
+                    to_node: self.nodes[to.0].old,
+                    from_socket: find(&self.nodes[from.0].outputs, from.1),
+                    to_socket: find(&self.nodes[to.0].inputs, to.1),
+                    from_node_name: String::new(),
+                    to_node_name: String::new(),
+                    from_socket_name: String::new(),
+                    to_socket_name: String::new(),
+                    from_socket_identifier: String::new(),
+                    to_socket_identifier: String::new(),
+                    flag: 0,
+                    multi_input_index: self.links.len() as i32,
+                    muted: false,
+                });
+            }
+
+            fn tree(self, old: u64) -> NodeTree {
+                NodeTree {
+                    old,
+                    name: format!("tree_{old}"),
+                    idname: "GeometryNodeTree".into(),
+                    description: String::new(),
+                    tree_type: 3,
+                    owner_id: 0,
+                    nodes: self.nodes,
+                    links: self.links,
+                }
+            }
+        }
+
+        fn seg_closest(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+            let l2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+            if l2 <= 0.0 {
+                return a;
+            }
+            let t = ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / l2).clamp(0.0, 1.0);
+            [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t]
+        }
+
+        fn tri_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let n = [
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0],
+            ];
+            let nl2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+            let best_edge = || {
+                [
+                    seg_closest(p, a, b),
+                    seg_closest(p, b, c),
+                    seg_closest(p, c, a),
+                ]
+                .into_iter()
+                .map(|q| {
+                    let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+                    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+                })
+                .fold(f64::INFINITY, f64::min)
+            };
+            if nl2 <= 1e-24 {
+                return best_edge();
+            }
+            let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+            let h = (ap[0] * n[0] + ap[1] * n[1] + ap[2] * n[2]) / nl2;
+            let proj = [p[0] - n[0] * h, p[1] - n[1] * h, p[2] - n[2] * h];
+            let edge_ok = |u: [f64; 3], v: [f64; 3]| {
+                let e = [v[0] - u[0], v[1] - u[1], v[2] - u[2]];
+                let w = [proj[0] - u[0], proj[1] - u[1], proj[2] - u[2]];
+                let cx = [
+                    e[1] * w[2] - e[2] * w[1],
+                    e[2] * w[0] - e[0] * w[2],
+                    e[0] * w[1] - e[1] * w[0],
+                ];
+                cx[0] * n[0] + cx[1] * n[1] + cx[2] * n[2] >= -1e-12
+            };
+            if edge_ok(a, b) && edge_ok(b, c) && edge_ok(c, a) {
+                let d = [p[0] - proj[0], p[1] - proj[1], p[2] - proj[2]];
+                (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+            } else {
+                best_edge()
+            }
+        }
+
+        #[test]
+        fn p_pc_66_sample_nearest_quad_proximity_and_shader_attr_packing() -> Result<()> {
+            let bytes = ba_blend::writer::Scene::default().encode(ba_blend::Compression::Raw)?;
+            let file = Blend::parse(&bytes)?;
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                let dom_code = (seed % 4) as i16;
+                // Build a non-degenerate quad target (0, 1, 2, 3) plus query vertices.
+                let q0 = [
+                    signed(&mut next),
+                    signed(&mut next),
+                    signed(&mut next) * 0.2,
+                ];
+                let q1 = [
+                    q0[0] + 1.0 + unit(&mut next),
+                    q0[1] + 0.1 * signed(&mut next),
+                    q0[2],
+                ];
+                let q2 = [
+                    q1[0] + 0.1 * signed(&mut next),
+                    q0[1] + 1.0 + unit(&mut next),
+                    q0[2] + 0.1 * signed(&mut next),
+                ];
+                let q3 = [q0[0] + 0.1 * signed(&mut next), q2[1], q0[2]];
+                let positions = vec![q0, q1, q2, q3];
+                let edges = vec![[0, 1], [1, 2], [2, 3], [3, 0]];
+                let corner_verts = vec![0, 1, 2, 3];
+                let corner_edges = vec![0, 1, 2, 3];
+                let face_offsets = vec![0, 4];
+                let input = Geo {
+                    positions: positions.clone(),
+                    edges: edges.clone(),
+                    corner_verts: corner_verts.clone(),
+                    corner_edges,
+                    face_offsets,
+                    complete: true,
+                    ..Geo::default()
+                };
+                let sample_pt = [
+                    signed(&mut next) * 2.5,
+                    signed(&mut next) * 2.5,
+                    signed(&mut next) * 2.5,
+                ];
+
+                let mut g = Graph::default();
+                let (gi, _) = g.node("NodeGroupInput", 0, 0, &[], &[("Geometry", 10)]);
+                let (cxyz, _) = g.node(
+                    "ShaderNodeCombineXYZ",
+                    0,
+                    0,
+                    &[
+                        ("X", 0, SocketValue::Float(sample_pt[0])),
+                        ("Y", 0, SocketValue::Float(sample_pt[1])),
+                        ("Z", 0, SocketValue::Float(sample_pt[2])),
+                    ],
+                    &[("Vector", 1)],
+                );
+                let (sn, _) = g.node(
+                    "GeometryNodeSampleNearest",
+                    0,
+                    dom_code,
+                    &[
+                        ("Geometry", 10, SocketValue::None),
+                        ("Sample Position", 1, SocketValue::Vector([0.0; 4])),
+                    ],
+                    &[("Index", 6)],
+                );
+                let (prox, prox_old) = g.node(
+                    "GeometryNodeProximity",
+                    0,
+                    0,
+                    &[
+                        ("Target", 10, SocketValue::None),
+                        ("Source Position", 1, SocketValue::Vector([0.0; 4])),
+                    ],
+                    &[("Position", 1), ("Distance", 0)],
+                );
+                let (store_idx, store_idx_old) = g.node(
+                    "GeometryNodeStoreNamedAttribute",
+                    0,
+                    0,
+                    &[
+                        ("Geometry", 10, SocketValue::None),
+                        ("Selection", 4, SocketValue::Bool(true)),
+                        ("Name", 7, SocketValue::String("near_idx".into())),
+                        ("Value", 0, SocketValue::Float(0.0)),
+                    ],
+                    &[("Geometry", 10)],
+                );
+                let (store_dist, store_dist_old) = g.node(
+                    "GeometryNodeStoreNamedAttribute",
+                    0,
+                    2,
+                    &[
+                        ("Geometry", 10, SocketValue::None),
+                        ("Selection", 4, SocketValue::Bool(true)),
+                        ("Name", 7, SocketValue::String("quad_dist".into())),
+                        ("Value", 0, SocketValue::Float(0.0)),
+                    ],
+                    &[("Geometry", 10)],
+                );
+                let (store_vec, store_vec_old) = g.node(
+                    "GeometryNodeStoreNamedAttribute",
+                    0,
+                    0,
+                    &[
+                        ("Geometry", 10, SocketValue::None),
+                        ("Selection", 4, SocketValue::Bool(true)),
+                        ("Name", 7, SocketValue::String("near_pos".into())),
+                        ("Value", 1, SocketValue::Vector([0.0; 4])),
+                    ],
+                    &[("Geometry", 10)],
+                );
+                let (go, _) = g.node(
+                    "NodeGroupOutput",
+                    0,
+                    0,
+                    &[("Geometry", 10, SocketValue::None)],
+                    &[],
+                );
+                g.link((gi, "Geometry"), (sn, "Geometry"));
+                g.link((cxyz, "Vector"), (sn, "Sample Position"));
+                g.link((gi, "Geometry"), (prox, "Target"));
+                g.link((cxyz, "Vector"), (prox, "Source Position"));
+                g.link((gi, "Geometry"), (store_idx, "Geometry"));
+                g.link((sn, "Index"), (store_idx, "Value"));
+                g.link((store_idx, "Geometry"), (store_dist, "Geometry"));
+                g.link((prox, "Distance"), (store_dist, "Value"));
+                g.link((store_dist, "Geometry"), (store_vec, "Geometry"));
+                g.link((prox, "Position"), (store_vec, "Value"));
+                g.link((store_vec, "Geometry"), (go, "Geometry"));
+
+                let mut syn = nodes_mesh::Synthetic::default();
+                syn.trees.insert(1, g.tree(1));
+                syn.storage.insert((prox_old, "target_element"), 2);
+                syn.storage.insert((store_idx_old, "domain"), 0);
+                syn.storage.insert((store_idx_old, "data_type"), 10);
+                syn.storage.insert((store_dist_old, "domain"), 2);
+                syn.storage.insert((store_dist_old, "data_type"), 10);
+                syn.storage.insert((store_vec_old, "domain"), 0);
+                syn.storage.insert((store_vec_old, "data_type"), 48);
+
+                let mut budget = usize::MAX;
+                let out = nodes_mesh::evaluate_group(&file, Some(&syn), 1, input, &mut budget)?;
+
+                // Independent model of SampleNearest domain positions.
+                let dom_pts: Vec<[f32; 3]> = match dom_code {
+                    0 | 3 => positions.clone(),
+                    1 => edges
+                        .iter()
+                        .map(|&[a, b]| {
+                            let pa = positions[a as usize];
+                            let pb = positions[b as usize];
+                            [
+                                0.5 * (pa[0] + pb[0]),
+                                0.5 * (pa[1] + pb[1]),
+                                0.5 * (pa[2] + pb[2]),
+                            ]
+                        })
+                        .collect(),
+                    _ => vec![[
+                        0.25 * (q0[0] + q1[0] + q2[0] + q3[0]),
+                        0.25 * (q0[1] + q1[1] + q2[1] + q3[1]),
+                        0.25 * (q0[2] + q1[2] + q2[2] + q3[2]),
+                    ]],
+                };
+                let mut best_idx = 0usize;
+                let mut best_d2 = f64::INFINITY;
+                for (idx, &pt) in dom_pts.iter().enumerate() {
+                    let dx = f64::from(pt[0]) - f64::from(sample_pt[0]);
+                    let dy = f64::from(pt[1]) - f64::from(sample_pt[1]);
+                    let dz = f64::from(pt[2]) - f64::from(sample_pt[2]);
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_idx = idx;
+                    }
+                }
+                let Some(near_attr) = out.attr("near_idx") else {
+                    anyhow::bail!("missing near_idx");
+                };
+                let Data::Float(near_vals) = &near_attr.data else {
+                    anyhow::bail!("unexpected near_idx type");
+                };
+                ensure!(
+                    (near_vals[0] - best_idx as f32).abs() < 1e-5,
+                    "seed {seed}: near_idx {} vs {best_idx}",
+                    near_vals[0]
+                );
+
+                // Independent quad proximity distance across triangulated quad.
+                let mut tri_buf = Vec::new();
+                crate::triangulate::triangles(4, |i| positions[i], &mut tri_buf)?;
+                let sp64 = sample_pt.map(f64::from);
+                let expected_dist = tri_buf
+                    .iter()
+                    .map(|&[a, b, c]| {
+                        tri_dist(
+                            sp64,
+                            positions[a].map(f64::from),
+                            positions[b].map(f64::from),
+                            positions[c].map(f64::from),
+                        )
+                    })
+                    .fold(f64::INFINITY, f64::min) as f32;
+                let Some(dist_attr) = out.attr("quad_dist") else {
+                    anyhow::bail!("missing quad_dist");
+                };
+                let Data::Float(dist_vals) = &dist_attr.data else {
+                    anyhow::bail!("unexpected quad_dist type");
+                };
+                ensure!(
+                    (dist_vals[0] - expected_dist).abs() <= 1e-4,
+                    "seed {seed}: quad_dist {} vs {expected_dist}",
+                    dist_vals[0]
+                );
+
+                // Lower to BlendMesh and verify both shader RGBA copies and typed round-trip.
+                let lowered = out.to_mesh(&[], &[])?;
+                let near_rgba = lowered
+                    .colors
+                    .iter()
+                    .find(|c| c.name == "near_idx")
+                    .context("shader near_idx color")?;
+                ensure!(
+                    near_rgba.domain == ba_blend::mesh::MeshDomain::Point
+                        && near_rgba.values[0]
+                            == [best_idx as f32, best_idx as f32, best_idx as f32, 1.0],
+                    "seed {seed}: unexpected near_idx RGBA {:?}",
+                    near_rgba.values[0]
+                );
+                let face_rgba = lowered
+                    .colors
+                    .iter()
+                    .find(|c| c.name == "quad_dist")
+                    .context("shader quad_dist color")?;
+                ensure!(
+                    face_rgba.domain == ba_blend::mesh::MeshDomain::Face
+                        && (face_rgba.values[0][0] - expected_dist).abs() <= 1e-4
+                        && face_rgba.values[0][0] == face_rgba.values[0][1]
+                        && face_rgba.values[0][1] == face_rgba.values[0][2],
+                    "seed {seed}: unexpected quad_dist RGBA {:?}",
+                    face_rgba.values[0]
+                );
+                let roundtrip = Geo::from_mesh(&file, &lowered, &[], false)?;
+                ensure!(
+                    matches!(
+                        roundtrip.attr("near_idx").map(|a| &a.data),
+                        Some(Data::Float(_))
+                    ) && matches!(
+                        roundtrip.attr("near_pos").map(|a| &a.data),
+                        Some(Data::Vector(_))
+                    ),
+                    "seed {seed}: typed attribute roundtrip lost kind"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn p_pc_66_subsurf_face_varying_uv_smoothing_modes() -> Result<()> {
+            let engine = Engine::cpu();
+            // 3x3 vertex grid -> 4 quads sharing interior vertex 4.
+            let pts: Vec<Vec3> = (0..9)
+                .map(|i| Vec3::new((i % 3) as f32, (i / 3) as f32, 0.0))
+                .collect();
+            let indices = vec![
+                0, 1, 4, 3, // Q0
+                1, 2, 5, 4, // Q1
+                3, 4, 7, 6, // Q2
+                4, 5, 8, 7, // Q3
+            ];
+            let face_offsets = vec![0, 4, 8, 12, 16];
+            let before = GpuMesh::new(
+                &engine,
+                &pts,
+                Topology {
+                    indices,
+                    face_offsets,
+                },
+                &[],
+            )?;
+            let op = Modifier::Subsurf(Subsurf {
+                levels: 1,
+                simple: false,
+            });
+            let after = op.apply(&engine, &before)?;
+
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                // Randomized warped UV lattice on the 9 vertices, optionally splitting vertex 4 across a seam.
+                let base_uv: Vec<[f32; 2]> = (0..9)
+                    .map(|i| {
+                        [
+                            (i % 3) as f32 + 0.35 * signed(&mut next),
+                            (i / 3) as f32 + 0.35 * signed(&mut next),
+                        ]
+                    })
+                    .collect();
+                let seam = seed % 3 == 0;
+                let quad_verts = [[0usize, 1, 4, 3], [1, 2, 5, 4], [3, 4, 7, 6], [4, 5, 8, 7]];
+                let mut uvs = Vec::with_capacity(16);
+                for (q, verts) in quad_verts.iter().enumerate() {
+                    for &v in verts {
+                        let mut uv = base_uv[v];
+                        if seam && q >= 2 {
+                            uv[0] += 2.0;
+                        }
+                        uvs.push(uv);
+                    }
+                }
+
+                let uv_none =
+                    corner_uv::remap_corners_uv(&op, &before, &after, &uvs, Some((0, 6)))?;
+                let uv_corn =
+                    corner_uv::remap_corners_uv(&op, &before, &after, &uvs, Some((1, 6)))?;
+                let uv_pres =
+                    corner_uv::remap_corners_uv(&op, &before, &after, &uvs, Some((4, 6)))?;
+                let uv_all = corner_uv::remap_corners_uv(&op, &before, &after, &uvs, Some((5, 6)))?;
+                ensure!(
+                    uv_none.len() == 64
+                        && uv_corn.len() == 64
+                        && uv_pres.len() == 64
+                        && uv_all.len() == 64
+                );
+
+                // Outer corner 0 of Q0 (`inc_f == 1`) stays pinned under NONE (0), PRESERVE_CORNERS (1),
+                // and PRESERVE_BOUNDARIES (4), while ALL (5) smooths it along boundary 3 - 0 - 1.
+                ensure!(
+                    (uv_none[0][0] - base_uv[0][0]).abs() < 1e-5
+                        && (uv_corn[0][0] - base_uv[0][0]).abs() < 1e-5
+                        && (uv_pres[0][0] - base_uv[0][0]).abs() < 1e-5,
+                    "seed {seed}: pinned corner drifted"
+                );
+                let exp_c0 = [
+                    (base_uv[3][0] + 4.0 * base_uv[0][0] + base_uv[1][0]) / 6.0,
+                    (base_uv[3][1] + 4.0 * base_uv[0][1] + base_uv[1][1]) / 6.0,
+                ];
+                ensure!(
+                    (uv_all[0][0] - exp_c0[0]).abs() < 2e-3
+                        && (uv_all[0][1] - exp_c0[1]).abs() < 2e-3
+                        && ((uv_all[0][0] - base_uv[0][0]).abs()
+                            + (uv_all[0][1] - base_uv[0][1]).abs()
+                            > 0.01),
+                    "seed {seed}: ALL corner {:?} vs {:?}",
+                    uv_all[0],
+                    exp_c0
+                );
+
+                if !seam {
+                    // Stitched interior vertex 4 (corner 8) converges to the bicubic Catmull-Clark limit:
+                    // (16*u4 + 4*(u1+u3+u5+u7) + (u0+u2+u6+u8)) / 36.
+                    let exp_int: [f32; 2] = std::array::from_fn(|k| {
+                        (16.0 * base_uv[4][k]
+                            + 4.0 * (base_uv[1][k] + base_uv[3][k] + base_uv[5][k] + base_uv[7][k])
+                            + (base_uv[0][k] + base_uv[2][k] + base_uv[6][k] + base_uv[8][k]))
+                            / 36.0
+                    });
+                    ensure!(
+                        (uv_pres[8][0] - exp_int[0]).abs() < 2e-3
+                            && (uv_pres[8][1] - exp_int[1]).abs() < 2e-3
+                            && (uv_corn[8][0] - uv_pres[8][0]).abs() < 1e-6,
+                        "seed {seed}: stitched interior {:?} vs {:?}",
+                        uv_pres[8],
+                        exp_int
+                    );
+                } else {
+                    // Along the horizontal seam (3 - 4 - 5), PRESERVE_BOUNDARIES (4) pins seam vertex 4,
+                    // whereas PRESERVE_CORNERS (1) smooths it along the 2-face seam crease: (u3 + 4*u4 + u5)/6.
+                    ensure!(
+                        (uv_pres[8][0] - base_uv[4][0]).abs() < 1e-5
+                            && (uv_pres[8][1] - base_uv[4][1]).abs() < 1e-5,
+                        "seed {seed}: PRESERVE_BOUNDARIES failed to pin seam"
+                    );
+                    let exp_seam: [f32; 2] = std::array::from_fn(|k| {
+                        (base_uv[3][k] + 4.0 * base_uv[4][k] + base_uv[5][k]) / 6.0
+                    });
+                    ensure!(
+                        (uv_corn[8][0] - exp_seam[0]).abs() < 2e-3
+                            && (uv_corn[8][1] - exp_seam[1]).abs() < 2e-3,
+                        "seed {seed}: seam crease {:?} vs {:?}",
+                        uv_corn[8],
+                        exp_seam
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn p_pc_66_font_offset_dilation_and_curve_bevel_factor_trim() -> Result<()> {
+            let dna = Blend::parse(EVAL)?;
+            let header = dna.header();
+            let end = dna.as_bytes().len() - header.block_size();
+            let curve_sdna = dna.dna().find("Curve").context("Curve")?;
+            let curve_size = dna.dna().structure(curve_sdna).context("Curve size")?.size;
+            let vfont_sdna = dna.dna().find("VFont").context("VFont")?;
+            let vfont_size = dna.dna().structure(vfont_sdna).context("VFont size")?.size;
+            let nurb_sdna = dna.dna().find("Nurb").context("Nurb")?;
+            let nurb_size = dna.dna().structure(nurb_sdna).context("Nurb size")?.size;
+            let bp_sdna = dna.dna().find("BPoint").context("BPoint")?;
+            let bp_size = dna.dna().structure(bp_sdna).context("BPoint size")?.size;
+
+            const FONT_CU: u64 = 0x7d10_0000;
+            const FONT_STR: u64 = 0x7d10_1000;
+            const FONT_VF: u64 = 0x7d10_2000;
+            const BEV_CU: u64 = 0x7d20_0000;
+            const BEV_NU: u64 = 0x7d20_1000;
+            const BEV_BP: u64 = 0x7d20_2000;
+            const PTS_N: usize = 5;
+
+            let text_bytes = b"Compress\0";
+            let mut bytes = dna.as_bytes()[..end].to_vec();
+            for (code, old, sdna, count, len, payload) in [
+                (*b"VF\0\0", FONT_VF, vfont_sdna, 1usize, vfont_size, None),
+                (*b"CU\0\0", FONT_CU, curve_sdna, 1usize, curve_size, None),
+                (
+                    *b"DATA",
+                    FONT_STR,
+                    0usize,
+                    1usize,
+                    text_bytes.len(),
+                    Some(&text_bytes[..]),
+                ),
+                (*b"CU\0\0", BEV_CU, curve_sdna, 1usize, curve_size, None),
+                (*b"DATA", BEV_NU, nurb_sdna, 1usize, nurb_size, None),
+                (*b"DATA", BEV_BP, bp_sdna, PTS_N, bp_size * PTS_N, None),
+            ] {
+                let head = ba_blend::Block {
+                    code,
+                    old,
+                    sdna,
+                    count,
+                    len,
+                    start: 0,
+                };
+                bytes.extend(head.encode(header)?);
+                if let Some(p) = payload {
+                    bytes.extend_from_slice(p);
+                } else {
+                    bytes.resize(bytes.len() + len, 0);
+                }
+            }
+            bytes.extend(&dna.as_bytes()[end..]);
+
+            let write_ptr = |buf: &mut [u8], ofs: usize, sz: usize, val: u64| {
+                if sz == 8 {
+                    buf[ofs..ofs + 8].copy_from_slice(&val.to_le_bytes());
+                } else {
+                    buf[ofs..ofs + 4].copy_from_slice(&(val as u32).to_le_bytes());
+                }
+            };
+            let write_i = |buf: &mut [u8], ofs: usize, sz: usize, val: i64| match sz {
+                1 => buf[ofs] = val as u8,
+                2 => buf[ofs..ofs + 2].copy_from_slice(&(val as i16).to_le_bytes()),
+                4 => buf[ofs..ofs + 4].copy_from_slice(&(val as i32).to_le_bytes()),
+                8 => buf[ofs..ofs + 8].copy_from_slice(&val.to_le_bytes()),
+                _ => unreachable!(),
+            };
+            let write_f32 = |buf: &mut [u8], ofs: usize, val: f32| {
+                buf[ofs..ofs + 4].copy_from_slice(&val.to_le_bytes());
+            };
+
+            // Locate block-relative field offsets once and mutate payloads via `Blend::data_mut`.
+            let mut bl = Blend::from_reader(bytes.as_slice(), 64 << 20)?;
+            let (
+                f_str,
+                f_len,
+                f_fsize,
+                f_linedist,
+                f_spacing,
+                f_wordspace,
+                f_ulheight,
+                f_flag,
+                f_offset,
+            ) = {
+                let fcu = bl.get(FONT_CU).context("font cu")?;
+                (
+                    (
+                        fcu.field("str").context("str")?.offset(),
+                        fcu.field("str").context("str")?.bytes().len(),
+                    ),
+                    fcu.field("len_char32")
+                        .or_else(|| fcu.field("len"))
+                        .map(|f| (f.offset(), f.bytes().len()))
+                        .context("len")?,
+                    fcu.field("fsize").context("fsize")?.offset(),
+                    fcu.field("linedist").context("linedist")?.offset(),
+                    fcu.field("spacing").context("spacing")?.offset(),
+                    fcu.field("wordspace").context("wordspace")?.offset(),
+                    fcu.field("ulheight").context("ulheight")?.offset(),
+                    (
+                        fcu.field("flag").context("flag")?.offset(),
+                        fcu.field("flag").context("flag")?.bytes().len(),
+                    ),
+                    fcu.field("offset")
+                        .or_else(|| fcu.field("width"))
+                        .context("offset")?
+                        .offset(),
+                )
+            };
+            let (
+                b_flag,
+                b_first,
+                b_last,
+                b_bevel,
+                b_offset,
+                b_bevresol,
+                b_fac1,
+                b_fac2,
+                b_map1,
+                b_map2,
+            ) = {
+                let bcu = bl.get(BEV_CU).context("bev cu")?;
+                (
+                    (
+                        bcu.field("flag").context("flag")?.offset(),
+                        bcu.field("flag").context("flag")?.bytes().len(),
+                    ),
+                    (
+                        bcu.field("nurb.first").context("nurb.first")?.offset(),
+                        bcu.field("nurb.first").context("nurb.first")?.bytes().len(),
+                    ),
+                    (
+                        bcu.field("nurb.last").context("nurb.last")?.offset(),
+                        bcu.field("nurb.last").context("nurb.last")?.bytes().len(),
+                    ),
+                    bcu.field("bevel_radius")
+                        .or_else(|| bcu.field("ext2"))
+                        .context("bevel_radius")?
+                        .offset(),
+                    bcu.field("offset")
+                        .or_else(|| bcu.field("width"))
+                        .context("offset")?
+                        .offset(),
+                    (
+                        bcu.field("bevresol").context("bevresol")?.offset(),
+                        bcu.field("bevresol").context("bevresol")?.bytes().len(),
+                    ),
+                    bcu.field("bevfac1").context("bevfac1")?.offset(),
+                    bcu.field("bevfac2").context("bevfac2")?.offset(),
+                    (
+                        bcu.field("bevfac1_mapping").context("map1")?.offset(),
+                        bcu.field("bevfac1_mapping").context("map1")?.bytes().len(),
+                    ),
+                    (
+                        bcu.field("bevfac2_mapping").context("map2")?.offset(),
+                        bcu.field("bevfac2_mapping").context("map2")?.bytes().len(),
+                    ),
+                )
+            };
+            let (nu_type, nu_pntsu, nu_pntsv, nu_resolu, nu_bp) = {
+                let nu = bl.get(BEV_NU).context("nurb")?;
+                (
+                    (
+                        nu.field("type").context("type")?.offset(),
+                        nu.field("type").context("type")?.bytes().len(),
+                    ),
+                    (
+                        nu.field("pntsu").context("pntsu")?.offset(),
+                        nu.field("pntsu").context("pntsu")?.bytes().len(),
+                    ),
+                    (
+                        nu.field("pntsv").context("pntsv")?.offset(),
+                        nu.field("pntsv").context("pntsv")?.bytes().len(),
+                    ),
+                    (
+                        nu.field("resolu").context("resolu")?.offset(),
+                        nu.field("resolu").context("resolu")?.bytes().len(),
+                    ),
+                    (
+                        nu.field("bp").context("bp")?.offset(),
+                        nu.field("bp").context("bp")?.bytes().len(),
+                    ),
+                )
+            };
+            let (bp_vec, bp_rad) = {
+                let bp0 = bl.get(BEV_BP).context("bp")?;
+                (
+                    bp0.field("vec").context("vec")?.offset(),
+                    bp0.field("radius").context("radius")?.offset(),
+                )
+            };
+
+            let (f_vfont, f_resolu, vf_path) = {
+                let fcu = bl.get(FONT_CU).context("font cu")?;
+                let vf = bl.get(FONT_VF).context("vfont")?;
+                let vf_pf = vf
+                    .field("filepath")
+                    .or_else(|| vf.field("name"))
+                    .context("vfont filepath")?
+                    .offset();
+                (
+                    (
+                        fcu.field("vfont").context("vfont")?.offset(),
+                        fcu.field("vfont").context("vfont")?.bytes().len(),
+                    ),
+                    (
+                        fcu.field("resolu").context("resolu")?.offset(),
+                        fcu.field("resolu").context("resolu")?.bytes().len(),
+                    ),
+                    vf_pf,
+                )
+            };
+            {
+                let d = bl.data_mut(FONT_VF)?;
+                d[vf_path..vf_path + 10].copy_from_slice(b"<builtin>\0");
+            }
+            {
+                let d = bl.data_mut(FONT_CU)?;
+                write_ptr(d, f_vfont.0, f_vfont.1, FONT_VF);
+                write_i(d, f_resolu.0, f_resolu.1, 12);
+                write_ptr(d, f_str.0, f_str.1, FONT_STR);
+                write_i(d, f_len.0, f_len.1, 8);
+                write_f32(d, f_fsize, 0.25);
+                write_f32(d, f_linedist, 1.0);
+                write_f32(d, f_spacing, 1.0);
+                write_f32(d, f_wordspace, 1.0);
+                write_f32(d, f_ulheight, 0.05);
+                write_i(d, f_flag.0, f_flag.1, 2 | 4);
+                write_f32(d, f_offset, 1.0);
+            }
+            {
+                let d = bl.data_mut(BEV_CU)?;
+                write_i(d, b_flag.0, b_flag.1, 1 | (1 << 12));
+                write_ptr(d, b_first.0, b_first.1, BEV_NU);
+                write_ptr(d, b_last.0, b_last.1, BEV_NU);
+                write_f32(d, b_bevel, 0.05);
+                write_f32(d, b_offset, 1.0);
+                write_i(d, b_bevresol.0, b_bevresol.1, 2);
+            }
+            {
+                let d = bl.data_mut(BEV_NU)?;
+                write_i(d, nu_type.0, nu_type.1, 0);
+                write_i(d, nu_pntsu.0, nu_pntsu.1, PTS_N as i64);
+                write_i(d, nu_pntsv.0, nu_pntsv.1, 1);
+                write_i(d, nu_resolu.0, nu_resolu.1, 4);
+                write_ptr(d, nu_bp.0, nu_bp.1, BEV_BP);
+            }
+            {
+                let d = bl.data_mut(BEV_BP)?;
+                for k in 0..PTS_N {
+                    let base = k * bp_size;
+                    write_f32(d, bp_vec + base, k as f32);
+                    write_f32(d, bp_vec + base + 4, 0.0);
+                    write_f32(d, bp_vec + base + 8, 0.0);
+                    write_f32(d, bp_vec + base + 12, 1.0);
+                    write_f32(d, bp_rad + base, 1.0);
+                }
+            }
+
+            let base_font = ba_blend::font::tessellate(&bl, FONT_CU).context("base font")?;
+            ensure!(base_font.positions.len() > 500);
+
+            for seed in 0..TRIALS {
+                let mut next = rng(seed);
+                let ofs = 1.0 + 0.0005 + unit(&mut next) * 0.004;
+                {
+                    let d = bl.data_mut(FONT_CU)?;
+                    write_f32(d, f_offset, ofs);
+                }
+                let map_mode = (seed % 3) as i64;
+                if seed % 16 == 0 {
+                    let f = unit(&mut next);
+                    {
+                        let d = bl.data_mut(BEV_CU)?;
+                        write_i(d, b_map1.0, b_map1.1, map_mode);
+                        write_i(d, b_map2.0, b_map2.1, map_mode);
+                        write_f32(d, b_fac1, f);
+                        write_f32(d, b_fac2, f);
+                    }
+                    let trimmed = ba_blend::curves::tessellate(&bl, BEV_CU).context("empty bev")?;
+                    ensure!(
+                        trimmed.positions.is_empty(),
+                        "seed {seed}: non-empty zero span"
+                    );
+                } else {
+                    let mut a = unit(&mut next) * 0.85;
+                    let mut b = (a + 0.05 + unit(&mut next) * 0.9).min(1.0);
+                    if b - a < 0.02 {
+                        a = 0.1;
+                        b = 0.7;
+                    }
+                    let (lo, hi) = (a, b);
+                    if seed % 2 == 1 {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    {
+                        let d = bl.data_mut(BEV_CU)?;
+                        write_i(d, b_map1.0, b_map1.1, map_mode);
+                        write_i(d, b_map2.0, b_map2.1, map_mode);
+                        write_f32(d, b_fac1, a);
+                        write_f32(d, b_fac2, b);
+                    }
+                    let fmesh = ba_blend::font::tessellate(&bl, FONT_CU).context("dilated font")?;
+                    ensure!(
+                        fmesh.positions.len() >= 400
+                            && fmesh.positions.iter().flatten().all(|v| v.is_finite()),
+                        "seed {seed}: dilated font lost glyphs ({})",
+                        fmesh.positions.len()
+                    );
+
+                    let cmesh = ba_blend::curves::tessellate(&bl, BEV_CU).context("trimmed bev")?;
+                    ensure!(
+                        !cmesh.positions.is_empty() && cmesh.positions.len() % 8 == 0,
+                        "seed {seed}: unexpected ring vertex count {}",
+                        cmesh.positions.len()
+                    );
+                    // On our uniform 4-unit X-axis polyline [0, 4], every mapping places the
+                    // first ring at x = 4 * lo and the last ring at x = 4 * hi.
+                    let x_min = cmesh
+                        .positions
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f32::INFINITY, f32::min);
+                    let x_max = cmesh
+                        .positions
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    ensure!(
+                        (x_min - 4.0 * lo).abs() <= 1e-3 && (x_max - 4.0 * hi).abs() <= 1e-3,
+                        "seed {seed}: x span [{x_min}, {x_max}] vs [{}, {}]",
+                        4.0 * lo,
+                        4.0 * hi
+                    );
+                }
+            }
+            Ok(())
         }
     }
 }

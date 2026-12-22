@@ -655,7 +655,8 @@ pub(super) fn colors(
         if requested.is_empty() {
             break;
         }
-        if !requested.remove(color.name.as_str())
+        if color.name.starts_with(".ba_")
+            || !requested.remove(color.name.as_str())
             || color.values.is_empty()
             || !color.values.iter().flatten().all(|v| v.is_finite())
         {
@@ -700,6 +701,31 @@ pub(super) fn colors(
                         .collect(),
                 )
             }
+            MeshDomain::Face if color.values.len() == mesh.face_count() => {
+                let mut bytes = Vec::with_capacity(lowered.indices.len() * 3 * 16);
+                let mut triangles = Vec::new();
+                let mut exact = true;
+                for (face_idx, pair) in mesh.face_offsets.windows(2).enumerate() {
+                    let start = pair[0] as usize;
+                    triangulate(
+                        (pair[1] - pair[0]) as usize,
+                        |i| lowered.positions[mesh.corner_verts[start + i] as usize],
+                        &mut triangles,
+                        &mut exact,
+                    )?;
+                    let c = color.values[face_idx];
+                    let cb: [[u8; 4]; 4] = c.map(color_bytes);
+                    for _ in 0..triangles.len() * 3 {
+                        for word in cb {
+                            bytes.extend_from_slice(&word);
+                        }
+                    }
+                }
+                if bytes.len() != lowered.indices.len() * 3 * 16 {
+                    continue;
+                }
+                (4, bytes)
+            }
             _ => continue,
         };
         lowered.attrs.push(Attribute {
@@ -716,6 +742,8 @@ pub(super) fn colors(
             data: scene.resources.raw(8, bytes)?,
         });
     }
+    lowered.attrs.sort_by_key(|a| a.name);
+    lowered.attrs.dedup_by_key(|a| a.name);
     Ok(())
 }
 

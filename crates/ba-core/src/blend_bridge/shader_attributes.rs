@@ -37,12 +37,33 @@ pub(super) fn named_uv(file: &Blend<'_>, node: &BlenderNode) -> Option<Definitio
 
 fn pointiness(mesh: &Mesh, normals: &[[f32; 3]]) -> Option<Vec<[f32; 4]>> {
     let n = mesh.positions.len();
-    if n != normals.len() || mesh.edges.is_empty() {
+    if n != normals.len() {
+        return None;
+    }
+    let edge_pairs: Vec<[i32; 2]>;
+    let raw_edges: &[[i32; 2]] = if !mesh.edges.is_empty() {
+        &mesh.edges
+    } else {
+        let mut list = Vec::new();
+        for pair in mesh.face_offsets.windows(2) {
+            let start = usize::try_from(pair[0]).ok()?;
+            let end = usize::try_from(pair[1]).ok()?;
+            let face = mesh.corner_verts.get(start..end)?;
+            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                if a != b {
+                    list.push([a, b]);
+                }
+            }
+        }
+        edge_pairs = list;
+        &edge_pairs
+    };
+    if raw_edges.is_empty() {
         return None;
     }
     let mut ring = vec![Vec3::ZERO; n];
     let mut degree = vec![0u32; n];
-    let mut edges = Vec::with_capacity(mesh.edges.len());
+    let mut edges = Vec::with_capacity(raw_edges.len());
     let mut seen = HashSet::new();
     let mut weld = HashMap::new();
     let mut normal = vec![Vec3::ZERO; n];
@@ -53,7 +74,7 @@ fn pointiness(mesh: &Mesh, normals: &[[f32; 3]]) -> Option<Vec<[f32; 4]>> {
         normal[root] += Vec3::from(normals[i]);
         index.push(root);
     }
-    for &[u, v] in &mesh.edges {
+    for &[u, v] in raw_edges {
         let a = *index.get(u as usize)?;
         let b = *index.get(v as usize)?;
         if a == b || !seen.insert((a.min(b), a.max(b))) {

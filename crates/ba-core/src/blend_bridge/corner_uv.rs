@@ -26,6 +26,16 @@ pub(super) fn remap_corners<const N: usize>(
     after: &Mesh,
     uv: &[[f32; N]],
 ) -> Result<Vec<[f32; N]>> {
+    remap_corners_uv(op, before, after, uv, None)
+}
+
+pub(super) fn remap_corners_uv<const N: usize>(
+    op: &Modifier,
+    before: &Mesh,
+    after: &Mesh,
+    uv: &[[f32; N]],
+    subsurf_uv: Option<(u8, u32)>,
+) -> Result<Vec<[f32; N]>> {
     let src = &before.topology;
     let dst = &after.topology;
     ensure!(uv.len() == src.indices.len(), "invalid UV domain");
@@ -100,26 +110,34 @@ pub(super) fn remap_corners<const N: usize>(
             }
         }
         Modifier::Subsurf(s) => {
-            let mut values = uv.to_vec();
-            for level in 0..s.levels {
-                let mut next = Vec::with_capacity(values.len() * 4);
-                let mut subdivide = |face: &[[f32; N]]| {
-                    let center = avg_n(face);
-                    for (i, &p) in face.iter().enumerate() {
-                        let mid = |j: usize| lerp_n(p, face[j % face.len()], 0.5);
-                        next.extend([p, mid(i + 1), center, mid(i + face.len() - 1)]);
+            if let Some((uv_smooth, quality)) = subsurf_uv
+                && !s.simple
+                && s.levels > 0
+                && (1..=5).contains(&uv_smooth)
+            {
+                out = subsurf_fvar(before, s.levels, uv_smooth, quality, uv)?;
+            } else {
+                let mut values = uv.to_vec();
+                for level in 0..s.levels {
+                    let mut next = Vec::with_capacity(values.len() * 4);
+                    let mut subdivide = |face: &[[f32; N]]| {
+                        let center = avg_n(face);
+                        for (i, &p) in face.iter().enumerate() {
+                            let mid = |j: usize| lerp_n(p, face[j % face.len()], 0.5);
+                            next.extend([p, mid(i + 1), center, mid(i + face.len() - 1)]);
+                        }
+                    };
+                    if level == 0 {
+                        corners().for_each(subdivide)
+                    } else {
+                        for quad in values.as_chunks::<4>().0 {
+                            subdivide(quad);
+                        }
                     }
-                };
-                if level == 0 {
-                    corners().for_each(subdivide)
-                } else {
-                    for quad in values.as_chunks::<4>().0 {
-                        subdivide(quad);
-                    }
+                    values = next;
                 }
-                values = next;
+                out = values;
             }
-            out = values;
         }
         Modifier::Bevel(Bevel {
             mode: BevelMode::Edges,
@@ -167,6 +185,364 @@ pub(super) fn remap_corners<const N: usize>(
     );
     Ok(out)
 }
+fn add_n<const N: usize>(a: &mut [f32; N], b: [f32; N], scale: f32) {
+    for k in 0..N {
+        a[k] += b[k] * scale;
+    }
+}
+
+/// OpenSubdiv Catmull-Clark Face-Varying UV subdivision (`FVarLinearInterpolation`
+/// mapped from Blender's `eSubsurfUVSmooth` 1..=5) evaluated to the limit surface.
+fn subsurf_fvar<const N: usize>(
+    before: &Mesh,
+    levels: u32,
+    uv_smooth: u8,
+    quality: u32,
+    uv: &[[f32; N]],
+) -> Result<Vec<[f32; N]>> {
+    let src = &before.topology;
+    let n_corners = src.indices.len();
+    if n_corners == 0 {
+        return Ok(Vec::new());
+    }
+
+    // 3D edge manifoldness: an FVar edge is smooth only if its underlying 3D
+    // edge is also shared by two oppositely-oriented faces.
+    let mut edge3d_info: HashMap<(u32, u32), (u32, i32)> = HashMap::new();
+    for face in src.faces() {
+        let m = face.len();
+        for i in 0..m {
+            let a = face[i];
+            let b = face[(i + 1) % m];
+            let entry = edge3d_info.entry(edge_key(a, b)).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += if a < b { 1 } else { -1 };
+        }
+    }
+
+    // Build initial FVar control cage welded by (3D vertex, exact UV bits).
+    let mut fvar_lookup: HashMap<(u32, [u32; N]), u32> = HashMap::new();
+    let mut cur_vals: Vec<[f32; N]> = Vec::new();
+    let mut fvar_v3d: Vec<u32> = Vec::new();
+    let mut v3d_charts: HashMap<u32, u32> = HashMap::new();
+    let mut cur_indices: Vec<u32> = Vec::with_capacity(n_corners);
+    for (c, &v3d) in src.indices.iter().enumerate() {
+        let val = uv[c];
+        let bits: [u32; N] =
+            std::array::from_fn(|k| (if val[k] == 0.0 { 0.0f32 } else { val[k] }).to_bits());
+        let fv = *fvar_lookup.entry((v3d, bits)).or_insert_with(|| {
+            let id = cur_vals.len() as u32;
+            cur_vals.push(val);
+            fvar_v3d.push(v3d);
+            *v3d_charts.entry(v3d).or_insert(0) += 1;
+            id
+        });
+        cur_indices.push(fv);
+    }
+    let orig_fv = cur_vals.len();
+    let orig_vals = cur_vals.clone();
+    let mut cur_offsets = src.face_offsets.clone();
+
+    // Pin disconnected fans (bow-ties) and, for uv_smooth in 2..=3, 3D vertices
+    // where >= 3 UV charts meet (junctions / darts).
+    let mut pins = vec![false; orig_fv];
+    {
+        let mut parent: Vec<usize> = (0..n_corners).collect();
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        let mut halves: HashMap<(u32, u32), usize> = HashMap::new();
+        for pair in cur_offsets.windows(2) {
+            let start = pair[0] as usize;
+            let face = &cur_indices[start..pair[1] as usize];
+            let m = face.len();
+            for (i, &v) in face.iter().enumerate() {
+                for w in [face[(i + m - 1) % m], face[(i + 1) % m]] {
+                    if let Some(&other) = halves.get(&(v, w)) {
+                        let ra = root(&mut parent, start + i);
+                        let rb = root(&mut parent, other);
+                        parent[ra] = rb;
+                    } else {
+                        halves.insert((v, w), start + i);
+                    }
+                }
+            }
+        }
+        let mut seen = vec![None; orig_fv];
+        for (i, &fv) in cur_indices.iter().enumerate() {
+            let comp = root(&mut parent, i);
+            if let Some(old) = seen[fv as usize].replace(comp)
+                && old != comp
+            {
+                pins[fv as usize] = true;
+            }
+        }
+    }
+    if matches!(uv_smooth, 2 | 3) {
+        for (fv, &v3d) in fvar_v3d.iter().enumerate() {
+            if v3d_charts.get(&v3d).copied().unwrap_or(0) >= 3 {
+                pins[fv] = true;
+            }
+        }
+    }
+
+    struct FvEdge {
+        a: u32,
+        b: u32,
+        f0: u32,
+        f1: u32,
+        face_count: u32,
+        first_forward: bool,
+        flipped: bool,
+        sharp_3d: bool,
+    }
+
+    for level in 0..levels {
+        let cur_v = cur_vals.len();
+        let f_count = cur_offsets.len().saturating_sub(1);
+        let mut edge_map: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut edges: Vec<FvEdge> = Vec::new();
+        for (fi, pair) in cur_offsets.windows(2).enumerate() {
+            let face = &cur_indices[pair[0] as usize..pair[1] as usize];
+            let m = face.len();
+            let fi_u = fi as u32;
+            for i in 0..m {
+                let a = face[i];
+                let b = face[(i + 1) % m];
+                let key = edge_key(a, b);
+                let ei = *edge_map.entry(key).or_insert_with(|| {
+                    let id = edges.len() as u32;
+                    let sharp_3d = level == 0
+                        && edge3d_info
+                            .get(&edge_key(
+                                fvar_v3d[key.0 as usize],
+                                fvar_v3d[key.1 as usize],
+                            ))
+                            .is_none_or(|&(cnt, bal)| cnt != 2 || bal != 0);
+                    edges.push(FvEdge {
+                        a: key.0,
+                        b: key.1,
+                        f0: u32::MAX,
+                        f1: u32::MAX,
+                        face_count: 0,
+                        first_forward: a < b,
+                        flipped: false,
+                        sharp_3d,
+                    });
+                    id
+                });
+                let ed = &mut edges[ei as usize];
+                if ed.face_count == 0 {
+                    ed.f0 = fi_u;
+                } else if ed.face_count == 1 {
+                    ed.f1 = fi_u;
+                    ed.flipped = ed.first_forward == (a < b);
+                }
+                ed.face_count += 1;
+            }
+        }
+
+        let e_count = edges.len();
+        let mut face_pts = Vec::with_capacity(f_count);
+        for pair in cur_offsets.windows(2) {
+            let face = &cur_indices[pair[0] as usize..pair[1] as usize];
+            let mut acc = [0.0f32; N];
+            for &fv in face {
+                add_n(&mut acc, cur_vals[fv as usize], 1.0);
+            }
+            let inv = 1.0 / face.len() as f32;
+            for v in &mut acc {
+                *v *= inv;
+            }
+            face_pts.push(acc);
+        }
+
+        let mut edge_pts = Vec::with_capacity(e_count);
+        for ed in &edges {
+            let smooth_edge = ed.face_count == 2 && !ed.flipped && !ed.sharp_3d;
+            if smooth_edge {
+                let mut acc = [0.0f32; N];
+                add_n(&mut acc, cur_vals[ed.a as usize], 0.25);
+                add_n(&mut acc, cur_vals[ed.b as usize], 0.25);
+                add_n(&mut acc, face_pts[ed.f0 as usize], 0.25);
+                add_n(&mut acc, face_pts[ed.f1 as usize], 0.25);
+                edge_pts.push(acc);
+            } else {
+                edge_pts.push(lerp_n(
+                    cur_vals[ed.a as usize],
+                    cur_vals[ed.b as usize],
+                    0.5,
+                ));
+            }
+        }
+
+        let mut vert_edges = vec![Vec::<u32>::new(); cur_v];
+        for (ei, ed) in edges.iter().enumerate() {
+            vert_edges[ed.a as usize].push(ei as u32);
+            vert_edges[ed.b as usize].push(ei as u32);
+        }
+        let mut vert_faces = vec![Vec::<u32>::new(); cur_v];
+        for (fi, pair) in cur_offsets.windows(2).enumerate() {
+            for &fv in &cur_indices[pair[0] as usize..pair[1] as usize] {
+                vert_faces[fv as usize].push(fi as u32);
+            }
+        }
+
+        let mut next_vals = Vec::with_capacity(cur_v + e_count + f_count);
+        for vi in 0..cur_v {
+            let p = cur_vals[vi];
+            if pins.get(vi) == Some(&true) {
+                next_vals.push(p);
+                continue;
+            }
+            let inc_e = &vert_edges[vi];
+            let inc_f = &vert_faces[vi];
+            if inc_e.is_empty() || inc_f.is_empty() {
+                next_vals.push(p);
+                continue;
+            }
+            let mut boundary = Vec::new();
+            let mut non_manifold = 0usize;
+            for &ei in inc_e {
+                let ed = &edges[ei as usize];
+                let nm = ed.face_count > 2 || ed.flipped || ed.sharp_3d;
+                non_manifold += usize::from(nm);
+                if ed.face_count != 2 || ed.flipped || ed.sharp_3d {
+                    boundary.push(if ed.a == vi as u32 { ed.b } else { ed.a });
+                }
+            }
+            if !boundary.is_empty() {
+                if uv_smooth == 4
+                    || (uv_smooth != 5 && inc_f.len() == 1)
+                    || boundary.len() != 2
+                    || non_manifold == 1
+                {
+                    next_vals.push(p);
+                } else {
+                    let mut acc = [0.0f32; N];
+                    add_n(&mut acc, p, 0.75);
+                    add_n(&mut acc, cur_vals[boundary[0] as usize], 0.125);
+                    add_n(&mut acc, cur_vals[boundary[1] as usize], 0.125);
+                    next_vals.push(acc);
+                }
+            } else {
+                let n_e = inc_e.len() as f32;
+                let n_f = inc_f.len() as f32;
+                let mut acc = [0.0f32; N];
+                add_n(&mut acc, p, (n_e - 2.0) / n_e);
+                let wf = 1.0 / (n_e * n_f);
+                for &fi in inc_f {
+                    add_n(&mut acc, face_pts[fi as usize], wf);
+                }
+                let we = 1.0 / (n_e * n_e);
+                for &ei in inc_e {
+                    let ed = &edges[ei as usize];
+                    let nbr = if ed.a == vi as u32 { ed.b } else { ed.a };
+                    add_n(&mut acc, cur_vals[nbr as usize], we);
+                }
+                next_vals.push(acc);
+            }
+        }
+        next_vals.extend(edge_pts);
+        next_vals.extend(face_pts);
+
+        let cur_v_u = cur_v as u32;
+        let e_count_u = e_count as u32;
+        let mut next_indices = Vec::with_capacity(cur_indices.len() * 4);
+        let mut next_offsets = Vec::with_capacity(cur_indices.len() + 1);
+        next_offsets.push(0);
+        for (fi, pair) in cur_offsets.windows(2).enumerate() {
+            let face = &cur_indices[pair[0] as usize..pair[1] as usize];
+            let fp = cur_v_u + e_count_u + fi as u32;
+            let m = face.len();
+            for i in 0..m {
+                let v = face[i];
+                let e_next = edge_map[&edge_key(v, face[(i + 1) % m])];
+                let e_prev = edge_map[&edge_key(face[(i + m - 1) % m], v)];
+                next_indices.extend_from_slice(&[v, cur_v_u + e_next, fp, cur_v_u + e_prev]);
+                next_offsets.push(next_indices.len() as u32);
+            }
+        }
+        cur_vals = next_vals;
+        cur_indices = next_indices;
+        cur_offsets = next_offsets;
+    }
+
+    // Project level-`levels` all-quad FVar cage to the Catmull-Clark limit surface.
+    let nv = cur_vals.len();
+    let mut valence = vec![0u32; nv];
+    let mut neighbors = vec![[0.0f32; N]; nv];
+    let mut diagonals = vec![[0.0f32; N]; nv];
+    let mut boundary_sum = vec![[0.0f32; N]; nv];
+    let mut ends = vec![0u32; nv];
+    let mut non_manifold = vec![0u32; nv];
+    let mut incidence: HashMap<(u32, u32), (u32, i32)> = HashMap::new();
+    for quad in cur_indices.as_chunks::<4>().0 {
+        for i in 0..4 {
+            let a = quad[i];
+            let b = quad[(i + 1) % 4];
+            let d = quad[(i + 2) % 4];
+            valence[a as usize] += 1;
+            add_n(&mut neighbors[a as usize], cur_vals[b as usize], 1.0);
+            add_n(&mut diagonals[a as usize], cur_vals[d as usize], 1.0);
+            let entry = incidence.entry(edge_key(a, b)).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += if a < b { 1 } else { -1 };
+        }
+    }
+    for ((a, b), (cnt, bal)) in incidence {
+        if cnt == 2 && bal == 0 {
+            continue;
+        }
+        for (v, w) in [(a, b), (b, a)] {
+            ends[v as usize] += 1;
+            non_manifold[v as usize] += u32::from(cnt >= 2);
+            add_n(&mut boundary_sum[v as usize], cur_vals[w as usize], 1.0);
+        }
+    }
+    let corner_iso_weight = 0.25f32.powi(quality as i32);
+    let mut limit_vals = Vec::with_capacity(nv);
+    for i in 0..nv {
+        let p = cur_vals[i];
+        let val = valence[i];
+        let n = val as f32;
+        let pt = if pins.get(i) == Some(&true) {
+            p
+        } else if ends[i] == 0 && val >= 3 {
+            let denom = n * (n + 5.0);
+            std::array::from_fn(|k| {
+                (p[k] * (n * n) + 4.0 * neighbors[i][k] + diagonals[i][k]) / denom
+            })
+        } else if ends[i] == 2
+            && non_manifold[i] != 1
+            && uv_smooth != 4
+            && !(uv_smooth != 5 && val == 1)
+        {
+            let lim: [f32; N] = std::array::from_fn(|k| (4.0 * p[k] + boundary_sum[i][k]) / 6.0);
+            if uv_smooth == 5
+                && val == 1
+                && let Some(&orig) = orig_vals.get(i)
+            {
+                std::array::from_fn(|k| lim[k] + (orig[k] - lim[k]) * corner_iso_weight)
+            } else {
+                lim
+            }
+        } else {
+            p
+        };
+        limit_vals.push(pt);
+    }
+
+    Ok(cur_indices
+        .iter()
+        .map(|&fv| limit_vals[fv as usize])
+        .collect())
+}
+
 fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
     while parent[x as usize] != x {
         let p = parent[x as usize];
